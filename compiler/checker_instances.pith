@@ -59,12 +59,12 @@ struct Uses:
     decoded: List[Int] = []
     mut in_generic: Bool = false
 
-## why a generic gets no further instances: the declaration to name in the error, and its text.
+# why a generic gets no further instances: the declaration to name in the error, and its text.
 pub struct InstanceRefusal:
     pub decl_idx: Int
     pub reason: String
 
-## the module's state, for the checker's snapshot.
+# the module's state, for the checker's snapshot.
 pub struct InstancesSnapshot:
     requests: List[InstanceRequest]
     current_request: Int
@@ -77,7 +77,7 @@ pub struct InstancesSnapshot:
     uses_in: Map[Int, Uses]
     has_decoders: Bool
 
-## forget every request.
+# forget every request.
 pub fn reset_instances():
     requests.clear()
     current_request = -1
@@ -90,7 +90,7 @@ pub fn reset_instances():
     uses_in.clear()
     has_decoders = false
 
-## copy the module's state out.
+# copy the module's state out.
 pub fn take_instances_snapshot() -> InstancesSnapshot:
     return InstancesSnapshot(
         requests: requests.copy(),
@@ -104,7 +104,7 @@ pub fn take_instances_snapshot() -> InstancesSnapshot:
         uses_in: copy_uses(uses_in),
         has_decoders: has_decoders)
 
-## put a copy taken by take_instances_snapshot back.
+# put a copy taken by take_instances_snapshot back.
 pub fn restore_instances_snapshot(s: InstancesSnapshot):
     requests = s.requests.copy()
     current_request = s.current_request
@@ -129,9 +129,9 @@ fn copy_uses(uses: Map[Int, Uses]) -> Map[Int, Uses]:
         out.insert(key, Uses(use.instances.copy(), use.decoded.copy(), use.in_generic))
     return out
 
-## file a request, made by the current one, for the instance of the generic at `decl_idx` whose
-## type arguments are written `type_arguments`. returns its number for enter_request, or -1
-## when the generic gets no further instances: instance_refusal has the reason.
+# file a request, made by the current one, for the instance of the generic at `decl_idx` whose
+# type arguments are written `type_arguments`. returns its number for enter_request, or -1
+# when the generic gets no further instances: instance_refusal has the reason.
 pub fn add_request(decl_idx: Int, type_arguments: String) -> Int:
     if instance_refusal(decl_idx) != none:
         return -1
@@ -189,34 +189,34 @@ fn refuse_chain(decl_idx: Int, level: Int):
         i = requests[i].parent
     refused.insert(decl_idx, refusal)
 
-## why the generic at `decl_idx` gets no further instances, or none when it does.
+# why the generic at `decl_idx` gets no further instances, or none when it does.
 pub fn instance_refusal(decl_idx: Int) -> InstanceRefusal?:
     if refused.contains_key(decl_idx):
         return refused[decl_idx]
     return over_total
 
-## make `request` the one that new requests come from. returns the one before it.
+# make `request` the one that new requests come from. returns the one before it.
 pub fn enter_request(request: Int) -> Int:
     previous := current_request
     current_request = request
     return previous
 
-## enter the request that made the type `tid`, for a body that runs because the type exists.
+# enter the request that made the type `tid`, for a body that runs because the type exists.
 pub fn enter_type_request(tid: Int) -> Int:
     return enter_request(type_requests[tid])
 
-## record that `request` made the type `tid`, and enter it for the types of its members.
+# record that `request` made the type `tid`, and enter it for the types of its members.
 pub fn enter_new_type(tid: Int, request: Int) -> Int:
     type_requests.insert(tid, request)
     return enter_request(request)
 
-## note that the call at `node` runs the instance that `request` made. -1 is no request.
+# note that the call at `node` runs the instance that `request` made. -1 is no request.
 pub fn note_instance_call(node: Int, request: Int):
     if request >= 0:
         for uses in uses_of_call(node):
             add_new(uses.instances, request)
 
-## note that the call at `node` has a decoder make a `tid`.
+# note that the call at `node` has a decoder make a `tid`.
 pub fn note_decoded_type(node: Int, tid: Int):
     has_decoders = true
     for uses in uses_of_call(node):
@@ -234,13 +234,13 @@ fn add_new(list: List[Int], value: Int):
     if not list.contains(value):
         list.push(value)
 
-## the types that decoders make when the call at `node` runs one of `targets`, in the call
-## itself or in the generic functions behind it. a call that names no instance, such as one
-## through an interface, can run every instance of its targets.
-##
-## a call in a generic body can make another type in each instance. it counts for all of them
-## with `every_instance`. without it, such a call makes nothing, and the types are found at
-## the call that chose the instance.
+# the types that decoders make when the call at `node` runs one of `targets`, in the call
+# itself or in the generic functions behind it. a call that names no instance, such as one
+# through an interface, can run every instance of its targets.
+#
+# a call in a generic body can make another type in each instance. it counts for all of them
+# with `every_instance`. without it, such a call makes nothing, and the types are found at
+# the call that chose the instance.
 pub fn decoded_types(node: Int, targets: List[Int], every_instance: Bool) -> List[Int]:
     mut decoded: List[Int] := []
     if not has_decoders:
@@ -258,9 +258,9 @@ pub fn decoded_types(node: Int, targets: List[Int], every_instance: Bool) -> Lis
     add_decoded(instances, decoded)
     return decoded
 
-## the types that decoders make when the `drop()` of a value of the generic type `tid` runs. no
-## call names that instance. for a type that isn't generic, there are none: the calls in the
-## `drop()` say them.
+# the types that decoders make when the `drop()` of a value of the generic type `tid` runs. no
+# call names that instance. for a type that isn't generic, there are none: the calls in the
+# `drop()` say them.
 pub fn decoded_in_drop(tid: Int) -> List[Int]:
     mut decoded: List[Int] := []
     if has_decoders and type_requests.contains_key(tid):

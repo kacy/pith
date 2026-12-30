@@ -4,20 +4,20 @@ import std.collections as collections
 from ir import Instruction, read_instruction
 from marked_ir import operands
 
-## a run of instructions that only starts at its first one.
+# a run of instructions that only starts at its first one.
 pub struct Block:
-    ## the label it starts at
+    # the label it starts at
     pub label: String
-    ## the place of its first instruction in the function
+    # the place of its first instruction in the function
     pub start: Int
     pub body: List[Instruction] = []
-    ## the lines between the jump or return at its end and the next label. they never run.
+    # the lines between the jump or return at its end and the next label. they never run.
     pub dead: List[Instruction] = []
-    ## the blocks that can run after it
+    # the blocks that can run after it
     pub next: List[Int] = []
 
-## find what can run after each block. a jump to a label that is not there goes
-## nowhere.
+# find what can run after each block. a jump to a label that is not there goes
+# nowhere.
 fn connect(blocks: List[Block]):
     mut at_label: Map[String, Int] := {}
     for block, at in blocks:
@@ -30,7 +30,7 @@ fn connect(blocks: List[Block]):
         if not last.is_last() and at + 1 < blocks.len():
             block.next.push(at + 1)
 
-## the blocks of a function, from each label to the first jump or return after it.
+# the blocks of a function, from each label to the first jump or return after it.
 pub fn blocks_of(body: List[Instruction]) -> List[Block]:
     mut current := Block(label: "entry", start: 0)
     mut blocks := [current]
@@ -53,9 +53,9 @@ pub fn blocks_of(body: List[Instruction]) -> List[Block]:
     connect(blocks)
     return blocks
 
-## what a block does to the slots that `live_after` looks at.
+# what a block does to the slots that `live_after` looks at.
 struct Effect:
-    ## those it reads before it writes them
+    # those it reads before it writes them
     reads: Set[String] = {}
     writes: Set[String] = {}
 
@@ -76,8 +76,8 @@ fn effect_of(block: Block, slots: Set[String], loaded: Map[String, String]) -> E
             _ => continue
     return effect
 
-## which of `slots` can still be read after each block, before a store gives them
-## another value. to use a register loaded from a slot is to read the slot.
+# which of `slots` can still be read after each block, before a store gives them
+# another value. to use a register loaded from a slot is to read the slot.
 pub fn live_after(blocks: List[Block], slots: Set[String]) -> List[Set[String]]:
     mut loaded: Map[String, String] := {}
     mut after: List[Set[String]] := []

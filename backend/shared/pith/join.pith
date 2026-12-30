@@ -7,7 +7,7 @@
 import std.collections as collections
 from domain import Boundary, COUNTED_READ, EMPTIED, Held, NULL, ON_BOTH_PATHS, ON_EITHER_PATH, ReadFrom, Undecided, in_order, is_same, new_held, object_of, renamed_field
 
-## an object that the same slots hold on both paths, with a different count.
+# an object that the same slots hold on both paths, with a different count.
 pub struct Mismatch:
     pub object: String
     pub first: Int
@@ -15,30 +15,30 @@ pub struct Mismatch:
 
 pub struct Joined:
     pub boundary: Boundary
-    ## objects with a count that only one path holds, in registers
+    # objects with a count that only one path holds, in registers
     pub leaks: List[String] = []
     pub mismatches: List[Mismatch] = []
 
 struct Join:
     a: Boundary
     b: Boundary
-    ## the nulls of each path that no object of the other path has been matched with
+    # the nulls of each path that no object of the other path has been matched with
     a_nulls: Set[String]
     b_nulls: Set[String]
     out: Boundary
     leaks: List[String] = []
     mismatches: List[Mismatch] = []
-    ## objects that were matched with one of another name on the other path
+    # objects that were matched with one of another name on the other path
     paired: Set[String] = {}
-    ## objects of the first path whose count the second path does not agree with
+    # objects of the first path whose count the second path does not agree with
     disputed: Set[String] = {}
-    ## the name after the join for each of those
+    # the name after the join for each of those
     renamed: Map[String, String] = {}
-    ## the name after the join of what is one object on the first path and another on
-    ## the second, by the names of both
+    # the name after the join of what is one object on the first path and another on
+    # the second, by the names of both
     borrowed: Map[String, String] = {}
 
-## a set as rust prints one, in order.
+# a set as rust prints one, in order.
 fn set_text(set: Set[String]) -> String:
     mut names: List[String] := []
     for name in set:
@@ -46,7 +46,7 @@ fn set_text(set: Set[String]) -> String:
     quoted := names.sort().map(fn(name: String) => "\"{name.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
     return "\{{quoted.join(", ")}\}"
 
-## a count as rust prints one, with whether a null may stand in for the object.
+# a count as rust prints one, with whether a null may stand in for the object.
 fn held_text(held: Held?) -> String:
     if let found = held:
         return "Some(({found.count}, {found.maybe_null}))"
@@ -59,7 +59,7 @@ fn emptied_fields(boundary: Boundary) -> Set[String]:
             emptied.add(field)
     return emptied
 
-## what the maps `a` and `b` agree on.
+# what the maps `a` and `b` agree on.
 fn agreed(a: Map[String, String], b: Map[String, String]) -> Map[String, String]:
     mut same: Map[String, String] := {}
     for key, value in a:
@@ -67,7 +67,7 @@ fn agreed(a: Map[String, String], b: Map[String, String]) -> Map[String, String]
             same[key] = value
     return same
 
-## the objects of `a` with one count that `b` does not have.
+# the objects of `a` with one count that `b` does not have.
 fn single_counts(a: Boundary, b: Boundary) -> List[Held]:
     mut single: List[Held] := []
     for object, held in a.held:
@@ -78,7 +78,7 @@ fn single_counts(a: Boundary, b: Boundary) -> List[Held]:
 fn has_shared_slot(a: Held, b: Held) -> Bool:
     return collections.any(a.slots, fn(slot: String) => b.slots.contains(slot))
 
-## the object that each slot shares, with those that borrow from an owned slot.
+# the object that each slot shares, with those that borrow from an owned slot.
 fn objects_by_slot(boundary: Boundary) -> Map[String, Held]:
     mut objects: Map[String, Held] := {}
     for _, held in boundary.held:
@@ -89,9 +89,9 @@ fn objects_by_slot(boundary: Boundary) -> Map[String, Held]:
             objects[slot] = held
     return objects
 
-## the objects that slots hold in `a` and only registers in `b`, with their names there.
-## a register is made once, so what it holds is the same value on both paths. `b` never
-## wrote to those slots, so they can't be read after the join.
+# the objects that slots hold in `a` and only registers in `b`, with their names there.
+# a register is made once, so what it holds is the same value on both paths. `b` never
+# wrote to those slots, so they can't be read after the join.
 fn names_in_registers(a: Boundary, b: Boundary) -> Map[String, String]:
     mut names: Map[String, String] := {}
     only_in_a := a.held.values().filter(fn(held: Held) => not held.maybe_null and not b.held.contains_key(held.object))
@@ -116,7 +116,7 @@ fn names_in_registers(a: Boundary, b: Boundary) -> Map[String, String]:
                 taken.add(other)
     return names
 
-## the same boundary with other names for some objects in all but its slots.
+# the same boundary with other names for some objects in all but its slots.
 fn renamed(boundary: Boundary, names: Map[String, String]) -> Boundary:
     out := Boundary(
         held: boundary.held.copy(),
@@ -138,7 +138,7 @@ fn renamed(boundary: Boundary, names: Map[String, String]) -> Boundary:
         out.unique_tests[register] = names.get(object).unwrap_or(object)
     return out
 
-## the same boundary with only registers for the objects in `names`, by their new names.
+# the same boundary with only registers for the objects in `names`, by their new names.
 fn without_slots(boundary: Boundary, names: Map[String, String]) -> Boundary:
     if names.is_empty():
         return boundary
@@ -149,8 +149,8 @@ fn without_slots(boundary: Boundary, names: Map[String, String]) -> Boundary:
             out.loose[name] = held.count
     return out
 
-## the objects that `other` has in the slots of `held`, when those are all of its slots and the
-## counts add up.
+# the objects that `other` has in the slots of `held`, when those are all of its slots and the
+# counts add up.
 fn parts_of(held: Held, other: Boundary) -> List[Held]:
     mut parts := other.held.values().filter(fn(part: Held) => has_shared_slot(part, held))
     mut slots := 0
@@ -162,11 +162,11 @@ fn parts_of(held: Held, other: Boundary) -> List[Held]:
         count += part.count
     return if parts.len() > 1 and slots == held.slots.len() and count == held.count: parts else: []
 
-## the same boundary, where an object with several counts becomes the objects that `other` has
-## in the same slots. in `[x, f() catch x]`, the slots of `x` and of the fallback hold one object
-## with two counts on one path, and two objects with a count each on the other. each slot then
-## gives up its own count after the join, which is right on both paths. an object is left as it
-## is when more than its counts is known about it.
+# the same boundary, where an object with several counts becomes the objects that `other` has
+# in the same slots. in `[x, f() catch x]`, the slots of `x` and of the fallback hold one object
+# with two counts on one path, and two objects with a count each on the other. each slot then
+# gives up its own count after the join, which is right on both paths. an object is left as it
+# is when more than its counts is known about it.
 fn with_split_counts(boundary: Boundary, other: Boundary) -> Boundary:
     mut out := boundary
     for object, held in boundary.held:
@@ -192,8 +192,8 @@ fn with_split_counts(boundary: Boundary, other: Boundary) -> Boundary:
                     out.registers.remove(register)
     return out
 
-## the slots that hold one borrowed object on the first path and another on the second,
-## by the names of both.
+# the slots that hold one borrowed object on the first path and another on the second,
+# by the names of both.
 fn shared_borrows(a: Boundary, b: Boundary) -> Map[String, List[String]]:
     mut shared: Map[String, List[String]] := {}
     in_b := objects_by_slot(b)
@@ -206,8 +206,8 @@ fn shared_borrows(a: Boundary, b: Boundary) -> Map[String, List[String]]:
                     shared.get_or_insert("{object} {other.object}", []).push(slot)
     return shared
 
-## the same boundary with an object for each of those groups of slots, and one for each
-## other slot of the objects they are part of. `side` is 0 for the first path.
+# the same boundary with an object for each of those groups of slots, and one for each
+# other slot of the objects they are part of. `side` is 0 for the first path.
 fn with_split_borrows(boundary: Boundary, shared: Map[String, List[String]], side: Int) -> Boundary!Undecided:
     if shared.is_empty():
         return boundary
@@ -238,10 +238,10 @@ fn with_split_borrows(boundary: Boundary, shared: Map[String, List[String]], sid
     return out
 
 impl Join:
-    ## match the values with one count that a slot holds on each path when they are
-    ## not the same value, as in `x := f() catch fresh()`. after the join there is
-    ## one count, whichever value it is. the slots that hold both values keep it. the
-    ## others held a value on their own path only, and can't be read after the join.
+    # match the values with one count that a slot holds on each path when they are
+    # not the same value, as in `x := f() catch fresh()`. after the join there is
+    # one count, whichever value it is. the slots that hold both values keep it. the
+    # others held a value on their own path only, and can't be read after the join.
     fn pair_values():
         others := single_counts(self.b, self.a)
         for held in single_counts(self.a, self.b):
@@ -279,14 +279,14 @@ impl Join:
             self.join_single(held)!
         return 0
 
-    ## whether the path without these slots never wrote to those that aren't `known`.
+    # whether the path without these slots never wrote to those that aren't `known`.
     fn is_unwritten(slots: List[String], known: List[String], is_in_a: Bool) -> Bool:
         if slots.len() == known.len():
             return true
         written := objects_by_slot(if is_in_a: self.b else: self.a)
         return slots.filter(fn(slot: String) => written.contains_key(slot)).is_empty()
 
-    ## an object that only one path has.
+    # an object that only one path has.
     fn join_single(held: Held) -> Int!Undecided:
         is_in_a := self.a.held.contains_key(held.object)
         nulls := if is_in_a: self.b_nulls else: self.a_nulls
@@ -304,14 +304,14 @@ impl Join:
             return if held.count > 0: self.keep_count(held, is_in_a)! else: 0
         fail Undecided.Because("{held.slots.join("|")} holds {held_text(self.a.held.get(held.object))} on one path and {held_text(self.b.held.get(held.object))} on the other")
 
-    ## whether a slot of this object has a null on one of the paths.
+    # whether a slot of this object has a null on one of the paths.
     fn has_null(held: Held) -> Bool:
         return collections.any(held.slots, fn(slot: String) => self.a_nulls.contains(slot) or self.b_nulls.contains(slot))
 
-    ## a count that only one path has is kept as one or none, and one that is never given
-    ## up is still a leak at the return. but when the other path has other values in these
-    ## slots, those have to add up to the same count. a value that the join matched with
-    ## another one has a count for that one.
+    # a count that only one path has is kept as one or none, and one that is never given
+    # up is still a leak at the return. but when the other path has other values in these
+    # slots, those have to add up to the same count. a value that the join matched with
+    # another one has a count for that one.
     fn keep_count(held: Held, is_in_a: Bool) -> Int!Undecided:
         others := objects_by_slot(if is_in_a: self.b else: self.a)
         mut there: Map[String, Int] := {}
@@ -339,8 +339,8 @@ impl Join:
     fn is_matched(object: String) -> Bool:
         return self.paired.contains(object) or self.a.held.contains_key(object) and self.b.held.contains_key(object)
 
-    ## a null holds nothing, so a slot that is null on one path and never written on
-    ## the other is no difference. it stays a null only where both paths say so.
+    # a null holds nothing, so a slot that is null on one path and never written on
+    # the other is no difference. it stays a null only where both paths say so.
     fn join_nulls() -> Int!Undecided:
         for _, held in self.out.held:
             if self.has_null(held):
@@ -348,10 +348,10 @@ impl Join:
         self.out.nulls = collections.set_intersection(self.a_nulls, self.b_nulls)
         return 0
 
-    ## a slot that both paths wrote to can share its value with other slots on one of
-    ## them only. it still borrows a value after the join, and the slots that share one
-    ## on both paths still do. an example is `cursor` in `mut cur := cursor`, when a loop
-    ## assigns `cur`.
+    # a slot that both paths wrote to can share its value with other slots on one of
+    # them only. it still borrows a value after the join, and the slots that share one
+    # on both paths still do. an example is `cursor` in `mut cur := cursor`, when a loop
+    # assigns `cur`.
     fn join_borrowed():
         kept := objects_by_slot(self.out)
         others := objects_by_slot(self.b)
@@ -370,7 +370,7 @@ impl Join:
             self.out.held[held.object] = held
             self.borrowed[pair] = held.object
 
-    ## the objects that only registers hold.
+    # the objects that only registers hold.
     fn join_loose() -> Int!Undecided:
         mut unsettled: List[String] := []
         for object, count in self.a.loose:
@@ -393,8 +393,8 @@ impl Join:
         object := unsettled.sort()[0]
         fail Undecided.Because("register object {object} holds {self.a.loose[object]} on one path and {self.b.loose[object]} on the other")
 
-    ## an object with a count on one path at most. the other path never made it, or
-    ## borrows it.
+    # an object with a count on one path at most. the other path never made it, or
+    # borrows it.
     fn keep_loose(object: String, count: Int, holder: Boundary, other: Boundary):
         if count <= 0:
             return
@@ -412,8 +412,8 @@ impl Join:
         else:
             self.leaks.push(object)
 
-    ## a field read stays when its object does. when both paths have it, the first one
-    ## decides.
+    # a field read stays when its object does. when both paths have it, the first one
+    # decides.
     fn join_reads():
         for side in [self.a, self.b]:
             for object, read in side.reads:
@@ -463,16 +463,16 @@ impl Join:
         if held == NULL or self.out.loose.contains_key(held) or self.out.held.contains_key(held):
             self.out.registers[register] = held
 
-    ## a register's definition comes before its uses on every path, so one that is
-    ## missing on one path held a plain value there. it follows the value from the
-    ## other path as it would for a null.
+    # a register's definition comes before its uses on every path, so one that is
+    # missing on one path held a plain value there. it follows the value from the
+    # other path as it would for a null.
     fn keep_single_register(register: String, held: String):
         if let found = self.out.held.get(held):
             if found.maybe_null:
                 self.out.registers[register] = held
 
-## what two paths agree on where they meet. fails with the difference when that can't
-## be settled.
+# what two paths agree on where they meet. fails with the difference when that can't
+# be settled.
 pub fn join(first: Boundary, second: Boundary) -> Joined!Undecided:
     if is_same(first, second):
         return Joined(boundary: first)

@@ -19,7 +19,7 @@ from type_names import module_of_type
 # Type alias, hint, retkind, and checked-tid translation
 # ===========================================================================
 
-## resolve a written type name through the struct table to an emission kind.
+# resolve a written type name through the struct table to an emission kind.
 pub fn ir_resolve_type_hint(type_name: String) -> String:
     resolved := type_name.strip_prefix("opaque:").unwrap_or(type_name)
     if resolved == "String":
@@ -59,7 +59,7 @@ pub fn ir_resolve_type_hint(type_name: String) -> String:
         return "struct:" + iface_name
     return resolved
 
-## the IR return/field kind tag for a declared type name ("struct:Name", "opaque:Mutex", ...).
+# the IR return/field kind tag for a declared type name ("struct:Name", "opaque:Mutex", ...).
 pub fn ir_retkind(type_name: String) -> String:
     if type_name.len() == 0:
         return "unknown"
@@ -80,7 +80,7 @@ pub fn ir_retkind(type_name: String) -> String:
         return "struct:" + resolved
     return resolved
 
-## the kind of a `generic_type` annotation node for builtin containers, or "".
+# the kind of a `generic_type` annotation node for builtin containers, or "".
 pub fn ir_resolve_generic_type_node(tn: Node) -> String:
     if tn.value == "List":
         if tn.children.len() > 0:
@@ -102,16 +102,16 @@ pub fn ir_resolve_generic_type_node(tn: Node) -> String:
         return "set"
     return ""
 
-## every `T!` lowers to the same tuple representation regardless of ok kind.
+# every `T!` lowers to the same tuple representation regardless of ok kind.
 pub fn ir_resolve_result_type_kind(inner_type: String) -> String:
     return "tuple"
 
-## true for the name of any integer type, `Int` and the sized ones alike, and for
-## Pointer, which is a plain word too.
+# true for the name of any integer type, `Int` and the sized ones alike, and for
+# Pointer, which is a plain word too.
 pub fn ir_is_int_primitive_name(name: String) -> Bool:
     return name == "Int" or name == "UInt" or name == "Int8" or name == "Int16" or name == "Int32" or name == "Int64" or name == "UInt8" or name == "UInt16" or name == "UInt32" or name == "UInt64" or name == "Pointer"
 
-## translate a checker type id to an emission kind string, or "" when unknown.
+# translate a checker type id to an emission kind string, or "" when unknown.
 pub fn ir_type_from_tid(tid: Int) -> String:
     if tid < 0:
         return ""
@@ -174,12 +174,12 @@ fn ir_known_type_name(name: String) -> String:
                 ir_internal_error("no layout for `{name}`, which {if module_path == "": "the entry file" else: module_path} declares")
     return name
 
-## the kind of the element of type `tid` in a tuple. the type of a bare `none`
-## has no name, and its value is an empty shell.
+# the kind of the element of type `tid` in a tuple. the type of a bare `none`
+# has no name, and its value is an empty shell.
 pub fn ir_tuple_element_kind(tid: Int) -> String:
     return if tid == TID_NONE: "tuple" else: ir_type_from_tid(tid)
 
-## return the bytes-keyed call-selection flavor ("set_bytes"/"map_bytes") when applicable.
+# return the bytes-keyed call-selection flavor ("set_bytes"/"map_bytes") when applicable.
 pub fn ir_bytes_keyed_type(expr_idx: Int, obj_type: String) -> String:
     if obj_type != "set" and obj_type != "map":
         return obj_type
@@ -199,7 +199,7 @@ pub fn ir_bytes_keyed_type(expr_idx: Int, obj_type: String) -> String:
         return obj_type + "_bytes"
     return obj_type
 
-## emission kind of the elements of a list expression, or "unknown".
+# emission kind of the elements of a list expression, or "unknown".
 pub fn ir_list_element_kind(expr_idx: Int) -> String:
     tid := c_get_expr_type(expr_idx)
     if tid >= 0:
@@ -210,7 +210,7 @@ pub fn ir_list_element_kind(expr_idx: Int) -> String:
                 return kind
     return "unknown"
 
-## element type id of a list expression, or -1.
+# element type id of a list expression, or -1.
 pub fn ir_list_element_tid(expr_idx: Int) -> Int:
     tid := c_get_expr_type(expr_idx)
     if tid < 0:
@@ -220,7 +220,7 @@ pub fn ir_list_element_tid(expr_idx: Int) -> Int:
         return -1
     return info.inner
 
-## return emission kind of a function-value expression, or "unknown".
+# return emission kind of a function-value expression, or "unknown".
 pub fn ir_function_return_kind(expr_idx: Int) -> String:
     tid := c_get_expr_type(expr_idx)
     if tid >= 0:
@@ -231,11 +231,11 @@ pub fn ir_function_return_kind(expr_idx: Int) -> String:
                 return kind
     return "unknown"
 
-## emission kind the checker assigned to expression `idx`, or "".
+# emission kind the checker assigned to expression `idx`, or "".
 pub fn ir_checked_type(idx: Int) -> String:
     return ir_type_from_tid(c_get_expr_type(idx))
 
-## "tuple" when the checker typed expression `idx` as a `T!`, else "".
+# "tuple" when the checker typed expression `idx` as a `T!`, else "".
 pub fn ir_checked_result_kind(idx: Int) -> String:
     tid := c_get_expr_type(idx)
     if tid < 0:
@@ -245,7 +245,7 @@ pub fn ir_checked_result_kind(idx: Int) -> String:
         return ""
     return "tuple"
 
-## emission kind yielded by an index expression `coll[k]`.
+# emission kind yielded by an index expression `coll[k]`.
 pub fn ir_checked_index_type(idx: Int) -> String:
     node := get_node(idx)
     if node.kind != "index" or node.children.len() == 0:
@@ -264,7 +264,7 @@ pub fn ir_checked_index_type(idx: Int) -> String:
         return ir_type_from_tid(coll_info.inner)
     return ir_checked_type(idx)
 
-## O(1) lookup of an identifier's emission kind from current locals then module globals.
+# O(1) lookup of an identifier's emission kind from current locals then module globals.
 pub fn ir_lookup_name_type(name: String) -> String:
     if ir_var_types.contains_key(name):
         return ir_var_types[name]
@@ -273,7 +273,7 @@ pub fn ir_lookup_name_type(name: String) -> String:
         return ""
     return ir_global_kinds.get_default(name, "")
 
-## scalar kind returned by a builtin function, or "".
+# scalar kind returned by a builtin function, or "".
 pub fn ir_known_scalar_return_type(fname: String) -> String:
     if ir_is_float_returning_func(fname):
         return "float"
@@ -287,7 +287,7 @@ pub fn ir_known_scalar_return_type(fname: String) -> String:
         return "bytes"
     return ""
 
-## list kind returned by a builtin function, or "".
+# list kind returned by a builtin function, or "".
 pub fn ir_known_collection_return_type(fname: String) -> String:
     if ir_is_list_returning_func(fname):
         return "list"
@@ -295,7 +295,7 @@ pub fn ir_known_collection_return_type(fname: String) -> String:
         return "list_string"
     return ""
 
-## return kind of a receiver-independent builtin string/collection method, or "".
+# return kind of a receiver-independent builtin string/collection method, or "".
 pub fn ir_known_string_method_return_type(meth: String) -> String:
     if ir_is_string_returning_method(meth) or meth == "to_string_utf8":
         return "string"
@@ -303,7 +303,7 @@ pub fn ir_known_string_method_return_type(meth: String) -> String:
         return "list_string"
     return ""
 
-## return kind of receiver-dependent channel/task/list builtin methods, or "".
+# return kind of receiver-dependent channel/task/list builtin methods, or "".
 pub fn ir_known_collection_method_return_type(obj_type: String, meth: String) -> String:
     if obj_type == "channel" or obj_type.starts_with("channel:"):
         if meth == "recv" or meth == "try_recv":
@@ -333,7 +333,7 @@ pub fn ir_known_collection_method_return_type(obj_type: String, meth: String) ->
         return "tuple"
     return ""
 
-## emission kind of a literal AST node, or "".
+# emission kind of a literal AST node, or "".
 pub fn ir_literal_expr_type(node: Node, kind: String) -> String:
     if kind == "int_lit" or kind == "int" or kind == "integer":
         return "int"
@@ -361,7 +361,7 @@ pub fn ir_literal_expr_type(node: Node, kind: String) -> String:
         return "tuple"
     return ""
 
-## fallback emission kind for an untyped unary expression.
+# fallback emission kind for an untyped unary expression.
 pub fn ir_unary_expr_type(node: Node) -> String:
     if node.value == "not":
         return "bool"
@@ -371,11 +371,11 @@ pub fn ir_unary_expr_type(node: Node) -> String:
 # Struct & enum layout queries, RC classification, and destructor predicates
 # ===========================================================================
 
-## strip type arguments: Box[Int] and Box share one layout.
+# strip type arguments: Box[Int] and Box share one layout.
 pub fn ir_struct_base_name(sname: String) -> String:
     return strip_generic_params(sname)
 
-## resolve a struct annotation name to its registered layout key.
+# resolve a struct annotation name to its registered layout key.
 pub fn ir_struct_layout_name(struct_name: String) -> String:
     if ir_struct_names.contains_key(struct_name):
         return struct_name
@@ -384,12 +384,12 @@ pub fn ir_struct_layout_name(struct_name: String) -> String:
         return base_name
     return struct_name
 
-## number of fields/slots in a registered struct layout, or 0 when unknown.
+# number of fields/slots in a registered struct layout, or 0 when unknown.
 pub fn ir_struct_field_count(struct_name: String) -> Int:
     layout_name := ir_struct_layout_name(struct_name)
     return ir_struct_names.get_default(layout_name, 0)
 
-## field name at `field_index` in declaration order, or "".
+# field name at `field_index` in declaration order, or "".
 pub fn ir_struct_field_name_at(struct_name: String, field_index: Int) -> String:
     prefix := ir_struct_layout_name(struct_name) + "."
     want := field_index.to_string()
@@ -408,7 +408,7 @@ pub fn ir_struct_field_name_at(struct_name: String, field_index: Int) -> String:
             found = key
     return found.strip_prefix(prefix).unwrap_or("")
 
-## emission kind recorded for a struct field, or "".
+# emission kind recorded for a struct field, or "".
 pub fn ir_struct_field_type_name(struct_name: String, field_name: String) -> String:
     key := ir_struct_layout_name(struct_name) + "." + field_name
     return ir_struct_field_lookup.get_default(key, "")
@@ -419,7 +419,7 @@ fn ir_array_node_bytes(node: Node) -> Int:
     elem_bytes := if elem.kind == "generic_type": ir_array_node_bytes(elem) else: stored_bytes(lookup_type_id(elem.value))
     return elem_bytes * int_literal_value(node_value(node.children[1]))
 
-## resolve a type annotation AST node without generic substitution.
+# resolve a type annotation AST node without generic substitution.
 pub fn ir_resolve_plain_type_node(type_idx: Int) -> String:
     type_node := get_node(type_idx)
     if type_node.kind == "type":
@@ -458,18 +458,18 @@ fn ir_struct_field_type_node(struct_name: String, field_index: Int) -> Int:
         current_index += 1
     return -1
 
-## emission kind of field `field_index` read from the struct declaration AST.
+# emission kind of field `field_index` read from the struct declaration AST.
 pub fn ir_struct_field_kind_from_decl(struct_name: String, field_index: Int) -> String:
     type_idx := ir_struct_field_type_node(struct_name, field_index)
     return if type_idx < 0: "" else: ir_resolve_plain_type_node(type_idx)
 
-## the emission kinds of the values inside a list, a map, a tuple, an optional or
-## a result of type `tid`, at any depth. empty for any other type, and when the
-## kind of one of them isn't known.
+# the emission kinds of the values inside a list, a map, a tuple, an optional or
+# a result of type `tid`, at any depth. empty for any other type, and when the
+# kind of one of them isn't known.
 pub fn ir_held_kinds(tid: Int) -> List[String]:
     return if tid >= 0 and ir_is_holder_kind(get_type_info(tid).kind): ir_dropped_kinds(tid) else: []
 
-## the same for a value of any type, which is its own kind when it isn't one of those.
+# the same for a value of any type, which is its own kind when it isn't one of those.
 pub fn ir_dropped_kinds(tid: Int) -> List[String]:
     mut kinds: List[String] := []
     return if ir_collect_held_kinds(tid, kinds): kinds else: []
@@ -500,7 +500,7 @@ fn ir_collect_held_kinds(tid: Int, kinds: List[String]) -> Bool:
         kinds.push(kind)
     return true
 
-## the type id of field `field_index` of a struct, or -1.
+# the type id of field `field_index` of a struct, or -1.
 pub fn ir_struct_field_tid(struct_name: String, field_index: Int) -> Int:
     tid := lookup_type_id(struct_name)
     if tid < 0:
@@ -508,7 +508,7 @@ pub fn ir_struct_field_tid(struct_name: String, field_index: Int) -> Int:
     field_types := get_type_info(tid).field_types
     return if field_index < field_types.len(): field_types[field_index] else: -1
 
-## map an emission kind back to its primitive or struct type id, or -1.
+# map an emission kind back to its primitive or struct type id, or -1.
 pub fn ir_field_kind_tid(kind: String) -> Int:
     if kind == "int":
         return TID_INT
@@ -526,12 +526,12 @@ pub fn ir_field_kind_tid(kind: String) -> Int:
         return lookup_type_id(kind)
     return -1
 
-## AST node index of a struct field's default expression, or -1.
+# AST node index of a struct field's default expression, or -1.
 pub fn ir_struct_field_default_node(struct_name: String, field_name: String) -> Int:
     key := ir_struct_layout_name(struct_name) + "." + field_name
     return ir_struct_field_default_nodes.get_default(key, -1)
 
-## true when `type_hint` names a tag-only enum (lowered as a plain integer).
+# true when `type_hint` names a tag-only enum (lowered as a plain integer).
 pub fn ir_unboxed_enum_hint(type_hint: String) -> Bool:
     mut name := type_hint
     name = name.strip_prefix("struct:").unwrap_or(name)
@@ -543,13 +543,13 @@ pub fn ir_unboxed_enum_hint(type_hint: String) -> Bool:
         return false
     return ir_enum_variant_lists.contains_key(name) and not ir_boxed_enums.contains_key(name)
 
-## true when `type_hint` names one of the four sync primitive handles.
+# true when `type_hint` names one of the four sync primitive handles.
 pub fn ir_sync_type_hint(type_hint: String) -> Bool:
     mut name := type_hint
     name = name.strip_prefix("opaque:").unwrap_or(name)
     return name == "Mutex" or name == "WaitGroup" or name == "Semaphore" or name == "AtomicInt"
 
-## reference-counting kind for an emission type hint, or "" for non-RC types.
+# reference-counting kind for an emission type hint, or "" for non-RC types.
 pub fn ir_rc_kind(type_hint: String) -> String:
     if type_hint == "string":
         return "string"
@@ -589,9 +589,9 @@ pub fn ir_rc_kind(type_hint: String) -> String:
         return "struct"
     return ""
 
-## boxed-enum equality helper symbol for a resolved type id, or "" when `tid`
-## is not a boxed enum. generic enum instances register a per-instance helper so
-## resolved payloads compare structurally rather than by pointer identity.
+# boxed-enum equality helper symbol for a resolved type id, or "" when `tid`
+# is not a boxed enum. generic enum instances register a per-instance helper so
+# resolved payloads compare structurally rather than by pointer identity.
 pub fn ir_enum_eq_symbol_for_tid(tid: Int) -> String:
     if tid < 0:
         return ""
@@ -606,24 +606,24 @@ pub fn ir_enum_eq_symbol_for_tid(tid: Int) -> String:
     ir_used_enum_eqs.insert(base, true)
     return ir_local_sym("__enum_eq_" + base)
 
-## boxed-enum equality helper symbol for an equality node, or "" when neither
-## side is a boxed enum. generic enum instances (`Opt[String]`, `Chain[String]`)
-## register a per-instance helper so resolved `String` and nested-enum payloads
-## compare by content rather than pointer identity.
+# boxed-enum equality helper symbol for an equality node, or "" when neither
+# side is a boxed enum. generic enum instances (`Opt[String]`, `Chain[String]`)
+# register a per-instance helper so resolved `String` and nested-enum payloads
+# compare by content rather than pointer identity.
 pub fn ir_binary_enum_eq_symbol(node: Node) -> String:
     left_sym := ir_enum_eq_symbol_for_tid(c_get_expr_type(node.children[0]))
     if left_sym.len() > 0:
         return left_sym
     return ir_enum_eq_symbol_for_tid(c_get_expr_type(node.children[1]))
 
-## RC field kind of a declared field or variant payload on `decl_name`,
-## returning "" for unresolved generic type parameters.
+# RC field kind of a declared field or variant payload on `decl_name`,
+# returning "" for unresolved generic type parameters.
 pub fn ir_declared_rc_field_kind(decl_name: String, raw_type: String) -> String:
     if ir_is_decl_tparam(decl_name, raw_type):
         return ""
     return ir_rc_field_kind(raw_type)
 
-## true when any variant of a boxed enum carries an RC payload.
+# true when any variant of a boxed enum carries an RC payload.
 pub fn ir_enum_needs_dtor(ename: String) -> Bool:
     if not ir_enum_variant_lists.contains_key(ename):
         return false
@@ -635,7 +635,7 @@ pub fn ir_enum_needs_dtor(ename: String) -> Bool:
                     return true
     return false
 
-## true when a struct (or boxed enum) holds any RC field or implements Drop.
+# true when a struct (or boxed enum) holds any RC field or implements Drop.
 pub fn ir_struct_needs_dtor(raw_name: String) -> Bool:
     sname := ir_struct_base_name(raw_name)
     if ir_dtor_memo.contains_key(sname):
@@ -661,7 +661,7 @@ pub fn ir_struct_needs_dtor(raw_name: String) -> Bool:
         ir_dtor_memo.insert(sname, 1)
     return needs
 
-## flat IR symbol of the Drop method for a struct, or "".
+# flat IR symbol of the Drop method for a struct, or "".
 pub fn ir_struct_drop_symbol(raw_name: String) -> String:
     sname := ir_struct_base_name(raw_name)
     if not ir_struct_decl_nodes.contains_key(sname):
@@ -672,16 +672,16 @@ pub fn ir_struct_drop_symbol(raw_name: String) -> String:
 # the Drop method of the struct that a set or a map is
 TABLE_DROP := ir_import_impl_method_name(TABLE, "Table", "drop")
 
-## whether a Drop method with this symbol can run code of the program. the one of a table frees
-## its memory and gives up its values, like the runtime's for a list.
+# whether a Drop method with this symbol can run code of the program. the one of a table frees
+# its memory and gives up its values, like the runtime's for a list.
 pub fn ir_drop_runs_code(symbol: String) -> Bool:
     return symbol.len() > 0 and symbol != TABLE_DROP
 
-## whether a struct is the one that maps are.
+# whether a struct is the one that maps are.
 pub fn ir_struct_is_map(raw_name: String) -> Bool:
     return ir_struct_drop_symbol(raw_name) == TABLE_DROP
 
-## RC kind of a struct field, including nested dtor-bearing structs.
+# RC kind of a struct field, including nested dtor-bearing structs.
 pub fn ir_rc_field_kind(ftype: String) -> String:
     base := ir_rc_kind(ftype)
     if base.len() > 0:
@@ -695,24 +695,24 @@ pub fn ir_rc_field_kind(ftype: String) -> String:
 # Callable signatures, impl method tables, and associated types
 # ===========================================================================
 
-## bound type name for an associated type on a concrete impl, else unchanged.
+# bound type name for an associated type on a concrete impl, else unchanged.
 pub fn ir_resolve_assoc_type(impl_type: String, type_name: String) -> String:
     key := impl_type + "." + type_name
     return ir_assoc_bindings.get_default(key, type_name)
 
-## lookup key for an impl method on a type: "Type.method".
+# lookup key for an impl method on a type: "Type.method".
 pub fn ir_impl_method_key(type_name: String, method_name: String) -> String:
     return type_name + "." + method_name
 
-## tid-keyed lookup key for a method on a specific declaration: "#tid.method".
+# tid-keyed lookup key for a method on a specific declaration: "#tid.method".
 pub fn ir_impl_tid_key(tid: Int, method_name: String) -> String:
     return "#{tid}.{method_name}"
 
-## drop `[T]` type arguments from a type name.
+# drop `[T]` type arguments from a type name.
 pub fn ir_strip_type_args(name: String) -> String:
     return strip_generic_params(name)
 
-## look up a declared function's recorded return-type hint, or "unknown".
+# look up a declared function's recorded return-type hint, or "unknown".
 pub fn ir_lookup_func_return(full_name: String, base_name: String) -> String:
     if ir_func_returns.contains_key(full_name):
         return ir_func_returns[full_name]
@@ -720,17 +720,17 @@ pub fn ir_lookup_func_return(full_name: String, base_name: String) -> String:
         return ir_func_returns[base_name]
     return "unknown"
 
-## true when `name` is a recorded user function, impl method, or specialization.
+# true when `name` is a recorded user function, impl method, or specialization.
 pub fn ir_is_declared_callable(name: String) -> Bool:
     return ir_func_returns.contains_key(name)
 
-## raw recorded return kind for a declared callable, or "".
+# raw recorded return kind for a declared callable, or "".
 pub fn ir_declared_callable_ir_retkind(fname: String) -> String:
     if not ir_func_returns.contains_key(fname):
         return ""
     return ir_func_returns[fname]
 
-## emission return kind for a declared callable, or "".
+# emission return kind for a declared callable, or "".
 pub fn ir_declared_callable_return_type(fname: String) -> String:
     ret_kind := ir_declared_callable_ir_retkind(fname)
     if ret_kind.len() == 0:
@@ -739,16 +739,16 @@ pub fn ir_declared_callable_return_type(fname: String) -> String:
         return "tuple"
     return ir_resolve_type_hint(ret_kind)
 
-## specialized symbol for a generic impl method instantiation, or "".
+# specialized symbol for a generic impl method instantiation, or "".
 pub fn ir_lookup_specialized_method(type_name: String, method_name: String) -> String:
     key := ir_impl_method_key(type_name, method_name)
     if ir_impl_method_specializations.contains_key(key) == false:
         return ""
     return ir_impl_method_specializations[key]
 
-## register the symbol of a method that `module_path` declares for `instance_type`, an
-## instance of a generic type. a method with type parameters of its own is not one of these.
-## the first one counts.
+# register the symbol of a method that `module_path` declares for `instance_type`, an
+# instance of a generic type. a method with type parameters of its own is not one of these.
+# the first one counts.
 pub fn ir_register_instance_method(module_path: String, instance_type: String, method_name: String):
     method_key := ir_impl_method_key(instance_type, method_name)
     if not ir_impl_method_specializations.contains_key(method_key):

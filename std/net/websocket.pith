@@ -320,18 +320,18 @@ impl BytesWriter for FlushingWriter:
         ensure_writer_flushed(self.inner)!
         return wrote
 
-## wraps existing buffered io as a websocket connection. the caller keeps the
-## reader and writer and frees them after the session closes. a buffered
-## reader or writer lives with the task that made it, so a session built this
-## way is used on that task only; `from_io` over a transport any task can
-## write to makes a session other tasks can send on.
+# wraps existing buffered io as a websocket connection. the caller keeps the
+# reader and writer and frees them after the session closes. a buffered
+# reader or writer lives with the task that made it, so a session built this
+# way is used on that task only; `from_io` over a transport any task can
+# write to makes a session other tasks can send on.
 pub fn from_buffered(reader: BufferedBytesReader, writer: BufferedBytesWriter, is_client: Bool) -> WebSocket:
     return new_session(reader, FlushingWriter(writer), is_client, none)
 
-## wraps a reader and a writer as a websocket connection, with no handshake.
-## `write_bytes` must send all of its data, as a socket's and
-## `http.take_connection`'s writers do. the caller owns the transport: closing
-## the session marks it closed and leaves the reader and writer alone.
+# wraps a reader and a writer as a websocket connection, with no handshake.
+# `write_bytes` must send all of its data, as a socket's and
+# `http.take_connection`'s writers do. the caller owns the transport: closing
+# the session marks it closed and leaves the reader and writer alone.
 pub fn from_io(reader: BytesReader, writer: BytesWriter, is_client: Bool) -> WebSocket:
     return new_session(reader, writer, is_client, none)
 
@@ -387,20 +387,20 @@ pub fn accept_buffered(req: HttpRequestBytes, reader: BufferedBytesReader, write
     writer.write_bytes(response)!
     ensure_writer_flushed(writer)!
     return from_buffered(reader, writer, false)
-## upgrades a request read off a reader and a writer, such as the two halves
-## `http.take_connection` hands over, to a websocket. the writer may be used
-## from any task when the transport allows it.
+# upgrades a request read off a reader and a writer, such as the two halves
+# `http.take_connection` hands over, to a websocket. the writer may be used
+# from any task when the transport allows it.
 pub fn accept_io(req: HttpRequestBytes, reader: BytesReader, writer: BytesWriter) -> WebSocket!:
     writer.write_bytes(upgrade_response(req)!)!
     return from_io(reader, writer, false)
-## answers a std.net.http or std.web handler's request with a websocket
-## session: return it from the handler, and once the handler returns, the
-## server writes the handshake and calls `session` on the connection's task.
-## the connection closes when `session` returns. a request that is not a
-## websocket upgrade gets a 400 instead.
-##
-##   fn chat(req: web.Request) -> http.HttpResponse:
-##       return websocket.take_connection(req.raw, serve_member)
+# answers a std.net.http or std.web handler's request with a websocket
+# session: return it from the handler, and once the handler returns, the
+# server writes the handshake and calls `session` on the connection's task.
+# the connection closes when `session` returns. a request that is not a
+# websocket upgrade gets a 400 instead.
+#
+#   fn chat(req: web.Request) -> http.HttpResponse:
+#       return websocket.take_connection(req.raw, serve_member)
 pub fn take_connection(req: HttpRequestBytes, session: fn(WebSocket) -> Int!) -> http.HttpResponse:
     if not is_upgrade_request(req):
         return http.text(400, "expected a websocket upgrade")
@@ -788,7 +788,7 @@ fn read_frame_validated(reader: BytesReader, check_direction: Bool, is_client: B
         validate_close_payload(decoded_payload)!
     return WebSocketFrame(header.fin, header.opcode, header.masked, decoded_payload)
 
-## reads one full websocket frame from a reader, buffered or not.
+# reads one full websocket frame from a reader, buffered or not.
 pub fn read_frame_buffered(reader: BytesReader) -> WebSocketFrame!:
     return read_frame_validated(reader, false, false)
 # append one frame of this session's: a client masks each frame with a fresh

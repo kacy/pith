@@ -10,60 +10,60 @@ from functions import FunctionText, functions_in, stored_names, text_of
 from ir import Call, Instruction, number, read_instruction
 from reach import INIT_GLOBALS, registers_tracers
 
-## the longest function to copy, without its return.
+# the longest function to copy, without its return.
 MAX_LINES := 24
 
-## the same for one that only computes.
+# the same for one that only computes.
 MAX_ARITHMETIC_LINES := 8
 
-## copies in one function.
+# copies in one function.
 MAX_COPIES := 64
 
-## the parameter of a lambda that holds its closure.
+# the parameter of a lambda that holds its closure.
 pub CLOSURE := "__closure"
 
-## what the names in a program stand for.
+# what the names in a program stand for.
 pub struct Scope:
     pub functions: Map[String, FunctionText] = {}
     pub globals: Set[String] = {}
     pub structs: Set[String] = {}
 
 impl Scope:
-    ## whether a variable is a global one.
+    # whether a variable is a global one.
     pub fn is_global(name: String) -> Bool:
         return self.globals.contains(name) or name.starts_with("__g_")
 
-## a function that can be copied into its callers.
+# a function that can be copied into its callers.
 pub struct Small:
     pub function: FunctionText
-    ## its lines before the return
+    # its lines before the return
     code: List[Instruction]
     result: String
-    ## how many lines write each register
+    # how many lines write each register
     written: Map[String, Int] = {}
-    ## the variables it stores to
+    # the variables it stores to
     stored: Set[String] = {}
-    ## the functions it calls
+    # the functions it calls
     pub calls: List[String] = []
-    ## structs it loads by name, which stay as they are in a copy
+    # structs it loads by name, which stay as they are in a copy
     structs: List[String] = []
     pub has_closure: Bool = false
     pub is_arithmetic: Bool = false
 
-## whether a call of a function gives one plain word.
+# whether a call of a function gives one plain word.
 pub fn has_one_result(retkind: String) -> Bool:
     return match retkind:
         "void" | "result_reg" | "result_reg_f" | "tuple_reg" => false
         _ => true
 
-## whether a line belongs to the return that ends every function, reached or not.
+# whether a line belongs to the return that ends every function, reached or not.
 fn is_ending(instruction: Instruction) -> Bool:
     return match instruction:
         Instruction.Integer(_, "0") | Instruction.Return(_) => true
         _ => false
 
-## cut a function without jumps at its return. none for any other, and for one that
-## is too long.
+# cut a function without jumps at its return. none for any other, and for one that
+# is too long.
 fn cut_at_return(function: FunctionText) -> Small?:
     mut code: List[Instruction] := []
     mut result: String? := none
@@ -87,7 +87,7 @@ fn cut_at_return(function: FunctionText) -> Small?:
         return Small(function, code, value)
     return none
 
-## whether a function's names mean the same inside a caller.
+# whether a function's names mean the same inside a caller.
 fn has_plain_names(function: FunctionText, scope: Scope) -> Bool:
     name := function.name
     if name == "main" or name.starts_with(INIT_GLOBALS) or registers_tracers(name):
@@ -99,7 +99,7 @@ fn has_plain_names(function: FunctionText, scope: Scope) -> Bool:
         seen.add(parameter)
     return true
 
-## read a function that could be copied, or none.
+# read a function that could be copied, or none.
 pub fn read_small(function: FunctionText, scope: Scope) -> Small?:
     if has_one_result(function.retkind) and has_plain_names(function, scope):
         if let small = cut_at_return(function):
@@ -123,19 +123,19 @@ impl Small:
                     self.has_closure = true
                 _ => continue
 
-    ## whether a parameter keeps the value the caller gave it.
+    # whether a parameter keeps the value the caller gave it.
     fn is_kept(parameter: Int) -> Bool:
         return not self.stored.contains(self.function.params[parameter])
 
-    ## the parameter whose register this is, for one that always holds what the
-    ## caller gave.
+    # the parameter whose register this is, for one that always holds what the
+    # caller gave.
     fn given(register: String) -> Int?:
         if let parameter = number(register):
             if parameter >= 0 and parameter < self.function.params.len() and self.is_kept(parameter) and not self.written.contains_key(register):
                 return parameter
         return none
 
-    ## whether every register is written before a line reads it.
+    # whether every register is written before a line reads it.
     fn reads_what_it_has() -> Bool:
         mut has: Set[String] := {}
         for instruction in self.code:
@@ -145,8 +145,8 @@ impl Small:
                 has.add(register)
         return has.contains(self.result) or self.given(self.result) != none
 
-    ## whether a name is one of the function's variables, and not a struct that it
-    ## loads by name.
+    # whether a name is one of the function's variables, and not a struct that it
+    # loads by name.
     fn owns(name: String, scope: Scope) -> Bool:
         return not scope.structs.contains(name) or self.has_variable(name)
 
@@ -159,7 +159,7 @@ impl Small:
                 if not scope.is_global(name) and not self.owns(name, scope):
                     self.structs.push(name)
 
-    ## whether it is short and only computes with its parameters.
+    # whether it is short and only computes with its parameters.
     fn only_computes(scope: Scope) -> Bool:
         if self.function.params.first() == CLOSURE or not ["int", "float", "bool"].contains(self.function.retkind):
             return false
@@ -173,8 +173,8 @@ impl Small:
             Instruction.Load(_, name) => not scope.is_global(name) and self.has_variable(name)
             _ => false
 
-    ## the parameter that a line loads, where the register can stand for what the
-    ## caller gave.
+    # the parameter that a line loads, where the register can stand for what the
+    # caller gave.
     fn loaded_parameter(instruction: Instruction) -> Int?:
         if let Instruction.Load(register, name) = instruction:
             if let parameter = self.function.params.index_of(name):
@@ -182,7 +182,7 @@ impl Small:
                     return parameter
         return none
 
-    ## whether a copy has to store a parameter to a variable of its own.
+    # whether a copy has to store a parameter to a variable of its own.
     fn needs_variable(parameter: Int) -> Bool:
         if not self.is_kept(parameter):
             return true
@@ -192,25 +192,25 @@ impl Small:
                     return true
         return false
 
-    ## whether the line that makes the result can write it to the caller's register.
+    # whether the line that makes the result can write it to the caller's register.
     fn can_write_to(register: String, given: List[String]) -> Bool:
         if self.written.get(self.result) != 1 or given.contains(register):
             return false
         return all(self.code, fn(line: Instruction) => not line.writes().contains(self.result) or self.loaded_parameter(line) == none)
 
-## where to put copies.
+# where to put copies.
 pub struct Site:
-    ## the function to change
+    # the function to change
     name: String
     pub code: List[Instruction]
-    ## its parameters and every variable it stores to
+    # its parameters and every variable it stores to
     locals: Set[String]
-    ## registers from this one on are free
+    # registers from this one on are free
     next: Int
-    ## copies so far. each has names of its own
+    # copies so far. each has names of its own
     count: Int
 
-## the biggest number of a register in some lines.
+# the biggest number of a register in some lines.
 fn last_register(code: List[Instruction]) -> Int:
     mut last := 0
     for instruction in code:
@@ -219,14 +219,14 @@ fn last_register(code: List[Instruction]) -> Int:
                 last = max(last, number(register).unwrap_or(0))
     return last
 
-## a function to copy others into. the variables of copy `n` start with `__inl_`
-## and `n`, counted from `first`.
+# a function to copy others into. the variables of copy `n` start with `__inl_`
+# and `n`, counted from `first`.
 pub fn new_site(function: FunctionText, code: List[Instruction], first: Int) -> Site:
     next := max(last_register(code), function.params.len()) + 1
     return Site(name: function.name, code: code, locals: stored_names(function.params, code), next: next, count: first)
 
-## one copy: which register and variable of the caller stands for each one of the
-## function.
+# one copy: which register and variable of the caller stands for each one of the
+# function.
 struct Copy:
     small: Small
     site: Site
@@ -251,8 +251,8 @@ impl Copy:
         return instruction.renamed(fn(register: String) => self.register(register), fn(name: String) => self.variable(name))
 
 impl Site:
-    ## whether a call can be a copy of `small`. `closures`, if there are any, are the
-    ## registers its first argument has to be one of.
+    # whether a call can be a copy of `small`. `closures`, if there are any, are the
+    # registers its first argument has to be one of.
     fn takes(call: Call, small: Small, closures: Set[String]) -> Bool:
         if call.callee == self.name or any(small.structs, fn(name: String) => self.locals.contains(name)):
             return false
@@ -260,7 +260,7 @@ impl Site:
             return false
         return closures.is_empty() or closures.contains(call.arguments.first().unwrap_or(""))
 
-    ## add a copy of `small` to `out`, in place of a call of it.
+    # add a copy of `small` to `out`, in place of a call of it.
     fn copy(call: Call, small: Small, scope: Scope, out: List[Instruction]):
         given := call.arguments
         copy := Copy(small, self, self.count, scope)
@@ -284,8 +284,8 @@ impl Site:
             out.push(Instruction.Load(call.result, copy.own_name("ret")))
         self.count += 1
 
-    ## replace the calls of small functions, and in the next round the calls that
-    ## their copies make.
+    # replace the calls of small functions, and in the next round the calls that
+    # their copies make.
     pub fn copy_all(small: Map[String, Small], closures: Set[String], scope: Scope, rounds: Int):
         limit := self.count + MAX_COPIES
         for _ in 0..rounds:
@@ -301,18 +301,18 @@ impl Site:
             if self.count == before:
                 return
 
-## the call that a line makes of one of these functions, for a result in one word.
+# the call that a line makes of one of these functions, for a result in one word.
 fn plain_call_of(instruction: Instruction, small: Map[String, Small]) -> Call?:
     if let Instruction.CallFunction(call) = instruction:
         if small.contains_key(call.callee):
             return call
     return none
 
-## whether some lines call one of these functions.
+# whether some lines call one of these functions.
 pub fn has_call_of(code: List[Instruction], small: Map[String, Small]) -> Bool:
     return any(code, fn(line: Instruction) => plain_call_of(line, small) != none)
 
-## the last of some functions with the calls of the others replaced.
+# the last of some functions with the calls of the others replaced.
 fn copies_in(texts: List[String]) -> String:
     mut functions := functions_in(texts)
     scope := Scope(functions: {}, globals: {"total"}, structs: {"Item"})

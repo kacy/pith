@@ -143,8 +143,8 @@ fn ir_register_const_globals_from_root(root_idx: Int, module_path: String):
             gsym := if module_path.len() > 0: ir_import_target_name(module_path, ir_global_storage_symbol(gname)) else: ir_global_storage_symbol(gname)
             ir_const_int_globals.insert(gsym, cval)
 
-## decimal literal value for an immutable integer/bool module global storage
-## symbol, or "" when the symbol is mutable, threadlocal, non-constant, or local.
+# decimal literal value for an immutable integer/bool module global storage
+# symbol, or "" when the symbol is mutable, threadlocal, non-constant, or local.
 pub fn ir_lookup_const_global(sym: String) -> String:
     return ir_const_int_globals.get_default(sym, "")
 
@@ -421,16 +421,16 @@ fn ir_use_module_names(module_path: String):
     for item_idx in ir_root_items(root):
         ir_collect_import_item(get_node(item_idx), root)
 
-## what ir_enter_body_module replaced.
+# what ir_enter_body_module replaced.
 pub struct EmittedModule:
     path: String
     import_renames: Map[String, String]
     module_aliases: Map[String, String]
     source_file: String
 
-## write bodies as the module at `path` does, until ir_leave_body_module: a generic function,
-## a default method that an impl inherits and the default of a field use the names of the
-## module that declares them, not of the one that they are emitted in.
+# write bodies as the module at `path` does, until ir_leave_body_module: a generic function,
+# a default method that an impl inherits and the default of a field use the names of the
+# module that declares them, not of the one that they are emitted in.
 pub fn ir_enter_body_module(path: String) -> EmittedModule:
     saved := EmittedModule(ir_active_generic_module_path, ir_import_renames, ir_module_aliases, ir_body_source_file)
     ir_active_generic_module_path = path
@@ -439,7 +439,7 @@ pub fn ir_enter_body_module(path: String) -> EmittedModule:
         ir_body_source_file = ir_module_source_files[path]
     return saved
 
-## go back to the module that ir_enter_body_module replaced.
+# go back to the module that ir_enter_body_module replaced.
 pub fn ir_leave_body_module(saved: EmittedModule):
     ir_active_generic_module_path = saved.path
     ir_import_renames = saved.import_renames
@@ -679,7 +679,7 @@ fn ir_emit_global_binding(node: Node, is_threadlocal: Bool):
                 mark_kind = ir_checked_type(gc)
         ir_emit("mark global " + gsym + " " + ir_count_mark_kind(mark_kind))
 
-## emit global bindings.
+# emit global bindings.
 pub fn ir_emit_global_bindings(root: Node):
     for child in root.children:
         cn := ir_unwrap_pub_node(child)
@@ -690,7 +690,7 @@ pub fn ir_emit_global_bindings(root: Node):
         elif ir_is_binding_kind(cn.kind):
             ir_emit_global_binding(cn, false)
 
-## collect root import metadata.
+# collect root import metadata.
 pub fn ir_collect_root_import_metadata(root_idx: Int):
     ir_reset_import_metadata()
     ir_ensure_meta_cache_valid()
@@ -706,7 +706,7 @@ pub fn ir_collect_root_import_metadata(root_idx: Int):
         if croot != root_idx and ci < const_paths.len():
             ir_register_const_globals_from_root(croot, const_paths[ci])
 
-## collect root phase one metadata.
+# collect root phase one metadata.
 fn ir_apply_cached_fn_sigs(sigs: List[CachedFnSig]):
     for s in sigs:
         if s.ret_type.len() > 0:
@@ -716,7 +716,7 @@ fn ir_apply_cached_fn_sigs(sigs: List[CachedFnSig]):
         if s.is_result_reg:
             ir_result_reg_funcs.insert(s.name, true)
 
-## collect phase-one return types, result-pair eligibility, and generic decls.
+# collect phase-one return types, result-pair eligibility, and generic decls.
 pub fn ir_collect_root_phase_one_metadata(root_idx: Int):
     ir_scan_new_nodes()
     ir_reset_phase_one_metadata()
@@ -754,8 +754,8 @@ pub fn ir_collect_root_phase_one_metadata(root_idx: Int):
             if ir_has_generic_params(node):
                 ir_record_generic_function_decl(item_idx, node, ir_current_module_path)
 
-## emit only this module's `struct` / `enum` layout header lines (for an imported
-## module that has no reachable functions, generic impls, or runtime globals).
+# emit only this module's `struct` / `enum` layout header lines (for an imported
+# module that has no reachable functions, generic impls, or runtime globals).
 pub fn ir_emit_module_type_decls_only(root_idx: Int):
     ir_reset_phase_two_metadata()
     for item_idx in ir_root_items(root_idx):
@@ -824,9 +824,9 @@ pub fn ir_collect_root_phase_two_metadata(root_idx: Int):
 
     ir_register_alias_structs(root_idx)
 
-## give each method of each generic instance its symbol, `MapIter[Range,Int].next`, before
-## the first body of the program is emitted. a body can call a method of an instance that
-## another impl, or a module emitted later, has the declaration of.
+# give each method of each generic instance its symbol, `MapIter[Range,Int].next`, before
+# the first body of the program is emitted. a body can call a method of an instance that
+# another impl, or a module emitted later, has the declaration of.
 pub fn ir_register_method_instances():
     if not ir_impl_method_specializations.is_empty():
         return

@@ -29,8 +29,8 @@ from facts import Facts, LIST_STORES, MAP_STORES, ResultValue, has_count, is_sca
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain
 
-## the untagged lists that may be in each register and each slot or field, with
-## the instruction that built them.
+# the untagged lists that may be in each register and each slot or field, with
+# the instruction that built them.
 struct Untagged:
     registers: Map[String, String] = {}
     slots: Map[String, String] = {}
@@ -39,7 +39,7 @@ impl Untagged:
     fn copy() -> Untagged:
         return Untagged(registers: self.registers.copy(), slots: self.slots.copy())
 
-    ## add what `more` has and this doesn't, and say whether there was any.
+    # add what `more` has and this doesn't, and say whether there was any.
     fn grow(more: Untagged) -> Bool:
         before := self.registers.len() + self.slots.len()
         for register, built in more.registers:
@@ -52,13 +52,13 @@ struct UntaggedCheck:
     facts: Facts
     ir: MarkedIr
     function: Function
-    ## the kind of each register, from what set it
+    # the kind of each register, from what set it
     kinds: Map[String, String] = {}
-    ## the kind of each slot without a mark, from what is stored in it
+    # the kind of each slot without a mark, from what is stored in it
     slot_kinds: Map[String, String] = {}
     heap_closures: Set[String] = {}
 
-## "function: problem" for each value stored where nothing takes a count of it.
+# "function: problem" for each value stored where nothing takes a count of it.
 pub fn check_untagged_stores(facts: Facts, ir: MarkedIr) -> List[String]:
     mut problems: List[(String, String)] := []
     for function in ir.functions:
@@ -91,7 +91,7 @@ fn builds_over_error(instruction: Instruction) -> Bool:
 fn has_no_count(kind: String) -> Bool:
     return kind != "unknown" and not has_count(kind)
 
-## a value of this kind, for a message.
+# a value of this kind, for a message.
 fn described(kind: String) -> String:
     return if kind == "unknown": "a value of unknown kind" else: "a borrowed {kind}"
 
@@ -99,11 +99,11 @@ impl UntaggedCheck:
     fn constant(call: Call, at: Int) -> String:
         return self.function.constants.get(call.arguments.get(at).unwrap_or("")).unwrap_or("")
 
-    ## whether a call builds a list whose elements it takes no count of.
+    # whether a call builds a list whose elements it takes no count of.
     fn builds_untagged(call: Call) -> Bool:
         return call.callee == "pith_list_new_default" or call.callee == "pith_list_of" and self.constant(call, 0) == "0"
 
-    ## whether a call is a store that takes no count, or builds a channel that takes none.
+    # whether a call is a store that takes no count, or builds a channel that takes none.
     fn takes_no_count(call: Call) -> Bool:
         return match call.callee:
             "pith_closure_set_env" => true
@@ -111,7 +111,7 @@ impl UntaggedCheck:
             "Channel" => self.constant(call, 1) == "0"
             name => MAP_STORES.contains_key(name)
 
-    ## the kind of the value in a register.
+    # the kind of the value in a register.
     fn kind_of(register: String) -> String:
         if let marked = self.function.kinds.get(register):
             return marked
@@ -151,8 +151,8 @@ impl UntaggedCheck:
                     self.kinds[register] = "int"
             _ => return
 
-    ## the kind of a call's result. a function of the runtime can say that it is a number where
-    ## the call doesn't, such as the handle of a task.
+    # the kind of a call's result. a function of the runtime can say that it is a number where
+    # the call doesn't, such as the handle of a task.
     fn result_kind(call: Call) -> String:
         if call.kind == "unknown":
             if let ownership = self.facts.ownership(call.callee):
@@ -160,7 +160,7 @@ impl UntaggedCheck:
                     return "int"
         return call.kind
 
-    ## a local's kind comes before that of a global with its name.
+    # a local's kind comes before that of a global with its name.
     fn marked_kind(slot: String) -> String?:
         if let kind = self.function.kinds.get(slot):
             return kind
@@ -171,7 +171,7 @@ impl UntaggedCheck:
             return kind
         return self.slot_kinds.get(slot)
 
-    ## the stores that take no count whatever holds the value.
+    # the stores that take no count whatever holds the value.
     fn uncounted_stores() -> List[String]:
         mut problems: List[String] := []
         for instruction in self.function.body:
@@ -198,15 +198,15 @@ impl UntaggedCheck:
         kind := self.kind_of(call.arguments[at])
         return if has_no_count(kind): none else: "stores {described(kind)} into {holder}, which takes no count of it"
 
-    ## what is wrong with a list or a channel that has no tag, from the kind that a mark gives
-    ## its elements. a number has no mark.
+    # what is wrong with a list or a channel that has no tag, from the kind that a mark gives
+    # its elements. a number has no mark.
     fn built_without_tag(call: Call, what: String) -> String?:
         if let kind = self.function.elements.get(call.result):
             return "builds {what} without a tag, for elements of kind {kind}"
         return none
 
-    ## a struct field, named by its struct and its index, or none when the struct is
-    ## not known. an allocation has the type `struct:Name`, and a slot's mark `Name`.
+    # a struct field, named by its struct and its index, or none when the struct is
+    # not known. an allocation has the type `struct:Name`, and a slot's mark `Name`.
     fn field_of(base: String, index: Int) -> String?:
         if let kind = self.kinds.get(base):
             mut name := kind
@@ -215,7 +215,7 @@ impl UntaggedCheck:
             return "{name}:{index}"
         return none
 
-    ## the lists that some path can bring to the start of each block that runs.
+    # the lists that some path can bring to the start of each block that runs.
     fn states_at_starts(blocks: List[Block]) -> Map[Int, Untagged]:
         mut starts := {0: Untagged()}
         mut work := [0]
@@ -247,7 +247,7 @@ impl UntaggedCheck:
                 for register in instruction.writes():
                     state.registers.remove(register)
 
-    ## what is wrong with the lists that are built without a tag.
+    # what is wrong with the lists that are built without a tag.
     fn list_problems() -> List[String]:
         blocks := blocks_of(self.function.body)
         starts := self.states_at_starts(blocks)
@@ -262,7 +262,7 @@ impl UntaggedCheck:
                     self.run(state, instruction)
         return problems
 
-    ## what is wrong with a call that puts a value in a list.
+    # what is wrong with a call that puts a value in a list.
     fn problem_with_list(state: Untagged, call: Call) -> String?:
         if self.builds_untagged(call):
             return self.built_without_tag(call, "a list")
@@ -271,13 +271,13 @@ impl UntaggedCheck:
                 return self.stored_without_count(call, at, "a list built without a tag by `{built}`")
         return none
 
-## the kind of a slot that gets values of both kinds.
+# the kind of a slot that gets values of both kinds.
 fn joined(a: String, b: String) -> String:
     if has_count(a) or has_no_count(b):
         return a
     return b
 
-## give `target` in `to` what `source` has in `entries`, or nothing.
+# give `target` in `to` what `source` has in `entries`, or nothing.
 fn copy_entry(entries: Map[String, String], source: String, to: Map[String, String], target: String):
     if let value = entries.get(source):
         to[target] = value

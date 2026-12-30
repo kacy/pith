@@ -294,7 +294,7 @@ fn failure(name: String, address: String, reason: String) -> String:
     shown := if address.is_empty(): "\"\"" else: address
     return "{name} failed: {shown}: {reason}"
 
-## the builtin `tcp_connect`: connect to a host, at the first of its addresses that answers.
+# the builtin `tcp_connect`: connect to a host, at the first of its addresses that answers.
 pub fn tcp_connect(host: String, port: Int) -> Int!:
     name := if host.is_empty(): "127.0.0.1" else: host
     socket := connect_to_host(name, port) catch reason:
@@ -304,8 +304,8 @@ pub fn tcp_connect(host: String, port: Int) -> Int!:
 fn connect_to_host(host: String, port: Int) -> Int!:
     return first_socket(look_up(host, port)!, connect_to)
 
-## the builtin `tcp_listen`: a listener for connections to one of this machine's addresses,
-## or to any of them for "".
+# the builtin `tcp_listen`: a listener for connections to one of this machine's addresses,
+# or to any of them for "".
 pub fn tcp_listen(host: String, port: Int) -> Int!:
     name := if host.is_empty(): "0.0.0.0" else: host
     socket := listen_at_host(name, port) catch reason:
@@ -315,13 +315,13 @@ pub fn tcp_listen(host: String, port: Int) -> Int!:
 fn listen_at_host(host: String, port: Int) -> Int!:
     return first_socket(look_up(host, port)!, listen_at)
 
-## the builtin `tcp_accept`: wait for the next connection to a listener.
+# the builtin `tcp_accept`: wait for the next connection to a listener.
 pub fn tcp_accept(listener: Int) -> Int!:
     socket := accept(listener) catch reason:
         fail "tcp_accept failed: {reason}"
     return socket
 
-## the builtin `unix_connect`: connect to the unix socket at a path.
+# the builtin `unix_connect`: connect to the unix socket at a path.
 pub fn unix_connect(path: String) -> Int!:
     socket := connect_to_path(path) catch reason:
         fail failure("unix_connect", path, reason)
@@ -330,7 +330,7 @@ pub fn unix_connect(path: String) -> Int!:
 fn connect_to_path(path: String) -> Int!:
     return connect_to(unix_address(path)!, 0)
 
-## the builtin `unix_listen`: a listener at a path, where nothing may be yet.
+# the builtin `unix_listen`: a listener at a path, where nothing may be yet.
 pub fn unix_listen(path: String) -> Int!:
     socket := listen_at_path(path) catch reason:
         fail failure("unix_listen", path, reason)
@@ -339,13 +339,13 @@ pub fn unix_listen(path: String) -> Int!:
 fn listen_at_path(path: String) -> Int!:
     return listen_at(unix_address(path)!, 0)
 
-## the builtin `unix_accept`: wait for the next connection to a unix listener.
+# the builtin `unix_accept`: wait for the next connection to a unix listener.
 pub fn unix_accept(listener: Int) -> Int!:
     socket := accept(listener) catch reason:
         fail "unix_accept failed: {reason}"
     return socket
 
-## the builtin `dns_resolve`: the first ip address of a host.
+# the builtin `dns_resolve`: the first ip address of a host.
 pub fn dns_resolve(host: String) -> String!:
     address := first_address(host) catch reason:
         fail failure("dns_resolve", host, reason)
@@ -354,29 +354,29 @@ pub fn dns_resolve(host: String) -> String!:
 fn first_address(host: String) -> String!:
     return look_up(host, 0)!.host(0)
 
-## the builtin `tcp_read`: read up to `max_bytes` as text, or "" at the end of the stream.
+# the builtin `tcp_read`: read up to `max_bytes` as text, or "" at the end of the stream.
 pub fn tcp_read(socket: Int, max_bytes: Int) -> String!:
     data := handles.read_some(socket, handles.Kind.Socket, fd.chunk_size(max_bytes)) catch reason:
         fail "tcp_read failed: {reason}"
     return bytes.to_string_lossy(data)
 
-## the builtin `tcp_read_bytes`: read up to `max_bytes`, or none at the end of the stream.
+# the builtin `tcp_read_bytes`: read up to `max_bytes`, or none at the end of the stream.
 pub fn tcp_read_bytes(socket: Int, max_bytes: Int) -> Bytes!:
     data := handles.read_some(socket, handles.Kind.Socket, fd.chunk_size(max_bytes)) catch reason:
         fail "tcp_read_bytes failed: {reason}"
     return data
 
-## the builtin `tcp_write`: write some of a text. returns how many bytes.
+# the builtin `tcp_write`: write some of a text. returns how many bytes.
 pub fn tcp_write(socket: Int, data: String) -> Int!:
     wrote := unsafe handles.write_some(socket, handles.Kind.Socket, data.pointer(), data.len()) catch reason:
         fail "tcp_write failed: {reason}"
     return wrote
 
-## the builtin `tcp_write_bytes`: write some bytes. returns how many.
+# the builtin `tcp_write_bytes`: write some bytes. returns how many.
 pub fn tcp_write_bytes(socket: Int, data: Bytes) -> Int!:
     return write_after(socket, data, 0)
 
-## write all of some bytes, in as many writes as that takes. returns how many there were.
+# write all of some bytes, in as many writes as that takes. returns how many there were.
 pub fn write_all_bytes(socket: Int, data: Bytes) -> Int!:
     total := data.len()
     mut sent := 0
@@ -393,41 +393,41 @@ fn write_after(socket: Int, data: Bytes, sent: Int) -> Int!:
         fail "tcp_write_bytes failed: {reason}"
     return wrote
 
-## the builtin `tcp_wait_readable`: wait until a read returns at once, but for at most
-## `timeout_ms`, or for as long as it takes when that is negative. returns 1 then, 0 when the
-## time is up, and -1 when the socket is closed.
+# the builtin `tcp_wait_readable`: wait until a read returns at once, but for at most
+# `timeout_ms`, or for as long as it takes when that is negative. returns 1 then, 0 when the
+# time is up, and -1 when the socket is closed.
 pub fn tcp_wait_readable(socket: Int, timeout_ms: Int) -> Int:
     return handles.ready(socket, true, timeout_ms)
 
-## the builtin `tcp_wait_writable`: the same for a write.
+# the builtin `tcp_wait_writable`: the same for a write.
 pub fn tcp_wait_writable(socket: Int, timeout_ms: Int) -> Int:
     return handles.ready(socket, false, timeout_ms)
 
-## the builtin `tcp_peer_address`: the address and port of the other end, or "" when there is
-## none.
+# the builtin `tcp_peer_address`: the address and port of the other end, or "" when there is
+# none.
 pub fn tcp_peer_address(socket: Int) -> String:
     return peer_of(socket) catch ""
 
-## the builtin `tcp_set_timeout`: how long each read may wait, or 0 for as long as it takes.
+# the builtin `tcp_set_timeout`: how long each read may wait, or 0 for as long as it takes.
 pub fn tcp_set_timeout(socket: Int, ms: Int):
     handles.set_limit(socket, handles.READ_TIMEOUT, ms)
 
-## the builtin `tcp_set_read_deadline`: how long from now reads may wait, or 0 for as long as
-## it takes.
+# the builtin `tcp_set_read_deadline`: how long from now reads may wait, or 0 for as long as
+# it takes.
 pub fn tcp_set_read_deadline(socket: Int, ms: Int):
     handles.set_limit(socket, handles.READ_DEADLINE, ms)
 
-## the builtin `tcp_set_write_deadline`: the same for writes.
+# the builtin `tcp_set_write_deadline`: the same for writes.
 pub fn tcp_set_write_deadline(socket: Int, ms: Int):
     handles.set_limit(socket, handles.WRITE_DEADLINE, ms)
 
-## the builtin `tcp_shutdown`: end the stream in both directions without closing the socket,
-## so that the task that owns it can do that. returns 1, or 0 when it is closed.
+# the builtin `tcp_shutdown`: end the stream in both directions without closing the socket,
+# so that the task that owns it can do that. returns 1, or 0 when it is closed.
 pub fn tcp_shutdown(socket: Int) -> Int:
     return if handles.shut_down(socket): 1 else: 0
 
-## the builtin `tcp_close`: close a socket or a listener, which ends the calls that wait for
-## it. a second time does nothing.
+# the builtin `tcp_close`: close a socket or a listener, which ends the calls that wait for
+# it. a second time does nothing.
 pub fn tcp_close(socket: Int):
     handles.close(socket)
 

@@ -18,7 +18,7 @@ import std.compress.zstd_pure_bits as stream
 import std.compress.zstd_pure_fse as fse
 from std.bytes import ByteBuffer
 
-## symbol compression modes, from the modes byte.
+# symbol compression modes, from the modes byte.
 MODE_PREDEFINED := 0
 MODE_RLE := 1
 MODE_FSE := 2
@@ -40,11 +40,11 @@ fn ll_codes() -> List[Int]:
 fn ml_codes() -> List[Int]:
     return ML_CODES
 
-## the baseline a packed length code carries.
+# the baseline a packed length code carries.
 fn code_base(packed: Int) -> Int:
     return bits.shr(packed, 8)
 
-## how many extra bits a packed length code reads.
+# how many extra bits a packed length code reads.
 fn code_bits(packed: Int) -> Int:
     return bits.band(packed, 255)
 
@@ -81,19 +81,19 @@ LL_DEFAULT := [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 2, 2, 2, 2, 2, 2,
 ML_DEFAULT := [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1]
 OF_DEFAULT := [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1]
 
-## the predefined literal-length distribution (rfc 8878 table 6).
+# the predefined literal-length distribution (rfc 8878 table 6).
 pub fn ll_default() -> List[Int]:
     return LL_DEFAULT
 
-## the predefined match-length distribution (rfc 8878 table 8).
+# the predefined match-length distribution (rfc 8878 table 8).
 pub fn ml_default() -> List[Int]:
     return ML_DEFAULT
 
-## the predefined offset-code distribution (rfc 8878 table 10).
+# the predefined offset-code distribution (rfc 8878 table 10).
 pub fn of_default() -> List[Int]:
     return OF_DEFAULT
 
-## the accuracy logs the predefined tables use.
+# the accuracy logs the predefined tables use.
 pub LL_DEFAULT_LOG := 6
 pub ML_DEFAULT_LOG := 6
 pub OF_DEFAULT_LOG := 5
@@ -157,9 +157,9 @@ LL_SMALL_PACKED := build_ll_small_packed(LL_SMALL_CODE)
 ML_SMALL_CODE := build_ml_small_code()
 ML_SMALL_PACKED := build_ml_small_packed(ML_SMALL_CODE)
 
-## the literal-length code for a length, with its baseline and extra-bit
-## width, as (code, base, bits) — the encoder's inverse of ll_codes, kept
-## beside the table it must match. extra bits are `value - base`.
+# the literal-length code for a length, with its baseline and extra-bit
+# width, as (code, base, bits) — the encoder's inverse of ll_codes, kept
+# beside the table it must match. extra bits are `value - base`.
 fn ll_code_for(value: Int) -> (Int, Int, Int):
     if value < 16:
         return (value, value, 0)
@@ -173,7 +173,7 @@ fn ll_code_for(value: Int) -> (Int, Int, Int):
     p := LL_CODES[code]
     return (code, bits.shr(p, 8), bits.band(p, 255))
 
-## packed literal-length encoder entry: code | (extra_bits << 8) | ((value - base) << 16).
+# packed literal-length encoder entry: code | (extra_bits << 8) | ((value - base) << 16).
 pub fn ll_code_packed_for(value: Int) -> Int:
     if value < 64:
         return LL_SMALL_PACKED[value]
@@ -183,9 +183,9 @@ pub fn ll_code_packed_for(value: Int) -> Int:
     p := LL_CODES[code]
     return code + bits.shl(bits.band(p, 255), 8) + bits.shl(value - bits.shr(p, 8), 16)
 
-## the match-length code for a length (minimum 3), with its baseline and
-## extra-bit width, as (code, base, bits) — the encoder's inverse of
-## ml_codes.
+# the match-length code for a length (minimum 3), with its baseline and
+# extra-bit width, as (code, base, bits) — the encoder's inverse of
+# ml_codes.
 fn ml_code_for(value: Int) -> (Int, Int, Int):
     if value < 35:
         return (value - 3, value, 0)
@@ -200,7 +200,7 @@ fn ml_code_for(value: Int) -> (Int, Int, Int):
     p := ML_CODES[code]
     return (code, bits.shr(p, 8), bits.band(p, 255))
 
-## packed match-length encoder entry: code | (extra_bits << 8) | ((value - base) << 16).
+# packed match-length encoder entry: code | (extra_bits << 8) | ((value - base) << 16).
 pub fn ml_code_packed_for(value: Int) -> Int:
     v := value - 3
     if v < 128:
@@ -211,18 +211,18 @@ pub fn ml_code_packed_for(value: Int) -> Int:
     p := ML_CODES[code]
     return code + bits.shl(bits.band(p, 255), 8) + bits.shl(value - bits.shr(p, 8), 16)
 
-## one decoded sequence.
+# one decoded sequence.
 pub struct Sequence:
     pub literal_length: Int
     pub match_length: Int
     pub offset: Int
 
-## how many sequences the section holds, and how many bytes the count took.
+# how many sequences the section holds, and how many bytes the count took.
 pub struct SequenceCount:
     pub count: Int
     pub bytes_used: Int
 
-## read the sequence count, failing if it runs past `end`.
+# read the sequence count, failing if it runs past `end`.
 pub fn read_sequence_count_bounded(data: Bytes, off: Int, end: Int) -> SequenceCount!:
     mut bound := end
     if bound > data.len():
@@ -240,15 +240,15 @@ pub fn read_sequence_count_bounded(data: Bytes, off: Int, end: Int) -> SequenceC
         fail "zstd: truncated sequence count"
     return SequenceCount(data[off + 1] + bits.shl(data[off + 2], 8) + 0x7F00, 3)
 
-## read the sequence count, whose width depends on its own first byte.
+# read the sequence count, whose width depends on its own first byte.
 pub fn read_sequence_count(data: Bytes, off: Int) -> SequenceCount!:
     return read_sequence_count_bounded(data, off, data.len())
 
-## the three tables a sequence section decodes against.
-## each *_packed list folds the FSE transition and the length/offset baseline
-## and extra-bit width into one 64-bit Int per state (and a 1-entry list for
-## RLE mode), so the decode loop does three table loads per sequence instead
-## of eight and needs zero RLE branches.
+# the three tables a sequence section decodes against.
+# each *_packed list folds the FSE transition and the length/offset baseline
+# and extra-bit width into one 64-bit Int per state (and a 1-entry list for
+# RLE mode), so the decode loop does three table loads per sequence instead
+# of eight and needs zero RLE branches.
 pub struct SequenceTables:
     pub ll: fse.FseTable
     pub ml: fse.FseTable
@@ -365,7 +365,7 @@ fn build_for_mode(mode: Int, data: Bytes, pos: Int, end: Int, default_table: fse
         fail "zstd: repeat mode with no previous table in this frame"
     return BuiltStream(prev[0], 0, prev_rle[0], prev_packed[0])
 
-## parse the modes byte and the table descriptions that follow it.
+# parse the modes byte and the table descriptions that follow it.
 pub fn read_tables(data: Bytes, off: Int, end: Int, previous: List[SequenceTables]) -> (SequenceTables, Int)!:
     if off >= end or off >= data.len():
         fail "zstd: truncated sequence modes"
@@ -411,14 +411,14 @@ pub fn read_tables(data: Bytes, off: Int, end: Int, previous: List[SequenceTable
     tables := SequenceTables(ll_built.table, ml_built.table, of_built.table, ll_built.rle, ml_built.rle, of_built.rle, ll_built.packed, ml_built.packed, of_built.packed)
     return (tables, pos - off)
 
-## resolve an offset value against the repeat history: return the real
-## offset and update `reps` in place. values above 3 are literal offsets and
-## push the history down; 1-3 name a remembered offset, shifted by one more
-## when the sequence carries no literals.
-##
-## `reps` is updated rather than replaced because this runs once per
-## sequence, and returning a fresh three-element list each time cost more
-## than the rest of the sequence decode put together.
+# resolve an offset value against the repeat history: return the real
+# offset and update `reps` in place. values above 3 are literal offsets and
+# push the history down; 1-3 name a remembered offset, shifted by one more
+# when the sequence carries no literals.
+#
+# `reps` is updated rather than replaced because this runs once per
+# sequence, and returning a fresh three-element list each time cost more
+# than the rest of the sequence decode put together.
 fn resolve_offset(offset_value: Int, literal_length: Int, reps: List[Int]) -> Int!:
     if offset_value > 3:
         actual := offset_value - 3
@@ -452,9 +452,9 @@ fn resolve_offset(offset_value: Int, literal_length: Int, reps: List[Int]) -> In
     reps[0] = actual
     return actual
 
-## decode `count` sequences from the backward bitstream in [start, end).
-## the three fse states are initialized literal-length, offset, match-length
-## and updated in that same order after each sequence's extra bits are read.
+# decode `count` sequences from the backward bitstream in [start, end).
+# the three fse states are initialized literal-length, offset, match-length
+# and updated in that same order after each sequence's extra bits are read.
 pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: SequenceTables, reps: List[Int]) -> List[Sequence]!:
     reader := stream.back_reader(data, start, end)
     if not reader.ok:
@@ -623,13 +623,13 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
     reps[2] = rep2
     return out
 
-## decode `count` sequences from [start, end) and execute each straight
-## into `out` as it decodes — the fused form of decode_sequences followed
-## by execute_into. fusing matters: a sequence struct pushed to a list and
-## read back once cost more than the arithmetic that produced it, and the
-## fused loop never materializes the list at all. the decode half mirrors
-## decode_sequences and the execute half mirrors execute_into — keep all
-## three in sync.
+# decode `count` sequences from [start, end) and execute each straight
+# into `out` as it decodes — the fused form of decode_sequences followed
+# by execute_into. fusing matters: a sequence struct pushed to a list and
+# read back once cost more than the arithmetic that produced it, and the
+# fused loop never materializes the list at all. the decode half mirrors
+# decode_sequences and the execute half mirrors execute_into — keep all
+# three in sync.
 pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables: SequenceTables, reps: List[Int], literals: Bytes, out: ByteBuffer, max_output: Int) -> Int!:
     reader := stream.back_reader(data, start, end)
     if not reader.ok:
@@ -821,11 +821,11 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
             fail "zstd: trailing literal write out of range"
     return out.len()
 
-## run the sequences into `out`, which already holds everything decoded so
-## far in the frame — matches reach back into it directly, so there is no
-## per-block history copy. literal runs are written in bulk; a match copies
-## byte-at-a-time because it may overlap itself, which is how zstd codes a
-## repeating run.
+# run the sequences into `out`, which already holds everything decoded so
+# far in the frame — matches reach back into it directly, so there is no
+# per-block history copy. literal runs are written in bulk; a match copies
+# byte-at-a-time because it may overlap itself, which is how zstd codes a
+# repeating run.
 fn execute_into(sequences: List[Sequence], literals: Bytes, out: ByteBuffer, max_output: Int) -> Int!:
     mut lit_pos := 0
     for seq in sequences:
@@ -853,7 +853,7 @@ fn execute_into(sequences: List[Sequence], literals: Bytes, out: ByteBuffer, max
             fail "zstd: trailing literal write out of range"
     return out.len()
 
-## the same, as a standalone call over a fresh buffer seeded with `history`.
+# the same, as a standalone call over a fresh buffer seeded with `history`.
 fn execute(sequences: List[Sequence], literals: Bytes, history: Bytes, max_output: Int) -> Bytes!:
     mut out := bytes.buffer()
     errdefer out.free()

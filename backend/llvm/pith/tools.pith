@@ -16,35 +16,35 @@ CHEAP_PASSES := "always-inline,function(sroa,early-cse,simplifycfg,dce)"
 # usual allocator, which takes twice as long.
 SMALL_FRAME := "-optimize-regalloc"
 
-## one command. it reads the file that the one before it wrote, and writes one with this
-## extension.
+# one command. it reads the file that the one before it wrote, and writes one with this
+# extension.
 struct Step:
     extension: String
     program: String
     options: String
 
-## how to run llvm for this build. each task makes its own commands from it, so it has no
-## lists.
+# how to run llvm for this build. each task makes its own commands from it, so it has no
+# lists.
 pub struct Tools:
     llvm: LLVM
-    ## commands that run at once
+    # commands that run at once
     jobs: Int
-    ## how much clang optimizes, such as `-O2`
+    # how much clang optimizes, such as `-O2`
     level: String
-    ## the options for every use of clang, and for those that compile only
+    # the options for every use of clang, and for those that compile only
     target: String
     compile_only: String
-    ## whether the address sanitizer, which is a pass of clang's own, is on
+    # whether the address sanitizer, which is a pass of clang's own, is on
     has_checks: Bool
 
-## a setting that is a count.
+# a setting that is a count.
 pub fn count_setting(name: String, otherwise: Int) -> Int!:
     if let text = os.get_env(name):
         return parse_int(text) catch:
             fail "{name} is '{text}'; it has to be a number"
     return otherwise
 
-## the tools of an llvm, with the settings of this build.
+# the tools of an llvm, with the settings of this build.
 pub fn tools_of(llvm: LLVM, runtime: RuntimeInfo) -> Tools!:
     jobs := max(count_setting("PITH_LLVM_JOBS", runtime.count("cores"))!, 1)
     level := os.get_env("PITH_LLVM_OPT").unwrap_or("-O2")
@@ -55,13 +55,13 @@ pub fn tools_of(llvm: LLVM, runtime: RuntimeInfo) -> Tools!:
     tuning := if runtime.is_on("x86_64"): "-falign-loops=32 -mllvm -x86-cmov-converter=false" else: ""
     return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", tuning, runtime.is_on("address"))
 
-## a module and the file with its assembly, or none for one that failed.
+# a module and the file with its assembly, or none for one that failed.
 struct Compiled:
     module: Int
     assembly: String?
 
-## run some steps on some files, and return the last file they wrote. they are all
-## named `base` plus an extension. no command starts once `ctx` is cancelled.
+# run some steps on some files, and return the last file they wrote. they are all
+# named `base` plus an extension. no command starts once `ctx` is cancelled.
 fn run_steps(ctx: Context, steps: List[Step], inputs: List[String], base: String) -> String!:
     mut files := inputs
     for step in steps:
@@ -102,7 +102,7 @@ impl Tools:
         run_steps(ctx, [Step("o", self.llvm.tool("clang"), "-c {self.target}")], [assembly], base)!
         return 0
 
-    ## compile the modules in a directory, and leave the program in `all.o` there.
+    # compile the modules in a directory, and leave the program in `all.o` there.
     pub fn build(writer: ModuleWriter, directory: String) -> Int!:
         count := writer.modules.len()
         group := group_limited(background(), self.jobs)

@@ -17,15 +17,15 @@ from std.strings import is_alnum, lines, trim_left
 MAIN_HEADER := "fn main():"
 LAST_STATEMENT := "print(\"done\")"
 
-## some lines that go or stay together.
+# some lines that go or stay together.
 struct Chunk:
-    ## the place of its file
+    # the place of its file
     file: Int
     text: String
-    ## whether it always stays
+    # whether it always stays
     is_fixed: Bool
 
-## which chunks could go, and how many programs it took to find out.
+# which chunks could go, and how many programs it took to find out.
 struct Cut:
     removed: List[Bool]
     runs: Int
@@ -33,14 +33,14 @@ struct Cut:
 pub struct Reduction:
     pub seed: Int
     pub options: Options
-    ## its directory is OUT/work
+    # its directory is OUT/work
     pub oracle: Oracle
     pub out: String
-    ## the class of the finding to keep, or none for the first one
+    # the class of the finding to keep, or none for the first one
     pub class: String?
 
 impl Reduction:
-    ## write the smallest program that still has the finding, and a report.
+    # write the smallest program that still has the finding, and a report.
     pub fn run() -> Bool!:
         program := generate(self.seed, self.options)
         outcome := self.oracle.examine(program.files, program.expected)!
@@ -77,7 +77,7 @@ impl Reduction:
         print("minimal case written to {self.out}")
         return true
 
-    ## the finding that the smaller program has to keep.
+    # the finding that the smaller program has to keep.
     fn finding_in(outcome: Outcome) -> Finding!:
         wanted := outcome.findings.filter(fn(finding: Finding) => finding.class == self.class.unwrap_or(finding.class))
         if let finding = wanted.first():
@@ -90,7 +90,7 @@ impl Reduction:
 fn count_lines(files: List[File]) -> Int:
     return files.reduce(0, fn(sum: Int, file: File) => sum + lines(file.content).len())
 
-## whether a program still has the finding.
+# whether a program still has the finding.
 fn has_finding(outcome: Outcome, target: Finding) -> Bool:
     if let mismatch = target.mismatch:
         # lines move when chunks go, so look for the wrong line anywhere
@@ -104,8 +104,8 @@ fn has_finding(outcome: Outcome, target: Finding) -> Bool:
 fn indent_of(line: String) -> Int:
     return line.len() - trim_left(line).len()
 
-## cut files into chunks. a line that is empty, or indented below the one that starts a
-## chunk, belongs to that chunk.
+# cut files into chunks. a line that is empty, or indented below the one that starts a
+# chunk, belongs to that chunk.
 fn split_chunks(files: List[File]) -> List[Chunk]:
     mut chunks: List[Chunk] := []
     for file, place in files:
@@ -121,7 +121,7 @@ fn split_chunks(files: List[File]) -> List[Chunk]:
                 indent = 4
     return chunks
 
-## the files without the chunks that are removed. a file with nothing left goes too.
+# the files without the chunks that are removed. a file with nothing left goes too.
 fn without(files: List[File], chunks: List[Chunk], removed: List[Bool]) -> List[File]:
     kept := files.map(fn(file: File) => File(file.name, ""))
     for chunk, i in chunks:
@@ -129,8 +129,8 @@ fn without(files: List[File], chunks: List[Chunk], removed: List[Bool]) -> List[
             kept[chunk.file].content += chunk.text
     return kept.filter(fn(file: File) => file.content.trim() != "")
 
-## leave out as many chunks as possible. `still_fails` says whether the program without
-## the removed ones has the finding.
+# leave out as many chunks as possible. `still_fails` says whether the program without
+# the removed ones has the finding.
 fn cut_down(chunks: List[Chunk], still_fails: fn(List[Bool]) -> Bool!) -> Cut!:
     removed := chunks.map(fn(chunk: Chunk) => false)
     mut runs := 0
@@ -151,7 +151,7 @@ fn cut_down(chunks: List[Chunk], still_fails: fn(List[Bool]) -> Bool!) -> Cut!:
 fn is_import(line: String) -> Bool:
     return line.starts_with("import ") or line.starts_with("from ")
 
-## put the declarations of the helper modules into main.
+# put the declarations of the helper modules into main.
 fn merge_modules(files: List[File]) -> File:
     mut merged := ""
     for file in files:
@@ -166,7 +166,7 @@ fn merge_modules(files: List[File]) -> File:
         merged = without_alias(merged, alias)
     return File("main.pith", merged)
 
-## remove an alias where a name starts with it: `ma.` goes, but not from `Gamma.`.
+# remove an alias where a name starts with it: `ma.` goes, but not from `Gamma.`.
 fn without_alias(text: String, alias: String) -> String:
     parts := text.split_exact(alias)
     mut out := parts[0]
@@ -182,7 +182,7 @@ fn ends_in_name(text: String) -> Bool:
     last := text[text.len() - 1]
     return is_alnum(last) or last == "_" or last == "."
 
-## some chunks for the tests. the ones at the places in `fixed` always stay.
+# some chunks for the tests. the ones at the places in `fixed` always stay.
 fn numbered_chunks(count: Int, fixed: List[Int]) -> List[Chunk]:
     mut chunks: List[Chunk] := []
     for i in 0..count:

@@ -18,8 +18,8 @@ from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, parameter
 from program import APPENDS, NUMBER_APPEND, Program
 from sizes import Access, new_sizes
 
-## a loop that can leave early makes checked passes until its counter reaches a
-## multiple of this, a power of two, and only then gets a batch.
+# a loop that can leave early makes checked passes until its counter reaches a
+# multiple of this, a power of two, and only then gets a batch.
 EARLY_PASSES := 16
 
 impl Lowering:
@@ -49,8 +49,8 @@ impl Lowering:
         head := "{returns} {self.program.symbol_of(name)}({parameters.join(", ")}) #0{inlining} align 64 !dbg !{self.program.sources.scope(self.number)}"
         return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n{self.notes.string()}\n"
 
-    ## what `main` does before its own code. the `main` of the library leaves the start of the
-    ## runtime to the program, and the library has no trace tables.
+    # what `main` does before its own code. the `main` of the library leaves the start of the
+    # runtime to the program, and the library has no trace tables.
     fn start_program(name: String):
         if name == "main":
             self.statement("call void @pith_runtime_start()")
@@ -99,7 +99,7 @@ impl Lowering:
             for header in self.noted.get(line).unwrap_or([]):
                 self.statement("store i1 true, ptr %\"c.{header}\", align 1")
 
-    ## lower one line.
+    # lower one line.
     fn lower_line(instruction: Instruction):
         match instruction:
             Instruction.CallFunction(call) => self.call(call)
@@ -142,7 +142,7 @@ impl Lowering:
             Instruction.Append(result, count, parts) => self.append(result, count, parts)
             _ => self.fail_with("unknown instruction in {self.function.name}: {instruction.text()}")
 
-    ## what goes ahead of a loop that starts at this line.
+    # what goes ahead of a loop that starts at this line.
     fn enter_loop(line: Int, header: String):
         if not self.is_terminated:
             for name in self.touches.get(line).unwrap_or([]):
@@ -157,8 +157,8 @@ impl Lowering:
             self.statement("call void @pith.safepoint()")
             self.is_terminated = false
 
-    ## the outer loop around a counted loop: poll, then run a batch, in an unchecked
-    ## copy when nothing in the batch can overflow.
+    # the outer loop around a counted loop: poll, then run a batch, in an unchecked
+    # copy when nothing in the batch can overflow.
     fn outer_loop(loop: Counted):
         if not self.is_terminated:
             # most scans for the end of something find it at once, and a batch
@@ -194,8 +194,8 @@ impl Lowering:
         else:
             self.statement("br {way}")
 
-    ## lower the loop once more, without the checks that the batch's test covers:
-    ## those of the accesses, and those of the operations that write `registers`.
+    # lower the loop once more, without the checks that the batch's test covers:
+    # those of the accesses, and those of the operations that write `registers`.
     fn lower_copy(kind: String, batch: Batch, accesses: List[Access], registers: List[String]):
         copy := LoopCopy(kind: kind, labels: {}, fits: {}, inside: {})
         for instruction in batch.loop.code.lines:
@@ -213,8 +213,8 @@ impl Lowering:
         self.loop_copy = none
         self.place = place
 
-    ## go on without the loop test at this line when the outer loop has made it
-    ## already. it has not for a loop that starts with a few passes of its own.
+    # go on without the loop test at this line when the outer loop has made it
+    # already. it has not for a loop that starts with a few passes of its own.
     fn has_made_test(line: Int) -> Bool:
         if let loop = self.tests.get(line):
             if self.loop_copy != none or loop.exit != none and not loop.is_early:
@@ -223,7 +223,7 @@ impl Lowering:
                 return true
         return false
 
-    ## poll ahead of a jump that goes back.
+    # poll ahead of a jump that goes back.
     fn safepoint(label: String, other: String):
         if self.runtime.is_on("preempt") and (self.seen.contains(label) or self.seen.contains(other)):
             self.statement("call void @pith.safepoint()")
@@ -260,8 +260,8 @@ impl Lowering:
         self.statement("br label %{self.block(label)}{mark}")
         self.is_terminated = true
 
-    ## go back for another pass of a counted loop, or to its outer loop when the
-    ## batch is over.
+    # go back for another pass of a counted loop, or to its outer loop when the
+    # batch is over.
     fn next_pass(loop: Counted):
         if loop.has_calls:
             has_called := self.instruction("load i1, ptr %\"c.{loop.header}\", align 1")
@@ -308,7 +308,7 @@ impl Lowering:
         self.statement("ret {returns} {both}")
         self.is_terminated = true
 
-    ## whether no line of a way can stop the program.
+    # whether no line of a way can stop the program.
     fn can_run(way: Way) -> Bool:
         for line in way.lines:
             if let Instruction.Binary("addc" | "subc", result, _, _) = self.code[line]:
@@ -316,7 +316,7 @@ impl Lowering:
                     return false
         return true
 
-    ## run both ways of a fork, and keep what the one it takes would set.
+    # run both ways of a fork, and keep what the one it takes would set.
     fn run_both(fork: Fork):
         mut names: List[String] := []
         for way in [fork.taken, fork.other]:
@@ -333,15 +333,15 @@ impl Lowering:
             self.statement("store i64 {chosen}, ptr %\"x.{name}\", align 8")
         self.jump(fork.end)
 
-    ## the value of a variable after one way.
+    # the value of a variable after one way.
     fn set_by(way: Way, name: String) -> String:
         if let set = way.sets:
             if set.variable == name:
                 return self.value(set.register)
         return self.load_variable(name)
 
-## lower one function. the text starts after the linkage. fails when the ir makes
-## no sense.
+# lower one function. the text starts after the linkage. fails when the ir makes
+# no sense.
 pub fn lower_function(program: Program, number: Int) -> String!:
     lowering := new_lowering(program, number)
     text := lowering.lower()

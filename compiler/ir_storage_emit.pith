@@ -17,8 +17,8 @@ from ir_primitives import ir_emit_call1, ir_kind_is_struct_header
 
 # --- function headers & zero-return epilogues ------------------------------
 
-## emit a `func NAME NPARAMS RETKIND` header line into the current IR buffer. a function
-## that returns an array has one parameter more (ir_emit_array_prologue).
+# emit a `func NAME NPARAMS RETKIND` header line into the current IR buffer. a function
+# that returns an array has one parameter more (ir_emit_array_prologue).
 pub fn ir_emit_func_header(name: String, param_count: Int, ret_type: String):
     if ir_emitted_functions.contains(name):
         ir_internal_error("two functions have the symbol `{name}`")
@@ -28,11 +28,11 @@ pub fn ir_emit_func_header(name: String, param_count: Int, ret_type: String):
 
 # --- arrays ----------------------------------------------------------------
 
-## the last parameter of a function that returns an array: where to write the array.
+# the last parameter of a function that returns an array: where to write the array.
 pub ARRAY_RESULT := ".result"
 
-## give an array storage in the frame of this function. a second binding of the name, in a
-## `defer` that is emitted at each way out, has the same storage.
+# give an array storage in the frame of this function. a second binding of the name, in a
+# `defer` that is emitted at each way out, has the same storage.
 pub fn ir_declare_array(name: String, size: Int):
     if ir_frame_arrays.contains_key(name):
         return
@@ -46,35 +46,35 @@ pub fn ir_declare_array(name: String, size: Int):
         exit(1)
     ir_emit("array {name} {size}")
 
-## the storage of the array in a variable.
+# the storage of the array in a variable.
 pub fn ir_variable_storage(name: String) -> String:
     loop_slot := ir_loop_var_slot(name)
     return if loop_slot.len() > 0: loop_slot else: ir_resolve_storage_name(name)
 
-## the address of the array with this name.
+# the address of the array with this name.
 pub fn ir_array_address(name: String) -> Int:
     r := ir_reg()
     ir_emit("array_addr {r} {name}")
     return r
 
-## the address of new storage for an array without a name.
+# the address of new storage for an array without a name.
 pub fn ir_new_array(size: Int) -> Int:
     name := ir_new_temp_name("array")
     ir_declare_array(name, size)
     return ir_array_address(name)
 
-## the address of the array in field number `at` of a struct.
+# the address of the array in field number `at` of a struct.
 pub fn ir_struct_array(object_r: Int, struct_tid: Int, at: Int) -> Int:
     r := ir_reg()
     ir_emit("array_field {r} {object_r} {array_field_word(struct_tid, at) * 8} {stored_bytes(get_type_info(struct_tid).field_types[at])}")
     return r
 
-## copy the elements of an array. both are the same array, or have no byte in common.
+# copy the elements of an array. both are the same array, or have no byte in common.
 pub fn ir_copy_array(to_r: Int, from_r: Int, size: Int):
     ir_emit("array_copy {to_r} {from_r} {size}")
 
-## a counted copy of the array in a variable, for the closure of a `spawn`, which keeps one
-## word for a value. `kind` is the type name of the array.
+# a counted copy of the array in a variable, for the closure of a `spawn`, which keeps one
+# word for a value. `kind` is the type name of the array.
 pub fn ir_boxed_array(name: String, kind: String) -> Int:
     size := kind_bytes(kind)
     words_r := ir_reg()
@@ -84,7 +84,7 @@ pub fn ir_boxed_array(name: String, kind: String) -> Int:
     ir_copy_array(boxed_address(box_r, size), ir_array_address(ir_variable_storage(name)), size)
     return box_r
 
-## give a variable the array in a box from ir_boxed_array.
+# give a variable the array in a box from ir_boxed_array.
 pub fn ir_unbox_array(name: String, box_r: Int, kind: String):
     size := kind_bytes(kind)
     ir_declare_array(name, size)
@@ -95,8 +95,8 @@ fn boxed_address(box_r: Int, size: Int) -> Int:
     ir_emit("array_field {r} {box_r} 0 {size}")
     return r
 
-## what follows the parameters of a function: the one for the array that it returns, and
-## a copy of each array that a `mut` parameter takes, since the caller keeps its own.
+# what follows the parameters of a function: the one for the array that it returns, and
+# a copy of each array that a `mut` parameter takes, since the caller keeps its own.
 pub fn ir_emit_array_prologue():
     if ir_current_func_return_kind.starts_with("array:"):
         result_r := ir_reg()
@@ -275,13 +275,13 @@ fn ir_collect_func_local_names(idx: Int):
     for child in node.children:
         ir_collect_func_local_names(child)
 
-## start a function frame's name scope from its body AST.
+# start a function frame's name scope from its body AST.
 pub fn ir_begin_func_local_names(body_idx: Int):
     ir_func_local_names = {}
     if body_idx >= 0:
         ir_collect_func_local_names(body_idx)
 
-## start a function frame's name scope from multiple AST roots (e.g. module global initializers).
+# start a function frame's name scope from multiple AST roots (e.g. module global initializers).
 pub fn ir_begin_func_local_names_nodes(nodes: List[Int]):
     ir_func_local_names = {}
     for node_idx in nodes:

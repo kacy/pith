@@ -2,10 +2,10 @@
 //! byte `ord`/`chr`, and fast scalar-to-string formatters.
 
 use super::cstring::{
-    alloc_cstring_raw, cstring_alloc_size, cstring_base, cstring_data_len, cstring_debug_no_free,
-    cstring_layout, leak_scan_registry, pith_copy_bytes_to_cstring, pith_cstring_release,
-    with_cstring_refcount, StaticChar, CSTRING_ALIGN, CSTRING_HEADER_SIZE, CSTRING_MAGIC,
-    CSTRING_STATIC_MAGIC,
+    alloc_cstring_raw, cstring_alloc_size, cstring_alloc_size_checked, cstring_base,
+    cstring_data_len, cstring_debug_no_free, cstring_layout, leak_scan_registry,
+    pith_copy_bytes_to_cstring, pith_cstring_release, try_alloc_cstring, with_cstring_refcount,
+    StaticChar, CSTRING_ALIGN, CSTRING_HEADER_SIZE, CSTRING_MAGIC, CSTRING_STATIC_MAGIC,
 };
 use crate::strings as string;
 use std::mem::MaybeUninit;
@@ -263,6 +263,48 @@ pub unsafe extern "C" fn pith_concat_cstr_many(
 /// The most parts one `pith_cstring_append_many` call adds to its base.
 pub const APPEND_MANY_MAX: usize = CONCAT_MANY_MAX - 1;
 
+/// The block of a string that nothing else has, large enough for another length. The header
+/// and what fits of the text stay. `None` when there is no memory, and then the old block is
+/// as it was.
+#[inline(always)]
+unsafe fn resize_block(header: *mut u8, len: usize, new_len: usize) -> Option<*mut u8> {
+    let new_size = cstring_alloc_size_checked(new_len)?;
+    if new_size == cstring_alloc_size(len) {
+        return Some(header);
+    }
+    // SAFETY: the block was allocated with the layout for `len`, and only the caller has it.
+    let moved = unsafe { std::alloc::realloc(header, cstring_layout(len), new_size) };
+    (!moved.is_null()).then_some(moved)
+}
+
+/// Give a string that nothing else has another length. Its address can change. What fits of
+/// the text stays, and so does the byte after it, which a caller that fills the string can have
+/// written. `None` when there is no memory, and then the string is as it was.
+///
+/// # Safety
+/// `text` must be a heap string with one count, which is the caller's.
+pub(crate) unsafe fn try_resize_cstring(text: *mut i8, new_len: usize) -> Option<*mut i8> {
+    // SAFETY: a heap string has its header in front of it, and the block of the result has
+    // room for the header, `new_len` bytes and the zero after them.
+    unsafe {
+        let header = text.cast::<u8>().sub(CSTRING_HEADER_SIZE);
+        let len = cstring_data_len(header);
+        // the leak scan knows a string by its address
+        let resized = if append_debug_blocks_inplace() {
+            let fresh = try_alloc_cstring(new_len)?;
+            std::ptr::copy_nonoverlapping(text, fresh, len.min(new_len) + 1);
+            pith_cstring_release(text);
+            fresh
+        } else {
+            let header = resize_block(header, len, new_len)?;
+            header.add(8).cast::<u64>().write(new_len as u64);
+            header.add(CSTRING_HEADER_SIZE).cast::<i8>()
+        };
+        *resized.add(new_len) = 0;
+        Some(resized)
+    }
+}
+
 /// `base` followed by the first `count` of up to seven parts, for
 /// `s = s + a + b ...` where `s` owns `base`. `count` is packed as
 /// `JOIN_INT_SHIFT` describes, with bit 0 naming the first part after the
@@ -313,7 +355,7 @@ pub unsafe extern "C" fn pith_cstring_append_many(
             && append_debug_blocks_inplace();
         sole && !reads_base && !debug_blocks
     });
-    let Some(mut header) = header else {
+    let Some(header) = header else {
         let packed = (count + 1) as i64 | (ints << (JOIN_INT_SHIFT + 1)) as i64;
         // SAFETY: Preconditions forwarded from caller.
         let fresh = unsafe { pith_concat_cstr_many(packed, base, s0, s1, s2, s3, s4, s5, s6) };
@@ -326,15 +368,10 @@ pub unsafe extern "C" fn pith_cstring_append_many(
     let Some(new_len) = len.checked_add(added) else {
         runtime_fatal!("invalid allocation layout");
     };
-    let new_size = cstring_alloc_size(new_len);
-    if new_size != cstring_alloc_size(len) {
-        let old_layout = cstring_layout(len);
-        // SAFETY: `header` is sole-owned and was allocated with `old_layout`.
-        header = unsafe { std::alloc::realloc(header, old_layout, new_size) };
-        if header.is_null() {
-            runtime_fatal!("allocation failed");
-        }
-    }
+    // SAFETY: `header` is sole-owned, and its string has `len` bytes.
+    let Some(header) = (unsafe { resize_block(header, len, new_len) }) else {
+        runtime_fatal!("allocation failed");
+    };
     // SAFETY: `header` is sole-owned with capacity for `CSTRING_HEADER_SIZE + new_len + 1` bytes.
     let (data, tail) = unsafe {
         let data = header.add(CSTRING_HEADER_SIZE) as *mut i8;

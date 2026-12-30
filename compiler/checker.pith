@@ -55,15 +55,10 @@ TID_LAMBDA_INFER := -2
 # the name that a method value gives a receiver without one
 pub METHOD_RECEIVER := "__receiver"
 
-# name the module whose AST is about to be checked, so its types,
-# generics and function visibility get registered under a qualified name
-# rather than a bare one. drivers call this before each imported
-# module's c_run_module, then pass "" for the root file being compiled —
-# an empty path means "not inside a module" and turns the qualified
-# lookups off. it also records the path in the set of modules this run
-# has seen, which is what lets the E246 phantom-import check fire (an
-# import naming something the source module never declares) and what
-# lets a type be found by module basename later.
+# say which module is checked next, so that its types, generics and functions are registered under
+# their qualified names. a driver calls this before c_run_module for each import, and with "" for
+# the root file, whose names are not qualified. the path is also recorded as seen, for E246 (an
+# import of a name that the module does not declare) and for finding a type by its module.
 pub fn set_checker_module_path(module_path: String):
     program.checked_module_paths.insert(module_path, true)
     walk.current_checker_module_path = module_path
@@ -117,15 +112,13 @@ fn binding_is_mutable(value: String) -> Bool:
     return value.contains(" mut")
 
 # ---------------------------------------------------------------
-# pass 2 — check declarations
+# declarations
 # ---------------------------------------------------------------
 
-# pass 2: type-check the bodies — functions, impl methods, test blocks,
-# and the module's global bindings — with every top-level name already
-# in scope from c_register_all. this is where the bulk of a check run's
-# time goes. a generic function's body is skipped entirely — it has no
-# concrete types until something instantiates it — so a mistake inside
-# one is not reported by this pass.
+# check the bodies of functions, methods and test blocks and the module's global bindings. every
+# name at the top is in scope since c_register_all. the body of a generic function is checked
+# later, once for each set of types that the program uses it with, so a mistake in one that
+# nothing calls is not reported.
 pub fn c_check_all(root_idx: Int):
     prev_root := walk.current_checked_root_idx
     walk.current_checked_root_idx = root_idx
@@ -372,13 +365,12 @@ fn check_field_default(field: Node, declared: Int):
         report_error_at(default_idx, "E219", what + " must be " + type_text(declared) + ", got " + type_text(actual))
 
 # ---------------------------------------------------------------
-# pass 2 — function checking
+# functions
 # ---------------------------------------------------------------
 
 fn check_function_declaration(node: Node):
     if declaration_has_generic_params(node):
         return
-    # skip main — it may not be registered if it's the entry point
     fn_tid := lookup_binding(program.current_scope, node.value)
     if fn_tid < 0:
         return
@@ -437,7 +429,7 @@ fn check_missing_returns(decl_idx: Int):
         report_error_with_fix_at(site.node, "E270", site.message, "end every path with return or fail")
 
 # ---------------------------------------------------------------
-# pass 2 — impl checking
+# impls
 # ---------------------------------------------------------------
 
 # the methods that these types have themselves. an `impl` of an interface can add others,
@@ -986,9 +978,8 @@ fn is_impl_own_method(node: Node, method_start: Int, method_name: String) -> Boo
     return false
 
 fn check_method_body(type_name: String, type_tid: Int, node_idx: Int, node: Node):
-    # a method with its own type parameters has no concrete signature until a
-    # call fixes them, so its body is not checked here — the same treatment
-    # check_function_declaration gives a free generic function.
+    # a call fixes the method's own type parameters, so its body is checked per call, as that of a
+    # generic function is
     if declaration_has_generic_params(node):
         return
     param_types := collect_function_param_types(node)
@@ -1000,7 +991,7 @@ fn check_method_body(type_name: String, type_tid: Int, node_idx: Int, node: Node
     # bind self
     define_binding_at(method_scope, "self", type_tid, false, node_idx)
 
-    # define parameters (skipping self — it's implicit)
+    # `self` is no parameter node, so it is not among these
     mut param_idx := 0
     for child in node.children:
         cn := get_node(child)
@@ -1014,7 +1005,7 @@ fn check_method_body(type_name: String, type_tid: Int, node_idx: Int, node: Node
             check_body_holding(node, child, method_scope)
 
 # ---------------------------------------------------------------
-# pass 2 — test checking
+# tests
 # ---------------------------------------------------------------
 
 fn check_test_declaration(node: Node):
@@ -1522,12 +1513,9 @@ fn types_compare(a: Int, b: Int) -> Bool:
     has_shape := kind == "optional" or kind == "tuple" or kind == "result"
     return has_shape and get_type_info(b).kind == kind and types_structurally_equal(a, b)
 
-# `x == 5` with x: Int? — the mixed comparison, where exactly one side is an
-# optional and the other is a plain value of its inner type. every other typed
-# position widens the plain side (argument, binding, field, return); == was
-# the position that never got the clause, so it reported E217. bare `none`
-# stays out deliberately: it has its own arms above, and #680's rule — none
-# satisfies only an optional — must not loosen through here.
+# `x == 5` with `x: Int?`: one side is an optional, and the other a plain value of its inner type.
+# the plain side widens, as it does in an argument or a binding. a bare `none` is not meant here,
+# since it goes with an optional only.
 fn optional_plain_comparison(a: Int, b: Int) -> Bool:
     if a < 0 or b < 0:
         return false
@@ -1572,17 +1560,11 @@ fn value_matches_optional_target(value_idx: Int, actual_tid: Int, expected_tid: 
         return true
     return types_structurally_equal(actual_tid, expected_info.inner)
 
-# a plain inner value satisfies an optional parameter by widening to Some(v),
-# the same rule a binding, a struct field and a collection element already
-# apply through value_matches_optional_target. argument position is the one
-# that never routed through it, so `f(3)` against `fn f(x: Int?)` reported.
+# whether a plain value becomes an optional on its way to a parameter, as 3 does in `f(3)` with
+# `fn f(x: Int?)`, or an interface value. it is recorded for the emitter, which builds the Some.
 #
-# only the widening case is recorded. an argument that is already the optional
-# arrives in the right shape on its own, and a bare `none` builds the empty
-# tuple in ir_expr — recording either would make the emitter wrap a value that
-# is already wrapped. `none` is excluded outright so #680's rule survives: it
-# stays a value that only an optional target accepts, and nothing here lets a
-# plain value satisfy `none` in the other direction.
+# an argument that is the optional already and a bare `none` need nothing built, so the answer for
+# those is false and nothing is recorded: the emitter would wrap a value that is wrapped already.
 fn argument_widens_to_optional(expr_idx: Int, actual_tid: Int, expected_tid: Int) -> Bool:
     if expr_idx < 0 or actual_tid < 0 or expected_tid < 0:
         return false
@@ -1594,15 +1576,9 @@ fn argument_widens_to_optional(expr_idx: Int, actual_tid: Int, expected_tid: Int
         return false
     if is_none_type(actual_tid) or is_none_type(expected_tid):
         return false
-    # the inner value may itself be an optional: `x: Int?` into an `Int??`
-    # target is a plain value to that target and needs its shell like any
-    # other. only a value that already IS the target (excluded above) arrives
-    # in the right shape. an earlier form refused every optional value here,
-    # so the deeper wrap was never recorded and the emitter, reading the
-    # value's kind, forwarded the inner shell as the outer one (#1051).
-    #
-    # where the target holds an unknown type, as an element of `[none]` does, an
-    # optional is that target too.
+    # the plain value can be an optional itself, as `x: Int?` is for an `Int??`, and needs its
+    # Some like any other. where the target holds an unknown type, as an element of `[none]` does,
+    # an optional is that target too.
     if types_structurally_equal(actual_tid, expected_tid):
         return false
     expected_info := get_type_info(expected_tid)
@@ -1662,15 +1638,10 @@ fn result_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: In
         return true
     return false
 
-# accept a value into an optional target and record what the emitter has to
-# build for it. the two answers differ: `none` and a value that is already the
-# optional arrive in the right shape and are recorded as nothing, while a
-# plain inner value needs the Some shell, which is what the recording asks
-# for. every acceptance site goes through here: a binding, an assignment, a
-# struct field or its default, an argument. the record is what tells the
-# emitter that an optional value handed to a deeper optional (`x: Int?` into
-# an `Int??`) still needs its shell, since by kind it already looks like one
-# (#1051).
+# whether a value goes where an optional is wanted. a plain value of the inner type is recorded,
+# so that the emitter builds the Some for it: it can't tell from the kind alone, since an `Int?`
+# that goes to an `Int??` is an optional already. a `none` and a value that has the target's type
+# need nothing. a binding, an assignment, a field and its default, and an argument ask here.
 fn optional_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: Int) -> Bool:
     if interface_value_accepts(value_idx, actual_tid, expected_tid):
         return true
@@ -1908,11 +1879,9 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
         for child, i in node.children:
             propagate_expected_collection_type(child, expected_info.elements[i])
     elif node.kind == "map" and expected_info.kind == "set" and node.children.len() == 0:
-        # `{}` is the only spelling of an empty set and parses as a map, so
-        # a set target has to cross the kinds. the emitter reads the
-        # recorded type back and builds a set rather than a map — without
-        # it a `{}` written into a Set position builds a map, and every
-        # `add` into it is silently dropped.
+        # `{}` is also how an empty set is written, and it parses as a map. the emitter reads the
+        # type that is recorded here to build a set. every `add` to a map in its place would be
+        # lost.
         c_set_expr_type(literal_idx, expected_tid)
 
 # type an argument that had none when it was checked, now that the parameter's
@@ -1983,12 +1952,9 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
         return false
     node := get_node(value_idx)
     target_info := get_type_info(target_tid)
-    # an optional whose inner type is a container takes the literal through
-    # the container and wraps what it built. the walk below recurses on the
-    # three container kinds and an optional is not one of them, so
-    # `{"a": [1, 2]}` against a Map[String, List[Int]?] used to report even
-    # though every element was fine — and a List[Int?]? parameter, which has
-    # to widen its elements and its container at once, reported too.
+    # an optional of a container takes the literal of the container, and the emitter puts the Some
+    # around it: `{"a": [1, 2]}` for a `Map[String, List[Int]?]`, or `[1]` for a `List[Int?]?`,
+    # where the elements have to be wrapped as well
     if target_info.kind == "optional" and target_info.inner >= 0:
         inner_info := get_type_info(target_info.inner)
         if not ["list", "map", "set", "tuple"].contains(inner_info.kind):
@@ -2040,25 +2006,20 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
 fn collection_literal_matches_target(value_idx: Int, target_tid: Int, scope_id: Int) -> Bool:
     return collection_literal_coerces(value_idx, target_tid, scope_id)
 
-# per-function name bookkeeping for weak bindings. the emitter keys a local's
-# storage slot by NAME across the whole function, so one name carrying both a
-# weak and a non-weak binding (sibling branches, a loop variable, a match
-# payload) would make reads of the weak one lower without the liveness
-# resolution — a wrong value, not a leak. a weak name must therefore be unique
-# in its function, in both directions. reset per function body; lambda bodies
-# do NOT reset — they nest inside the function, and a lambda referencing an
-# enclosing weak binding captures it weakly through the closure environment.
+# the emitter gives a local its storage by name, for the whole function. where a weak and an
+# ordinary binding shared a name (in two branches, or as a loop variable), a read of the weak one
+# would skip the test whether its target is alive, and give a wrong value. so a weak name has to
+# be the only one of its name in the function. the names are forgotten at the start of a function
+# and not at a lambda, which captures a weak binding of the function around it weakly.
 fn reset_fn_weak_tracking():
     walk.fn_bound_names = []
     walk.fn_weak_names = []
     walk.checker_lambda_depth = 0
     walk.checker_lambda_scope = -1
 
-# record a non-weak binding name (param, loop variable, match payload, plain
-# `:=`), rejecting reuse of a name that is weak elsewhere in the function.
-# the push is unconditional and undeduplicated on purpose: this runs for
-# every binding in every function, so it must stay O(1) — only the rare
-# weak-binding path ever scans the list.
+# record the name of an ordinary binding (a parameter, a loop variable, a payload or `:=`), and
+# refuse one that is weak elsewhere in the function. every binding comes through here, so this
+# only adds to the list. the rare weak binding is the one that searches it.
 fn note_fn_binding_name(name: String, node_idx: Int):
     if walk.fn_weak_names.len() > 0 and walk.fn_weak_names.contains(name):
         report_error_at(node_idx, "E261", "the name '" + name + "' is bound weak elsewhere in this function; use a different name")
@@ -2141,11 +2102,8 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
                 if reject_untyped_collection(node.children[1], val_type, annotated, scope_id, "E200", ""):
                     define_binding_at(scope_id, name, annotated, is_mut, node_idx)
                     return
-                # `y: Opt[Int] := Opt.Nothing` — the constructor had no
-                # payload argument to infer its instance from, so it typed
-                # as the error wildcard. the annotation IS the instance:
-                # record it on the constructor expression so the match
-                # checker and the emitter both see a typed value.
+                # `y: Opt[Int] := Opt.Nothing`: the constructor has no payload to take an instance
+                # from, so it takes the annotation's, which the emitter reads from the constructor
                 gbase := generic_enum_construction_base(val_node)
                 if gbase != "":
                     ainfo := get_type_info(annotated)
@@ -2183,11 +2141,8 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
             if val_node.children.len() == 0:
                 if val_node.kind == "list" or val_node.kind == "map" or val_node.kind == "set":
                     walk.open_empty_literal_bindings.insert(lookup_binding_index(scope_id, name), node.children[0])
-            # `x := Opt.Nothing` — a generic enum constructor whose instance
-            # could not be inferred from arguments. left alone, the binding
-            # stays silently error-typed and a later match on it runs no arm
-            # at runtime. that silence is worse than the error, so demand
-            # the annotation here, where the fix is one edit away.
+            # `x := Opt.Nothing`: nothing says which instance this is. without a type, a later
+            # match on it would run no arm, so the binding needs an annotation.
             if generic_enum_construction_base(val_node) != "":
                 report_uninferred_enum(node.children[0])
         elif has_unknown_part(val_type) and not is_none_type(val_type):
@@ -2215,12 +2170,9 @@ fn check_tuple_binding(node_idx: Int, scope_id: Int):
             c_set_expr_type(node_idx, val_type)
     define_binding_at(scope_id, name, val_type, false, node_idx)
 
-# `weak name := expr` holds its struct target without keeping it alive.
-# the binding's type is the optional of the target's type — every read
-# yields the target, or none once it has been reclaimed — mirroring a
-# weak struct field (E249). the target must be a plain struct value,
-# and the binding stays immutable: a weak slot is not a variable to
-# swap, it is an edge that either still reaches its target or does not.
+# `weak name := expr` holds a struct without keeping it alive. the type of the binding is an
+# optional of the struct's type, as for a weak field (E249): each read gives the struct, or `none`
+# when it is gone. the target has to be a plain struct value, and the binding can't be assigned.
 fn check_weak_binding(node_idx: Int, scope_id: Int, name: String):
     node := get_node(node_idx)
     if node.value.contains(" mut"):
@@ -2293,9 +2245,7 @@ fn check_variable_target(target_idx: Int, scope_id: Int) -> Bool:
     if not is_foreign and not binding_mutable_at(own_idx):
         report_immutable(target_idx, binding_decl_node_at(own_idx))
         return false
-    # a closure captures by value, so the write would land on its copy
-    # and never reach the variable outside. it used to be accepted and
-    # silently dropped.
+    # a closure captures by value, so the write would change its copy and not the variable outside
     if walk.checker_lambda_scope >= 0 and binding_is_captured_past(scope_id, name, walk.checker_lambda_scope):
         report_error_with_fix("E269", "cannot assign to '" + name + "' inside a closure: a closure captures a copy, so the variable outside would not change", "return the new value from the closure, or keep the state in a struct field or a collection the closure can update")
         return false
@@ -2364,8 +2314,7 @@ fn check_assignment(node_idx: Int, scope_id: Int):
     is_field := target_node.kind == "field_access" and not is_member
     if is_field:
         note_field_write(c_get_expr_type(target_node.children[0]), target_node.value, target_idx)
-    # a tuple and a result are values, and nothing stores into a part of one. the
-    # store used to be accepted and dropped, so the old value stayed with no word.
+    # a tuple and a result are values, and nothing stores into a part of one
     if is_field:
         whole_tid := c_get_expr_type(target_node.children[0])
         whole_kind := if whole_tid >= 0: get_type_info(whole_tid).kind else: ""
@@ -2379,9 +2328,7 @@ fn check_assignment(node_idx: Int, scope_id: Int):
         if not is_error_type(target_type) and not (whole_kind == "struct" and get_type_info(whole_tid).fields.contains(target_node.value)):
             report_error_with_fix_at(target_idx, "E328", "cannot assign to '{target_node.value}', which is not a field", "assign to a variable, a field or an element")
             return
-    # a String and a Bytes value are immutable, and nothing in the runtime
-    # stores into one. the store used to compile as a list store and stop at
-    # run time with "invalid list handle".
+    # a String and a Bytes value are immutable, and nothing in the runtime stores into one
     if target_node.kind == "index" and target_node.children.len() >= 2:
         container_type := c_get_expr_type(target_node.children[0])
         if container_type == TID_STRING or container_type == TID_BYTES:
@@ -2417,13 +2364,9 @@ fn check_assignment(node_idx: Int, scope_id: Int):
                     return
     if is_error_type(target_type):
         return
-    # these two accept a value the target can be built from, which is a plain
-    # assignment's question. a compound assignment asks a different one: it
-    # reads the target, applies an operator and writes it back, so an optional
-    # target has to be unwrapped first. taking these early returns for `+=` and
-    # friends skipped the numeric check below entirely, and the operator was
-    # then emitted against the optional's shell address — `x += 3` on an
-    # `Int?` holding 5 answered 0, with no diagnostic anywhere.
+    # only a plain assignment takes a value that the target can be built from. `x += 3` reads its
+    # target first, so an `Int?` has to be unwrapped there, and goes on to the numeric check
+    # below.
     if op == "=":
         if reject_untyped_collection(value_idx, val_type, target_type, scope_id, "E200", ""):
             return
@@ -2511,12 +2454,9 @@ fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_i
         # builds the some inside the ok box
         if get_type_info(exp_info.inner).kind == "optional" and argument_widens_to_optional(expr_idx, actual, exp_info.inner):
             return
-    # allow returning inner type from optional-returning function. the
-    # return is recorded as widening, the same record an argument or a
-    # binding leaves, because the emitter cannot always tell from the
-    # value's shape: `return inner` with `inner: (Int, String)?` into a
-    # `((Int, String)?)?` return is an optional handed to an optional and
-    # still needs its second shell (#1051).
+    # a plain value goes into an optional that the function returns. the emitter needs the record,
+    # since it can't tell from the kind alone: `return inner` with `inner: (Int, String)?` from a
+    # function that returns `((Int, String)?)?` still needs its second Some.
     if exp_info.kind == "optional":
         if actual == exp_info.inner or types_structurally_equal(actual, exp_info.inner):
             argument_widens_to_optional(expr_idx, actual, expected)
@@ -2924,8 +2864,7 @@ fn check_for_statement(node: Node, scope_id: Int):
         elem_name := get_node(node.children[2]).value
         note_fn_binding_name(elem_name, node.children[2])
         define_binding_at(loop_scope, elem_name, elem_type, false, node.children[2])
-        # cache the element type on the loop-var node so the ir emitter can
-        # read it back (used to type the value extracted from an iterator)
+        # the emitter reads the type of the loop variable from its node
         c_set_expr_type(node.children[2], elem_type)
         if node.children.len() >= 4:
             idx_name := get_node(node.children[3]).value
@@ -2946,22 +2885,15 @@ fn check_for_statement(node: Node, scope_id: Int):
 # expression checking
 # ---------------------------------------------------------------
 
-# type an expression and return its type id, recording the answer in
-# expression_type_cache so the emitter can read it back by node index
-# through c_get_expr_type. this is the single entry point for expression
-# typing — every kind of expression funnels through here, which is why
-# it also stamps the node as current, so a diagnostic raised anywhere
-# below gets that node's line and column. an expression that fails to
-# check yields the `<error>` type rather than a raised error, so test
-# the result with is_error_type instead of assuming success. the cache
-# is written, never consulted, on this path: calling twice on one node
-# re-checks it and can re-report.
+# check an expression and return its type. the emitter reads the type later from the node
+# (c_get_expr_type). every expression goes through here, and the node becomes the current one, so
+# that a report below it has its position. an expression with an error has the type TID_ERR (see
+# is_error_type). nothing is looked up first: a second call checks the expression again, and can
+# report again.
 #
-# binary operators and method calls are dispatched here rather than in
-# check_expression_implementation. a long chain such as `a + b + ...` or
-# `x.f().g()...` recurses once per link down its left side, and skipping
-# that function's large frame on each link roughly halves the stack the
-# chain needs.
+# binary operators and method calls are not in check_expression_implementation, since a long chain
+# such as `a + b + ...` or `x.f().g()...` recurses once per link. without that function's large
+# frame, the chain needs about half the stack.
 pub fn c_check_expr(node_idx: Int, scope_id: Int) -> Int:
     prev := checker_set_current_node(node_idx)
     mut node := get_node(node_idx)
@@ -3270,17 +3202,11 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
         note_closure_capture(name, scope_id)
         if walk.checker_lambda_scope >= 0 and binding_is_captured_past(scope_id, name, walk.checker_lambda_scope) and refuse_array(node_idx, tid, "a variable that a closure captures"):
             return TID_ERR
-        # the shared global scope holds every module's top-level names at
-        # once and answers with whichever module registered the name
-        # last. that is the wrong binding whenever another module
-        # declared the same name: two modules declaring `reader`
-        # (binary.reader / protobuf.reader) handed the caller the wrong
-        # signature, and std.uuid's `pub fn max()` shadowed the builtin
-        # `max(a, b)` in every module of the program, including std
-        # modules that never imported it (#1138). so resolve to the
-        # binding this module owns or a builtin, or the one a from-import
-        # took from its source module; a name reached only through an
-        # alias never answers a bare reference.
+        # the global scope has the top-level names of every module, and answers with the module
+        # that registered the name last. that is wrong where two modules declare it, and `pub fn
+        # max()` in std.uuid would hide the builtin `max(a, b)` from the whole program. so the
+        # name has to be one that this module declares, a builtin, or one that a from-import took.
+        # a name that is only reached through an alias never answers here.
         owned_idx := own_binding_index(scope_id, name)
         if owned_idx >= 0:
             decl_idx := binding_decl_node_at(owned_idx)
@@ -3713,17 +3639,10 @@ fn check_explicit_generic_callee_name(index_node: Node) -> String:
             return module_generic_target_name(walk.module_aliases[recv_node.value], base_node.value)
     return ""
 
-# an explicit type argument at a call site is parsed as an expression, not as
-# a type: `Holder[List[Int]]` is an index node whose argument is itself an
-# index node, `Holder[Int?]` is an index node over an unwrap, and
-# `Channel[(Int, String)?]` is an unwrap over a tuple node whose elements are
-# expressions. none of those kinds means anything to the type-expression
-# resolver, so they used to come back as the error type — which is a wildcard
-# everywhere it is compared, so the instance took `<error>` for its field and
-# the field read guessed a layout and faulted, and a channel built over one
-# type-checked clean while its `recv` resolved to nothing. resolve the
-# expression shapes here instead, and refuse a shape that is not a type at all
-# (a literal, a call) out loud rather than handing the wildcard back silently.
+# a type argument at a call is parsed as an expression: `Holder[List[Int]]` has an index node for
+# its argument, `Holder[Int?]` an unwrap, and `Channel[(Int, String)?]` an unwrap of a tuple of
+# expressions. the resolver for written types knows none of these, so they are resolved here, and
+# an argument that is no type (a literal, a call) is an error.
 fn resolve_explicit_type_arg(type_arg_idx: Int) -> Int:
     note_type_argument(type_arg_idx)
     type_arg := get_node(type_arg_idx)
@@ -3899,7 +3818,7 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             continue
         arg_indices.push(child)
 
-    # Channel[T]() constructor — callee is an index expr like Channel[Int]
+    # `Channel[Int]()`: the callee is an index expression
     if callee_node.kind == "index":
         if callee_node.children.len() >= 2:
             obj_node := get_node(callee_node.children[0])
@@ -3931,16 +3850,9 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         return tid
     if callee_node.kind == "ident":
         name := callee_node.value
-        # assert_eq / assert_ne take two values of any one type, which no fixed
-        # builtin signature describes, so they are resolved by name here rather
-        # than registered in checker_builtins.
-        #
-        # they are deliberately not restricted to a `test` block. a table of
-        # cases checked by a shared helper is the ordinary way to write
-        # exhaustive coverage, and while these only existed inside the block
-        # every case had to be spelled out inline instead. a module that defines
-        # or imports its own assert_eq still wins: the builtin only fills a name
-        # nothing else has claimed.
+        # assert_eq and assert_ne take two values of any one type, which no signature in
+        # checker_builtins can say, so they are found by name. a helper outside a `test` block can
+        # call them too. a module that defines or imports its own assert_eq has that one.
         if (name == "assert_eq" or name == "assert_ne") and not hides_builtin(name, scope_id):
             return check_assertion_equality(checker_current_node_index(), name, arg_indices, scope_id)
         if (name == "map" or name == "filter" or name == "reduce") and not hides_builtin(name, scope_id):
@@ -3985,8 +3897,7 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                     return check_lock_constructor(name, struct_tid, arg_indices, scope_id)
                 return check_struct_constructor(name, struct_tid, info, arg_indices, [], scope_id)
             if info.kind == "enum":
-                # enum variant constructor (qualified as EnumName.Variant)
-                # — this case shouldn't happen for plain ident calls
+                # the name of an enum is no function
                 return check_function_call_expression(callee_idx, arg_indices, scope_id)
             if not is_function and check_alias_constructor(callee_idx, name, struct_tid, arg_indices, scope_id):
                 return struct_tid
@@ -4058,25 +3969,14 @@ fn check_channel_capacity(name: String, arg_indices: List[Int], scope_id: Int):
     elif arg_indices.len() == 1:
         expect_one_typed_argument(name, arg_indices, TID_INT, scope_id)
 
-# check a Channel[T]() constructor call — resolves the type argument
-# and returns the channel type id
+# check `Channel[T](...)`, and return the type of the channel
 fn check_channel_constructor(index_node: Node, arg_indices: List[Int], scope_id: Int) -> Int:
-    # index_node.children[1] is the type argument (e.g. "Int" in Channel[Int]).
-    # a channel carries exactly one payload type, and the constructor used to
-    # read only the first: Channel[A, B](n) — likely someone expecting a pair
-    # payload — silently built a Channel[A]. the count is checked before
-    # anything is read, the same arity error the annotation position reports.
+    # a channel has one payload type, so `Channel[A, B](n)` is refused before anything is read
     extra_args := index_node.children.len() - 1
     if extra_args != 1:
         report_error("E221", "Channel expects 1 type argument, got " + extra_args.to_string())
         return TID_ERR
-    # the payload is written in expression position, so a parameterized type
-    # arrives as an index node (Holder[String], List[Int]), an optional as an
-    # unwrap and a pair as a tuple — the shapes every other explicit type
-    # argument takes, resolved and refused by the same helper. a kind test
-    # here used to stand in for that helper, and it looked only at the outer
-    # node: `(Int, String)?` is an unwrap, so it passed, and the tuple under it
-    # resolved to the error wildcard without a word.
+    # the payload type is parsed as an expression (see resolve_explicit_type_arg)
     inner_tid := resolve_explicit_type_arg(index_node.children[1])
     if is_error_type(inner_tid):
         return TID_ERR
@@ -4150,14 +4050,9 @@ fn struct_has_field(info: TypeInfo, field_name: String) -> Bool:
             return true
     return false
 
-# Validate and type-check a named-field constructor call. Each field may be
-# given at most once, every name must exist, and any omitted field must have a
-# default. Fields can arrive in any order; the emitter reorders to declaration
-# order independently.
-# a field declared without `pub` belongs to its module: code elsewhere may
-# not read it, write it or set it in a constructor (E251). a struct whose
-# handle names runtime memory relies on this, since a copied or made-up
-# handle would reach memory the struct no longer owns.
+# a field declared without `pub` belongs to its module: code elsewhere can't read it, write it or
+# set it in a constructor (E251). a struct with a handle for runtime memory relies on this, since
+# a copied or made-up handle would reach memory that the struct doesn't own.
 fn check_field_visible(at: Int, tid: Int, info: TypeInfo, fidx: Int) -> Bool:
     if fidx < 0 or fidx >= info.field_pub.len() or info.field_pub[fidx]:
         return true
@@ -4699,15 +4594,11 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
 # method call
 # ---------------------------------------------------------------
 
-# the declaration key of a user-defined method on `dispatch_type`, or "" when
-# the type declares none by that name. the receiver's checked tid names the
-# exact declaration, so the tid key is tried first — two modules can declare
-# a same-named struct and only the tid can tell their methods apart. methods
-# on a generic struct are registered under the base name (e.g. "Iter"), so
-# the name-keyed fallback remains: the qualified name ("Iter[Int].next"),
-# then the base name. a name-keyed entry that belongs to a different
-# declaration of the same name must not answer for this receiver; refusing
-# it lets the caller's E209 name the type.
+# the key of the declaration that `dispatch_type` has for a method, or "". the type id comes
+# first, since two modules can declare a struct of the same name. the methods of a generic struct
+# are registered by the name of the struct ("Iter"), so the qualified name ("Iter[Int].next") and
+# then the bare one are looked up next. an entry by name that belongs to another declaration
+# doesn't count.
 fn user_method_declaration_key(dispatch_type: Int, method_name: String) -> String:
     type_name := get_type_name(dispatch_type)
     mut key := method_tid_key(dispatch_type, method_name)
@@ -4781,10 +4672,8 @@ fn report_type_not_in_module(at: Int, alias: String, name: String) -> Bool:
     report_error_at(at, "E202", "unknown type: {alias}.{name}")
     return true
 
-# `mod.name(x)` when the module has no such function. pith has no free-function
-# spelling for methods, so when `name` is a method on the first argument's type
-# the mistake is almost always the receiver form written inside out — say so,
-# because the plain "undefined function" reads like a typo.
+# `mod.name(x)` where the module has no such function. when `name` is a method of the first
+# argument, the call was most likely meant as `x.name()`, and the report says so.
 fn report_undefined_module_function(alias: String, name: String, arg_indices: List[Int], scope_id: Int):
     if report_type_not_in_module(checker_current_node_index(), alias, name):
         return
@@ -4886,9 +4775,7 @@ fn type_open_target(target_idx: Int, value_idx: Int, value_type: Int, scope_id: 
     c_set_expr_type(target_idx, value_type)
     return value_type
 
-# whether an enum declaration carries a variant of this name. used to tell
-# a variant constructor on a generic enum's bare name apart from a method
-# call that happens to share the receiver's name.
+# whether the declaration of an enum has a variant of this name
 fn enum_decl_has_variant(decl: Node, name: String) -> Bool:
     for child in decl.children:
         cn := get_node(child)
@@ -4896,13 +4783,10 @@ fn enum_decl_has_variant(decl: Node, name: String) -> Bool:
             return true
     return false
 
-# the type argument a payload argument pins down, or -1. a payload declared
-# as the bare parameter binds the argument's type; one declared as the
-# parameter's optional binds the argument's inner type when the argument is
-# already an optional. deeper shapes — the parameter buried inside another
-# generic, like Chain[T] — bind nothing here, because by the time such a
-# payload is passed the bare parameter has always appeared in an earlier
-# slot (a recursive variant carries the element before the tail).
+# the type argument that a payload gives, or -1. a payload declared as the parameter gives its own
+# type, and one declared as an optional of the parameter gives the inner type of an optional.
+# nothing deeper gives one, such as a payload of the type Chain[T]: a recursive variant has the
+# element before its tail, so the parameter is known by then.
 fn generic_enum_param_binding(payload_idx: Int, param: String, arg_tid: Int) -> Int:
     if payload_idx < 0 or arg_tid < 0:
         return -1
@@ -5585,11 +5469,9 @@ fn check_interface_method_call(iface_tid: Int, method_name: String, arg_indices:
 # string methods
 # ---------------------------------------------------------------
 
-# a method table's answer counts when it is any real type id,
-# TID_ERR included: an error id means the table recognized the method
-# and already reported. only a negative answer means "not my method,
-# keep dispatching". this predicate is the whole contract — the
-# set-insert segfault came from one gate testing it wrong.
+# whether a table of builtin methods had the method. an answer of -1 or TID_ERR means that it has
+# none of that name, or that it reported something about the call. a method that the program
+# declares is looked up next, and nothing is reported twice.
 fn method_table_answered(result: Int) -> Bool:
     return result >= 0 and is_error_type(result) == false
 
@@ -5597,10 +5479,7 @@ fn check_string_method_call(method: String, args: List[Int], scope_id: Int) -> I
     if method == "len":
         expect_no_arguments(method, args)
         return TID_INT
-    # a string's to_string is itself. the method exists so a generic body
-    # can spell `v.to_string()` for a `T` that is a string as well as a
-    # number; a body checked at String used to be refused here while the
-    # same body ran fine, since the emitter lowers it to the value itself.
+    # a string is its own text. generic code can call `v.to_string()` for any T.
     if method == "to_string":
         expect_no_arguments(method, args)
         return TID_STRING
@@ -6345,10 +6224,8 @@ fn indexes_a_generic_method(node: Node, scope_id: Int) -> Bool:
 fn check_index_expression(node: Node, scope_id: Int) -> Int:
     if node.children.len() < 2:
         return TID_ERR
-    # `x.describe[Int]` with no call after it is an index into `x.describe`,
-    # which is a method, not a field. name that here — checking the parts
-    # would report a missing field and an undefined variable, and neither
-    # reads as the real problem.
+    # `x.describe[Int]` without a call names a method. checking its parts would report a missing
+    # field and an undefined variable instead.
     if indexes_a_generic_method(node, scope_id):
         return TID_ERR
     idx_type := c_check_expr(node.children[1], scope_id)
@@ -6509,9 +6386,9 @@ fn settle_catch(node_idx: Int, node: Node, ok_type: Int, fallback_type: Int, sco
 fn ok_value_fits(result_idx: Int, ok_type: Int, declared: Int, takes: Takes) -> Bool:
     return not is_error_type(ok_type) and would_fit(result_idx, ok_type, declared, takes, -1)
 
-# `expr catch:` with an indented block. the block runs on the error path and
-# produces no value, so it has to leave — return, fail, continue or break —
-# rather than fall through to code that would read a binding nothing wrote.
+# `expr catch:` with a block. the block runs when there is an error and has no value, so it has to
+# leave with return, fail, continue or break: the code after it would read a binding without a
+# value.
 fn check_catch_block(node: Node, scope_id: Int) -> Int:
     if node.children.len() < 2:
         return TID_ERR
@@ -6560,13 +6437,9 @@ fn check_select_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
             saw_timeout = true
     return settle_branches(node_idx, "select arms", scope_id)
 
-# the type two branches of one expression settle on, or -1 when they cannot.
-# equal or same-shape types keep the first — composite types (tuples,
-# optionals) are allocated fresh per resolution, so two branches with the
-# same shape can carry different ids. a `none` beside a value takes the
-# value's optional, and a value beside its own optional takes the optional,
-# so `match v: none => none; x => x` in a body returning `T?` is a `T?`
-# rather than a fault between `none` and `Int`.
+# the type that two branches of one expression have together, or -1. two of the same shape keep
+# the first (a tuple or an optional has a new id at each place that writes it). a `none` or a
+# value beside its own optional takes the optional, so `match v: none => none; x => x` is a `T?`.
 fn unify_branch_types(result_type: Int, arm_type: Int) -> Int:
     if arm_type == result_type:
         return result_type
@@ -7433,13 +7306,9 @@ fn pattern_type_name(written: String, target_type: Int) -> String:
 
 # the type that a pattern names, or -1.
 fn pattern_named_type(type_name: String, target_type: Int) -> Int:
-    # a generic type registers only its instances (Opt[Int]), never the bare
-    # base, so a pattern's `Opt.Some` finds nothing by name and used to die
-    # here with "unknown type". the subject already names the instance, and
-    # its base name says whether the pattern is talking about that same type,
-    # so resolve the pattern against the subject. a pattern naming a
-    # DIFFERENT type keeps its table lookup and still fails the mismatch
-    # check of its caller.
+    # the bare name of a generic type has no type, only its instances have one, such as Opt[Int].
+    # the subject is an instance, so a pattern `Opt.Some` means the subject's type when the base
+    # names are equal. a pattern with another name is looked up, and the caller refuses it.
     if target_type >= 0:
         info := get_type_info(target_type)
         if (info.kind == "enum" or info.kind == "struct") and pattern_names_generic(type_name, strip_generic_params(info.name)):
@@ -7648,11 +7517,9 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     mut ret_type := TID_VOID
     if body_idx >= 0:
         body_node := get_node(body_idx)
-        # the body returns from the closure, so a `!`, a `?` or a `return` in it is
-        # held against the closure's own return type. a declared one is that type,
-        # and the infer sentinel stands in for the rest. the one-line form used to
-        # borrow the enclosing function's, and `xs.map(fn(x) => f(x)!)` compiled
-        # into a closure that returned the error box as if it were the value.
+        # a `!`, a `?` or a `return` in the body leaves the closure, so it is held against the
+        # return type of the closure and not of the function around it. the first return sets a
+        # type that is not declared.
         block_expect := if declared_return >= 0: declared_return else: TID_LAMBDA_INFER
         block_scope := create_function_scope(lambda_scope, block_expect)
         if body_node.kind == "body":
@@ -7739,12 +7606,8 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
 # collection literal expressions
 # ---------------------------------------------------------------
 
-# a bare `none` element names no type of its own — all it says is that the
-# element type has to be an optional. so it is folded into the unified
-# element type rather than compared against it: the concrete elements decide
-# the inner type and the result is wrapped once. `[none, 1]` is a
-# `List[Int?]`, which is also what a `List[Int?]` annotation asks for, while
-# a `List[Int]` annotation still rejects it element by element.
+# a `none` in a list says only that the elements are optionals, so the others give the inner type:
+# `[none, 1]` is a `List[Int?]`. an annotation of `List[Int]` refuses it.
 fn element_type_with_none(elem_type: Int) -> Int:
     if elem_type < 0:
         return elem_type
@@ -7956,7 +7819,7 @@ fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     return intern_map_type(key_type, val_type)
 
 fn check_set_expression(node: Node, scope_id: Int) -> Int:
-    # sets look like {a, b, c} — distinguish from map by no entries
+    # a set, `{a, b, c}`, has no entries with a key
     if node.children.len() == 0:
         return TID_ERR
     mut elem_type := TID_ERR
@@ -8104,12 +7967,10 @@ fn report_spawn_early_exit(idx: Int) -> Bool:
             return true
     return false
 
-# a spawned task runs on its own os thread. reference counts are atomic,
-# but a list, map, or set is an unsynchronized buffer behind a handle,
-# so handing one that this scope still holds to a task lets both threads
-# mutate the same buffer. a fresh collection (a literal, a copy, a call
-# result) is not shared and is fine — that is also the escape hatch. a
-# value meant to cross tasks belongs in a channel or an atomic cell.
+# a task can run on another thread. counts are atomic, but a list, a map or a set is a buffer with
+# no lock, so one that this scope still holds can't be handed over: both threads could change it.
+# a fresh one (a literal, a copy, the result of a call) is held by nobody else. what tasks share
+# belongs in a channel or an atomic.
 fn check_spawn_shared_collections(call_node: Node, first_arg: Int, scope_id: Int):
     for child, i in call_node.children:
         if i < first_arg:
@@ -8183,7 +8044,7 @@ fn check_await_expression(node: Node, scope_id: Int) -> Int:
     return TID_ERR
 
 # ---------------------------------------------------------------
-# public API — run checker and return diagnostics as JSON
+# entry points
 # ---------------------------------------------------------------
 
 # run checker passes on a single module without re-initializing.
@@ -8287,17 +8148,12 @@ fn snapshot_module_context(root_idx: Int):
     program.checker_module_alias_lists.insert(walk.current_checker_module_path, entries.join("\t"))
     program.signature_alias_tables.remove(walk.current_checker_module_path)
 
-# make `module_path` the module being checked — its scoped lookups, imports,
-# diagnostic file stamp and global names — from the snapshot taken when it
-# was checked, and answer the module that was current so the caller can put
-# it back the same way. process_import_aliases is not re-run: it appends to
-# lists that accumulate over the whole run.
+# make `module_path` the module that is checked, with the aliases and the file that it had when it
+# was checked itself, and return the module that was current, for the call that goes back.
 #
-# the snapshot is installed even when the path already matches: c_run_module
-# puts the caller's alias table back when a module's run ends, so a walk that
-# starts after the run (the emitter re-checking a specialization) finds the
-# module current but its aliases gone, and every `mod.Thing` in the body then
-# resolves to nothing.
+# this is done for the current module as well: c_run_module puts the aliases of its caller back at
+# the end, so they are gone when the emitter checks a specialization later, and `mod.Thing` in the
+# body would mean nothing.
 fn enter_module_context(module_path: String) -> String:
     prev := walk.current_checker_module_path
     walk.current_checker_module_path = module_path
@@ -8391,13 +8247,10 @@ fn queue_body(entry: String, decl_idx: Int, type_arguments: String) -> Int:
         walk.generic_body_worklist.push(entry)
     return request
 
-# a method call whose receiver is a generic struct instance: queue the
-# method's body against that instance. the pairs walked are the ones the
-# program dispatches, not every method of every instance — a method that is
-# never called at some instance (`size()` on a `Holder[Int?]` the program
-# only ever builds) is not a fault of the program, and would be reported as
-# one otherwise. a method with type parameters of its own goes through
-# queue_function_specialization from the same call.
+# a method call on an instance of a generic struct: queue the method's body for that instance.
+# only the methods that the program calls on it are checked, since a body can be wrong for an
+# instance that never calls it. a method with type parameters of its own goes through
+# queue_function_specialization at the same call.
 fn queue_dispatched_method(method_idx: Int, receiver_tid: Int) -> Int:
     if generic_instance_decl_of(receiver_tid) < 0 or declaration_has_generic_params(get_node(method_idx)):
         return -1

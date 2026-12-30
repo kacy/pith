@@ -22,12 +22,9 @@ from checker_state import program, walk
 from checker_names import check_declared_type_names, get_generic_declaration_index, has_generic_declaration, register_generic_declaration
 from checker_types import build_interface_type_name, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_signature_scope, get_type_node_name, leave_signature_scope, register_module_type_name, resolve_imported_type_name, resolve_type_implementation, resolve_type_name_module_scoped, settle_waiting_alias
 
-# pass 1: put every top-level name in this module — functions, structs,
-# enums, interfaces, impls, type aliases — into scope before any body is
-# checked, so declarations can refer to each other in any order. globals
-# (`binding` nodes) and test blocks are deliberately left to pass 2.
-# run this before c_check_all; checking a body first would report the
-# names below it as unknown.
+# put the functions, structs, enums, interfaces, impls and type aliases of a module into scope, so
+# that they can use each other in any order. the global bindings and the test blocks are left to
+# c_check_all, which has to run after this.
 pub fn c_register_all(root_idx: Int):
     prev_reg := walk.registering_pass_active
     walk.registering_pass_active = true
@@ -489,9 +486,7 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
         # (FilterIter[Range, Int]) find the impl registered for FilterIter
         key := concrete_name + "\t" + iface_base
         register_implementation(key)
-        # also record the impl's interface-arg encoding (per-arg "tid:N" or
-        # "param:N" — see encode_impl_iface_args) so bound-based inference
-        # can recover the args and substitute the receiver's instance args
+        # the arguments that the impl gives the interface, for the inference from bounds
         program.impl_interface_args.insert(key, encode_impl_iface_args(concrete_name, first_type_node))
         # when the impl named an imported interface through an alias
         # (`impl shapes.Shape for Box[T]:`), also file under the bare interface
@@ -580,13 +575,11 @@ pub fn iface_type_arg_names(node: Node) -> List[String]:
                 names.push(part.trim())
     return names
 
-# Encode an impl's interface arguments so bound-based inference can resolve
-# them later against a concrete instance. Each arg is one of:
-#   "param:N"  — references the impl-struct's Nth generic parameter (e.g.,
-#                for `impl Iterator[U] for MapIter[I, T, U]`, the lone arg is
-#                "param:2" because U is the 3rd type param of MapIter)
-#   "tid:N"    — a concrete type id resolved at registration
-# Encoded as a comma-separated list.
+# the arguments that an impl gives its interface, with a comma between two, for the inference from
+# bounds. each is one of:
+#   "param:N"  the N-th type parameter of the impl's type: `impl Iterator[U] for MapIter[I, T, U]`
+#              gives "param:2"
+#   "tid:N"    a type
 fn encode_impl_iface_args(impl_struct_base: String, bound_node: Node) -> String:
     arg_names := iface_type_arg_names(bound_node)
     mut struct_params: List[String] := []
@@ -684,19 +677,12 @@ fn register_method_declaration(type_name: String, node_idx: Int, node: Node, kin
     else:
         clear_method_owner(key)
 
-# a method may carry type parameters of its own (`fn run[T](v: T) -> T`).
-# they are not real types while the signature registers — the call site fixes
-# them — so suppress them exactly the way an impl on a generic struct
-# suppresses the struct's parameters. only names this call introduced are
-# returned, so lifting the suppression afterwards cannot drop a name the
-# enclosing impl block owns.
+# a method can have type parameters of its own (`fn run[T](v: T) -> T`), which a call fixes. while
+# the signature is registered they are no types yet, so they are suppressed as those of the impl
+# are. the answer has only the names that were added here, so that lifting them leaves the impl's.
 #
-# on a generic owner the two lists compose: the owner's parameters are fixed
-# by the receiver's instance and the method's by the call, and the body is
-# walked once per combination (c_check_specialization). the composition
-# substitutes by name, so a method parameter spelled like one of the owner's
-# would silently resolve to the owner's type everywhere it is written; that
-# spelling is refused (E265) rather than composed.
+# a method parameter with the name of one of the owner's would mean the owner's type, since both
+# are substituted by name, so that is refused (E265).
 fn suppress_method_type_params(owner_name: String, method_node: Node) -> List[String]:
     mut added: List[String] := []
     if declaration_has_generic_params(method_node) == false:
@@ -712,9 +698,8 @@ fn suppress_method_type_params(owner_name: String, method_node: Node) -> List[St
             added.push(name)
     return added
 
-# the declaration's first type-parameter node, which carries the position of
-# the bracket list — the fn_decl node itself is built after its body and points
-# past it. answers -1 when the declaration has no type parameters.
+# the first type parameter of a declaration, for the position of a report, or -1. the node of the
+# function has a position past it.
 fn first_generic_param_index(node: Node) -> Int:
     for child in node.children:
         if get_node(child).kind == "generic_param":

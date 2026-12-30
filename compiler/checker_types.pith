@@ -132,8 +132,7 @@ pub fn resolve_named_type(name: String) -> Int:
     # being processed (e.g. `Item` -> `Int` inside `impl Container for IntBox`)
     if walk.active_assoc_bindings.contains_key(name):
         return walk.active_assoc_bindings[name]
-    # a dotted `T.Item` where T is a suppressed generic param isn't a real type
-    # yet — dispatch substitutes T and resolves the binding later
+    # `T.Item` with a type parameter T has no type yet. the call fixes T.
     if name.contains("."):
         dparts := name.split(".")
         if dparts.len() == 2 and walk.suppress_unknown_type_for.contains_key(dparts[0]):
@@ -147,9 +146,8 @@ pub fn resolve_named_type(name: String) -> Int:
     resolved_name := resolve_imported_type_name(name)
     tid := lookup_type_id(resolved_name)
     if tid < 0:
-        # methods on a generic struct can reference the struct's type params
-        # (T, U, ...) — at registration time those aren't real types yet, but
-        # dispatch will re-resolve them with substitution
+        # a type parameter of the struct or function that is being registered has no type yet. the
+        # call fixes it.
         if walk.suppress_unknown_type_for.contains_key(resolved_name):
             return TID_ERR
         if name == C_FLOAT:
@@ -173,14 +171,13 @@ pub fn resolve_type_name_module_scoped(name: String) -> Int:
     alias := parts.0
     member := parts.1
     if member != "" and walk.module_aliases.contains_key(alias):
-        # `alias.Type` — bind to the aliased module's own declaration, never to
-        # whatever module last registered this name into the global table.
+        # `alias.Type` is the declaration of that module, whatever other module has a type of the
+        # name
         return lookup_qualified_type_id(walk.module_aliases[alias], member)
     if member == "":
-        # a bare name — prefer the current module's (or entry file's) own
-        # declaration, then any type brought in by `from mod import Type` or
-        # `from mod import *`, so a module checked later that declares a
-        # same-named struct cannot hijack the global name table.
+        # a bare name means this module's own declaration first, then a type that `from mod import
+        # Type` or `from mod import *` brings in. another module can have a struct of the same
+        # name.
         if walk.current_checker_module_path.len() > 0:
             own := lookup_qualified_type_id(walk.current_checker_module_path, name)
             if own >= 0:
@@ -428,18 +425,10 @@ pub fn resolve_assoc_binding(binding_node: Int, params: List[String], args: List
 # what a set or a map can hash
 # ---------------------------------------------------------------
 
-# a set element and a map key are hashed, and the containers hash exactly
-# three flavors: int, string and bytes. an int-family element takes the int
-# flavor, a String the string flavor and Bytes the bytes flavor, which hashes
-# and compares the value's content; every other type used to fall into the
-# string flavor anyway and misbehaved silently — it read whatever the value's
-# word pointed at as a c-string, so distinct lists collapsed into one entry
-# through their allocation headers, a struct compared raw memory bytes, a
-# plain enum inserted nothing at all, and a float crashed the process. the
-# phrase names what was written so the message reads back the source ("an
-# optional", "a list", "Float"), and "" means the type is hashable — or not
-# yet concrete: a generic parameter passes here and is judged again at each
-# instantiation, where it has a concrete type.
+# why a type can't be a set element or a map key, as a message writes it ("a list", "Float"), or
+# "" when it can. a container hashes an integer, the text of a String or the content of a Bytes.
+# for any other type it would hash the word or what that points at, so equal values would not be
+# found. a type parameter passes here, and each instance is judged again.
 fn unhashable_component_phrase(tid: Int) -> String:
     if tid < 0:
         return ""
@@ -469,10 +458,9 @@ fn unhashable_component_phrase(tid: Int) -> String:
             return "Bool"
     return ""
 
-# rather than build a container that loses data, an unhashable type is
-# rejected wherever a set element or map key type is formed — annotation,
-# inferred literal, an empty literal's first typed store, and a generic
-# instantiation, which is the one path with no node to point at.
+# refuse a type that has no hash wherever one becomes a set element or a map key: an annotation, a
+# literal, the first value stored into an empty one, and an instance of a generic, which has no
+# node to report at
 pub fn reject_unhashable_component(node_idx: Int, tid: Int, position: String) -> Bool:
     phrase := unhashable_component_phrase(tid)
     if phrase.len() == 0:
@@ -490,12 +478,7 @@ pub fn reject_unhashable_component(node_idx: Int, tid: Int, position: String) ->
 # instances of generic types
 # ---------------------------------------------------------------
 
-# the type parameter names a declaration introduces, in source order —
-# ["K", "V"] for `struct Pair[K, V]`. the order is what makes this
-# useful: callers zip it against a concrete type-argument list to build
-# the substitution map, so a declaration with no generic params gives an
-# empty list rather than an error. pass the node returned by
-# get_generic_declaration_index.
+# the names of a declaration's type parameters in order, ["K", "V"] for `struct Pair[K, V]`
 pub fn collect_generic_parameter_names(node: Node) -> List[String]:
     mut params: List[String] := []
     for child in node.children:
@@ -643,10 +626,8 @@ pub fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int
     enter_request(previous_request)
     return tid
 
-# a weak field must be an optional reference to a struct — that is the only
-# thing weak can meaningfully not-own, and the only shape a cycle forms through.
-# reading one back as T? relies on the optional machinery, so the type must be
-# `SomeStruct?`.
+# a weak field has the type `SomeStruct?`: only a struct can be in a cycle, and a read gives
+# `none` once it is gone
 pub fn check_weak_field(fname: String, ftid: Int):
     if is_error_type(ftid):
         return

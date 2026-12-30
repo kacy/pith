@@ -5,7 +5,7 @@
 # llvm could copy these too, but not before the closures are gone.
 
 from std.collections import all, any
-from flow import is_note
+from flow import Names, find_names, is_note
 from functions import FunctionText, functions_in, stored_names, text_of
 from ir import Call, Instruction, number, read_instruction
 from reach import INIT_GLOBALS, registers_tracers
@@ -39,10 +39,9 @@ pub struct Small:
     # its lines before the return
     code: List[Instruction]
     result: String
-    # how many lines write each register
-    written: Map[String, Int] = {}
-    # the variables it stores to
-    stored: Set[String] = {}
+    # where these lines read and write its names. a parameter's register counts as
+    # written only when one of them writes it.
+    names: Names
     # the functions it calls
     pub calls: List[String] = []
     # structs it loads by name, which stay as they are in a copy
@@ -84,7 +83,8 @@ fn cut_at_return(function: FunctionText) -> Small?:
         if code.len() > MAX_LINES:
             return none
     if let value = result:
-        return Small(function, code, value)
+        if let names = find_names(code, 0):
+            return Small(function, code, value, names)
     return none
 
 # whether a function's names mean the same inside a caller.
@@ -103,7 +103,7 @@ fn has_plain_names(function: FunctionText, scope: Scope) -> Bool:
 pub fn read_small(function: FunctionText, scope: Scope) -> Small?:
     if has_one_result(function.retkind) and has_plain_names(function, scope):
         if let small = cut_at_return(function):
-            small.count_names()
+            small.find_calls()
             if not small.calls.contains(function.name) and small.reads_what_it_has():
                 small.find_structs(scope)
                 small.is_arithmetic = small.only_computes(scope)
@@ -111,27 +111,24 @@ pub fn read_small(function: FunctionText, scope: Scope) -> Small?:
     return none
 
 impl Small:
-    fn count_names():
+    fn find_calls():
         for instruction in self.code:
-            for register in instruction.writes():
-                self.written[register] = self.written.get(register).unwrap_or(0) + 1
             if let call = instruction.named_call():
                 self.calls.push(call.callee)
             match instruction:
-                Instruction.Store(name, _) => self.stored.add(name)
                 Instruction.ClosureOf(_, _) | Instruction.StackClosureOf(_, _) | Instruction.CallClosure(_) =>
                     self.has_closure = true
                 _ => continue
 
     # whether a parameter keeps the value the caller gave it.
     fn is_kept(parameter: Int) -> Bool:
-        return not self.stored.contains(self.function.params[parameter])
+        return not self.names.stores.contains_key(self.function.params[parameter])
 
     # the parameter whose register this is, for one that always holds what the
     # caller gave.
     fn given(register: String) -> Int?:
         if let parameter = number(register):
-            if parameter >= 0 and parameter < self.function.params.len() and self.is_kept(parameter) and not self.written.contains_key(register):
+            if parameter >= 0 and parameter < self.function.params.len() and self.is_kept(parameter) and not self.names.written.contains_key(register):
                 return parameter
         return none
 
@@ -151,7 +148,7 @@ impl Small:
         return not scope.structs.contains(name) or self.has_variable(name)
 
     fn has_variable(name: String) -> Bool:
-        return self.stored.contains(name) or self.function.params.contains(name)
+        return self.names.stores.contains_key(name) or self.function.params.contains(name)
 
     fn find_structs(scope: Scope):
         for instruction in self.code:
@@ -178,23 +175,18 @@ impl Small:
     fn loaded_parameter(instruction: Instruction) -> Int?:
         if let Instruction.Load(register, name) = instruction:
             if let parameter = self.function.params.index_of(name):
-                if self.written[register] == 1 and self.is_kept(parameter):
+                if self.names.is_written_once(register) and self.is_kept(parameter):
                     return parameter
         return none
 
     # whether a copy has to store a parameter to a variable of its own.
     fn needs_variable(parameter: Int) -> Bool:
-        if not self.is_kept(parameter):
-            return true
-        for instruction in self.code:
-            if let Instruction.Load(register, name) = instruction:
-                if name == self.function.params[parameter] and self.written[register] != 1:
-                    return true
-        return false
+        loads := self.names.loads_of(self.function.params[parameter])
+        return not self.is_kept(parameter) or any(loads, fn(line: Int) => self.loaded_parameter(self.code[line]) == none)
 
     # whether the line that makes the result can write it to the caller's register.
     fn can_write_to(register: String, given: List[String]) -> Bool:
-        if self.written.get(self.result) != 1 or given.contains(register):
+        if not self.names.is_written_once(self.result) or given.contains(register):
             return false
         return all(self.code, fn(line: Instruction) => not line.writes().contains(self.result) or self.loaded_parameter(line) == none)
 

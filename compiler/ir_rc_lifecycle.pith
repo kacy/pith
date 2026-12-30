@@ -9,10 +9,10 @@ from ir_ast_helpers import ir_is_binding_kind
 from ir_common import IrBindParts, ir_collect_bind_parts
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import IR_DEFER_RELEASE, ir_active_fn_bindings, ir_assigned_field_names, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_lasting_field_receivers, ir_local_sym, ir_loop_head_depth, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_locals_may_drop, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_result_reg_funcs, GenericInstance, ir_generic_instances
+from ir_state import IR_DEFER_RELEASE, ir_active_fn_bindings, ir_assigned_field_names, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_lasting_field_receivers, ir_loop_head_depth, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_locals_may_drop, ir_module_aliases, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_result_reg_funcs, GenericInstance, ir_generic_instances, ir_rc_local_kind, ir_internal_error
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_add_generic_instance
-from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
+from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_pattern_slot_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key, ir_emit_array_prologue
 from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_result_ok_kind_for_expr, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
@@ -94,15 +94,6 @@ pub fn ir_match_alias_track(r: Int, kind: String, entering: Bool):
         ir_inflight_push(r, kind)
     else:
         ir_inflight_drop(r)
-
-## rc local kind.
-pub fn ir_rc_local_kind(name: String) -> String:
-    mut i := 0
-    while i < ir_rc_locals.len():
-        if ir_rc_locals[i] == name and i < ir_rc_local_kinds.len():
-            return ir_rc_local_kinds[i]
-        i += 1
-    return ""
 
 fn ir_rc_track_local(name: String, kind: String):
     if not ir_rc_locals.contains(name):
@@ -703,8 +694,7 @@ fn ir_tuple_cascade_scan(body_idx: Int):
             if ir_tuple_local_tid.contains_key(name):
                 tid := ir_tuple_local_tid[name]
                 if tid >= 0 and ir_tuple_local_has_rc_payload(tid):
-                    is_result := get_type_info(tid).kind == "result"
-                    if ir_tuple_uses_all_safe(body_idx, name, is_result):
+                    if ir_tuple_uses_all_safe(body_idx, name, true):
                         ir_tuple_cascade_names.push(name)
         i += 1
 
@@ -720,8 +710,7 @@ fn ir_tuple_cascade_scan(body_idx: Int):
 pub fn ir_rc_release_local(r: Int, kind: String, name: String):
     if kind == "tuple" and ir_tuple_cascade_names.contains(name):
         tid := ir_tuple_local_tid[name]
-        info := get_type_info(tid)
-        if info.kind == "result" or info.kind == "optional":
+        if get_type_info(tid).kind == "result":
             sig := ir_tuple_cascade_signature(tid)
             if ir_stack_tuple_names.contains(name):
                 if not ir_tuple_stack_cascade_sigs.contains(sig):
@@ -748,7 +737,7 @@ pub fn ir_result_local_releases_by_count(kind: String, name: String) -> Bool:
     if not ir_tuple_local_tid.contains_key(name):
         return false
     tid := ir_tuple_local_tid[name]
-    return tid >= 0 and get_type_info(tid).kind == "result" and ir_tuple_local_has_rc_payload(tid)
+    return tid >= 0 and ir_tuple_local_has_rc_payload(tid)
 
 ## give a box that a local names a destructor for its payload, unless letting go of
 ## the local takes the payload along. `x := m` is a second name for the box of `m`,
@@ -842,12 +831,6 @@ pub fn ir_emit_rc_cleanup(exclude: String):
                 ir_emit_result_box_release(r, ir_tuple_local_tid[name])
             else:
                 ir_rc_release_local(r, kind, name)
-    # a kinded local releases what the last binding on the path taken left in
-    # its slot, under the kind that binding recorded. a return never
-    # transfers one (ir_rc_local_kind does not report it, so the return
-    # retains its value like any borrow), so no exclusion applies.
-    for kname in ir_kinded_rc_binds:
-        ir_kinded_release_slot(kname)
     for tname in ir_task_owner_locals:
         tr := ir_reg()
         ir_emit_local_slot_load(tr, tname)
@@ -856,9 +839,9 @@ pub fn ir_emit_rc_cleanup(exclude: String):
 # the type a binding gives its name for the owned-local pre-pass: the
 # annotation when there is one, otherwise what the checker or inference says
 # the value is, corrected for the shapes listed below.
-pub fn ir_prepass_bind_type(parts: IrBindParts, names: List[String]) -> String:
+fn ir_prepass_bind_type(parts: IrBindParts, names: List[String]) -> String:
     # a binding declared with a bare `none` and no annotation has the none type,
-    # which is not an rc kind, so the name was poisoned and its shell released
+    # which is not an rc kind, so the name was left out and its shell released
     # nowhere. the bind allocates the same two-slot tuple an annotated optional
     # does, so it is tracked the same way: `b := none` and `b: T? := none` now
     # differ in what the checker knows, not in what the emitter frees.
@@ -875,14 +858,12 @@ pub fn ir_prepass_bind_type(parts: IrBindParts, names: List[String]) -> String:
         val_node := get_node(parts.val_idx)
         if val_node.kind == "ident" and names.contains(val_node.value):
             bind_type = ir_rc_local_kind(val_node.value)
-            # the chained kind is the kind of the source's first binding.
-            # when another site binds the source under a different kind,
-            # this read can see that binding, so the checker's type for the
-            # read takes precedence. the caller runs the result through
-            # ir_rc_kind, which reads a type hint: the chained kind `struct`
-            # is not one and came back empty, so `mut b := a` with a struct
-            # `a` went untracked and a later `b = f()` leaked the fresh value.
-            # the checked type carries the same kind as a valid hint.
+            # the checker's type for the read takes precedence. the caller runs
+            # the result through ir_rc_kind, which reads a type hint: the
+            # chained kind `struct` is not one and came back empty, so
+            # `mut b := a` with a struct `a` went untracked and a later
+            # `b = f()` leaked the fresh value. the checked type carries the
+            # same kind as a valid hint.
             read_type := ir_checked_type(parts.val_idx)
             if ir_rc_kind(read_type).len() > 0:
                 bind_type = read_type
@@ -901,50 +882,31 @@ pub fn ir_prepass_bind_type(parts: IrBindParts, names: List[String]) -> String:
             # kept until that classifier agrees with the lowering.
             if (ir_rc_kind(bind_type).len() == 0 or ir_generic_name_unresolved(bind_type)) and (val_node.kind == "method_call" or val_node.kind == "call"):
                 bind_type = ir_expr_result_kind(parts.val_idx)
-            # a catch binds the guarded result's OK value. the checker leaves
-            # the catch node's type empty for collections (and inference reports
-            # the underlying result tuple), so a list/map/set binding would be
-            # released with the wrong struct-shaped kind and leak its backing.
-            # take the ok kind the emitter itself uses for the ok field.
-            if (val_node.kind == "catch_expr" or val_node.kind == "catch_block") and val_node.children.len() > 0:
-                catch_ok := ir_result_ok_kind_for_expr(val_node.children[0])
-                if ir_rc_kind(catch_ok).len() > 0:
-                    bind_type = catch_ok
     return bind_type
 
-# the prepass policy for one owned-local candidate: track the name under its
-# rc kind, or poison it. a name is poisoned when two sites bind it under
-# different rc kinds, or when any site binds it under a non-rc or unknown
-# type, because one exit release cannot be right for every path. the
-# prologue removes poisoned names from the single-kind tracking. a poisoned
-# name that some site bound under an rc kind (and that was therefore tracked
-# at some point) becomes a kinded local (ir_kinded_rc_binds): each binding
-# site records the kind of the count it took in a side slot, a rebind
-# releases the outgoing value under the recorded kind, and the exit cleanup
-# releases the value the last binding on the path taken stored. a poisoned
-# name that no site binds under an rc kind never holds a count and is not
-# tracked. `names` is the live tracking list (ir_rc_locals, which
-# ir_rc_track_local appends to), so contains() here means "already tracked
-# by an earlier binding".
-fn ir_prepass_track_or_poison(name: String, kind: String, names: List[String], poisoned: List[String]):
-    if kind.len() > 0:
-        if names.contains(name):
-            if ir_rc_local_kind(name) != kind and not poisoned.contains(name):
-                poisoned.push(name)
-        else:
-            ir_rc_track_local(name, kind)
-    elif not poisoned.contains(name):
-        poisoned.push(name)
+# the prepass policy for one owned-local candidate: track the name under its rc kind, or
+# note in `uncounted` that a site binds it without one. each binding has a slot of its own
+# (ir_alpha_rename), so only the alternatives of an or-pattern bind the same name twice, and
+# those have one type. when one of them takes a count, the others do too (ir_bind_view).
+# `names` is the live tracking list (ir_rc_locals, which ir_rc_track_local appends to).
+fn ir_prepass_track_bind(name: String, kind: String, names: List[String], uncounted: List[String]):
+    if kind == "":
+        if not uncounted.contains(name):
+            uncounted.push(name)
+    elif not names.contains(name):
+        ir_rc_track_local(name, kind)
+    elif ir_rc_local_kind(name) != kind:
+        ir_internal_error("`{name}` is a {ir_rc_local_kind(name)} and a {kind}")
 
 # a tuple nested in a variant payload binds its elements with counts of their
 # own (ir_emit_pattern_bindings in ir_match_emit), so its bindings are tracked
 # like the payload bindings around them. a variant nested further down has its
 # own bindings tracked when the walk reaches it.
-fn ir_prepass_track_payload_tuple_binds(pat_idx: Int, names: List[String], poisoned: List[String]):
+fn ir_prepass_track_payload_tuple_binds(pat_idx: Int, names: List[String], uncounted: List[String]):
     pat := get_node(pat_idx)
     if pat.kind == "pat_or":
         for alt in pat.children:
-            ir_prepass_track_payload_tuple_binds(alt, names, poisoned)
+            ir_prepass_track_payload_tuple_binds(alt, names, uncounted)
         return
     if pat.kind != "pat_tuple":
         return
@@ -952,24 +914,20 @@ fn ir_prepass_track_payload_tuple_binds(pat_idx: Int, names: List[String], poiso
     for sub_idx, i in pat.children:
         sub := get_node(sub_idx)
         if sub.kind == "pat_binding":
-            ir_prepass_track_or_poison(sub.value, ir_rc_kind(elems[i]), names, poisoned)
+            ir_prepass_track_bind(sub.value, ir_rc_kind(elems[i]), names, uncounted)
         else:
-            ir_prepass_track_payload_tuple_binds(sub_idx, names, poisoned)
+            ir_prepass_track_payload_tuple_binds(sub_idx, names, uncounted)
 
-# a top-level match pattern on a non-optional subject binds uncounted views
-# (pat_binding, pat_tuple, or alternatives under pat_or). poison each such
-# binding name so a sibling arm or earlier local binding the same name with
-# an owned rc value becomes a kinded local instead of releasing an integer or
-# view under the other binding's rc kind at function exit. stops at
-# pat_variant and pat_struct because the bindings below them own their own counts
-# and are handled by the pat_variant branch below.
-fn ir_prepass_poison_uncounted_pat_binds(pat_idx: Int, names: List[String], poisoned: List[String]):
+# a top-level match pattern on a non-optional subject binds views, which take no count
+# (pat_binding, pat_tuple, or alternatives under pat_or). the bindings below a pat_variant
+# or a pat_struct own their counts, and the pat_variant branch below tracks them.
+fn ir_prepass_note_views(pat_idx: Int, names: List[String], uncounted: List[String]):
     pat := get_node(pat_idx)
     if pat.kind == "pat_binding":
-        ir_prepass_track_or_poison(pat.value, "", names, poisoned)
+        ir_prepass_track_bind(pat.value, "", names, uncounted)
     elif pat.kind == "pat_tuple" or pat.kind == "pat_or":
         for child in pat.children:
-            ir_prepass_poison_uncounted_pat_binds(child, names, poisoned)
+            ir_prepass_note_views(child, names, uncounted)
 
 # pre-pass: names of rc-typed binds anywhere in the body. an
 # under-approximation is safe (a missed name is never released, a leak),
@@ -979,14 +937,14 @@ fn ir_prepass_poison_uncounted_pat_binds(pat_idx: Int, names: List[String], pois
 # an operator binds nothing itself, and a chain of them is as deep as it is
 # long. it recurses here, in a small stack frame, not in the large one of
 # ir_collect_rc_binds_at.
-fn ir_collect_rc_bind_names(idx: Int, names: List[String], poisoned: List[String]):
+fn ir_collect_rc_bind_names(idx: Int, names: List[String], uncounted: List[String]):
     if node_kind(idx) != "binary":
-        ir_collect_rc_binds_at(idx, names, poisoned)
+        ir_collect_rc_binds_at(idx, names, uncounted)
         return
     for i in 0..node_child_count(idx):
-        ir_collect_rc_bind_names(node_child(idx, i), names, poisoned)
+        ir_collect_rc_bind_names(node_child(idx, i), names, uncounted)
 
-fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String]):
+fn ir_collect_rc_binds_at(idx: Int, names: List[String], uncounted: List[String]):
     node := get_node(idx)
     if node.kind == "lambda" or node.kind == "spawn":
         return
@@ -996,9 +954,7 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
             # a `weak` binding is tracked under its own kind: its slot holds a
             # bare target pointer counted on the header's WEAK count, so the
             # cleanup must weak_release it. the type-derived kind ("struct")
-            # would strong-release a count the binding never took. the checker
-            # rejects any reuse of a weak name in the same function, so the
-            # kind-conflict poisoning below cannot silently untrack one.
+            # would strong-release a count the binding never took.
             mut kind := ""
             if node.value.contains(" weak"):
                 kind = "weak"
@@ -1008,7 +964,7 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
                 # retained; otherwise the element frees when the list is mutated and
                 # the returned value dangles. no-op outside a specialized body.
                 kind = ir_rc_kind(ir_substitute_type_name(ir_prepass_bind_type(parts, names)))
-            ir_prepass_track_or_poison(parts.name, kind, names, poisoned)
+            ir_prepass_track_bind(parts.name, kind, names, uncounted)
             # remember the producing result/optional type so the cleanup path
             # can cascade-release the payload (only for cascade-eligible locals)
             if kind == "tuple" and parts.val_idx >= 0:
@@ -1017,7 +973,6 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
     # ir_match_emit retains an rc payload so the binding owns its own count
     # (the subject's shell or cascade can die at scope exit while the
     # binding lives on). track each such binding for the exit cleanup,
-    # under the same name-conflict poisoning as every other owned local.
     # unlike the pat_variant hook below, this one keys on the match itself
     # (it needs the subject's tid) and so sees only each arm's top-level
     # pattern; a binding nested under pat_or is not tracked here.
@@ -1031,29 +986,27 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
                 if arm.children.len() > 0:
                     pn := get_node(arm.children[0])
                     if pn.kind == "pat_binding":
-                        ir_prepass_track_or_poison(pn.value, payload_kind, names, poisoned)
+                        ir_prepass_track_bind(pn.value, payload_kind, names, uncounted)
                     else:
-                        ir_prepass_poison_uncounted_pat_binds(arm.children[0], names, poisoned)
+                        ir_prepass_note_views(arm.children[0], names, uncounted)
                 ai += 1
         else:
             mut ai := 1
             while ai < node.children.len():
                 arm := get_node(node.children[ai])
                 if arm.children.len() > 0:
-                    ir_prepass_poison_uncounted_pat_binds(arm.children[0], names, poisoned)
+                    ir_prepass_note_views(arm.children[0], names, uncounted)
                 ai += 1
     # a select receive arm manages its received binding's own lifetime (released
-    # at the end of the arm or moved as the select value), so poison its name if
-    # another site in the function tracks the same name as an rc local.
+    # at the end of the arm or moved as the select value)
     if node.kind == "select_recv_arm" and node.value.len() > 0:
-        ir_prepass_track_or_poison(node.value, "", names, poisoned)
+        ir_prepass_track_bind(node.value, "", names, uncounted)
     # an `if let` / `while let` bare binding on an optional subject binds the
     # unwrapped payload the way a match arm does, and ir_emit_let_bindings
     # gives an rc payload its own count on the terms of the shared
     # counted-extraction gate (ir_count_opt_payload). track the name so the
     # prologue zero-stores it and the exit cleanup releases it (or a return
-    # transfers it), under the same name-conflict poisoning as every other
-    # owned local.
+    # transfers it).
     if (node.kind == "if_let" or node.kind == "while_let" or node.kind == "if_let_expr" or node.kind == "elif_let_branch") and node.children.len() > 1:
         let_pat := get_node(node.children[0])
         if let_pat.kind == "pat_binding":
@@ -1066,13 +1019,9 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
                 # machinery and flip the downstream extraction gate to
                 # transfer semantics, stripping a count the owner still holds:
                 # a use-after-free on `if let v = m.get(k)` over optional
-                # map values. poison the name instead: no exit release of any
-                # kind, and the binding stays the uncounted view it was.
-                if let_kind == "tuple":
-                    if not poisoned.contains(let_pat.value):
-                        poisoned.push(let_pat.value)
-                else:
-                    ir_prepass_track_or_poison(let_pat.value, let_kind, names, poisoned)
+                # map values. so nothing releases it at the exit, and the binding
+                # stays a view.
+                ir_prepass_track_bind(let_pat.value, if let_kind == "tuple": "" else: let_kind, names, uncounted)
     # a match arm's payload and field bindings are owned locals too: ir_match_emit
     # retains each rc payload, so track them here for the exit cleanup to
     # release (or transfer on escape), same as any other owned local.
@@ -1095,29 +1044,25 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], poisoned: List[String])
                 mut payload_kind := ""
                 if pi < slot_kinds.len():
                     payload_kind = ir_rc_kind(slot_kinds[pi])
-                # a plain-value slot (empty kind) poisons the name: a sibling
-                # arm may bind it with an rc payload (Zed(Pack, _) versus
-                # Beta(Int, _) sharing x0), and releasing the rc kind at exit
-                # would dereference whatever integer the last-run arm stored.
-                ir_prepass_track_or_poison(sub.value, payload_kind, names, poisoned)
+                ir_prepass_track_bind(sub.value, payload_kind, names, uncounted)
             else:
-                ir_prepass_track_payload_tuple_binds(sub_idx, names, poisoned)
+                ir_prepass_track_payload_tuple_binds(sub_idx, names, uncounted)
     # a match whose arms bind uncounted views of a borrowed subject owns a
     # hidden slot that pins the subject (ir_match_pin_kind)
     if node.kind == "match_expr" and node.children.len() > 1:
         pin_kind := ir_match_pin_kind(idx)
         if pin_kind.len() > 0:
-            ir_prepass_track_or_poison(ir_match_pin_name(idx), pin_kind, names, poisoned)
+            ir_prepass_track_bind(ir_match_pin_name(idx), pin_kind, names, uncounted)
     # remember the subject under a match so nested variant patterns can
     # resolve a generic enum's payload kinds against the instance (above)
     if node.kind == "match_expr" and node.children.len() > 1:
         ir_prepass_subject_tids.push(c_get_expr_type(node.children[0]))
         for child in node.children:
-            ir_collect_rc_bind_names(child, names, poisoned)
+            ir_collect_rc_bind_names(child, names, uncounted)
         ir_prepass_subject_tids.pop()
         return
     for child in node.children:
-        ir_collect_rc_bind_names(child, names, poisoned)
+        ir_collect_rc_bind_names(child, names, uncounted)
 
 # a catch-all binding (`x => ...`) and a tuple pattern's elements are views
 # of the match subject that take no count of their own. that is safe while
@@ -1410,7 +1355,7 @@ fn ir_global_lasts(name: String) -> Bool:
 fn ir_field_lasts_the_call(src: String, field: String) -> Bool:
     if ir_var_regs.contains_key("__closure") or not ir_var_regs.contains_key(src):
         return false
-    if ir_rc_local_kind(src).len() > 0 or ir_name_is_kinded(src):
+    if ir_rc_local_kind(src).len() > 0:
         return false
     return not ir_assigned_field_names.contains(field)
 
@@ -1527,11 +1472,8 @@ fn ir_lambda_can_stack_bind(lambda_idx: Int) -> Bool:
     if lparts.captures.len() > 16:
         return false
     for cap in lparts.captures:
-        if ir_name_is_weak_read(cap):
-            return false
-        if ir_rc_local_kind(cap).len() > 0 or ir_kinded_rc_binds.contains(cap):
-            return false
-        if ir_rc_kind(ir_lookup_name_type(cap)).len() > 0:
+        # a read of a bare `none` has no counted type, but its local is released
+        if ir_name_is_weak_read(cap) or ir_rc_local_kind(cap).len() > 0:
             return false
     return true
 
@@ -1548,41 +1490,16 @@ fn ir_collect_stack_closure_binds(idx: Int, stats: IrBodyNameStats, names: List[
     for child in node.children:
         ir_collect_stack_closure_binds(child, stats, names)
 
-# filter poisoned bindings out of `ir_rc_locals`, promoting non-capture poisoned
-# bindings to kinded tracking (`ir_kinded_rc_binds`) and publishing `poisoned`.
-fn ir_partition_poisoned_rc_locals(poisoned: List[String]):
-    ir_kinded_rc_binds = []
-    ir_kinded_release_symbol = ir_local_sym("__kinded_release_m" + ir_module_count.to_string())
-    if poisoned.len() == 0:
-        return
-    mut kept: List[String] := []
-    mut kept_kinds: List[String] := []
-    mut pi := 0
-    while pi < ir_rc_locals.len():
-        pname := ir_rc_locals[pi]
-        if not poisoned.contains(pname):
-            kept.push(pname)
-            if pi < ir_rc_local_kinds.len():
-                kept_kinds.push(ir_rc_local_kinds[pi])
-            else:
-                kept_kinds.push("string")
-        elif not ir_rc_prologue_captures.contains(pname):
-            ir_kinded_rc_binds.push(pname)
-        pi += 1
-    ir_rc_locals = kept
-    ir_rc_local_kinds = kept_kinds
-    ir_untracked_rc_binds = poisoned
-
 ## emit the owned-local RC prologue for a multi-root function body (such as
 ## `__init_globals`, which lowers multiple global initializer expressions).
 pub fn ir_emit_rc_prologue_nodes(nodes: List[Int]):
     ir_begin_func_local_names_nodes(nodes)
-    mut poisoned: List[String] := []
+    mut uncounted: List[String] := []
     for node_idx in nodes:
         if node_idx >= 0:
             ir_collect_reassigned_string_params(node_idx, ir_rc_locals)
-            ir_collect_rc_bind_names(node_idx, ir_rc_locals, poisoned)
-    ir_partition_poisoned_rc_locals(poisoned)
+            ir_collect_rc_bind_names(node_idx, ir_rc_locals, uncounted)
+    ir_untracked_rc_binds = uncounted.filter(fn(name: String) => not ir_rc_locals.contains(name))
     ir_stack_closure_names = []
     ir_stack_closure_regs = []
     ir_fn_arg_lambda_symbols = {}
@@ -1595,13 +1512,6 @@ pub fn ir_emit_rc_prologue_nodes(nodes: List[Int]):
         ir_emit("iconst {z} 0")
         ir_emit_name_store(name, z)
         i += 1
-    for kname in ir_kinded_rc_binds:
-        z := ir_reg()
-        ir_emit("iconst {z} 0")
-        ir_emit("store {kname} {z}")
-        code_r := ir_reg()
-        ir_emit("iconst {code_r} 0")
-        ir_emit("store {ir_kinded_tag_slot(kname)} {code_r}")
     ir_task_owner_locals = []
     ir_builder_clear_emitted_stores()
 
@@ -1698,11 +1608,11 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
     # function's own storage, whatever a module global is spelled.
     ir_begin_func_local_names(body_idx)
     ir_emit_array_prologue()
-    mut poisoned: List[String] := []
+    mut uncounted: List[String] := []
     if body_idx >= 0:
         ir_collect_reassigned_string_params(body_idx, ir_rc_locals)
-        ir_collect_rc_bind_names(body_idx, ir_rc_locals, poisoned)
-    ir_partition_poisoned_rc_locals(poisoned)
+        ir_collect_rc_bind_names(body_idx, ir_rc_locals, uncounted)
+    ir_untracked_rc_binds = uncounted.filter(fn(name: String) => not ir_rc_locals.contains(name))
     # with the final tracked set known, decide which tuple locals may cascade
     # their payload at cleanup (all uses provably safe); the rest stay shell-only
     mut has_borrowable_local := false
@@ -1743,25 +1653,6 @@ pub fn ir_emit_rc_prologue(body_idx: Int):
             ir_emit("iconst {z} 0")
             ir_emit_name_store(name, z)
         i += 1
-    for kname in ir_kinded_rc_binds:
-        mut code := 0
-        if ir_var_regs.contains_key(kname):
-            # a parameter rebound under another kind: it starts out owning a
-            # count of its own on the caller's value, the way a tracked
-            # reassigned parameter does, so the first rebind can drop it.
-            pkind := ir_rc_kind(ir_lookup_name_type(kname))
-            code = ir_kinded_code(pkind)
-            if code > 0:
-                pr := ir_reg()
-                ir_emit("load {pr} {kname}")
-                ir_rc_retain_reg(pr, pkind)
-        else:
-            z := ir_reg()
-            ir_emit("iconst {z} 0")
-            ir_emit("store {kname} {z}")
-        code_r := ir_reg()
-        ir_emit("iconst {code_r} {code}")
-        ir_emit("store {ir_kinded_tag_slot(kname)} {code_r}")
     ir_task_owner_locals = ir_collect_task_owners(body_idx)
     for tname in ir_task_owner_locals:
         z := ir_reg()
@@ -1793,7 +1684,7 @@ fn ir_collect_task_owners(body_idx: Int) -> List[String]:
     mut escaped: List[String] := []
     ir_task_owner_escapes(body_idx, -1, candidates, escaped, false)
     for name in candidates:
-        if not escaped.contains(name) and not ir_var_regs.contains_key(name) and not ir_rc_locals.contains(name) and not ir_kinded_rc_binds.contains(name):
+        if not escaped.contains(name) and not ir_var_regs.contains_key(name) and not ir_rc_locals.contains(name):
             owners.push(name)
     return owners
 
@@ -2967,22 +2858,6 @@ pub fn ir_return_forwards_result(expr_kind: String, result_kind: String) -> Bool
     if expr_kind == "optional" or expr_kind == "tuple":
         return false
     return result_kind == "tuple"
-
-# whether `name` is a kinded local of the emitting function at this point. a
-# `for` variable shadowing it writes its own slot, so a binding of the loop
-# variable's name inside that loop is not a binding of the kinded slot.
-pub fn ir_name_is_kinded(name: String) -> Bool:
-    if not ir_kinded_rc_binds.contains(name):
-        return false
-    return ir_loop_var_slot(name).len() == 0
-
-# the kind a kinded binding site takes its count under: the site's rc kind
-# when the dispatch helper can release it, "" (no count taken, none released)
-# otherwise.
-pub fn ir_kinded_site_kind(rc_kind: String) -> String:
-    if ir_kinded_code(rc_kind) == 0:
-        return ""
-    return rc_kind
 
 # true when a discarded method result register is really the receiver handed
 # back: a void builtin method (`xs.reverse()`, `m.clear()`) forces its

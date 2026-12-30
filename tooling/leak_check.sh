@@ -315,6 +315,7 @@ cases=(
   "tests/leaks/leak_crosskind_binding SHAPE=6"
   "tests/leaks/leak_crosskind_binding SHAPE=7"
   "tests/leaks/leak_crosskind_binding SHAPE=8"
+  "tests/leaks/leak_crosskind_binding SHAPE=9"
   "tests/leaks/leak_match_if_expr SHAPE=1"
   "tests/leaks/leak_match_if_expr SHAPE=2"
   "tests/leaks/leak_match_if_expr SHAPE=3"

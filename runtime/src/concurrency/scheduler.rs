@@ -1,16 +1,13 @@
-//! task backend selection (the green-thread seam)
+//! what runs the tasks of this process.
 //!
-//! spawn and await funnel through here so the backend choice is made in exactly
-//! one place and the codegen-facing FFI never has to know which one it got.
-//! there are two: os threads, one kernel thread per task, and green, M:N
-//! coroutines on a worker pool.
+//! spawn and await go through here, so the choice is made in one place, and the functions
+//! that compiled programs call don't know it. there are two backends: os threads, one kernel
+//! thread for each task, and green, M:N coroutines on a worker pool.
 //!
-//! green is the default on linux (epoll) and macos/bsds (kqueue), because that
-//! is where the reactor lives and where green threads yield socket waits
-//! without holding a worker. everywhere else the default is os threads:
-//! `netpoll_fallback` has no reactor, so a green task waiting on a socket would
-//! hold its worker for the whole wait. `PITH_GREEN` overrides the choice in
-//! either direction on any platform.
+//! green is the default where `netpoll` has a reactor: on linux (epoll), macos and the bsds
+//! (kqueue). a green task that waits for a socket, a pipe or a timer gives its worker to
+//! other tasks there. on a system without one it would hold the worker for the whole wait,
+//! so the default is os threads. `PITH_GREEN` overrides the choice on any platform.
 
 use super::{green, task};
 use std::sync::OnceLock;
@@ -19,23 +16,13 @@ use std::sync::OnceLock;
 /// cached for the life of the process.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Backend {
-    /// One OS thread per task (`std::thread::spawn`), joined on await. The
-    /// default on every platform but linux, and the opt-out on linux via
-    /// `PITH_GREEN=0`.
+    /// One OS thread per task (`std::thread::spawn`), joined on await.
     OsThread,
-    /// M:N green threads on a worker pool: tasks run as stackful coroutines on
-    /// a fixed set of workers. The default on linux; available elsewhere with
-    /// `PITH_GREEN=1`, but without a reactor to yield socket waits to.
+    /// Tasks run as stackful coroutines on a fixed set of workers.
     Green,
 }
 
-/// The backend used when `PITH_GREEN` says nothing.
-///
-/// Linux (epoll) and macOS/BSDs (kqueue) get green: the reactor in `netpoll`
-/// yields socket/pipe/timer waits, and looking up a host runs on a blocking pool,
-/// so the operations that used to hold a worker for an unbounded time no longer
-/// do. Other platforms compile `netpoll_fallback`, which has no reactor at all,
-/// so green there would turn every socket wait into a stalled worker.
+/// The backend used when `PITH_GREEN` says nothing: green where there is a reactor.
 const fn platform_default() -> Backend {
     if cfg!(any(
         target_os = "linux",
@@ -54,17 +41,9 @@ const fn platform_default() -> Backend {
 /// Map a `PITH_GREEN` value to a backend. `None` is the variable being unset (or
 /// unreadable), which means the caller expressed no preference.
 ///
-/// Unrecognized values fall to the platform default rather than to os threads,
-/// so the only values that move the backend are the ones spelled out here. A
-/// typo like `PITH_GREEN=maybe` then behaves exactly like not setting the
-/// variable, which is easier to reason about than a rule where some unknown
-/// values mean "off" and the absent one means "default".
-///
-/// The off spellings are deliberately generous. `PITH_GREEN=0` is the escape
-/// hatch for anyone the linux default hurts, and someone reaching for it who
-/// writes `no` or `NO` must not silently get green instead: that is the one
-/// misreading with a real cost. Values are trimmed and lowercased for the same
-/// reason.
+/// Any other value behaves like an unset variable. There are many spellings of "off",
+/// because `PITH_GREEN=0` is the way out for a program that green doesn't suit: whoever
+/// writes `no` or ` OFF` instead must not get green without a word.
 fn backend_from_env(value: Option<&str>) -> Backend {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1") | Some("on") | Some("true") | Some("yes") | Some("y") => Backend::Green,

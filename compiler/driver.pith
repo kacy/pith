@@ -5,7 +5,7 @@
 # check_pipeline.pith, pith_main.pith, and ir_driver.pith.
 
 from lexer import lex_all
-from parser import names_in_deferred_bodies, parse_with_file, parser_diagnostics, parser_has_errors, set_defers_bodies
+from parser import parse_with_file, parser_diagnostics, parser_has_errors, set_defers_bodies, take_deferred_names
 from ast import get_node, node_count, node_kind, node_value, set_node_value, unwrap_pub, parse_import_spec
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
@@ -1102,11 +1102,12 @@ pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool, linked: Li
     mut wanted: List[String] := if emit_tests: [TESTING] else: []
     # these modules have imports, and call builtins too
     mut next := 0
-    for module in builtin_modules_named(names_in_deferred_bodies()):
-        if not linked.contains(module):
-            wanted.push(module)
     while next < node_count():
-        for module in builtin_modules_of(next, node_count()):
+        mut called := builtin_modules_of(next, node_count())
+        # a module that was read for its builtins has bodies left for later too
+        for module in builtin_modules_named(take_deferred_names()):
+            called.add(module)
+        for module in called:
             if not linked.contains(module):
                 wanted.push(module)
         next = node_count()

@@ -287,65 +287,51 @@ impl IntRange {
         IntRange { lo, hi }
     }
 
-    /// Fixed result range of an unshadowed runtime builtin call, when known.
+    const fn new(lo: i64, hi: i64) -> Self {
+        Self { lo, hi }
+    }
+
+    /// The range of a runtime call's result, when `CALL_RESULTS` has it.
     pub(crate) fn call_result(fname: &str) -> Option<Self> {
-        if LENGTH_CALLS.contains(&fname) {
-            return Some(Self::NONNEG);
-        }
-        match fname {
-            "bytes_get"
-            | "bytes_get_strict"
-            | "pith_load_u8"
-            | "UInt8"
-            | "pith_wrapping_uint8" => Some(Self {
-                lo: 0,
-                hi: u8::MAX as i64,
-            }),
-            "pith_load_u16"
-            | "UInt16"
-            | "pith_wrapping_uint16"
-            | "bytes_mask_eq16"
-            | "pith_mask_eq16"
-            | "pith_json_mask16"
-            | "bytes_mask_any4_16"
-            | "bytes_mask_lt16" => Some(Self {
-                lo: 0,
-                hi: u16::MAX as i64,
-            }),
-            "pith_int_trailing_zeros" | "pith_int_leading_zeros" => Some(Self { lo: 0, hi: 64 }),
-            "pith_load_u32"
-            | "UInt32"
-            | "pith_wrapping_uint32" => Some(Self {
-                lo: 0,
-                hi: u32::MAX as i64,
-            }),
-            "Int8" | "pith_wrapping_int8" => Some(Self {
-                lo: i8::MIN as i64,
-                hi: i8::MAX as i64,
-            }),
-            "Int16" | "pith_wrapping_int16" => Some(Self {
-                lo: i16::MIN as i64,
-                hi: i16::MAX as i64,
-            }),
-            "Int32" | "pith_wrapping_int32" => Some(Self {
-                lo: i32::MIN as i64,
-                hi: i32::MAX as i64,
-            }),
-            "UInt" | "UInt64" => Some(Self::NONNEG),
-            // `pith_cstring_byte_at` returns -1 on out-of-bounds, 0..=255 in bounds.
-            "pith_cstring_byte_at" => Some(Self { lo: -1, hi: 255 }),
-            "pith_cstring_byte_at_strict" => Some(Self { lo: 0, hi: 255 }),
-            _ => None,
-        }
+        let found = CALL_RESULTS.iter().find(|(_, names)| names.contains(&fname));
+        found.map(|&(range, _)| range)
     }
 }
 
-/// Runtime calls whose result is a length or a count, never below zero.
-/// Every entry must be a real key in `runtime/abi/runtime_functions.txt`.
-pub(crate) const LENGTH_CALLS: &[&str] = &[
-    "pith_cstring_len",
-    "pith_list_len",
-    "bytes_len",
+/// What the results of runtime calls can be, for the calls that can't give every word.
+const CALL_RESULTS: &[(IntRange, &[&str])] = &[
+    (IntRange::NONNEG, &["pith_cstring_len", "pith_list_len", "bytes_len", "UInt", "UInt64"]),
+    (IntRange::new(0, 64), &["pith_int_trailing_zeros", "pith_int_leading_zeros"]),
+    (
+        IntRange::new(0, u8::MAX as i64),
+        &[
+            "bytes_get",
+            "bytes_get_strict",
+            "pith_cstring_byte_at_strict",
+            "pith_load_u8",
+            "UInt8",
+            "pith_wrapping_uint8",
+        ],
+    ),
+    // -1 is for an index that no byte has
+    (IntRange::new(-1, u8::MAX as i64), &["pith_cstring_byte_at"]),
+    (
+        IntRange::new(0, u16::MAX as i64),
+        &[
+            "bytes_mask_eq16",
+            "bytes_mask_any4_16",
+            "bytes_mask_lt16",
+            "pith_mask_eq16",
+            "pith_json_mask16",
+            "pith_load_u16",
+            "UInt16",
+            "pith_wrapping_uint16",
+        ],
+    ),
+    (IntRange::new(0, u32::MAX as i64), &["pith_load_u32", "UInt32", "pith_wrapping_uint32"]),
+    (IntRange::new(i8::MIN as i64, i8::MAX as i64), &["Int8", "pith_wrapping_int8"]),
+    (IntRange::new(i16::MIN as i64, i16::MAX as i64), &["Int16", "pith_wrapping_int16"]),
+    (IntRange::new(i32::MIN as i64, i32::MAX as i64), &["Int32", "pith_wrapping_int32"]),
 ];
 
 fn reg_of(token: &str) -> Option<usize> {
@@ -697,8 +683,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn length_calls_exist_in_the_runtime_table() {
-        for key in LENGTH_CALLS {
+    fn calls_with_a_known_range_are_in_the_runtime_table() {
+        for key in CALL_RESULTS.iter().flat_map(|(_, names)| *names) {
             assert!(pith_backend_shared::runtime_table::runtime_decl(key).is_some(), "{key}");
         }
     }

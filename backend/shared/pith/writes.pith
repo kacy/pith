@@ -163,9 +163,15 @@ fn held_kinds(function: Function) -> Map[String, List[String]]:
         slots := kinds_of_slots(function, holds)
         before := holds.len()
         for instruction in function.body:
-            if let Instruction.Load(result, slot) = instruction:
-                if let kinds = slots.get(slot):
-                    holds.get_or_insert(result, kinds)
+            match instruction:
+                Instruction.Load(result, slot) =>
+                    if let kinds = slots.get(slot):
+                        holds.get_or_insert(result, kinds)
+                # it hands back the result that it was given, or a copy of it
+                Instruction.CallFunction(call) if is_emitted_unshare(call.callee) =>
+                    if let kinds = holds.get(call.arguments[0]):
+                        holds.get_or_insert(call.result, kinds)
+                _ => continue
         has_changed = holds.len() != before
     return holds
 

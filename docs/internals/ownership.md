@@ -219,8 +219,8 @@ Call arguments:
   ending with the call. The store completes that transfer: an owned
   value goes through the variant of the store that keeps the caller's
   count instead of taking a second one, namely
-  `pith_list_push_value_owned`, `pith_list_set_value_owned`,
-  `pith_list_insert_value_owned`, `map_insert_owned_kind` and its
+  `pith_list_push_value_owned`, `pith_list_set_value_owned_strict` and its
+  `_checked` twin, `pith_list_insert_value_owned`, `map_insert_owned_kind` and its
   `_ikey` and `_bkey` twins. The emitter picks the variant from the
   value's ownership alone (`ir_owned_container_store_name` and
   `ir_map_kind_store_name`). Whether there is a count to take is the list's

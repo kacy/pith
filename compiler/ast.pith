@@ -376,6 +376,33 @@ pub fn unwrap_arm_expr(body_idx: Int) -> Int:
         return node.children[0]
     return body_idx
 
+## the end of each branch of an `if`, a `match` or a `select` that is used as a value: the
+## expression that is its value, or a block. it is -1 for a branch that is missing, and there
+## are no ends for any other expression.
+pub fn branch_ends(idx: Int) -> List[Int]:
+    node := get_node(idx)
+    mut ends: List[Int] := []
+    # the condition, or the subject with its pattern, comes before the branches
+    first := match node.kind:
+        "if_expr" | "match_expr" => 1
+        "if_let_expr" => 2
+        "select_expr" => 0
+        _ => return ends
+    for branch in node.children.slice(first, node.children.len()):
+        ends.push(branch_end(branch))
+    if node.kind != "match_expr" and node.kind != "select_expr" and node.children.len() < first + 2:
+        ends.push(-1)
+    return ends
+
+fn branch_end(idx: Int) -> Int:
+    node := get_node(idx)
+    # what an arm matches or waits for, and the condition of an `elif`, come before its end
+    first := match node.kind:
+        "arm" | "elif_branch" | "elif_let_branch" | "select_recv_arm" | "select_send_arm" | "select_timeout_arm" => 1
+        "body" | "select_default_arm" => 0
+        _ => return idx
+    return if node.children.len() > first: branch_end(node.children[node.children.len() - 1]) else: -1
+
 ## collect every leaf expression returned by a tail `match_expr` (recursing into
 ## nested tail matches inside block arms).
 pub fn collect_tail_match_exprs(match_idx: Int, out: List[Int]):

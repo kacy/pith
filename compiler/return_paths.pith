@@ -11,7 +11,7 @@
 # each is reported once. the checker reports what it finds as error E270
 # and the linter as a warning under the same code.
 
-from ast import Node, get_node, unwrap_pub, unwrap_arm_expr, binding_name
+from ast import Node, binding_name, branch_ends, get_node, unwrap_pub
 from checker_tables import definition_of_contains, definition_of_get
 from scope import has_user_module_binding
 
@@ -185,27 +185,10 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool, exit_shadowed: Bool)
         if node.children.len() < 4:
             return false
         return statement_always_exits(node.children[2], count_loop_jumps, exit_shadowed) and statement_always_exits(node.children[3], count_loop_jumps, exit_shadowed)
-    if kind == "if_expr" or kind == "if_let_expr":
-        first_branch := if kind == "if_let_expr": 2 else: 1
-        if node.children.len() <= first_branch + 1:
-            return false
-        mut i := first_branch
-        while i < node.children.len():
-            child := node.children[i]
-            ck := get_node(child).kind
-            mut b := child
-            if ck == "elif_branch":
-                b = get_node(child).children[1]
-            elif ck == "elif_let_branch":
-                b = get_node(child).children[2]
-            if not statement_always_exits(b, count_loop_jumps, exit_shadowed):
-                return false
-            i += 1
-        return true
-    if kind == "match_expr":
-        return arms_always_exit(node.children.slice(1, node.children.len()), count_loop_jumps, exit_shadowed)
-    if kind == "select_expr":
-        return arms_always_exit(node.children, count_loop_jumps, exit_shadowed)
+    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "select_expr":
+        ends := branch_ends(idx)
+        falls_through := ends.filter(fn(end: Int) => end < 0 or not statement_always_exits(end, count_loop_jumps, exit_shadowed))
+        return not ends.is_empty() and falls_through.is_empty()
     if kind == "while_stmt":
         if node.children.len() < 2:
             return false
@@ -227,18 +210,6 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool, exit_shadowed: Bool)
             return false
         return true
     return false
-
-# whether every arm of a match or a select leaves. the body is an arm's last child.
-fn arms_always_exit(arms: List[Int], count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
-    for arm_idx in arms:
-        if let body_idx = get_node(arm_idx).children.last():
-            body := get_node(body_idx)
-            is_empty := body.kind == "body" and body.children.is_empty()
-            if is_empty or not statement_always_exits(unwrap_arm_expr(body_idx), count_loop_jumps, exit_shadowed):
-                return false
-        else:
-            return false
-    return not arms.is_empty()
 
 fn if_always_exits(node: Node, count_loop_jumps: Bool, exit_shadowed: Bool) -> Bool:
     # children: [condition, then, elif..., else?]

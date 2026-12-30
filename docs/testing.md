@@ -50,6 +50,11 @@ If a file has no tests, `pith test` says so and exits with status 0.
 A failed assertion or a crash ends one test, and the rest still run. A test can't leave a
 changed global, an open file or a running task behind for the next one.
 
+The initializers of your globals run once, and every test starts with the values they made.
+If an initializer starts a task or runs a program, the test program starts again for each
+test. The initializers then run again too, and so does anything they print. One that listens
+on a fixed port finds it in use the second time, so pass port 0 and let the system choose.
+
 There's no time limit, so a test that hangs will hang the run.
 
 ## Check a value

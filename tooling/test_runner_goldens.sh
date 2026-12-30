@@ -95,6 +95,11 @@ FIXTURE=tests/testrunner/messages.pith run_case messages --json
 # a file with no tests builds and says so, instead of failing to link
 FIXTURE=tests/testrunner/no_tests.pith run_case no_tests
 
+# tests in a program whose initializers start tasks
+FIXTURE=tests/testrunner/tasks.pith run_case tasks
+FIXTURE=tests/testrunner/tasks.pith run_case tasks_json --json
+FIXTURE=tests/testrunner/tasks.pith run_case tasks_selected --tag slow --filter skipped
+
 if [ "$UPDATE" = "1" ]; then
   exit 0
 fi

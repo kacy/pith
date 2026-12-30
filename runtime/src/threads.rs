@@ -50,3 +50,38 @@ where
     }
     builder.spawn(body)
 }
+
+/// How many threads this process has, with those that a C library started, or 0 when the
+/// system doesn't say. `std.runtime.testing` asks, because a fork has only one of them.
+#[no_mangle]
+pub extern "C" fn pith_thread_count() -> i64 {
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: zero is valid for every field, and the system writes no more than `size` bytes.
+    unsafe {
+        let mut info: libc::proc_taskinfo = std::mem::zeroed();
+        let size = std::mem::size_of_val(&info) as libc::c_int;
+        let place = (&raw mut info).cast();
+        match libc::proc_pidinfo(libc::getpid(), libc::PROC_PIDTASKINFO, 0, place, size) {
+            written if written == size => info.pti_threadnum.into(),
+            _ => 0,
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        std::fs::read_dir("/proc/self/task").map_or(0, |threads| threads.count() as i64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_that_runs_is_counted() {
+        let (stop, wait) = std::sync::mpsc::channel::<()>();
+        let thread = start(None, move || wait.recv().is_err()).unwrap();
+        assert!(pith_thread_count() >= 2);
+        drop(stop);
+        assert!(thread.join().unwrap());
+    }
+}

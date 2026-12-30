@@ -16,12 +16,12 @@ from types import TypeInfo, ti_function, ti_optional, ti_result, ti_tuple, ti_ta
 from type_names import is_builtin_type_name, module_of_type, rename_late_body, written_name
 from parser import is_deferred_body, parse_deferred_body, parser_diagnostics, parser_has_errors
 from scope import create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, wrap_child, discard_arm_values, from_import_alias_of, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, branch_ends, unwrap_arm_expr
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, wrap_child, discard_arm_values, from_import_alias_of, unwrap_pub, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, branch_ends, unwrap_arm_expr
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, declaration_module, struct_declared_module, is_runtime_buffer_type, interface_declaration_node, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string, enum_instance_base_name, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, declaration_module, struct_declared_module, is_runtime_buffer_type, interface_declaration_node, declaration_has_generic_params, is_interface_type, is_interface_value_type, encode_tid_list, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string, enum_instance_base_name, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_instances import enter_request, enter_type_request, note_decoded_type, note_instance_call
 from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_misplaced_array
@@ -31,12 +31,11 @@ from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exh
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type
 from checker_builtins import is_builtin_binding
 from checker_diagnostics import checker_add_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup
-from checker_interfaces import has_interface_declaration
 from checker_methods import has_method_declaration, get_method_declaration_index, method_tid_key, method_declaration_owner
 from return_paths import missing_return_sites, statement_always_diverges
 from checker_state import DeferredCheck, Takes, program, walk
 from checker_names import bare_name_import_sources, current_module_imports_name, from_import_source_module, get_generic_declaration_index, has_generic_declaration, hides_builtin, is_program_generic, module_member_binding, own_binding_index, process_import_aliases, refuse_foreign_generic, refuse_foreign_type, refuse_private_member, refuse_private_type, refuse_type, report_not_imported
-from checker_types import build_instantiated_type_name, check_type_implements_interface, check_type_parameter_bounds, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_module_scope, enter_signature_scope, generic_instance_args_of, generic_instance_base_of, generic_instance_decl_of, get_type_node_name, instantiate_checked_generic_type, instantiate_generic_enum_type, instantiate_generic_struct_type, leave_signature_scope, reject_unhashable_component, request_instance, resolve_assoc_binding, resolve_assoc_type_of_instance, resolve_generic_type, resolve_imported_type_name, resolve_named_type, resolve_type_implementation, resolve_type_name_module_scoped, resolve_type_with_substitution_map, resolve_written_type, trim_type_text, type_implements_drop
+from checker_types import build_instantiated_type_name, check_type_implements_interface, check_type_parameter_bounds, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_module_scope, enter_signature_scope, generic_instance_args_of, generic_instance_base_of, generic_instance_decl_of, get_type_node_name, instantiate_checked_generic_type, instantiate_generic_enum_type, instantiate_generic_struct_type, leave_signature_scope, refuse_interface_name, refuse_interface_value_type, reject_unhashable_component, request_instance, resolve_assoc_binding, resolve_assoc_type_of_instance, resolve_generic_type, resolve_imported_type_name, resolve_named_type, resolve_type_implementation, resolve_type_name_module_scoped, resolve_type_with_substitution_map, resolve_written_type, trim_type_text, type_implements_drop
 from checker_declarations import c_register_all, fn_decl_has_holding, iface_type_arg_names, iface_type_base_name, parameter_default_argument, resolve_impl_target_base, type_node_mentions
 from checker_inference import METHOD_VALUE, argument_expression_index, checked_argument_type, generic_type_name_matches_instance, has_unknown_part, infer_generic_subst_from_type_node, infer_method_type_arguments, infer_subst_from_bounds, is_integer_literal, note_array_arguments, note_integer_literal, note_literal_target, open_binding, reject_unknown_return, reject_untyped_type_argument, untyped_collection_literal, with_known_inner, with_known_parts, wrapped_type
 
@@ -146,30 +145,6 @@ fn check_top_level_declarations(node_idx: Int):
     else:
         check_declaration(node_idx)
 
-# the type node of the first interface in a type annotation that cannot be
-# used as a value type, or -1.
-fn interface_in_type(type_idx: Int) -> Int:
-    tn := get_node(type_idx)
-    if (tn.kind == "type" or tn.kind == "generic_type") and names_an_interface(tn.value) and interface_value_blocker(tn.value).len() > 0:
-        return type_idx
-    for child in tn.children:
-        found := interface_in_type(child)
-        if found >= 0:
-            return found
-    return -1
-
-# whether a type name, resolved the way an annotation resolves it, lands on an
-# interface. the name alone is not enough: an interface is registered as a
-# struct with no fields, and another module may declare a real struct with
-# the same name (std/io's Reader interface and std/binary's Reader struct).
-fn names_an_interface(name: String) -> Bool:
-    if not has_interface_declaration(name):
-        return false
-    mut tid := resolve_type_name_module_scoped(name)
-    if tid < 0:
-        tid = lookup_type_id(resolve_imported_type_name(name))
-    return is_interface_type(tid)
-
 # whether a type id is an interface that can be used as a value type.
 pub fn c_is_interface_value_type(tid: Int) -> Bool:
     return is_interface_value_type(tid)
@@ -265,21 +240,22 @@ fn type_implements_interface_value(type_name: String, iface_name: String) -> Boo
             return true
     return false
 
-fn report_interface_value_type(type_idx: Int):
-    found := interface_in_type(type_idx)
-    if found < 0:
-        return
-    name := node_value(found)
-    report_error_with_fix_at(found, "E316", "interface '" + name + "' cannot be used as a value type: " + interface_value_blocker(name), "take a type parameter bounded by it, as in `fn f[T: " + name + "](x: T)`")
-
-# the parameter, return and field annotations of one declaration.
+# refuse every interface that can't be a value type in the signature or the fields of a
+# declaration, in the methods of an impl and in the payloads of an enum. the types in a body go
+# through resolve_written_type.
 fn check_interface_value_types(node: Node):
     for child in node.children:
-        kind := node_kind(child)
-        if (kind == "param" or kind == "returns" or kind == "field") and node_child_count(child) > 0:
-            report_interface_value_type(node_child(child, 0))
-        elif kind == "fn_decl" and node.kind == "impl_decl":
-            check_interface_value_types(get_node(child))
+        part := get_node(child)
+        if part.kind == "param" or part.kind == "returns" or part.kind == "field":
+            if part.children.len() > 0:
+                refuse_interface_value_type(part.children[0])
+        elif part.kind == "variant":
+            for payload in part.children:
+                refuse_interface_value_type(payload)
+        elif node.kind == "impl_decl":
+            method := get_node(unwrap_pub(child))
+            if method.kind == "fn_decl":
+                check_interface_value_types(method)
 
 # validate interface bounds on concrete generic type annotations appearing in
 # Pass 1 declarations (fn params/returns, struct fields, enum variants) once
@@ -329,7 +305,7 @@ fn check_declaration(node_idx: Int):
         leave_guard_lambda()
         refuse_array(node.children[0], c_get_expr_type(node.children[0]), "a threadlocal")
         return
-    if node.kind == "fn_decl" or node.kind == "impl_decl" or node.kind == "struct_decl":
+    if node.kind == "fn_decl" or node.kind == "impl_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
         check_interface_value_types(node)
     if node.kind == "fn_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
         check_declaration_type_bounds(node)
@@ -3857,7 +3833,7 @@ fn resolve_explicit_type_arg(type_arg_idx: Int) -> Int:
     note_type_argument(type_arg_idx)
     type_arg := get_node(type_arg_idx)
     if type_arg.kind == "ident":
-        if refuse_foreign_type(type_arg_idx, type_arg.value):
+        if refuse_foreign_type(type_arg_idx, type_arg.value) or refuse_interface_name(type_arg_idx, type_arg.value):
             return TID_ERR
         outer_type_node := walk.resolving_type_node
         walk.resolving_type_node = type_arg_idx
@@ -3889,8 +3865,9 @@ fn resolve_explicit_type_arg(type_arg_idx: Int) -> Int:
     if type_arg.kind == "field_access" and type_arg.children.len() > 0:
         recv := get_node(type_arg.children[0])
         if recv.kind == "ident":
-            refuse_private_type(type_arg_idx, recv.value + "." + type_arg.value)
-            return resolve_named_type(recv.value + "." + type_arg.value)
+            name := recv.value + "." + type_arg.value
+            refuse_private_type(type_arg_idx, name)
+            return if refuse_interface_name(type_arg_idx, name): TID_ERR else: resolve_named_type(name)
     if type_arg.kind == "tuple":
         if type_arg.children.len() == 0:
             report_error_at(type_arg_idx, "E210", "type argument must be a type, not an empty tuple")

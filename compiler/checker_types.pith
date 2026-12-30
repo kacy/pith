@@ -9,7 +9,7 @@ from types import ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tu
 from scope import define_binding_at, set_defining_module
 from ast import Node, get_node, node_child, binding_name, strip_generic_params
 from checker_modules import module_generic_target_name, split_qualified_name
-from checker_tables import register_struct_instance, struct_instance_decl_of, register_enum_instance, enum_instance_decl_of, has_declaration_module, declaration_module, has_implementation_key, is_interface_value_type, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker_tables import register_struct_instance, struct_instance_decl_of, register_enum_instance, enum_instance_decl_of, has_declaration_module, declaration_module, has_implementation_key, is_interface_type, interface_value_blocker, is_interface_value_type, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_instances import add_request, enter_new_type, enter_request, instance_refusal
 from checker_guards import register_struct_field_frozen, register_struct_field_weak
 from checker_arrays import make_array_type, refuse_array, refuse_misplaced_array
@@ -27,7 +27,37 @@ from checker_names import bare_name_import_sources, check_declared_type_names, g
 # the type written at `type_idx` in a body.
 pub fn resolve_written_type(type_idx: Int) -> Int:
     check_declared_type_names(type_idx, [])
+    refuse_interface_value_type(type_idx)
     return resolve_type_implementation(type_idx)
+
+# refuse the interfaces in a written type that can't be a value type
+pub fn refuse_interface_value_type(type_idx: Int):
+    tn := get_node(type_idx)
+    if (tn.kind == "type" or tn.kind == "generic_type") and refuse_interface_name(type_idx, tn.value):
+        return
+    for child in tn.children:
+        refuse_interface_value_type(child)
+
+# report E316 at the node, and return true, when the name means an interface that can't be a value
+# type
+pub fn refuse_interface_name(node_idx: Int, name: String) -> Bool:
+    if not names_an_interface(name):
+        return false
+    blocker := interface_value_blocker(name)
+    if blocker == "":
+        return false
+    report_error_with_fix_at(node_idx, "E316", "interface '" + name + "' cannot be used as a value type: " + blocker, "take a type parameter bounded by it, as in `fn f[T: " + name + "](x: T)`")
+    return true
+
+# whether the name means an interface here. another module can have a struct of the same name:
+# Reader is an interface in std.io and a struct in std.binary.
+fn names_an_interface(name: String) -> Bool:
+    if not has_interface_declaration(name):
+        return false
+    mut tid := resolve_type_name_module_scoped(name)
+    if tid < 0:
+        tid = lookup_type_id(resolve_imported_type_name(name))
+    return is_interface_type(tid)
 
 # resolve a type expression node to its type id. an active generic
 # substitution (active_subst_params) applies through resolve_named_type.

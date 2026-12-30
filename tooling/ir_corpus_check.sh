@@ -62,7 +62,11 @@ fi
 # every folder with programs that build and that need no other checkout
 files=()
 while IFS= read -r f; do
-  files+=("$f")
+  # the golden of a program that a build refuses has the error in it
+  golden="${f%/*}/expected/$(basename "$f" .pith).txt"
+  if ! grep -qs ': error\[E' "$golden"; then
+    files+=("$f")
+  fi
 done < <(grep -rl --include='*.pith' '^fn main' \
   tests/cases tests/leaks tests/aborts tests/green tests/live examples bench compiler backend tools | LC_ALL=C sort)
 

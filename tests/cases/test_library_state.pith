@@ -1,0 +1,49 @@
+# the library has the environment and standard input as builtins, and std.os and std.io have
+# them too: both have to see the same changes and the same bytes
+
+import std.bytes as bytes
+import std.c as c
+import std.io as io
+import std.os as os
+
+extern "c":
+    fn pipe(ends: Pointer) -> Int32
+    fn dup2(file: Int32, number: Int32) -> Int32
+    fn close(file: Int32) -> Int32
+    fn write(file: Int32, data: Pointer, count: Int) -> Int
+
+NAME := "PITH_LIBRARY_STATE"
+
+fn works(status: Int32):
+    assert(status.to_int() >= 0)
+
+fn environment():
+    print("before: '{env(NAME)}' {env_opt(NAME) == none}")
+    os.set_env(NAME, "changed")
+    print("changed: {env(NAME)} {env_opt(NAME).unwrap_or("none")} {os.get_env(NAME).unwrap_or("none")}")
+    os.unset_env(NAME)
+    print("after: '{env(NAME)}' {env_opt(NAME) == none}")
+
+fn standard_input():
+    ends := c.buffer(8).ok
+    works(unsafe pipe(ends.pointer()))
+    reader := unsafe ends.pointer().load[Int32](0)
+    writer := unsafe ends.pointer().load[Int32](4)
+    works(unsafe dup2(reader, Int32(0)))
+    works(unsafe close(reader))
+    text := "first\nsecond\nthe rest\nof it"
+    assert_eq(unsafe write(writer, text.pointer(), text.len()), text.len())
+    works(unsafe close(writer))
+    print("input: {input()}")
+    print("prompt: {io.prompt()}")
+    print("the rest: {bytes.to_string_lossy(io.read_stdin_bytes().ok).replace("\n", "|")}")
+    print("the end: '{input()}'")
+
+fn main():
+    # a map is from the library in any program
+    mut lengths: Map[String, Int] := {}
+    for name in ["one", "three"]:
+        lengths[name] = name.trim().len()
+    print("map: {lengths["one"]} {lengths["three"]}")
+    environment()
+    standard_input()

@@ -185,7 +185,7 @@ impl Sources:
             is_setting := code == ".subsections_via_symbols"
             if (is_debug and not is_setting) or code.starts_with(".cfi_") or is_numbered_file(code):
                 continue
-            if code.starts_with(".loc"):
+            if is_location(code):
                 pending = comment_in(code)
                 continue
             if code.starts_with(begins) and code.ends_with(":"):
@@ -211,6 +211,10 @@ fn comment_in(code: String) -> String?:
 
 fn is_digit(byte: Int) -> Bool:
     return byte >= 48 and byte <= 57
+
+## whether this is a `.loc` line, and not a `.local` one.
+fn is_location(code: String) -> Bool:
+    return code.starts_with(".loc") and not code.starts_with(".local")
 
 ## whether this is a `.file 3 "name"` line, which belongs to the debug info.
 fn is_numbered_file(code: String) -> Bool:
@@ -404,6 +408,7 @@ test "trace tables take the place of debug info":
     for name, i in ["leaf", "mid", "main", ""]:
         sources.functions.push(SourceFunction(name: name, file: 1, line: [1, 10, 20, 0][i]))
     start := "\t.file\t\"a.ll\"\nmain:\n.Lfunc_begin0:\n"
+    global := "\t.local\t\"g.count\"\n\t.comm\t\"g.count\",8,8"
     note := "\t.section\t\".note.GNU-stack\",\"\",@progbits\n"
     assembly := [
         "{start}\t.file\t1 \"2\"",
@@ -413,6 +418,7 @@ test "trace tables take the place of debug info":
         "\tmovl\t$1, %edi\n\tcallq\tone\n\tcallq\ttwo",
         "\t.loc\t2 0 0                           # 0:0 @[ 3:0 @[ 2:23 ] ]",
         "\tud2\n\tretq\n.Lfunc_end0:",
+        global,
         "\t.section\t.debug_line,\"\",@progbits\n\t.long\t99",
         note
     ].join("\n")
@@ -421,6 +427,7 @@ test "trace tables take the place of debug info":
         "{start}\tpushq\t%rbp\n\tmovl\t$1, %edi",
         ".Lpith_at0:\n\tcallq\tone\n\tcallq\ttwo",
         ".Lpith_at1:\n\tud2\n\tretq\n.Lfunc_end0:",
+        global,
         note
     ].join("\n")
     assert_eq(text.substring(0, text.index_of("\t.section\t.data.rel.ro")), code)

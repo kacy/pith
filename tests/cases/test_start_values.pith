@@ -1,0 +1,65 @@
+# a start value or a fallback that is an empty literal takes its type from the place it goes to:
+# the function of `reduce`, or what the map holds. a literal `none` used to leave `reduce` with
+# a result of no known type, which nothing released and `if let` refused.
+
+struct Item:
+    pub name: String
+
+fn some(x: Item) -> Item?:
+    return x
+
+fn some_text(x: String) -> String?:
+    return x
+
+fn some_number(x: Int) -> Int?:
+    return x
+
+fn last_long(found: Item?, x: Item) -> Item?:
+    return if x.name.len() > 3: x else: found
+
+fn shown(item: Item?) -> String:
+    if let found = item:
+        return found.name
+    return "none"
+
+fn reduced(xs: List[Item], start: Item?):
+    last := xs.reduce(none, last_long)
+    if let found = last:
+        print("  method: {found.name}")
+    free := reduce(xs, none, fn(a: Item?, x: Item) => some(x))
+    print("  free: {shown(free)}")
+    declared: Item? := xs.reduce(none, last_long)
+    print("  declared: {shown(declared)}")
+    kept := xs.reduce(none, fn(a: Item?, x: Item) => a)
+    print("  kept: {shown(kept)}")
+    branch := xs.reduce(if xs.len() > 5: start else: none, last_long)
+    print("  branch: {shown(branch)}")
+    words := xs.map(fn(x: Item) => x.name).reduce(none, fn(a: String?, x: String) => some_text(x + "!"))
+    print("  text: {words}")
+    size := xs.reduce(none, fn(a: Int?, x: Item) => some_number(a.unwrap_or(0) + x.name.len()))
+    print("  number: {size}")
+    pair := xs.reduce((0, none), fn(a: (Int, Item?), x: Item) => (a.0 + 1, some(x)))
+    print("  pair: {pair.0} {shown(pair.1)}")
+    both := xs.reduce([none], fn(a: List[Item?], x: Item) => [some(x), none])
+    print("  list of none: {both.len()} {shown(both[0])}")
+    items := xs.reduce([], fn(a: List[Item], x: Item) => [x])
+    print("  list: {items.len()}")
+    by_name := xs.reduce({}, fn(a: Map[String, Item], x: Item) => {x.name: x})
+    print("  map: {by_name.len()}")
+
+fn fallbacks(key: String):
+    found: Map[String, Item?] := {"a": Item("in the map")}
+    print("  none: {shown(found.get_default(key, none))} {shown(found.get(key).unwrap_or(none))}")
+    lists: Map[String, List[Item]] := {"a": [Item("listed")]}
+    print("  list: {lists.get_default(key, []).len()} {lists.get(key).unwrap_or([]).len()}")
+    maps: Map[String, Map[String, Item]] := {"a": {"b": Item("inner")}}
+    print("  map: {maps.get_default(key, {}).len()} {maps.get(key).unwrap_or({}).len()}")
+
+fn main():
+    empty: List[Item] := []
+    for xs in [empty, [Item("first"), Item("two")]]:
+        print("{xs.len()} items")
+        reduced(xs, Item("start"))
+    for key in ["a", "z"]:
+        print("key {key}")
+        fallbacks(key)

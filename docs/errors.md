@@ -1207,9 +1207,6 @@ each time, such as `Boom[(T, T)]`, long before it is 100 levels deep:
 error[E267]: the program uses its generics at 50001 combinations of types, with 7386125 characters of type names; the compiler stops there, at 'f13'
 ```
 
-`PITH_CHECK_GENERIC_BODIES=off` and `silent` leave out the report for functions and methods.
-Structs and enums always report.
-
 ### E268: invalid Drop implementation
 
 `impl Drop for T` asks the compiler to call `T`'s `drop` method from the

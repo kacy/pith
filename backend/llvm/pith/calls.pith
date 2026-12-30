@@ -8,7 +8,7 @@ from externs import ExternFunction
 from inline_calls import InlineForm, conversion_limits, inline_form
 from ir import Call, Instruction
 from lowering import Lowering, MOSTLY, return_type, signed, words_text
-from program import IrFunction, symbol_of
+from program import IrFunction
 from runtime_info import KEEPS_LISTS, LIST, RuntimeFunction, element_kind, is_list_store, read_kind
 
 ## how many fields of an object the lines from `start` on store, from the first one
@@ -43,7 +43,7 @@ impl Lowering:
             self.fail_with("call to {name} in {self.function.name} must be an rcall: it returns a pair")
         else:
             text := self.arguments_text(call.arguments)
-            self.set(call.result, self.instruction("call i64 {symbol_of(name)}({text}){self.program.keeps(name)}"))
+            self.set(call.result, self.instruction("call i64 {self.program.symbol_of(name)}({text}){self.program.keeps(name)}"))
 
     # a struct that comes back in parts goes to the address that the first value has
     fn call_extern(result: String, function: ExternFunction, given: List[String]):
@@ -97,7 +97,7 @@ impl Lowering:
         if let function = self.program.functions.get(name):
             returns := return_type(function.retkind)
             text := self.arguments_text(call.arguments)
-            self.set_pair(flag, call.result, returns, self.instruction("call {returns} {symbol_of(name)}({text}){self.program.keeps(name)}"))
+            self.set_pair(flag, call.result, returns, self.instruction("call {returns} {self.program.symbol_of(name)}({text}){self.program.keeps(name)}"))
             return
         values := self.values(call.arguments)
         if let elements = self.covered_elements():

@@ -680,7 +680,7 @@ fn parse_additive_expression() -> Int:
         mut op := ""
         if check("plus"):
             op = "add"
-        elif check("minus"):
+        elif check("minus") and not is_after_block():
             op = "sub"
         if op.len() == 0:
             keep_parsing = false
@@ -755,6 +755,29 @@ fn parse_prefix_operator() -> Int:
 
     return parse_postfix()
 
+# whether what was parsed last ended with a block, as `f := fn(x: Int):` and `select:` do. the
+# next line is a statement then, also when it starts with a `(`, a `[` or a `-` that could go on
+# with an expression. between brackets it can only go on, since no statement starts there.
+fn is_after_block() -> Bool:
+    if _prev_tok_kind() != "dedent":
+        return false
+    # back to the bracket that the block is in, or to the start of the statement
+    mut closed := 0
+    mut at := current_token_position - 1
+    while at >= 0:
+        kind := tok_kind(at)
+        if kind == "rparen" or kind == "rbracket" or kind == "rbrace" or kind == "dedent":
+            closed += 1
+        elif closed > 0:
+            if kind == "lparen" or kind == "lbracket" or kind == "lbrace" or kind == "indent":
+                closed -= 1
+        elif kind == "lparen" or kind == "lbracket" or kind == "lbrace":
+            return false
+        elif kind == "indent" or kind == "newline" and tok_kind(at + 1) != "indent":
+            return true
+        at -= 1
+    return true
+
 fn parse_postfix() -> Int:
     mark := current_token_position
     mut expr := parse_primary()
@@ -775,6 +798,9 @@ fn parse_postfix() -> Int:
             advance_token()
             mut children: List[Int] := [expr]
             expr = add_node_from_mark("try", "", children, mark)
+
+        elif (kind == "lparen" or kind == "lbracket") and is_after_block():
+            has_postfix = false
 
         elif kind == "lparen":
             # call: expr(args)
@@ -2343,8 +2369,10 @@ fn mark_guarded(idx: Int, guard: String):
         rest = value.substring(sp, value.len())
     set_node_value(idx, name + " guard:" + guard + rest)
 
+# the lock that a `guard` declares. a `builtin` callee means the builtin also where the program
+# has a `Mutex` function.
 fn mutex_call_at(line: Int, col: Int) -> Int:
-    mut callee: List[Int] := [add_leaf("ident", "Mutex", line, col)]
+    mut callee: List[Int] := [add_leaf("builtin", "Mutex", line, col)]
     return add_node("call", "", callee, line, col)
 
 # a module guard block declares its mutex and the globals it protects, and

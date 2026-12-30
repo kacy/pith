@@ -7,10 +7,10 @@
 
 from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
 from checker import c_generic_node_tids, c_text_method, c_user_method
-from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type
+from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type, is_constructor_name
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
-from pith_builtins import ASSERTIONS, CHANNEL, TABLE_TRACE, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_map, builtins_of_set, pith_builtins
+from pith_builtins import ASSERTIONS, CHANNEL, TABLE_TRACE, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_map, builtins_of_set, pith_builtins
 from types import TID_STRING, get_type_info, get_type_name, is_error_type, is_integer_type
 
 # the kinds of type with no pith methods of their own
@@ -655,12 +655,12 @@ pub fn struct_literal_tids(idx: Int) -> List[Int]:
                 if not is_error_type(callee_tid) and get_type_info(callee_tid).kind == "function":
                     continue
                 callee = get_node(callee.children[0])
-            if callee.value != "" and (name == callee.value or name.ends_with("." + callee.value) or name.ends_with("__" + callee.value)):
+            if is_constructor_name(node.children[0]) or callee.value != "" and (name == callee.value or name.ends_with("." + callee.value) or name.ends_with("__" + callee.value)):
                 if not out.contains(t):
                     out.push(t)
         elif node.kind == "method_call":
             if called_declaration(idx) < 0 and is_error_type(c_get_expr_type(node.children[0])):
-                if name == node.value or name.ends_with("." + node.value) or name.ends_with("__" + node.value):
+                if is_constructor_name(idx) or name == node.value or name.ends_with("." + node.value) or name.ends_with("__" + node.value):
                     if not out.contains(t):
                         out.push(t)
     return out
@@ -948,8 +948,9 @@ WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode
 ## compute the set of AST declaration node indices (fn_decl / test_decl)
 ## reachable from the entry module (`roots[0]`), module global initializers,
 ## and reached types' field defaults and `impl I for S` / `Drop.drop` methods.
-pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool) -> Map[Int, Bool]:
-    return reachable_from_seeds(roots, build_program_fns(roots), emit_tests, false)
+## `called` are the builtins that something calls which isn't in the source.
+pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool, called: List[String]) -> Map[Int, Bool]:
+    return reachable_from_seeds(roots, build_program_fns(roots), emit_tests, called, false)
 
 ## limit the sharing passes to functions the program can run. every function
 ## outside `std` stays live whether or not anything calls it, so user code is
@@ -959,7 +960,7 @@ pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool) -> Map[Int, Bool]:
 pub fn prune_dead_std(roots: List[Int], fns: ProgramFns):
     if env("PITH_SHARING_FULL") == "1":
         return
-    fns.live = reachable_from_seeds(roots, fns, false, true)
+    fns.live = reachable_from_seeds(roots, fns, false, [], true)
     fns.pruned = true
 
 ## whether the sharing passes judge function `idx`.
@@ -973,7 +974,7 @@ fn is_std_module(root: Int) -> Bool:
     path := get_resolved_module_path(root)
     return path == "std" or path.starts_with("std.")
 
-fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, seed_user_code: Bool) -> Map[Int, Bool]:
+fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String], seed_user_code: Bool) -> Map[Int, Bool]:
     mut iface_decl_methods: Map[Int, Bool] := {}
     mut iface_defaults_by_name: Map[String, List[Int]] := {}
     mut iface_impls_by_type: Map[String, List[Int]] := {}
@@ -1049,11 +1050,9 @@ fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, see
                 if not reachable.contains_key(f_idx):
                     reachable.insert(f_idx, true)
                     worklist.push(f_idx)
-        if emit_tests:
-            # the generated main calls these
-            push_builtins(builtins_of(TESTING), fns, worklist)
-            for f_idx in worklist:
-                reachable.insert(f_idx, true)
+        push_builtins(called, fns, worklist)
+        for f_idx in worklist:
+            reachable.insert(f_idx, true)
 
     # 3. Iterative worklist DFS over call graph (`Drop.drop` methods are seeded
     # automatically through `iface_impls_by_type` whenever their struct/enum is reached).

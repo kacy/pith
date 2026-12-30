@@ -15,7 +15,7 @@ from ir.reach import LIBRARY_START
 from jumps import Span
 from loops import Counted
 from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, parameter_types, return_type
-from program import Program, symbol_of
+from program import Program
 from sizes import Access, new_sizes
 
 ## a loop that can leave early makes checked passes until its counter reaches a
@@ -45,7 +45,7 @@ impl Lowering:
             # some machines leave anything above a narrow argument, so nothing is said of it
             for param, i in callback.params:
                 parameters[i] = "{param.name} %a{i}"
-        head := "{returns} {symbol_of(name)}({parameters.join(", ")}) #0 align 64 !dbg !{self.program.sources.scope(self.number)}"
+        head := "{returns} {self.program.symbol_of(name)}({parameters.join(", ")}) #0 align 64 !dbg !{self.program.sources.scope(self.number)}"
         return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n{self.notes.string()}\n"
 
     ## what `main` does before its own code. the `main` of the library leaves the start of the
@@ -63,7 +63,7 @@ impl Lowering:
                 called.add(call.callee)
         for name in self.program.startup:
             if not called.contains(name) and self.program.functions[name].params.is_empty():
-                self.statement("call i64 {symbol_of(name)}()")
+                self.statement("call i64 {self.program.symbol_of(name)}()")
 
     fn lines(span: Span):
         mut next := span.start

@@ -1,0 +1,54 @@
+# a function of the program that has the name of a builtin lock is the one that the name means,
+# in its own module. `Mutex()` and `WaitGroup()` were still taken for the builtin, and the call
+# went to the function, so the program didn't build. a `guard` block has its builtin lock.
+import own_lock_names_lib as lib
+import own_lock_names_builtin as other
+
+struct Pair:
+    pub a: Int
+    pub b: Int
+
+fn Mutex(x: Int, y: Int) -> Pair:
+    return Pair(x, y)
+
+fn WaitGroup() -> Pair:
+    return Pair(5, 6)
+
+fn Semaphore(x: Int, y: Int) -> Pair:
+    return Pair(x, y)
+
+fn AtomicInt(x: String) -> Pair:
+    return Pair(x.len(), 0)
+
+guard words_mu:
+    mut words: List[String] := []
+
+guard shards_mu[4]:
+    mut shards: List[Int] := [1, 2, 3, 4]
+
+struct Account:
+    pub name: String
+    guard mu:
+        mut total: Int = 10
+
+fn call(Semaphore: fn() -> Int) -> Int:
+    return Semaphore()
+
+fn main():
+    print("own: {Mutex(1, 2).b} {WaitGroup().a} {Semaphore(3, 4).a} {AtomicInt("four").a}")
+    make := WaitGroup
+    print("as a value: {make().b}")
+    print("module: {lib.own()} {lib.Mutex(3, 4).a} {lib.WaitGroup().b} {lib.Semaphore(6).a}")
+    print("builtin elsewhere: {other.used(other.locks())}")
+    account := Account("a")
+    locked account.mu:
+        account.total += 5
+        print("guard of a struct: {account.total}")
+    locked words_mu:
+        words.push("one")
+        print("guard of globals: {words}")
+    locked shards_mu[1]:
+        shards[1] += 40
+        print("sharded guard: {shards[1]}")
+    WaitGroup := fn(x: Int) => Pair(x, x)
+    print("locals: {WaitGroup(9).a} {call(fn() => 7)}")

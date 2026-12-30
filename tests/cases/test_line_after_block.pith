@@ -1,0 +1,98 @@
+# the line after a block starts a statement, also when the block is the end of an expression. a
+# line that began with `(`, `[` or `-` went on with the expression: `(a, b) := two()` after a
+# `select:` was refused, and a line with a negative number changed the value of the `match`
+# before it.
+
+fn two() -> (Int, Int):
+    return (1, 2)
+
+fn from_channel(ch: Channel[Int]) -> Int:
+    select:
+        x := ch.recv() => print("received {x}")
+        default => print("nothing to receive")
+    (a, b) := two()
+    received := select:
+        x := ch.recv() => x.unwrap_or(0)
+        default => 7
+    (c, d) := two()
+    return a + b + c + d + received
+
+fn from_lambda() -> Int:
+    double := fn(x: Int):
+        return x * 2
+    (a, b) := two()
+    add := fn(x: Int):
+        match x:
+            1 => return 100
+            _ => return x + 1
+    # a comment in between
+    (c, d) := two()
+    [a, b].push(3)
+    return double(a) + add(b) + c + d
+
+fn from_match(n: Int) -> Int:
+    chosen := match n:
+        1 => 5
+        _ => 6
+    -1
+    other := match n:
+        1 => 50
+        _ => 60
+    [n].len()
+    (a, b) := two()
+    return chosen + other + a + b
+
+fn from_catch(text: String) -> Int:
+    n := parse_int(text) catch err:
+        return 0
+    (a, b) := two()
+    return n + a + b
+
+# inside brackets, the expression goes on after its own bracket is closed, and on the next line,
+# where no statement can start
+fn in_brackets(n: Int) -> Int:
+    chosen := (match n:
+        1 => 5
+        _ => 6) - 1
+    called := (fn(x: Int):
+        return x * 3)(n)
+    return chosen + called
+
+fn apply(f: fn(Int) -> Int, x: Int) -> Int:
+    return f(x)
+
+fn next_line(n: Int) -> List[Int]:
+    chosen := (match n:
+        1 => 5
+        _ => 6
+    -1)
+    listed := [match n:
+        1 => 50
+        _ => 60
+    -1, 7]
+    picked := (match n:
+        1 => [1, 2]
+        _ => [3, 4]
+    [1])
+    passed := max(match n:
+        1 => 500
+        _ => 600
+    -1, 0)
+    # a block between the brackets has statements again
+    applied := apply(fn(x: Int):
+        inner := match x:
+            1 => 5000
+            _ => 6000
+        -1
+        (a, b) := two()
+        return inner + a + b
+    , n)
+    return [chosen, listed[0], listed[1], picked, passed, applied]
+
+fn main():
+    ch := Channel[Int](1)
+    ch.send(5)
+    print("{from_channel(ch)}")
+    print("{from_lambda()} {from_match(1)} {from_match(2)}")
+    print("{from_catch("4")} {from_catch("x")} {in_brackets(1)}")
+    print("{next_line(1)} {next_line(2)}")

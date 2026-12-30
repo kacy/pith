@@ -9,8 +9,8 @@ from checker import c_ident_is_shadowed_alias
 from checker_type_intern import instance_type_arg_name
 from types import is_error_type
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
-from ir_common import ir_base_decl_name, ir_import_target_name, ir_global_storage_symbol, ir_method_symbol, ir_module_default_alias, ir_root_items
-from ir_state import ir_current_module_path, ir_layout_only_structs, ir_import_renames, ir_local_func_names, ir_local_sym, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_threadlocal_slots, ir_tls_key_in, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_enum_variant_lists, ir_interface_decl_index, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_current_impl_subst_params, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_generic_method_owner_param_counts, GenericInstance, ir_generic_instances, ir_generic_instance_queue, ir_internal_error
+from ir_common import ir_base_decl_name, ir_declared_function_symbol, ir_import_target_name, ir_global_storage_symbol, ir_method_symbol, ir_module_default_alias, ir_root_items
+from ir_state import ir_current_module_path, ir_layout_only_structs, ir_import_renames, ir_local_func_names, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_threadlocal_slots, ir_tls_key_in, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_enum_variant_lists, ir_interface_decl_index, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_current_impl_subst_params, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_generic_method_owner_param_counts, GenericInstance, ir_generic_instances, ir_generic_instance_queue, ir_internal_error
 from ir_types import ir_resolve_plain_type_node, ir_resolve_type_hint, ir_resolve_result_type_kind
 
 # ===========================================================================
@@ -54,7 +54,7 @@ pub fn ir_imported_closure_slot_kind(name: String) -> String:
 # `member` itself.
 fn ir_import_member_name(module_path: String, member: String) -> String:
     if ir_import_declares_function(module_path, member):
-        return ir_import_target_name(module_path, member)
+        return ir_declared_function_symbol(module_path, member)
     global_name := ir_import_global_name(module_path, member)
     return if global_name.len() > 0: global_name else: member
 
@@ -74,7 +74,7 @@ pub fn ir_ident_callee(name: String) -> ResolvedCallee:
     if ir_import_renames.contains_key(name):
         return ResolvedCallee(ir_import_renames[name], true)
     if ir_active_generic_module_path.len() > 0 and ir_import_declares_function(ir_active_generic_module_path, name):
-        return ResolvedCallee(ir_import_target_name(ir_active_generic_module_path, name), true)
+        return ResolvedCallee(ir_declared_function_symbol(ir_active_generic_module_path, name), true)
     if (ir_active_generic_module_path.len() == 0 or ir_active_generic_module_path == ir_current_module_path) and ir_local_func_names.contains_key(name):
         return ResolvedCallee(ir_local_func_names[name], false)
     return ResolvedCallee(name, false)
@@ -104,6 +104,8 @@ pub fn ir_resolve_static_callee(idx: Int) -> ResolvedCallee:
     node := get_node(idx)
     if node.kind == "ident":
         return ir_ident_callee(node.value)
+    if node.kind == "builtin":
+        return ResolvedCallee(node.value, false)
     if node.kind == "index" and node.children.len() > 0:
         base_node := get_node(node.children[0])
         if base_node.kind == "ident" and base_node.value == "Channel":
@@ -265,7 +267,7 @@ pub fn ir_function_symbol(node: Node) -> String:
     name := ir_base_decl_name(node.value)
     if ir_current_module_path.len() == 0 and name != "main" and not ir_has_generic_params(node):
         return "main." + name
-    return ir_local_sym(name)
+    return ir_declared_function_symbol(ir_current_module_path, name)
 
 ## generic parameter names of a declaration, in order.
 pub fn ir_collect_generic_param_names(node: Node) -> List[String]:
@@ -280,8 +282,8 @@ pub fn ir_collect_generic_param_names(node: Node) -> List[String]:
 ## empty.
 pub fn ir_resolve_generic_module_call_name(module_path: String, member_name: String) -> String:
     if module_path.len() > 0:
-        return ir_import_target_name(module_path, member_name)
-    return ir_local_func_names.get_default(member_name, ir_local_sym(member_name))
+        return ir_declared_function_symbol(module_path, member_name)
+    return ir_local_func_names.get_default(member_name, ir_declared_function_symbol(ir_current_module_path, member_name))
 
 ## substitute generic parameters in a written type name.
 pub fn ir_specialize_type_name(name: String, generic_params: List[String], concrete_types: List[String]) -> String:
@@ -377,9 +379,7 @@ pub fn ir_extract_param_types_with_subst(fn_idx: Int, generic_params: List[Strin
 
 ## record a generic free-function declaration under its module-qualified symbol.
 pub fn ir_record_generic_function_decl(item_idx: Int, node: Node, module_path: String):
-    mut full_name := node.value
-    if module_path.len() > 0:
-        full_name = ir_import_target_name(module_path, node.value)
+    full_name := ir_declared_function_symbol(module_path, node.value)
     ir_generic_decl_indices.insert(full_name, item_idx)
     ir_generic_decl_module_paths.insert(full_name, module_path)
 

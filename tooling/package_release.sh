@@ -8,7 +8,7 @@
 #   lib/llvm_driver               the llvm backend, for PITH_BACKEND=llvm
 #   lib/count_checker             the count checker, for PITH_CHECK_COUNTS
 #   lib/libpith_runtime.a         the runtime every program links against
-#   lib/pith_library.*.o          the builtins for sets, maps and channels, for each backend
+#   lib/pith_library.*.o          many of the builtins in std/runtime, for each backend
 #   std/                          the standard library
 #   docs/                         the guides, which `pith doc <topic>` shows
 #

@@ -7,7 +7,7 @@ from externs import ExternFunction
 from ir import Call, Instruction
 from ir.arrays import Storage, array_parameters
 from ir.functions import FunctionText, read_program_text
-from ir.reach import CC_REGISTER_TRACERS, INIT_GLOBALS
+from ir.reach import INIT_GLOBALS, registers_tracers
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, is_inline_call, is_releasing_store
 from text import lines_of
 from traces import Sources
@@ -42,6 +42,8 @@ pub struct Program:
     ## the functions that other programs call, and those that this one calls and the library has
     pub exports: Set[String]
     pub imports: List[IrFunction] = []
+    ## the names of both: functions of the library
+    in_library: Set[String]
     pub globals: Map[String, Int]
     ## the bytes of each global that is an array
     pub arrays: Map[String, GlobalArray]
@@ -65,10 +67,6 @@ pub struct Program:
     keepers: Map[String, String] = {}
     pub forwards: Map[String, Forward] = {}
     pub sources: Sources
-
-## a function's name in llvm.
-pub fn symbol_of(name: String) -> String:
-    return if name == "main": "@main" else: "@\"p.{name}\""
 
 ## whether an instruction that is not a call by name may run any code, or allocates.
 pub fn is_opaque(instruction: Instruction) -> Bool:
@@ -95,6 +93,13 @@ fn passes_all(lines: List[Instruction], params: List[String], call: Call) -> Boo
     return true
 
 impl Program:
+    ## a function's name in llvm. a program can have a module of the library as its own too, so
+    ## the names of the library's functions start with another letter.
+    pub fn symbol_of(name: String) -> String:
+        if name == "main":
+            return "@main"
+        return if self.in_library.contains(name): "@\"l.{name}\"" else: "@\"p.{name}\""
+
     ## whether a call to `name` reaches the runtime, and not a function of the
     ## program's own.
     pub fn is_builtin(name: String) -> Bool:
@@ -231,7 +236,7 @@ fn by_length(names: List[String]) -> List[String]:
 
 fn startup_functions(functions: Map[String, IrFunction]) -> List[String]:
     names := functions.keys()
-    mut startup := by_length(names.filter(fn(name: String) => name.contains(CC_REGISTER_TRACERS)))
+    mut startup := by_length(names.filter(registers_tracers))
     startup.extend(by_length(names.filter(fn(name: String) => name.starts_with("{INIT_GLOBALS}_"))))
     if functions.contains_key(INIT_GLOBALS):
         startup.push(INIT_GLOBALS)
@@ -257,6 +262,7 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         functions: functions,
         order: order,
         exports: declared.exports,
+        in_library: declared.exports.copy(),
         globals: declared.globals,
         arrays: declared.arrays,
         structs: declared.structs,
@@ -274,6 +280,7 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         function := IrFunction(name: name, retkind: kind, params: params, arrays: {}, code: [])
         functions[name] = function
         program.imports.push(function)
+        program.in_library.add(name)
     program.keep_literals(declared.literals)
     for function, number in order:
         if let forward = program.forward_of(function, number):

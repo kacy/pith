@@ -1,0 +1,103 @@
+# a task can take a variant of a generic enum with a collection that is made in the call. the
+# checks took `May.Just([1])` for a call they can't follow and refused it (E248), but not
+# `May[List[Int]].Just([1])`, nor the same enum without a type parameter. of every enum, they
+# took a variant without a payload for a field that somebody holds.
+import generic_enum_handoff_lib as lib
+from generic_enum_handoff_lib import Slot
+
+enum May[T]:
+    Just(T)
+    Nothing
+
+enum Tree[T]:
+    Leaf(T)
+    Two(Tree[T], Tree[T])
+
+enum Words:
+    Some(List[String])
+    Zero
+
+struct Hold:
+    pub xs: List[Int]
+
+struct Cell[T]:
+    pub v: May[T]
+    pub n: Int = 3
+
+fn total(m: May[List[Int]]) -> Int:
+    match m:
+        May.Just(xs) => return xs.reduce(0, fn(a: Int, b: Int) => a + b)
+        May.Nothing => return -1
+
+fn in_cell(c: Cell[List[Int]]) -> Int:
+    return total(c.v) * 10 + c.n
+
+fn keys(m: May[Map[String, Int]]) -> Int:
+    return match m:
+        May.Just(found) => found.len()
+        May.Nothing => -1
+
+fn held(m: May[Hold]) -> Int:
+    return match m:
+        May.Just(h) => h.xs.len()
+        May.Nothing => -1
+
+fn leaves(t: Tree[List[Int]]) -> Int:
+    return match t:
+        Tree.Leaf(xs) => xs.len()
+        Tree.Two(a, b) => leaves(a) + leaves(b)
+
+fn slot(s: Slot[List[String]]) -> String:
+    return match s:
+        Slot.Full(words) => words.join("+")
+        Slot.Free => "free"
+
+fn wrapped[T](value: T) -> May[List[T]]:
+    return May.Just([value])
+
+fn count[T](m: May[List[T]]) -> Int:
+    return match m:
+        May.Just(xs) => xs.len()
+        May.Nothing => -1
+
+fn count_in_task[T](value: T) -> Int:
+    t := spawn count(May.Just([value, value]))
+    return await t
+
+fn words(w: Words) -> Int:
+    return match w:
+        Words.Some(xs) => xs.len()
+        Words.Zero => 0
+
+fn main():
+    direct := spawn total(May.Just([1, 2, 3]))
+    empty := spawn total(May.Just([]))
+    nothing := spawn total(May.Nothing)
+    explicit := spawn total(May[List[Int]].Just([4]))
+    print("enum: {await direct} {await empty} {await nothing} {await explicit}")
+    cell := spawn in_cell(Cell(May.Just([1, 2])))
+    made := spawn in_cell(Cell[List[Int]](May.Just([5]), 7))
+    print("in a struct: {await cell} {await made}")
+    map := spawn keys(May.Just({"a": 1, "b": 2}))
+    hold := spawn held(May.Just(Hold([1, 2, 3, 4])))
+    tree := spawn leaves(Tree.Two(Tree.Leaf([1]), Tree.Two(Tree.Leaf([2, 3]), Tree.Leaf([]))))
+    print("payloads: {await map} {await hold} {await tree}")
+    imported := spawn slot(Slot.Full(["a", "b"]))
+    through := spawn slot(lib.Slot.Full(["c"]))
+    free := spawn slot(lib.Slot.Free)
+    print("imported: {await imported} {await through} {await free}")
+    from_call := spawn count(wrapped("x"))
+    print("generic: {await from_call} {count_in_task(1)} {count_in_task("a")}")
+    some := spawn words(Words.Some(["a"]))
+    zero := spawn words(Words.Zero)
+    print("not generic: {await some} {await zero}")
+    ch := Channel[May[List[Int]]](3)
+    ch.send(May.Just([6, 7]))
+    ch.send(May.Nothing)
+    ch.send(May[List[Int]].Nothing)
+    for i in 0..3:
+        if let got = ch.recv():
+            print("channel: {total(got)}")
+    moved := [8, 9]
+    last := spawn total(May.Just(moved))
+    print("moved: {await last}")

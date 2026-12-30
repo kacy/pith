@@ -1,6 +1,6 @@
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from pith_builtins import LIBRARY, LIBRARY_MODULES, library_builtins
+from pith_builtins import LIBRARY, LIBRARY_MODULES, TESTING, builtins_of, library_builtins
 from ast import reset_arena, get_node, unwrap_pub
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import add_startup_call, begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
@@ -232,15 +232,7 @@ fn parse_args() -> CliArgs:
 
     return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures, has_library, is_library, output)
 
-# whether a program can have the library beside it. one that imports a module of the library
-# itself compiles them all, or it would have two copies of their functions.
-fn fits_library(import_roots: List[Int]) -> Bool:
-    for root in import_roots:
-        if LIBRARY_MODULES.contains(get_resolved_module_path(root)):
-            return false
-    return true
-
-fn parse_and_check(path: String, emit_tests: Bool, has_library: Bool) -> ParsedModule!:
+fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> ParsedModule!:
     source := read_file(path) catch:
         print_err(unreadable_source_message(path))
         exit(1)
@@ -255,7 +247,6 @@ fn parse_and_check(path: String, emit_tests: Bool, has_library: Bool) -> ParsedM
     init_driver(path)
     t_imp0 := time.mono_millis()
     import_roots := resolve_imports(root, path)!
-    linked := if has_library and fits_library(import_roots): LIBRARY_MODULES else: []
     import_roots.extend(resolve_builtin_modules(path, emit_tests, linked)!)
     t_imp1 := time.mono_millis()
     if driver_has_parse_errors():
@@ -312,8 +303,8 @@ fn direct_module_roots(root: Int, roots_by_path: Map[String, Int]) -> List[Int]:
         deps.push(roots_by_path[mod_path])
     return deps
 
-# the modules without those of Set, Map and Channel, if nothing in the program has one. a source
-# that may have one brings them in, and whether it does isn't known before the types are.
+# the modules without those of the library that nothing in the program uses. a source that may
+# have a Set brings in the module for sets, and whether it does isn't known before the types are.
 fn without_unused_builtins(root: Int, import_roots: List[Int], reached: Map[Int, Bool]) -> List[Int]:
     mut kept := import_roots
     for module in LIBRARY_MODULES:
@@ -419,7 +410,7 @@ fn emit_module_ir_lines(root: Int, import_roots: List[Int], module_path: String,
     return emit_ir_lines(root)
 
 fn emit_single_file(path: String, emit_tests: Bool) -> String!:
-    parsed := parse_and_check(path, emit_tests, false)!
+    parsed := parse_and_check(path, emit_tests, [])!
     reset_startup_init_funcs()
     set_test_source_file(if emit_tests: path else: "")
     configure_all_module_roots(parsed.import_roots)
@@ -463,8 +454,7 @@ fn emit_combined_file(args: CliArgs) -> String!:
     emit_tests := args.emit_tests
     show_timings := env("PITH_TIMINGS") == "1"
     t0 := time.mono_millis()
-    parsed := parse_and_check(path, emit_tests, args.has_library)!
-    has_library := args.has_library and fits_library(parsed.import_roots)
+    parsed := parse_and_check(path, emit_tests, if args.has_library: LIBRARY_MODULES else: [])!
     t1 := time.mono_millis()
     set_test_source_file(if emit_tests: path else: "")
     root := parsed.root
@@ -481,12 +471,14 @@ fn emit_combined_file(args: CliArgs) -> String!:
     # startup initializers into ir_startup_init_funcs; the entry module's main
     # calls them in the driver's startup_order.
     reset_startup_init_funcs()
-    if has_library:
+    if args.has_library:
         add_startup_call(LIBRARY, LIBRARY_START)
     begin_combined_strings()
     mut all_roots: List[Int] := [root]
     all_roots.extend(parsed.import_roots)
-    reached := reachable_fn_nodes(all_roots, emit_tests)
+    # the `main` of the tests calls some builtins, and programs call those of the library
+    called := if emit_tests: builtins_of(TESTING) elif args.is_library: library_builtins() else: []
+    reached := reachable_fn_nodes(all_roots, emit_tests, called)
     set_reachable_nodes(reached)
     import_roots := without_unused_builtins(root, parsed.import_roots, reached)
     t2 := time.mono_millis()
@@ -514,7 +506,7 @@ fn emit_combined_file(args: CliArgs) -> String!:
         check_text(combined_lines)!
         validate_combined_ir_contract(combined_lines)
     t4 := time.mono_millis()
-    lines := if args.is_finished: finished(combined_lines, args.has_direct_closures, if has_library: library_functions() else: [])! else: combined_lines
+    lines := if args.is_finished: finished(combined_lines, args.has_direct_closures, if args.has_library: library_functions() else: [])! else: combined_lines
     t5 := time.mono_millis()
     if show_timings:
         print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) validate={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={all_lines.len()}")

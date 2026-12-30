@@ -9,9 +9,9 @@
 # known by its name alone, in every module. an alias of an enum also stands before the
 # name of a variant, in `Shade.Red` and in a pattern, and the enum takes its place there.
 
-from ast import Node, from_import_alias_receiver, get_node, node_kind, parse_import_spec, replace_node, set_node_value, unwrap_pub
-from checker_tables import definition_of_contains, definition_of_get
-from type_names import type_parameter_names
+from ast import Node, from_import_alias_receiver, get_node, node_kind, node_value, parse_import_spec, replace_node, set_node_value, unwrap_pub
+from checker_tables import definition_of_contains, definition_of_get, is_constructor_name
+from type_names import is_builtin_type_name, type_parameter_names
 
 struct Alias:
     # the node of the type it stands for, and what it takes to read it
@@ -79,6 +79,12 @@ fn names_alias(idx: Int, node: Node) -> Bool:
         return false
     return aliases.contains_key(node.value) and definition_of_contains(idx) and node_kind(definition_of_get(idx)) == "type_alias"
 
+# make `idx`, what a call names, the type that the alias `name` stands for. a builtin type is not
+# the function that the program can have under the same name.
+fn name_constructor(idx: Int, name: String):
+    target := target_name(name)
+    replace_node(idx, if is_builtin_type_name(target): "builtin" else: "ident", target, [])
+
 fn expand(idx: Int, outer: Scope):
     node := get_node(idx)
     if node.kind == "type" or node.kind == "generic_type":
@@ -98,6 +104,12 @@ fn expand(idx: Int, outer: Scope):
     elif names_alias(idx, node):
         replace_node(idx, "ident", target_name(node.value), [])
         return
+    elif node.kind == "call" and is_constructor_name(node.children[0]) and aliases.contains_key(node_value(node.children[0])):
+        name_constructor(node.children[0], node_value(node.children[0]))
+    elif node.kind == "method_call" and is_constructor_name(idx) and aliases.contains_key(node.value):
+        # `shapes.Shade(...)` makes a value, as `Shade(...)` does
+        name_constructor(node.children[0], node.value)
+        replace_node(idx, "call", "", node.children)
     scope := outer.inside(node)
     if node.type_args >= 0:
         expand(node.type_args, scope)

@@ -1,0 +1,31 @@
+# a variant of a generic enum shares the collection that it is built with, so a task can't take
+# one that this scope or a global still holds.
+
+enum May[T]:
+    Just(T)
+    Nothing
+
+struct Cell[T]:
+    pub v: May[T]
+
+SHARED := [1, 2]
+
+fn total(m: May[List[Int]]) -> Int:
+    return 1
+
+fn in_cell(c: Cell[List[Int]]) -> Int:
+    return 1
+
+fn main():
+    mut used := [1]
+    a := spawn total(May.Just(used))
+    used.push(2)
+    b := spawn total(May.Just(SHARED))
+    mut inside := [1]
+    c := spawn in_cell(Cell(May.Just(inside)))
+    inside.push(2)
+    mut sent := [1]
+    ch := Channel[May[List[Int]]](1)
+    ch.send(May.Just(sent))
+    sent.push(2)
+    print("{await a} {await b} {await c}")

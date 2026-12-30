@@ -9,6 +9,10 @@ pub ASSERTIONS := "std.runtime.assertions"
 ## ... and the one that runs the tests of a program that is built for them.
 pub TESTING := "std.runtime.testing"
 TEXT := "std.runtime.text"
+NEW_TEXT := "std.runtime.new_text"
+FILES := "std.runtime.files"
+STANDARD := "std.runtime.standard"
+ENVIRONMENT := "std.runtime.environment"
 SYNC := "std.runtime.sync"
 ## the one with what a program does with a Set. `names.len()` is a call of its `set_len`.
 pub SETS := "std.runtime.sets"
@@ -23,7 +27,7 @@ pub CHANNEL := "std.runtime.channel"
 
 ## the modules whose builtins are also in the library: an object that is made with the compiler,
 ## so that a build links them and doesn't compile them. std.runtime.library is its program.
-pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL]
+pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, FILES, STANDARD, ENVIRONMENT]
 pub LIBRARY := "std.runtime.library"
 
 # how the functions start that are methods of a builtin type: `text.trim()` is a call of
@@ -39,24 +43,24 @@ BUILTINS_WITHOUT_MAPS := {
     "random_int": "std.runtime.random",
     "random_seed": "std.runtime.random",
     "random_string": "std.runtime.random",
-    "input": "std.runtime.standard",
-    "env": "std.runtime.environment",
-    "env_opt": "std.runtime.environment",
+    "input": STANDARD,
+    "env": ENVIRONMENT,
+    "env_opt": ENVIRONMENT,
     "exec": "std.runtime.process",
     "exec_output": "std.runtime.process",
     "list_dir": "std.runtime.directory",
-    "file_exists": "std.runtime.files",
-    "dir_exists": "std.runtime.files",
-    "mkdir": "std.runtime.files",
-    "remove_file": "std.runtime.files",
-    "rename_file": "std.runtime.files",
-    "read_file": "std.runtime.files",
-    "read_file_bytes": "std.runtime.files",
-    "read_file_bytes_range": "std.runtime.files",
-    "write_file": "std.runtime.files",
-    "write_file_bytes": "std.runtime.files",
-    "append_file": "std.runtime.files",
-    "append_file_bytes": "std.runtime.files",
+    "file_exists": FILES,
+    "dir_exists": FILES,
+    "mkdir": FILES,
+    "remove_file": FILES,
+    "rename_file": FILES,
+    "read_file": FILES,
+    "read_file_bytes": FILES,
+    "read_file_bytes_range": FILES,
+    "write_file": FILES,
+    "write_file_bytes": FILES,
+    "append_file": FILES,
+    "append_file_bytes": FILES,
     "tcp_connect": "std.runtime.socket",
     "tcp_listen": "std.runtime.socket",
     "tcp_accept": "std.runtime.socket",
@@ -91,18 +95,18 @@ BUILTINS_WITHOUT_MAPS := {
     "assert_bytes": ASSERTIONS,
     "assert_sides": ASSERTIONS,
     "assert_failed": ASSERTIONS,
-    "format_pad": TEXT,
+    "format_pad": NEW_TEXT,
     "string_index_of": TEXT,
     "string_contains": TEXT,
     "string_index_of_any": TEXT,
     "string_starts_with": TEXT,
     "string_ends_with": TEXT,
-    "string_to_upper": TEXT,
-    "string_to_lower": TEXT,
+    "string_to_upper": NEW_TEXT,
+    "string_to_lower": NEW_TEXT,
     "string_trim": TEXT,
-    "string_repeat": TEXT,
-    "string_pad_left": TEXT,
-    "string_pad_right": TEXT,
+    "string_repeat": NEW_TEXT,
+    "string_pad_left": NEW_TEXT,
+    "string_pad_right": NEW_TEXT,
     "string_get": TEXT,
     "string_chars": TEXT,
     "string_strip_prefix": TEXT,
@@ -223,7 +227,7 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
         if node.kind == "set":
             modules.add(SETS)
         elif node.kind == "interp_spec":
-            modules.add(TEXT)
+            modules.add(NEW_TEXT)
         elif node.kind == "select_expr":
             modules.add(CHANNEL)
         elif is_untyped_braces(node):
@@ -241,6 +245,10 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
 ## the names of a module's builtins.
 pub fn builtins_of(module_path: String) -> List[String]:
     return PITH_BUILTINS.keys().filter(fn(name: String) => PITH_BUILTINS[name] == module_path)
+
+## whether a builtin makes a new text from others. a call of it drops nothing.
+pub fn makes_text(name: String) -> Bool:
+    return PITH_BUILTINS.get(name).unwrap_or("") == NEW_TEXT
 
 ## the names of the builtins in the library.
 pub fn library_builtins() -> List[String]:

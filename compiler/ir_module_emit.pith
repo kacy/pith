@@ -279,11 +279,7 @@ fn ir_emit_generic_instance(symbol: String):
         # bind prepass, the zero-stores, the release of a previous value on
         # rebind and the exit cleanup, with the same escape rules (a
         # returned local's count leaves with the value, a container store
-        # takes its own, a capture is untracked). a specialization used to
-        # decide its own tracked set with a syntactic walk over the body,
-        # tracking only the locals it could prove confined and publishing
-        # every other one untracked; that walk is gone with the blindness
-        # it worked around.
+        # takes its own, a capture is untracked).
         spec_undo := ir_alpha_rename_fn(decl_idx)
         ir_emit_rc_prologue(body_idx)
         ir_finish_func_emission(body_idx)
@@ -373,14 +369,6 @@ fn ir_emit_default_return():
     ir_emit_count_marks()
     ir_emit("endfunc")
 
-# a value-returning function whose body ends in a bare match has no explicit
-# return, so the match is the implicit return value. (Such functions return 0
-# today, so handling this can only fix behavior.) Returns the tail match node
-# index, or -1.
-# find a tail-position match: unwrap block/body wrappers to the last statement,
-# and report it if it is a match in a value-returning function. Such a function
-# returns 0 today (no implicit-return support), so honoring the tail match can
-# only fix behavior.
 fn ir_finish_func_emission(body_idx: Int):
     if body_idx >= 0:
         # mark the tail match (if any) so it returns its value instead of
@@ -637,12 +625,7 @@ fn ir_emit_root_module(root_idx: Int, root: Node):
     ir_emit_generic_struct_instance_walks(true)
     # every tuple family last of all: a signature is only registered as the
     # body that builds the tuple is emitted, and that includes specializations
-    # and lambda bodies. these used to run before those two, so a tuple whose
-    # shape appeared first inside a generic body or a lambda got no destructor
-    # and the program failed to compile, and whether it did depended on
-    # whether unrelated code elsewhere happened to register the same shape
-    # first. the cascade helpers and the optional-over-tuple walks were always
-    # here for this reason; the plain walks belong with them.
+    # and lambda bodies.
     ir_emit_tuple_walks(false)
     ir_emit_tuple_walks(true)
     ir_emit_tuple_cascade_helpers()

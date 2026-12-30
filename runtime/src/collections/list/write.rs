@@ -2,9 +2,8 @@
 
 use super::read::strict_index_bad_handle;
 use super::{
-    displaced_element, element_tag_from_code, list_magic_ok, release_element, release_strings,
-    release_taken_elements, retain_element, take_elements_for_release, with_list_mut,
-    with_list_ref, ListImpl, ListTypeTag, PithList,
+    element_tag_from_code, list_magic_ok, release_buffer, release_element, release_elements,
+    retain_element, with_list_mut, with_list_ref, ListImpl, ListTypeTag, PithList,
 };
 
 /// What a list does with a value it is about to hold: take a count of it, and mark it
@@ -113,9 +112,8 @@ pub unsafe extern "C" fn pith_list_push_value(list: PithList, value: i64) {
 /// which is what leaves a directly stored temporary with exactly one owner.
 ///
 /// An untagged list holds no counts at all, so there is nothing for it to
-/// take: the caller's count stays outstanding, exactly as it did before.
-/// That is a leak rather than an element the list cannot keep alive, which
-/// is why the ownership decision lives here and not in the emitter.
+/// take, and the caller's count stays outstanding: a leak rather than an
+/// element that the list can't keep alive.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_push_value_owned(list: PithList, value: i64) {
     // SAFETY: Preconditions forwarded from caller.
@@ -142,7 +140,7 @@ unsafe fn set(
 ) {
     let commit = |list: &mut ListImpl| {
         crate::perf_stats!(PERF_LIST_SETS += 1);
-        let displaced = displaced_element(list, index as usize).map(|raw| (list.type_tag, raw));
+        let displaced = list.get_value(index as usize).map(|raw| (list.type_tag, raw));
         list.set_value(index as usize, value);
         displaced
     };
@@ -285,28 +283,29 @@ pub(super) const CLEARED_BUF_MAX_CAP: usize = 512;
 /// Clear all elements from list (by-value variant)
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_clear_value(list: PithList) {
-    // Detach storage while holding `&mut`, then release elements after the
-    // borrow ends so re-entrant `Drop` methods or `isolate_call` aborts can
-    // never observe freed handles or alias `&mut ListImpl`.
-    // SAFETY: `with_list_mut` validates `list` before detaching its storage.
-    let taken = unsafe {
-        with_list_mut(list, |impl_ref| {
-            if impl_ref.type_tag == ListTypeTag::String
-                && impl_ref.values.cap <= CLEARED_BUF_MAX_CAP
-            {
-                // releasing a string runs no pith code, so the list keeps its buffer
-                let held = impl_ref.values.len();
-                impl_ref.values.clear();
-                // SAFETY: the buffer still has the strings the list let go of.
-                release_strings(std::slice::from_raw_parts(impl_ref.values.ptr, held));
-                return None;
-            }
-            Some(take_elements_for_release(impl_ref))
-        })
+    let detach = |list: &mut ListImpl| {
+        let tag = list.type_tag;
+        let keeps_buffer = match tag {
+            ListTypeTag::Primitive => true,
+            ListTypeTag::String => list.values.cap <= CLEARED_BUF_MAX_CAP,
+            _ => false,
+        };
+        if !keeps_buffer {
+            return Some((tag, list.values.take()));
+        }
+        let held = list.values.len();
+        list.values.clear();
+        // SAFETY: The buffer still has the elements the list let go of. Releasing a string
+        // runs no pith code, so nothing sees the list in the meantime.
+        unsafe { release_elements(tag, std::slice::from_raw_parts(list.values.ptr, held)) };
+        None
     };
-    if let Some((tag, elems)) = taken.flatten() {
-        // SAFETY: Detached handles were owned by `list` under `tag`.
-        unsafe { release_taken_elements(tag, elems) };
+    // To release any other element can run a `drop`, which can lead back to the list, so
+    // that happens once the borrow has ended.
+    // SAFETY: `with_list_mut` validates `list` before detaching its storage.
+    if let Some((tag, values)) = unsafe { with_list_mut(list, detach) }.flatten() {
+        // SAFETY: The list owned a count of each.
+        unsafe { release_buffer(tag, values) };
     }
 }
 

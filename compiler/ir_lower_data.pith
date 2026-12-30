@@ -17,10 +17,11 @@ from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx,
 from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_of, ir_join_arg_regs, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_emit_ok_result_tuple
 from ir_count_marks import ir_emit_holds_mark
-from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
+from ir_metadata import ir_map_call, ir_set_call
+from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_new_name
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
 from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store, ir_new_array
-from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional, ir_store_carries_kind
+from ir_type_infer import ir_bytes_keyed_target, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_store_of, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
 from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_release_fresh_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand, ir_attach_result_box_dtor_for_tid, ir_builds_its_own_box
 from ir_display_emit import ir_emit_stringify_value, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
@@ -55,8 +56,7 @@ pub fn ir_emit_weak_payload_with(val_idx: Int, hooks: IrEmitHooks) -> Int:
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", val_r)
     # so does a fresh struct (`h.w = Child(n: 1)`): nothing holds its strong
     # count, so it is dropped here and the field reads back none, as for any
-    # target whose last strong reference is gone. kept, the count leaked the
-    # struct and the field read it back alive.
+    # target whose last strong reference is gone.
     elif value_kind == "struct" and not ir_expr_is_borrowed(val_idx):
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", val_r)
     return payload_r
@@ -126,7 +126,7 @@ fn ir_emit_optional_for_target(val_idx: Int, vn: Node, target_inner: String, hoo
         if ir_value_is_already_the_optional(val_idx, get_type_info(actual_tid), target_inner):
             # owned at this position: take a count when it arrives borrowed so
             # the holder can release it. a freshly wrapped optional below is
-            # already owned, and the struct-construction site no longer retains
+            # already owned, and the struct-construction site doesn't retain
             # tuple-typed fields, so this is the single owning retain.
             if ir_expr_is_borrowed(val_idx):
                 ir_rc_retain_reg(value_r, "tuple")
@@ -140,8 +140,7 @@ pub fn ir_emit_value_for_target_inner_with(val_idx: Int, target_type: String, ta
         return ir_emit_optional_for_target(val_idx, vn, target_inner, hooks)
     # an empty literal the checker typed builds from that type, which knows
     # the element and value types; the target name below is only the
-    # container kind. a `{}` field of a Map[String, String] built from the
-    # name alone was a map that owned none of the strings stored into it.
+    # container kind, and a map built from it owns none of its strings.
     if ir_empty_literal_is_typed(val_idx, vn):
         return hooks.emit_expr(val_idx)
     empty_init_call := ir_empty_collection_init_call_name(vn.kind, vn.children.len(), ir_bytes_keyed_target(val_idx, target_type))
@@ -546,11 +545,6 @@ pub fn ir_emit_owned_field_default(sname: String, tid: Int, field_name: String, 
         return r
     return ir_emit_inline_default(sname, tid, field_name, default_idx, hooks)
 
-# emit a struct built with named fields (`Point(x: 3, y: 4)`). fields can be
-# given in any order and any defaulted field may be omitted, so we walk the
-# struct's declaration order and pull each field's value by name, falling back
-# to its default. the checker has already validated names and required fields.
-# `tid` is the construction's checked type id (or -1), used to resolve the field
 fn ir_try_claim_return_move(value_idx: Int, field_kind: String) -> Bool:
     if field_kind.len() == 0 or field_kind == "tuple" or ir_return_move_candidates.len() == 0:
         return false
@@ -731,23 +725,13 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
             if ir_expr_is_borrowed(arg_idx) and not c_argument_widens(arg_idx):
                 if not ir_try_claim_return_move(arg_idx, payload_kind):
                     ir_rc_retain_reg(arg_r, payload_kind)
-            # it is in flight while the rest of the payload is built:
-            # `Pair.Of(name(), parse_int(body)!)` leaked the name when the parse failed
+            # it is in flight while the rest of the payload is built, which can
+            # leave the function: `Pair.Of(name(), parse_int(body)!)`
             ir_inflight_push(arg_r, payload_kind)
             inflight = inflight + 1
         payload.push(arg_r)
     ir_inflight_pop_n(inflight)
     return ir_emit_variant_of(enum_name, variant_key, payload, c_get_expr_type(idx))
-
-# a literal of one to eight elements is a single `pith_list_of` call: the
-# runtime allocates the storage once at its final size instead of growing it
-# under a push per element. the call takes over the count on each element of
-# a counted kind, so a borrowed element is retained first and a fresh one is
-# left alone. the elements are built before the list exists, so each one is
-# in flight until the call: `[a()!, b()!]` must not strand a's value when b
-# fails. the retain is taken when the element is read and not at the call,
-# because a later element may be a call that drops the owner's count.
-IR_LIST_OF_MAX := 8
 
 # store_name is the plain store for the literal's key flavor (map_insert,
 # map_insert_ikey, map_insert_bkey); the value's kind and ownership may
@@ -776,26 +760,14 @@ fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tar
     # list literal), so the owned store transfers it whatever the child was
     if entry_kind == "tuple":
         entry_owned = true
-    kind_store := ir_map_kind_store_name(store_name, entry_owned)
-    if ir_store_carries_kind(kind_store, entry_kind):
+    store := ir_store_of(store_name, entry_kind, entry_owned)
+    if store.takes_kind:
         tag_r := ir_emit_element_tag_const(entry_kind)
-        ir_emit_call4(ir_reg(), kind_store, "void", map_r, k_r, v_r, tag_r)
-        ir_release_owned_index_key(entry.children[0], k_r)
-        ir_unpin_operand(k_r, k_pin)
-        return
-    # both halves of a literal entry follow the rules `m[k] = v` already
-    # follows. the runtime copies the key bytes into the map's own storage, so
-    # a freshly built key dies at the store; and a value the store would take
-    # its own count for goes through the transferring variant, or the entry
-    # ends up with two counts and one release. neither was wired here, so a
-    # literal whose key or value was built on the spot stranded them both,
-    # while the same map filled by index assignment was flat.
-    mut plain_store := store_name
-    if entry_owned and ir_container_store_takes_count(entry_kind):
-        owned_store := ir_owned_container_store_name(store_name)
-        if owned_store.len() > 0:
-            plain_store = owned_store
-    ir_emit_call3(ir_reg(), plain_store, "void", map_r, k_r, v_r)
+        ir_emit_call4(ir_reg(), store.call, "void", map_r, k_r, v_r, tag_r)
+    else:
+        ir_emit_call3(ir_reg(), store_name, "void", map_r, k_r, v_r)
+    # the map copies the key's bytes into its own storage, so a key that was built on the spot
+    # dies here
     ir_release_owned_index_key(entry.children[0], k_r)
     ir_unpin_operand(k_r, k_pin)
 
@@ -808,12 +780,7 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # cstring pointer was expected. the checked type already knows the key
     # kind, so let it decide, the same way ir_emit_set_literal does. the
     # probe stays as the fallback for a literal the checker left untyped.
-    mut has_int_keys := ir_map_uses_int_keys(node)
-    if ir_checked_type(idx) == "map_int":
-        has_int_keys = true
-    # a bytes-keyed literal has no syntactic tell at all: only the checked
-    # type says so, and it picks the constructor and the store together
-    has_bytes_keys := ir_bytes_keyed_type(idx, "map") == "map_bytes"
+    has_int_keys := ir_map_uses_int_keys(node) or ir_checked_type(idx) == "map_int"
     mut val_target := ""
     mut val_inner := ""
     tid := c_get_expr_type(idx)
@@ -826,7 +793,7 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         ir_emit_call0(map_r, "map_new_int", "map_int")
     else:
         ir_emit_call0(map_r, "map_new", "map")
-    store_name := if has_int_keys: "map_insert_ikey" elif has_bytes_keys: "map_insert_bkey" else: "map_insert"
+    store_name := ir_map_call("map_insert", if has_int_keys: "map_int" else: ir_bytes_keyed_type(idx, "map"))
     ir_inflight_push(map_r, "struct")
     for child in node.children:
         ir_emit_map_entry_insert(map_r, store_name, get_node(child), val_target, val_inner, hooks)
@@ -846,16 +813,25 @@ pub fn ir_emit_set_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     ir_inflight_push(set_r, "struct")
     for child in node.children:
         elem_r := hooks.emit_expr(child)
-        ir_emit_call2(ir_reg(), ir_set_add_name(literal_type), "void", set_r, elem_r)
+        ir_emit_call2(ir_reg(), ir_set_call("set_add", literal_type), "void", set_r, elem_r)
         # a set copies the element bytes into its own storage rather than
         # keeping the caller's value, so a freshly built element dies right
-        # here. `s.add("s-" + tag)` gets that release from the general call
-        # path; the literal had no such path and stranded one element per
-        # entry, which is why the same set built by adding was flat.
+        # here
         ir_release_owned_operand(child, elem_r, ir_infer_type(child))
     ir_inflight_drop(set_r)
     return set_r
 
+# the most elements that one `pith_list_of` call takes
+IR_LIST_OF_MAX := 8
+
+# a literal of up to IR_LIST_OF_MAX elements is a single `pith_list_of` call: the
+# runtime allocates the storage once at its final size instead of growing it
+# under a push per element. the call takes over the count on each element of
+# a counted kind, so a borrowed element is retained first and a fresh one is
+# left alone. the elements are built before the list exists, so each one is
+# in flight until the call: `[a()!, b()!]` must not strand a's value when b
+# fails. the retain is taken when the element is read and not at the call,
+# because a later element may be a call that drops the owner's count.
 fn ir_emit_small_list_literal(node: Node, elem_kind: String, elem_target: String, elem_inner: String, hooks: IrEmitHooks) -> Int:
     tag := ir_element_tag_code(elem_kind)
     mut arg_regs: List[Int] := []
@@ -914,13 +890,13 @@ pub fn ir_emit_list_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # free-time cascade balances it. a borrow keeps its owner's count (released
     # at that owner's scope), so only release non-borrowed elements. untagged
     # (primitive) lists don't retain, so nothing to drop.
-    retaining := ctor != "__list_new"
-    # the list is in flight while its elements are built: `[a()!, b()!]`
-    # leaked the list holding a's value when b failed
+    retaining := ctor != "pith_list_new_default"
+    # the list is in flight while its elements are built, which can leave the
+    # function: `[a()!, b()!]`
     ir_inflight_push(list_r, "list")
     for child in node.children:
         elem_r := ir_emit_holder_value_with(child, elem_target, elem_inner, hooks)
-        ir_emit_call2(ir_reg(), "__list_push", "void", list_r, elem_r)
+        ir_emit_call2(ir_reg(), "pith_list_push_value", "void", list_r, elem_r)
         # an optional element's register is the wrapper ir_emit_value_for_target_with
         # built (or retained, for a passed-through optional), owned by this
         # literal whatever the child expression was, so it is always dropped
@@ -967,7 +943,7 @@ pub fn ir_emit_tuple_literal(node: Node, hooks: IrEmitHooks) -> Int:
     r := ir_reg()
     nf := ir_reg()
     ir_emit("iconst {nf} {elem_regs.len()}")
-    ir_emit_call1(r, "__struct_alloc", "struct:tuple", nf)
+    ir_emit_call1(r, "pith_struct_alloc", "struct:tuple", nf)
     ir_emit_tuple_literal_stores(r, elem_regs, elem_nodes)
     ir_unpin_args(elem_regs, elem_pins)
     ir_emit_attach_tuple_dtor(r, elem_nodes)
@@ -1159,7 +1135,7 @@ fn ir_emit_interface_over(inner_r: Int, inner_kind: String, concrete: String, if
     count_r := ir_reg()
     ir_emit("iconst {count_r} {methods.len() + 2}")
     r := ir_reg()
-    ir_emit_call1(r, "__struct_alloc", "struct:tuple", count_r)
+    ir_emit_call1(r, "pith_struct_alloc", "struct:tuple", count_r)
     id_r := ir_reg()
     ir_emit("iconst {id_r} {ir_interface_type_id(concrete)}")
     ir_emit("sstore {r} 0 {id_r}")

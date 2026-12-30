@@ -1,8 +1,7 @@
 //! List reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
 use super::{
-    release_taken_elements, take_elements_for_release, with_list_mut_handle, with_list_ref_handle,
-    ListImpl, ListTypeTag, PithList,
+    release_buffer, with_list_mut_handle, with_list_ref_handle, ListImpl, ListTypeTag, PithList,
 };
 use crate::child_kind;
 use crate::cycle::{cycle_gc_enabled, cycle_suspect, graveyard_defer, CYCLE_KIND_LIST};
@@ -64,20 +63,11 @@ pub(crate) unsafe fn pith_list_release(list: PithList) {
     // longjmp cannot leak the shell).
     // SAFETY: Last strong count observed with acquire; no `&ListImpl` borrow is
     // live so exclusive `&mut ListImpl` access cannot alias.
-    let (tag, elems, prim_buf) = unsafe {
+    let (tag, values) = unsafe {
         let impl_mut = &mut *(list.ptr as *mut ListImpl);
-        let (tag, elems) = take_elements_for_release(impl_mut);
-        let prim_buf = if matches!(tag, ListTypeTag::Primitive) && impl_mut.values.cap > 0 {
-            Some(impl_mut.values.take())
-        } else {
-            None
-        };
         impl_mut.magic = 0;
-        (tag, elems, prim_buf)
+        (impl_mut.type_tag, impl_mut.values.take())
     };
-    if let Some(buf) = prim_buf {
-        crate::runtime_core::pool::list_buf_pool_return(buf);
-    }
     crate::perf_count(&crate::PERF_LIST_FREES, 1);
     if buffered {
         graveyard_defer(list.ptr as usize, CYCLE_KIND_LIST);
@@ -85,8 +75,8 @@ pub(crate) unsafe fn pith_list_release(list: PithList) {
         // SAFETY: Last owner, magic scrubbed, not deferred to graveyard.
         unsafe { drop_list_shell(list.ptr as *mut ListImpl) };
     }
-    // SAFETY: Detached handles were owned by this list under `tag`.
-    unsafe { release_taken_elements(tag, elems) };
+    // SAFETY: This list owned a count of each.
+    unsafe { release_buffer(tag, values) };
 }
 
 /// Drop a list's buffered mark (overflow, or a collector drain). Magic-
@@ -157,15 +147,15 @@ pub(crate) unsafe fn cycle_list_children(handle: i64, f: &mut dyn FnMut(i64, u8)
     unsafe { with_list_ref_handle(handle, |impl_ref| visit_list_children(impl_ref, f)) };
 }
 
-/// The destruction body of a garbage list: detach and clear storage while
-/// holding `&mut`, then release every element after the borrow ends so cyclic
+/// The destruction body of a garbage list: detach the storage while holding
+/// `&mut`, then release every element after the borrow ends so cyclic
 /// back-edges cannot alias `&mut ListImpl`.
 pub(crate) unsafe fn cycle_list_release_elements(handle: i64) {
+    let detach = |list: &mut ListImpl| (list.type_tag, list.values.take());
     // SAFETY: Collector holds the world stopped; `with_list_mut_handle` validates `handle`.
-    let taken = unsafe { with_list_mut_handle(handle, take_elements_for_release) };
-    if let Some((tag, elems)) = taken {
-        // SAFETY: Detached handles were owned by `handle` under `tag`.
-        unsafe { release_taken_elements(tag, elems) };
+    if let Some((tag, values)) = unsafe { with_list_mut_handle(handle, detach) } {
+        // SAFETY: The list owned a count of each.
+        unsafe { release_buffer(tag, values) };
     }
 }
 

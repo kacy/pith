@@ -459,7 +459,10 @@ error[E222]: cannot infer type parameter T from an empty collection literal; ann
 The compiler couldn't determine the element type of a collection literal,
 or the elements disagree. A `none` element is folded in rather than compared
 (`[none, 1]` is a `List[Int?]`), but a set element and a map key are hashed
-and compared, so neither accepts `none`.
+and compared, so neither accepts `none`. Where the type of the list or the map
+is declared, each element is held to the declared element type: with
+`x: Int?`, `[x, 5]` is accepted as a `List[Int?]` and refused where no type is
+declared.
 
 ```
 error[E223]: set element cannot be none
@@ -500,6 +503,26 @@ types when the whole is used as an expression. A `none` beside a value is not
 a mismatch: the branches settle on the value's optional, so
 `match v: none => none; x => x` is a `T?`, and a value beside its own optional
 settles on the optional the same way.
+
+Where a type is declared for the whole expression, each branch means what it
+would mean if it stood there alone. In a function that returns an `(Int?)?`,
+`return if c: x else: none` with `x: Int?` returns `x` as `return x` does, and
+the outer `none` as `return none` does. A branch that is refused alone is
+refused beside other branches too: `return k` with `k: Int` does not compile in
+this function, so `return if c: k else: none` does not compile either.
+
+```
+error[E225]: branch type mismatch: expected Int??, got Int
+  14 |     return if c: k else: none
+                        ^
+```
+
+To store "present, but empty" in an `(Int?)?` or a `(String?)?`, name the inner
+value: with `cleared: String? := none`, `Patch(nick: if clear: cleared else: none)`
+holds an empty nickname when `clear` is true and no nickname otherwise.
+
+With no declared type, as in `z := if c: x else: none`, the branches settle on
+one type among themselves, and `z` is an `Int?`.
 
 The arms of a `match` or `select` that is a statement of its own can have
 different types, because nothing uses their values.

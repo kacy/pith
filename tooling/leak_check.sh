@@ -242,6 +242,8 @@ cases=(
   tests/leaks/leak_arena_truncate
   tests/leaks/leak_task_threadlocal
   tests/leaks/leak_stack_result_box
+  tests/leaks/leak_wrapped_result_local
+  tests/leaks/leak_none_only_branches
   tests/leaks/leak_json_decode_struct
   tests/leaks/leak_json_fill_struct
   tests/leaks/leak_json_fill_nested
@@ -255,6 +257,7 @@ cases=(
   tests/leaks/leak_module_global_store
   tests/leaks/leak_shadowed_names
   tests/leaks/leak_result_box_reads
+  tests/leaks/leak_generic_nested_results
   tests/leaks/leak_temporary_container_reads
   tests/leaks/leak_interpolated_collection
   tests/leaks/leak_interp_early_exit

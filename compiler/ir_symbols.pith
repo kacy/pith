@@ -5,7 +5,8 @@
 # ir_alias_registry onto ir_state and ir_types with zero *_with_state wrappers.
 
 from ast import Node, get_node, from_import_names, from_import_name_aliases, from_import_alias_receiver
-from checker import c_ident_is_shadowed_alias, instance_type_arg_name
+from checker import c_ident_is_shadowed_alias
+from checker_type_intern import instance_type_arg_name
 from types import is_error_type
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
 from ir_common import ir_base_decl_name, ir_import_target_name, ir_global_storage_symbol, ir_method_symbol, ir_module_default_alias, ir_root_items
@@ -360,18 +361,6 @@ pub fn ir_extract_return_type_with_subst(fn_idx: Int, generic_params: List[Strin
                 if rn.kind == "type" or rn.kind == "generic_type" or rn.kind == "result_type" or rn.kind == "optional_type":
                     return ir_resolve_type_node_with_subst(returns_child, generic_params, concrete_types)
     return "unknown"
-
-## inner kind of an optional return under a generic substitution, or "".
-pub fn ir_extract_optional_inner_type_with_subst(fn_idx: Int, generic_params: List[String], concrete_types: List[String]) -> String:
-    node := get_node(fn_idx)
-    for child in node.children:
-        cn := get_node(child)
-        if cn.kind == "returns":
-            for returns_child in cn.children:
-                rn := get_node(returns_child)
-                if rn.kind == "optional_type" and rn.children.len() > 0:
-                    return ir_resolve_type_node_with_subst(rn.children[0], generic_params, concrete_types)
-    return ""
 
 ## parameter emission kinds of a generic function node under a substitution.
 pub fn ir_extract_param_types_with_subst(fn_idx: Int, generic_params: List[String], concrete_types: List[String]) -> List[String]:

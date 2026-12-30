@@ -160,11 +160,10 @@ impl Lowering:
                             found.push(HeaderRead(name, kind))
         return found
 
-    # whether an instruction can't change or free a header.
-    fn is_steady(instruction: Instruction) -> Bool:
+    # whether an instruction leaves the headers of all lists and bytes alone.
+    fn keeps_lists(instruction: Instruction) -> Bool:
         if let call = instruction.named_call():
-            name := call.callee
-            return self.program.is_builtin(name) and self.program.keeps_lists(name) or self.program.keeps(name) != ""
+            return self.program.keeps_lists(call.callee)
         return not is_opaque(instruction)
 
     # find the lists whose headers are worth reading ahead of each loop: those it
@@ -175,7 +174,7 @@ impl Lowering:
         for span in jumps.loops:
             if span.start < done or self.is_copied(label_in(self.code[span.start])):
                 continue
-            if not all(span.of(self.code), fn(line: Instruction) => self.is_steady(line)):
+            if not all(span.of(self.code), fn(line: Instruction) => self.keeps_lists(line)):
                 continue
             mut lists: List[String] := []
             for read in self.reads(span):

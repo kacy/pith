@@ -10,7 +10,7 @@ from std.collections import all, any, count_where
 from ir.closures import CAPTURES
 from ir.finish import finished
 from loops import MAX_BATCHED_LINES
-from metadata import ARRAY_MARK, CLOSURE_MARK, COUNT_MARK, ELEMENT_MARK, FIELD_MARK, GLOBAL_MARK, KEEPS_HEADERS, KEEPS_LISTS, MOSTLY, RARELY, STRUCT_HEADER_MARK, UNROLLED, UNTIL_BATCH_ENDS
+from metadata import ARRAY_MARK, CLOSURE_MARK, COUNT_MARK, ELEMENT_MARK, FIELD_MARK, GLOBAL_MARK, Kept, MOSTLY, RARELY, STRUCT_HEADER_MARK, UNROLLED, UNTIL_BATCH_ENDS
 from modules import Module, ModuleWriter, new_module_writer
 from program import COPIED_LINES, NUMBER_APPEND, read_program
 from runtime_info import RuntimeInfo, parse_runtime_info
@@ -489,9 +489,9 @@ test "an append is a part of its caller and sees what a literal has":
 test "only a function that leaves headers alone is marked":
     # a name, what it does, and the mark on a call to it
     functions := [
-        ("reads", "load 1 a; load 2 b; call 3 pith_list_get_value_strict int 2 1 2; ret 3; ", KEEPS_HEADERS),
-        ("calls_reads", "load 1 a; call 2 reads int 2 1 1; ret 2; ", KEEPS_HEADERS),
-        ("drops_text", "load 1 a; call 2 pith_cstring_release void 1 1; ret 1; ", KEEPS_LISTS),
+        ("reads", "load 1 a; load 2 b; call 3 pith_list_get_value_strict int 2 1 2; ret 3; ", Kept.All.mark()),
+        ("calls_reads", "load 1 a; call 2 reads int 2 1 1; ret 2; ", Kept.All.mark()),
+        ("drops_text", "load 1 a; call 2 pith_cstring_release void 1 1; ret 1; ", Kept.Lists.mark()),
         ("grows", "load 1 a; call 2 pith_list_push_value void 2 1 1; ret 1; ", ""),
         ("calls_grows", "load 1 a; call 2 grows int 2 1 1; ret 2; ", ""),
         ("replaces", "load 1 a; load 2 b; call 3 pith_list_set_value_owned_strict void 3 1 2 2; ret 1; ", ""),
@@ -743,8 +743,8 @@ test "the metadata is what the prelude says it is":
     prelude := lines_of(runtime_with({})!.prelude)
     marks := [
         (ELEMENT_MARK, "element"), (FIELD_MARK, "field"), (STRUCT_HEADER_MARK, "struct header"), (COUNT_MARK, "count"),
-        (CLOSURE_MARK, "closure"), (GLOBAL_MARK, "global"), (ARRAY_MARK, "array"), (KEEPS_HEADERS, "not a header"),
-        (KEEPS_LISTS, "not a list or bytes header")
+        (CLOSURE_MARK, "closure"), (GLOBAL_MARK, "global"), (ARRAY_MARK, "array"), (Kept.All.mark(), "not a header"),
+        (Kept.Lists.mark(), "not a list or bytes header")
     ]
     for pair in marks:
         (mark, name) := pair

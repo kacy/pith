@@ -8,7 +8,7 @@ from externs import ExternFunction
 from inline_calls import InlineForm, conversion_limits, inline_form
 from ir import Call, Instruction
 from lowering import Lowering, return_type, signed, words_text
-from metadata import ELEMENT_MARK, KEEPS_LISTS, MOSTLY
+from metadata import ELEMENT_MARK, Kept, MOSTLY
 from program import APPENDS, IrFunction
 from runtime_info import Container, RuntimeFunction, element_kind, is_list_store, read_kind
 
@@ -44,7 +44,7 @@ impl Lowering:
             self.fail_with("call to {name} in {self.function.name} must be an rcall: it returns a pair")
         else:
             text := self.arguments_text(call.arguments)
-            self.set(call.result, self.instruction("call i64 {self.program.symbol_of(name)}({text}){self.program.keeps(name)}"))
+            self.set(call.result, self.instruction("call i64 {self.program.symbol_of(name)}({text}){self.program.mark_of(name)}"))
 
     # a struct that comes back in parts goes to the address that the first value has
     fn call_extern(result: String, function: ExternFunction, given: List[String]):
@@ -98,7 +98,7 @@ impl Lowering:
         if let function = self.program.functions.get(name):
             returns := return_type(function.retkind)
             text := self.arguments_text(call.arguments)
-            self.set_pair(flag, call.result, returns, self.instruction("call {returns} {self.program.symbol_of(name)}({text}){self.program.keeps(name)}"))
+            self.set_pair(flag, call.result, returns, self.instruction("call {returns} {self.program.symbol_of(name)}({text}){self.program.mark_of(name)}"))
             return
         values := self.values(call.arguments)
         if let elements = self.covered_elements():
@@ -140,7 +140,7 @@ impl Lowering:
                 "double" => self.as_double(values[i])
                 _ => self.instruction("trunc i64 {values[i]} to {kind}")
             arguments.push("{kind} {value}")
-        return "@{function.symbol}({arguments.join(", ")}){self.program.keeps(name)}"
+        return "@{function.symbol}({arguments.join(", ")}){self.program.mark_of(name)}"
 
     fn call_runtime(call: Call, values: List[String]):
         if not self.runtime.is_on("quarantine"):
@@ -316,7 +316,7 @@ impl Lowering:
         self.out.write_string_utf8("  br i1 {is_plain}, label %sf{n}, label %ss{n}{MOSTLY}\nsf{n}:\n")
         element := self.instruction("getelementptr inbounds i64, ptr {data}, i64 {values[1]}")
         self.out.write_string_utf8("  store i64 {values[2]}, ptr {element}, align 8{ELEMENT_MARK}\n  br label %sd{n}\nss{n}:\n")
-        rest := "@cold.{name}({words_text(values)}) cold{self.program.keeps(name)}"
+        rest := "@cold.{name}({words_text(values)}) cold{self.program.mark_of(name)}"
         next := "  br label %sd{n}\nsd{n}:\n"
         if name.ends_with("_checked"):
             stored := self.instruction("call preserve_allcc i64 {rest}")
@@ -338,7 +338,7 @@ impl Lowering:
         values.extend(parts)
         while values.len() < count:
             values.push("0")
-        return self.instruction("call i64 @{name}({words_text(values)}){KEEPS_LISTS}")
+        return self.instruction("call i64 @{name}({words_text(values)}){Kept.Lists.mark()}")
 
     # join some parts to a new string.
     pub fn concat(result: String, count: Int, registers: List[String]):
@@ -354,7 +354,7 @@ impl Lowering:
             group.extend(parts.slice(0, taken))
             next := self.call_join("pith_concat_cstr_many", ["{bit_or(size, bits)}"], group, most + 1)
             for text in joined:
-                self.statement("call void @pith_cstring_release(i64 {text}){KEEPS_LISTS}")
+                self.statement("call void @pith_cstring_release(i64 {text}){Kept.Lists.mark()}")
             joined = [next]
             parts = parts.slice(taken, parts.len())
         self.set(result, joined.first().unwrap_or("0"))

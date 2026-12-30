@@ -8,7 +8,7 @@ from ir import Call, Instruction
 from ir.arrays import Storage, array_parameters
 from ir.functions import FunctionText, read_program_text
 from ir.reach import INIT_GLOBALS, registers_tracers
-from metadata import KEEPS_HEADERS, KEEPS_LISTS
+from metadata import Kept
 from runtime_info import RuntimeInfo, is_inline_call, is_releasing_store
 from text import lines_of
 from traces import Sources
@@ -76,8 +76,8 @@ pub struct Program:
     # runtime calls. a loop that calls one still counts as calling nothing. the most ir
     # lines that a call of each runs.
     leaves: Map[String, Int] = {}
-    # functions that can't change some headers, and the mark that says which
-    keepers: Map[String, String] = {}
+    # the functions that leave some headers alone, and which
+    keepers: Map[String, Kept] = {}
     pub forwards: Map[String, Forward] = {}
     pub sources: Sources
 
@@ -119,19 +119,23 @@ impl Program:
         return not self.functions.contains_key(name)
 
     # the mark for a call to `name`, or "" for one that may change headers.
-    pub fn keeps(name: String) -> String:
-        if let mark = self.keepers.get(name):
-            return mark
-        return if self.runtime.keeps.contains(name) and not self.functions.contains_key(name): KEEPS_HEADERS else: ""
+    pub fn mark_of(name: String) -> String:
+        if let kept = self.keepers.get(name):
+            return kept.mark()
+        return if self.is_builtin(name) and self.runtime.keeps.contains(name): Kept.All.mark() else: ""
 
-    # whether a runtime call leaves the headers of every list and bytes alone.
+    # whether a call to `name` leaves the headers of all lists and bytes alone.
     pub fn keeps_lists(name: String) -> Bool:
-        if name == "pith_cstring_release" or self.runtime.keeps.contains(name):
-            return true
-        return is_inline_call(name) and not is_releasing_store(name)
+        return if self.is_builtin(name): self.runtime_keeps(name, Kept.Lists) else: self.keepers.contains_key(name)
 
-    # whether a call takes a few instructions and frees nothing.
-    pub fn is_steady_call(name: String) -> Bool:
+    # whether a runtime function leaves these headers alone.
+    fn runtime_keeps(name: String, kept: Kept) -> Bool:
+        if name == "pith_cstring_release":
+            return kept == Kept.Lists
+        return self.runtime.keeps.contains(name) or is_inline_call(name) and not is_releasing_store(name)
+
+    # whether a call to `name` is over after a few instructions.
+    pub fn is_short_call(name: String) -> Bool:
         if self.functions.contains_key(name):
             return self.leaves.contains_key(name)
         return is_inline_call(name)
@@ -178,7 +182,7 @@ impl Program:
         mut seen: Set[String] := {}
         for instruction in function.code:
             is_short := match instruction:
-                Instruction.CallFunction(call) => self.is_steady_call(call.callee) and not is_releasing_store(call.callee)
+                Instruction.CallFunction(call) => self.is_short_call(call.callee) and not is_releasing_store(call.callee)
                 Instruction.CallForPair(_, _) => false
                 _ => not is_opaque(instruction) and not joins_text(instruction)
             if not is_short or any(instruction.targets(), fn(target: String) => seen.contains(target)):
@@ -206,33 +210,27 @@ impl Program:
                 total += self.leaves.get(call.callee).unwrap_or(0)
         return total
 
-    # the program's own functions that this one calls, or none when it does
-    # something else that `mark` is not true of.
-    fn calls_that_keep(function: IrFunction, mark: String) -> List[String]?:
+    # the program's own functions that this one calls, or none when anything else in it
+    # may change one of these headers.
+    fn calls_that_keep(function: IrFunction, kept: Kept) -> List[String]?:
         mut own: List[String] := []
         for instruction in function.code:
             if let call = instruction.named_call():
                 if self.functions.contains_key(call.callee):
                     own.push(call.callee)
-                elif not self.is_kept_by(call.callee, mark):
+                elif not self.runtime_keeps(call.callee, kept):
                     return none
             else:
-                if is_opaque(instruction) or mark != KEEPS_LISTS and joins_text(instruction):
+                if is_opaque(instruction) or kept == Kept.All and joins_text(instruction):
                     return none
         return own
 
-    # whether `mark` is true of a runtime function.
-    fn is_kept_by(name: String, mark: String) -> Bool:
-        if not self.keeps_lists(name):
-            return false
-        return mark == KEEPS_LISTS or name != "pith_cstring_release"
-
-    # record the functions `mark` is true of: all they call are runtime functions
-    # it is true of, and each other.
-    fn find_keepers(mark: String):
+    # record the functions that leave these headers alone: all they call are runtime
+    # functions that do, and each other.
+    fn find_keepers(kept: Kept):
         mut calls: Map[String, List[String]] := {}
         for function in self.order:
-            if let own = self.calls_that_keep(function, mark):
+            if let own = self.calls_that_keep(function, kept):
                 calls[function.name] = own
         mut before := -1
         while before != calls.len():
@@ -241,7 +239,7 @@ impl Program:
                 if any(calls[name], fn(callee: String) => not calls.contains_key(callee)):
                     calls.remove(name)
         for name in calls.keys():
-            self.keepers[name] = mark
+            self.keepers[name] = kept
 
 # names in order, the shortest first.
 fn by_length(names: List[String]) -> List[String]:
@@ -299,6 +297,6 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         if let forward = program.forward_of(function, number):
             program.forwards[function.name] = forward
     program.find_leaves()
-    program.find_keepers(KEEPS_LISTS)
-    program.find_keepers(KEEPS_HEADERS)
+    program.find_keepers(Kept.Lists)
+    program.find_keepers(Kept.All)
     return program

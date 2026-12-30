@@ -1443,6 +1443,10 @@ a frozen `List[Int]`. Nor may it be stored into a value a caller handed in,
 laundered through a higher-order builtin (`map`, `or_else`, and the like), or
 go where the checker cannot follow it, such as a closure's argument.
 
+A function that `map`, `filter`, `reduce` or `or_else` calls is judged as if the scope called it.
+`numbers.reduce(page.rows, add)` is refused if `add` pushes to its first argument, and accepted if
+`add` returns a new list instead.
+
 ```
 error[E275]: 'rows' is frozen, and its value is changed in place through another name, while another task may be reading it
   13 |     xs.push("main")

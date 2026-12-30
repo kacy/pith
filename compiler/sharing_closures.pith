@@ -6,7 +6,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import METHOD_RECEIVER, c_check_deferred_body, c_generic_node_tids
 from checker_guards import capture_refusal
 from checker_tables import c_get_expr_type, field_write_key, interface_value_implementers, parse_integer_string
-from program_graph import HIGHER_ORDER_METHODS, ProgramFns, STORING_METHODS, builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_method, builtin_args, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn, node_typings, used_defaults, drop_method
+from program_graph import ProgramFns, STORING_METHODS, builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_method, builtin_args, builtin_calls, function_meant, lambda_results, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn, node_typings, used_defaults, drop_method
 
 # ---------------------------------------------------------------
 # closures that reach another task (E248)
@@ -231,6 +231,15 @@ fn path_slots(flow: TaskFlow, idx: Int) -> List[String]:
         return path_slots(flow, node.children[0])
     return out
 
+# what a builtin returns: these values, parts of them, or a new collection that has them
+fn parts_returned(flow: TaskFlow, idx: Int) -> List[Int]:
+    if callback_builtin(flow.defs, idx) == "":
+        return builtin_args(idx)
+    does := builtin_calls(idx, flow.fns)
+    mut parts := does.given.copy()
+    parts.extend(does.held)
+    return parts
+
 fn expr_container_slots(flow: TaskFlow, idx: Int, out: List[String]):
     if idx < 0:
         return
@@ -253,7 +262,15 @@ fn expr_container_slots(flow: TaskFlow, idx: Int, out: List[String]):
                     out.push(s)
             if not may_run_builtin(flow.call_targets, idx):
                 return
-        if called_method(flow.defs, idx) != "" and node.children.len() > 0 and not is_struct_literal(idx):
+        if node.children.len() == 0 or is_struct_literal(idx):
+            return
+        if node_kind(node.children[0]) == "lambda":
+            for result in lambda_results(node.children[0]):
+                expr_container_slots(flow, result, out)
+        elif callback_builtin(flow.defs, idx) != "":
+            for part in parts_returned(flow, idx):
+                expr_container_slots(flow, part, out)
+        elif called_method(flow.defs, idx) != "":
             expr_container_slots(flow, builtin_args(idx)[0], out)
         return
     if (kind == "unwrap" or kind == "try") and node.children.len() > 0:
@@ -339,7 +356,7 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
         flow_spawn(flow, node.children[0], "{flow.files[module]}:{node.line}")
     elif kind == "call" or kind == "method_call" or kind == "struct_init":
         flow_call(flow, idx, module)
-    elif kind == "ident" and flow.defs.contains_key(idx) and get_node(flow.defs[idx]).kind == "fn_decl":
+    elif function_meant(flow.defs, idx) >= 0:
         # a named function used as a value; a callee is skipped below
         flow.value_fns.insert(flow.defs[idx], true)
     # the next() a loop runs and the show() an interpolated part runs carry
@@ -349,7 +366,7 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
         if kind == "for_stmt" and node.children.len() >= 3:
             add_flow(flow, "n{node.children[2]}", call)
     for child, i in node.children:
-        if i == 0 and (kind == "call" or kind == "index") and get_node(child).kind == "ident":
+        if i == 0 and (kind == "call" or kind == "index") and (get_node(child).kind == "ident" or function_meant(flow.defs, child) >= 0):
             continue
         flow_walk(flow, child, module, ret_slot)
 
@@ -394,21 +411,6 @@ fn flow_task_part(flow: TaskFlow, idx: Int, why: String):
         else:
             flow_task_part(flow, part, why)
 
-# a builtin such as `map` calls its closure with what the receiver holds. `reduce` also gives it the
-# value that it starts with, and then what the closure returned, so that is all of the call.
-fn flow_into_callbacks(flow: TaskFlow, idx: Int):
-    is_reduce := callback_builtin(flow.defs, idx) == "reduce"
-    args := builtin_args(idx)
-    for callback, i in args:
-        if i == 0 or not expr_is_function_type(callback):
-            continue
-        decl := flow.defs.get_default(callback, -1)
-        mut slots := ["u"]
-        if node_kind(callback) == "lambda" or (node_kind(callback) == "ident" and node_kind(decl) == "fn_decl"):
-            slots = params_of(if node_kind(callback) == "lambda": callback else: decl).map(fn(param: Int) => "n{param}")
-        for slot, k in slots:
-            add_flow(flow, slot, if is_reduce and (k == 0 or slot == "u"): idx else: args[0])
-
 fn flow_call(flow: TaskFlow, idx: Int, module: Int):
     node := get_node(idx)
     if node.children.len() == 0 and node.kind != "struct_init":
@@ -436,7 +438,12 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
             if is_only_builtin:
                 return
     if callback_builtin(flow.defs, idx) != "":
-        flow_into_callbacks(flow, idx)
+        for call in builtin_calls(idx, flow.fns).calls:
+            flow_call(flow, call, module)
+    if node.kind == "call" and node_kind(node.children[0]) == "lambda":
+        for param, i in params_of(node.children[0]):
+            add_flow(flow, "n{param}", arg_value(node.children[i + 1]))
+        return
     if is_function_value_call(flow, idx):
         for child, i in node.children:
             if i >= 1:
@@ -540,31 +547,6 @@ fn mark_container_writes(flow: TaskFlow, slot: String, why: String):
         for target in flow.alias_targets[slot]:
             mark_container_writes(flow, target, why)
 
-fn collect_lambda_return_exprs(idx: Int, out: List[Int]):
-    node := get_node(idx)
-    if node.kind == "lambda":
-        return
-    if node.kind == "return" and node.children.len() > 0:
-        out.push(node.children[0])
-        return
-    for child in node.children:
-        collect_lambda_return_exprs(child, out)
-
-fn mark_lambda_returns(flow: TaskFlow, lam_idx: Int, why: String):
-    lam := get_node(lam_idx)
-    for child in lam.children:
-        cn := get_node(child)
-        if cn.kind == "body" and cn.children.len() > 0:
-            mark_expr(flow, cn.children[0], why)
-        elif cn.kind == "block":
-            mut rets: List[Int] := []
-            collect_lambda_return_exprs(child, rets)
-            tm := unwrap_tail_match(child)
-            if tm >= 0:
-                collect_tail_match_exprs(tm, rets)
-            for e in rets:
-                mark_expr(flow, e, why)
-
 fn expr_is_function_type(idx: Int) -> Bool:
     for t in node_typings(idx):
         if not is_error_type(t) and get_type_info(t).kind == "function":
@@ -646,24 +628,18 @@ fn mark_expr(flow: TaskFlow, idx: Int, why: String):
                 mark_slot(flow, "r{target}", why)
             if not may_run_builtin(flow.call_targets, idx):
                 return
+        if node_kind(node.children[0]) == "lambda":
+            for result in lambda_results(node.children[0]):
+                mark_expr(flow, result, why)
+            return
         # a call through a function value may return what any closure returns
         if is_function_value_call(flow, idx):
             mark_slot(flow, "ru", why)
             return
-        # a builtin method such as `unwrap` or `get`, a higher-order builtin
-        # (`map`, `reduce`, `or_else`), or an enum variant constructor hands
-        # back part of its receiver, arguments, or callback result
-        is_ho := HIGHER_ORDER_METHODS.contains(",{called_method(flow.defs, idx)},")
-        for av, i in builtin_args(idx):
-            mark_expr(flow, av, why)
-            if is_ho and i >= 1:
-                avn := get_node(av)
-                if avn.kind == "lambda":
-                    mark_lambda_returns(flow, av, why)
-                elif avn.kind == "ident" and flow.defs.contains_key(av) and get_node(flow.defs[av]).kind == "fn_decl":
-                    mark_slot(flow, "r{flow.defs[av]}", why)
-                elif expr_is_function_type(av):
-                    mark_slot(flow, "ru", why)
+        # a builtin method such as `unwrap` or `get`, or an enum variant constructor hands
+        # back part of its receiver or arguments, and `map` also what its function returns
+        for part in parts_returned(flow, idx):
+            mark_expr(flow, part, why)
         return
     if kind == "spawn" or kind == "binding" or kind == "assignment" or kind == "for_stmt" or kind == "while_stmt":
         return

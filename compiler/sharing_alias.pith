@@ -4,10 +4,10 @@ from ast import Node, get_node, node_kind, node_value, unwrap_pub, unwrap_tail_m
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_check_deferred_body
-from checker_guards import is_one_lock_in, COLLECTION_MUTATORS, BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
-from checker_tables import interface_value_implementers, is_interface_type, c_get_expr_type, field_write_key, writes_through_pointer, parse_integer_string
+from checker_guards import is_guarded_alias, is_one_lock_in, COLLECTION_MUTATORS, BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
+from checker_tables import called_declaration, interface_value_implementers, is_interface_type, c_get_expr_type, field_write_key, writes_through_pointer, parse_integer_string
 from taken_values import is_taken_twice
-from program_graph import ProgramFns, is_live_fn, HIGHER_ORDER_METHODS, builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_method, builtin_args, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_in, types_within
+from program_graph import ProgramFns, is_live_fn, HIGHER_ORDER_METHODS, builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_method, builtin_args, builtin_calls, lambda_results, known_value, function_meant, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_in, types_within
 
 # how often a summary can change before it keeps every fact that it had
 MAX_SUMMARY_CHANGES := 12
@@ -147,7 +147,8 @@ struct Made:
 #   values, whose summaries say which arguments they hand off; "return": `b` is
 #   returned; "task_result": `a` is a spawned call whose result the awaiting
 #   task takes
-# - "callback": the builtin call at `site` runs the function value `b` with the elements of `a`
+# - "given": a builtin calls the closure `b` with `a`. what the closure does with it is judged in
+#   its body, where it is a value that the pass can't follow.
 # - "handoff": `b` crosses to another task, `what` starting the message;
 #   "task_read": the part `a` of a spawned call reads the local `b` on the new
 #   task
@@ -323,12 +324,11 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
             # newly reachable target bodies in the same backstop loop.
             for b in af.bodies:
                 for ev in b.events:
-                    if ev.kind == "fv_call" or ev.kind == "callback":
-                        called := if ev.kind == "fv_call": ev.a else: ev.b
-                        prev := af.fv_targets[called]
-                        refreshed := if ev.kind == "fv_call": fn_value_targets(af, called) else: callback_targets(af, called)
+                    if ev.kind == "fv_call":
+                        prev := af.fv_targets[ev.a]
+                        refreshed := fn_value_targets(af, ev.a)
                         if refreshed.len() > prev.len():
-                            af.fv_targets.insert(called, refreshed)
+                            af.fv_targets.insert(ev.a, refreshed)
                             for target in refreshed:
                                 params_of_fn(af, target)
                                 af.called.insert(target, true)
@@ -942,7 +942,7 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
             push_alias_event_loop(body, "fv_call", idx, -1, idx, block, "", loop_node)
         return
     if callback_builtin(af.defs, idx) != "":
-        record_higher_order_builtin_events(af, body, idx, block)
+        record_builtin_calls(af, body, idx, block, loop_node)
     if node.kind == "method_call":
         if BUFFER_MUTATORS.contains(",{node.value},") and receiver_writes_through_pointer(node.children[0]):
             push_alias_event(body, "mutate", node.children[0], -1, idx, block, "")
@@ -1004,26 +1004,24 @@ fn record_builtin_method_events(af: AliasFlow, body: AliasBody, idx: Int, block:
 
 # note a function that a call passes on by its name.
 fn note_callback(af: AliasFlow, value: Int):
-    decl := af.defs.get_default(value, -1)
-    if get_node(value).kind == "ident" and decl >= 0 and get_node(decl).kind == "fn_decl":
+    decl := function_meant(af.defs, value)
+    if decl >= 0:
         af.called.insert(decl, true)
 
-fn record_higher_order_builtin_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
-    args := builtin_args(idx)
-    receiver := args[0]
-    is_collection := ",list,map,set,".contains(",{receiver_kind(receiver)},")
-    elem_may_share := if is_collection: not content_safe(af, receiver) else: node_may_share(af, receiver)
-    for av, i in args:
-        if i < 1 or not is_callback_expr(av):
-            continue
-        note_callback(af, av)
-        if elem_may_share:
-            push_alias_event(body, "ho_call", receiver, av, idx, block, "")
-        # what a closure does with its parameters is judged in its body
-        if get_node(av).kind != "lambda":
-            if not note_targets(af, af.fv_targets, body, av, callback_targets(af, av)):
-                af.fv_targets.insert(av, [])
-            push_alias_event(body, "callback", receiver, av, idx, block, "")
+# record the calls that a builtin makes of the function it gets
+fn record_builtin_calls(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_node: Int):
+    if body.parents.is_empty():
+        note_parents(body.decl, body.parents)
+    for call in builtin_calls(idx, af.fns).calls:
+        body.parents.insert(call, idx)
+        children := get_node(call).children
+        for arg in children.slice(1, children.len()):
+            if af.fns.made_at.contains_key(arg):
+                body.parents.insert(arg, idx)
+            if node_kind(children[0]) == "lambda":
+                push_alias_event(body, "given", arg, children[0], call, block, "")
+        if node_kind(children[0]) != "lambda":
+            alias_call_events(af, body, call, block, loop_node)
 
 fn alias_struct_literal_events(body: AliasBody, idx: Int, block: Int):
     node := get_node(idx)
@@ -1216,13 +1214,6 @@ fn params_of_fn(af: AliasFlow, t: Int) -> List[Int]:
 fn fn_value_targets(af: AliasFlow, idx: Int) -> List[Int]:
     return functions_that_fit(af, fn_value_callee_tids(idx), get_node(idx).children.len() - 1)
 
-# the same for a function value that a builtin such as `map` calls
-fn callback_targets(af: AliasFlow, value: Int) -> List[Int]:
-    decl := af.defs.get_default(value, -1)
-    if node_kind(value) == "ident" and decl >= 0 and node_kind(decl) == "fn_decl":
-        return [decl]
-    return functions_that_fit(af, node_typings(value), 0)
-
 fn functions_that_fit(af: AliasFlow, callee_tids: List[Int], nargs: Int) -> List[Int]:
     mut out: List[Int] := []
     for d, sites in af.fn_values:
@@ -1237,11 +1228,9 @@ fn functions_that_fit(af: AliasFlow, callee_tids: List[Int], nargs: Int) -> List
             out.push(d)
     return out
 
-# the functions a "call", an "fv_call" or a "callback" event may run
+# the functions a "call" or an "fv_call" event may run
 fn event_targets(af: AliasFlow, ev: AliasEvent) -> List[Int]:
-    if ev.kind == "fv_call":
-        return af.fv_targets[ev.a]
-    return if ev.kind == "callback": af.fv_targets[ev.b] else: af.targets[ev.a]
+    return if ev.kind == "fv_call": af.fv_targets[ev.a] else: af.targets[ev.a]
 
 # the kind of type a node has in every typing the check gave it, or "" when
 # it has none or they differ
@@ -1387,6 +1376,8 @@ fn cut_name(cut: Cut) -> String:
 fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
     if not node_may_share(af, idx):
         return
+    if idx == af.looked_for:
+        push_source(r.sources, SAME_RESULT)
     node := get_node(idx)
     kind := node.kind
     if kind == "self" or kind == "ident":
@@ -1520,34 +1511,8 @@ fn is_callback_expr(idx: Int) -> Bool:
             return true
     return false
 
-fn collect_lambda_returns(idx: Int, out: List[Int]):
-    node := get_node(idx)
-    if node.kind == "lambda":
-        return
-    if node.kind == "return" and node.children.len() > 0:
-        out.push(node.children[0])
-        return
-    for child in node.children:
-        collect_lambda_returns(child, out)
-
-# the expressions that a closure returns the value of
-fn lambda_results(lam: Int) -> List[Int]:
-    mut results: List[Int] := []
-    for child in get_node(lam).children:
-        cn := get_node(child)
-        if cn.kind == "body" and cn.children.len() > 0:
-            results.push(cn.children[0])
-        elif cn.kind == "block":
-            collect_lambda_returns(child, results)
-            tm := unwrap_tail_match(child)
-            if tm >= 0:
-                collect_tail_match_exprs(tm, results)
-    return results
-
-# roots returned by a synchronous higher-order builtin callback (inline lambda,
-# named function, or opaque function value). lambda parameters are filtered out
-# because the receiver / accumulator roots are already merged by `call_roots`.
-fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots, held: Bool):
+# what a function that a builtin calls returns, without the parts that it returns of its arguments
+fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots):
     node := get_node(cb)
     if node.kind == "lambda":
         mut lam_params: Map[Int, Bool] := {}
@@ -1569,10 +1534,7 @@ fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots, held: Bool):
             for s in sub.held_sources:
                 push_source(filtered.held_sources, s)
             filtered.part = sub.part
-            if held:
-                merge_roots(r, filtered, true)
-            else:
-                add_parts(r, filtered)
+            add_parts(r, filtered)
             for cut in sub.cuts:
                 own := cut.locals.filter(fn(l: Int) => not lam_params.contains_key(l))
                 add_callback_cut(r, cut.tid, own, cut.sources, own.len() < cut.locals.len())
@@ -1582,39 +1544,15 @@ fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots, held: Bool):
         if let s = summary_of(af, fdef):
             for src in s.direct:
                 if not is_param_source(src):
-                    if held:
-                        push_source(r.held_sources, src)
-                    else:
-                        push_source(r.sources, src)
+                    push_source(r.sources, src)
             for src in s.content:
                 if not is_param_source(src):
-                    if held:
-                        push_source(r.held_sources, src)
-                    else:
-                        push_source(r.sources, src)
+                    push_source(r.sources, src)
             for cut in s.cuts.get_default("r", []):
                 src := cut_source(cut)
                 add_callback_cut(r, cut_type(cut), [], if is_param_source(src): [] else: [src], is_param_source(src))
         return
-    if held:
-        push_source(r.held_sources, "x")
-    else:
-        push_source(r.sources, "x")
-
-# whether the function `callback`, which the builtin `call` calls, returns something that nothing else
-# has a part of. a type that can hide a closure doesn't tell, and neither does a function without a
-# summary.
-fn returns_new_value(af: AliasFlow, call: Int, callback: Int) -> Bool:
-    if hides_parts(af, call):
-        return false
-    if node_kind(callback) == "lambda":
-        r := empty_roots()
-        for result in lambda_results(callback):
-            collect_roots(af, result, r)
-        return r.locals.is_empty() and r.held_locals.is_empty() and r.sources.is_empty() and r.held_sources.is_empty()
-    if let s = summary_of(af, named_function(af, callback)):
-        return s.direct.is_empty() and s.content.is_empty() and s.kept.is_empty()
-    return false
+    push_source(r.sources, "x")
 
 # add a cut in what a callback returns. with `is_given`, the callback got the struct from the
 # builtin that calls it, which takes it from the values that are in `r` by now.
@@ -1629,8 +1567,9 @@ fn add_callback_cut(r: Roots, tid: Int, locals: List[Int], sources: List[String]
 
 fn call_roots(af: AliasFlow, idx: Int, r: Roots):
     node := get_node(idx)
-    if idx == af.looked_for:
-        push_source(r.sources, SAME_RESULT)
+    if node.kind == "call" and node_kind(node.children[0]) == "lambda":
+        closure_call_roots(af, idx, r)
+        return
     if calls_function_value(af.defs, idx):
         push_source(r.sources, "x")
         return
@@ -1648,6 +1587,15 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
         default_roots(af, idx, r)
         if not may_run_builtin(af.targets, idx):
             return
+    if callback_builtin(af.defs, idx) != "":
+        does := builtin_calls(idx, af.fns)
+        for value in does.given:
+            collect_roots(af, value, r)
+        for value in does.held:
+            sub := empty_roots()
+            collect_roots(af, value, sub)
+            merge_roots(r, sub, true)
+        return
     method := called_method(af.defs, idx)
     if method != "" and not is_struct_literal(idx) and node.children.len() > 0:
         receiver := builtin_args(idx)[0]
@@ -1660,45 +1608,58 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
             tkey := guarded_type_key(receiver)
             if REMOVING_METHODS.contains(",{method},") and tkey != "" and not af.aliasing_guards.contains_key(tkey) and not af.body_guard_peeks.contains_key(tkey):
                 return
-            accessor_roots(af, idx, r)
+            for arg in builtin_args(idx):
+                part_roots(af, arg, r)
             return
         if rkind == "" and not makes_variant(af, idx):
             push_source(r.sources, "x")
             return
         if content_safe(af, idx):
             return
-    builtin := callback_builtin(af.defs, idx)
     # a struct literal, an enum variant, or a new container a builtin made:
     # it holds its arguments' buffers. a frozen field holding a module
     # global's or another frozen field's buffer shares it safely: no name may
     # change either.
     is_slit := is_struct_literal(idx)
     first_arg := if node.kind == "struct_init": 0 else: 1
-    # a list of new values has nothing of the list that they are made from
-    if builtin == "map" and returns_new_value(af, idx, builtin_args(idx)[1]):
-        return
     for child, i in node.children:
         if i == 0 and (node.kind == "call" or (node.kind == "method_call" and is_slit)):
             continue
-        av := arg_value(child)
-        if builtin != "" and i >= 1 and is_callback_expr(av):
-            collect_callback_return_roots(af, av, r, true)
-            continue
         sub := empty_roots()
-        collect_roots(af, av, sub)
+        collect_roots(af, arg_value(child), sub)
         if not (frozen_literal_field(idx, child, i - first_arg) and only_unchanging_sources(sub)):
             merge_roots(r, sub, true)
     if is_slit:
         default_roots(af, idx, r)
 
-# what a builtin returns that gives a part of its receiver or of an argument
-fn accessor_roots(af: AliasFlow, call: Int, r: Roots):
-    has_callback := callback_builtin(af.defs, call) != ""
-    for arg, i in builtin_args(call):
-        if has_callback and i >= 1 and is_callback_expr(arg):
-            collect_callback_return_roots(af, arg, r, false)
-        elif not has_callback or hides_parts(af, arg) or can_share_with(af, call, arg):
-            part_roots(af, arg, r)
+# what a call of a closure returns, as its results say it. if the closure only reads, one that names
+# only parameters has what the arguments for them have. what a closure puts into something isn't
+# known here, so any other result can have a part of each argument.
+fn closure_call_roots(af: AliasFlow, call: Int, r: Roots):
+    children := get_node(call).children
+    params := get_node(children[0]).children.filter(fn(child: Int) => node_kind(child) == "param")
+    mut is_known := closure_only_reads(af, children[0]) and not hides_parts(af, call)
+    for result in lambda_results(children[0]):
+        named := empty_roots()
+        collect_roots(af, result, named)
+        is_known = is_known and named.sources.is_empty() and named.held_sources.is_empty() and named.cuts.is_empty()
+        for locals, is_held in [named.locals, named.held_locals]:
+            for l in locals:
+                if let place = params.index_of(l):
+                    given := empty_roots()
+                    collect_roots(af, arg_value(children[place + 1]), given)
+                    if named.part:
+                        add_parts(r, given)
+                    else:
+                        merge_roots(r, given, is_held == 1)
+                else:
+                    is_known = false
+    if is_known:
+        return
+    for arg in children.slice(1, children.len()):
+        if can_share_with(af, call, arg_value(arg)):
+            part_roots(af, arg_value(arg), r)
+    collect_callback_return_roots(af, children[0], r)
 
 # add what the result of a call or a literal has from the defaults of fields. a result
 # without the struct in its type can still be the value of a default itself, or a part of it.
@@ -1974,43 +1935,16 @@ fn drop_changes_what_it_gets(af: AliasFlow, idx: Int) -> Bool:
 fn callback_is_readonly(af: AliasFlow, cb: Int) -> Bool:
     if callback_returns_shared(af, cb):
         return false
-    node := get_node(cb)
-    if node.kind == "ident":
-        if not af.defs.contains_key(cb):
-            return false
-        return fn_is_readonly(af, af.defs[cb])
-    if node.kind == "lambda":
-        mut body_idx := -1
-        for child in node.children:
-            ck := get_node(child).kind
-            if ck != "param" and ck != "returns":
-                body_idx = child
-        if body_idx < 0:
-            return false
-        return lambda_body_is_readonly(af, body_idx)
-    return false
+    known := known_value(af.defs, cb)
+    return closure_only_reads(af, known) or fn_is_readonly(af, function_meant(af.defs, known))
 
-# whether `cb` is a known function or inline lambda that provably neither
-# mutates, stores, nor escapes its arguments (may still return them, since
-# builtin higher-order `call_roots` tracks returned buffers directly).
-fn ho_callback_is_non_mutating(af: AliasFlow, cb: Int) -> Bool:
-    node := get_node(cb)
-    if node.kind == "ident":
-        if not af.defs.contains_key(cb):
-            return false
-        if let s = summary_of(af, af.defs[cb]):
-            return s.mutated.len() == 0 and s.escaped.len() == 0 and s.stores.len() == 0 and s.consumed.len() == 0 and s.param_calls.len() == 0
+# whether `value` is a closure that provably neither changes, stores nor hands on what it gets. it
+# can return that.
+fn closure_only_reads(af: AliasFlow, value: Int) -> Bool:
+    if node_kind(value) != "lambda":
         return false
-    if node.kind == "lambda":
-        mut body_idx := -1
-        for child in node.children:
-            ck := get_node(child).kind
-            if ck != "param" and ck != "returns":
-                body_idx = child
-        if body_idx < 0:
-            return false
-        return lambda_body_is_readonly(af, body_idx)
-    return false
+    bodies := get_node(value).children.filter(fn(child: Int) => not ",param,returns,".contains(",{node_kind(child)},"))
+    return not bodies.is_empty() and lambda_body_is_readonly(af, bodies[bodies.len() - 1])
 
 fn record_param_call_arg(st: AliasSolve, r: Roots, cb_key: String, site: Int):
     for l in r.locals:
@@ -2064,7 +1998,7 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
                 continue
-            if is_guarded_write(body, arg):
+            if stores_in_guard(af, body, st, s, key, arg):
                 tkey := guarded_type_key(arg)
                 if tkey != "":
                     af.aliasing_guards.insert(tkey, true)
@@ -2075,7 +2009,7 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
                 continue
-            guarded := is_guarded_write(body, arg)
+            guarded := stores_in_guard(af, body, st, s, key, arg)
             for src in val:
                 if src == "s" or src.starts_with("p"):
                     value := call_arg(af, call, t, src)
@@ -2089,6 +2023,18 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
                 elif not guarded:
                     for h in alias_roots(af, st, arg).locals:
                         add_local_source(st.held_srcs, h, src)
+
+# whether a function with the summary `s` stores into what a lock guards when `arg` is its argument
+# `key`. `add([], held[0])` returns the new list, so a function that stores into that list alone
+# doesn't.
+fn stores_in_guard(af: AliasFlow, body: AliasBody, st: AliasSolve, s: AliasSummary, key: String, arg: Int) -> Bool:
+    if not is_guarded_write(body, arg) or called_declaration(arg) < 0 or s.deep.contains(key):
+        return is_guarded_write(body, arg)
+    r := alias_roots(af, st, arg)
+    mut sources := r.sources.copy()
+    for l in r.locals:
+        sources.extend(list_of(st.srcs, l))
+    return not r.locals.filter(is_guarded_alias).is_empty() or not sources.filter(is_guard_source).is_empty()
 
 fn loop_nodes_of(af: AliasFlow, loop_node: Int) -> Map[Int, Bool]:
     if not af.block_nodes.contains_key(loop_node):
@@ -2229,9 +2175,9 @@ fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
                 val = get_node(val).children[1]
             if expr_has_internal_alias(af, st, val) or (is_callback_expr(val) and callback_has_internal_alias(af, st, val)):
                 return true
-            if ",map,flat_map,".contains(",{callback_builtin(af.defs, idx)},") and is_callback_expr(val):
+            if callback_builtin(af.defs, idx) == "map" and is_callback_expr(val):
                 cb_r := empty_roots()
-                collect_callback_return_roots(af, val, cb_r, false)
+                collect_callback_return_roots(af, val, cb_r)
                 if cb_r.locals.len() + cb_r.held_locals.len() + cb_r.sources.len() + cb_r.held_sources.len() > 0:
                     return true
             for rg in reachable_groups(st, alias_roots(af, st, val)):
@@ -2289,7 +2235,7 @@ fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
 fn callback_has_internal_alias(af: AliasFlow, st: AliasSolve, cb: Int) -> Bool:
     if node_kind(cb) == "lambda":
         return lambda_results(cb).filter(fn(result: Int) => expr_has_internal_alias(af, st, result)).len() > 0
-    return summary_of(af, af.defs.get_default(cb, -1)).unwrap_or(af.nothing).returns_aliased
+    return summary_of(af, function_meant(af.defs, known_value(af.defs, cb))).unwrap_or(af.nothing).returns_aliased
 
 # note the names that take parts of a value which can have one buffer in it twice. each of them
 # can share its value with another one, or with the same name on another pass of the loop.
@@ -2360,8 +2306,8 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                 af.drop_sites.insert(ev.site, true)
         elif ev.kind == "escape":
             mark_escaped(st, alias_roots(af, st, ev.b), ev.site)
-        elif ev.kind == "ho_call":
-            if not ho_callback_is_non_mutating(af, ev.b):
+        elif ev.kind == "given":
+            if not closure_only_reads(af, ev.b):
                 mark_escaped(st, alias_roots(af, st, ev.a), ev.site)
         elif ev.kind == "param_call":
             r := alias_roots(af, st, ev.b)
@@ -2924,7 +2870,9 @@ fn describe_source(af: AliasFlow, src: String) -> String:
         return "the guarded field '" + fname + "'"
     return "a value the checker cannot follow (from a call through a function value, an awaited task, or a closure's argument)"
 
-fn inside_block(af: AliasFlow, block: Int, idx: Int) -> Bool:
+fn inside_block(af: AliasFlow, block: Int, place: Int) -> Bool:
+    # a call that a builtin makes is where the builtin is
+    idx := af.fns.made_at.get_default(place, place)
     if not af.block_nodes.contains_key(block):
         mut nodes: Map[Int, Bool] := {}
         collect_subtree(block, nodes)
@@ -3305,7 +3253,7 @@ impl HeldGroups:
 fn closure_that_holds(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, root: Int, members: List[Int], value: Int) -> String:
     for ev in body.events:
         mut held := HeldSources({}, [])
-        if ev.kind == "call" or ev.kind == "callback":
+        if ev.kind == "call":
             held = put_out_of_reach(af, body, st, g, ev)
         elif body.has_closures and is_out_of_reach(af, ev):
             add_kept(af, body, st, g, ev.b, held)
@@ -3597,19 +3545,10 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             site := if ev.kind == "fv_call": ev.a else: -1
             for t in event_targets(af, ev):
                 for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
-                    judge_argument(af, body, st, g, call_arg(af, ev.a, t, key), t, code, site, false, consumed, report)
-        elif ev.kind == "callback":
-            for t in event_targets(af, ev):
-                for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
-                    builtin := callback_builtin(af.defs, ev.site)
-                    if builtin == "filter":
-                        refuse_argument(af, body, ev.a, t, code, "what `filter` returns", report)
-                    elif builtin == "reduce" and key == "p0":
-                        judge_argument(af, body, st, g, builtin_args(ev.site)[1], t, code, ev.site, false, consumed, report)
-                        if not returns_new_value(af, ev.site, ev.b):
-                            refuse_argument(af, body, ev.b, t, code, "what it returns, which its next call gets", report)
+                    if af.fns.made_at.contains_key(ev.a):
+                        judge_given(af, body, st, g, ev.a, t, key, code, consumed, report)
                     else:
-                        judge_argument(af, body, st, g, ev.a, t, code, ev.site, true, consumed, report)
+                        judge_argument(af, body, st, g, call_arg(af, ev.a, t, key), t, code, site, false, consumed, report)
     if report:
         report_lock_leaks(af, body, st, g)
         report_late_drops(af, body, st, g)
@@ -3625,6 +3564,24 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                 node := get_node(ev.b)
                 af.out.push(Diagnostic("error", "E276", "'" + guarded_segment(ev.a) + "' is guarded, and this stores a value that shares a buffer with " + why + ", so the buffer is reached outside the lock", file, node.line, node.col, fix_for(why, "store a copy, or build the value inside the block")))
     return consumed
+
+# judge the argument `key` of `call`, which a builtin makes of a function that hands the argument on. it
+# calls the function with one element after the other, and its result can have what the function got.
+fn judge_given(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, target: Int, key: String, code: String, consumed: Map[String, String], report: Bool):
+    site := af.fns.made_at[call]
+    if call != builtin_calls(site, af.fns).calls[0]:
+        # the first call passes the same
+        return
+    builtin := callback_builtin(af.defs, site)
+    if builtin == "reduce" and key == "p0":
+        judge_argument(af, body, st, g, builtin_args(site)[1], target, code, site, false, consumed, report)
+        returned := alias_roots(af, st, call)
+        if hides_parts(af, call) or not reachable_groups(st, returned).is_empty() or not returned.sources.is_empty() or not returned.held_sources.is_empty():
+            refuse_argument(af, body, call, target, code, "what it returns, which its next call gets", report)
+    elif builtin == "filter":
+        refuse_argument(af, body, builtin_args(site)[0], target, code, "what `filter` returns", report)
+    else:
+        judge_argument(af, body, st, g, builtin_args(site)[0], target, code, site, true, consumed, report)
 
 # judge the value `arg` that the function `target` hands to another task, stores under a lock or in a
 # frozen field, as `code` says. with `each`, it gets the elements of `arg` one by one.
@@ -3685,23 +3642,9 @@ fn report_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
             if ev.kind == "guarded" or outlives_block(af, body, st, g, ev.a, ev.block):
                 report_kept_by_closure(af, body, st, g, ev.b, "this stores it where it outlives the block")
         elif ev.kind == "call":
-            report_call_lock_leaks(af, body, st, g, ev, af.targets[ev.a])
-        elif ev.kind == "callback":
-            callback := known_function(af, ev.b)
-            if callback >= 0 and node_kind(callback) == "fn_decl":
-                report_call_lock_leaks(af, body, st, g, ev, [callback])
-            elif callback < 0 or not (inside_block(af, ev.block, callback) or ho_callback_is_non_mutating(af, callback)):
-                for arg in callback_args(ev.site, ev.b, 0):
-                    report_given(af, body, st, g, ev, arg, NOT_FOLLOWED)
-
-# the function or the closure that the value of a node always is, or -1
-fn known_function(af: AliasFlow, value: Int) -> Int:
-    decl := if node_kind(value) == "ident": af.defs.get_default(value, -1) else: value
-    if decl < 0 or node_kind(decl) == "fn_decl" or node_kind(decl) == "lambda":
-        return decl
-    node := get_node(decl)
-    is_fixed := node.kind == "binding" and not node.value.ends_with(" mut") and not node.children.is_empty()
-    return if is_fixed: known_function(af, node.children[node.children.len() - 1]) else: -1
+            report_call_lock_leaks(af, body, st, g, ev)
+        elif ev.kind == "given" and not inside_block(af, ev.block, ev.b) and not closure_only_reads(af, ev.b):
+            report_lock_leak(af, body, st, g, ev.a, ev.block, NOT_FOLLOWED, false)
 
 fn parent_of(body: AliasBody, idx: Int) -> Int:
     if body.parents.is_empty():
@@ -3709,61 +3652,40 @@ fn parent_of(body: AliasBody, idx: Int) -> Int:
     return body.parents.get_default(idx, body.decl)
 
 # a guarded value passed to a callee that keeps it past the call
-fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, targets: List[Int]):
-    for t in targets:
+fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent):
+    for t in af.targets[ev.a]:
         s := summary_of(af, t).unwrap_or(af.nothing)
         name := get_node(t).value
         mut escaped := s.escaped.copy()
         for cb_key, arg_keys in s.param_calls:
-            if event_args(af, ev, t, cb_key).filter(fn(cb_arg: Int) => callback_is_readonly(af, cb_arg)).is_empty():
+            cb_arg := call_arg(af, ev.a, t, cb_key)
+            if cb_arg < 0 or not callback_is_readonly(af, cb_arg):
                 escaped.extend(arg_keys)
         for key in escaped:
-            for arg in event_args(af, ev, t, key):
-                report_given(af, body, st, g, ev, arg, "'{name}' lets it escape")
+            value := call_arg_of(af, ev.a, t, key)
+            if value >= 0:
+                report_lock_leak(af, body, st, g, value, ev.block, "'{name}' lets it escape", false)
         for key, val in s.stores:
-            for container in event_args(af, ev, t, key):
-                if is_guarded_write(body, container) or content_safe(af, container) or not outlives_block(af, body, st, g, container, ev.block):
-                    continue
-                for src in val.filter(is_param_source):
-                    for value in event_args(af, ev, t, src):
-                        report_given(af, body, st, g, ev, value, "'{name}' stores it in an argument that outlives the block")
+            container := call_arg(af, ev.a, t, key)
+            if container < 0 or stores_in_guard(af, body, st, s, key, container) or content_safe(af, container):
+                continue
+            for src in val:
+                value := call_arg_of(af, ev.a, t, src)
+                if value >= 0 and outlives_block(af, body, st, g, container, ev.block):
+                    report_lock_leak(af, body, st, g, value, ev.block, "'{name}' stores it in an argument that outlives the block", false)
         for key, val in s.puts:
-            if key != "x" and event_args(af, ev, t, key).filter(fn(container: Int) => outlives_block(af, body, st, g, container, ev.block)).is_empty():
+            container := if key == "x": -1 else: call_arg(af, ev.a, t, key)
+            if key != "x" and (container < 0 or not outlives_block(af, body, st, g, container, ev.block)):
                 continue
             for src in val.filter(fn(src: String) => src != key):
                 how := "'{name}' keeps it in a closure that outlives the block"
-                for value in event_args(af, ev, t, src.strip_prefix(CLOSURES_OF).unwrap_or(src)):
-                    if src.starts_with(CLOSURES_OF):
-                        report_kept_by_closure(af, body, st, g, value, how)
-                    else:
-                        report_given(af, body, st, g, ev, value, how)
-
-# what a "call" or a "callback" event passes for the parameter `key` of `target`
-fn event_args(af: AliasFlow, ev: AliasEvent, target: Int, key: String) -> List[Int]:
-    if not is_param_source(key):
-        return []
-    if ev.kind == "callback":
-        return callback_args(ev.site, target, if key == "p0": 0 else: 1)
-    arg := call_arg(af, ev.a, target, key)
-    return if arg < 0: [] else: [arg]
-
-# what the builtin call `call` passes for the parameter at `place` of `callback`: the receiver,
-# which stands for its elements, or what `reduce` starts with and then what the callback returned
-fn callback_args(call: Int, callback: Int, place: Int) -> List[Int]:
-    args := builtin_args(call)
-    if args.len() < 3 or place > 0:
-        return [args[0]]
-    mut first := [args[1]]
-    first.extend(if node_kind(callback) == "lambda": lambda_results(callback) else: [args[0]])
-    return first
-
-# report a value that an event passes to a function which keeps it
-fn report_given(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, value: Int, how: String):
-    # a callback gets the elements of the receiver only
-    if ev.kind == "callback" and value == ev.a and content_safe(af, value):
-        report_kept_by_closure(af, body, st, g, value, how)
-    else:
-        report_lock_leak(af, body, st, g, value, ev.block, how, false)
+                value := call_arg_of(af, ev.a, t, src)
+                if value < 0:
+                    continue
+                if src.starts_with(CLOSURES_OF):
+                    report_kept_by_closure(af, body, st, g, value, how)
+                else:
+                    report_lock_leak(af, body, st, g, value, ev.block, how, false)
 
 # a name made inside a `locked` block keeps its value until the function returns, after the
 # unlock. the `drop` of a value that was made there can't use what the lock guards (E276).
@@ -3794,26 +3716,22 @@ fn values_made(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, e
         if not drop_uses(af, ev.b).is_empty():
             made.push(Made(ev.b, ev.a, used_roots(af, body, st, g, ev)))
         return made
-    if not ",call,fv_call,ho_call,".contains(",{ev.kind},"):
+    if ev.kind != "call" and ev.kind != "fv_call":
         return made
-    call := if ev.kind == "ho_call": ev.site else: ev.a
-    if ev.kind != "ho_call":
-        for t in event_targets(af, ev):
-            add_made(af, st, call, t, false, made)
-    for child, i in get_node(call).children:
-        decl := if i > 0 or node_kind(call) != "call": named_function(af, arg_value(child)) else: -1
+    for t in event_targets(af, ev):
+        add_made(af, st, ev.a, t, false, made)
+    for child, i in get_node(ev.a).children:
+        decl := if i > 0 or node_kind(ev.a) != "call": named_function(af, arg_value(child)) else: -1
         if decl >= 0:
-            add_made(af, st, call, decl, true, made)
+            add_made(af, st, ev.a, decl, true, made)
     return made
 
 # the function that a name stands for, also when it is a local that starts with one, or -1
 fn named_function(af: AliasFlow, value: Int) -> Int:
-    if node_kind(value) != "ident" or not af.defs.contains_key(value):
-        return -1
-    decl := get_node(af.defs[value])
-    if decl.kind == "binding" and decl.children.len() > 0:
+    decl := get_node(af.defs.get_default(value, value))
+    if node_kind(value) == "ident" and decl.kind == "binding" and decl.children.len() > 0:
         return named_function(af, decl.children[decl.children.len() - 1])
-    return if decl.kind == "fn_decl": af.defs[value] else: -1
+    return function_meant(af.defs, value)
 
 # add the values that `target` makes when `call` calls it, or when it calls `target` itself and
 # `by_name` is set
@@ -3927,7 +3845,13 @@ fn given_to(af: AliasFlow, body: AliasBody, param: Int) -> List[Int]:
     for use in uses_of_closure(af, body, param):
         call := call_around(body, use)
         if callback_builtin(af.defs, call) != "":
-            given.extend(callback_args(call, lam, if get_node(lam).children[0] == param: 0 else: 1))
+            if let place = get_node(lam).children.index_of(param):
+                for made in builtin_calls(call, af.fns).calls:
+                    arg := get_node(made).children[place + 1]
+                    if af.fns.made_at.contains_key(arg) and node_kind(arg) == "call":
+                        given.extend(lambda_results(lam))
+                    else:
+                        given.push(arg)
         else:
             given.extend(get_node(call).children.map(arg_value).filter(fn(arg: Int) => arg != use))
     return given
@@ -4143,19 +4067,25 @@ fn add_kept(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, valu
                 held.in_drop = was_in_drop or is_used_by_drop(af, used)
                 add_held(af, body, st, g, used, held)
                 held.in_drop = was_in_drop
+    elif kind == "call" and node_kind(node.children[0]) == "lambda":
+        for child in node.children.slice(1, node.children.len()):
+            add_kept(af, body, st, g, arg_value(child), held)
+        for result in lambda_results(node.children[0]):
+            add_kept(af, body, st, g, result, held)
     elif calls_function_value(af.defs, value):
         # the result can be something that the closure holds, or that it gets
         for child in node.children:
             add_held(af, body, st, g, arg_value(child), held)
     elif ",spawn,await,".contains(",{kind},"):
         return
+    elif callback_builtin(af.defs, value) != "":
+        does := builtin_calls(value, af.fns)
+        for part in [does.given, does.held]:
+            for idx in part:
+                add_kept(af, body, st, g, idx, held)
     elif kind != "field_access" and kind != "index" or hides_parts(af, value):
-        for child, i in node.children:
-            part := arg_value(child)
-            if i > 0 and callback_builtin(af.defs, value) != "" and is_callback_expr(part):
-                add_kept_by_callback(af, body, st, g, value, part, held)
-            else:
-                add_kept(af, body, st, g, part, held)
+        for child in node.children:
+            add_kept(af, body, st, g, arg_value(child), held)
 
 # add everything that the value of a node holds, by itself and by its closures
 fn add_held(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, held: HeldSources):
@@ -4166,6 +4096,9 @@ fn add_held(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, valu
             held.add_source(src)
     held.add_locals(r.locals)
     held.add_locals(r.held_locals)
+    if af.fns.made_at.contains_key(value):
+        # `filter` also returns the element that its function gets
+        add_by_source(af, body, st, g, SAME_RESULT, value, -1, held)
     for l in r.locals:
         for param in g.members.get_default(uf_find(st, l), [l]):
             for use in uses_of_closure(af, body, param):
@@ -4239,29 +4172,6 @@ fn taken_from(af: AliasFlow, body: AliasBody, call: Int) -> List[Int]:
                 if not values.filter(fn(value: Int) => has_result_of(af, value, call)).is_empty():
                     push_local(locals, l)
     return locals
-
-# add what is in the result of the function `callback`, which the builtin `call` calls with parts
-# of its other arguments
-fn add_kept_by_callback(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, callback: Int, held: HeldSources):
-    if node_kind(callback) == "lambda":
-        for result in lambda_results(callback):
-            add_kept(af, body, st, g, result, held)
-        return
-    decl := named_function(af, callback)
-    add_from_builtin(af, body, st, g, call, callback, if decl < 0: ["p0"] else: summary_of(af, decl).unwrap_or(af.nothing).kept, held)
-
-# add the sources in a summary of the function `callback`, seen from the builtin `call` that calls it
-fn add_from_builtin(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, callback: Int, sources: List[String], held: HeldSources):
-    for src in sources:
-        if is_guard_source(src):
-            held.add_source(src)
-            continue
-        for child in get_node(call).children:
-            if arg_value(child) != callback:
-                add_by_source(af, body, st, g, src, call, arg_value(child), held)
-        # the result of `filter` has what the callback gets
-        if callback_builtin(af.defs, call) == "filter" and is_param_source(src.strip_prefix(DROPPED).unwrap_or(src)):
-            add_by_source(af, body, st, g, if src.starts_with(DROPPED): DROPPED + SAME_RESULT else: SAME_RESULT, call, -1, held)
 
 # add what the closures hold that the body puts into a local
 fn add_kept_by_local(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, l: Int, held: HeldSources):
@@ -4359,7 +4269,7 @@ fn summarize_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGr
         mut held := HeldSources({}, [])
         if ev.kind == "return" or (ev.kind != "call" and is_out_of_reach(af, ev)):
             add_kept(af, body, st, g, ev.b, held)
-        elif ev.kind == "call" or ev.kind == "callback":
+        elif ev.kind == "call":
             held = put_out_of_reach(af, body, st, g, ev)
         note_same_values(af, body, st, held)
         for src in held.found:
@@ -4385,17 +4295,13 @@ fn note_same_value(af: AliasFlow, groups: List[Int], value: Int, same: String, f
     if groups.filter(fn(root: Int) => found.dropped.contains(root)).len() + calls.filter(fn(call: Int) => held.results[call]).len() > 0:
         push_source(held.found, DROPPED + same)
 
-# what the closures hold that a call, or a builtin's callback, puts where the function can't follow it
+# what the closures hold that a call puts where the function can't follow it
 fn put_out_of_reach(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> HeldSources:
     held := HeldSources({}, [])
     for t in event_targets(af, ev):
         for key, sources in summary_of(af, t).unwrap_or(af.nothing).puts:
-            if key != "x" and event_args(af, ev, t, key).filter(fn(arg: Int) => owners_of(af, arg).contains(GLOBAL_OWNER)).is_empty():
-                continue
-            if ev.kind == "call":
+            if key == "x" or owners_of(af, call_arg(af, ev.a, t, key)).contains(GLOBAL_OWNER):
                 add_mapped(af, body, st, g, ev.a, t, sources, held)
-            else:
-                add_from_builtin(af, body, st, g, ev.site, ev.b, sources, held)
     return held
 
 # whether an event puts a value where the function can't follow it. what a closure returns belongs
@@ -4413,7 +4319,9 @@ fn is_out_of_reach(af: AliasFlow, ev: AliasEvent) -> Bool:
 # the block (a parameter and self count as declared outside)
 fn outlives_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, container: Int, block: Int) -> Bool:
     r := alias_roots(af, st, container)
-    if r.sources.len() > 0 or r.held_sources.len() > 0 or is_outside(af, body, container, block):
+    # a new container can have what a lock guards
+    held := r.held_sources.filter(fn(src: String) => not is_guard_source(src))
+    if r.sources.len() > 0 or held.len() > 0 or is_outside(af, body, container, block):
         return true
     mut groups: List[Int] := []
     for l in r.locals:

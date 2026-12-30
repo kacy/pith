@@ -46,6 +46,9 @@ fn owner_of(rows: List[String]) -> fn() -> Int:
     batch := Batch(rows)
     return fn() => batch.rows.len()
 
+fn giver(all: List[List[String]]) -> fn() -> List[List[String]]:
+    return fn() => all
+
 fn put(all: List[fn() -> Int], rows: List[String]):
     all.push(toucher(rows))
 
@@ -104,6 +107,15 @@ fn called_from_a_threadlocal() -> Int:
     keep(rows)
     task := spawn touch(rows)
     return kept() + await task
+
+# the list that comes out of the closure is `all`, so `rows` is in `all` as well.
+fn put_into_what_a_closure_gives() -> Int:
+    rows := ["a"]
+    all: List[List[String]] := []
+    gives := [giver(all)]
+    gives[0]().push(rows)
+    task := spawn touch(rows)
+    return touch(all[0]) + await task
 
 # a builtin such as `map` calls the function that keeps the closure.
 fn kept_by_map() -> Int:
@@ -214,6 +226,7 @@ fn drop_calls_it() -> Task[Int]:
 fn main():
     print("{called_after()} {called_through_two_closures()} {called_from_a_field()}")
     print("{called_from_a_list()} {called_from_a_threadlocal()} {called_in_a_loop()}")
+    print("{put_into_what_a_closure_gives()}")
     print("{list_and_closure_from_one_call()} {given_to_a_function()} {sent()}")
     (run, task) := returned()
     print("{run()} {await task}")

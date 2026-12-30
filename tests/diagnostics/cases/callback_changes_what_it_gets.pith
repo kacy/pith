@@ -1,0 +1,69 @@
+# the function that `reduce` gets is called with the value to start with, so it can't change one that
+# another task reads: a frozen field, or a global.
+struct Page:
+    frozen first: List[String]
+    frozen second: List[String]
+    frozen third: List[String]
+    frozen fourth: List[String]
+    frozen fifth: List[String]
+    frozen sixth: List[String]
+
+mut seen: List[String] := ["a"]
+
+fn total(page: Page) -> Int:
+    return page.first.len() + page.second.len() + page.third.len() + page.fourth.len() + page.fifth.len() + page.sixth.len()
+
+fn seen_total() -> Int:
+    return seen.len()
+
+fn add(rows: List[String], n: Int) -> List[String]:
+    rows.push("{n}")
+    return rows
+
+fn count(rows: List[String], n: Int) -> List[String]:
+    return ["{rows.len() + n}"]
+
+fn of_a_frozen_field(page: Page) -> Int:
+    task := spawn total(page)
+    rows := [1, 2].reduce(page.first, add)
+    return await task
+
+fn as_a_function(page: Page) -> Int:
+    task := spawn total(page)
+    rows := reduce([1, 2], page.second, add)
+    return await task
+
+fn with_a_closure(page: Page) -> Int:
+    task := spawn total(page)
+    rows := [1, 2].reduce(page.third, fn(rows: List[String], n: Int) => add(rows, n))
+    return await task
+
+fn grow(rows: List[String]) -> Int:
+    return [1, 2].reduce(rows, add).len()
+
+fn inside_a_function(page: Page) -> Int:
+    task := spawn total(page)
+    n := grow(page.fourth)
+    return n + await task
+
+fn with_a_parameter(page: Page, use: fn(List[String], Int) -> List[String]) -> Int:
+    task := spawn total(page)
+    rows := [1, 2].reduce(page.fifth, use)
+    return await task
+
+fn of_a_global() -> Int:
+    task := spawn seen_total()
+    rows := [1, 2].reduce(seen, add)
+    return await task
+
+# this function only reads
+
+fn only_reads(page: Page) -> Int:
+    task := spawn total(page)
+    rows := [1, 2].reduce(page.sixth, count)
+    return rows.len() + await task
+
+fn main():
+    page := Page(["a"], ["b"], ["c"], ["d"], ["e"], ["f"])
+    print("{of_a_frozen_field(page)} {as_a_function(page)} {with_a_closure(page)}")
+    print("{inside_a_function(page)} {with_a_parameter(page, add)} {of_a_global()} {only_reads(page)}")

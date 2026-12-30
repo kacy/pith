@@ -2903,8 +2903,12 @@ fn ir_emit_cond_branch(cond_idx: Int, true_label: String, false_label: String):
     cr := ir_expr(cond_idx)
     ir_emit("brif {cr} {true_label} {false_label}")
 
-# what an append to a ByteBuffer seldom needs: more room, more than four digits, and escapes
-LONG_WAYS := {"std$bytes$reserve", "std$bytes$write_long_number", "std$bytes$write_any_number", "std$bytes$write_escaped"}
+# what an append to a ByteBuffer seldom needs: more room, more than four digits, and escapes.
+# cranelift never goes to `write_literal`, and llvm knows whether it does before it uses the label.
+LONG_WAYS := {
+    "std$bytes$reserve", "std$bytes$write_long_number", "std$bytes$write_any_number", "std$bytes$write_escaped",
+    "std$bytes$write_literal"
+}
 
 # emit a label and clear the return-tracking flag: a label starts a
 # fresh block, so whatever terminator came before it belongs to a

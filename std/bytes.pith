@@ -356,7 +356,7 @@ fn write_number(buffer: ByteBuffer, number: Int) -> Int:
 fn write_long_number(buffer: ByteBuffer, number: Int) -> Int:
     if number < 0 or number >= EIGHT_DIGITS or buffer.size.wrapping_sub(buffer.count) < 8:
         return write_any_number(buffer, number)
-    written := write_first(buffer.start.offset(buffer.count), 0, number)
+    written := write_first(buffer.start.offset(buffer.count), 0, eight_digits(number))
     buffer.count = buffer.count.wrapping_add(written)
     return written
 
@@ -373,12 +373,12 @@ fn write_any_number(buffer: ByteBuffer, number: Int) -> Int:
     last := abs(number % EIGHT_DIGITS)
     rest := abs(number / EIGHT_DIGITS)
     if rest == 0:
-        written = write_first(start, written, last)
+        written = write_first(start, written, eight_digits(last))
     else:
         if rest < EIGHT_DIGITS:
-            written = write_first(start, written, rest)
+            written = write_first(start, written, eight_digits(rest))
         else:
-            written = write_first(start, written, rest / EIGHT_DIGITS)
+            written = write_first(start, written, eight_digits(rest / EIGHT_DIGITS))
             unsafe start.store[Int](eight_digits(rest % EIGHT_DIGITS), written)
             written += 8
         unsafe start.store[Int](eight_digits(last), written)
@@ -386,9 +386,8 @@ fn write_any_number(buffer: ByteBuffer, number: Int) -> Int:
     buffer.count = buffer.count.wrapping_add(written)
     return written
 
-# write up to eight digits without the zeros at the start, and return where they end
-fn write_first(start: Pointer, at: Int, number: Int) -> Int:
-    digits := eight_digits(number)
+# write eight digits without the zeros at the start, and return where they end
+fn write_first(start: Pointer, at: Int, digits: Int) -> Int:
     zeros := bit_and(bit_or(bit_xor(digits, 0x3030303030303030), bit_shl(1, 63)).trailing_zeros(), 56)
     unsafe start.store[Int](bit_shr(digits, zeros), at)
     return at + 8 - bit_shr(zeros, 3)
@@ -401,78 +400,47 @@ fn write_first(start: Pointer, at: Int, number: Int) -> Int:
 # the unused end of a word
 AROUND_TEXT := 32
 
-# a text of less than 8 bytes in a word, with bytes after it that json doesn't escape
-unsafe fn short_word(text: Pointer, size: Int) -> Int:
-    bits := size.wrapping_mul(8)
-    after := bit_shl(-1, bit_and(bits, 63))
-    if size >= 4:
-        tail := text.load[UInt32](size.wrapping_sub(4)).to_int()
-        return bit_or(bit_or(text.load[UInt32]().to_int(), bit_shl(tail, bit_and(bits.wrapping_sub(32), 31))), after)
-    if size <= 0:
-        return after
-    # the first, the middle and the last of up to 3 bytes
-    middle := bit_shr(size, 1)
-    last := size.wrapping_sub(1)
-    ends := bit_or(text.load[UInt8]().to_int(), bit_shl(text.load[UInt8](last).to_int(), bit_and(last.wrapping_mul(8), 31)))
-    return bit_or(bit_or(ends, bit_shl(text.load[UInt8](middle).to_int(), bit_and(middle.wrapping_mul(8), 31))), after)
-
-# copy two words of a text, the second one to `step`, and return how many bytes of them come
-# before one that json escapes. it's 16 or more when none does.
-unsafe fn copy_words(head: Int, tail: Int, target: Pointer, step: Int) -> Int:
+# copy a text to `target` up to the first byte that json escapes, and return how many bytes
+# that is. the 8 bytes after the text may be written, and mean nothing. up to 8 bytes before it
+# are read, which is the header when the text is a whole string.
+unsafe fn copy_plain(text: Pointer, size: Int, target: Pointer) -> Int:
+    if size > 16:
+        return copy_long(text, size, target)
+    # two words, the second of which ends with the text
+    last := size.wrapping_sub(8)
+    mut tail := text.load[Int](last)
+    mut head := tail
+    if last >= 0:
+        head = text.load[Int]()
+        target.store[Int](tail, last)
+    else:
+        # what comes before the text is shifted out, and bytes that json doesn't escape come in
+        # after it
+        bits := bit_and(size.wrapping_mul(8), 63)
+        head = bit_or(bit_shr(tail, bit_and((0).wrapping_sub(bits), 63)), bit_shl(-1, bits))
+        tail = head
     target.store[Int](head)
-    target.store[Int](tail, step)
     escapes := pith_json_mask16(head, tail)
     if escapes == 0:
-        return 16
+        return size
     at := escapes.trailing_zeros()
-    return if at < 8: at else: at.wrapping_add(step).wrapping_sub(8)
+    return if at < 8: at else: at.wrapping_add(last).wrapping_sub(8)
 
-# copy a text to `target` up to the first byte that json escapes, and return how many bytes
-# that is. the 8 bytes after the text may be written, and mean nothing. this is for a text of up
-# to 16 bytes.
-unsafe fn copy_short(text: Pointer, size: Int, target: Pointer) -> Int:
-    if size < 8:
-        word := short_word(text, size)
-        return min(copy_words(word, word, target, 0), size)
-    last := size.wrapping_sub(8)
-    return min(copy_words(text.load[Int](), text.load[Int](last), target, last), size)
-
-# the same for a text of 16 bytes or more. the last 16 bytes end with the text, and overlap
-# those before them.
+# the same for a text of more than 16 bytes. the last 16 end with the text, and overlap those
+# before them.
 unsafe fn copy_long(text: Pointer, size: Int, target: Pointer) -> Int:
     mut at := 0
     while at < size:
         place := min(at, size.wrapping_sub(16))
-        plain := copy_words(text.load[Int](place), text.load[Int](place.wrapping_add(8)), target.offset(place), 8)
-        if plain < 16:
-            return place.wrapping_add(plain)
+        head := text.load[Int](place)
+        tail := text.load[Int](place.wrapping_add(8))
+        target.store[Int](head, place)
+        target.store[Int](tail, place.wrapping_add(8))
+        escapes := pith_json_mask16(head, tail)
+        if escapes != 0:
+            return place.wrapping_add(escapes.trailing_zeros())
         at = at.wrapping_add(16)
     return size
-
-unsafe fn copy_plain(text: Pointer, size: Int, target: Pointer) -> Int:
-    return if size < 16: copy_short(text, size, target) else: copy_long(text, size, target)
-
-# `write_json_text` for a literal of 1 to 16 bytes, or -1 if it has a byte that json escapes or
-# there may be no room. one with less than 8 is read with the end of its header, which is then
-# shifted out.
-fn write_literal(buffer: ByteBuffer, text: String, size: Int, lead: Int, lead_len: Int, trail: Int, trail_len: Int) -> Int:
-    if lead_len < 0 or lead_len > 8 or trail_len < 0 or trail_len > 8 or buffer.size.wrapping_sub(buffer.count) < AROUND_TEXT:
-        return -1
-    source := text.pointer()
-    last := size.wrapping_sub(8)
-    bits := if last < 0: bit_and(size.wrapping_mul(8), 63) else: 0
-    header := bit_and((0).wrapping_sub(bits), 63)
-    after := if last < 0: bit_shl(-1, bits) else: 0
-    head := bit_or(bit_shr(unsafe source.load[Int](min(last, 0)), header), after)
-    tail := bit_or(bit_shr(unsafe source.load[Int](last), header), after)
-    target := buffer.start.offset(buffer.count).offset(lead_len)
-    unsafe buffer.start.store[Int](lead, buffer.count)
-    if unsafe copy_words(head, tail, target, max(last, 0)) < 16:
-        return -1
-    unsafe target.store[Int](trail, size)
-    written := lead_len.wrapping_add(size).wrapping_add(trail_len)
-    buffer.count = buffer.count.wrapping_add(written)
-    return written
 
 # write how json escapes a byte, and return how long that is
 unsafe fn write_escape(target: Pointer, byte: Int) -> Int:
@@ -504,7 +472,7 @@ fn write_text(buffer: ByteBuffer, text: String, lead: Int, lead_len: Int, trail:
     if plain < size:
         return write_escaped(buffer, text, plain, lead_len, trail, trail_len)
     unsafe target.store[Int](trail, size)
-    written := size.wrapping_add(lead_len + trail_len)
+    written := size.wrapping_add(lead_len).wrapping_add(trail_len)
     buffer.count = buffer.count.wrapping_add(written)
     return written
 
@@ -538,6 +506,21 @@ fn write_escaped(buffer: ByteBuffer, text: String, plain: Int, lead_len: Int, tr
     unsafe buffer.start.store[Int](trail, end)
     buffer.count = end.wrapping_add(trail_len)
     return buffer.count.wrapping_sub(before)
+
+# `write_json_text` for a text of `size` bytes that the compiler knows. most keys have up to 16
+# bytes, and of those the stores are all that is left to do when the program runs.
+fn write_literal(buffer: ByteBuffer, text: String, size: Int, lead: Int, lead_len: Int, trail: Int, trail_len: Int) -> Int:
+    no_room := buffer.size.wrapping_sub(buffer.count) < AROUND_TEXT
+    if size > 16 or no_room or lead_len < 0 or lead_len > 8 or trail_len < 0 or trail_len > 8:
+        return write_text(buffer, text, lead, lead_len, trail, trail_len)
+    unsafe buffer.start.store[Int](lead, buffer.count)
+    target := buffer.start.offset(buffer.count).offset(lead_len)
+    if unsafe copy_plain(text.pointer(), size, target) < size:
+        return write_text(buffer, text, lead, lead_len, trail, trail_len)
+    unsafe target.store[Int](trail, size)
+    written := lead_len.wrapping_add(size).wrapping_add(trail_len)
+    buffer.count = buffer.count.wrapping_add(written)
+    return written
 
 # ---------------------------------------------------------------
 # buffers
@@ -694,13 +677,9 @@ impl ByteBuffer:
     ## the quotes, colon and comma around a key or a value, so each takes one
     ## call. returns the bytes written, or -1 when a length is outside 0..=8.
     fn write_json_text(text: String, lead: Int, lead_len: Int, trail: Int, trail_len: Int) -> Int:
-        # most keys are literals of up to 16 bytes. of those the stores are all that is left to do
-        # when the program runs.
-        size := unsafe pith_known_length(text)
-        if size >= 1 and size <= 16:
-            written := write_literal(self, text, size, lead, lead_len, trail, trail_len)
-            if written >= 0:
-                return written
+        known := unsafe pith_known_length(text)
+        if known > 0:
+            return write_literal(self, text, known, lead, lead_len, trail, trail_len)
         return write_text(self, text, lead, lead_len, trail, trail_len)
 
     fn set(index: Int, value: Int) -> Bool:

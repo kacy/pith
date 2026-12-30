@@ -1,0 +1,162 @@
+# a function can return a closure that holds what the function got. a use of the closure is then a
+# use of that, as it is for a closure that is written in place.
+
+struct Hook:
+    pub run: fn() -> Int
+    pub n: Int
+
+struct Made:
+    pub mut rows: List[String]
+    pub run: fn() -> Int
+
+struct Batch:
+    pub mut rows: List[String]
+
+impl Drop for Batch:
+    fn drop():
+        self.rows.push("gone")
+
+struct Later:
+    pub run: fn() -> Int
+
+impl Drop for Later:
+    fn drop():
+        print("{(self.run)()}")
+
+threadlocal mut kept: fn() -> Int := fn() => 0
+
+fn touch(rows: List[String]) -> Int:
+    rows.push("x")
+    return rows.len()
+
+fn toucher(rows: List[String]) -> fn() -> Int:
+    return fn() => touch(rows)
+
+fn wrapped(run: fn() -> Int) -> fn() -> Int:
+    return fn() => run() + 1
+
+fn made() -> Made:
+    rows := ["a"]
+    return Made(rows, toucher(rows))
+
+fn made_again() -> Made:
+    return made()
+
+fn owner_of(rows: List[String]) -> fn() -> Int:
+    batch := Batch(rows)
+    return fn() => batch.rows.len()
+
+fn put(all: List[fn() -> Int], rows: List[String]):
+    all.push(toucher(rows))
+
+fn keep(rows: List[String]):
+    kept = toucher(rows)
+
+fn made_into(all: List[fn() -> Int]) -> List[String]:
+    rows := ["a"]
+    all.push(toucher(rows))
+    return rows
+
+fn begin(run: fn() -> Int, rows: List[String]) -> Task[Int]:
+    task := spawn touch(rows)
+    print("{run()}")
+    return task
+
+fn called_after() -> Int:
+    rows := ["a"]
+    run := toucher(rows)
+    task := spawn touch(rows)
+    return run() + await task
+
+fn called_through_two_closures() -> Int:
+    rows := ["a"]
+    run := wrapped(toucher(rows))
+    task := spawn touch(rows)
+    return run() + await task
+
+fn called_from_a_field() -> Int:
+    rows := ["a"]
+    hook := Hook(toucher(rows), 1)
+    task := spawn touch(rows)
+    return (hook.run)() + await task
+
+fn called_from_a_list() -> Int:
+    rows := ["a"]
+    mut all: List[fn() -> Int] := []
+    put(all, rows)
+    task := spawn touch(rows)
+    return all[0]() + await task
+
+fn called_from_a_threadlocal() -> Int:
+    rows := ["a"]
+    keep(rows)
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn called_in_a_loop() -> Int:
+    mut run := toucher(["a"])
+    mut n := 0
+    for i in 0..3:
+        n += run()
+        rows := ["b"]
+        run = toucher(rows)
+        task := spawn touch(rows)
+        if i == 2:
+            n += await task
+    return n
+
+fn list_and_closure_from_one_call() -> Int:
+    both := made_again()
+    rows := both.rows
+    run := both.run
+    task := spawn touch(rows)
+    return run() + await task
+
+fn result_and_closure_in_a_list() -> Int:
+    mut all: List[fn() -> Int] := []
+    rows := made_into(all)
+    task := spawn touch(rows)
+    return all[0]() + await task
+
+fn result_is_sent() -> Int:
+    mut all: List[fn() -> Int] := []
+    todo := Channel[List[String]](1)
+    todo.send(made_into(all))
+    return all[0]()
+
+fn given_to_a_function() -> Int:
+    rows := ["a"]
+    return await begin(toucher(rows), rows)
+
+fn sent() -> Int:
+    rows := ["a"]
+    run := toucher(rows)
+    todo := Channel[List[String]](1)
+    todo.send(rows)
+    return run()
+
+fn returned() -> (fn() -> Int, Task[Int]):
+    rows := ["a"]
+    run := toucher(rows)
+    task := spawn touch(rows)
+    return (run, task)
+
+fn owner_goes_with_the_scope() -> Task[Int]:
+    rows := ["a"]
+    run := owner_of(rows)
+    print("{run()}")
+    return spawn touch(rows)
+
+fn drop_calls_it() -> Task[Int]:
+    rows := ["a"]
+    later := Later(toucher(rows))
+    return spawn touch(rows)
+
+fn main():
+    print("{called_after()} {called_through_two_closures()} {called_from_a_field()}")
+    print("{called_from_a_list()} {called_from_a_threadlocal()} {called_in_a_loop()}")
+    print("{list_and_closure_from_one_call()} {given_to_a_function()} {sent()}")
+    (run, task) := returned()
+    print("{run()} {await task}")
+    print("{result_and_closure_in_a_list()} {result_is_sent()}")
+    print("{await owner_goes_with_the_scope()} {await drop_calls_it()}")

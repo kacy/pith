@@ -4,6 +4,8 @@ guard mu:
     mut held: List[String] := ["a", "b"]
     mut job: Job := Job(fn() => 1, ["c"])
 
+threadlocal mut kept: fn() -> Int := fn() => 0
+
 struct Box:
     pub mut run: fn() -> Int
 
@@ -73,6 +75,11 @@ fn is_put_in_a_list() -> Int:
     locked mu:
         all.push(sizer(held))
     return all.len()
+
+fn is_kept_by_the_thread() -> Int:
+    locked mu:
+        kept = sizer(held)
+    return kept()
 
 fn is_made_by_map() -> List[fn() -> Int]:
     locked mu:
@@ -162,4 +169,4 @@ fn main():
     g := is_returned_with_a_name()
     print("{f()} {g()} {is_assigned()} {is_in_a_field()} {accepted().len()} {await task}")
     made := [is_made_by_a_function(), is_made_by_two_functions(), is_made_by_a_method(), is_made_from_its_result(), has_more_than_the_stored_closure()]
-    print("{made.len()} {has_the_stored_closure().len()} {is_put_in_a_field()} {is_put_in_a_list()} {is_made_by_map().len()}")
+    print("{made.len()} {has_the_stored_closure().len()} {is_put_in_a_field()} {is_put_in_a_list()} {is_made_by_map().len()} {is_kept_by_the_thread()}")

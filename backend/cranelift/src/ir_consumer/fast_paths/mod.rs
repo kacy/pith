@@ -347,6 +347,7 @@ pub(super) fn inline_runtime_call(
             }
         }
         ("pith_mask_eq16", 2) => inline_mask_eq16(builder, args[0], args[1]),
+        ("pith_text_is_known", 1) => builder.ins().iconst(types::I64, 0),
         ("bytes_read_word", 3) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);

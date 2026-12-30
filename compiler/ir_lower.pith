@@ -2903,18 +2903,21 @@ fn ir_emit_cond_branch(cond_idx: Int, true_label: String, false_label: String):
     cr := ir_expr(cond_idx)
     ir_emit("brif {cr} {true_label} {false_label}")
 
+# what an append to a ByteBuffer seldom needs: more room, more than four digits, and escapes
+LONG_WAYS := {"std$bytes$reserve", "std$bytes$write_long_number", "std$bytes$write_escaped"}
+
 # emit a label and clear the return-tracking flag: a label starts a
 # fresh block, so whatever terminator came before it belongs to a
 # different path
 #
-# the way that makes room in a ByteBuffer is cold. both backends then keep it out of the
-# functions that they copy an append into.
+# the way to a function in LONG_WAYS is cold. both backends then keep it out of the functions
+# that they copy an append into.
 fn ir_emit_if_branch(branch: IrIfBranch, then_label: String, next_label: String, end_label: String):
     if branch.cond_idx >= 0:
         ir_emit_cond_branch(branch.cond_idx, then_label, next_label)
         if branch.body_idx >= 0:
             ir_mark_guarded_steps(branch.cond_idx, branch.body_idx)
-    if branch.body_idx >= 0 and ir_first_call_name(branch.body_idx) == "std$bytes$reserve":
+    if branch.body_idx >= 0 and LONG_WAYS.contains(ir_first_call_name(branch.body_idx)):
         ir_emit_cold_label(then_label)
     else:
         ir_emit_label(then_label)
@@ -2928,6 +2931,8 @@ fn ir_emit_if_branch(branch: IrIfBranch, then_label: String, next_label: String,
 fn ir_first_call_name(body_idx: Int) -> String:
     mut first := get_node(body_idx)
     while (first.kind == "then" or first.kind == "block") and not first.children.is_empty():
+        first = get_node(first.children[0])
+    if first.kind == "return" and not first.children.is_empty():
         first = get_node(first.children[0])
     if first.kind != "call" or first.children.is_empty():
         return ""

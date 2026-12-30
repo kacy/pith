@@ -30,8 +30,9 @@ function or the last 60 samples of a gauge. Use a list for everything else.
 ## Make an array
 
 A literal becomes an array where one is wanted: a variable with a type, a parameter, a
-field or a `return`. On its own, `[1, 2, 3]` is a list. The number of elements has to
-match, or you get E200.
+field or a `return`. In `if ready: a else: [0, 0, 0]`, the literal is an array when `a` is
+one. On its own, `[1, 2, 3]` is a list. The number of elements has to match, or you get
+E200.
 
 `Array[T, N](value)` puts the same value in every element.
 

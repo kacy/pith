@@ -206,9 +206,12 @@ impl Writer:
 
     fn wrap(body: Body, value: Value, shape: Shape) -> Value:
         number := self.number()
+        mut names := {"$N": number}
+        if shape.declare.join("").contains("$k"):
+            names["$k"] = gen_user(self, value.layers, 0, rand.chance(50))
         inner := self.type_of(value.layers)
         outer := shape.text("type", "").replace("$T", if inner.starts_with("fn"): "({inner})" else: inner).replace("$N", number)
-        text := self.put(body, shape, value, {"$N": number}, false)
+        text := self.put(body, shape, value, names, false)
         layers := value.layers.copy()
         layers.push(Layer(shape, number, inner, outer))
         return Value(text, layers)
@@ -327,6 +330,24 @@ fn gen_task(writer: Writer, body: Body, start: Start, changes: Bool) -> (String,
     other := shape.text("other", "")
     return (wait, if other == "": start.value else: Value(other.replace("$N", number), sent.layers))
 
+## write a program in which only a `drop` uses the value beside the task. a
+## function starts the task and returns, so its locals go while the task runs.
+fn gen_left_alone(writer: Writer, body: Body, options: Options) -> String:
+    made := Value(writer.cell.text("new", ""), [])
+    base := writer.name(body, if rand.chance(50): writer.wrap(body, made, writer.pick("wrap", "", body)) else: made)
+    owner := writer.name(body, writer.wrap(body, base, writer.pick("wrap", "owner", body)))
+    part := if rand.chance(80): writer.open(body, owner) else: owner
+    start := Start(value: part, is_global: false)
+    body.lines.insert(0, "{INDENT}mut tasks: List[Task[Int]] := []")
+    (wait, _) := gen_task(writer, body, start, rand.chance(50))
+    depth := if body.holds: body.depth - 1 else: body.depth
+    if let task = wait.strip_prefix("await "):
+        body.lines.push("{INDENT.repeat(body.depth)}tasks.push({task})")
+    else:
+        body.lines.push(INDENT.repeat(depth) + "print(\"done {{{wait}}}\")")
+    writer.declarations.push("fn begin() -> List[Task[Int]]:\n{body.lines.join("\n")}\n{INDENT}return tasks")
+    return "{ordered(writer.declarations, options.reordered)}\n\nfn main():\n{INDENT}for task in begin():\n{INDENT.repeat(2)}print(\"done {{await task}}\")\n"
+
 ## the source of one program. it takes its choices from std.rand, so the seed
 ## says which one. another way to write it (`options`) takes the same choices.
 pub fn gen_program(shapes: List[Shape], options: Options) -> String:
@@ -334,6 +355,8 @@ pub fn gen_program(shapes: List[Shape], options: Options) -> String:
     writer := Writer(shapes, options, cells[rand.int(0, cells.len() - 1)])
     writer.declare(writer.cell.declare)
     body := Body(may_hold: false)
+    if rand.chance(20):
+        return gen_left_alone(writer, body, options)
     start := gen_start(writer, body)
     # who changes the value: one of the two in most programs
     form := rand.int(0, 99)

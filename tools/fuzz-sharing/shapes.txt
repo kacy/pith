@@ -16,6 +16,7 @@
 #
 # $e the value    $T its type    $f a new value of that type    $N a number that only this shape has
 # $change x       the lines that change or read x, which is what is inside all wrappers
+# $k              a function that takes the value, and changes it or reads it
 #
 # flags: guards   has a guard            holds    has the lock for the rest of the function
 #        freezes  has a frozen field     late     can use the value after the lock is gone
@@ -264,6 +265,58 @@ gives: D$N($e)
 
 [open dropped]
 gives: $e.v
+
+# its `drop` changes or reads the value
+[wrap owner late]
+type: O$N
+declare:
+    struct O$N:
+        pub mut v: $T
+        pub n: Int = 0
+    impl O$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for O$N:
+        fn drop():
+            $k(self.v)
+gives: O$N($e)
+
+[open owner]
+gives: $e.v
+
+[open owner]
+gives: $e.part()
+
+[open owner]
+declare:
+    fn opened$N(x: O$M) -> $T:
+        return x.v
+gives: opened$N($e)
+
+[open owner]
+do:
+    v$N := [$e].map(fn(x: O$M) => x.v)
+gives: v$N[0]
+
+[open owner]
+declare:
+    struct Keeps$N:
+        pub mut v: $T
+    impl Keeps$N:
+        fn take(x: $T):
+            self.v = x
+do:
+    k$N := Keeps$N($f)
+    k$N.take($e.v)
+gives: k$N.v
+
+[open owner open]
+declare:
+    fn opened$N(x: O$M) -> $T:
+        return x.v
+do:
+    v$N := await spawn opened$N($e)
+gives: v$N
 
 # ---------------------------------------------------------------- ways to a global with a guard
 # $e is the global, and its guard is `base_mu`. a shape without `gives` passes the value to $k,

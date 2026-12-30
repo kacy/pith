@@ -2,8 +2,9 @@
 # test the rules that refuse a data race.
 #
 # a program that the compiler takes is built with the thread sanitizer and run:
-# a report is a race that the rules missed. a program written another way has to
-# get the same answer. see README.md.
+# a report is a race that the rules missed. a build that keeps freed memory apart
+# stops at a use of it. a program written another way has to get the same answer.
+# see README.md.
 #
 # a seed always gives the same program. `make fuzz-sharing-check` runs a fixed
 # slice, and `make fuzz-sharing` runs for some minutes.
@@ -23,8 +24,14 @@ FINDINGS := "{HERE}/findings"
 ## and without the second that the sanitizer waits at the end.
 TSAN_OPTIONS := "halt_on_error=1:atexit_sleep_ms=0:report_signal_unsafe=0:report_thread_leaks=0:history_size=4:allocator_may_return_null=1"
 
+## in a build with this setting, a value that is freed is filled with a pattern
+## and never handed out again. a use of one stops the program.
+QUARANTINE := "PITH_QUARANTINE=1"
+
 ## how a report of the sanitizer starts. what it found comes next.
 REPORT := "WARNING: ThreadSanitizer: "
+
+SANITIZED := ["PITH_STRUCT_FREELIST=0", "TSAN_OPTIONS={TSAN_OPTIONS}"]
 
 ## a program that is allowed to race, on a number. the sanitizer has to see it.
 CONTROL := "tests/cases/test_scalar_field_race.pith"
@@ -86,9 +93,11 @@ fn build(path: String, binary: String) -> process.Output!:
 
 ## run a program with green tasks and with a thread for each task. "" when all
 ## is well, or what the first bad run did.
-fn run(binary: String) -> String!:
+fn run(binary: String, settings: List[String]) -> String!:
     for green in ["PITH_GREEN=1", "PITH_GREEN=0"]:
-        ran := output_of([green, "PITH_STRUCT_FREELIST=0", "TSAN_OPTIONS={TSAN_OPTIONS}"], 60, [binary])!
+        mut all := settings.copy()
+        all.push(green)
+        ran := output_of(all, 60, [binary])!
         at := ran.stderr.index_of(REPORT)
         if at >= 0:
             # the line ends in the number of the process
@@ -97,8 +106,22 @@ fn run(binary: String) -> String!:
         if ran.status == 124:
             return "it does not end ({green})"
         if ran.status != 0:
-            return "it stops with status {ran.status} ({green})"
+            return "it stops with status {ran.status} ({green}) {ran.stderr.trim()}"
     return ""
+
+## build an accepted program in both ways and run it. "" when all is well.
+fn problem_of(path: String, binary: String) -> String!:
+    built := build(path, binary)!
+    if built.status != 0:
+        return "it is accepted and does not build"
+    problem := run(binary, SANITIZED)!
+    if problem != "":
+        return problem
+    kept := output_of([QUARANTINE], 120, [PITH, "build", path, "-o", binary])!
+    if kept.status != 0:
+        return "it is accepted and does not build with {QUARANTINE}"
+    after := run(binary, [QUARANTINE])!
+    return if after == "": "" else: "{after} with {QUARANTINE}"
 
 fn judge(program: Program, work: String) -> Outcome!:
     path := "{work}/seed_{program.seed}.pith"
@@ -116,8 +139,7 @@ fn judge(program: Program, work: String) -> Outcome!:
     mut problem := ""
     if answer.verdict == "accepted" and program.runs:
         binary := "{work}/seed_{program.seed}.bin"
-        built := build(path, binary)!
-        problem = if built.status != 0: "it is accepted and does not build" else: run(binary)!
+        problem = problem_of(path, binary)!
         fs.remove(binary)
     fs.remove(path)
     if problem != "":
@@ -164,7 +186,7 @@ fn sees_a_race(work: String) -> Bool!:
     built := build(CONTROL, binary)!
     if built.status != 0:
         fail "the control does not build:\n{built.stdout}{built.stderr}"
-    return run(binary)!.starts_with("data race")
+    return run(binary, SANITIZED)!.starts_with("data race")
 
 fn main() -> Int!:
     first := option("--seed", 1)

@@ -57,14 +57,6 @@ where
 {
     match pool.place() {
         Place::Here(_here) => contained(work),
-        Place::Pool(task) if pool.is_timed && green::is_last_worker() => {
-            hand_over(pool, task, move || {
-                let started = Instant::now();
-                let answer = work();
-                green::note_last_call(started.elapsed());
-                answer
-            })
-        }
         Place::Pool(task) => hand_over(pool, task, work),
     }
 }
@@ -120,9 +112,15 @@ where
     let shard = pool.select_shard();
     let slot = Arc::new(Slot::<T>::new());
     let publish = Arc::clone(&slot);
+    let is_last = green::is_last_worker();
     let job: Job = Box::new(move || {
+        let started = is_last.then(Instant::now);
         // a panic here would strand the parked task forever.
-        if publish.complete(contained(work)) {
+        let answer = contained(work);
+        if let Some(started) = started {
+            green::note_last_call(started.elapsed());
+        }
+        if publish.complete(answer) {
             green::wake(task);
         }
     });
@@ -477,8 +475,8 @@ pub(crate) struct Pool {
     max_threads_per_shard: usize,
     /// may a worker with nothing else to do run a job itself? (see `brief`)
     brief: bool,
-    /// may the last worker, too? (see `timed`)
-    is_timed: bool,
+    /// may the last worker, too? (see `quick`)
+    is_quick: bool,
     /// round-robin cursor when a caller is not pinned to a green worker.
     next_shard: AtomicUsize,
     shards: [Shard; MAX_SHARDS],
@@ -509,7 +507,7 @@ impl Pool {
             num_shards: active_shards,
             max_threads_per_shard: per_shard,
             brief: false,
-            is_timed: false,
+            is_quick: false,
             next_shard: AtomicUsize::new(0),
             shards: [
                 Shard::new(),
@@ -540,18 +538,22 @@ impl Pool {
         self
     }
 
-    /// take the time of the jobs that come from the last worker, which then runs one itself
-    /// when many in a row were quick.
-    pub(crate) const fn timed(mut self) -> Self {
-        self.is_timed = true;
+    /// let the last worker run a job itself, too, after many quick ones in a row.
+    pub(crate) const fn quick(mut self) -> Self {
+        self.is_quick = true;
         self
+    }
+
+    /// would a job of the calling task go to a pool thread now?
+    pub(crate) fn takes_next(&self) -> bool {
+        offload_target().is_some() && !(self.brief && green::can_hold_worker(self.is_quick))
     }
 
     /// decide where the caller's job runs.
     fn place(&self) -> Place {
         let held = match offload_target() {
             None => None,
-            Some(task) => match self.brief.then(|| green::hold_worker(self.is_timed)).flatten() {
+            Some(task) => match self.brief.then(|| green::hold_worker(self.is_quick)).flatten() {
                 None => return Place::Pool(task),
                 held => held,
             },

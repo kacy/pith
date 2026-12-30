@@ -174,15 +174,14 @@ pub fn open_regular(path: String, purpose: Int) -> OpenFile!:
         fail NOT_REGULAR
     return file
 
-## create a file with these permissions and with `count` bytes from an address, which must
-## be readable. returns 0, or the error code. nothing is left of a file that can't be
-## written.
-pub unsafe fn create_file(path: String, permissions: Int, start: Pointer, count: Int) -> Int:
-    number := open_number(HERE, path, CREATE, permissions)
+## open a file to write `count` bytes from an address, which must be readable. returns 0, or
+## the error code. with `CREATE`, nothing is left of a file that can't be written.
+pub unsafe fn write_file(path: String, purpose: Int, permissions: Int, start: Pointer, count: Int) -> Int:
+    number := open_number(HERE, path, purpose, permissions)
     if number < 0:
         return -number
     code := OpenFile(number).write_all(start, count)
-    if code != 0:
+    if code != 0 and purpose == CREATE:
         unlink(path)
     return code
 

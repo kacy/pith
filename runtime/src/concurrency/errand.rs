@@ -10,8 +10,9 @@
 use super::{blocking, blocking::Pool, scheduler};
 use crate::failure;
 
-/// An errand can wait for a slow disk, so there is room for many.
-static POOL: Pool = Pool::sharded("pith-errand", 16, 16).brief();
+/// An errand can wait for a slow disk or for the other end of a named pipe, so there is
+/// room for as many as there is for C calls.
+static POOL: Pool = Pool::sharded("pith-errand", 16, 64).brief();
 
 /// Run a closure that takes nothing and returns nothing.
 ///

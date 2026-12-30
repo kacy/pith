@@ -1423,7 +1423,7 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             return false
     return true
 
-# a builtin method that cannot drop a list element: any method on a set or a
+# whether the call is of a builtin method that cannot drop a list element: any method on a set or a
 # string, the methods of a list that only read or append, and map methods
 # (excluding evicting `insert`/`remove` when the map's value type can run a
 # re-entrant `Drop`).
@@ -1432,6 +1432,8 @@ fn ir_borrow_method_is_safe(idx: Int) -> Bool:
     if node.children.len() == 0 or ir_resolve_module_alias_method_call_name(idx).len() > 0:
         return false
     recv_type := ir_infer_type(node.children[0])
+    if ir_lookup_impl_method_for(node.children[0], recv_type, node.value) != "":
+        return false
     if recv_type.starts_with("map"):
         if (node.value == "insert" or node.value == "remove") and ir_node_type_may_drop(node.children[0]):
             return false

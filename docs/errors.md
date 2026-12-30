@@ -869,7 +869,8 @@ A value may cross only when nothing else holds what it holds:
   only the closure still has uses `rows` in its `drop`. A closure that isn't used
   after the handoff doesn't count, and neither does one that captured a copy or
   `n := rows.len()`. If a function stores the closure in a `threadlocal`, `rows`
-  can't cross at all.
+  can't cross at all, and that includes a function that the scope passes to `map`,
+  `filter` or `reduce`.
 - A parameter can be moved the same way. The function then keeps what it is
   handed, and each call to it is judged as a handoff of its argument.
 - A part of a value can't cross by itself if the value's `drop` uses it. That

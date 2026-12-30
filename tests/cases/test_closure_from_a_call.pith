@@ -57,6 +57,26 @@ fn made_into(all: List[fn() -> Int]) -> List[String]:
     all.push(toucher(rows))
     return rows
 
+threadlocal mut kept: fn() -> Int := fn() => 0
+
+fn keeps_a_copy(rows: List[String]) -> Bool:
+    kept = copy_toucher(rows)
+    return true
+
+fn keeps_another(n: Int) -> List[String]:
+    kept = toucher(["b"])
+    return ["a"]
+
+fn builtin_keeps_a_copy() -> Int:
+    rows := [["a"]].filter(keeps_a_copy)[0]
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn builtin_keeps_another_list() -> Int:
+    rows := [1].map(keeps_another)[0]
+    task := spawn touch(rows)
+    return kept() + await task
+
 fn copy_of_the_result() -> Int:
     mut all: List[fn() -> Int] := []
     rows := made_into(all).copy()
@@ -136,3 +156,4 @@ fn main():
     print("{await drop_does_not_use_it()}")
     print("{await owner_is_gone_before()}")
     print("{everyone_reads()} {copy_of_the_result()}")
+    print("{builtin_keeps_a_copy()} {builtin_keeps_another_list()}")

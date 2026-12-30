@@ -3295,8 +3295,8 @@ impl HeldGroups:
 fn closure_that_holds(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, root: Int, members: List[Int], value: Int) -> String:
     for ev in body.events:
         mut held := HeldSources({}, [])
-        if ev.kind == "call":
-            held = put_out_of_reach(af, body, st, g, ev.a)
+        if ev.kind == "call" or ev.kind == "callback":
+            held = put_out_of_reach(af, body, st, g, ev)
         elif body.has_closures and is_out_of_reach(af, ev):
             add_kept(af, body, st, g, ev.b, held)
         if groups_held(st, held).has(af, root, value, false):
@@ -4155,7 +4155,19 @@ fn add_held(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, valu
             held.add_source(src)
     held.add_locals(r.locals)
     held.add_locals(r.held_locals)
+    for l in r.locals:
+        for param in g.members.get_default(uf_find(st, l), [l]):
+            for use in uses_of_closure(af, body, param):
+                if returns_given(af, body, st, param, call_around(body, use)):
+                    add_by_source(af, body, st, g, SAME_RESULT, call_around(body, use), -1, held)
     add_kept(af, body, st, g, value, held)
+
+# whether the result of the builtin `call` has what it gives to the parameter `param` of its callback
+fn returns_given(af: AliasFlow, body: AliasBody, st: AliasSolve, param: Int, call: Int) -> Bool:
+    if not runs_callback(af, call):
+        return false
+    results := lambda_results(parent_of(body, param))
+    return get_node(call).value == "filter" or results.filter(fn(result: Int) => reachable_groups(st, alias_roots(af, st, result)).contains(uf_find(st, param))).len() > 0
 
 # whether the `drop()` of something in the value of a node uses a buffer or a closure
 fn is_used_by_drop(af: AliasFlow, idx: Int) -> Bool:
@@ -4225,14 +4237,20 @@ fn add_kept_by_callback(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alias
             add_kept(af, body, st, g, result, held)
         return
     decl := named_function(af, callback)
-    kept := if decl < 0: ["p0"] else: summary_of(af, decl).unwrap_or(af.nothing).kept
-    for src in kept:
+    add_from_builtin(af, body, st, g, call, callback, if decl < 0: ["p0"] else: summary_of(af, decl).unwrap_or(af.nothing).kept, held)
+
+# add the sources in a summary of the function `callback`, seen from the builtin `call` that calls it
+fn add_from_builtin(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, callback: Int, sources: List[String], held: HeldSources):
+    for src in sources:
         if is_guard_source(src):
             held.add_source(src)
-        else:
-            for child in get_node(call).children:
-                if arg_value(child) != callback:
-                    add_by_source(af, body, st, g, src, call, arg_value(child), held)
+            continue
+        for child in get_node(call).children:
+            if arg_value(child) != callback:
+                add_by_source(af, body, st, g, src, call, arg_value(child), held)
+        # the result of `filter` has what the callback gets
+        if get_node(call).value == "filter" and is_param_source(src.strip_prefix(DROPPED).unwrap_or(src)):
+            add_by_source(af, body, st, g, if src.starts_with(DROPPED): DROPPED + SAME_RESULT else: SAME_RESULT, call, -1, held)
 
 # add what the closures hold that the body puts into a local
 fn add_kept_by_local(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, l: Int, held: HeldSources):
@@ -4327,8 +4345,8 @@ fn summarize_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGr
         mut held := HeldSources({}, [])
         if ev.kind == "return" or (ev.kind != "call" and is_out_of_reach(af, ev)):
             add_kept(af, body, st, g, ev.b, held)
-        elif ev.kind == "call":
-            held = put_out_of_reach(af, body, st, g, ev.a)
+        elif ev.kind == "call" or ev.kind == "callback":
+            held = put_out_of_reach(af, body, st, g, ev)
         note_same_values(af, body, st, held)
         for src in held.found:
             push_source(if ev.kind == "return": s.kept else: s.puts.get_or_insert("x", []), src)
@@ -4353,13 +4371,17 @@ fn note_same_value(af: AliasFlow, groups: List[Int], value: Int, same: String, f
     if groups.filter(fn(root: Int) => found.dropped.contains(root)).len() + calls.filter(fn(call: Int) => held.results[call]).len() > 0:
         push_source(held.found, DROPPED + same)
 
-# what the closures hold that a call puts where the function can't follow it
-fn put_out_of_reach(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int) -> HeldSources:
+# what the closures hold that a call, or a builtin's callback, puts where the function can't follow it
+fn put_out_of_reach(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> HeldSources:
     held := HeldSources({}, [])
-    for t in af.targets[call]:
+    for t in event_targets(af, ev):
         for key, sources in summary_of(af, t).unwrap_or(af.nothing).puts:
-            if key == "x" or owners_of(af, call_arg(af, call, t, key)).contains(GLOBAL_OWNER):
-                add_mapped(af, body, st, g, call, t, sources, held)
+            if key != "x" and event_args(af, ev, t, key).filter(fn(arg: Int) => owners_of(af, arg).contains(GLOBAL_OWNER)).is_empty():
+                continue
+            if ev.kind == "call":
+                add_mapped(af, body, st, g, ev.a, t, sources, held)
+            else:
+                add_from_builtin(af, body, st, g, ev.site, ev.b, sources, held)
     return held
 
 # whether an event puts a value where the function can't follow it. what a closure returns belongs

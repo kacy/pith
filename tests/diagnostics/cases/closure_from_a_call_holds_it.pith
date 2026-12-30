@@ -57,6 +57,18 @@ fn made_into(all: List[fn() -> Int]) -> List[String]:
     all.push(toucher(rows))
     return rows
 
+fn keep_new(n: Int) -> List[String]:
+    rows := ["a"]
+    kept = toucher(rows)
+    return rows
+
+fn keep_next(before: List[String], n: Int) -> List[String]:
+    return keep_new(n)
+
+fn is_kept(rows: List[String]) -> Bool:
+    kept = toucher(rows)
+    return true
+
 fn begin(run: fn() -> Int, rows: List[String]) -> Task[Int]:
     task := spawn touch(rows)
     print("{run()}")
@@ -90,6 +102,27 @@ fn called_from_a_list() -> Int:
 fn called_from_a_threadlocal() -> Int:
     rows := ["a"]
     keep(rows)
+    task := spawn touch(rows)
+    return kept() + await task
+
+# a builtin such as `map` calls the function that keeps the closure.
+fn kept_by_map() -> Int:
+    rows := [1].map(keep_new)[0]
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn kept_by_filter() -> Int:
+    rows := [["a"]].filter(is_kept)[0]
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn kept_by_a_closure_in_filter() -> Int:
+    rows := [["a"]].filter(fn(all: List[String]) => is_kept(all))[0]
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn kept_by_reduce() -> Int:
+    rows := [1].reduce(["b"], keep_next)
     task := spawn touch(rows)
     return kept() + await task
 
@@ -160,3 +193,4 @@ fn main():
     print("{run()} {await task}")
     print("{result_and_closure_in_a_list()} {result_is_sent()}")
     print("{await owner_goes_with_the_scope()} {await drop_calls_it()}")
+    print("{kept_by_map()} {kept_by_filter()} {kept_by_a_closure_in_filter()} {kept_by_reduce()}")

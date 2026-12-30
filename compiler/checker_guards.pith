@@ -5,9 +5,9 @@
 # E271 (guarded access without lock), E275 (frozen mutations), and E276
 # (guarded handles escaping a `locked` block).
 
-from ast import Node, get_node, node_kind, node_value, strip_generic_params, unwrap_tail_match, collect_tail_match_exprs
+from ast import Node, binding_name, get_node, node_kind, node_value, strip_generic_params, unwrap_tail_match, collect_tail_match_exprs
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
-from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_constructor_name, is_runtime_buffer_type, parse_integer_string, struct_default_of, struct_instance_decl_of, writes_through_pointer
+from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_constructor_name, is_runtime_buffer_type, parse_integer_string, struct_default_of, struct_instance_decl_of, type_implements_drop, writes_through_pointer
 from errors import Diagnostic
 from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
 from types import get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
@@ -19,7 +19,7 @@ pub BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_by
 
 # the kinds of nodes that always go on to what comes next, when the nodes under them do. any other
 # one can leave the block, or end the function with a runtime error.
-KINDS_THAT_GO_ON := ",ident,self,int_lit,float_lit,string_lit,bool_lit,none_lit,binding,assignment,field_access,block,body,then,else,if_stmt,if_let,if_expr,if_let_expr,elif,elif_branch,elif_let_branch,match_expr,arm,arg,list,map,entry,set,tuple,expr_stmt,"
+KINDS_THAT_GO_ON := ",ident,self,lit,interp_spec,int_lit,float_lit,string_lit,bool_lit,none_lit,binding,assignment,field_access,block,body,then,else,if_stmt,if_let,if_expr,if_let_expr,elif,elif_branch,elif_let_branch,match_expr,catch_expr,arm,arg,list,map,entry,set,tuple,expr_stmt,"
 
 # the mutex paths held at the statement being checked: the function's
 # `holding` paths first, then the `locked` blocks around the statement,
@@ -1251,6 +1251,12 @@ struct Take:
     key: String
     # the locals that can hold something of the guard
     tainted: Map[Int, Bool]
+    # these and the ones that got a part of it from a call, as `rows` does in `rows.push(held)`
+    reaching: Map[Int, Bool]
+    # whether the path is a guarded name or field, and goes no further
+    is_whole: Bool
+    # a global has the index of the path, so a function can change it
+    has_global_index: Bool
     # the local that the read makes, as long as nothing has used it, or -1. what fails until then
     # has left the value with the guard alone.
     mut unused: Int
@@ -1264,17 +1270,9 @@ pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
         return false
     node := get_node(read_idx)
     is_element := node.kind == "index" and node.children.len() == 2
-    take := Take(read: read_idx, path: path, variables: locked_path_variables(read_idx), container: if is_element: locked_path_key(node.children[0]) else: "", key: if is_element: element_key(node.children[1]) else: "", tainted: {}, unused: -1)
-    # track every local bound or assigned from any guarded expression inside
-    # `block` (ignoring `block_replaces` itself) so writing an alias back
-    # (`a := items; out = items; items = a`) cannot pass as a fresh replacement.
-    mut pass := 0
-    while pass < 6:
-        before := take.tainted.len()
-        collect_tainted_locals(block, read_idx, take.tainted)
-        if take.tainted.len() == before:
-            break
-        pass += 1
+    # the locals keep an alias that is written back (`a := items; out = items; items = a`) from
+    # passing as a fresh replacement
+    take := Take(read: read_idx, path: path, variables: locked_path_variables(read_idx), container: if is_element: locked_path_key(node.children[0]) else: "", key: if is_element: element_key(node.children[1]) else: "", tainted: locals_that_hold(block, read_idx, false), reaching: locals_that_hold(block, read_idx, true), is_whole: is_whole_guarded(read_idx), has_global_index: has_global_index(read_idx), unused: -1)
     return is_replaced_after_read(block, take)
 
 # what names the key of an element: a variable or a literal, or "" for any other key
@@ -1284,7 +1282,36 @@ fn element_key(idx: Int) -> String:
         return locked_path_key(idx)
     return if node.kind == "int_lit" or node.kind == "string_lit": "{node.kind}:{node.value}" else: ""
 
-fn collect_tainted_locals(idx: Int, read_idx: Int, tainted: Map[Int, Bool]):
+fn is_whole_guarded(idx: Int) -> Bool:
+    node := get_node(idx)
+    if definition_of_contains(idx) and global_guard_key_of(definition_of_get(idx)) != "":
+        return true
+    return node.kind == "field_access" and struct_field_guard_of(c_get_expr_type(node.children[0]), node.value) != ""
+
+# whether a function could change an index of a path, since it's a global
+fn has_global_index(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind != "index" and node.kind != "field_access":
+        return false
+    return node.kind == "index" and is_global(node.children[1]) or has_global_index(node.children[0])
+
+fn is_global(idx: Int) -> Bool:
+    if node_kind(idx) != "ident" or not definition_of_contains(idx):
+        return false
+    decl := definition_of_get(idx)
+    return node_kind(decl) == "binding" and lookup_binding_decl_node_in_module(0, binding_name(node_value(decl)), binding_module_of_decl(decl)) == decl
+
+# the locals of a block that can hold what the guarded path `read_idx` reads. with `through_calls`,
+# one that a call can put it into counts as well.
+fn locals_that_hold(block: Int, read_idx: Int, through_calls: Bool) -> Map[Int, Bool]:
+    mut found: Map[Int, Bool] := {}
+    mut before := -1
+    while found.len() > before:
+        before = found.len()
+        collect_tainted_locals(block, read_idx, found, through_calls)
+    return found
+
+fn collect_tainted_locals(idx: Int, read_idx: Int, tainted: Map[Int, Bool], through_calls: Bool):
     node := get_node(idx)
     if node.kind == "binding" and node.children.len() > 0:
         rhs := node.children[node.children.len() - 1]
@@ -1295,13 +1322,38 @@ fn collect_tainted_locals(idx: Int, read_idx: Int, tainted: Map[Int, Bool]):
         if lhs.kind == "ident" and definition_of_contains(node.children[0]):
             if expr_mentions_guarded_or_tainted(node.children[1], read_idx, tainted):
                 tainted.insert(definition_of_get(node.children[0]), true)
+    if through_calls and (node.kind == "call" or node.kind == "method_call" or node.kind == "assignment"):
+        values := given_values(node).filter(fn(value: Int) => not is_plain(value))
+        if values.filter(fn(value: Int) => expr_mentions_guarded_or_tainted(value, read_idx, tainted)).len() > 0:
+            for value in values:
+                name := first_name(value)
+                if definition_of_contains(name):
+                    tainted.insert(definition_of_get(name), true)
     for child in node.children:
-        collect_tainted_locals(child, read_idx, tainted)
+        collect_tainted_locals(child, read_idx, tainted, through_calls)
+
+# the receiver and the arguments of a call
+fn given_values(node: Node) -> List[Int]:
+    parts := if node.kind == "call": node.children.slice(1, node.children.len()) else: node.children
+    return parts.map(fn(part: Int) => argument_value(part))
+
+# what a path starts with
+fn first_name(idx: Int) -> Int:
+    return if ",field_access,index,method_call,".contains(",{node_kind(idx)},"): first_name(get_node(idx).children[0]) else: idx
+
+# whether a value is a number, a text or the like, which leads to nothing else
+fn is_plain(idx: Int) -> Bool:
+    tid := c_get_expr_type(idx)
+    info := get_type_info(tid)
+    # the parts of an interpolated string between the values have no type
+    return node_kind(idx) == "lit" or not is_error_type(tid) and info.kind == "primitive" and info.name != "Pointer"
 
 # whether a value can hold what the guarded path `read_idx` reads. what another lock guards can't.
 fn expr_mentions_guarded_or_tainted(idx: Int, read_idx: Int, tainted: Map[Int, Bool]) -> Bool:
     if locked_path_key(idx) == locked_path_key(read_idx):
         return true
+    if is_plain(idx):
+        return false
     if guarded_segment(idx) != "":
         return not are_two_locks(guarded_lock_key(idx), guarded_lock_key(read_idx))
     node := get_node(idx)
@@ -1406,7 +1458,9 @@ fn always_goes_on(idx: Int, take: Take) -> Bool:
     node := get_node(idx)
     if idx == take.read or node.kind == "lambda":
         return true
-    if not (KINDS_THAT_GO_ON.contains(",{node.kind},") or node.kind.starts_with("pat_") or operator_goes_on(node, take) or call_goes_on(idx, node, take)):
+    if not (KINDS_THAT_GO_ON.contains(",{node.kind},") or node.kind.starts_with("pat_") or operator_goes_on(node, take) or text_goes_on(node, take) or call_goes_on(idx, node, take)):
+        return false
+    if node.kind == "assignment" and not can_replace(node, take):
         return false
     # the first part of a binding can be its type, and that of a call is what it calls
     skipped := if node.kind == "binding": node.children.len() - 1 elif node.kind == "call": 1 else: 0
@@ -1422,8 +1476,25 @@ fn operator_goes_on(node: Node, take: Take) -> Bool:
         return false
     if take.unused >= 0:
         return true
-    tid := c_get_expr_type(node.children[0])
-    return node.value == "not" or ",and,or,eq,neq,lt,gt,lte,gte,".contains(",{node.value},") and not is_error_type(tid) and get_type_info(tid).kind == "primitive"
+    return node.value == "not" or ",and,or,eq,neq,lt,gt,lte,gte,".contains(",{node.value},") and is_plain(node.children[0])
+
+# whether an interpolated string goes on. the text of any value that isn't plain can come from a
+# `show` of the program.
+fn text_goes_on(node: Node, take: Take) -> Bool:
+    if node.kind != "string_interp":
+        return false
+    values := node.children.map(fn(part: Int) => if node_kind(part) == "interp_spec": get_node(part).children[0] else: part)
+    shown := values.filter(fn(value: Int) => not is_plain(value))
+    return shown.is_empty() or can_run_with(shown, take)
+
+# whether code of the program may run with these values before the new value is there. it can fail,
+# so nothing may have used the old value by then. only a `holding` function can change what a guarded
+# name or field stands for, so for `shard.idle` other code may get anything. for a path that goes on
+# from there, such as `lists[0]` or `s.logs[0]`, it may not get what leads to something of the guard.
+fn can_run_with(values: List[Int], take: Take) -> Bool:
+    if take.unused < 0 or take.has_global_index:
+        return false
+    return take.is_whole or values.filter(fn(value: Int) => not is_plain(value) and expr_mentions_guarded_or_tainted(value, take.read, take.reaching)).is_empty()
 
 # whether a call goes on: one that makes a struct or an enum, one of a few methods of the builtin
 # collections, or one that can only fail
@@ -1434,19 +1505,19 @@ fn call_goes_on(idx: Int, node: Node, take: Take) -> Bool:
     made := c_get_expr_type(idx)
     if makes_struct(idx, node, decl, made):
         info := get_type_info(made)
-        return info.fields.filter(fn(field: String) => default_can_fail(struct_default_of(info.name, field), take)).is_empty()
-    # a function that doesn't say `holding` can't reach what the lock guards, and when it fails,
-    # nothing has the value
-    if take.unused >= 0 and decl >= 0 and node_kind(decl) == "fn_decl":
-        return get_node(decl).children.filter(fn(part: Int) => node_kind(part) == "holding").is_empty()
+        return can_drop(made, take) and info.fields.filter(fn(field: String) => default_can_fail(struct_default_of(info.name, field), take)).is_empty()
+    # a function that doesn't say `holding` can't name what the lock guards
+    if decl >= 0 and node_kind(decl) == "fn_decl":
+        is_holding := get_node(decl).children.filter(fn(part: Int) => node_kind(part) == "holding").len() > 0
+        return not is_holding and can_run_with(given_values(node), take)
     tid := c_get_expr_type(node.children[0])
     if node.kind == "call" or decl >= 0 or is_error_type(tid):
         return false
     return match get_type_info(tid).kind:
         # the name of an enum has the type itself, as in `State.Busy(rows)`
-        "enum" => made == tid
+        "enum" => made == tid and can_drop(made, take)
         "list" => ",push,copy,len,is_empty,".contains(",{node.value},")
-        "map" => ",insert,copy,len,is_empty,contains_key,".contains(",{node.value},")
+        "map" => ",insert,copy,len,is_empty,contains_key,".contains(",{node.value},") and (node.value != "insert" or can_drop(tid, take))
         "set" => ",add,copy,len,is_empty,contains,".contains(",{node.value},")
         _ => false
 
@@ -1458,6 +1529,35 @@ fn makes_struct(idx: Int, node: Node, decl: Int, made: Int) -> Bool:
     name := if node.kind == "call": node_value(node.children[0]) else: node.value
     generic := struct_instance_decl_of(made)
     return is_constructor_name(idx) or is_constructor_name(node.children[0]) or (generic >= 0 and strip_generic_params(node_value(generic)) == name)
+
+# whether an assignment can let go of the value that was there before. when the old value goes into a
+# local that way and the `drop` fails, nothing else has it.
+fn can_replace(node: Node, take: Take) -> Bool:
+    is_local := node_kind(node.children[0]) == "ident" and not is_global(node.children[0])
+    return take.is_whole and is_local and node.children[1] == take.read or can_drop(c_get_expr_type(node.children[0]), take)
+
+# whether a value of type `tid` may go away before the new value is there. its `drop` can fail, and
+# it can change what the value has.
+fn can_drop(tid: Int, take: Take) -> Bool:
+    return take.unused >= 0 and take.is_whole or not has_drop_within(tid, {})
+
+# whether the program can run a `drop` when a value of this type goes away. a closure can have
+# anything in it.
+fn has_drop_within(tid: Int, seen: Map[Int, Bool]) -> Bool:
+    if tid < 0 or is_error_type(tid) or seen.contains_key(tid):
+        return false
+    seen.insert(tid, true)
+    info := get_type_info(tid)
+    if info.kind == "function" or type_implements_drop(tid):
+        return true
+    mut parts := [info.inner, info.key_type, info.value_type]
+    parts.extend(info.elements)
+    parts.extend(info.field_types)
+    for payload in info.variant_types:
+        parts.extend(payload)
+    if is_interface_value_type(tid):
+        parts.extend(interface_implementer_tids(info.name))
+    return parts.filter(fn(part: Int) => has_drop_within(part, seen)).len() > 0
 
 fn default_can_fail(value: Int, take: Take) -> Bool:
     return value >= 0 and not always_goes_on(value, take)

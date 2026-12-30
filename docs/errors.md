@@ -1536,10 +1536,13 @@ call and an index count as something that can fail. Constructors, comparisons,
 `push`, `len`, `is_empty` and `copy` don't, nor does `insert` on a map. In
 `taken := self.items`, no other code has the value until the block uses `taken`,
 so an index, arithmetic and a call are allowed up to that point: `self.items =
-load()` is fine, and two elements can be swapped. A call of a `holding` function
-is refused there, because it can change what the lock guards, and so is a call of
-a function value or an interface method. The path also has to name the same place
-both times: with `rows := lists[i]`, `i` can't change before `lists[i] = []`.
+load() catch []` is fine, and two elements can be swapped. A call of a `holding`
+function is refused there, because it can change what the lock guards, and so is a
+call of a function value or an interface method. The path also has to name the
+same place both times: with `rows := lists[i]`, `i` can't change before
+`lists[i] = []`, and no function may get `lists`, since it could reorder it. A
+value with a `drop` runs code when it goes away. It can't be made or replaced in
+between, except when the block takes all of `self.items` and hasn't used it yet.
 Those `take` and read-plus-remove exemptions do not apply if the container is
 mutated or reordered between the read and `remove(k)`, if the read runs inside a
 loop with replacement outside, or if the guard aliases another buffer or holds

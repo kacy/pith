@@ -1,6 +1,7 @@
 # the new value for what a block takes out of its lock can come from a call. when the call fails,
 # nobody has the old value, as long as nothing has used the local with it. a `holding` function can
-# change what the lock guards, and any other call could be one (E276).
+# change what the lock guards, and any other call could be one. so can code that gets the container,
+# or that changes the index (E276).
 
 interface Makes:
     fn make() -> List[String]
@@ -15,6 +16,40 @@ impl Makes for Maker:
 guard mu:
     mut held: List[String] := ["a"]
     mut lists: List[List[String]] := [["a"], ["b"]]
+
+mut place := 0
+
+# its `drop` changes the list that it has
+struct Turns:
+    all: List[List[String]]
+
+impl Drop for Turns:
+    fn drop():
+        self.all.reverse()
+
+struct Shown:
+    all: List[List[String]]
+
+impl Shown:
+    fn show() -> String:
+        self.all.reverse()
+        return "shown"
+
+fn turn(all: List[List[String]]) -> Int:
+    all.reverse()
+    return all.len()
+
+fn turn_first(shelves: List[List[List[String]]]) -> Int:
+    return turn(shelves[0])
+
+fn move_place() -> Int:
+    place = 1 - place
+    return place
+
+fn load(size: Int) -> List[String]!:
+    if size > 1:
+        fail "too large"
+    return ["{size}"]
 
 fn fresh(sizes: List[Int]) -> List[String]:
     return ["{sizes[0]}"]
@@ -38,6 +73,61 @@ fn takes_an_element(sizes: List[Int]) -> List[String]:
         old := lists[0]
         n := fresh(sizes).len()
         lists[0] = []
+        print("{n}")
+        return old
+
+fn takes_with_a_fallback(size: Int) -> List[String]:
+    locked mu:
+        old := held
+        held = load(size) catch ["none of {size}"]
+        return old
+
+fn gives_a_number() -> List[String]:
+    locked mu:
+        old := lists[0]
+        n := fresh([lists.len()]).len()
+        lists[0] = ["{n} rows"]
+        return old
+
+fn gives_the_container() -> List[String]:
+    locked mu:
+        old := lists[0]
+        n := turn(lists)
+        lists[0] = []
+        print("{n}")
+        return old
+
+fn gives_what_has_the_container() -> List[String]:
+    mut shelves: List[List[List[String]]] := []
+    locked mu:
+        shelves.push(lists)
+        old := lists[0]
+        n := turn_first(shelves)
+        lists[0] = []
+        print("{n}")
+        return old
+
+fn drops_what_has_the_container() -> List[String]:
+    locked mu:
+        old := lists[0]
+        Turns(lists)
+        lists[0] = []
+        return old
+
+fn shows_what_has_the_container() -> List[String]:
+    locked mu:
+        shown := Shown(lists)
+        old := lists[0]
+        text := "{shown}"
+        lists[0] = []
+        print(text)
+        return old
+
+fn moves_the_index() -> List[String]:
+    locked mu:
+        old := lists[place]
+        n := move_place()
+        lists[place] = []
         print("{n}")
         return old
 
@@ -83,4 +173,7 @@ fn through_a_value(make: fn() -> List[String]) -> List[String]:
 fn main():
     print("{takes([1]).len()} {takes_an_element([1]).len()} {gets_the_same_back().len()}")
     print("{moves_the_element().len()} {used_before([], [1]).len()} {used_when_it_fails([], [1]).len()}")
+    print("{takes_with_a_fallback(1).len()} {gives_a_number().len()} {gives_the_container().len()}")
+    print("{gives_what_has_the_container().len()} {drops_what_has_the_container().len()}")
+    print("{shows_what_has_the_container().len()} {moves_the_index().len()}")
     print("{through_an_interface(Maker(1)).len()} {through_a_value(fn() => ["c"]).len()}")

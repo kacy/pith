@@ -863,10 +863,7 @@ fn drop_escape_args(idx: Int, node: Node, aliases: List[String], top: Bool) -> B
     call_tids := c_generic_call_subst(idx)
     mut i := 1
     while i < node.children.len():
-        arg := get_node(node.children[i])
-        mut expr := node.children[i]
-        if arg.kind == "arg" and arg.children.len() > 0:
-            expr = arg.children[0]
+        expr := argument_expression_index(node.children[i])
         if drop_escape_is_alias(get_node(expr), aliases):
             if not drop_escape_lend(expr, decl, recv_tid, call_tids, drop_escape_param_name(decl, i - 1), drop_escape_callee_name(node), top):
                 return false
@@ -1441,10 +1438,8 @@ fn check_holding_call(call_idx: Int, node: Node, scope_id: Int):
         mut key := locked_path_key(p)
         if not key.starts_with("#"):
             key = module_guard_key_for(decl_idx, root) + need.substring(cut, need.len())
-        # an argument is wrapped in an "arg" node, a named one included
-        if source >= 0 and get_node(source).kind == "arg" and get_node(source).children.len() > 0:
-            source = get_node(source).children[0]
         if source >= 0:
+            source = argument_expression_index(source)
             src := locked_path_text(source)
             if src == "":
                 report_error_with_fix_at(call_idx, "E271", "'" + decl.value + "' is holding " + need + ", and the checker can only match that lock through a variable, self or a field path", "bind the value to a name first")
@@ -2615,9 +2610,7 @@ fn inductive_fn_call_sites_valid(idx: Int, skip_fn_idx: Int, fn_name: String, pa
         if callee.kind == "ident" and callee.value == fn_name:
             if n.children.len() <= 1 + param_pos:
                 return false
-            mut arg_idx := n.children[1 + param_pos]
-            if get_node(arg_idx).kind == "arg" and get_node(arg_idx).children.len() > 0:
-                arg_idx = get_node(arg_idx).children[0]
+            arg_idx := argument_expression_index(n.children[1 + param_pos])
             if inside_fn:
                 if not expr_is_param_plus_one(arg_idx, param_name):
                     return false
@@ -4006,9 +3999,9 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             return check_higher_order_builtin(name, arg_indices, scope_id)
         if name == "isolate_call" and not hides_builtin(name, scope_id):
             return check_isolate_call(arg_indices, scope_id)
-        if name == "Pointer" and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id) and not hides_builtin(name, scope_id):
+        if name == "Pointer" and arg_indices.len() == 1 and names_function(argument_expression_index(arg_indices[0]), scope_id) and not hides_builtin(name, scope_id):
             note_constructor_name(callee_idx)
-            return check_function_pointer(call_arg_expr_index(arg_indices[0]), scope_id)
+            return check_function_pointer(argument_expression_index(arg_indices[0]), scope_id)
         # a function of the same name that another module declares is not the one meant
         visible := lookup_binding_index_preferring(scope_id, name, walk.current_checker_module_path, bare_name_import_sources(name))
         is_variable := visible >= 0 and binding_is_local(scope_id, name)
@@ -4102,8 +4095,8 @@ fn check_alias_constructor(idx: Int, name: String, tid: Int, arg_indices: List[I
         check_channel_capacity(name, arg_indices, scope_id)
     elif is_array_type(tid):
         expect_one_typed_argument(name, arg_indices, info.inner, scope_id)
-    elif tid == TID_POINTER and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id):
-        check_function_pointer(call_arg_expr_index(arg_indices[0]), scope_id)
+    elif tid == TID_POINTER and arg_indices.len() == 1 and names_function(argument_expression_index(arg_indices[0]), scope_id):
+        check_function_pointer(argument_expression_index(arg_indices[0]), scope_id)
     elif MADE_FROM_INT.contains(info.name):
         expect_one_typed_argument(name, arg_indices, TID_INT, scope_id)
     else:
@@ -4187,11 +4180,7 @@ fn check_callable_type_with_args(callee_type: Int, arg_indices: List[Int], scope
     # check arg types
     mut idx := 0
     for ai in arg_indices:
-        arg_node := get_node(ai)
-        mut arg_expr_idx := ai
-        if arg_node.kind == "arg":
-            if arg_node.children.len() > 0:
-                arg_expr_idx = arg_node.children[0]
+        arg_expr_idx := argument_expression_index(ai)
         if idx < fn_info.param_types.len():
             note_literal_target(arg_expr_idx, fn_info.param_types[idx])
         arg_type := c_check_expr(arg_expr_idx, scope_id)
@@ -4327,11 +4316,7 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
     mut idx := 0
     for ai in arg_indices:
         check_field_visible(ai, struct_tid, info, idx)
-        arg_node := get_node(ai)
-        mut arg_expr_idx := ai
-        if arg_node.kind == "arg":
-            if arg_node.children.len() > 0:
-                arg_expr_idx = arg_node.children[0]
+        arg_expr_idx := argument_expression_index(ai)
         arg_type := check_constructor_argument(arg_expr_idx, info, idx, known, scope_id)
         if idx < info.field_types.len():
             if reject_untyped_collection(arg_expr_idx, arg_type, info.field_types[idx], scope_id, "E219", "field '" + info.fields[idx] + "' "):
@@ -4487,12 +4472,7 @@ fn check_generic_struct_constructor(name: String, arg_indices: List[Int], scope_
             arg_types.push(named_arg_type_for_field(arg_indices, fname, scope_id))
     else:
         for ai in arg_indices:
-            arg_node := get_node(ai)
-            mut arg_expr := ai
-            if arg_node.kind == "arg":
-                if arg_node.children.len() > 0:
-                    arg_expr = arg_node.children[0]
-            arg_types.push(c_check_expr(arg_expr, scope_id))
+            arg_types.push(c_check_expr(argument_expression_index(ai), scope_id))
         # generic constructor calls can omit trailing fields with defaults.
         if arg_types.len() > field_type_nodes.len():
             report_error("E207", name + " expects at most " + field_type_nodes.len().to_string() + " fields, got " + arg_types.len().to_string())
@@ -4536,16 +4516,8 @@ fn check_assertion_equality(call_idx: Int, name: String, arg_indices: List[Int],
         return TID_VOID
     first_idx := arg_indices[0]
     second_idx := arg_indices[1]
-    first_node := get_node(first_idx)
-    second_node := get_node(second_idx)
-    mut first_expr := first_idx
-    mut second_expr := second_idx
-    if first_node.kind == "arg":
-        if first_node.children.len() > 0:
-            first_expr = first_node.children[0]
-    if second_node.kind == "arg":
-        if second_node.children.len() > 0:
-            second_expr = second_node.children[0]
+    first_expr := argument_expression_index(first_idx)
+    second_expr := argument_expression_index(second_idx)
     if waits_for_array(first_expr, second_expr):
         note_array_beside(first_expr, c_check_expr(second_expr, scope_id))
         c_check_expr(first_expr, scope_id)
@@ -4568,20 +4540,13 @@ fn check_assertion_equality(call_idx: Int, name: String, arg_indices: List[Int],
         check_has_text(t1)
     return TID_VOID
 
-fn call_arg_expr_index(arg_idx: Int) -> Int:
-    arg_node := get_node(arg_idx)
-    if arg_node.kind == "arg":
-        if arg_node.children.len() > 0:
-            return arg_node.children[0]
-    return arg_idx
-
 # isolate_call runs a function and reports what stopped it, if anything did. the
 # function returns nothing, or an Int, which is dropped.
 fn check_isolate_call(arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 1:
         report_error("E207", "isolate_call expects 1 argument, got " + arg_indices.len().to_string())
         return TID_ERR
-    work_idx := call_arg_expr_index(arg_indices[0])
+    work_idx := argument_expression_index(arg_indices[0])
     note_literal_target(work_idx, add_type_info(ti_function([], TID_VOID)))
     work_tid := c_check_expr(work_idx, scope_id)
     work := get_type_info(work_tid)
@@ -4626,8 +4591,8 @@ fn check_list_map_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 2:
         report_error("E207", "map expects 2 arguments, got " + arg_indices.len().to_string())
         return TID_ERR
-    list_tid := c_check_expr(call_arg_expr_index(arg_indices[0]), scope_id)
-    fn_tid := c_check_expr(call_arg_expr_index(arg_indices[1]), scope_id)
+    list_tid := c_check_expr(argument_expression_index(arg_indices[0]), scope_id)
+    fn_tid := c_check_expr(argument_expression_index(arg_indices[1]), scope_id)
     if is_error_type(list_tid):
         return TID_ERR
     if is_error_type(fn_tid):
@@ -4652,8 +4617,8 @@ fn check_list_filter_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 2:
         report_error("E207", "filter expects 2 arguments, got " + arg_indices.len().to_string())
         return TID_ERR
-    list_tid := c_check_expr(call_arg_expr_index(arg_indices[0]), scope_id)
-    fn_tid := c_check_expr(call_arg_expr_index(arg_indices[1]), scope_id)
+    list_tid := c_check_expr(argument_expression_index(arg_indices[0]), scope_id)
+    fn_tid := c_check_expr(argument_expression_index(arg_indices[1]), scope_id)
     if is_error_type(list_tid):
         return TID_ERR
     if is_error_type(fn_tid):
@@ -4682,7 +4647,7 @@ fn check_list_reduce_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 3:
         report_error("E207", "reduce expects 3 arguments, got " + arg_indices.len().to_string())
         return TID_ERR
-    list_tid := c_check_expr(call_arg_expr_index(arg_indices[0]), scope_id)
+    list_tid := c_check_expr(argument_expression_index(arg_indices[0]), scope_id)
     if is_error_type(list_tid):
         return TID_ERR
     list_info := get_type_info(list_tid)
@@ -4696,9 +4661,9 @@ fn check_list_reduce_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
 # callback's first parameter, the way an empty literal argument takes its
 # parameter's type at an ordinary call.
 fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: String, scope_id: Int) -> Int:
-    fn_tid := c_check_expr(call_arg_expr_index(fn_arg), scope_id)
+    fn_tid := c_check_expr(argument_expression_index(fn_arg), scope_id)
     fn_info := get_type_info(fn_tid)
-    init_idx := call_arg_expr_index(init_arg)
+    init_idx := argument_expression_index(init_arg)
     if fn_info.kind == "function" and fn_info.param_types.len() == 2:
         note_literal_target(init_idx, fn_info.param_types[0])
     mut init_tid := c_check_expr(init_idx, scope_id)
@@ -4743,7 +4708,7 @@ fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: St
 # the type of the function that a list method calls with `param_types`. a method value
 # like `table.get` reads its parameter types from there.
 fn check_callback(arg_idx: Int, param_types: List[Int], scope_id: Int) -> Int:
-    callback_idx := call_arg_expr_index(arg_idx)
+    callback_idx := argument_expression_index(arg_idx)
     if node_kind(callback_idx) == "field_access" or node_value(callback_idx) == METHOD_VALUE:
         program.literal_targets.insert(callback_idx, add_type_info(ti_function(param_types, TID_ERR)))
     return c_check_expr(callback_idx, scope_id)
@@ -4810,12 +4775,7 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
     # evaluate all argument types
     mut arg_types: List[Int] := []
     for ai in arg_indices:
-        arg_node := get_node(ai)
-        mut arg_expr := ai
-        if arg_node.kind == "arg":
-            if arg_node.children.len() > 0:
-                arg_expr = arg_node.children[0]
-        arg_types.push(c_check_expr(arg_expr, scope_id))
+        arg_types.push(c_check_expr(argument_expression_index(ai), scope_id))
     # collect param type nodes from the declaration
     mut param_type_nodes: List[Int] := []
     for child in decl_node.children:
@@ -5821,11 +5781,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         # check arg types
         mut aidx := 0
         for ai in arg_indices:
-            arg_node := get_node(ai)
-            mut arg_expr := ai
-            if arg_node.kind == "arg":
-                if arg_node.children.len() > 0:
-                    arg_expr = arg_node.children[0]
+            arg_expr := argument_expression_index(ai)
             mut atype := TID_ERR
             if method_args_prechecked:
                 atype = c_get_expr_type(arg_expr)
@@ -6037,7 +5993,7 @@ fn check_result_method_call(method: String, info: TypeInfo, args: List[Int], sco
         if args.len() != 1:
             report_error("E207", "or_else expects 1 argument, got " + args.len().to_string())
             return TID_ERR
-        handler_type := c_check_expr(call_arg_expr_index(args[0]), scope_id)
+        handler_type := c_check_expr(argument_expression_index(args[0]), scope_id)
         if is_error_type(handler_type):
             return TID_ERR
         handler_info := get_type_info(handler_type)
@@ -6400,11 +6356,7 @@ fn check_sync_primitive_method_call(type_name: String, method: String, args: Lis
 fn check_sent_value(args: List[Int], scope_id: Int):
     if args.len() != 1:
         return
-    mut expr_idx := args[0]
-    arg_node := get_node(expr_idx)
-    if arg_node.kind == "arg" and arg_node.children.len() > 0:
-        expr_idx = arg_node.children[0]
-    report_shared_handoff(expr_idx, "a channel send cannot hand over", scope_id)
+    report_shared_handoff(argument_expression_index(args[0]), "a channel send cannot hand over", scope_id)
 
 fn check_channel_method_call(method: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
     inner := info.inner
@@ -8474,11 +8426,7 @@ fn check_spawn_shared_collections(call_node: Node, first_arg: Int, scope_id: Int
     for child, i in call_node.children:
         if i < first_arg:
             continue
-        mut expr_idx := child
-        arg_node := get_node(child)
-        if arg_node.kind == "arg" and arg_node.children.len() > 0:
-            expr_idx = arg_node.children[0]
-        report_shared_handoff(expr_idx, "a spawned task cannot take", scope_id)
+        report_shared_handoff(argument_expression_index(child), "a spawned task cannot take", scope_id)
 
 # E248 for a value handed to another task, by `spawn` or by a channel send,
 # that this scope still holds a handle to. `refused` starts the message.

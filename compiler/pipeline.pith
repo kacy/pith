@@ -25,7 +25,7 @@ BUILD_SETTINGS := [
 
 # the program that the library is made of, and the other files that a checkout makes it from
 LIBRARY_SOURCE := "std/runtime/library.pith"
-LIBRARY_INPUTS := ["std/runtime/maps.pith", "std/runtime/sets.pith", "std/runtime/table.pith", "std/runtime/channel.pith", "compiler/ir_driver"]
+LIBRARY_INPUTS := ["std/bytes.pith", "std/c.pith", "std/os/path.pith", "compiler/ir_driver"]
 
 # what llvm compiles the library with. the searches are part of the functions that need them:
 # that takes longer, but no program waits for it, and one call less makes a search faster. each
@@ -178,7 +178,8 @@ fn update_library(library: String, job: Job, native: Native) -> Bool!:
     source := paths.join(root, LIBRARY_SOURCE)
     is_llvm := uses_llvm(job.release, env("PITH_BACKEND"))!
     mut inputs := LIBRARY_INPUTS.map(fn(input: String) => paths.join(root, input))
-    inputs.extend([native.path, source])
+    inputs.extend(files_in(paths.dir(source), ".pith"))
+    inputs.push(native.path)
     if is_llvm:
         inputs.push(find_tool(LLVM_DRIVER, job, native)!)
     if root == "" or not is_older(library, inputs):

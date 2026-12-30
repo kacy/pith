@@ -1,6 +1,6 @@
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from pith_builtins import LIBRARY, LIBRARY_MODULES, library_builtins
+from pith_builtins import LIBRARY, LIBRARY_MODULES, TESTING, builtins_of, library_builtins
 from ast import reset_arena, get_node, unwrap_pub
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import add_startup_call, begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
@@ -350,8 +350,8 @@ fn direct_module_roots(root: Int, roots_by_path: Map[String, Int]) -> List[Int]:
         deps.push(roots_by_path[mod_path])
     return deps
 
-# the modules without those of Set, Map and Channel, if nothing in the program has one. a source
-# that may have one brings them in, and whether it does isn't known before the types are.
+# the modules without those of the library that nothing in the program uses. a source that may
+# have a Set brings in the module for sets, and whether it does isn't known before the types are.
 fn without_unused_builtins(root: Int, import_roots: List[Int], reached: Map[Int, Bool]) -> List[Int]:
     mut kept := import_roots
     for module in LIBRARY_MODULES:
@@ -523,7 +523,9 @@ fn emit_combined_file(args: CliArgs) -> String!:
     begin_combined_strings()
     mut all_roots: List[Int] := [root]
     all_roots.extend(parsed.import_roots)
-    reached := reachable_fn_nodes(all_roots, emit_tests)
+    # the `main` of the tests calls some builtins, and programs call those of the library
+    called := if emit_tests: builtins_of(TESTING) elif args.is_library: library_builtins() else: []
+    reached := reachable_fn_nodes(all_roots, emit_tests, called)
     set_reachable_nodes(reached)
     import_roots := without_unused_builtins(root, parsed.import_roots, reached)
     t2 := time.mono_millis()

@@ -1,0 +1,65 @@
+# an alias of a type makes values as the type does: a channel, an array, a number and `Pointer`
+# too. in a generic function, an alias of a type with type arguments kept only the name of the
+# type, so the emitter lost what it was.
+import alias_calls_lib as lib
+from alias_calls_lib import Crated, Items as Things, One, Row
+
+type Jobs = Channel[Int]
+type Names = Channel[String]
+type Later = Jobs
+type Steps = Channel[fn(Int) -> Int]
+type Small = Int8
+type Address = Pointer
+type Mine = lib.IntBox
+
+struct Work:
+    jobs: Jobs = Jobs(2)
+    size: lib.Byte = lib.Byte(7)
+    row: Row = Row(4)
+
+shared := Later()
+
+fn twice(x: Int) -> Int:
+    return x * 2
+
+fn feed(jobs: Jobs):
+    jobs.send(5)
+    jobs.close()
+
+fn call(Jobs: fn(String) -> String) -> String:
+    return Jobs("a")
+
+fn in_generic[T](x: T, size: fn(T) -> Int) -> List[T]:
+    n := size(x)
+    row := Row(n)
+    items := Things(n)
+    items.send(One(n))
+    gate := lib.Gate(n)
+    gate.acquire()
+    print("{lib.IntBox(n).v == none} {Mine(n).v.unwrap_or(0)} {Crated(One(n)).v.unwrap_or(One(0)).a} {row} {lib.Row(n)[1]}")
+    print("{items.recv().unwrap_or(none).unwrap_or(One(0)).a} {lib.Byte(n)} {Small(n)}")
+    paint := lib.Paint.Red(n)
+    if let lib.Paint.Red(v) = paint:
+        print("{v == none} {paint == lib.Paint.Blue}")
+    sort := lib.Sort.Sized(n)
+    if let lib.Sort.Sized(v) = sort:
+        print("{v} {sort == lib.Sort.Plain}")
+    return [x]
+
+fn main():
+    work := Work()
+    task := spawn feed(work.jobs)
+    print("{work.jobs.recv().unwrap_or(0)} {work.jobs.recv() == none} {work.size} {work.row}")
+    await task
+    names := Names(1)
+    names.send("n".repeat(3))
+    print("{names.recv().unwrap_or("")} {shared.try_recv() == none}")
+    steps := Steps(1)
+    steps.send(twice)
+    if let step = steps.recv():
+        print("{step(4)}")
+    print("{Address(0) == Pointer(0)} {Address(twice) == Pointer(twice)} {Small(-3)} {lib.Row(1)}")
+    print("{lib.IntBox(5).v == none} {Crated(none).v == none} {Things(1).try_recv() == none}")
+    print("{call(fn(x: String) => x + "!")} {[1, 2].map(fn(x: Int) => Jobs(x)).len()}")
+    print("{in_generic("abc", fn(x: String) => x.len())}")
+    print("{in_generic([1], fn(x: List[Int]) => x.len())}")

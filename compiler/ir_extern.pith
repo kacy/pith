@@ -21,7 +21,7 @@ from ast import Node, extern_library, get_node, is_blocking, is_variadic
 from checker import c_get_expr_type
 from c_layout import CPart, CSpill, fields_of, host_rules, is_c_struct, plan_call, row_of, size_of
 from checker_extern import c_type, extra_machine_type, machine_type
-from checker_tables import definition_of_get, extern_signature
+from checker_tables import definition_of_get, extern_signature, is_constructor_name
 from ir_arrays import IrRow, ir_row
 from ir_builder import ir_emit, ir_emit_func_meta, ir_reg, ir_str
 from ir_count_marks import ir_emit_count_marks
@@ -104,9 +104,10 @@ fn ir_emit_callback(name: String, target: String, signature: TypeInfo):
     ir_emit("endfunc")
     ir_leave_nested_func(saved)
 
-## the address that `Pointer(f)` gives C for a function, or -1 for any other call.
+## the address that `Pointer(f)` gives C for a function, or -1 for any other call. the program
+## can have a function of its own called `Pointer`.
 pub fn ir_emit_function_pointer(node: Node) -> Int:
-    if node.children.len() != 2 or get_node(node.children[0]).value != "Pointer":
+    if node.children.len() != 2 or get_node(node.children[0]).value != "Pointer" or not is_constructor_name(node.children[0]):
         return -1
     name_idx := ir_call_arg_expr_index(node.children[1])
     signature := get_type_info(c_get_expr_type(name_idx))

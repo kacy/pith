@@ -3,10 +3,10 @@
 from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
-from checker import c_struct_field_default_node
+from checker import c_check_deferred_body
 from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
-from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, BYTE_BUFFER_MUTATOR_BUILTINS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids
+from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, BYTE_BUFFER_MUTATOR_BUILTINS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
@@ -137,6 +137,9 @@ struct AliasFlow:
     guard_buffer_slots: Map[String, Int]
     body_guard_peeks: Map[String, Bool]
     current_body_decl: Int
+    # whether the errors are being reported, and not the summaries made. a call that a generic
+    # body decodes a type with isn't in the summary, since the caller knows the type.
+    reporting: Bool
     out: List[Diagnostic]
 
 # the state of one function's solve: the groups as a union-find over
@@ -173,7 +176,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     mut skip_globals: Map[Int, Bool] := {}
     for g in skip:
         skip_globals.insert(g, true)
-    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], summaries: {}, targets: {}, fn_values: {}, fv_targets: {}, params_of: {}, callers: {}, shares: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, cross_aliasing_guards: {}, guard_buffer_slots: {}, body_guard_peeks: {}, current_body_decl: -1, out: [])
+    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], summaries: {}, targets: {}, fn_values: {}, fv_targets: {}, params_of: {}, callers: {}, shares: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, cross_aliasing_guards: {}, guard_buffer_slots: {}, body_guard_peeks: {}, current_body_decl: -1, reporting: false, out: [])
     for r, i in roots:
         note_alias_globals(af, r, i)
     for r, i in roots:
@@ -248,6 +251,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
                 if not queued[c]:
                     queued.insert(c, true)
                     queue.push(c)
+    af.reporting = true
     for body in af.bodies:
         alias_solve(af, body, true)
     return af.out
@@ -275,6 +279,8 @@ fn note_alias_globals(af: AliasFlow, root: Int, module: Int):
                 af.global_file.insert(idx, af.files[module])
 
 fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
+    # the backstop can get to a function that prune_dead_std hasn't
+    c_check_deferred_body(idx)
     node := get_node(idx)
     body := AliasBody(decl: idx, module: module, events: [], initial: {}, parents: {})
     body.initial.insert(idx, "s")
@@ -681,6 +687,7 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         # callee's mutations/escapes still apply to any passed arguments
         if note_call_targets(af, body, node.children[0]):
             push_alias_event_loop(body, "task_result", node.children[0], -1, idx, block, "", loop_node)
+            push_default_events(body, node.children[0], af.targets[node.children[0]], block)
         elif calls_function_value(af.defs, node.children[0]):
             for child, i in call.children:
                 if i >= 1:
@@ -854,6 +861,7 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
                     if get_node(fdef).kind == "fn_decl":
                         af.callers.get_or_insert(fdef, []).push(af.bodies.len())
         push_alias_event_loop(body, "call", idx, -1, idx, block, "", loop_node)
+        push_default_events(body, idx, af.targets[idx], block)
         return
     # a struct literal keeps nothing, but a guarded or frozen field it sets
     # must respect its guard/freeze boundary
@@ -886,7 +894,6 @@ fn alias_struct_literal_events(body: AliasBody, idx: Int, block: Int):
     first_arg := if node.kind == "struct_init": 0 else: 1
     for tid in struct_literal_tids(idx):
         info := get_type_info(tid)
-        mut provided: Map[String, Bool] := {}
         for child, i in node.children:
             if i < first_arg:
                 continue
@@ -896,20 +903,19 @@ fn alias_struct_literal_events(body: AliasBody, idx: Int, block: Int):
                 fname = an.value
             elif i - first_arg < info.fields.len():
                 fname = info.fields[i - first_arg]
-            if fname != "":
-                provided.insert(fname, true)
             if fname != "" and is_guarded_field(tid, fname):
                 push_alias_event(body, "guarded_init", tid, arg_value(child), idx, block, fname)
             elif fname != "" and is_frozen_field(tid, fname):
                 push_alias_event(body, "frozen_init", tid, arg_value(child), idx, block, fname)
-        for fname in info.fields:
-            if not provided.contains_key(fname):
-                def_idx := c_struct_field_default_node(info.name, fname)
-                if def_idx >= 0:
-                    if is_guarded_field(tid, fname):
-                        push_alias_event(body, "guarded_init", tid, def_idx, idx, block, fname)
-                    elif is_frozen_field(tid, fname):
-                        push_alias_event(body, "frozen_init", tid, def_idx, idx, block, fname)
+    push_default_events(body, idx, [], block)
+
+# the defaults that a call or a literal uses for guarded and frozen fields
+fn push_default_events(body: AliasBody, idx: Int, targets: List[Int], block: Int):
+    for used in used_defaults(idx, targets, true):
+        if is_guarded_field(used.tid, used.field):
+            push_alias_event(body, "guarded_init", used.tid, used.node, idx, block, used.field)
+        elif is_frozen_field(used.tid, used.field):
+            push_alias_event(body, "frozen_init", used.tid, used.node, idx, block, used.field)
 
 # resolve the functions a call may run, recording the body being collected as
 # their caller; false when it runs none the program declares
@@ -1254,6 +1260,7 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
                 if content_kept:
                     for src in s.content:
                         map_summary_source(af, idx, t, src, r, true)
+        default_roots(af, idx, r)
         return
     if node.kind == "method_call" and not is_struct_literal(idx) and node.children.len() > 0:
         rkind := receiver_kind(node.children[0])
@@ -1297,25 +1304,39 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
         if not (frozen_literal_field(idx, child, i - first_arg) and only_unchanging_sources(sub)):
             merge_roots(r, sub, true)
     if is_slit:
-        for stid in struct_literal_tids(idx):
-            sinfo := get_type_info(stid)
-            mut provided: Map[String, Bool] := {}
-            for child, i in node.children:
-                if i < first_arg:
-                    continue
-                an := get_node(child)
-                if an.kind == "arg" and an.value != "":
-                    provided.insert(an.value, true)
-                elif i - first_arg < sinfo.fields.len():
-                    provided.insert(sinfo.fields[i - first_arg], true)
-            for fname in sinfo.fields:
-                if not provided.contains_key(fname):
-                    def_idx := c_struct_field_default_node(sinfo.name, fname)
-                    if def_idx >= 0:
-                        sub := empty_roots()
-                        collect_roots(af, def_idx, sub)
-                        if not (is_frozen_field(stid, fname) and only_unchanging_sources(sub)):
-                            merge_roots(r, sub, true)
+        default_roots(af, idx, r)
+
+# add what the result of a call or a literal has from the defaults of fields. a result
+# without the struct in its type can still be the value of a default itself, or a part of it.
+fn default_roots(af: AliasFlow, idx: Int, r: Roots):
+    for used in used_defaults(idx, af.targets.get_default(idx, []), af.reporting):
+        sub := empty_roots()
+        collect_roots(af, used.node, sub)
+        if is_frozen_field(used.tid, used.field) and only_unchanging_sources(sub):
+            continue
+        mut held := false
+        for tid in node_typings(idx):
+            held = held or holds_type(tid, used.tid, {})
+        sub.part = not held
+        merge_roots(r, sub, held)
+
+# whether a value of type `tid` can have one of type `wanted` in it, or be one.
+fn holds_type(tid: Int, wanted: Int, seen: Set[Int]) -> Bool:
+    if tid == wanted:
+        return true
+    if tid < 0 or seen.contains(tid):
+        return false
+    seen.add(tid)
+    info := get_type_info(tid)
+    mut parts := [info.inner, info.key_type, info.value_type]
+    parts.extend(info.elements)
+    parts.extend(info.field_types)
+    for payload in info.variant_types:
+        parts.extend(payload)
+    for part in parts:
+        if holds_type(part, wanted, seen):
+            return true
+    return false
 
 # whether a struct literal's argument at 0-based `arg_pos` sets a frozen field
 fn frozen_literal_field(idx: Int, arg: Int, arg_pos: Int) -> Bool:
@@ -1812,6 +1833,9 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                         mark_source_site(st.direct_esc, src, ev.site)
                     for src in af.summaries[t].content:
                         mark_source_site(st.direct_esc, src, ev.site)
+            r := empty_roots()
+            default_roots(af, ev.a, r)
+            mark_escaped(st, r, ev.site)
     # a part read out of a group joins every group it holds, and inherits any
     # sources held inside that group (e.g. from `.copy()` or container literals)
     mut changed := true
@@ -2510,7 +2534,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             if what == "":
                 note_consumed(consumed, moved, "E276")
             elif report:
-                node := get_node(ev.b)
+                node := get_node(init_place(af, ev))
                 af.out.push(Diagnostic("error", "E276", "'" + ev.what + "' is guarded, and the value this builds it with shares a buffer with " + what + ", so the buffer is reached outside the lock", file, node.line, node.col, "build the value in the call, or store a copy"))
         elif ev.kind == "frozen_init" and node_may_share(af, ev.b):
             mut moved: List[String] := []
@@ -2518,7 +2542,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             if what == "":
                 note_consumed(consumed, moved, "E248f")
             elif report:
-                node := get_node(ev.b)
+                node := get_node(init_place(af, ev))
                 af.out.push(Diagnostic("error", "E248", "'" + ev.what + "' is frozen, and the value this builds it with shares a buffer with " + what + ", so this scope could still change what a task reads", file, node.line, node.col, "build the value in the call, move a local the scope does not use again, or pass a copy"))
         elif ev.kind == "call" or ev.kind == "fv_call":
             for t in event_targets(af, ev):
@@ -2558,6 +2582,11 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                 node := get_node(ev.b)
                 af.out.push(Diagnostic("error", "E276", "'" + guarded_segment(ev.a) + "' is guarded, and this stores a value that shares a buffer with " + why + ", so the buffer is reached outside the lock", file, node.line, node.col, "store a copy, or build the value inside the block"))
     return consumed
+
+# where an error about the value of a guarded or a frozen field belongs: at the value, or for
+# a default, which can be in another file, at the call or the literal that uses it.
+fn init_place(af: AliasFlow, ev: AliasEvent) -> Int:
+    return if inside_block(af, ev.site, ev.b): ev.b else: ev.site
 
 # a value returned out of a `locked` block, or stored in a local declared
 # outside it, that holds a guarded buffer reaches it after the lock is

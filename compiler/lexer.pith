@@ -89,6 +89,7 @@ struct TokenStream:
     cols: List[Int]
     offsets: List[Int]
     lens: List[Int]
+    ends_in_brackets: Set[Int]?
 
 mut _tok_kinds: List[String] := []
 mut _tok_values: List[String] := []
@@ -96,6 +97,8 @@ mut _tok_lines: List[Int] := []
 mut _tok_cols: List[Int] := []
 mut _tok_offsets: List[Int] := []
 mut _tok_lens: List[Int] := []
+# the dedents that are directly inside a bracket, once ends_in_brackets() has looked for them
+mut _tok_ends_in_brackets: Set[Int]? := none
 mut _tok_stack: List[TokenStream] := []
 
 # kind of token `i` in the loaded token table. the table is the
@@ -135,10 +138,46 @@ pub fn tok_len(i: Int) -> Int:
 pub fn tok_count() -> Int:
     return _tok_kinds.len()
 
+fn is_last_true(flags: List[Bool]) -> Bool:
+    return not flags.is_empty() and flags[flags.len() - 1]
+
+# the index of each dedent that ends a block directly between brackets, as the body of the `fn`
+# does in `f(fn(x: Int):`. few files ask for it, so it is made at the first call.
+fn ends_in_brackets() -> Set[Int]:
+    if let known = _tok_ends_in_brackets:
+        return known
+    mut ends: Set[Int] := {}
+    # for each open bracket and block, whether it is a bracket
+    mut open: List[Bool] := []
+    for kind, i in _tok_kinds:
+        if kind == "lparen" or kind == "lbracket" or kind == "lbrace":
+            open.push(true)
+        elif kind == "indent":
+            open.push(false)
+        elif kind == "rparen" or kind == "rbracket" or kind == "rbrace":
+            # one that closes nothing leaves the block around it open
+            if is_last_true(open):
+                open.pop()
+        elif kind == "dedent":
+            # a bracket that is still open in the block ends with it
+            while is_last_true(open):
+                open.pop()
+            if not open.is_empty():
+                open.pop()
+            if is_last_true(open):
+                ends.add(i)
+    _tok_ends_in_brackets = ends
+    return ends
+
+# whether token `i` ends a block that is directly between brackets.
+pub fn tok_ends_block_in_brackets(i: Int) -> Bool:
+    return ends_in_brackets().contains(i)
+
 # install `token_list` as the token table the tok_* accessors read,
 # discarding whatever was loaded before. clearing in place releases old
 # token strings when a long-lived tool (LSP) re-parses per keystroke.
 pub fn load_tokens(token_list: List[Token]):
+    _tok_ends_in_brackets = none
     _tok_kinds.clear()
     _tok_values.clear()
     _tok_lines.clear()
@@ -157,7 +196,8 @@ pub fn load_tokens(token_list: List[Token]):
 # for sub-parsing a `{...}` string interpolation fragment, avoiding copying
 # the enclosing file's token stream on every interpolation.
 pub fn push_tokens(token_list: List[Token]):
-    _tok_stack.push(TokenStream(_tok_kinds, _tok_values, _tok_lines, _tok_cols, _tok_offsets, _tok_lens))
+    _tok_stack.push(TokenStream(_tok_kinds, _tok_values, _tok_lines, _tok_cols, _tok_offsets, _tok_lens, _tok_ends_in_brackets))
+    _tok_ends_in_brackets = none
     _tok_kinds = []
     _tok_values = []
     _tok_lines = []
@@ -189,6 +229,7 @@ pub fn pop_tokens():
     _tok_cols = top.cols
     _tok_offsets = top.offsets
     _tok_lens = top.lens
+    _tok_ends_in_brackets = top.ends_in_brackets
     _tok_stack.pop()
 
 # the largest source file the compiler reads. the front end holds a few

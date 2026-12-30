@@ -1,0 +1,54 @@
+# the default of a field can read a global above the struct, and call a function below it. it was
+# checked before either of them was known, so both were refused.
+import field_default_globals_lib as lib
+from field_default_globals_lib import Page
+
+prefix := "id".repeat(2)
+base := 7
+tags := ["a", "b"]
+sizes := {"small": 1, "large": 100}
+next_number := AtomicInt(1)
+mut level := 1
+threadlocal mut depth := 5
+
+struct Entry:
+    pub name: String = prefix
+    pub size: Int = sizes["large"] + base
+    pub number: Int = next_number.fetch_add(1)
+    pub tags: List[String] = tags
+    pub level: Int = level
+    pub depth: Int? = depth
+    pub made: String = describe(base)
+    pub inner: Inner = Inner()
+
+struct Inner:
+    pub names: List[String] = [prefix, made_name()]
+    pub check: fn(Int) -> Bool = fn(n: Int) => n > base
+
+struct Slot[T]:
+    pub value: T
+    pub label: String = prefix + "!"
+    pub limit: Int = base
+
+fn describe(n: Int) -> String:
+    return "{prefix} {n}"
+
+fn made_name() -> String:
+    return "made"
+
+first := Entry()
+
+fn text(e: Entry) -> String:
+    check := e.inner.check
+    return "{e.name} {e.size} {e.number} {e.tags} {e.level} {e.depth.unwrap_or(0)} {e.made} {e.inner.names} {check(7)} {check(8)}"
+
+fn main():
+    print(text(first))
+    level = 2
+    depth = 6
+    print(text(Entry()))
+    print(text(Entry(name: "given", number: 0)))
+    print(text(Entry(name: "given", size: 1, inner: Inner(names: []))))
+    slot := Slot("v")
+    print("{slot.value} {slot.label} {slot.limit} {Slot(value: 1, limit: 2).limit}")
+    print("{lib.shown(Page())} | {lib.shown(lib.Page(size: 1))}")

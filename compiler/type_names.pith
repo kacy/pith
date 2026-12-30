@@ -42,6 +42,8 @@ mut renamed_in: Map[String, String] := {}
 # the names that several modules declare, and the modules with a renamed type
 mut shared_names: Set[String] := {}
 mut modules_with_renames: Set[String] := {}
+# the scope of each module that such a name reaches, for its bodies that are parsed later
+mut module_scopes: Map[Int, TypeScope] := {}
 
 # the new name of each generic type -> the names of its type parameters
 mut generic_parameters: Map[String, List[String]] := {}
@@ -356,11 +358,19 @@ fn rename_module(root: Int, module_path: String):
     scope := scope_of(root, module_path)
     if not reaches_renamed_type(scope):
         return
+    module_scopes[root] = scope
     for child in get_node(root).children:
         if parse_import_spec(child).kind == "from_import":
             rename_import(child)
         else:
             rename_uses(child, scope)
+
+## rename_module for the body of a function that was parsed after it. `owner` is the `impl` that
+## a method is in.
+pub fn rename_late_body(root: Int, owner: Node?, fn_idx: Int, body_idx: Int):
+    if let of_module = module_scopes.get(root):
+        scope := if let node = owner: scope_inside(node, of_module) else: of_module
+        rename_uses(body_idx, scope_inside(get_node(fn_idx), scope))
 
 # the modules of the library come first: it is compiled with the names that they give their
 # types, whatever a program imports beside them. the rest of std follows.
@@ -382,6 +392,7 @@ pub fn separate_import_types(import_roots: List[Int], paths: List[String]):
     function_keys = {}
     shared_names = {}
     modules_with_renames = {}
+    module_scopes = {}
     for turn in 0..3:
         for functions in [true, false]:
             for root, i in import_roots:

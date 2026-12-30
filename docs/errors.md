@@ -237,7 +237,7 @@ error[E209]: String has no method 'len' that takes type arguments
 A field access or struct constructor was used on a non-struct type. The same
 code reports an explicit type argument that is not a type at all, such as
 `Channel[1](2)` or `Holder[f()]()`. A type written in expression position may
-be a name, a parameterized type, an optional, a tuple of those, or an
+be a name, a parameterized type, a function type, an optional, a tuple of those, or an
 associated type of a type parameter (`engine[A.Msg]()`).
 
 ### E211: not an enum type
@@ -537,14 +537,15 @@ holds an empty nickname when `clear` is true and no nickname otherwise.
 With no declared type, as in `z := if c: x else: none`, the branches settle on
 one type among themselves, and `z` is an `Int?`.
 
-A plain value inside of a list or a map isn't wrapped to match the other
-branch. Write the type, and each literal is built for it:
+A list, map or tuple literal is built for the type of the other branch:
+`if c: [none] else: [s]` with a string `s` is a `List[String?]`, and so is
+`if c: names else: [s]` when `names` is one. A value that isn't a literal keeps
+its type, since its elements are not wrapped one by one:
 
 ```
-error[E225]: if branches have different types: List[String?] vs List[String]
-  3 |     xs := if c: [none] else: [s]
-                  ^
-  fix: write the type where the value goes, as in `x: List[String?] := ...`; each branch is held to it then
+error[E225]: if expression branches have different types: List[String?] vs List[String]
+  3 |     xs := if c: [none] else: names
+                ^
 ```
 
 The arms of a `match` or `select` that is a statement of its own can have
@@ -1004,18 +1005,19 @@ docs/ownership.md.
 
 ### E250: builtin type name
 
-A struct or enum cannot reuse the name of a builtin type (`Channel`, `Task`,
-`List`, `Map`, `Mutex`, `WaitGroup`, `Semaphore`, `AtomicInt`, or a primitive
-like `Int`). The declaration would shadow the builtin and silently miscompile
-anything that uses it. A `struct Channel`, for instance, corrupts every
-`Channel[T]` in scope, so an imported module's own channels stop working with
-no error. Rename the type.
+A struct, an enum, an interface or a type alias cannot have the name of a builtin type
+(`Channel`, `Task`, `List`, `Map`, `Mutex`, `WaitGroup`, `Semaphore`, `AtomicInt`, or a
+primitive like `Int`). Every module looks these types up by name, so an imported module that
+uses its own `Channel[T]` or `Mutex()` would get the program's type. Rename the type.
 
 ```
 error[E250]: 'Channel' is a builtin type name and cannot be used as a struct name
-  2 |     n: Int
-                ^
+  1 | struct Channel:
+             ^
 ```
+
+A function may have such a name. It then hides the builtin in its own module and where it is
+imported.
 
 ### E251: private item or internal builtin
 
@@ -1134,9 +1136,10 @@ Two impl blocks gave the same declaration the same method name with the
 same kind of declaration, so one body would silently shadow the other and
 which one answered depended on module order. Remove or rename one of the
 two. An interface impl re-declaring a method the inherent impl also has is
-not a duplicate (that pair is the conformance idiom std/io uses), and an
-impl in another module adding new method names to a type it can see stays
-legal too.
+not a duplicate (that pair is the conformance idiom std/io uses). If the
+bodies of such a pair differ, every call runs the one that comes first in
+the file. An impl in another module adding new method names to a type it can
+see stays legal too.
 
 ```
 error[E263]: duplicate method 'read' on 'FileStream': another impl block already declares it
@@ -2104,10 +2107,12 @@ An `Int`, a `Bool` or a string that is written as a literal is in the program fr
 so an initializer can use `LIMIT := 500` from further down.
 
 The compiler follows the calls of functions and methods into every module, the code after
-`defer`, the tasks that an initializer spawns and the defaults of fields. It assumes that every
-branch can run. A `threadlocal` is built where a task first uses it, so it counts as part of
-that use, and one that needs itself is an error. A function that is only stored, for example in
-a table of handlers, doesn't run and isn't followed.
+`defer`, the tasks that an initializer spawns and the defaults of fields. A decoder such as
+`json.decode_text` uses the default of a field that the document leaves out, so a call of one
+counts as a use of every default in the struct. The compiler assumes that every branch can run.
+A `threadlocal` is built where a task first uses it, so it counts as part of that use, and one
+that needs itself is an error. A function that is only stored, for example in a table of
+handlers, doesn't run and isn't followed.
 
 A call of a function value doesn't name the function. The compiler follows a parameter back to
 the function that was passed. Anywhere else, the call counts as a call of each function value of

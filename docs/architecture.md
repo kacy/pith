@@ -52,6 +52,23 @@ pith source (.pith)
   -> native executable
 ```
 
+A build reads the bodies of `std` functions on demand. The parser keeps the body of such a
+function as tokens. After the check of the program itself, `reachable_fn_nodes` in
+`compiler/program_graph.pith` walks from `main` through everything that the program can run,
+and parses and checks each body when it gets there. A type error in a `std` function that a
+program doesn't reach is therefore not an error of its build. The program's own modules are
+parsed and checked in full. So is every `std` module that `pith check`, `pith lint` or the
+language server loads, and every one in a build or test of a file of `std`. With
+`PITH_SHARING_FULL=1`, a build reads all bodies too. Two rules keep this correct:
+
+- The emitter relies on knowing every write in the program, so no body can be read after it
+  has started. If it needs one that is unread, the build stops with an internal compiler
+  error or an error about a call to an unknown function. The walk then missed a way to reach
+  a function. `make library-bodies-check` has a case for each way.
+- The functions of [the Pith library](ir-contract.md#the-pith-library) change values that a
+  program has too. The modules with these functions (`is_in_library` in
+  `compiler/pith_builtins.pith`) are always parsed in full.
+
 Steps 1 through 4 are Pith compiling Pith: the frontend builds itself.
 `make self-host-ir-driver` rebuilds `compiler/ir_driver`, `make bootstrap`
 rebuilds the compiler with the Cranelift-compiled version of itself,

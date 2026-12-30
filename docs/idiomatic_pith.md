@@ -227,6 +227,10 @@ localhost:8080, example.com:443
 
 `Point(3, 4)` is fine without names.
 
+A default is worked out each time a struct is built without the field, by your code or by a
+decoder such as `json.decode_text`. It can call a function, and it can read a global that is
+declared above the struct.
+
 ## Sort
 
 ```pith

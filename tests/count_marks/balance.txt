@@ -213,6 +213,41 @@ without call 6 pith_cstring_retain void 1 4
 > f: gives up 1 count(s) more than it took, on `@text`
 > f: select_send gives up a count it doesn't hold (register 4)
 
+# --- slots that share a value on one path
+
+# `[pm, (made(n) catch pm)]`: the slots of `pm` and of the catch hold one box with two counts
+# where the call failed, and two boxes with a count each where it didn't
+define a parameter beside its fallback
+func made 2 struct:Box; param n int; iconst 1 0; iconst 2 0; ret2 1 2; endfunc
+func f 2 list; param n int; param pm word; load 1 pm; call 2 pith_struct_retain void 1 1; load 3 n; rcall 4 5 made struct:Box 1 3
+mark payload 5 Box string; brif 4 L4 L5
+label L4; store __catch_1 5; jmp L6
+label L5; call 6 pith_cstring_release void 1 5; load 7 pm; call 8 pith_struct_retain void 1 7; store __catch_1 7
+label L6; load 9 __catch_1; iconst 10 4; iconst 11 2; iconst 12 0
+call 13 pith_list_of list 10 10 11 1 9 12 12 12 12 12 12; ret 13
+mark kind n int; mark kind pm Box; endfunc
+
+== a parameter is its own fallback beside itself
+include a parameter beside its fallback
+
+== the fallback has no count of its own
+include a parameter beside its fallback
+without call 8 pith_struct_retain void 1 7
+> f: paths reach L6 holding 1 and 0 count(s) of `@pm`
+> f: returns holding 1 count(s) it never gave up (leak), from `@pm`
+
+== the parameter has no count of its own
+include a parameter beside its fallback
+without call 2 pith_struct_retain void 1 1
+> f: gives up 1 count(s) more than it took, on `@pm`
+> f: pith_list_of gives up a count it doesn't hold (register 1)
+
+== a value that is not in the list on either path
+include a parameter beside its fallback
+without call 13 pith_list_of list 10 10 11 1 9 12 12 12 12 12 12
+> f: returns holding 1 count(s) it never gave up (leak), from `@__catch_1`
+> f: returns holding 1 count(s) it never gave up (leak), from `@pm`
+
 # --- a function that can't be part of a program
 
 == nothing is said of a function that calls one which nothing defines

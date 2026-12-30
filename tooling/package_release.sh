@@ -12,8 +12,9 @@
 #   std/                          the standard library
 #   docs/                         the guides, which `pith doc <topic>` shows
 #
-# LLVM_LIBRARY=1 adds the library for the llvm backend, which needs the llvm tools. without
-# that file, the backend compiles those builtins with each program.
+# LLVM_LIBRARY=1 is for a machine with the llvm tools. it adds the library for the llvm backend,
+# and compiles ir_driver, the front end of each build, with that backend. without the
+# library, the backend compiles those builtins with each program.
 #
 # the asset name carries no version, so the latest release always serves the
 # same url for a platform; the version is in the top-level directory name.
@@ -50,6 +51,10 @@ if [ "${LLVM_LIBRARY:-}" = 1 ]; then
     probe=$(mktemp)
     PITH_BACKEND=llvm ./target/release/pith build tests/cases/test_sets.pith -o "$probe"
     rm "$probe"
+    echo "compiling ir_driver with the llvm backend"
+    PITH_BACKEND=llvm ./target/release/pith build compiler/ir_driver.pith -o compiler/ir_driver
+else
+    echo "LLVM_LIBRARY is not 1: ir_driver stays compiled with cranelift"
 fi
 
 cli_version=$(./target/release/pith version)

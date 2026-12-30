@@ -1,0 +1,118 @@
+# a type argument can be a function type, as in `Channel[fn(Int) -> Int](1)`. the brackets are
+# those of an index, where `fn` always started a closure, so the call was refused. a closure in
+# an index is still one.
+import function_type_arguments_lib as lib
+from function_type_arguments_lib import Box, queue, Shape as Form
+
+struct Shape:
+    pub name: String
+
+type Op = fn(Int) -> Int
+
+struct Pair[A, B]:
+    pub first: A
+    pub second: B
+
+fn same[T](x: T) -> T:
+    return x
+
+fn many[T](x: T) -> Channel[fn(T) -> T]:
+    ch := Channel[fn(T) -> T](2)
+    ch.send(fn(y: T) => x)
+    return ch
+
+fn twice(n: Int) -> Int:
+    return n * 2
+
+fn run(ch: Channel[fn(Int) -> Int], n: Int) -> Int:
+    f := ch.recv().unwrap_or(twice)
+    return f(n)
+
+struct Maker:
+    pub n: Int
+
+impl Maker:
+    fn made[T](x: T) -> Channel[T]:
+        ch := Channel[T](1)
+        ch.send(x)
+        return ch
+
+fn first(xs: List[Int], holds: fn(Int) -> Bool) -> Int:
+    for x, i in xs:
+        if holds(x):
+            return i
+    return 0
+
+fn count(ch: Channel[fn(Int) -> Int]) -> Int:
+    return ch.len()
+
+fn go(n: Int) -> Int!:
+    defer print("deferred {count(Channel[fn(Int) -> Int](1))}")
+    return n
+
+fn main():
+    ch := Channel[fn(Int) -> Int](3)
+    base := 10
+    ch.send(twice)
+    ch.send(fn(x: Int) => x + base)
+    ch.send(fn(x: Int):
+        return x - base
+    )
+    print("{run(ch, 4)} {run(ch, 4)} {run(ch, 4)}")
+    pairs := Channel[(fn() -> Int, Int)](1)
+    pairs.send((fn() => 7, 8))
+    if let got = pairs.recv():
+        f := got.0
+        print("{f()} {got.1}")
+    lists := Channel[List[fn(Int) -> Int]](1)
+    lists.send([twice, twice])
+    if let got = lists.recv():
+        print("{got.len()} {got[1](5)}")
+    p := Pair[fn(String) -> String, Int](fn(s: String) => s + "!", 3)
+    q := p.first
+    print("{q("a")} {p.second}")
+    b := lib.Box[fn(Int, Int) -> Int](fn(x: Int, y: Int) => x * y)
+    g := b.value
+    o := lib.Opt[fn(Int) -> Int].Some(twice)
+    r := match o:
+        lib.Opt.Some(f) => f(21)
+        lib.Opt.Nothing => 0
+    print("{g(3, 4)} {r} {same[fn(Int) -> Int](twice)(8)}")
+    maybe := Channel[(fn(Int) -> Int)?](2)
+    maybe.send(none)
+    maybe.send(twice)
+    print("{maybe.len()}")
+    fallible := lib.queue[fn(Int) -> Int!](1)
+    fallible.send(fn(n: Int) -> Int!:
+        if n > 5:
+            fail "too large"
+        return n
+    )
+    if let f = fallible.recv():
+        print("{f(3) catch -1} {f(9) catch -1}")
+    m := many[Int](6)
+    if let f = m.recv():
+        print("{f(1)}")
+    shapes := Channel[fn(Shape, Form) -> String](1)
+    shapes.send(fn(a: Shape, b: Form) => "{a.name} {b.sides}")
+    if let f = shapes.recv():
+        print(f(Shape("s"), Form(4)))
+    nested := Channel[fn(fn(Int) -> Int) -> fn(Int) -> Int](1)
+    nested.send(fn(f: fn(Int) -> Int) => fn(x: Int) => f(f(x)))
+    if let f = nested.recv():
+        print("{f(twice)(3)}")
+    ops := Channel[Op](1)
+    ops.send(twice)
+    print("{run(ops, 1)} {ops.len()}")
+    print("{go(2) catch 0}")
+    xs := [10, 20, 30]
+    print("{xs[first(xs, fn(x: Int) => x == 20)]} {xs[first(xs, fn(x: Int) -> Bool => x == 30)]}")
+    third := xs[first(xs, fn(x: Int):
+        return x == 30
+    )]
+    print("{third}")
+    t := spawn count(Channel[fn(Int) -> Int](1))
+    print("{await t}")
+    made := Maker(1).made[fn(Int) -> Int](fn(x: Int) => x + 1)
+    if let f = made.recv():
+        print("{f(1)}")

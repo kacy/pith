@@ -1,0 +1,26 @@
+# `wrap` is a list here, so what is in its brackets is no type argument, and the `!` leaves the
+# block before `items` has another list.
+struct Store:
+    mu: Mutex
+    guard mu:
+        items: List[Int]
+
+fn wrap[T](x: T) -> T:
+    return x
+
+fn may_fail(flag: Bool) -> Int!:
+    if flag:
+        fail "boom"
+    return 1
+
+fn leak(s: Store, flag: Bool) -> List[Int]!:
+    mut out: List[Int] := []
+    wrap := [1, 2]
+    locked s.mu:
+        out = s.items
+        out.push(wrap[may_fail(flag)!])
+        s.items = []
+    return out
+
+fn main():
+    print("{leak(Store(Mutex(), [1]), true) catch []}")

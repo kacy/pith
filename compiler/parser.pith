@@ -3,9 +3,9 @@
 # consumes a token list from the lexer and builds an arena-indexed AST.
 # the entry points are parse_with_file() and parse().
 
-from lexer import int_literal_magnitude, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, load_tokens, push_tokens, pop_tokens
+from lexer import int_literal_magnitude, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, tok_ends_block_in_brackets, load_tokens, push_tokens, pop_tokens
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
-from ast import add_node, add_node_with_type_args, add_leaf, append_node_child, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, from_import_alias_receiver, swap_unsafe
+from ast import add_node, add_node_with_type_args, add_leaf, append_node_child, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, node_value, from_import_alias_receiver, rewrite_node, swap_unsafe
 from errors import Diagnostic
 
 # ---------------------------------------------------------------
@@ -22,6 +22,9 @@ max_depth := 256
 # error is reported while this is set. without it each level reported a
 # missing bracket, and 5,000 open brackets printed 9,000 errors.
 mut nesting_overflow := false
+# whether the brackets of an index are being read. they can hold type arguments, as in
+# `Channel[fn(Int) -> Int](1)`.
+mut in_index := false
 # whether the declarations being read are those of an `extern` block
 mut in_extern_block := false
 # blocks are counted apart from expressions. this keeps the parser's own
@@ -52,6 +55,118 @@ mut import_aliases: Map[String, Bool] := {}
 # imports: `from std.math import degrees as to_degrees` puts `to_degrees`
 # here. parse_primary rewrites every use; see from_import_alias_receiver.
 mut from_import_renames: Map[String, String] := {}
+
+# the body of a function that is parsed only when something needs it: its tokens, and what the
+# parser knew about the file.
+struct DeferredBody:
+    tokens: List[Token]
+    start: Int
+    end: Int
+    file: String
+    is_unsafe: Bool
+    aliases: Map[String, Bool]
+    renames: Map[String, String]
+    # the node to put it in
+    body: Int
+
+# whether the functions of the file being read keep their bodies for later
+mut defers_bodies := false
+mut deferred_bodies: Map[Int, DeferredBody] := {}
+mut file_tokens: List[Token] := []
+# the names that the bodies left for later use
+mut deferred_names: Set[String] := {}
+# the functions whose bodies nothing needed
+mut unread_bodies: Set[Int] := {}
+
+## leave the bodies of the functions in the files read from now on for parse_deferred_body, or
+## stop doing so.
+pub fn set_defers_bodies(on: Bool):
+    defers_bodies = on
+
+## whether the body of the function at `fn_idx` has not been parsed.
+pub fn is_deferred_body(fn_idx: Int) -> Bool:
+    return deferred_bodies.contains_key(fn_idx) or unread_bodies.contains(fn_idx)
+
+## the names in the bodies that were left for later since the last call of this.
+pub fn take_deferred_names() -> Set[String]:
+    names := deferred_names
+    deferred_names = {}
+    return names
+
+## the bodies that are still unread stay so. the emitter goes by what all the bodies together
+## write to, so it can't get another one after it has started.
+pub fn drop_deferred_bodies():
+    for fn_idx in deferred_bodies.keys():
+        unread_bodies.add(fn_idx)
+    deferred_bodies = {}
+    file_tokens = []
+
+## parse the body that was left for later. returns its node.
+pub fn parse_deferred_body(fn_idx: Int) -> Int:
+    if unread_bodies.contains(fn_idx):
+        print_err("internal compiler error: the body of '{node_value(fn_idx)}' was needed after the check of the program")
+        exit(1)
+    deferred := deferred_bodies[fn_idx]
+    deferred_bodies.remove(fn_idx)
+    mut tokens := deferred.tokens.slice(deferred.start, deferred.end)
+    last := tokens[tokens.len() - 1]
+    tokens.push(Token("eof", "", last.line, last.column, last.offset, 0))
+    push_tokens(tokens)
+    current_token_position = 0
+    recursion_depth = 0
+    nesting_overflow = false
+    block_depth = 0
+    tree_depth_base = node_count()
+    tree_depths = []
+    parser_file_path = deferred.file
+    parser_diag_list = []
+    import_aliases = deferred.aliases
+    from_import_renames = deferred.renames
+    before := swap_unsafe(deferred.is_unsafe)
+    block := parse_block()
+    swap_unsafe(before)
+    pop_tokens()
+    rewrite_node(deferred.body, "", [block])
+    return deferred.body
+
+# the token after the block that starts here, or -1 when there is no block. a block with a bracket
+# that nothing closes has no end: the lexer takes the functions after it for a part of it.
+fn end_of_block() -> Int:
+    mut at := current_token_position
+    mut depth := 0
+    mut brackets := 0
+    if _cur_tok_kind() != "newline" or _peek_ahead_kind(1) != "indent":
+        return -1
+    while at < tok_count():
+        kind := tok_kind(at)
+        at += 1
+        if kind == "indent":
+            depth += 1
+        elif kind == "dedent":
+            depth -= 1
+            if depth == 0:
+                return if brackets == 0: at else: -1
+        else:
+            if kind == "lparen" or kind == "lbracket" or kind == "lbrace":
+                brackets += 1
+            elif kind == "rparen" or kind == "rbracket" or kind == "rbrace":
+                brackets -= 1
+            note_deferred_names(kind, tok_value(at - 1))
+    return -1
+
+# note the names that a token stands for: its own, or that of what the compiler needs for it.
+fn note_deferred_names(kind: String, value: String):
+    if kind == "identifier":
+        deferred_names.add(value)
+    elif kind == "lbrace":
+        deferred_names.add("Map")
+        deferred_names.add("Set")
+    elif kind == "kw_select":
+        deferred_names.add("Channel")
+    elif kind == "interpolation_expr":
+        deferred_names.add("format_pad")
+        for tok in lex_interpolation(unescape_interp_expr(value), false):
+            note_deferred_names(tok.kind, tok.value)
 
 fn _cur_tok_kind() -> String:
     tc := tok_count()
@@ -759,24 +874,8 @@ fn parse_prefix_operator() -> Int:
 # next line is a statement then, also when it starts with a `(`, a `[` or a `-` that could go on
 # with an expression. between brackets it can only go on, since no statement starts there.
 fn is_after_block() -> Bool:
-    if _prev_tok_kind() != "dedent":
-        return false
-    # back to the bracket that the block is in, or to the start of the statement
-    mut closed := 0
-    mut at := current_token_position - 1
-    while at >= 0:
-        kind := tok_kind(at)
-        if kind == "rparen" or kind == "rbracket" or kind == "rbrace" or kind == "dedent":
-            closed += 1
-        elif closed > 0:
-            if kind == "lparen" or kind == "lbracket" or kind == "lbrace" or kind == "indent":
-                closed -= 1
-        elif kind == "lparen" or kind == "lbracket" or kind == "lbrace":
-            return false
-        elif kind == "indent" or kind == "newline" and tok_kind(at + 1) != "indent":
-            return true
-        at -= 1
-    return true
+    at := _prev_tok_index()
+    return at >= 0 and tok_kind(at) == "dedent" and not tok_ends_block_in_brackets(at)
 
 fn parse_postfix() -> Int:
     mark := current_token_position
@@ -809,11 +908,12 @@ fn parse_postfix() -> Int:
         elif kind == "lbracket":
             # index: expr[index]; or multi-arg explicit generic call: expr[T, U](...)
             advance_token()
-            idx := parse_expression()
-            mut children: List[Int] := [expr, idx]
-            while check("comma"):
-                advance_token()
+            was_in_index := in_index
+            in_index = true
+            mut children: List[Int] := [expr, parse_expression()]
+            while match_tok("comma"):
                 children.push(parse_expression())
+            in_index = was_in_index
             expect("rbracket")
             expr = add_node_from_mark("index", "", children, mark)
 
@@ -934,6 +1034,24 @@ fn method_type_args_follow(recv_idx: Int) -> Bool:
 # the tokens a type expression is spelled from.
 fn type_list_token(kind: String) -> Bool:
     return kind == "identifier" or kind == "dot" or kind == "comma" or kind == "lbracket" or kind == "rbracket" or kind == "lparen" or kind == "rparen" or kind == "question" or kind == "bang" or kind == "arrow" or kind == "kw_fn"
+
+# whether the `fn` here starts a type, and not a closure, which has a `=>` or a `:` after its
+# parameters and its result.
+fn fn_type_follows() -> Bool:
+    mut depth := 0
+    mut i := 1
+    while true:
+        kind := _peek_ahead_kind(i)
+        closes := kind == "rparen" or kind == "rbracket"
+        if depth == 0 and (closes or kind == "comma"):
+            return true
+        if not type_list_token(kind) and kind != "int_lit":
+            return false
+        if closes:
+            depth -= 1
+        elif kind == "lparen" or kind == "lbracket":
+            depth += 1
+        i += 1
 
 # a type is spelled PascalCase, so its first byte is an uppercase letter.
 fn identifier_names_a_type(name: String) -> Bool:
@@ -1061,7 +1179,7 @@ fn parse_primary() -> Int:
         return parse_select_expr()
 
     if _cur_tok_kind() == "kw_fn":
-        return parse_lambda()
+        return if in_index and fn_type_follows(): parse_fn_type() else: parse_lambda()
 
     # unexpected token: report it and skip it. an err token was already
     # reported by report_lexer_error_tokens.
@@ -1805,13 +1923,15 @@ fn parse_unsafe_block(stmts: List[Int]):
 
 # the kind of the last token consumed, comments skipped
 fn _prev_tok_kind() -> String:
+    at := _prev_tok_index()
+    return if at < 0: "" else: tok_kind(at)
+
+# the index of the last token before the current one that is no comment, or -1
+fn _prev_tok_index() -> Int:
     mut i := current_token_position - 1
-    while i >= 0:
-        k := tok_kind(i)
-        if k != "comment":
-            return k
+    while i >= 0 and tok_kind(i) == "comment":
         i -= 1
-    return ""
+    return i
 
 # a statement ends at a line end, or at the dedent that closed a block it
 # ended with. anything else on the line would otherwise parse as a second
@@ -2226,6 +2346,7 @@ pub fn parse(token_list: List[Token]) -> Int:
 pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
     current_token_position = 0
     recursion_depth = 0
+    in_index = false
     nesting_overflow = false
     block_depth = 0
     tree_depth_base = node_count()
@@ -2235,7 +2356,8 @@ pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
     import_aliases = {}
     from_import_renames = {}
     swap_unsafe(false)
-    load_tokens(report_bad_escapes(token_list))
+    file_tokens = report_bad_escapes(token_list)
+    load_tokens(file_tokens)
 
     # a lexer error token is a hard lexical error. surface every one up
     # front: statement recovery skips stray tokens to the next newline,
@@ -2626,12 +2748,21 @@ fn parse_whole_fn() -> Int:
         children.push(holding_node)
 
     expect("colon")
-    body := parse_block()
-    mut body_children: List[Int] := [body]
-    children.push(add_node_with_position("body", "", body_children))
-
+    # a destructor runs without a call, and a generic body is checked for each of its types
+    can_defer := defers_bodies and generics.is_empty() and name_tok.value != "drop"
+    start := current_token_position
+    end := if can_defer: end_of_block() else: -1
+    if end >= 0:
+        current_token_position = end
+        children.push(add_node_with_position("body", "", []))
+    else:
+        children.push(add_node_with_position("body", "", [parse_block()]))
     idx := add_node_with_position("fn_decl", name_tok.value, children)
     set_node_name_position(idx, name_tok.line, name_tok.column)
+    if end >= 0:
+        is_unsafe := swap_unsafe(false)
+        swap_unsafe(is_unsafe)
+        deferred_bodies[idx] = DeferredBody(file_tokens, start, end, parser_file_path, is_unsafe, import_aliases, from_import_renames, children[children.len() - 1])
     return idx
 
 # `holding m, self.pick` after a signature: the mutexes a caller must hold.

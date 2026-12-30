@@ -1,0 +1,43 @@
+# a program can use its `main` as a function. the call entered the program again: what
+# `os.set_env` had set was gone and the globals were made anew. a `fail` in the inner `main`
+# ended the process, and its text could not be read.
+import std.os as os
+import main_called_lib
+
+fn made() -> List[String]:
+    print("the globals are made")
+    return ["a", "b"]
+
+NAMES := made()
+mut depth := 0
+mut ended := 0
+
+fn through(label: String) -> String!:
+    return "{label}: {main()!}"
+
+fn outcome() -> String:
+    return main() catch err:
+        return "caught: {err}"
+
+pub fn main() -> String!:
+    depth += 1
+    level := depth
+    defer ended += 1
+    if level == 2:
+        fail "from {level}, {env("PITH_MAIN_CALLED")}"
+    if level > 2:
+        return "level {level}"
+    os.set_env("PITH_MAIN_CALLED", "set before")
+    print(outcome())
+    print("still {env("PITH_MAIN_CALLED")}")
+    print(through("in a function")!)
+    again := main
+    print("as a value: {again()!}")
+    in_task := spawn main()
+    print("in a task: {(await in_task)!}")
+    texts := [1, 2].map(fn(n: Int) => main() catch "failed")
+    print("in a closure: {texts}")
+    print(main_called_lib.run())
+    print(main_called_lib.run())
+    print("{NAMES}, {depth} began and {ended} ended")
+    return "done"

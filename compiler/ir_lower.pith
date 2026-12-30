@@ -2,9 +2,9 @@
 # operators, indexing, Result/try/catch/return, bind/assign, loops, defers,
 # and lambdas/spawn.
 
-from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target, c_argument_widens
-from types import TID_NONE, TID_VOID, get_type_info, is_array_type, stored_bytes
+from ast import Node, branch_ends, get_node, node_child, node_child_count, node_kind, node_value
+from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target, c_argument_widens
+from types import TID_NONE, TID_VOID, get_type_info, is_array_type, is_error_type, stored_bytes, type_text
 from ir_count_marks import ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
 from ir_ast_helpers import ir_list_contains
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index, IrBindParts
@@ -60,6 +60,20 @@ fn ir_emit_branch_value(expr_idx: Int) -> Int:
     if c_get_expr_type(expr_idx) == TID_VOID:
         return ir_emit_void_value(expr_idx)
     return ir_emit_call_arg(expr_idx)
+
+# where an expression as a whole is an optional, each of its branches gives one too, or the
+# checker has recorded that the value goes into one. readers would take a bare value for the
+# address of an optional.
+fn ir_check_branches(idx: Int, node: Node):
+    whole := c_get_expr_type(idx)
+    if whole < 0 or get_type_info(whole).kind != "optional":
+        return
+    for end in if node.kind == "catch_expr": [node.children[1]] else: branch_ends(idx):
+        if end < 0 or node_kind(end) == "block" or c_argument_widens(end):
+            continue
+        given := c_get_expr_type(end)
+        if given >= 0 and not is_error_type(given) and given != TID_NONE and given != TID_VOID and get_type_info(given).kind != "optional":
+            ir_internal_error("a branch gives {type_text(given)} for {type_text(whole)}")
 
 fn ir_emit_owned_branch_value(expr_idx: Int) -> Int:
     return ir_emit_owned_branch_value_with(expr_idx, ir_lower_hooks())
@@ -1926,6 +1940,7 @@ fn ir_match_can_use_opt_pair(node: Node, subj_owned: Bool, pin_kind: String) -> 
 # run as statements (and return on their own).
 fn ir_expr_complex(idx: Int, node: Node) -> Int:
     kind := node_kind(idx)
+    ir_check_branches(idx, node)
     if kind == "match_expr":
         # an owned subject arrives with a count nothing else claims, and the
         # match emitters are where it can be released

@@ -18,15 +18,16 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
-from type_names import is_builtin_type_name, module_of_type, type_name_in, type_parameter_names, written_name
+from type_names import is_builtin_type_name, module_of_type, rename_late_body, type_name_in, type_parameter_names, written_name
+from parser import is_deferred_body, parse_deferred_body, parser_diagnostics, parser_has_errors
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot, copy_lists
 from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, wrap_child, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, unwrap_pub, branch_ends, unwrap_arm_expr
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, note_constructor_name
-from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, reset_instances, restore_instances_snapshot, take_instances_snapshot
+from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name
+from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, note_decoded_type, note_instance_call, reset_instances, restore_instances_snapshot, take_instances_snapshot
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
@@ -36,9 +37,9 @@ from checker_extern import C_FLOAT, check_c_callback, check_extern_function, che
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
-from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
+from checker_diagnostics import checker_add_diagnostics, checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
-from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
+from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, note_repeated_method, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
 from return_paths import missing_return_sites, statement_always_diverges
 
 # import alias -> module path, for `import x` and `import x as y`
@@ -78,23 +79,39 @@ mut active_subst_args: List[Int] := []
 # emitter is about to emit when it reads it, since it asks for that walk
 # first.
 pub mut generic_call_subst: Map[Int, String] := {}
-# the bodies still to walk and the ones already walked. an entry is
+# the bodies still to walk, and the request (checker_instances.pith) for each one that the
+# program has asked for, so that none is walked twice. an entry is
 # "F\t<decl idx>\t<self tid>\t<tids>" for a generic function or a generic
 # method on a concrete owner (self tid -1 for a free function), or
 # "M\t<method idx>\t<instance tid>" for a plain method of a generic struct
 # against one instance it is called on. a walk can queue more, so the drain
-# loops until the queue stops growing. `queued` keeps a pending entry from being pushed
-# twice, and has the number of its request (checker_instances.pith); `checked` keeps a walked one from being walked again in a later
-# module's drain.
+# loops until the queue stops growing.
 mut generic_body_worklist: List[String] := []
-mut generic_body_queued: Map[String, Int] := {}
-mut generic_body_checked: Map[String, Bool] := {}
+mut generic_body_requests: Map[String, Int] := {}
 # the drop method of each generic struct that implements Drop, mapped to the
 # struct's declaration, and whether its escape walk has run. a generic body
 # is checked only per instance, so the calls it makes resolve only after an
 # instance has been walked (check_generic_drops).
 mut generic_drop_decls: Map[Int, Int] := {}
 mut generic_drop_walked: Map[String, Bool] := {}
+# how many generic destructors and struct instances there were at the last check_generic_drops
+mut drops_checked := (0, 0)
+
+# what the check of a body needs that was left for later.
+struct DeferredCheck:
+    module_path: String
+    root: Int
+    # the `impl` of a method, and its type
+    owner: Node?
+    type_name: String
+    type_tid: Int
+    # whether the `impl` is for a generic type, whose bodies are checked for each instance
+    is_generic: Bool
+    assoc: Map[String, Int]
+
+mut deferred_checks: Map[Int, DeferredCheck] := {}
+# the generic functions whose bodies were checked for some type since c_take_walked
+mut walked_generics: List[Int] := []
 mut signature_alias_tables: Map[String, Map[String, String]] := {}
 # per-module snapshots taken as each module is checked, so a generic body
 # one module declares can be walked during a later module's turn with the
@@ -363,11 +380,13 @@ pub fn initialize_checker(file_path: String):
     active_subst_args.clear()
     generic_call_subst.clear()
     generic_body_worklist.clear()
-    generic_body_queued.clear()
-    generic_body_checked.clear()
+    generic_body_requests.clear()
     reset_instances()
     generic_drop_decls.clear()
     generic_drop_walked.clear()
+    drops_checked = (0, 0)
+    deferred_checks.clear()
+    walked_generics.clear()
     signature_alias_tables.clear()
     checker_module_roots.clear()
     checker_module_files.clear()
@@ -1004,11 +1023,11 @@ fn predeclare_types(root: Node):
         if node_kind(idx) == "pub":
             idx = node_child(idx, 0)
         node := get_node(idx)
+        if is_builtin_type_name(node.value):
+            continue
         if node.kind == "type_alias":
             waiting_aliases.insert(node.value, idx)
         if node.kind != "struct_decl" and node.kind != "enum_decl":
-            continue
-        if is_builtin_type_name(node.value):
             continue
         if declaration_has_generic_params(node):
             register_generic_declaration(node.value, idx)
@@ -1063,7 +1082,8 @@ fn register_declaration(node_idx: Int):
     elif node.kind == "impl_decl":
         register_implementation_declaration(node_idx, node)
     elif node.kind == "type_alias":
-        settle_waiting_alias(node.value)
+        if not refuse_builtin_type_name(node_idx, "a type alias"):
+            settle_waiting_alias(node.value)
     elif node.kind == "test_decl":
         # no names to register
         return
@@ -1248,10 +1268,18 @@ fn register_module_type_name(name: String, tid: Int):
     register_type_name(name, tid)
     register_qualified_type_name(current_checker_module_path, name, tid)
 
+# report a type of the program that has the name of a builtin one. every module looks builtin
+# types up by name, so they would all get the program's type.
+fn refuse_builtin_type_name(node_idx: Int, use: String) -> Bool:
+    name := get_node(node_idx).value
+    if not is_builtin_type_name(name):
+        return false
+    report_error_at_name(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as " + use)
+    return true
+
 fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value
-    if is_builtin_type_name(name):
-        report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as a struct name")
+    if refuse_builtin_type_name(node_idx, "a struct name"):
         return
     if declaration_has_generic_params(node):
         generic_params := collect_generic_parameter_names(node)
@@ -1304,23 +1332,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                     check_weak_field(fname, ftid)
                     register_struct_field_weak(tid, fname)
                 if cn.children.len() > 1:
-                    note_literal_target(cn.children[1], ftid)
-                    # Field defaults run inline at construction sites (including
-                    # on spawned tasks), not at module init, so guard/holding
-                    # checks must treat them as non-init code.
-                    enter_guard_lambda()
-                    default_tid := c_check_expr(cn.children[1], current_scope)
-                    leave_guard_lambda()
-                    reject_untyped_collection(cn.children[1], default_tid, ftid, current_scope, "E219", "default for field '" + fname + "': ")
-                    if optional_target_accepts_value(cn.children[1], default_tid, ftid):
-                        struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
-                    elif is_error_type(default_tid) == false and default_tid != ftid:
-                        if types_structurally_equal(default_tid, ftid) == false:
-                            report_error("E219", "default for field '" + fname + "' must be " + type_text(ftid) + ", got " + type_text(default_tid))
-                        else:
-                            struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
-                    else:
-                        struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
+                    struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
             else:
                 field_types.push(TID_ERR)
             field_pub.push(is_pub)
@@ -1333,8 +1345,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
 
 fn register_enum_declaration(node_idx: Int, node: Node):
     name := node.value
-    if is_builtin_type_name(name):
-        report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as an enum name")
+    if refuse_builtin_type_name(node_idx, "an enum name"):
         return
     if declaration_has_generic_params(node):
         register_generic_declaration(name, node_idx)
@@ -1362,6 +1373,8 @@ fn register_enum_declaration(node_idx: Int, node: Node):
 # ---------------------------------------------------------------
 
 fn register_interface_declaration(node_idx: Int, node: Node):
+    if refuse_builtin_type_name(node_idx, "an interface name"):
+        return
     base_name := node.value
     mut name := base_name
     mut generic_names: List[String] := []
@@ -1655,6 +1668,11 @@ fn register_method_declaration(type_name: String, node_idx: Int, node: Node, fro
         # errors.
         kind_key = current_checker_module_path + ":" + key
     new_kind := if from_interface: "iface" else: "inherent"
+    # the first of such a pair is the one that both mean, for the calls and for the emitter
+    declared := get_method_declaration_index(if owner >= 0: method_tid_key(owner, method_name) else: key)
+    if method_declared_kinds.contains_key(kind_key + "#" + (if from_interface: "inherent" else: "iface")) and declaration_module(declared) == current_checker_module_path:
+        note_repeated_method(node_idx, declared)
+        return
     # an impl target that resolves to neither a tid nor a generic base is
     # exempt from the duplicate check: with no owner to key on, the check
     # could only collide unrelated same-named types.
@@ -2180,14 +2198,23 @@ fn check_declaration(node_idx: Int):
         if extern_library(node) != "":
             check_extern_declaration(node_idx, node)
             return
+        if is_deferred_body(node_idx):
+            defer_check(node_idx, none, "", -1, false)
+            return
         prev_fn := current_checked_fn_idx
         current_checked_fn_idx = node_idx
         check_function_declaration(node)
         current_checked_fn_idx = prev_fn
-    elif node.kind == "struct_decl" and extern_library(node) != "":
-        check_extern_struct(predeclared_type_ids.get_default(node_idx, -1), node_idx)
-    elif node.kind == "struct_decl" and declaration_has_generic_params(node):
-        check_generic_struct_non_param_fields(node)
+    elif node.kind == "struct_decl":
+        is_generic := declaration_has_generic_params(node)
+        struct_tid := predeclared_type_ids.get_default(node_idx, -1)
+        if struct_tid >= 0 and not is_generic:
+            for child, i in node.children.filter(fn(part: Int) => node_kind(part) == "field"):
+                check_field_default(get_node(child), get_type_info(struct_tid).field_types[i])
+        if extern_library(node) != "":
+            check_extern_struct(struct_tid, node_idx)
+        elif is_generic:
+            check_generic_struct_non_param_fields(node)
     elif node.kind == "binding":
         check_binding_statement(node_idx, current_scope)
     elif node.kind == "impl_decl":
@@ -2208,15 +2235,26 @@ fn check_generic_struct_non_param_fields(node: Node):
         ftid := resolve_type_implementation(cn.children[0])
         if cn.value.contains(" weak"):
             check_weak_field(fname, ftid)
-        if cn.children.len() > 1:
-            note_literal_target(cn.children[1], ftid)
-            enter_guard_lambda()
-            default_tid := c_check_expr(cn.children[1], current_scope)
-            leave_guard_lambda()
-            reject_untyped_collection(cn.children[1], default_tid, ftid, current_scope, "E219", "default for field '" + fname + "': ")
-            if not optional_target_accepts_value(cn.children[1], default_tid, ftid) and not is_error_type(default_tid) and not is_error_type(ftid) and default_tid != ftid:
-                if not types_structurally_equal(default_tid, ftid):
-                    report_error_at(cn.children[1], "E219", "default for field '" + fname + "' must be " + type_text(ftid) + ", got " + type_text(default_tid))
+        check_field_default(cn, ftid)
+
+# hold the default of a field to `declared`, the type of the field. a default can use what a
+# function in its place could: every function and type of the module, and the globals above.
+# global_order.pith refuses a construction that comes before one of those has its value.
+fn check_field_default(field: Node, declared: Int):
+    if field.children.len() < 2:
+        return
+    default_idx := field.children[1]
+    what := "default for field '" + binding_name(field.value) + "'"
+    note_literal_target(default_idx, declared)
+    # a default runs where a struct is built, which can be on a task, and not at startup
+    enter_guard_lambda()
+    actual := c_check_expr(default_idx, current_scope)
+    leave_guard_lambda()
+    reject_untyped_collection(default_idx, actual, declared, current_scope, "E219", what + ": ")
+    if optional_target_accepts_value(default_idx, actual, declared) or is_error_type(actual) or is_error_type(declared):
+        return
+    if not types_structurally_equal(actual, declared):
+        report_error_at(default_idx, "E219", what + " must be " + type_text(declared) + ", got " + type_text(actual))
 
 # ---------------------------------------------------------------
 # pass 2 — function checking
@@ -2225,31 +2263,33 @@ fn check_generic_struct_non_param_fields(node: Node):
 fn check_function_declaration(node: Node):
     if declaration_has_generic_params(node):
         return
-    name := node.value
     # skip main — it may not be registered if it's the entry point
-    fn_tid := lookup_binding(current_scope, name)
+    fn_tid := lookup_binding(current_scope, node.value)
     if fn_tid < 0:
         return
     fn_info := get_type_info(fn_tid)
-    if fn_info.kind != "function":
-        return
+    if fn_info.kind == "function":
+        check_function_with(node, fn_info.param_types, fn_info.return_type)
+
+# check a function's body against the types of its signature.
+fn check_function_with(node: Node, param_types: List[Int], return_type: Int):
     # create function scope with return type
-    fn_scope := create_function_scope(current_scope, fn_info.return_type)
-    note_return_type(node, fn_info.return_type)
+    fn_scope := create_function_scope(current_scope, return_type)
+    note_return_type(node, return_type)
     reset_fn_weak_tracking()
-    check_parameter_defaults(node, fn_info.param_types, fn_scope)
+    check_parameter_defaults(node, param_types, fn_scope)
     # define parameters
     mut param_idx := 0
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "param":
             pname := extract_binding_name(cn.value)
-            if param_idx < fn_info.param_types.len():
-                define_binding_at(fn_scope, pname, fn_info.param_types[param_idx], cn.value.contains(" mut"), child)
+            if param_idx < param_types.len():
+                define_binding_at(fn_scope, pname, param_types[param_idx], cn.value.contains(" mut"), child)
             note_fn_binding_name(pname, child)
             param_idx += 1
-        elif cn.kind == "returns" and name == "main":
-            refuse_array(cn.children[0], fn_info.return_type, "the result of `main`")
+        elif cn.kind == "returns" and node.value == "main":
+            refuse_array(cn.children[0], return_type, "the result of `main`")
         elif cn.kind == "body":
             check_body_holding(node, child, fn_scope)
 
@@ -2394,7 +2434,9 @@ fn check_implementation_declaration(node: Node):
                 # show() without naming them, so no call site checks the lock
                 caller := if cn.value == "next": "a `for` loop" else: "an interpolated string"
                 report_error_with_fix_at(holding_clause_path(method_idx), "E272", "'" + cn.value + "' cannot declare holding, since " + caller + " calls it without checking the lock", "take the lock inside the method with a `locked` block")
-            if not is_generic_target:
+            if is_deferred_body(method_idx):
+                defer_check(method_idx, node, concrete_name, concrete_tid, is_generic_target)
+            elif not is_generic_target:
                 check_method_body(concrete_name, concrete_tid, method_idx, cn)
 
     # type-check any inherited interface defaults against this concrete type,
@@ -2591,8 +2633,10 @@ fn check_drop_escapes(root: Node):
 # declaring module. called after each module's generic worklist drains, since
 # a later module can build the first instance.
 fn check_generic_drops():
-    if generic_drop_decls.len() == 0:
+    known := (generic_drop_decls.len(), struct_instance_tids.len())
+    if generic_drop_decls.len() == 0 or known.0 == drops_checked.0 and known.1 == drops_checked.1:
         return
+    drops_checked = known
     mut ran := true
     while ran:
         ran = false
@@ -2604,9 +2648,10 @@ fn check_generic_drops():
                 generic_drop_walked.insert(key, true)
                 ran = true
                 entry := "M\t{m}\t{tid}"
-                already_checked := generic_body_checked.contains_key(entry)
+                already_checked := generic_body_requests.contains_key(entry)
                 if not already_checked:
-                    generic_body_checked.insert(entry, true)
+                    # the type asks for it, and no call
+                    generic_body_requests.insert(entry, -1)
                 previous_request := enter_type_request(tid)
                 c_check_method_specialization(m, tid, not already_checked)
                 enter_request(previous_request)
@@ -2746,6 +2791,7 @@ fn drop_escape_lend(site: Int, decl: Int, self_tid: Int, call_tids: List[Int], p
         return drop_escape_refuse(site, top, "is passed to '" + callee + "', whose body the checker cannot follow", true)
     mut body := -1
     if decl >= 0:
+        check_deferred_body(decl)
         body = drop_escape_body(get_node(decl))
     if body < 0 or pname == "":
         return drop_escape_refuse(site, top, "is passed to '" + callee + "', whose body the checker cannot follow", true)
@@ -3809,7 +3855,7 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
     # Map[String, String]? field built a map that owned none of its strings,
     # and for a Set[String]? field it built a map.
     if expected_info.kind == "optional" and expected_info.inner >= 0:
-        if node.kind == "list" or node.kind == "map" or node.kind == "set":
+        if is_collection_literal(node.kind):
             propagate_expected_collection_type(literal_idx, expected_info.inner)
         return
     if node.kind == "list" and expected_info.kind == "list":
@@ -3826,6 +3872,10 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
             entry := get_node(entry_idx)
             if entry.kind == "entry" and entry.children.len() >= 2:
                 propagate_expected_collection_type(entry.children[1], expected_info.value_type)
+    elif node.kind == "tuple" and expected_info.kind == "tuple" and node.children.len() == expected_info.elements.len():
+        c_set_expr_type(literal_idx, expected_tid)
+        for child, i in node.children:
+            propagate_expected_collection_type(child, expected_info.elements[i])
     elif node.kind == "map" and expected_info.kind == "set" and node.children.len() == 0:
         # `{}` is the only spelling of an empty set and parses as a map, so
         # a set target has to cross the kinds. the emitter reads the
@@ -3861,6 +3911,9 @@ fn checked_element_type(value_idx: Int, scope_id: Int) -> Int:
     known := c_get_expr_type(value_idx)
     return if known < 0 or is_error_type(known): c_check_expr(value_idx, scope_id) else: known
 
+fn is_collection_literal(kind: String) -> Bool:
+    return kind == "list" or kind == "map" or kind == "set" or kind == "tuple"
+
 # true when a single value can build an element of the expected type:
 # a nested collection literal recurses, an optional target accepts none
 # or the bare inner value, everything else must be type-compatible, so
@@ -3869,7 +3922,7 @@ fn literal_element_coerces(value_idx: Int, expected_tid: Int, scope_id: Int) -> 
     if expected_tid < 0:
         return false
     node := get_node(value_idx)
-    if node.kind == "list" or node.kind == "set" or node.kind == "map":
+    if is_collection_literal(node.kind):
         return collection_literal_coerces(value_idx, expected_tid, scope_id)
     expected_info := get_type_info(expected_tid)
     if expected_info.kind == "optional":
@@ -3907,7 +3960,7 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
     # to widen its elements and its container at once, reported too.
     if target_info.kind == "optional" and target_info.inner >= 0:
         inner_info := get_type_info(target_info.inner)
-        if inner_info.kind != "list" and inner_info.kind != "map" and inner_info.kind != "set":
+        if not ["list", "map", "set", "tuple"].contains(inner_info.kind):
             return false
         if collection_literal_coerces(value_idx, target_info.inner, scope_id) == false:
             return false
@@ -3938,6 +3991,12 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
                     return false
                 if literal_element_coerces(entry.children[1], target_info.value_type, scope_id) == false:
                     return false
+        propagate_expected_collection_type(value_idx, target_tid)
+        return true
+    if node.kind == "tuple" and target_info.kind == "tuple" and node.children.len() == target_info.elements.len():
+        for child, i in node.children:
+            if not literal_element_coerces(child, target_info.elements[i], scope_id):
+                return false
         propagate_expected_collection_type(value_idx, target_tid)
         return true
     return false
@@ -5104,6 +5163,8 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         return check_spawn_expression(node, scope_id)
     if node.kind == "await":
         return check_await_expression(node, scope_id)
+    if node.kind == "fn_type":
+        report_error_with_fix_at(node_idx, "E240", "a function type is not a value", "write `=>` and an expression, or `:` and a block, after the parameters")
     return TID_ERR
 
 # whether a value of type `tid` has a text, for a place that makes it.
@@ -5249,6 +5310,11 @@ fn is_program_generic(name: String) -> Bool:
         return false
     return current_module_imports_name(name) or declaration_module(get_generic_declaration_index(name)) == current_checker_module_path
 
+# whether a call of `name` means something of the program, and not the builtin that has the name
+# as well.
+fn hides_builtin(name: String, scope_id: Int) -> Bool:
+    return is_program_name(name, scope_id) or is_program_generic(name)
+
 # report a generic of another module that no import brings here.
 fn refuse_foreign_generic(at: Int, name: String) -> Bool:
     if not has_generic_declaration(name) or is_program_generic(name):
@@ -5261,7 +5327,7 @@ fn refuse_foreign_generic(at: Int, name: String) -> Bool:
 fn builtin_reachable_here(node_idx: Int, name: String, scope_id: Int) -> Bool:
     if not is_raw_handle_builtin(name) or in_std_bytes():
         return true
-    if is_program_name(name, scope_id):
+    if hides_builtin(name, scope_id):
         return true
     report_error_with_fix_at(node_idx, "E251", "'" + name + "' is internal to std.bytes", "use bytes.buffer() or bytes.array() and their methods")
     return false
@@ -5279,6 +5345,12 @@ fn note_definition(use_idx: Int, decl_idx: Int):
 fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
     if not builtin_reachable_here(node_idx, name, scope_id):
         return TID_ERR
+    # an alias of an enum, which type_aliases.pith has given the enum's name. only the alias's
+    # module has to import that.
+    if ct.definition_of_contains(node_idx):
+        decl := get_node(ct.definition_of_get(node_idx))
+        if decl.kind == "type_alias" and decl.value != name:
+            return lookup_type_id(name)
     tid := lookup_binding(scope_id, name)
     if tid >= 0:
         note_closure_capture(name, scope_id)
@@ -5745,13 +5817,15 @@ DECODER_MODULES := ["std.json", "std.toml", "std.yaml", "std.config"]
 
 # whether the generic function `decl_idx` can make a `target`, or write one, which matters if
 # it's a decoder or json.encode_value. their own modules handle parts of a document too, so
-# the calls there aren't checked.
+# the calls there aren't checked. the call of a decoder is noted, for decoded_types.
 fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
     module := declaration_module(decl_idx)
     if module == current_checker_module_path or not DECODER_MODULES.contains(module) or is_error_type(target):
         return true
     called := module.split(".")[1] + "." + strip_generic_params(get_node(decl_idx).value)
     writes := called == "json.encode_value"
+    if not writes:
+        note_decoded_type(checker_current_node_index(), target)
     if get_type_info(target).kind != "struct" or has_no_known_fields(target):
         report_error("E219", "{called} {if writes: "writes" else: "makes"} a struct, not {type_text(target)}")
         return false
@@ -5963,7 +6037,7 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
     if check_type_parameter_bounds(decl_idx, subst_map) == false or not check_decode_target(decl_idx, subst_args[0]):
         return TID_ERR
     record_generic_call_subst(subst_args)
-    queue_function_specialization(decl_idx, -1, subst_args)
+    note_instance_call(checker_current_node_index(), queue_function_specialization(decl_idx, -1, subst_args))
 
     mut param_type_nodes: List[Int] := []
     for child in decl_node.children:
@@ -6032,9 +6106,11 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         if callee_node.children.len() >= 2:
             obj_node := get_node(callee_node.children[0])
             if obj_node.kind == "ident":
-                if obj_node.value == "Channel":
+                if obj_node.value == "Channel" and not is_program_generic("Channel"):
+                    note_constructor_name(callee_idx)
                     return check_channel_constructor(callee_node, arg_indices, scope_id)
-                if obj_node.value == "Array":
+                if obj_node.value == "Array" and not is_program_generic("Array"):
+                    note_constructor_name(callee_idx)
                     return check_array_constructor(callee_idx, arg_indices, scope_id)
         explicit_name := check_explicit_generic_callee_name(callee_node)
         if explicit_name.len() > 0 and has_generic_declaration(explicit_name):
@@ -6048,9 +6124,13 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             return TID_ERR
         return check_function_call_expression(callee_idx, arg_indices, scope_id)
 
-    # the lock of a `guard` block, whatever `Mutex` means here
+    # the lock of a `guard` block, or an alias of a builtin type after type_aliases.pith, whatever
+    # the name means here
     if callee_node.kind == "builtin":
-        return lookup_type_id(callee_node.value)
+        tid := lookup_type_id(callee_node.value)
+        if not check_alias_constructor(callee_idx, callee_node.value, tid, arg_indices, scope_id):
+            check_lock_constructor(callee_node.value, tid, arg_indices, scope_id)
+        return tid
     if callee_node.kind == "ident":
         name := callee_node.value
         if not builtin_reachable_here(callee_idx, name, scope_id):
@@ -6065,27 +6145,37 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         # every case had to be spelled out inline instead. a module that defines
         # or imports its own assert_eq still wins: the builtin only fills a name
         # nothing else has claimed.
-        if (name == "assert_eq" or name == "assert_ne") and not is_program_name(name, scope_id) and not is_program_generic(name):
+        if (name == "assert_eq" or name == "assert_ne") and not hides_builtin(name, scope_id):
             return check_assertion_equality(checker_current_node_index(), name, arg_indices, scope_id)
-        if (name == "map" or name == "filter" or name == "reduce") and not is_program_name(name, scope_id):
+        if (name == "map" or name == "filter" or name == "reduce") and not hides_builtin(name, scope_id):
             return check_higher_order_builtin(name, arg_indices, scope_id)
-        if name == "isolate_call" and not is_program_name(name, scope_id):
+        if name == "isolate_call" and not hides_builtin(name, scope_id):
             return check_isolate_call(arg_indices, scope_id)
-        if name == "Pointer" and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id):
+        if name == "Pointer" and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id) and not hides_builtin(name, scope_id):
+            note_constructor_name(callee_idx)
             return check_function_pointer(call_arg_expr_index(arg_indices[0]), scope_id)
         # a function of the same name that another module declares is not the one meant
         visible := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
-        is_function := visible >= 0 and get_type_info(binding_type_at(visible)).kind == "function"
+        is_variable := visible >= 0 and binding_is_local(scope_id, name)
+        # a generic function has no binding, so the one that is found is of the builtin
+        is_builtin := visible >= 0 and not is_variable and binding_decl_node_at(visible) < 0
+        is_own_generic := (visible < 0 or is_builtin) and is_program_generic(name)
+        is_function := visible >= 0 and not is_own_generic and get_type_info(binding_type_at(visible)).kind == "function"
         # check if it's a struct constructor, of the type that this module means by the
         # name. a variable hides any type. a type of that name in another module, or a builtin
         # one, is not meant when the program has a function here: `fn Mutex(x: Int, y: Int)`
         # hides `Mutex()`.
-        is_variable := is_function and binding_is_local(scope_id, name)
-        mut struct_tid := if is_variable: -1 else: resolve_type_name_module_scoped(name)
-        if struct_tid < 0 and not is_variable and not (is_function and (module_of_type(name) != none or binding_decl_node_at(visible) >= 0)):
+        hides_types := is_function and is_variable
+        mut struct_tid := if hides_types: -1 else: resolve_type_name_module_scoped(name)
+        if struct_tid < 0 and not hides_types and not is_own_generic and not (is_function and (module_of_type(name) != none or not is_builtin)):
             struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
-            if refuse_foreign_type(callee_idx, name):
+            # the check of a generic function's instance can find the type of an alias here, which
+            # only the alias's module has to import
+            if not is_constructor_name(callee_idx) and refuse_foreign_type(callee_idx, name):
+                return TID_ERR
+            # an alias of a type that has an error of its own
+            if is_error_type(struct_tid):
                 return TID_ERR
             info := get_type_info(struct_tid)
             if info.kind == "struct":
@@ -6102,6 +6192,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 # enum variant constructor (qualified as EnumName.Variant)
                 # — this case shouldn't happen for plain ident calls
                 return check_function_call_expression(callee_idx, arg_indices, scope_id)
+            if not is_function and check_alias_constructor(callee_idx, name, struct_tid, arg_indices, scope_id):
+                return struct_tid
         # a bare call to a generic imported by name (`from std.testing import
         # assert_eq`, then `assert_eq(a, b)`). every module's top-level names
         # share one scope, so the binding arm below finds the generic's
@@ -6143,6 +6235,33 @@ fn check_lock_constructor(name: String, tid: Int, arg_indices: List[Int], scope_
         expect_no_arguments(name, arg_indices)
     return tid
 
+# the types that a call of their name makes from an `Int`
+MADE_FROM_INT := {"UInt", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Pointer"}
+
+# check a call of the alias `name` of `tid`, as in `Jobs(4)` for `type Jobs = Channel[Int]`. it
+# makes a value as a call of the type itself does. false for a type that no call makes. the
+# callee, or the whole call in `work.Jobs(4)`, is at `idx`.
+fn check_alias_constructor(idx: Int, name: String, tid: Int, arg_indices: List[Int], scope_id: Int) -> Bool:
+    info := get_type_info(tid)
+    if info.kind == "channel":
+        check_channel_capacity(name, arg_indices, scope_id)
+    elif is_array_type(tid):
+        expect_one_typed_argument(name, arg_indices, info.inner, scope_id)
+    elif tid == TID_POINTER and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id):
+        check_function_pointer(call_arg_expr_index(arg_indices[0]), scope_id)
+    elif MADE_FROM_INT.contains(info.name):
+        expect_one_typed_argument(name, arg_indices, TID_INT, scope_id)
+    else:
+        return false
+    note_constructor_name(idx)
+    return true
+
+fn check_channel_capacity(name: String, arg_indices: List[Int], scope_id: Int):
+    if arg_indices.len() > 1:
+        report_error("E207", name + " constructor takes 0 or 1 arguments, got " + arg_indices.len().to_string())
+    elif arg_indices.len() == 1:
+        expect_one_typed_argument(name, arg_indices, TID_INT, scope_id)
+
 # check a Channel[T]() constructor call — resolves the type argument
 # and returns the channel type id
 fn check_channel_constructor(index_node: Node, arg_indices: List[Int], scope_id: Int) -> Int:
@@ -6165,14 +6284,8 @@ fn check_channel_constructor(index_node: Node, arg_indices: List[Int], scope_id:
     inner_tid := resolve_explicit_type_arg(index_node.children[1])
     if is_error_type(inner_tid):
         return TID_ERR
-    if arg_indices.len() > 1:
-        report_error("E207", "Channel constructor takes 0 or 1 arguments, got " + arg_indices.len().to_string())
-        return TID_ERR
-    if arg_indices.len() == 1:
-        expect_one_typed_argument("Channel", arg_indices, lookup_type_id("Int"), scope_id)
-    mut type_args: List[Int] := []
-    type_args.push(inner_tid)
-    return resolve_generic_type("Channel", type_args)
+    check_channel_capacity("Channel", arg_indices, scope_id)
+    return resolve_generic_type("Channel", [inner_tid])
 
 fn check_module_binding_access(node_idx: Int, name: String, decl_idx: Int, scope_id: Int):
     if decl_idx < 0:
@@ -7334,7 +7447,7 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
     if check_type_parameter_bounds(decl_idx, generic_inference_subst) == false or not check_decode_target(decl_idx, subst_args[0]):
         return TID_ERR
     record_generic_call_subst(subst_args)
-    queue_function_specialization(decl_idx, -1, subst_args)
+    note_instance_call(checker_current_node_index(), queue_function_specialization(decl_idx, -1, subst_args))
     # resolve return type with substitution. the types come from the
     # signature's own module, not the caller's: `MapIter[I, U]` in std.iter
     # names std.iter's MapIter even when the caller declares one too.
@@ -8071,7 +8184,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             # into the shared table last.
             mut ctor_tid := resolve_type_name_module_scoped(recv_name + "." + method_name)
             mut ctor_type_name := method_name
-            if ctor_tid < 0 and binding_decl_node_at(module_member_binding(module_path, method_name)) < 0:
+            # no module has the types of the language in it
+            if ctor_tid < 0 and not is_builtin_type_name(method_name) and binding_decl_node_at(module_member_binding(module_path, method_name)) < 0:
                 ctor_type_name = resolve_imported_type_name(recv_name + "." + method_name)
                 ctor_tid = lookup_type_id(ctor_type_name)
             if ctor_tid >= 0:
@@ -8084,6 +8198,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                         if is_lock:
                             return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
                         return check_struct_constructor(ctor_type_name, ctor_tid, ctor_info, arg_indices, [], scope_id)
+                elif check_alias_constructor(checker_current_node_index(), method_name, ctor_tid, arg_indices, scope_id):
+                    return ctor_tid
             # a cross-module generic struct: `m.Pair(...)`
             gen_ctor_name := module_generic_target_name(module_path, method_name)
             if has_generic_declaration(gen_ctor_name):
@@ -8306,7 +8422,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         note_definition(checker_current_node_index(), get_method_declaration_index(key))
         fill_default_arguments(checker_current_node_index(), get_method_declaration_index(key), arg_indices)
         method_node := get_node(get_method_declaration_index(key))
-        queue_dispatched_method(get_method_declaration_index(key), dispatch_type)
+        note_instance_call(checker_current_node_index(), queue_dispatched_method(get_method_declaration_index(key), dispatch_type))
         receiver_types := receiver_type_arguments(dispatch_type)
         struct_params := receiver_types.names
         struct_args := receiver_types.tids
@@ -8344,7 +8460,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             # then the method's own, so `Box[Int].map[String]` and
             # `Box[String].map[String]` are two bodies.
             record_generic_call_subst(owner_and_method_type_args(dispatch_type, method_type_args))
-            queue_function_specialization(get_method_declaration_index(key), dispatch_type, method_type_args)
+            note_instance_call(checker_current_node_index(), queue_function_specialization(get_method_declaration_index(key), dispatch_type, method_type_args))
         # the types come from the signature's own module, not the caller's
         signature_scope := enter_signature_scope(get_method_declaration_index(key))
         param_types := collect_function_param_types_with_subst(method_node, struct_params, struct_args)
@@ -9434,7 +9550,8 @@ fn settle_catch(node_idx: Int, node: Node, ok_type: Int, fallback_type: Int, sco
     reject_untyped_collection(node.children[1], fallback_type, ok_type, scope_id, "E200", "")
     if is_error_type(fallback_type):
         return TID_ERR
-    if types_compatible(fallback_type, ok_type) == false and not interface_value_accepts(node.children[1], fallback_type, ok_type):
+    is_accepted := types_compatible(fallback_type, ok_type) or interface_value_accepts(node.children[1], fallback_type, ok_type)
+    if not is_accepted and not value_fits(node.children[1], fallback_type, ok_type, Takes.ForOptional, scope_id):
         report_error("E219", "catch fallback type mismatch: expected " + type_text(ok_type) + ", got " + type_text(fallback_type))
         return TID_ERR
     settle_known_parts(node.children[1], ok_type, scope_id)
@@ -9658,7 +9775,8 @@ fn declared_type(node_idx: Int) -> Int:
 # `if c: x else: none` is `x`, or the `none` that `return none` is. branches of one type are
 # left to the place where it takes that type, since it converts the whole as it would each.
 #
-# where no type is declared, the branches settle on one among themselves.
+# where no type is declared, the branches settle on one among themselves. a literal is made for
+# the type of the others: `if c: [none] else: [n]` is a `List[Int?]`, as `[none, n]` is.
 fn settle_branches(node_idx: Int, what: String, scope_id: Int) -> Int:
     if statement_always_diverges(node_idx):
         return TID_VOID
@@ -9669,6 +9787,10 @@ fn settle_branches(node_idx: Int, what: String, scope_id: Int) -> Int:
         # a literal beside an array is an array too
         if let array = types.filter(is_array_type).first():
             hold_ends_to(node_idx, ends, array, Takes.ForOptional, scope_id)
+            return settle_branches(node_idx, what, scope_id)
+        wanted := if common_type(types) < 0: type_for_literals(ends, types, scope_id) else: -1
+        if wanted >= 0:
+            hold_ends_to(node_idx, ends, wanted, Takes.ForOptional, scope_id)
             return settle_branches(node_idx, what, scope_id)
     takes := place_takes.get_default(node_idx, Takes.ForOptional)
     if declared < 0 or (have_one_type(types) and would_fit(node_idx, common_type(types), declared, takes, scope_id)):
@@ -9684,6 +9806,67 @@ fn settle_branches(node_idx: Int, what: String, scope_id: Int) -> Int:
         return TID_ERR
     # the place refuses the type that the branches have together, and reports that
     return merge_branches(ends, types, what, scope_id)
+
+# the type that branches of different types can have when their literals are made for it, or -1.
+# that is one with an optional wherever one of the branches has it, or the type of a branch.
+fn type_for_literals(ends: List[Int], types: List[Int], scope_id: Int) -> Int:
+    mut sources: List[Int] := []
+    for end in ends:
+        if end >= 0:
+            collect_value_sources(end, sources)
+    known := types.filter(fn(t: Int) => t != TID_DIVERGE and t != TID_VOID and not is_error_type(t))
+    mut joined := known[0]
+    for t in known:
+        joined = with_optionals_of(joined, t)
+    mut candidates := [joined]
+    candidates.extend(known)
+    for wanted in candidates:
+        if wanted >= 0 and not has_unknown_part(wanted):
+            fits := sources.filter(fn(source: Int) => not literal_fits(source, wanted, scope_id)).is_empty()
+            for source in sources:
+                forget_conversion(source)
+            if fits:
+                return wanted
+    return -1
+
+# whether a branch has the type `wanted`, goes into it as `none` or as what the optional holds,
+# or is a literal that can be made for it. a branch without a type of its own takes any.
+fn literal_fits(value_idx: Int, wanted: Int, scope_id: Int) -> Bool:
+    actual := branch_type(value_idx)
+    info := get_type_info(wanted)
+    is_held := info.kind == "optional" and (is_none_type(actual) or is_same_type(actual, info.inner))
+    if actual == TID_DIVERGE or is_error_type(actual) or is_held or is_same_type(actual, wanted):
+        return true
+    return is_collection_literal(node_kind(value_idx)) and collection_literal_matches_target(value_idx, wanted, scope_id)
+
+# the type `tid`, with an optional wherever `other` has one or a `none`, or -1 when the two
+# differ in more than that
+fn with_optionals_of(tid: Int, other: Int) -> Int:
+    common := if tid < 0 or other < 0: -1 else: common_type([tid, other])
+    if common >= 0 or tid < 0 or other < 0:
+        return common
+    info := get_type_info(tid)
+    other_info := get_type_info(other)
+    if info.kind == "optional" or other_info.kind == "optional":
+        inner := with_optionals_of(if info.kind == "optional": info.inner else: tid, if other_info.kind == "optional": other_info.inner else: other)
+        return if inner < 0: -1 else: optional_over(inner)
+    if info.kind != other_info.kind:
+        return -1
+    match info.kind:
+        "list" | "map" =>
+            if info.kind == "map" and not is_same_type(info.key_type, other_info.key_type):
+                return -1
+            held := with_optionals_of(held_type(tid), held_type(other))
+            return if held < 0: -1 else: container_with(tid, held)
+        "tuple" if info.elements.len() == other_info.elements.len() =>
+            mut elements: List[Int] := []
+            for element, i in info.elements:
+                held := with_optionals_of(element, other_info.elements[i])
+                if held < 0:
+                    return -1
+                elements.push(held)
+            return add_type_info(ti_tuple(elements))
+        _ => return -1
 
 # the type of a branch that was checked. a block has no value.
 fn branch_type(end: Int) -> Int:
@@ -9717,10 +9900,8 @@ fn value_fits(expr_idx: Int, actual: Int, declared: Int, takes: Takes, scope_id:
         settle_empty_value(expr_idx, declared, scope_id)
         settled := c_get_expr_type(expr_idx)
         return is_error_type(settled) or value_fits(expr_idx, settled, declared, takes, scope_id)
-    kind := node_kind(expr_idx)
-    if kind == "list" or kind == "map" or kind == "set":
-        if collection_literal_matches_target(expr_idx, declared, scope_id):
-            return true
+    if is_collection_literal(node_kind(expr_idx)) and collection_literal_matches_target(expr_idx, declared, scope_id):
+        return true
     if optional_target_accepts_value(expr_idx, actual, declared):
         return true
     if takes == Takes.ForResult and result_target_accepts_value(expr_idx, actual, declared):
@@ -9789,17 +9970,10 @@ fn merge_branches(exprs: List[Int], types: List[Int], what: String, scope_id: In
     return result_type
 
 fn report_different_branches(what: String, first: Int, second: Int):
-    one := named_beside(first, second)
-    other := named_beside(second, first)
-    message := what + " have different types: " + type_text(one) + " vs " + type_text(other)
-    if one == first and other == second:
-        report_error("E225", message)
-        return
-    wanted := type_text(if one == first: other else: one)
-    report_error_with_fix("E225", message, "write the type where the value goes, as in `x: " + wanted + " := ...`; each branch is held to it then")
+    report_error("E225", what + " have different types: " + type_text(named_beside(first, second)) + " vs " + type_text(named_beside(second, first)))
 
 # `tid` for a report, where an optional of an unknown type stands beside a plain value in
-# `other`: in `if c: [none] else: [s]` with a string `s` the first branch is a `List[String?]`
+# `other`: in `if c: [none] else: names` with a `List[String]` the first branch is a `List[String?]`
 fn named_beside(tid: Int, other: Int) -> Int:
     info := get_type_info(tid)
     other_info := get_type_info(other)
@@ -11341,6 +11515,75 @@ pub fn c_run_module(root_idx: Int) -> List[Diagnostic]:
     return checker_get_diagnostics()
 
 # ---------------------------------------------------------------
+# bodies that are checked only when the program can run them
+# ---------------------------------------------------------------
+
+fn defer_check(fn_idx: Int, owner: Node?, type_name: String, type_tid: Int, is_generic: Bool):
+    deferred_checks[fn_idx] = DeferredCheck(current_checker_module_path, current_checked_root_idx, owner, type_name, type_tid, is_generic, active_assoc_bindings)
+
+# parse a body that was left for later, and give its types their names in this program. false when
+# it can't be checked, since it has a syntax error.
+fn read_deferred_body(fn_idx: Int) -> Bool:
+    body := parse_deferred_body(fn_idx)
+    if parser_has_errors():
+        checker_add_diagnostics(parser_diagnostics())
+        return false
+    check := deferred_checks[fn_idx]
+    rename_late_body(check.root, check.owner, fn_idx, body)
+    return true
+
+## the generic functions whose bodies were checked for some type since the last call of this.
+pub fn c_take_walked() -> List[Int]:
+    walked := walked_generics
+    walked_generics = []
+    return walked
+
+## check the body of a function that was left for later, as c_run_module would have.
+pub fn c_check_deferred_body(fn_idx: Int):
+    if is_deferred_body(fn_idx):
+        check_deferred_body(fn_idx)
+        check_generic_drops()
+
+# c_check_deferred_body apart from the destructors of the generic types that the body makes. a
+# check of a destructor can be what asks for the body.
+fn check_deferred_body(fn_idx: Int):
+    if not is_deferred_body(fn_idx) or not read_deferred_body(fn_idx):
+        return
+    check := deferred_checks[fn_idx]
+    if check.is_generic:
+        return
+    saved_types := ct.swap_expression_type_cache_for_program()
+    saved_module := enter_module_context(check.module_path)
+    saved_root := current_checked_root_idx
+    saved_fn := current_checked_fn_idx
+    saved_assoc := active_assoc_bindings
+    saved_params := active_subst_params
+    saved_args := active_subst_args
+    saved_suffix := checker_set_message_suffix("")
+    current_checked_root_idx = check.root
+    active_assoc_bindings = check.assoc
+    active_subst_params = []
+    active_subst_args = []
+    node := get_node(fn_idx)
+    if check.owner == none:
+        current_checked_fn_idx = fn_idx
+        check_function_with(node, collect_function_param_types(node), collect_function_return_type(node))
+    else:
+        current_checked_fn_idx = -1
+        check_method_body(check.type_name, check.type_tid, fn_idx, node)
+    check_missing_returns(fn_idx)
+    finish_empty_literals()
+    drain_generic_body_worklist()
+    checker_set_message_suffix(saved_suffix)
+    active_subst_args = saved_args
+    active_subst_params = saved_params
+    active_assoc_bindings = saved_assoc
+    current_checked_fn_idx = saved_fn
+    current_checked_root_idx = saved_root
+    enter_module_context(saved_module)
+    ct.restore_expression_type_cache(saved_types)
+
+# ---------------------------------------------------------------
 # generic bodies, walked per specialization
 # ---------------------------------------------------------------
 #
@@ -11498,29 +11741,29 @@ fn request_instance(decl_idx: Int, type_arguments: String) -> Int:
 # owner, for a walk against `tids`. `self_tid` is the owner for a method and
 # -1 for a free function. a type set with a member that an error has left
 # without a type is not queued: the call site reported it already, and the walk
-# would only repeat the report.
-fn queue_function_specialization(decl_idx: Int, self_tid: Int, inferred: List[Int]):
+# would only repeat the report. returns the request, or -1.
+fn queue_function_specialization(decl_idx: Int, self_tid: Int, inferred: List[Int]) -> Int:
     if decl_idx < 0:
-        return
+        return -1
     tids := inferred.map(instance_type)
     for t, i in tids:
         # an argument with an error that has been reported has no type either
         if t < 0 or (t != inferred[i] and has_errors(checker_get_diagnostics())):
-            return
+            return -1
     entry := "F\t{decl_idx}\t{self_tid}\t{encode_tid_list(tids)}"
-    if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
-        return
+    if generic_body_requests.contains_key(entry):
+        return generic_body_requests[entry]
     owner := if self_tid < 0: "" else: get_type_name(self_tid)
-    queue_body(entry, decl_idx, build_instantiated_type_name(owner, tids))
+    return queue_body(entry, decl_idx, build_instantiated_type_name(owner, tids))
 
 # queue a plain method of a generic struct for a walk against one instance.
-fn queue_method_specialization(method_idx: Int, inst_tid: Int):
+fn queue_method_specialization(method_idx: Int, inst_tid: Int) -> Int:
     if method_idx < 0 or inst_tid < 0:
-        return
+        return -1
     entry := method_entry(method_idx, inst_tid)
-    if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
-        return
-    queue_body(entry, method_idx, get_type_name(inst_tid))
+    if generic_body_requests.contains_key(entry):
+        return generic_body_requests[entry]
+    return queue_body(entry, method_idx, get_type_name(inst_tid))
 
 fn method_entry(method_idx: Int, inst_tid: Int) -> String:
     return "M\t{method_idx}\t{inst_tid}"
@@ -11528,13 +11771,14 @@ fn method_entry(method_idx: Int, inst_tid: Int) -> String:
 ## whether the program calls the method at `method_idx` on the instance `inst_tid`, so that
 ## its body was checked against that instance.
 pub fn c_method_is_dispatched(method_idx: Int, inst_tid: Int) -> Bool:
-    return generic_body_checked.contains_key(method_entry(method_idx, inst_tid))
+    return generic_body_requests.contains_key(method_entry(method_idx, inst_tid))
 
-fn queue_body(entry: String, decl_idx: Int, type_arguments: String):
+fn queue_body(entry: String, decl_idx: Int, type_arguments: String) -> Int:
     request := request_instance(decl_idx, type_arguments)
     if request >= 0:
-        generic_body_queued.insert(entry, request)
+        generic_body_requests.insert(entry, request)
         generic_body_worklist.push(entry)
+    return request
 
 # a method call whose receiver is a generic struct instance: queue the
 # method's body against that instance. the pairs walked are the ones the
@@ -11543,12 +11787,10 @@ fn queue_body(entry: String, decl_idx: Int, type_arguments: String):
 # only ever builds) is not a fault of the program, and would be reported as
 # one otherwise. a method with type parameters of its own goes through
 # queue_function_specialization from the same call.
-fn queue_dispatched_method(method_idx: Int, receiver_tid: Int):
-    if generic_instance_decl_of(receiver_tid) < 0:
-        return
-    if declaration_has_generic_params(get_node(method_idx)):
-        return
-    queue_method_specialization(method_idx, receiver_tid)
+fn queue_dispatched_method(method_idx: Int, receiver_tid: Int) -> Int:
+    if generic_instance_decl_of(receiver_tid) < 0 or declaration_has_generic_params(get_node(method_idx)):
+        return -1
+    return queue_method_specialization(method_idx, receiver_tid)
 
 # drop the conversions that an earlier walk of this body recorded for another instance: a `T`
 # that becomes an `Int?` is wrapped where T is Int, and not where T is `Int?`
@@ -11567,6 +11809,9 @@ fn forget_conversion(expr_idx: Int):
 # types handed in: the shape of check_function_declaration and
 # check_method_body, minus the signature resolution they do themselves.
 fn walk_specialized_body(decl_idx: Int, decl_node: Node, self_tid: Int, param_types: List[Int], ret_type: Int):
+    if is_deferred_body(decl_idx) and not read_deferred_body(decl_idx):
+        return
+    walked_generics.push(decl_idx)
     forget_conversions(decl_node)
     fn_scope := create_function_scope(current_scope, ret_type)
     note_return_type(decl_node, ret_type)
@@ -11749,12 +11994,9 @@ fn drain_generic_body_worklist():
     # the last body first, so that a generic that never stops reaches its limit before the
     # others that it asked for on the way
     while let entry = generic_body_worklist.pop():
-        if generic_body_checked.contains_key(entry) == false:
-            generic_body_checked.insert(entry, true)
-            previous_request := enter_request(generic_body_queued[entry])
-            check_worklist_entry(entry)
-            enter_request(previous_request)
-    generic_body_queued = {}
+        previous_request := enter_request(generic_body_requests[entry])
+        check_worklist_entry(entry)
+        enter_request(previous_request)
     recording_generic_types = false
     checker_end_dedup()
     checker_set_reporting(prev_reporting)
@@ -11809,8 +12051,7 @@ pub struct CheckerSnapshot:
     pub active_subst_args: List[Int]
     pub generic_call_subst: Map[Int, String]
     pub generic_body_worklist: List[String]
-    pub generic_body_queued: Map[String, Int]
-    pub generic_body_checked: Map[String, Bool]
+    pub generic_body_requests: Map[String, Int]
     pub instances: InstancesSnapshot
     pub generic_drop_decls: Map[Int, Int]
     pub generic_drop_walked: Map[String, Bool]
@@ -11891,8 +12132,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         active_subst_args: active_subst_args.copy(),
         generic_call_subst: generic_call_subst.copy(),
         generic_body_worklist: generic_body_worklist.copy(),
-        generic_body_queued: generic_body_queued.copy(),
-        generic_body_checked: generic_body_checked.copy(),
+        generic_body_requests: generic_body_requests.copy(),
         instances: take_instances_snapshot(),
         generic_drop_decls: generic_drop_decls.copy(),
         generic_drop_walked: generic_drop_walked.copy(),
@@ -11974,11 +12214,11 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     active_subst_args = s.active_subst_args.copy()
     generic_call_subst = s.generic_call_subst.copy()
     generic_body_worklist = s.generic_body_worklist.copy()
-    generic_body_queued = s.generic_body_queued.copy()
-    generic_body_checked = s.generic_body_checked.copy()
+    generic_body_requests = s.generic_body_requests.copy()
     restore_instances_snapshot(s.instances)
     generic_drop_decls = s.generic_drop_decls.copy()
     generic_drop_walked = s.generic_drop_walked.copy()
+    drops_checked = (0, 0)
     signature_alias_tables = copy_nested_string_map(s.signature_alias_tables)
     checker_module_roots = s.checker_module_roots.copy()
     checker_module_files = s.checker_module_files.copy()

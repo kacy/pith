@@ -4,11 +4,6 @@
 # this module is the small public surface for crossing that boundary
 # and for building bytes incrementally.
 
-fn byte_buffer_handle(capacity: Int) -> Int:
-    if capacity <= 0:
-        return byte_buffer_new()
-    return byte_buffer_with_capacity(capacity)
-
 ## error returned when utf-8 decoding fails.
 ## used by decode_utf8 when the bytes are not valid text.
 pub struct Utf8DecodeError:
@@ -18,20 +13,33 @@ pub struct Utf8DecodeError:
 # last value naming the buffer dies. free() and take_bytes() hand the contents
 # back early and leave an empty buffer that still works.
 #
-# the handle names runtime memory, so it stays private to this module: code
-# elsewhere can neither copy it into a second buffer nor make one up, and the
-# sharing checks treat both types as a buffer two tasks may not both reach.
+# the fields name memory that the buffer owns, so they stay private to this
+# module: code elsewhere can neither copy them into a second buffer nor make
+# them up, and the sharing checks treat both types as a buffer two tasks may
+# not both reach.
 pub struct ByteBuffer:
-    handle: Int
+    # memory of `size` bytes, or null while `size` is 0. the contents are the
+    # first `count` of them.
+    start: Pointer
+    count: Int
+    size: Int
 
 # packed mutable byte storage for algorithms that need in-place state. the
 # storage is freed when the last value naming the array dies.
 pub struct ByteArray:
-    handle: Int
+    held: ByteBuffer
+
+extern "c":
+    fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
+    fn realloc(memory: Pointer, size: Int) -> Pointer
 
 extern "pith":
-    fn pith_byte_buffer_room(buffer: Int, count: Int) -> Pointer
-    fn pith_byte_buffer_grew(buffer: Int, count: Int)
+    fn pith_storage_take() -> Pointer
+    fn pith_storage_keep(start: Pointer, size: Int)
+    fn pith_bytes_adopt(start: Pointer, count: Int, size: Int) -> Bytes
+    fn pith_bytes_new(length: Int) -> Bytes
+    fn pith_string_copy(start: Pointer, length: Int) -> String
+    fn pith_runtime_error(code: Int) -> Int
 
 EMPTY_BYTES := bytes_from_string_utf8("")
 
@@ -251,21 +259,250 @@ pub fn to_string_lossy(data: Bytes) -> String:
 pub fn substring_utf8(data: Bytes, start: Int, end: Int) -> String!:
     return bytes_substring_utf8(data, start, end)
 
+# ---------------------------------------------------------------
+# the storage of a buffer
+# ---------------------------------------------------------------
+
+# the least that a buffer gets from malloc
+SMALLEST := 64
+
+# the code of `pith_runtime_error` for a buffer that there is no memory for
+OUT_OF_MEMORY := 10
+
+# make room for `more` bytes after the contents, and at least twice what there was. false
+# when there is no memory for it, which leaves the buffer as it is.
+fn grow(buffer: ByteBuffer, more: Int) -> Bool:
+    # negative when it is no Int
+    needed := buffer.count.wrapping_add(more)
+    if more < 0 or needed < 0:
+        return false
+    if buffer.size == 0:
+        # what an earlier buffer had, with its size as the first word
+        kept := unsafe pith_storage_take()
+        if not kept.is_null():
+            buffer.start = kept
+            buffer.size = unsafe kept.load[Int]()
+            if buffer.size >= needed:
+                return true
+    size := max(needed, max(buffer.size.wrapping_mul(2), SMALLEST))
+    moved := unsafe realloc(buffer.start, size)
+    if moved.is_null():
+        return false
+    buffer.start = moved
+    buffer.size = size
+    return true
+
+# the same, where no memory is a failure of the program
+fn reserve(buffer: ByteBuffer, more: Int):
+    if not grow(buffer, more):
+        unsafe pith_runtime_error(OUT_OF_MEMORY)
+
+# how many bytes fit after the contents
+fn room_in(buffer: ByteBuffer) -> Int:
+    return buffer.size.wrapping_sub(buffer.count)
+
+# where the bytes after the contents go
+fn end_of(buffer: ByteBuffer) -> Pointer:
+    return buffer.start.offset(buffer.count)
+
+# add `count` bytes from memory that isn't the buffer's
+fn append(buffer: ByteBuffer, source: Pointer, count: Int):
+    if count > room_in(buffer):
+        reserve(buffer, count)
+    unsafe memcpy(end_of(buffer), source, count)
+    buffer.count = buffer.count.wrapping_add(count)
+
+fn new_buffer(capacity: Int) -> ByteBuffer:
+    made := ByteBuffer(Pointer(0), 0, 0)
+    if capacity > 0:
+        reserve(made, capacity)
+    return made
+
+# ---------------------------------------------------------------
+# numbers
+# ---------------------------------------------------------------
+
+# eight digits at once are below this
+EIGHT_DIGITS := 100000000
+
+# the four decimal digits of a number below 10000 as text, with the first in the lowest byte.
+# the number is split into two pairs of digits, and those into four digits. each split is a
+# multiplication by the reciprocal, which is exact for these values.
+fn four_digits(number: Int) -> Int:
+    hundreds := bit_shr(number.wrapping_mul(5243), 19)
+    pairs := bit_or(hundreds, bit_shl(number.wrapping_sub(hundreds.wrapping_mul(100)), 16))
+    tens := bit_and(bit_shr(pairs.wrapping_mul(103), 10), 0x000f000f)
+    return bit_or(bit_or(tens, bit_shl(pairs.wrapping_sub(tens.wrapping_mul(10)), 8)), 0x30303030)
+
+# the same for eight digits of a number below 100000000
+fn eight_digits(number: Int) -> Int:
+    halves := bit_or(number / 10000, bit_shl(number % 10000, 32))
+    hundreds := bit_and(bit_shr(halves.wrapping_mul(10486), 20), 0x0000007f0000007f)
+    pairs := bit_or(hundreds, bit_shl(halves.wrapping_sub(hundreds.wrapping_mul(100)), 16))
+    tens := bit_and(bit_shr(pairs.wrapping_mul(103), 10), 0x000f000f000f000f)
+    return bit_or(bit_or(tens, bit_shl(pairs.wrapping_sub(tens.wrapping_mul(10)), 8)), 0x3030303030303030)
+
+# add a number in base 10, and return how many bytes that took. the compiler makes a call of
+# this out of `write_string_utf8(number.to_string())`, so there is no text for the number.
+fn write_number(buffer: ByteBuffer, number: Int) -> Int:
+    if number < 0 or number >= 10000 or room_in(buffer) < 4:
+        return write_long_number(buffer, number)
+    digits := four_digits(number)
+    # the bits of the zeros at the start, but not those of the last digit
+    zeros := bit_and(bit_or(bit_xor(digits, 0x30303030), 0x80000000).trailing_zeros(), 24)
+    unsafe end_of(buffer).store[UInt32](bit_shr(digits, zeros).wrapping_uint32())
+    written := 4.wrapping_sub(bit_shr(zeros, 3))
+    buffer.count = buffer.count.wrapping_add(written)
+    return written
+
+# the same for every number and buffer
+fn write_long_number(buffer: ByteBuffer, number: Int) -> Int:
+    # a sign and three times eight digits
+    if room_in(buffer) < 25:
+        reserve(buffer, 25)
+    start := end_of(buffer)
+    mut written := 0
+    if number < 0:
+        unsafe start.store[UInt8](45)
+        written = 1
+    # the lowest Int has no positive twin, but its parts have
+    last := abs(number % EIGHT_DIGITS)
+    rest := abs(number / EIGHT_DIGITS)
+    if rest == 0:
+        written = write_first(start, written, last)
+    elif rest < EIGHT_DIGITS:
+        written = write_first(start, written, rest)
+    else:
+        written = write_first(start, written, rest / EIGHT_DIGITS)
+        unsafe start.store[Int](eight_digits(rest % EIGHT_DIGITS), written)
+        written += 8
+    if rest > 0:
+        unsafe start.store[Int](eight_digits(last), written)
+        written += 8
+    buffer.count = buffer.count.wrapping_add(written)
+    return written
+
+# write up to eight digits without the zeros at the start, and return where they end
+fn write_first(start: Pointer, at: Int, number: Int) -> Int:
+    digits := eight_digits(number)
+    zeros := bit_and(bit_or(bit_xor(digits, 0x3030303030303030), bit_shl(1, 63)).trailing_zeros(), 56)
+    unsafe start.store[Int](bit_shr(digits, zeros), at)
+    return at + 8 - bit_shr(zeros, 3)
+
+# ---------------------------------------------------------------
+# text in json
+# ---------------------------------------------------------------
+
+EACH_BYTE := 0x0101010101010101
+TOP_BITS := -9187201950435737472
+
+# what may be written after a text besides its bytes: the words around it, an escape, and
+# the unused end of a word
+AROUND_TEXT := 32
+
+# what json has to escape in 8 bytes of a text: a control byte, a quote or a backslash has the
+# top bit of its byte set. a byte above one of them can have it too, so only the lowest counts.
+fn escapes_in(word: Int) -> Int:
+    controls := word.wrapping_sub(EACH_BYTE * 32)
+    quotes := bit_xor(word, EACH_BYTE * 34).wrapping_sub(EACH_BYTE)
+    backslashes := bit_xor(word, EACH_BYTE * 92).wrapping_sub(EACH_BYTE)
+    return bit_and(bit_and(bit_or(bit_or(controls, quotes), backslashes), bit_not(word)), TOP_BITS)
+
+# how many bytes come before the lowest one with its top bit set
+fn bytes_before(tops: Int) -> Int:
+    return bit_shr(tops.trailing_zeros(), 3)
+
+# a text of less than 8 bytes in a word, with bytes after it that json doesn't escape
+unsafe fn short_word(text: Pointer, size: Int) -> Int:
+    after := bit_shl(-1, bit_and(size * 8, 63))
+    if size >= 4:
+        return bit_or(bit_or(text.load[UInt32]().to_int(), bit_shl(text.load[UInt32](size - 4).to_int(), bit_and(size * 8 - 32, 63))), after)
+    if size == 0:
+        return after
+    few := bit_or(text.load[UInt8]().to_int(), bit_shl(text.load[UInt8](size / 2).to_int(), size / 2 * 8))
+    return bit_or(bit_or(few, bit_shl(text.load[UInt8](size - 1).to_int(), (size - 1) * 8)), after)
+
+# copy a text to `target` up to the first byte that json escapes, and return how many bytes
+# that is. the 8 bytes after the text may be written, and mean nothing.
+unsafe fn copy_plain(text: Pointer, size: Int, target: Pointer) -> Int:
+    if size < 8:
+        word := short_word(text, size)
+        target.store[Int](word)
+        return min(bytes_before(escapes_in(word)), size)
+    # 16 bytes in each round. the last ones end with the text, and are among those of the round
+    # before it.
+    step := if size < 16: size - 8 else: 8
+    mut at := 0
+    while at < size:
+        place := max(min(at, size - 16), 0)
+        head := text.load[Int](place)
+        tail := text.load[Int](place + step)
+        target.store[Int](head, place)
+        target.store[Int](tail, place + step)
+        in_head := escapes_in(head)
+        in_tail := escapes_in(tail)
+        if bit_or(in_head, in_tail) != 0:
+            return place + if in_head != 0: bytes_before(in_head) else: step + bytes_before(in_tail)
+        at += 16
+    return size
+
+# write how json escapes a byte, and return how long that is
+unsafe fn write_escape(target: Pointer, byte: Int) -> Int:
+    letter := match byte:
+        34 | 92 => byte
+        10 => ord("n")
+        13 => ord("r")
+        9 => ord("t")
+        _ => 0
+    if letter != 0:
+        target.store[Int](bit_or(92, bit_shl(letter, 8)))
+        return 2
+    # "\u00" and two digits in base 16, the first of which is 0 or 1
+    low := byte % 16
+    digits := bit_or(48 + byte / 16, bit_shl(low + if low < 10: 48 else: 87, 8))
+    target.store[Int](bit_or(0x3030755c, bit_shl(digits, 32)))
+    return 6
+
+# `write_json_text` from the first byte on that json escapes. `plain` bytes of the text come
+# before it, and those are in place after the lead.
+fn write_escaped(buffer: ByteBuffer, text: String, plain: Int, lead_len: Int, trail: Int, trail_len: Int) -> Int:
+    before := buffer.count
+    source := text.pointer()
+    mut at := plain
+    mut end := before + lead_len + plain
+    while at < text.len():
+        end += unsafe write_escape(buffer.start.offset(end), source.load[UInt8](at).to_int())
+        at += 1
+        left := text.len() - at
+        if buffer.size - end < left + AROUND_TEXT:
+            buffer.count = end
+            reserve(buffer, left + AROUND_TEXT)
+        done := unsafe copy_plain(source.offset(at), left, buffer.start.offset(end))
+        at += done
+        end += done
+    unsafe buffer.start.store[Int](trail, end)
+    buffer.count = end + trail_len
+    return buffer.count - before
+
+# ---------------------------------------------------------------
+# buffers
+# ---------------------------------------------------------------
+
 # create an empty byte buffer.
 pub fn buffer() -> ByteBuffer:
-    return ByteBuffer(byte_buffer_handle(0))
+    return new_buffer(0)
 
 # create a byte buffer with an initial capacity hint.
 pub fn buffer_with_capacity(capacity: Int) -> ByteBuffer:
-    return ByteBuffer(byte_buffer_handle(capacity))
+    return new_buffer(capacity)
 
 # create an empty mutable byte array.
 pub fn array() -> ByteArray:
-    return ByteArray(byte_buffer_handle(0))
+    return ByteArray(new_buffer(0))
 
 # create a mutable byte array with a capacity hint.
 pub fn array_with_capacity(capacity: Int) -> ByteArray:
-    return ByteArray(byte_buffer_handle(capacity))
+    return ByteArray(new_buffer(capacity))
 
 # copy immutable bytes into a mutable byte array.
 pub fn array_from(data: Bytes) -> ByteArray!:
@@ -284,68 +521,109 @@ pub fn array_filled(count: Int, value: Int) -> ByteArray!:
 
 impl ByteBuffer:
     fn write(data: Bytes) -> Int!:
-        return byte_buffer_write(self.handle, data)
+        append(self, data.pointer(), data.len())
+        return data.len()
 
     # release the contents now instead of when the buffer dies. the buffer
     # stays usable and starts out empty again.
     fn free():
-        byte_buffer_clear(self.handle)
+        self.count = 0
 
     ## memory for C to write up to `count` bytes to, which `grew` then adds to the
     ## buffer. it's null when there isn't that much, and any other method of the buffer
     ## can move it.
     unsafe fn room(count: Int) -> Pointer:
-        return pith_byte_buffer_room(self.handle, count)
+        if (count < 0 or count > room_in(self)) and not grow(self, count):
+            return Pointer(0)
+        return end_of(self)
 
     ## add the first `count` bytes that C wrote to `room`.
     unsafe fn grew(count: Int):
-        pith_byte_buffer_grew(self.handle, count)
+        self.count += clamp(count, 0, room_in(self))
 
     # move the contents out as bytes, leaving the buffer empty.
     fn take_bytes() -> Bytes:
-        return byte_buffer_take_bytes(self.handle)
+        if self.count == 0:
+            return empty()
+        taken := unsafe pith_bytes_adopt(self.start, self.count, self.size)
+        self.start = Pointer(0)
+        self.count = 0
+        self.size = 0
+        return taken
 
     fn write_byte(value: Int) -> Int!:
-        return byte_buffer_write_byte(self.handle, value)
+        if value < 0 or value > 255:
+            fail "byte_buffer_write_byte failed"
+        if self.count == self.size:
+            reserve(self, 1)
+        unsafe end_of(self).store[UInt8](value.wrapping_uint8())
+        self.count = self.count.wrapping_add(1)
+        return 1
 
     fn write_string_utf8(text: String) -> Int!:
-        return byte_buffer_write_string_utf8(self.handle, text)
+        append(self, text.pointer(), text.len())
+        return text.len()
 
     fn write_line_utf8(text: String) -> Int!:
         wrote := self.write_string_utf8(text)!
         return wrote + self.write_string_utf8("\n")!
 
     fn bytes() -> Bytes:
-        return byte_buffer_bytes(self.handle)
+        if self.count == 0:
+            return empty()
+        copy := unsafe pith_bytes_new(self.count)
+        unsafe memcpy(copy.pointer(), self.start, self.count)
+        return copy
 
     # the contents as a string, copied verbatim: nothing is decoded, so bytes
     # that are not valid utf-8 come through as written.
     fn string() -> String:
-        return byte_buffer_string(self.handle)
+        return if self.count == 0: "" else: unsafe pith_string_copy(self.start, self.count)
 
     fn len() -> Int:
-        return byte_buffer_len(self.handle)
+        return self.count
 
     fn get(index: Int) -> Int:
-        return byte_buffer_get(self.handle, index)
+        if index < 0 or index >= self.count:
+            return 0
+        return unsafe self.start.load[UInt8](index).to_int()
 
     ## append `len` bytes copied from `src` within this buffer — the
     ## back-reference an lz-family decoder emits. an overlapping range
     ## repeats, which is how a run costs one short match.
     fn copy_within(src: Int, len: Int) -> Bool:
-        return byte_buffer_copy_within(self.handle, src, len)
+        before := self.count
+        if src < 0 or len < 0 or src >= before:
+            return false
+        if len > room_in(self) and not grow(self, len):
+            return false
+        # what was copied is there to be copied again
+        mut done := 0
+        while done < len:
+            step := min(before - src + done, len - done)
+            unsafe memcpy(self.start.offset(before + done), self.start.offset(src), step)
+            done += step
+        self.count = before + len
+        return true
 
     ## append `len` bytes of `src` starting at `start` — slice-then-write
     ## without the intermediate bytes allocation. false when the range
     ## falls outside `src`.
     fn write_range(src: Bytes, start: Int, len: Int) -> Bool:
-        return byte_buffer_write_range(self.handle, src, start, len)
+        if start < 0 or len < 0 or start > src.len().wrapping_sub(len):
+            return false
+        append(self, src.pointer().offset(start), len)
+        return true
 
     ## append the low `count` bytes of `word`, least significant first —
     ## lets a byte-at-a-time producer batch eight appends into one call.
     ## false when `count` is outside 1..=8.
     fn write_word(word: Int, count: Int) -> Bool:
-        return byte_buffer_write_word(self.handle, word, count)
+        if count < 1 or count > 8 or (room_in(self) < 8 and not grow(self, 8)):
+            return false
+        unsafe end_of(self).store[Int](word)
+        self.count = self.count.wrapping_add(count)
+        return true
 
     ## append `text` with the characters json escapes escaped, between the low
     ## `lead_len` bytes of `lead` and the low `trail_len` bytes of `trail`, both
@@ -353,47 +631,61 @@ impl ByteBuffer:
     ## the quotes, colon and comma around a key or a value, so each takes one
     ## call. returns the bytes written, or -1 when a length is outside 0..=8.
     fn write_json_text(text: String, lead: Int, lead_len: Int, trail: Int, trail_len: Int) -> Int:
-        return byte_buffer_write_json_text(self.handle, text, lead, lead_len, trail, trail_len)
+        if lead_len < 0 or lead_len > 8 or trail_len < 0 or trail_len > 8:
+            return -1
+        size := text.len()
+        if room_in(self) < size.wrapping_add(AROUND_TEXT):
+            reserve(self, size.wrapping_add(AROUND_TEXT))
+        unsafe:
+            end_of(self).store[Int](lead)
+            target := end_of(self).offset(lead_len)
+            plain := copy_plain(text.pointer(), size, target)
+            if plain < size:
+                return write_escaped(self, text, plain, lead_len, trail, trail_len)
+            target.store[Int](trail, size)
+        written := size.wrapping_add(lead_len + trail_len)
+        self.count = self.count.wrapping_add(written)
+        return written
 
     fn set(index: Int, value: Int) -> Bool:
-        return byte_buffer_set(self.handle, index, value)
+        if index < 0 or index >= self.count or value < 0 or value > 255:
+            return false
+        unsafe self.start.store[UInt8](value.wrapping_uint8(), index)
+        return true
 
     fn clear():
-        byte_buffer_clear(self.handle)
+        self.count = 0
 
     fn reset():
         self.clear()
 
 impl ByteArray:
     fn write(data: Bytes) -> Int!:
-        return byte_buffer_write(self.handle, data)
+        return self.held.write(data)
 
     fn push(value: Int) -> Int!:
-        return byte_buffer_write_byte(self.handle, value)
+        return self.held.write_byte(value)
 
     fn len() -> Int:
-        return byte_buffer_len(self.handle)
+        return self.held.count
 
     fn get(index: Int) -> Int:
-        return byte_buffer_get(self.handle, index)
+        return self.held.get(index)
 
     fn set(index: Int, value: Int) -> Bool:
-        return byte_buffer_set(self.handle, index, value)
+        return self.held.set(index, value)
 
     fn bytes() -> Bytes:
-        return byte_buffer_bytes(self.handle)
+        return self.held.bytes()
 
     fn clear():
-        byte_buffer_clear(self.handle)
+        self.held.clear()
 
+# a small storage goes to a later buffer
 impl Drop for ByteBuffer:
     fn drop():
-        byte_buffer_free(self.handle)
-
-# an array has no free() of its own: its storage goes when its last value dies.
-impl Drop for ByteArray:
-    fn drop():
-        byte_buffer_free(self.handle)
+        if self.size > 0:
+            unsafe pith_storage_keep(self.start, self.size)
 
 test "bytes helpers wrap raw byte operations":
     data := from_string_utf8("pith")

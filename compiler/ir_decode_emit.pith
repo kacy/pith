@@ -74,18 +74,21 @@ fn own_arguments(decl_idx: Int) -> Arguments:
             arguments = arguments.with(r)
     return arguments
 
+# the symbol of a function of the module that the body is in
+fn module_function(name: String) -> String:
+    return ir_resolve_generic_module_call_name(ir_active_generic_module_path, name)
+
 # the function of a group for a value of the type `tid`, such as field_int or put_list[T].
 fn value_function(group: String, tid: Int, returns: String) -> String:
     info := get_type_info(tid)
     if info.kind == "primitive":
-        return ir_resolve_generic_module_call_name(ir_active_generic_module_path, "{group}_{info.name.to_lower()}")
+        return module_function("{group}_{info.name.to_lower()}")
     inner := match info.kind:
         "list" => info.inner
         "map" => info.value_type
         "optional" => info.inner
         _ => tid
-    name := ir_resolve_generic_module_call_name(ir_active_generic_module_path, "{group}_{info.kind}")
-    return ir_queue_specialization(name, [inner], returns)
+    return ir_queue_specialization(module_function("{group}_{info.kind}"), [inner], returns)
 
 # the body of node_value[T]: a call of the function that reads a T.
 fn ir_emit_node_value_body(decl_idx: Int, tid: Int):
@@ -222,8 +225,6 @@ fn ir_emit_put_struct_body(tid: Int):
     out := ir_load_var("out")
     source := ir_load_var("value")
     inside := ir_op_word("add", depth, 1)
-    handle := ir_reg()
-    ir_emit("field {handle} {out} 0 int handle")
     texts := texts_around(info)
     mut text := texts[0]
     for name, i in info.fields:
@@ -236,9 +237,9 @@ fn ir_emit_put_struct_body(tid: Int):
         ir_emit("field {value} {source} {i * 8} {kind} {name}{if lasts: " lasts" else: ""}")
         after := texts[i + 1]
         if kind == "string":
-            text = ir_emit_put_text(handle, value, text, after)
+            text = ir_emit_put_text(out, value, text, after)
             continue
-        ir_emit_put_constant(handle, text)
+        ir_emit_put_constant(out, text)
         counted := if lasts: "" else: ir_rc_kind(kind)
         ir_rc_retain_reg(value, counted)
         put := ir_emit_put(value_tid, Arguments().with(out).with(value).with(inside))
@@ -248,7 +249,7 @@ fn ir_emit_put_struct_body(tid: Int):
             ir_branch(put, next_l, deep_l)
             ir_emit_label(next_l)
         text = after
-    ir_emit_put_constant(handle, text)
+    ir_emit_put_constant(out, text)
     ir_emit("ret {ir_word(1)}")
     ir_emit_cold_label(deep_l)
     ir_emit("ret {ir_word(0)}")
@@ -256,20 +257,20 @@ fn ir_emit_put_struct_body(tid: Int):
 
 # write a string with up to eight bytes of the constants on both sides in the same call.
 # the rest of the one after it is what this returns.
-fn ir_emit_put_text(handle: Int, value: Int, before: String, after: String) -> String:
+fn ir_emit_put_text(out: Int, value: Int, before: String, after: String) -> String:
     lead_at := max(before.len() - 8, 0)
-    ir_emit_put_constant(handle, before.substring(0, lead_at))
+    ir_emit_put_constant(out, before.substring(0, lead_at))
     trail_len := min(after.len(), 8)
     lead := ir_word(text_word(before, lead_at, before.len() - lead_at))
     lead_len := ir_word(before.len() - lead_at)
     trail := ir_word(text_word(after, 0, trail_len))
-    ir_emit_call_text(ir_reg(), "byte_buffer_write_json_text", "int", 6, " {handle} {value} {lead} {lead_len} {trail} {ir_word(trail_len)}")
+    ir_emit_call_text(ir_reg(), module_function("put_text"), "int", 6, " {out} {value} {lead} {lead_len} {trail} {ir_word(trail_len)}")
     return after.substring(trail_len, after.len())
 
-fn ir_emit_put_constant(handle: Int, text: String):
+fn ir_emit_put_constant(out: Int, text: String):
     mut at := 0
     while at < text.len():
         size := min(text.len() - at, 8)
         word := ir_word(text_word(text, at, size))
-        ir_emit_call3(ir_reg(), "byte_buffer_write_word", "bool", handle, word, ir_word(size))
+        ir_emit_call3(ir_reg(), module_function("put_word"), "bool", out, word, ir_word(size))
         at += size

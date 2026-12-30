@@ -193,6 +193,7 @@ const LIST_BUF_MAX_CAP: usize = 64;
 // 4 KiB) and `PithBytes` shells (empty `Vec<u8>`), avoiding per-message
 // malloc/free in protobuf, json, gzip, and HTTP pipelines.
 const BYTE_BUFFER_POOL_CAP: usize = 64;
+const STORAGE_POOL_CAP: usize = 64;
 const BYTES_SHELL_POOL_CAP: usize = 128;
 
 #[inline(always)]
@@ -271,6 +272,16 @@ pub(crate) fn byte_buffer_pool_take() -> *mut u8 {
 pub(crate) fn byte_buffer_pool_return(ptr: *mut u8) -> bool {
     with_pool_slot(|s| return_vec_pool(&mut s.byte_buffers, ptr, BYTE_BUFFER_POOL_CAP, None))
         .unwrap_or(false)
+}
+
+#[inline(always)]
+pub(crate) fn storage_pool_take() -> *mut u8 {
+    with_pool_slot(|s| take_vec_pool(&mut s.storages, None)).unwrap_or(std::ptr::null_mut())
+}
+
+#[inline(always)]
+pub(crate) fn storage_pool_return(ptr: *mut u8) -> bool {
+    with_pool_slot(|s| return_vec_pool(&mut s.storages, ptr, STORAGE_POOL_CAP, None)).unwrap_or(false)
 }
 
 #[inline(always)]
@@ -392,6 +403,7 @@ pub(super) struct PoolSlot {
     cstrings: [Vec<*mut u8>; CSTRING_POOL_CLASSES],
     list_bufs: Vec<Vec<i64>>,
     byte_buffers: Vec<*mut u8>,
+    storages: Vec<*mut u8>,
     bytes_shells: Vec<*mut u8>,
     /// per-OS-thread cache of recycled green task ids and coroutine stacks for
     /// non-worker spawners/awaiters (such as `main`). flushed back to the
@@ -414,6 +426,7 @@ impl PoolSlot {
             cstrings: [const { Vec::new() }; CSTRING_POOL_CLASSES],
             list_bufs: Vec::new(),
             byte_buffers: Vec::new(),
+            storages: Vec::new(),
             bytes_shells: Vec::new(),
             green_ids: Vec::new(),
             green_stacks: Vec::new(),

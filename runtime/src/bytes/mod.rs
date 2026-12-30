@@ -226,6 +226,44 @@ pub extern "C" fn pith_bytes_new(length: i64) -> i64 {
         .unwrap_or_else(|| crate::failure::fail_static("out of memory for bytes"))
 }
 
+/// The largest storage that is kept for a later `ByteBuffer`.
+const STORAGE_POOL_MAX: i64 = 4096;
+
+/// Storage that an earlier `ByteBuffer` of this thread left, whose first word is its size,
+/// or null.
+#[no_mangle]
+pub extern "C" fn pith_storage_take() -> *mut u8 {
+    crate::runtime_core::pool::storage_pool_take()
+}
+
+/// Keep the storage of a `ByteBuffer` for a later one, or free it.
+///
+/// # Safety
+/// `start` must be the start of `size` bytes from `malloc`, 8 at least, that nothing uses.
+#[no_mangle]
+pub unsafe extern "C" fn pith_storage_keep(start: *mut u8, size: i64) {
+    // SAFETY: Caller hands over the storage, which has room for a word.
+    unsafe {
+        if size <= STORAGE_POOL_MAX {
+            start.cast::<i64>().write_unaligned(size);
+            if crate::runtime_core::pool::storage_pool_return(start) {
+                return;
+            }
+        }
+        libc::free(start.cast());
+    }
+}
+
+/// Bytes that own the storage of a `ByteBuffer`: `size` bytes, of which `count` are written.
+///
+/// # Safety
+/// As for `pith_storage_keep`, with `count` bytes that are written.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_adopt(start: *mut u8, count: i64, size: i64) -> i64 {
+    // SAFETY: `Vec` frees its memory with the system allocator, which is `malloc`'s.
+    pith_bytes_from_vec(unsafe { Vec::from_raw_parts(start, count as usize, size as usize) })
+}
+
 #[inline(always)]
 fn release_bytes_rc<const HOOKED: bool>(b: &PithBytes) -> bool {
     let prev = crate::runtime_core::count_release(&b.rc);

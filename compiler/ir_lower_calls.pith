@@ -24,7 +24,7 @@ from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_late
 from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_generic_instance, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
 from ir_display_emit import ir_emit_result_value_to_string
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into_map, ir_emit_share_reg
-from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_ok_result_tuple, ir_emit_result_reg_call, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
+from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_ok_result_tuple, ir_emit_result_reg_call, ir_take_result_pair, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
 from ir_test_emit import ir_emit_assert, ir_emit_assert_eq
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_owned_branch_value_with, ir_emit_struct_positional_init, ir_emit_variant_construction, ir_static_struct_init_call, ir_string_part_inline_int_expr
 
@@ -120,11 +120,11 @@ fn ir_is_std_byte_buffer_impl_name(impl_name: String, mname: String) -> Bool:
         return true
     return (ir_current_module_path == "std.bytes" or ir_current_module_path == "std/bytes.pith") and impl_name == own_name
 
-fn ir_byte_buffer_handle_offset(recv_type: String) -> Int:
-    key := ir_strip_type_args(recv_type) + ".handle"
-    if ir_struct_field_index_lookup.contains_key(key):
-        return ir_unpack_field_index(ir_struct_field_index_lookup[key]) * 8
-    return 0
+# read where the contents of a ByteBuffer are, or how many bytes they have
+fn ir_emit_buffer_field(buffer_r: Int, field: String) -> Int:
+    r := ir_reg()
+    ir_emit("field {r} {buffer_r} {ir_unpack_field_index(ir_struct_field_index_lookup["ByteBuffer." + field]) * 8} int {field}")
+    return r
 
 ## normalize an optional payload type name to a concrete 1-word IR rcall kind, or "".
 pub fn ir_opt_pair_payload_kind(type_name: String) -> String:
@@ -198,8 +198,8 @@ struct IrFusedMapKey:
     arg0: Int
     arg1: Int
     arg2: Int
-    # where the buffer's handle is in `arg0`, or -1 if that is not a ByteBuffer
-    handle_off: Int
+    # whether `arg0` is a ByteBuffer, whose contents are the key
+    is_buffer: Bool = false
 
 # recognize a temporary slice/substring/buffer key expression that can be passed
 # directly into a zero-copy search of the map.
@@ -209,34 +209,30 @@ fn ir_match_fused_map_key(key_idx: Int, is_bytes_map: Bool) -> IrFusedMapKey:
     if is_bytes_map:
         if kn.kind == "method_call":
             if kn.children.len() == 4 and ir_resolve_module_alias_method_call_name(cur) == "std$bytes$slice":
-                return IrFusedMapKey("map_find_slice", ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), ir_method_call_arg_expr(kn, 2), -1)
+                return IrFusedMapKey("map_find_slice", ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), ir_method_call_arg_expr(kn, 2))
             if kn.children.len() == 3 and ir_plain_method_name(kn.value) == "slice":
                 recv_type := ir_method_receiver_type(kn)
                 if recv_type == "bytes" and ir_lookup_impl_method_for(kn.children[0], recv_type, "slice").len() == 0:
-                    return IrFusedMapKey("map_find_slice", kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), -1)
+                    return IrFusedMapKey("map_find_slice", kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1))
         elif kn.kind == "call" and kn.children.len() == 4:
             callee := ir_resolve_static_callee(kn.children[0])
             is_std := callee.imported and callee.name == "std$bytes$slice"
             is_raw := not callee.imported and (callee.name == "bytes_slice" or callee.name == "pith_bytes_slice") and not ir_callee_runs_user_code(kn.children[0])
             if is_std or is_raw:
-                return IrFusedMapKey("map_find_slice", ir_call_arg_expr_index(kn.children[1]), ir_call_arg_expr_index(kn.children[2]), ir_call_arg_expr_index(kn.children[3]), -1)
-        return IrFusedMapKey("", -1, -1, -1, -1)
+                return IrFusedMapKey("map_find_slice", ir_call_arg_expr_index(kn.children[1]), ir_call_arg_expr_index(kn.children[2]), ir_call_arg_expr_index(kn.children[3]))
+        return IrFusedMapKey("", -1, -1, -1)
     if kn.kind == "method_call":
         mname := ir_plain_method_name(kn.value)
         if mname == "substring" and kn.children.len() == 3:
             recv_type := ir_method_receiver_type(kn)
             if recv_type == "string" and ir_lookup_impl_method_for(kn.children[0], recv_type, "substring").len() == 0:
-                return IrFusedMapKey("map_find_substring", kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), -1)
+                return IrFusedMapKey("map_find_substring", kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1))
         if mname == "string" and kn.children.len() == 1:
             recv_type := ir_method_receiver_type(kn)
             impl_name := ir_lookup_impl_method_for(kn.children[0], recv_type, "string")
             if ir_is_std_byte_buffer_impl_name(impl_name, "string"):
-                return IrFusedMapKey("map_find_buffer", kn.children[0], -1, -1, ir_byte_buffer_handle_offset(recv_type))
-    elif kn.kind == "call" and kn.children.len() == 2:
-        callee := ir_resolve_static_callee(kn.children[0])
-        if not callee.imported and (callee.name == "byte_buffer_string" or callee.name == "pith_byte_buffer_string") and not ir_callee_runs_user_code(kn.children[0]):
-            return IrFusedMapKey("map_find_buffer", ir_call_arg_expr_index(kn.children[1]), -1, -1, -1)
-    return IrFusedMapKey("", -1, -1, -1, -1)
+                return IrFusedMapKey("map_find_span", kn.children[0], -1, -1, true)
+    return IrFusedMapKey("", -1, -1, -1)
 
 # fuse `m.get/contains_key/remove` with a temporary `s.substring`, `buf.string`,
 # or `bytes.slice` key directly into the zero-copy search.
@@ -263,10 +259,9 @@ fn ir_try_emit_fused_map_method(idx: Int, node: Node, emit_name: String, obj_typ
     regs := ir_emit_expr_list_pinned(exprs, pins, hooks)
     map_r := regs[0]
     mut call_args: List[Int] := [map_r]
-    if fk.handle_off >= 0:
-        h_r := ir_reg()
-        ir_emit("field {h_r} {regs[1]} {fk.handle_off} int handle")
-        call_args.push(h_r)
+    if fk.is_buffer:
+        call_args.push(ir_emit_buffer_field(regs[1], "start"))
+        call_args.push(ir_emit_buffer_field(regs[1], "count"))
     else:
         mut ci := 1
         while ci < regs.len():
@@ -314,10 +309,9 @@ pub fn ir_try_emit_fused_map_index_propagate(node: Node, obj_r: Int, keyed_type:
     mut pins: List[String] := []
     regs := ir_emit_expr_list_pinned(exprs, pins, hooks)
     mut call_args: List[Int] := [obj_r]
-    if fk.handle_off >= 0:
-        h_r := ir_reg()
-        ir_emit("field {h_r} {regs[0]} {fk.handle_off} int handle")
-        call_args.push(h_r)
+    if fk.is_buffer:
+        call_args.push(ir_emit_buffer_field(regs[0], "start"))
+        call_args.push(ir_emit_buffer_field(regs[0], "count"))
     else:
         for reg in regs:
             call_args.push(reg)
@@ -332,29 +326,26 @@ pub fn ir_try_emit_fused_map_index_propagate(node: Node, obj_r: Int, keyed_type:
     ir_opt_pair_kinds.insert(virt_r, "")
     return virt_r
 
-# fuse `buf.write_string_utf8(n.to_string())` (and raw `byte_buffer_write_string_utf8`)
-# into `pith_byte_buffer_write_int(handle, n)` via the pair Result ABI.
-fn ir_try_emit_buf_write_int(idx: Int, recv_idx: Int, arg_idx: Int, is_struct_buf: Bool, handle_off: Int, hooks: IrEmitHooks) -> Int:
-    if ir_is_declared_callable("pith_byte_buffer_write_int"):
-        return -1
+# `buf.write_string_utf8(n.to_string())` for a number is a call of `write_number` in std.bytes,
+# which makes no text and never fails. `impl_name` is the symbol of the method.
+fn ir_try_emit_buf_write_number(idx: Int, impl_name: String, recv_idx: Int, arg_idx: Int, hooks: IrEmitHooks) -> Int:
     int_expr := ir_string_part_inline_int_expr(arg_idx, false)
     if int_expr < 0:
         return -1
     exprs: List[Int] := [recv_idx, int_expr]
     mut pins: List[String] := []
     regs := ir_emit_expr_list_pinned(exprs, pins, hooks)
-    mut h_r := regs[0]
-    if is_struct_buf:
-        h_r = ir_reg()
-        ir_emit("field {h_r} {regs[0]} {handle_off} int handle")
+    written := ir_reg()
+    ir_emit_call2(written, impl_name.replace(ir_method_symbol("ByteBuffer", "write_string_utf8"), "write_number"), "int", regs[0], regs[1])
+    is_ok := ir_reg()
+    ir_emit("iconst {is_ok} 1")
     ir_rcall_current_idx = idx
-    r := ir_emit_result_reg_call(ir_reg(), "pith_byte_buffer_write_int", 2, " {h_r} {regs[1]}")
+    r := ir_take_result_pair(ir_reg(), is_ok, written)
     ir_rcall_current_idx = -1
     ir_unpin_args(regs, pins)
-    if is_struct_buf:
-        recv_kind := ir_rc_kind(ir_infer_type(recv_idx))
-        if recv_kind.len() > 0 and not ir_expr_is_borrowed(recv_idx):
-            ir_rc_release_reg(regs[0], recv_kind)
+    recv_kind := ir_rc_kind(ir_infer_type(recv_idx))
+    if recv_kind.len() > 0 and not ir_expr_is_borrowed(recv_idx):
+        ir_rc_release_reg(regs[0], recv_kind)
     return r
 
 # emit the call instruction (explicit closure callc, pair-ABI rcall,
@@ -1038,10 +1029,6 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
             byte_r := ir_emit_byte_operand_with(ir_call_arg_expr_index(node.children[1]), hooks)
             if byte_r >= 0:
                 return byte_r
-        if not callee.imported and (callee.name == "byte_buffer_write_string_utf8" or callee.name == "pith_byte_buffer_write_string_utf8") and not ir_is_declared_callable(callee.name) and node.children.len() == 3:
-            raw_buf_r := ir_try_emit_buf_write_int(idx, ir_call_arg_expr_index(node.children[1]), ir_call_arg_expr_index(node.children[2]), false, 0, hooks)
-            if raw_buf_r >= 0:
-                return raw_buf_r
         higher_order_r := ir_emit_higher_order_list_call(idx, node, callee.name, hooks)
         if higher_order_r >= 0:
             return higher_order_r
@@ -1549,9 +1536,9 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
     impl_dispatch := impl_name.len() > 0
     if impl_dispatch:
         if ir_is_std_byte_buffer_impl_name(impl_name, "write_string_utf8") and node.children.len() == 2:
-            buf_int_r := ir_try_emit_buf_write_int(idx, node.children[0], ir_method_call_arg_expr(node, 0), true, ir_byte_buffer_handle_offset(obj_type), hooks)
-            if buf_int_r >= 0:
-                return buf_int_r
+            number_r := ir_try_emit_buf_write_number(idx, impl_name, node.children[0], ir_method_call_arg_expr(node, 0), hooks)
+            if number_r >= 0:
+                return number_r
         emit_name = impl_name
         if ir_is_generic_method_name(impl_name):
             emit_name = ir_queue_generic_call(impl_name, idx)

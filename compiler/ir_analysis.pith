@@ -784,7 +784,8 @@ PURE_BUILTINS := "print,print_err,ord,chr,abs,min,max,clamp,sqrt,pith_sqrt,floor
 # program back, so a value that the caller holds stays alive.
 PURE_C_FUNCTIONS := {
     "memchr", "memcmp", "memcpy", "memset",
-    "pith_string_copy", "pith_string_new"
+    "pith_string_copy", "pith_string_new", "pith_bytes_new", "pith_bytes_adopt",
+    "pith_storage_take", "pith_storage_keep", "pith_runtime_error", "realloc"
 }
 mut ir_pure_builtins_built := false
 mut ir_pure_builtins: Set[String] := {}
@@ -876,9 +877,13 @@ pub fn ir_index_stores_plain_word(target: Node) -> Bool:
         return false
     return ir_type_is_scalar_word(ir_list_element_kind(target.children[0]))
 
+# the same for `value.field`.
+fn ir_field_stores_plain_word(target_idx: Int) -> Bool:
+    return node_kind(target_idx) == "field_access" and ir_type_is_scalar_word(ir_type_from_tid(c_get_expr_type(target_idx)))
+
 # true when nothing in the subtree can drop a value that a field, a container
 # element or a global holds: no write to any of them but a number into a list
-# (ir_index_stores_plain_word), no container method that evicts an element, no
+# or a field (ir_index_stores_plain_word, ir_field_stores_plain_word), no container method that evicts an element, no
 # spawn, await or select, no creation/drop of a type that can run a re-entrant
 # `Drop.drop`, and calls only to pure builtins and recorded keepers. a loop is
 # allowed even though its back edge can yield, because another task can only
@@ -945,7 +950,7 @@ pub fn ir_subtree_keeps_storage(idx: Int, bound: Set[String]?) -> Bool:
     if kind == "assignment":
         target := get_node(node.children[0])
         rebinds_local := target.kind == "ident" and ir_name_is_bound(target.value, bound)
-        if not rebinds_local and not ir_index_stores_plain_word(target):
+        if not rebinds_local and not ir_index_stores_plain_word(target) and not ir_field_stores_plain_word(node.children[0]):
             return false
         if ir_node_type_may_drop(node.children[0]):
             return false

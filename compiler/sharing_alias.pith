@@ -275,8 +275,6 @@ struct AliasSolve:
     taken_once: Map[Int, Bool] = {}
     # where the body gives a parameter away, by its source
     given_at: Map[String, Int] = {}
-    # what goes into the fields that a `drop()` gives away, as events
-    given: List[AliasEvent] = []
     # for each local that is asked for, what its closures hold something of
     captured: Map[Int, HeldGroups] = {}
 
@@ -1486,12 +1484,6 @@ fn add_cut(af: AliasFlow, r: Roots, tid: Int, whole: Roots):
     mut sources := whole.sources.copy()
     sources.extend(whole.held_sources)
     sources = sources.filter(fn(src: String) => is_guard_source(src) or src.starts_with("z") or src == "x")
-    given := given_by_drop(af, tid)
-    if given != "" and locals.is_empty() and sources.is_empty():
-        # that `drop` runs before anything else uses the part
-        sources = ["x"]
-    if given == "E248f" and sources.contains("x"):
-        push_source(r.sources, "z{tid}.*")
     if not locals.is_empty() or not sources.is_empty():
         merge_cuts(r.cuts, [Cut(tid, locals, sources)])
 
@@ -1877,11 +1869,6 @@ fn apply_store(st: AliasSolve, rr: Roots, rv: Roots, site: Int):
         for l in rv.locals:
             add_local_source(st.srcs, l, s)
 
-fn add_held_sources(st: AliasSolve, holder: Roots, sources: List[String]):
-    for l in holder.locals:
-        for src in sources:
-            add_local_source(st.held_srcs, l, src)
-
 fn mark_mutated(st: AliasSolve, r: Roots, site: Int):
     for l in r.locals:
         if r.part:
@@ -1922,11 +1909,9 @@ fn summary_of(af: AliasFlow, decl: Int) -> AliasSummary?:
         readers.push(af.current)
     return af.summaries[decl]
 
-# whether a `drop()` changes something that its value holds, or hands it to code that can. what it
-# puts into a frozen field is only read from then on.
+# whether a `drop()` changes something that its value holds. it can't hand that to other code.
 fn drop_changes_parts(af: AliasFlow, method: Int) -> Bool:
-    s := summary_of(af, method).unwrap_or(af.nothing)
-    return s.deep.contains("s") or s.escaped.contains("s") or s.consumed.get_default("s", "E248f") != "E248f"
+    return summary_of(af, method).unwrap_or(af.nothing).deep.contains("s")
 
 # whether a value of type `tid` can have one in it whose `drop()` changes its parts
 fn can_change_parts(af: AliasFlow, tid: Int) -> Bool:
@@ -1934,63 +1919,6 @@ fn can_change_parts(af: AliasFlow, tid: Int) -> Bool:
         if drop_changes_parts(af, method):
             return true
     return false
-
-# whether the `drop()` of the type `tid` gives a part of its value to another task or a lock, or puts
-# it into a frozen field: the code in a summary for that, or "".
-fn given_by_drop(af: AliasFlow, tid: Int) -> String:
-    method := drop_method(tid)
-    return if method < 0: "" else: summary_of(af, method).unwrap_or(af.nothing).consumed.get_default("s", "")
-
-# note what goes into the fields that a `drop()` gives away. no place in the source says when the
-# `drop` runs, so a value is judged where it goes in, as for a frozen or a guarded field.
-fn note_given(af: AliasFlow, body: AliasBody, st: AliasSolve):
-    for ev in body.events:
-        if ev.kind == "drop" and is_struct_literal(ev.a):
-            node := get_node(ev.a)
-            first_arg := if node.kind == "struct_init": 0 else: 1
-            for tid in struct_literal_tids(ev.a):
-                if drop_method(tid) == ev.b:
-                    for child, i in node.children:
-                        if i >= first_arg:
-                            note_given_value(af, st, tid, literal_field(tid, child, i - first_arg), arg_value(child), ev)
-        elif ev.kind == "store":
-            mut place := if node_kind(ev.site) == "assignment": get_node(ev.site).children[0] else: ev.a
-            while node_kind(place) == "field_access" or node_kind(place) == "index":
-                base := get_node(place).children[0]
-                if node_kind(place) == "field_access":
-                    for tid in node_typings(base):
-                        note_given_value(af, st, tid, get_node(place).value, ev.b, ev)
-                place = base
-
-fn note_given_value(af: AliasFlow, st: AliasSolve, tid: Int, field: String, value: Int, ev: AliasEvent):
-    code := given_by_drop(af, tid)
-    if code == "" or not is_dropped_field(af, tid, field) or is_frozen_field(tid, field) or is_guarded_field(tid, field):
-        return
-    kind := if code == "E248f": "frozen_init" else: "given_init"
-    st.given.push(AliasEvent(kind: kind, a: tid, b: value, site: ev.site, block: ev.block, what: field, loop_node: -1))
-
-# the events of a body, with what goes into the fields that a `drop()` gives away
-fn events_and_given(body: AliasBody, st: AliasSolve) -> List[AliasEvent]:
-    if st.given.is_empty():
-        return body.events
-    mut events := body.events.copy()
-    events.extend(st.given)
-    return events
-
-# whether a cut is of a parameter that is the struct itself. the caller has it until the function
-# returns, so its `drop` doesn't run before that.
-fn is_kept_by_caller(body: AliasBody, cut: Cut) -> Bool:
-    if not cut.sources.is_empty():
-        return false
-    return cut.locals.filter(fn(l: Int) => not is_param_source(body.initial.get_default(l, "")) or not body.types.get_default(l, []).contains(cut.tid)).is_empty()
-
-# the sources of a name for a part of a struct whose `drop()` puts that into a frozen field
-fn sources_given(af: AliasFlow, body: AliasBody, r: Roots) -> List[String]:
-    mut sources: List[String] := []
-    for cut in r.cuts:
-        if given_by_drop(af, cut.tid) == "E248f" and not is_kept_by_caller(body, cut):
-            push_source(sources, "z{cut.tid}.*")
-    return sources
 
 # a local that holds a value with a destructor holds it to the end, when no parameter and no
 # global has it as well: what has been stored into it by then can change. so does a parameter that
@@ -2177,12 +2105,6 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
             else:
                 for h in alias_roots(af, st, arg).locals:
                     st.multi_stored.insert(uf_find(st, h), true)
-        for key, cuts in s.cuts:
-            if key != "r":
-                r := empty_roots()
-                for cut in cuts:
-                    add_call_cut(af, call, t, cut, r)
-                add_held_sources(st, alias_roots(af, st, call_arg(af, call, t, key)), sources_given(af, body, r))
         for key, val in s.stores:
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
@@ -2453,8 +2375,6 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                 take_from(af, body, st, ev.a, l, is_path(ev.b))
             for s in r.sources:
                 add_local_source(st.srcs, ev.a, s)
-            for s in sources_given(af, body, r):
-                add_local_source(st.srcs, ev.a, s)
             for l in r.held_locals:
                 st.holders.push(ev.a)
                 st.held.push(l)
@@ -2462,7 +2382,6 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                 add_local_source(st.held_srcs, ev.a, s)
         elif ev.kind == "store":
             apply_store(st, alias_roots(af, st, ev.a), alias_roots(af, st, ev.b), ev.site)
-            add_held_sources(st, alias_roots(af, st, ev.a), sources_given(af, body, alias_roots(af, st, ev.b)))
             if ev.loop_node >= 0:
                 st.loop_stores.push(ev)
         elif ev.kind == "mutate":
@@ -2630,12 +2549,10 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                     af.aliasing_guards.insert(tkey, true)
                 if cross_aliases:
                     af.cross_aliasing_guards.insert(tkey, true)
-    note_given(af, body, st)
-    events := events_and_given(body, st)
     # record every group backing a frozen field (directly or via a helper with
     # `consumed[key] == "E248f"`) before judging sinks so a concurrent handoff
     # (`spawn` / `ch.send`) or guarded store sees that a frozen alias exists.
-    for ev in events:
+    for ev in body.events:
         if ev.kind == "frozen_init" and ev.a >= 0 and node_may_share(af, ev.b):
             zsrc := "z{ev.a}.{ev.what}"
             for rg in reachable_groups(st, alias_roots(af, st, ev.b)):
@@ -2659,7 +2576,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     # `z<tid>.<field>` source on those groups and propagate to any outer
     # holders before summarizing so callers cannot mutate them (E275).
     mut frozen_tainted := false
-    for ev in events:
+    for ev in body.events:
         if ev.kind == "frozen_init" and ev.a >= 0 and node_may_share(af, ev.b):
             fr := alias_roots(af, st, ev.b)
             zsrc := "z{ev.a}.{ev.what}"
@@ -3088,20 +3005,13 @@ fn source_of_guard(src: String, guard_key: String) -> Bool:
         return src_key != "" and guard_key == src_key + (if shard < 0: "" else: src.substring(shard, src.len()))
     return false
 
-# the type whose `drop()` puts the value of a source into a frozen field, or "" when the source is
-# such a field itself.
-fn frozen_by_drop(src: String) -> String:
-    tid := parse_integer_string(src.substring(1, src.index_of(".")))
-    return if tid == 0 or is_frozen_field(tid, slot_field_name(src)): "" else: get_type_name(tid)
-
 fn describe_source(af: AliasFlow, src: String) -> String:
     if src.starts_with("t"):
         return "the guarded global '" + source_global_name(src) + "'"
     if src.starts_with("g") or src.starts_with("h"):
         return "the module global '" + source_global_name(src) + "'"
     if src.starts_with("z"):
-        giver := frozen_by_drop(src)
-        return if giver == "": "the frozen field '{slot_field_name(src)}'" else: "a frozen field, by the `drop` of `{giver}`"
+        return "the frozen field '{slot_field_name(src)}'"
     if let rest = src.strip_prefix("q"):
         tab := rest.index_of("\t")
         fname := if tab >= 0: rest.substring(tab + 1, rest.len()) else: rest
@@ -3171,7 +3081,7 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
         if not elsewhere.is_empty() or (g.escaped.contains_key(root) and g.escaped[root] != site) or (g.param_escaped.contains_key(root) and g.param_escaped[root] != site):
             return name + ", which is also stored where the checker cannot follow it"
         for h, i in st.holders:
-            if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)) and not is_given_with(af, body, st, g, h, root, value):
+            if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)):
                 hroot := uf_find(st, h)
                 if not frozen_only or g.mutated.contains_key(hroot) or g.escaped.contains_key(hroot):
                     return "{name}, which {holder_name(g.members.get_default(hroot, [h]), h)} also holds"
@@ -3225,24 +3135,6 @@ fn holder_name(members: List[Int], h: Int) -> String:
                 return "'{local_name(m)}'"
         return "a tuple"
     return "'{local_name(h)}'"
-
-# whether the holder `h` has the group `root` only in the struct that `value` goes into, whose `drop()`
-# gives `value` away. while something changes the value through that struct, the `drop` hasn't run.
-fn is_given_with(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, h: Int, root: Int, value: Int) -> Bool:
-    if st.given.filter(fn(ev: AliasEvent) => ev.b == value).is_empty():
-        return false
-    for m in g.members.get_default(uf_find(st, h), [h]):
-        ways := ways_into(af, body, m)
-        mut others := ways.values.copy()
-        others.extend(ways.stored)
-        for call in ways.calls:
-            others.extend(get_node(call).children.map(arg_value))
-        for other in others:
-            r := alias_roots(af, st, other)
-            itself := not r.locals.is_empty() and r.locals.filter(fn(l: Int) => uf_find(st, l) != uf_find(st, h)).is_empty()
-            if not itself and not inside_block(af, other, value) and reachable_groups(st, r).contains(root):
-                return false
-    return true
 
 # what keeps a value from going to somebody else because of a `drop()`, or "". when everyone only
 # reads the value, as in a frozen field, a `drop()` that changes it does. one that only reads it does
@@ -3444,9 +3336,6 @@ fn summarize_cuts(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
 fn add_owners_left(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, cut: Cut, result: Int, left: List[String]):
     for src in cut.sources:
         push_source(left, "{src}>{cut.tid}")
-    if given_by_drop(af, cut.tid) != "" and not is_kept_by_caller(body, cut):
-        # the `drop` has run by then
-        push_source(left, "x>{cut.tid}")
     mut groups: List[Int] := []
     for l in cut.locals:
         if can_have_type(af, body, l, cut.tid):
@@ -3768,7 +3657,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
     mut consumed: Map[String, String] := {}
     mut refused: Map[Int, Bool] := {}
     file := af.files[body.module]
-    for ev in events_and_given(body, st):
+    for ev in body.events:
         if ev.kind == "handoff":
             # a field or an element is judged by the checker, by its type, and
             # so is a module global
@@ -3799,7 +3688,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             for t in af.targets[ev.a]:
                 for cut in summary_of(af, t).unwrap_or(af.nothing).cuts.get_default("r", []):
                     add_call_cut(af, ev.a, t, cut, r)
-            what := describe_cuts(af, body, r.cuts.filter(fn(cut: Cut) => not cut.locals.is_empty() or given_by_drop(af, cut.tid) != ""), false)
+            what := describe_cuts(af, body, r.cuts.filter(fn(cut: Cut) => not cut.locals.is_empty()), false)
             if what != "":
                 node := get_node(ev.a)
                 af.out.push(Diagnostic("error", "E248", "a spawned task returns a part of {what}, while this scope still has that value", file, node.line, node.col, "return a copy, or build the value in the call"))
@@ -3818,24 +3707,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                 note_consumed(st, consumed, moved, "E248f", ev.b)
             elif report:
                 node := get_node(init_place(af, ev))
-                is := if is_frozen_field(ev.a, ev.what): "is frozen" else: "goes into a frozen field in the `drop` of `{get_type_name(ev.a)}`"
-                af.out.push(Diagnostic("error", "E248", "'{ev.what}' {is}, and the value this builds it with shares a buffer with " + what + ", so this scope could still change what a task reads", file, node.line, node.col, fix_for(what, "build the value in the call, move a local the scope does not use again, or pass a copy")))
-        elif ev.kind == "given_init" and node_may_share(af, ev.b):
-            mut moved: List[String] := []
-            code := given_by_drop(af, ev.a)
-            what := shared_refusal(af, body, st, g, ev.b, moved, "")
-            if what == "":
-                note_consumed(st, consumed, moved, code, ev.b)
-            elif report:
-                node := get_node(init_place(af, ev))
-                af.out.push(Diagnostic("error", code, "the `drop` of `{get_type_name(ev.a)}` gives '{ev.what}' {given_to(code)}, and the value here shares a buffer with {what}", file, node.line, node.col, fix_for(what, "build the value in the call, move a local the scope does not use again, or pass a copy")))
-        elif st.has_cuts and report and ",alias,part,store,return,".contains(",{ev.kind},"):
-            for cut in alias_roots(af, st, ev.b).cuts:
-                code := given_by_drop(af, cut.tid)
-                if code != "" and code != "E248f" and not is_kept_by_caller(body, cut):
-                    node := get_node(ev.b)
-                    af.out.push(Diagnostic("error", code, "this is a part of a `{get_type_name(cut.tid)}` whose `drop` gives it {given_to(code)}, so nothing else can keep it", file, node.line, node.col, "use the part through the value that has it, or take a copy"))
-                    break
+                af.out.push(Diagnostic("error", "E248", "'{ev.what}' is frozen, and the value this builds it with shares a buffer with " + what + ", so this scope could still change what a task reads", file, node.line, node.col, fix_for(what, "build the value in the call, move a local the scope does not use again, or pass a copy")))
         elif ev.kind == "call" or ev.kind == "fv_call":
             site := if ev.kind == "fv_call": ev.a else: -1
             for t in event_targets(af, ev):
@@ -3890,9 +3762,6 @@ fn refuse_argument(af: AliasFlow, body: AliasBody, arg: Int, target: Int, code: 
     where := if code == "E248f": "stores it in a frozen field" elif code == "E276": "stores it under a lock" else: "hands it to another task"
     node := get_node(arg)
     af.out.push(Diagnostic("error", if code == "E248f": "E248" else: code, "'" + get_node(target).value + "' " + where + ", so it must hold no buffer anything else reaches, and this argument shares one with " + what, af.files[body.module], node.line, node.col, fix_for(what, "pass a value nothing else holds, or a copy")))
-
-fn given_to(code: String) -> String:
-    return if code == "E276": "to a lock" else: "to another task"
 
 # where an error about the value of a guarded or a frozen field belongs: at the value, or for
 # a default, which can be in another file, at the call or the literal that uses it.
@@ -4743,8 +4612,4 @@ fn report_shared_change(af: AliasFlow, body: AliasBody, src: String, site: Int, 
         return
     af.reported.insert(src, true)
     node := get_node(site)
-    giver := frozen_by_drop(src)
-    if giver != "":
-        af.out.push(Diagnostic("error", "E275", "this is a part of a `{giver}` whose `drop` puts it into a frozen field, and it {how} through another name, while another task may be reading it", af.files[body.module], node.line, node.col, "change a copy, or change it through the value that has it"))
-        return
     af.out.push(Diagnostic("error", "E275", "'" + slot_field_name(src) + "' is frozen, and its value " + how + " through another name, while another task may be reading it", af.files[body.module], node.line, node.col, "change a copy, or move the field into a `guard` block"))

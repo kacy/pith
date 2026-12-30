@@ -6,7 +6,7 @@
 # of re-walking every module AST four times.
 
 from ast import Node, add_node, get_node, node_kind, node_value, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
-from checker import c_check_deferred_body, c_generic_node_tids, c_struct_field_default_node, c_take_walked, c_text_method, c_user_method, type_implements_drop
+from checker import c_check_deferred_body, c_generic_node_tids, c_impl_adds_method, c_struct_field_default_node, c_take_walked, c_text_method, c_user_method, type_implements_drop
 from checker_instances import decoded_in_drop, decoded_types
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type, is_constructor_name
 from checker_methods import declaration_that_runs, get_method_declaration_index, has_method_declaration, method_tid_key
@@ -14,7 +14,8 @@ from driver import get_resolved_module_path
 from pith_builtins import ASSERTIONS, CHANNEL, LISTS, TABLE_TRACE, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_map, builtins_of_set, pith_builtins
 from types import TID_STRING, get_type_info, get_type_name, is_error_type, is_integer_type
 
-# the kinds of type with no pith methods of their own
+# the kinds of type with builtin methods. ask `is_builtin_method` whether a call runs one, since a
+# program can add methods to a primitive type
 pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
 
 ## the builtin methods that call the function they get
@@ -323,7 +324,7 @@ pub fn interface_receiver(receiver_idx: Int) -> Int:
 # push the method `name` that a value of type `tid` has, from the program or a builtin
 # written in Pith.
 fn push_typed_method(tid: Int, name: String, fns: ProgramFns, out: List[Int]):
-    decl := c_user_method(tid, name)
+    decl := declared_method(tid, name)
     if decl >= 0:
         out.push(decl)
     else:
@@ -642,19 +643,36 @@ pub fn types_fit(a: Int, b: Int) -> Bool:
         return true
     return get_type_name(a) == get_type_name(b)
 
-## whether a call is of a method of a builtin type
-pub fn is_builtin_method(call: Node) -> Bool:
-    if call.kind != "method_call":
-        return false
-    kinds := node_typings(call.children[0]).map(fn(tid: Int) => get_type_info(tid).kind)
-    return kinds.len() > 0 and kinds.filter(fn(kind: String) => not BUILTIN_RECEIVER_KINDS.contains(",{kind},")).is_empty()
+# the method that the program declares and that `name` runs on a value of type `tid`, or -1. a
+# String, a number and their like keep the builtin methods that they have.
+fn declared_method(tid: Int, name: String) -> Int:
+    if get_type_info(tid).kind == "primitive" and not c_impl_adds_method(tid, name):
+        return -1
+    return c_user_method(tid, name)
 
-## the name of the builtin that `call` runs and that calls the function it gets, or "". it is the
+## the types of the receiver for which a method call runs a builtin method, and not one that the
+## program declares
+pub fn builtin_method_types(call: Node) -> List[Int]:
+    if call.kind != "method_call":
+        return []
+    return node_typings(call.children[0]).filter(fn(tid: Int) => BUILTIN_RECEIVER_KINDS.contains(",{get_type_info(tid).kind},") and declared_method(tid, call.value) < 0)
+
+## whether a method call only runs a builtin method. `x.push(row)` in a generic function can run one
+## for a list and a method of the program for a struct.
+pub fn is_builtin_method(call: Node) -> Bool:
+    found := builtin_method_types(call).len()
+    return found > 0 and found == node_typings(call.children[0]).len()
+
+## whether a call can run a builtin, given the functions of the program that each call can run
+pub fn may_run_builtin(targets: Map[Int, List[Int]], call: Int) -> Bool:
+    return not targets.contains_key(call) or targets[call].is_empty() or not builtin_method_types(get_node(call)).is_empty()
+
+## the name of the builtin that `call` can run and that calls the function it gets, or "". it is the
 ## same for `xs.map(f)` and for `map(xs, f)`.
 pub fn callback_builtin(defs: Map[Int, Int], call: Int) -> String:
     node := get_node(call)
     if node.kind == "method_call":
-        return if is_builtin_method(node) and HIGHER_ORDER_METHODS.contains(",{node.value},"): node.value else: ""
+        return if HIGHER_ORDER_METHODS.contains(",{node.value},") and not builtin_method_types(node).is_empty(): node.value else: ""
     if node.kind != "call" or node.children.is_empty() or node_kind(node.children[0]) != "ident" or defs.contains_key(node.children[0]):
         return ""
     name := node_value(node.children[0])

@@ -1607,6 +1607,7 @@ MEMCHECK_CASES := \
 	tests/cases/test_generic_method_return tests/cases/test_generic_fnvalue_return \
 	tests/cases/test_generic_method_type_args tests/cases/test_generic_owner_generic_method \
 	tests/cases/test_fnvalue_field_pool tests/cases/test_closure_capture_escape \
+	tests/cases/test_loop_variable_capture \
 	tests/cases/test_closure_lifecycle tests/cases/test_error_path_cleanup \
 	tests/cases/test_defer_leak tests/cases/test_errdefer_leak \
 	tests/cases/test_atomic_context tests/cases/test_tuple_ownership \

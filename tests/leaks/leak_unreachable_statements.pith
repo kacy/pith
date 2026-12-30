@@ -1,0 +1,105 @@
+# churn values that a function owns where statements that nothing reaches follow a jump or a
+# return in the same block.
+import leakprobe as probe
+
+struct Item:
+    pub mut label: String
+    pub mut words: List[String]
+
+struct Shared:
+    mu: Mutex
+    mut names: List[String]
+
+enum Shape:
+    Plain
+    Two(String, Item)
+
+fn item(i: Int) -> Item:
+    return Item("a{i}", ["b{i}", "c{i}"])
+
+fn text(i: Int) -> String?:
+    return if i % 4 == 0: none else: "o{i}"
+
+fn load(i: Int) -> String!:
+    if i % 3 == 0:
+        fail "bad {i}"
+    return "l{i}"
+
+fn loops(i: Int) -> Int:
+    mut c := 0
+    mut more := ["m{i}"]
+    for j in 0..3:
+        near := item(j)
+        more.push("n{j}")
+        if j == 1:
+            c += near.words.len()
+            continue
+            far := item(j + 9)
+            if let x = more.pop():
+                more = [x, far.label]
+        if j == 2:
+            break
+            for w in more:
+                near.words.push(w)
+        c += near.label.len()
+    return c + more.len()
+
+fn returned(i: Int) -> Item:
+    kept := item(i)
+    other := "x{i}"
+    return kept
+    if let t = text(i):
+        return Item(t, [other, kept.label])
+    return item(i + 1)
+
+fn failed(i: Int) -> Item!:
+    kept := item(i)
+    defer kept.words.push("d")
+    fail "failed {kept.label}"
+    match text(i):
+        none => return kept
+        t => return Item(t + load(i)!, [])
+
+fn matched(i: Int) -> String:
+    shape := if i % 2 == 0: Shape.Plain else: Shape.Two("s{i}", item(i))
+    match shape:
+        Shape.Two(s, it) =>
+            return s + it.label
+            if let t = text(i):
+                return t + it.words[0]
+        Shape.Plain =>
+            return "p{i}"
+            return (load(i) catch "z") + "q"
+    return "never"
+
+fn locks(shared: Shared, i: Int) -> Int:
+    locked shared.mu:
+        shared.names = ["g{i}"]
+        return shared.names.len()
+        while let x = shared.names.pop():
+            shared.names.push(x + "h{i}")
+    if let x = shared.names.pop():
+        return x.len()
+    return 0
+
+fn closures(i: Int) -> Int:
+    word := "w{i}"
+    f := fn(x: Int) -> String:
+        return word + "{x}"
+        if let t = text(x):
+            return t + word
+        return ""
+    return f(i).len()
+
+fn main():
+    n := probe.rounds()
+    shared := Shared(Mutex(), [])
+    mut total := 0
+    for i in 0..n:
+        total += loops(i) + returned(i).label.len() + matched(i).len() + locks(shared, i) + closures(i)
+        r := failed(i)
+        if not r.is_ok:
+            total += r.err.len()
+    if total == -999:
+        print("impossible")
+    print("{probe.peak_kb()}")

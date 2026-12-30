@@ -75,6 +75,27 @@ fn received(all: Channel[List[List[Int]]]) -> List[Task[Int]]:
         tasks.push(spawn change(rows))
     return tasks
 
+# the list has two names, and a closure returns it under one of them.
+fn same(rows: List[Int]) -> List[Int]:
+    return rows
+
+fn two_names_for_a_builtin() -> Int:
+    rows := [1]
+    back := fn(all: List[Int]) => all
+    again := same(rows)
+    other := back(rows)
+    tasks := [again].map(start)
+    return other.len() + tasks.len()
+
+fn two_names_for_a_function_value(use: fn(List[Int]) -> Task[Int]) -> Int:
+    rows := [1]
+    back := fn(all: List[Int]) => all
+    again := same(rows)
+    other := back(rows)
+    task := use(again)
+    task.detach()
+    return other.len()
+
 # the same for a closure that gets to a task this way.
 fn run(job: fn() -> Int) -> Task[Int]:
     return spawn job()
@@ -100,4 +121,4 @@ fn main():
     for tasks in all:
         for task in tasks:
             print("{await task}")
-    print("{with_a_parameter(start)} {under_a_lock()} {by_reduce()} {by_what_reduce_gets_back()} {still_in_the_result()} {not_a_copy()}")
+    print("{with_a_parameter(start)} {under_a_lock()} {by_reduce()} {by_what_reduce_gets_back()} {still_in_the_result()} {not_a_copy()} {two_names_for_a_builtin()} {two_names_for_a_function_value(start)}")

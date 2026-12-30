@@ -140,41 +140,12 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
     pub(super) fn lower_field(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let obj = get_reg(&self.regs, parts[2])?;
-        let offset = if parts.len() >= 6 {
-            let Ok(off) = parts[3].parse::<i32>() else {
-                return Err(CompileError::ModuleError(format!(
-                    "ir consumer: malformed field instruction in {}: {}",
-                    self.func_name, line
-                )));
-            };
-            if off < 0 {
-                return Err(CompileError::ModuleError(format!(
-                    "ir consumer: negative field offset in {}: {}",
-                    self.func_name, line
-                )));
-            }
-            off
-        } else if parts.len() == 4 {
-            let field_name = parts[3];
-            if let Ok(idx) = field_name.parse::<i32>() {
-                idx.checked_mul(8).filter(|&o| o >= 0).ok_or_else(|| {
-                    CompileError::ModuleError(format!(
-                        "ir consumer: field index overflow in {}: {}",
-                        self.func_name, line
-                    ))
-                })?
-            } else {
-                return Err(CompileError::ModuleError(format!(
-                    "ir consumer: field instruction requires an explicit offset in {}: {}",
-                    self.func_name, line
-                )));
-            }
-        } else {
-            return Err(CompileError::ModuleError(format!(
-                "ir consumer: malformed field instruction in {}: {}",
+        let offset = parts[3].parse::<i32>().ok().filter(|&o| o >= 0).ok_or_else(|| {
+            CompileError::ModuleError(format!(
+                "ir consumer: field instruction without an offset in {}: {}",
                 self.func_name, line
-            )));
-        };
+            ))
+        })?;
         emit_struct_access_checks(
             self.codegen,
             &mut self.builder,

@@ -1,0 +1,169 @@
+# checker_unlocks.pith — an `unlock()` by hand needs a `lock()` of its own
+#
+# `unlock()` releases a mutex whoever holds it. in a function that a `locked` block calls, it opens
+# what the lock guards to other tasks, and the block doesn't see it. so a function or a closure may
+# only unlock what it has locked itself, on every way that leads to the `unlock()`. a mutex that it
+# can't name counts as one that it hasn't locked.
+
+from ast import Node, get_node, node_kind
+from checker_diagnostics import report_error_with_fix_at
+from checker_guards import locked_body_reassigns, locked_path_contains_index, locked_path_key, locked_path_text, note_locked_path_fields
+from checker_tables import called_declaration, c_get_expr_type, definition_of_contains, definition_of_get
+from types import get_type_name
+
+# the nodes whose children run one after the other. a child of any other node may not run at all.
+RUNS_IN_ORDER := ",block,body,then,else,elif,arm,select_recv_arm,select_send_arm,select_timeout_arm,select_default_arm,expr_stmt,"
+# the nodes of which one branch runs, or none -> the first child that is a branch
+FIRST_BRANCH := {"if_stmt": 1, "if_let": 2, "match_expr": 1, "select_expr": 0}
+
+# the mutexes that a body holds at one point through a `lock()` of its own: the path of each, by its
+# locked_path_key
+struct Held:
+    paths: Map[String, Int]
+    # nothing leads here, as after a `return`
+    is_end: Bool = false
+
+struct Walk:
+    # what is held where the loop around a node ends early, and where it starts over
+    mut breaks: Held
+    mut repeats: Held
+    mut reports: Bool
+    # the locked_path_key of each `locked` block around a node
+    blocks: List[String] = []
+
+## report each `unlock()` under `body` that has no `lock()` of its own before it (E272).
+pub fn check_unlocks(body: Int):
+    held_after(body, Held({}), Walk(never(), never(), true))
+
+fn never() -> Held:
+    return Held({}, true)
+
+# what is held for sure where two ways meet
+fn meet(a: Held, b: Held) -> Held:
+    if a.is_end:
+        return b
+    if b.is_end:
+        return a
+    mut paths: Map[String, Int] := {}
+    for key, path in a.paths:
+        if b.paths.contains_key(key):
+            paths.insert(key, path)
+    return Held(paths)
+
+fn held_after(idx: Int, before: Held, walk: Walk) -> Held:
+    node := get_node(idx)
+    if before.is_end or node.children.is_empty() and not ",break,continue,return,".contains(",{node.kind},"):
+        return before
+    if node.kind == "lambda":
+        # it runs at another time
+        held_after(node.children[node.children.len() - 1], Held({}), Walk(never(), never(), walk.reports))
+        return before
+    if node.kind == "locked_stmt":
+        # the calls between the mutex and the block aren't in the source
+        walk.blocks.push(locked_path_key(node.children[0]))
+        held := held_after(node.children[3], before, walk)
+        walk.blocks.pop()
+        return held
+    if node.kind == "while_stmt" or node.kind == "while_let" or node.kind == "for_stmt":
+        return held_after_loop(node, before, walk)
+    if FIRST_BRANCH.contains_key(node.kind):
+        return held_after_choice(node, before, walk)
+    if node.kind == "defer" or node.kind == "errdefer":
+        # what it unlocks at the end is no longer for another `unlock()`
+        return meet(before, held_after(node.children[0], before, walk))
+    mut held := before
+    for child in node.children:
+        after := held_after(child, held, walk)
+        held = if RUNS_IN_ORDER.contains(",{node.kind},"): after else: meet(held, after)
+    if node.kind == "return" or node.kind == "fail":
+        return never()
+    if node.kind == "break":
+        walk.breaks = meet(walk.breaks, held)
+        return never()
+    if node.kind == "continue":
+        walk.repeats = meet(walk.repeats, held)
+        return never()
+    if node.kind == "method_call" and (node.value == "lock" or node.value == "unlock") and called_declaration(idx) < 0 and get_type_name(c_get_expr_type(node.children[0])) == "Mutex":
+        return held_after_mutex_call(node, held, walk)
+    if node.kind == "assignment" or node.kind == "method_call":
+        return without_changed(idx, held)
+    return held
+
+fn held_after_mutex_call(node: Node, held: Held, walk: Walk) -> Held:
+    path := node.children[0]
+    # an element can be another mutex by the time of the `unlock()`
+    key := if locked_path_contains_index(path): "" else: locked_path_key(path)
+    paths := held.paths.copy()
+    if node.value == "lock":
+        if key != "":
+            paths.insert(key, path)
+        return Held(paths)
+    if key != "" and paths.contains_key(key):
+        paths.remove(key)
+        note_locked_path_fields(path, locked_path_text(path), true)
+    elif walk.reports:
+        report_unlock(path, walk.blocks.contains(locked_path_key(path)))
+    return Held(paths)
+
+fn report_unlock(path: Int, is_in_block: Bool):
+    name := locked_path_text(path)
+    if name != "" and is_in_block:
+        report_error_with_fix_at(path, "E272", "this unlocks '{name}' inside its `locked` block, which releases it at the end", "remove the `unlock()`, or end the block here")
+        return
+    if locked_path_contains_index(path):
+        report_error_with_fix_at(path, "E272", "'{name}' can be another mutex here than the one that was locked, so this can release a lock that a caller or another task holds", "use `locked {name}:` with a block, or `m := {name}` and then `m.lock()` and `m.unlock()`")
+        return
+    is_each := definition_of_contains(path) and node_kind(definition_of_get(path)) == "loop_var"
+    what := if name == "": "a mutex" else: "'{name}'"
+    block := if name == "": "bind the mutex to a name and use a `locked` block" else: "use `locked {name}:` with a block"
+    every := if is_each: ". to hold every mutex of a list, use `locked all[i]:` in a function that calls itself for `i + 1` in the block" else: ""
+    report_error_with_fix_at(path, "E272", "this unlocks {what}, but not every way here has its own `lock()` in the same function, so it can release a lock that a caller or another task holds", block + every)
+
+# what is still held under the same path when the node at `idx` can give a part of a path a new value
+fn without_changed(idx: Int, held: Held) -> Held:
+    mut paths: Map[String, Int] := {}
+    for key, path in held.paths:
+        if locked_body_reassigns(idx, path) == "":
+            paths.insert(key, path)
+    return Held(paths)
+
+fn held_after_choice(node: Node, before: Held, walk: Walk) -> Held:
+    first := FIRST_BRANCH[node.kind]
+    mut entry := before
+    mut out := never()
+    for child, i in node.children:
+        if i < first:
+            entry = held_after(child, entry, walk)
+        else:
+            out = meet(out, held_after(child, entry, walk))
+    has_else := match node.kind:
+        "if_stmt" => node_kind(node.children[node.children.len() - 1]) == "else"
+        "if_let" => node.children.len() > 3
+        _ => true
+    return if has_else: out else: meet(out, entry)
+
+# a pass can start with what is held before the loop and with what the pass before it has left
+fn held_after_loop(node: Node, before: Held, walk: Walk) -> Held:
+    outer := Walk(walk.breaks, walk.repeats, walk.reports)
+    walk.reports = false
+    mut entry := before
+    mut size := -1
+    while entry.paths.len() != size:
+        size = entry.paths.len()
+        entry = meet(entry, held_after_pass(node, entry, walk))
+    walk.reports = outer.reports
+    held_after_pass(node, entry, walk)
+    first := get_node(node.children[0])
+    is_endless := node.kind == "while_stmt" and first.kind == "bool_lit" and first.value == "true"
+    out := if is_endless: walk.breaks else: meet(entry, walk.breaks)
+    walk.breaks = outer.breaks
+    walk.repeats = outer.repeats
+    return out
+
+fn held_after_pass(node: Node, entry: Held, walk: Walk) -> Held:
+    walk.breaks = never()
+    walk.repeats = never()
+    mut held := entry
+    for child in node.children:
+        held = held_after(child, held, walk)
+    return meet(held, walk.repeats)

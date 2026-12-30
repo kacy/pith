@@ -418,7 +418,8 @@ checker-verified inductive all-shard recursion
 which proves all `N` shards are held in the `else` branch.
 
 `rooms_mu.lock()` and `rooms_mu.unlock()` are still there for a lock that
-has to be released partway through or held across a call boundary. `locked`
+has to be released partway through. An `unlock()` needs a `lock()` before it in
+the same function (E272), so a function can't release its caller's lock. `locked`
 is a keyword only at the head of a block, so a variable named `locked` still
 works.
 

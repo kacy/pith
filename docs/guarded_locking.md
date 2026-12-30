@@ -314,9 +314,10 @@ locals either. Use a struct.
 ### Locking by hand
 
 `scores_mu.lock()` and `scores_mu.unlock()` still work, for a lock you need to let
-go of halfway through. The compiler doesn't follow them, though. Touching guarded
-data between the two is still E271, so wrap the access in `locked`, or move it to a
-`holding` helper.
+go of halfway through. The function that unlocks must have locked it itself, on
+every way that leads to the `unlock()`. Otherwise it could release a lock that its
+caller still counts on, and that's E272. Touching guarded data between the two is
+still E271, so wrap the access in `locked`, or move it to a `holding` helper.
 
 ## What it doesn't catch
 

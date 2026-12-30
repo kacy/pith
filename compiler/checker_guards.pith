@@ -314,8 +314,8 @@ fn locked_path_variables(idx: Int) -> List[String]:
         variables.extend(locked_path_variables(child))
     return variables
 
-## the first part of the mutex path at `path_idx` that the body assigns, unlocks or changes
-## in place, or "". an assignment counts when its target is the path or a prefix of it, or
+## the first part of the mutex path at `path_idx` that the body assigns or changes in place, or
+## "". an assignment counts when its target is the path or a prefix of it, or
 ## one of the variables the path reads. call this once the body is checked: a target is
 ## known by its declaration, so a new local that shares its name is another variable. a
 ## closure body runs later, so it is not searched.
@@ -348,7 +348,7 @@ fn reassigned_part(idx: Int, path: String, variables: List[String]) -> String:
         is_variable := variables.contains(target)
         is_change := match node.kind:
             "assignment" => is_variable or target == path or path.starts_with(target + ".") or path.starts_with(target + "[")
-            _ => (node.value == "unlock" and (is_variable or target == path)) or (COLLECTION_MUTATORS.contains("," + node.value + ",") and path.starts_with(target + "["))
+            _ => COLLECTION_MUTATORS.contains("," + node.value + ",") and path.starts_with(target + "[")
         if target != "" and is_change:
             return locked_path_text(node.children[0])
     # the calls that a nested block makes on its own mutex are not in the source
@@ -457,6 +457,8 @@ struct LockedPathFieldSite:
     field: String
     path: String
     file: String
+    # an `unlock()` by hand reads the path again
+    is_read_again: Bool
 
 ## return true when a dotted `locked` mutex path indexes through a mutable
 ## container prefix (e.g. `locked boxes[0].mu:`), where a callee could swap the
@@ -467,7 +469,8 @@ pub fn locked_path_has_indexed_prefix(idx: Int) -> Bool:
         return locked_path_contains_index(node.children[0])
     return false
 
-fn locked_path_contains_index(idx: Int) -> Bool:
+## whether a mutex path has an index in it, at any place.
+pub fn locked_path_contains_index(idx: Int) -> Bool:
     node := get_node(idx)
     if node.kind == "index":
         return true
@@ -476,8 +479,9 @@ fn locked_path_contains_index(idx: Int) -> Bool:
     return false
 
 ## record every struct field traversed by a `locked <path>:` mutex expression so
-## `shared_field_errors` can reject paths whose fields are reassigned elsewhere.
-pub fn note_locked_path_fields(mutex_idx: Int, path: String):
+## `shared_field_errors` can reject paths whose fields are reassigned elsewhere. an `unlock()` by
+## hand reads the whole path again (`is_read_again`), so the field with the mutex counts as well.
+pub fn note_locked_path_fields(mutex_idx: Int, path: String, is_read_again: Bool = false):
     if not checker_is_reporting():
         return
     # Walk strictly the prefix before the final `.mu` mutex field: swapping a
@@ -488,7 +492,7 @@ pub fn note_locked_path_fields(mutex_idx: Int, path: String):
     outer := get_node(mutex_idx)
     if outer.kind != "field_access" or outer.children.len() < 1:
         return
-    mut cur := outer.children[0]
+    mut cur := if is_read_again: mutex_idx else: outer.children[0]
     while cur >= 0:
         node := get_node(cur)
         if node.kind == "field_access" and node.children.len() >= 1:
@@ -498,7 +502,7 @@ pub fn note_locked_path_fields(mutex_idx: Int, path: String):
                 key := "{mutex_idx}:{tid}:{node.value}"
                 if not locked_path_field_site_seen.contains_key(key):
                     locked_path_field_site_seen.insert(key, true)
-                    locked_path_field_sites.push(LockedPathFieldSite(at: mutex_idx, tid: tid, field: node.value, path: path, file: checker_current_file_path()))
+                    locked_path_field_sites.push(LockedPathFieldSite(at: mutex_idx, tid: tid, field: node.value, path: path, file: checker_current_file_path(), is_read_again: is_read_again))
             cur = base
         elif node.kind == "index" and node.children.len() >= 1:
             cur = node.children[0]
@@ -688,6 +692,9 @@ pub fn shared_field_errors() -> List[Diagnostic]:
         if struct_field_writes.contains_key(wkey):
             written_at := struct_field_writes[wkey]
             node := get_node(lsite.at)
+            if lsite.is_read_again:
+                out.push(Diagnostic("error", "E272", "'{lsite.path}' can be another mutex here than the one that was locked, since '{lsite.field}' is reassigned at {written_at}", lsite.file, node.line, node.col, "give the mutex a name first, as in `m := {lsite.path}`, and use that for `lock()` and `unlock()`"))
+                continue
             out.push(Diagnostic("error", "E272", "locked path '" + lsite.path + "' traverses field '" + lsite.field + "', which is reassigned at " + written_at + ", so a call inside the block could swap the mutex path", lsite.file, node.line, node.col, "bind the target to a local first (e.g. `b := h." + lsite.field + "`, then `locked b.mu:`), or stop reassigning '" + lsite.field + "'"))
     return out
 

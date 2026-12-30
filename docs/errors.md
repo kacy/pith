@@ -1389,12 +1389,22 @@ named `next` or `show` cannot declare `holding` either, since a `for` loop calls
 `next()` and an interpolated string calls `show()` without checking the lock;
 take the lock inside the method instead.
 
+An `unlock()` by hand is `E272` unless the same function or closure has called
+`lock()` on that mutex before, on every way that leads there. It could release a
+lock that a `locked` block in a caller relies on. Each `lock()` allows one
+`unlock()`, and a `defer m.unlock()` is that one. The mutex has to be a name or a
+field that is never reassigned, since `locks[0]` can be another mutex by then. To
+hold every mutex of a list, use `locked locks[i]:` in a function that calls
+itself for `i + 1` in the block.
+
 ```
 error[E272]: locked needs a Mutex, got Int
 error[E272]: a locked block needs a variable, a field or an indexed element that holds a Mutex
   fix: bind the mutex to a name first: `m := pick_lock()`, then `locked m:`
 error[E272]: the body of this locked block changes 'i', so the unlock at its exit could reach a different mutex
   fix: change 'i' outside the locked block
+error[E272]: this unlocks 'mu', but not every way here has its own `lock()` in the same function, so it can release a lock that a caller or another task holds
+  fix: use `locked mu:` with a block
 ```
 
 ### E273: locking a mutex the block already holds

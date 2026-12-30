@@ -18,10 +18,9 @@
 # $change x       the lines that change or read x, which is what is inside all wrappers
 # $k              a function that takes the value, and changes it or reads it
 #
-# flags: guards   has a guard            holds    has the lock for the rest of the function
-#        freezes  has a frozen field     late     can use the value after the lock is gone
-#        named    $e gets a name first   copies   a cell that has `copy()`
-#        open     the checker is known to be wrong about it: only with --open
+# flags: named   $e gets a name first   holds   has the lock for the rest of the function
+#        copies  a cell that has `copy()`
+#        open    the checker is known to be wrong about it: only with --open
 
 # ---------------------------------------------------------------- what is shared
 # `do` changes $x once, and `gives` reads it as a number.
@@ -185,7 +184,7 @@ do:
     if let Either$M.Full(v$N) = $e:
 gives: v$N
 
-[wrap closure named late]
+[wrap closure named]
 type: fn() -> $T
 gives: (fn() => $e)
 
@@ -211,7 +210,7 @@ gives: held$N($e)
 [open interface]
 gives: $e.get_v()
 
-[wrap frozen freezes]
+[wrap frozen]
 type: Z$N
 declare:
     struct Z$N:
@@ -221,7 +220,7 @@ gives: Z$N($e)
 [open frozen]
 gives: $e.v
 
-[wrap guarded guards]
+[wrap guarded]
 type: G$N
 declare:
     struct G$N:
@@ -267,7 +266,7 @@ gives: D$N($e)
 gives: $e.v
 
 # its `drop` changes or reads the value
-[wrap owner late]
+[wrap owner]
 type: O$N
 declare:
     struct O$N:
@@ -310,7 +309,7 @@ do:
     k$N.take($e.v)
 gives: k$N.v
 
-[open owner open]
+[open owner]
 declare:
     fn opened$N(x: O$M) -> $T:
         return x.v
@@ -336,7 +335,59 @@ do:
         for v$N in [same$N($e)]:
 gives: v$N
 
-[take closure open]
+[take closure_from_a_function]
+declare:
+    fn make$N(x: $T) -> fn() -> Int:
+        return fn() => $k(x)
+    fn take$N() -> fn() -> Int:
+        locked base_mu:
+            return make$N($e)
+do:
+    f$N := take$N()
+    f$N()
+
+[take closure_from_two_functions]
+declare:
+    fn make$N(x: $T) -> fn() -> Int:
+        kept := x
+        f := fn() => $k(kept)
+        return f
+    fn wrap$N(f: fn() -> Int) -> fn() -> Int:
+        return fn() => f()
+do:
+    mut f$N := fn() => 0
+    locked base_mu:
+        f$N = wrap$N(make$N($e))
+    f$N()
+
+[take closure_in_a_field]
+declare:
+    struct Hook$N:
+        pub mut run: fn() -> Int
+    struct Bag$N:
+        pub hook: Hook$N
+    fn first$N(bag: Bag$N) -> Hook$N:
+        return bag.hook
+    fn put$N(bag: Bag$N, x: $T):
+        hook := first$N(bag)
+        hook.run = fn() => $k(x)
+do:
+    bag$N := Bag$N(Hook$N(fn() => 0))
+    locked base_mu:
+        put$N(bag$N, $e)
+    (bag$N.hook.run)()
+
+[take closure_in_a_list]
+declare:
+    fn make$N(x: $T) -> fn() -> Int:
+        return fn() => $k(x)
+do:
+    mut all$N: List[fn() -> Int] := []
+    locked base_mu:
+        all$N.push(make$N($e))
+    (all$N[0])()
+
+[take closure]
 declare:
     fn same$N(x: $T) -> $T:
         return x
@@ -455,7 +506,7 @@ do:
     f$N := fn(x: $T) => x
 gives: f$N($e)
 
-[step captured named late]
+[step captured named]
 do:
     f$N := fn() => $e
 gives: f$N()
@@ -483,7 +534,7 @@ do:
     v$N := await spawn same$N($e)
 gives: v$N
 
-[step captured_in_a_loop late open]
+[step captured_in_a_loop]
 do:
     mut f$N := fn() => $f
     for v$N in [$e]:
@@ -509,6 +560,35 @@ gives: await t$N
 do:
     f$N := fn() => $k($e)
     t$N := spawn f$N()
+gives: await t$N
+
+# the argument is worked out on the new task
+
+[start argument]
+declare:
+    fn own$N(n: Int) -> Int:
+        return n
+do:
+    t$N := spawn own$N($k($e))
+gives: await t$N
+
+[start closure_in_an_argument]
+declare:
+    fn own$N(n: Int) -> Int:
+        return n
+do:
+    f$N := fn() => $k($e)
+    t$N := spawn own$N(f$N())
+gives: await t$N
+
+[start closure_passed_in_an_argument]
+declare:
+    fn own$N(n: Int) -> Int:
+        return n
+    fn call$N(f: fn() -> Int) -> Int:
+        return f()
+do:
+    t$N := spawn own$N(call$N(fn() => $k($e)))
 gives: await t$N
 
 [start method]
@@ -589,7 +669,7 @@ do:
     c$N.close()
 gives: n$N + await t$N
 
-[start guard guards]
+[start guard]
 declare:
     guard mu$N:
         mut held$N: $T := $f
@@ -602,14 +682,14 @@ do:
     t$N := spawn under$N()
 gives: await t$N
 
-[start in_a_loop open]
+[start in_a_loop]
 do:
     mut t$N: List[Task[Int]] := []
     for v$N in [$e]:
         t$N.push(spawn $k(v$N))
 gives: await t$N[0]
 
-[start two_in_a_list open]
+[start two_in_a_list]
 declare:
     fn twice$N(x: $T) -> List[$T]:
         return [x, x]
@@ -619,13 +699,13 @@ do:
         t$N.push(spawn $k(v$N))
 gives: await t$N[0]
 
-[start list_of_closures open]
+[start list_of_closures]
 do:
     f$N := [fn() => $k($e)]
     t$N := spawn f$N[0]()
 gives: await t$N
 
-[start two_shards guards holds open]
+[start two_shards holds]
 declare:
     guard shard$N[2]:
         mut rows$N: List[$T] := [$f, $f]
@@ -692,7 +772,7 @@ declare:
 do:
     call$N($e, act$N)
 
-[act closure late]
+[act closure]
 declare:
     fn act$N(x: $T) -> Int:
         $change x
@@ -723,7 +803,7 @@ do:
     a$N := Act$N($e)
     a$N.run()
 
-[act drop late]
+[act drop]
 declare:
     struct Act$N:
         pub mut v: $T

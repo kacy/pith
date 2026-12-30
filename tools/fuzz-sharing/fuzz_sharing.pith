@@ -188,13 +188,17 @@ fn save(program: Program) -> String!:
     fs.write(path, program.source)!
     return path
 
-## whether the sanitizer sees a race that is there.
+## whether the sanitizer sees a race that is there. it misses one when both tasks happen to run on
+## the same thread, so it gets a few tries.
 fn sees_a_race(work: String) -> Bool!:
     binary := "{work}/control.bin"
     built := build(CONTROL, binary)!
     if built.status != 0:
         fail "the control does not build:\n{built.stdout}{built.stderr}"
-    return run(binary, SANITIZED)!.starts_with("data race")
+    for i in 0..5:
+        if run(binary, SANITIZED)!.starts_with("data race"):
+            return true
+    return false
 
 fn main() -> Int!:
     first := option("--seed", 1)

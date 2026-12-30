@@ -66,8 +66,6 @@ struct Writer:
     cell: Shape
     pub mut declarations: List[String] = []
     pub mut numbers: Int = 0
-    ## the flags of the shapes that are used so far.
-    pub mut used: Set[String] = {}
 
 ## read the shapes from the text of shapes.txt.
 pub fn read_shapes(text: String) -> List[Shape]!:
@@ -107,28 +105,16 @@ impl Writer:
         self.numbers += 1
         return self.numbers.to_string()
 
-    fn note(shape: Shape):
-        for flag in shape.flags:
-            self.used.add(flag)
-
     ## whether a program may use a shape next to those that it has. without
-    ## `open` it doesn't get what the checker is known to be wrong about: a
-    ## frozen field that has the value of a guard, and a `drop` or a closure
-    ## that uses the value after the lock is gone.
+    ## `open` it doesn't get what the checker is known to be wrong about.
     fn allows(shape: Shape, body: Body) -> Bool:
         if shape.kind == "open" and shape.has("holds") and (body.holds or not body.may_hold):
             return false
-        if self.options.open:
-            return true
-        if shape.has("open") or (shape.has("late") and body.holds):
-            return false
-        return not (shape.has("freezes") and self.used.contains("guards")) and not (shape.has("guards") and self.used.contains("freezes"))
+        return self.options.open or not shape.has("open")
 
     fn pick(kind: String, name: String, body: Body) -> Shape:
         fits := self.shapes.filter(fn(shape: Shape) => shape.kind == kind and (name == "" or shape.name == name) and self.allows(shape, body))
-        shape := fits[rand.int(0, fits.len() - 1)]
-        self.note(shape)
-        return shape
+        return fits[rand.int(0, fits.len() - 1)]
 
     fn type_of(layers: List[Layer]) -> String:
         return if layers.is_empty(): self.cell.text("type", "") else: layers[layers.len() - 1].outer
@@ -278,8 +264,7 @@ fn gen_start(writer: Writer, body: Body) -> Start:
     type_name := writer.type_of(made.layers)
     global := Value("BASE", made.layers)
     form := rand.int(0, 99)
-    if form < 35 and not writer.used.contains("freezes"):
-        writer.used.add("guards")
+    if form < 35:
         writer.declarations.push("guard base_mu:\n    mut BASE: {type_name} := {made.text}")
         return Start(value: global, is_global: true, is_guarded: true)
     if form < 60:

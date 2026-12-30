@@ -312,6 +312,9 @@ Request handlers are where you'll meet this. `std.web`, `std.net.http`,
 so a handler can't capture a list your program keeps changing. Put the list in a
 `guard` block, or a `frozen` field if it never changes.
 
+The arguments of a `spawn` are worked out on the new task, so `spawn show(f())` calls `f`
+there. If `f` captures a list, call it on the line before and hand over the result.
+
 A closure that stays put, like one you pass to `map`, can capture anything.
 
 ### Globals

@@ -1,0 +1,66 @@
+# a task reads the list in an argument of its `spawn`. this scope doesn't change the list, but it gives
+# the list to somebody who can, while the task may still read (E248).
+guard mu:
+    mut kept: List[Int] := []
+
+struct Batch:
+    rows: List[Int]
+
+struct Page:
+    pub frozen rows: List[Int]
+
+fn show(n: Int) -> Int:
+    return n
+
+fn first(rows: List[Int]) -> Int:
+    return rows[0]
+
+fn returned() -> (List[Int], Task[Int]):
+    rows := [1, 2, 3]
+    task := spawn show(first(rows))
+    return (rows, task)
+
+fn sent(out: Channel[List[Int]]) -> Task[Int]:
+    rows := [1, 2, 3]
+    task := spawn show(first(rows))
+    out.send(rows)
+    return task
+
+fn sent_in_a_struct(out: Channel[Batch]) -> Task[Int]:
+    rows := [1, 2, 3]
+    task := spawn show(first(rows))
+    out.send(Batch(rows))
+    return task
+
+fn put_under_a_lock() -> Task[Int]:
+    rows := [1, 2, 3]
+    task := spawn show(first(rows))
+    locked mu:
+        kept = rows
+    return task
+
+fn send(rows: List[Int], out: Channel[List[Int]]):
+    out.send(rows)
+
+fn sent_by_a_function(out: Channel[List[Int]]) -> Task[Int]:
+    rows := [1, 2, 3]
+    task := spawn show(first(rows))
+    send(rows, out)
+    return task
+
+# in a frozen field the list is only read, and a copy is a list of its own.
+fn only_read(out: Channel[List[Int]]) -> (Page, Task[Int]):
+    rows := [1, 2, 3]
+    task := spawn show(first(rows))
+    out.send(rows.copy())
+    return (Page(rows), task)
+
+fn main():
+    out := Channel[List[Int]](3)
+    batches := Channel[Batch](1)
+    (rows, task) := returned()
+    rows[0] = 5
+    (page, last) := only_read(out)
+    tasks := [task, sent(out), sent_in_a_struct(batches), put_under_a_lock(), sent_by_a_function(out), last]
+    for t in tasks:
+        print("{await t} {page.rows.len()}")

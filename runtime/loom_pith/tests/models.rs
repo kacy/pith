@@ -241,7 +241,7 @@ fn channel() {
         },
         Wrong {
             what: "a select that is told, and keeps that to itself",
-            code: "        if state != WAITING and state - TOLD != picked:\n",
+            code: "        if was_told and state - TOLD != picked:\n",
             instead: "        if false:\n",
             found_by: "a select that is told, and takes another arm",
         },
@@ -265,6 +265,19 @@ fn channel() {
         },
     ];
     check("channel", "runtime/channel.pith", &wrong_versions);
+}
+
+/// This takes about six minutes: `cargo test ... -- --ignored`.
+#[test]
+#[ignore]
+fn channel_with_four_tasks() {
+    let wrong_versions = [Wrong {
+        what: "a sender that was told of a slot, doesn't use it and keeps that to itself",
+        code: "    if (was_told or not is_over) and has_waiters(channel):\n",
+        instead: "    if not is_over and has_waiters(channel):\n",
+        found_by: "three sends and two receivers",
+    }];
+    check("channel_four", "runtime/channel.pith", &wrong_versions);
 }
 
 /// The model is about `pith_atomic_compare_set` alone, so any module will do.

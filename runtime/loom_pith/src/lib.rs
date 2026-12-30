@@ -128,10 +128,22 @@ fn call(closure: i64) -> i64 {
 }
 
 /// Run three functions side by side in every order, and `is_right` after each. Returns how
-/// many orders there are. An error ends the program, because a panic can't pass through Pith
-/// code.
+/// many orders there are.
 #[no_mangle]
 pub extern "C" fn pith_loom_check(first: i64, second: i64, third: i64, is_right: i64) -> i64 {
+    check([first, second], third, is_right, 3)
+}
+
+/// The same for four functions. That is too much for loom unless a thread can lose its turn
+/// only once before it has to wait.
+#[no_mangle]
+pub extern "C" fn pith_loom_check_four(first: i64, second: i64, third: i64, fourth: i64, is_right: i64) -> i64 {
+    check([first, second, third], fourth, is_right, 1)
+}
+
+/// `last` runs on the thread that starts the others. An error ends the program, because a
+/// panic can't pass through Pith code.
+fn check<const OTHERS: usize>(others: [i64; OTHERS], last: i64, is_right: i64, preemptions: usize) -> i64 {
     std::panic::set_hook(Box::new(|error| {
         // loom's own use of a panic, to end a thread that is left over, has no text
         if error.payload_as_str().is_some() {
@@ -142,11 +154,11 @@ pub extern "C" fn pith_loom_check(first: i64, second: i64, third: i64, is_right:
     let orders = Arc::new(std::sync::atomic::AtomicI64::new(0));
     let count = Arc::clone(&orders);
     let mut builder = loom::model::Builder::new();
-    builder.preemption_bound = builder.preemption_bound.or(Some(3));
+    builder.preemption_bound = builder.preemption_bound.or(Some(preemptions));
     builder.check(move || {
         sync::begin_order();
-        let others = [first, second].map(|body| loom::thread::spawn(move || call(body)));
-        call(third);
+        let others = others.map(|body| loom::thread::spawn(move || call(body)));
+        call(last);
         for other in others {
             other.join().expect("a panic can't get here");
         }

@@ -23,12 +23,30 @@
 # first. it tells a receiver, which finds that the first value isn't there yet, and waits again.
 # so the one who takes the first value has to tell the next receiver of the second.
 #
+# a wake is told to one waiter only, who then owes it to the others: whoever is told of a value
+# or a free slot either changes the buffer, and calls `tell_next` as after any change, or calls
+# `tell_next` without one. these are the ways to go on after a wake:
+#
+#   uses it           a send or a receive with the buffer, which tells the next
+#   hands its value   `put` leaves the slot free, so it tells the next if its caller was told.
+#   to a receiver     nobody else has to: their send is over, and they owe nothing
+#   takes a value     only happens when the buffer is empty. so the value it was told of is gone,
+#   from a sender     and who took that told the next
+#   finds nothing     somebody else was faster, and tells the next. a call goes back on the list,
+#                     and looks at the buffer there
+#   another arm, or   `wait_for_arm` tells the next, as nobody took what it was told of
+#   its time is up
+#   the channel is    `close` has told all of them, and nobody goes on a list after that
+#   closed
+#
 # while the buffer is empty, a value goes past it: whoever comes second finds the first on the
 # list, and hands the value over under the lock. on a channel without a buffer that is the only
 # way. it has one slot, whose turn never comes.
 #
 # `make loom-check` runs these functions side by side in every order that the memory model
-# allows (`runtime/loom_pith/models/channel.pith`). change the model with the code.
+# allows (`runtime/loom_pith/models/channel.pith`). that takes minutes for four tasks, so
+# `runtime/loom_pith/tests/channel_steps.rs` has the same steps as a machine, for up to six
+# tasks. change both with the code.
 
 extern "c":
     fn calloc(count: Int, size: Int) -> Pointer
@@ -259,13 +277,14 @@ unsafe fn hand_over(channel: Pointer, value: Int) -> Bool:
         return false
     return true
 
-# send a value if that needs no wait
-unsafe fn put(channel: Pointer, value: Int) -> Bool:
-    if pith_atomic_load_relaxed(channel.offset(RECEIVERS)) != 0 and hand_over(channel, value):
-        return true
-    if not enqueue(channel, value):
+# send a value if that needs no wait. `was_told` is whether the caller may have been told of a
+# free slot
+unsafe fn put(channel: Pointer, value: Int, was_told: Bool) -> Bool:
+    is_over := pith_atomic_load_relaxed(channel.offset(RECEIVERS)) != 0 and hand_over(channel, value)
+    if not is_over and not enqueue(channel, value):
         return false
-    if has_waiters(channel):
+    # the slot is still free after a value that went past the buffer
+    if (was_told or not is_over) and has_waiters(channel):
         tell_next(channel)
     return true
 
@@ -350,7 +369,7 @@ unsafe fn wait_to_send(channel: Pointer, value: Int) -> Bool:
     mut is_sent := false
     while not is_sent and not is_shut(channel):
         must_wait := not is_soon(channel, SENDERS, owner)
-        is_sent = must_wait and wait(channel, SENDERS, value, owner) or put(channel, value)
+        is_sent = must_wait and wait(channel, SENDERS, value, owner) or put(channel, value, true)
     pith_channel_let_go(channel)
     return is_sent
 
@@ -381,11 +400,11 @@ pub fn channel_send(handle: Int, value: Int) -> Bool:
         return false
     unsafe:
         channel := Pointer(handle)
-        return put(channel, value) or wait_to_send(channel, value)
+        return put(channel, value, false) or wait_to_send(channel, value)
 
 ## `Channel.try_send`: the same if that needs no wait, and false otherwise.
 pub fn channel_try_send(handle: Int, value: Int) -> Bool:
-    return unsafe is_channel(handle) and put(Pointer(handle), value)
+    return unsafe is_channel(handle) and put(Pointer(handle), value, false)
 
 ## `Channel.recv` for a caller that takes the optional apart: fails when the channel is closed
 ## and empty.
@@ -491,13 +510,13 @@ pub fn select_recv(waiting: Int, number: Int, channel: Int):
 pub fn select_send(waiting: Int, number: Int, channel: Int, value: Int):
     add_arm(waiting, number, SENDERS, channel, value)
 
-# go on with an arm if that needs no wait
-unsafe fn try_arm(owner: Pointer, arm: Pointer) -> Bool:
+# go on with an arm if that needs no wait. `was_told` is as for `put`
+unsafe fn try_arm(owner: Pointer, arm: Pointer, was_told: Bool) -> Bool:
     channel := Pointer(arm.load[Int](ON))
     # nothing is sent after a close, so look at this first
     is_closed := is_shut(channel)
     if arm.load[Int](SIDE) == SENDERS:
-        return not is_closed and put(channel, arm.load[Int](VALUE))
+        return not is_closed and put(channel, arm.load[Int](VALUE), was_told)
     value := take(channel) catch:
         return is_closed
     arm.store[Int](value, VALUE)
@@ -505,12 +524,12 @@ unsafe fn try_arm(owner: Pointer, arm: Pointer) -> Bool:
     return true
 
 # the address of the arm that went on, or 0
-unsafe fn try_arms(owner: Pointer) -> Int:
+unsafe fn try_arms(owner: Pointer, was_told: Bool) -> Int:
     count := owner.load[Int](COUNT)
     start := if count > 1: pith_atomic_add(START, 1) else: 0
     for step in 0..count:
         arm := arm_at(owner, start.wrapping_add(step) % count)
-        if try_arm(owner, arm):
+        if try_arm(owner, arm, was_told):
             return arm.address()
     return 0
 
@@ -543,9 +562,10 @@ unsafe fn wait_for_arm(owner: Pointer, until: Int) -> Int:
         if state != WAITING and bit_and(state, TOLD) == 0:
             owner.store[Int](state, GOT)
             return state
-        picked := try_arms(owner)
-        if state != WAITING and state - TOLD != picked:
-            # it was told of something, and went on with another arm. so tell the next
+        was_told := state != WAITING
+        picked := try_arms(owner, was_told)
+        if was_told and state - TOLD != picked:
+            # it went on with another arm than the one it was told of, or with none. so tell the next
             tell_next(Pointer(Pointer(state - TOLD).load[Int](ON)))
         if picked != 0 or pith_time_nanos() >= until:
             return picked
@@ -564,7 +584,7 @@ unsafe fn leave(arm: Pointer):
 pub fn select_wait(waiting: Int, most_ms: Int) -> Int:
     unsafe:
         owner := Pointer(waiting)
-        mut picked := try_arms(owner)
+        mut picked := try_arms(owner, false)
         if picked == 0 and most_ms > 0:
             limit := pith_time_nanos() + min(most_ms, MOST / 2000000) * 1000000
             picked = wait_for_arm(owner, if most_ms == MOST: MOST else: limit)

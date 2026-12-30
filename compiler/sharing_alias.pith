@@ -1574,6 +1574,21 @@ fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots, held: Bool):
     else:
         push_source(r.sources, "x")
 
+# whether the function `callback`, which the builtin `call` calls, returns something that nothing else
+# has a part of. a type that can hide a closure doesn't tell, and neither does a function without a
+# summary.
+fn returns_new_value(af: AliasFlow, call: Int, callback: Int) -> Bool:
+    if hides_parts(af, call):
+        return false
+    if node_kind(callback) == "lambda":
+        r := empty_roots()
+        for result in lambda_results(callback):
+            collect_roots(af, result, r)
+        return r.locals.is_empty() and r.held_locals.is_empty() and r.sources.is_empty() and r.held_sources.is_empty()
+    if let s = summary_of(af, named_function(af, callback)):
+        return s.direct.is_empty() and s.content.is_empty() and s.kept.is_empty()
+    return false
+
 # add a cut in what a callback returns. with `is_given`, the callback got the struct from the
 # builtin that calls it, which takes it from the values that are in `r` by now.
 fn add_callback_cut(af: AliasFlow, r: Roots, tid: Int, locals: List[Int], sources: List[String], is_given: Bool):
@@ -1633,6 +1648,9 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
     is_slit := is_struct_literal(idx)
     first_arg := if node.kind == "struct_init": 0 else: 1
     is_ho_builtin := node.kind == "method_call" and not is_slit and HIGHER_ORDER_METHODS.contains("," + node.value + ",")
+    # a list of new values has nothing of the list that they are made from
+    if is_ho_builtin and node.value == "map" and returns_new_value(af, idx, arg_value(node.children[1])):
+        return
     for child, i in node.children:
         if i == 0 and (node.kind == "call" or (node.kind == "method_call" and is_slit)):
             continue
@@ -2860,10 +2878,35 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
                 for src in all_sources(st, g, value.uses):
                     if is_param_source(src) or is_guard_source(src):
                         push_source(s.made.get_or_insert(value.method, []), src)
+    summarize_shared(af, body, st, s)
     summarize_closures(af, body, st, g, s)
     summarize_cuts(af, body, st, g, s)
     s.sig = summary_sig(s)
     return s
+
+# a value that the function puts into a parameter and also returns is a part of that parameter for the
+# caller. one that it puts into two parameters makes the first one hold the second.
+fn summarize_shared(af: AliasFlow, body: AliasBody, st: AliasSolve, s: AliasSummary):
+    if st.holders.is_empty():
+        return
+    holders := st.holders.map(fn(h: Int) => uf_find(st, h))
+    params := body.initial.keys().filter(fn(d: Int) => is_param_source(body.initial[d]) and holders.contains(uf_find(st, d)))
+    if params.is_empty():
+        return
+    mut in_result: List[Int] := []
+    for ev in body.events:
+        if ev.kind == "return":
+            in_result.extend(reachable_groups(st, alias_roots(af, st, ev.b)))
+    mut earlier: Map[Int, String] := {}
+    for decl in params.sort():
+        source := body.initial[decl]
+        for root in reachable_groups(st, Roots([decl], [], [], [], false)):
+            if in_result.contains(root):
+                push_source(s.direct, source)
+            if let first = earlier.get(root):
+                push_source(s.stores.get_or_insert(first, []), source)
+            else:
+                earlier.insert(root, source)
 
 fn local_name(d: Int) -> String:
     node := get_node(d)
@@ -3519,9 +3562,13 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
         elif ev.kind == "callback":
             for t in event_targets(af, ev):
                 for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
-                    start := get_node(ev.site)
-                    if start.value == "reduce" and key == "p0":
-                        judge_argument(af, body, st, g, arg_value(start.children[1]), t, code, ev.site, false, consumed, report)
+                    call := get_node(ev.site)
+                    if call.value == "filter":
+                        refuse_argument(af, body, ev.a, t, code, "what `filter` returns", report)
+                    elif call.value == "reduce" and key == "p0":
+                        judge_argument(af, body, st, g, arg_value(call.children[1]), t, code, ev.site, false, consumed, report)
+                        if not returns_new_value(af, ev.site, ev.b):
+                            refuse_argument(af, body, ev.b, t, code, "what it returns, which its next call gets", report)
                     else:
                         judge_argument(af, body, st, g, ev.a, t, code, ev.site, true, consumed, report)
     if report:
@@ -3552,10 +3599,15 @@ fn judge_argument(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
         what = "another element, because one buffer can be in it twice"
     if what == "":
         note_consumed(consumed, moved, code)
-    elif report:
-        where := if frozen: "stores it in a frozen field" elif code == "E276": "stores it under a lock" else: "hands it to another task"
-        node := get_node(arg)
-        af.out.push(Diagnostic("error", if frozen: "E248" else: code, "'" + get_node(target).value + "' " + where + ", so it must hold no buffer anything else reaches, and this argument shares one with " + what, af.files[body.module], node.line, node.col, fix_for(what, "pass a value nothing else holds, or a copy")))
+    else:
+        refuse_argument(af, body, arg, target, code, what, report)
+
+fn refuse_argument(af: AliasFlow, body: AliasBody, arg: Int, target: Int, code: String, what: String, report: Bool):
+    if not report:
+        return
+    where := if code == "E248f": "stores it in a frozen field" elif code == "E276": "stores it under a lock" else: "hands it to another task"
+    node := get_node(arg)
+    af.out.push(Diagnostic("error", if code == "E248f": "E248" else: code, "'" + get_node(target).value + "' " + where + ", so it must hold no buffer anything else reaches, and this argument shares one with " + what, af.files[body.module], node.line, node.col, fix_for(what, "pass a value nothing else holds, or a copy")))
 
 fn given_to(code: String) -> String:
     return if code == "E276": "to a lock" else: "to another task"

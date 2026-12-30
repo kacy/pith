@@ -1,9 +1,9 @@
 # parser.pith — recursive descent parser for pith
 #
-# consumes a token list from the lexer and builds an arena-indexed AST.
-# the entry points are parse_with_file() and parse().
+# reads a list of tokens from the lexer and builds the tree in the arena of ast.pith. the entry
+# points are parse_with_file, for a module, and parse_deferred_body.
 
-from lexer import int_literal_magnitude, tok_kind, tok_value, tok_line, tok_col, tok_offset, tok_len, tok_count, tok_ends_block_in_brackets, load_tokens, push_tokens, pop_tokens
+from lexer import int_literal_magnitude
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
 from ast import add_node, add_node_with_type_args, add_leaf, append_node_child, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, node_value, from_import_alias_receiver, rewrite_node, swap_unsafe
 from errors import Diagnostic
@@ -12,7 +12,13 @@ from errors import Diagnostic
 # parser state
 # ---------------------------------------------------------------
 
+# the tokens being read, without the ones that are not part of the program (see program_tokens).
+# the last is always "eof". the expression in the `{}` of a string is read from tokens of its own.
+mut tokens: List[Token] := []
+# the next one to read, or one past the end
 mut current_token_position := 0
+# the dedents that are directly inside a bracket, once dedents_in_brackets has looked for them
+mut known_dedents_in_brackets: Set[Int]? := none
 mut recursion_depth := 0
 max_depth := 256
 # set when the input passes one of the limits below. the parser reports
@@ -72,7 +78,6 @@ struct DeferredBody:
 # whether the functions of the file being read keep their bodies for later
 mut defers_bodies := false
 mut deferred_bodies: Map[Int, DeferredBody] := {}
-mut file_tokens: List[Token] := []
 # the names that the bodies left for later use
 mut deferred_names: Set[String] := {}
 # the functions whose bodies nothing needed
@@ -99,7 +104,6 @@ pub fn drop_deferred_bodies():
     for fn_idx in deferred_bodies.keys():
         unread_bodies.add(fn_idx)
     deferred_bodies = {}
-    file_tokens = []
 
 # parse the body that was left for later. returns its node.
 pub fn parse_deferred_body(fn_idx: Int) -> Int:
@@ -108,11 +112,10 @@ pub fn parse_deferred_body(fn_idx: Int) -> Int:
         exit(1)
     deferred := deferred_bodies[fn_idx]
     deferred_bodies.remove(fn_idx)
-    mut tokens := deferred.tokens.slice(deferred.start, deferred.end)
-    last := tokens[tokens.len() - 1]
-    tokens.push(Token("eof", "", last.line, last.column, last.offset, 0))
-    push_tokens(tokens)
-    current_token_position = 0
+    mut body_tokens := deferred.tokens.slice(deferred.start, deferred.end)
+    last := body_tokens[body_tokens.len() - 1]
+    body_tokens.push(Token("eof", "", last.line, last.column, last.offset, 0))
+    read_from(body_tokens)
     recursion_depth = 0
     nesting_overflow = false
     block_depth = 0
@@ -125,33 +128,30 @@ pub fn parse_deferred_body(fn_idx: Int) -> Int:
     before := swap_unsafe(deferred.is_unsafe)
     block := parse_block()
     swap_unsafe(before)
-    pop_tokens()
     rewrite_node(deferred.body, "", [block])
     return deferred.body
 
 # the token after the block that starts here, or -1 when there is no block. a block with a bracket
 # that nothing closes has no end: the lexer takes the functions after it for a part of it.
 fn end_of_block() -> Int:
-    mut at := current_token_position
     mut depth := 0
     mut brackets := 0
     if _cur_tok_kind() != "newline" or _peek_ahead_kind(1) != "indent":
         return -1
-    while at < tok_count():
-        kind := tok_kind(at)
-        at += 1
+    for at in current_token_position..tokens.len():
+        kind := tokens[at].kind
         if kind == "indent":
             depth += 1
         elif kind == "dedent":
             depth -= 1
             if depth == 0:
-                return if brackets == 0: at else: -1
+                return if brackets == 0: at + 1 else: -1
         else:
-            if kind == "lparen" or kind == "lbracket" or kind == "lbrace":
+            if is_opening_bracket(kind):
                 brackets += 1
-            elif kind == "rparen" or kind == "rbracket" or kind == "rbrace":
+            elif is_closing_bracket(kind):
                 brackets -= 1
-            note_deferred_names(kind, tok_value(at - 1))
+            note_deferred_names(kind, tokens[at].value)
     return -1
 
 # note the names that a token stands for: its own, or that of what the compiler needs for it.
@@ -168,59 +168,35 @@ fn note_deferred_names(kind: String, value: String):
         for tok in lex_interpolation(unescape_interp_expr(value), false):
             note_deferred_names(tok.kind, tok.value)
 
+# the index of the token `offset` places after the next one, or of the "eof" when the tokens end
+# before that.
+fn index_ahead(offset: Int) -> Int:
+    return min(current_token_position + offset, tokens.len() - 1)
+
 fn _cur_tok_kind() -> String:
-    tc := tok_count()
-    if tc == 0 or nesting_overflow:
-        return "eof"
-    mut i := current_token_position
-    while i < tc:
-        k := tok_kind(i)
-        if k != "comment":
-            return k
-        i += 1
-    return tok_kind(tc - 1)
+    return _peek_ahead_kind(0)
 
 fn _cur_tok_value() -> String:
-    tc := tok_count()
-    if tc == 0 or nesting_overflow:
-        return ""
-    mut i := current_token_position
-    while i < tc:
-        k := tok_kind(i)
-        if k != "comment":
-            return tok_value(i)
-        i += 1
-    return tok_value(tc - 1)
+    return _peek_ahead_value(0)
 
 fn _peek_ahead_kind(offset: Int) -> String:
-    tc := tok_count()
-    if tc == 0 or nesting_overflow:
-        return "eof"
-    mut i := current_token_position
-    mut skipped := 0
-    while i < tc:
-        k := tok_kind(i)
-        if k != "comment":
-            if skipped == offset:
-                return k
-            skipped += 1
-        i += 1
-    return tok_kind(tc - 1)
+    return if nesting_overflow: "eof" else: tokens[index_ahead(offset)].kind
 
 fn _peek_ahead_value(offset: Int) -> String:
-    tc := tok_count()
-    if tc == 0 or nesting_overflow:
-        return ""
-    mut i := current_token_position
-    mut skipped := 0
-    while i < tc:
-        k := tok_kind(i)
-        if k != "comment":
-            if skipped == offset:
-                return tok_value(i)
-            skipped += 1
-        i += 1
-    return tok_value(tc - 1)
+    return if nesting_overflow: "" else: tokens[index_ahead(offset)].value
+
+fn is_opening_bracket(kind: String) -> Bool:
+    return kind == "lparen" or kind == "lbracket" or kind == "lbrace"
+
+fn is_closing_bracket(kind: String) -> Bool:
+    return kind == "rparen" or kind == "rbracket" or kind == "rbrace"
+
+# whether a token only says how the source is laid out.
+fn is_layout(kind: String) -> Bool:
+    return kind == "newline" or kind == "indent" or kind == "dedent"
+
+fn position_of_token(index: Int) -> (Int, Int):
+    return (tokens[index].line, tokens[index].column)
 
 # -------------------------------------------------------------
 # position-aware AST helpers (must come after state declarations)
@@ -231,39 +207,15 @@ fn _peek_ahead_value(offset: Int) -> String:
 # the upcoming one often sits on the next line, which would shift every
 # end-of-line construct down a line.
 fn get_current_position() -> (Int, Int):
-    tc := tok_count()
-    if tc == 0:
-        return (0, 0)
     mut back := current_token_position - 1
     while back >= 0:
-        bk := tok_kind(back)
-        if bk != "comment" and bk != "newline" and bk != "indent" and bk != "dedent":
-            return (tok_line(back), tok_col(back))
+        if not is_layout(tokens[back].kind):
+            return position_of_token(back)
         back -= 1
-    mut i := current_token_position
-    while i < tc:
-        k := tok_kind(i)
-        if k != "comment":
-            return (tok_line(i), tok_col(i))
-        i += 1
-    if tc > 0:
-        return (tok_line(tc - 1), tok_col(tc - 1))
-    return (0, 0)
+    return position_of_token(index_ahead(0))
 
 fn get_previous_position() -> (Int, Int):
-    tc := tok_count()
-    if tc == 0:
-        return (0, 0)
-    if current_token_position <= 0:
-        return (tok_line(0), tok_col(0))
-    mut i := current_token_position - 1
-    while i >= 0:
-        if tok_kind(i) != "comment":
-            return (tok_line(i), tok_col(i))
-        if i == 0:
-            break
-        i -= 1
-    return (tok_line(0), tok_col(0))
+    return position_of_token(max(current_token_position - 1, 0))
 
 fn parser_report_error_at(line: Int, col: Int, code: String, message: String, fix: String):
     if nesting_overflow:
@@ -282,10 +234,8 @@ fn parser_report_error_here(code: String, message: String, fix: String):
 # parser_report_error_here points at the last token that made sense. this points
 # at the first that didn't.
 fn parser_report_error_at_next(code: String, message: String, fix: String):
-    mut i := current_token_position
-    while i < tok_count() - 1 and tok_kind(i) == "comment":
-        i += 1
-    parser_report_error_at(tok_line(i), tok_col(i), code, message, fix)
+    at := position_of_token(index_ahead(0))
+    parser_report_error_at(at.0, at.1, code, message, fix)
 
 # an error token's value is either a descriptive message the lexer
 # built (an unterminated string, a bad dedent) or the raw offending
@@ -296,41 +246,69 @@ fn lexer_error_message(value: String) -> String:
         return value
     return "unexpected character in source"
 
-# report every lexer error token in the stream, collapsing a run of
-# adjacent error tokens into one diagnostic — a multi-byte character
-# lexes to one error token per byte, and one message is enough. runs
-# before parsing so recovery can never skip an error silently.
-fn report_lexer_error_tokens():
-    mut i := 0
-    mut prev_was_err := false
-    while i < tok_count():
-        if tok_kind(i) == "err":
-            if not prev_was_err:
-                parser_report_error_at(tok_line(i), tok_col(i), "E243", lexer_error_message(tok_value(i)), "")
-            prev_was_err = true
-        else:
-            prev_was_err = false
-        i += 1
-
-# the stream without its "bad_escape" tokens, each reported as E243 on the
-# way. the lexer adds one after a string whose literal text holds an escape the
-# language does not define; the string itself lexed whole, so the token holds
-# nothing to parse and would only derail the expression around it.
-fn report_bad_escapes(token_list: List[Token]) -> List[Token]:
+# the tokens of `lexed` that the parser reads. comments are not among them, and neither are the
+# "bad_escape" tokens: the lexer adds one after a string with an escape that the language does
+# not define, and the string itself is whole. the errors of the lexer are reported here, ahead
+# of parsing, because the parser skips tokens after an error of its own and could skip one of
+# these. a run of "err" tokens is one error, since a character of several bytes makes one for
+# each byte.
+fn program_tokens(lexed: List[Token]) -> List[Token]:
     mut kept: List[Token] := []
-    for tok in token_list:
+    mut errors: List[Token] := []
+    mut before := ""
+    for tok in lexed:
         if tok.kind == "bad_escape":
             parser_report_error_at(tok.line, tok.column, "E243", tok.value, "")
-        else:
+            continue
+        if tok.kind == "err" and before != "err":
+            errors.push(tok)
+        if tok.kind != "comment":
             kept.push(tok)
+        before = tok.kind
+    for tok in errors:
+        parser_report_error_at(tok.line, tok.column, "E243", lexer_error_message(tok.value), "")
     return kept
 
-# everything the most recent parse complained about, in the order it was
-# found: lexer error tokens first (reported up front as E243), then the
-# syntax errors hit while walking the stream. the list is cleared at the
-# start of every parse, so read it before parsing the next file. each
-# entry carries the file path handed to parse_with_file — parse() leaves
-# that empty.
+# go to the start of other tokens.
+fn read_from(others: List[Token]):
+    tokens = others
+    current_token_position = 0
+    known_dedents_in_brackets = none
+
+# the index of each dedent that ends a block directly between brackets, as the body of the `fn`
+# does in `f(fn(x: Int):`. few files ask for it, so it is made at the first call.
+fn dedents_in_brackets() -> Set[Int]:
+    if let known = known_dedents_in_brackets:
+        return known
+    mut ends: Set[Int] := {}
+    # for each open bracket and block, whether it is a bracket
+    mut open: List[Bool] := []
+    for tok, i in tokens:
+        if is_opening_bracket(tok.kind):
+            open.push(true)
+        elif tok.kind == "indent":
+            open.push(false)
+        elif is_closing_bracket(tok.kind):
+            # one that closes nothing leaves the block around it open
+            if is_last_true(open):
+                open.pop()
+        elif tok.kind == "dedent":
+            # a bracket that is still open in the block ends with it
+            while is_last_true(open):
+                open.pop()
+            if not open.is_empty():
+                open.pop()
+            if is_last_true(open):
+                ends.add(i)
+    known_dedents_in_brackets = ends
+    return ends
+
+fn is_last_true(flags: List[Bool]) -> Bool:
+    return not flags.is_empty() and flags[flags.len() - 1]
+
+# the errors of the last parse: those of the lexer first, then those of the syntax in the order
+# in which they were found. each parse starts a new list, so read this one before the next file
+# is parsed.
 pub fn parser_diagnostics() -> List[Diagnostic]:
     return parser_diag_list
 
@@ -357,13 +335,9 @@ fn add_leaf_with_position(kind: String, value: String) -> Int:
 # is read, and layout tokens are skipped so a mark taken ahead of a
 # newline or an indent still lands on real source.
 fn position_from_mark(mark: Int) -> (Int, Int):
-    tc := tok_count()
-    mut i := mark
-    while i < tc:
-        k := tok_kind(i)
-        if k != "comment" and k != "newline" and k != "indent" and k != "dedent":
-            return (tok_line(i), tok_col(i))
-        i += 1
+    for i in mark..tokens.len():
+        if not is_layout(tokens[i].kind):
+            return position_of_token(i)
     return get_current_position()
 
 # a keyword where a name belongs, such as a local named `from`. the report
@@ -459,20 +433,11 @@ fn begin_statement():
 # ---------------------------------------------------------------
 
 fn advance_token() -> Token:
-    tc := tok_count()
-    if tc == 0 or nesting_overflow:
+    if nesting_overflow:
         return Token("eof", "", 0, 0, 0, 0)
-    while current_token_position < tc:
-        k := tok_kind(current_token_position)
-        v := tok_value(current_token_position)
-        l := tok_line(current_token_position)
-        c := tok_col(current_token_position)
-        o := tok_offset(current_token_position)
-        n := tok_len(current_token_position)
-        current_token_position += 1
-        if k != "comment":
-            return Token(k, v, l, c, o, n)
-    return Token(tok_kind(tc - 1), tok_value(tc - 1), tok_line(tc - 1), tok_col(tc - 1), tok_offset(tc - 1), tok_len(tc - 1))
+    at := index_ahead(0)
+    current_token_position = at + 1
+    return tokens[at]
 
 fn check(kind: String) -> Bool:
     return _cur_tok_kind() == kind
@@ -497,8 +462,7 @@ fn expect(kind: String) -> Token:
         report_reserved_name(cur_kind, "E240")
         word := advance_token()
         return Token(kind, word.value, word.line, word.column, word.offset, word.len)
-    # an err token was already reported by report_lexer_error_tokens before
-    # parsing began, so recovery skips it without a second diagnostic.
+    # program_tokens has reported an err token
     if cur_kind != "err":
         parser_report_error_at(pos.0, pos.1, "E240", "expected " + kind + " but found " + cur_kind, "")
     # a header without its `:` still ends its line, so the block under it parses
@@ -558,7 +522,6 @@ fn parse_type_argument() -> Int:
     return parse_type_expr()
 
 fn parse_base_type() -> Int:
-    # token via _cur_tok_kind/_cur_tok_value
     mark := current_token_position
 
     # fn type: fn(Int, String) -> Bool
@@ -874,8 +837,7 @@ fn parse_prefix_operator() -> Int:
 # next line is a statement then, also when it starts with a `(`, a `[` or a `-` that could go on
 # with an expression. between brackets it can only go on, since no statement starts there.
 fn is_after_block() -> Bool:
-    at := _prev_tok_index()
-    return at >= 0 and tok_kind(at) == "dedent" and not tok_ends_block_in_brackets(at)
+    return _prev_tok_kind() == "dedent" and not dedents_in_brackets().contains(current_token_position - 1)
 
 fn parse_postfix() -> Int:
     mark := current_token_position
@@ -883,7 +845,6 @@ fn parse_postfix() -> Int:
 
     mut has_postfix := true
     while has_postfix:
-        # token via _cur_tok_kind/_cur_tok_value
         kind := _cur_tok_kind()
 
         if kind == "question":
@@ -1088,10 +1049,7 @@ fn parse_arg() -> Int:
     cur_is_ident := _cur_tok_kind() == "identifier"
     next_kind := _peek_ahead_kind(1)
     if cur_is_ident and (next_kind == "eq" or next_kind == "colon"):
-        # bind the token before reading .value: `advance_token().value` would
-        # evaluate the call twice and consume an extra token.
-        name_tok := advance_token()
-        arg_name := name_tok.value
+        arg_name := advance_token().value
         advance_token()
         named_val := parse_expression()
         mut named_children: List[Int] := [named_val]
@@ -1117,7 +1075,6 @@ fn parse_from_import_alias_use(alias: String) -> Int:
     return add_node_from_mark("field_access", from_import_renames[alias], children, mark)
 
 fn parse_primary() -> Int:
-    # token via _cur_tok_kind/_cur_tok_value
 
     if _cur_tok_kind() == "int_lit":
         _tv := _cur_tok_value()
@@ -1181,8 +1138,7 @@ fn parse_primary() -> Int:
     if _cur_tok_kind() == "kw_fn":
         return if in_index and fn_type_follows(): parse_fn_type() else: parse_lambda()
 
-    # unexpected token: report it and skip it. an err token was already
-    # reported by report_lexer_error_tokens.
+    # unexpected token: report it and skip it. program_tokens has reported an err token
     if _cur_tok_kind() == "eof":
         parser_report_error_here("E241", "unexpected end of file while parsing expression", "")
     elif _cur_tok_kind().starts_with("kw_"):
@@ -1487,7 +1443,7 @@ fn parse_lambda_params() -> List[Int]:
 # how a parameter works, instead of one about the next token.
 fn parse_param_modifier() -> String:
     modifier := if match_tok("kw_mut"): " mut" else: ""
-    if check("kw_ref") and tok_kind(current_token_position + 1) == "identifier":
+    if check("kw_ref") and _peek_ahead_kind(1) == "identifier":
         parser_report_error_at_next("E242", "a parameter can't be marked `ref`", "take `ref` out: a list, map, set or struct is shared with the caller anyway")
         advance_token()
     return modifier
@@ -1499,8 +1455,8 @@ fn parse_lambda_param() -> Int:
     if check("underscore"):
         # a parameter that the body does not use. each gets a name that no source can
         # spell twice, so `fn(_, _)` has two parameters.
-        advance_token()
-        name = "__unused_{tok_line(mark)}_{tok_col(mark)}"
+        unused := advance_token()
+        name = "__unused_{unused.line}_{unused.column}"
     else:
         name = expect("identifier").value
 
@@ -1531,12 +1487,9 @@ fn parse_string_interpolation() -> Int:
 
         # interpolation expression
         if check("interpolation_expr"):
-            interp_tv := _cur_tok_value()
-            interp_line := tok_line(current_token_position)
-            interp_col := tok_col(current_token_position)
-            advance_token()
-            split := split_format_spec(interp_tv)
-            interp_expr := parse_interp_expr(split.0, interp_line, interp_col)
+            interpolated := advance_token()
+            split := split_format_spec(interpolated.value)
+            interp_expr := parse_interp_expr(split.0, interpolated.line, interpolated.column)
             if split.1.len() > 0:
                 parts.push(add_node_at_node("interp_spec", split.1, [interp_expr], interp_expr))
             else:
@@ -1568,74 +1521,42 @@ fn parse_string_interpolation() -> Int:
 
     return add_node_from_mark("string_interp", "", parts, mark)
 
-# parse the expression inside a `{}` interpolation.
+# parse the expression in the `{}` of a string. `text` is the source between the braces, and it
+# starts at `base_line` and `base_col` of the file.
 #
-# the expression is sub-lexed as its own fragment, so its tokens come back
-# numbered from line 1 and column 1 of the expression text — and every node
-# built from them inherited that, which is why a type error inside an
-# interpolated string used to be reported at line 1 of the file rather than
-# where the string was written.
-#
-# base_line/base_col are the source position of the fragment's first
-# character, the one just past the opening brace, and `text` is the raw
-# source between the braces. each fragment token is stamped with the
-# position of the same character in the file: its offset in the unescaped
-# fragment is walked back to a raw offset, which is a column away from
-# base_col. that is what puts a diagnostic on the offending expression
-# instead of on the string that holds it.
-#
-# a fragment holding a newline is the one shape this cannot place by
-# offset, so a token past the first line keeps the fragment's own column.
+# the expression has tokens of its own, which the lexer counts from line 1 and column 1. each
+# gets its place in the file here, so that an error is reported where the expression is written.
+# the offset of a token is in the text without its escapes, and raw_offsets has the offset in the
+# source for it. a token past a newline keeps the column that it has in the expression.
 fn parse_interp_expr(text: String, base_line: Int, base_col: Int) -> Int:
-    # save parser cursor and depth; push_tokens/pop_tokens swap the token
-    # table in O(1) without copying the enclosing file's token stream
-    saved_pos := current_token_position
-    saved_depth := recursion_depth
-
-    # sub-lex and sub-parse the interpolation expression
-    raw_tokens := lex_interpolation(unescape_interp_expr(text), false)
     raw_offsets := interp_raw_offsets(text)
-    mut sub_tokens: List[Token] := []
-    for tok in raw_tokens:
-        mut tok_line_out := base_line
-        mut tok_col_out := base_col
-        if tok.line > 1:
-            tok_line_out = base_line + tok.line - 1
-            tok_col_out = tok.column
-        else:
-            tok_col_out = base_col + raw_offsets[tok.offset]
-        sub_tokens.push(Token(tok.kind, tok.value, tok_line_out, tok_col_out, tok.offset, tok.len))
-    # the fragment's own lexer errors, such as an unknown escape in a string
-    # written inside it: report_lexer_error_tokens only sees the outer stream
-    mut prev_was_err := false
-    for tok in sub_tokens:
-        if tok.kind == "err":
-            if not prev_was_err:
-                parser_report_error_at(tok.line, tok.column, "E243", lexer_error_message(tok.value), "")
-            prev_was_err = true
-        else:
-            prev_was_err = false
-    push_tokens(report_bad_escapes(sub_tokens))
-    current_token_position = 0
-    # recursion_depth carries on from the enclosing expression, so a string
-    # nested in an interpolation nested in a string counts toward max_depth
+    mut inner: List[Token] := []
+    for tok in lex_interpolation(unescape_interp_expr(text), false):
+        is_first_line := tok.line == 1
+        line := if is_first_line: base_line else: base_line + tok.line - 1
+        column := if is_first_line: base_col + raw_offsets[tok.offset] else: tok.column
+        inner.push(Token(tok.kind, tok.value, line, column, tok.offset, tok.len))
 
+    outer := tokens
+    outer_position := current_token_position
+    outer_dedents := known_dedents_in_brackets
+    read_from(program_tokens(inner))
+    # recursion_depth goes on from the expression around the string, so a string inside the `{}`
+    # of a string counts toward max_depth
+    outer_depth := recursion_depth
     result := parse_expression()
-    # the braces hold one expression. anything after it used to be dropped
-    # without a word, so `{a b}` printed a.
+    # the braces hold one expression, and what comes after it is an error
     while check("err"):
         advance_token()
-    if not check("eof"):
-        if check("colon"):
-            parser_report_error_at(tok_line(current_token_position), tok_col(current_token_position), "E242", "invalid format spec in interpolation; expected [<>^][0]digits[.digits]", "to print a brace, double it: `{{{{` or `}}}}`")
-        else:
-            parser_report_error_at(tok_line(current_token_position), tok_col(current_token_position), "E242", "unexpected token in interpolation: " + _cur_tok_kind(), "")
+    if check("colon"):
+        parser_report_error_at_next("E242", "invalid format spec in interpolation; expected [<>^][0]digits[.digits]", "to print a brace, double it: `{{{{` or `}}}}`")
+    elif not check("eof"):
+        parser_report_error_at_next("E242", "unexpected token in interpolation: " + _cur_tok_kind(), "")
 
-    # restore parser state in O(1)
-    pop_tokens()
-    current_token_position = saved_pos
-    recursion_depth = saved_depth
-
+    tokens = outer
+    current_token_position = outer_position
+    known_dedents_in_brackets = outer_dedents
+    recursion_depth = outer_depth
     return result
 
 # ---------------------------------------------------------------
@@ -1726,7 +1647,6 @@ fn parse_listed_pattern(may_name_fields: Bool) -> Int:
     return add_node_from_mark("pat_field", field.value, [parse_pattern_alternatives()], mark)
 
 fn parse_pattern_nested() -> Int:
-    # token via _cur_tok_kind/_cur_tok_value
     mark := current_token_position
 
     if _cur_tok_kind() == "underscore":
@@ -1921,17 +1841,9 @@ fn parse_unsafe_block(stmts: List[Int]):
     parse_indented_statements(stmts)
     swap_unsafe(before)
 
-# the kind of the last token consumed, comments skipped
+# the kind of the last token consumed, or "" at the start
 fn _prev_tok_kind() -> String:
-    at := _prev_tok_index()
-    return if at < 0: "" else: tok_kind(at)
-
-# the index of the last token before the current one that is no comment, or -1
-fn _prev_tok_index() -> Int:
-    mut i := current_token_position - 1
-    while i >= 0 and tok_kind(i) == "comment":
-        i -= 1
-    return i
+    return if current_token_position == 0: "" else: tokens[current_token_position - 1].kind
 
 # a statement ends at a line end, or at the dedent that closed a block it
 # ended with. anything else on the line would otherwise parse as a second
@@ -1978,7 +1890,6 @@ fn skip_indented_block():
                 break
 
 fn parse_statement() -> Int:
-    # token via _cur_tok_kind/_cur_tok_value
 
     # a keyword used as a variable name, `from := 1` or `match = 2`. say so
     # at the keyword and skip the line, instead of parsing the keyword as the
@@ -2161,7 +2072,6 @@ fn parse_binding() -> Int:
 fn parse_expr_stmt_or_assignment() -> Int:
     expr := parse_expression()
 
-    # token via _cur_tok_kind/_cur_tok_value
     mut op := ""
     if _cur_tok_kind() == "eq":
         op = "="
@@ -2323,13 +2233,6 @@ fn parse_fail_stmt() -> Int:
 # declarations
 # ---------------------------------------------------------------
 
-# parse a token stream with no source file attached. the diagnostics it
-# produces carry an empty file path, so anything that renders them with a
-# `file:line:col` header will render it headless — prefer
-# parse_with_file() whenever the path is known.
-pub fn parse(token_list: List[Token]) -> Int:
-    return parse_with_file(token_list, "")
-
 # parse a whole module and return the arena index of its "module" node,
 # whose children are the imports followed by the top-level declarations.
 # `file_path` is only ever used to label diagnostics.
@@ -2343,8 +2246,7 @@ pub fn parse(token_list: List[Token]) -> Int:
 # it always returns a root, even for input that is badly broken. errors
 # are recovered from, not raised: check parser_has_errors() before
 # trusting the tree.
-pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
-    current_token_position = 0
+pub fn parse_with_file(lexed: List[Token], file_path: String) -> Int:
     recursion_depth = 0
     in_index = false
     nesting_overflow = false
@@ -2356,18 +2258,7 @@ pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
     import_aliases = {}
     from_import_renames = {}
     swap_unsafe(false)
-    tokens := report_bad_escapes(token_list)
-    # only for the bodies that are left for later: a list that stays costs more to read
-    if defers_bodies:
-        file_tokens = tokens
-    load_tokens(tokens)
-
-    # a lexer error token is a hard lexical error. surface every one up
-    # front: statement recovery skips stray tokens to the next newline,
-    # and an error token caught in that skip would otherwise vanish
-    # silently — a stray character like `1 € + 2` would compile as
-    # `1 + 2`. reporting here means no lexer error is ever swallowed.
-    report_lexer_error_tokens()
+    read_from(program_tokens(lexed))
 
     mut imports: List[Int] := []
     mut decls: List[Int] := []
@@ -2636,11 +2527,11 @@ fn skip_to_line_end():
 # report it once and skip it.
 fn skip_empty_declaration() -> Bool:
     mut i := current_token_position
-    while tok_kind(i) != "newline" and tok_kind(i) != "eof":
+    while tokens[i].kind != "newline" and tokens[i].kind != "eof":
         i += 1
-    while tok_kind(i) == "newline" or tok_kind(i) == "comment":
+    while tokens[i].kind == "newline":
         i += 1
-    if tok_kind(i) == "indent":
+    if tokens[i].kind == "indent":
         return false
     parser_report_error_at_next("E242", "this " + _cur_tok_value() + " has no body", "end the line with `:` and write its members under it, indented")
     skip_to_line_end()
@@ -2649,7 +2540,7 @@ fn skip_empty_declaration() -> Bool:
 # a line at the top level, or in an interface or an impl, that starts no declaration:
 # report it once and skip it, with the block indented under it.
 fn skip_stray_declaration() -> Int:
-    # an err token was already reported by report_lexer_error_tokens
+    # program_tokens has reported an err token
     if not check("err"):
         parser_report_error_at_next("E242", "expected declaration", "")
     if not check("indent"):
@@ -2667,7 +2558,6 @@ fn parse_top_level_decl() -> Int:
     # makes sense on a binding, and wraps it the same way `pub` does.
     is_threadlocal := match_tok("kw_threadlocal")
 
-    # token via _cur_tok_kind/_cur_tok_value
     cur_kind := _cur_tok_kind()
 
     has_block := cur_kind == "kw_struct" or cur_kind == "kw_enum" or cur_kind == "kw_interface" or cur_kind == "kw_impl"
@@ -2765,7 +2655,7 @@ fn parse_whole_fn() -> Int:
     if end >= 0:
         is_unsafe := swap_unsafe(false)
         swap_unsafe(is_unsafe)
-        deferred_bodies[idx] = DeferredBody(file_tokens, start, end, parser_file_path, is_unsafe, import_aliases, from_import_renames, children[children.len() - 1])
+        deferred_bodies[idx] = DeferredBody(tokens, start, end, parser_file_path, is_unsafe, import_aliases, from_import_renames, children[children.len() - 1])
     return idx
 
 # `holding m, self.pick` after a signature: the mutexes a caller must hold.

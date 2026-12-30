@@ -1196,32 +1196,21 @@ fn headers_bytes(raw_head: Bytes) -> Bytes:
     if start >= end:
         return bytes.empty()
     return raw_head.slice(start, end)
-fn header_value_bounds(line: Bytes, line_start: Int, line_end: Int, name: String) -> List[Int]:
-    colon := find_byte(line, line_start, 58)
-    if colon <= line_start or colon >= line_end:
-        return []
-    if not header_name_matches(line, line_start, colon, name):
-        return []
-    value_start := trim_ascii_start(line, colon + 1, line_end)
-    value_end := trim_ascii_end(line, value_start, line_end)
-    return [value_start, value_end]
+# the LF that ends the header line at `start`, or `end` when no LF comes before.
+fn header_line_break(raw_head: Bytes, start: Int, end: Int) -> Int:
+    nl := find_byte(raw_head, start, 10)
+    return if nl < 0 or nl > end: end else: nl
 fn header_value_bytes(raw_head: Bytes, name: String) -> Bytes:
-    hdrs := headers_bytes(raw_head)
-    mut line_start := 0
-    mut pos := 0
-    while pos <= hdrs.len():
-        at_end := pos == hdrs.len()
-        mut at_nl := false
-        if not at_end:
-            at_nl = hdrs[pos] == 10
-        if at_end or at_nl:
-            line_end := trim_trailing_cr(hdrs, line_start, pos)
-            if line_end > line_start:
-                value_bounds := header_value_bounds(hdrs, line_start, line_end, name)
-                if value_bounds.len() == 2:
-                    return hdrs.slice(value_bounds[0], value_bounds[1])
-            line_start = pos + 1
-        pos += 1
+    mut line_start := headers_block_start(raw_head)
+    hend := headers_block_end(raw_head)
+    while line_start < hend:
+        nl := header_line_break(raw_head, line_start, hend)
+        line_end := trim_trailing_cr(raw_head, line_start, nl)
+        colon := find_byte(raw_head, line_start, 58)
+        if colon > line_start and colon < line_end and header_name_matches(raw_head, line_start, colon, name):
+            value_start := trim_ascii_start(raw_head, colon + 1, line_end)
+            return raw_head.slice(value_start, trim_ascii_end(raw_head, value_start, line_end))
+        line_start = nl + 1
     return bytes.empty()
 
 # the value of every `name` field in a request head, joined with ", " in the
@@ -1239,9 +1228,7 @@ fn head_header_value(raw_head: Bytes, name: String) -> String:
     mut combined := false
     nlen := name.len()
     while line_start < hend:
-        mut nl := find_byte(raw_head, line_start, 10)
-        if nl < 0 or nl > hend:
-            nl = hend
+        nl := header_line_break(raw_head, line_start, hend)
         line_end := trim_trailing_cr(raw_head, line_start, nl)
         colon := line_start + nlen
         if colon < line_end and raw_head[colon] == 58 and header_name_matches(raw_head, line_start, colon, name):
@@ -1270,9 +1257,7 @@ fn head_header_fields(raw_head: Bytes) -> Map[String, String]:
     mut line_start := headers_block_start(raw_head)
     hend := headers_block_end(raw_head)
     while line_start < hend:
-        mut nl := find_byte(raw_head, line_start, 10)
-        if nl < 0 or nl > hend:
-            nl = hend
+        nl := header_line_break(raw_head, line_start, hend)
         line_end := trim_trailing_cr(raw_head, line_start, nl)
         colon := find_byte(raw_head, line_start, 58)
         if colon > line_start and colon < line_end:
@@ -2736,9 +2721,7 @@ fn parse_response_headers_all(raw_head: Bytes) -> ParsedResponseHeaders:
     mut line_start := headers_block_start(raw_head)
     hend := headers_block_end(raw_head)
     while line_start < hend:
-        mut nl := find_byte(raw_head, line_start, 10)
-        if nl < 0 or nl > hend:
-            nl = hend
+        nl := header_line_break(raw_head, line_start, hend)
         line_end := trim_trailing_cr(raw_head, line_start, nl)
         if line_end > line_start:
             colon := find_byte(raw_head, line_start, 58)
@@ -5017,65 +5000,23 @@ pub fn send_response_bytes(fd: Int, response: Bytes) -> Int!:
 pub fn send_response(fd: Int, response: String) -> Int!:
     return send_response_bytes(fd, bytes.from_string_utf8(response))
 
-# the header fields of a response head as a map. a repeated name keeps its last
-# value.
-fn response_headers_map(raw_head: Bytes) -> Map[String, String]:
-    mut result: Map[String, String] := {}
-    # the names so far, to find a repeat in any case. the last one wins, under
-    # the spelling it arrived with.
-    mut names: List[String] := []
-    hdrs := headers_bytes(raw_head)
-    mut line_start := 0
-    mut pos := 0
-    while pos <= hdrs.len():
-        at_end := pos == hdrs.len()
-        mut at_nl := false
-        if not at_end:
-            at_nl = hdrs[pos] == 10
-        if at_end or at_nl:
-            line_end := trim_trailing_cr(hdrs, line_start, pos)
-            if line_end > line_start:
-                line_text := decode_utf8(hdrs.slice(line_start, line_end)) catch ""
-                colon := line_text.index_of(":")
-                if colon > 0:
-                    name := line_text.substring(0, colon).trim()
-                    mut i := 0
-                    while i < names.len() and not header_key_matches(names[i], name):
-                        i += 1
-                    if i < names.len():
-                        result.remove(names[i])
-                        names[i] = name
-                    else:
-                        names.push(name)
-                    result.insert(name, line_text.substring(colon + 1, line_text.len()).trim())
-            line_start = pos + 1
-        pos += 1
-    return result
-
 # every header field in a response or request head, in wire order, preserving
 # spelling and repeated names.
 fn head_raw_headers(raw_head: Bytes) -> List[HeaderField]:
     mut result: List[HeaderField] := []
-    hdrs := headers_bytes(raw_head)
-    mut line_start := 0
-    mut pos := 0
-    while pos <= hdrs.len():
-        at_end := pos == hdrs.len()
-        mut at_nl := false
-        if not at_end:
-            at_nl = hdrs[pos] == 10
-        if at_end or at_nl:
-            line_end := trim_trailing_cr(hdrs, line_start, pos)
-            if line_end > line_start:
-                colon := find_byte(hdrs, line_start, 58)
-                if colon > line_start and colon < line_end:
-                    name := (decode_utf8(hdrs.slice(line_start, colon)) catch "").trim()
-                    if name != "":
-                        value_start := trim_ascii_start(hdrs, colon + 1, line_end)
-                        value_end := trim_ascii_end(hdrs, value_start, line_end)
-                        result.push(HeaderField(name, decode_utf8(hdrs.slice(value_start, value_end)) catch ""))
-            line_start = pos + 1
-        pos += 1
+    mut line_start := headers_block_start(raw_head)
+    hend := headers_block_end(raw_head)
+    while line_start < hend:
+        nl := header_line_break(raw_head, line_start, hend)
+        line_end := trim_trailing_cr(raw_head, line_start, nl)
+        colon := find_byte(raw_head, line_start, 58)
+        if colon > line_start and colon < line_end:
+            name := (decode_utf8(raw_head.slice(line_start, colon)) catch "").trim()
+            if name != "":
+                value_start := trim_ascii_start(raw_head, colon + 1, line_end)
+                value_end := trim_ascii_end(raw_head, value_start, line_end)
+                result.push(HeaderField(name, decode_utf8(raw_head.slice(value_start, value_end)) catch ""))
+        line_start = nl + 1
     return result
 
 # parses a raw http response payload into a structured response. the head is
@@ -8482,7 +8423,7 @@ test "proxy_for follows net/http's NO_PROXY rules":
 test "response headers keep the last of a repeated name, in any case":
     crlf := "\r" + "\n"
     head := "HTTP/1.1 200 OK" + crlf + "Content-Length: 1" + crlf + "X-A: one" + crlf + "content-length: 2" + crlf + "x-a: two" + crlf + "X-A: three" + crlf + "X-B: b" + crlf + crlf
-    headers := response_headers_map(bytes.from_string_utf8(head))
+    headers := parse_response_headers_all(bytes.from_string_utf8(head)).headers
     assert_eq(headers.len(), 3)
     assert_eq(headers["content-length"], "2")
     assert_eq(headers["X-A"], "three")

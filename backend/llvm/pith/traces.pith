@@ -168,7 +168,7 @@ impl Sources:
                     is_debug = false
             if is_debug or code.starts_with(".cfi_") or is_numbered_file(code):
                 continue
-            if code.starts_with(".loc"):
+            if is_location(code):
                 pending = comment_in(code)
                 continue
             if code.starts_with(begins) and code.ends_with(":"):
@@ -194,6 +194,10 @@ fn comment_in(code: String) -> String?:
 
 fn is_digit(byte: Int) -> Bool:
     return byte >= 48 and byte <= 57
+
+## whether this is a `.loc` line, and not a `.local` one.
+fn is_location(code: String) -> Bool:
+    return code.starts_with(".loc") and not code.starts_with(".local")
 
 ## whether this is a `.file 3 "name"` line, which belongs to the debug info.
 fn is_numbered_file(code: String) -> Bool:
@@ -387,7 +391,7 @@ test "trace tables take the place of debug info":
     for name, i in ["leaf", "mid", "main", ""]:
         sources.functions.push(SourceFunction(name: name, file: 1, line: [1, 10, 20, 0][i]))
     start := "\t.file\t\"a.ll\"\nmain:\n.Lfunc_begin0:\n"
-    note := "\t.section\t\".note.GNU-stack\",\"\",@progbits\n"
+    note := "\t.local\t\"g.count\"\n\t.comm\t\"g.count\",8,8\n\t.section\t\".note.GNU-stack\",\"\",@progbits\n"
     assembly := [
         "{start}\t.file\t1 \"2\"",
         "\t.loc\t1 20 0                          # 2:20:0",

@@ -1,7 +1,7 @@
 # check.pith - whether the text of a program has the form that its readers rely on
 
 from std.collections import all
-from ir import number
+from ir import BINARY, number
 
 # the types of a C function's result and parameters.
 MACHINE_TYPES := {"void", "bool", "f32", "f64", "i8", "u8", "i16", "u16", "i32", "u32", "i64"}
@@ -9,20 +9,14 @@ MACHINE_TYPES := {"void", "bool", "f32", "f64", "i8", "u8", "i16", "u16", "i32",
 # how many operands an instruction needs. none for a line that is not one of these.
 fn needed_operands(op: String) -> Int?:
     return match op:
-        "ret" | "jmp" | "label" | "loc" | "struct" | "link" | "export" => 1
+        "ret" | "jmp" | "label" | "loc" | "struct" | "link" | "export" | "param" => 1
         "iconst" | "fconst" | "strref" | "bnot" | "optflag" | "store" | "load" | "funcref" | "closure_ref" | "closure_stack" => 2
         "tuple_stack" | "array" | "array_addr" | "ret2" | "struct_alias" | "global" | "string" | "extern" | "callback" => 2
-        "add" | "sub" | "mul" | "div" | "mod" | "udiv" | "urem" | "addnsw" | "addc" | "subc" | "mulc" | "uaddc" | "usubc" | "umulc" => 3
-        "band" | "bor" | "bxor" | "and" | "or" | "shl" | "shr" | "rotl32" | "rotr32" | "rotl64" | "rotr64" => 3
-        "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "ult" | "ugt" | "ulte" | "ugte" => 3
-        "fadd" | "fsub" | "fmul" | "fdiv" | "feq" | "fneq" | "flt" | "fgt" | "flte" | "fgte" => 3
-        "array_copy" | "concat" | "sstore" | "brif" | "field" | "salloc" | "optval" | "func" | "import" => 3
-        "concatn" | "appendn" | "call" | "callc" | "calli" | "func_meta" => 4
+        "array_copy" | "sstore" | "brif" | "field" | "salloc" | "optval" | "func" | "import" => 3
+        "concatn" | "appendn" | "call" | "callc" | "calli" | "func_meta" | "array_field" => 4
         "rcall" => 5
-        "array_field" => 4
         "array_at" | "array_load" | "array_store" => 6
-        "param" => 1
-        _ => none
+        _ => if BINARY.contains(op): 3 else: none
 
 # where an instruction has the count of its arguments, and where they start.
 fn arguments_at(op: String) -> (Int, Int)?:

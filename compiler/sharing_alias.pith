@@ -273,6 +273,8 @@ struct AliasSolve:
     has_cuts: Bool = false
     # whether each value of the names in a group is taken once at most, by the root of the group
     taken_once: Map[Int, Bool] = {}
+    # where the body gives a parameter away, by its source
+    given_at: Map[String, Int] = {}
     # what goes into the fields that a `drop()` gives away, as events
     given: List[AliasEvent] = []
     # for each local that is asked for, what its closures hold something of
@@ -2725,7 +2727,61 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     summary := summarize(af, body, st, groups, consumed)
     if report:
         report_alias_errors(af, body, st, groups)
+        judge_drop(af, body, st, groups, summary)
     return summary
+
+# a `drop()` may use the parts of its value, but it may not hand over or store one that can still be
+# changed. no place in the source says when it runs, and somebody else can have the part by then. so
+# it is judged here, for all values of the type at once. a new value may go, and so may one that the
+# `drop()` takes out of the value's own guard, because nothing else can have that.
+#
+# `self.a = self.b` is refused as well. it does no harm, but it looks like `self.a.b = self.b`, which
+# stores the part in something that lives on.
+fn judge_drop(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, s: AliasSummary):
+    owner := body.types.get_default(body.decl, []).filter(fn(tid: Int) => drop_method(tid) == body.decl)
+    if owner.is_empty():
+        return
+    mut at := st.given_at.get_default("s", -1)
+    mut how := given_away(s.consumed.get_default("s", ""))
+    if at < 0:
+        at = place_stored(af, body, st, g, s)
+        how = "is stored where it outlives the value"
+    if at >= 0:
+        name := get_type_name(owner[0])
+        node := get_node(at)
+        af.out.push(Diagnostic("error", "E248", "the `drop` of `{name}` can't hand over a part of its value that can still be changed, and this {how}", af.files[body.module], node.line, node.col, "hand over a copy, or keep the part under a guard of `{name}` and take it out of there"))
+
+fn given_away(code: String) -> String:
+    return if code == "E276": "is stored under a lock" elif code == "E248f": "goes into a frozen field" else: "goes to another task"
+
+# where a `drop()` stores a part of its value: outside, or in another part. -1 when it doesn't.
+fn place_stored(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, s: AliasSummary) -> Int:
+    is_put_away := s.escaped.contains("s") or s.puts.values().filter(fn(held: List[String]) => held.contains("s")).len() > 0
+    if not (is_put_away or s.stores.contains_key("s") or s.multi_stores.contains("s")):
+        return -1
+    # a local that stands for a part or for something else is in `stores` too. nothing stores that one.
+    mut place := if is_put_away: body.decl else: -1
+    for ev in body.events:
+        mut values: List[Int] := []
+        if ",store,escape,put,param_call,".contains(",{ev.kind},"):
+            values = [ev.b]
+        elif ev.kind == "ho_call":
+            values = [ev.a]
+        elif ",call,fv_call,callback,task_result,".contains(",{ev.kind},"):
+            targets := event_targets(af, ev)
+            if targets.is_empty() or targets.filter(fn(t: Int) => keeps_arguments(summary_of(af, t).unwrap_or(af.nothing))).len() > 0:
+                place = ev.site
+                values = get_node(ev.a).children.map(arg_value)
+        for value in values:
+            held := HeldSources({}, [])
+            add_held(af, body, st, g, value, held)
+            if held.found.contains("s"):
+                return ev.site
+    return place
+
+# whether a function stores an argument, or a part of one, somewhere
+fn keeps_arguments(s: AliasSummary) -> Bool:
+    return s.escaped.len() + s.stores.len() + s.multi_stores.len() + s.puts.len() > 0
 
 # the solved groups, by their root: each one's own sources, the sources of
 # everything it holds as well, and where it was changed in place, changed
@@ -3721,7 +3777,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                 mut moved: List[String] := []
                 what := shared_refusal(af, body, st, g, ev.b, moved, "")
                 if what == "":
-                    note_consumed(consumed, moved, "E248")
+                    note_consumed(st, consumed, moved, "E248", ev.b)
                 else:
                     refused.insert(ev.b, true)
                     if report:
@@ -3733,7 +3789,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             mut moved: List[String] := []
             what := shared_refusal(af, body, st, g, ev.b, moved, "*")
             if what == "":
-                note_consumed(consumed, moved, "E248")
+                note_consumed(st, consumed, moved, "E248", ev.b)
             elif report and (not read_only_local(st, g, alias_roots(af, st, ev.b), body) or cut_refusal(af, body, st, g, ev.b, true) != "" or is_given_away(af, body, st, ev)):
                 refused.insert(ev.a, true)
                 node := get_node(ev.b)
@@ -3751,7 +3807,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             mut moved: List[String] := []
             what := shared_refusal(af, body, st, g, ev.b, moved, "")
             if what == "":
-                note_consumed(consumed, moved, "E276")
+                note_consumed(st, consumed, moved, "E276", ev.b)
             elif report:
                 node := get_node(init_place(af, ev))
                 af.out.push(Diagnostic("error", "E276", "'" + ev.what + "' is guarded, and the value this builds it with shares a buffer with " + what + ", so the buffer is reached outside the lock", file, node.line, node.col, fix_for(what, "build the value in the call, or store a copy")))
@@ -3759,7 +3815,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             mut moved: List[String] := []
             what := frozen_refusal(af, body, st, g, ev.b, moved)
             if what == "":
-                note_consumed(consumed, moved, "E248f")
+                note_consumed(st, consumed, moved, "E248f", ev.b)
             elif report:
                 node := get_node(init_place(af, ev))
                 is := if is_frozen_field(ev.a, ev.what): "is frozen" else: "goes into a frozen field in the `drop` of `{get_type_name(ev.a)}`"
@@ -3769,7 +3825,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             code := given_by_drop(af, ev.a)
             what := shared_refusal(af, body, st, g, ev.b, moved, "")
             if what == "":
-                note_consumed(consumed, moved, code)
+                note_consumed(st, consumed, moved, code, ev.b)
             elif report:
                 node := get_node(init_place(af, ev))
                 af.out.push(Diagnostic("error", code, "the `drop` of `{get_type_name(ev.a)}` gives '{ev.what}' {given_to(code)}, and the value here shares a buffer with {what}", file, node.line, node.col, fix_for(what, "build the value in the call, move a local the scope does not use again, or pass a copy")))
@@ -3807,7 +3863,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             mut moved: List[String] := []
             why := guarded_store_refusal(af, body, st, g, ev, moved)
             if why == "":
-                note_consumed(consumed, moved, "E276")
+                note_consumed(st, consumed, moved, "E276", ev.b)
             elif report:
                 node := get_node(ev.b)
                 af.out.push(Diagnostic("error", "E276", "'" + guarded_segment(ev.a) + "' is guarded, and this stores a value that shares a buffer with " + why + ", so the buffer is reached outside the lock", file, node.line, node.col, fix_for(why, "store a copy, or build the value inside the block")))
@@ -3824,7 +3880,7 @@ fn judge_argument(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
     if what == "" and each and not frozen and (not moved.is_empty() or expr_has_internal_alias(af, st, arg)):
         what = "another element, because one buffer can be in it twice"
     if what == "":
-        note_consumed(consumed, moved, code)
+        note_consumed(st, consumed, moved, code, arg)
     else:
         refuse_argument(af, body, arg, target, code, what, report)
 
@@ -4637,10 +4693,11 @@ fn values_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve) -> List[Int
                         values.push(arg)
     return values
 
-fn note_consumed(consumed: Map[String, String], moved: List[String], code: String):
+fn note_consumed(st: AliasSolve, consumed: Map[String, String], moved: List[String], code: String, at: Int):
     for src in moved:
         if not consumed.contains_key(src):
             consumed.insert(src, code)
+            st.given_at.insert(src, at)
 
 fn report_alias_errors(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups):
     file := af.files[body.module]

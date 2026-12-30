@@ -1,5 +1,5 @@
-# a `drop` puts its list into a frozen field and sends that to another task. the list can be filled
-# before the value is made and through the value itself. after that everybody only reads it.
+# a `drop` puts a copy of its list into a frozen field and sends that to another task. so the list is
+# an ordinary one: it can be filled, read and changed, before the value has it and after that.
 struct Page:
     pub frozen rows: List[String]
 
@@ -16,7 +16,7 @@ impl Own:
 
 impl Drop for Own:
     fn drop():
-        self.out.send(Page(self.rows))
+        self.out.send(Page(self.rows.copy()))
 
 struct Ending:
     mut rows: List[String]
@@ -25,7 +25,7 @@ struct Ending:
 impl Drop for Ending:
     fn drop():
         self.rows.push("last")
-        self.out.send(Page(self.rows))
+        self.out.send(Page(self.rows.copy()))
 
 fn read(out: Channel[Page]) -> String:
     if let page = out.recv():
@@ -53,10 +53,11 @@ fn filled_through_the_value(out: Channel[Page]):
     own.rows.push("b")
     own.add("c")
 
-fn read_after(out: Channel[Page]) -> Int:
+fn changed_after(out: Channel[Page]) -> Int:
     rows := ["read"]
     if true:
         own := Own(rows, out)
+    rows.push("mine")
     return rows.len()
 
 fn part_read(out: Channel[Page]) -> Int:
@@ -64,11 +65,11 @@ fn part_read(out: Channel[Page]) -> Int:
     rows := own.all()
     return rows.len()
 
-fn copy_changed(out: Channel[Page]) -> Int:
+fn part_changed(out: Channel[Page]) -> Int:
     mut rows: List[String] := []
     if true:
-        own := Own(["copied"], out)
-        rows = own.rows.copy()
+        own := Own(["taken"], out)
+        rows = own.rows
     rows.push("mine")
     return rows.len()
 
@@ -88,7 +89,7 @@ fn main():
     filled_before(out)
     filled_before_a_function(out)
     filled_through_the_value(out)
-    print("{read_after(out)} {part_read(out)} {copy_changed(out)}")
+    print("{changed_after(out)} {part_read(out)} {part_changed(out)}")
     in_a_loop(out)
     changed_by_the_drop(out)
     for i in 0..9:

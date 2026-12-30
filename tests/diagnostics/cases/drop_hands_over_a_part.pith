@@ -1,0 +1,200 @@
+# a `drop` can't hand over or store a part of its value that can still be changed (E248). each struct
+# does it in another way. the error is at the `drop`, also when no other code uses the part.
+struct Page:
+    pub frozen rows: List[Int]
+
+struct Batch:
+    mut rows: List[Int]
+
+struct Shelf:
+    mut rows: List[Int]
+    mut batches: List[Batch]
+
+interface Job:
+    fn work() -> Bool
+
+struct Sender:
+    rows: List[Int]
+    out: Channel[List[Int]]
+
+impl Job for Sender:
+    fn work() -> Bool:
+        rows := self.rows
+        return self.out.send(rows)
+
+guard mu:
+    mut shared: List[Int] := []
+
+threadlocal mut kept: List[Int] := []
+
+fn send_rows(out: Channel[List[Int]], rows: List[Int]) -> Bool:
+    return out.send(rows)
+
+fn count(rows: List[Int]) -> Int:
+    return rows.len()
+
+fn put_on(shelf: Shelf, batch: Batch):
+    shelf.batches.push(batch)
+
+struct ByAName:
+    rows: List[Int]
+    out: Channel[List[Int]]
+
+impl Drop for ByAName:
+    fn drop():
+        rows := self.rows
+        self.rows = []
+        self.out.send(rows)
+
+struct ByAFunction:
+    rows: List[Int]
+    out: Channel[List[Int]]
+
+impl ByAFunction:
+    fn flush():
+        send_rows(self.out, self.rows)
+
+impl Drop for ByAFunction:
+    fn drop():
+        self.flush()
+
+struct AtTheEnd:
+    rows: List[Int]
+    out: Channel[List[Int]]
+
+impl Drop for AtTheEnd:
+    fn drop():
+        defer send_rows(self.out, self.rows)
+
+struct ByAJob:
+    job: Job
+
+impl Drop for ByAJob:
+    fn drop():
+        self.job.work()
+
+struct ToATask:
+    rows: List[Int]
+
+impl Drop for ToATask:
+    fn drop():
+        rows := self.rows
+        print("{await spawn count(rows)}")
+
+struct ToALock:
+    rows: List[Int]
+
+impl Drop for ToALock:
+    fn drop():
+        locked mu:
+            shared = self.rows
+
+struct ToAFrozenField:
+    rows: List[Int]
+    out: Channel[Page]
+
+impl Drop for ToAFrozenField:
+    fn drop():
+        self.out.send(Page(self.rows))
+
+struct ToAThreadlocal:
+    rows: List[Int]
+
+impl Drop for ToAThreadlocal:
+    fn drop():
+        kept = self.rows
+
+struct ToAField:
+    rows: List[Int]
+    shelf: Shelf
+
+impl Drop for ToAField:
+    fn drop():
+        self.shelf.rows = self.rows
+
+struct ToAList:
+    rows: List[Int]
+    shelf: Shelf
+
+impl Drop for ToAList:
+    fn drop():
+        put_on(self.shelf, Batch(self.rows))
+
+# the local that takes the part goes into the shelf ahead of it
+struct ByALocal:
+    rows: List[Int]
+    shelf: Shelf
+
+impl Drop for ByALocal:
+    fn drop():
+        batch := Batch([])
+        self.shelf.batches.push(batch)
+        batch.rows = self.rows
+
+struct Hooks:
+    mut all: List[fn() -> Int]
+
+struct ToAClosure:
+    rows: List[Int]
+    hooks: Hooks
+
+impl Drop for ToAClosure:
+    fn drop():
+        rows := self.rows
+        self.hooks.all.push(fn() => rows.len())
+
+struct Parent:
+    mut rows: List[Int]
+
+struct ToAParent:
+    rows: List[Int]
+    weak parent: Parent?
+
+impl Drop for ToAParent:
+    fn drop():
+        if let parent = self.parent:
+            parent.rows = self.rows
+
+# the copy of the list has the same batches
+struct OfACopy:
+    batches: List[Batch]
+    out: Channel[Batch]
+
+impl Drop for OfACopy:
+    fn drop():
+        batches := self.batches.copy()
+        first := batches[0]
+        self.out.send(first)
+
+# a `String` can go, and a list can't
+struct OfAnyType[T]:
+    value: T
+    out: Channel[T]
+
+impl Drop for OfAnyType[T]:
+    fn drop():
+        value := self.value
+        self.out.send(value)
+
+fn main():
+    print("{await spawn count([1])}")
+    lists := Channel[List[Int]](9)
+    names := Channel[String](1)
+    shelf := Shelf([], [])
+    parent := Parent([])
+    made := [ByAName([1], lists)]
+    ByAFunction([1], lists)
+    AtTheEnd([1], lists)
+    ByAJob(Sender([1], lists))
+    ToATask([1])
+    ToALock([1])
+    ToAFrozenField([1], Channel[Page](1))
+    ToAThreadlocal([1])
+    ToAField([1], shelf)
+    ToAList([1], shelf)
+    ByALocal([1], shelf)
+    ToAClosure([1], Hooks([]))
+    ToAParent([1], parent)
+    OfACopy([Batch([1])], Channel[Batch](1))
+    OfAnyType("a", names)
+    OfAnyType([1], lists)

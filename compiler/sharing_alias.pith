@@ -136,6 +136,7 @@ struct Made:
 #   values, whose summaries say which arguments they hand off; "return": `b` is
 #   returned; "task_result": `a` is a spawned call whose result the awaiting
 #   task takes
+# - "callback": the builtin call at `site` runs the function value `b` with the elements of `a`
 # - "handoff": `b` crosses to another task, `what` starting the message;
 #   "task_read": the part `a` of a spawned call reads the local `b` on the new
 #   task
@@ -304,11 +305,12 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
             # newly reachable target bodies in the same backstop loop.
             for b in af.bodies:
                 for ev in b.events:
-                    if ev.kind == "fv_call":
-                        prev := af.fv_targets[ev.a]
-                        refreshed := fn_value_targets(af, ev.a)
+                    if ev.kind == "fv_call" or ev.kind == "callback":
+                        called := if ev.kind == "fv_call": ev.a else: ev.b
+                        prev := af.fv_targets[called]
+                        refreshed := if ev.kind == "fv_call": fn_value_targets(af, called) else: callback_targets(af, called)
                         if refreshed.len() > prev.len():
-                            af.fv_targets.insert(ev.a, refreshed)
+                            af.fv_targets.insert(called, refreshed)
                             for target in refreshed:
                                 params_of_fn(af, target)
                                 af.called.insert(target, true)
@@ -1008,6 +1010,13 @@ fn record_higher_order_builtin_events(af: AliasFlow, body: AliasBody, idx: Int, 
         note_callback(af, av)
         if elem_may_share:
             push_alias_event(body, "ho_call", receiver, av, idx, block, "")
+        # what a closure does with its parameters is judged in its body
+        if get_node(av).kind != "lambda" and (elem_may_share or node.value == "reduce"):
+            if note_targets(af, af.fv_targets, body, av, callback_targets(af, av)):
+                push_alias_event(body, "callback", receiver, av, idx, block, "")
+            elif af.fns.pruned:
+                af.fv_targets.insert(av, [])
+                push_alias_event(body, "callback", receiver, av, idx, block, "")
 
 fn alias_struct_literal_events(body: AliasBody, idx: Int, block: Int):
     node := get_node(idx)
@@ -1172,9 +1181,16 @@ fn params_of_fn(af: AliasFlow, t: Int) -> List[Int]:
 # the callee's. a function value that reaches the call through a local, a
 # field or a parameter cannot be followed, so any of them may.
 fn fn_value_targets(af: AliasFlow, idx: Int) -> List[Int]:
-    node := get_node(idx)
-    nargs := node.children.len() - 1
-    callee_tids := fn_value_callee_tids(idx)
+    return functions_that_fit(af, fn_value_callee_tids(idx), get_node(idx).children.len() - 1)
+
+# the same for a function value that a builtin such as `map` calls
+fn callback_targets(af: AliasFlow, value: Int) -> List[Int]:
+    decl := af.defs.get_default(value, -1)
+    if node_kind(value) == "ident" and decl >= 0 and node_kind(decl) == "fn_decl":
+        return [decl]
+    return functions_that_fit(af, node_typings(value), 0)
+
+fn functions_that_fit(af: AliasFlow, callee_tids: List[Int], nargs: Int) -> List[Int]:
     mut out: List[Int] := []
     for d, sites in af.fn_values:
         if nargs > params_of_fn(af, d).len():
@@ -1188,11 +1204,11 @@ fn fn_value_targets(af: AliasFlow, idx: Int) -> List[Int]:
             out.push(d)
     return out
 
-# the functions a "call" or an "fv_call" event may run
+# the functions a "call", an "fv_call" or a "callback" event may run
 fn event_targets(af: AliasFlow, ev: AliasEvent) -> List[Int]:
     if ev.kind == "fv_call":
         return af.fv_targets[ev.a]
-    return af.targets[ev.a]
+    return if ev.kind == "callback": af.fv_targets[ev.b] else: af.targets[ev.a]
 
 # the kind of type a node has in every typing the check gave it, or "" when
 # it has none or they differ
@@ -2217,6 +2233,9 @@ fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
             return st.multi_stored.contains_key(uf_find(st, af.defs[idx]))
         return false
     is_call := kind == "call" or kind == "method_call"
+    if kind == "method_call" and receiver_kind(node.children[0]) == "channel":
+        # whoever sent it may have put one buffer into it twice
+        return true
     # a variant of an enum and what a builtin returns can have every argument in them, as a literal
     is_made_here := is_struct_literal(idx) or (is_call and not af.targets.contains_key(idx) and not calls_function_value(af.defs, idx))
     if kind == "list" or kind == "map" or kind == "set" or kind == "tuple" or kind == "struct_init" or is_made_here:
@@ -3493,31 +3512,18 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                     af.out.push(Diagnostic("error", code, "this is a part of a `{get_type_name(cut.tid)}` whose `drop` gives it {given_to(code)}, so nothing else can keep it", file, node.line, node.col, "use the part through the value that has it, or take a copy"))
                     break
         elif ev.kind == "call" or ev.kind == "fv_call":
+            site := if ev.kind == "fv_call": ev.a else: -1
             for t in event_targets(af, ev):
-                if let s = summary_of(af, t):
-                    kept := s.consumed
-                    for key in kept.keys():
-                        arg := call_arg(af, ev.a, t, key)
-                        if arg >= 0 and node_may_share(af, arg):
-                            mut moved: List[String] := []
-                            site := if ev.kind == "fv_call": ev.a else: -1
-                            mut what := ""
-                            if kept[key] == "E248f":
-                                what = value_refusal(af, body, st, g, arg, moved, "*", true, site)
-                            else:
-                                what = value_refusal(af, body, st, g, arg, moved, "", false, site)
-                            if what == "":
-                                note_consumed(consumed, moved, kept[key])
-                            elif report:
-                                mut code := kept[key]
-                                mut where := "hands it to another task"
-                                if code == "E276":
-                                    where = "stores it under a lock"
-                                elif code == "E248f":
-                                    code = "E248"
-                                    where = "stores it in a frozen field"
-                                node := get_node(arg)
-                                af.out.push(Diagnostic("error", code, "'" + get_node(t).value + "' " + where + ", so it must hold no buffer anything else reaches, and this argument shares one with " + what, file, node.line, node.col, fix_for(what, "pass a value nothing else holds, or a copy")))
+                for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
+                    judge_argument(af, body, st, g, call_arg(af, ev.a, t, key), t, code, site, false, consumed, report)
+        elif ev.kind == "callback":
+            for t in event_targets(af, ev):
+                for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
+                    start := get_node(ev.site)
+                    if start.value == "reduce" and key == "p0":
+                        judge_argument(af, body, st, g, arg_value(start.children[1]), t, code, ev.site, false, consumed, report)
+                    else:
+                        judge_argument(af, body, st, g, ev.a, t, code, ev.site, true, consumed, report)
     if report:
         report_lock_leaks(af, body, st, g)
         report_late_drops(af, body, st, g)
@@ -3533,6 +3539,23 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                 node := get_node(ev.b)
                 af.out.push(Diagnostic("error", "E276", "'" + guarded_segment(ev.a) + "' is guarded, and this stores a value that shares a buffer with " + why + ", so the buffer is reached outside the lock", file, node.line, node.col, fix_for(why, "store a copy, or build the value inside the block")))
     return consumed
+
+# judge the value `arg` that the function `target` hands to another task, stores under a lock or in a
+# frozen field, as `code` says. with `each`, it gets the elements of `arg` one by one.
+fn judge_argument(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, arg: Int, target: Int, code: String, site: Int, each: Bool, consumed: Map[String, String], report: Bool):
+    if arg < 0 or not node_may_share(af, arg):
+        return
+    mut moved: List[String] := []
+    frozen := code == "E248f"
+    mut what := value_refusal(af, body, st, g, arg, moved, if frozen: "*" else: "", frozen, site)
+    if what == "" and each and not frozen and (not moved.is_empty() or expr_has_internal_alias(af, st, arg)):
+        what = "another element, because one buffer can be in it twice"
+    if what == "":
+        note_consumed(consumed, moved, code)
+    elif report:
+        where := if frozen: "stores it in a frozen field" elif code == "E276": "stores it under a lock" else: "hands it to another task"
+        node := get_node(arg)
+        af.out.push(Diagnostic("error", if frozen: "E248" else: code, "'" + get_node(target).value + "' " + where + ", so it must hold no buffer anything else reaches, and this argument shares one with " + what, af.files[body.module], node.line, node.col, fix_for(what, "pass a value nothing else holds, or a copy")))
 
 fn given_to(code: String) -> String:
     return if code == "E276": "to a lock" else: "to another task"

@@ -5440,8 +5440,8 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
 
     left_node := get_node(node.children[0])
     right_node := get_node(node.children[1])
-    # a literal takes the integer type of the other side, so that side goes first
-    first := if is_integer_literal(left_node): 1 else: 0
+    # a literal takes the type of the other side, so that side goes first
+    first := if is_integer_literal(left_node) or waits_for_array(node.children[0], node.children[1]): 1 else: 0
     first_type := c_check_expr(node.children[first], scope_id)
     second := node.children[1 - first]
     if is_integer_literal(get_node(second)):
@@ -6556,9 +6556,14 @@ fn check_assertion_equality(call_idx: Int, name: String, arg_indices: List[Int],
     if second_node.kind == "arg":
         if second_node.children.len() > 0:
             second_expr = second_node.children[0]
-    note_array_beside(second_expr, c_check_expr(first_expr, scope_id))
+    if waits_for_array(first_expr, second_expr):
+        note_array_beside(first_expr, c_check_expr(second_expr, scope_id))
+        c_check_expr(first_expr, scope_id)
+    else:
+        note_array_beside(second_expr, c_check_expr(first_expr, scope_id))
+        c_check_expr(second_expr, scope_id)
     t1 := read_as_list(first_expr, if first_expr == first_idx: call_idx else: first_idx, c_get_expr_type(first_expr), scope_id)
-    t2 := read_as_list(second_expr, if second_expr == second_idx: call_idx else: second_idx, c_check_expr(second_expr, scope_id), scope_id)
+    t2 := read_as_list(second_expr, if second_expr == second_idx: call_idx else: second_idx, c_get_expr_type(second_expr), scope_id)
     if is_error_type(t1) == false:
         if is_error_type(t2) == false:
             if t1 != t2 and types_structurally_equal(t1, t2) == false:
@@ -10801,6 +10806,14 @@ fn check_interface_element(value_idx: Int, iface_tid: Int, scope_id: Int):
 fn note_array_beside(value_idx: Int, beside_tid: Int):
     if is_array_type(beside_tid):
         note_literal_target(value_idx, beside_tid)
+
+# whether the left side of `==` is a list literal, or has one in a branch, and the right side is
+# not. the right side is checked first then, since it can be an array.
+fn waits_for_array(left_idx: Int, right_idx: Int) -> Bool:
+    return has_list_literal(left_idx) and not has_list_literal(right_idx)
+
+fn has_list_literal(idx: Int) -> Bool:
+    return idx >= 0 and (node_kind(idx) == "list" or not branch_ends(idx).filter(has_list_literal).is_empty())
 
 # `[a, b, c]` where an array is wanted. it has the type of the array even when it was reported,
 # so that nothing is reported twice.

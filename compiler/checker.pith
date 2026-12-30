@@ -3475,146 +3475,73 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     if op == "eq" or op == "neq":
         left_is_none := left_node.kind == "none_lit" or is_none_type(left)
         right_is_none := right_node.kind == "none_lit" or is_none_type(right)
-        if left_is_none and right_is_none:
+        if left_is_none and (right_is_none or get_type_info(right).kind == "optional"):
             return TID_BOOL
-        if left_is_none:
-            if get_type_info(right).kind == "optional":
-                return TID_BOOL
-        if right_is_none:
-            if get_type_info(left).kind == "optional":
-                return TID_BOOL
+        if right_is_none and get_type_info(left).kind == "optional":
+            return TID_BOOL
 
-    if is_error_type(left):
-        return TID_ERR
-    if is_error_type(right):
+    if is_error_type(left) or is_error_type(right):
         return TID_ERR
 
-    # string concatenation
-    if op == "add":
-        if left == TID_STRING:
-            if right == TID_STRING:
-                return TID_STRING
-            report_error_with_fix("E217", "operator + joins a String with another String, got " + type_text(right), "put the value in the text, as in \"{{value}}\"")
-            return TID_ERR
-
-    # arithmetic operators: add, sub, mul, div, mod
-    if op == "add":
-        if is_numeric_type(left) == false:
-            report_error("E217", "operator + requires numeric type, got " + type_text(left))
-            return TID_ERR
-        if left != right:
-            report_error("E217", "operator + type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return left
-    if op == "sub":
-        if is_numeric_type(left) == false:
-            report_error("E217", "operator - requires numeric type, got " + type_text(left))
-            return TID_ERR
-        if left != right:
-            report_error("E217", "operator - type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return left
-    if op == "mul":
-        if is_numeric_type(left) == false:
-            report_error("E217", "operator * requires numeric type, got " + type_text(left))
-            return TID_ERR
-        if left != right:
-            report_error("E217", "operator * type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return left
-    if op == "div":
-        if is_numeric_type(left) == false:
-            report_error("E217", "operator / requires numeric type, got " + type_text(left))
-            return TID_ERR
-        if left != right:
-            report_error("E217", "operator / type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return left
-    if op == "mod":
-        if is_integer_type(left) == false:
-            report_error("E217", "operator % requires integer type, got " + type_text(left))
-            return TID_ERR
-        if left != right:
-            report_error("E217", "operator % type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return left
-
-    # comparison operators: eq, neq
-    if op == "eq" or op == "neq":
-        mut coll := equality_collection_kind(left)
-        if coll == "":
-            coll = equality_collection_kind(right)
-        if coll != "":
-            symbol := if op == "neq": "!=" else: "=="
-            report_error_with_fix("E217", "operator " + symbol + " is not defined on a " + coll + ": it would compare identity, not contents", equality_collection_fix(coll))
-            return TID_ERR
-    if op == "eq":
-        if not types_compare(left, right):
-            report_error("E217", "operator == type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return TID_BOOL
-    if op == "neq":
-        if not types_compare(left, right):
-            report_error("E217", "operator != type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return TID_BOOL
-
-    # ordering: lt, gt, lte, gte
-    if op == "lt":
-        if is_numeric_type(left) == false:
-            if left != TID_STRING:
-                report_error("E217", "operator < requires numeric or string type, got " + type_text(left))
+    match op:
+        "add" | "sub" | "mul" | "div" =>
+            if op == "add" and left == TID_STRING:
+                if right == TID_STRING:
+                    return TID_STRING
+                report_error_with_fix("E217", "operator + joins a String with another String, got " + type_text(right), "put the value in the text, as in \"{{value}}\"")
                 return TID_ERR
-        if left != right:
-            report_error("E217", "operator < type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return TID_BOOL
-    if op == "gt":
-        if is_numeric_type(left) == false:
-            if left != TID_STRING:
-                report_error("E217", "operator > requires numeric or string type, got " + type_text(left))
+            if not is_numeric_type(left):
+                return refuse_operand(op, "numeric type", left)
+            return if left == right: left else: refuse_operands(op, left, right)
+        "mod" =>
+            if not is_integer_type(left):
+                return refuse_operand(op, "integer type", left)
+            return if left == right: left else: refuse_operands(op, left, right)
+        "eq" | "neq" =>
+            mut coll := equality_collection_kind(left)
+            if coll == "":
+                coll = equality_collection_kind(right)
+            if coll != "":
+                report_error_with_fix("E217", "operator " + operator_text(op) + " is not defined on a " + coll + ": it would compare identity, not contents", equality_collection_fix(coll))
                 return TID_ERR
-        if left != right:
-            report_error("E217", "operator > type mismatch: " + type_text(left) + " vs " + type_text(right))
+            return if types_compare(left, right): TID_BOOL else: refuse_operands(op, left, right)
+        "lt" | "gt" | "lte" | "gte" =>
+            if not is_numeric_type(left) and left != TID_STRING:
+                return refuse_operand(op, "numeric or string type", left)
+            return if left == right: TID_BOOL else: refuse_operands(op, left, right)
+        "and" | "or" =>
+            if left != TID_BOOL:
+                return refuse_operand(op, "Bool", left)
+            if right != TID_BOOL:
+                return refuse_operand(op, "Bool", right)
+            return TID_BOOL
+        _ =>
             return TID_ERR
-        return TID_BOOL
-    if op == "lte":
-        if is_numeric_type(left) == false:
-            if left != TID_STRING:
-                report_error("E217", "operator <= requires numeric or string type, got " + type_text(left))
-                return TID_ERR
-        if left != right:
-            report_error("E217", "operator <= type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return TID_BOOL
-    if op == "gte":
-        if is_numeric_type(left) == false:
-            if left != TID_STRING:
-                report_error("E217", "operator >= requires numeric or string type, got " + type_text(left))
-                return TID_ERR
-        if left != right:
-            report_error("E217", "operator >= type mismatch: " + type_text(left) + " vs " + type_text(right))
-            return TID_ERR
-        return TID_BOOL
 
-    # logical: and, or
-    if op == "and":
-        if left != TID_BOOL:
-            report_error("E217", "operator 'and' requires Bool, got " + type_text(left))
-            return TID_ERR
-        if right != TID_BOOL:
-            report_error("E217", "operator 'and' requires Bool, got " + type_text(right))
-            return TID_ERR
-        return TID_BOOL
-    if op == "or":
-        if left != TID_BOOL:
-            report_error("E217", "operator 'or' requires Bool, got " + type_text(left))
-            return TID_ERR
-        if right != TID_BOOL:
-            report_error("E217", "operator 'or' requires Bool, got " + type_text(right))
-            return TID_ERR
-        return TID_BOOL
+# an operator as a message writes it
+fn operator_text(op: String) -> String:
+    return match op:
+        "add" => "+"
+        "sub" => "-"
+        "mul" => "*"
+        "div" => "/"
+        "mod" => "%"
+        "eq" => "=="
+        "neq" => "!="
+        "lt" => "<"
+        "gt" => ">"
+        "lte" => "<="
+        "gte" => ">="
+        _ => "'" + op + "'"
 
+# report an operand of a type that the operator does not take
+fn refuse_operand(op: String, wanted: String, tid: Int) -> Int:
+    report_error("E217", "operator " + operator_text(op) + " requires " + wanted + ", got " + type_text(tid))
+    return TID_ERR
+
+# report two operands whose types do not go together
+fn refuse_operands(op: String, left: Int, right: Int) -> Int:
+    report_error("E217", "operator " + operator_text(op) + " type mismatch: " + type_text(left) + " vs " + type_text(right))
     return TID_ERR
 
 # ---------------------------------------------------------------

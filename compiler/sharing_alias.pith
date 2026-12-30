@@ -2905,6 +2905,12 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
                             mut stored: List[String] := []
                             s.stores.insert(src, stored)
                         push_source(s.stores[src], other)
+    # a part of the parameter that is stored in another part of it, by way of a local
+    for h, i in st.holders:
+        held := list_of(g.all, uf_find(st, st.held[i]))
+        for src in list_of(g.own, uf_find(st, h)):
+            if is_param_source(src) and held.contains(src):
+                push_source(s.multi_stores, src)
     for pc in st.param_calls:
         root := uf_find(st, pc.a)
         if g.escaped.contains_key(root):

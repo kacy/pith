@@ -852,6 +852,13 @@ A value may cross only when nothing else holds what it holds:
   use in a closure, a `defer` or an `errdefer` does, wherever it is written.
 - A parameter can be moved the same way. The function then keeps what it is
   handed, and each call to it is judged as a handoff of its argument.
+- The name of a `for` loop, or one of several names in a pattern, can be moved
+  if the value it comes from can't hold one buffer twice. `twice(job)`, which
+  returns `[job, job]`, can, so a loop over it can't send each element. A
+  list of jobs that share one `parts` list can too. The checker reads this from
+  the function that builds the value. It assumes that a function which copies
+  elements of its argument into a new list can add one twice, and that a
+  `next()` which returns a value its iterator still holds can return it again.
 
 A spawn evaluates its arguments on the new task, so an argument that reads a
 local, such as `spawn total(copy_list(xs))`, reads `xs` there while this

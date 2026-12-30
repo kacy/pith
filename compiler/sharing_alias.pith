@@ -89,6 +89,8 @@ struct AliasSummary:
 # - "alias": a local `a` takes `b`; "part": a local `a` takes a part of `b`, and when `what` is
 #   "inside", it can be anything that `b` holds;
 #   "take": a local `a` takes `b` out of a guard that no longer holds it
+# - "split": the names of the pattern `a` take parts of `b`, on each pass when `what` is "loop"
+#   or "next". for "next", `b` is the call of the iterator's `next()`
 # - "store": the container `a` takes `b`; "mutate": `a` is changed in place;
 #   "escape": `b` goes where the pass cannot follow
 # - "call": `a` is a call to functions with summaries; "fv_call": `a` is a
@@ -184,6 +186,9 @@ struct AliasSolve:
     guarded_stores: List[AliasEvent]
     loop_stores: List[AliasEvent]
     multi_stored: Map[Int, Bool]
+    # the groups of the names that took parts of a value which can have one buffer in it twice
+    # with the kind of the "split" event
+    split: Map[Int, String]
     frozen_roots: Map[Int, String]
 
 # the builtin methods that take their result out of the receiver
@@ -658,6 +663,10 @@ fn alias_pattern(body: AliasBody, pat: Int, subject: Int, block: Int):
     for child in get_node(pat).children:
         alias_pattern(body, child, subject, block)
 
+fn split_pattern(body: AliasBody, pat: Int, subject: Int, block: Int, what: String):
+    alias_pattern(body, pat, subject, block)
+    push_alias_event(body, "split", pat, subject, pat, block, what)
+
 # whether an ident names a module global, guarded, threadlocal or followed
 fn names_global(af: AliasFlow, idx: Int) -> Bool:
     if not af.defs.contains_key(idx):
@@ -764,16 +773,16 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         else:
             push_alias_event(body, "return", -1, node.children[0], idx, block, "")
     elif kind == "for_stmt" and node.children.len() >= 3:
-        alias_pattern(body, node.children[2], node.children[0], block)
+        split_pattern(body, node.children[2], node.children[0], block, "loop")
         if node.children.len() >= 4 and node_has_kind(node.children[0], "map"):
-            alias_pattern(body, node.children[3], node.children[0], block)
+            split_pattern(body, node.children[3], node.children[0], block, "loop")
     elif (kind == "if_let" or kind == "while_let" or kind == "if_let_expr" or kind == "elif_let_branch") and node.children.len() >= 2:
-        alias_pattern(body, node.children[0], node.children[1], block)
+        split_pattern(body, node.children[0], node.children[1], block, "")
     elif (kind == "match" or kind == "match_expr") and node.children.len() >= 1:
         for arm in node.children:
             an := get_node(arm)
             if an.kind == "arm" and an.children.len() > 0:
-                alias_pattern(body, an.children[0], node.children[0], block)
+                split_pattern(body, an.children[0], node.children[0], block, "")
     elif kind == "call" or kind == "method_call" or kind == "struct_init":
         alias_call_events(af, body, idx, block, loop_node)
     elif kind == "ident":
@@ -785,7 +794,7 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         if kind == "for_stmt":
             alias_call_events(af, body, call, block, idx)
             if node.children.len() >= 3:
-                alias_pattern(body, node.children[2], call, block)
+                split_pattern(body, node.children[2], call, block, "next")
         else:
             alias_call_events(af, body, call, block, loop_node)
     is_loop := kind == "for_stmt" or kind == "while_stmt" or kind == "while_let"
@@ -1272,6 +1281,20 @@ fn collect_lambda_returns(idx: Int, out: List[Int]):
     for child in node.children:
         collect_lambda_returns(child, out)
 
+# the expressions that a closure returns the value of
+fn lambda_results(lam: Int) -> List[Int]:
+    mut results: List[Int] := []
+    for child in get_node(lam).children:
+        cn := get_node(child)
+        if cn.kind == "body" and cn.children.len() > 0:
+            results.push(cn.children[0])
+        elif cn.kind == "block":
+            collect_lambda_returns(child, results)
+            tm := unwrap_tail_match(child)
+            if tm >= 0:
+                collect_tail_match_exprs(tm, results)
+    return results
+
 # roots returned by a synchronous higher-order builtin callback (inline lambda,
 # named function, or opaque function value). lambda parameters are filtered out
 # because the receiver / accumulator roots are already merged by `call_roots`.
@@ -1279,19 +1302,10 @@ fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots, held: Bool):
     node := get_node(cb)
     if node.kind == "lambda":
         mut lam_params: Map[Int, Bool] := {}
-        mut ret_exprs: List[Int] := []
         for child in node.children:
-            cn := get_node(child)
-            if cn.kind == "param":
+            if get_node(child).kind == "param":
                 lam_params.insert(child, true)
-            elif cn.kind == "body" and cn.children.len() > 0:
-                ret_exprs.push(cn.children[0])
-            elif cn.kind == "block":
-                collect_lambda_returns(child, ret_exprs)
-                tm := unwrap_tail_match(child)
-                if tm >= 0:
-                    collect_tail_match_exprs(tm, ret_exprs)
-        for ret_expr in ret_exprs:
+        for ret_expr in lambda_results(cb):
             sub := empty_roots()
             collect_roots(af, ret_expr, sub)
             filtered := empty_roots()
@@ -1809,8 +1823,11 @@ fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
         if af.defs.contains_key(idx):
             return st.multi_stored.contains_key(uf_find(st, af.defs[idx]))
         return false
-    if kind == "list" or kind == "map" or kind == "set" or kind == "tuple" or kind == "struct_init" or is_struct_literal(idx):
-        first_arg := if kind == "call" or kind == "method_call": 1 else: 0
+    is_call := kind == "call" or kind == "method_call"
+    # a variant of an enum and what a builtin returns can have every argument in them, as a literal
+    is_made_here := is_struct_literal(idx) or (is_call and not af.targets.contains_key(idx) and not calls_function_value(af.defs, idx))
+    if kind == "list" or kind == "map" or kind == "set" or kind == "tuple" or kind == "struct_init" or is_made_here:
+        first_arg := if kind == "call" or (is_call and is_struct_literal(idx)): 1 else: 0
         mut seen_groups: Map[Int, Bool] := {}
         for child, i in node.children:
             if i < first_arg:
@@ -1818,70 +1835,98 @@ fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
             mut val := arg_value(child)
             if kind == "map" and get_node(val).kind == "entry" and get_node(val).children.len() >= 2:
                 val = get_node(val).children[1]
-            if expr_has_internal_alias(af, st, val):
+            if expr_has_internal_alias(af, st, val) or (is_callback_expr(val) and callback_has_internal_alias(af, st, val)):
                 return true
+            if (node.value == "map" or node.value == "flat_map") and is_callback_expr(val):
+                cb_r := empty_roots()
+                collect_callback_return_roots(af, val, cb_r, false)
+                if cb_r.locals.len() + cb_r.held_locals.len() + cb_r.sources.len() + cb_r.held_sources.len() > 0:
+                    return true
             for rg in reachable_groups(st, alias_roots(af, st, val)):
                 if seen_groups.contains_key(rg):
                     return true
             for rg in reachable_groups(st, alias_roots(af, st, val)):
                 seen_groups.insert(rg, true)
         return false
-    if kind == "call" or kind == "method_call":
+    if is_call:
         if calls_function_value(af.defs, idx):
             return true
-        if af.targets.contains_key(idx):
-            for t in af.targets[idx]:
-                if let s = summary_of(af, t):
-                    if s.returns_aliased:
+        for t in af.targets.get_default(idx, []):
+            if let s = summary_of(af, t):
+                if s.returns_aliased:
+                    return true
+                # if the callee passes through two distinct params that
+                # alias the same group at this call site, the result has
+                # internal aliasing too (e.g. `make_pair(v, v)`)
+                mut ret_params: List[String] := []
+                for src in s.direct:
+                    if is_param_source(src) and not ret_params.contains(src):
+                        ret_params.push(src)
+                for src in s.content:
+                    if is_param_source(src) and not ret_params.contains(src):
+                        ret_params.push(src)
+                mut seen_p_groups: Map[Int, Bool] := {}
+                for pk in ret_params:
+                    arg := call_arg(af, idx, t, pk)
+                    if arg < 0:
+                        continue
+                    if expr_has_internal_alias(af, st, arg):
                         return true
-                    # if the callee passes through two distinct params that
-                    # alias the same group at this call site, the result has
-                    # internal aliasing too (e.g. `make_pair(v, v)`)
-                    mut ret_params: List[String] := []
-                    for src in s.direct:
-                        if is_param_source(src) and not ret_params.contains(src):
-                            ret_params.push(src)
-                    for src in s.content:
-                        if is_param_source(src) and not ret_params.contains(src):
-                            ret_params.push(src)
-                    mut seen_p_groups: Map[Int, Bool] := {}
-                    for pk in ret_params:
-                        arg := call_arg(af, idx, t, pk)
-                        if arg < 0:
-                            continue
-                        if expr_has_internal_alias(af, st, arg):
+                    for rg in reachable_groups(st, alias_roots(af, st, arg)):
+                        if seen_p_groups.contains_key(rg):
                             return true
-                        for rg in reachable_groups(st, alias_roots(af, st, arg)):
-                            if seen_p_groups.contains_key(rg):
-                                return true
-                        for rg in reachable_groups(st, alias_roots(af, st, arg)):
-                            seen_p_groups.insert(rg, true)
-            return false
-        if kind == "method_call" and node.children.len() > 0:
-            if expr_has_internal_alias(af, st, node.children[0]):
-                return true
-            if node.value == "map" or node.value == "flat_map":
-                for child, i in node.children:
-                    if i >= 1:
-                        av := arg_value(child)
-                        if is_callback_expr(av):
-                            cb_r := empty_roots()
-                            collect_callback_return_roots(af, av, cb_r, false)
-                            if cb_r.locals.len() > 0 or cb_r.held_locals.len() > 0 or cb_r.sources.len() > 0 or cb_r.held_sources.len() > 0:
-                                return true
+                    for rg in reachable_groups(st, alias_roots(af, st, arg)):
+                        seen_p_groups.insert(rg, true)
         return false
     if kind == "await":
         return true
+    if kind == "lambda" or kind == "spawn":
+        return false
     if kind == "block" and node.children.len() > 0:
         return expr_has_internal_alias(af, st, node.children[node.children.len() - 1])
-    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "arm":
-        for child, i in node.children:
-            if i >= 1 and expr_has_internal_alias(af, st, child):
-                return true
+    # the subject of a `match` and a pattern are no part of the value
+    first := if kind == "match_expr" or kind == "arm" or kind == "if_let_expr": 1 else: 0
+    for child, i in node.children:
+        if i >= first and expr_has_internal_alias(af, st, child):
+            return true
     return false
 
+# whether a callback of a builtin can return a value with one buffer in it twice. what an unknown
+# function returns is a value that the pass can't follow, which is refused anyway.
+fn callback_has_internal_alias(af: AliasFlow, st: AliasSolve, cb: Int) -> Bool:
+    if node_kind(cb) == "lambda":
+        return lambda_results(cb).filter(fn(result: Int) => expr_has_internal_alias(af, st, result)).len() > 0
+    return summary_of(af, af.defs.get_default(cb, -1)).unwrap_or(af.nothing).returns_aliased
+
+# note the names that take parts of a value which can have one buffer in it twice. each of them
+# can share its value with another one, or with the same name on another pass of the loop.
+fn note_splits(af: AliasFlow, body: AliasBody, st: AliasSolve):
+    for ev in body.events:
+        if ev.kind != "split":
+            continue
+        names := pattern_names(af, ev.a)
+        if ev.what == "" and names.len() < 2:
+            continue
+        if expr_has_internal_alias(af, st, ev.b) or (ev.what == "next" and returns_what_it_keeps(af, ev.b)):
+            for name in names:
+                st.split.insert(uf_find(st, name), ev.what)
+
+# the names of a pattern that can share a value
+fn pattern_names(af: AliasFlow, pat: Int) -> List[Int]:
+    node := get_node(pat)
+    if node.children.is_empty():
+        return if node_may_share(af, pat): [pat] else: []
+    mut names: List[Int] := []
+    for child in node.children:
+        names.extend(pattern_names(af, child))
+    return names
+
+# whether a `next()` returns a value that its iterator still has, so the next pass can get it too
+fn returns_what_it_keeps(af: AliasFlow, call: Int) -> Bool:
+    return af.targets.get_default(call, []).filter(fn(t: Int) => summary_of(af, t).unwrap_or(af.nothing).direct.contains("s")).len() > 0
+
 fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
-    st := AliasSolve(parent: {}, roots: {}, srcs: {}, held_srcs: {}, holders: [], held: [], muts: {}, deep_muts: {}, parts: [], escs: {}, direct_mut: {}, direct_esc: {}, param_calls: [], guarded_stores: [], loop_stores: [], multi_stored: {}, frozen_roots: {})
+    st := AliasSolve(parent: {}, roots: {}, srcs: {}, held_srcs: {}, holders: [], held: [], muts: {}, deep_muts: {}, parts: [], escs: {}, direct_mut: {}, direct_esc: {}, param_calls: [], guarded_stores: [], loop_stores: [], multi_stored: {}, split: {}, frozen_roots: {})
     mut reassigned_params: Map[Int, Bool] := {}
     for ev in body.events:
         if (ev.kind == "alias" or ev.kind == "part" or ev.kind == "take") and body.initial.contains_key(ev.a):
@@ -2003,6 +2048,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
             if st.multi_stored.contains_key(dr) and not st.multi_stored.contains_key(hr):
                 st.multi_stored.insert(hr, true)
                 ms_changed = true
+    note_splits(af, body, st)
     mut seen_store_groups: Map[String, Map[Int, String]] := {}
     for ev in st.guarded_stores:
         if not node_may_share(af, ev.b):
@@ -2484,6 +2530,8 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
                 return name + ", which this scope uses again"
             if g.mutated.contains_key(root):
                 return name + ", which this scope still changes in place"
+        if not frozen_only and st.split.contains_key(root) and not each_goes_to(af, body, guard, st.split[root], members, value):
+            return "another part of what " + name + " was taken from"
         for src in own_params:
             push_source(moved, src)
     for src in moved:
@@ -2495,6 +2543,18 @@ fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
 
 fn frozen_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String]) -> String:
     return value_refusal(af, body, st, g, value, consumed, "*", true, -1)
+
+# whether every pass of a loop does nothing with its part but store it, as `value`, under the
+# lock `guard`. then only that lock has the buffer, however often.
+fn each_goes_to(af: AliasFlow, body: AliasBody, guard: String, what: String, members: List[Int], value: Int) -> Bool:
+    if guard == "" or guard == "*" or what == "":
+        return false
+    mut inside: Map[Int, Bool] := {}
+    collect_subtree(value, inside)
+    mut uses: List[Int] := []
+    mut closure_uses: List[Int] := []
+    collect_uses(af, body.decl, members, inside, -1, value, uses, closure_uses)
+    return uses.is_empty() and closure_uses.is_empty()
 
 # whether a group of locals is used again once `value` is handed over
 fn used_again(af: AliasFlow, body: AliasBody, members: List[Int], value: Int) -> Bool:

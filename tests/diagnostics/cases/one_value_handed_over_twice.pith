@@ -1,0 +1,99 @@
+# a list can have one value in it twice. a loop that sends each element then gives the value to two
+# tasks, although no name in the loop is used again. the same goes for the parts of a pattern.
+from std.iter import Iterator
+
+struct Job:
+    pub mut name: String
+    pub mut parts: List[String]
+
+struct Batch:
+    jobs: List[Job]
+
+enum Work:
+    Two(Job, Job)
+    One(Job)
+
+struct Repeat:
+    job: Job
+    mut left: Int
+
+guard mu:
+    mut kept: List[Job] := []
+
+impl Iterator for Repeat:
+    type Item = Job
+    fn next() -> Job?:
+        self.left -= 1
+        return if self.left < 0: none else: self.job
+
+fn twice(job: Job) -> List[Job]:
+    return [job, job]
+
+fn sharing_parts() -> Batch:
+    parts := ["x"]
+    return Batch([Job("a", parts), Job("b", parts)])
+
+fn two() -> Work:
+    job := Job("a", ["x"])
+    return Work.Two(job, job)
+
+fn made(names: List[String]) -> List[Job]:
+    mut jobs: List[Job] := []
+    for name in names:
+        jobs.push(Job(name, [name]))
+    return jobs
+
+fn from_a_function(out: Channel[Job]):
+    for job in twice(Job("a", ["x"])):
+        out.send(job)
+
+fn from_a_field(out: Channel[Job]):
+    for job in sharing_parts().jobs:
+        out.send(job)
+
+fn from_a_filter(out: Channel[Job]):
+    for job in twice(Job("a", ["x"])).filter(fn(j: Job) => j.name != ""):
+        out.send(job)
+
+fn from_an_iterator(out: Channel[Job]):
+    for job in Repeat(Job("a", ["x"]), 2):
+        out.send(job)
+
+fn from_a_pattern(out: Channel[Job]):
+    match two():
+        Work.Two(first, second) =>
+            out.send(first)
+            second.parts.push("y")
+        Work.One(only) => out.send(only)
+
+fn to_a_task():
+    mut tasks: List[Task[Int]] := []
+    for job in twice(Job("a", ["x"])):
+        tasks.push(spawn size(job))
+    for task in tasks:
+        print("{await task}")
+
+# each of these has a value once, or gives it to one owner
+fn accepted(out: Channel[Job]):
+    for job in made(["a", "b"]):
+        out.send(job)
+    for job in [Job("a", ["x"]), Job("b", ["y"])]:
+        out.send(job)
+    for job in ["a", "b"].map(fn(name: String) => Job(name, ["x"])):
+        out.send(job)
+    for job in twice(Job("a", ["x"])):
+        locked mu:
+            kept.push(job)
+
+fn size(job: Job) -> Int:
+    return job.parts.len()
+
+fn main():
+    out := Channel[Job](16)
+    accepted(out)
+    from_a_function(out)
+    from_a_field(out)
+    from_a_filter(out)
+    from_an_iterator(out)
+    from_a_pattern(out)
+    to_a_task()

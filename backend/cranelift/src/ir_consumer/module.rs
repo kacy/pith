@@ -52,8 +52,7 @@ pub fn compile_from_ir_with_options(
     let mut string_data: Vec<(String, String)> = Vec::new();
     let mut ir_files: HashMap<u32, String> = HashMap::new();
     let mut func_meta: HashMap<String, (u32, u32, String)> = HashMap::new();
-    // the struct names (and aliases) the IR declares: a legacy call to one is
-    // its constructor, and a load of one is a zero
+    // the struct names (and aliases) the IR declares: a load of one is a zero
     let mut struct_names: HashSet<String> = HashSet::new();
     let mut global_data: HashMap<String, Global> = HashMap::new();
     let mut str_globals: Vec<(String, String)> = Vec::new(); // (global_name, string_id)

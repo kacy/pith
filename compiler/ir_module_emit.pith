@@ -11,15 +11,15 @@ from type_names import written_names
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_default_symbol, ir_method_symbol, ir_root_items
 from ir_builder import ir_builder_lines, ir_emit, ir_emit_func_meta, ir_emit_tables, ir_reg, ir_str
-from ir_state import ir_emitted_functions, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_is_node_reachable, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_module_source_files, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_shared_err_label, ir_shared_oob_label, ir_startup_init_funcs, ir_tail_match_node, ir_tuple_walk_root, ir_generic_instances, ir_generic_instance_queue, ir_internal_error, ir_body_source_file
+from ir_state import ir_emitted_functions, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_return_kind, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_is_node_reachable, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_shared_err_label, ir_shared_oob_label, ir_startup_init_funcs, ir_tail_match_node, ir_tuple_walk_root, ir_generic_instances, ir_generic_instance_queue, ir_internal_error, ir_body_source_file
 from ir_types import ir_impl_method_key, ir_lookup_func_return, ir_rc_kind, ir_resolve_assoc_type, ir_type_from_tid
-from ir_symbols import ir_extract_optional_inner_type_with_subst, ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_function_symbol, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node
+from ir_symbols import ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_function_symbol, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node
 from ir_primitives import ir_rc_retain_reg
 from ir_match_emit import ir_function_tail_match
 from ir_decode_emit import ir_emit_decoder_body
 from ir_lower_data import ir_default_is_inline
 from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc
-from ir_type_infer import ir_extract_optional_inner_type, ir_extract_return_type, ir_find_body, ir_fn_miss_fails, ir_fn_return_result_depth, ir_fn_returns_result, ir_generic_subst_params, ir_impl_defines_method, ir_impl_type_name, ir_infer_type, ir_inherited_default_indices, ir_optional_inner_kind_of_param_return, ir_param_count, ir_resolve_assoc_in_generic, ir_specialized_optional_inner, ir_struct_instance_for_args, ir_type_kinds
+from ir_type_infer import ir_extract_return_type, ir_find_body, ir_generic_subst_params, ir_impl_defines_method, ir_impl_type_name, ir_infer_type, ir_inherited_default_indices, ir_param_count, ir_resolve_assoc_in_generic, ir_struct_instance_for_args, ir_type_kinds, ir_enter_return_type
 from ir_analysis import ir_record_borrow_params, ir_record_closure_params, ir_record_storage_keepers
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_rc_prologue_nodes, ir_expr_is_borrowed, ir_fn_bindings_by_param, ir_main_returns_exit_code
 from ir_count_marks import ir_emit_count_marks
@@ -145,17 +145,14 @@ fn ir_impl_func_specialized(idx: Int, base_impl_type: String, instance_type: Str
     if ret_type.len() == 0:
         ret_type = ir_extract_return_type(idx)
     ir_prepare_func_emission(ret_type)
-    ir_current_func_optional_inner_kind = ir_specialized_optional_inner(idx, inst_tid)
-    ir_current_func_miss_fails = ir_fn_miss_fails(idx)
     ir_current_impl_type = instance_type
     ir_current_impl_subst_params = params
     ir_current_impl_subst_args = arg_names
-    ir_current_func_result_depth = ir_fn_return_result_depth(idx)
-    ir_current_func_returns_result = ir_current_func_result_depth > 0
     # type-check the method against this instance before emitting it (see
     # ir_emit_generic_instance); the prologue's bind prepass then reads
     # real tids for the body's nodes.
     c_check_method_specialization(idx, inst_tid, false)
+    ir_enter_return_type(idx)
     spec_undo := ir_alpha_rename_fn(idx)
     disp := ir_display_name(instance_type + "." + orig_name)
     ir_current_func_display_name = disp
@@ -252,18 +249,7 @@ fn ir_emit_generic_instance(symbol: String):
     emit_ret := if ir_result_reg_funcs.contains_key(symbol): "result_reg" else: ret_type
     ir_prepare_func_emission(emit_ret)
     ir_current_arc_func = symbol
-    # a return type written as the bare parameter (`-> T`) is an optional
-    # whenever the type argument is one, and the return path must then forward
-    # the value instead of boxing it: the substituted kind is "tuple", which
-    # the return path otherwise reads as a result and wraps as an ok box (a
-    # second shell around the optional, #1042). the written-`T?` extractor
-    # below answers nothing for it, so the type argument answers instead.
-    ir_current_func_optional_inner_kind = ir_resolve_assoc_in_generic(ir_extract_optional_inner_type_with_subst(decl_idx, generic_params, concrete_types), generic_params, concrete_types)
-    if ir_current_func_optional_inner_kind.len() == 0:
-        ir_current_func_optional_inner_kind = ir_optional_inner_kind_of_param_return(decl_idx, generic_params, tids)
-    ir_current_func_returns_result = ir_fn_returns_result(decl_idx)
-    ir_current_func_result_depth = ir_fn_return_result_depth(decl_idx)
-    ir_current_func_miss_fails = ir_fn_miss_fails(decl_idx)
+    ir_enter_return_type(decl_idx)
     mut spec_base := if owner_type.len() > 0: owner_type + "." + decl_node.value else: ir_base_decl_name(decl_node.value)
     if ir_active_generic_module_path.len() > 0:
         spec_base = ir_active_generic_module_path + "." + spec_base
@@ -432,10 +418,7 @@ fn ir_func(idx: Int):
         ret_type = "result_reg"
     ir_prepare_func_emission(ret_type)
     ir_current_arc_func = sym
-    ir_current_func_optional_inner_kind = ir_extract_optional_inner_type(idx)
-    ir_current_func_returns_result = ir_fn_returns_result(idx)
-    ir_current_func_result_depth = ir_fn_return_result_depth(idx)
-    ir_current_func_miss_fails = ir_fn_miss_fails(idx)
+    ir_enter_return_type(idx)
     ir_emitting_main_body = bare_name == "main" and ir_current_module_path.len() == 0
     header_ret_type := if ir_main_returns_exit_code(): "int" else: ret_type
     disp := ir_display_name(bare_name)
@@ -470,12 +453,7 @@ fn ir_impl_func(idx: Int, impl_type: String):
     # so everything outside the rcall paths still sees the box world.
     emit_ret := if ir_result_reg_funcs.contains_key(full_name): "result_reg" else: ret_type
     ir_prepare_func_emission(emit_ret)
-    # an `-> Item?` return: resolve the inner kind too so the optional's
-    # payload is reclaimed correctly for heap-typed bindings
-    ir_current_func_optional_inner_kind = ir_resolve_assoc_type(impl_type, ir_extract_optional_inner_type(idx))
-    ir_current_func_returns_result = ir_fn_returns_result(idx)
-    ir_current_func_result_depth = ir_fn_return_result_depth(idx)
-    ir_current_func_miss_fails = ir_fn_miss_fails(idx)
+    ir_enter_return_type(idx)
     ir_current_impl_type = impl_type
     ir_current_arc_func = full_name
     disp := ir_display_name(impl_type + "." + orig_name)

@@ -228,18 +228,17 @@ salloc REG STRUCT_NAME NFIELDS FIELD...
 ```
 
 `call` covers direct calls that return a single value: runtime functions, user
-functions, and void calls. `RETKIND` names how to treat the result (see the
-type vocabulary). A void call is a `call` with a `void` retkind whose result
-register is never read. There is no separate `callv`.
+functions, and void calls. `FNAME` is the symbol of a function, here and in `rcall`. A
+parameter, a local variable, a global or a struct can have the same name, and the call
+still reaches the function. A name that no function has is an error. `RETKIND` names how
+to treat the result (see the type vocabulary). A void call is a `call` with a `void`
+retkind whose result register is never read. There is no separate `callv`.
 
 `callc` is the explicit closure-call form. `CLOSURE_REG` holds a closure handle
 (loaded from a local, parameter, loop variable, threadlocal, global, field, or
 expression); the consumer extracts its code pointer and hidden environment
 pointer and invokes it with `NARGS` user arguments, typing the return value
-according to `RETKIND`. All closure invocations emitted by the self-hosted
-compiler use `callc` directly. (The consumer and count checker still recognize
-the legacy `call REG LOCAL_SLOT ...` shape for backward compatibility with older
-hand-written IR tests.)
+according to `RETKIND`. It is the only way to call a closure.
 
 `rcall` is the register-pair form. It calls a function that returns an
 `(is_ok_or_some, payload)` pair and lands the two values in two registers:
@@ -260,8 +259,7 @@ slots via `pith_struct_alloc` and stores each `FIELD` argument into slot
 `0..NFIELDS-1` (leaving `REG`'s tracked kind cleared, the same as an explicit
 allocation). The self-hosted emitter currently lowers struct literals via
 explicit `__struct_alloc` + `sstore` (and `pith_struct_set_dtor` when needed),
-while the consumer, IR validator, and count checker accept both `salloc` and
-the legacy `call REG StructName ...` form.
+while the consumer, IR validator, and count checker accept `salloc` as well.
 
 **Memory and fields**
 
@@ -740,8 +738,7 @@ names is written at the construction. Any other default has a function without
 parameters in the module that declares the struct,
 `<mod>$__default_<Struct>.<field>`, and the construction calls it and takes over
 the count of the value. The consumer, validator, and count checker also
-support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
-`call REG StructName NFIELDS f0 ...` construction forms.
+support explicit `salloc REG StructName NFIELDS f0 ...`.
 
 **Runtime functions.** The set of runtime functions and their machine signatures
 lives in `runtime/abi/runtime_functions.txt`, one
@@ -820,18 +817,10 @@ source, because they need other code or the whole IR: `PITH_QUARANTINE`, `PITH_S
 `PITH_CPU`, `PITH_INLINE=0`, `PITH_GREEN_PREEMPT=0`, `PITH_CHECK_COUNTS` and
 `PITH_DUMP_IR`.
 
-## Consumer-side legacy compatibility & fast paths
+## Consumer fast paths
 
-The consumer keeps only minimal backward-compatibility handling for legacy IR
-shapes alongside backend-native inline fast paths:
-
-- **Legacy `call REG StructName` / `call REG LOCAL_SLOT` compatibility.** The
-  self-hosted emitter emits `__struct_alloc`+`sstore` and explicit `callc`,
-  while the consumer retains fallback dispatch for older IR tests.
-
-These are distinct from code-generation choices that belong in the back end
-regardless. The LLVM back end makes its own (see
-[its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
+Some code-generation choices belong in the back end. The LLVM back end makes its own
+(see [its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
 block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) and calls
 `pith_struct_alloc_unset` only when the list is empty. The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,

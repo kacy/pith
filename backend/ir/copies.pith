@@ -33,11 +33,6 @@ impl Scope:
     pub fn is_global(name: String) -> Bool:
         return self.globals.contains(name) or name.starts_with("__g_")
 
-    ## whether a global or a struct has this name, so that a call of it does not
-    ## reach a function.
-    pub fn hides(name: String) -> Bool:
-        return self.globals.contains(name) or self.structs.contains(name)
-
 ## a function that can be copied into its callers.
 pub struct Small:
     pub function: FunctionText
@@ -108,7 +103,7 @@ pub fn read_small(function: FunctionText, scope: Scope) -> Small?:
     if has_one_result(function.retkind) and has_plain_names(function, scope):
         if let small = cut_at_return(function):
             small.count_names()
-            if small.has_own_calls() and small.reads_what_it_has():
+            if not small.calls.contains(function.name) and small.reads_what_it_has():
                 small.find_structs(scope)
                 small.is_arithmetic = small.only_computes(scope)
                 return small
@@ -126,16 +121,6 @@ impl Small:
                 Instruction.ClosureOf(_, _) | Instruction.StackClosureOf(_, _) | Instruction.CallClosure(_) =>
                     self.has_closure = true
                 _ => continue
-
-    ## whether no call is of the function itself, or of a closure in a variable.
-    fn has_own_calls() -> Bool:
-        mut variables := self.stored.copy()
-        for name in self.function.params:
-            variables.add(name)
-        for instruction in self.code:
-            if let Instruction.Load(_, name) = instruction:
-                variables.add(name)
-        return not any(self.calls, fn(name: String) => name == self.function.name or variables.contains(name))
 
     ## whether a parameter keeps the value the caller gave it.
     fn is_kept(parameter: Int) -> Bool:
@@ -267,13 +252,9 @@ impl Copy:
 impl Site:
     ## whether a call can be a copy of `small`. `closures`, if there are any, are the
     ## registers its first argument has to be one of.
-    fn takes(call: Call, small: Small, closures: Set[String], scope: Scope) -> Bool:
-        name := call.callee
-        if name == self.name or self.locals.contains(name) or scope.hides(name):
+    fn takes(call: Call, small: Small, closures: Set[String]) -> Bool:
+        if call.callee == self.name or any(small.structs, fn(name: String) => self.locals.contains(name)):
             return false
-        for others in [small.calls, small.structs]:
-            if any(others, fn(other: String) => self.locals.contains(other)):
-                return false
         if call.kind == "void" or call.arguments.len() != small.function.params.len():
             return false
         return closures.is_empty() or closures.contains(call.arguments.first().unwrap_or(""))
@@ -311,7 +292,7 @@ impl Site:
             mut out: List[Instruction] := []
             for instruction in self.code:
                 if let call = plain_call_of(instruction, small):
-                    if self.count < limit and self.takes(call, small[call.callee], closures, scope):
+                    if self.count < limit and self.takes(call, small[call.callee], closures):
                         self.copy(call, small[call.callee], scope, out)
                         continue
                 out.push(instruction)
@@ -355,16 +336,21 @@ test "a copy has registers and variables of its own":
         copies_in([stores, "func f 1 int; param x word; call 7 stores int 1 0; ret 7; endfunc"]),
         "store __inl_0_a 0; load 8 __inl_0_a; store __inl_0_a 8; store total 8; load 7 __inl_0_a; ret 7")
 
-test "a call stays when a name would mean something else in the caller":
+test "a call names a function, whatever variables the caller has":
     calls := "func calls 1 int; param a word; call 1 other int 1 0; ret 1; endfunc"
-    call := "call 7 calls int 1 0; ret 7; endfunc"
-    assert(copies_in([calls, "func f 1 int; param x word; {call}"]).contains("call 7 other int 1 0"))
-    assert(copies_in([calls, "func f 1 int; param other word; {call}"]).contains("call 7 calls"))
-    assert(copies_in([calls, "func f 1 int; param x word; store calls 0; {call}"]).contains("call 7 calls"))
+    for before in ["param x word", "param other word", "param x word; store calls 0", "param x word; store other 0"]:
+        text := copies_in([calls, "func f 1 int; {before}; call 7 calls int 1 0; ret 7; endfunc"])
+        assert(text.contains("call 7 other int 1 0"))
+
+test "a call stays when the caller has a variable with the name of a struct in the copy":
+    loads := "func loads 1 int; param a word; load 1 Item; ret 1; endfunc"
+    call := "call 7 loads int 1 0; ret 7; endfunc"
+    assert_eq(copies_in([loads, "func f 1 int; param x word; {call}"]), "load 7 Item; ret 7")
+    assert(copies_in([loads, "func f 1 int; param Item word; {call}"]).contains("call 7 loads"))
 
 test "only short functions without jumps are copied":
     for rest in [
-        "jmp L0; label L0; ret 0; endfunc", "call 1 g int 1 0; ret 1; endfunc", "store h 0; call 1 h int 1 0; ret 1; endfunc",
+        "jmp L0; label L0; ret 0; endfunc", "call 1 g int 1 0; ret 1; endfunc",
         "ret 5; endfunc", "unknown 1 0; ret 0; endfunc", "ret 0; iconst 1 4; ret 1; endfunc"
     ]:
         text := copies_in(["func g 1 int; param a word; {rest}", "func f 1 int; param x word; call 7 g int 1 0; ret 7; endfunc"])

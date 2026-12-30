@@ -1,0 +1,33 @@
+# types that differ only in the order of `?`, `!` and `->` are different element types.
+
+fn ok(x: String) -> String!:
+    return x
+
+fn maybe(x: String) -> (String?)!:
+    return x
+
+fn call_optional(fs: List[(fn() -> Int)?]) -> List[Int]:
+    return fs.map(fn(f: (fn() -> Int)?) => if let g = f: g() else: -1)
+
+fn call_each(fs: List[fn() -> Int?]) -> List[Int]:
+    return fs.map(fn(f: fn() -> Int?) => f().unwrap_or(-2))
+
+fn an_optional_result_and_a_result_of_an_optional():
+    xs: List[(String!)?] := [ok("a"), none]
+    ys: List[(String?)!] := [maybe("b"), maybe("c")]
+    assert_eq(xs.map(fn(x: (String!)?) => if let y = x: y catch "failed" else: "none"), ["a", "none"])
+    assert_eq(ys.map(fn(y: (String?)!) => (y catch none).unwrap_or("none")), ["b", "c"])
+    m: Map[String, (String!)?] := {"a": ok("d")}
+    n: Map[String, (String?)!] := {"a": maybe("e")}
+    assert_eq(if let y = m["a"]: y catch "failed" else: "none", "d")
+    assert_eq((n["a"] catch none).unwrap_or("none"), "e")
+
+fn an_optional_function_and_a_function_that_returns_an_optional():
+    assert_eq(call_optional([fn() => 1, none]), [1, -1])
+    assert_eq(call_each([fn() -> Int? => 2, fn() -> Int? => none]), [2, -2])
+
+fn main():
+    an_optional_result_and_a_result_of_an_optional()
+    print("an optional result and a result of an optional: ok")
+    an_optional_function_and_a_function_that_returns_an_optional()
+    print("an optional function and a function that returns an optional: ok")

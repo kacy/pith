@@ -1,5 +1,6 @@
 # checker_type_intern.pith — shared generic type interning
 
+from checker_equality import is_same_type
 from types import TID_INT, TID_STRING, add_type_info, get_type_count, get_type_info, get_type_name, initialize_type_table, lookup_type_id, register_type_name, ti_channel, ti_function, ti_list, ti_map, ti_optional, ti_result, ti_set, ti_struct, ti_task, ti_tuple
 
 # a type, spelled so that no other type has the same spelling. get_type_name answers with the
@@ -137,13 +138,18 @@ fn grown(parts: List[Int]) -> List[Int]:
                 out.push(add_type_info(info))
     return out
 
-test "no two types have the same spelling":
-    initialize_type_table()
-    leaves := [TID_INT, TID_STRING, add_type_info(ti_struct("Item", [], [], [], []))]
+# every type of up to two levels over `leaves`
+fn grown_twice(leaves: List[Int]) -> List[Int]:
     mut small := grown(leaves)
     small.extend(leaves)
     mut types := grown(small)
     types.extend(leaves)
+    return types
+
+test "no two types have the same spelling":
+    initialize_type_table()
+    leaves := [TID_INT, TID_STRING, add_type_info(ti_struct("Item", [], [], [], []))]
+    types := grown_twice(leaves)
     mut keys: Set[Int] := {}
     mut names: Set[String] := {}
     for tid in types:
@@ -151,3 +157,12 @@ test "no two types have the same spelling":
         names.add(instance_type_arg_name(tid))
     assert_eq(keys.len(), types.len())
     assert_eq(names.len(), types.len())
+
+test "a type that is in the table twice is one type":
+    initialize_type_table()
+    leaves := [TID_INT, TID_STRING]
+    types := grown_twice(leaves)
+    again := grown_twice(leaves)
+    for tid, i in types:
+        assert(is_same_type(tid, again[i]))
+        assert(not is_same_type(tid, again[(i + 1) % again.len()]))

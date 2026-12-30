@@ -1,0 +1,120 @@
+# the ok value of a `catch` that has the declared type already goes there as it is. a type
+# that is made of others, such as `(fn() -> Int)?`, has an entry in the type table for each
+# place that it is written in, and they are one type.
+
+type Answer = fn() -> Int
+
+fn answer(i: Int) -> fn() -> Int:
+    return fn() => i
+
+fn maybe(i: Int) -> (fn() -> Int)?:
+    return if i == 0: none else: answer(i)
+
+fn load[T](x: T, fails: Bool) -> T!:
+    if fails:
+        fail "no value"
+    return x
+
+fn a_function(x: (fn() -> Int)?, fails: Bool) -> ((fn() -> Int)?)!:
+    if fails:
+        fail "no function"
+    return x
+
+fn a_pair(x: (fn() -> Int, Int)?, fails: Bool) -> ((fn() -> Int, Int)?)!:
+    if fails:
+        fail "no pair"
+    return x
+
+fn a_channel(x: Channel[fn() -> Int]?, fails: Bool) -> (Channel[fn() -> Int]?)!:
+    if fails:
+        fail "no channel"
+    return x
+
+fn a_task(x: Task[Int]?, fails: Bool) -> (Task[Int]?)!:
+    if fails:
+        fail "no task"
+    return x
+
+fn a_result(x: (fn() -> Int)!, fails: Bool) -> ((fn() -> Int)!)!:
+    if fails:
+        fail "outer"
+    return x
+
+fn called(x: (fn() -> Int)?) -> String:
+    return if let f = x: "{f()}" else: "none"
+
+fn called_result(x: (fn() -> Int)!) -> String:
+    f := x catch why:
+        return why
+    return "{f()}"
+
+fn or_none(x: (fn() -> Int)?, fails: Bool) -> (fn() -> Int)?:
+    return a_function(x, fails) catch none
+
+fn or_another(x: (fn() -> Int)?, y: (fn() -> Int)?, fails: Bool) -> (fn() -> Int)?:
+    return a_function(x, fails) catch y
+
+fn or_a_plain_one(x: (fn() -> Int)?, fails: Bool) -> (fn() -> Int)?:
+    return a_function(x, fails) catch answer(9)
+
+fn or_no_pair(x: (fn() -> Int, Int)?, fails: Bool) -> (fn() -> Int, Int)?:
+    return a_pair(x, fails) catch none
+
+fn or_no_channel(x: Channel[fn() -> Int]?, fails: Bool) -> Channel[fn() -> Int]?:
+    return a_channel(x, fails) catch none
+
+fn or_no_task(x: Task[Int]?, fails: Bool) -> Task[Int]?:
+    return a_task(x, fails) catch none
+
+fn or_a_failure(x: (fn() -> Int)!, fails: Bool) -> (fn() -> Int)!:
+    return a_result(x, fails) catch x
+
+fn functions():
+    for i in 0..3:
+        shown := if i == 0: "none" else: "{i}"
+        assert_eq(called(or_none(maybe(i), false)), shown)
+        assert_eq(called(or_none(maybe(i), true)), "none")
+        assert_eq(called(or_another(maybe(i), maybe(7), false)), shown)
+        assert_eq(called(or_another(maybe(7), maybe(i), true)), shown)
+        assert_eq(called(or_a_plain_one(maybe(i), false)), shown)
+        assert_eq(called(or_a_plain_one(maybe(i), true)), "9")
+        # as an argument, in a list and in a generic
+        assert_eq(called(a_function(maybe(i), false) catch none), shown)
+        kept: List[(fn() -> Int)?] := [a_function(maybe(i), false) catch none, none]
+        assert_eq(kept.map(called), [shown, "none"])
+        assert_eq(called(load(maybe(i), false) catch none), shown)
+
+fn other_types_with_functions():
+    for i in 0..3:
+        pair: (fn() -> Int, Int)? := if i == 0: none else: (answer(i), i)
+        assert_eq(if let p = or_no_pair(pair, false): p.1 else: -1, if i == 0: -1 else: i)
+        assert(or_no_pair(pair, true) == none)
+        sent := Channel[Answer](1)
+        sent.send(answer(i))
+        ch: Channel[fn() -> Int]? := if i == 0: none else: sent
+        got := or_no_channel(ch, false)
+        assert_eq(if let c = got: called(c.recv()) else: "none", if i == 0: "none" else: "{i}")
+        task: Task[Int]? := if i == 0: none else: spawn number(i)
+        assert_eq(if let t = or_no_task(task, false): await t else: -1, if i == 0: -1 else: i)
+
+fn number(i: Int) -> Int:
+    return i
+
+fn a_failed_one(i: Int) -> (fn() -> Int)!:
+    if i == 0:
+        fail "inner"
+    return answer(i)
+
+fn results():
+    for i in 0..3:
+        shown := if i == 0: "inner" else: "{i}"
+        assert_eq(called_result(or_a_failure(a_failed_one(i), false)), shown)
+        assert_eq(called_result(or_a_failure(a_failed_one(i), true)), shown)
+
+fn main():
+    functions()
+    print("functions: ok")
+    other_types_with_functions()
+    print("other types with functions: ok")
+    results()
+    print("results: ok")

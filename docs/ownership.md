@@ -205,6 +205,9 @@ There are a few rules, and the compiler checks these:
 - Only a struct can have a `Drop`, declared in the same module (E268).
 - The method is exactly `fn drop()`, with no parameters and no result (E268).
 - A part that the `drop` uses can't go to another task without the value (E248).
+- If the `drop` gives a part to another task, nothing else may use that part once
+  the value has it. If it puts the part into a `frozen` field, nothing else may
+  change it (E248, E275).
 - You can't call it yourself (E320). To release something early, give the type a
   `close` method, as `Lease` does.
 - `self` can't outlive the call. Don't store it, return it or send it anywhere

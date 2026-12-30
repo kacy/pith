@@ -861,6 +861,14 @@ A value may cross only when nothing else holds what it holds:
   make_batch().lines`. A task can't return such a part of an argument that the
   scope still has. For a `frozen` field, a `drop` that only reads the part
   doesn't count, unless something else changes the part.
+- A `drop` can give a part away: it sends it, stores it under a lock or puts it
+  into a `frozen` field. The source doesn't show when that happens, so the part is
+  judged where it goes into the value. If the `drop` of `Own` sends `rows`, nothing
+  else may use `rows` after `own := Own(rows, out)`. If the `drop` puts `rows` into
+  a `frozen` field, other names may read `rows` but not change it. Filling `rows`
+  before that line or through `own` is accepted. A part that is taken out, as in
+  `rows := own.rows`, can't be kept in the first case, and can't be changed in the
+  second (E275).
 - The name of a `for` loop, or one of several names in a pattern, can be moved
   if the value it comes from can't hold one buffer twice. `twice(job)`, which
   returns `[job, job]`, can, so a loop over it can't send each element. A

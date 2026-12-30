@@ -30,31 +30,36 @@ fn note_imported_name(use_idx: Int, name: String, module_path: String):
             record_definition(use_idx, decl_idx)
 
 # read the imports of a module: the modules behind its aliases, and the modules that its bare
-# names can come from.
-pub fn process_import_aliases(root_idx: Int):
-    # the module that each name imported by name comes from
-    mut first_sources: Map[String, String] := {}
+# names can come from. gives back what each name that is imported by name means here.
+pub fn process_import_aliases(root_idx: Int) -> Map[String, String]:
+    mut modules: Map[String, String] := {}
+    mut names: Map[String, String] := {}
     for child in get_node(root_idx).children:
         spec := parse_import_spec(child)
         if spec.kind == "":
             # the declarations start here
             break
-        if spec.kind == "import":
+        if spec.kind == "import" and gets_one_meaning(child, spec.alias, spec.module_path, modules):
             walk.module_aliases.insert(spec.alias, spec.module_path)
         elif spec.is_wildcard:
             program.all_wildcard_import_sources.get_or_insert(walk.current_checker_module_path, []).push(spec.module_path)
         for name, i in spec.names:
-            import_name(node_child(child, i), name, spec.name_aliases[i], spec.module_path, first_sources)
+            import_name(node_child(child, i), name, spec.name_aliases[i], spec.module_path, names)
+    return names
+
+# give `name` the meaning `target`, or report that an import ahead of this one gives it another.
+fn gets_one_meaning(at: Int, name: String, target: String, meanings: Map[String, String]) -> Bool:
+    first := meanings.get_or_insert(name, target)
+    if first != target:
+        report_error_with_fix_at(at, "E203", "duplicate import of '{name}', which already means '{first}'", "give one of them another name with `as`")
+    return first == target
 
 # one name of a from-import. `at` is its node, and `alias` is what `as` calls it here, or "".
-fn import_name(at: Int, name: String, alias: String, module_path: String, first_sources: Map[String, String]):
-    if alias == "":
-        # type_names.pith can have renamed a type
-        written := written_name(name)
-        first_source := first_sources.get_or_insert(written, module_path)
-        if first_source != module_path:
-            report_error_with_fix_at(at, "E203", "duplicate import of '{written}', which module '{first_source}' gives too", "give one of them another name: `{written} as other`")
-            return
+fn import_name(at: Int, name: String, alias: String, module_path: String, names: Map[String, String]):
+    # type_names.pith can have renamed a type
+    written := written_name(name)
+    if not gets_one_meaning(at, if alias == "": written else: alias, module_path + "." + written, names):
+        return
     # single-file mode registers no other module, and it can't tell what one declares
     if program.checked_module_paths.contains_key(module_path):
         if not module_name_is_visible(module_path, name):

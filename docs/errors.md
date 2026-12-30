@@ -137,10 +137,13 @@ error[E203]: duplicate definition of 'size', which line 1 defines too
          ^
 ```
 
-Importing one name from two modules is the same error, and
-`from shapes import area as shape_area` gives one of them another name. When two
-modules imported with `*` declare the same name, the first one wins. A declaration in
-the module itself wins over both, and so does an import by name.
+An import gives the module a name too, so it can't be one that another import or a
+declaration of the module has. `from shapes import area as shape_area` gives an import
+another name. The same goes for the names of modules: `import a.shapes` and
+`import b.shapes` need an `as` in one of them.
+
+`import *` leaves out the names that the module declares or imports by name. When two
+modules imported with `*` declare the same name, the first one wins.
 
 Two fields of a struct can't have the same name either, nor can two variants of an
 enum or two parameters of a function. A `guard` block declares its lock as a field,

@@ -56,23 +56,49 @@ unsafe fn joined(texts: Pointer, count: Int, separator: Pointer) -> String:
         target = target.offset(pith_cstring_len(next))
     return text
 
-## the same for a list of numbers, each in base 10.
+## the same for a list of Int.
 pub fn list_join_int(numbers: List[Int], separator: String) -> String:
-    return joined_numbers(numbers, separator, true)
+    return joined_numbers(numbers, separator)
 
-## the same for a list of UInt, whose numbers above the largest Int are negative here.
-pub fn list_join_uint(numbers: List[Int], separator: String) -> String:
-    return joined_numbers(numbers, separator, false)
+## the same for a list of UInt.
+pub fn list_join_uint(numbers: List[UInt], separator: String) -> String:
+    return joined_numbers(numbers, separator)
 
-fn joined_numbers(numbers: List[Int], separator: String, has_sign: Bool) -> String:
+## the same for a list of Float, whose text shows it.
+pub fn list_join_float(numbers: List[Float], separator: String) -> String:
+    return joined_numbers(numbers, separator)
+
+fn joined_numbers[T](numbers: List[T], separator: String) -> String:
     text := bytes.buffer_with_capacity(numbers.len() * (separator.len() + 8))
     for number, i in numbers:
         if i > 0:
             text.write_string_utf8(separator) catch 0
-        if number >= 0 or has_sign:
-            text.write_string_utf8(number.to_string()) catch 0
-        else:
-            text.write_string_utf8(number.wrapping_uint().to_string()) catch 0
+        text.write_string_utf8(number.to_string()) catch 0
+    return text.string()
+
+## the text of a map. `keys` has its keys in their order, and `values` the text of each one's
+## value.
+pub fn entries_text(keys: List[String], values: List[String]) -> String:
+    return joined_entries(keys, values)
+
+## the same for keys of type Int.
+pub fn entries_text_int(keys: List[Int], values: List[String]) -> String:
+    return joined_entries(keys, values)
+
+## the same for keys of type UInt.
+pub fn entries_text_uint(keys: List[UInt], values: List[String]) -> String:
+    return joined_entries(keys, values)
+
+fn joined_entries[K](keys: List[K], values: List[String]) -> String:
+    text := bytes.buffer()
+    text.write_string_utf8("\{") catch 0
+    for key, i in keys:
+        if i > 0:
+            text.write_string_utf8(", ") catch 0
+        text.write_string_utf8(key.to_string()) catch 0
+        text.write_string_utf8(": ") catch 0
+        text.write_string_utf8(values[i]) catch 0
+    text.write_string_utf8("}") catch 0
     return text.string()
 
 # ---------------------------------------------------------------

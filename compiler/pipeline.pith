@@ -41,6 +41,8 @@ pub struct Job:
     # a directory for the files between the steps
     pub work: String = ""
     pub release: Bool = false
+    # whether that means llvm, once `PITH_BACKEND` has been read
+    is_llvm: Bool = false
     pub tests: Bool = false
     pub quiet: Bool = false
 
@@ -72,8 +74,7 @@ fn compiler_command(program: String, arguments: List[String]) -> process.Command
 
 # compile a source to an executable.
 pub fn compile(job: Job, native: Native) -> Bool!:
-    # fail now for a setting that no backend knows
-    uses_llvm(job.release, env("PITH_BACKEND"))!
+    job.is_llvm = uses_llvm(job.release, env("PITH_BACKEND"))!
     mut options := ["--combined"]
     if job.tests:
         options.push("--tests")
@@ -91,6 +92,7 @@ pub fn compile(job: Job, native: Native) -> Bool!:
 
 # compile a file of ir, which may have marks and functions that the program can't run.
 pub fn compile_ir(job: Job, native: Native) -> Bool!:
+    job.is_llvm = uses_llvm(job.release, env("PITH_BACKEND"))!
     abi := abi_of(job.source)!
     if abi != "" and abi != native.abi:
         fail "this IR was compiled against runtime ABI {abi}, and this pith was built against {native.abi}: rebuild pith from the checkout the IR came from (cargo build --release)"
@@ -156,7 +158,7 @@ fn check_counts(job: Job, raw: String, native: Native) -> Bool!:
 # compile the finished ir in the work directory to an object.
 fn make_object(job: Job, native: Native) -> String!:
     quiet := if job.quiet: ["--quiet"] else: []
-    if uses_llvm(job.release, env("PITH_BACKEND"))!:
+    if job.is_llvm:
         driver := find_tool(LLVM_DRIVER, job, native)!
         run_step(process.command(native.path).args(["runtime-facts", job.work]), "pith runtime-facts")!
         run_step(compiler_command(driver, ["build", job.work]).args(quiet), "the LLVM backend")!
@@ -171,23 +173,22 @@ fn make_object(job: Job, native: Native) -> String!:
 fn find_library(job: Job, native: Native) -> String?!:
     if not native.fits_library or checks_counts() or env("PITH_DUMP_IR") != "" or is_ir_driver(job.source):
         return none
-    return native.library(if uses_llvm(job.release, env("PITH_BACKEND"))!: "llvm" else: "cranelift")
+    return native.library(if job.is_llvm: "llvm" else: "cranelift")
 
 # the library to link. a checkout compiles it again when it is not a whole object, or is older
 # than the compiler or its sources.
 fn current_library(library: String, job: Job, native: Native) -> String!:
     root := native.checkout().unwrap_or("")
     source := paths.join(root, LIBRARY_SOURCE)
-    is_llvm := uses_llvm(job.release, env("PITH_BACKEND"))!
     mut inputs := LIBRARY_INPUTS.map(fn(input: String) => paths.join(root, input))
     inputs.extend(files_in(paths.dir(source), ".pith"))
     inputs.push(native.path)
-    if is_llvm:
+    if job.is_llvm:
         inputs.push(find_tool(LLVM_DRIVER, job, native)!)
     if root == "" or (is_whole_object(library) and not is_older(library, inputs)):
         return library
     built := "{job.work}/library/library.o"
-    build_part(built, "{job.work}/library", fn(work: String, output: String) => compile_library(root, work, output, is_llvm, native.path))!
+    build_part(built, "{job.work}/library", fn(work: String, output: String) => compile_library(root, work, output, job.is_llvm, native.path))!
     # keep it for the next build, unless this user can't write there
     unfinished := "{library}.{paths.base(job.work)}"
     if not ((fs.copy(built, unfinished) catch false) and fs.rename(unfinished, library)):
@@ -199,7 +200,7 @@ fn compile_library(root: String, work: String, output: String, is_llvm: Bool, na
     home := env("PITH_HOME")
     os.set_env("PITH_HOME", root)
     os.set_env("PITH_LLVM_FLAGS", LIBRARY_FLAGS)
-    job := Job(source: paths.join(root, LIBRARY_SOURCE), output: output, work: work, release: is_llvm, quiet: true)
+    job := Job(source: paths.join(root, LIBRARY_SOURCE), output: output, work: work, is_llvm: is_llvm, quiet: true)
     built := write_library(job, read_native(native)!)
     os.set_env("PITH_HOME", home)
     os.unset_env("PITH_LLVM_FLAGS")

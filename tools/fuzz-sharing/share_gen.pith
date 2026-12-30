@@ -333,6 +333,28 @@ fn gen_left_alone(writer: Writer, body: Body, options: Options) -> String:
     writer.declarations.push("fn begin() -> List[Task[Int]]:\n{body.lines.join("\n")}\n{INDENT}return tasks")
     return "{ordered(writer.declarations, options.reordered)}\n\nfn main():\n{INDENT}for task in begin():\n{INDENT.repeat(2)}print(\"done {{await task}}\")\n"
 
+## write a program in which the two sides have nothing in common when the task runs: the task gets a
+## copy, or the first side is done with the value. the value goes to the task without other steps, so
+## the compiler accepts many of these, and they run.
+fn gen_given_away(writer: Writer, body: Body, options: Options) -> String:
+    made := writer.name(body, Value(writer.cell.text("new", ""), []))
+    copied := writer.cell.has("copies") and rand.chance(60)
+    mut given := made
+    if copied:
+        given = writer.name(body, Value(writer.put(body, writer.pick("copy", "", body), made, {}, false), []))
+    elif rand.chance(30):
+        writer.act(body, made, rand.chance(50))
+    user := gen_user(writer, [], rand.int(0, 1), rand.chance(70))
+    wait := writer.put(body, writer.pick("start", "", body), given, {"$k": user}, false)
+    depth := if body.holds: body.depth - 1 else: body.depth
+    body.may_hold = true
+    if copied:
+        writer.act(body, made, true)
+    else:
+        body.lines.push(INDENT.repeat(body.depth) + "print(\"started\")")
+    body.lines.push(INDENT.repeat(depth) + "print(\"done {{{wait}}}\")")
+    return "{ordered(writer.declarations, options.reordered)}\n\nfn main():\n{body.lines.join("\n")}\n"
+
 ## the source of one program. it takes its choices from std.rand, so the seed
 ## says which one. another way to write it (`options`) takes the same choices.
 pub fn gen_program(shapes: List[Shape], options: Options) -> String:
@@ -342,6 +364,8 @@ pub fn gen_program(shapes: List[Shape], options: Options) -> String:
     body := Body(may_hold: false)
     if rand.chance(20):
         return gen_left_alone(writer, body, options)
+    if rand.chance(55):
+        return gen_given_away(writer, body, options)
     start := gen_start(writer, body)
     # who changes the value: one of the two in most programs
     form := rand.int(0, 99)

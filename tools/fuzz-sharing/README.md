@@ -15,6 +15,12 @@ In one of five programs, only a `drop` uses the value beside the task. The value
 is taken out of a struct with a `drop`, and the function that starts the task
 returns while the task runs.
 
+In a little under half of the programs, the task gets a copy, or a value that
+only it uses from then on. The compiler accepts about four in ten of these, and
+a fifth of all programs. Only an accepted program is built and run. For the
+others, the search tests only that the compiler gives an answer, and that each
+form gets the same one.
+
 There are three tests:
 
 - An accepted program is built with ThreadSanitizer and runs twice, with green

@@ -1,0 +1,700 @@
+# checker_state.pith: what the checker keeps between two nodes, two functions and two modules
+#
+# checker.pith and the modules that belong to it read and write these variables. they are in a
+# module of their own because two modules can't import each other. nothing here checks anything.
+
+from types import initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_ERR
+from scope import reset_scope_arena, create_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot, copy_lists
+from ast import Node
+import checker_tables as ct
+from checker_tables import CheckerTablesSnapshot
+from checker_instances import InstancesSnapshot, reset_instances, restore_instances_snapshot, take_instances_snapshot
+import checker_guards as cg
+from checker_guards import GuardStateSnapshot
+from checker_equality import reset_equality_state
+from checker_builtins import register_builtin_types, builtin_scope_id, set_builtin_scope_id
+from checker_diagnostics import checker_reset_diagnostics, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot
+from checker_interfaces import checker_interfaces_reset, take_interfaces_snapshot, restore_interfaces_snapshot
+from checker_methods import checker_methods_reset, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
+
+# import alias -> module path, for `import x` and `import x as y`
+pub mut module_aliases: Map[String, String] := {}
+
+# the generic imports each module makes, as tab-separated entries: a named
+# one is "module<TAB>name<TAB>source", a wildcard one "module<TAB>source".
+pub mut generic_named_import_entries: List[String] := []
+pub mut generic_wildcard_import_entries: List[String] := []
+# the two entry lists above, indexed for bare_name_import_sources: the first named entry
+# "module<TAB>name<TAB>source" is filed under "module<TAB>name", and the wildcard entries
+# "module<TAB>source" under "module", in entry order. the lists stay the record (the
+# snapshot carries them); the index is rebuilt from them whenever they are replaced
+# wholesale.
+pub mut all_named_import_first_source: Map[String, String] := {}
+pub mut all_wildcard_import_sources: Map[String, List[String]] := {}
+pub mut current_checker_module_path: String := ""
+pub mut checked_module_paths: Map[String, Bool] := {}
+pub mut generic_inference_subst: Map[String, Int] := {}
+# set when a pattern binding is refused for naming a variant, so the match
+# that holds it does not also call the arms after it unreachable.
+pub mut pattern_rejected := false
+
+# --- generic bodies walked per specialization --------------------------
+# the substitution in force while a generic body is walked against one set
+# of concrete types: a type parameter name resolves to the tid at the same
+# position. empty outside such a walk. resolve_named_type consults it first,
+# ahead of the suppression that lets a generic signature register with its
+# parameters unknown — with a substitution active, a parameter name must
+# never reach that arm.
+pub mut active_subst_params: List[String] := []
+pub mut active_subst_args: List[Int] := []
+# the type arguments settled at each generic call node (inferred, or
+# resolved from an explicit spelling), comma-encoded and keyed by the call
+# node. rewritten on every check of the node, so inside a generic body the
+# entry is the specialization most recently walked — which is the one the
+# emitter is about to emit when it reads it, since it asks for that walk
+# first.
+pub mut generic_call_subst: Map[Int, String] := {}
+# the bodies still to walk, and the request (checker_instances.pith) for each one that the
+# program has asked for, so that none is walked twice. an entry is
+# "F\t<decl idx>\t<self tid>\t<tids>" for a generic function or a generic
+# method on a concrete owner (self tid -1 for a free function), or
+# "M\t<method idx>\t<instance tid>" for a plain method of a generic struct
+# against one instance it is called on. a walk can queue more, so the drain
+# loops until the queue stops growing.
+pub mut generic_body_worklist: List[String] := []
+pub mut generic_body_requests: Map[String, Int] := {}
+# the drop method of each generic struct that implements Drop, mapped to the
+# struct's declaration, and whether its escape walk has run. a generic body
+# is checked only per instance, so the calls it makes resolve only after an
+# instance has been walked (check_generic_drops).
+pub mut generic_drop_decls: Map[Int, Int] := {}
+pub mut generic_drop_walked: Map[String, Bool] := {}
+# how many generic destructors and struct instances there were at the last check_generic_drops
+pub mut drops_checked := (0, 0)
+
+# what the check of a body needs that was left for later.
+pub struct DeferredCheck:
+    pub module_path: String
+    pub root: Int
+    # the `impl` of a method, and its type
+    pub owner: Node?
+    pub type_name: String
+    pub type_tid: Int
+    # whether the `impl` is for a generic type, whose bodies are checked for each instance
+    pub is_generic: Bool
+    pub assoc: Map[String, Int]
+
+pub mut deferred_checks: Map[Int, DeferredCheck] := {}
+# the generic functions whose bodies were checked for some type since c_take_walked
+pub mut walked_generics: List[Int] := []
+pub mut signature_alias_tables: Map[String, Map[String, String]] := {}
+# per-module snapshots taken as each module is checked, so a generic body
+# one module declares can be walked during a later module's turn with the
+# declaring module's imports, file stamp and global names in force.
+pub mut checker_module_roots: Map[String, Int] := {}
+pub mut checker_module_files: Map[String, String] := {}
+pub mut checker_module_alias_lists: Map[String, String] := {}
+
+# ---------------------------------------------------------------
+# checker state
+# ---------------------------------------------------------------
+
+pub mut current_scope := -1
+pub mut method_type_map: Map[String, Int] := {}
+# every (method key, declaration kind) pair seen so far, keyed
+# "<key>#inherent" / "<key>#iface". a SAME-kind re-declaration is the E263
+# duplicate; the inherent+interface pair is std/io's deliberate
+# conformance idiom, so the two kinds are tracked independently.
+pub mut method_declared_kinds: Map[String, Int] := {}
+# whether each name at the top of a module was declared `pub`, keyed by its
+# module-qualified symbol. every module's names share one table, so an import and an
+# `alias.name` consult this to keep a module's private names private.
+pub mut name_visibility: Map[String, Bool] := {}
+# the modules that declare each top-level name. a file with many `*` imports looks here before
+# it asks name_visibility, whose key is slow to build for each of those modules.
+pub mut declaring_modules: Map[String, List[String]] := {}
+# the type ids predeclare_types gave this module's structs and enums, by
+# declaration node.
+pub mut predeclared_type_ids: Map[Int, Int] := {}
+
+pub mut struct_field_default_nodes: Map[String, Int] := {}
+# generic declaration key -> its declaration node. the key is the
+# module-qualified name (see module_generic_target_name); a declaration
+# inside a module is also filed under its bare name when that name is
+# not already taken.
+pub mut generic_declaration_map: Map[String, Int] := {}
+pub mut checking_test_decl := false
+# associated types: interface base name -> csv of declared type-member names.
+pub mut interface_assoc_types: Map[String, String] := {}
+# an impl's bindings, keyed "ConcreteType.Item" -> the bound type's *node*, not a
+# resolved tid, so a binding written in terms of the type's own generic params
+# (`type Item = U`, `type Item = I.Item`) can be resolved per instance with the
+# instance's type args substituted in.
+pub mut assoc_type_binding_node: Map[String, Int] := {}
+# ConcreteType -> csv of the associated-type names it binds, so a call site can
+# substitute them (Item -> Int) when resolving a method's return/param types.
+pub mut type_assoc_names: Map[String, String] := {}
+# bindings of the impl currently being processed, consulted in resolve_named_type
+# so `Item` resolves to the bound type inside that impl's methods.
+pub mut active_assoc_bindings: Map[String, Int] := {}
+# impl interface args: "Type\tIfaceBase" -> "tid1,tid2,..." (tid list as csv)
+# (Pith Maps can't hold List values reliably; encode the tid list as a string.)
+pub mut impl_interface_args: Map[String, String] := {}
+# generic struct instance info, keyed by the instance's tid, for dispatch-time
+# substitution: type_args is a csv of arg tids, base_name is the original
+# (un-instantiated) struct name from which the instance was built.
+pub mut struct_instance_type_args: Map[Int, String] := {}
+pub mut struct_instance_base_name: Map[Int, String] := {}
+pub mut enum_instance_type_args: Map[Int, String] := {}
+pub mut enum_instance_base_name: Map[Int, String] := {}
+# Pith's cross-module Map read is unreliable for iterating, so we also
+# maintain parallel lists of instance tids that callers can use to walk
+# every generic struct or enum instantiation the program has registered.
+pub mut struct_instance_tids: List[Int] := []
+pub mut enum_instance_tids: List[Int] := []
+# true while Pass 1 (c_register_all) is running so forward `impl` blocks are
+# visible before E226 bounds checks run on generic type annotations in Pass 2.
+pub mut registering_pass_active := false
+# names that resolve_named_type should treat as unknown without raising E202.
+# used while registering methods on a generic struct so the methods can
+# reference the struct's type parameters (T) without errors. dispatch
+# substitutes the real types later via resolve_type_with_substitution_map.
+pub mut suppress_unknown_type_for: Map[String, Int] := {}
+# receivers spelled like a module this file imports (`text` under
+# `import std.text as text`) that a local of the same name holds where they are
+# written: a parameter, a local, a loop variable, a payload binding or a lambda
+# parameter. the local wins inside its scope, as it already did in every
+# position but a receiver, so `text.len()` calls String.len on the parameter
+# instead of looking for a `len` in std.text. keyed by the receiver's node; the
+# emitter asks through c_ident_is_shadowed_alias.
+pub mut local_alias_receivers: Map[Int, Bool] := {}
+# the module of each parameter default like `Mode.Fast` that a call leaves out: the one that
+# says which `Mode` it is.
+pub mut variant_defaults: Map[Int, String] := {}
+
+# the types each node of a generic body took in the specializations the check
+# walked. a generic body keeps no expression types of its own, so the sharing
+# pass reads these to judge what the body shares with another task.
+pub mut generic_node_tids: Map[Int, List[Int]] := {}
+pub mut recording_generic_types := false
+# argument expressions the checker accepted by widening a plain value into
+# the optional its parameter declares (`f(3)` against `fn f(x: Int?)`).
+# the emitter has no view of a callee's declared parameter types once the
+# call name is resolved, so the decision is recorded here at the one place
+# that does know it. see argument_widens_to_optional.
+pub mut optional_widened_arguments: Map[Int, Bool] := {}
+# expressions accepted by widening a plain value into a Result-typed binding or
+# assignment target (`mut r: Int! := 42`, `r = 99`), mapped to the Result's
+# target type id so the emitter builds an owning Ok box and cascades its payload.
+pub mut result_widened_arguments: Map[Int, Int] := {}
+# a value the emitter has to convert to an interface value, keyed by its
+# expression node, holding the interface's type id. recorded at the same
+# acceptance sites as optional_widened_arguments.
+pub mut interface_coercions: Map[Int, Int] := {}
+# the type a collection literal is about to be stored into, set by the site
+# before it checks the literal. a literal whose elements convert to an
+# interface value has no common element type of its own, so it takes the
+# target's.
+pub mut literal_targets: Map[Int, Int] := {}
+
+# what the place that a value goes to takes beside a value of the type it declares: a `T` for
+# a `T?` (an argument, a field, an element), or a `T` for a `T!` as well (a binding, an
+# assignment, a return, the payload of a variant).
+pub enum Takes:
+    ForOptional
+    ForResult
+
+# the same for the place of each expression with branches that has a type in literal_targets
+pub mut place_takes: Map[Int, Takes] := {}
+# how many children the source gives a call to which default arguments were added
+pub mut written_children: Map[Int, Int] := {}
+# bindings declared from an empty collection literal with no annotation
+# (`mut tasks := []`), keyed by binding arena index, valued with the
+# literal's node index. such a name is open: it has no element type until the
+# first use that names one, and the entry is dropped then. see
+# settle_open_binding. a name bound to a value whose type has unknown parts, such
+# as `[none]`, is open as well, but no error when nothing ever names them.
+pub mut open_empty_literal_bindings: Map[Int, Int] := {}
+# empty literals, and uses of open names, that had no type when they were
+# checked. one that still has none when the walk ends is an error. see
+# finish_empty_literals.
+pub mut untyped_empties: List[Int] := []
+# receivers of `len`, `is_empty` and `clear` on an open name, with the literal
+# the name is bound to. those three need no element type, so the receiver
+# takes the literal's type once the walk ends.
+pub mut unsettled_receivers: Map[Int, Int] := {}
+# uses of a name for an element of an open one, as `x` in `if let x = xs[0]` where nothing
+# above says what `xs := [none]` holds. see finish_empty_literals.
+pub mut untyped_elements: List[Int] := []
+
+# the error type of the `catch err:` block being checked
+pub mut caught_error_type := TID_ERR
+
+# type-resolution recursion guard and active type node for error reporting
+pub mut type_resolve_depth := 0
+pub mut resolving_type_node := -1
+# whether the type is one that C sees, where `Float32` has a meaning
+pub mut resolving_c_types := false
+
+# drop-escape analysis memo and refusal reason
+pub mut drop_escape_reason: String := ""
+pub mut drop_escape_memo: Map[String, Int] := {}
+pub mut drop_escape_memo_reason: Map[String, String] := {}
+pub mut interface_default_method_decls: Map[Int, Bool] := {}
+pub mut missing_return_reported: Map[Int, Bool] := {}
+pub mut current_checked_root_idx := -1
+pub mut current_checked_fn_idx := -1
+
+# per-function weak-binding and closure-capture tracking
+pub mut fn_bound_names: List[String] := []
+pub mut fn_weak_names: List[String] := []
+pub mut checker_lambda_depth := 0
+pub mut checker_lambda_scope := -1
+pub mut closure_capture_names: List[String] := []
+pub mut closure_capture_scopes: List[Int] := []
+pub mut closure_rebind_names: List[String] := []
+pub mut closure_rebind_nodes: List[Int] := []
+pub mut pattern_range_const_values: Map[Int, String] := {}
+pub mut lambda_inferred_return := -1
+# callee AST index currently being checked as the direct callee of a call expr,
+# so `holding` functions are allowed there and rejected as bare function values.
+pub mut checking_direct_callee_idx := -1
+# the expression before the dot of the member being checked. only there may the
+# name of a type stand, as in `Color.Red`.
+pub mut checking_receiver_idx := -1
+# the type aliases of the module being registered that nothing has used yet, each with
+# its declaration, and those whose type is being read right now.
+pub mut waiting_aliases: Map[String, Int] := {}
+pub mut waiting_aliases_module := ""
+pub mut settling_aliases: Set[String] := {}
+# tail match_expr AST index and expected return type for the enclosing body,
+# so inline arms of a tail match undergo full return-type validation.
+pub mut checking_tail_match_node := -1
+pub mut checking_tail_match_return_type := -1
+# index base & key AST nodes currently being checked, so sharded guard checks
+# (`guard mus[N]:`) verify that `g[idx]` matches the held shard `mus[idx]`.
+pub mut checking_indexed_base_idx := -1
+pub mut checking_indexed_key_idx := -1
+
+# ---------------------------------------------------------------
+# initialization
+# ---------------------------------------------------------------
+
+# clear every piece of checker state and seed a fresh global scope with
+# the builtin types and functions. call this once per check run, before
+# the first c_run_module; checking several modules in one run shares the
+# state deliberately, so re-initializing between them would discard the
+# types the earlier modules registered.
+pub fn initialize_checker(file_path: String):
+    initialize_type_table()
+    reset_scope_arena()
+    checker_reset_diagnostics(file_path)
+    checker_methods_reset()
+    checker_interfaces_reset()
+    ct.reset_checker_tables()
+    cg.reset_guard_state()
+    reset_equality_state()
+    method_type_map.clear()
+    method_declared_kinds.clear()
+    name_visibility.clear()
+    declaring_modules.clear()
+    struct_field_default_nodes.clear()
+    predeclared_type_ids.clear()
+    generic_declaration_map.clear()
+    interface_assoc_types.clear()
+    assoc_type_binding_node.clear()
+    type_assoc_names.clear()
+    active_assoc_bindings.clear()
+    impl_interface_args.clear()
+    struct_instance_type_args.clear()
+    struct_instance_base_name.clear()
+    enum_instance_type_args.clear()
+    enum_instance_base_name.clear()
+    struct_instance_tids.clear()
+    enum_instance_tids.clear()
+    registering_pass_active = false
+    suppress_unknown_type_for.clear()
+    local_alias_receivers.clear()
+    variant_defaults.clear()
+    generic_node_tids.clear()
+    recording_generic_types = false
+    optional_widened_arguments.clear()
+    result_widened_arguments.clear()
+    interface_coercions.clear()
+    literal_targets.clear()
+    place_takes.clear()
+    written_children.clear()
+    open_empty_literal_bindings.clear()
+    untyped_empties.clear()
+    unsettled_receivers.clear()
+    untyped_elements.clear()
+    module_aliases.clear()
+    generic_named_import_entries.clear()
+    generic_wildcard_import_entries.clear()
+    all_named_import_first_source.clear()
+    all_wildcard_import_sources.clear()
+    current_checker_module_path = ""
+    checked_module_paths.clear()
+    generic_inference_subst.clear()
+    pattern_rejected = false
+    active_subst_params.clear()
+    active_subst_args.clear()
+    generic_call_subst.clear()
+    generic_body_worklist.clear()
+    generic_body_requests.clear()
+    reset_instances()
+    generic_drop_decls.clear()
+    generic_drop_walked.clear()
+    drops_checked = (0, 0)
+    deferred_checks.clear()
+    walked_generics.clear()
+    signature_alias_tables.clear()
+    checker_module_roots.clear()
+    checker_module_files.clear()
+    checker_module_alias_lists.clear()
+    checking_test_decl = false
+    caught_error_type = TID_ERR
+    type_resolve_depth = 0
+    resolving_type_node = -1
+    drop_escape_reason = ""
+    drop_escape_memo.clear()
+    drop_escape_memo_reason.clear()
+    interface_default_method_decls.clear()
+    missing_return_reported.clear()
+    current_checked_root_idx = -1
+    current_checked_fn_idx = -1
+    fn_bound_names.clear()
+    fn_weak_names.clear()
+    checker_lambda_depth = 0
+    checker_lambda_scope = -1
+    lambda_inferred_return = -1
+    checking_direct_callee_idx = -1
+    checking_receiver_idx = -1
+    waiting_aliases = {}
+    settling_aliases = {}
+    checking_tail_match_node = -1
+    checking_tail_match_return_type = -1
+    checking_indexed_base_idx = -1
+    checking_indexed_key_idx = -1
+    closure_capture_names.clear()
+    closure_capture_scopes.clear()
+    closure_rebind_names.clear()
+    closure_rebind_nodes.clear()
+    pattern_range_const_values.clear()
+    current_scope = create_scope(-1)
+    register_builtin_types(current_scope)
+
+# file one named-import source under "module<TAB>name". the first entry wins.
+pub fn index_all_named_import_source(key: String, source: String):
+    if not all_named_import_first_source.contains_key(key):
+        all_named_import_first_source.insert(key, source)
+
+# file one wildcard-import source under the importing module's path.
+pub fn index_all_wildcard_import_source(key: String, source: String):
+    all_wildcard_import_sources.get_or_insert(key, []).push(source)
+
+# rebuild all import index maps from the entry lists, for the path that
+# replaces the lists wholesale (a snapshot restore).
+fn rebuild_generic_import_index():
+    all_named_import_first_source = {}
+    all_wildcard_import_sources = {}
+    tab := "\t"
+    for entry in generic_named_import_entries:
+        t1 := entry.index_of(tab)
+        if t1 >= 0:
+            rest := entry.substring(t1 + 1, entry.len())
+            t2 := rest.index_of(tab)
+            if t2 >= 0:
+                mod_key := entry.substring(0, t1)
+                imp_name := rest.substring(0, t2)
+                src := rest.substring(t2 + 1, rest.len())
+                index_all_named_import_source(mod_key + tab + imp_name, src)
+    for entry in generic_wildcard_import_entries:
+        t1 := entry.index_of(tab)
+        if t1 >= 0:
+            mod_key := entry.substring(0, t1)
+            src := entry.substring(t1 + 1, entry.len())
+            index_all_wildcard_import_source(mod_key, src)
+
+# ---------------------------------------------------------------
+# snapshots — every table copied, for a run that resumes from it
+# ---------------------------------------------------------------
+#
+# a long-lived tool that checks the same import closure over and over
+# (the language server, once per keystroke) takes a snapshot after the
+# imported modules are checked and restores it before checking the
+# edited file, so the imports are registered and checked once rather
+# than once per edit. correctness rests on the snapshot being complete:
+# a table missing here would carry the previous edit's entries into the
+# next run and answer with stale types. every `mut` in this module and
+# the modules it delegates to is listed, transients included, so the
+# restored state is the checked-imports state exactly.
+
+fn copy_nested_string_map(src: Map[String, Map[String, String]]) -> Map[String, Map[String, String]]:
+    mut out: Map[String, Map[String, String]] := {}
+    for k, val in src:
+        out.insert(k, val.copy())
+    return out
+
+fn copy_int_list_map(src: Map[Int, List[Int]]) -> Map[Int, List[Int]]:
+    mut out: Map[Int, List[Int]] := {}
+    for k, val in src:
+        out.insert(k, val.copy())
+    return out
+
+# the checker's whole state at one moment. tables are copied one level
+# down: the records they hold (TypeInfo, ScopeEntry, Diagnostic) are
+# never mutated in place, so sharing them is safe.
+pub struct CheckerSnapshot:
+    pub types: TypeTableSnapshot
+    pub scopes: ScopeSnapshot
+    pub diagnostics: DiagnosticsSnapshot
+    pub methods: MethodsSnapshot
+    pub interfaces: List[String]
+    pub tables: CheckerTablesSnapshot
+    pub guards: GuardStateSnapshot
+    pub builtin_scope: Int
+    pub module_aliases: Map[String, String]
+    pub generic_named_import_entries: List[String]
+    pub generic_wildcard_import_entries: List[String]
+    pub current_checker_module_path: String
+    pub checked_module_paths: Map[String, Bool]
+    pub generic_inference_subst: Map[String, Int]
+    pub pattern_rejected: Bool
+    pub active_subst_params: List[String]
+    pub active_subst_args: List[Int]
+    pub generic_call_subst: Map[Int, String]
+    pub generic_body_worklist: List[String]
+    pub generic_body_requests: Map[String, Int]
+    pub instances: InstancesSnapshot
+    pub generic_drop_decls: Map[Int, Int]
+    pub generic_drop_walked: Map[String, Bool]
+    pub signature_alias_tables: Map[String, Map[String, String]]
+    pub checker_module_roots: Map[String, Int]
+    pub checker_module_files: Map[String, String]
+    pub checker_module_alias_lists: Map[String, String]
+    pub current_scope: Int
+    pub method_type_map: Map[String, Int]
+    pub method_declared_kinds: Map[String, Int]
+    pub name_visibility: Map[String, Bool]
+    pub declaring_modules: Map[String, List[String]]
+    pub predeclared_type_ids: Map[Int, Int]
+    pub struct_field_default_nodes: Map[String, Int]
+    pub generic_declaration_map: Map[String, Int]
+    pub checking_test_decl: Bool
+    pub interface_assoc_types: Map[String, String]
+    pub assoc_type_binding_node: Map[String, Int]
+    pub type_assoc_names: Map[String, String]
+    pub active_assoc_bindings: Map[String, Int]
+    pub impl_interface_args: Map[String, String]
+    pub struct_instance_type_args: Map[Int, String]
+    pub struct_instance_base_name: Map[Int, String]
+    pub enum_instance_type_args: Map[Int, String]
+    pub enum_instance_base_name: Map[Int, String]
+    pub struct_instance_tids: List[Int]
+    pub enum_instance_tids: List[Int]
+    pub suppress_unknown_type_for: Map[String, Int]
+    pub local_alias_receivers: Map[Int, Bool]
+    pub variant_defaults: Map[Int, String]
+    pub generic_node_tids: Map[Int, List[Int]]
+    pub recording_generic_types: Bool
+    pub optional_widened_arguments: Map[Int, Bool]
+    pub result_widened_arguments: Map[Int, Int]
+    pub interface_coercions: Map[Int, Int]
+    pub literal_targets: Map[Int, Int]
+    pub place_takes: Map[Int, Takes]
+    pub written_children: Map[Int, Int]
+    pub open_empty_literal_bindings: Map[Int, Int]
+    pub caught_error_type: Int
+    pub type_resolve_depth: Int
+    pub resolving_type_node: Int
+    pub drop_escape_reason: String
+    pub drop_escape_memo: Map[String, Int]
+    pub drop_escape_memo_reason: Map[String, String]
+    pub interface_default_method_decls: Map[Int, Bool]
+    pub missing_return_reported: Map[Int, Bool]
+    pub fn_bound_names: List[String]
+    pub fn_weak_names: List[String]
+    pub checker_lambda_depth: Int
+    pub checker_lambda_scope: Int
+    pub lambda_inferred_return: Int
+    pub closure_capture_names: List[String]
+    pub closure_capture_scopes: List[Int]
+    pub closure_rebind_names: List[String]
+    pub closure_rebind_nodes: List[Int]
+    pub pattern_range_const_values: Map[Int, String]
+
+# copy the checker's state out. the live state keeps changing
+# afterwards; the snapshot does not.
+pub fn take_checker_snapshot() -> CheckerSnapshot:
+    return CheckerSnapshot(
+        types: take_type_table_snapshot(),
+        scopes: take_scope_snapshot(),
+        diagnostics: take_diagnostics_snapshot(),
+        methods: take_methods_snapshot(),
+        interfaces: take_interfaces_snapshot(),
+        tables: ct.take_checker_tables_snapshot(),
+        guards: cg.take_guard_snapshot(),
+        builtin_scope: builtin_scope_id(),
+        module_aliases: module_aliases.copy(),
+        generic_named_import_entries: generic_named_import_entries.copy(),
+        generic_wildcard_import_entries: generic_wildcard_import_entries.copy(),
+        current_checker_module_path: current_checker_module_path,
+        checked_module_paths: checked_module_paths.copy(),
+        generic_inference_subst: generic_inference_subst.copy(),
+        pattern_rejected: pattern_rejected,
+        active_subst_params: active_subst_params.copy(),
+        active_subst_args: active_subst_args.copy(),
+        generic_call_subst: generic_call_subst.copy(),
+        generic_body_worklist: generic_body_worklist.copy(),
+        generic_body_requests: generic_body_requests.copy(),
+        instances: take_instances_snapshot(),
+        generic_drop_decls: generic_drop_decls.copy(),
+        generic_drop_walked: generic_drop_walked.copy(),
+        signature_alias_tables: copy_nested_string_map(signature_alias_tables),
+        checker_module_roots: checker_module_roots.copy(),
+        checker_module_files: checker_module_files.copy(),
+        checker_module_alias_lists: checker_module_alias_lists.copy(),
+        current_scope: current_scope,
+        method_type_map: method_type_map.copy(),
+        method_declared_kinds: method_declared_kinds.copy(),
+        name_visibility: name_visibility.copy(),
+        declaring_modules: copy_lists(declaring_modules),
+        predeclared_type_ids: predeclared_type_ids.copy(),
+        struct_field_default_nodes: struct_field_default_nodes.copy(),
+        generic_declaration_map: generic_declaration_map.copy(),
+        checking_test_decl: checking_test_decl,
+        interface_assoc_types: interface_assoc_types.copy(),
+        assoc_type_binding_node: assoc_type_binding_node.copy(),
+        type_assoc_names: type_assoc_names.copy(),
+        active_assoc_bindings: active_assoc_bindings.copy(),
+        impl_interface_args: impl_interface_args.copy(),
+        struct_instance_type_args: struct_instance_type_args.copy(),
+        struct_instance_base_name: struct_instance_base_name.copy(),
+        enum_instance_type_args: enum_instance_type_args.copy(),
+        enum_instance_base_name: enum_instance_base_name.copy(),
+        struct_instance_tids: struct_instance_tids.copy(),
+        enum_instance_tids: enum_instance_tids.copy(),
+        suppress_unknown_type_for: suppress_unknown_type_for.copy(),
+        local_alias_receivers: local_alias_receivers.copy(),
+        variant_defaults: variant_defaults.copy(),
+        generic_node_tids: copy_int_list_map(generic_node_tids),
+        recording_generic_types: recording_generic_types,
+        optional_widened_arguments: optional_widened_arguments.copy(),
+        result_widened_arguments: result_widened_arguments.copy(),
+        interface_coercions: interface_coercions.copy(),
+        literal_targets: literal_targets.copy(),
+        place_takes: place_takes.copy(),
+        written_children: written_children.copy(),
+        open_empty_literal_bindings: open_empty_literal_bindings.copy(),
+        caught_error_type: caught_error_type,
+        type_resolve_depth: type_resolve_depth,
+        resolving_type_node: resolving_type_node,
+        drop_escape_reason: drop_escape_reason,
+        drop_escape_memo: drop_escape_memo.copy(),
+        drop_escape_memo_reason: drop_escape_memo_reason.copy(),
+        interface_default_method_decls: interface_default_method_decls.copy(),
+        missing_return_reported: missing_return_reported.copy(),
+        fn_bound_names: fn_bound_names.copy(),
+        fn_weak_names: fn_weak_names.copy(),
+        checker_lambda_depth: checker_lambda_depth,
+        checker_lambda_scope: checker_lambda_scope,
+        lambda_inferred_return: lambda_inferred_return,
+        closure_capture_names: closure_capture_names.copy(),
+        closure_capture_scopes: closure_capture_scopes.copy(),
+        closure_rebind_names: closure_rebind_names.copy(),
+        closure_rebind_nodes: closure_rebind_nodes.copy(),
+        pattern_range_const_values: pattern_range_const_values.copy())
+
+# make the live state a copy of the snapshot, leaving the snapshot as
+# it was so it can be restored again after the next run.
+pub fn restore_checker_snapshot(s: CheckerSnapshot):
+    restore_type_table_snapshot(s.types)
+    restore_scope_snapshot(s.scopes)
+    restore_diagnostics_snapshot(s.diagnostics)
+    restore_methods_snapshot(s.methods)
+    restore_interfaces_snapshot(s.interfaces)
+    ct.restore_checker_tables_snapshot(s.tables)
+    cg.restore_guard_snapshot(s.guards)
+    reset_equality_state()
+    set_builtin_scope_id(s.builtin_scope)
+    module_aliases = s.module_aliases.copy()
+    generic_named_import_entries = s.generic_named_import_entries.copy()
+    generic_wildcard_import_entries = s.generic_wildcard_import_entries.copy()
+    rebuild_generic_import_index()
+    current_checker_module_path = s.current_checker_module_path
+    checked_module_paths = s.checked_module_paths.copy()
+    generic_inference_subst = s.generic_inference_subst.copy()
+    pattern_rejected = s.pattern_rejected
+    active_subst_params = s.active_subst_params.copy()
+    active_subst_args = s.active_subst_args.copy()
+    generic_call_subst = s.generic_call_subst.copy()
+    generic_body_worklist = s.generic_body_worklist.copy()
+    generic_body_requests = s.generic_body_requests.copy()
+    restore_instances_snapshot(s.instances)
+    generic_drop_decls = s.generic_drop_decls.copy()
+    generic_drop_walked = s.generic_drop_walked.copy()
+    drops_checked = (0, 0)
+    signature_alias_tables = copy_nested_string_map(s.signature_alias_tables)
+    checker_module_roots = s.checker_module_roots.copy()
+    checker_module_files = s.checker_module_files.copy()
+    checker_module_alias_lists = s.checker_module_alias_lists.copy()
+    current_scope = s.current_scope
+    method_type_map = s.method_type_map.copy()
+    method_declared_kinds = s.method_declared_kinds.copy()
+    name_visibility = s.name_visibility.copy()
+    declaring_modules = copy_lists(s.declaring_modules)
+    predeclared_type_ids = s.predeclared_type_ids.copy()
+    struct_field_default_nodes = s.struct_field_default_nodes.copy()
+    generic_declaration_map = s.generic_declaration_map.copy()
+    checking_test_decl = s.checking_test_decl
+    interface_assoc_types = s.interface_assoc_types.copy()
+    assoc_type_binding_node = s.assoc_type_binding_node.copy()
+    type_assoc_names = s.type_assoc_names.copy()
+    active_assoc_bindings = s.active_assoc_bindings.copy()
+    impl_interface_args = s.impl_interface_args.copy()
+    struct_instance_type_args = s.struct_instance_type_args.copy()
+    struct_instance_base_name = s.struct_instance_base_name.copy()
+    enum_instance_type_args = s.enum_instance_type_args.copy()
+    enum_instance_base_name = s.enum_instance_base_name.copy()
+    struct_instance_tids = s.struct_instance_tids.copy()
+    enum_instance_tids = s.enum_instance_tids.copy()
+    registering_pass_active = false
+    suppress_unknown_type_for = s.suppress_unknown_type_for.copy()
+    local_alias_receivers = s.local_alias_receivers.copy()
+    variant_defaults = s.variant_defaults.copy()
+    generic_node_tids = copy_int_list_map(s.generic_node_tids)
+    recording_generic_types = s.recording_generic_types
+    optional_widened_arguments = s.optional_widened_arguments.copy()
+    result_widened_arguments = s.result_widened_arguments.copy()
+    interface_coercions = s.interface_coercions.copy()
+    literal_targets = s.literal_targets.copy()
+    place_takes = s.place_takes.copy()
+    written_children = s.written_children.copy()
+    open_empty_literal_bindings = s.open_empty_literal_bindings.copy()
+    caught_error_type = s.caught_error_type
+    type_resolve_depth = s.type_resolve_depth
+    resolving_type_node = s.resolving_type_node
+    drop_escape_reason = s.drop_escape_reason
+    drop_escape_memo = s.drop_escape_memo.copy()
+    drop_escape_memo_reason = s.drop_escape_memo_reason.copy()
+    interface_default_method_decls = s.interface_default_method_decls.copy()
+    missing_return_reported = s.missing_return_reported.copy()
+    fn_bound_names = s.fn_bound_names.copy()
+    fn_weak_names = s.fn_weak_names.copy()
+    checker_lambda_depth = s.checker_lambda_depth
+    checker_lambda_scope = s.checker_lambda_scope
+    lambda_inferred_return = s.lambda_inferred_return
+    checking_direct_callee_idx = -1
+    checking_receiver_idx = -1
+    waiting_aliases = {}
+    settling_aliases = {}
+    checking_tail_match_node = -1
+    checking_tail_match_return_type = -1
+    checking_indexed_base_idx = -1
+    checking_indexed_key_idx = -1
+    closure_capture_names = s.closure_capture_names.copy()
+    closure_capture_scopes = s.closure_capture_scopes.copy()
+    closure_rebind_names = s.closure_rebind_names.copy()
+    closure_rebind_nodes = s.closure_rebind_nodes.copy()
+    pattern_range_const_values = s.pattern_range_const_values.copy()

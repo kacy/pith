@@ -144,7 +144,7 @@ impl Lowering:
     fn call_runtime(call: Call, values: List[String]):
         if not self.runtime.is_on("quarantine"):
             if let value = self.inline_call(call, values):
-                self.finish_call(call, value)
+                self.set(call.result, value)
                 return
         if let function = self.runtime.functions.get(call.callee):
             text := "call {function.returns} {self.runtime_callee(call.callee, function, values)}"
@@ -153,19 +153,9 @@ impl Lowering:
                     self.statement(text)
                     self.set(call.result, "0")
                 "double" => self.set_double(call.result, self.instruction(text))
-                _ => self.finish_call(call, self.instruction(text))
+                _ => self.set(call.result, self.instruction(text))
         else:
             self.fail_with("call to unknown function {call.callee} in {self.function.name}")
-
-    ## a call that returns an optional in one word gives 0 for none, and the value
-    ## plus one for the rest.
-    fn finish_call(call: Call, value: String):
-        if call.kind != "result_int" and call.kind != "result_bool":
-            self.set(call.result, value)
-            return
-        is_none := self.instruction("icmp eq i64 {value}, 0")
-        more := self.instruction("add i64 {value}, 1")
-        self.set(call.result, self.instruction("select i1 {is_none}, i64 0, i64 {more}"))
 
     ## the result of a runtime call written as a few instructions, or none when this
     ## one has no such form.

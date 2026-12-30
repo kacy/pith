@@ -646,7 +646,7 @@ a call's `RETKIND`, a `field` kind, and a global's init kind:
 | `struct` | A struct pointer of unspecified type |
 | `struct:NAME` | A struct pointer known to be of type NAME |
 | `tuple` | A tuple (a struct-shaped allocation) |
-| `result`, `result_int`, `result_bool` | A fallible result (see encoding below) |
+| `result` | A fallible result (see encoding below) |
 | `result_reg`, `result_reg_f` | A fallible result returned in registers: `(is_ok, payload)`, the payload i64 or f64 |
 | `optional` | An optional value |
 | `void` | No meaningful result |
@@ -724,16 +724,10 @@ a two-slot struct allocation holding 1 at offset 0 and the payload at offset
 allocation, and releasing one is a no-op. A runtime function that returns an
 optional builds it with `optional_tuple`, which returns 0 for none.
 
-**Result encoding.** `result_int` and `result_bool` use a zero sentinel for the
-error case: a real value `v` is carried as `v + 1`, and `0` means "error". The
-consumer's `normalize_runtime_result` applies this. It is the reason a runtime
-function that can fail returns 0 for failure and its real (nonnegative) value
-plus one otherwise.
-
-The sentinel only works for a builtin whose success can never be a raw 0, and
-its error can say no more than `<name> failed`. The emitter and both back ends
-know these two kinds, but no builtin returns one now. Every other fallible builtin
-returns the `(is_ok, payload)` pair in two registers instead, reached by
+**Result encoding.** Two builtins, `bytes_to_string_utf8` and
+`bytes_substring_utf8`, return a string, or null for an error, which can then
+say no more than `<name> failed`. Every other fallible builtin
+returns the `(is_ok, payload)` pair in two registers, reached by
 `rcall`, so the error carries the runtime's own message. That covers the
 parsers (#1140), the byte-count writes, where an empty write is a success of 0
 (#1153), and the calls that fail for reasons outside the program: connecting,

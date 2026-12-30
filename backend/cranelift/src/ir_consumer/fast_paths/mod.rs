@@ -104,7 +104,6 @@ pub(super) fn inline_runtime_call(
     invalid_sentinel: Option<DataId>,
     first_param_is_closure: bool,
     fname: &str,
-    retkind: &str,
     args: &[Value],
     disabled: bool,
 ) -> Result<Option<Value>, CompileError> {
@@ -174,9 +173,7 @@ pub(super) fn inline_runtime_call(
             );
             builder.ins().iconst(types::I64, 0)
         }
-        ("pith_list_get_value_strict", 2)
-            if retkind != "result_int" && retkind != "result_bool" =>
-        {
+        ("pith_list_get_value_strict", 2) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };

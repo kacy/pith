@@ -632,6 +632,25 @@ test "fs writes reads appends and removes files":
     assert(remove(file_path))
     assert(remove_empty_dir(dir))
 
+test "a directory is made with the ones around it":
+    dir := make_temp_dir("pith-std-fs-")!
+    defer remove_tree(dir)
+    for name, i in ["a", "b/c/d", "b/c/d", "e//f/", "g/../h/./i", "../../../../../../../..", "b/c"]:
+        assert(make_dirs("{dir}/{name}"))
+        assert(make_dir("{dir}/{i}/{i}"))
+    assert(is_dir(dir + "/h/i") and not exists(dir + "/g"))
+    for name in ["", ".", "/", ".."]:
+        assert(make_dirs(name))
+    assert(write(dir + "/file", "text")!)
+    exec_output("ln -s nowhere {dir}/gone")
+    exec_output("ln -s a {dir}/link")
+    for name in ["file", "file/a", "gone", "gone/a", "nul\0/a"]:
+        assert(not make_dirs("{dir}/{name}"))
+        assert(not make_dir("{dir}/{name}"))
+    assert(make_dirs(dir + "/link/new"))
+    assert(is_dir(dir + "/a/new") and not exists(dir + "/nowhere"))
+    assert_eq(read(dir + "/file")!, "text")
+
 test "fs reports when a file was last modified":
     dir := make_temp_dir("pith-std-fs-")!
     file_path := dir + "/stamp.txt"

@@ -5009,13 +5009,13 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
             target := check_interface_collection_literal(node_idx, literal_targets[node_idx], scope_id)
             if target >= 0:
                 return target
-        return check_list_expression(node, scope_id)
+        return check_list_expression(node_idx, node, scope_id)
     if node.kind == "map":
         if literal_targets.contains_key(node_idx):
             target := check_interface_collection_literal(node_idx, literal_targets[node_idx], scope_id)
             if target >= 0:
                 return target
-        return check_map_expression(node, scope_id)
+        return check_map_expression(node_idx, node, scope_id)
     if node.kind == "set":
         return check_set_expression(node, scope_id)
     if node.kind == "tuple":
@@ -5917,10 +5917,8 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
         if ptn >= 0 and vidx < arg_types.len():
             concrete := concrete_params[vidx]
             if is_error_type(concrete) == false and is_error_type(arg_types[vidx]) == false:
-                if arg_types[vidx] != concrete:
-                    if argument_widens_to_optional(argument_expression_index(arg_indices[vidx]), arg_types[vidx], concrete) == false:
-                        if types_structurally_equal(arg_types[vidx], concrete) == false:
-                            report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
+                if not value_fits(argument_expression_index(arg_indices[vidx]), arg_types[vidx], concrete, Takes.ForOptional, scope_id):
+                    report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
         vidx += 1
     return ret_type
 
@@ -7628,12 +7626,8 @@ fn check_concrete_enum_variant_args(tid: Int, info: TypeInfo, variant_name: Stri
                 if pi < payload_types.len():
                     propagate_empty_argument_collection_type(pa_expr, payload_types[pi], pa_type, scope_id)
                 if is_error_type(pa_type) == false and pi < payload_types.len():
-                    if pa_type != payload_types[pi]:
-                        if types_structurally_equal(pa_type, payload_types[pi]) == false:
-                            if optional_target_accepts_value(pa_expr, pa_type, payload_types[pi]) == false:
-                                if result_target_accepts_value(pa_expr, pa_type, payload_types[pi]) == false:
-                                    if collection_literal_matches_target(pa_expr, payload_types[pi], scope_id) == false:
-                                        report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(pa_type))
+                    if not value_fits(pa_expr, pa_type, payload_types[pi], Takes.ForResult, scope_id):
+                        report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(pa_type))
                 pi += 1
             return tid
     return TID_ERR
@@ -7644,26 +7638,20 @@ fn check_concrete_enum_variant_args(tid: Int, info: TypeInfo, variant_name: Stri
 fn generic_enum_target(call_idx: Int, decl_idx: Int) -> Int:
     if not literal_targets.contains_key(call_idx):
         return -1
-    mut target := literal_targets[call_idx]
-    if target >= 0 and get_type_info(target).kind == "result":
-        target = get_type_info(target).inner
-    if target >= 0 and get_type_info(target).kind == "optional":
-        target = get_type_info(target).inner
+    target := wrapped_type(literal_targets[call_idx])
     if target < 0 or not enum_instance_base_name.contains_key(target):
         return -1
     if enum_instance_base_name[target] != node_value(decl_idx):
         return -1
     return target
 
-# whether values of the types `types` can be the payloads of a variant, as they are or wrapped
-# in an optional or a result
-fn payloads_accept(payloads: List[Int], types: List[Int]) -> Bool:
+# whether the arguments of a variant can be the payloads that are wanted, as they are or
+# converted
+fn payloads_accept(payloads: List[Int], values: List[Int], types: List[Int], scope_id: Int) -> Bool:
     for payload, i in payloads:
-        if i >= types.len():
-            return false
-        info := get_type_info(payload)
-        wraps := info.kind == "optional" or info.kind == "result"
-        if not types_structurally_equal(types[i], payload) and not (wraps and types_structurally_equal(types[i], info.inner)):
+        if is_error_type(types[i]) or not value_fits(values[i], types[i], payload, Takes.ForResult, scope_id):
+            for value_idx in values:
+                forget_conversion(value_idx)
             return false
     return not payloads.is_empty()
 
@@ -7743,7 +7731,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     # an `x: Int?` for a payload `T?` can be the payload where T is Int, or be wrapped where
     # T is `Int?`. the type that is wanted decides.
     mut tid := target
-    if inferred and not payloads_accept(target_payloads, arg_types):
+    if inferred and not payloads_accept(target_payloads, arg_exprs, arg_types, scope_id):
         tid = instantiate_checked_generic_type(decl_idx, type_args)
     if tid < 0 or is_error_type(tid):
         untyped_empties.push(call_idx)
@@ -7771,14 +7759,8 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
                                     c_set_expr_type(arg_exprs[pi], payload_types[pi])
                             else:
                                 propagate_empty_argument_collection_type(arg_exprs[pi], payload_types[pi], at, scope_id)
-                        elif at != payload_types[pi]:
-                            # a plain value satisfies an optional payload by
-                            # widening, the same rule a binding applies — a
-                            # recursive variant's tail (Chain[T]?) is handed
-                            # a plain Chain[Int] all over the tree.
-                            if optional_target_accepts_value(arg_exprs[pi], at, payload_types[pi]) == false:
-                                if types_structurally_equal(at, payload_types[pi]) == false and not result_target_accepts_value(arg_exprs[pi], at, payload_types[pi]):
-                                    report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(at))
+                        elif not value_fits(arg_exprs[pi], at, payload_types[pi], Takes.ForResult, scope_id):
+                            report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(at))
                     pi += 1
         vi += 1
     return tid
@@ -10473,11 +10455,7 @@ fn note_literal_target(value_idx: Int, target_tid: Int, takes: Takes = Takes.For
             note_literal_target(parts[parts.len() - 1], target.return_type)
         return
     # a literal's elements are stored into the target's element positions
-    mut info := get_type_info(target_tid)
-    if info.kind == "result" and info.inner >= 0 and (kind == "list" or kind == "map" or kind == "set" or kind == "tuple"):
-        info = get_type_info(info.inner)
-    if info.kind == "optional" and info.inner >= 0 and (kind == "list" or kind == "map" or kind == "set" or kind == "tuple"):
-        info = get_type_info(info.inner)
+    info := get_type_info(wrapped_type(target_tid))
     if kind == "list" or kind == "map" or kind == "tuple":
         literal_targets.insert(value_idx, target_tid)
     node := get_node(value_idx)
@@ -10494,7 +10472,17 @@ fn note_literal_target(value_idx: Int, target_tid: Int, takes: Takes = Takes.For
             if i < info.elements.len():
                 note_literal_target(child, info.elements[i])
 
-# the expressions a value comes from: the branches of an `if` or a `match`,
+# the type inside of a result and of an optional, for a literal or a constructor call that is
+# stored into one
+fn wrapped_type(tid: Int) -> Int:
+    mut inner := tid
+    if inner >= 0 and get_type_info(inner).kind == "result":
+        inner = get_type_info(inner).inner
+    if inner >= 0 and get_type_info(inner).kind == "optional":
+        inner = get_type_info(inner).inner
+    return inner
+
+# the expressions a value comes from: the branches of an `if`, a `match` or a `select`,
 # however deep, or the value itself.
 fn value_sources(value_idx: Int) -> List[Int]:
     mut sources: List[Int] := []
@@ -10514,11 +10502,7 @@ fn collect_value_sources(value_idx: Int, sources: List[Int]):
 fn generic_struct_target(call_idx: Int, decl_idx: Int) -> Int:
     if not literal_targets.contains_key(call_idx):
         return -1
-    mut target := literal_targets[call_idx]
-    if target >= 0 and get_type_info(target).kind == "result":
-        target = get_type_info(target).inner
-    if target >= 0 and get_type_info(target).kind == "optional":
-        target = get_type_info(target).inner
+    target := wrapped_type(literal_targets[call_idx])
     if target < 0 or struct_instance_decl_of(target) != decl_idx:
         return -1
     return target
@@ -10558,13 +10542,14 @@ fn check_interface_element(value_idx: Int, iface_tid: Int, scope_id: Int):
         return
     report_error_at(value_idx, "E219", "element type mismatch: expected " + type_text(iface_tid) + ", got " + type_text(actual))
 
-fn check_list_expression(node: Node, scope_id: Int) -> Int:
+fn check_list_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")
     # check all elements
     mut elem_type := tid_err
     mut saw_none := false
     mut types: List[Int] := []
-    for child in node.children:
+    mut others: List[Int] := []
+    for child, i in node.children:
         t := c_check_expr(child, scope_id)
         types.push(t)
         if is_none_type(t):
@@ -10574,7 +10559,15 @@ fn check_list_expression(node: Node, scope_id: Int) -> Int:
             elem_type = t
         elif is_error_type(t) == false:
             if t != elem_type and types_structurally_equal(t, elem_type) == false:
-                report_error_at(child, "E223", "list elements must be the same type: expected " + type_text(elem_type) + ", got " + type_text(t))
+                others.push(i)
+    if not others.is_empty():
+        # each element can go into the list that is wanted on its own, as it would with `push`
+        wanted := wrapped_type(literal_targets.get_default(node_idx, tid_err))
+        info := get_type_info(wanted)
+        if info.kind == "list" and first_refused(node.children, types, info.inner, Takes.ForOptional, scope_id) < 0:
+            return wanted
+        for i in others:
+            report_error_at(node.children[i], "E223", "list elements must be the same type: expected " + type_text(elem_type) + ", got " + type_text(types[i]))
     if saw_none:
         # even an all-`none` literal has a shape: a list of optionals whose
         # inner is not yet known. that is enough for a `List[T?]` annotation to
@@ -10589,13 +10582,14 @@ fn check_list_expression(node: Node, scope_id: Int) -> Int:
         settle_empty_value(child, elem_type, scope_id)
     return intern_list_type(elem_type)
 
-fn check_map_expression(node: Node, scope_id: Int) -> Int:
+fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")
     mut key_type := tid_err
     mut val_type := tid_err
     mut saw_none_value := false
     mut values: List[Int] := []
     mut value_types: List[Int] := []
+    mut others: List[Int] := []
     for child in node.children:
         entry := get_node(child)
         if entry.kind == "entry":
@@ -10621,7 +10615,15 @@ fn check_map_expression(node: Node, scope_id: Int) -> Int:
                     val_type = vt
                 elif is_error_type(vt) == false:
                     if vt != val_type and types_structurally_equal(vt, val_type) == false:
-                        report_error_at(entry.children[1], "E223", "map values must be the same type")
+                        others.push(entry.children[1])
+    if not others.is_empty():
+        # each value can go into the map that is wanted on its own, as in a list
+        wanted := wrapped_type(literal_targets.get_default(node_idx, tid_err))
+        info := get_type_info(wanted)
+        if info.kind == "map" and is_same_type(key_type, info.key_type) and first_refused(values, value_types, info.value_type, Takes.ForOptional, scope_id) < 0:
+            return wanted
+        for value_idx in others:
+            report_error_at(value_idx, "E223", "map values must be the same type")
     if is_error_type(key_type):
         return tid_err
     if saw_none_value:
@@ -10663,6 +10665,7 @@ fn check_set_expression(node: Node, scope_id: Int) -> Int:
 # the type a tuple literal's element takes in the slot `target` it is stored
 # into. an empty literal takes the slot's container type, so `({}, 1)` stored
 # into a (Map[String, String], Int) builds a map that owns its strings. a
+# value stored into the slot of an interface becomes one of its values. a
 # plain value or a literal stored into an optional slot is recorded as
 # widened, so the emitter wraps it in its Some as it does for an optional
 # parameter; the literal is built from the optional's inner type. without
@@ -10672,12 +10675,12 @@ fn tuple_element_into_target(child: Int, elem: Int, target: Int, scope_id: Int) 
     kind := node_kind(child)
     optional := get_type_info(target).kind == "optional"
     if kind == "list" or kind == "map" or kind == "set":
-        if (is_error_type(elem) or optional) and collection_literal_coerces(child, target, scope_id):
+        if not is_same_type(elem, target) and collection_literal_coerces(child, target, scope_id):
             if optional:
                 return target
             return c_get_expr_type(child)
         return elem
-    if optional and argument_widens_to_optional(child, elem, target):
+    if argument_widens_to_optional(child, elem, target):
         return target
     return elem
 
@@ -10685,11 +10688,7 @@ fn check_tuple_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     # the tuple type the value is stored into, when one was noted
     mut target_elems: List[Int] := []
     if literal_targets.contains_key(node_idx):
-        mut info := get_type_info(literal_targets[node_idx])
-        if info.kind == "result" and info.inner >= 0:
-            info = get_type_info(info.inner)
-        if info.kind == "optional" and info.inner >= 0:
-            info = get_type_info(info.inner)
+        info := get_type_info(wrapped_type(literal_targets[node_idx]))
         if info.kind == "tuple":
             target_elems = info.elements
     mut elems: List[Int] := []

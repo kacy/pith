@@ -79,3 +79,16 @@ test "a replacement of something that isn't a file is private":
     assert(fs.make_dir(dir + "/dir"))
     assert(fs.write_atomic(dir + "/dir", "text").is_err)
     assert_eq(fs.list(dir).len(), 2)
+
+test "a directory that nobody can enter gets its permissions after the ones in it":
+    dir := fs.make_temp_dir("pith-new-files")!
+    defer fs.remove_tree(dir)
+    outer := dir + "/outer"
+    inner := outer + "/inner"
+    made := [(outer, 0o600), (inner, 0o500)]
+    for directory in made:
+        assert(files.create_directory_with(directory.0, directory.1)!)
+    assert(files.finish_directories(made)!)
+    assert_eq(fd.path_permissions(outer), 0o600)
+    exec("chmod 700 {outer}")
+    assert_eq(fd.path_permissions(inner), 0o500)

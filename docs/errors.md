@@ -237,7 +237,7 @@ error[E209]: String has no method 'len' that takes type arguments
 A field access or struct constructor was used on a non-struct type. The same
 code reports an explicit type argument that is not a type at all, such as
 `Channel[1](2)` or `Holder[f()]()`. A type written in expression position may
-be a name, a parameterized type, an optional, a tuple of those, or an
+be a name, a parameterized type, a function type, an optional, a tuple of those, or an
 associated type of a type parameter (`engine[A.Msg]()`).
 
 ### E211: not an enum type

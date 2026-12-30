@@ -22,6 +22,9 @@ max_depth := 256
 # error is reported while this is set. without it each level reported a
 # missing bracket, and 5,000 open brackets printed 9,000 errors.
 mut nesting_overflow := false
+# whether the brackets of an index are being read. they can hold type arguments, as in
+# `Channel[fn(Int) -> Int](1)`.
+mut in_index := false
 # whether the declarations being read are those of an `extern` block
 mut in_extern_block := false
 # blocks are counted apart from expressions. this keeps the parser's own
@@ -809,11 +812,12 @@ fn parse_postfix() -> Int:
         elif kind == "lbracket":
             # index: expr[index]; or multi-arg explicit generic call: expr[T, U](...)
             advance_token()
-            idx := parse_expression()
-            mut children: List[Int] := [expr, idx]
-            while check("comma"):
-                advance_token()
+            was_in_index := in_index
+            in_index = true
+            mut children: List[Int] := [expr, parse_expression()]
+            while match_tok("comma"):
                 children.push(parse_expression())
+            in_index = was_in_index
             expect("rbracket")
             expr = add_node_from_mark("index", "", children, mark)
 
@@ -934,6 +938,24 @@ fn method_type_args_follow(recv_idx: Int) -> Bool:
 # the tokens a type expression is spelled from.
 fn type_list_token(kind: String) -> Bool:
     return kind == "identifier" or kind == "dot" or kind == "comma" or kind == "lbracket" or kind == "rbracket" or kind == "lparen" or kind == "rparen" or kind == "question" or kind == "bang" or kind == "arrow" or kind == "kw_fn"
+
+# whether the `fn` here starts a type, and not a closure, which has a `=>` or a `:` after its
+# parameters and its result.
+fn fn_type_follows() -> Bool:
+    mut depth := 0
+    mut i := 1
+    while true:
+        kind := _peek_ahead_kind(i)
+        closes := kind == "rparen" or kind == "rbracket"
+        if depth == 0 and (closes or kind == "comma"):
+            return true
+        if not type_list_token(kind) and kind != "int_lit":
+            return false
+        if closes:
+            depth -= 1
+        elif kind == "lparen" or kind == "lbracket":
+            depth += 1
+        i += 1
 
 # a type is spelled PascalCase, so its first byte is an uppercase letter.
 fn identifier_names_a_type(name: String) -> Bool:
@@ -1061,7 +1083,7 @@ fn parse_primary() -> Int:
         return parse_select_expr()
 
     if _cur_tok_kind() == "kw_fn":
-        return parse_lambda()
+        return if in_index and fn_type_follows(): parse_fn_type() else: parse_lambda()
 
     # unexpected token: report it and skip it. an err token was already
     # reported by report_lexer_error_tokens.
@@ -2226,6 +2248,7 @@ pub fn parse(token_list: List[Token]) -> Int:
 pub fn parse_with_file(token_list: List[Token], file_path: String) -> Int:
     current_token_position = 0
     recursion_depth = 0
+    in_index = false
     nesting_overflow = false
     block_depth = 0
     tree_depth_base = node_count()

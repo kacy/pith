@@ -628,8 +628,8 @@ Slower with both backends:
 
 | row | Cranelift | LLVM | why |
 |---|---:|---:|---|
-| `path_clean_count` | 320.0 to 327.4 | 200.2 to 225.8 | the place of the code in memory; the number of instructions is the same |
-| `cyclic_graph_strong` | 693.0 to 714.9 | 687.4 to 711.6 | not known; single runs took between 699 and 732 ms |
+| `path_clean_count` | 320.0 to 327.4 | 200.2 to 225.8 | the place of the code in memory; the number of instructions is the same. Since this sweep, LLVM aligns loops to 32 bytes, which saves 11% of the cycles of this row |
+| `cyclic_graph_strong` | 693.0 to 714.9 | 687.4 to 711.6 | not known; the program runs as many instructions as before with Cranelift and 3% more with LLVM |
 
 Slower with Cranelift only:
 
@@ -638,8 +638,8 @@ Slower with Cranelift only:
 | `map_update/int` | 283.4 to 322.2 | 293.2 to 252.9 | maps in Pith (#1685): Cranelift's code for them is slower than the Rust version was |
 | `map_churn/int_struct` | 156.7 to 162.5 | 142.4 to 124.0 | the same |
 | `task_pingpong` | 271.1 to 290.3 | 269.7 to 245.2 | the same for channels in Pith (#1685) |
-| `protobuf_codec/decode` | 96.7 to 103.2 | 79.7 to 79.6 | not known |
-| `regex_match/logs` | 44.6 to 47.8 | 34.8 to 35.2 | not known |
+| `protobuf_codec/decode` | 96.7 to 103.2 | 79.7 to 79.6 | the place of the code in memory; the program runs slightly fewer instructions than before |
+| `regex_match/logs` | 44.6 to 47.8 | 34.8 to 35.2 | the same as for `protobuf_codec/decode` |
 
 `json_encode/value`, which measures `json.encode_value`, and `nbody_array` are new.
 

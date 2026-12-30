@@ -1,0 +1,62 @@
+# `map`, `filter` and `reduce` are also functions, and a closure can call them. a variable with
+# one of the names is still a variable that a closure captures.
+fn double(n: Int) -> Int:
+    return n * 2
+
+fn is_even(n: Int) -> Bool:
+    return n % 2 == 0
+
+fn add(a: Int, b: Int) -> Int:
+    return a + b
+
+fn spelled(n: Int) -> String:
+    return "<{n}>"
+
+fn total(numbers: List[Int]) -> Int:
+    doubled := fn() => reduce(map(numbers, double), 0, add)
+    return doubled()
+
+fn called(filter: fn(Int) -> Int) -> Int:
+    next := fn(n: Int) => filter(n) + 1
+    return next(1)
+
+enum Shape:
+    Side(Int)
+    Sides(Int, Int)
+
+fn area(shape: Shape) -> Int:
+    match shape:
+        Shape.Side(map) =>
+            square := fn() => map * map
+            return square()
+        Shape.Sides(filter, reduce) =>
+            rectangle := fn() => filter * reduce
+            return rectangle()
+
+fn main():
+    count := fn(numbers: List[Int]) => map(numbers, double).len()
+    even := fn(numbers: List[Int]) => filter(numbers, is_even)
+    sum := fn(numbers: List[Int]) => reduce(numbers, 0, add)
+    print("{count([1, 2, 3])} {even([1, 2, 3, 4])} {sum([1, 2, 3])}")
+    limit := 3
+    above := fn(numbers: List[Int]) => map(filter(numbers, fn(n: Int) => n > limit), fn(n: Int) => reduce([n, limit], n, add))
+    print("{above([1, 5, 9])}")
+    make := fn() => fn(numbers: List[Int]) => map(numbers, spelled)
+    print("{make()([3, 4])}")
+    print("{[[1, 2], [3]].map(fn(numbers: List[Int]) => reduce(numbers, limit, add))}")
+    task := spawn total([1, 2, 3])
+    print("{await task}")
+
+    print("{called(fn(n: Int) => n * 7)} {area(Shape.Side(4))} {area(Shape.Sides(4, 5))}")
+    mut reduce := 5
+    after := fn() => reduce + 1
+    print("{after()}")
+    some: Int? := 8
+    if let map = some:
+        inner := fn() => map + 1
+        print("{inner()}")
+    for filter, map in [10, 20]:
+        both := fn() => filter + map
+        print("{both()}")
+    times := fn(map: Int) => fn(n: Int) => map * n
+    print("{times(3)(4)}")

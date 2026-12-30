@@ -3471,9 +3471,11 @@ fn is_used_after(af: AliasFlow, body: AliasBody, members: List[Int], value: Int,
                 return true
     return false
 
-# the expressions that use the values of all their parts when the last one is there. an interpolated
-# string is none of them: it makes the text of a part before it goes on to the next one.
-KINDS_THAT_KEEP_THEIR_PARTS := ",method_call,call,index,list,map,set,tuple,struct_init,entry,binary,pipe,"
+# the kinds that are done with a part when the next one runs. an interpolated string makes the text
+# of each part in turn, and the first side of a `catch` has no value when the other one runs. the rest
+# are statements and choices: what a pattern keeps of a value has a name of its own. every other kind
+# still has the values of all its parts when the last one is there.
+KINDS_DONE_WITH_A_PART := ",block,body,then,else,if_stmt,if_expr,if_let,if_let_expr,elif_let_branch,match_expr,select_expr,catch_expr,catch_block,string_interp,"
 
 # whether `u` sits in an earlier sibling operand of an expression enclosing
 # `value` (such as `xs.push(hand_off(xs))`, `xs[0] = hand_off(xs)`, or
@@ -3490,7 +3492,10 @@ fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, In
             pn := get_node(parent)
             if pn.kind == "assignment" and pn.children.len() > 0 and pn.children[0] == at:
                 return true
-            return KINDS_THAT_KEEP_THEIR_PARTS.contains(",{pn.kind},") and node_may_share(af, arg_value(at))
+            # when a guard says no, the next pattern looks at the subject again
+            is_matched_again := pn.kind == "match_expr" and path.contains_key(path[parent]) and node_kind(path[path[parent]]) == "guard"
+            is_done := KINDS_DONE_WITH_A_PART.contains(",{pn.kind},") and not is_matched_again
+            return not is_done and node_may_share(af, arg_value(at))
         at = parent
     return false
 

@@ -1,0 +1,103 @@
+# a builtin such as `map` calls a function that gives its parameter to another task. that is judged like a
+# call of the function, and what the builtin calls it with like the argument (E248, E276).
+guard mu:
+    mut kept: List[Int] := []
+
+fn change(rows: List[Int]) -> Int:
+    rows.push(1)
+    return rows.len()
+
+fn start(rows: List[Int]) -> Task[Int]:
+    return spawn change(rows)
+
+fn keep(rows: List[Int]) -> Int:
+    locked mu:
+        kept = rows
+    return 1
+
+fn next(rows: List[Int], n: Int) -> List[Int]:
+    spawn change(rows)
+    return [n]
+
+fn still_used(all: List[List[Int]]) -> List[Task[Int]]:
+    rows := [1]
+    tasks := [rows].map(start)
+    rows.push(2)
+    return tasks
+
+fn one_list_twice() -> List[Task[Int]]:
+    rows := [1]
+    all := [rows, rows]
+    return all.map(start)
+
+fn of_a_parameter(all: List[List[Int]]) -> List[Task[Int]]:
+    return all.map(start)
+
+fn with_a_parameter(use: fn(List[Int]) -> Task[Int]) -> Int:
+    all := [[1], [2]]
+    tasks := all.map(use)
+    return all.len() + tasks.len()
+
+fn under_a_lock() -> Int:
+    all := [[1], [2]]
+    return all.map(keep).len() + all[0].len()
+
+fn by_reduce() -> Int:
+    rows := [1]
+    last := [1, 2].reduce(rows, next)
+    return rows.len() + last.len()
+
+fn next_row(rows: List[Int], row: List[Int]) -> List[Int]:
+    spawn change(rows)
+    return row
+
+fn by_what_reduce_gets_back() -> Int:
+    all := [[1], [2], [3]]
+    last := all.reduce([0], next_row)
+    return all[0].len() + last.len()
+
+fn is_started(rows: List[Int]) -> Bool:
+    spawn change(rows)
+    return true
+
+fn still_in_the_result() -> Int:
+    started := [[1], [2]].filter(is_started)
+    return started[0].len()
+
+fn not_a_copy() -> Int:
+    all := [[1], [2]]
+    tasks := all.map(fn(rows: List[Int]) => if rows.len() > 1: rows.copy() else: rows).map(start)
+    return all[0].len() + tasks.len()
+
+fn received(all: Channel[List[List[Int]]]) -> List[Task[Int]]:
+    mut tasks: List[Task[Int]] := []
+    for rows in all.recv().unwrap_or([]):
+        tasks.push(spawn change(rows))
+    return tasks
+
+# the same for a closure that gets to a task this way.
+fn run(job: fn() -> Int) -> Task[Int]:
+    return spawn job()
+
+fn closures() -> List[Task[Int]]:
+    rows := [1]
+    jobs := [fn() => rows.len()]
+    tasks := jobs.map(run)
+    rows.push(2)
+    return tasks
+
+fn closures_and_a_lambda() -> List[Task[Int]]:
+    rows := [1]
+    jobs := [fn() => rows.len()]
+    tasks := jobs.map(fn(job: fn() -> Int) => spawn job())
+    rows.push(2)
+    return tasks
+
+fn main():
+    lists := Channel[List[List[Int]]](1)
+    lists.send([[1], [2]])
+    all := [still_used([]), one_list_twice(), of_a_parameter([[1]]), received(lists), closures(), closures_and_a_lambda()]
+    for tasks in all:
+        for task in tasks:
+            print("{await task}")
+    print("{with_a_parameter(start)} {under_a_lock()} {by_reduce()} {by_what_reduce_gets_back()} {still_in_the_result()} {not_a_copy()}")

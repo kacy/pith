@@ -1,0 +1,35 @@
+# the `drop` hands its list on, and by way of the function value the list can end up in a frozen
+# field. whether it may depends on what the same `drop` does. the check has to come to an end (E248).
+struct Batch:
+    mut names: List[String]
+
+impl Batch:
+    fn list() -> List[String]:
+        return self.names
+
+impl Drop for Batch:
+    fn drop():
+        look(self.names)
+
+struct Page:
+    frozen names: List[String]
+
+fn count(names: List[String]) -> Int:
+    return names.len()
+
+fn count_in_a_page(names: List[String]) -> Int:
+    page := Page(names)
+    return page.names.len()
+
+fn call(names: List[String], use: fn(List[String]) -> Int) -> Int:
+    return use(names)
+
+fn look(names: List[String]) -> Int:
+    return call(names, count)
+
+fn launch(names: List[String], use: fn(List[String]) -> Int) -> Task[Int]:
+    return spawn use(names)
+
+fn main():
+    batch := Batch(["a", "b"])
+    print("{await launch(batch.list(), count_in_a_page)}")

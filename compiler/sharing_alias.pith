@@ -973,7 +973,8 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
         if BUFFER_MUTATORS.contains(",{node.value},") and receiver_writes_through_pointer(node.children[0]):
             push_alias_event(body, "mutate", node.children[0], -1, idx, block, "")
         record_builtin_method_events(af, body, idx, block, loop_node)
-        if is_builtin_method(node):
+        # a list has a builtin `show()`, which calls the one of each element
+        if is_builtin_method(node) and not af.fns.implicit_nodes.contains_key(idx):
             return
     if node.kind == "call" and get_node(node.children[0]).kind == "ident":
         bname := get_node(node.children[0]).value
@@ -1991,6 +1992,9 @@ fn lambda_body_is_readonly(af: AliasFlow, idx: Int) -> Bool:
                 for child, i in node.children:
                     if i >= 1 and node_may_share(af, arg_value(child)):
                         return false
+    for call in implicit_calls(idx, af.fns):
+        if not lambda_body_is_readonly(af, call):
+            return false
     for child, i in node.children:
         if i == 0 and kind == "call" and get_node(child).kind == "ident":
             continue

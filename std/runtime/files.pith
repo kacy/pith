@@ -3,12 +3,14 @@
 #
 # reading or writing a file takes a few system calls. when they would go to another thread,
 # they go there together, as one errand (see `std.runtime.errand`). the closure for it is
-# made where it is handed over, so that the compiler's passes know what runs.
+# made where it is handed over, so that the compiler's passes know what runs. it is made for
+# an errand only, because it would nearly double the instructions of a small read.
 
 import std.bytes as bytes
 import std.c as c
 import std.os.path as paths
 import std.runtime.fd as fd
+import std.runtime.utf8 as utf8
 
 extern "c":
     fn access(path: String, mode: Int32) -> Int32
@@ -43,7 +45,7 @@ fn failure(builtin: String, path: String, reason: String) -> String:
 
 # whether text is utf-8. a part that was cut out of a longer text might not be.
 fn is_utf8(text: String) -> Bool:
-    return unsafe bytes.are_utf8(text.pointer(), text.len())
+    return unsafe utf8.are_utf8(text.pointer(), text.len())
 
 # whether the next `blocking` call of this task would go to another thread. otherwise the
 # task makes the calls itself, which is quicker than an errand.

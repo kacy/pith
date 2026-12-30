@@ -1,4 +1,4 @@
-//! green-thread backend, the default on linux (`PITH_GREEN` overrides).
+//! green-thread backend (see `scheduler` for where it is the default).
 //!
 //! many pith tasks run as stackful coroutines on a fixed pool of worker
 //! threads. spawning a task is a userspace enqueue, and switching between two
@@ -10,7 +10,7 @@
 //! registers the task as a waiter under its own lock and calls
 //! `park_current`, and whoever unblocks it calls `wake`. an os thread that
 //! blocks on the same primitive (the main thread, or any thread off the green
-//! backend) waits on a condvar instead.
+//! backend) sleeps instead.
 //!
 //! ## where things live
 //!
@@ -36,10 +36,9 @@
 //! owner, and a wake enqueues it on the owner's pinned queue. two rules move
 //! it: a worker that wakes a task parked on another worker takes it, unless the
 //! wake is a mutex unlock (`claim_parked`; `PITH_GREEN_MIGRATE=0` turns this off),
-//! and an idle worker
-//! takes a queued task off a peer that has been inside one long task for a
-//! while (`steal_pinned`). a coroutine changes threads only while it is
-//! off-CPU and held by exactly one thread, which is what makes
+//! and an idle worker takes a queued task off a peer that has been inside one
+//! long task for a while (`steal_pinned`). a coroutine changes threads only
+//! while it is off-CPU and held by exactly one thread, which is what makes
 //! `SendCoroutine` sound.
 //!
 //! ## lock order

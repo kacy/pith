@@ -949,11 +949,18 @@ fn returns_parameter(decl: Int) -> Bool:
 
 fn expr_returns_parameter(expr_idx: Int, decl: Int) -> Bool:
     root := path_root_node(expr_idx)
-    if root >= 0 and definition_of_contains(root):
+    if root < 0:
+        return false
+    if definition_of_contains(root):
         target := definition_of_get(root)
-        if target == decl or get_node(target).kind == "param":
-            return true
-    return false
+        return target == decl or get_node(target).kind == "param"
+    # a function further down has not been checked yet, so its names have no declaration
+    name := get_node(root).value
+    return node_kind(root) == "self" or get_node(decl).children.filter(fn(child: Int) => is_param_named(child, name)).len() > 0
+
+fn is_param_named(idx: Int, name: String) -> Bool:
+    node := get_node(idx)
+    return node.kind == "param" and node.value.strip_suffix(" mut").unwrap_or(node.value) == name
 
 fn tail_match_returns_parameter(match_idx: Int, decl: Int) -> Bool:
     mut exprs: List[Int] := []

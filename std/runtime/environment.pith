@@ -9,6 +9,7 @@ import std.c as c
 
 extern "c":
     fn getenv(name: String) -> Pointer
+    fn posix_spawnp(child: Pointer, program: String, actions: Pointer, settings: Pointer, arguments: Pointer, variables: Pointer) -> Int32
     fn strncmp(one: Pointer, other: String, count: Int) -> Int32
 
 extern "pith":
@@ -110,6 +111,19 @@ pub fn variables(more: Map[String, String]) -> Variables!:
     for text, at in changed:
         unsafe addresses.pointer().store[Pointer](text.pointer(), (kept.len() + at) * WORD)
     return Variables(changed, addresses)
+
+## start this program again with one more variable, and return the number of the process. it
+## is here for std.runtime.testing, which every program with tests compiles, so that only the
+## library has this code.
+pub fn start_test_process(name: String, value: String) -> Int!:
+    arguments := c.text_list(args())!
+    all := variables({name: value})!
+    child := c.buffer(WORD)!
+    unsafe:
+        code := posix_spawnp(child.pointer(), args()[0], Pointer(0), Pointer(0), arguments.pointer(), all.pointer()).to_int()
+        if code != 0:
+            fail c.error_text(code)
+        return child.pointer().load[Int32]().to_int()
 
 # the entries with this name that a program would get
 fn given(name: String, more: Map[String, String]) -> List[String]!:

@@ -64,6 +64,44 @@ run_case() {
   fi
 }
 
+# send `pith` alone a SIGTERM while its program waits. it has to end with this status, and
+# the process that waits has to be gone as well.
+# usage: stop_case NAME STATUS COMMAND [SETTING=1]
+stop_case() {
+  local name=$1 expected=$2 command=$3
+  shift 3
+  local folder status waiting="" outcome="still running"
+  folder=$(mktemp -d)
+  env PID_FILE="$folder/pid" "$@" "$PITH" "$command" tests/testrunner/waiting.pith \
+    >"$folder/output" 2>&1 &
+  local pith=$!
+  while [ ! -e "$folder/pid" ] && kill -0 "$pith" 2>/dev/null; do
+    sleep 0.1
+  done
+  [ -e "$folder/pid" ] && waiting=$(cat "$folder/pid")
+  kill -TERM "$pith" 2>/dev/null
+  wait "$pith" 2>/dev/null
+  status=$?
+  if [ -z "$waiting" ]; then
+    outcome="never started"
+  else
+    for _ in $(seq 50); do
+      kill -0 "$waiting" 2>/dev/null || { outcome="gone"; break; }
+      sleep 0.1
+    done
+  fi
+  if [ "$outcome" = "gone" ] && [ "$status" = "$expected" ]; then
+    echo "ok   $name"
+    pass=$((pass + 1))
+  else
+    echo "FAIL $name (status $status, expected $expected; the process that waits: $outcome)"
+    cat "$folder/output"
+    [ "$outcome" = "still running" ] && kill -KILL "$waiting"
+    fail=$((fail + 1))
+  fi
+  rm -r "$folder"
+}
+
 echo "--- test runner goldens ---"
 
 # machine-readable output: every outcome the runner has, in one run
@@ -97,9 +135,20 @@ FIXTURE=tests/testrunner/no_tests.pith run_case no_tests
 # a test can call the main of its program
 FIXTURE=tests/testrunner/calls_main.pith run_case calls_main
 
+# tests in a program whose initializers start tasks
+FIXTURE=tests/testrunner/tasks.pith run_case tasks
+FIXTURE=tests/testrunner/tasks.pith run_case tasks_json --json
+FIXTURE=tests/testrunner/tasks.pith run_case tasks_selected --tag slow --filter skipped
+
 if [ "$UPDATE" = "1" ]; then
   exit 0
 fi
+
+# nothing stays behind when `pith` is told to stop
+stop_case "stop a test in a fork" 143 test
+stop_case "stop a test in a program that was started again" 143 test TASK=1
+stop_case "stop a program" 143 run
+stop_case "stop a program that ends in its own way" 5 run DRAIN=1
 
 echo "$pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then

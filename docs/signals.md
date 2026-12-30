@@ -42,6 +42,10 @@ Without `on_signals()`, a signal kills the program on the spot.
 its idle timeout, 5 seconds by default. Expect a shutdown to take about that
 long. A second Ctrl-C doesn't hurry it.
 
+**Note:** under `pith run`, `pith` passes `SIGTERM` and `SIGHUP` on to your program and
+waits for it to end. If something signals the whole process group, as `timeout` does, your
+program gets the signal twice.
+
 `examples/graceful_shutdown.pith` runs the whole thing in one process:
 
 ```

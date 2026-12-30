@@ -137,12 +137,17 @@ impl Child:
             sleep(LOOK_EVERY_MS)
         return shell_status(self.look())
 
-    ## end the child. returns false when that can't be done, as for one that was closed.
-    fn kill() -> Bool:
+    ## send the child a signal. returns false when that can't be done, as for one that was
+    ## closed.
+    fn send(signal: Int) -> Bool:
         locked self.mu:
             if self.status == children.RUNNING:
-                return unsafe kill(Int32(self.number), Int32(SIGKILL)) == 0
+                return unsafe kill(Int32(self.number), Int32(signal)) == 0
             return self.status != children.LOST
+
+    ## end the child.
+    fn kill() -> Bool:
+        return self.send(SIGKILL)
 
     ## close the pipes, which ends the calls that wait for them, and forget the child if it
     ## still runs. it can go on running.

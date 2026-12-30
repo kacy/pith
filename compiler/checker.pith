@@ -237,6 +237,9 @@ mut untyped_empties: List[Int] := []
 # the name is bound to. those three need no element type, so the receiver
 # takes the literal's type once the walk ends.
 mut unsettled_receivers: Map[Int, Int] := {}
+# uses of a name for an element of an open one, as `x` in `if let x = xs[0]` where nothing
+# above says what `xs := [none]` holds. see finish_empty_literals.
+mut untyped_elements: List[Int] := []
 
 # the error type of the `catch err:` block being checked
 mut caught_error_type := TID_ERR
@@ -351,6 +354,7 @@ pub fn initialize_checker(file_path: String):
     open_empty_literal_bindings.clear()
     untyped_empties.clear()
     unsettled_receivers.clear()
+    untyped_elements.clear()
     module_aliases.clear()
     generic_named_import_entries.clear()
     generic_wildcard_import_entries.clear()
@@ -3705,8 +3709,12 @@ fn finish_empty_literals():
         c_set_expr_type(receiver, c_get_expr_type(literal_idx))
     pending := untyped_empties
     untyped_empties = []
+    elements := untyped_elements
+    untyped_elements = []
     if has_errors(checker_get_diagnostics()):
         return
+    for idx in elements:
+        report_error_with_fix_at(idx, "E223", "the type of '" + node_value(idx) + "' is not known: it comes from a literal that holds only `none`, and nothing above says what else goes there", "write the type where the literal is bound, as in `names: List[String?] := [none]`")
     for idx in pending:
         # a receiver has no type only when its literal has none, and that one
         # is reported itself
@@ -5006,6 +5014,8 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
     if node.kind == "ident":
         name_type := check_identifier(node_idx, node.value, scope_id)
         if open_binding(node_idx, scope_id) < 0:
+            if is_error_type(name_type) and lookup_binding_index(scope_id, node.value) >= 0:
+                untyped_elements.push(node_idx)
             return name_type
         if is_error_type(name_type):
             return type_open_name(node_idx, scope_id)
@@ -6971,6 +6981,7 @@ fn bind_inferred_generic_type(name: String, actual_tid: Int) -> Bool:
         if types_structurally_equal(existing, actual_tid) == false:
             report_error("E219", "type parameter inference mismatch for " + name + ": " + type_text(existing) + " vs " + type_text(actual_tid))
             return false
+        generic_inference_subst.insert(name, with_known_parts(existing, actual_tid))
         return true
     generic_inference_subst.insert(name, actual_tid)
     return true
@@ -7218,6 +7229,22 @@ fn note_array_arguments(decl_idx: Int, names: List[String], arg_indices: List[In
             note_literal_target(argument_expression_index(arg_indices[i]), tid)
     leave_signature_scope(signature_scope)
 
+# the type of an argument that was checked
+fn checked_argument_type(arg_idx: Int) -> Int:
+    return c_get_expr_type(argument_expression_index(arg_idx))
+
+# report a call that returns a value of a type that nothing gives, and return whether it did:
+# `first(xs[0])` for `first[A](x: A?) -> A?` where `xs` is `[none]`
+fn reject_unknown_return(params: List[String], subst_args: List[Int], arg_types: List[Int], ret_type: Int) -> Bool:
+    # an argument without a type of its own is reported itself
+    if not has_unknown_part(ret_type) or not arg_types.filter(is_error_type).is_empty():
+        return false
+    for param, i in params:
+        if is_error_type(subst_args[i]):
+            report_error_with_fix("E222", "cannot infer type parameter " + param, "write the type where the argument comes from, as in `names: List[String?] := [none]`")
+            return true
+    return false
+
 fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     decl_idx := get_generic_declaration_index(name)
     note_definition(checker_current_node_index(), decl_idx)
@@ -7298,6 +7325,9 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
         cn := get_node(child)
         if cn.kind == "returns":
             ret_type = resolve_type_with_substitution_map(cn.children[0], generic_params, subst_args)
+    if reject_unknown_return(generic_params, subst_args, arg_types, ret_type):
+        leave_signature_scope(signature_scope)
+        return TID_ERR
     mut concrete_params: List[Int] := []
     for ptn in param_type_nodes:
         if ptn >= 0:
@@ -8299,6 +8329,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         param_types := collect_function_param_types_with_subst(method_node, struct_params, struct_args)
         ret_type := collect_function_return_type_with_subst(method_node, struct_params, struct_args)
         leave_signature_scope(signature_scope)
+        if method_args_prechecked and reject_unknown_return(struct_params, struct_args, arg_indices.map(checked_argument_type), ret_type):
+            return TID_ERR
         # check arg count
         if arg_indices.len() != param_types.len():
             report_error("E207", method_name + " expects " + param_types.len().to_string() + " arguments, got " + arg_indices.len().to_string())
@@ -9721,7 +9753,7 @@ fn merge_branches(exprs: List[Int], types: List[Int], what: String, scope_id: In
     for t in types:
         unified := common_type([result_type, t])
         if unified < 0:
-            report_error("E225", what + " have different types: " + type_text(result_type) + " vs " + type_text(t))
+            report_different_branches(what, result_type, t)
         else:
             result_type = unified
     if is_error_type(result_type):
@@ -9734,6 +9766,39 @@ fn merge_branches(exprs: List[Int], types: List[Int], what: String, scope_id: In
         settle_known_parts(e, result_type, scope_id)
     note_wrapped_values(exprs, types, result_type)
     return result_type
+
+fn report_different_branches(what: String, first: Int, second: Int):
+    one := named_beside(first, second)
+    other := named_beside(second, first)
+    message := what + " have different types: " + type_text(one) + " vs " + type_text(other)
+    if one == first and other == second:
+        report_error("E225", message)
+        return
+    wanted := type_text(if one == first: other else: one)
+    report_error_with_fix("E225", message, "write the type where the value goes, as in `x: " + wanted + " := ...`; each branch is held to it then")
+
+# `tid` for a report, where an optional of an unknown type stands beside a plain value in
+# `other`: in `if c: [none] else: [s]` with a string `s` the first branch is a `List[String?]`
+fn named_beside(tid: Int, other: Int) -> Int:
+    info := get_type_info(tid)
+    other_info := get_type_info(other)
+    if info.kind == "optional" and is_error_type(info.inner) and not has_unknown_part(other):
+        return optional_over(other)
+    if info.kind != other_info.kind:
+        return tid
+    match info.kind:
+        "list" | "map" =>
+            held := named_beside(held_type(tid), held_type(other))
+            return if held == held_type(tid): tid else: container_with(tid, held)
+        "tuple" if info.elements.len() == other_info.elements.len() =>
+            mut elements: List[Int] := []
+            mut changed := false
+            for element, i in info.elements:
+                named := named_beside(element, other_info.elements[i])
+                changed = changed or named != element
+                elements.push(named)
+            return if changed: add_type_info(ti_tuple(elements)) else: tid
+        _ => return tid
 
 # the type that branches of these types have together, -1 when there is none and TID_ERR when
 # no branch has a type of its own
@@ -11354,12 +11419,17 @@ fn owner_and_method_type_args(self_tid: Int, method_tids: List[Int]) -> List[Int
     combined.extend(method_tids)
     return combined
 
+# the type argument that an instance is made for. nothing gives the `A` of `some[A](x: A?)`
+# where the argument is an element of `[none]`. no value of it can exist then, so any type does.
+fn instance_type(tid: Int) -> Int:
+    return if is_error_type(tid): TID_INT else: tid
+
 # record the type arguments settled for the generic call being checked,
 # keyed by the call node, for the emitter to read back.
 fn record_generic_call_subst(tids: List[Int]):
     node_idx := checker_current_node_index()
     if node_idx >= 0:
-        generic_call_subst.insert(node_idx, encode_tid_list(tids))
+        generic_call_subst.insert(node_idx, encode_tid_list(tids.map(instance_type)))
 
 ## the type arguments recorded for the generic call at `node_idx` by the
 ## most recent check of that node, or an empty list when none was.
@@ -11387,14 +11457,16 @@ fn request_instance(decl_idx: Int, type_arguments: String) -> Int:
 
 # queue a generic function's body, or a generic method's on a concrete
 # owner, for a walk against `tids`. `self_tid` is the owner for a method and
-# -1 for a free function. a type set with an unresolved member is not
-# queued: the call site reported it already, and the walk would only repeat
-# the report against the error type.
-fn queue_function_specialization(decl_idx: Int, self_tid: Int, tids: List[Int]):
+# -1 for a free function. a type set with a member that an error has left
+# without a type is not queued: the call site reported it already, and the walk
+# would only repeat the report.
+fn queue_function_specialization(decl_idx: Int, self_tid: Int, inferred: List[Int]):
     if generic_body_check_mode == "off" or decl_idx < 0:
         return
-    for t in tids:
-        if t < 0 or is_error_type(t):
+    tids := inferred.map(instance_type)
+    for t, i in tids:
+        # an argument with an error that has been reported has no type either
+        if t < 0 or (t != inferred[i] and has_errors(checker_get_diagnostics())):
             return
     entry := "F\t{decl_idx}\t{self_tid}\t{encode_tid_list(tids)}"
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):

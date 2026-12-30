@@ -446,7 +446,9 @@ error[E222]: cannot infer type parameter T of 'Bag' from this constructor
 
 A generic function or method whose type parameter would be fixed only by an
 empty collection literal reports here too, since the literal has no element
-type to give it. Annotate the value first, as in `xs: List[Int] := []`.
+type to give it. Annotate the value first, as in `xs: List[Int] := []`. An
+element of a literal that holds only `none` doesn't fix the parameter either.
+Such a call is refused only when it returns a value of that type.
 
 ```
 error[E222]: cannot infer type parameter T from an empty collection literal; annotate the value
@@ -481,6 +483,17 @@ error[E223]: the type of 'found' is not known yet: it is bound to an empty liter
   12 |         for earlier in found:
                               ^
   fix: write the type where 'found' is bound, as in `names: List[String] := []`
+```
+
+A literal that holds only `none`, as in `xs := [none]`, takes the type of what
+its optionals hold in the same way. The name can be used before that, but an
+element that is taken out of its optional has no type yet:
+
+```
+error[E223]: the type of 'x' is not known: it comes from a literal that holds only `none`, and nothing above says what else goes there
+  7 |             print(x)
+                        ^
+  fix: write the type where the literal is bound, as in `names: List[String?] := [none]`
 ```
 
 ### E224: invalid unwrap/try target
@@ -523,6 +536,16 @@ holds an empty nickname when `clear` is true and no nickname otherwise.
 
 With no declared type, as in `z := if c: x else: none`, the branches settle on
 one type among themselves, and `z` is an `Int?`.
+
+A plain value inside of a list or a map isn't wrapped to match the other
+branch. Write the type, and each literal is built for it:
+
+```
+error[E225]: if branches have different types: List[String?] vs List[String]
+  3 |     xs := if c: [none] else: [s]
+                  ^
+  fix: write the type where the value goes, as in `x: List[String?] := ...`; each branch is held to it then
+```
 
 The arms of a `match` or `select` that is a statement of its own can have
 different types, because nothing uses their values.

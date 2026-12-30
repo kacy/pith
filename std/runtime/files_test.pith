@@ -9,8 +9,6 @@ extern "c":
     fn symlink(target: String, path: String) -> Int32
 
 EEXIST := 17
-OWNER_WRITES := 384
-OWNER_ENTERS := 448
 
 test "a file or a directory that must be new isn't made through a link, or over a file":
     dir := fs.make_temp_dir("pith-new-files")!
@@ -21,14 +19,63 @@ test "a file or a directory that must be new isn't made through a link, or over 
     unsafe symlink(kept, link)
     evil := bytes.from_string_utf8("evil")
     for path in [link, kept]:
-        assert_eq(files.create_new(path, evil, OWNER_WRITES), EEXIST)
-        assert_eq(fd.create_directory(path, OWNER_ENTERS), EEXIST)
+        assert_eq(files.create_new(path, evil, fd.OWNER_WRITES), EEXIST)
+        assert_eq(fd.create_directory(path, fd.OWNER_ENTERS), EEXIST)
     assert_eq(fs.read(kept)!, "keep")
 
 test "a new file has the data, and a path with a zero byte is an error":
     dir := fs.make_temp_dir("pith-new-files")!
     defer fs.remove_tree(dir)
     fresh := dir + "/fresh"
-    assert_eq(files.create_new(fresh, bytes.from_string_utf8("mine"), OWNER_WRITES), 0)
+    assert_eq(files.create_new(fresh, bytes.from_string_utf8("mine"), fd.OWNER_WRITES), 0)
     assert_eq(fs.read(fresh)!, "mine")
-    assert_eq(files.create_new("{dir}/te\0xt", bytes.empty(), OWNER_WRITES), fd.EINVAL)
+    assert_eq(files.create_new("{dir}/te\0xt", bytes.empty(), fd.OWNER_WRITES), fd.EINVAL)
+
+# the permissions of every new file that is seen in a directory until a task is done
+fn permissions_seen(dir: String, known: String, done: AtomicInt) -> List[Int]:
+    mut seen: List[Int] := []
+    while done.load() == 0:
+        for name in fs.list(dir):
+            permissions := fd.path_permissions(dir + "/" + name)
+            # it can be gone by now
+            if name != known and permissions != 0 and not seen.contains(permissions):
+                seen.push(permissions)
+        sleep(1)
+    return seen
+
+fn replace_or_copy(from_path: String, to_path: String, data: Bytes, done: AtomicInt):
+    written := if data.is_empty(): fs.copy(from_path, to_path) else: fs.write_bytes_atomic(to_path, data)
+    done.store(if written.is_ok: 1 else: 2)
+
+test "a private file has no copy that others can open, not even for a moment":
+    dir := fs.make_temp_dir("pith-new-files")!
+    defer fs.remove_tree(dir)
+    private := dir + "/private"
+    data := bytes.from_string_utf8("secret!!".repeat(2_000_000))
+    mut looked := 0
+    for round in 0..40:
+        fs.remove(private)
+        fs.remove(dir + "/copy")
+        assert_eq(files.create_new(private, data, fd.OWNER_WRITES), 0)
+        is_copy := round % 2 == 0
+        done := AtomicInt(0)
+        writer := spawn replace_or_copy(private, if is_copy: dir + "/copy" else: private, if is_copy: bytes.empty() else: data, done)
+        for permissions in permissions_seen(dir, "private", done):
+            assert_eq(permissions, fd.OWNER_WRITES)
+            looked = bit_or(looked, if is_copy: 1 else: 2)
+        await writer
+        assert_eq(done.load(), 1)
+        if round > 1 and looked == 3:
+            break
+    # both were seen while they were written
+    assert_eq(looked, 3)
+
+test "a replacement of something that isn't a file is private":
+    dir := fs.make_temp_dir("pith-new-files")!
+    defer fs.remove_tree(dir)
+    exec("mkfifo -m 666 {dir}/pipe")
+    assert(fs.write_atomic(dir + "/pipe", "text")!)
+    assert_eq(fd.path_permissions(dir + "/pipe"), fd.OWNER_WRITES)
+    assert(fs.make_dir(dir + "/dir"))
+    assert(fs.write_atomic(dir + "/dir", "text").is_err)
+    assert_eq(fs.list(dir).len(), 2)

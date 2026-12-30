@@ -34,6 +34,12 @@ fn main() -> Int!:
 Use `write_atomic` for anything another program might be reading. It sees the old file
 or the whole new one.
 
+`write_atomic` gives the new file the permissions and the group of the file that it
+replaces. A program that runs as root also keeps the owner. Otherwise, the new file belongs
+to the user who runs the program. If the program can't set the group, the new group and all
+other users get only the permissions that both had before. A file that is replaced loses its
+setuid, setgid and sticky bits, and its access control list.
+
 An error names the file and the reason. A missing one gives you:
 
 ```
@@ -160,6 +166,7 @@ For listing and sizing directory trees:
 | `fs.tree_usage_dedup(path, max_depth)` | Returns `[unique_total: i64 LE]` plus 24-byte `[dev, ino, size]` (`u64 LE`) records for files with `nlink > 1` so callers can deduplicate across roots |
 | `fs.walk(path)` | Preorder tree walk; fails past depth 128 |
 | `fs.walk_contained(path)` | Tree walk for packaging or serving a directory safely |
+| `fs.copy(from, to)` | Copies one file |
 | `fs.copy_tree(from, to)` | Recursive tree copy; fails past depth 128 |
 
 Symlinks are handled deliberately across tree operations:
@@ -172,6 +179,11 @@ Symlinks are handled deliberately across tree operations:
 - `fs.copy_tree` copies a symlink to a regular file as that file, fails on a symlink to a
   directory or a broken symlink, and skips non-regular files (FIFOs, sockets, devices,
   including symlinks pointing to them).
+
+`fs.copy` and `fs.copy_tree` give a new file or directory the permissions of the original,
+minus the umask, as `cp` does. A target that already exists keeps its permissions. The same
+rule applies to the files that `std.archive` extracts, and to `compress_file` and
+`decompress_file` in `std.compress`.
 
 A file name that isn't valid UTF-8 is listed with the replacement character (U+FFFD) in the
 place of the invalid bytes, so that name doesn't lead back to the file. `fs.remove_tree`,

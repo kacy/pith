@@ -2,7 +2,8 @@
 #
 # writes and reads method 0 (stored) entries only; an archive holding a
 # compressed entry is rejected. entry names that would escape the output
-# directory are rejected on both write and read.
+# directory are rejected on both write and read. files keep their permissions,
+# without what the umask takes away where they are extracted.
 
 import std.binary as bin
 import std.bytes as bytes
@@ -10,6 +11,8 @@ import std.checksum as checksum
 import std.collections as collections
 import std.fs as fs
 import std.os.path as path
+import std.runtime.fd as fd
+import std.runtime.files as files
 from std.bytes import ByteBuffer
 
 # record signatures: "PK\x03\x04", "PK\x01\x02" and "PK\x05\x06" read as
@@ -19,6 +22,11 @@ CENTRAL_HEADER_SIG := 33639248
 EOCD_SIG := 101010256
 METHOD_STORED := 0
 VERSION_NEEDED := 20
+# the systems that put a file's mode in the upper half of an entry's attributes
+MADE_BY_UNIX := 3
+MADE_BY_MACOS := 19
+MODE_REGULAR := 32768
+MODE_DIRECTORY := 16384
 
 # one entry in a zip archive.
 pub struct ZipEntry:
@@ -37,6 +45,7 @@ struct ZipRecord:
     method: Int
     local_offset: Int
     is_dir: Bool
+    permissions: Int
 
 fn zip_write_bytes(out: ByteBuffer, data: Bytes) -> Int!:
     if data.len() == 0:
@@ -114,6 +123,15 @@ fn zip_find_eocd(data: Bytes) -> Int!:
         pos -= 1
     fail "zip end record not found"
 
+# the permissions of the entry whose central header is at `pos`, for a new file or
+# directory. archives from other systems don't have them.
+fn zip_permissions(data: Bytes, pos: Int, is_dir: Bool) -> Int!:
+    system := zip_read_u16(data, pos + 4)! / 256
+    mode := zip_read_u32(data, pos + 38)! / 65536
+    if mode == 0 or (system != MADE_BY_UNIX and system != MADE_BY_MACOS):
+        return if is_dir: fd.ANYONE_ENTERS else: fd.ANYONE_WRITES
+    return fd.permissions_in(mode)
+
 fn zip_records(data: Bytes) -> List[ZipRecord]!:
     eocd := zip_find_eocd(data)!
     total_entries := zip_read_u16(data, eocd + 10)!
@@ -141,9 +159,10 @@ fn zip_records(data: Bytes) -> List[ZipRecord]!:
         raw_name := zip_decode_raw_name(data, pos + 46, name_len)!
         is_dir := raw_name.ends_with("/")
         name := zip_safe_name(raw_name)!
+        permissions := zip_permissions(data, pos, is_dir)!
         if is_dir and (size != 0 or compressed_size != 0):
             fail "zip directory entry must be empty"
-        records.push(ZipRecord(name, size, compressed_size, crc, method, local_offset, is_dir))
+        records.push(ZipRecord(name, size, compressed_size, crc, method, local_offset, is_dir, permissions))
         pos = pos + 46 + name_len + extra_len + comment_len
     zip_check_no_overlaps(data, records, central_offset)!
     return records
@@ -227,8 +246,9 @@ fn zip_write_local_header(out: ByteBuffer, name: String, content: Bytes, crc: In
 
 fn zip_write_central_header(out: ByteBuffer, record: ZipRecord) -> Int!:
     name_bytes := bytes.from_string_utf8(record.name)
+    mode := (if record.is_dir: MODE_DIRECTORY else: MODE_REGULAR) + record.permissions
     mut total := zip_write_u32(out, CENTRAL_HEADER_SIG)!
-    total = total + zip_write_u16(out, VERSION_NEEDED)!
+    total = total + zip_write_u16(out, MADE_BY_UNIX * 256 + VERSION_NEEDED)!
     total = total + zip_write_u16(out, VERSION_NEEDED)!
     total = total + zip_write_u16(out, 0)!
     total = total + zip_write_u16(out, METHOD_STORED)!
@@ -242,7 +262,7 @@ fn zip_write_central_header(out: ByteBuffer, record: ZipRecord) -> Int!:
     total = total + zip_write_u16(out, 0)!
     total = total + zip_write_u16(out, 0)!
     total = total + zip_write_u16(out, 0)!
-    total = total + zip_write_u32(out, 0)!
+    total = total + zip_write_u32(out, mode * 65536)!
     total = total + zip_write_u32(out, record.local_offset)!
     return total + zip_write_bytes(out, name_bytes)!
 
@@ -256,7 +276,7 @@ fn zip_write_eocd(out: ByteBuffer, entry_count: Int, central_size: Int, central_
     total = total + zip_write_u32(out, central_offset)!
     return total + zip_write_u16(out, 0)!
 
-fn zip_add_file(out: ByteBuffer, records: List[ZipRecord], name: String, content: Bytes) -> List[ZipRecord]!:
+fn zip_add_file(out: ByteBuffer, records: List[ZipRecord], name: String, content: Bytes, permissions: Int) -> List[ZipRecord]!:
     clean_name := zip_safe_name(name)!
     if clean_name.len() > 65535:
         fail "zip path too long"
@@ -266,7 +286,7 @@ fn zip_add_file(out: ByteBuffer, records: List[ZipRecord], name: String, content
     crc := checksum.crc32(content)
     zip_write_local_header(out, clean_name, content, crc)!
     zip_write_bytes(out, content)!
-    records.push(ZipRecord(clean_name, content.len(), content.len(), crc, METHOD_STORED, offset, false))
+    records.push(ZipRecord(clean_name, content.len(), content.len(), crc, METHOD_STORED, offset, false, permissions))
     return records
 
 # list entries in a zip archive.
@@ -294,7 +314,8 @@ pub fn create(paths: List[String]) -> Bytes!:
             file_paths.push(entry.path)
         for file_path in file_paths.sort():
             name := zip_archive_name(input_path, file_path)!
-            records = zip_add_file(out, records, name, fs.read_bytes(file_path)!)!
+            found := files.read_with_permissions(file_path)!
+            records = zip_add_file(out, records, name, found.0, found.1)!
     central_offset := out.len()
     for record in records:
         zip_write_central_header(out, record)!
@@ -302,24 +323,28 @@ pub fn create(paths: List[String]) -> Bytes!:
     zip_write_eocd(out, records.len(), central_size, central_offset)!
     return out.take_bytes()
 
-# extract a zip archive into a directory.
+# extract a zip archive into a directory. a file or a directory that is there already
+# keeps its permissions.
 pub fn extract(data: Bytes, output_dir: String) -> Bool!:
     if not fs.make_dirs(output_dir):
         fail "could not create output dir"
     records := zip_records(data)!
+    made: List[(String, Int)] := []
     for record in records:
         if record.is_dir:
             dir_path := path.join(output_dir, zip_safe_name(record.name)!)
-            if not fs.make_dirs(dir_path):
+            is_new := files.create_directory_with(dir_path, record.permissions) catch:
                 fail "could not create dir: " + record.name
+            if is_new:
+                made.push((dir_path, record.permissions))
             continue
         content := zip_validate_record_data(data, record)!
         out_path := path.join(output_dir, zip_safe_name(record.name)!)
         parent := path.dir(out_path)
         if parent != "." and not fs.make_dirs(parent):
             fail "could not create parent dir: " + parent
-        fs.write_bytes(out_path, content)!
-    return true
+        files.write_with_permissions(out_path, content, record.permissions)!
+    return files.finish_directories(made)
 
 # create a zip archive file from paths.
 pub fn create_file(paths: List[String], output_path: String) -> Bool!:
@@ -420,13 +445,13 @@ test "zip extracts directory entries and rejects overlapping entry bombs":
     dir_off := out.len()
     empty_crc := checksum.crc32(bytes.empty())
     zip_write_local_header(out, "sub/", bytes.empty(), empty_crc)!
-    recs.push(ZipRecord("sub/", 0, 0, empty_crc, METHOD_STORED, dir_off, true))
+    recs.push(ZipRecord("sub/", 0, 0, empty_crc, METHOD_STORED, dir_off, true, 0o555))
     file_off := out.len()
     payload := bytes.from_string_utf8("ok")
     payload_crc := checksum.crc32(payload)
     zip_write_local_header(out, "sub/a.txt", payload, payload_crc)!
     zip_write_bytes(out, payload)!
-    recs.push(ZipRecord("sub/a.txt", payload.len(), payload.len(), payload_crc, METHOD_STORED, file_off, false))
+    recs.push(ZipRecord("sub/a.txt", payload.len(), payload.len(), payload_crc, METHOD_STORED, file_off, false, fd.OWNER_WRITES))
     c_off := out.len()
     for r in recs:
         zip_write_central_header(out, r)!
@@ -440,6 +465,9 @@ test "zip extracts directory entries and rejects overlapping entry bombs":
     out_dir := path.join(root, "extracted")
     assert(extract(dir_archive, out_dir)!)
     assert_eq(fs.read(path.join(path.join(out_dir, "sub"), "a.txt"))!, "ok")
+    # the directory is closed, but only after its file was written
+    assert_eq(bit_and(fd.path_permissions(path.join(out_dir, "sub")), 0o222), 0)
+    exec("chmod 700 {path.join(out_dir, "sub")}")
 
     # build an overlapping bomb: two distinct central entries pointing at offset 0
     bomb := bytes.buffer()
@@ -447,8 +475,8 @@ test "zip extracts directory entries and rejects overlapping entry bombs":
     zip_write_local_header(bomb, "a.txt", payload, payload_crc)!
     zip_write_bytes(bomb, payload)!
     bc_off := bomb.len()
-    zip_write_central_header(bomb, ZipRecord("a.txt", payload.len(), payload.len(), payload_crc, METHOD_STORED, 0, false))!
-    zip_write_central_header(bomb, ZipRecord("b.txt", payload.len(), payload.len(), payload_crc, METHOD_STORED, 0, false))!
+    zip_write_central_header(bomb, ZipRecord("a.txt", payload.len(), payload.len(), payload_crc, METHOD_STORED, 0, false, fd.OWNER_WRITES))!
+    zip_write_central_header(bomb, ZipRecord("b.txt", payload.len(), payload.len(), payload_crc, METHOD_STORED, 0, false, fd.OWNER_WRITES))!
     bc_size := bomb.len() - bc_off
     zip_write_eocd(bomb, 2, bc_size, bc_off)!
     assert(list(bomb.bytes()).is_err)

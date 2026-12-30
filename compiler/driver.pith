@@ -10,7 +10,7 @@ from ast import get_node, node_count, node_kind, node_value, set_node_value, unw
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
 from package_manifest import pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
-from pith_builtins import TESTING, builtin_modules_of
+from pith_builtins import TABLE, TESTING, builtin_modules_of
 import std.bytes as bytes
 import std.fs as fs
 import std.os as os
@@ -183,17 +183,17 @@ pub fn find_imports(root_idx: Int) -> List[String]:
     return imports
 
 # one file can be imported under several spellings: `import config` beside it,
-# `import gateway.config` from the directory above. it is parsed once, and its
-# declarations are registered under the spelling that reached it first, so a
-# later importer has to use that one. these record the first spelling of each
-# file, and which (importing file, spelling) pairs have to change to it.
-mut first_import_spellings: Map[String, String] := {}
+# `import gateway.config` from the directory above. one spelling can also stand for
+# several files, since each file finds the files beside it. so each file has one name,
+# which no other file has. these record the name of each file that was imported, and which
+# (importing file, spelling) pairs have to change to it.
+mut module_names: Map[String, String] := {}
 mut import_respellings: Map[String, String] := {}
 
 fn import_respelling_key(source_path: String, mod_path: String) -> String:
     return source_path + "\t" + mod_path
 
-# give every import in `root` the spelling its file was first reached by, so
+# give every import in `root` the name of the file that it reads, so
 # the checker and the emitter see one name for one module. `root` is the file at
 # `source_path`.
 pub fn respell_imports(root_idx: Int, source_path: String):
@@ -250,6 +250,7 @@ mut resolved_module_files: Map[Int, String] := {}
 mut package_dependency_loaded: Map[String, Bool] := {}
 mut package_dependency_roots: Map[String, String] := {}
 mut driver_cwd: String := ""
+mut entry_directory: String := ""
 mut root_package_dir: String := ""
 mut root_has_v1_lock := false
 mut package_id_by_abs_dir: Map[String, String] := {}
@@ -400,7 +401,8 @@ pub struct DriverSnapshot:
     pub edge_files: List[String]
     pub read_files: List[String]
     pub contents: List[String]
-    pub first_spellings: Map[String, String]
+    pub module_names: Map[String, String]
+    pub entry_directory: String
     pub respellings: Map[String, String]
 
 # copy the driver's post-walk state out.
@@ -433,7 +435,8 @@ pub fn take_driver_snapshot() -> DriverSnapshot:
         edge_files: walk_edge_files.copy(),
         read_files: walk_read_files.copy(),
         contents: walk_contents.copy(),
-        first_spellings: first_import_spellings.copy(),
+        module_names: module_names.copy(),
+        entry_directory: entry_directory,
         respellings: import_respellings.copy())
 
 # make the driver's state a copy of the snapshot: what a walk over the
@@ -468,7 +471,8 @@ pub fn restore_driver_snapshot(s: DriverSnapshot):
     walk_edge_files = s.edge_files.copy()
     walk_read_files = s.read_files.copy()
     walk_contents = s.contents.copy()
-    first_import_spellings = s.first_spellings.copy()
+    module_names = s.module_names.copy()
+    entry_directory = s.entry_directory
     import_respellings = s.respellings.copy()
     reset_import_timings()
 
@@ -654,27 +658,32 @@ fn dr_find_owner_package_id(source_path: String) -> String:
                 best_id = package_id_by_abs_dir[pkg_abs]
     return best_id
 
-fn dr_canonical_module_path(mod_path: String, file_path: String) -> String:
+# the name of the module in the file at `file_abs`, which some file imports as `mod_path`:
+# where the file is in its package, or below the entry file. a file in neither place keeps
+# the spelling that reached it first.
+fn dr_module_name(mod_path: String, file_abs: String) -> String:
+    if let name = module_names.get(file_abs):
+        return name
+    mut name := mod_path
+    owner := dr_find_owner_package_id(file_abs)
     if mod_path.starts_with("std.") or mod_path == "std":
-        return mod_path
-    target_pkg_id := dr_find_owner_package_id(file_path)
-    if target_pkg_id.len() == 0:
-        return mod_path
-    prefix := pm_canonical_module_prefix(target_pkg_id)
-    pkg_dir := package_dir_by_id.get_default(target_pkg_id, "")
-    pkg_abs_dir := package_abs_dir_by_id.get_default(target_pkg_id, "")
-    file_abs := dr_abs_path(file_path)
-    if pkg_dir.len() > 0:
-        root_file_abs := dr_abs_path(dr_root_file_for_package(pkg_dir))
-        if file_abs == root_file_abs:
-            return prefix
-    if pkg_abs_dir.len() > 0 and file_abs.starts_with(pkg_abs_dir + "/"):
-        mut rel := file_abs.substring(pkg_abs_dir.len() + 1, file_abs.len())
-        if rel.ends_with(".pith"):
-            rel = rel.substring(0, rel.len() - 5)
-        if rel.len() > 0:
-            return prefix + "." + rel.replace("/", ".")
-    return prefix + "." + mod_path
+        name = mod_path
+    elif owner.len() > 0:
+        prefix := pm_canonical_module_prefix(owner)
+        is_root := file_abs == dr_abs_path(dr_root_file_for_package(package_dir_by_id[owner]))
+        name = if is_root: prefix else: prefix + "." + dr_module_path_below(package_abs_dir_by_id[owner], file_abs).unwrap_or(mod_path)
+    elif let below = dr_module_path_below(entry_directory, file_abs):
+        name = below
+    while module_names.values().contains(name):
+        name = name + "_"
+    module_names.insert(file_abs, name)
+    return name
+
+# the module path of a file in the directory `dir`, `a.b` for `a/b.pith`.
+fn dr_module_path_below(dir: String, file_abs: String) -> String?:
+    if let rel = file_abs.strip_prefix(dir + "/"):
+        return rel.strip_suffix(".pith").unwrap_or(rel).replace("/", ".")
+    return none
 
 fn dr_register_locked_edge(owner_id: String, owner_label: String, owner_dir: String, dep_alias: String, target_id: String):
     if package_overrides_by_name.contains_key(dep_alias):
@@ -1076,8 +1085,9 @@ pub fn resolve_imports(root_idx: Int, source_path: String) -> List[Int]!:
 
 ## the modules with the builtins that the program calls and that are written in Pith. the
 ## entry file and what it imports have been read. the entry file can be one of the files that
-## these modules need, and then the program has it as a module too.
-pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool) -> List[Int]!:
+## these modules need, and then the program has it as a module too. `linked` are the modules
+## whose builtins the program gets from the library.
+pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool, linked: List[String]) -> List[Int]!:
     entry := dr_abs_path(source_path)
     files_being_checked.remove(entry)
     visited_files.remove(entry)
@@ -1087,7 +1097,8 @@ pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool) -> List[In
     mut next := 0
     while next < node_count():
         for module in builtin_modules_of(next, node_count()):
-            wanted.push(module)
+            if not linked.contains(module):
+                wanted.push(module)
         next = node_count()
         # the order of a set varies
         wanted = wanted.sort()
@@ -1101,7 +1112,8 @@ fn keeps_tests_of(module_path: String) -> Bool:
 
 ## the modules a program loads, in the order in which they build their globals: an import
 ## before the modules that import it, and first of all the modules of std.runtime with
-## their imports, since a global of any module may call a builtin that is written there.
+## their imports, since a global of any module may call a builtin that is written there. the
+## one with the tables that sets and maps are comes before all others and imports none.
 pub fn startup_order(import_roots: List[Int]) -> List[Int]:
     mut by_path: Map[String, Int] := {}
     mut first: List[Int] := []
@@ -1121,7 +1133,8 @@ pub fn startup_order(import_roots: List[Int]) -> List[Int]:
         for path in find_imports(root):
             if let imported = by_path.get(path):
                 first.push(imported)
-    mut order := import_roots.filter(fn(root: Int) => is_first.contains(root))
+    mut order := import_roots.filter(fn(root: Int) => get_resolved_module_path(root) == TABLE)
+    order.extend(import_roots.filter(fn(root: Int) => is_first.contains(root) and not order.contains(root)))
     order.extend(import_roots.filter(fn(root: Int) => not is_first.contains(root)))
     return order
 
@@ -1153,12 +1166,7 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
         walk_edge_sources.push(source_path)
         walk_edge_files.push(file_path)
         visit_key := dr_abs_path(file_path)
-        mut canon_path := mod_path
-        if first_import_spellings.contains_key(visit_key):
-            canon_path = first_import_spellings[visit_key]
-        else:
-            canon_path = dr_canonical_module_path(mod_path, file_path)
-            first_import_spellings.insert(visit_key, canon_path)
+        canon_path := dr_module_name(mod_path, visit_key)
         if canon_path != mod_path:
             import_respellings.insert(import_respelling_key(source_path, mod_path), canon_path)
         # check for import cycles before skipping already-visited files:
@@ -1252,7 +1260,7 @@ pub fn begin_driver(source_path: String, with_tests: Bool):
     module_range_ends.clear()
     module_range_files.clear()
     walk_edge_paths.clear()
-    first_import_spellings.clear()
+    module_names.clear()
     import_respellings.clear()
     walk_edge_sources.clear()
     walk_edge_files.clear()
@@ -1260,6 +1268,7 @@ pub fn begin_driver(source_path: String, with_tests: Bool):
     walk_contents.clear()
     dr_load_root_package_graph(source_path)
     entry_abs := dr_abs_path(source_path)
+    entry_directory = get_directory(entry_abs)
     files_being_checked.insert(entry_abs, true)
     visited_files.insert(entry_abs, true)
 
@@ -1309,16 +1318,22 @@ fn modules_for(source: String) -> String:
     return modules.sort().join(" ")
 
 test "a program gets the modules of the builtins that it calls, however it writes the calls":
-    for lines in ["s: Set [Int] := \{\}", "s := \{1, 2\}", "s := \{\}\n    s.add(1)"]:
-        assert_eq(modules_for("fn main():\n    {lines}\n"), "sets")
+    # an empty `{}` is a map until the checker knows better
+    for lines in ["s: Set [Int] := \{\}", "s := \{\}\n    s.add(1)"]:
+        assert_eq(modules_for("fn main():\n    {lines}\n"), "maps sets")
+    for lines in ["m := \{\}", "m := \{1: 2\}", "f := fn(m: Map [Int, Int]) => 1"]:
+        assert_eq(modules_for("fn main():\n    {lines}\n"), "maps")
+    assert_eq(modules_for("fn main():\n    s := \{1, 2\}\n"), "sets")
     # a text has a `contains` too
-    assert_eq(modules_for("fn main():\n    s := \{\}\n    print(\"\{s. contains(1)\}\")\n"), "sets text")
+    assert_eq(modules_for("fn main():\n    s := \{\}\n    print(\"\{s. contains(1)\}\")\n"), "maps sets text")
     assert_eq(modules_for("type Names = Set[String]\n"), "sets")
     assert_eq(modules_for("fn f(s: Set # of\n  [Int]):\n    print(\"\")\n"), "sets")
     for lines in ["print(\"a\". trim())", "print((\"a\"\n    .trim()))", "f := \"a\".trim", "print(\"\{4:>10\}\")"]:
         assert_eq(modules_for("fn main():\n    {lines}\n"), "text")
     assert_eq(modules_for("fn main():\n    s := Semaphore (1)\n    s.acquire()\n"), "sync")
+    for lines in ["c := Channel [Int](1)", "f := fn(c: Channel[Int]) => 1", "n := select:\n        timeout 5 => 1"]:
+        assert_eq(modules_for("fn main():\n    {lines}\n"), "channel")
 
 test "a name in a comment or a text is no call":
     assert_eq(modules_for("# a Set[Int], or read_file\nfn main():\n    print(\"Set[Int] assert\")\n"), "")
-    assert_eq(modules_for("fn main():\n    m := \{\}\n    m[1] = 2\n    Sum(1).add(2)\n"), "")
+    assert_eq(modules_for("fn main():\n    xs := [1]\n    xs[0] = 2\n    Sum(1).add(2)\n"), "")

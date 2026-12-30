@@ -442,13 +442,13 @@ impl Reader:
         end := ir_load_var(self.key_end)
         ir_branch(ir_op_word("eq", ir_load_var(self.key_marks), 0), plain_l, marked_l)
         ir_emit_label(plain_l)
-        ir_emit_call_text(ir_reg(), "pith_map_insert_span", "void", 5, " {target} {ir_op("add", ir_load_var("start"), first)} {ir_op("sub", end, first)} {value} {tag}")
+        ir_emit_call_text(ir_reg(), "map_insert_span", "void", 5, " {target} {ir_op("add", ir_load_var("start"), first)} {ir_op("sub", end, first)} {value} {tag}")
         ir_jump(done_l)
         ir_emit_cold_label(marked_l)
         text := self.marked_text(first, end)
         length := ir_reg()
         ir_emit_call1(length, "pith_cstring_len", "int", text)
-        ir_emit_call_text(ir_reg(), "pith_map_insert_span", "void", 5, " {target} {text} {length} {value} {tag}")
+        ir_emit_call_text(ir_reg(), "map_insert_span", "void", 5, " {target} {text} {length} {value} {tag}")
         ir_emit_call1(ir_reg(), "pith_cstring_release", "void", text)
         ir_jump(done_l)
         ir_emit_label(done_l)
@@ -623,14 +623,13 @@ impl Reader:
 fn value_kind(info: TypeInfo) -> String:
     if info.kind == "primitive":
         return if info.name == "String": "string" else: ""
-    return info.kind
+    return if info.kind == "map": "struct" else: info.kind
 
 # the runtime's number for a kind of value that a map owns.
 fn value_tag(kind: String) -> Int:
     return match kind:
         "string" => 1
         "list" => 2
-        "map" => 3
         "struct" => 4
         _ => 0
 
@@ -641,12 +640,11 @@ fn ir_emit_empty(tid: Int) -> Int:
         return ir_emit_empty_struct(info.name, info.fields.len())
     made := ir_reg()
     if info.kind == "map":
-        ir_emit_call0(made, "__map_new", "map")
+        ir_emit_call0(made, "map_new", "map")
         return made
     maker := match value_kind(get_type_info(info.inner)):
         "string" => "__list_new_str"
         "list" => "__list_new_list"
-        "map" => "__list_new_map"
         "struct" => "__list_new_struct"
         _ => "__list_new"
     ir_emit_call0(made, maker, ir_type_from_tid(tid))

@@ -5,7 +5,7 @@
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::CompiledCode;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
-use pith_backend_shared::ir_symbols::is_thunk;
+use pith_backend_shared::ir_symbols::has_frame;
 use std::collections::HashMap;
 
 pub(super) struct CompiledSym {
@@ -44,7 +44,7 @@ pub(super) fn build_dense_file_table(
 }
 
 /// Extract per-function deduplicated `(pc_offset, packed_loc)` entries for
-/// non-synthetic functions.
+/// functions that have a frame in a stack trace.
 pub(super) fn collect_compiled_sym(
     func_id: FuncId,
     func_name: &str,
@@ -52,7 +52,7 @@ pub(super) fn collect_compiled_sym(
     def_loc: u32,
     code: &CompiledCode,
 ) -> Option<CompiledSym> {
-    if is_thunk(func_name) {
+    if !has_frame(func_name, &display_name) {
         return None;
     }
     let code_len = code.buffer.total_size();

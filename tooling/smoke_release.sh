@@ -22,6 +22,7 @@ import std.json as json
 
 fn main() -> Int!:
     doc := json.parse("{{\"name\": \"pith\"}}")
+    assert({1, 2, 2}.len() == 2)
     print("hello, " + json.object_get_string(doc, "name").to_upper())
     return 0
 
@@ -37,6 +38,7 @@ test "$(./hello)" = "hello, PITH"
 pith test hello.pith
 PITH_CHECK_COUNTS=1 pith build hello.pith 2>&1 | grep -q "^count check: [1-9]"
 if [ "${SMOKE_LLVM:-}" = 1 ]; then
+    test -f "$work/home/lib/pith_library.llvm.o"
     test "$(pith run --release hello.pith)" = "hello, PITH"
 fi
 pith fmt hello.pith > /dev/null

@@ -10,7 +10,7 @@ from c_layout import is_c_struct
 from checker_diagnostics import checker_current_file_path, report_error_at, report_error_at_name, report_error_with_fix_at
 from checker_tables import declaration_has_generic_params, extern_struct_declaration, program_extern_signature, record_extern_signature
 from driver import is_std_file
-from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, get_type_info, get_type_name, is_error_type, type_text
+from types import TID_BOOL, TID_BYTES, TID_FLOAT, TID_INT, TID_INT16, TID_INT32, TID_INT64, TID_INT8, TID_POINTER, TID_STRING, TID_UINT, TID_UINT16, TID_UINT32, TID_UINT64, TID_UINT8, TID_VOID, TypeInfo, get_type_info, get_type_name, is_array_type, is_error_type, stored_bytes, type_text
 
 # the library name of a block with functions of Pith's runtime
 RUNTIME := "pith"
@@ -74,6 +74,17 @@ pub fn c_type(tid: Int, type_idx: Int) -> String:
     open_structs.remove(tid)
     return if types.is_empty() or types.contains(""): "" else: "({types.join(",")})"
 
+# the C type of an array in a struct, or "" when C can't have its numbers. the numbers of
+# the arrays in it are one row, as they are in memory.
+fn array_c_type(tid: Int, type_idx: Int) -> String:
+    mut number_tid := tid
+    mut number_idx := type_idx
+    while is_array_type(number_tid):
+        number_tid = get_type_info(number_tid).inner
+        if get_node(number_idx).kind == "generic_type":
+            number_idx = get_node(number_idx).children[0]
+    return "[{stored_bytes(tid) / stored_bytes(number_tid)}*{c_type(number_tid, number_idx)}]"
+
 # the C type of each field of a struct
 fn field_c_types(tid: Int, decl_idx: Int) -> List[String]:
     field_types := get_type_info(tid).field_types
@@ -83,7 +94,10 @@ fn field_c_types(tid: Int, decl_idx: Int) -> List[String]:
         if field.kind == "field" and types.len() < field_types.len():
             field_type := field_types[types.len()]
             is_text := field_type == TID_STRING or field_type == TID_BYTES or field_type == TID_VOID
-            types.push(if is_text: "" else: c_type(field_type, field.children[0]))
+            if is_array_type(field_type):
+                types.push(array_c_type(field_type, field.children[0]))
+            else:
+                types.push(if is_text: "" else: c_type(field_type, field.children[0]))
     return types
 
 # whether a declaration may be in its block. a program has no use for the runtime's
@@ -124,6 +138,8 @@ fn report_c_type(type_idx: Int, tid: Int, problem: String):
         report_error_with_fix_at(type_idx, "E325", message, "move the struct to an `extern` block, which gives it C's layout")
     elif tid == TID_STRING or tid == TID_BYTES:
         report_error_with_fix_at(type_idx, "E325", message, "use a Pointer, and copy what it points at with std.c")
+    elif is_array_type(tid):
+        report_error_with_fix_at(type_idx, "E325", message, "use a Pointer, which is what C has for an array here")
     else:
         report_error_at(type_idx, "E325", message)
 

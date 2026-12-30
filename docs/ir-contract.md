@@ -56,12 +56,18 @@ param NAME [KIND]            names one parameter, in order (inside the func body
                              `word`) is documentary metadata; all float and
                              string operations use explicit typed opcodes or
                              runtime calls rather than backend kind inference.
+                             `array:BYTES` and `result:BYTES` do count: the
+                             parameter is the address of an array (see Arrays).
 endfunc                      closes the current function.
 struct NAME FIELD...         declares a struct's field layout.
 struct_alias ALIAS TARGET    makes ALIAS resolve to TARGET's layout.
 global NAME INIT_KIND [lasts]  a module-level global and how to initialize it.
                              `lasts` says that only its initializer stores to
-                             it, so its first value stays alive.
+                             it, so its first value stays alive. a global of
+                             kind `array:BYTES` is storage of that size, which
+                             starts as zeros (see Arrays). one of kind
+                             `array:BYTES:KIND:N,N,...` starts with these
+                             elements, and nothing writes to it if it `lasts`.
 file ID "path"               registers a 1-based normalized source file path
                              for stack trace metadata. a module's files come
                              after its functions, as its strings do.
@@ -93,6 +99,10 @@ callback NAME RESULT TYPE... declares a function of the program that C or the
                              a `blocking` C function gets one that takes the
                              address of its arguments, for `pith_call_blocking`.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
+export NAME                  makes function NAME of the Pith library visible to the
+                             programs that link it, with the symbol `p.NAME`.
+import NAME NPARAM RETTYPE   declares a function of the Pith library that this
+                             program calls (see [The Pith library](#the-pith-library)).
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and
                              human-readable display name to function SYM.
@@ -224,18 +234,17 @@ salloc REG STRUCT_NAME NFIELDS FIELD...
 ```
 
 `call` covers direct calls that return a single value: runtime functions, user
-functions, and void calls. `RETKIND` names how to treat the result (see the
-type vocabulary). A void call is a `call` with a `void` retkind whose result
-register is never read. There is no separate `callv`.
+functions, and void calls. `FNAME` is the symbol of a function, here and in `rcall`. A
+parameter, a local variable, a global or a struct can have the same name, and the call
+still reaches the function. A name that no function has is an error. `RETKIND` names how
+to treat the result (see the type vocabulary). A void call is a `call` with a `void`
+retkind whose result register is never read. There is no separate `callv`.
 
 `callc` is the explicit closure-call form. `CLOSURE_REG` holds a closure handle
 (loaded from a local, parameter, loop variable, threadlocal, global, field, or
 expression); the consumer extracts its code pointer and hidden environment
 pointer and invokes it with `NARGS` user arguments, typing the return value
-according to `RETKIND`. All closure invocations emitted by the self-hosted
-compiler use `callc` directly. (The consumer and count checker still recognize
-the legacy `call REG LOCAL_SLOT ...` shape for backward compatibility with older
-hand-written IR tests.)
+according to `RETKIND`. It is the only way to call a closure.
 
 `rcall` is the register-pair form. It calls a function that returns an
 `(is_ok_or_some, payload)` pair and lands the two values in two registers:
@@ -243,10 +252,10 @@ hand-written IR tests.)
 The callee is either a declared function whose retkind is `result_reg` or
 `result_reg_f`, or a runtime builtin whose row in `runtime_functions.txt`
 returns `I64,I64` (including both fallible Result builtins and consumed
-zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`,
-`pith_map_get_*_opt_pair`, and `pith_channel_*_recv_pair`). A `float` payload
-from a runtime builtin arrives as the f64's bits in the second integer word,
-where a `result_reg_f` function returns an actual f64; the consumer handles
+zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`).
+`channel_recv_pair` and `channel_try_recv_pair` are functions of the first kind,
+in the Pith library. A `float` payload from a runtime builtin arrives as the
+f64's bits in the second integer word, where a `result_reg_f` function returns an actual f64; the consumer handles
 both. A plain `call` to a pair-returning callee is a consumer error, as is an
 `rcall` to anything else, and `ir_driver --validate` rejects both before the
 consumer sees them.
@@ -256,8 +265,7 @@ slots via `pith_struct_alloc` and stores each `FIELD` argument into slot
 `0..NFIELDS-1` (leaving `REG`'s tracked kind cleared, the same as an explicit
 allocation). The self-hosted emitter currently lowers struct literals via
 explicit `__struct_alloc` + `sstore` (and `pith_struct_set_dtor` when needed),
-while the consumer, IR validator, and count checker accept both `salloc` and
-the legacy `call REG StructName ...` form.
+while the consumer, IR validator, and count checker accept `salloc` as well.
 
 **Memory and fields**
 
@@ -301,15 +309,26 @@ initializers (`<mod>$__init_globals_<N>`) are recorded into
 tracers. The initializers run in the order that `startup_order` in
 `compiler/driver.pith` gives: the modules of `std.runtime` and their imports,
 the other imported modules with each after its own imports, and the entry
-module last. `ir_driver` simply concatenates module line streams, deduplicates
-repeated function bodies, and validates the combined IR without post-hoc
-textual rewriting.
+module last. `ir_driver` concatenates the module line streams and validates the
+combined IR. It doesn't rewrite any text.
 
 A function of the entry module has the prefix `main.`, as in `main.parse`. A program
 can then declare a function with the name of a builtin or a runtime function, and the
 runtime and `std` still call theirs. `main` keeps its name, and so does a generic
-function, whose specializations have their types in the symbol. A module's prefix has
+function, whose instances have their types in the symbol. A module's prefix has
 no dot in it, so the two can't meet.
+
+Each instance of a generic function or method is a function of its own. Its symbol has
+the type arguments in brackets, after the name that they belong to: `lib$find[Int]`,
+`lib$Box[Point].get`, `lib$Box[Int].with[String]`. No name has a bracket or a comma in it,
+and no two types of a program have the same name: `compiler/type_names.pith` renames a
+type that shares its name with another type, with a function of another module, or with a
+word that the IR uses for a kind of value. So two instances never have the same symbol. A
+program has one function for each symbol, and the emitter stops when it is about to write a
+second one.
+
+The module part of a symbol is the path of the file in its package, or below the entry
+file, however an import spells it. Two files that import `config` can mean two modules.
 
 **Function values**
 
@@ -341,6 +360,56 @@ tuple_stack REG N           REG = a struct of N fields in a stack slot of the
                             whose cleanup drops the payload and leaves the
                             shell.
 ```
+
+**Arrays**
+
+An array of the language has its length in its type, and its elements are in the
+frame, in a global or in a parameter. A register with the address of such storage is
+not a word. Only these instructions, and a call of a function of the program that has
+an array as that parameter, may use it.
+
+```
+array NAME BYTES            storage for the array NAME in the frame. each NAME
+                            is declared once, and its bytes are not set. an
+                            array can have 65,536 bytes, and all arrays of a
+                            function together 262,144.
+array_addr REG NAME         REG = the address of the array NAME, which is one of
+                            the frame, a parameter or a global.
+array_field REG OBJ OFFSET BYTES
+                            REG = the address of an array of BYTES bytes that is
+                            OFFSET bytes into the struct OBJ. it is good for as
+                            long as something has a count of the struct.
+                            the front end keeps a word for each field, which is
+                            0 for an array, and puts the arrays after those.
+array_at REG SIZE A I COUNT MISS
+                            REG = the address of the array that is element I of
+                            array A. the elements have SIZE bytes, and COUNT is
+                            how many A has.
+array_load REG KIND A I COUNT MISS
+                            REG = element I of array A as a word. KIND is `i8`,
+                            `u8`, `i16`, `u16`, `i32`, `u32`, `i64`, `f64` or
+                            `bool`.
+array_store VAL KIND A I COUNT MISS
+                            set element I of array A to the word VAL. a narrow
+                            KIND keeps the low bits.
+array_copy TO FROM BYTES    copy a whole array. the two are the same array or
+                            share no bytes.
+```
+
+MISS says what happens when I is not one of `0..COUNT`: `trap` stops the program with
+a runtime error, and a label is where the function goes on. `-` means that the front
+end knows that I is in range, so nothing is tested.
+
+A parameter of kind `array:BYTES` is only read: a function that changes its parameter
+copies it first. A function that returns an array takes the address to write it to as
+its last parameter, of kind `result:BYTES`, and returns 0. That address never belongs
+to one of the arguments. A global can be an argument only when it is marked `lasts`,
+and an array in a struct can't be one: the callee could write to either while it reads
+the parameter, or release the struct.
+
+`finished` (`backend/ir/finish.pith`) refuses a program that breaks any of this, in
+every build and for both backends. As a second check, each backend keeps these
+addresses apart from the registers, so an instruction that takes a word fails.
 
 **Control flow**
 
@@ -498,6 +567,8 @@ The borrow rule relies on some facts that it can't check in the IR:
 - A runtime function is done with its arguments before it runs a destructor. For
   example, `clear` empties the list before it releases the elements, and a map insert
   releases the old value as its last step. New runtime functions must do the same.
+- `MAP_FUNCTIONS` in `backend/shared/pith/facts.pith` says the same about the functions
+  of `std/runtime/maps.pith`. A test fails if a function of that module is missing there.
 - No other task changes the value. The IR doesn't say which values two tasks share.
 
 `tests/count_marks/borrows.txt` has a small case for each part of the rule, with its
@@ -671,9 +742,7 @@ something the caller named
 reads `<name> failed: <path or address>: <reason>`
 (`ffi_util::named_result`). The self-hosted emitter fuses
 `ByteBuffer.write_string_utf8(n.to_string())` directly into
-`pith_byte_buffer_write_int`, and temporary substring/buffer/slice map keys
-directly into `pith_map_*_{cstr_substr,cstr_buf,bkey_slice}*` without backend
-wrapper scanning. The payload is the ok value
+`pith_byte_buffer_write_int` without backend wrapper scanning. The payload is the ok value
 (a float as its bits) when `is_ok` is 1, and an owned error string when it is
 0; the caller releases that string on its error arm. `ir_builtin_result_retkind`
 names them `tuple` because that is the kind of the box a call site folds the
@@ -724,9 +793,9 @@ type needs a destructor). An omitted field gets its default. A literal without
 names is written at the construction. Any other default has a function without
 parameters in the module that declares the struct,
 `<mod>$__default_<Struct>.<field>`, and the construction calls it and takes over
-the count of the value. The consumer, validator, and count checker also
-support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
-`call REG StructName NFIELDS f0 ...` construction forms.
+the count of the value. For an array, that function takes the address to write
+it to (see Arrays). The consumer, validator, and count checker also
+support explicit `salloc REG StructName NFIELDS f0 ...`.
 
 **Runtime functions.** The set of runtime functions and their machine signatures
 lives in `runtime/abi/runtime_functions.txt`, one
@@ -766,18 +835,49 @@ name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start
 `pith_` can be in such a block, and they can't be in any other. A test in
 `runtime/src/abi.rs` compares the declarations in `std/` with the functions.
 
-## Consumer-side legacy compatibility & fast paths
+Both backends write a call of one of the atomic operations (`runtime/src/atomics.rs`) as an
+instruction. A build with a sanitizer or a quarantine on Cranelift keeps the calls, because
+the thread sanitizer only knows the operations of code that it has instrumented.
 
-The consumer keeps only minimal backward-compatibility handling for legacy IR
-shapes alongside backend-native inline fast paths:
+### The Pith library
 
-- **Legacy `call REG StructName` / `call REG LOCAL_SLOT` compatibility.** The
-  self-hosted emitter emits `__struct_alloc`+`sstore` and explicit `callc`,
-  while the consumer retains fallback dispatch for older IR tests.
+The builtins for sets, maps and channels are in `std/runtime/table.pith`, `sets.pith`,
+`maps.pith` and `channel.pith`. A build would spend more time on these modules than on a
+small program, so they are compiled once, into the object `pith_library.cranelift.o` or
+`pith_library.llvm.o`. It is beside `libpith_runtime.a` in a release. In a checkout it is
+in `target/release/`. `pith` makes it there when a program first needs it, and again when the
+compiler or one of the modules changes or part of the file is missing. If `pith` can't write
+to that directory, each build that needs a new object makes one in its own work directory. A
+release without a whole object for a backend compiles the modules with each program that needs
+them.
 
-These are distinct from code-generation choices that belong in the back end
-regardless. The LLVM back end makes its own (see
-[its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
+`ir_driver --library std/runtime/library.pith` writes the IR of the library, which has an
+`export` line for each builtin. Its `main` has the name `library.start`. That function sets
+the library's globals and registers its tracers.
+
+Each function of the library has a section of its own, so the linker leaves out the functions
+that a program doesn't use. A symbol table or a table of overflow traps would refer to every
+function and keep them all in the program, so the library has neither. A stack trace
+therefore has no frames of the library. Arithmetic that traps would stop a program without a
+message, so the modules use `wrapping_add` and similar functions, or check for an overflow
+and call `pith_runtime_error`.
+
+`ir_driver --with-library` leaves these modules out of a program. Dead code removal then
+writes an `import` line for each function of the library that live code calls. `main` calls
+`library.start` ahead of the program's own globals. If the program needs nothing else from
+the library, the call is removed and the object is not linked. A program that imports one
+of the three modules compiles them all and doesn't use the library, so it never has two
+copies of one function.
+
+The library is compiled with the usual settings. These builds compile the modules from
+source, because they need other code or the whole IR: `PITH_QUARANTINE`, `PITH_SANITIZE`,
+`PITH_CPU`, `PITH_INLINE=0`, `PITH_GREEN_PREEMPT=0`, `PITH_CHECK_COUNTS` and
+`PITH_DUMP_IR`.
+
+## Consumer fast paths
+
+Some code-generation choices belong in the back end. The LLVM back end makes its own
+(see [its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
 block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) and calls
 `pith_struct_alloc_unset` only when the list is empty. The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,

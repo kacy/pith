@@ -9,6 +9,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/release.yml
+      - tooling/add_llvm_archive.sh
+      - tooling/ci_install_llvm.sh
       - tooling/package_release.sh
       - tooling/smoke_release.sh
       - install.sh
@@ -50,8 +52,13 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
 
+      # the package has an object that llvm makes. to use it, no llvm is needed.
+      - name: install llvm
+        run: tooling/ci_install_llvm.sh
+
       - name: package
         env:
+          LLVM_LIBRARY: 1
           RELEASE_TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
         run: sh tooling/package_release.sh
 
@@ -66,8 +73,8 @@ jobs:
             dist/*.tar.gz.sha256
           if-no-files-found: error
 
-  # a release build with the packed toolchain. it needs llvm 19, which the
-  # runners above don't have. nothing here goes into the tarballs.
+  # the packed toolchain before llvm is installed, and then a release build, which needs it.
+  # nothing here goes into the tarballs.
   smoke-llvm:
     needs: build
     strategy:
@@ -86,27 +93,16 @@ jobs:
           ref: ${{ inputs.tag || github.ref }}
           persist-credentials: false
 
-      # homebrew has no prebuilt llvm for an intel mac, and building it takes hours.
-      # llvm 19 is the last version with a package for one.
-      - name: install llvm
-        run: |
-          case "$RUNNER_OS-$RUNNER_ARCH" in
-            macOS-X64)
-              name=LLVM-19.1.7-macOS-X64
-              curl -fsSL --retry 3 -o llvm.tar.xz \
-                "https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/$name.tar.xz"
-              echo "49405e75fbe7ad6f8139a33f59ec8c5112b75b3027405c7b92d19f4c6f02c78a  llvm.tar.xz" | shasum -a 256 -c
-              tar -xJf llvm.tar.xz -C "$RUNNER_TEMP" $name/bin/clang $name/bin/clang-19 $name/bin/opt $name/bin/llc
-              echo "$RUNNER_TEMP/$name/bin" >> "$GITHUB_PATH"
-              ;;
-            macOS-*) HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm ;;
-            *) tooling/ci_install.sh clang-19 llvm-19 ;;
-          esac
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: pith-${{ matrix.package }}
           path: dist
+
+      - name: smoke test the package without llvm
+        run: sh tooling/smoke_release.sh dist/pith-*.tar.gz
+
+      - name: install llvm
+        run: tooling/ci_install_llvm.sh
 
       - name: smoke test the package with llvm
         run: SMOKE_LLVM=1 sh tooling/smoke_release.sh dist/pith-*.tar.gz

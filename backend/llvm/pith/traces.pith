@@ -23,13 +23,16 @@ from std.bytes import ByteBuffer
 UNIT := 1000
 SCOPES := 1004
 
+## the metadata numbers of loops start here, above those of the places.
+LOOPS := 1000000000
+
 ## how the runtime packs a file and a line into 32 bits.
 LINES := 1048576
 MAX_FILE := 4094
 
 ## what the traces say about one function.
 pub struct SourceFunction:
-    ## empty for a thunk, which gets no frame
+    ## empty for a function that has no frame
     pub name: String
     pub file: Int
     pub line: Int
@@ -52,6 +55,10 @@ pub struct Sources:
     pub functions: List[SourceFunction] = []
     ## in the order of their metadata numbers
     places: Places = Places()
+    ## how many loops have a metadata number
+    loops: Int = 0
+    ## whether these are the sources of the library
+    pub is_library: Bool = false
 
 ## sources with nothing in them yet.
 pub fn new_sources() -> Sources:
@@ -94,9 +101,12 @@ fn elf() -> Format:
 fn mach_o() -> Format:
     return Format(label: "L", global_prefix: "_", hidden: ".private_extern", addresses: "__DATA,__const", constants: "__TEXT,__const")
 
-## the format of some assembly, which its first section shows.
+## the format of some assembly, which its first section shows. a module without functions can
+## have no section, and then only a mac's has the version of the system in it.
 fn format_of(assembly: String) -> Format:
     for line in lines_of(assembly):
+        if line.starts_with("\t.build_version"):
+            return mach_o()
         if line.starts_with("\t.section") or line.starts_with("\t.text"):
             return if line.contains("__TEXT,"): mach_o() else: elf()
     return elf()
@@ -115,6 +125,11 @@ impl Sources:
     ## numbered `caller` unless that is 0.
     pub fn place(function: Int, line: Int, caller: Int) -> Int:
         return SCOPES + self.functions.len() + self.places.index(function, line, caller)
+
+    ## a metadata number for a loop.
+    pub fn new_loop() -> Int:
+        self.loops += 1
+        return LOOPS + self.loops
 
     ## the debug info for the functions in one module.
     pub fn metadata(functions: List[Int]) -> String:
@@ -146,7 +161,9 @@ impl Sources:
                 text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
         return text.string()
 
-    ## the assembly of a module, with trace tables in place of debug info.
+    ## the assembly of a module, with trace tables in place of debug info. the tables name every
+    ## function of the module, and the linker keeps what they name: so the library has none, and
+    ## a program gets only the functions it calls.
     pub fn tables(assembly: String, module: Int, modules: Int) -> String:
         out := bytes.buffer_with_capacity(assembly.len())
         format := format_of(assembly)
@@ -163,7 +180,10 @@ impl Sources:
                     is_debug = code.contains(".debug_") or code.contains("__DWARF,")
                 elif code == ".text" or code == ".data" or code == ".bss":
                     is_debug = false
-            if is_debug or code.starts_with(".cfi_") or is_numbered_file(code):
+            # this is about the whole object, wherever it is. without it, apple's linker takes all
+            # the functions for one
+            is_setting := code == ".subsections_via_symbols"
+            if (is_debug and not is_setting) or code.starts_with(".cfi_") or is_numbered_file(code):
                 continue
             if code.starts_with(".loc"):
                 pending = comment_in(code)
@@ -178,7 +198,8 @@ impl Sources:
                     out.write_line_utf8("{label}:")
                 pending = none
             out.write_line_utf8(line)
-        tables.write(out, module, modules)
+        if not self.is_library:
+            tables.write(out, module, modules)
         return out.string()
 
 ## the comment at the end of a line.
@@ -418,10 +439,10 @@ test "trace tables for a mac use its object format":
     sources.files.push("app.pith")
     sources.functions.push(SourceFunction(name: "main", file: 1, line: 1))
     code := "\t.build_version macos, 13, 0\n\t.section\t__TEXT,__text,regular,pure_instructions\n_main:                                  ; @main\nLfunc_begin0:\n"
-    debug := "Lfunc_end0:\n\t.section\t__DWARF,__debug_line,regular,debug\n\t.long\t99\n"
+    debug := "Lfunc_end0:\n\t.section\t__DWARF,__debug_info,regular,debug\n\t.long\t99\n.subsections_via_symbols\n\t.section\t__DWARF,__debug_line,regular,debug\n\t.long\t99\n"
     text := sources.tables("{code}\t.loc\t1 7 0 prologue_end              ; 0:7\n\tbl\t_one\n{debug}", 0, 1)
     expected := [
-        "{code}Lpith_at0:\n\tbl\t_one\nLfunc_end0:",
+        "{code}Lpith_at0:\n\tbl\t_one\nLfunc_end0:\n.subsections_via_symbols",
         "\t.section\t__DATA,__const\n\t.p2align\t3\nLpith_symbols:",
         "\t.quad\tLfunc_begin0\n\t.long\tLfunc_end0-Lfunc_begin0,0,4,{pack_location(1, 1)},0,1",
         "\t.globl\t\"_pith.traces.0\"\n\t.private_extern\t\"_pith.traces.0\"\n\"_pith.traces.0\":",
@@ -432,3 +453,19 @@ test "trace tables for a mac use its object format":
         "\t.byte\t109,97,105,110,97,112,112,46,112,105,116,104\n"
     ].join("\n")
     assert_eq(text, expected)
+
+test "a module without functions has the format of its system":
+    mac := new_sources().tables("\t.build_version macos, 13, 0\n.subsections_via_symbols\n", 1, 2)
+    assert(mac.contains("\t.section\t__DATA,__const\n"))
+    assert(mac.contains("\t.private_extern\t\"_pith.traces.1\"\n"))
+    linux := new_sources().tables("\t.file\t\"one.ll\"\n\t.section\t\".note.GNU-stack\",\"\",@progbits\n", 1, 2)
+    assert(linux.contains("\t.section\t.data.rel.ro,\"aw\",@progbits\n"))
+    assert(linux.contains("\t.hidden\t\"pith.traces.1\"\n"))
+
+test "the library has no trace tables":
+    sources := new_sources()
+    sources.functions.push(SourceFunction(name: "map_len", file: 0, line: 0))
+    sources.is_library = true
+    start := "\t.text\n\"p.map_len\":\n.Lfunc_begin0:\n"
+    text := sources.tables("{start}\t.loc\t1 7 0                          # 0:7\n\tcallq\tone\n.Lfunc_end0:\n", 0, 1)
+    assert_eq(text, "{start}.Lpith_at0:\n\tcallq\tone\n.Lfunc_end0:\n")

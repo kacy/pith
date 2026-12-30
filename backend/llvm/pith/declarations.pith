@@ -5,6 +5,7 @@ import std.bytes as bytes
 from std.collections import any
 from externs import ExternFunction, read_extern
 from ir import number
+from ir.arrays import first_elements
 from text import byte_at, integer_operand, literal_bytes
 from traces import SourceFunction, Sources, new_sources
 
@@ -27,6 +28,14 @@ struct Described:
     line: Int
     name: String
 
+## a global array.
+pub struct GlobalArray:
+    pub size: Int
+    ## "constant" when nothing ever writes to it, or "global"
+    pub word: String
+    ## its type and what it starts with, as llvm writes them
+    pub text: String
+
 ## the declarations of a program.
 pub struct Declarations:
     pub literals: List[Literal] = []
@@ -36,12 +45,19 @@ pub struct Declarations:
     pub structs: Set[String] = {}
     ## each global and what it starts as
     pub globals: Map[String, Int] = {}
+    ## the bytes of each global that is an array
+    pub arrays: Map[String, GlobalArray] = {}
     ## a global that starts as a literal, and the literal's id
     pub literal_globals: List[(String, String)] = []
     ## the C functions that the program calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction] = {}
     ## the program's functions that C calls, by name
     pub callbacks: Map[String, ExternFunction] = {}
+    ## the functions that other programs call, which makes this one the library
+    pub exports: Set[String] = {}
+    ## the functions of the library that this program calls: the name, how many parameters it
+    ## has, and the kind of its result
+    pub imports: List[(String, Int, String)] = []
 
 fn is_plain(byte: Int) -> Bool:
     return match byte:
@@ -67,11 +83,22 @@ fn quoted_text(line: String) -> String:
     return bytes.to_string_utf8(literal_bytes(line)) catch ""
 
 ## what a global starts as. a literal, a list, a map or a set is only made when the
-## program runs.
+## program runs, and `read_array` reads what is in an array.
 fn initial_value(text: String) -> Int?:
     return match text:
         "list" | "map" | "set" | "set_int" => 0
-        _ => if text.starts_with("str:"): 0 else: integer_operand(text)
+        _ => if text.starts_with("str:") or text.starts_with("array:"): 0 else: integer_operand(text)
+
+## read the `global` line of an array.
+fn read_array(words: List[String]) -> GlobalArray!:
+    size := number(words[2].split(":")[1]).unwrap_or(0)
+    if let first = first_elements(words[2]):
+        kind := "i{size * 8 / first.numbers.len()}"
+        mut numbers: List[String] := []
+        for text in first.numbers:
+            numbers.push("{kind} {if first.kind == "f64": float_to_bits(parse_float(text)!).to_string() else: text}")
+        return GlobalArray(size, if words.get(3) == "lasts": "constant" else: "global", "[{numbers.len()} x {kind}] [{numbers.join(", ")}]")
+    return GlobalArray(size, "global", "[{size} x i8] zeroinitializer")
 
 ## read the lines outside functions. fails when a global starts as nothing known.
 pub fn read_declarations(lines: List[String]) -> Declarations!:
@@ -86,27 +113,34 @@ pub fn read_declarations(lines: List[String]) -> Declarations!:
             "struct" => found.structs.add(words[1])
             "extern" => found.externs["c.{words[1]}"] = read_extern(words)!
             "callback" => found.callbacks[words[1]] = read_extern(words)!
+            "export" => found.exports.add(words[1])
+            "import" => found.imports.push((words[1], number(words[2]).unwrap_or(0), words[3]))
             "struct_alias" if found.structs.contains(words[2]) => found.structs.add(words[1])
             "global" =>
                 if let value = initial_value(words[2]):
                     found.globals.get_or_insert(words[1], value)
                 else:
                     fail "bad global initializer {words[2]} for {words[1]}"
+                if words[2].starts_with("array:"):
+                    found.arrays[words[1]] = read_array(words)!
                 if words[2].starts_with("str:"):
                     found.literal_globals.push((words[1], words[2].substring(4, words[2].len())))
             _ => continue
     return found
 
-## whether a function is a thunk the compiler made for a function value or an
-## interface method. a stack trace leaves these out. the module's own prefix can
-## come first.
-fn is_thunk(name: String) -> Bool:
-    return any(["__fnval_", "__iface_", "__callback_"], fn(kind: String) => name.starts_with(kind) or name.contains("${kind}"))
+## whether a stack trace has a frame for a function: `name` is what the trace calls it. there
+## is none for a thunk the compiler made for a function value or an interface method, where the
+## module's own prefix can come first in the symbol. there is none for `std.runtime` either, so
+## that a trace starts where the program calls a builtin.
+fn has_frame(symbol: String, name: String) -> Bool:
+    is_thunk := any(["__fnval_", "__iface_", "__callback_"], fn(kind: String) => symbol.starts_with(kind) or symbol.contains("${kind}"))
+    return not is_thunk and not name.starts_with("std.runtime.")
 
 impl Declarations:
     ## what stack traces call each of some functions, and the files they are in.
     pub fn sources_of(functions: List[String]) -> Sources:
         sources := new_sources()
+        sources.is_library = not self.exports.is_empty()
         mut numbers: Map[String, Int] := {}
         for function in functions:
             source := SourceFunction(name: function, file: 0, line: 0)
@@ -119,7 +153,7 @@ impl Declarations:
                         sources.files.push(path)
                         numbers[about.file] = sources.files.len()
                     source.file = numbers[about.file]
-            if is_thunk(function):
+            if not has_frame(function, source.name):
                 source.name = ""
             sources.functions.push(source)
         return sources

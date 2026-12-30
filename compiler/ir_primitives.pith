@@ -320,12 +320,10 @@ pub fn ir_rc_retain_reg(r: Int, kind: String):
         ir_string_retain_reg(r)
     elif kind == "list":
         ir_emit_call1(ir_reg(), "pith_list_retain_handle", "void", r)
-    elif kind == "map":
-        ir_emit_call1(ir_reg(), "pith_map_retain_handle", "void", r)
-    elif kind == "bytes":
-        ir_emit_call1(ir_reg(), "pith_bytes_retain", "void", r)
     elif ir_kind_is_struct_header(kind):
         ir_emit_call1(ir_reg(), "pith_struct_retain", "void", r)
+    elif kind == "bytes":
+        ir_emit_call1(ir_reg(), "pith_bytes_retain", "void", r)
     elif kind == "closure":
         ir_emit_call1(ir_reg(), "pith_closure_retain", "void", r)
     elif kind == "channel":
@@ -341,12 +339,10 @@ pub fn ir_cc_visit_code(kind: String) -> Int:
         return 1
     if kind == "list":
         return 2
-    if kind == "map":
-        return 3
-    if kind == "bytes":
-        return 5
     if ir_kind_is_struct_header(kind):
         return 6
+    if kind == "bytes":
+        return 5
     if kind == "closure":
         return 7
     if kind == "channel":
@@ -368,10 +364,6 @@ pub fn ir_rc_release_reg(r: Int, kind: String):
         ir_string_release_reg(r)
     elif kind == "list":
         ir_emit_call1(ir_reg(), "pith_list_release_handle", "void", r)
-    elif kind == "map":
-        ir_emit_call1(ir_reg(), "pith_map_release_handle", "void", r)
-    elif kind == "bytes":
-        ir_emit_call1(ir_reg(), "pith_bytes_release", "void", r)
     elif ir_kind_is_struct_header(kind):
         if kind == "tuple" and ir_opt_pair_flag_regs.contains_key(r):
             pay_kind := ir_opt_pair_kinds.get_default(r, "")
@@ -379,6 +371,8 @@ pub fn ir_rc_release_reg(r: Int, kind: String):
                 ir_rc_release_reg(ir_opt_pair_val_regs[r], pay_kind)
             return
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", r)
+    elif kind == "bytes":
+        ir_emit_call1(ir_reg(), "pith_bytes_release", "void", r)
     elif kind == "closure":
         ir_emit_call1(ir_reg(), "pith_closure_release", "void", r)
     elif kind == "channel":
@@ -395,12 +389,10 @@ pub fn ir_kinded_code(kind: String) -> Int:
         return 1
     if kind == "list":
         return 2
-    if kind == "map":
-        return 3
-    if kind == "bytes":
-        return 5
     if ir_kind_is_struct_header(kind):
         return 6
+    if kind == "bytes":
+        return 5
     if kind == "closure":
         return 7
     if kind == "channel":
@@ -411,7 +403,7 @@ pub fn ir_kinded_code(kind: String) -> Int:
 
 ## map a kinded-local side-slot code back to its RC kind, or "".
 pub fn ir_kinded_code_kind(code: Int) -> String:
-    kinds := ["", "string", "list", "map", "", "bytes", "struct", "closure", "", "channel", "sync"]
+    kinds := ["", "string", "list", "", "", "bytes", "struct", "closure", "", "channel", "sync"]
     if code < 0 or code >= kinds.len():
         return ""
     return kinds[code]
@@ -444,6 +436,39 @@ pub fn ir_kinded_rebind(name: String, kind: String):
 # Optionals & weak references
 # ===========================================================================
 
+# how the names of the searches in std.runtime.maps start
+MAP_SEARCH := "map_find"
+
+## call a search of a map: a register with where the value is, or null.
+pub fn ir_emit_map_find(search: String, arg_count: Int, arg_text: String) -> Int:
+    place_r := ir_reg()
+    ir_emit("call {place_r} {search} int {arg_count}{arg_text}")
+    return place_r
+
+## find a value: whether there is one, and the value or 0. `name` is one that
+## `ir_opt_getter_pair_name` returns, or another search of a map.
+pub fn ir_emit_getter_pair(flag_r: Int, val_r: Int, name: String, kind: String, arg_count: Int, arg_text: String):
+    if not name.starts_with(MAP_SEARCH):
+        ir_emit("rcall {flag_r} {val_r} {name} {kind} {arg_count}{arg_text}")
+        return
+    slot := ir_new_temp_name("map_value")
+    zero_r := ir_reg()
+    ir_emit("iconst {zero_r} 0")
+    ir_emit("store {slot} {zero_r}")
+    place_r := ir_emit_map_find(name, arg_count, arg_text)
+    ir_emit("neq {flag_r} {place_r} {zero_r}")
+    found_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {flag_r} {found_l} {done_l}")
+    ir_emit_label(found_l)
+    word_r := ir_reg()
+    # the count checker has to know a value with a count
+    ir_emit_call2(word_r, "pith_load_u64", if ir_rc_kind(kind) != "": kind else: "int", place_r, zero_r)
+    ir_emit("store {slot} {word_r}")
+    ir_emit("jmp " + done_l)
+    ir_emit_label(done_l)
+    ir_emit("load {val_r} {slot}")
+
 ## emit `optflag` to test whether an optional shell is Some (1) or none (0).
 pub fn ir_optional_flag_field(obj_r: Int) -> Int:
     if ir_opt_pair_flag_regs.contains_key(obj_r):
@@ -459,12 +484,14 @@ pub fn ir_optional_value_field(obj_r: Int, opt_tid: Int) -> Int:
         return ir_zero_reg()
     return ir_optional_value_as(obj_r, ir_type_from_tid(info.inner))
 
-## load the payload of an optional shell under an explicit IR `kind`.
+## load the payload of an optional shell under an explicit IR `kind`. the elements of a
+## `[none]` that nothing gives a type have none, and are never anything but `none`.
 pub fn ir_optional_value_as(obj_r: Int, kind: String) -> Int:
     if ir_opt_pair_val_regs.contains_key(obj_r):
         return ir_opt_pair_val_regs[obj_r]
     r := ir_reg()
-    ir_emit("optval {r} {obj_r} {kind} value")
+    known := if kind.is_empty(): "int" else: kind
+    ir_emit("optval {r} {obj_r} {known} value")
     return r
 
 ## release an optional shell register, or no-op/release payload when virtualized as an opt pair.

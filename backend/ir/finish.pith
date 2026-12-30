@@ -1,5 +1,6 @@
 # finish.pith - the last steps on a program's ir, ahead of either backend
 
+from arrays import check_arrays
 from closures import find_closures
 from copies import Scope
 from functions import FunctionText, ProgramText, read_program_text
@@ -40,12 +41,16 @@ fn is_used(literal: String, reach: Reach, others: Set[String]) -> Bool:
 
 ## a program without what it can't run and without its marks. its declarations come
 ## first. `has_direct_closures` says to take closures apart as well, where the whole of
-## their use is in sight.
-pub fn finished(lines: List[String], has_direct_closures: Bool) -> List[String]:
+## their use is in sight. calls of the `linked` functions that it doesn't have are for the
+## linker, and each of these functions gets an `import` line. every build ends here, for both
+## backends, so this fails when the program uses an array's address for anything but the array.
+pub fn finished(lines: List[String], has_direct_closures: Bool, linked: List[String]) -> List[String]!:
     program := read_program_text(lines)
-    reach := find_reach(program)
+    check_arrays(program.functions, program.declarations)!
+    reach := find_reach(program, linked)
     functions := reach.functions(program)
     mut out := live_declarations(program, reach)
+    out.extend(reach.import_lines())
     closures := find_closures(if has_direct_closures: functions else: [], scope_of(functions, out))
     for function in functions:
         out.extend(function.head)
@@ -56,8 +61,8 @@ pub fn finished(lines: List[String], has_direct_closures: Bool) -> List[String]:
         out.push("endfunc")
     return out
 
-fn finish(texts: List[String], has_direct_closures: Bool) -> String:
-    return finished(texts.join("; ").split("; "), has_direct_closures).join("; ")
+fn finish(texts: List[String], has_direct_closures: Bool) -> String!:
+    return finished(texts.join("; ").split("; "), has_direct_closures, [])!.join("; ")
 
 test "a finished program has only what it uses, and its declarations first":
     program := [
@@ -66,7 +71,7 @@ test "a finished program has only what it uses, and its declarations first":
         "func main 0 int; mark own 1; strref 1 1; load 2 a; load 3 c; ret 1; endfunc"
     ]
     assert_eq(
-        finish(program, false),
+        finish(program, false)!,
         "string 1 \"used\"; string 3 \"start\"; global a 0; global c str:3; func_meta main 1 1 \"main\"; "
         + "func main 0 int; strref 1 1; load 2 a; load 3 c; ret 1; endfunc")
 
@@ -75,6 +80,26 @@ test "a caller is changed and the function that it calls stays":
         "func inc 1 int; param x word; load 1 x; iconst 2 1; addc 3 1 2; ret 3; endfunc",
         "func main 0 int; iconst 1 4; call 2 inc int 1 1; ret 2; endfunc"
     ]
-    assert(finish(program, false).ends_with("iconst 1 4; call 2 inc int 1 1; ret 2; endfunc"))
-    text := finish(program, true)
+    assert(finish(program, false)!.ends_with("iconst 1 4; call 2 inc int 1 1; ret 2; endfunc"))
+    text := finish(program, true)!
     assert(text.ends_with("iconst 1 4; iconst 3 1; addc 2 1 3; ret 2; endfunc") and text.starts_with(program[0]))
+
+test "a program that keeps an array's address is not finished":
+    assert_eq(finish(["func main 0 int; array xs 8; array_addr 1 xs; store at 1; ret 1; endfunc"], false).err, "main: `store at 1` has an address in the variable at")
+
+test "what live code calls in the library is imported, and its start with it":
+    dead := "func dead 0 int; call 1 set_len int 1 1; ret 1; endfunc"
+    main := "func main 0 int; call 1 library.start int 0; call 2 set_add void 2 1 1; ret 1; endfunc"
+    linked := ["set_add", "set_len", "library.start"]
+    text := finished("{main}; {dead}".split("; "), false, linked)!.join("; ")
+    assert_eq(text, "import library.start 0 int; import set_add 2 int; " + main)
+    # without another call there is nothing to start
+    start_only := "func main 0 int; call 1 library.start int 0; iconst 2 0; ret 2; endfunc"
+    assert_eq(finished(start_only.split("; "), false, linked)!.join("; "), "func main 0 int; iconst 2 0; ret 2; endfunc")
+
+test "the library keeps what it exports":
+    library := [
+        "export get; export library.start; func get 0 int; call 1 help int 0; ret 1; endfunc",
+        "func help 0 int; iconst 1 0; ret 1; endfunc; func library.start 0 int; iconst 1 0; ret 1; endfunc"
+    ].join("; ")
+    assert_eq(finish([library, "func dead 0 int; iconst 1 0; ret 1; endfunc"], false)!, library)

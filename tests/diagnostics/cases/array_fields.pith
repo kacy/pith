@@ -1,0 +1,60 @@
+# arrays in structs, and the rest of the places that don't take one
+
+import std.json as json
+
+extern "c":
+    struct Point:
+        x: Int32
+        pad: Array[Int32, 2]
+
+    fn abs(numbers: Array[Int, 3]) -> Int32
+
+pub struct Row:
+    pub id: Int
+    pub cells: Array[Int, 3]
+
+struct Table:
+    frozen sizes: Array[Int, 3]
+    frozen grid: Array[Array[Int, 2], 2]
+    guard mu:
+        counts: Array[Int, 3]
+
+impl Row:
+    fn first() -> Int:
+        self.cells[3] = 1
+        return self.cells[0]
+
+interface Counted:
+    fn count() -> Int
+
+impl Counted for Array[Int, 3]:
+    fn count() -> Int:
+        return 3
+
+fn change(table: Table) -> Int:
+    table.sizes[0] = 1
+    table.sizes = [1, 2, 3]
+    table.grid[1][0] += 1
+    table.counts[0] = 1
+    locked table.mu:
+        table.counts[1] = table.counts[2]
+    return table.counts[0]
+
+fn text(row: Row) -> String:
+    row.cells = [1, 2]
+    row.cells.push(1)
+    shared: Array[Int, 3] := row.cells.map(fn(n: Int) => n + 1)
+    print("{json.decode[Row]("[]")}")
+    return json.encode_value(row)
+
+fn listed() -> List[Int]:
+    numbers: Array[Int, 3] := [1, 2, 3]
+    return numbers
+
+fn from_c() -> Point:
+    small := Array[Float32, 2](0.5)
+    pad := unsafe Pointer(0).load[Array[Int32, 2]]()
+    return unsafe Pointer(0).load[Point]()
+
+fn main() -> Array[Int, 3]:
+    return [1, 2, 3]

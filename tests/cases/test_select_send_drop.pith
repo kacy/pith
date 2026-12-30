@@ -1,0 +1,69 @@
+# a value in a select arm that sends is dropped once, whoever has it in the end: the receiver,
+# the select when it goes on with another arm, or the channel when it is freed. a value with a
+# destructor counts itself, and is read before that, so one that is dropped too early shows up.
+
+struct Parcel:
+    name: String
+    gone: AtomicInt
+
+impl Drop for Parcel:
+    fn drop():
+        self.gone.fetch_add(self.name.len())
+
+fn parcel(gone: AtomicInt, i: Int) -> Parcel:
+    return Parcel("p{i % 10}", gone)
+
+fn received(ch: Channel[Parcel]) -> String:
+    if let it = ch.recv():
+        return it.name
+    return "nothing"
+
+fn send_now(ch: Channel[Parcel], gone: AtomicInt, i: Int) -> String:
+    return select:
+        ch.send(parcel(gone, i)) => "sent"
+        default => "kept"
+
+# wait to send until somebody receives the value, or stops the wait
+fn send_or_stop(ch: Channel[Parcel], stop: Channel[Bool], gone: AtomicInt, i: Int) -> String:
+    return select:
+        ch.send(parcel(gone, i)) => "sent"
+        _stop := stop.recv() => "kept"
+
+fn at_once(gone: AtomicInt):
+    ch := Channel[Parcel](1)
+    print("{send_now(ch, gone, 1)}, {send_now(ch, gone, 2)}, dropped {gone.load() / 2}")
+    print("{received(ch)}, dropped {gone.load() / 2}")
+    print("{send_now(ch, gone, 3)}, dropped {gone.load() / 2}")
+    ch.close()
+    print("{send_now(ch, gone, 4)}, dropped {gone.load() / 2}")
+
+fn after_a_wait(gone: AtomicInt):
+    ch := Channel[Parcel]()
+    stop := Channel[Bool]()
+    mut sender := spawn send_or_stop(ch, stop, gone, 5)
+    print("{received(ch)}, {await sender}, dropped {gone.load() / 2}")
+    sender = spawn send_or_stop(ch, stop, gone, 6)
+    stop.send(true)
+    print("{await sender}, dropped {gone.load() / 2}")
+
+fn in_time(gone: AtomicInt) -> String:
+    ch := Channel[Parcel]()
+    return select:
+        ch.send(parcel(gone, 7)) => "sent"
+        timeout 5 => "too late"
+
+fn main():
+    gone := AtomicInt(0)
+    at_once(gone)
+    # with the channel went the third one
+    print("dropped {gone.load() / 2}")
+    after_a_wait(gone)
+    print("{in_time(gone)}, dropped {gone.load() / 2}")
+    # two selects that send to each other
+    ch := Channel[Parcel]()
+    stop := Channel[Bool]()
+    sender := spawn send_or_stop(ch, stop, gone, 8)
+    got := select:
+        it := ch.recv() => if it == none: "nothing" else: "one"
+        timeout 5000 => "none in time"
+    print("{got}, {await sender}, dropped {gone.load() / 2}")

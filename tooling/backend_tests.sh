@@ -15,7 +15,11 @@ unset PITH_CHECK_COUNTS PITH_SANITIZE PITH_QUARANTINE PITH_GREEN_PREEMPT PITH_CP
 export PITH_BACKEND=cranelift RUNTIME_FACTS="$work"
 ./target/release/pith runtime-facts "$work"
 
-[ $# != 0 ] || set -- $(git grep -l '^test "' -- 'backend/*.pith')
+if [ $# = 0 ]; then
+  # an assignment of its own, so that the script ends when this fails
+  modules=$(git grep -l '^test "' -- 'backend/*.pith')
+  set -- $modules
+fi
 bad=0
 for module in "$@"; do
   if ./target/release/pith test "$module" >"$work/log" 2>&1; then

@@ -1,12 +1,10 @@
-//! Collection types: List and Map, plus shared RC/cycle-GC lifecycle and
-//! store-barrier helpers.
+//! Lists, what the sets and maps in Pith need of the runtime, and shared
+//! RC/cycle-GC lifecycle and store-barrier helpers.
 
 /// A counting allocator for the key-path allocation tests; test builds only.
 #[cfg(test)]
 pub mod alloc_probe;
-pub mod key;
 pub mod list;
-pub mod map;
 pub mod table;
 
 use crate::handle_registry::{self, MagicHandle};
@@ -118,13 +116,6 @@ pub(crate) unsafe fn cycle_mark_shared<T: CycleTrackedHandle>(handle: i64) -> bo
         })
     }
     .unwrap_or(false)
-}
-
-/// Allocate an empty 8-byte primitive list handle (fallback for invalid views).
-#[inline]
-pub(crate) fn empty_list_handle() -> i64 {
-    // SAFETY: `pith_list_new(8, 0)` always returns a valid empty primitive list.
-    unsafe { list::pith_list_new(8, 0) }.ptr as i64
 }
 
 /// Descriptor for the retain + cross-task share store barrier executed while

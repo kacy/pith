@@ -4,17 +4,19 @@
 # display formatting, and owned `to_string` rendering for Result and Optional
 # values.
 
-from types import TID_STRING, get_type_info, lookup_type_id
+from types import TID_STRING, get_type_info, get_type_name, is_array_type, type_text, TID_BYTES
 from type_names import written_names
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str
 from ir_collections_ops import ir_for_iter_conversion_call
-from ir_state import ir_boxed_enums, ir_reset_func_frame, ir_struct_names, ir_var_types
-from ir_storage_emit import ir_emit_func_header
+from ir_state import ir_boxed_enums, ir_internal_error, ir_reset_func_frame, ir_struct_names, ir_var_types
+from ir_storage_emit import ir_emit_func_header, ir_struct_array
 from ir_count_marks import ir_emit_count_marks
-from ir_types import ir_sanitize_symbol, ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
-from ir_primitives import ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_text
+from ir_types import ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
+from ir_primitives import ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_text, ir_emit_call4
 from ir_type_infer import ir_is_unsigned_word, ir_lookup_impl_method_name, ir_struct_field_is_guarded, ir_struct_field_is_weak
-from checker import type_supports_stringify
+from checker import c_text_method, type_supports_stringify
+from checker_arrays import array_as_list_type
+from ir_arrays import ir_emit_array_list
 
 ALIGN_LEFT_BYTE := 60 # '<'
 ALIGN_CENTER_BYTE := 94 # '^'
@@ -161,18 +163,23 @@ fn ir_emit_display_list(list_r: Int, elem_tid: Int, sorted: Bool) -> Int:
 # map is held meanwhile, since a show() may drop what the program holds it by.
 fn ir_emit_display_map(map_r: Int, key_tid: Int, val_tid: Int) -> Int:
     code := ir_display_kind_code(val_tid)
-    if code >= 0:
-        return ir_emit_display_call("pith_display_map", map_r, ir_display_kind_code(key_tid), code)
-    ir_rc_retain_reg(map_r, "map")
+    ir_rc_retain_reg(map_r, "struct")
+    key_code := ir_display_kind_code(key_tid)
+    keys_r := ir_reg()
+    keys_call := if key_tid == TID_BYTES: "map_keys_bkey" elif key_code == 3: "map_keys" else: "map_keys_ikey"
+    ir_emit_call1(keys_r, keys_call, "list", map_r)
     values_r := ir_reg()
     ir_emit_call1(values_r, "map_values", "list", map_r)
-    texts_r := ir_emit_element_texts(values_r, val_tid)
+    texts_r := if code >= 0: values_r else: ir_emit_element_texts(values_r, val_tid)
     key_code_r := ir_reg()
-    ir_emit("iconst {key_code_r} {ir_display_kind_code(key_tid)}")
+    ir_emit("iconst {key_code_r} {key_code}")
+    code_r := ir_reg()
+    ir_emit("iconst {code_r} {if code >= 0: code else: 3}")
     r := ir_reg()
-    ir_emit_call3(r, "pith_display_map_texts", "string", map_r, key_code_r, texts_r)
+    ir_emit_call4(r, "pith_display_entries", "string", keys_r, texts_r, key_code_r, code_r)
     ir_rc_release_reg(texts_r, "list")
-    ir_rc_release_reg(map_r, "map")
+    ir_rc_release_reg(keys_r, "list")
+    ir_rc_release_reg(map_r, "struct")
     return r
 
 fn ir_emit_display_set(set_r: Int, set_tid: Int, elem_tid: Int) -> Int:
@@ -184,12 +191,10 @@ fn ir_emit_display_set(set_r: Int, set_tid: Int, elem_tid: Int) -> Int:
 
 # a struct renders through its show() impl when one exists; otherwise through the text
 # function for its type.
-pub fn ir_emit_display_struct(obj_r: Int, full_name: String, struct_tid: Int) -> Int:
-    show_name := ir_lookup_impl_method_name(full_name, "show")
-    if show_name.len() == 0:
-        tid := if ir_type_from_tid(struct_tid) == full_name: struct_tid else: lookup_type_id(full_name)
+fn ir_emit_display_struct(obj_r: Int, tid: Int) -> Int:
+    if c_text_method(tid) < 0:
         return ir_emit_call_text_fn(obj_r, tid)
-    return ir_emit_held_call(show_name, obj_r, "struct")
+    return ir_emit_held_call(ir_lookup_impl_method_name(get_type_name(tid), "show"), obj_r, "struct")
 
 # call a function that makes the text of a value. it can run a show(), which may drop what
 # holds the value, such as the global it was read from.
@@ -229,7 +234,7 @@ fn ir_emit_call_text_fn(value_r: Int, tid: Int) -> Int:
     return ir_emit_held_call(ir_text_fn_name(tid), value_r, if get_type_info(tid).kind == "tuple": "tuple" else: "struct")
 
 fn ir_text_fn_name(tid: Int) -> String:
-    return "__text_{ir_sanitize_symbol(ir_type_from_tid(tid))}_{tid}"
+    return "__text_{ir_type_from_tid(tid)}_{tid}"
 
 # whether the text of a value of type `tid` can show a value of type `target`.
 fn ir_text_reaches(tid: Int, target: Int, seen: Map[Int, Bool]) -> Bool:
@@ -247,7 +252,7 @@ fn ir_text_reaches(tid: Int, target: Int, seen: Map[Int, Bool]) -> Bool:
             if ir_text_reaches(element, target, seen):
                 return true
         return false
-    if ir_lookup_impl_method_name(ir_type_from_tid(tid), "show").len() > 0:
+    if c_text_method(tid) >= 0:
         return false
     for at in 0..info.field_types.len():
         if ir_text_reaches(ir_shown_field_tid(tid, at), target, seen):
@@ -291,6 +296,10 @@ fn ir_emit_struct_text(obj_r: Int, tid: Int) -> Int:
         field_tid := ir_shown_field_tid(tid, at)
         if field_tid < 0:
             acc_r = ir_emit_joined(acc_r, ir_text("..."), TID_STRING)
+        elif is_array_type(field_tid):
+            list_r := ir_emit_array_list(ir_struct_array(obj_r, tid, at), field_tid)
+            acc_r = ir_emit_joined(acc_r, list_r, array_as_list_type(field_tid))
+            ir_rc_release_reg(list_r, "list")
         else:
             acc_r = ir_emit_joined(acc_r, ir_emit_slot(obj_r, at, field_tid, name), field_tid)
     ir_text_holder = -1
@@ -447,5 +456,6 @@ pub fn ir_emit_stringify_value(value_r: Int, value_tid: Int) -> Int:
         if value_info.kind == "tuple":
             return ir_emit_call_text_fn(value_r, value_tid)
     if ir_displayable_struct_name(value_type).len() > 0:
-        return ir_emit_display_struct(value_r, value_type, value_tid)
+        return ir_emit_display_struct(value_r, value_tid)
+    ir_internal_error("no text for a value of type `{type_text(value_tid)}`")
     return value_r

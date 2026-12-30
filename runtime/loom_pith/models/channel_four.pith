@@ -1,0 +1,27 @@
+# a check of std.runtime.channel that needs four tasks, and so some minutes. `make loom-check`
+# leaves it out. `tests/channel_steps.rs` checks the same rule there.
+
+import std.runtime.channel as channel
+from loom_check import check_four
+
+extern "pith":
+    fn pith_channel_new(capacity: Int, tag: Int) -> Int
+
+fn send(ch: Int):
+    _is_sent := channel.channel_send(ch, 1)
+
+fn send_two(ch: Int):
+    send(ch)
+    send(ch)
+
+fn receive(ch: Int):
+    _value := channel.channel_recv_pair(ch) catch 0
+
+fn has_one_left(ch: Int) -> Bool:
+    left := channel.channel_try_recv_pair(ch) catch 0
+    return left == 1
+
+fn main():
+    one := unsafe pith_channel_new(1, 0)
+    # a receive leaves a free slot, and then a value goes past the buffer
+    check_four("three sends and two receivers", fn() => send_two(one), fn() => send(one), fn() => receive(one), fn() => receive(one), fn() => has_one_left(one))

@@ -55,12 +55,6 @@ pub unsafe extern "C" fn pith_list_new_nested_list() -> PithList {
     list_new_impl(8, 2)
 }
 
-/// List of map handles (List[Map[K, V]]).
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_nested_map() -> PithList {
-    list_new_impl(8, 3)
-}
-
 /// List that owns struct-handle elements (List[SomeStruct]): push/insert
 /// retain, and the free-time cascade releases each element so the struct
 /// headers don't leak. rc-counted and magic-checked, so a struct shared with

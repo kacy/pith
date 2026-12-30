@@ -65,9 +65,8 @@ pub struct ListImpl {
 /// Magic number to identify ListImpl pointers
 pub const LIST_MAGIC: u32 = 0x464F5247;
 
-/// Type tag for a heap-owning collection's elements. Lists carry one per
-/// list; maps carry one for their values (`MapImpl.val_tag`), which is why
-/// this lives here rather than being list-specific. Each value is its code in
+/// Type tag for a list's elements, and for the values of a map in
+/// `std/runtime/maps.pith`, which is a struct itself. Each value is its code in
 /// the IR (`element_tag_from_code`): a copy of a list gives `pith_list_new` the
 /// tag of the original `as i32`.
 #[repr(C)]
@@ -76,8 +75,7 @@ pub enum ListTypeTag {
     Primitive, // Int, Float, Bool - stored by value
     String,    // PithString - needs retain/release
     List,      // Nested list - needs retain/release
-    Map,       // Map - needs retain/release
-    Struct,    // struct handle - needs retain/release (rc-counted, magic-checked)
+    Struct = 4, // struct handle - needs retain/release (rc-counted, magic-checked)
     Bytes,     // Bytes handle - needs retain/release
     Closure,   // closure handle - needs retain/release
     Channel = 8, // channel handle - needs retain/release
@@ -314,7 +312,6 @@ pub(crate) fn element_tag_from_code(code: i32) -> ListTypeTag {
     match code {
         1 => ListTypeTag::String,
         2 => ListTypeTag::List,
-        3 => ListTypeTag::Map,
         4 => ListTypeTag::Struct,
         5 => ListTypeTag::Bytes,
         6 => ListTypeTag::Closure,
@@ -355,7 +352,6 @@ pub(crate) unsafe fn retain_element(tag: ListTypeTag, raw: i64) {
             unsafe { crate::pith_cstring_retain(raw as *const i8) };
         }
         ListTypeTag::List => unsafe { pith_list_retain_handle(raw) },
-        ListTypeTag::Map => unsafe { crate::collections::map::pith_map_retain_handle(raw) },
         ListTypeTag::Struct => unsafe { crate::runtime_core::pith_struct_retain(raw) },
         ListTypeTag::Bytes => unsafe { crate::bytes::pith_bytes_retain(raw) },
         ListTypeTag::Closure => unsafe { crate::runtime_core::pith_closure_retain(raw) },
@@ -453,7 +449,6 @@ pub(crate) unsafe fn release_element(tag: ListTypeTag, raw: i64) {
     match tag {
         ListTypeTag::String => unsafe { crate::pith_cstring_release(raw as *const i8) },
         ListTypeTag::List => unsafe { release_list(raw) },
-        ListTypeTag::Map => unsafe { crate::collections::map::release_map(raw) },
         ListTypeTag::Struct => unsafe { crate::runtime_core::release_struct(raw) },
         ListTypeTag::Bytes => unsafe { crate::bytes::pith_bytes_release(raw) },
         ListTypeTag::Closure => unsafe { crate::runtime_core::release_closure(raw) },

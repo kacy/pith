@@ -135,7 +135,8 @@ call 7 pith_cstring_release void 1 3; call 8 pith_print_cstr void 1 3; iconst 99
 > f: `call 8 pith_print_cstr void 1 3` uses 3, which `call 5 list_clear void 1 1` can have dropped
 
 == a channel takes over the count
-func f 2 void; param xs; param ch; load 1 xs; load 2 ch; iconst 3 0; call 4 pith_list_get_value_strict string 2 1 3; call 5 pith_cstring_retain void 1 4; call 6 pith_channel_send int 2 2 4
+func channel_send 2 bool; param channel; param value; iconst 1 1; ret 1; endfunc
+func f 2 void; param xs; param ch; load 1 xs; load 2 ch; iconst 3 0; call 4 pith_list_get_value_strict string 2 1 3; call 5 pith_cstring_retain void 1 4; call 6 channel_send bool 2 2 4
 call 7 list_clear void 1 1; call 8 pith_print_cstr void 1 4; iconst 99 0; ret 99; endfunc
 > f: `call 8 pith_print_cstr void 1 4` uses 4, which `call 7 list_clear void 1 1` can have dropped
 
@@ -230,16 +231,23 @@ func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_stric
 # reads a map out of a field, and holds a count of the map while the key is made
 define a held map
 func key 1 string; param t; load 1 t; iconst 2 0; sstore 1 0 2; strref 3 m0s0; ret 3; endfunc
-func f 1 string; param t; load 1 t; field 2 1 0 map names; call 3 pith_map_retain_handle void 1 2; load 4 t; call 5 key string 1 4; rcall 6 7 pith_map_get_cstr_opt_pair string 2 2 5
+func f 1 string; param t; load 1 t; field 2 1 0 map names; call 3 pith_struct_retain void 1 2; load 4 t; call 5 key string 1 4
+iconst 20 0; store found 20; call 6 map_find int 2 2 5; neq 21 6 20; brif 21 L1 L2
+label L1; call 7 pith_load_u64 string 2 6 20; store found 7; jmp L2
+label L2; load 8 found
 
 == the count that held a map for a call can be the last one
 include a held map
-call 8 pith_map_release_handle void 1 2; call 9 pith_cstring_retain void 1 7; ret 7; endfunc
-> f: `call 9 pith_cstring_retain void 1 7` uses 7, which `call 8 pith_map_release_handle void 1 2` can have dropped
+call 9 pith_struct_release void 1 2; call 10 pith_cstring_retain void 1 8; ret 8; endfunc
+> f: `call 10 pith_cstring_retain void 1 8` uses 8, which `call 9 pith_struct_release void 1 2` can have dropped
 
 == a value that has a count before that one goes
 include a held map
-call 8 pith_cstring_retain void 1 7; call 9 pith_map_release_handle void 1 2; ret 7; endfunc
+call 9 pith_cstring_retain void 1 8; call 10 pith_struct_release void 1 2; ret 8; endfunc
+
+== the address that a search of a map gives is no use when the map can have changed
+func f 1 void; param m; load 1 m; iconst 2 7; call 3 map_find_ikey int 2 1 2; iconst 4 0; call 5 map_insert_ikey void 3 1 2 4; call 6 pith_load_u64 string 2 3 4; call 7 pith_print_cstr void 1 6; iconst 99 0; ret 99; endfunc
+> f: `call 6 pith_load_u64 string 2 3 4` uses 3, which `call 5 map_insert_ikey void 3 1 2 4` can have dropped
 
 == the value in an optional from a getter goes with the list
 func f 1 void; param xs; load 1 xs; call 2 pith_list_first_opt tuple 1 1; call 3 list_clear void 1 1; optflag 4 2; optval 5 2 string value; call 6 pith_print_cstr void 1 5; call 7 pith_struct_release void 1 2; iconst 99 0; ret 99; endfunc
@@ -281,7 +289,7 @@ label L1; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2;
 label L2; iconst 99 0; ret 99; endfunc
 
 == a loop over the values of a map needs the map
-func f 1 void; mark owns m map; param n; call 1 map_new map 0; store m 1; load 2 m; call 3 pith_map_values_borrowed list 1 2; store items 3; iconst 4 0
+func f 1 void; mark owns m map; param n; call 1 map_new map 0; store m 1; load 2 m; call 3 map_values_borrowed list 1 2; store items 3; iconst 4 0
 label L1; load 5 items; call 6 pith_list_get_value_unchecked string 2 5 4; store v 6; load 7 m; call 8 map_len int 1 7; load 9 v; call 10 pith_print_cstr void 1 9; load 11 m; call 12 map_clear void 1 11
 load 13 v; brif 8 L1 L2
 label L2; load 14 items; call 15 pith_list_release_handle void 1 14; iconst 99 0; ret 99; endfunc
@@ -289,14 +297,14 @@ label L2; load 14 items; call 15 pith_list_release_handle void 1 14; iconst 99 0
 
 == and the field that the map is in
 include change
-func f 2 void; param plan; param s; load 1 plan; load 2 s; field 3 1 0 map names; call 4 pith_map_values_borrowed list 1 3; store items 4; iconst 5 0
+func f 2 void; param plan; param s; load 1 plan; load 2 s; field 3 1 0 map names; call 4 map_values_borrowed list 1 3; store items 4; iconst 5 0
 label L1; load 6 items; call 7 pith_list_get_value_unchecked string 2 6 5; store v 7; call 8 change void 2 1 2; load 9 v; call 10 map_len int 1 3; brif 10 L1 L2
 label L2; load 11 items; call 12 pith_list_release_handle void 1 11; iconst 99 0; ret 99; endfunc
 > f: `load 9 v` uses v, which `call 8 change void 2 1 2` can have dropped
 > f: `call 10 map_len int 1 3` uses 3, which `call 8 change void 2 1 2` can have dropped
 
 == a loop over a copy of a map's entries only needs the copy
-func f 1 void; param m; load 1 m; call 2 pith_map_entries list 1 1; store items 2; iconst 3 0
+func f 1 void; param m; load 1 m; call 2 map_entries list 1 1; store items 2; iconst 3 0
 label L1; load 4 items; call 5 pith_list_get_value_unchecked tuple 2 4 3; field 6 5 1 string 1; store v 6; load 7 m; call 8 map_clear void 1 7; load 9 v; call 10 pith_print_cstr void 1 9; call 11 map_len int 1 7; brif 11 L1 L2
 label L2; load 12 items; call 13 pith_list_release_handle void 1 12; iconst 99 0; ret 99; endfunc
 
@@ -317,9 +325,9 @@ include drop
 func f 4 void; param xs; param names; param ids; param ts; mark kind names list_string; mark kind ids map_int; load 1 xs; iconst 2 0; call 3 pith_list_get_value_strict string 2 1 2
 load 4 names; call 5 pith_list_release_handle void 1 4; load 6 ts; mark holds 6 int bool; call 7 pith_list_release_handle void 1 6; call 8 pith_print_cstr void 1 3
 load 9 ts; mark holds 9 int T; call 10 pith_list_release_handle void 1 9; call 11 pith_print_cstr void 1 3
-load 12 ids; call 13 pith_map_release_handle void 1 12; call 14 pith_print_cstr void 1 3; iconst 99 0; ret 99; endfunc
+load 12 ids; call 13 pith_struct_release void 1 12; call 14 pith_print_cstr void 1 3; iconst 99 0; ret 99; endfunc
 > f: `call 11 pith_print_cstr void 1 3` uses 3, which `call 10 pith_list_release_handle void 1 9` can have dropped
-> f: `call 14 pith_print_cstr void 1 3` uses 3, which `call 13 pith_map_release_handle void 1 12` can have dropped
+> f: `call 14 pith_print_cstr void 1 3` uses 3, which `call 13 pith_struct_release void 1 12` can have dropped
 
 == the value that an insert replaces can have a destructor
 include drop

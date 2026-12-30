@@ -121,6 +121,13 @@ pub fn replace_node(idx: Int, kind: String, value: String, children: List[Int]):
     n := nodes[idx]
     nodes[idx] = Node(kind, value, children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
+## put a new node between a node and its child, and return the index of the new one.
+pub fn wrap_child(idx: Int, child: Int, kind: String, value: String) -> Int:
+    n := nodes[idx]
+    wrapped := add_node(kind, value, [child], nodes[child].line, nodes[child].col)
+    replace_node(idx, n.kind, n.value, n.children.map(fn(other: Int) => if other == child: wrapped else: other))
+    return wrapped
+
 # add `child` as the last child of the node at `idx`. the checker uses it to
 # give a call the default arguments it leaves out.
 pub fn append_node_child(idx: Int, child: Int):
@@ -318,27 +325,6 @@ pub fn strip_generic_params(name: String) -> String:
         return name.substring(0, bracket)
     return name
 
-## the type parameters and associated types that `node` declares.
-pub fn type_parameter_names(node: Node) -> List[String]:
-    mut names := impl_parameters(node)
-    for child in node.children:
-        declared := get_node(child)
-        if declared.kind == "generic_param" or declared.kind == "assoc_type" or declared.kind == "assoc_type_bind":
-            names.push(declared.value)
-    return names
-
-# the type parameters of an impl, which only its target names: the `T` of
-# `impl Box[T]` and of `impl Shape for Box[T]`.
-fn impl_parameters(node: Node) -> List[String]:
-    if node.kind != "impl_decl":
-        return []
-    mut target := get_node(node.children[0])
-    if node.children.len() > 1 and get_node(node.children[1]).kind == "for_type":
-        target = get_node(get_node(node.children[1]).children[0])
-    if target.kind != "generic_type":
-        return []
-    return target.children.map(fn(argument: Int) => get_node(argument).value)
-
 ## parsed view of an `import` or `from_import` AST node (unwrapping `pub`).
 ## `kind` is "import", "from_import", or "" for any other node.
 pub struct ImportSpec:
@@ -396,6 +382,33 @@ pub fn unwrap_arm_expr(body_idx: Int) -> Int:
     if node.kind == "body" and node.children.len() > 0:
         return node.children[0]
     return body_idx
+
+## the end of each branch of an `if`, a `match` or a `select` that is used as a value: the
+## expression that is its value, or a block. it is -1 for a branch that is missing, and there
+## are no ends for any other expression.
+pub fn branch_ends(idx: Int) -> List[Int]:
+    node := get_node(idx)
+    mut ends: List[Int] := []
+    # the condition, or the subject with its pattern, comes before the branches
+    first := match node.kind:
+        "if_expr" | "match_expr" => 1
+        "if_let_expr" => 2
+        "select_expr" => 0
+        _ => return ends
+    for branch in node.children.slice(first, node.children.len()):
+        ends.push(branch_end(branch))
+    if node.kind != "match_expr" and node.kind != "select_expr" and node.children.len() < first + 2:
+        ends.push(-1)
+    return ends
+
+fn branch_end(idx: Int) -> Int:
+    node := get_node(idx)
+    # what an arm matches or waits for, and the condition of an `elif`, come before its end
+    first := match node.kind:
+        "arm" | "elif_branch" | "elif_let_branch" | "select_recv_arm" | "select_send_arm" | "select_timeout_arm" => 1
+        "body" | "select_default_arm" => 0
+        _ => return idx
+    return if node.children.len() > first: branch_end(node.children[node.children.len() - 1]) else: -1
 
 ## collect every leaf expression returned by a tail `match_expr` (recursing into
 ## nested tail matches inside block arms).

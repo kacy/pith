@@ -1,0 +1,106 @@
+# arrays inside generic functions and types, and generic types around structs with arrays.
+# each instance has its own copy of the code, and a symbol with its type arguments.
+
+from arrays_pkg.shapes import Shape, widest
+
+type Counts = Array[Int, 2]
+
+struct Row:
+    id: Int
+    cells: Array[Int, 3]
+
+struct Tagged[T]:
+    tag: T
+    counts: Array[Int, 2]
+    grid: Array[Array[UInt8, 2], 2] = [[1, 2], [3, 4]]
+
+struct Pair[A, B]:
+    first: A
+    second: B
+
+enum Found[T]:
+    One(T)
+    Two(T, Tagged[T])
+    Nothing
+
+interface Sized:
+    fn size() -> Int
+
+impl Sized for Row:
+    fn size() -> Int:
+        return self.cells[0] + self.cells.len()
+
+impl Tagged[T]:
+    fn bump(at: Int) -> Array[Int, 2]:
+        self.counts[at] += 1
+        return self.counts
+
+    fn with[U](tag: U) -> Tagged[U]:
+        return Tagged(tag, self.counts, self.grid)
+
+    fn plus[U](counts: Counts, tag: U) -> (U, Int):
+        return (tag, self.counts[0] + counts[0])
+
+# the array belongs to the function, whatever `T` is
+fn spread[T](items: List[T], measure: fn(T) -> Int) -> Array[Int, 4]:
+    mut out := Array[Int, 4](-1)
+    for item, i in items:
+        if i < 4:
+            out[i] = measure(item)
+    return out
+
+fn part[T](items: List[T], from_to: Counts) -> List[T]:
+    return items.slice(from_to[0], from_to[1])
+
+fn same[T](value: T) -> T:
+    copy := value
+    return copy
+
+fn largest[T: Sized](items: List[T]) -> Array[Int, 2]:
+    mut best: Array[Int, 2] := [0, -1]
+    for item, i in items:
+        if item.size() > best[0]:
+            best = [item.size(), i]
+    return best
+
+fn swapped[A, B](pair: Pair[A, B]) -> Pair[B, A]:
+    return Pair(pair.second, pair.first)
+
+fn sum_of[T](found: Found[T]) -> Int:
+    return match found:
+        Found.One(_) => 1
+        Found.Two(_, Tagged(counts: counts, grid: grid)) => counts[0] + counts[1] + grid[1][1].to_int()
+        Found.Nothing => 0
+
+fn main():
+    print("{spread([1, 2, 3], fn(n: Int) => n * n)} {spread(["a", "bcd"], fn(s: String) => s.len())}")
+    print("{part(["a", "b", "c", "d"], [2, 4])} {part([1.5, 2.5], [0, 1])}")
+
+    row := Row(1, [1, 2, 3])
+    other := same(row)
+    other.cells[0] = 9
+    print("{row.cells} {same(Row(2, [4, 5, 6])).cells} {same([row, other])[1].cells}")
+    print("{largest([row, Row(3, [20, 0, 0])])}")
+
+    words := Tagged("words", [1, 2])
+    ints := Tagged(7, [3, 4])
+    print("{words.bump(0)} {ints.bump(1)} {words.bump(0)} {ints.counts}")
+    print("{words.plus([10, 0], "ten")} {part[Int]([1, 2, 3], [1, 3])}")
+    renamed := words.with(row)
+    renamed.counts[1] = 50
+    renamed.tag.cells[2] = 77
+    print("{renamed.counts} {words.counts} {row.cells} {renamed.grid}")
+
+    pair := swapped(Pair(row, words))
+    print("{pair.first.counts} {pair.second.cells}")
+    print("{sum_of(Found.One(row))} {sum_of(Found.Two(2, ints))} {sum_of(Found[String].Nothing)}")
+
+    # an imported generic, and a struct with an array of another module
+    shape := same(Shape([1.5, 2.5, 3.5, 4.5]))
+    print("{widest([shape, Shape()], fn(s: Shape) => s.sides[3].to_int())} {shape.sides}")
+
+    tasks := [row, other].map(fn(r: Row) => spawn same(r))
+    mut total := 0
+    for task in tasks:
+        total += (await task).cells[1]
+    print("{total}")

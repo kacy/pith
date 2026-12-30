@@ -28,7 +28,7 @@ PAIR_INT_FUNCS := "parse_int,byte_buffer_write,byte_buffer_write_string_utf8,pit
 PAIR_BOOL_FUNCS := "write_file,append_file,write_file_bytes,append_file_bytes"
 PAIR_STRING_FUNCS := "read_file,exec_output,dns_resolve,tcp_read"
 PAIR_BYTES_FUNCS := "read_file_bytes,read_file_bytes_range,tcp_read_bytes"
-OPT_PAIR_BUILTINS := "pith_list_get_opt_pair,pith_list_first_opt_pair,pith_list_last_opt_pair,pith_map_get_cstr_opt_pair,pith_map_get_cstr_substr_opt_pair,pith_map_get_cstr_buf_opt_pair,pith_map_get_ikey_opt_pair,pith_map_get_bkey_opt_pair,pith_map_get_bkey_slice_opt_pair,pith_channel_recv_pair,pith_channel_try_recv_pair"
+OPT_PAIR_BUILTINS := "pith_list_get_opt_pair,pith_list_first_opt_pair,pith_list_last_opt_pair,channel_recv_pair,channel_try_recv_pair"
 
 # the tables above as sets, one per table, built the first time any of them
 # is asked and read by key from then on. the comma-joined strings stay the
@@ -173,20 +173,18 @@ pub fn ir_is_opt_pair_builtin_name(name: String) -> Bool:
     ir_build_metadata_sets()
     return opt_pair_builtin_funcs.contains(name)
 
-## register-pair runtime name for an optional getter `name`, or "" if none.
+## what `ir_emit_getter_pair` calls for an optional getter `name`: a runtime function that
+## returns a register pair, or the search of a map. "" if there is none.
 pub fn ir_opt_getter_pair_name(name: String) -> String:
     return match name:
         "pith_list_get_opt" => "pith_list_get_opt_pair"
         "pith_list_first_opt" => "pith_list_first_opt_pair"
         "pith_list_last_opt" => "pith_list_last_opt_pair"
-        "map_get_opt" => "pith_map_get_cstr_opt_pair"
-        "pith_map_get_cstr_substr_opt" => "pith_map_get_cstr_substr_opt_pair"
-        "pith_map_get_cstr_buf_opt" => "pith_map_get_cstr_buf_opt_pair"
-        "map_get_ikey_opt" => "pith_map_get_ikey_opt_pair"
-        "map_get_bkey_opt" => "pith_map_get_bkey_opt_pair"
-        "pith_map_get_bkey_slice_opt" => "pith_map_get_bkey_slice_opt_pair"
-        "pith_channel_recv" => "pith_channel_recv_pair"
-        "pith_channel_try_recv" => "pith_channel_try_recv_pair"
+        "map_get_opt" => "map_find"
+        "map_get_ikey_opt" => "map_find_ikey"
+        "map_get_bkey_opt" => "map_find_bkey"
+        "channel_recv" => "channel_recv_pair"
+        "channel_try_recv" => "channel_try_recv_pair"
         _ => ""
 
 # the ok-value kind for a builtin whose result is carried as result_int, or as
@@ -265,19 +263,12 @@ pub fn ir_runtime_call_name(name: String) -> String:
         "__list_new" => "pith_list_new_default"
         "__list_new_str" => "pith_list_new_cstr"
         "__list_new_list" => "pith_list_new_nested_list"
-        "__list_new_map" => "pith_list_new_nested_map"
         "__list_new_struct" => "pith_list_new_struct"
         "__list_new_bytes" => "pith_list_new_bytes"
         "__list_new_closure" => "pith_list_new_closure"
         "__list_new_channel" => "pith_list_new_channel"
         "__list_new_sync" => "pith_list_new_sync"
         "__list_push" => "pith_list_push_value"
-        "__map_new" => "pith_map_new_default"
-        "__map_new_int" => "pith_map_new_int"
-        "__map_new_str_val" => "pith_map_new_cstr_val"
-        "__map_new_int_str_val" => "pith_map_new_int_cstr_val"
-        "__map_new_bytes" => "pith_map_new_bytes"
-        "__map_new_bytes_str_val" => "pith_map_new_bytes_cstr_val"
         "__cstring_retain" => "pith_cstring_retain"
         "__cstring_release" => "pith_cstring_release"
         "__struct_alloc" => "pith_struct_alloc"
@@ -360,7 +351,7 @@ fn ir_method_map_emit_name(mname: String, obj_type: String) -> String:
         "clear" => "map_clear"
         "keys" => "map_keys{suffix}"
         "values" => "map_values"
-        "contains_key" => if suffix.len() > 0: "map_contains{suffix}" else: mname
+        "contains_key" => if suffix.len() > 0: "map_contains{suffix}" else: "map_contains_key"
         "insert" => "map_insert{suffix}"
         "remove" => "map_remove{suffix}"
         "take" => "map_take{suffix}"
@@ -424,14 +415,14 @@ pub fn ir_method_emit_name(mname: String, obj_type: String) -> String:
         return ir_method_set_emit_name(mname, obj_type)
     if obj_type == "channel" or obj_type.starts_with("channel:"):
         return match mname:
-            "len" => "pith_channel_len"
-            "cap" => "pith_channel_cap"
-            "send" => "pith_channel_send"
-            "try_send" => "pith_channel_try_send"
-            "recv" => "pith_channel_recv"
-            "try_recv" => "pith_channel_try_recv"
-            "close" => "pith_channel_close"
-            "is_closed" => "pith_channel_is_closed"
+            "len" => "channel_len"
+            "cap" => "channel_cap"
+            "send" => "channel_send"
+            "try_send" => "channel_try_send"
+            "recv" => "channel_recv"
+            "try_recv" => "channel_try_recv"
+            "close" => "channel_close"
+            "is_closed" => "channel_is_closed"
             _ => mname
     if obj_type == "task" or obj_type.starts_with("task:"):
         return match mname:

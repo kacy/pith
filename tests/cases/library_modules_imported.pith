@@ -1,0 +1,37 @@
+# a program that imports the modules of maps, sets and channels, and has some of its own as well.
+import std.runtime.channel as channel
+import std.runtime.maps as maps
+from std.runtime.table import Table
+
+struct Point:
+    x: Int
+    name: String
+
+struct Holder:
+    points: Map[String, Point]
+    squares: Map[Int, Int]
+    table: Table
+
+fn main():
+    held := Holder({}, {}, maps.map_new_int())
+    for i in 0..40:
+        held.points["k{i}"] = Point(i, "n{i}")
+        held.squares[i] = i * i
+        maps.map_insert_ikey(held.table, i, i * 2)
+    names := {"a", "b"}
+    names.add("c")
+    print("{held.points.len()} {held.points["k33"]} {held.squares[7]} {names.len()}")
+    print("{held.table.len} {maps.map_len(maps.map_copy(held.table))}")
+    print("{maps.map_entries(maps.map_new())}")
+    ch := Channel[String](1)
+    sender := spawn send_two(ch)
+    print("{ch.recv()} {ch.recv()} {await sender}")
+    waiting := channel.select_new(0)
+    print("{channel.select_wait(waiting, 0)}")
+    channel.select_end(waiting)
+
+fn send_two(ch: Channel[String]) -> Bool:
+    is_sent := ch.send("first")
+    return select:
+        ch.send("second") => is_sent
+        timeout 60000 => false

@@ -2,10 +2,11 @@
 
 import std.algo as algo
 from std.collections import any
-from declarations import Literal, read_declarations
+from declarations import GlobalArray, Literal, read_declarations
 from externs import ExternFunction
 from ir import Call, Instruction
-from ir.functions import FunctionText, read_program_text, stored_names
+from ir.arrays import Storage, array_parameters
+from ir.functions import FunctionText, read_program_text
 from ir.reach import CC_REGISTER_TRACERS, INIT_GLOBALS
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, is_inline_call, is_releasing_store
 from text import lines_of
@@ -19,10 +20,9 @@ pub struct IrFunction:
     pub name: String
     pub retkind: String
     pub params: List[String]
+    ## the storage that a parameter has the address of, by its number
+    pub arrays: Map[Int, Storage]
     pub code: List[Instruction]
-    ## the parameters and every name that the code stores to. a call to one of these is
-    ## a call to the closure it holds, whatever function has the same name
-    pub locals: Set[String]
 
 ## a function that only passes its arguments to a runtime call, so that a call to
 ## it can be that runtime call.
@@ -36,10 +36,15 @@ pub struct Forward:
 
 pub struct Program:
     pub runtime: RuntimeInfo
-    ## the functions to compile, by name and in order
+    ## the functions by name, and those to compile in order
     pub functions: Map[String, IrFunction]
     pub order: List[IrFunction]
+    ## the functions that other programs call, and those that this one calls and the library has
+    pub exports: Set[String]
+    pub imports: List[IrFunction] = []
     pub globals: Map[String, Int]
+    ## the bytes of each global that is an array
+    pub arrays: Map[String, GlobalArray]
     ## the C functions that it calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction]
     ## its own functions that C calls, by name
@@ -53,8 +58,9 @@ pub struct Program:
     ## functions that `main` calls first
     pub startup: List[String]
     ## short functions with no loop that call nothing but these and inline
-    ## runtime calls. a loop that calls one still counts as calling nothing.
-    leaves: Set[String] = {}
+    ## runtime calls. a loop that calls one still counts as calling nothing. the most ir
+    ## lines that a call of each runs.
+    leaves: Map[String, Int] = {}
     ## functions that can't change some headers, and the mark that says which
     keepers: Map[String, String] = {}
     pub forwards: Map[String, Forward] = {}
@@ -89,10 +95,10 @@ fn passes_all(lines: List[Instruction], params: List[String], call: Call) -> Boo
     return true
 
 impl Program:
-    ## whether a call to `name` reaches the runtime, and not a function or a
-    ## closure of the program's own.
-    pub fn is_builtin(name: String, variables: Set[String]) -> Bool:
-        return not self.functions.contains_key(name) and not self.globals.contains_key(name) and not variables.contains(name)
+    ## whether a call to `name` reaches the runtime, and not a function of the
+    ## program's own.
+    pub fn is_builtin(name: String) -> Bool:
+        return not self.functions.contains_key(name)
 
     ## the mark for a call to `name`, or "" for one that may change headers.
     pub fn keeps(name: String) -> String:
@@ -109,8 +115,8 @@ impl Program:
     ## whether a call takes a few instructions and frees nothing.
     pub fn is_steady_call(name: String) -> Bool:
         if self.functions.contains_key(name):
-            return self.leaves.contains(name)
-        return is_inline_call(name) and not self.globals.contains_key(name)
+            return self.leaves.contains_key(name)
+        return is_inline_call(name)
 
     ## give the literals with the same text one symbol.
     fn keep_literals(literals: List[Literal]):
@@ -143,7 +149,7 @@ impl Program:
             return none
         match (code[count], code[count + 1]):
             (Instruction.CallFunction(call), Instruction.Return(value)) if value == call.result and passes_all(code, function.params, call) =>
-                if self.runtime.functions.contains_key(call.callee) and self.is_builtin(call.callee, {}):
+                if self.runtime.functions.contains_key(call.callee) and self.is_builtin(call.callee):
                     return Forward(call.callee, call.kind, number, line)
             _ => return none
         return none
@@ -154,7 +160,7 @@ impl Program:
         mut seen: Set[String] := {}
         for instruction in function.code:
             is_short := match instruction:
-                Instruction.CallFunction(call) => self.is_steady_call(call.callee) and not is_releasing_store(call.callee) and not function.locals.contains(call.callee)
+                Instruction.CallFunction(call) => self.is_steady_call(call.callee) and not is_releasing_store(call.callee)
                 Instruction.CallForPair(_, _) => false
                 _ => not is_opaque(instruction) and not joins_text(instruction)
             if not is_short or any(instruction.targets(), fn(target: String) => seen.contains(target)):
@@ -170,8 +176,17 @@ impl Program:
         while before != self.leaves.len():
             before = self.leaves.len()
             for function in short:
-                if not self.leaves.contains(function.name) and self.is_leaf(function):
-                    self.leaves.add(function.name)
+                if not self.leaves.contains_key(function.name) and self.is_leaf(function):
+                    self.leaves[function.name] = self.lines_run(function.code)
+
+    ## the most ir lines that a run of lines without a jump back runs, with those of the
+    ## leaves that it calls.
+    pub fn lines_run(code: List[Instruction]) -> Int:
+        mut total := code.len()
+        for instruction in code:
+            if let call = instruction.named_call():
+                total += self.leaves.get(call.callee).unwrap_or(0)
+        return total
 
     ## the program's own functions that this one calls, or none when it does
     ## something else that `mark` is not true of.
@@ -179,9 +194,9 @@ impl Program:
         mut own: List[String] := []
         for instruction in function.code:
             if let call = instruction.named_call():
-                if self.functions.contains_key(call.callee) and not function.locals.contains(call.callee):
+                if self.functions.contains_key(call.callee):
                     own.push(call.callee)
-                elif not self.is_kept_by(call.callee, mark) or function.locals.contains(call.callee):
+                elif not self.is_kept_by(call.callee, mark):
                     return none
             else:
                 if is_opaque(instruction) or mark != KEEPS_LISTS and joins_text(instruction):
@@ -190,7 +205,7 @@ impl Program:
 
     ## whether `mark` is true of a runtime function.
     fn is_kept_by(name: String, mark: String) -> Bool:
-        if self.globals.contains_key(name) or not self.keeps_lists(name):
+        if not self.keeps_lists(name):
             return false
         return mark == KEEPS_LISTS or name != "pith_cstring_release"
 
@@ -223,8 +238,7 @@ fn startup_functions(functions: Map[String, IrFunction]) -> List[String]:
     return startup
 
 fn read_function(text: FunctionText) -> IrFunction:
-    code := text.code()
-    return IrFunction(name: text.name, retkind: text.retkind, params: text.params, code: code, locals: stored_names(text.params, code))
+    return IrFunction(name: text.name, retkind: text.retkind, params: text.params, arrays: array_parameters(text), code: text.code())
 
 ## read a program from the text of its finished ir.
 pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
@@ -242,7 +256,9 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         runtime: runtime,
         functions: functions,
         order: order,
+        exports: declared.exports,
         globals: declared.globals,
+        arrays: declared.arrays,
         structs: declared.structs,
         literal_globals: declared.literal_globals,
         externs: declared.externs,
@@ -250,6 +266,14 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         startup: startup_functions(functions),
         sources: declared.sources_of(read.functions.map(fn(function: FunctionText) => function.name))
     )
+    for imported in declared.imports:
+        (name, count, kind) := imported
+        mut params: List[String] := []
+        for at in 0..count:
+            params.push("a{at}")
+        function := IrFunction(name: name, retkind: kind, params: params, arrays: {}, code: [])
+        functions[name] = function
+        program.imports.push(function)
     program.keep_literals(declared.literals)
     for function, number in order:
         if let forward = program.forward_of(function, number):

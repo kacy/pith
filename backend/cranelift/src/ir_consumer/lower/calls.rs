@@ -202,9 +202,15 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                 self.func_name, line
             )));
         }
+        // the callee's name in a `call` or an `rcall`. only the program's own functions
+        // take arrays
+        let is_own = self.mctx.declared_funcs.contains_key(parts[arg_start - 3]);
         let mut args = Vec::with_capacity(nargs);
-        for j in 0..nargs {
-            args.push(get_reg(&self.regs, parts[arg_start + j])?);
+        for token in &parts[arg_start..end] {
+            args.push(match self.array_address(token) {
+                Some(address) if is_own => address,
+                _ => get_reg(&self.regs, token)?,
+            });
         }
         Ok(args)
     }
@@ -280,8 +286,6 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             && self.mctx.fast_paths
             && args.len() == 2
             && !self.mctx.declared_funcs.contains_key(fname)
-            && !self.named_vars.contains_key(fname)
-            && !self.mctx.global_data.contains_key(fname)
         {
             if let Some(sentinel) = self.mctx.invalid_sentinel {
                 let (flag_v, payload_v) = inline_list_get_opt(
@@ -451,20 +455,10 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             ))
         })?;
 
-        // Legacy struct constructor: `call REG StructName KIND N args...`
-        if self.mctx.struct_names.contains(fname) {
-            let args = self.collect_call_args("call", line, parts, arg_start, nargs)?;
-            self.lower_struct_alloc_values(reg, &args);
-            return Ok(());
-        }
-
-        let name_is_shadowed = self.mctx.declared_funcs.contains_key(fname)
-            || self.named_vars.contains_key(fname)
-            || self.mctx.global_data.contains_key(fname);
-
+        let is_own = self.mctx.declared_funcs.contains_key(fname);
         let args = self.collect_call_args("call", line, parts, arg_start, nargs)?;
 
-        if !name_is_shadowed
+        if !is_own
             && args.len() == 1
             && is_noop_count_call(fname, args[0], &self.literal_values, self.builder.func)
         {
@@ -475,7 +469,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
 
         // `s == "literal"`: settle the common mismatch on the first bytes.
         if self.mctx.fast_paths
-            && !name_is_shadowed
+            && !is_own
             && fname == "pith_cstring_eq"
             && args.len() == 2
         {
@@ -506,7 +500,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         // Fused checked list store + immediately following `brif`.
         // Only fuse when neither target is a back-edge (preserving preemption
         // safepoints) and `reg` is not read after the `brif`.
-        if self.mctx.fast_paths && !name_is_shadowed && args.len() == 3 {
+        if self.mctx.fast_paths && !is_own && args.len() == 3 {
             let next_tokens = self.tokenized.get(line_idx + 1).map(Vec::as_slice);
             if let Some((stored, missed)) = checked_store_branch(fname, reg, next_tokens) {
                 let has_back_edge = self.defined_labels.contains(stored)
@@ -557,37 +551,15 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             fname,
             retkind,
             &args,
-            name_is_shadowed || !self.mctx.fast_paths,
+            is_own || !self.mctx.fast_paths,
         )? {
             let normalized = normalize_runtime_result(&mut self.builder, value, retkind);
             self.regs.insert(reg, normalized);
             return Ok(());
         }
 
-        if let Some(&var) = self.named_vars.get(fname) {
-            // Legacy local-slot closure call (superseded by explicit `callc`).
-            let closure_handle = self.builder.use_var(var);
-            let known_target = self.known_closure_vars.get(fname).copied();
-            let result = self.emit_closure_call_or_direct(known_target, closure_handle, &args);
-            self.regs.insert(reg, result);
-            Ok(())
-        } else if let Some(&fid) = self.mctx.declared_funcs.get(fname) {
+        if let Some(&fid) = self.mctx.declared_funcs.get(fname) {
             self.lower_direct_call(reg, fname, retkind, fid, false, args)
-        } else if let Some(&global) = self.mctx.global_data.get(fname) {
-            // Legacy global-slot closure call (superseded by explicit `callc`).
-            let closure_handle = self.load_global_value(global);
-            let result = emit_closure_call(
-                self.codegen,
-                &mut self.builder,
-                &mut self.func_ref_cache,
-                self.mctx.runtime_funcs,
-                &mut self.tested_closures,
-                closure_handle,
-                &args,
-                self.mctx.fast_paths,
-            );
-            self.regs.insert(reg, result);
-            Ok(())
         } else if let Some(&fid) = self.mctx.runtime_funcs.get(fname) {
             self.lower_direct_call(reg, fname, retkind, fid, true, args)
         } else if let Some((fid, function)) = self.mctx.c_functions.externs.get(fname) {

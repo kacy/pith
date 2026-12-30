@@ -1,0 +1,57 @@
+# a result local that holds the result of the call as its value.
+#
+# `r: (T!)! := f(x)` puts the box that f returns into a second one. only the
+# box of a call that is bound as it is can live in the frame: here the inner
+# box is what the outer one releases, so it has to be on the heap. each round
+# binds both kinds of box, read and unread, on the ok and the error path.
+import leakprobe as probe
+
+struct Item:
+    pub name: String
+
+fn number(i: Int) -> Int!:
+    if i % 2 == 0:
+        fail "bad-" + i.to_string()
+    return i
+
+fn text(i: Int) -> String!:
+    if i % 2 == 0:
+        fail "bad-" + i.to_string()
+    return probe.fresh_string(i)
+
+fn item(i: Int) -> Item!:
+    return Item(text(i)!)
+
+fn unread(i: Int):
+    _a: (Int!)! := number(i)
+    _b: (String!)! := text(i)
+    _c: (Item!)! := item(i)
+
+fn read(i: Int) -> Int!:
+    a: (Int!)! := number(i)
+    b: (String!)! := text(i)
+    c: (Item!)! := item(i)
+    n := a! catch 1
+    s := b! catch "none"
+    it := c! catch Item("none")
+    return n + s.len() + it.name.len()
+
+fn in_branches(i: Int) -> Int!:
+    a: (Int!)! := if i % 3 == 0: number(i) else: number(i + 1)
+    b: (String!)! := match i % 3:
+        0 => text(i)
+        _ => text(i + 1)
+    n := a! catch 1
+    s := b! catch "none"
+    return n + s.len()
+
+fn main():
+    mut acc := 0
+    for i in 0..probe.rounds():
+        unread(i)
+        acc += read(i) catch 0
+        acc += in_branches(i) catch 0
+    if acc < 0:
+        print("unreachable")
+    kb := probe.peak_kb()
+    print(kb.to_string())

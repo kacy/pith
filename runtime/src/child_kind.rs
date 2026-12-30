@@ -8,7 +8,6 @@
 
 pub const STRING: u8 = 1;
 pub const LIST: u8 = 2;
-pub const MAP: u8 = 3;
 pub const BYTES: u8 = 5;
 pub const STRUCT: u8 = 6;
 pub const CLOSURE: u8 = 7;

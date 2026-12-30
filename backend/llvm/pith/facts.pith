@@ -1,6 +1,7 @@
 # facts.pith - what the lowering finds out about a function ahead of its first line:
 # its variables, and what its loops may assume
 
+import arrays
 from std.collections import all, any
 from forks import find_forks
 from ir import Call, Instruction, number
@@ -29,6 +30,7 @@ fn find_float_variables(code: List[Instruction], variables: Set[String]) -> Set[
                 stored.get_or_insert(name, []).push(value)
             Instruction.Float(register, _) | Instruction.Binary("fadd" | "fsub" | "fmul" | "fdiv", register, _, _) => floats.add(register)
             Instruction.ReadField(field) if field.kind == "float" => floats.add(field.result)
+            Instruction.ArrayLoad(register, element) if element.kind == "f64" => floats.add(register)
             Instruction.CallFunction(call) if call.kind == "float" => floats.add(call.result)
             _ => continue
     mut before := -1
@@ -46,18 +48,19 @@ impl Lowering:
     ## a call to a function that only passes its arguments on is a call to what it
     ## passes them to.
     pub fn follow_forwards():
-        locals := self.function.locals
         for instruction, line in self.code:
             if let Instruction.CallFunction(call) = instruction:
                 if let forward = self.program.forwards.get(call.callee):
-                    if not locals.contains(call.callee) and not locals.contains(forward.name):
-                        self.code[line] = Instruction.CallFunction(Call(call.result, forward.name, forward.kind, call.arguments))
-                        self.forwarded[line] = forward
+                    self.code[line] = Instruction.CallFunction(Call(call.result, forward.name, forward.kind, call.arguments))
+                    self.forwarded[line] = forward
 
     ## give each variable a slot, and note what is known about the values it gets.
     pub fn declare_variables():
         callback := self.program.callbacks.get(self.function.name)
+        self.declare_arrays()
         for name, i in self.function.params:
+            if self.arrays.contains_key(name):
+                continue
             value := if let types = callback: self.to_word(types.params[i], "%a{i}") else: "%a{i}"
             self.reserve("%\"x.{name}\"", "i64", 8)
             self.statement("store i64 {value}, ptr %\"x.{name}\", align 8")
@@ -124,7 +127,7 @@ impl Lowering:
             self.reserve("%\"c.{loop.header}\"", "i1", 1)
             for line in loop.lines.start..=loop.lines.end:
                 # a small loop polls no more than a call may
-                if calls_out(self.code[line], self.program, self.variables) or self.small.contains_key(label_in(self.code[line])):
+                if calls_out(self.code[line], self.program) or self.small.contains_key(label_in(self.code[line])):
                     self.noted.get_or_insert(line, []).push(loop.header)
 
     ## find the variables whose text or bytes a loop reads and never sets. a view of
@@ -153,7 +156,7 @@ impl Lowering:
                 if let kind = read_kind(call.callee):
                     if let name = loop.loaded(call.arguments[0]):
                         is_known := any(found, fn(read: HeaderRead) => read.variable == name and read.kind == kind)
-                        if not is_known and self.variables.contains(name) and self.program.is_builtin(call.callee, self.variables):
+                        if not is_known and self.variables.contains(name) and self.program.is_builtin(call.callee):
                             found.push(HeaderRead(name, kind))
         return found
 
@@ -161,8 +164,7 @@ impl Lowering:
     fn is_steady(instruction: Instruction) -> Bool:
         if let call = instruction.named_call():
             name := call.callee
-            is_kept := self.program.is_builtin(name, self.variables) and self.program.keeps_lists(name)
-            return not self.variables.contains(name) and (is_kept or self.program.keeps(name) != "")
+            return self.program.is_builtin(name) and self.program.keeps_lists(name) or self.program.keeps(name) != ""
         return not is_opaque(instruction)
 
     ## find the lists whose headers are worth reading ahead of each loop: those it

@@ -40,6 +40,11 @@ edges](book/rough-edges.md).
 - **`Optional` (`T?`) and `Result` (`T!`) never silently auto-unwrap**. Calling a method
   on one is E209, and indexing one is E217. Take the value out first with `if let`,
   `match`, `!` or `unwrap_or`.
+- **An array holds numbers, and few things hold an array**. The elements of an
+  `Array[T, N]` are numbers, `Bool` or other arrays, and `N` is a number that you write
+  out. A list, an optional, a tuple, an enum variant, a closure and a type parameter can't
+  have one (E331). Put the array in a struct, or make a list with `to_list()`. [Arrays of a
+  fixed length](arrays.md#where-an-array-cant-go) has the full list.
 - **Set elements and map keys must be ints, strings or bytes**. Any other type is E254,
   including `Float`, `Bool`, structs, enums, tuples and optionals. Make a key out of the
   value, such as a string. A map's values can be any type, optionals too.
@@ -175,7 +180,7 @@ edges](book/rough-edges.md).
   closure, as [Memory and ownership](ownership.md) shows. `pith lint` finds loops
   between the structs in a module (E306). An experimental cycle collector runs with
   `PITH_CYCLE_GC=1`, and `std.concurrent.gc_collect()` starts it by hand.
-- **Channels allocate their buffer eagerly**. A channel takes about 448 bytes plus 16
+- **Channels allocate their buffer eagerly**. A channel takes 192 bytes plus 16
   for each slot, rounded up to a power of two, for as long as it lives.
 
 ## Concurrency

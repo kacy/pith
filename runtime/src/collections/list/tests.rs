@@ -824,7 +824,7 @@ fn cyclic_shared_list_writes_and_extend_maintain_counts() {
 #[test]
 fn a_copy_and_a_slice_keep_the_kind_of_the_elements() {
     // every code that `element_tag_from_code` knows
-    for code in [0, 1, 2, 3, 4, 5, 6, 8, 9] {
+    for code in [0, 1, 2, 4, 5, 6, 8, 9] {
         // SAFETY: the lists are empty, and each is released once.
         unsafe {
             let list = pith_list_new(8, code);

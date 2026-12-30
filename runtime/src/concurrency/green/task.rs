@@ -2,6 +2,7 @@
 //! `SyncBlock` each task lives in, and where ids come from.
 
 use super::*;
+use crate::concurrency::parking::SleeperWords;
 
 /// a task's index into the sync arena.
 ///
@@ -96,8 +97,7 @@ pub(crate) fn owner_bits(worker: usize) -> u64 {
 ///   whole resume: it takes the coroutine out, and (on a yield) writes it back
 ///   before the `Running -> Parked/Ready` CAS republishes the task.
 /// - a waker that wins the `Parked -> Ready` CAS owns the cells until its
-///   enqueue makes the task claimable again. `wake_with` uses that window to
-///   deposit a handoff value.
+///   enqueue makes the task claimable again.
 ///
 /// every hand-over goes through a CAS on `word` (release on publish, acquire
 /// on claim), so the cell writes of the previous holder are visible to the
@@ -146,10 +146,8 @@ pub(super) struct SyncBlock {
     /// the closure the task runs. set at spawn and released by `finish_task`
     /// once the body returns, which is when the captured arguments die.
     pub(super) closure: UnsafeCell<i64>,
-    /// a value handed to this task by its waker (see `wake_with`): written by
-    /// the waker right after it claims the task (the Parked -> Ready CAS),
-    /// taken by the task itself once it resumes.
-    pub(super) handoff: UnsafeCell<Option<i64>>,
+    /// what the task leaves for whoever ends its wait for a channel.
+    pub(super) sleeper: SleeperWords,
     /// lock-free completion state word (generation + live/done/detached/waiters).
     /// uncontended arm, finish, await, is_done, and detach never lock `join`.
     pub(super) join_state: AtomicU64,
@@ -195,7 +193,7 @@ impl SyncBlock {
             yielder: UnsafeCell::new(ptr::null()),
             tls: UnsafeCell::new(TlsMap::new()),
             closure: UnsafeCell::new(0),
-            handoff: UnsafeCell::new(None),
+            sleeper: SleeperWords::default(),
             join_state: AtomicU64::new(0),
             join_result: AtomicI64::new(0),
             join: Mutex::new(JoinWaiters::default()),
@@ -219,7 +217,6 @@ impl SyncBlock {
             *self.coro.get() = Some(coro);
             *self.yielder.get() = ptr::null();
             *self.closure.get() = closure;
-            *self.handoff.get() = None;
             (*self.tls.get()).isolation = 0;
             debug_assert!((*self.tls.get()).is_empty(), "a retired task left threadlocals");
         }
@@ -482,6 +479,10 @@ pub(crate) fn io_outcome_slot(id: TaskId) -> Option<&'static AtomicU64> {
     sync_block(id).map(|block| &block.io_outcome)
 }
 
+/// the same for the words of a wait that `parking` hands out.
+pub(crate) fn sleeper_words(id: TaskId) -> Option<&'static SleeperWords> {
+    sync_block(id).map(|block| &block.sleeper)
+}
 
 /// where task ids come from. an id names one block of the sync arena for as
 /// long as a task holds it; retiring the task returns the id to a pool for the

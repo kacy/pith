@@ -57,6 +57,7 @@ fi
 # exact: `7collect` cannot match `collect_from`.
 allowed='pith_runtime::runtime_core::pool::pool_slot_slow
 pith_runtime::concurrency::green::running_task
+pith_runtime::concurrency::parking::thread_words
 pith_runtime::runtime_core::tls::tls_globals_get
 pith_runtime::runtime_core::tls::tls_globals_set
 pith_runtime::runtime_core::tls::take_thread_tls

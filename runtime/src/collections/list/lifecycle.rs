@@ -79,7 +79,6 @@ pub(crate) unsafe fn list_mark_shared(handle: i64) -> bool {
 pub(crate) fn cycle_child_code(tag: ListTypeTag) -> Option<u8> {
     match tag {
         ListTypeTag::List => Some(child_kind::LIST),
-        ListTypeTag::Map => Some(child_kind::MAP),
         ListTypeTag::Struct => Some(child_kind::STRUCT),
         ListTypeTag::Closure => Some(child_kind::CLOSURE),
         ListTypeTag::Channel => Some(child_kind::CHANNEL),

@@ -44,6 +44,10 @@ To get your own, build a new struct from the fields, or call `.copy()` on a list
 map or set. `.copy()` copies the container and not what's in it, so a copied list
 of structs still holds the same structs.
 
+Numbers and [arrays](arrays.md) are copied. After `mut b := a`, where `a` is an
+`Array[Int, 3]`, a store to `b[0]` leaves `a` as it was. An array in a struct belongs to
+that struct, so two names for the struct see the same array.
+
 ## When a value is freed
 
 A name lets go of its value at the end of the block it was made in, whether the

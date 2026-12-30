@@ -7,11 +7,11 @@ use super::tracers::{
     traced_children_take, USER_DROPS,
 };
 use super::{
-    CYCLE_KIND_CHANNEL, CYCLE_KIND_CLOSURE, CYCLE_KIND_LIST, CYCLE_KIND_MAP, CYCLE_KIND_STRUCT,
+    CYCLE_KIND_CHANNEL, CYCLE_KIND_CLOSURE, CYCLE_KIND_LIST, CYCLE_KIND_STRUCT,
 };
 use crate::child_kind::{
     CHANNEL as CHILD_KIND_CHANNEL, CLOSURE as CHILD_KIND_CLOSURE, LIST as CHILD_KIND_LIST,
-    MAP as CHILD_KIND_MAP, STRUCT as CHILD_KIND_STRUCT,
+    STRUCT as CHILD_KIND_STRUCT,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -83,10 +83,6 @@ unsafe fn real_strong_count(ptr: usize, kind: u8) -> Option<i64> {
             // SAFETY: Caller holds STW and `ptr` came from a root or traced list edge.
             unsafe { crate::collections::list::cycle_list_strong_count(ptr as i64) }.map(i64::from)
         }
-        CHILD_KIND_MAP => {
-            // SAFETY: Caller holds STW and `ptr` came from a root or traced map edge.
-            unsafe { crate::collections::map::cycle_map_strong_count(ptr as i64) }.map(i64::from)
-        }
         CHILD_KIND_CHANNEL => {
             // SAFETY: Caller holds STW and `ptr` came from a root or traced channel edge.
             unsafe { crate::concurrency::channel::cycle_channel_strong_count(ptr as i64) }
@@ -100,7 +96,6 @@ fn is_cycle_child_kind(kind: u8) -> bool {
     matches!(
         kind,
         CHILD_KIND_LIST
-            | CHILD_KIND_MAP
             | CHILD_KIND_STRUCT
             | CHILD_KIND_CLOSURE
             | CHILD_KIND_CHANNEL
@@ -144,10 +139,6 @@ pub(super) unsafe fn children_of(ptr: usize, kind: u8) -> Vec<(usize, u8)> {
         CHILD_KIND_LIST => {
             // SAFETY: Caller holds STW and `ptr` validated as a live list.
             unsafe { crate::collections::list::cycle_list_children(ptr as i64, &mut push) };
-        }
-        CHILD_KIND_MAP => {
-            // SAFETY: Caller holds STW and `ptr` validated as a live map.
-            unsafe { crate::collections::map::cycle_map_children(ptr as i64, &mut push) };
         }
         CHILD_KIND_CHANNEL => {
             // SAFETY: Caller holds STW and `ptr` validated as a live channel.
@@ -397,12 +388,6 @@ pub(super) unsafe fn guard_white(ptr: usize, kind: u8) {
                 crate::collections::list::cycle_list_guard_strong(ptr as i64, WHITE_GUARD as u32);
             }
         }
-        CHILD_KIND_MAP => {
-            // SAFETY: `ptr` is a validated white map under STW.
-            unsafe {
-                crate::collections::map::cycle_map_guard_strong(ptr as i64, WHITE_GUARD as u32);
-            }
-        }
         CHILD_KIND_CHANNEL => {
             // SAFETY: `ptr` is a validated white channel under STW.
             unsafe {
@@ -434,10 +419,6 @@ unsafe fn destroy_white(ptr: usize, kind: u8) {
             // SAFETY: All whites are guarded under STW; safe to release list elements.
             unsafe { crate::collections::list::cycle_list_release_elements(ptr as i64) }
         }
-        CHILD_KIND_MAP => {
-            // SAFETY: All whites are guarded under STW; safe to release map values.
-            unsafe { crate::collections::map::cycle_map_release_values(ptr as i64) }
-        }
         CHILD_KIND_CHANNEL => {
             // SAFETY: All whites are guarded under STW; safe to release channel payloads.
             unsafe { crate::concurrency::channel::cycle_channel_release_elements(ptr as i64) }
@@ -461,10 +442,6 @@ unsafe fn free_white_shell(ptr: usize, kind: u8) {
         CHILD_KIND_LIST => {
             // SAFETY: All white destruction bodies completed under STW; safe to free dead list.
             unsafe { crate::collections::list::cycle_list_free_dead(ptr as i64) }
-        }
-        CHILD_KIND_MAP => {
-            // SAFETY: All white destruction bodies completed under STW; safe to free dead map.
-            unsafe { crate::collections::map::cycle_map_free_dead(ptr as i64) }
         }
         CHILD_KIND_CHANNEL => {
             // SAFETY: All white destruction bodies completed under STW; safe to free dead channel.
@@ -527,18 +504,6 @@ pub(super) unsafe fn validate_suspect(ptr: usize, kind: u8) -> Option<(u8, bool)
                 None
             }
         }
-        CYCLE_KIND_MAP => {
-            // SAFETY: Caller holds STW and `ptr` came from a buffered map entry.
-            if unsafe { crate::collections::map::cycle_map_strong_count(ptr as i64) }
-                .is_some_and(|c| c > 0)
-            {
-                // SAFETY: Map validated live above.
-                unsafe { crate::collections::map::cycle_clear_map_buffered(ptr as i64) };
-                Some((CHILD_KIND_MAP, false))
-            } else {
-                None
-            }
-        }
         CYCLE_KIND_CHANNEL => {
             // SAFETY: Caller holds STW and `ptr` came from a buffered channel entry.
             if unsafe { crate::concurrency::channel::cycle_channel_strong_count(ptr as i64) }
@@ -564,10 +529,6 @@ unsafe fn drop_parked_shell(ptr: usize, kind: u8) {
         CYCLE_KIND_LIST => {
             // SAFETY: `ptr` is a fully destructed list shell parked in the graveyard.
             unsafe { crate::collections::list::cycle_drop_list_shell(ptr) }
-        }
-        CYCLE_KIND_MAP => {
-            // SAFETY: `ptr` is a fully destructed map shell parked in the graveyard.
-            unsafe { crate::collections::map::cycle_drop_map_shell(ptr) }
         }
         CYCLE_KIND_CHANNEL => {
             // SAFETY: `ptr` is a fully destructed channel shell parked in the graveyard.

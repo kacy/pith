@@ -1,7 +1,8 @@
 # c_layout.pith - where C keeps the fields of a struct, and how one travels by value
 #
 # a C type is written as its machine type, or as the types of a struct's fields in
-# parentheses: "(f32,(i8,i64))". every system has its own rules for the registers that the
+# parentheses: "(f32,(i8,i64))". an array in a struct is the type of its numbers and how many
+# there are: "(i8,[16*f32])". every system has its own rules for the registers that the
 # fields of a struct go in. they are all here: a backend only gets calls whose arguments
 # are integers and floats.
 #
@@ -32,6 +33,19 @@ pub struct CField:
 pub fn is_c_struct(kind: String) -> Bool:
     return kind.starts_with("(")
 
+## a number, or the numbers of an array in a struct.
+pub struct CRow:
+    pub count: Int
+    ## the machine type of each
+    pub kind: String
+
+## the numbers in a C type that isn't a struct.
+pub fn row_of(kind: String) -> CRow:
+    if not kind.starts_with("["):
+        return CRow(1, kind)
+    parts := kind.substring(1, kind.len() - 1).split("*")
+    return CRow(parse_int(parts[0]) catch 0, parts[1])
+
 fn round_up(size: Int, unit: Int) -> Int:
     return (size + unit - 1) / unit * unit
 
@@ -52,7 +66,7 @@ fn member_kinds(kind: String) -> List[String]:
 
 fn align_of(kind: String) -> Int:
     if not is_c_struct(kind):
-        return SIZES[kind]
+        return SIZES[row_of(kind).kind]
     mut largest := 1
     for member in member_kinds(kind):
         largest = max(largest, align_of(member))
@@ -71,16 +85,20 @@ pub fn fields_of(kind: String) -> List[CField]:
 ## how many bytes a C type takes.
 pub fn size_of(kind: String) -> Int:
     if not is_c_struct(kind):
-        return SIZES[kind]
+        row := row_of(kind)
+        return row.count * SIZES[row.kind]
     fields := fields_of(kind)
     last := fields[fields.len() - 1]
     return round_up(last.offset + size_of(last.kind), align_of(kind))
 
-# the fields of a struct and of the structs in it
+# the numbers in a struct, with those of the structs and arrays in it
 fn scalars_of(kind: String) -> List[CField]:
-    if not is_c_struct(kind):
-        return [CField(kind, 0)]
     mut scalars: List[CField] := []
+    if not is_c_struct(kind):
+        row := row_of(kind)
+        for i in 0..row.count:
+            scalars.push(CField(row.kind, i * SIZES[row.kind]))
+        return scalars
     for field in fields_of(kind):
         for scalar in scalars_of(field.kind):
             scalars.push(CField(scalar.kind, field.offset + scalar.offset))
@@ -245,6 +263,14 @@ test "fields are where C has them":
     assert_eq("{offsets(nested)}", "[0, 2, 8]")
     assert_eq(size_of(nested), 12)
     assert_eq(scalars_of(nested).map(fn(field: CField) => "{field.kind}@{field.offset}").join(" "), "i8@0 i8@2 i16@4 i8@6 f32@8")
+
+test "the elements of an array lie one after another":
+    mixed := "(i8,[6*u8],[3*f32],[6*i16],i64)"
+    assert_eq("{offsets(mixed)}", "[0, 1, 8, 20, 32]")
+    assert_eq((size_of(mixed), size_of("([3*i16],i8)")), (40, 8))
+    # registers take an array's elements as they take fields
+    for pair in [("(i32,i32,i32)", "([3*i32])"), ("(f32,f32,f32)", "(f32,[2*f32])"), ("(f64,f64,f64,f64,f64)", "([5*f64])")]:
+        assert_eq(signatures([pair.0], pair.0), signatures([pair.1], pair.1))
 
 fn signatures(arguments: List[String], returns: String) -> String:
     return [CallRules.X86, CallRules.Arm, CallRules.Apple].map(fn(rules: CallRules) => plan_call(arguments, returns, rules).signature()).join("; ")

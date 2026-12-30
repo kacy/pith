@@ -6,11 +6,11 @@
 # of re-walking every module AST four times.
 
 from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
-from checker import c_generic_node_tids, c_user_method
+from checker import c_generic_node_tids, c_text_method, c_user_method
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
-from pith_builtins import ASSERTIONS, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_set, pith_builtins
+from pith_builtins import ASSERTIONS, CHANNEL, TABLE_TRACE, TESTING, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_map, builtins_of_set, pith_builtins
 from types import TID_STRING, get_type_info, get_type_name, is_error_type, is_integer_type
 
 # the kinds of type with no pith methods of their own
@@ -364,11 +364,9 @@ fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Map[Int, B
         push_show_for_type(element, by_name, fns, seen, out)
     if info.kind != "struct":
         return
-    mut key := method_tid_key(tid, "show")
-    if not has_method_declaration(key):
-        key = strip_generic_params(get_type_name(tid)) + ".show"
-    if has_method_declaration(key):
-        out.push(get_method_declaration_index(key))
+    show_idx := c_text_method(tid)
+    if show_idx >= 0:
+        out.push(show_idx)
         return
     if by_name and get_type_name(tid).contains("[") and fns.methods_by_name.contains_key("show"):
         # a generic instance whose show() the name does not find
@@ -427,9 +425,9 @@ fn collect_function_values_walk(idx: Int, module: Int, fns: ProgramFns, out: Map
                 sites.push(t)
     for child, i in node.children:
         ck := get_node(child).kind
-        if i == 0 and node.kind == "call" and (ck == "ident" or ck == "field_access"):
-            # the callee of a direct call is not taken as a value, but the
-            # receiver of `x.f(...)` may hold one
+        if i == 0 and (node.kind == "call" or node.kind == "index") and (ck == "ident" or ck == "field_access"):
+            # the callee of a direct call is not taken as a value, nor is the one that
+            # `f[Int](...)` gives type arguments, but the receiver of `x.f(...)` may hold one
             for inner in get_node(child).children:
                 collect_function_values_walk(inner, module, fns, out, skip_pruned)
             continue
@@ -465,6 +463,10 @@ fn push_free_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
 fn push_builtin(name: String, fns: ProgramFns, out: List[Int]):
     if fns.builtins.contains_key(name):
         push_free_fn(fns.builtins[name], name, fns, out)
+
+fn push_builtins(names: List[String], fns: ProgramFns, out: List[Int]):
+    for name in names:
+        push_builtin(name, fns, out)
 
 # push what a plain name in `module` can stand for: the module's own function,
 # and the one from its imports, or else a builtin.
@@ -815,6 +817,9 @@ fn mark_type_reached(
     if tname == "" or reached_types.contains_key(tname):
         return
     reached_types.insert(tname, true)
+    # a map or a set is one, and the walk that shows its values to the runtime calls this
+    if tname == "Table":
+        push_builtin(TABLE_TRACE, fns, out)
     if iface_impls_by_type.contains_key(tname):
         out.extend(iface_impls_by_type[tname])
     if type_decls_by_name.contains_key(tname):
@@ -838,8 +843,11 @@ fn mark_tid_reached(
     visited_tids.insert(tid, true)
     info := get_type_info(tid)
     if info.kind == "set":
-        for name in builtins_of_set(is_integer_type(info.inner)):
-            push_builtin(name, fns, out)
+        push_builtins(builtins_of_set(is_integer_type(info.inner)), fns, out)
+    if info.kind == "map":
+        push_builtins(builtins_of_map(is_integer_type(info.key_type)), fns, out)
+    if info.kind == "channel":
+        push_builtins(builtins_of(CHANNEL), fns, out)
     if info.kind == "optional" or info.kind == "list" or info.kind == "set" or info.kind == "channel" or info.kind == "task":
         mark_tid_reached(info.inner, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
         return
@@ -922,10 +930,12 @@ fn collect_reachable_edges(
         resolve_call(idx, module, fns, out)
     resolve_function_name(idx, module, fns, out)
     if node.kind == "ident" and (node.value == "assert" or node.value == "assert_eq" or node.value == "assert_ne"):
-        for name in builtins_of(ASSERTIONS):
-            push_builtin(name, fns, out)
+        push_builtins(builtins_of(ASSERTIONS), fns, out)
     if node.kind == "interp_spec":
         push_builtin("format_pad", fns, out)
+    # one with only a time limit has no channel
+    if node.kind == "select_expr":
+        push_builtins(builtins_of(CHANNEL), fns, out)
     for call in implicit_calls(idx, fns):
         resolve_call(call, module, fns, out)
     for child in node.children:
@@ -1041,8 +1051,7 @@ fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, see
                     worklist.push(f_idx)
         if emit_tests:
             # the generated main calls these
-            for name in builtins_of(TESTING):
-                push_builtin(name, fns, worklist)
+            push_builtins(builtins_of(TESTING), fns, worklist)
             for f_idx in worklist:
                 reachable.insert(f_idx, true)
 

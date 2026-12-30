@@ -1,0 +1,40 @@
+# a task gets a copy of the arrays in its arguments
+
+struct Row:
+    cells: Array[Int, 3]
+
+impl Row:
+    fn sum_with(others: Array[Int, 3]) -> Int:
+        return total(self.cells) + total(others)
+
+fn total(numbers: Array[Int, 3]) -> Int:
+    return numbers[0] + numbers[1] + numbers[2]
+
+fn count_big(big: Array[Array[UInt8, 100], 300], mut small: Array[Float, 2], name: String) -> String:
+    small[0] = 9.5
+    return "{name} {big[299][99]} {big[0][0]} {small}"
+
+fn main():
+    mut a: Array[Int, 3] := [1, 2, 3]
+    first := spawn total(a)
+    a[0] = 100
+    second := spawn total(a)
+    print("{await first} {await second}")
+    row := Row([5, 5, 5])
+    third := spawn row.sum_with(a)
+    a = [0, 0, 0]
+    print("{await third}")
+    mut grid: Array[Array[Int, 3], 3] := [[1, 1, 1], [2, 2, 2], [3, 3, 3]]
+    mut tasks: List[Task[Int]] := []
+    for line in grid:
+        tasks.push(spawn total(line))
+    grid[0] = grid[2]
+    for task in tasks:
+        print("{await task}")
+    mut big := Array[Array[UInt8, 100], 300](Array[UInt8, 100](7))
+    small: Array[Float, 2] := [1.5, 2.5]
+    fourth := spawn count_big(big, small, "big")
+    big[299][99] = 1
+    print("{await fourth} {small}")
+    fifth := spawn total([a[0] + 1, a[1], 4])
+    print("{await fifth}")

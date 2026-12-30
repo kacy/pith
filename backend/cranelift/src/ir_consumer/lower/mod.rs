@@ -4,12 +4,14 @@
 //! `create_label_blocks`, `scan_known_closures`, and `var_ranges`, and then
 //! lowered linearly into Cranelift SSA blocks.
 
+pub(super) mod arrays;
 mod calls;
 mod memory;
 
 #[cfg(test)]
 pub(super) use calls::join_int_bits;
 
+use self::arrays::ArrayPlace;
 use super::arith::{
     emit_bits_op, emit_checked_int_arith, emit_checked_int_div_or_mod, emit_product, iconst_of,
 };
@@ -25,6 +27,7 @@ use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
 use pith_backend_shared::ir::{parse_i64_operand, parse_reg, result_abi_payload_type};
+use pith_backend_shared::ir_symbols::LIBRARY_START;
 use pith_backend_shared::runtime_table::AbiType;
 use std::collections::{HashMap, HashSet};
 
@@ -81,10 +84,13 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     /// Closures whose handle test has passed since the last IR label, keyed by
     /// immutable Cranelift SSA `Value`.
     pub(super) tested_closures: HashMap<Value, Value>,
-    /// Single-def registers and single-source locals whose closure target
-    /// function name is statically known (`closure_stack` / `closure_ref`).
+    /// Single-def registers whose closure target function name is statically
+    /// known (`closure_stack` / `closure_ref`).
     pub(super) known_closure_regs: HashMap<usize, &'ir str>,
-    pub(super) known_closure_vars: HashMap<&'ir str, &'ir str>,
+    /// The arrays in the frame and in the parameters, by name.
+    pub(super) arrays: HashMap<String, ArrayPlace>,
+    /// The registers with the address of an array, none of which is in `regs`.
+    pub(super) array_addresses: HashMap<usize, Value>,
     /// Provable signed integer `[lo, hi]` bounds for Cranelift SSA values.
     pub(super) value_ranges: HashMap<Value, IntRange>,
     pub(super) terminated: bool,
@@ -141,6 +147,7 @@ pub(super) fn compile_ir_function(
         func_name,
         func_retkind,
         param_names,
+        &[],
         body_lines,
         0,
         0,
@@ -154,6 +161,7 @@ pub(super) fn compile_ir_function_with_loc(
     func_name: &str,
     func_retkind: &str,
     param_names: &[String],
+    array_params: &[usize],
     body_lines: &[&str],
     func_file_id: u32,
     func_def_line: u32,
@@ -189,8 +197,8 @@ pub(super) fn compile_ir_function_with_loc(
     let mut named_vars: HashMap<String, Variable> = HashMap::new();
     let mut data_gv_cache: HashMap<DataId, GlobalValue> = HashMap::new();
 
-    if func_name == "main" {
-        emit_main_prologue(codegen, &mut builder, &mut data_gv_cache, mctx, &tokenized);
+    if func_name == "main" || func_name == LIBRARY_START {
+        emit_main_prologue(func_name, codegen, &mut builder, &mut data_gv_cache, mctx, &tokenized);
     }
 
     let initial_loc = pith_runtime::backtrace::pack_loc(func_file_id, func_def_line);
@@ -198,8 +206,11 @@ pub(super) fn compile_ir_function_with_loc(
         builder.set_srcloc(cranelift::codegen::ir::SourceLoc::new(initial_loc));
     }
 
+    let mut arrays = HashMap::new();
     for (i, name) in param_names.iter().enumerate() {
-        if i < block_params.len() {
+        if array_params.contains(&i) {
+            arrays.insert(name.clone(), ArrayPlace::Parameter(block_params[i]));
+        } else if i < block_params.len() {
             let word = match callback {
                 Some(callback) => word_of(&mut builder, block_params[i], callback.params[i]),
                 None => block_params[i],
@@ -228,10 +239,10 @@ pub(super) fn compile_ir_function_with_loc(
     }
 
     let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized, func_name)?;
-    let (known_closure_regs, known_closure_vars) = if mctx.fast_paths {
+    let known_closure_regs = if mctx.fast_paths {
         scan_known_closures(&tokenized, param_names, mctx.global_data)
     } else {
-        (HashMap::new(), HashMap::new())
+        HashMap::new()
     };
 
     let local_ranges = var_ranges(
@@ -264,7 +275,8 @@ pub(super) fn compile_ir_function_with_loc(
         loop_exits,
         tested_closures: HashMap::new(),
         known_closure_regs,
-        known_closure_vars,
+        arrays,
+        array_addresses: HashMap::new(),
         value_ranges: HashMap::new(),
         terminated: false,
     };
@@ -352,15 +364,13 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 "urem" if parts.len() >= 4 => operands_range.0.urem(operands_range.1),
                 "call" if parts.len() >= 4 => {
                     let fname = parts[2];
-                    let shadowed = self.mctx.declared_funcs.contains_key(fname)
-                        || self.named_vars.contains_key(fname)
-                        || self.mctx.global_data.contains_key(fname);
-                    if !shadowed {
-                        IntRange::call_result(fname).unwrap_or(IntRange::ANY)
-                    } else {
+                    if self.mctx.declared_funcs.contains_key(fname) {
                         IntRange::ANY
+                    } else {
+                        IntRange::call_result(fname).unwrap_or(IntRange::ANY)
                     }
                 }
+                "array_load" if parts.len() >= 3 => IntRange::of_element(parts[2]),
                 _ => IntRange::ANY,
             };
 
@@ -582,6 +592,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             "closure_stack" if parts.len() >= 3 => self.lower_closure_stack(line, parts)?,
             "tuple_stack" if parts.len() >= 3 => self.lower_tuple_stack(line, parts)?,
             "sstore" if parts.len() >= 4 => self.lower_sstore(line, parts)?,
+            op if op.starts_with("array") => self.lower_array(line, parts)?,
 
             "ret" if parts.len() >= 2 => {
                 if self.builder.func.signature.returns.len() != 1 {

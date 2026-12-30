@@ -46,7 +46,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_index_of_any_from",
     "pith_cstring_index_of_multi_from",
     "pith_cstring_retain",
-    "pith_map_retain_handle",
     "pith_struct_retain",
     "pith_closure_retain",
     "pith_sync_retain",
@@ -65,17 +64,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_list_get_opt_pair",
     "pith_list_first_opt_pair",
     "pith_list_last_opt_pair",
-    "pith_map_get_cstr_opt_pair",
-    "pith_map_get_cstr_substr_opt_pair",
-    "pith_map_get_cstr_buf_opt_pair",
-    "pith_map_get_ikey_opt_pair",
-    "pith_map_get_bkey_opt_pair",
-    "pith_map_get_bkey_slice_opt_pair",
-    "pith_map_contains_cstr_substr",
-    "pith_map_contains_cstr_buf",
-    "pith_map_contains_bkey_slice",
-    "contains_key",
-    "map_contains_key",
 ];
 
 /// Non-mutating runtime constructors that return a freshly allocated, live
@@ -85,7 +73,6 @@ pub const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
     "pith_list_new_default",
     "pith_list_new_cstr",
     "pith_list_new_nested_list",
-    "pith_list_new_nested_map",
     "pith_list_new_struct",
     "pith_list_new_bytes",
     "pith_list_new_closure",
@@ -148,7 +135,6 @@ pub const LOOP_RELEASE_CSTRING_CALLS: &[&str] = &["pith_cstring_release"];
 
 /// Other runtime release calls that are guaranteed no-ops when passed `0`.
 pub const LOOP_RELEASE_OTHER_CALLS: &[&str] = &[
-    "pith_map_release_handle",
     "pith_struct_release",
     "pith_closure_release",
     "pith_sync_release",

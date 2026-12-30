@@ -8,15 +8,16 @@
 # `__cc_register_tracers_mN` startup registration table.
 
 from checker import c_get_expr_type, c_result_widening_target, has_generic_declaration, struct_instance_base_name
-from types import get_type_info, get_type_name, lookup_type_id
+from types import array_field_word, get_type_info, get_type_name, is_array_type, lookup_type_id, program_has_arrays, stored_bytes
+from pith_builtins import TABLE_TRACE
 from ir_count_marks import ir_emit_drop_mark
 from ir_builder import ir_emit, ir_label, ir_reg
 from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_kinded_release_used, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, startup_init_calls, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
-from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_sanitize_symbol, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_needs_dtor, ir_type_from_tid
+from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_is_map, ir_struct_needs_dtor, ir_type_from_tid
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_kinded_code_count, ir_kinded_code_kind, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
 from ir_match_emit import ir_payload_kind_is_unresolved, ir_resolved_variant_kinds_for_tid
 from ir_type_infer import ir_ctor_field_count, ir_ctor_field_name_at, ir_ctor_field_type_name, ir_infer_type, ir_struct_field_is_weak, ir_tuple_dtor_code_kind, ir_tuple_dtor_name, ir_tuple_dtor_signature, ir_tuple_sig_has_rc, ir_tuple_tracer_name
-from ir_storage_emit import ir_element_tag_code, ir_emit_func_header, ir_emit_zero_ret_endfunc
+from ir_storage_emit import ir_copy_array, ir_element_tag_code, ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_struct_array
 from ir_analysis import ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_tuple_cascade_helper_name, ir_tuple_stack_cascade_helper_name
 from ir_rc_lifecycle import ir_attach_result_box_dtor_for_tid, ir_emit_clear_result_box_dtor
 
@@ -24,7 +25,7 @@ from ir_rc_lifecycle import ir_attach_result_box_dtor_for_tid, ir_emit_clear_res
 # references. a string or bytes value is a leaf (it never points back),
 # and a weak field holds no strong count, so none of those are visited.
 fn ir_trace_kind_enabled(kind: String) -> Bool:
-    return ir_kind_is_struct_header(kind) or kind == "list" or kind == "map" or kind == "closure" or kind == "channel"
+    return ir_kind_is_struct_header(kind) or kind == "list" or kind == "closure" or kind == "channel"
 
 # --- marking values another task can reach -------------------------------
 #
@@ -138,8 +139,13 @@ pub fn ir_emit_share_into(obj_r: Int, value_r: Int, kind: String):
     ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")
     ir_emit_call3(ir_reg(), "pith_share_into", "void", obj_r, value_r, tag_r)
 
+## the same for a store into a map. for one into a list, the runtime does it.
+pub fn ir_emit_share_into_map(store: String, map_r: Int, value_r: Int, kind: String):
+    if store.starts_with("map_"):
+        ir_emit_share_into(map_r, value_r, kind)
+
 fn ir_kind_reaches_structs(kind: String) -> Bool:
-    return ir_kind_is_struct_header(kind) or kind == "list" or kind == "map" or kind == "closure"
+    return ir_kind_is_struct_header(kind) or kind == "list" or kind == "closure"
 
 # --- shared destructor and tracer walk plumbing ----------------------------
 #
@@ -221,7 +227,7 @@ fn ir_struct_needs_tracer(raw_name: String) -> Bool:
         return enum_needs
     count := ir_struct_field_count(sname)
     mut i := 0
-    mut needs := false
+    mut needs := ir_struct_is_map(sname)
     while i < count:
         fname := ir_struct_field_name_at(sname, i)
         ftype := ir_struct_field_type_name(sname, fname)
@@ -558,26 +564,24 @@ fn ir_generic_enum_instance_dtor(ename: String, tid: Int) -> String:
     if not resolved_any or not any_rc:
         return ""
     sig := parts.join(";")
-    mut sym_parts: List[String] := []
-    for part in parts:
-        if part == "-":
-            sym_parts.push("void")
-        else:
-            sym_parts.push(part.replace(",", "_"))
-    sym := ir_sanitize_symbol(ename + "__" + sym_parts.join("__"))
+    sym := "{ename}[{sig}]"
     ir_generic_enum_dtor_base.insert(sym, ename)
     ir_generic_enum_dtor_kinds.insert(sym, sig)
     return sym
 
-## build a struct from the registers of its fields, which it takes over. `tid` is its
-## type id, or -1.
+## build a struct from the registers of its fields, which it takes over, or copies for an
+## array. `tid` is its type id, or -1.
 pub fn ir_emit_struct_of(name: String, tid: Int, field_regs: List[Int]) -> Int:
     r := ir_reg()
     count_r := ir_reg()
-    ir_emit("iconst {count_r} {field_regs.len()}")
+    field_types := if program_has_arrays() and tid >= 0: get_type_info(tid).field_types else: []
+    ir_emit("iconst {count_r} {if field_types.is_empty(): field_regs.len() else: array_field_word(tid, field_types.len())}")
     ir_emit_call1(r, "__struct_alloc", "struct:" + name, count_r)
     for field_r, i in field_regs:
-        ir_emit("sstore {r} {i} {field_r}")
+        if i < field_types.len() and is_array_type(field_types[i]):
+            ir_copy_array(ir_struct_array(r, tid, i), field_r, stored_bytes(field_types[i]))
+        else:
+            ir_emit("sstore {r} {i} {field_r}")
     ir_emit_attach_instance_dtor(r, name, tid)
     return r
 
@@ -622,18 +626,13 @@ fn ir_generic_struct_instance_dtor(sname: String, tid: Int) -> String:
     drop_sym := ir_generic_struct_instance_drop(base, tid)
     if not resolved_any and drop_sym.len() == 0:
         return ""
-    mut sym_parts: List[String] := []
-    for part in parts:
-        if part == "-":
-            sym_parts.push("void")
-        else:
-            sym_parts.push(part)
-    mut sym := ir_sanitize_symbol(base + "__" + sym_parts.join("__"))
+    kinds := parts.join(";")
+    mut sym := "{base}[{kinds}]"
     if drop_sym.len() > 0:
-        sym = ir_sanitize_symbol(sym + "__drop__" + drop_sym)
+        sym = "{sym}({drop_sym})"
         ir_generic_struct_dtor_drop.insert(sym, drop_sym)
     ir_generic_struct_dtor_base.insert(sym, base)
-    ir_generic_struct_dtor_kinds.insert(sym, parts.join(";"))
+    ir_generic_struct_dtor_kinds.insert(sym, kinds)
     return sym
 
 fn ir_generic_struct_instance_drop(base: String, tid: Int) -> String:
@@ -688,10 +687,10 @@ pub fn ir_emit_optional_tuple_walks():
 ## emit per-kind optional destructors (`trace == false`) or cycle tracers (`trace == true`)
 ## only for optional RC payload kinds actually attached in this module.
 pub fn ir_emit_optional_walks(trace: Bool):
-    mut kinds: List[String] := ["struct", "list", "map", "bytes", "closure", "string", "channel", "sync"]
+    mut kinds: List[String] := ["struct", "list", "bytes", "closure", "string", "channel", "sync"]
     mut prefix := "__opt_dtor_"
     if trace:
-        kinds = ["struct", "list", "map", "closure", "channel"]
+        kinds = ["struct", "list", "closure", "channel"]
         prefix = "__opt_trace_"
     for k in kinds:
         if not ir_used_opt_dtors.contains_key(k):
@@ -720,6 +719,8 @@ pub fn ir_emit_struct_walks(trace: Bool):
             drop_sym := ir_struct_drop_symbol(sname)
             if drop_sym.len() > 0:
                 ir_emit("call {ir_reg()} {drop_sym} unknown 1 {pr}")
+        elif ir_struct_is_map(sname):
+            ir_emit("call {ir_reg()} {TABLE_TRACE} void 1 {pr}")
         count := ir_struct_field_count(sname)
         for i in 0..count:
             fname := ir_struct_field_name_at(sname, i)
@@ -1049,7 +1050,7 @@ fn ir_emit_cc_register_pair(dtor_name: String, trace_name: String):
     ir_emit_call2(ir_reg(), "pith_cc_register_tracer", "void", dr, tr)
 
 fn ir_cc_module_has_registrations() -> Bool:
-    opt_kinds := ["struct", "list", "map", "closure", "channel"]
+    opt_kinds := ["struct", "list", "closure", "channel"]
     for k in opt_kinds:
         if ir_used_opt_dtors.contains_key(k):
             return true
@@ -1090,7 +1091,7 @@ pub fn ir_emit_cc_register_tracers():
     if ir_current_module_path.len() > 0:
         ir_startup_tracer_funcs.push(fn_name)
     ir_emit_func_header(fn_name, 0, "int")
-    opt_kinds := ["struct", "list", "map", "closure", "channel"]
+    opt_kinds := ["struct", "list", "closure", "channel"]
     for k in opt_kinds:
         if ir_used_opt_dtors.contains_key(k):
             ir_emit_cc_register_pair(ir_local_sym("__opt_dtor_" + k), ir_local_sym("__opt_trace_" + k))

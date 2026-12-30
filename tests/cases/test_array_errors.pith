@@ -1,0 +1,61 @@
+# an index outside of an array, and errors between the parts of an array
+
+fn pick(numbers: Array[Int, 3], at: Int) -> Int!:
+    return numbers[at]
+
+fn pick_row(grid: Array[Array[Int, 3], 2], at: Int) -> Int!:
+    row := grid[at]
+    return row[2]
+
+fn set_at(at: Int, value: Int) -> Int!:
+    mut numbers: Array[Int, 3] := [1, 2, 3]
+    numbers[at] = value
+    numbers[at] += 1
+    return numbers[0] + numbers[1] + numbers[2]
+
+fn may_fail(n: Int) -> Int!:
+    if n > 2:
+        fail "too big"
+    return n
+
+# a new value that can't be made leaves the array as it was
+fn replaced(n: Int) -> String:
+    mut numbers: Array[Int, 3] := [1, 2, 3]
+    fill_in(numbers, n) catch problem:
+        return "{numbers} {problem}"
+    return "{numbers}"
+
+fn fill_in(mut numbers: Array[Int, 3], n: Int) -> Int!:
+    defer print("leaving with {numbers}")
+    numbers = [may_fail(n)!, may_fail(n + 1)!, may_fail(n + 2)!]
+    return numbers[0]
+
+fn deferred() -> Array[Int, 2]:
+    mut a: Array[Int, 2] := [1, 2]
+    defer print("deferred {a}")
+    a[1] = 3
+    return a
+
+struct Cursor:
+    at: Int = 0
+    marks: Array[Int, 3] = [4, 5, 6]
+
+impl Cursor:
+    fn next() -> Int!:
+        self.at += 1
+        return self.marks[self.at - 1]
+
+    fn next_two() -> Int!:
+        return self.marks[self.next()! - 4] * 10 + self.next()!
+
+fn main():
+    row: Array[Int, 3] := [10, 20, 30]
+    print("{pick(row, 1).unwrap_or(-1)} {pick(row, 3).unwrap_or(-1)} {pick(row, -1).unwrap_or(-1)}")
+    print("{pick_row([[1, 2, 3], [4, 5, 6]], 1).unwrap_or(-1)} {pick_row([[1, 2, 3], [4, 5, 6]], 2).unwrap_or(-1)}")
+    print("{set_at(0, 5).unwrap_or(-1)} {set_at(4, 5).unwrap_or(-1)}")
+    print("{pick(row, 9)}")
+    print("{replaced(0)}")
+    print("{replaced(2)}")
+    print("{deferred()}")
+    cursor := Cursor()
+    print("{cursor.next_two()} {cursor.next()} {cursor.next()} {cursor.next()}")

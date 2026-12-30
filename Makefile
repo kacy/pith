@@ -245,6 +245,8 @@ bootstrap-ir-invariants-only:
 
 bootstrap-ir-fixed-point: self-host bootstrap-ir-fixed-point-only
 
+# PITH_HOME names the std of both stages. a compiler that has none beside it reads every body of
+# std, and one that has reads only the bodies that a program uses.
 bootstrap-ir-fixed-point-only:
 	@echo "--- bootstrap ir fixed point ---"
 	@tmpdir=$$(mktemp -d /tmp/pith-ir-fixed-point-XXXXXX); \
@@ -262,9 +264,9 @@ bootstrap-ir-fixed-point-only:
 		timeout 120 ./compiler/pith_main build "$$target" >/dev/null; \
 	done; \
 	for src in $(IR_FIXED_POINT_SOURCES); do \
-		stage1=$$(timeout 60 "$$tmpdir/ir_driver_stage1" --combined "$$src" 2>/dev/null); \
+		stage1=$$(PITH_HOME="$(CURDIR)" timeout 60 "$$tmpdir/ir_driver_stage1" --combined "$$src" 2>/dev/null); \
 		stage1_status=$$?; \
-		stage2=$$(timeout 60 ./compiler/ir_driver --combined "$$src" 2>/dev/null); \
+		stage2=$$(PITH_HOME="$(CURDIR)" timeout 60 ./compiler/ir_driver --combined "$$src" 2>/dev/null); \
 		stage2_status=$$?; \
 		if [ $$stage1_status -eq 0 ] && [ $$stage2_status -eq 0 ] && [ "$$stage1" = "$$stage2" ]; then \
 			pass=$$((pass+1)); \

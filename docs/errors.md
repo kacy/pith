@@ -1418,6 +1418,11 @@ Each of these keeps a handle to the buffer after the lock is released. A
 closure with a name may capture one if the block does nothing with the closure
 but call it, and it returns a number, a `Bool`, a `String` or nothing.
 
+A closure that a function makes is judged the same way when it leaves the block. With
+`fn sizer(rows: List[String]) -> fn() -> Int`, `return sizer(self.items)` is refused if the
+closure uses `rows`. It is accepted if the closure uses only `n := rows.len()`, and so is
+`return sizer(self.items.copy())`.
+
 It also may not be stored into a container that outlives the block. That is
 a list, map, set or struct reached through a local declared outside the
 block, a parameter, `self` or a global: `out.push(items)`, `m.insert(k,

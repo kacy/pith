@@ -4,7 +4,7 @@ from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collec
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_check_deferred_body
-from checker_guards import is_only_called_in, is_one_lock_in, COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
+from checker_guards import is_one_lock_in, COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import interface_value_implementers, c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
 from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_within
 
@@ -85,6 +85,10 @@ struct AliasSummary:
     returns_aliased: Bool
     # by the `drop()` of a value that the function makes, what that is built with
     made: Map[Int, List[String]]
+    # what the closures in the result hold
+    kept: List[String]
+    # what the closures hold that the function puts into a parameter, or under "x" somewhere else
+    puts: Map[String, List[String]]
     sig: String
 
 # a value with a `drop` that the literal or the call `at` makes. `uses` is what it is built with, as
@@ -113,7 +117,7 @@ struct Made:
 # - "guarded": `b` is stored into the guarded `a` inside the `locked` block
 #   `block`; "guarded_init": `b` sets the guarded field or global `what` when
 #   it is built
-# - "capture": the closure `a`, made in a `locked` block, uses the local `b` from outside of it
+# - "put": the list `a` takes the closures of the list `b`
 # - "drop": the call or the literal `a` makes a value whose `drop()` is `b`. it runs at some time
 #   after that, wherever the value has got to
 struct AliasEvent:
@@ -133,6 +137,19 @@ struct AliasBody:
     parents: Map[Int, Int]
     # the locals that can have a value with a destructor in them, with the `drop()` of each
     dropped: Map[Int, List[Int]] = {}
+    # for each local, how closures can get into it. noted when that is first asked.
+    ways: Map[Int, ClosureWays] = {}
+
+# the nodes through which closures get into a local
+struct ClosureWays:
+    # the values that it is, or is a part of
+    values: List[Int] = []
+    # what is stored into it or into a part of it
+    stored: List[Int] = []
+    # the calls that get it or a part of it as an argument
+    calls: List[Int] = []
+    # the locals that are it or a part of it
+    parts: List[Int] = []
 
 struct AliasFlow:
     fns: ProgramFns
@@ -159,6 +176,8 @@ struct AliasFlow:
     shares: Map[Int, Bool]
     # the `drop()` of each type that a value of a type can have in it
     drops: Map[Int, List[Int]]
+    # whether a value of a type can have something in it that the type doesn't tell
+    hides: Map[Int, Bool]
     # where a `drop()` changes something that the value was built with, or was given since
     drop_sites: Map[Int, Bool]
     # the fields of its value that each `drop()` uses
@@ -215,7 +234,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     mut skip_globals: Map[Int, Bool] := {}
     for g in skip:
         skip_globals.insert(g, true)
-    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], body_at: {}, summaries: {}, nothing: empty_summary(), targets: {}, fn_values: {}, fv_targets: {}, params_of: {}, called: {}, readers: {}, shares: {}, drops: {}, drop_sites: {}, drop_uses: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, cross_aliasing_guards: {}, guard_buffer_slots: {}, body_guard_peeks: {}, current: -1, reporting: false, out: [])
+    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], body_at: {}, summaries: {}, nothing: empty_summary(), targets: {}, fn_values: {}, fv_targets: {}, params_of: {}, called: {}, readers: {}, shares: {}, drops: {}, hides: {}, drop_sites: {}, drop_uses: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, cross_aliasing_guards: {}, guard_buffer_slots: {}, body_guard_peeks: {}, current: -1, reporting: false, out: [])
     for r, i in roots:
         note_alias_globals(af, r, i)
     for r, i in roots:
@@ -721,10 +740,6 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
     node := get_node(idx)
     kind := node.kind
     if kind == "lambda":
-        if block >= 0:
-            mut inside: Map[Int, Bool] := {}
-            collect_subtree(idx, inside)
-            push_captures(af, body, idx, idx, inside, block)
         # a closure's parameters take whatever it is called with
         for child in node.children:
             cn := get_node(child)
@@ -818,13 +833,6 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         child_loop := if is_loop and not (kind == "for_stmt" and i == 0): idx else: loop_node
         alias_collect(af, body, child, in_lambda, block, child_loop)
 
-# note each use of a local under a closure whose declaration isn't `inside` of it
-fn push_captures(af: AliasFlow, body: AliasBody, lam: Int, idx: Int, inside: Map[Int, Bool], block: Int):
-    if ",ident,self,".contains(",{node_kind(idx)},") and af.defs.contains_key(idx) and not inside.contains_key(af.defs[idx]) and not names_global(af, idx):
-        push_alias_event(body, "capture", lam, idx, idx, block, "")
-    for child in get_node(idx).children:
-        push_captures(af, body, lam, child, inside, block)
-
 # how a local takes a value: "take" for a guarded path its `locked` block
 # then empties, else as alias_kind_of says
 fn local_take_kind(value: Int, block: Int) -> String:
@@ -885,6 +893,8 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
             if node.value == "extend":
                 push_alias_event(body, "mutate", receiver, -1, idx, block, "")
                 for child, i in node.children:
+                    if i >= 1 and content_safe(af, arg_value(child)) and hides_parts(af, arg_value(child)):
+                        push_alias_event(body, "put", receiver, arg_value(child), idx, block, "")
                     if i >= 1 and not content_safe(af, arg_value(child)):
                         if guarded:
                             push_guarded_store(body, receiver, arg_value(child), idx, block, loop_node)
@@ -1030,9 +1040,10 @@ fn can_have_drop(af: AliasFlow, idx: Int, method: Int) -> Bool:
 # nothing about what that has captured.
 fn hides_parts(af: AliasFlow, idx: Int) -> Bool:
     for tid in node_typings(idx):
-        for part in parts_of_type(tid):
-            if is_error_type(part) or get_type_info(part).kind == "function":
-                return true
+        if not af.hides.contains_key(tid):
+            af.hides.insert(tid, parts_of_type(tid).filter(fn(part: Int) => is_error_type(part) or get_type_info(part).kind == "function").len() > 0)
+        if af.hides[tid]:
+            return true
     return node_typings(idx).is_empty()
 
 # resolve the functions a call may run; false when it runs none the program declares
@@ -2376,7 +2387,7 @@ fn is_param_source(src: String) -> Bool:
     return src == "s" or src.starts_with("p")
 
 fn empty_summary() -> AliasSummary:
-    s := AliasSummary(direct: [], content: [], mutated: [], deep: [], escaped: [], stores: {}, multi_stores: [], param_calls: {}, consumed: {}, returns_aliased: false, made: {}, sig: "")
+    s := AliasSummary(direct: [], content: [], mutated: [], deep: [], escaped: [], stores: {}, multi_stores: [], param_calls: {}, consumed: {}, returns_aliased: false, made: {}, kept: [], puts: {}, sig: "")
     s.sig = summary_sig(s)
     return s
 
@@ -2391,6 +2402,9 @@ fn summary_sig(s: AliasSummary) -> String:
         keys.push(k + ":" + val)
     for method in s.made.keys():
         keys.push("{method}!" + s.made[method].sort().join(","))
+    for k in s.puts.keys():
+        keys.push(k + "<" + s.puts[k].sort().join(","))
+    keys.push("kept " + s.kept.sort().join(","))
     ra_tag := if s.returns_aliased: "1" else: "0"
     return s.direct.sort().join(",") + ";" + s.content.sort().join(",") + ";" + s.mutated.sort().join(",") + ";" + s.deep.sort().join(",") + ";" + s.escaped.sort().join(",") + ";" + s.multi_stores.sort().join(",") + ";" + ra_tag + ";" + keys.sort().join(" ")
 
@@ -2458,11 +2472,12 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
                     push_source(s.content, src)
                 if g.escaped.contains_key(root):
                     push_source(s.content, "x")
-        for value in values_made(af, body, st, ev):
+        for value in values_made(af, body, st, g, ev):
             if can_have_drop(af, value.at, value.method) and is_made_by(af, body, body.decl, value.at, false):
                 for src in all_sources(st, g, value.uses):
                     if is_param_source(src) or is_guard_source(src):
                         push_source(s.made.get_or_insert(value.method, []), src)
+    summarize_closures(af, body, st, g, s)
     s.sig = summary_sig(s)
     return s
 
@@ -2882,12 +2897,15 @@ fn report_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it where it outlives the block", true)
         elif ev.kind == "take" and not inside_block(af, ev.block, ev.a) and take_is_blocked(af, ev.b):
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it where it outlives the block", false)
-        elif ev.kind == "store" and outlives_block(af, st, g, alias_roots(af, st, ev.a), ev.block):
+        elif ev.kind == "store" and outlives_block(af, body, st, g, ev.a, ev.block):
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it in a container that outlives the block", false)
         elif ev.kind == "escape" or ev.kind == "param_call":
-            report_lock_leak(af, body, st, g, ev.b, ev.block, "this hands it where the checker cannot follow it", false)
-        elif ev.kind == "capture" and not is_only_called_in(parent_of(body, ev.a), ev.block):
-            report_lock_leak(af, body, st, g, ev.b, ev.block, "a closure made inside the block captures it", true)
+            if is_out_of_reach(af, ev) or node_may_share(af, ev.b):
+                report_lock_leak(af, body, st, g, ev.b, ev.block, "this hands it where the checker cannot follow it", false)
+        elif ev.kind == "guarded" or ev.kind == "put":
+            # a closure that is stored under a lock can be taken out and called without it
+            if ev.kind == "guarded" or outlives_block(af, body, st, g, ev.a, ev.block):
+                report_kept_by_closure(af, body, st, g, ev.b, "this stores it where it outlives the block")
         elif ev.kind == "call":
             report_call_lock_leaks(af, body, st, g, ev)
 
@@ -2917,13 +2935,20 @@ fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Ali
             container := call_arg(af, ev.a, t, key)
             if container < 0 or is_guarded_write(body, container) or content_safe(af, container):
                 continue
-            if not outlives_block(af, st, g, alias_roots(af, st, container), ev.block):
+            if not outlives_block(af, body, st, g, container, ev.block):
                 continue
             for src in val:
                 if is_param_source(src):
                     value := call_arg(af, ev.a, t, src)
                     if value >= 0:
                         report_lock_leak(af, body, st, g, value, ev.block, "'" + name + "' stores it in an argument that outlives the block", false)
+        for key, val in s.puts:
+            container := if key == "x": -1 else: call_arg(af, ev.a, t, key)
+            if key == "x" or (container >= 0 and outlives_block(af, body, st, g, container, ev.block)):
+                for src in val:
+                    value := if is_param_source(src): call_arg(af, ev.a, t, src) else: -1
+                    if value >= 0:
+                        report_lock_leak(af, body, st, g, value, ev.block, "'" + name + "' keeps it in a closure that outlives the block", false)
 
 # a name made inside a `locked` block keeps its value until the function returns, after the
 # unlock. the `drop` of a value that was made there can't use what the lock guards (E276).
@@ -2931,7 +2956,7 @@ fn report_late_drops(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
     mut made: List[Made] := []
     for ev in body.events:
         if is_locked_block(body, ev.block):
-            made.extend(values_made(af, body, st, ev))
+            made.extend(values_made(af, body, st, g, ev))
     if made.is_empty():
         return
     for ev in body.events:
@@ -2948,11 +2973,11 @@ fn report_late_drops(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
 
 # the values that an event makes whose `drop()` uses a buffer. a function that a call gets by its
 # name can be called with whatever else the call gets.
-fn values_made(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent) -> List[Made]:
+fn values_made(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> List[Made]:
     mut made: List[Made] := []
     if ev.kind == "drop":
         if not drop_uses(af, ev.b).is_empty():
-            made.push(Made(ev.b, ev.a, used_roots(af, body, st, ev)))
+            made.push(Made(ev.b, ev.a, used_roots(af, body, st, g, ev)))
         return made
     if not ",call,fv_call,ho_call,".contains(",{ev.kind},"):
         return made
@@ -3057,24 +3082,30 @@ fn names_group(af: AliasFlow, st: AliasSolve, idx: Int, root: Int) -> Bool:
         return uf_find(st, af.defs[idx]) == root
     return get_node(idx).children.filter(fn(child: Int) => names_group(af, st, child, root)).len() > 0
 
-# what the value that `made` makes is built with, as far as its `drop` uses it. in a closure, that
-# can be a parameter, which has whatever the closure is called with.
-fn used_roots(af: AliasFlow, body: AliasBody, st: AliasSolve, made: AliasEvent) -> Roots:
+# what the value that `made` makes is built with, as far as its `drop` uses it
+fn used_roots(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, made: AliasEvent) -> Roots:
     r := literal_roots(af, st, made)
+    add_given(af, body, st, g, r)
+    return r
+
+# add what the parameters of closures in `r` can have: whatever the closures are called with
+fn add_given(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r: Roots):
     mut seen: Map[Int, Bool] := {}
     mut left := r.locals.copy()
     left.extend(r.held_locals)
-    while let l = left.pop():
-        lam := parent_of(body, l)
-        if seen.contains_key(l) or node_kind(lam) != "lambda":
+    while let next = left.pop():
+        root := uf_find(st, next)
+        if seen.contains_key(root):
             continue
-        seen.insert(l, true)
-        for arg in given_with(af, body, lam):
-            given := alias_roots(af, st, arg)
-            merge_roots(r, given, true)
-            left.extend(given.locals)
-            left.extend(given.held_locals)
-    return r
+        seen.insert(root, true)
+        for l in g.members.get_default(root, [root]):
+            if node_kind(l) != "param" or node_kind(parent_of(body, l)) != "lambda":
+                continue
+            for arg in given_with(af, body, parent_of(body, l)):
+                given := alias_roots(af, st, arg)
+                merge_roots(r, given, true)
+                left.extend(given.locals)
+                left.extend(given.held_locals)
 
 # the receiver and the arguments of each call that gets the closure `lam`, or that calls it by its
 # name: its parameters can be those or parts of them.
@@ -3193,24 +3224,231 @@ fn add_fields_used_in(af: AliasFlow, idx: Int, parent: Int, param: Int, seen: Ma
 fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, block: Int, how: String, paths_judged: Bool):
     path := guarded_segment(value) != ""
     blocked := take_is_blocked(af, value)
-    if (path and (paths_judged or (not blocked and block_replaces(block, value)))) or not node_may_share(af, value):
+    if path and (paths_judged or (not blocked and block_replaces(block, value))):
         return
-    guarded := guarded_source(st, g, alias_roots(af, st, value), [])
+    guarded := if node_may_share(af, value): guarded_source(st, g, alias_roots(af, st, value), []) else: ""
     if guarded == "":
-        return
+        report_kept_by_closure(af, body, st, g, value, how)
+    else:
+        report_leaving(af, body, value, "this value holds {describe_source(af, guarded)}, and {how}")
+
+# report a value that leaves a lock with a closure in it that holds something of a guard
+fn report_kept_by_closure(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, how: String):
+    for src in kept_by_closures(af, body, st, g, value):
+        if is_guard_source(src):
+            report_leaving(af, body, value, "this value has a closure that holds {describe_source(af, src)}, and {how}")
+
+fn report_leaving(af: AliasFlow, body: AliasBody, value: Int, what: String):
     key := "E276:{value}"
     if af.reported.contains_key(key):
         return
     af.reported.insert(key, true)
     node := get_node(value)
-    af.out.push(Diagnostic("error", "E276", "this value holds " + describe_source(af, guarded) + ", and " + how + ", so the buffer is reached after the lock is released", af.files[body.module], node.line, node.col, "copy what is needed inside the block"))
+    af.out.push(Diagnostic("error", "E276", what + ", so the buffer is reached after the lock is released", af.files[body.module], node.line, node.col, "copy what is needed inside the block"))
+
+# what the closures in the value of a node hold: sources that a guard or a parameter has.
+fn kept_by_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int) -> List[String]:
+    held := HeldSources({}, [])
+    add_kept(af, body, st, g, value, held)
+    return held.found
+
+struct HeldSources:
+    # the nodes that have been looked at
+    seen: Map[Int, Bool]
+    found: List[String]
+
+fn add_kept(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, held: HeldSources):
+    if held.seen.contains_key(value) or guarded_segment(value) != "" or not (hides_parts(af, value) or node_may_share(af, value)):
+        return
+    held.seen.insert(value, true)
+    node := get_node(value)
+    kind := node.kind
+    if kind == "ident" or kind == "self":
+        d := af.defs.get_default(value, -1)
+        if d >= 0 and not names_global(af, value) and (kind == "self" or not NAMED_DECLS.contains(",{node_kind(d)},")):
+            first := body.initial.get_default(d, "")
+            if is_param_source(first) and hides_parts(af, value):
+                push_source(held.found, first)
+            add_kept_by_local(af, body, st, g, d, held)
+    elif kind == "lambda":
+        mut inside: Map[Int, Bool] := {}
+        collect_subtree(value, inside)
+        for used in inside.keys():
+            if ",ident,self,".contains(",{node_kind(used)},") and not inside.contains_key(af.defs.get_default(used, used)):
+                add_held(af, body, st, g, used, held)
+    elif af.targets.contains_key(value):
+        for t in af.targets[value]:
+            add_mapped(af, body, st, g, value, t, summary_of(af, t).unwrap_or(af.nothing).kept, held)
+    elif calls_function_value(af.defs, value):
+        # the result can be something that the closure holds, or that it gets
+        for child in node.children:
+            add_held(af, body, st, g, arg_value(child), held)
+    elif ",spawn,await,".contains(",{kind},"):
+        return
+    elif kind != "field_access" and kind != "index" or hides_parts(af, value):
+        for child, i in node.children:
+            part := arg_value(child)
+            if i > 0 and kind == "method_call" and HIGHER_ORDER_METHODS.contains(",{node.value},") and is_callback_expr(part):
+                add_kept_by_callback(af, body, st, g, value, part, held)
+            else:
+                add_kept(af, body, st, g, part, held)
+
+# add everything that the value of a node holds, by itself and by its closures
+fn add_held(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, held: HeldSources):
+    r := alias_roots(af, st, value)
+    add_given(af, body, st, g, r)
+    for src in all_sources(st, g, r):
+        if is_param_source(src) or is_guard_source(src):
+            push_source(held.found, src)
+    add_kept(af, body, st, g, value, held)
+
+# add the sources in a summary of `target`, seen from the call
+fn add_mapped(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, target: Int, sources: List[String], held: HeldSources):
+    for src in sources:
+        if not is_param_source(src):
+            push_source(held.found, src)
+        elif call_arg(af, call, target, src) >= 0:
+            add_held(af, body, st, g, call_arg(af, call, target, src), held)
+
+# add what is in the result of the function `callback`, which the builtin `call` calls with parts
+# of its other arguments
+fn add_kept_by_callback(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, callback: Int, held: HeldSources):
+    if node_kind(callback) == "lambda":
+        for result in lambda_results(callback):
+            add_kept(af, body, st, g, result, held)
+        return
+    decl := named_function(af, callback)
+    kept := if decl < 0: ["p0"] else: summary_of(af, decl).unwrap_or(af.nothing).kept
+    for src in kept:
+        if is_guard_source(src):
+            push_source(held.found, src)
+        else:
+            for child in get_node(call).children:
+                if arg_value(child) != callback:
+                    add_held(af, body, st, g, arg_value(child), held)
+
+# add what the closures hold that the body puts into a local
+fn add_kept_by_local(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, l: Int, held: HeldSources):
+    if held.seen.contains_key(l):
+        return
+    held.seen.insert(l, true)
+    ways := ways_into(af, body, l)
+    for value in ways.values:
+        add_kept(af, body, st, g, value, held)
+    for value in ways.stored:
+        add_kept(af, body, st, g, value, held)
+    for part in ways.parts:
+        add_kept_by_local(af, body, st, g, part, held)
+    for call in ways.calls:
+        for t in af.targets[call]:
+            for key, sources in summary_of(af, t).unwrap_or(af.nothing).puts:
+                if key != "x" and owners_of(af, call_arg(af, call, t, key)).contains(l):
+                    add_mapped(af, body, st, g, call, t, sources, held)
+
+# stands for a module global among the owners of a value
+GLOBAL_OWNER := -1
+
+fn ways_into(af: AliasFlow, body: AliasBody, l: Int) -> ClosureWays:
+    if body.ways.is_empty():
+        body.ways.insert(GLOBAL_OWNER, ClosureWays())
+        for ev in body.events:
+            if ev.kind == "alias" or ev.kind == "part" or ev.kind == "take":
+                note_value_of(af, body, ev.a, ev.b)
+            elif ev.kind == "store" or ev.kind == "put":
+                for owner in owners_of(af, ev.a):
+                    body.ways.get_or_insert(owner, ClosureWays()).stored.push(ev.b)
+            elif ev.kind == "call":
+                for child in get_node(ev.a).children:
+                    for owner in owners_of(af, arg_value(child)):
+                        push_local(body.ways.get_or_insert(owner, ClosureWays()).calls, ev.a)
+        # a closure's parameter is a part of what the closure is called with
+        for param, first in body.initial:
+            if node_kind(parent_of(body, param)) == "lambda":
+                for arg in given_with(af, body, parent_of(body, param)):
+                    note_value_of(af, body, param, arg)
+    return body.ways.get_or_insert(l, ClosureWays())
+
+fn note_value_of(af: AliasFlow, body: AliasBody, l: Int, value: Int):
+    body.ways.get_or_insert(l, ClosureWays()).values.push(value)
+    for owner in owners_of(af, value):
+        push_local(body.ways.get_or_insert(owner, ClosureWays()).parts, l)
+
+# whether a closure can be put into the value of a node later, so that each name of it has that
+fn is_shared_holder(af: AliasFlow, idx: Int) -> Bool:
+    return hides_parts(af, idx) and receiver_kind(idx) != "function"
+
+# the locals that the value of a node can be a part of, or that can be a part of it, so that a
+# closure put into the value gets into them. GLOBAL_OWNER is there for a module global.
+fn owners_of(af: AliasFlow, idx: Int) -> List[Int]:
+    mut owners: List[Int] := []
+    add_owners(af, idx, owners)
+    return owners
+
+fn add_owners(af: AliasFlow, idx: Int, owners: List[Int]):
+    if idx < 0 or not (is_shared_holder(af, idx) or node_may_share(af, idx)):
+        return
+    kind := node_kind(idx)
+    if kind == "self" or kind == "ident":
+        if af.defs.contains_key(idx):
+            push_local(owners, if names_global(af, idx): GLOBAL_OWNER else: af.defs[idx])
+    elif kind != "lambda" and not is_new_list_of_closures(af, idx):
+        for child in get_node(idx).children:
+            add_owners(af, arg_value(child), owners)
+
+# whether a builtin makes a new collection that has closures and nothing that a closure can be put
+# into, as `hooks.copy()` does
+fn is_new_list_of_closures(af: AliasFlow, idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind != "method_call" or af.targets.contains_key(idx) or PART_ACCESSORS.contains(",{node.value},"):
+        return false
+    for tid in node_typings(idx):
+        info := get_type_info(tid)
+        inner := if info.kind == "map": info.value_type else: info.inner
+        if inner < 0 or is_error_type(inner) or get_type_info(inner).kind != "function":
+            return false
+    return node_typings(idx).len() > 0
+
+# add to a summary what the closures hold that the function returns or puts somewhere
+fn summarize_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, s: AliasSummary):
+    for l, first in body.initial:
+        if is_param_source(first):
+            held := HeldSources({}, [])
+            add_kept_by_local(af, body, st, g, l, held)
+            for src in held.found:
+                push_source(s.puts.get_or_insert(first, []), src)
+    for ev in body.events:
+        mut found: List[String] := []
+        if ev.kind == "return":
+            for src in kept_by_closures(af, body, st, g, ev.b):
+                push_source(s.kept, src)
+        elif ev.kind == "call":
+            for t in af.targets[ev.a]:
+                held := HeldSources({}, [])
+                for key, sources in summary_of(af, t).unwrap_or(af.nothing).puts:
+                    if key == "x" or owners_of(af, call_arg(af, ev.a, t, key)).contains(GLOBAL_OWNER):
+                        add_mapped(af, body, st, g, ev.a, t, sources, held)
+                found.extend(held.found)
+        elif is_out_of_reach(af, ev):
+            found = kept_by_closures(af, body, st, g, ev.b)
+        for src in found:
+            push_source(s.puts.get_or_insert("x", []), src)
+
+# whether an event puts a value where the function can't follow it. what a closure returns belongs
+# to the closure.
+fn is_out_of_reach(af: AliasFlow, ev: AliasEvent) -> Bool:
+    if ev.kind == "store" or ev.kind == "put":
+        return owners_of(af, ev.a).contains(GLOBAL_OWNER)
+    if ev.kind == "escape":
+        return ",call,method_call,spawn,".contains(",{node_kind(ev.site)},")
+    return ev.kind == "guarded" or ev.kind == "param_call"
 
 # whether a container reaches storage that outlives the `locked` block
 # `block`: a global, a guarded field, a value the pass cannot follow, or a
 # local whose group, or a group holding it, has a member declared outside
 # the block (a parameter and self count as declared outside)
-fn outlives_block(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots, block: Int) -> Bool:
-    if r.sources.len() > 0 or r.held_sources.len() > 0:
+fn outlives_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, container: Int, block: Int) -> Bool:
+    r := alias_roots(af, st, container)
+    if r.sources.len() > 0 or r.held_sources.len() > 0 or is_outside(af, body, container, block):
         return true
     mut groups: List[Int] := []
     for l in r.locals:
@@ -3228,6 +3466,21 @@ fn outlives_block(af: AliasFlow, st: AliasSolve, g: AliasGroups, r: Roots, block
         for h, i in st.holders:
             if uf_find(st, st.held[i]) == root:
                 push_local(groups, uf_find(st, h))
+    return false
+
+# whether what is put into the value of a node can be reached by a name from outside of `block`
+fn is_outside(af: AliasFlow, body: AliasBody, value: Int, block: Int) -> Bool:
+    if not is_shared_holder(af, value):
+        return false
+    mut owners := owners_of(af, value)
+    mut at := 0
+    while at < owners.len():
+        l := owners[at]
+        at += 1
+        if l == GLOBAL_OWNER or not inside_block(af, block, l):
+            return true
+        for whole in ways_into(af, body, l).values:
+            add_owners(af, whole, owners)
     return false
 
 # the first guarded buffer a value holds, as a source, or "". `held` has the keys of locks that

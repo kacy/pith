@@ -1,12 +1,10 @@
-//! Immutable refcounted `Bytes` and mutable single-owner `ByteBuffer`.
+//! Immutable refcounted `Bytes`, and the storage of a `ByteBuffer`, which is in `std/bytes.pith`.
 
-mod buffer;
 mod json_scan;
 mod ops;
 #[cfg(test)]
 mod tests;
 
-pub use buffer::*;
 pub use json_scan::*;
 pub use ops::*;
 

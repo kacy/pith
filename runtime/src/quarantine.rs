@@ -36,7 +36,6 @@ pub enum Kind {
     Struct = 1,
     List = 2,
     Bytes = 5,
-    ByteBuffer = 6,
     Closure = 7,
     String = 8,
     Channel = 9,
@@ -49,7 +48,6 @@ impl Kind {
             1 => Kind::Struct,
             2 => Kind::List,
             5 => Kind::Bytes,
-            6 => Kind::ByteBuffer,
             7 => Kind::Closure,
             8 => Kind::String,
             9 => Kind::Channel,
@@ -63,7 +61,6 @@ impl Kind {
             Kind::Struct => "struct",
             Kind::List => "list",
             Kind::Bytes => "bytes",
-            Kind::ByteBuffer => "byte buffer",
             Kind::Closure => "closure",
             Kind::String => "string",
             Kind::Channel => "channel",
@@ -326,7 +323,7 @@ mod tests {
 
     #[test]
     fn only_a_freed_magic_names_a_kind() {
-        for kind in [Kind::Struct, Kind::String, Kind::Channel, Kind::ByteBuffer] {
+        for kind in [Kind::Struct, Kind::String, Kind::Channel, Kind::Bytes] {
             assert_eq!(freed_kind(FREED_MAGIC | kind as u32), Some(kind));
         }
         let live = [

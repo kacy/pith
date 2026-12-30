@@ -42,9 +42,6 @@
 //!   [  0] data_ptr: *const u8   [  8] data_len: usize
 //!   [ 16] data: Vec<u8>         [ ..] rc: AtomicU32, magic: u32 ("PBYT")
 //!
-//! PithByteBuffer (`#[repr(C)]`, single-owner mutable buffer; inline `write_word`):
-//!   [  0] data: VecParts<u8> (ptr, len, cap)   [ 24] magic: u32 ("PBUF")
-//!
 //! SyncHeader / TaggedChannel (ptr points to header):
 //!   [  0] magic: u32, rc: AtomicUsize, payload
 //! ```
@@ -86,8 +83,6 @@
 //! - `ResultPair` (`ffi_util`): `#[repr(C)] { is_ok: i64, payload: i64 }`
 //!   returned in two integer registers (`rax:rdx` on x86-64 SysV, `x0:x1` on
 //!   AAPCS64) for `I64,I64` rows in `runtime/abi/runtime_functions.txt`.
-//! - `+1` sentinel results: `result_int`/`result_bool` builtins return `0` for
-//!   error and `value + 1` for ok.
 //!
 //! # Global Lock Hierarchy
 //!
@@ -114,9 +109,7 @@
 
 pub use crate::bytes::{
     BYTES_DATA_LEN_OFFSET, BYTES_DATA_PTR_OFFSET, BYTES_HANDLE_ALIGN, BYTES_MAGIC,
-    BYTES_MAGIC_OFFSET, BYTE_BUFFER_DATA_CAP_OFFSET, BYTE_BUFFER_DATA_LEN_OFFSET,
-    BYTE_BUFFER_DATA_PTR_OFFSET, BYTE_BUFFER_HANDLE_ALIGN, BYTE_BUFFER_MAGIC,
-    BYTE_BUFFER_MAGIC_OFFSET,
+    BYTES_MAGIC_OFFSET,
 };
 pub use crate::child_kind;
 pub use crate::collections::list::{

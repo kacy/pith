@@ -371,8 +371,7 @@ fn rcall_reaches_a_runtime_pair_builtin() {
     let ir = "string 0 \"12\"\n\
               func main 0 int\n\
               strref 1 0\n\
-              iconst 6 0\n\
-              rcall 2 3 byte_buffer_write_string_utf8 int 2 6 1\n\
+              rcall 2 3 parse_int int 1 1\n\
               rcall 4 5 parse_float float 1 1\n\
               ret 3\n\
               endfunc\n";

@@ -29,7 +29,6 @@ from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_ty
 from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, reset_instances, restore_instances_snapshot, take_instances_snapshot
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
-from driver import dr_is_trusted_std_bytes_file
 from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_array_signature, refuse_misplaced_array
 from checker_equality import reset_equality_state, types_structurally_equal, types_compatible, is_same_type
 from checker_extern import C_FLOAT, check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
@@ -5229,13 +5228,6 @@ fn bare_name_import_sources(name: String) -> List[String]:
         return []
     return sources
 
-# the builtins that take a raw pointer as an Int. the runtime checks the
-# pointer's alignment and a magic word, which cannot tell a live buffer from
-# freed memory or a made-up number, so only std.bytes may call them: it keeps
-# each handle in a private field and frees it in the owner's destructor.
-fn is_raw_handle_builtin(name: String) -> Bool:
-    return name.starts_with("byte_buffer_")
-
 # whether `name` means something the program declares: a local, a function of
 # this module or an imported one. such a name wins over a builtin.
 fn is_program_name(name: String, scope_id: Int) -> Bool:
@@ -5256,16 +5248,6 @@ fn refuse_foreign_generic(at: Int, name: String) -> Bool:
     report_not_imported(at, name)
     return true
 
-# E251 for a raw-handle builtin named outside std.bytes. a function the
-# program declares under the same name is its own and stays callable.
-fn builtin_reachable_here(node_idx: Int, name: String, scope_id: Int) -> Bool:
-    if not is_raw_handle_builtin(name) or in_std_bytes():
-        return true
-    if is_program_name(name, scope_id):
-        return true
-    report_error_with_fix_at(node_idx, "E251", "'" + name + "' is internal to std.bytes", "use bytes.buffer() or bytes.array() and their methods")
-    return false
-
 # note which declaration a name or a call means. an unsafe function can only be
 # called, and only by unsafe code.
 fn note_definition(use_idx: Int, decl_idx: Int):
@@ -5277,8 +5259,6 @@ fn note_definition(use_idx: Int, decl_idx: Int):
             check_unsafe_use(use_idx, decl_idx, kind == "call" or kind == "method_call" or use_idx == checking_direct_callee_idx)
 
 fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
-    if not builtin_reachable_here(node_idx, name, scope_id):
-        return TID_ERR
     tid := lookup_binding(scope_id, name)
     if tid >= 0:
         note_closure_capture(name, scope_id)
@@ -6053,8 +6033,6 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         return lookup_type_id(callee_node.value)
     if callee_node.kind == "ident":
         name := callee_node.value
-        if not builtin_reachable_here(callee_idx, name, scope_id):
-            return TID_ERR
         # assert_eq / assert_ne take two values of any one type, which no fixed
         # builtin signature describes, so they are resolved by name here rather
         # than registered in checker_builtins.
@@ -11189,14 +11167,6 @@ fn spawn_arg_shares_collection(expr_idx: Int) -> Bool:
     if node.kind != "ident" and node.kind != "field_access" and node.kind != "index":
         return false
     return holds_shared_buffer_type(c_get_expr_type(expr_idx))
-
-# whether the code being checked is std.bytes, imported or checked as the root
-# file (its own tests run that way — matched strictly against the trusted
-# toolchain's std/bytes.pith, never an untrusted repository's std/bytes.pith)
-fn in_std_bytes() -> Bool:
-    if current_checker_module_path == "std.bytes":
-        return true
-    return current_checker_module_path == "" and dr_is_trusted_std_bytes_file(checker_current_file_path())
 
 fn check_await_expression(node: Node, scope_id: Int) -> Int:
     if node.children.len() < 1:

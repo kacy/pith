@@ -29,13 +29,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "bytes_mask_lt16",
     "pith_bytes_data_ptr",
     "pith_bytes_retain",
-    "byte_buffer_len",
-    "byte_buffer_write_word",
-    "byte_buffer_write_byte",
-    "byte_buffer_write_range",
-    "byte_buffer_copy_within",
-    "pith_byte_buffer_write_int",
-    "byte_buffer_write_json_text",
     "pith_cstring_byte_at",
     "pith_cstring_byte_at_strict",
     "pith_cstring_len",
@@ -148,8 +141,6 @@ pub const LOOP_RELEASE_OTHER_CALLS: &[&str] = &[
 pub const LOOP_PRESERVE_LIVE_CALLS: &[&str] = &[
     "pith_list_push_value",
     "list_push_kind",
-    "byte_buffer_new",
-    "byte_buffer_with_capacity",
     "bytes_scan_json_structural",
 ];
 

@@ -1,12 +1,11 @@
-//! A sequence of bytes.rs calls over a small pool of bytes values and one
-//! byte buffer, with arbitrary indexes, each checked against a Vec model.
+//! A sequence of bytes.rs calls over a small pool of bytes values, with
+//! arbitrary indexes, each checked against a Vec model.
 //! Values are shared and released the way compiled code does it, so a
 //! count the runtime gets wrong shows up as a leak or a use after free.
 #![no_main]
 
 use pith_runtime::bytes::*;
-use pith_runtime::ffi_util::ResultPair;
-use pith_runtime_fuzz::{bytes_value, bytes_vec, cstr_vec, fuzz_target, take_cstr, Input, PStr};
+use pith_runtime_fuzz::{bytes_value, bytes_vec, fuzz_target, take_cstr, Input};
 
 /// The largest single growth the harness asks for; past it a call is an
 /// allocation the program asked for, not a runtime defect.
@@ -16,8 +15,6 @@ const MAX_OPS: usize = 96;
 
 struct State {
     pool: Vec<(i64, Vec<u8>)>,
-    buffer: i64,
-    model: Vec<u8>,
 }
 
 impl State {
@@ -40,14 +37,6 @@ impl State {
     }
 }
 
-unsafe fn take_pair(pair: ResultPair) -> Result<i64, Vec<u8>> {
-    if pair.is_ok == 1 {
-        Ok(pair.payload)
-    } else {
-        Err(take_cstr(pair.payload as *mut i8).expect("error message"))
-    }
-}
-
 fn clamp(len: usize, start: i64, end: i64) -> (usize, usize) {
     let len = len as i64;
     let lo = start.max(0).min(len);
@@ -57,14 +46,14 @@ fn clamp(len: usize, start: i64, end: i64) -> (usize, usize) {
 
 fuzz_target!(|data| {
     let mut input = Input::new(data);
-    let mut st = State { pool: Vec::new(), buffer: pith_byte_buffer_new(), model: Vec::new() };
+    let mut st = State { pool: Vec::new() };
     unsafe {
         let mut ops = 0;
         while !input.is_empty() && ops < MAX_OPS {
             ops += 1;
             let op = input.byte();
             let choice = input.byte();
-            match op % 18 {
+            match op % 8 {
                 0 => {
                     let raw = input.chunk().to_vec();
                     st.adopt(bytes_value(&raw), raw);
@@ -128,98 +117,6 @@ fuzz_target!(|data| {
                     pith_bytes_release(h);
                     assert_eq!(bytes_vec(h), m);
                 }
-                7 => {
-                    let v = input.int();
-                    let ok = (0..=255).contains(&v);
-                    assert_eq!(pith_byte_buffer_write_byte(st.buffer, v), ok as i64);
-                    if ok {
-                        st.model.push(v as u8);
-                    }
-                }
-                8 => {
-                    let Some((h, m)) = st.pick(choice) else { continue };
-                    assert_eq!(take_pair(pith_byte_buffer_write(st.buffer, h)), Ok(m.len() as i64));
-                    st.model.extend_from_slice(&m);
-                }
-                9 => {
-                    let s = PStr::new(input.chunk(), choice);
-                    let c = s.content();
-                    assert_eq!(take_pair(pith_byte_buffer_write_string_utf8(st.buffer, s.ptr())), Ok(c.len() as i64));
-                    st.model.extend_from_slice(&c);
-                }
-                10 => {
-                    let src = input.index(st.model.len());
-                    let len = input.index(64);
-                    let valid = src >= 0 && len >= 0 && (src as usize) < st.model.len();
-                    if valid && len > MAX_GROW {
-                        continue;
-                    }
-                    assert_eq!(pith_byte_buffer_copy_within(st.buffer, src, len), valid as i64);
-                    if valid {
-                        for i in 0..len as usize {
-                            let b = st.model[src as usize + i];
-                            st.model.push(b);
-                        }
-                    }
-                }
-                11 => {
-                    let Some((h, m)) = st.pick(choice) else { continue };
-                    let start = input.index(m.len());
-                    let len = input.index(m.len());
-                    let range = match (usize::try_from(start), usize::try_from(len)) {
-                        (Ok(s), Ok(l)) => s.checked_add(l).filter(|&e| e <= m.len()).map(|e| (s, e)),
-                        _ => None,
-                    };
-                    assert_eq!(pith_byte_buffer_write_range(st.buffer, h, start, len), range.is_some() as i64);
-                    if let Some((s, e)) = range {
-                        st.model.extend_from_slice(&m[s..e]);
-                    }
-                }
-                12 => {
-                    let word = input.int();
-                    let count = input.int();
-                    let ok = (1..=8).contains(&count);
-                    assert_eq!(pith_byte_buffer_write_word(st.buffer, word, count), ok as i64);
-                    if ok {
-                        st.model.extend_from_slice(&word.to_le_bytes()[..count as usize]);
-                    }
-                }
-                13 => {
-                    let i = input.index(st.model.len());
-                    let v = input.int();
-                    let at = usize::try_from(i).ok().filter(|&i| i < st.model.len());
-                    assert_eq!(pith_byte_buffer_get(st.buffer, i), at.map_or(0, |i| st.model[i] as i64));
-                    let ok = at.is_some() && (0..=255).contains(&v);
-                    assert_eq!(pith_byte_buffer_set(st.buffer, i, v), ok as i64);
-                    if ok {
-                        st.model[i as usize] = v as u8;
-                    }
-                }
-                14 => {
-                    assert_eq!(pith_byte_buffer_len(st.buffer), st.model.len() as i64);
-                    let copy = pith_byte_buffer_bytes(st.buffer);
-                    let model = st.model.clone();
-                    st.adopt(copy, model);
-                    let s = pith_byte_buffer_string(st.buffer);
-                    assert_eq!(cstr_vec(s), Some(st.model.clone()));
-                    pith_runtime::pith_cstring_release(s);
-                }
-                15 => {
-                    pith_byte_buffer_clear(st.buffer);
-                    st.model.clear();
-                }
-                16 => {
-                    let taken = pith_byte_buffer_take_bytes(st.buffer);
-                    pith_byte_buffer_free(st.buffer);
-                    let model = std::mem::take(&mut st.model);
-                    st.adopt(taken, model);
-                    let cap = input.int();
-                    st.buffer = if cap > MAX_GROW {
-                        pith_byte_buffer_new()
-                    } else {
-                        pith_byte_buffer_with_capacity(cap)
-                    };
-                }
                 _ => {
                     // drop a value early, the way a last use does
                     if !st.pool.is_empty() {
@@ -233,6 +130,5 @@ fuzz_target!(|data| {
             assert_eq!(bytes_vec(h), m);
             pith_bytes_release(h);
         }
-        pith_byte_buffer_free(st.buffer);
     }
 });

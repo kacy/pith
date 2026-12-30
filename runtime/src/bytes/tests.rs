@@ -1,7 +1,5 @@
-use super::buffer::*;
 use super::ops::*;
 use super::*;
-use crate::ffi_util::unbox_result;
 
 #[test]
 fn raw_reads_and_writes_go_through_the_data_pointer() {
@@ -32,28 +30,6 @@ fn raw_reads_and_writes_go_through_the_data_pointer() {
         pith_store_u64(slots.as_mut_ptr() as i64, 8, -5);
         assert_eq!(slots, [0, -5, 0]);
         pith_bytes_release(data);
-    }
-}
-
-#[test]
-fn write_word_appends_only_the_low_count_bytes() {
-    unsafe {
-        let buf = pith_byte_buffer_new();
-        let word = i64::from_le_bytes(*b"abcdefgh");
-        assert_eq!(pith_byte_buffer_write_word(buf, word, 3), 1);
-        assert_eq!(pith_byte_buffer_write_word(buf, word, 8), 1);
-        assert_eq!(pith_byte_buffer_write_word(buf, word, 1), 1);
-        assert_eq!(pith_byte_buffer_write_word(buf, word, 0), 0);
-        assert_eq!(pith_byte_buffer_write_word(buf, word, 9), 0);
-        assert_eq!(pith_byte_buffer_write_word(0, word, 8), 0);
-        let data = pith_byte_buffer_take_bytes(buf);
-        assert_eq!(with_bytes(data, <[u8]>::to_vec).unwrap(), b"abcabcdefgha");
-        pith_bytes_release(data);
-        // taking the contents leaves an empty buffer that still works
-        assert_eq!(pith_byte_buffer_len(buf), 0);
-        assert_eq!(pith_byte_buffer_write_word(buf, word, 2), 1);
-        assert_eq!(pith_byte_buffer_len(buf), 2);
-        pith_byte_buffer_free(buf);
     }
 }
 
@@ -169,105 +145,6 @@ fn inverted_byte_ranges_are_empty() {
 }
 
 #[test]
-fn invalid_byte_buffer_handles_return_safe_defaults() {
-    unsafe {
-        assert_eq!(pith_byte_buffer_len(12345), 0);
-        assert_eq!(pith_byte_buffer_get(12345, 0), 0);
-        assert_eq!(pith_byte_buffer_set(12345, 0, 1), 0);
-        assert_eq!(pith_byte_buffer_bytes(12345), 0);
-        pith_byte_buffer_clear(12345);
-        assert_eq!(crate::strings::pith_cstring_len(pith_byte_buffer_string(12345)), 0);
-    }
-}
-
-/// an empty append succeeds with a count of 0, where it used to share
-/// that return value with an invalid handle (#1153).
-#[test]
-fn an_empty_append_succeeds_and_an_invalid_handle_is_an_error() {
-    unsafe {
-        let buffer = pith_byte_buffer_new();
-        let empty = pith_bytes_from_vec(Vec::new());
-        assert_eq!(unbox_result(pith_byte_buffer_write(buffer, empty)), Ok(0));
-        assert_eq!(
-            unbox_result(pith_byte_buffer_write_string_utf8(buffer, c"".as_ptr())),
-            Ok(0)
-        );
-        assert_eq!(
-            unbox_result(pith_byte_buffer_write_string_utf8(buffer, c"ab".as_ptr())),
-            Ok(2)
-        );
-        assert_eq!(
-            unbox_result(pith_byte_buffer_write(12345, empty)),
-            Err("byte_buffer_write failed: invalid buffer handle".to_string())
-        );
-        assert_eq!(
-            unbox_result(pith_byte_buffer_write(buffer, 12345)),
-            Err("byte_buffer_write failed: invalid bytes value".to_string())
-        );
-        assert_eq!(
-            unbox_result(pith_byte_buffer_write_string_utf8(0, c"".as_ptr())),
-            Err("byte_buffer_write_string_utf8 failed: invalid buffer handle".to_string())
-        );
-        assert_eq!(
-            unbox_result(pith_byte_buffer_write_string_utf8(buffer, std::ptr::null())),
-            Err("byte_buffer_write_string_utf8 failed: invalid string".to_string())
-        );
-        assert_eq!(pith_byte_buffer_len(buffer), 2);
-        pith_bytes_release(empty);
-        pith_byte_buffer_free(buffer);
-    }
-}
-
-/// a successful append hands its count back in two registers: once the
-/// buffer has the room, a write allocates nothing, where each one used to
-/// allocate a result box (#1162). more writes than the struct pool holds
-/// blocks for, so a box would have to come from the allocator.
-#[test]
-fn a_successful_append_allocates_nothing() {
-    unsafe {
-        let buffer = pith_byte_buffer_with_capacity(1 << 16);
-        let pair = pith_bytes_from_vec(b"cd".to_vec());
-        let count = crate::collections::alloc_probe::allocations_during(|| {
-            for _ in 0..2000 {
-                let wrote = pith_byte_buffer_write_string_utf8(buffer, c"ab".as_ptr());
-                assert_eq!((wrote.is_ok, wrote.payload), (1, 2));
-                let wrote = pith_byte_buffer_write(buffer, pair);
-                assert_eq!((wrote.is_ok, wrote.payload), (1, 2));
-            }
-        });
-        assert_eq!(count, 0);
-        assert_eq!(pith_byte_buffer_len(buffer), 8000);
-        pith_bytes_release(pair);
-        pith_byte_buffer_free(buffer);
-    }
-}
-
-#[test]
-fn byte_buffer_string_copies_every_byte_verbatim() {
-    unsafe {
-        let buffer = pith_byte_buffer_new();
-        // not utf-8, and a NUL in the middle: the string must carry both
-        let raw = pith_bytes_from_vec(vec![0xC8, 0xFF, 0x00, b'z']);
-        assert_eq!(unbox_result(pith_byte_buffer_write(buffer, raw)), Ok(4));
-        let text = pith_byte_buffer_string(buffer);
-        assert_eq!(crate::strings::pith_cstring_len(text), 4);
-        let copied = std::slice::from_raw_parts(text as *const u8, 4);
-        assert_eq!(copied, &[0xC8, 0xFF, 0x00, b'z']);
-        // the buffer is untouched and a later write does not reach the copy
-        assert_eq!(pith_byte_buffer_len(buffer), 4);
-        assert_eq!(unbox_result(pith_byte_buffer_write(buffer, raw)), Ok(4));
-        assert_eq!(crate::strings::pith_cstring_len(text), 4);
-        crate::pith_cstring_release(text);
-        pith_bytes_release(raw);
-        pith_byte_buffer_free(buffer);
-        // an empty buffer reads back as the empty string
-        let empty = pith_byte_buffer_new();
-        assert_eq!(crate::strings::pith_cstring_len(pith_byte_buffer_string(empty)), 0);
-        pith_byte_buffer_free(empty);
-    }
-}
-
-#[test]
 fn secure_random_rejects_negative_and_oversized_counts() {
     assert_eq!(pith_secure_random_bytes(-1), 0);
     assert_eq!(pith_secure_random_bytes(i64::MAX), 0);
@@ -277,42 +154,6 @@ fn secure_random_rejects_negative_and_oversized_counts() {
     unsafe {
         assert_eq!(pith_bytes_len(ok), 32);
         pith_bytes_release(ok);
-    }
-}
-
-#[test]
-fn byte_buffer_copy_within_rejects_overflow_without_panicking() {
-    unsafe {
-        let buf = pith_byte_buffer_new();
-        assert_eq!(pith_byte_buffer_write_byte(buf, b'a' as i64), 1);
-        assert_eq!(pith_byte_buffer_copy_within(buf, 0, i64::MAX), 0);
-        assert_eq!(pith_byte_buffer_len(buf), 1);
-        pith_byte_buffer_free(buf);
-    }
-}
-
-#[test]
-fn byte_buffer_fast_path_fills_exact_capacity_and_grows_cleanly() {
-    unsafe {
-        let buf = pith_byte_buffer_with_capacity(8);
-        let src = pith_bytes_from_vec(b"0123456789".to_vec());
-        // Empty write on empty buffer & exact-capacity fill without reallocating.
-        let allocs_within_cap = crate::collections::alloc_probe::allocations_during(|| {
-            assert_eq!(unbox_result(pith_byte_buffer_write_string_utf8(buf, c"".as_ptr())), Ok(0));
-            assert_eq!(unbox_result(pith_byte_buffer_write_string_utf8(buf, c"abcd".as_ptr())), Ok(4));
-            assert_eq!(pith_byte_buffer_write_byte(buf, b'e' as i64), 1);
-            assert_eq!(pith_byte_buffer_write_range(buf, src, 5, 3), 1);
-        });
-        assert_eq!(allocs_within_cap, 0);
-        assert_eq!(pith_byte_buffer_len(buf), 8);
-        // Crossing capacity triggers the cold growth path cleanly.
-        assert_eq!(unbox_result(pith_byte_buffer_write_string_utf8(buf, c"XYZ".as_ptr())), Ok(3));
-        assert_eq!(pith_byte_buffer_write_byte(buf, b'!' as i64), 1);
-        let out = pith_byte_buffer_take_bytes(buf);
-        assert_eq!(with_bytes(out, <[u8]>::to_vec), Some(b"abcde567XYZ!".to_vec()));
-        pith_bytes_release(out);
-        pith_bytes_release(src);
-        pith_byte_buffer_free(buf);
     }
 }
 
@@ -342,133 +183,6 @@ fn bytes_retain_release_and_cached_slice_view_work_on_empty_and_nonempty() {
         pith_bytes_retain(12345);
         pith_bytes_release(0);
         pith_bytes_release(12345);
-    }
-}
-
-#[test]
-fn byte_buffer_write_int_handles_extremes_growth_and_invalid_handle() {
-    unsafe {
-        let buf = pith_byte_buffer_with_capacity(4);
-        for (val, expected) in [
-            (0i64, "0"),
-            (1, "1"),
-            (-1, "-1"),
-            (64, "64"),
-            (-1234567890, "-1234567890"),
-            (i64::MAX, "9223372036854775807"),
-            (i64::MIN, "-9223372036854775808"),
-        ] {
-            pith_byte_buffer_clear(buf);
-            let res = crate::ffi_util::unbox_result(pith_byte_buffer_write_int(buf, val));
-            assert_eq!(res, Ok(expected.len() as i64));
-            let b = pith_byte_buffer_bytes(buf);
-            assert_eq!(with_bytes(b, <[u8]>::to_vec), Some(expected.as_bytes().to_vec()));
-            pith_bytes_release(b);
-        }
-        pith_byte_buffer_free(buf);
-
-        let bad = crate::ffi_util::unbox_result(pith_byte_buffer_write_int(0, 42));
-        assert!(bad.is_err(), "invalid buffer handle must fail cleanly");
-    }
-}
-
-#[test]
-fn byte_buffer_write_int_matches_the_standard_formatter() {
-    let mut values: Vec<i64> = (0..=10_001).collect();
-    // every split point: around each power of ten, and both halves of a word
-    let mut power = 1i64;
-    for _ in 0..18 {
-        power *= 10;
-        values.extend([power - 1, power, power + 1, power + 9_999, power * 5 - 7]);
-    }
-    values.extend((0..10_000).map(|n| n * 10_000 + 9_999 - n));
-    values.extend([1_234_567_890_123_456_789, 9_000_000_000_000_000_000, i64::MAX, i64::MIN]);
-    unsafe {
-        let buf = pith_byte_buffer_with_capacity(0);
-        for value in values.iter().flat_map(|&v| [v, v.wrapping_neg()]) {
-            pith_byte_buffer_clear(buf);
-            let wrote = crate::ffi_util::unbox_result(pith_byte_buffer_write_int(buf, value));
-            let text = value.to_string();
-            assert_eq!(wrote, Ok(text.len() as i64), "{value}");
-            let read = with_byte_buffer_vec(buf, |bytes| bytes.clone());
-            assert_eq!(read, Some(text.into_bytes()), "{value}");
-        }
-        pith_byte_buffer_free(buf);
-    }
-}
-
-/// Every byte at every place in texts of every length up to a few blocks, alone and
-/// next to another escape, against the rule written out a byte at a time.
-#[test]
-fn byte_buffer_write_json_text_matches_a_byte_loop() {
-    fn by_the_rule(text: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        for &b in text {
-            match b {
-                b'"' => out.extend(b"\\\""),
-                b'\\' => out.extend(b"\\\\"),
-                b'\n' => out.extend(b"\\n"),
-                b'\r' => out.extend(b"\\r"),
-                b'\t' => out.extend(b"\\t"),
-                0..=0x1f => out.extend(format!("\\u{b:04x}").into_bytes()),
-                _ => out.push(b),
-            }
-        }
-        out
-    }
-    let check = |buf: i64, text: &[u8], lead: &[u8], trail: &[u8]| {
-        let word = |part: &[u8]| part.iter().rev().fold(0i64, |w, &b| w << 8 | b as i64);
-        let expected = [b"start", lead, &by_the_rule(text), trail].concat();
-        let s = crate::pith_copy_bytes_to_cstring(text);
-        // SAFETY: `buf` is live, and `s` is a string made for this call.
-        unsafe {
-            pith_byte_buffer_clear(buf);
-            pith_byte_buffer_write_word(buf, word(b"start"), 5);
-            let wrote = pith_byte_buffer_write_json_text(
-                buf,
-                s,
-                word(lead),
-                lead.len() as i64,
-                word(trail),
-                trail.len() as i64,
-            );
-            assert_eq!(wrote, expected.len() as i64 - 5, "{text:?}");
-            assert_eq!(with_byte_buffer_vec(buf, |bytes| bytes.clone()), Some(expected), "{text:?}");
-            crate::pith_cstring_release(s);
-        }
-    };
-    let plain = [b'a', 0x7f, 0x80, 0xff, 0x20, b'!', b'#', b'[', b']'];
-    unsafe {
-        let buf = pith_byte_buffer_with_capacity(0);
-        for len in 0..52usize {
-            let text: Vec<u8> = (0..len).map(|i| plain[i % plain.len()]).collect();
-            check(buf, &text, b"\"", b"\":");
-            for at in 0..len {
-                // a string cannot hold a zero byte in the middle, so start at 1
-                for c in 1..=255u8 {
-                    let mut one = text.clone();
-                    one[at] = c;
-                    check(buf, &one, b"", b"");
-                }
-                let mut two = text.clone();
-                two[at] = 1;
-                two[(at + 1) % len] = b'"';
-                check(buf, &two, b",\"", b"\":true}");
-            }
-        }
-        // growth in the middle of a text that is all escapes, from a full buffer
-        for len in [1usize, 7, 8, 9, 100, 5000] {
-            let tight = pith_byte_buffer_with_capacity(5);
-            check(tight, &vec![1u8; len], b"12345678", b"87654321");
-            pith_byte_buffer_free(tight);
-        }
-        assert_eq!(pith_byte_buffer_write_json_text(buf, std::ptr::null(), 34, 1, 34, 1), 2);
-        assert_eq!(pith_byte_buffer_write_json_text(0, std::ptr::null(), 0, 0, 0, 0), -1);
-        for bad in [-1, 9] {
-            assert_eq!(pith_byte_buffer_write_json_text(buf, std::ptr::null(), 0, bad, 0, 0), -1);
-            assert_eq!(pith_byte_buffer_write_json_text(buf, std::ptr::null(), 0, 0, 0, bad), -1);
-        }
-        pith_byte_buffer_free(buf);
     }
 }
 

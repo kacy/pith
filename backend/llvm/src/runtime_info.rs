@@ -1,6 +1,6 @@
 //! What the lowering has to know about the runtime.
 
-use pith_backend_shared::runtime_table::{AbiType, RuntimeDecl};
+use pith_backend_shared::runtime_table::{runtime_decls, AbiType, RuntimeDecl};
 use pith_runtime::abi::*;
 use std::fmt::Write;
 
@@ -15,12 +15,6 @@ pub(crate) const TRAP: &str = "asm sideeffect \"udf #7\", \"~{memory}\"() cold n
 
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) const TRAP: &str = "asm sideeffect \"ud2\", \"~{memory}\"() cold noreturn nounwind nomerge";
-
-/// Every spelling of `xs[i] = v`.
-const LIST_STORES: &[&str] = &[
-    "pith_list_set_value_strict", "pith_list_set_value_owned_strict", "pith_list_set_scalar_strict",
-    "pith_list_set_value_checked", "pith_list_set_value_owned_checked", "pith_list_set_scalar_checked",
-];
 
 pub(crate) fn llvm_type(ty: AbiType) -> &'static str {
     match ty {
@@ -103,8 +97,10 @@ pub(crate) fn prelude() -> String {
     for (name, value) in LAYOUT {
         text = text.replace(&format!("{{{name}}}"), &value.to_string());
     }
-    for name in LIST_STORES {
-        let (ty, bind, value) = if name.ends_with("_checked") { ("i64", "%r = ", " %r") } else { ("void", "", "") };
+    // every spelling of `xs[i] = v`
+    for decl in runtime_decls().filter(|decl| decl.key.starts_with("pith_list_set_")) {
+        let (name, ty) = (decl.key, runtime_ret(decl));
+        let (bind, value) = if ty == "void" { ("", "") } else { ("%r = ", " %r") };
         let _ = writeln!(
             text,
             "define internal preserve_allcc {ty} @cold.{name}(i64 %a, i64 %b, i64 %c) noinline cold nounwind nomerge \"frame-pointer\"=\"all\" {{\n  {bind}call {ty} @{name}(i64 %a, i64 %b, i64 %c)\n  ret {ty}{value}\n}}"

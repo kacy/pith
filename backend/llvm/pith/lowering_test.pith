@@ -13,7 +13,7 @@ from loops import MAX_BATCHED_LINES
 from metadata import ARRAY_MARK, CLOSURE_MARK, COUNT_MARK, ELEMENT_MARK, FIELD_MARK, GLOBAL_MARK, Kept, MOSTLY, RARELY, STRUCT_HEADER_MARK, UNROLLED, UNTIL_BATCH_ENDS
 from modules import Module, ModuleWriter, new_module_writer
 from program import COPIED_LINES, NUMBER_APPEND, read_program
-from runtime_info import RuntimeInfo, parse_runtime_info
+from runtime_info import INLINE_CALLS, RuntimeInfo, parse_runtime_info
 from text import lines_of
 
 # `t = t + xs[i]`
@@ -728,6 +728,14 @@ test "a call that became its runtime call keeps both lines":
     assert(own.1.starts_with("line: 8, ") and not own.1.contains("inlinedAt"))
     read := place_of(text, f, "@pith.list_get_strict")!
     assert(read.1.starts_with("line: 4, ") and read.1.ends_with("inlinedAt: {own.0})"))
+
+test "every inline call is one of a function that the runtime has":
+    functions := runtime_with({})!.functions
+    mut unknown: List[String] := []
+    for name in INLINE_CALLS:
+        if not functions.contains_key(name):
+            unknown.push(name)
+    assert_eq(unknown.join(" "), "")
 
 test "the closure passes know how much a closure holds":
     assert_eq(runtime_with({})!.number("CLOSURE_ENV_SLOTS"), CAPTURES)

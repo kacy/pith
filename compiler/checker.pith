@@ -36,7 +36,7 @@ from checker_extern import C_FLOAT, check_c_callback, check_extern_function, che
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
-from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_set_severity_override, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
+from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
 from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
 from return_paths import missing_return_sites, statement_always_diverges
@@ -102,11 +102,6 @@ mut signature_alias_tables: Map[String, Map[String, String]] := {}
 mut checker_module_roots: Map[String, Int] := {}
 mut checker_module_files: Map[String, String] := {}
 mut checker_module_alias_lists: Map[String, String] := {}
-# PITH_CHECK_GENERIC_BODIES, read once per initialize_checker. "off" leaves
-# generic bodies unwalked, as pass 2 always has; "silent" walks them and
-# records nothing; "count" records what the walks find as warnings, so a
-# corpus can be surveyed without a build turning red; "on" records errors.
-mut generic_body_check_mode := "off"
 
 # ---------------------------------------------------------------
 # checker state
@@ -406,13 +401,6 @@ pub fn initialize_checker(file_path: String):
     closure_rebind_names.clear()
     closure_rebind_nodes.clear()
     pattern_range_const_values.clear()
-    # on by default: a fault inside a generic body is an error, reported at
-    # its line with the specialization it was found at. the walk also
-    # registers a generic struct instance first made inside a generic body
-    # before any emission starts, and records the call-site type arguments
-    # the emitter's own re-check reads. `silent` keeps the walk and drops the
-    # reports; `count` records them as warnings; `off` skips the walk.
-    generic_body_check_mode = env_opt("PITH_CHECK_GENERIC_BODIES").unwrap_or("on")
     current_scope = create_scope(-1)
     register_builtin_types(current_scope)
 
@@ -2603,7 +2591,7 @@ fn check_drop_escapes(root: Node):
 # declaring module. called after each module's generic worklist drains, since
 # a later module can build the first instance.
 fn check_generic_drops():
-    if generic_drop_decls.len() == 0 or generic_body_check_mode == "off":
+    if generic_drop_decls.len() == 0:
         return
     mut ran := true
     while ran:
@@ -11465,7 +11453,7 @@ fn request_instance(decl_idx: Int, type_arguments: String) -> Int:
 # without a type is not queued: the call site reported it already, and the walk
 # would only repeat the report.
 fn queue_function_specialization(decl_idx: Int, self_tid: Int, inferred: List[Int]):
-    if generic_body_check_mode == "off" or decl_idx < 0:
+    if decl_idx < 0:
         return
     tids := inferred.map(instance_type)
     for t, i in tids:
@@ -11480,7 +11468,7 @@ fn queue_function_specialization(decl_idx: Int, self_tid: Int, inferred: List[In
 
 # queue a plain method of a generic struct for a walk against one instance.
 fn queue_method_specialization(method_idx: Int, inst_tid: Int):
-    if generic_body_check_mode == "off" or method_idx < 0 or inst_tid < 0:
+    if method_idx < 0 or inst_tid < 0:
         return
     entry := method_entry(method_idx, inst_tid)
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
@@ -11701,14 +11689,14 @@ fn check_worklist_entry(entry: String):
 # reads only after asking for its own walk, and pass 2's entries for the
 # concrete code must not be disturbed. definition_of is left alone on
 # purpose, so go-to-definition works inside a generic body.
+#
+# a fault inside a generic body is an error at its line, with the
+# specialization it was found at. the walk also registers a generic struct
+# instance first made inside a generic body before any emission starts, and
+# records the call-site type arguments that the emitter's own re-check reads.
 fn drain_generic_body_worklist():
-    if generic_body_check_mode == "off":
-        return
     saved_cache := ct.swap_expression_type_cache_fresh()
-    prev_reporting := checker_set_reporting(generic_body_check_mode != "silent")
-    mut prev_severity := ""
-    if generic_body_check_mode == "count":
-        prev_severity = checker_set_severity_override("warning")
+    prev_reporting := checker_set_reporting(true)
     checker_begin_dedup()
     recording_generic_types = true
     # the last body first, so that a generic that never stops reaches its limit before the
@@ -11722,8 +11710,6 @@ fn drain_generic_body_worklist():
     generic_body_queued = {}
     recording_generic_types = false
     checker_end_dedup()
-    if generic_body_check_mode == "count":
-        checker_set_severity_override(prev_severity)
     checker_set_reporting(prev_reporting)
     ct.restore_expression_type_cache(saved_cache)
 
@@ -11785,7 +11771,6 @@ pub struct CheckerSnapshot:
     pub checker_module_roots: Map[String, Int]
     pub checker_module_files: Map[String, String]
     pub checker_module_alias_lists: Map[String, String]
-    pub generic_body_check_mode: String
     pub current_scope: Int
     pub method_type_map: Map[String, Int]
     pub method_declared_kinds: Map[String, Bool]
@@ -11868,7 +11853,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         checker_module_roots: checker_module_roots.copy(),
         checker_module_files: checker_module_files.copy(),
         checker_module_alias_lists: checker_module_alias_lists.copy(),
-        generic_body_check_mode: generic_body_check_mode,
         current_scope: current_scope,
         method_type_map: method_type_map.copy(),
         method_declared_kinds: method_declared_kinds.copy(),
@@ -11952,7 +11936,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     checker_module_roots = s.checker_module_roots.copy()
     checker_module_files = s.checker_module_files.copy()
     checker_module_alias_lists = s.checker_module_alias_lists.copy()
-    generic_body_check_mode = s.generic_body_check_mode
     current_scope = s.current_scope
     method_type_map = s.method_type_map.copy()
     method_declared_kinds = s.method_declared_kinds.copy()

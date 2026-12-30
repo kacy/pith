@@ -28,11 +28,6 @@ mut checker_reporting_enabled := true
 # the walk is checking against (" in first[Int]"), so a reader can tell a
 # fault at one type from a body that is wrong at every type.
 mut checker_message_suffix := ""
-# a severity that replaces "error" while set. the count mode of the
-# generic-body check records what it finds as warnings, so a corpus can be
-# surveyed for faults inside bodies nothing ever checked before without
-# turning a build red.
-mut checker_severity_override := ""
 # while a dedup scope is open, one (node, code) pair records once; the
 # second specialization that trips over the same fault at the same node
 # adds nothing. the first report names the type it was found at.
@@ -85,7 +80,6 @@ pub fn checker_reset_diagnostics(file_path: String):
     checker_file_path = file_path
     checker_reporting_enabled = true
     checker_message_suffix = ""
-    checker_severity_override = ""
     checker_dedup_active = false
     checker_dedup_seen.clear()
     checker_alias_modules.clear()
@@ -118,13 +112,6 @@ pub fn checker_is_reporting() -> Bool:
 pub fn checker_set_message_suffix(suffix: String) -> String:
     prev := checker_message_suffix
     checker_message_suffix = suffix
-    return prev
-
-## record errors under `severity` instead of "error" from here on, and hand
-## back the previous override. pass "" to record errors as errors again.
-pub fn checker_set_severity_override(severity: String) -> String:
-    prev := checker_severity_override
-    checker_severity_override = severity
     return prev
 
 ## open a scope in which one (node, code) pair records once. nesting is
@@ -224,10 +211,7 @@ fn checker_record_at(node_idx: Int, pos: (Int, Int), severity: String, code: Str
         if checker_dedup_seen.contains_key(dedup_key):
             return
         checker_dedup_seen.insert(dedup_key, true)
-    mut recorded_severity := severity
-    if severity == "error" and checker_severity_override.len() > 0:
-        recorded_severity = checker_severity_override
-    found := Diagnostic(recorded_severity, code, told_apart(message_without_alias_receivers(message) + checker_message_suffix), checker_file_path, pos.0, pos.1, told_apart(fix))
+    found := Diagnostic(severity, code, told_apart(message_without_alias_receivers(message) + checker_message_suffix), checker_file_path, pos.0, pos.1, told_apart(fix))
     key := diagnostic_key(found)
     if not checker_recorded.contains(key):
         checker_recorded.add(key)
@@ -296,7 +280,6 @@ pub struct DiagnosticsSnapshot:
     pub current_node: Int
     pub reporting_enabled: Bool
     pub message_suffix: String
-    pub severity_override: String
     pub dedup_active: Bool
     pub dedup_seen: Map[String, Bool]
     pub alias_modules: Map[String, String]
@@ -304,7 +287,7 @@ pub struct DiagnosticsSnapshot:
 ## copy the state out. Diagnostic records are never mutated, so the
 ## list is shared one level down.
 pub fn take_diagnostics_snapshot() -> DiagnosticsSnapshot:
-    return DiagnosticsSnapshot(checker_diagnostics.copy(), checker_recorded.copy(), checker_file_path, checker_current_node, checker_reporting_enabled, checker_message_suffix, checker_severity_override, checker_dedup_active, checker_dedup_seen.copy(), checker_alias_modules.copy())
+    return DiagnosticsSnapshot(checker_diagnostics.copy(), checker_recorded.copy(), checker_file_path, checker_current_node, checker_reporting_enabled, checker_message_suffix, checker_dedup_active, checker_dedup_seen.copy(), checker_alias_modules.copy())
 
 ## make the live state a copy of the snapshot, leaving the snapshot as
 ## it was.
@@ -315,7 +298,6 @@ pub fn restore_diagnostics_snapshot(s: DiagnosticsSnapshot):
     checker_current_node = s.current_node
     checker_reporting_enabled = s.reporting_enabled
     checker_message_suffix = s.message_suffix
-    checker_severity_override = s.severity_override
     checker_dedup_active = s.dedup_active
     checker_dedup_seen = s.dedup_seen.copy()
     checker_alias_modules = s.alias_modules.copy()

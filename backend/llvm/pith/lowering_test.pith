@@ -570,7 +570,8 @@ test "every call says which line it is on":
     assert(place_of(text, f, "asm sideeffect")!.1.starts_with("line: 5,"))
 
 test "a call names a function, whatever else has its name":
-    g := "global g 0; struct g x; struct max x; func g 1 int; param x word; loc 4; add 2 0 0; ret 2; endfunc; "
+    # a function with a jump is not copied into its callers
+    g := "global g 0; struct g x; struct max x; func g 1 int; param x word; jmp L0; label L0; ret 0; endfunc; "
     for own in ["store g 1; store max 1; ", ""]:
         f := lowered(g + program("load 1 n; {own}call 2 g int 1 1; call 3 max int 2 1 2; store t 3; "))!
         assert(f.contains("@\"p.g\"(") and f.contains("@llvm.smax.i64("))

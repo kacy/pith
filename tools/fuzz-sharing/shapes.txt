@@ -678,6 +678,9 @@ declare:
     struct Giver$N:
         pub mut v: $T
         pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
     impl Drop for Giver$N:
         fn drop():
             self.out.send(Kept$N(self.v))
@@ -691,6 +694,213 @@ do:
         g$N := Giver$N($e, c$N)
     t$N := spawn taker$N(c$N)
 gives: await t$N
+
+[start given_by_a_drop]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    if true:
+        g$N := Giver$N($f, c$N)
+        g$N.v = $e
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start given_by_a_drop]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    g$N := [Giver$N($e, c$N)]
+    g$N.clear()
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start given_by_a_drop_in_a_function]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+    fn give$N(x: $T, c: Channel[Kept$N]):
+        g := Giver$N(x, c)
+do:
+    c$N := Channel[Kept$N](1)
+    give$N($e, c$N)
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start given_by_a_drop_in_a_function]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+    fn fill$N(g: Giver$N, x: $T):
+        g.v = x
+do:
+    c$N := Channel[Kept$N](1)
+    if true:
+        g$N := Giver$N($f, c$N)
+        fill$N(g$N, $e)
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start part_of_what_a_drop_gives]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    mut p$N := $f
+    if true:
+        g$N := Giver$N($e, c$N)
+        p$N = g$N.v
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+other: p$N
+
+[start part_of_what_a_drop_gives]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    p$N := Giver$N($e, c$N).part()
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+other: p$N
+
+[start part_of_what_a_drop_gives]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+    fn part$N(x: $T, c: Channel[Kept$N]) -> $T:
+        g := Giver$N(x, c)
+        return g.v
+do:
+    c$N := Channel[Kept$N](1)
+    p$N := part$N($e, c$N)
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+other: p$N
+
+[start part_of_what_a_drop_gives]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+    fn part$N(x: $T, c: Channel[Kept$N]) -> $T:
+        g := Giver$N(x, c)
+        return g.v
+do:
+    c$N := Channel[Kept$N](1)
+    s$N := spawn part$N($e, c$N)
+    p$N := await s$N
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+other: p$N
 
 [start sent_by_a_drop]
 declare:
@@ -712,29 +922,84 @@ do:
     t$N := spawn taker$N(c$N)
 gives: n$N + await t$N
 
-[start part_of_what_a_drop_gives]
+[start locked_by_a_drop]
 declare:
-    struct Kept$N:
-        pub frozen v: $T
+    guard mu$N:
+        mut held$N: $T := $f
     struct Giver$N:
         pub mut v: $T
-        pub out: Channel[Kept$N]
     impl Drop for Giver$N:
         fn drop():
-            self.out.send(Kept$N(self.v))
-    fn taker$N(c: Channel[Kept$N]) -> Int:
-        if let p = c.recv():
-            return $k(p.v)
-        return 0
+            locked mu$N:
+                held$N = self.v
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N)
 do:
-    c$N := Channel[Kept$N](1)
     mut p$N := $f
     if true:
-        g$N := Giver$N($e, c$N)
+        g$N := Giver$N($e)
         p$N = g$N.v
-    t$N := spawn taker$N(c$N)
+    t$N := spawn under$N()
 gives: await t$N
 other: p$N
+
+[start locked_by_a_drop]
+declare:
+    guard mu$N:
+        mut held$N: $T := $f
+    struct Giver$N:
+        pub mut v: $T
+    impl Drop for Giver$N:
+        fn drop():
+            locked mu$N:
+                held$N = self.v
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N)
+do:
+    if true:
+        g$N := Giver$N($e)
+    t$N := spawn under$N()
+gives: await t$N
+
+# a builtin calls the function that starts the task, or the elements come out of a channel
+
+[start mapped]
+declare:
+    fn go$N(v: $T) -> Task[Int]:
+        return spawn $k(v)
+do:
+    t$N := [$e].map(go$N)
+gives: await t$N[0]
+
+[start mapped]
+declare:
+    fn go$N(v: $T) -> Task[Int]:
+        return spawn $k(v)
+    fn all$N(all: List[$T]) -> List[Task[Int]]:
+        return all.map(go$N)
+do:
+    t$N := all$N([$e, $e])
+gives: await t$N[1]
+
+[start reduced]
+declare:
+    fn go$N(v: $T, n: Int) -> $T:
+        spawn $k(v)
+        return $f
+do:
+    r$N := [1].reduce($e, go$N)
+gives: $k(r$N)
+
+[start received_in_a_loop]
+do:
+    c$N := Channel[List[$T]](1)
+    c$N.send([$e, $e])
+    mut t$N: List[Task[Int]] := []
+    for v$N in c$N.recv().unwrap_or([]):
+        t$N.push(spawn $k(v$N))
+gives: await t$N[1]
 
 [start guard]
 declare:

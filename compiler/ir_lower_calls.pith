@@ -19,7 +19,7 @@ from ir_primitives import ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop
 from ir_extern import ir_emit_address_of, ir_emit_c_call, ir_emit_function_pointer, ir_emit_pointer_method
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
-from ir_type_infer import MAP_INSERTS, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_channel_send_needs_retain, ir_container_store_takes_count, ir_devirtualized_lambda_target, ir_infer_type, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_get_or_insert_kind_name, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_owned_container_store_name, ir_queue_generic_call, ir_specialize_static_callee, ir_store_carries_kind, ir_temp_name, ir_variant_receiver_enum_name, ir_wrap_to_tid
+from ir_type_infer import MAP_GET_OR_INSERTS, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_devirtualized_lambda_target, ir_infer_type, ir_is_map_insert, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_queue_generic_call, ir_specialize_static_callee, ir_store_of, ir_temp_name, ir_variant_receiver_enum_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_result_arg_release_helper_name, ir_subtree_keeps_storage, ir_tuple_cascade_signature, ir_tuple_stack_cascade_helper_name
 from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_generic_instance, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
 from ir_display_emit import ir_emit_result_value_to_string
@@ -1377,8 +1377,11 @@ fn ir_emit_module_alias_method(idx: Int, hooks: IrEmitHooks) -> Int:
 
 struct IrStoreCallSpec:
     call_name: String
+    # the argument whose count goes to the container, or -1
     store_value_pos: Int
+    # the register with the kind of the value for a store that takes it, or -1
     store_tag_r: Int
+    # the kind of a value to release if a channel didn't take it, or ""
     fail_release_kind: String
 
 # `recv.f(args)` where `f` is a closure-typed field of recv's struct: load the
@@ -1420,64 +1423,41 @@ fn ir_emit_closure_field_call(idx: Int, node: Node, mname: String, obj_type: Str
         ir_rc_release_reg(recv_r, recv_owned_kind)
     return r
 
-# classify container-store methods (`push`, `insert`, `set`, channel `send`):
-# rewrite borrowed values to kind-carrying stores, transfer counts for owned
-# values, mark sent values shared, and attach result-box dtors.
+# pick the runtime function of a method that stores an argument (`push`, `insert`,
+# `get_or_insert`, a channel's `send`), and prepare that argument.
 fn ir_resolve_container_store_call(node: Node, emit_name: String, impl_dispatch: Bool, obj_r: Int, arg_regs: List[Int]) -> IrStoreCallSpec:
-    mut store_value_pos := -1
-    if ir_is_channel_send_name(emit_name) or emit_name == "pith_list_push_value":
-        store_value_pos = 0
-    elif emit_name == "list_insert" or MAP_INSERTS.contains(emit_name):
-        store_value_pos = 1
+    is_send := ir_is_channel_send_name(emit_name)
+    lends := MAP_GET_OR_INSERTS.contains(emit_name)
+    mut value_pos := -1
+    if is_send or emit_name == "pith_list_push_value":
+        value_pos = 0
+    elif lends or emit_name == "list_insert" or ir_is_map_insert(emit_name):
+        value_pos = 1
+    if impl_dispatch or value_pos < 0:
+        return IrStoreCallSpec(emit_name, -1, -1, "")
+    value_expr := ir_method_call_arg_expr(node, value_pos)
+    value_r := arg_regs[value_pos]
+    mut kind := ir_rc_kind(ir_infer_type(value_expr))
+    mut owned := not ir_expr_is_borrowed(value_expr)
+    if ir_expr_is_fresh_optional_shell(value_expr) or c_argument_widens_to_result(value_expr):
+        kind = "tuple"
+        owned = true
     # an insert is a push, and the new element then moves to its place
-    store_name := if emit_name == "list_insert": "pith_list_push_value" else: emit_name
-    mut call_name := store_name
-    mut store_tag_r := -1
-    mut fail_release_kind := ""
-    if not impl_dispatch and store_value_pos < 0 and arg_regs.len() >= 2:
-        goi_kind := ir_map_get_or_insert_kind_name(emit_name)
-        if goi_kind.len() > 0:
-            value_expr := ir_method_call_arg_expr(node, 1)
-            if value_expr >= 0:
-                mut store_kind := ir_rc_kind(ir_infer_type(value_expr))
-                if ir_expr_is_fresh_optional_shell(value_expr):
-                    store_kind = "tuple"
-                if ir_store_carries_kind(goi_kind, store_kind):
-                    call_name = goi_kind
-                    store_tag_r = ir_emit_element_tag_const(store_kind)
-                ir_attach_result_box_dtor(arg_regs[1], value_expr)
-                ir_emit_share_into_map(call_name, obj_r, arg_regs[1], store_kind)
-    if not impl_dispatch and store_value_pos >= 0 and store_value_pos < arg_regs.len():
-        value_expr := ir_method_call_arg_expr(node, store_value_pos)
-        if value_expr >= 0:
-            mut store_kind := ir_rc_kind(ir_infer_type(value_expr))
-            mut borrowed := ir_expr_is_borrowed(value_expr)
-            if ir_expr_is_fresh_optional_shell(value_expr) or c_argument_widens_to_result(value_expr):
-                store_kind = "tuple"
-                borrowed = false
-            mut kind_store := ir_map_kind_store_name(emit_name, not borrowed)
-            if kind_store.len() == 0 and borrowed:
-                kind_store = ir_list_kind_store_name(store_name)
-            if ir_store_carries_kind(kind_store, store_kind):
-                call_name = kind_store
-                store_tag_r = ir_emit_element_tag_const(store_kind)
-            elif borrowed:
-                if ir_channel_send_needs_retain(emit_name, store_kind):
-                    ir_rc_retain_reg(arg_regs[store_value_pos], store_kind)
-            elif ir_container_store_takes_count(store_kind):
-                owned_store := ir_owned_container_store_name(store_name)
-                if owned_store.len() > 0:
-                    call_name = owned_store
-            ir_attach_result_box_dtor(arg_regs[store_value_pos], value_expr)
-            ir_emit_share_into_map(call_name, obj_r, arg_regs[store_value_pos], store_kind)
-            if ir_is_channel_send_name(emit_name):
-                if store_kind.len() > 0:
-                    fail_release_kind = store_kind
-                if c_argument_widens(value_expr):
-                    ir_emit_share_reg(arg_regs[store_value_pos], "tuple")
-                else:
-                    ir_emit_share_expr(arg_regs[store_value_pos], value_expr)
-    return IrStoreCallSpec(call_name, store_value_pos, store_tag_r, fail_release_kind)
+    store := ir_store_of(if emit_name == "list_insert": "pith_list_push_value" else: emit_name, kind, owned)
+    tag_r := if store.takes_kind: ir_emit_element_tag_const(kind) else: -1
+    # a channel has a count of each value in it. the task that receives the value gets that
+    # count, or the channel drops it when it dies with the value still inside.
+    if is_send and not owned:
+        ir_rc_retain_reg(value_r, kind)
+    ir_attach_result_box_dtor(value_r, value_expr)
+    ir_emit_share_into_map(store.call, obj_r, value_r, kind)
+    if not is_send:
+        return IrStoreCallSpec(store.call, if lends: -1 else: value_pos, tag_r, "")
+    if c_argument_widens(value_expr):
+        ir_emit_share_reg(value_r, "tuple")
+    else:
+        ir_emit_share_expr(value_r, value_expr)
+    return IrStoreCallSpec(store.call, value_pos, tag_r, kind)
 
 # attach payload destructors to optional shells returned by transferring or
 # owned-receiver runtime getters (`pop`, `get`, `recv`, etc.).

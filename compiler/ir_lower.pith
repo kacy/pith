@@ -17,7 +17,7 @@ from ir_primitives import ir_compound_assignment_ir_op, ir_emit_bool_literal, ir
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name, ARRAY_RESULT, ir_array_address, ir_copy_array, ir_declare_array, ir_new_array
-from ir_type_infer import ir_await_retkind, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name, ir_strict_keyed_type, ir_enter_return_type, ir_store_carries_kind
+from ir_type_infer import ir_await_retkind, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_of, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name, ir_strict_keyed_type, ir_enter_return_type
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_node_type_may_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx, ir_subtree_mentions_ident
 from ir_rc_lifecycle import ir_attach_local_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_inflight_releases, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_for_iterable_needs_count, ir_for_map_borrows_values, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_arm_part_may_drop, ir_match_guard_needs_shell, ir_match_pin_name, ir_match_subject_is_owned, ir_match_value_may_view, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_pin_inflight, ir_pin_operand, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell, ir_builds_its_own_box
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_of, ir_emit_share_into_map
@@ -1462,73 +1462,38 @@ fn ir_emit_index_store(target_idx: Int, value_idx: Int, compound_op: String) -> 
         value_r = ir_emit_holder_value(value_idx, value_type, ir_optional_inner_type_of_tid(c_get_expr_type(target_idx)))
         if idx_owned_inflight:
             ir_inflight_drop(idx_r)
-    # tagged containers retain stored elements in the runtime. a borrowed heap
-    # value carries its kind with it, so the container adopts it where it has
-    # none and takes exactly one count either way. a list used to get a
-    # compensating retain here on top of the one the runtime store took,
-    # because nothing told a tagged list from an untagged one.
-    idx_store_kind := ir_rc_kind(value_type)
-    mut set_name := ir_index_set_call_name(ir_bytes_keyed_type(target.children[0], obj_type))
-    mut idx_borrowed := not joins_text and ir_expr_is_borrowed(value_idx)
-    # a fresh optional shell is built right here by ir_emit_value_for_target,
-    # so this frame is its only owner however the value itself classifies:
-    # a bare `none` falls through to borrowed and sent the store down the
-    # retaining path, stranding a shell per `m[k] = none`.
-    if ir_expr_is_fresh_optional_shell(value_idx):
-        idx_borrowed = false
-    # into an optional slot the value always arrives owned: the preparation
-    # above retains a borrowed shell (ir_emit_optional_for_target). treated as
-    # borrowed, the store retained it again, and `m[k] = x` with an optional
-    # parameter `x` leaked one shell per store.
-    if value_type == "tuple":
-        idx_borrowed = false
+    # an optional or a result was built or counted above, and joined text is new. so this frame
+    # owns them, whatever the expression is.
+    owned := joins_text or value_type == "tuple" or ir_expr_is_fresh_optional_shell(value_idx) or not ir_expr_is_borrowed(value_idx)
+    kind := ir_rc_kind(value_type)
+    set_name := ir_index_set_call_name(ir_bytes_keyed_type(target.children[0], obj_type))
+    store := ir_store_of(set_name, kind, owned)
     # a list store goes through the strict entry points, which stop on an
     # index outside the list the way a read does. inside a fallible function a
     # bad index fails the function instead: the store is a `_checked` one that
     # returns whether it stored, so the bounds test is the store's own.
     list_store := set_name == "pith_list_set_value"
     checked_store := list_store and ir_current_func_miss_fails
-    mut owned_kind := ""
-    if not idx_borrowed and ir_container_store_takes_count(idx_store_kind):
-        owned_kind = idx_store_kind
-    mut idx_kind_store := ir_map_kind_store_name(set_name, not idx_borrowed)
-    if idx_kind_store.len() == 0 and idx_borrowed:
-        idx_kind_store = ir_list_kind_store_name(set_name)
-    if ir_store_carries_kind(idx_kind_store, idx_store_kind):
+    owned_kind := if owned: kind else: ""
+    if store.takes_kind:
         # the kind-carrying store has no checked form, so it is checked first.
         if checked_store:
             ir_emit_list_store_bounds_check(target.children[1], obj_r, idx_r, value_r, owned_kind)
-        if list_store:
-            idx_kind_store = idx_kind_store + "_strict"
-        tag_r := ir_emit_element_tag_const(idx_store_kind)
-        ir_emit_share_into_map(idx_kind_store, obj_r, value_r, idx_store_kind)
-        ir_emit_call4(ir_reg(), idx_kind_store, "void", obj_r, idx_r, value_r, tag_r)
-        ir_release_owned_index_key(target.children[1], idx_r)
-        ir_unpin_inflight(obj_r, obj_pin)
-        ir_unpin_inflight(idx_r, idx_pin)
-        if obj_owned_inflight:
-            ir_inflight_drop(obj_r)
-        ir_release_owned_store_receiver(target.children[0], obj_r)
-        return true
-    if not idx_borrowed and ir_container_store_takes_count(idx_store_kind):
-        # `m[k] = "v-{i}"` builds a value nobody else tracks. the store takes
-        # the count the temporary was holding instead of adding its own, which
-        # is what leaves it with exactly one owner.
-        owned_store := ir_owned_container_store_name(set_name)
-        if owned_store.len() > 0:
-            set_name = owned_store
-    # a scalar into a list has no count to take or drop, and saying so lets
-    # the codegen keep a loop's list header reads out of the loop
-    if set_name == "pith_list_set_value" and ir_type_is_scalar_word(value_type):
-        set_name = "pith_list_set_scalar"
-    if checked_store:
-        stored_r := ir_reg()
-        ir_emit_call3(stored_r, set_name + "_checked", "int", obj_r, idx_r, value_r)
-        ir_emit_list_store_miss_arm(stored_r, target.children[1], idx_r, value_r, owned_kind)
+        tag_r := ir_emit_element_tag_const(kind)
+        ir_emit_share_into_map(store.call, obj_r, value_r, kind)
+        ir_emit_call4(ir_reg(), if list_store: store.call + "_strict" else: store.call, "void", obj_r, idx_r, value_r, tag_r)
     elif list_store:
-        ir_emit_call3(ir_reg(), set_name + "_strict", "void", obj_r, idx_r, value_r)
+        # a scalar has no count to take or drop, and saying so lets the
+        # codegen keep a loop's list header reads out of the loop
+        list_call := if ir_type_is_scalar_word(value_type): "pith_list_set_scalar" else: store.call
+        if checked_store:
+            stored_r := ir_reg()
+            ir_emit_call3(stored_r, list_call + "_checked", "int", obj_r, idx_r, value_r)
+            ir_emit_list_store_miss_arm(stored_r, target.children[1], idx_r, value_r, owned_kind)
+        else:
+            ir_emit_call3(ir_reg(), list_call + "_strict", "void", obj_r, idx_r, value_r)
     else:
-        ir_emit_call3(ir_reg(), set_name, "void", obj_r, idx_r, value_r)
+        ir_emit_call3(ir_reg(), store.call, "void", obj_r, idx_r, value_r)
     # a store reads its key the same way a lookup does: the runtime copies the
     # key bytes into the map's own storage rather than keeping the caller's
     # string, so an owned key temporary dies here too. the stored *value* is a

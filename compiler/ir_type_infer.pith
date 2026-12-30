@@ -935,147 +935,60 @@ pub fn ir_callee_is_function_expr(callee_idx: Int, callee_node: Node) -> Bool:
         return false
     return get_type_info(callee_tid).kind == "function"
 
-# the list store that carries the element's kind with it, or "" when this is
-# not a list store. only the borrowed stores have a kind-carrying variant: an
-# owned value transfers its count instead of taking one, which the `_owned`
-# stores already do.
-pub fn ir_list_kind_store_name(emit_name: String) -> String:
-    return match emit_name:
-        "pith_list_push_value" => "list_push_kind"
-        "pith_list_set_value" => "list_set_kind"
-        _ => ""
-
 # whether a value of this type is a plain machine word with no count: an
 # Int, a Float or a Bool. this names the types outright rather than taking
 # an empty ir_rc_kind, which also covers types the emitter could not infer.
 pub fn ir_type_is_scalar_word(type_hint: String) -> Bool:
     return type_hint == "int" or type_hint == "float" or type_hint == "bool"
 
-# the value kinds a container learns from the store rather than from its
-# constructor.
+MAP_INSERTS := ir_map_calls(["map_insert"])
+# the maps' `get_or_insert`, which lends its second argument: it can hand it back
+pub MAP_GET_OR_INSERTS := ir_map_calls(["map_get_or_insert"])
+
+# whether `call` stores its second argument in a map
+pub fn ir_is_map_insert(call: String) -> Bool:
+    return MAP_INSERTS.contains(call)
+
+# how a container takes a value
+pub struct IrStore:
+    # the runtime function to call
+    pub call: String
+    # whether its last argument is the kind of the value (ir_emit_element_tag_const)
+    pub takes_kind: Bool = false
+
+# the store for a value of `kind` (ir_rc_kind), where `store` is the one for a value without a
+# count. an `owned` value brings a count, which the container takes over. for any other value
+# the container takes a count of its own.
 #
-# a container's flavor is normally picked at construction from the checked
-# type, but a map literal reads its value kind off the first entry, and an
-# empty `{}` has none, so `f({})` and every other empty map literal built a
-# map that owned nothing it held. carrying the kind on the store settles it
-# where the kind is known for certain: a map learns it at each store
-# (`learn_kind`), and a list adopts it at the first (`adopt_element_tag`),
-# so the count no longer depends on the constructor having guessed right. a
-# list that cannot adopt takes the compensating count in the runtime
-# instead, the same leak the emitter used to add here.
-#
-# it is also what stops a *tagged* container being counted twice, which is
-# what a list store did: the list retained in the runtime and the emitter
-# retained again, because nothing at the store told a tagged list from an
-# untagged one. the kind is that missing evidence, and because the same
-# `store_kind` decides both whether to carry it and whether to skip the
-# compensating retain, the two cannot disagree.
-#
-# strings in a list stay on the constructor path. that flavor has always been
-# picked correctly there, and routing it through the kind store would rewrite
-# every string insert in the tree for no change in ownership.
-fn ir_store_learns_kind(store_kind: String) -> Bool:
-    if store_kind == "list" or ir_kind_is_struct_header(store_kind):
-        return true
-    return store_kind == "bytes" or store_kind == "closure" or store_kind == "channel" or store_kind == "sync"
+# most stores carry the kind, because the constructor may not have known it: `{}` has no entry
+# to ask. a map learns it from every store (`learn_kind`), and a list from the first one that
+# carries it (`adopt_element_tag`). a list of Strings and a list that takes over a count know
+# their kind from the constructor. if one doesn't, the value leaks, and is never freed too
+# early.
+pub fn ir_store_of(store: String, kind: String, owned: Bool) -> IrStore:
+    if kind == "" or ir_is_channel_send_name(store):
+        return IrStore(store)
+    if MAP_INSERTS.contains(store):
+        return IrStore(store + (if owned: "_owned_kind" else: "_kind"), true)
+    if MAP_GET_OR_INSERTS.contains(store):
+        return IrStore(store + "_kind", true)
+    if owned:
+        return IrStore(store + "_owned")
+    if kind == "string":
+        return IrStore(store)
+    return IrStore(if store == "pith_list_push_value": "list_push_kind" else: "list_set_kind", true)
 
-# whether a store of a value uses `store`, which carries the value's kind, or is "" where a
-# container has no such store. a map learns that its values are Strings from a store too.
-pub fn ir_store_carries_kind(store: String, store_kind: String) -> Bool:
-    if store == "":
-        return false
-    return ir_store_learns_kind(store_kind) or (store_kind == "string" and store.starts_with("map_"))
-
-# the stores of a map, one for each kind of key
-pub MAP_INSERTS := ir_map_calls(["map_insert"])
-MAP_GET_OR_INSERTS := ir_map_calls(["map_get_or_insert"])
-
-# the map store that carries the value's kind with it, or "" when this is not
-# a map store.
-pub fn ir_map_kind_store_name(emit_name: String, owned: Bool) -> String:
-    if not MAP_INSERTS.contains(emit_name):
-        return ""
-    return emit_name + (if owned: "_owned_kind" else: "_kind")
-
-# the kind-carrying `get_or_insert` runtime symbol, or "" for other methods.
-pub fn ir_map_get_or_insert_kind_name(emit_name: String) -> String:
-    return if MAP_GET_OR_INSERTS.contains(emit_name): emit_name + "_kind" else: ""
-
-# true when a *borrowed* value sent down a channel needs a count added here
-# rather than by the receiving end. a channel is a counted container like a
-# list: a store into it takes a count, so a borrowed value sent gets one here.
-# that count is consumed by whoever receives the value (the receive hands the
-# shell a destructor for it) or by the channel's own free, which drains what
-# was never received and releases each value by the payload tag recorded at
-# construction. an owned value simply transfers.
-#
-# lists and maps used to be on this list too. both now carry the stored
-# value's kind (ir_list_kind_store_name, ir_map_kind_store_name), so the
-# runtime knows whether it owns the value and takes the count itself: the
-# one place that can answer the question the emitter was guessing at.
-pub fn ir_channel_send_needs_retain(emit_name: String, store_kind: String) -> Bool:
-    return ir_is_channel_send_name(emit_name) and store_kind.len() > 0
-
-# the value kinds a container store may take the caller's count for.
-#
-# struct values were the last holdout: a `for` loop variable used to write
-# its borrowed element into the same named slot a later `:=` of that name
-# reused, so the rebind released a count the loop never took
-# (`std.crypto.x509.verify_chain_issuers` had exactly that shape), and the
-# second count a struct store took was what absorbed that over-release.
-# loop variables now get storage of their own, so the mask is gone and a
-# struct built straight into a container transfers like every other kind.
-pub fn ir_container_store_takes_count(store_kind: String) -> Bool:
-    if store_kind == "string" or store_kind == "bytes":
-        return true
-    if ir_kind_is_struct_header(store_kind):
-        return true
-    if store_kind == "channel" or store_kind == "sync":
-        return true
-    return store_kind == "list" or store_kind == "closure"
-
-# the variant of a container store that takes the caller's count instead of
-# adding one of its own, or "" for a store with no such variant.
-#
-# a value built straight into a container (`l.push("v-{i}")`, `m[k] = "v-{i}"`)
-# is an owned temporary the caller stops tracking at the store. the caller
-# skips its release there (ownership transfers into the container), but the
-# runtime store also took a count of its own, so the value ended up with two
-# counts and one release. these entry points complete the transfer by not
-# taking that second count.
-#
-# whether there is a count to take is the runtime's call, not the emitter's:
-# only the container knows if it was built tagged to own its elements. an
-# untagged one takes nothing and the caller's count stays outstanding, which
-# is a leak rather than an element nothing keeps alive. see docs/ownership.md.
-pub fn ir_owned_container_store_name(emit_name: String) -> String:
-    return match emit_name:
-        "pith_list_push_value" => "pith_list_push_value_owned"
-        "pith_list_set_value" => "pith_list_set_value_owned"
-        _ => ""
-
-# list ctor for elem kind.
+# the constructor of a list of values of `elem_kind` (ir_rc_kind)
 pub fn ir_list_ctor_for_elem_kind(elem_kind: String) -> String:
-    if elem_kind == "string":
-        return "pith_list_new_cstr"
-    if elem_kind == "list":
-        return "pith_list_new_nested_list"
-    if ir_kind_is_struct_header(elem_kind):
-        return "pith_list_new_struct"
-    if elem_kind == "bytes":
-        return "pith_list_new_bytes"
-    # a route table or a middleware chain is a List of closures. untagged it
-    # owned nothing, which made every closure that reached one live on a
-    # count somebody else was holding, and there is no somebody else once a
-    # fn value transfers its count at the call.
-    if elem_kind == "closure":
-        return "pith_list_new_closure"
-    # a channel handle is counted, so a List[Channel[T]] owns its elements
-    if elem_kind == "channel":
-        return "pith_list_new_channel"
-    if elem_kind == "sync":
-        return "pith_list_new_sync"
-    return "pith_list_new_default"
+    return match elem_kind:
+        "string" => "pith_list_new_cstr"
+        "list" => "pith_list_new_nested_list"
+        "struct" | "tuple" => "pith_list_new_struct"
+        "bytes" => "pith_list_new_bytes"
+        "closure" => "pith_list_new_closure"
+        "channel" => "pith_list_new_channel"
+        "sync" => "pith_list_new_sync"
+        _ => "pith_list_new_default"
 
 # the most elements one `pith_list_of` call takes
 IR_LIST_OF_MAX := 8

@@ -1,4 +1,7 @@
 # types that differ only in the order of `?`, `!` and `->` are different element types.
+#
+# the last two tests are memory errors where two types are taken for one: a list then releases
+# a function as a result.
 
 fn ok(x: String) -> String!:
     return x
@@ -26,8 +29,65 @@ fn an_optional_function_and_a_function_that_returns_an_optional():
     assert_eq(call_optional([fn() => 1, none]), [1, -1])
     assert_eq(call_each([fn() -> Int? => 2, fn() -> Int? => none]), [2, -2])
 
+fn half(n: Int) -> Int!(fn() -> String):
+    if n % 2 == 1:
+        text := "{n} is odd"
+        fail fn() => text
+    return n / 2
+
+fn halver(n: Int) -> fn() -> Int!:
+    return fn() -> Int! => half(n) catch 0 - n
+
+fn count[T](xs: List[T]) -> Int:
+    return xs.map(fn(x: T) => x).len()
+
+fn a_function_as_the_error_and_a_function_that_returns_a_result():
+    xs: List[Int!(fn() -> String)] := [half(3), half(4)]
+    ys: List[fn() -> Int!] := [halver(5), halver(6)]
+    assert_eq([count(xs), count(ys)], [2, 2])
+    mut text: List[String] := []
+    for x in xs:
+        n := x catch why:
+            text.push(why())
+            continue
+        text.push("{n}")
+    assert_eq(text, ["3 is odd", "2"])
+    assert_eq(ys.map(fn(y: fn() -> Int!) => y() catch 0), [-5, 3])
+
+fn parse(text: String) -> Int!:
+    if text.is_empty():
+        fail "no text"
+    return text.len()
+
+fn checked(n: Int) -> (Int!)!:
+    if n < 0:
+        fail "negative"
+    return parse("x".repeat(n))
+
+fn explained(n: Int) -> Int!(String!):
+    if n < 0:
+        fail ok("negative")
+    return n
+
+fn a_result_as_the_value_and_a_result_as_the_error():
+    xs: List[(Int!)!] := [checked(-1), checked(0), checked(3)]
+    ys: List[Int!(String!)] := [explained(-1), explained(3)]
+    assert_eq([count(xs), count(ys)], [3, 2])
+    assert_eq(xs.map(fn(x: (Int!)!) => (x catch parse("four")) catch 0), [4, 0, 3])
+    mut text: List[String] := []
+    for y in ys:
+        n := y catch why:
+            text.push(why catch "no text")
+            continue
+        text.push("{n}")
+    assert_eq(text, ["negative", "3"])
+
 fn main():
     an_optional_result_and_a_result_of_an_optional()
     print("an optional result and a result of an optional: ok")
     an_optional_function_and_a_function_that_returns_an_optional()
     print("an optional function and a function that returns an optional: ok")
+    a_function_as_the_error_and_a_function_that_returns_a_result()
+    print("a function as the error and a function that returns a result: ok")
+    a_result_as_the_value_and_a_result_as_the_error()
+    print("a result as the value and a result as the error: ok")

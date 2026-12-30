@@ -33,7 +33,7 @@ from driver import dr_is_trusted_std_bytes_file
 from checker_equality import is_same_type, reset_equality_state, types_structurally_equal, types_compatible
 from checker_extern import C_FLOAT, check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
-from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
+from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
 from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_set_severity_override, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
@@ -518,46 +518,6 @@ pub fn process_import_aliases(root_idx: Int):
                                     continue
                                 generic_named_import_entries.push(current_checker_module_path + "\t" + imported_name + "\t" + mod_path)
                                 index_all_named_import_source(current_checker_module_path + "\t" + imported_name, mod_path)
-
-# one type argument, spelled so the spelling names the type. get_type_name
-# answers with the bare kind for every unnamed composite — "List" for every
-# list, "Map" for every map, "optional" for every optional — so an instance
-# named from it keyed Holder[List[Int]] and Holder[List[String]] alike, and
-# whichever was built first handed the other its field types. spelling the
-# element out separates them.
-#
-# a named leaf (a struct, an enum, a primitive) already names itself. the symbols of
-# the emitter have these names too: no two types of a program share one, and there is
-# no space in it.
-pub fn instance_type_arg_name(tid: Int) -> String:
-    if tid < 0:
-        return get_type_name(tid)
-    info := get_type_info(tid)
-    if info.kind == "list":
-        return "List[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "set":
-        return "Set[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "task":
-        return "Task[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "channel":
-        return "Channel[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "map":
-        return "Map[" + instance_type_arg_name(info.key_type) + "," + instance_type_arg_name(info.value_type) + "]"
-    if info.kind == "optional":
-        return "optional[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "result":
-        return "result[" + instance_type_arg_name(info.value_type) + "," + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "tuple":
-        mut elems: List[String] := []
-        for e in info.elements:
-            elems.push(instance_type_arg_name(e))
-        return "tuple[" + elems.join(",") + "]"
-    if info.kind == "function":
-        mut params: List[String] := []
-        for pt in info.param_types:
-            params.push(instance_type_arg_name(pt))
-        return "fn[" + params.join(",") + "][" + instance_type_arg_name(info.return_type) + "]"
-    return get_type_name(tid)
 
 # build an instantiation name like "Pair[Int,String]"
 fn build_instantiated_type_name(base: String, type_args: List[Int]) -> String:

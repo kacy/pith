@@ -158,27 +158,26 @@ fn text_of_a_pipe(dir: String) -> Bool!:
         assert(text.len() == size + 2 and text.starts_with("é") and text == "é" + "p".repeat(size))
     return true
 
-fn append_lines(path: String, is_done: AtomicInt) -> Int:
-    mut lines := 0
-    while is_done.load() == 0:
-        append_file(path, "a line\n") catch false
-        lines += 1
-    return lines
+fn append_lines(path: String, is_done: AtomicInt) -> Bool!:
+    for _i in 0..3000:
+        append_file(path, "a line\n")!
+    is_done.store(1)
+    return true
 
-# a file that grows meanwhile gives what it had at some point
+# a file that grows meanwhile gives what it had at some point. that can end inside of a line.
 fn text_that_grows(dir: String) -> Bool!:
     path := dir + "/growing"
-    write_file(path, "a line\n")!
+    text := "a line\n".repeat(3000)
+    write_file(path, "")!
     is_done := AtomicInt(0)
     writer := spawn append_lines(path, is_done)
     mut seen := 0
-    for _i in 0..300:
-        text := read_file(path)!
-        assert(text.len() >= seen and text == "a line\n".repeat(text.len() / 7))
-        seen = text.len()
-    is_done.store(1)
-    assert((await writer) > 0)
-    return true
+    while is_done.load() == 0:
+        got := read_file(path)!
+        assert(got.len() >= seen and text.starts_with(got))
+        seen = got.len()
+    assert(read_file(path)! == text)
+    return (await writer)!
 
 fn cut_off(path: String, text: String, is_done: AtomicInt) -> Bool!:
     for _i in 0..30:

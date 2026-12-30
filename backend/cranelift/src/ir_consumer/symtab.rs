@@ -7,7 +7,7 @@ use cranelift::codegen::ir::SourceLoc;
 use cranelift::codegen::CompiledCode;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use pith_backend_shared::ir_symbols::has_frame;
-use pith_runtime::backtrace::{LOC_LINE_BITS, LOC_LINE_MASK, LOC_MAX_FILE_ID};
+use pith_runtime::backtrace::{LOC_LINE_MASK, LOC_PLACE};
 use std::collections::HashMap;
 
 pub(super) struct CompiledSym {
@@ -30,17 +30,14 @@ pub(super) struct InlinedLine {
 }
 
 impl InlinedLine {
-    /// Marks a source location that is an index into the caller's `InlinedLine`s. A packed
-    /// line has a lower file number.
-    const MARK: u32 = (LOC_MAX_FILE_ID + 1) << LOC_LINE_BITS;
-
+    /// The source location that stands for the caller's `InlinedLine` at an index.
     pub(super) fn location(index: usize) -> Option<SourceLoc> {
         // the highest one would be cranelift's "no location"
-        (index < LOC_LINE_MASK as usize).then(|| SourceLoc::new(Self::MARK | index as u32))
+        (index < LOC_LINE_MASK as usize).then(|| SourceLoc::new(LOC_PLACE + index as u32))
     }
 
     pub(super) fn index(location: u32) -> Option<usize> {
-        (location >= Self::MARK).then_some((location & LOC_LINE_MASK) as usize)
+        location.checked_sub(LOC_PLACE).map(|index| index as usize)
     }
 }
 
@@ -89,13 +86,18 @@ pub(super) fn collect_compiled_sym(
         display_name.clear();
     }
     let code_len = code.buffer.total_size();
+    let calls = code.buffer.call_sites().map(|call| call.ret_addr - 1);
+    let mut stops: Vec<u32> = calls.chain(code.buffer.traps().iter().map(|trap| trap.offset)).collect();
+    stops.sort_unstable();
     let mut lines: Vec<(u32, u32)> = Vec::new();
     for sl in code.buffer.get_srclocs_sorted() {
         let packed = if sl.loc.is_default() {
             // code without a location has the line of the code before it. a function that
-            // was copied there ends with its last located instruction
+            // was copied there ends with its last located instruction, so a call or a trap
+            // after that is the caller's
             let before = lines.last().and_then(|&(_, location)| InlinedLine::index(location));
-            let Some(index) = before else {
+            let next_stop = stops.get(stops.partition_point(|&stop| stop < sl.start));
+            let (Some(index), Some(_)) = (before, next_stop.filter(|&&stop| stop < sl.end)) else {
                 continue;
             };
             inlined[index].call_line
@@ -187,7 +189,7 @@ fn intern_str<'a>(
     }
 }
 
-/// The table of places in source functions, each once.
+/// The table of places for inlined code, each once.
 #[derive(Default)]
 struct Places {
     /// PlaceEntry { name_off: u32, name_len: u32, packed_loc: u32, caller: u32 }
@@ -235,7 +237,7 @@ pub(super) fn emit_symtab_data(
         functions.insert(sym.func_id, (name, sym.def_loc));
     }
 
-    // SymEntry (32 bytes) + LineEntry (8 bytes), which holds the number of a place
+    // SymEntry (32 bytes) + LineEntry (8 bytes)
     let mut places = Places::default();
     let mut place = |func_id: FuncId, line: u32, caller: u32| {
         let (name, def_loc) = functions.get(&func_id).copied().unwrap_or_default();
@@ -246,24 +248,31 @@ pub(super) fn emit_symtab_data(
     let mut sym_buf: Vec<u8> = vec![0u8; syms.len() * 32];
     for (i, sym) in syms.iter().enumerate() {
         let ((name_off, name_len), _) = functions[&sym.func_id];
-        let (line_start, line_count) = if sym.lines.is_empty() {
+        let mut lines: Vec<(u32, u32)> = Vec::with_capacity(sym.lines.len());
+        for &(pc_off, location) in &sym.lines {
+            let location = match InlinedLine::index(location) {
+                Some(index) => {
+                    let InlinedLine { callee, line, call_line } = sym.inlined[index];
+                    let call = place(sym.func_id, call_line, 0);
+                    let number = place(callee, line, call);
+                    // past the last number, a trace lacks the frame of the callee
+                    if number <= LOC_LINE_MASK { LOC_PLACE + number } else { call_line }
+                }
+                None => location,
+            };
+            lines.push((pc_off, location));
+        }
+        lines.dedup_by_key(|line| line.1);
+        let (line_start, line_count) = if lines.is_empty() {
             (0u32, 0u32)
         } else if let (Ok(start32), Ok(count32)) =
-            (u32::try_from(line_total), u32::try_from(sym.lines.len()))
+            (u32::try_from(line_total), u32::try_from(lines.len()))
         {
-            for &(pc_off, location) in &sym.lines {
-                let number = match InlinedLine::index(location) {
-                    Some(index) => {
-                        let InlinedLine { callee, line, call_line } = sym.inlined[index];
-                        let call = place(sym.func_id, call_line, 0);
-                        place(callee, line, call)
-                    }
-                    None => place(sym.func_id, location, 0),
-                };
+            for &(pc_off, location) in &lines {
                 line_buf.extend_from_slice(&pc_off.to_le_bytes());
-                line_buf.extend_from_slice(&number.to_le_bytes());
+                line_buf.extend_from_slice(&location.to_le_bytes());
             }
-            line_total += sym.lines.len();
+            line_total += lines.len();
             (start32, count32)
         } else {
             (0u32, 0u32)

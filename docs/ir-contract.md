@@ -93,7 +93,7 @@ callback NAME RESULT TYPE... declares a function of the program that C or the
                              address of its arguments, for `pith_call_blocking`.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
 export NAME                  makes function NAME of the Pith library visible to the
-                             programs that link it, with the symbol `p.NAME`.
+                             programs that link it, with the symbol `l.NAME`.
 import NAME NPARAM RETTYPE   declares a function of the Pith library that this
                              program calls (see [The Pith library](#the-pith-library)).
 func_meta SYM FILE LINE "display"
@@ -771,13 +771,16 @@ the thread sanitizer only knows the operations of code that it has instrumented.
 
 ### The Pith library
 
-The builtins for sets, maps and channels are in `std/runtime/table.pith`, `sets.pith`,
-`maps.pith` and `channel.pith`. A build would spend more time on these modules than on a
-small program, so they are compiled once, into the object `pith_library.cranelift.o` or
-`pith_library.llvm.o`. It is beside `libpith_runtime.a` in a release. In a checkout it is
-in `target/release/`, and `pith` makes it when a program first needs it, and again when the
-compiler or one of the modules changes. A release without the object for a backend compiles
-the modules with each program that needs them.
+Many builtins are functions of modules in `std/runtime/`. A build would spend more time on
+some of these modules than on a small program. The ones for sets, maps, channels, new
+texts, files, standard input and the environment are therefore compiled once, into the object
+`pith_library.cranelift.o` or `pith_library.llvm.o`. `LIBRARY_MODULES` in
+`compiler/pith_builtins.pith` names them. The short methods of a text, such as `starts_with`,
+are not among them: a call of the library takes longer than their work, and a backend can put
+their code in place of a call only when it compiles them with the program. The object is beside `libpith_runtime.a` in a
+release. In a checkout it is in `target/release/`, and `pith` makes it when a program first
+needs it, and again when the compiler or one of the modules changes. A release without the
+object for a backend compiles the modules with each program that needs them.
 
 `ir_driver --library std/runtime/library.pith` writes the IR of the library, which has an
 `export` line for each builtin. Its `main` has the name `library.start`. That function sets
@@ -787,13 +790,21 @@ Each function of the library has a section of its own, so the linker leaves out 
 that a program doesn't use. A symbol table or a table of overflow traps would refer to every
 function and keep them all in the program, so the library has neither. A stack trace
 therefore has no frames of the library. Arithmetic that traps would stop a program without a
-message, so the modules use `wrapping_add` and similar functions, or check for an overflow
-and call `pith_runtime_error`.
+message. Where a sum or a product can be too large for an Int, the modules use
+`wrapping_add` and similar functions, or check for an overflow and call
+`pith_runtime_error`.
 
 `ir_driver --with-library` leaves these modules out of a program. Dead code removal then
 writes an `import` line for each function of the library that live code calls. `main` calls
 `library.start` ahead of the program's own globals. If the program needs nothing else from
 the library, the call is removed and the object is not linked.
+
+A std module can import one of these modules for more than its builtins: `std.os` changes the
+environment with `std.runtime.environment`. A program with such an import compiles the module,
+and gets its builtins from there and not from the library, so `env` sees the change. The
+library has its own copy of the module's globals, which such a program doesn't use. A module
+in the library must therefore not call functions of another module that read or change
+globals which std changes too.
 
 The library is compiled with the usual settings. These builds compile the modules from
 source, because they need other code or the whole IR: `PITH_QUARANTINE`, `PITH_SANITIZE`,

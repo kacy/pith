@@ -1,0 +1,86 @@
+# a deferred line that fails on a bad index ends there, and the function returns what it
+# was going to, one shape per SHAPE value (tooling/leak_check.sh registers each). the
+# value that waits to be returned and the pieces that the line had built both have a
+# count to drop. tests/cases/test_deferred_miss checks the same shapes for values.
+import leakprobe as probe
+import std.env as env
+
+struct Row:
+    pub name: String
+
+fn low(i: Int) -> String!:
+    if i % 2 == 1:
+        fail "low failed with the number {i}"
+    return "low is fine with the number {i}"
+
+fn note(text: String, row: Row) -> Int:
+    return text.len() + row.name.len()
+
+fn forwarded(xs: List[Int], i: Int) -> String!:
+    defer note("row {xs[3]}", Row("r{i}"))
+    return low(i)
+
+fn plain(xs: List[Int], i: Int) -> String!:
+    defer note("row {i}, {xs[3]}", Row("r{i}"))
+    return "a value of {i}"
+
+fn local(xs: List[Int], i: Int) -> String!:
+    text := "a local of {i}"
+    defer note("row {i}", Row("r{i} {xs[3]}"))
+    return text
+
+fn passed_on(xs: List[Int], i: Int) -> List[String]!:
+    defer note("row {i}", Row("r{i} {xs[3]}"))
+    text := low(i)!
+    return [text, "and {i}"]
+
+fn failed(xs: List[Int], i: Int) -> List[String]!:
+    errdefer note("row {i}", Row("r{i} {xs[3]}"))
+    if i % 2 == 0:
+        fail "failed with {i}"
+    return ["fine with {i}"]
+
+fn optional(xs: List[Int], i: Int) -> String?!:
+    defer note("row {i}", Row("r{i} {xs[3]}"))
+    if i % 2 == 0:
+        return none
+    return "some {i}"
+
+fn deferred_loop(xs: List[Int], i: Int) -> String!:
+    defer for word in ["one {i}", "two {i}"]:
+        note("{word} {xs[3]}", Row("r{i}"))
+    return low(i)
+
+fn in_a_loop(xs: List[Int], i: Int) -> String!:
+    mut out := ""
+    for word in ["one {i}", "two {i}"]:
+        defer note("{word} {xs[3]}", Row("r{i}"))
+        out = out + word
+    return out
+
+fn length(result: String!) -> Int:
+    return if result.is_ok: result.ok.len() else: result.err.len()
+
+fn count(result: List[String]!) -> Int:
+    return if result.is_ok: result.ok[0].len() else: result.err.len()
+
+fn round(shape: Int, xs: List[Int], i: Int) -> Int:
+    match shape:
+        1 => length(forwarded(xs, i))
+        2 => length(plain(xs, i))
+        3 => length(local(xs, i))
+        4 => count(passed_on(xs, i))
+        5 => count(failed(xs, i))
+        6 => (optional(xs, i) catch none).unwrap_or("").len()
+        7 => length(deferred_loop(xs, i))
+        _ => length(in_a_loop(xs, i))
+
+fn main():
+    shape := env.int_or("SHAPE", 1)
+    xs := [1, 2]
+    mut total := 0
+    for i in 0..probe.rounds():
+        total += round(shape, xs, i)
+    if total == 0:
+        print("no work was done")
+    print("{probe.peak_kb()}")

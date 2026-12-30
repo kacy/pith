@@ -18,9 +18,9 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
-from type_names import module_of_type, type_name_in, written_name
+from type_names import is_builtin_type_name, module_of_type, type_name_in, type_parameter_names, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot, copy_lists
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, type_parameter_names, unwrap_pub
+from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, unwrap_pub
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -47,16 +47,11 @@ mut module_aliases: Map[String, String] := {}
 # one is "module<TAB>name<TAB>source", a wildcard one "module<TAB>source".
 mut generic_named_import_entries: List[String] := []
 mut generic_wildcard_import_entries: List[String] := []
-# the two entry lists above, indexed for resolve_generic_declaration_key:
-# a named entry "module<TAB>name<TAB>source" is filed under "module<TAB>name"
-# and a wildcard entry "module<TAB>source" under "module", each key holding
-# its sources in entry order. the lists stay the record (the snapshot carries
-# them, and two starts_with scans read them); the index is rebuilt from them
-# whenever they are replaced wholesale. before this index every miss on a
-# name walked both lists and split each entry, and that walk was a fifth of
-# a self-compile.
-mut generic_named_import_sources: Map[String, List[String]] := {}
-mut generic_wildcard_import_sources: Map[String, List[String]] := {}
+# the two entry lists above, indexed for bare_name_import_sources: the first named entry
+# "module<TAB>name<TAB>source" is filed under "module<TAB>name", and the wildcard entries
+# "module<TAB>source" under "module", in entry order. the lists stay the record (the
+# snapshot carries them); the index is rebuilt from them whenever they are replaced
+# wholesale.
 mut all_named_import_first_source: Map[String, String] := {}
 mut all_wildcard_import_sources: Map[String, List[String]] := {}
 mut current_checker_module_path: String := ""
@@ -352,8 +347,6 @@ pub fn initialize_checker(file_path: String):
     module_aliases.clear()
     generic_named_import_entries.clear()
     generic_wildcard_import_entries.clear()
-    generic_named_import_sources.clear()
-    generic_wildcard_import_sources.clear()
     all_named_import_first_source.clear()
     all_wildcard_import_sources.clear()
     current_checker_module_path = ""
@@ -500,8 +493,6 @@ pub fn process_import_aliases(root_idx: Int):
                     if parts[1] == "*":
                         generic_wildcard_import_entries.push(current_checker_module_path + "\t" + mod_path)
                         index_all_wildcard_import_source(current_checker_module_path, mod_path)
-                        if current_checker_module_path.len() > 0:
-                            index_wildcard_import_source(current_checker_module_path, mod_path)
                     else:
                         import_aliases := from_import_name_aliases(value)
                         for listed_name, pi in from_import_names(value):
@@ -527,8 +518,6 @@ pub fn process_import_aliases(root_idx: Int):
                                     continue
                                 generic_named_import_entries.push(current_checker_module_path + "\t" + imported_name + "\t" + mod_path)
                                 index_all_named_import_source(current_checker_module_path + "\t" + imported_name, mod_path)
-                                if current_checker_module_path.len() > 0:
-                                    index_named_import_source(current_checker_module_path + "\t" + imported_name, mod_path)
 
 # one type argument, spelled so the spelling names the type. get_type_name
 # answers with the bare kind for every unnamed composite — "List" for every
@@ -537,13 +526,10 @@ pub fn process_import_aliases(root_idx: Int):
 # whichever was built first handed the other its field types. spelling the
 # element out separates them.
 #
-# a named leaf (a struct, an enum, a primitive) already names itself, so it
-# comes back exactly as before: an instance over named arguments only keeps
-# the name it has always had, and the symbols built from that name do not
-# move. the composite spellings use only letters, digits and the bracket and
-# comma that ir_sanitize_symbol already folds to underscores, which is why
-# `?`, `!` and the arrow do not appear here even where they would read better.
-fn instance_type_arg_name(tid: Int) -> String:
+# a named leaf (a struct, an enum, a primitive) already names itself. the symbols of
+# the emitter have these names too: no two types of a program share one, and there is
+# no space in it.
+pub fn instance_type_arg_name(tid: Int) -> String:
     if tid < 0:
         return get_type_name(tid)
     info := get_type_info(tid)
@@ -1053,7 +1039,7 @@ fn predeclare_types(root: Node):
             waiting_aliases.insert(node.value, idx)
         if node.kind != "struct_decl" and node.kind != "enum_decl":
             continue
-        if is_reserved_type_name(node.value):
+        if is_builtin_type_name(node.value):
             continue
         if declaration_has_generic_params(node):
             register_generic_declaration(node.value, idx)
@@ -1153,7 +1139,11 @@ fn refuse_private_member(at: Int, alias: String, name: String) -> Bool:
 # the type parameters and associated types around `idx`. a body is left to its own check.
 fn check_declared_type_names(idx: Int, outer: List[String]):
     node := get_node(idx)
-    if (node.kind == "type" or node.kind == "generic_type") and not outer.contains(node.value):
+    is_parameter := outer.contains(node.value) or is_type_parameter(node.value)
+    if node.kind == "generic_type" and is_parameter:
+        report_error_at(idx, "E221", "'{node.value}' is a type parameter here, which takes no type arguments")
+        return
+    if (node.kind == "type" or node.kind == "generic_type") and not is_parameter:
         refuse_type(idx, node.value)
     if node.kind == "body" or node.children.is_empty():
         return
@@ -1281,18 +1271,6 @@ fn check_weak_field(fname: String, ftid: Int):
         return
     report_error("E249", "weak field '" + fname + "' must be an optional struct type (T?)")
 
-# builtin type names the compiler special-cases. a user struct or enum that
-# reuses one of these silently shadows the builtin and miscompiles anything that
-# relies on it — e.g. a `struct Channel` corrupts every `Channel[T]` in scope, so
-# an imported module's internal channels stop working with no error. reject the
-# name instead of letting it shadow.
-fn is_reserved_type_name(name: String) -> Bool:
-    reserved := ["Int", "Float", "Bool", "String", "Bytes", "Void", "List", "Map", "Channel", "Task", "Mutex", "WaitGroup", "Semaphore", "AtomicInt", "Pointer", "Float32"]
-    for r in reserved:
-        if name == r:
-            return true
-    return false
-
 # register a user-declared type name both globally and under the module that
 # declared it. the qualified entry lets resolve_named_type prefer this module's
 # own struct over a same-named struct another module registered into the shared
@@ -1303,7 +1281,7 @@ fn register_module_type_name(name: String, tid: Int):
 
 fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value
-    if is_reserved_type_name(name):
+    if is_builtin_type_name(name):
         report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as a struct name")
         return
     if declaration_has_generic_params(node):
@@ -1386,7 +1364,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
 
 fn register_enum_declaration(node_idx: Int, node: Node):
     name := node.value
-    if is_reserved_type_name(name):
+    if is_builtin_type_name(name):
         report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as an enum name")
         return
     if declaration_has_generic_params(node):
@@ -1855,34 +1833,18 @@ fn register_generic_declaration(name: String, node_idx: Int):
     if current_checker_module_path.len() > 0 and generic_declaration_map.contains_key(name) == false:
         generic_declaration_map.insert(name, node_idx)
 
-# file one named-import source under "module<TAB>name", after the sources
-# already there. the index maps mirror generic_named_import_entries and
-# generic_wildcard_import_entries; see the note at their declaration.
-fn index_named_import_source(key: String, source: String):
-    generic_named_import_sources.get_or_insert(key, []).push(source)
-
-# file one wildcard-import source under the importing module's path.
-fn index_wildcard_import_source(key: String, source: String):
-    generic_wildcard_import_sources.get_or_insert(key, []).push(source)
-
-# file one named-import source under "module<TAB>name" for all modules
-# (including the main file, whose module path is ""). first entry wins.
+# file one named-import source under "module<TAB>name". the first entry wins.
 fn index_all_named_import_source(key: String, source: String):
     if not all_named_import_first_source.contains_key(key):
         all_named_import_first_source.insert(key, source)
 
-# file one wildcard-import source under the importing module's path for all
-# modules (including the main file, whose module path is "").
+# file one wildcard-import source under the importing module's path.
 fn index_all_wildcard_import_source(key: String, source: String):
     all_wildcard_import_sources.get_or_insert(key, []).push(source)
 
 # rebuild all import index maps from the entry lists, for the path that
-# replaces the lists wholesale (a snapshot restore). generic_*_import_sources
-# skips empty-module entries to match resolve_generic_declaration_key's
-# main-file rule; all_*_import_sources indexes every module including "".
+# replaces the lists wholesale (a snapshot restore).
 fn rebuild_generic_import_index():
-    generic_named_import_sources = {}
-    generic_wildcard_import_sources = {}
     all_named_import_first_source = {}
     all_wildcard_import_sources = {}
     tab := "\t"
@@ -1896,53 +1858,31 @@ fn rebuild_generic_import_index():
                 imp_name := rest.substring(0, t2)
                 src := rest.substring(t2 + 1, rest.len())
                 index_all_named_import_source(mod_key + tab + imp_name, src)
-                if mod_key.len() > 0 and imp_name.len() > 0 and src.len() > 0:
-                    index_named_import_source(mod_key + tab + imp_name, src)
     for entry in generic_wildcard_import_entries:
         t1 := entry.index_of(tab)
         if t1 >= 0:
             mod_key := entry.substring(0, t1)
             src := entry.substring(t1 + 1, entry.len())
             index_all_wildcard_import_source(mod_key, src)
-            if mod_key.len() > 0 and src.len() > 0:
-                index_wildcard_import_source(mod_key, src)
 
-# the key generic_declaration_map holds `name` under as seen from the module
-# being checked, or "" when no declaration is visible. the current module's
-# own declaration wins, then a bare one, then in order what the module's
-# named imports of that name and its wildcard imports bring in. the import
-# lookups are by index key, so a miss costs two map probes rather than a
-# walk of every import entry in the program. they are skipped for the main
-# file (module path ""): an entry whose module field is empty never
-# matched, because the split that used to read the entries drops empty
-# parts, and a main-file import resolves through the bare name instead.
+# the key generic_declaration_map holds `name` under as seen from the module being
+# checked, or "" when the program has no such declaration. the module's own declaration
+# wins, then what its imports of the name bring in. the last answer is the first module that
+# declares the name, which is the right one for a type, whose name is unique, and for a name
+# that is a key already.
 fn resolve_generic_declaration_key(name: String) -> String:
-    if current_checker_module_path.len() > 0:
-        current_key := module_generic_target_name(current_checker_module_path, name)
-        if generic_declaration_map.contains_key(current_key):
-            return current_key
-    if generic_declaration_map.contains_key(name):
-        return name
-    if current_checker_module_path.len() == 0:
-        return ""
-    named_key := current_checker_module_path + "\t" + name
-    if generic_named_import_sources.contains_key(named_key):
-        named_sources := generic_named_import_sources[named_key]
-        for source in named_sources:
-            imported_key := module_generic_target_name(source, name)
-            if generic_declaration_map.contains_key(imported_key):
-                return imported_key
-    for source in declaring_sources(generic_wildcard_import_sources, name):
+    own_key := module_generic_target_name(current_checker_module_path, name)
+    if generic_declaration_map.contains_key(own_key) and declaration_module(generic_declaration_map[own_key]) == current_checker_module_path:
+        return own_key
+    for source in bare_name_import_sources(name):
         imported_key := module_generic_target_name(source, name)
         if generic_declaration_map.contains_key(imported_key):
             return imported_key
-    return ""
+    return if generic_declaration_map.contains_key(name): name else: ""
 
 # whether `name` names a generic function or struct visible from the
-# module being checked. pass a base name with no type arguments — run it
-# through extract_base_type_name first. the search prefers a declaration
-# in the current module over a bare one of the same name, then falls
-# back to what this module's named and wildcard imports bring in.
+# module being checked. pass a base name with no type arguments: run it
+# through extract_base_type_name first.
 pub fn has_generic_declaration(name: String) -> Bool:
     return resolve_generic_declaration_key(name).len() > 0
 
@@ -3032,17 +2972,16 @@ fn check_defer_body(node: Node, scope_id: Int):
     # the emitter.
     check_statement(inner_idx, scope_id)
 
+# the expressions and statements that leave the function they are in.
+EARLY_EXITS := {"try": "!", "try_expr": "!", "unwrap": "?", "return": "return", "fail": "fail", "break": "break", "continue": "continue"}
+
 # recursively scan a deferred statement for shapes that would make re-emitting
 # it at a scope exit unsafe. an early exit inside a defer would re-trigger the
 # very cleanup we are in the middle of, and a binding leaks no usable name.
 fn defer_body_has_forbidden_node(idx: Int) -> Bool:
     node := get_node(idx)
     k := node.kind
-    if k == "return" or k == "fail" or k == "break" or k == "continue":
-        return true
-    if k == "defer" or k == "errdefer" or k == "binding" or k == "locked_stmt":
-        return true
-    if k == "try" or k == "unwrap":
+    if EARLY_EXITS.contains_key(k) or k == "defer" or k == "errdefer" or k == "binding" or k == "locked_stmt":
         return true
     for child in node.children:
         if defer_body_has_forbidden_node(child):
@@ -3716,8 +3655,9 @@ fn settle_open_binding(binding_index: Int, tid: Int):
     open_empty_literal_bindings.remove(binding_index)
 
 # type a value that was checked before its target was known: a branch or an
-# element beside a typed one, or an argument of a generic call. only empty
-# literals and open names are checked again, which does nothing but type them.
+# element beside a typed one, one side of a comparison, or an argument of a generic
+# call. only empty literals, open names and variants of a generic enum are checked
+# again, which does nothing but type them.
 fn settle_empty_value(value_idx: Int, target_tid: Int, scope_id: Int):
     if is_error_type(c_get_expr_type(value_idx)) == false:
         return
@@ -3725,7 +3665,8 @@ fn settle_empty_value(value_idx: Int, target_tid: Int, scope_id: Int):
     for source in value_sources(value_idx):
         if is_error_type(c_get_expr_type(source)):
             literal_idx := untyped_collection_literal(source, scope_id)
-            if literal_idx < 0 or node_child_count(literal_idx) > 0:
+            is_empty := literal_idx >= 0 and node_child_count(literal_idx) == 0
+            if not is_empty and generic_enum_construction_base(get_node(source)) == "":
                 return
             empties.push(source)
     for source in empties:
@@ -3752,10 +3693,16 @@ fn finish_empty_literals():
         if is_error_type(c_get_expr_type(idx)) and not receivers.contains_key(idx):
             report_untyped_empty(idx)
 
+fn report_uninferred_enum(idx: Int):
+    base := generic_enum_construction_base(get_node(idx))
+    report_error_at(idx, "E262", "cannot infer the type arguments of generic enum '{base}' from this constructor; annotate the binding")
+
 fn report_untyped_empty(idx: Int):
     node := get_node(idx)
     if node.kind == "ident":
         report_error_with_fix_at(idx, "E223", "the type of '" + node.value + "' is not known yet: it is bound to an empty literal, and nothing above gives it a type", "write the type where '" + node.value + "' is bound, as in `names: List[String] := []`")
+    elif generic_enum_construction_base(node) != "":
+        report_uninferred_enum(idx)
     elif node.kind == "list":
         report_error_with_fix_at(idx, "E223", "cannot tell what type this empty `[]` holds", "bind it to a name with a type, as in `names: List[String] := []`")
     else:
@@ -4124,9 +4071,8 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
             # stays silently error-typed and a later match on it runs no arm
             # at runtime. that silence is worse than the error, so demand
             # the annotation here, where the fix is one edit away.
-            gbase := generic_enum_construction_base(val_node)
-            if gbase != "":
-                report_error_at(node.children[0], "E262", "cannot infer the type arguments of generic enum '" + gbase + "' from this constructor; annotate the binding")
+            if generic_enum_construction_base(val_node) != "":
+                report_uninferred_enum(node.children[0])
 
 # the binding of the whole tuple in `(a, b) := expr`, whose value the parser
 # writes as the hidden name and the number of names on the left
@@ -5014,12 +4960,12 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
                 check_format_spec_numbers(child, cn.value)
                 spec_tid := c_check_expr(cn.children[0], scope_id)
                 if is_error_type(spec_tid) == false:
-                    if type_supports_stringify(spec_tid) == false:
+                    if not check_has_text(spec_tid):
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(spec_tid))
             elif cn.kind != "lit":
                 expr_tid := c_check_expr(child, scope_id)
                 if is_error_type(expr_tid) == false:
-                    if type_supports_stringify(expr_tid) == false:
+                    if not check_has_text(expr_tid):
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(expr_tid))
         return tid_string
     if node.kind == "if_expr":
@@ -5087,6 +5033,50 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
         return check_await_expression(node, scope_id)
     return TID_ERR
 
+# whether a value of type `tid` has a text, for a place that makes it.
+fn check_has_text(tid: Int) -> Bool:
+    if not type_supports_stringify(tid):
+        return false
+    mut seen: Map[Int, Bool] := {}
+    queue_text_methods(tid, seen)
+    return true
+
+# queue the `show()` of each generic instance that the text of a value of type `tid` can
+# call. no call in the source names it.
+fn queue_text_methods(tid: Int, seen: Map[Int, Bool]):
+    if seen.contains_key(tid) or not type_supports_stringify(tid):
+        return
+    seen.insert(tid, true)
+    show_idx := c_text_method(tid)
+    if show_idx >= 0:
+        queue_dispatched_method(show_idx, tid)
+        return
+    info := get_type_info(tid)
+    for inner in [info.inner, info.key_type, info.value_type]:
+        queue_text_methods(inner, seen)
+    for inner in info.elements:
+        queue_text_methods(inner, seen)
+    for inner in info.field_types:
+        queue_text_methods(inner, seen)
+
+## the `show() -> String` that makes the text of a value of type `tid`, or -1. a method of
+## that name with another signature is like any other method.
+pub fn c_text_method(tid: Int) -> Int:
+    if tid < 0 or get_type_info(tid).kind != "struct":
+        return -1
+    decl_idx := c_user_method(tid, "show")
+    if decl_idx < 0:
+        return -1
+    decl_node := get_node(decl_idx)
+    owner_idx := generic_instance_decl_of(tid)
+    params := if owner_idx < 0: [] else: collect_generic_parameter_names(get_node(owner_idx))
+    args := generic_instance_args_of(tid)
+    saved := enter_signature_scope(decl_idx)
+    is_plain := not declaration_has_generic_params(decl_node) and collect_function_param_types_with_subst(decl_node, params, args).is_empty()
+    makes_text := collect_function_return_type_with_subst(decl_node, params, args) == TID_STRING
+    leave_signature_scope(saved)
+    return if is_plain and makes_text: decl_idx else: -1
+
 ## whether a value of type `tid` has a text, for a string that shows it.
 pub fn type_supports_stringify(tid: Int) -> Bool:
     mut seen: Map[Int, Bool] := {}
@@ -5111,7 +5101,7 @@ fn type_has_text(tid: Int, seen: Map[Int, Bool]) -> Bool:
     if info.kind == "map":
         return type_has_text(info.key_type, seen) and type_has_text(info.value_type, seen)
     if info.kind == "struct":
-        if is_interface_type(tid) or is_reserved_type_name(info.name):
+        if is_interface_type(tid) or is_builtin_type_name(info.name):
             return false
         return true
     if info.kind == "tuple":
@@ -5389,8 +5379,14 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     if is_integer_literal(get_node(second)):
         note_integer_literal(second, first_type)
     second_type := c_check_expr(second, scope_id)
-    left := if first == 0: first_type else: second_type
-    right := if first == 0: second_type else: first_type
+    mut left := if first == 0: first_type else: second_type
+    mut right := if first == 0: second_type else: first_type
+    # `x == Opt.Nothing`: a variant of a generic enum takes its instance from the other side
+    if op == "eq" or op == "neq":
+        settle_empty_value(node.children[0], right, scope_id)
+        settle_empty_value(node.children[1], left, scope_id)
+        left = c_get_expr_type(node.children[0])
+        right = c_get_expr_type(node.children[1])
 
     # `x == none` is the emptiness test, so an optional on the other side is
     # the whole point. the node-kind arms carry the literal; the tid arms
@@ -6490,6 +6486,8 @@ fn check_assertion_equality(name: String, arg_indices: List[Int], scope_id: Int)
         mut type_args: List[Int] := []
         type_args.push(t1)
         record_generic_call_subst(type_args)
+        # a failure shows both
+        check_has_text(t1)
     return TID_VOID
 
 fn call_arg_expr_index(arg_idx: Int) -> Int:
@@ -7678,10 +7676,8 @@ fn generic_enum_target(call_idx: Int, decl_idx: Int) -> Int:
 # payloads; error-typed, `return Opt.Some(Opt.Nothing)` built a box with none
 # and retained it as if it were borrowed, two counts that were never dropped.
 #
-# with no target either, the result is the error type WITHOUT reporting: a
-# generic function returning its own enum (`return RecvResult.Closed`) has
-# carried this shape since before inference existed. only an unannotated
-# binding turns the silence into an error, in check_binding_statement.
+# with no target either, the result is the error type, and finish_empty_literals
+# reports it when nothing has settled it by then.
 fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant_name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     decl := get_node(decl_idx)
     generic_params := collect_generic_parameter_names(decl)
@@ -7742,6 +7738,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     if inferred:
         tid = instantiate_checked_generic_type(decl_idx, type_args)
     if tid < 0 or is_error_type(tid):
+        untyped_empties.push(call_idx)
         return TID_ERR
     record_definition(call_idx, decl_idx)
     info := get_type_info(tid)
@@ -8391,7 +8388,7 @@ fn check_result_method_call(method: String, info: TypeInfo, args: List[Int], sco
     tid_string := lookup_type_id("String")
     if method == "to_string":
         expect_no_arguments(method, args)
-        if type_supports_stringify(info.inner) == false or type_supports_stringify(info.value_type) == false:
+        if not check_has_text(info.inner) or not check_has_text(info.value_type):
             report_error("E219", "result.to_string requires stringifiable ok and err values")
             return TID_ERR
         return tid_string
@@ -8994,6 +8991,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                         return TID_ERR
                 note_definition(node_idx, gdecl_idx)
                 return target
+            untyped_empties.push(node_idx)
+            return TID_ERR
     qualified_enum_idx := module_generic_enum_decl_index(obj_node_idx)
     if qualified_enum_idx >= 0:
         if enum_decl_has_variant(get_node(qualified_enum_idx), field_name) == false:
@@ -9008,6 +9007,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     return TID_ERR
             record_definition(node_idx, qualified_enum_idx)
             return target
+        untyped_empties.push(node_idx)
+        return TID_ERR
     # explicit type-argument generic enum variant: `Opt[Int].Nothing`,
     # `m.Opt[Int].Nothing`, `Alias[Int].Nothing`.
     explicit_enum_idx := explicit_generic_enum_decl_index(obj_node_idx)
@@ -10725,24 +10726,26 @@ fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
     if callee >= 0 and extern_library(get_node(callee)) != "":
         report_error_with_fix("E232", "spawn can't call a C function directly", "call it from a function, and spawn that")
         return TID_ERR
+    for child in inner_node.children:
+        if report_spawn_early_exit(child):
+            return TID_ERR
     # the callee of a plain call is child 0, and a method call's receiver is
     # evaluated in the task like its arguments
     first_arg := if inner_node.kind == "method_call": 0 else: 1
-    for child, i in inner_node.children:
-        if i >= first_arg and report_spawn_arg_try(child):
-            return TID_ERR
     check_spawn_shared_collections(inner_node, first_arg, scope_id)
     return add_type_info(ti_task(inner))
 
-# a spawned call runs on the new task, arguments included, so a `!` among them
-# has no enclosing function to return from. true when it reported one.
-fn report_spawn_arg_try(idx: Int) -> Bool:
+# a spawned call runs on the new task, arguments included, so nothing in it can leave the
+# enclosing function. a lambda in it is a function of its own. true when it reported one.
+fn report_spawn_early_exit(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind == "try" or node.kind == "try_expr":
-        report_error_with_fix_at(idx, "E232", "`!` cannot be used in a spawn's arguments, which run on the new task", "bind the value before the spawn")
+    if node.kind == "lambda":
+        return false
+    if let written = EARLY_EXITS.get(node.kind):
+        report_error_with_fix_at(idx, "E232", "`{written}` cannot be used in a spawn's arguments, which run on the new task", "bind the value before the spawn")
         return true
     for child in node.children:
-        if report_spawn_arg_try(child):
+        if report_spawn_early_exit(child):
             return true
     return false
 
@@ -11124,10 +11127,18 @@ fn queue_function_specialization(decl_idx: Int, self_tid: Int, tids: List[Int]):
 fn queue_method_specialization(method_idx: Int, inst_tid: Int):
     if generic_body_check_mode == "off" or method_idx < 0 or inst_tid < 0:
         return
-    entry := "M\t{method_idx}\t{inst_tid}"
+    entry := method_entry(method_idx, inst_tid)
     if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
         return
     queue_body(entry, method_idx, get_type_name(inst_tid))
+
+fn method_entry(method_idx: Int, inst_tid: Int) -> String:
+    return "M\t{method_idx}\t{inst_tid}"
+
+## whether the program calls the method at `method_idx` on the instance `inst_tid`, so that
+## its body was checked against that instance.
+pub fn c_method_is_dispatched(method_idx: Int, inst_tid: Int) -> Bool:
+    return generic_body_checked.contains_key(method_entry(method_idx, inst_tid))
 
 fn queue_body(entry: String, decl_idx: Int, type_arguments: String):
     request := request_instance(decl_idx, type_arguments)

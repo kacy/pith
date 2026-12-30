@@ -101,6 +101,18 @@ cases=(
   "tests/leaks/leak_errdefer_returned_result SHAPE=5"
   "tests/leaks/leak_errdefer_returned_result SHAPE=6"
   "tests/leaks/leak_errdefer_returned_result SHAPE=7"
+  "tests/leaks/leak_deferred_miss SHAPE=1"
+  "tests/leaks/leak_deferred_miss SHAPE=2"
+  "tests/leaks/leak_deferred_miss SHAPE=3"
+  "tests/leaks/leak_deferred_miss SHAPE=4"
+  "tests/leaks/leak_deferred_miss SHAPE=5"
+  "tests/leaks/leak_deferred_miss SHAPE=6"
+  "tests/leaks/leak_deferred_miss SHAPE=7"
+  "tests/leaks/leak_deferred_miss SHAPE=8"
+  "tests/leaks/leak_imported_generics SHAPE=1"
+  "tests/leaks/leak_imported_generics SHAPE=2"
+  "tests/leaks/leak_imported_generics SHAPE=3"
+  "tests/leaks/leak_imported_generics SHAPE=4"
   tests/leaks/leak_sort_engine
   tests/leaks/leak_interface_values
   tests/leaks/leak_interface_pair_adapter

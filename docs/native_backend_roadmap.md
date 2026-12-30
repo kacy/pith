@@ -48,8 +48,8 @@ module.
    it in CI.
 2. **Move CLI orchestration into Pith.** Finding modules, walking the import
    graph, and emitting directly module-prefixed symbols live in the self-hosted
-   driver and emitter (`compiler/ir_driver.pith` combines streams, deduplicates
-   bodies, and validates contracts without post-hoc textual rewriting).
+   driver and emitter (`compiler/ir_driver.pith` combines streams and validates
+   contracts without post-hoc textual rewriting).
    So does the command line: `compiler/pith_main.pith` reads the arguments of
    every command, and `compiler/pipeline.pith` runs the steps of a build and links
    the result. `cli/src/` starts `pith_main`, runs Cranelift, and builds the first

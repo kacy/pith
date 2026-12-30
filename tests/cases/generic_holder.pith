@@ -1,0 +1,79 @@
+# generic types and functions for test_generic_entry_types, which uses them with types
+# that this module does not import.
+pub interface Labelled:
+    fn label() -> String
+
+pub struct Box[T]:
+    pub v: T
+
+impl Box[T]:
+    pub fn text() -> String:
+        return "{self.v}"
+
+    pub fn is(other: T) -> Bool:
+        return self.v == other
+
+    pub fn among(others: List[T]) -> Bool:
+        return others.contains(self.v)
+
+    pub fn around() -> String:
+        return "{[self.v]} {(self.v, 1)}"
+
+    pub fn again() -> Box[T]:
+        return Box(self.v)
+
+    pub fn beside[U](other: U) -> (T, U):
+        return (self.v, other)
+
+    pub fn copies(n: Int) -> List[T]:
+        mut out: List[T] := []
+        for i in 0..n:
+            out.push(self.v)
+        return out
+
+pub struct int:
+    pub a: String
+
+pub struct List_int:
+    pub b: String
+
+# a string shows one through its show()
+pub struct Shown[T]:
+    pub v: T
+
+impl Shown[T]:
+    pub fn show() -> String:
+        return "<{self.v}>"
+
+pub struct Shelf[T: Labelled]:
+    pub mut kept: List[T]
+
+impl Shelf[T]:
+    pub fn add(value: T):
+        self.kept.push(value)
+
+    pub fn labels() -> String:
+        return self.kept.map(fn(value: T) => value.label()).join(", ")
+
+    pub fn first() -> T?:
+        return self.kept.first()
+
+pub enum Tree[T]:
+    Leaf(T)
+    Node(List[Tree[T]])
+
+impl Tree[T]:
+    pub fn leaves() -> List[T]:
+        mut out: List[T] := []
+        match self:
+            Tree.Leaf(value) => out.push(value)
+            Tree.Node(children) =>
+                for child in children:
+                    out.extend(child.leaves())
+        return out
+
+pub fn text[T](value: T) -> String:
+    return "{value}"
+
+pub fn boxed_text[T](value: T) -> String:
+    return Box(value).text()

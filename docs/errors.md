@@ -418,6 +418,14 @@ no type parameters expects zero.
 error[E221]: describe expects 1 type arguments, got 2
 ```
 
+A type parameter hides a type of the same name, and takes no type arguments. In
+`fn pair[T](x: T, other: T[Int])`, `T[Int]` is refused, even where the module has a
+generic type `T`.
+
+```
+error[E221]: 'T' is a type parameter here, which takes no type arguments
+```
+
 ### E222: generic type inference failure
 
 The compiler couldn't infer the type arguments for a generic function or
@@ -572,7 +580,8 @@ A `spawn`, `await`, or `select` expression is malformed or has a type error:
   `timeout` arm, and requires valid `name := ch.recv()`, `ch.send(value)`, or
   `timeout ms` arm forms.
 - A spawn's arguments and a method call's receiver are evaluated on the new task, so
-  `!` among them has no function to return from. Bind the value before the spawn:
+  `!`, `?`, `return` and the like have no function to leave there. Bind the value before
+  the spawn:
 
 ```
 value := load()!
@@ -1063,9 +1072,9 @@ See [ownership.md](ownership.md) for why each restriction exists.
 ### E262: generic enum instance cannot be inferred
 
 A payload-free variant of a generic enum carries nothing to infer the type
-argument from. Bound without an annotation or explicit type arguments, the
-value would have no concrete type, and a later match on it could not be
-checked. Annotate the binding (`b: Opt[Int] := Opt.Nothing`) or pass explicit
+argument from. It takes them from the place it is stored into, or from the other
+side of an `==`. Where neither says them, the value would have no concrete type,
+and a later match on it could not be checked. Annotate the binding (`b: Opt[Int] := Opt.Nothing`) or pass explicit
 type arguments (`Opt[Int].Nothing`); a constructor with a payload argument
 (`Opt.Some(5)`) infers its instance and needs no annotation.
 

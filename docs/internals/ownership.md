@@ -66,7 +66,7 @@ Variables:
 - A colliding binding name across nested blocks, sibling branches/arms, or
   same-scope rebindings (such as a string in one branch and an int in another,
   or a list in one match arm and bytes in the next) is alpha-renamed to its own
-  monomorphic IR slot (`__sh_<decl_idx>_<name>`) by
+  monomorphic IR slot (`<name>$<number>`) by
   `compiler/ir_alpha_rename.pith` before IR analysis and lowering (#1548).
   Only the alternatives of an or-pattern share a slot. When one of them takes a
   count of the value, as a payload does, the others take one too, so a single
@@ -142,7 +142,7 @@ Variables:
   spelled like the global reads the function's own storage: a global is
   emitted under a reserved symbol (`__g_<name>`), non-colliding bindings keep
   their written name (and colliding local bindings are alpha-renamed to
-  `__sh_<decl_idx>_<name>`), and the two no longer meet in the flat IR
+  `<name>$<number>`), and the two no longer meet in the flat IR
   namespace. That split is what lets the release be unconditional.
 
 Call arguments:

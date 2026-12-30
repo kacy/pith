@@ -1282,6 +1282,16 @@ fn node_may_share(af: AliasFlow, idx: Int) -> Bool:
             return true
     return false
 
+# whether a node is a number, a text or bytes at every type it took. a pointer isn't one of them, and
+# neither is a value without a known type.
+fn has_no_parts(idx: Int) -> Bool:
+    tids := node_typings(idx)
+    for tid in tids:
+        info := get_type_info(tid)
+        if info.kind != "primitive" or info.name == "Pointer" or is_error_type(tid):
+            return false
+    return not tids.is_empty()
+
 # whether a container's elements hold no buffer at every type the node took,
 # so whatever it holds is a plain value
 fn content_safe(af: AliasFlow, idx: Int) -> Bool:
@@ -1333,8 +1343,11 @@ fn value_roots(af: AliasFlow, value: Int) -> Roots:
     s := summary_of(af, value).unwrap_or(af.nothing)
     return Roots(locals: [], sources: s.direct, held_locals: [], held_sources: s.content, part: false)
 
-# the roots of what a local takes. a pattern can take something inside its subject.
+# the roots of what a local takes. a pattern can take something inside its subject, but a name that
+# gets a number or a text has nothing of the value.
 fn taken_roots(af: AliasFlow, st: AliasSolve, ev: AliasEvent) -> Roots:
+    if has_no_parts(ev.a):
+        return empty_roots()
     r := alias_roots(af, st, ev.b)
     if ev.what != "inside":
         return r

@@ -1,0 +1,40 @@
+# a `drop` may run code that loops over a part of its value. the numbers that the loop gets are no
+# part of anything, so nothing is stored.
+
+struct Table:
+    pub mut rows: List[String]
+    pub mut name: String
+
+# gives out the lengths of the rows
+struct Lengths:
+    table: Table
+    mut at: Int = 0
+
+impl Lengths:
+    fn next() -> Int?:
+        if self.at == self.table.rows.len():
+            return none
+        self.at += 1
+        return self.table.rows[self.at - 1].len()
+
+fn size(table: Table) -> Int:
+    lengths := Lengths(table)
+    mut sum := 0
+    for length in lengths:
+        sum += length
+    return sum
+
+struct Report:
+    table: Table
+
+impl Drop for Report:
+    fn drop():
+        print("{size(self.table)} bytes of {self.table.name}")
+
+fn count(report: Report) -> Int:
+    return report.table.rows.len()
+
+fn main():
+    report := Report(Table(["a", "bcd"], "letters"))
+    task := spawn count(report)
+    print("{await task} rows")

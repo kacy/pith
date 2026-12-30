@@ -237,22 +237,19 @@ fn type_implements_interface_value(type_name: String, iface_name: String) -> Boo
             return true
     return false
 
-# refuse every interface that can't be a value type in the signature or the fields of a
-# declaration, in the methods of an impl and in the payloads of an enum. the types in a body go
-# through resolve_written_type.
+# refuse every interface that can't be a value type in the signature, the fields, the variants or
+# the methods of a declaration. the types in a body go through resolve_written_type.
 fn check_interface_value_types(node: Node):
     for child in node.children:
-        part := get_node(child)
+        part := get_node(unwrap_pub(child))
         if part.kind == "param" or part.kind == "returns" or part.kind == "field":
             if part.children.len() > 0:
                 refuse_interface_value_type(part.children[0])
         elif part.kind == "variant":
             for payload in part.children:
                 refuse_interface_value_type(payload)
-        elif node.kind == "impl_decl":
-            method := get_node(unwrap_pub(child))
-            if method.kind == "fn_decl":
-                check_interface_value_types(method)
+        elif part.kind == "fn_decl" or part.kind == "fn_sig":
+            check_interface_value_types(part)
 
 # validate interface bounds on concrete generic type annotations appearing in
 # Pass 1 declarations (fn params/returns, struct fields, enum variants) once
@@ -302,8 +299,7 @@ fn check_declaration(node_idx: Int):
         leave_guard_lambda()
         refuse_array(node.children[0], c_get_expr_type(node.children[0]), "a threadlocal")
         return
-    if node.kind == "fn_decl" or node.kind == "impl_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
-        check_interface_value_types(node)
+    check_interface_value_types(node)
     if node.kind == "fn_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
         check_declaration_type_bounds(node)
     if node.kind == "fn_decl":
@@ -333,6 +329,10 @@ fn check_declaration(node_idx: Int):
         check_implementation_declaration(node)
     elif node.kind == "test_decl":
         check_test_declaration(node)
+    elif node.kind == "type_alias":
+        # an alias of the interface itself is refused where a type is written with it
+        for part in get_node(node.children[0]).children:
+            refuse_interface_value_type(part)
     check_missing_returns(node_idx)
 
 fn check_generic_struct_non_param_fields(node: Node):

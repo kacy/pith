@@ -1377,7 +1377,7 @@ green-channel-rounds: build
 	@echo "--- channel wakes over many rounds (os threads, green with 1 and default workers) ---"
 	@expected=$$(cat tests/expected/test_channel_rounds.txt); \
 	for backend in "PITH_GREEN=0" "PITH_GREEN=1 PITH_GREEN_WORKERS=1" "PITH_GREEN=1"; do \
-		found=$$($(TIMEOUT) 120 env $$backend ./target/release/pith run tests/cases/test_channel_rounds.pith 400000 2>/dev/null); \
+		found=$$($(TIMEOUT) 120 env CHANNEL_ROUNDS=400000 $$backend ./target/release/pith run tests/cases/test_channel_rounds.pith 2>/dev/null); \
 		if [ "$$found" != "$$expected" ]; then echo "FAIL $$backend: $$found"; exit 1; fi; \
 	done; \
 	echo "ok   every round is over"

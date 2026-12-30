@@ -20,7 +20,7 @@ from ir import Call, Instruction
 from marked_ir import Function, MarkedIr
 from transfer import Transfer, not_known
 
-## a function that takes more steps than this has no end in sight.
+# a function that takes more steps than this has no end in sight.
 MOST_STEPS := 200000
 
 pub struct CountReport:
@@ -28,13 +28,13 @@ pub struct CountReport:
     pub unbalanced: Int = 0
     pub undecided: Int = 0
     pub without_marks: Int = 0
-    ## "function: problem" for each problem of an unbalanced function
+    # "function: problem" for each problem of an unbalanced function
     pub problems: List[String] = []
-    ## how many functions each reason left undecided
+    # how many functions each reason left undecided
     pub reasons: Map[String, Int] = {}
-    ## for a function undecided where paths join, what they do not agree on there
+    # for a function undecided where paths join, what they do not agree on there
     pub join_details: List[String] = []
-    ## "function: reason, at `instruction`"
+    # "function: reason, at `instruction`"
     pub undecided_functions: List[String] = []
 
 impl CountReport:
@@ -43,7 +43,7 @@ impl CountReport:
         self.reasons[reason] = self.reasons.get(reason).unwrap_or(0) + 1
         self.undecided_functions.push("{name}: {reason}, at `{at.text()}`")
 
-    ## add a function with a line that can't be read, and say whether it has one.
+    # add a function with a line that can't be read, and say whether it has one.
     fn add_unread(function: Function) -> Bool:
         if let line = function.unread():
             self.add_undecided(function.name, not_known(line), line)
@@ -57,8 +57,8 @@ fn sorted_once(problems: List[String]) -> List[String]:
             once.push(problem)
     return once
 
-## check every function with marks. one with a line that can't be read is undecided with
-## or without them.
+# check every function with marks. one with a line that can't be read is undecided with
+# or without them.
 pub fn check_counts(facts: Facts, ir: MarkedIr) -> CountReport:
     mut report := CountReport()
     for function in ir.functions:
@@ -90,7 +90,7 @@ fn check_function(report: CountReport, check: FunctionCheck):
         if not report.add_unread(check.function):
             report.balanced += 1
 
-## run the function, and say why it can't be checked, or nothing.
+# run the function, and say why it can't be checked, or nothing.
 fn reason_not_checked(check: FunctionCheck) -> String?:
     run(check) catch err:
         return reason_of(err)
@@ -133,7 +133,7 @@ fn run(check: FunctionCheck) -> Int!Undecided:
             at = min(at, next)
     return 0
 
-## what the paths that arrive at a block agree on, with what earlier ones said.
+# what the paths that arrive at a block agree on, with what earlier ones said.
 fn join_all(check: FunctionCheck, block: Block, earlier: Boundary?, arrivals: List[Boundary]) -> Boundary!Undecided:
     mut start := earlier.unwrap_or(arrivals[0])
     for boundary in arrivals:
@@ -142,8 +142,8 @@ fn join_all(check: FunctionCheck, block: Block, earlier: Boundary?, arrivals: Li
             fail Undecided.Because("paths join with different counts")
     return start
 
-## the state at the start of the function: a counted parameter is borrowed, and a
-## global or a thread-local that the function names holds one count or a null.
+# the state at the start of the function: a counted parameter is borrowed, and a
+# global or a thread-local that the function names holds one count or a null.
 fn first_state(check: FunctionCheck) -> State:
     state := State()
     for name in check.function.params:
@@ -187,7 +187,7 @@ fn is_loaded_and_counted(check: FunctionCheck, slot: String) -> Bool:
             _ => false
     )
 
-## the thread-local that a call names, when it holds a counted value.
+# the thread-local that a call names, when it holds a counted value.
 fn counted_thread_slot(check: FunctionCheck, call: Call) -> String?:
     if not call.callee.starts_with("pith_tls_"):
         return none
@@ -197,9 +197,9 @@ fn counted_thread_slot(check: FunctionCheck, call: Call) -> String?:
         is_counted = tag.unwrap_or("0") != "0"
     return if is_counted: check.thread_slot(call) else: none
 
-## forget the temps that nothing reads again, so that a join doesn't take one for the
-## owner of a count. a temp that is the only slot with an object stays, because the
-## object's count would have no name without it.
+# forget the temps that nothing reads again, so that a join doesn't take one for the
+# owner of a count. a temp that is the only slot with an object stays, because the
+# object's count would have no name without it.
 fn forget_dead(state: State, temps: Set[String], live: Set[String]):
     mut dead: List[String] := []
     mut held_elsewhere: Set[String] := {}
@@ -212,7 +212,7 @@ fn forget_dead(state: State, temps: Set[String], live: Set[String]):
         if not is_object(state.slots[slot]) or held_elsewhere.contains(state.slots[slot]):
             state.slots.remove(slot)
 
-## run the lines of a block, and say whether the function returned there.
+# run the lines of a block, and say whether the function returned there.
 fn run_lines(check: FunctionCheck, block: Block, state: State) -> Bool!Undecided:
     transfer := Transfer(check: check, state: state)
     for instruction in block.body:
@@ -220,7 +220,7 @@ fn run_lines(check: FunctionCheck, block: Block, state: State) -> Bool!Undecided
             return true
     return false
 
-## add the blocks that can run after this one to the work.
+# add the blocks that can run after this one to the work.
 fn go_on(check: FunctionCheck, block: Block, state: State, waiting: Map[Int, List[Boundary]]):
     place := "the end of {block.label}"
     if let Instruction.Branch(register, _, _) = block.body.last():
@@ -239,7 +239,7 @@ fn says_something(state: State, register: String) -> Bool:
         return true
     return state.tag_tests.contains_key(register) or state.unique_tests.contains_key(register)
 
-## change a state to what a branch on this register says about it.
+# change a state to what a branch on this register says about it.
 fn settle_branch(state: State, register: String, is_set: Bool):
     if not is_set:
         # a failed send gives back the count that it took

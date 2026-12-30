@@ -13,36 +13,36 @@ from loops import Counted, UNKNOWN
 from program import Program
 from runtime_info import LIST, element_kind, is_list_store, is_releasing_store, length_kind
 
-## most passes between two polls. after a pass that calls something there is always
-## one.
+# most passes between two polls. after a pass that calls something there is always
+# one.
 pub BATCH := 512
 
-## no access or element is further than this from the counter.
+# no access or element is further than this from the counter.
 MAX_OFFSET := 1048576
 
-## how large a value can get during one batch, as a recipe that the outer loop
-## evaluates on the values it holds when the batch starts.
+# how large a value can get during one batch, as a recipe that the outer loop
+# evaluates on the values it holds when the batch starts.
 pub enum Size:
-    ## an unsigned number, by its 64 bits
+    # an unsigned number, by its 64 bits
     Constant(Int)
-    ## a variable's size now
+    # a variable's size now
     Now(String)
-    ## the larger of the counter now and the batch's stop
+    # the larger of the counter now and the batch's stop
     Counter
-    ## the largest element this batch reads at counter + offset in a list
-    ## variable, found by reading them all first
+    # the largest element this batch reads at counter + offset in a list
+    # variable, found by reading them all first
     Scan(String, Int)
     Add(Size, Size)
     Mul(Size, Size)
     Max(Size, Size)
 
-## an element of a list variable, at counter + offset.
+# an element of a list variable, at counter + offset.
 pub struct Element:
     pub variable: String
     pub offset: Int
 
-## an element read or store at counter + offset in a list, bytes or string
-## variable that the loop does not reassign.
+# an element read or store at counter + offset in a list, bytes or string
+# variable that the loop does not reassign.
 pub struct Access:
     pub line: Int
     pub variable: String
@@ -50,32 +50,32 @@ pub struct Access:
     pub kind: Int
     pub is_store: Bool
 
-## two list variables that have to hold different lists.
+# two list variables that have to hold different lists.
 pub struct Apart:
     pub read: String
     pub stored: String
 
-## checked operations by result register, and a bound on each result.
+# checked operations by result register, and a bound on each result.
 pub struct Covered:
     pub registers: List[String] = []
     pub sizes: List[Size] = []
 
-## bounds the values in one counted loop. a value with no bound gives none, and an
-## operation that needs it keeps its check.
+# bounds the values in one counted loop. a value with no bound gives none, and an
+# operation that needs it keeps its check.
 pub struct Sizes:
     program: Program
-    ## this function's variables. another task may write a global mid-batch.
+    # this function's variables. another task may write a global mid-batch.
     variables: Set[String]
     counted: Counted
     code: LoopCode
-    ## the results of the operations with a check, but for the counter's step
+    # the results of the operations with a check, but for the counter's step
     checked: List[String] = []
-    ## variables whose bound is being worked out
+    # variables whose bound is being worked out
     busy: List[String] = []
-    ## element reads whose size a scan can find, by result register
+    # element reads whose size a scan can find, by result register
     scans: Map[String, Element] = {}
 
-## what can be said about the values in a loop.
+# what can be said about the values in a loop.
 pub fn new_sizes(program: Program, variables: Set[String], counted: Counted) -> Sizes:
     sizes := Sizes(program, variables, counted, counted.code)
     for instruction in counted.code.lines:
@@ -84,7 +84,7 @@ pub fn new_sizes(program: Program, variables: Set[String], counted: Counted) -> 
                 sizes.checked.push(result)
     return sizes
 
-## the elements that a recipe reads.
+# the elements that a recipe reads.
 fn add_scans(size: Size, found: Map[String, Element]):
     match size:
         Size.Scan(variable, offset) =>
@@ -96,15 +96,15 @@ fn add_scans(size: Size, found: Map[String, Element]):
             add_scans(b, found)
         _ => return
 
-## the elements that any of these recipes reads, each once, by variable and
-## offset.
+# the elements that any of these recipes reads, each once, by variable and
+# offset.
 pub fn scanned_elements(sizes: List[Size]) -> List[Element]:
     mut found: Map[String, Element] := {}
     for size in sizes:
         add_scans(size, found)
     return found.keys().sort().map(fn(key: String) => found[key])
 
-## the size of an integer. that of -2^63 is 2^63, which has the same bits.
+# the size of an integer. that of -2^63 is 2^63, which has the same bits.
 fn size_of(value: Int) -> Size:
     return Size.Constant(if value < 0 and value != -9223372036854775808: 0 - value else: value)
 
@@ -168,8 +168,8 @@ impl Sizes:
             "min" | "max" => self.pair(call.arguments[0], call.arguments[1], fn(a: Size, b: Size) => Size.Max(a, b))
             _ => none
 
-    ## the k for which a register holds counter + k at a line, for the counter the
-    ## pass began with.
+    # the k for which a register holds counter + k at a line, for the counter the
+    # pass began with.
     fn offset(register: String, at: Int) -> Int?:
         found := match self.code.definition(register):
             Instruction.Load(_, variable) => self.loaded_offset(register, variable, at)
@@ -198,29 +198,29 @@ impl Sizes:
             return none
         return self.offset(stores[0].value, stores[0].line)
 
-    ## whether no jump can go past a line: every pass starts ahead of it, with no
-    ## label in between.
+    # whether no jump can go past a line: every pass starts ahead of it, with no
+    # label in between.
     fn is_on_every_pass(line: Int) -> Bool:
         if let stay = self.code.label(self.counted.stay):
             entry := if self.counted.exit == none: 0 else: stay
             return line > entry and not any(self.code.lines.slice(entry + 1, line), is_label)
         return false
 
-    ## the variable that a register was loaded from, if the loop never stores to it.
+    # the variable that a register was loaded from, if the loop never stores to it.
     fn fixed_variable(register: String) -> String?:
         if let name = self.code.loaded(register):
             if self.variables.contains(name) and self.code.stores(name).is_empty():
                 return name
         return none
 
-    ## the access that a call makes, when one test per batch can cover it.
+    # the access that a call makes, when one test per batch can cover it.
     fn access(call: Call, kind: Int, line: Int) -> Access?:
         if let variable = self.fixed_variable(call.arguments[0]):
             if let offset = self.offset(call.arguments[1], line):
                 return Access(line, variable, offset, kind, is_list_store(call.callee))
         return none
 
-    ## the accesses that one test per batch can cover.
+    # the accesses that one test per batch can cover.
     pub fn accesses() -> List[Access]:
         mut found: List[Access] := []
         for instruction, line in self.code.lines:
@@ -238,7 +238,7 @@ impl Sizes:
                             return []
         return found
 
-    ## the checked operations with a bound, and the bounds.
+    # the checked operations with a bound, and the bounds.
     pub fn covered() -> Covered:
         found := Covered()
         for register in self.checked:
@@ -247,11 +247,11 @@ impl Sizes:
                 found.sizes.push(size)
         return found
 
-    ## whether reading a batch's integers first could leave the loop with no check
-    ## at all, so that it can run as vector code. if so, `scans` is filled in and
-    ## the result names the lists scanned and the lists stored to, which must
-    ## differ. a list both read and stored to keeps its scanned values only when
-    ## each pass reads an element before it stores the same one.
+    # whether reading a batch's integers first could leave the loop with no check
+    # at all, so that it can run as vector code. if so, `scans` is filled in and
+    # the result names the lists scanned and the lists stored to, which must
+    # differ. a list both read and stored to keeps its scanned values only when
+    # each pass reads an element before it stores the same one.
     pub fn scan(accesses: List[Access]) -> List[Apart]?:
         stores := accesses.filter(fn(access: Access) => access.is_store)
         mut reads: List[Access] := []
@@ -280,8 +280,8 @@ impl Sizes:
                     pairs.push(Apart(access.variable, store.variable))
         return pairs
 
-    ## whether the loop only computes, and reads and stores elements that a test
-    ## covers.
+    # whether the loop only computes, and reads and stores elements that a test
+    # covers.
     fn is_simple(accesses: List[Access]) -> Bool:
         mut covered: Set[Int] := {}
         for access in accesses:
@@ -296,8 +296,8 @@ impl Sizes:
                 return false
         return true
 
-    ## whether a call only computes. a function of the program's own with one of
-    ## these names can do anything.
+    # whether a call only computes. a function of the program's own with one of
+    # these names can do anything.
     fn only_computes(name: String) -> Bool:
         return self.program.is_builtin(name) and (name == "min" or name == "max" or length_kind(name) != none)
 
@@ -311,7 +311,7 @@ impl Sizes:
         self.busy.pop()
         return size
 
-    ## the bound on a variable, from all the loop stores to it.
+    # the bound on a variable, from all the loop stores to it.
     fn stored_size(name: String) -> Size?:
         mut held := Size.Now(name)
         mut grows: Size? := none
@@ -333,7 +333,7 @@ impl Sizes:
             return Size.Add(held, growth)
         return held
 
-    ## the register that is added to a variable, or taken from it, to make a value.
+    # the register that is added to a variable, or taken from it, to make a value.
     fn step_of(variable: String, value: String) -> String?:
         if let Instruction.Binary(op, _, left, right) = self.code.definition(value):
             if (op == "addc" or op == "subc") and self.code.loaded(left) == variable:
@@ -347,8 +347,8 @@ fn is_label(instruction: Instruction) -> Bool:
         Instruction.Label(_, _) => true
         _ => false
 
-## whether each store to a list that is also read comes after the read, and to
-## the same element.
+# whether each store to a list that is also read comes after the read, and to
+# the same element.
 fn keep_values(reads: List[Access], stores: List[Access]) -> Bool:
     for access in reads:
         for store in stores:

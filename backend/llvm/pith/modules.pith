@@ -14,72 +14,72 @@ from text import sorted_names
 from traces import descriptor
 from std.bytes import ByteBuffer
 
-## ir lines one module aims for, when the caller names no count.
+# ir lines one module aims for, when the caller names no count.
 MODULE_LINES := 6000
 
-## a function longer than this gets a module of its own and the cheap passes,
-## because the full pipeline takes seconds on one. the cheap code can run three
-## times slower, so the limit sits above a decoder for a wide struct (about 3,600
-## lines) and below the tls handshakes (6,600 and up), which run once per
-## connection.
+# a function longer than this gets a module of its own and the cheap passes,
+# because the full pipeline takes seconds on one. the cheap code can run three
+# times slower, so the limit sits above a decoder for a wide struct (about 3,600
+# lines) and below the tls handshakes (6,600 and up), which run once per
+# connection.
 HUGE_LINES := 5000
 
-## what a function costs besides its lines.
+# what a function costs besides its lines.
 FUNCTION_COST := 20
 
-## how many calls deep short functions are copied.
+# how many calls deep short functions are copied.
 COPY_DEPTH := 2
 
-## a literal of up to this many bytes is copied into the modules that use it, so that
-## llvm knows what is in it. `buffer_write_json_text` in `prelude.ll` needs that.
+# a literal of up to this many bytes is copied into the modules that use it, so that
+# llvm knows what is in it. `buffer_write_json_text` in `prelude.ll` needs that.
 COPIED_BYTES := 16
 
-## a constant array of up to this many bytes is copied too, so that an element with a known
-## index becomes a number.
+# a constant array of up to this many bytes is copied too, so that an element with a known
+# index becomes a number.
 COPIED_ARRAY_BYTES := 2048
 
-## no tail calls: runaway recursion has to run out of stack, not loop, and a stack
-## trace names every caller.
+# no tail calls: runaway recursion has to run out of stack, not loop, and a stack
+# trace names every caller.
 ATTRIBUTES := "attributes #0 = \{ nounwind nomerge null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"disable-tail-calls\"=\"true\" }\n"
 
-## one llvm module.
+# one llvm module.
 pub struct Module:
-    ## the functions it defines, by number
+    # the functions it defines, by number
     pub members: List[Int]
-    ## whether it holds one huge function, which is worth only the cheap passes
+    # whether it holds one huge function, which is worth only the cheap passes
     pub is_cheap: Bool = false
-    ## whether that function can end up in itself again, so that its frame counts many times
+    # whether that function can end up in itself again, so that its frame counts many times
     pub is_recursive: Bool = false
-    ## the functions it has copies of, in order
+    # the functions it has copies of, in order
     copied: List[Int] = []
 
-## a lowered function, and what its text names.
+# a lowered function, and what its text names.
 struct Body:
     function: IrFunction
-    ## from its return type on: the linkage goes ahead of it
+    # from its return type on: the linkage goes ahead of it
     text: String
     functions: List[Int] = []
     literals: Set[String] = {}
     globals: Set[String] = {}
-    ## the module that defines it, and whether another module names it
+    # the module that defines it, and whether another module names it
     home: Int = 0
     is_shared: Bool = false
 
-## everything a module's text is made of.
+# everything a module's text is made of.
 pub struct ModuleWriter:
     pub program: Program
     pub modules: List[Module]
-    ## the functions, by number
+    # the functions, by number
     bodies: List[Body]
-    ## what starts each module
+    # what starts each module
     start: String
     attributes: String
 
 fn is_main(body: Body) -> Bool:
     return body.function.name == "main"
 
-## lower a function and find the names in its text, which are spelled
-## `@"p.<function>"` or `@"l.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
+# lower a function and find the names in its text, which are spelled
+# `@"p.<function>"` or `@"l.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
 fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
     text := lower_function(program, number)!
     data := bytes.from_string_utf8(text)
@@ -105,8 +105,8 @@ fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
             _ => continue
     return body
 
-## cut the functions into runs of about equal size, in source order. a huge one
-## stands alone.
+# cut the functions into runs of about equal size, in source order. a huge one
+# stands alone.
 fn plan_modules(program: Program) -> List[Module]:
     mut total := 0
     for function in program.order:
@@ -134,7 +134,7 @@ fn plan_modules(program: Program) -> List[Module]:
         modules.push(Module(run))
     return modules
 
-## lower a program and plan its modules.
+# lower a program and plan its modules.
 pub fn new_module_writer(program: Program) -> ModuleWriter!:
     mut numbers: Map[String, Int] := {}
     for function, number in program.order:
@@ -163,18 +163,18 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
     writer.share_functions()
     return writer
 
-## the line that declares a function of another module.
+# the line that declares a function of another module.
 fn declaration_of(program: Program, function: IrFunction) -> String:
     types := parameter_types(function).join(", ")
     return "declare hidden {return_type(function.retkind)} {program.symbol_of(function.name)}({types}) nounwind nomerge\n"
 
 impl ModuleWriter:
-    ## how many functions the program has.
+    # how many functions the program has.
     pub fn function_count() -> Int:
         return self.bodies.len()
 
-    ## choose what each module gets a copy of, and find the functions that another
-    ## module names. only the rest can be private.
+    # choose what each module gets a copy of, and find the functions that another
+    # module names. only the rest can be private.
     fn share_functions():
         for body in self.bodies:
             body.is_shared = self.program.exports.contains(body.function.name)
@@ -192,7 +192,7 @@ impl ModuleWriter:
                         if self.bodies[callee].home != at:
                             self.bodies[callee].is_shared = true
 
-    ## whether a function names itself, or any function on the way back to it.
+    # whether a function names itself, or any function on the way back to it.
     fn is_recursive(number: Int) -> Bool:
         mut seen: Set[Int] := {}
         mut edge := [number]
@@ -205,8 +205,8 @@ impl ModuleWriter:
                     edge.push(callee)
         return false
 
-    ## the short functions of other modules that a module calls. what an append calls counts
-    ## as called by the function that the append is a part of.
+    # the short functions of other modules that a module calls. what an append calls counts
+    # as called by the function that the append is a part of.
     fn copies_for(module: Module, at: Int) -> List[Int]:
         mut known: Set[Int] := {}
         mut copies: List[Int] := []
@@ -236,7 +236,7 @@ impl ModuleWriter:
         out.write_string_utf8(literal.text)
         out.write_string_utf8("\\00\" }, align {runtime.number("CSTRING_ALIGN")}\n")
 
-    ## the literals and globals, which the first module holds.
+    # the literals and globals, which the first module holds.
     fn write_data(out: ByteBuffer):
         runtime := self.program.runtime
         # llvm drops a private global that nothing reads. the leak checker of the address
@@ -250,7 +250,7 @@ impl ModuleWriter:
             else:
                 out.write_string_utf8("@\"g.{name}\" = {linkage} global i64 {self.program.globals[name]}, align 8\n")
 
-    ## declare the literals and globals that some functions use.
+    # declare the literals and globals that some functions use.
     fn declare_data(out: ByteBuffer, functions: List[Int]):
         mut literals: Set[String] := {}
         mut globals: Set[String] := {}
@@ -274,7 +274,7 @@ impl ModuleWriter:
                     kind = "available_externally hidden constant {array.text}, align 16"
             out.write_string_utf8("@\"g.{name}\" = {kind}\n")
 
-    ## declare the functions of other modules that these call.
+    # declare the functions of other modules that these call.
     fn declare_functions(out: ByteBuffer, functions: List[Int], at: Int):
         mut known: Set[Int] := {}
         for number in self.modules[at].copied:
@@ -288,11 +288,11 @@ impl ModuleWriter:
         for callee in callees.sort():
             out.write_string_utf8(declaration_of(self.program, self.bodies[callee].function))
 
-    ## the assembly of a module, with trace tables in place of debug info.
+    # the assembly of a module, with trace tables in place of debug info.
     pub fn trace_tables(assembly: String, at: Int) -> String:
         return self.program.sources.tables(assembly, at, self.modules.len())
 
-    ## the text of a module.
+    # the text of a module.
     pub fn text(at: Int) -> String:
         module := self.modules[at]
         functions := module.members.copy()

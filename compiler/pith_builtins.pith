@@ -4,9 +4,9 @@
 
 from ast import Node, binding_name, get_node
 
-## the module with what an assertion calls where it fails, ...
+# the module with what an assertion calls where it fails, ...
 pub ASSERTIONS := "std.runtime.assertions"
-## ... and the one that runs the tests of a program that is built for them.
+# ... and the one that runs the tests of a program that is built for them.
 pub TESTING := "std.runtime.testing"
 TEXT := "std.runtime.text"
 NEW_TEXT := "std.runtime.new_text"
@@ -14,21 +14,21 @@ FILES := "std.runtime.files"
 STANDARD := "std.runtime.standard"
 ENVIRONMENT := "std.runtime.environment"
 SYNC := "std.runtime.sync"
-## the one with methods of a List, and what shows a list, a set or a map.
+# the one with methods of a List, and what shows a list, a set or a map.
 pub LISTS := "std.runtime.lists"
-## the one with what a program does with a Set. `names.len()` is a call of its `set_len`.
+# the one with what a program does with a Set. `names.len()` is a call of its `set_len`.
 pub SETS := "std.runtime.sets"
-## the same for a Map.
+# the same for a Map.
 pub MAPS := "std.runtime.maps"
-## the module with the struct that a set and a map are, and the function that shows its values
-## to the runtime.
+# the module with the struct that a set and a map are, and the function that shows its values
+# to the runtime.
 pub TABLE := "std.runtime.table"
 pub TABLE_TRACE := "trace_table"
-## the module with what a program does with a Channel, and what a `select` calls.
+# the module with what a program does with a Channel, and what a `select` calls.
 pub CHANNEL := "std.runtime.channel"
 
-## the modules whose builtins are also in the library: an object that is made with the compiler,
-## so that a build links them and doesn't compile them. std.runtime.library is its program.
+# the modules whose builtins are also in the library: an object that is made with the compiler,
+# so that a build links them and doesn't compile them. std.runtime.library is its program.
 pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, FILES, STANDARD, ENVIRONMENT, LISTS]
 pub LIBRARY := "std.runtime.library"
 # the other modules with functions in the library
@@ -37,7 +37,7 @@ LIBRARY_PARTS := ["std.bytes", "std.c", "std.os.path", "std.runtime.assertions",
 # how the functions start that are methods of a builtin type: `text.trim()` is a call of
 # `string_trim`
 STRING_METHOD := "string_"
-## the emitter's names of the types that have such methods.
+# the emitter's names of the types that have such methods.
 pub TYPES_WITH_METHODS := {"string": STRING_METHOD, "Semaphore": "semaphore_", "WaitGroup": "waitgroup_"}
 
 BUILTINS_BY_NAME := {
@@ -198,11 +198,11 @@ fn all_builtins() -> Map[String, String]:
 
 PITH_BUILTINS := all_builtins()
 
-## the builtins that are written in Pith, each with its module.
+# the builtins that are written in Pith, each with its module.
 pub fn pith_builtins() -> Map[String, String]:
     return PITH_BUILTINS
 
-## the function for a method of a type that is written in Pith, or "" for any other.
+# the function for a method of a type that is written in Pith, or "" for any other.
 pub fn builtin_method(type_name: String, name: String) -> String:
     prefix := TYPES_WITH_METHODS.get(type_name).unwrap_or("")
     return if prefix != "" and PITH_BUILTINS.contains_key(prefix + name): prefix + name else: ""
@@ -230,8 +230,8 @@ fn is_untyped_braces(node: Node) -> Bool:
     value := get_node(node.children[0])
     return value.kind == "map" and value.children.is_empty()
 
-## the modules with the builtins that the nodes from `start` to before `end` may call. the
-## types aren't known yet, so a method counts by its name.
+# the modules with the builtins that the nodes from `start` to before `end` may call. the
+# types aren't known yet, so a method counts by its name.
 pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
     mut modules: Set[String] := {}
     mut untyped: Set[String] := {}
@@ -260,11 +260,11 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
             modules.add(SETS)
     return modules
 
-## whether functions of this module are in the library.
+# whether functions of this module are in the library.
 pub fn is_in_library(module: String) -> Bool:
     return LIBRARY_MODULES.contains(module) or LIBRARY_PARTS.contains(module)
 
-## the modules with the builtins that some names stand for.
+# the modules with the builtins that some names stand for.
 pub fn builtin_modules_named(names: Set[String]) -> Set[String]:
     mut modules: Set[String] := {}
     for name in names:
@@ -272,30 +272,30 @@ pub fn builtin_modules_named(names: Set[String]) -> Set[String]:
             modules.add(module)
     return modules
 
-## the names of a module's builtins.
+# the names of a module's builtins.
 pub fn builtins_of(module_path: String) -> List[String]:
     return PITH_BUILTINS.keys().filter(fn(name: String) => PITH_BUILTINS[name] == module_path)
 
-## whether a builtin makes a new text from others. a call of it drops nothing.
+# whether a builtin makes a new text from others. a call of it drops nothing.
 pub fn makes_text(name: String) -> Bool:
     return PITH_BUILTINS.get(name).unwrap_or("") == NEW_TEXT
 
-## the names of the builtins in the library.
+# the names of the builtins in the library.
 pub fn library_builtins() -> List[String]:
     return PITH_BUILTINS.keys().filter(fn(name: String) => LIBRARY_MODULES.contains(PITH_BUILTINS[name])).sort()
 
-## the builtins for a set of numbers, or for one of Strings or Bytes.
+# the builtins for a set of numbers, or for one of Strings or Bytes.
 pub fn builtins_of_set(has_numbers: Bool) -> List[String]:
     names := builtins_of(SETS)
     if not has_numbers:
         return names.filter(fn(name: String) => not name.ends_with("_int"))
     return names.filter(fn(name: String) => name.ends_with("_int") or not (names.contains(name + "_int") or name.ends_with("_bytes")))
 
-## the builtins for a map whose keys are numbers, or are not.
+# the builtins for a map whose keys are numbers, or are not.
 pub fn builtins_of_map(has_numbers: Bool) -> List[String]:
     return builtins_of(MAPS).filter(fn(name: String) => (name.contains("_ikey") or name.contains("_ukey")) == has_numbers or MAP_BUILTINS.contains(name))
 
-## whether a function of a module is a builtin.
+# whether a function of a module is a builtin.
 pub fn is_pith_builtin(module_path: String, name: String) -> Bool:
     return PITH_BUILTINS.contains_key(name) and PITH_BUILTINS[name] == module_path
 

@@ -134,7 +134,7 @@ pub fn ir_emit_share_into(obj_r: Int, value_r: Int, kind: String):
     ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")
     ir_emit_call3(ir_reg(), "pith_share_into", "void", obj_r, value_r, tag_r)
 
-## the same for a store into a map. for one into a list, the runtime does it.
+# the same for a store into a map. for one into a list, the runtime does it.
 pub fn ir_emit_share_into_map(store: String, map_r: Int, value_r: Int, kind: String):
     if store.starts_with("map_"):
         ir_emit_share_into(map_r, value_r, kind)
@@ -462,9 +462,9 @@ fn ir_variant_needs_dtor(enum_name: String, variant_key: String, tid: Int) -> Bo
             return true
     return false
 
-## build a boxed enum value from the registers of its payload, which it takes over: slot 0
-## is the variant tag, and slots 1..n hold this variant's own fields. a variant without
-## fields owns nothing, so it is a constant of the runtime and not an allocation.
+# build a boxed enum value from the registers of its payload, which it takes over: slot 0
+# is the variant tag, and slots 1..n hold this variant's own fields. a variant without
+# fields owns nothing, so it is a constant of the runtime and not an allocation.
 pub fn ir_emit_variant_of(enum_name: String, variant_key: String, payload: List[Int], tid: Int) -> Int:
     needs_dtor := ir_variant_needs_dtor(enum_name, variant_key, tid)
     r := ir_reg()
@@ -521,8 +521,8 @@ fn ir_generic_enum_instance_dtor(ename: String, tid: Int) -> String:
     ir_generic_enum_dtor_kinds.insert(sym, sig)
     return sym
 
-## build a struct from the registers of its fields, which it takes over, or copies for an
-## array. `tid` is its type id, or -1.
+# build a struct from the registers of its fields, which it takes over, or copies for an
+# array. `tid` is its type id, or -1.
 pub fn ir_emit_struct_of(name: String, tid: Int, field_regs: List[Int]) -> Int:
     r := ir_reg()
     count_r := ir_reg()
@@ -601,8 +601,8 @@ fn ir_emit_attach_dtor(struct_r: Int, raw_name: String):
 
 # --- module-level destructor, tracer, and enum-eq emitters -----------------
 
-## emit `__opt_dtor_tuple` and its tracer twin `__opt_trace_tuple` when this
-## module builds optional shells over tuples/optionals/results.
+# emit `__opt_dtor_tuple` and its tracer twin `__opt_trace_tuple` when this
+# module builds optional shells over tuples/optionals/results.
 pub fn ir_emit_optional_tuple_walks():
     if ir_optional_tuple_dtor_needed == false:
         return
@@ -636,8 +636,8 @@ pub fn ir_emit_optional_tuple_walks():
     ir_emit_label(tdone_l)
     ir_emit_zero_ret_endfunc()
 
-## emit per-kind optional destructors (`trace == false`) or cycle tracers (`trace == true`)
-## only for optional RC payload kinds actually attached in this module.
+# emit per-kind optional destructors (`trace == false`) or cycle tracers (`trace == true`)
+# only for optional RC payload kinds actually attached in this module.
 pub fn ir_emit_optional_walks(trace: Bool):
     mut kinds: List[String] := ["struct", "list", "bytes", "closure", "string", "channel", "sync"]
     mut prefix := "__opt_dtor_"
@@ -693,8 +693,8 @@ pub fn ir_emit_struct_walks(trace: Bool):
                 ir_rc_walk_slot(fr, fkind, trace)
         ir_emit_zero_ret_endfunc()
 
-## emit destructors (`trace == false`) or cycle tracers (`trace == true`) for
-## non-generic boxed enums attached in this module.
+# emit destructors (`trace == false`) or cycle tracers (`trace == true`) for
+# non-generic boxed enums attached in this module.
 pub fn ir_emit_enum_walks(trace: Bool):
     for ename in ir_used_struct_dtors.keys().sort():
         if not ir_boxed_enums.contains_key(ename):
@@ -709,8 +709,8 @@ pub fn ir_emit_enum_walks(trace: Bool):
                 continue
         ir_emit_enum_walk_body(ir_local_sym(ir_rc_walk_prefix(trace) + ename), ir_declared_variant_kinds(ename), ir_declared_variant_tids(ename), trace)
 
-## emit per-instance destructors (`trace == false`) or cycle tracers (`trace == true`)
-## for generic boxed enums instantiated in this module.
+# emit per-instance destructors (`trace == false`) or cycle tracers (`trace == true`)
+# for generic boxed enums instantiated in this module.
 pub fn ir_emit_generic_enum_instance_walks(trace: Bool):
     for sym in ir_generic_enum_dtor_base.keys().sort():
         kinds := ir_generic_enum_variant_kinds(sym)
@@ -718,8 +718,8 @@ pub fn ir_emit_generic_enum_instance_walks(trace: Bool):
             continue
         ir_emit_enum_walk_body(ir_local_sym(ir_rc_walk_prefix(trace) + sym), kinds, [], trace)
 
-## emit per-instance destructors (`trace == false`) or cycle tracers (`trace == true`)
-## for generic structs instantiated in this module.
+# emit per-instance destructors (`trace == false`) or cycle tracers (`trace == true`)
+# for generic structs instantiated in this module.
 pub fn ir_emit_generic_struct_instance_walks(trace: Bool):
     for sym in ir_generic_struct_dtor_base.keys().sort():
         if trace and not ir_generic_struct_instance_needs_tracer(sym):
@@ -840,7 +840,7 @@ fn ir_variant_kinds_have_trace(variant_kinds: List[String]) -> Bool:
                     return true
     return false
 
-## emit destructors (`trace == false`) or cycle tracers (`trace == true`) for tuple shapes.
+# emit destructors (`trace == false`) or cycle tracers (`trace == true`) for tuple shapes.
 pub fn ir_emit_tuple_walks(trace: Bool):
     for sig in ir_tuple_dtor_sigs:
         if trace:
@@ -990,7 +990,7 @@ pub fn ir_emit_all_enum_eq_fns():
 
 # --- cycle-collector tracer registration -----------------------------------
 
-## return the current module's tracer-registration startup function symbol.
+# return the current module's tracer-registration startup function symbol.
 pub fn ir_cc_register_fn_name() -> String:
     return ir_local_sym("__cc_register_tracers_m" + ir_module_count.to_string())
 
@@ -1035,7 +1035,7 @@ fn ir_cc_module_has_registrations() -> Bool:
             return true
     return false
 
-## emit the startup function that registers every destructor/tracer pair in this module.
+# emit the startup function that registers every destructor/tracer pair in this module.
 pub fn ir_emit_cc_register_tracers():
     if ir_current_module_path.len() > 0 and not ir_cc_module_has_registrations():
         return
@@ -1096,12 +1096,12 @@ fn ir_emit_cc_register_user_drop(dtor: String):
     ir_emit("funcref {dr} {dtor}")
     ir_emit_call1(ir_reg(), "pith_cc_register_user_drop", "void", dr)
 
-## emit startup calls at the top of the entry module's `main` (and `pith test`
-## main): EVERY module's `__cc_register_tracers_m*` first (imported modules in
-## import order, then the entry module), followed by every imported module's
-## `__init_globals_*` in the driver's startup_order and finally the entry module's
-## own `__init_globals` (if emitted). registering all tracers first ensures
-## `pith_share` inside any global initializer walks nested struct children.
+# emit startup calls at the top of the entry module's `main` (and `pith test`
+# main): EVERY module's `__cc_register_tracers_m*` first (imported modules in
+# import order, then the entry module), followed by every imported module's
+# `__init_globals_*` in the driver's startup_order and finally the entry module's
+# own `__init_globals` (if emitted). registering all tracers first ensures
+# `pith_share` inside any global initializer walks nested struct children.
 pub fn ir_emit_startup_calls():
     for tracer_fn in ir_startup_tracer_funcs:
         ir_emit_call0(ir_reg(), tracer_fn, "int")

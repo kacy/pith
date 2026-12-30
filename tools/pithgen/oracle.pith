@@ -21,55 +21,55 @@ from reports import Finding, Mismatch, count_findings, fault_kind, first_error_c
 from std.collections import any
 from std.strings import lines
 
-## the compiler to test, and the environment that it runs in.
+# the compiler to test, and the environment that it runs in.
 pub struct Toolchain:
     pub pith: String
-    ## the compiler that `pith` starts
+    # the compiler that `pith` starts
     pub compiler: String
     pub environment: Map[String, String]
 
 ASAN_OPTIONS := "detect_leaks=0:detect_stack_use_after_return=0:allocator_may_return_null=1:halt_on_error=0"
 
-## how many rounds the leak check compares, and how much more memory the higher number
-## can take, in kilobytes. PITHGEN_LEAK_ROUNDS and PITHGEN_LEAK_LIMIT_KB replace them.
+# how many rounds the leak check compares, and how much more memory the higher number
+# can take, in kilobytes. PITHGEN_LEAK_ROUNDS and PITHGEN_LEAK_LIMIT_KB replace them.
 LEAK_ROUNDS := "5000,25000"
 LEAK_LIMIT := 256
 
-## which checks a program that runs goes through.
+# which checks a program that runs goes through.
 pub struct Checks:
     pub with_valgrind: Bool = false
-    ## compare the peak memory for a low and a high number of rounds
+    # compare the peak memory for a low and a high number of rounds
     pub with_leaks: Bool = false
-    ## run it with an address sanitizer, and with different settings
+    # run it with an address sanitizer, and with different settings
     pub with_sanitizer: Bool = false
 
 pub struct Oracle:
     pub toolchain: Toolchain
     pub checks: Checks
-    ## where programs are written and built. it is emptied each time.
+    # where programs are written and built. it is emptied each time.
     pub directory: String
 
 pub struct Outcome:
     pub findings: List[Finding] = []
-    ## what took too long
+    # what took too long
     pub hang: String? = none
     pub is_accepted: Bool = false
-    ## the code of the first error, when the checker refuses the program
+    # the code of the first error, when the checker refuses the program
     pub rejection: String? = none
-    ## what a run without an error printed
+    # what a run without an error printed
     pub stdout: String? = none
 
 impl Outcome:
     fn add(class: String, signature: String, detail: String):
         self.findings.push(Finding(class, signature, detail))
 
-    ## add a finding when the output isn't as expected.
+    # add a finding when the output isn't as expected.
     fn compare(expected: List[String?]?):
         if let wanted = expected:
             if let finding = wrong_output(self.stdout.unwrap_or(""), wanted):
                 self.findings.push(finding)
 
-    ## add what a run with the sanitizer reports, and each kind of report once.
+    # add what a run with the sanitizer reports, and each kind of report once.
     fn add_sanitized(label: String, run: Ended):
         if run.timed_out:
             self.hang = "run timeout under {label}"
@@ -80,7 +80,7 @@ impl Outcome:
             if not any(self.findings, fn(known: Finding) => known.signature == finding.signature):
                 self.add("sanitizer", finding.signature, "{label}\n{finding.detail}")
 
-## find the compiler that belongs to a `pith` program.
+# find the compiler that belongs to a `pith` program.
 pub fn find_toolchain(pith: String) -> Toolchain!:
     program := fs.real_path(pith)!
     mut root := path.dir(program)
@@ -93,7 +93,7 @@ pub fn find_toolchain(pith: String) -> Toolchain!:
     return Toolchain(program, compiler, {"PITH_SELF_HOST": compiler, "PITH_IR_DRIVER": driver})
 
 impl Oracle:
-    ## check, build and run a program. without expected lines its output isn't compared.
+    # check, build and run a program. without expected lines its output isn't compared.
     pub fn examine(files: List[File], expected: List[String?]?) -> Outcome!:
         fs.remove_tree(self.directory)
         write_files(self.directory, files)!
@@ -110,7 +110,7 @@ impl Oracle:
     fn program() -> String:
         return path.join(self.directory, "main")
 
-    ## run a program in the directory, with the toolchain's environment and `settings`.
+    # run a program in the directory, with the toolchain's environment and `settings`.
     fn run(program: String, arguments: List[String], settings: Map[String, String], seconds: Int) -> Ended!:
         environment := self.toolchain.environment.copy()
         for name in settings.keys():
@@ -172,7 +172,7 @@ impl Oracle:
     fn valgrind() -> Ended!:
         return self.run("valgrind", ["--error-exitcode=9", "--quiet", self.program()], {}, 60)!
 
-    ## the kind of address that the program crashed at, when valgrind can tell.
+    # the kind of address that the program crashed at, when valgrind can tell.
     fn fault_place() -> String?:
         crashed := self.valgrind()
         return if crashed.is_ok: fault_kind(crashed.ok.stderr) else: none
@@ -183,7 +183,7 @@ impl Oracle:
             key := key_line("{run.ok.stdout}\n{run.ok.stderr}")
             outcome.add("valgrind", signature_of(key), tail(run.ok.stderr, 10))
 
-    ## the most memory that a program for the leak check had used after each shape.
+    # the most memory that a program for the leak check had used after each shape.
     fn peaks(rounds: String) -> List[Peak]:
         mut peaks: List[Peak] := []
         run := self.run(self.program(), [], {"PITH_LEAK_ROUNDS": rounds}, 120)
@@ -194,8 +194,8 @@ impl Oracle:
                         peaks.push(Peak(parts.0, parse_int(parts.1.trim()) catch 0))
         return peaks
 
-    ## compare how far each shape raises the peak memory for two numbers of rounds. one
-    ## that keeps a value in each round raises it by that much more for more rounds.
+    # compare how far each shape raises the peak memory for two numbers of rounds. one
+    # that keeps a value in each round raises it by that much more for more rounds.
     fn compare_peaks(outcome: Outcome):
         rounds := (env_opt("PITHGEN_LEAK_ROUNDS").unwrap_or(LEAK_ROUNDS)).split_once(",").value()
         limit := parse_int(env_opt("PITHGEN_LEAK_LIMIT_KB").unwrap_or("")) catch LEAK_LIMIT
@@ -209,8 +209,8 @@ impl Oracle:
                 detail := "shape {shape}: {few} kb at {rounds.0} rounds, {many} kb at {rounds.1} rounds"
                 outcome.add("leak", "peak rss grows with rounds in ownership shape {shape}", detail)
 
-    ## run the program with and without the reuse of freed structs, and with both kinds
-    ## of tasks. without the reuse, a late read is in memory that the sanitizer guards.
+    # run the program with and without the reuse of freed structs, and with both kinds
+    # of tasks. without the reuse, a late read is in memory that the sanitizer guards.
     fn run_sanitized(outcome: Outcome, expected: List[String?]?):
         mut outputs: List[Labeled] := []
         for green in ["1", "0"]:
@@ -231,12 +231,12 @@ impl Oracle:
             outcome.stdout = first.text
             outcome.compare(expected)
 
-## the peak memory of a program after one of its shapes, in kilobytes.
+# the peak memory of a program after one of its shapes, in kilobytes.
 struct Peak:
     shape: String
     size: Int
 
-## an output, and the settings that gave it.
+# an output, and the settings that gave it.
 struct Labeled:
     label: String
     text: String

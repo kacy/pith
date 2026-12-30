@@ -3,23 +3,23 @@
 from lowering import Lowering, signed
 
 impl Lowering:
-    ## where a struct has a field.
+    # where a struct has a field.
     fn address_at(object: String, offset: Int) -> String:
         pointer := self.instruction("inttoptr i64 {object} to ptr")
         return self.instruction("getelementptr inbounds i8, ptr {pointer}, i64 {offset}")
 
-    ## the same, tested first in a quarantine build.
+    # the same, tested first in a quarantine build.
     pub fn field_address(object: String, offset: Int) -> String:
         if self.runtime.is_on("quarantine"):
             self.statement("call void @pith.quarantine(i64 {object})")
         return self.address_at(object, offset)
 
-    ## read a field.
+    # read a field.
     pub fn load_field(result: String, object: String, offset: Int):
         at := self.field_address(self.value(object), offset)
         self.set(result, self.instruction("load i64, ptr {at}, align 8, !tbaa !3"))
 
-    ## set a field, by its number.
+    # set a field, by its number.
     pub fn store_field(object: String, field: Int, register: String):
         base := self.value(object)
         value := self.value(register)
@@ -28,7 +28,7 @@ impl Lowering:
     fn store_word(value: String, at: String):
         self.statement("store i64 {value}, ptr {at}, align 8, !tbaa !3")
 
-    ## a new struct whose fields the caller stores next, all of them.
+    # a new struct whose fields the caller stores next, all of them.
     pub fn new_struct(fields: Int) -> String:
         # a recycled block of its size is usually at hand
         in_place := self.runtime.is_on("inline_alloc") and fields <= self.runtime.number("STRUCT_POOL_MAX_FIELDS")
@@ -38,14 +38,14 @@ impl Lowering:
         self.vouched.add(value)
         return value
 
-    ## make a struct with these fields.
+    # make a struct with these fields.
     pub fn allocate_struct(result: String, fields: List[String]):
         value := if fields.is_empty(): "0" else: self.new_struct(fields.len())
         for field, i in fields:
             self.store_word(field, self.address_at(value, i * 8))
         self.set(result, value)
 
-    ## room on the stack for a value that does not outlive the function.
+    # room on the stack for a value that does not outlive the function.
     fn stack_slot(size: Int) -> String:
         name := "%slot{self.new_number()}"
         self.reserve(name, "[{size} x i8]", 8)
@@ -55,7 +55,7 @@ impl Lowering:
         at := self.instruction("getelementptr inbounds i8, ptr {slot}, i64 {offset}")
         self.statement("store {value}, ptr {at}, !tbaa !{mark}")
 
-    ## make a closure on the stack.
+    # make a closure on the stack.
     pub fn stack_closure(result: String, function: String):
         layout := self.runtime
         slot := self.stack_slot(layout.number("CLOSURE_SIZE"))
@@ -68,7 +68,7 @@ impl Lowering:
         self.store_at(slot, layout.number("CLOSURE_OVERFLOW_OFFSET"), "i64 0", 6)
         self.set(result, self.instruction("ptrtoint ptr {slot} to i64"))
 
-    ## make a struct on the stack, with fields that are not set yet.
+    # make a struct on the stack, with fields that are not set yet.
     pub fn stack_tuple(result: String, fields: Int):
         layout := self.runtime
         header := layout.number("STRUCT_HEADER")

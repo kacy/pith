@@ -41,26 +41,26 @@ mut checker_dedup_seen: Map[String, Bool] := {}
 # user wrote.
 mut checker_alias_modules: Map[String, String] := {}
 
-## stamp `idx` as the node that plain report_error calls take their line
-## and column from, and hand back the previous stamp so a nested check
-## can put it back with checker_restore_current_node. a caller that
-## drops the return value leaves its stamp in place after it finishes,
-## which is what statement checking relies on.
+# stamp `idx` as the node that plain report_error calls take their line
+# and column from, and hand back the previous stamp so a nested check
+# can put it back with checker_restore_current_node. a caller that
+# drops the return value leaves its stamp in place after it finishes,
+# which is what statement checking relies on.
 pub fn checker_set_current_node(idx: Int) -> Int:
     prev := checker_current_node
     checker_current_node = idx
     return prev
 
-## put back a stamp saved by checker_set_current_node, so checking a
-## sub-expression doesn't leave its node as the position for errors the
-## enclosing expression reports afterwards. -1 means "no node", and
-## reporting with that stamp gives line 0, column 0.
+# put back a stamp saved by checker_set_current_node, so checking a
+# sub-expression doesn't leave its node as the position for errors the
+# enclosing expression reports afterwards. -1 means "no node", and
+# reporting with that stamp gives line 0, column 0.
 pub fn checker_restore_current_node(prev: Int):
     checker_current_node = prev
 
-## the node currently being checked (-1 when none is active). lets a
-## resolution site key a record by the expression it is resolving
-## without threading the index through every helper.
+# the node currently being checked (-1 when none is active). lets a
+# resolution site key a record by the expression it is resolving
+# without threading the index through every helper.
 pub fn checker_current_node_index() -> Int:
     return checker_current_node
 
@@ -70,10 +70,10 @@ fn checker_node_position(node_idx: Int) -> (Int, Int):
     node := get_node(node_idx)
     return (node.line, node.col)
 
-## throw away everything reported so far and start attributing
-## diagnostics to `file_path`. initialize_checker calls this once at the
-## start of a check run and nothing resets again, so the diagnostics of
-## a multi-module run all pile into one list.
+# throw away everything reported so far and start attributing
+# diagnostics to `file_path`. initialize_checker calls this once at the
+# start of a check run and nothing resets again, so the diagnostics of
+# a multi-module run all pile into one list.
 pub fn checker_reset_diagnostics(file_path: String):
     checker_diagnostics.clear()
     checker_recorded.clear()
@@ -84,62 +84,62 @@ pub fn checker_reset_diagnostics(file_path: String):
     checker_dedup_seen.clear()
     checker_alias_modules.clear()
 
-## change the file stamped on diagnostics from here on, keeping the ones
-## already reported. a check run walks several modules through one
-## shared diagnostic list, so a driver has to update this as it enters
-## each module or every error will name whichever file was named last.
+# change the file stamped on diagnostics from here on, keeping the ones
+# already reported. a check run walks several modules through one
+# shared diagnostic list, so a driver has to update this as it enters
+# each module or every error will name whichever file was named last.
 pub fn checker_set_file_path(file_path: String):
     checker_file_path = file_path
 
-## the file currently stamped on diagnostics, so a walk that leaves the
-## module being checked can put the right file back when it returns.
+# the file currently stamped on diagnostics, so a walk that leaves the
+# module being checked can put the right file back when it returns.
 pub fn checker_current_file_path() -> String:
     return checker_file_path
 
-## turn recording on or off and hand back the previous setting, so the
-## caller can restore it. see checker_reporting_enabled.
+# turn recording on or off and hand back the previous setting, so the
+# caller can restore it. see checker_reporting_enabled.
 pub fn checker_set_reporting(on: Bool) -> Bool:
     prev := checker_reporting_enabled
     checker_reporting_enabled = on
     return prev
 
-## whether diagnostics are being recorded right now.
+# whether diagnostics are being recorded right now.
 pub fn checker_is_reporting() -> Bool:
     return checker_reporting_enabled
 
-## set the text appended to every message from here on and hand back the
-## previous one. pass "" to stop appending.
+# set the text appended to every message from here on and hand back the
+# previous one. pass "" to stop appending.
 pub fn checker_set_message_suffix(suffix: String) -> String:
     prev := checker_message_suffix
     checker_message_suffix = suffix
     return prev
 
-## open a scope in which one (node, code) pair records once. nesting is
-## not supported: a second begin resets the seen set.
+# open a scope in which one (node, code) pair records once. nesting is
+# not supported: a second begin resets the seen set.
 pub fn checker_begin_dedup():
     checker_dedup_active = true
     checker_dedup_seen = {}
 
-## close the scope opened by checker_begin_dedup.
+# close the scope opened by checker_begin_dedup.
 pub fn checker_end_dedup():
     checker_dedup_active = false
     checker_dedup_seen = {}
 
-## take over what the parser says about a body that was parsed during the check.
+# take over what the parser says about a body that was parsed during the check.
 pub fn checker_add_diagnostics(found: List[Diagnostic]):
     checker_diagnostics.extend(found)
 
-## everything reported since the last checker_reset_diagnostics, in the
-## order it was reported, each once. nothing is filtered, and
-## warnings share the list with errors — the `severity` field is the
-## only thing telling them apart. nothing resets between modules, so
-## each c_run_module result also carries the earlier modules' entries.
+# everything reported since the last checker_reset_diagnostics, in the
+# order it was reported, each once. nothing is filtered, and
+# warnings share the list with errors — the `severity` field is the
+# only thing telling them apart. nothing resets between modules, so
+# each c_run_module result also carries the earlier modules' entries.
 pub fn checker_get_diagnostics() -> List[Diagnostic]:
     return checker_diagnostics
 
-## true when an error is already recorded at the current node's
-## position — used to avoid stacking a generic fallback error on a
-## specific one.
+# true when an error is already recorded at the current node's
+# position — used to avoid stacking a generic fallback error on a
+# specific one.
 pub fn checker_reported_at_current() -> Bool:
     pos := checker_node_position(checker_current_node)
     if pos.0 == 0:
@@ -149,9 +149,9 @@ pub fn checker_reported_at_current() -> Bool:
             return true
     return false
 
-## true when an error with `code` is already recorded at the node's position.
-## a parameter default is checked again at every call that leaves it out, so
-## a fault in one is reported once rather than once per call.
+# true when an error with `code` is already recorded at the node's position.
+# a parameter default is checked again at every call that leaves it out, so
+# a fault in one is reported once rather than once per call.
 pub fn checker_reported_at(node_idx: Int, code: String) -> Bool:
     pos := checker_node_position(node_idx)
     for d in checker_diagnostics:
@@ -159,8 +159,8 @@ pub fn checker_reported_at(node_idx: Int, code: String) -> Bool:
             return true
     return false
 
-## note the module a from-import alias receiver reaches, so a message that
-## names the receiver can name the module instead.
+# note the module a from-import alias receiver reaches, so a message that
+# names the receiver can name the module instead.
 pub fn checker_note_alias_module(receiver: String, module_path: String):
     checker_alias_modules.insert(receiver, module_path)
 
@@ -226,21 +226,21 @@ fn checker_record_at(node_idx: Int, pos: (Int, Int), severity: String, code: Str
 fn diagnostic_key(d: Diagnostic) -> String:
     return "{d.line}:{d.col}:{d.code}:{d.message}:{d.file}"
 
-## report an error against a specific AST node, for a site that holds
-## the offending node but is not the node currently being checked — an
-## argument, or a child of the expression under check. a negative
-## node_idx reports at line 0, and the text renderer then prints the
-## file and message with no line number and no source snippet.
+# report an error against a specific AST node, for a site that holds
+# the offending node but is not the node currently being checked — an
+# argument, or a child of the expression under check. a negative
+# node_idx reports at line 0, and the text renderer then prints the
+# file and message with no line number and no source snippet.
 pub fn report_error_at(node_idx: Int, code: String, message: String):
     checker_record(node_idx, "error", code, message, "")
 
-## report an error at the name a node carries rather than at its start:
-## the member of `Local.Nope` or `Local.Nope(1)`, the variant of a
-## variant pattern. for any other node this is report_error_at.
+# report an error at the name a node carries rather than at its start:
+# the member of `Local.Nope` or `Local.Nope(1)`, the variant of a
+# variant pattern. for any other node this is report_error_at.
 pub fn report_error_at_name(node_idx: Int, code: String, message: String):
     report_error_with_fix_at_name(node_idx, code, message, "")
 
-## report_error_at_name plus a suggested repair.
+# report_error_at_name plus a suggested repair.
 pub fn report_error_with_fix_at_name(node_idx: Int, code: String, message: String, fix: String):
     if node_idx < 0:
         checker_record(node_idx, "error", code, message, fix)
@@ -248,28 +248,28 @@ pub fn report_error_with_fix_at_name(node_idx: Int, code: String, message: Strin
     node := get_node(node_idx)
     checker_record_at(node_idx, (node.name_line, node.name_col), "error", code, message, fix)
 
-## report an error at whatever node checking is currently inside. this
-## is the common form: the statement and expression walkers stamp the
-## node on entry with checker_set_current_node, so a reporting site
-## buried in a helper gets a position without threading a node index
-## through. with no node stamped yet the error lands at line 0 and
-## prints without a location.
+# report an error at whatever node checking is currently inside. this
+# is the common form: the statement and expression walkers stamp the
+# node on entry with checker_set_current_node, so a reporting site
+# buried in a helper gets a position without threading a node index
+# through. with no node stamped yet the error lands at line 0 and
+# prints without a location.
 pub fn report_error(code: String, message: String):
     checker_record(checker_current_node, "error", code, message, "")
 
-## report_error_at plus a suggested repair. the fix travels in its own
-## field, not in the message: the text renderer prints it on a separate
-## `fix:` line and the JSON carries it as "fix", so phrase it as a
-## standalone instruction ("declare with 'mut': mut x") rather than a
-## clause continuing the message. an empty fix prints no `fix:` line and
-## comes out as JSON null.
+# report_error_at plus a suggested repair. the fix travels in its own
+# field, not in the message: the text renderer prints it on a separate
+# `fix:` line and the JSON carries it as "fix", so phrase it as a
+# standalone instruction ("declare with 'mut': mut x") rather than a
+# clause continuing the message. an empty fix prints no `fix:` line and
+# comes out as JSON null.
 pub fn report_error_with_fix_at(node_idx: Int, code: String, message: String, fix: String):
     checker_record(node_idx, "error", code, message, fix)
 
-## report_error plus a suggested repair, positioned at the node
-## currently being checked. the fix follows the same rules as in
-## report_error_with_fix_at: a standalone instruction, rendered on its
-## own line, and skipped when empty.
+# report_error plus a suggested repair, positioned at the node
+# currently being checked. the fix follows the same rules as in
+# report_error_with_fix_at: a standalone instruction, rendered on its
+# own line, and skipped when empty.
 pub fn report_error_with_fix(code: String, message: String, fix: String):
     checker_record(checker_current_node, "error", code, message, fix)
 
@@ -277,10 +277,10 @@ pub fn report_error_with_fix(code: String, message: String, fix: String):
 # snapshots
 # ---------------------------------------------------------------
 
-## the diagnostic state as it stood at one moment: what was reported so
-## far, the file being stamped, and the switches. a run that resumes
-## from a snapshot restores the list so the imported modules' findings
-## are reported again without checking them again.
+# the diagnostic state as it stood at one moment: what was reported so
+# far, the file being stamped, and the switches. a run that resumes
+# from a snapshot restores the list so the imported modules' findings
+# are reported again without checking them again.
 pub struct DiagnosticsSnapshot:
     pub diagnostics: List[Diagnostic]
     pub recorded: Set[String]
@@ -292,13 +292,13 @@ pub struct DiagnosticsSnapshot:
     pub dedup_seen: Map[String, Bool]
     pub alias_modules: Map[String, String]
 
-## copy the state out. Diagnostic records are never mutated, so the
-## list is shared one level down.
+# copy the state out. Diagnostic records are never mutated, so the
+# list is shared one level down.
 pub fn take_diagnostics_snapshot() -> DiagnosticsSnapshot:
     return DiagnosticsSnapshot(checker_diagnostics.copy(), checker_recorded.copy(), checker_file_path, checker_current_node, checker_reporting_enabled, checker_message_suffix, checker_dedup_active, checker_dedup_seen.copy(), checker_alias_modules.copy())
 
-## make the live state a copy of the snapshot, leaving the snapshot as
-## it was.
+# make the live state a copy of the snapshot, leaving the snapshot as
+# it was.
 pub fn restore_diagnostics_snapshot(s: DiagnosticsSnapshot):
     checker_diagnostics = s.diagnostics.copy()
     checker_recorded = s.recorded.copy()

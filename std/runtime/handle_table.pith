@@ -63,19 +63,19 @@ BLOCK_BITS := 12
 BLOCK := 4096
 TABLE := allocate_zeros(4096 * WORD)
 
-## where a handle is after `release` or `close`.
+# where a handle is after `release` or `close`.
 pub enum State:
-    ## it's open
+    # it's open
     Open
-    ## it's closed, and calls still use the file. after a `close`, the caller is one of them:
-    ## it has to end the waits of the others, and `release` then
+    # it's closed, and calls still use the file. after a `close`, the caller is one of them:
+    # it has to end the waits of the others, and `release` then
     Closing
-    ## it's closed, and nobody uses the file any more: the caller has to close the file
+    # it's closed, and nobody uses the file any more: the caller has to close the file
     Unused
-    ## it wasn't open
+    # it wasn't open
     Stale
 
-## the number of the file that a handle is for.
+# the number of the file that a handle is for.
 pub fn number_of(handle: Int) -> Int:
     return bit_and(handle, NUMBER)
 
@@ -110,8 +110,8 @@ fn record_for(number: Int) -> Pointer:
 fn is_open_in(state: Int, handle: Int) -> Bool:
     return bit_and(state, LIVE) != 0 and bit_shr(state, GENERATION_AT) == bit_shr(handle, GENERATION_AT)
 
-## the handle of a file that was just opened, or 0 when its number is too large. the first
-## handle of a number is the number itself, and none is ever 0.
+# the handle of a file that was just opened, or 0 when its number is too large. the first
+# handle of a number is the number itself, and none is ever 0.
 pub fn open(number: Int) -> Int:
     record := record_for(number)
     if record.is_null():
@@ -134,8 +134,8 @@ pub fn open(number: Int) -> Int:
             state = seen
     return 0
 
-## start to use the file of a handle. returns its number, which stays the file's until
-## `release`, or -1 when the handle is closed.
+# start to use the file of a handle. returns its number, which stays the file's until
+# `release`, or -1 when the handle is closed.
 pub fn hold(handle: Int) -> Int:
     record := record_of(handle)
     if record.is_null():
@@ -149,7 +149,7 @@ pub fn hold(handle: Int) -> Int:
             state = seen
     return -1
 
-## end a `hold`, or what `close` left to its caller.
+# end a `hold`, or what `close` left to its caller.
 pub fn release(handle: Int) -> State:
     record := record_of(handle)
     if record.is_null():
@@ -159,7 +159,7 @@ pub fn release(handle: Int) -> State:
         return State.Open
     return if bit_and(before, USERS) == 1: State.Unused else: State.Closing
 
-## close a handle, so that no call can hold it from now on.
+# close a handle, so that no call can hold it from now on.
 pub fn close(handle: Int) -> State:
     record := record_of(handle)
     if record.is_null():
@@ -181,8 +181,8 @@ pub fn close(handle: Int) -> State:
             state = seen
     return State.Stale
 
-## note that the socket of a handle was shut down. the caller holds the handle, and ends the
-## waits of the others next.
+# note that the socket of a handle was shut down. the caller holds the handle, and ends the
+# waits of the others next.
 pub fn note_shut_down(handle: Int):
     record := record_of(handle)
     if record.is_null():
@@ -195,11 +195,11 @@ pub fn note_shut_down(handle: Int):
         # as in `close`
         pith_atomic_fence()
 
-## where the state of a handle is, for a wait in the runtime. the caller holds the handle.
+# where the state of a handle is, for a wait in the runtime. the caller holds the handle.
 pub fn state_of(handle: Int) -> Pointer:
     return record_of(handle)
 
-## whether a handle is open, and its socket not shut down.
+# whether a handle is open, and its socket not shut down.
 pub fn is_active(handle: Int) -> Bool:
     record := record_of(handle)
     if record.is_null():
@@ -207,7 +207,7 @@ pub fn is_active(handle: Int) -> Bool:
     state := unsafe pith_atomic_load(record)
     return is_open_in(state, handle) and bit_and(state, SHUT_DOWN) == 0
 
-## one of the limits of a handle, which are 0 at first. 0 when the handle is closed.
+# one of the limits of a handle, which are 0 at first. 0 when the handle is closed.
 pub fn limit(handle: Int, which: Int) -> Int:
     record := record_of(handle)
     if record.is_null() or which < 0 or which >= LIMITS:
@@ -217,7 +217,7 @@ pub fn limit(handle: Int, which: Int) -> Int:
         # this may be the limit of the number's next handle, and then the state says so
         return if is_open_in(pith_atomic_load_relaxed(record), handle): value else: 0
 
-## change one of the limits of a handle, which the caller holds.
+# change one of the limits of a handle, which the caller holds.
 pub fn set_limit(handle: Int, which: Int, value: Int):
     record := record_of(handle)
     if not record.is_null() and which >= 0 and which < LIMITS:

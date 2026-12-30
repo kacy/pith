@@ -10,35 +10,35 @@ from ir.flow import is_note
 from ir.functions import functions_in
 from jumps import Jumps, find_jumps
 
-## most lines on one way, without its store.
+# most lines on one way, without its store.
 MAX_WAY_LINES := 3
 
-## what a way does at its end.
+# what a way does at its end.
 pub struct Setting:
     pub variable: String
     pub register: String
 
-## one way from a branch to where both meet.
+# one way from a branch to where both meet.
 pub struct Way:
-    ## the lines to run, none of which another line could notice
+    # the lines to run, none of which another line could notice
     pub lines: List[Int] = []
-    ## none for a way that does nothing
+    # none for a way that does nothing
     pub sets: Setting? = none
-    ## the label it goes to, and the line after it
+    # the label it goes to, and the line after it
     end: String = ""
     after: Int = 0
 
-## a branch and both of its ways.
+# a branch and both of its ways.
 pub struct Fork:
     pub condition: String
     pub taken: Way
     pub other: Way
-    ## the label where they meet, and the last line that belongs to the fork
+    # the label where they meet, and the last line that belongs to the fork
     pub end: String
     pub last: Int
 
-## the forks of a function by the line of their branch. only `variables` may be
-## set: another thread could see a store to a global that should not have happened.
+# the forks of a function by the line of their branch. only `variables` may be
+# set: another thread could see a store to a global that should not have happened.
 pub fn find_forks(code: List[Instruction], jumps: Jumps, variables: Set[String]) -> Map[Int, Fork]:
     mut forks: Map[Int, Fork] := {}
     for instruction, line in code:
@@ -50,7 +50,7 @@ pub fn find_forks(code: List[Instruction], jumps: Jumps, variables: Set[String])
                         forks[line] = Fork(condition, taken, other, taken.end, last)
     return forks
 
-## whether a line outside the fork jumps to its end.
+# whether a line outside the fork jumps to its end.
 fn has_other_way(jumps: Jumps, end: String, first: Int, last: Int) -> Bool:
     if let source = jumps.sources.get(end):
         return source.start < first or source.end > last
@@ -61,8 +61,8 @@ fn is_only_from(jumps: Jumps, label: String, line: Int) -> Bool:
         return source.start == line and source.end == line
     return false
 
-## the way that starts at a line with its label, or none when it does more than set
-## one variable to a sum.
+# the way that starts at a line with its label, or none when it does more than set
+# one variable to a sum.
 fn read_way(code: List[Instruction], start: Int, label: String, branch: Int, jumps: Jumps, variables: Set[String]) -> Way?:
     way := Way()
     mut has_label := false
@@ -104,7 +104,7 @@ fn shown(way: Way) -> String:
         return "{set.variable}={set.register}"
     return "="
 
-## the forks of some code, as `branch: variable=register variable=register -> end`.
+# the forks of some code, as `branch: variable=register variable=register -> end`.
 fn forks_in(body: String) -> String:
     code := functions_in(["func f 2 int; param i word; param j word; {body}; ret 0; endfunc"])[0].code()
     mut found: List[String] := []

@@ -2531,7 +2531,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             if what == "":
                 note_consumed(consumed, moved, "E276")
             elif report:
-                node := get_node(ev.b)
+                node := get_node(init_place(af, ev))
                 af.out.push(Diagnostic("error", "E276", "'" + ev.what + "' is guarded, and the value this builds it with shares a buffer with " + what + ", so the buffer is reached outside the lock", file, node.line, node.col, "build the value in the call, or store a copy"))
         elif ev.kind == "frozen_init" and node_may_share(af, ev.b):
             mut moved: List[String] := []
@@ -2539,7 +2539,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             if what == "":
                 note_consumed(consumed, moved, "E248f")
             elif report:
-                node := get_node(ev.b)
+                node := get_node(init_place(af, ev))
                 af.out.push(Diagnostic("error", "E248", "'" + ev.what + "' is frozen, and the value this builds it with shares a buffer with " + what + ", so this scope could still change what a task reads", file, node.line, node.col, "build the value in the call, move a local the scope does not use again, or pass a copy"))
         elif ev.kind == "call" or ev.kind == "fv_call":
             for t in event_targets(af, ev):
@@ -2579,6 +2579,11 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                 node := get_node(ev.b)
                 af.out.push(Diagnostic("error", "E276", "'" + guarded_segment(ev.a) + "' is guarded, and this stores a value that shares a buffer with " + why + ", so the buffer is reached outside the lock", file, node.line, node.col, "store a copy, or build the value inside the block"))
     return consumed
+
+# where an error about the value of a guarded or a frozen field belongs: at the value, or for
+# a default, which can be in another file, at the call or the literal that uses it.
+fn init_place(af: AliasFlow, ev: AliasEvent) -> Int:
+    return if inside_block(af, ev.site, ev.b): ev.b else: ev.site
 
 # a value returned out of a `locked` block, or stored in a local declared
 # outside it, that holds a guarded buffer reaches it after the lock is

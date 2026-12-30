@@ -1,21 +1,20 @@
 #!/usr/bin/env python3
 """normalize one IR dump so two compilers' output can be compared for meaning.
 
-six things move between two builds without changing what the program does:
+five things move between two builds without changing what the program does:
 register numbers (any insertion renumbers everything after it), label numbers
 (they come off one counter for the whole module, so emitting a function
 earlier renumbers every label in it), the order functions are emitted in (a
-specialization queued from a different site lands in a different place), the
-spelling of a specialization's type-argument suffix (`first__int` versus
-`first__opt_int`), string-table indices (`strref 5 m0s12`: an interned
-literal added anywhere shifts every index after it, and the string prepass
-interns per declaration, so a std struct gaining a field shifts a program
-that never mentions it), and the node-numbered suffix of an emitter temp
+specialization queued from a different site lands in a different place),
+string-table indices (`strref 5 m0s12`: an interned literal added anywhere
+shifts every index after it, and the string prepass interns per declaration,
+so a std struct gaining a field shifts a program that never mentions it), and
+the node-numbered suffix of an emitter temp
 (`__json_decode_nested_71_12`: the ast node index and a counter, which move
-with any edit to the source above the site). this rewrites all six to a fixed
-form: every integer token becomes `N`, every `name__<suffix>` symbol becomes
-`name__S`, every string reference becomes the literal it names (`str("...")`)
-and the string table itself becomes the sorted set of its literals, every
+with any edit to the source above the site). this rewrites all five to a fixed
+form: every integer token becomes `N`, every string reference becomes the
+literal it names (`str("...")`) and the string table itself becomes the sorted
+set of its literals, every
 temp's numeric suffix becomes `_N_N`, each function's labels are renumbered
 from `L1` in order of first appearance within that function, and functions
 are sorted by their normalized text.
@@ -25,14 +24,7 @@ wrong label is still a difference; they are renumbered per function rather
 than per module so that reordering two whole function bodies normalizes away,
 which is what it means for the reordering to be meaningless.
 
-what it cannot see: a body that splits into two (`first__tuple` becoming
-`first__opt_int` and `first__opt_string`) shows as one added function, and a
-symbol whose whole suffix is empty (`engine__`) keeps its spelling, so a rename
-from an empty suffix shows as a difference. both are intended: they are real
-changes to what is emitted.
-
-usage: ir_normalize.py <ir file>      (normalized text on stdout, the count of
-                                        distinct specialization symbols on stderr)
+usage: ir_normalize.py <ir file>      (normalized text on stdout)
 """
 import re
 import sys
@@ -59,10 +51,6 @@ if literals:
 temp = re.compile(r"\b(__[A-Za-z_]+?)_\d+_\d+\b")
 text = temp.sub(lambda m: m.group(1) + "_N_N", text)
 
-sym = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*?)__[A-Za-z0-9_]+\b")
-distinct = set(m.group(0) for m in sym.finditer(text) if not m.group(0).startswith("__"))
-text = sym.sub(lambda m: m.group(1) + "__S" if not m.group(0).startswith("__") else m.group(0), text)
-
 label = re.compile(r"\bL\d+\b")
 
 
@@ -84,4 +72,3 @@ head, funcs = parts[0], parts[1:]
 norm_funcs = sorted(re.sub(r"\b\d+\b", "N", renumber_labels(f)) for f in funcs)
 head = re.sub(r"\b\d+\b", "N", renumber_labels(head))
 sys.stdout.write(head + "".join(norm_funcs))
-sys.stderr.write(str(len(distinct)) + "\n")

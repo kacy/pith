@@ -1,17 +1,17 @@
 # ir_rc_lifecycle.pith: ownership/borrow classification, RC prologue prepass,
 # task-owner/stack-closure/cascade analysis, operand pinning, and exit cleanup.
 
-from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target, called_declaration
+from ast import Node, branch_ends, get_node, node_child, node_child_count, node_kind, node_value
+from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target, called_declaration
 from types import get_type_info
 from return_paths import statement_always_diverges
 from ir_ast_helpers import ir_is_binding_kind
-from ir_common import IrBindParts, ir_collect_bind_parts, ir_push_string
+from ir_common import IrBindParts, ir_collect_bind_parts
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_method_emit_name
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import IR_DEFER_RELEASE, ir_active_fn_bindings, ir_assigned_field_names, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_generic_spec_fn_bindings, ir_generic_specialization_by_symbol, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_subst_tids, ir_generic_specialization_type_lists, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_lasting_field_receivers, ir_local_sym, ir_loop_head_depth, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_locals_may_drop, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_result_reg_funcs
+from ir_state import IR_DEFER_RELEASE, ir_active_fn_bindings, ir_assigned_field_names, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_kinded_rc_binds, ir_kinded_release_symbol, ir_lasting_field_receivers, ir_local_sym, ir_loop_head_depth, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_slot, ir_locals_may_drop, ir_module_aliases, ir_module_count, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_result_reg_funcs, GenericInstance, ir_generic_instances
 from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
-from ir_symbols import ResolvedCallee, ir_ident_callee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
+from ir_symbols import ResolvedCallee, ir_ident_callee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_add_generic_instance
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_kinded_code, ir_kinded_release_slot, ir_kinded_tag_slot, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_pattern_slot_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key
@@ -380,7 +380,7 @@ fn ir_is_branching_expr_kind(kind: String) -> Bool:
 # whole a borrow. so does a branch of another type than the whole (a void call
 # beside a String, which the checker accepts), since a retain under the
 # whole's kind would be the wrong one for it. a branch widened to an optional
-# is built into a fresh Some that owns its payload
+# or a result is built into a fresh box that owns its payload
 # (ir_emit_optional_for_target), so it is owned.
 fn ir_branch_values_are_owned(idx: Int) -> Bool:
     values := ir_branch_value_nodes(idx)
@@ -389,8 +389,7 @@ fn ir_branch_values_are_owned(idx: Int) -> Bool:
     want := ir_infer_type(idx)
     retains := ir_branch_retain_kind(idx).len() > 0
     for v in values:
-        # a bare `none` branch lands a null, which holds no count to lend
-        if not c_argument_widens_to_optional(v) and node_kind(v) != "none_lit":
+        if not c_argument_widens(v) and not ir_lands_no_count(v):
             # the same counted kind is the same release: an empty `[]` infers
             # `list` beside a `List[String]` whole, and refusing it made the
             # whole a borrow whose retain stranded the fresh list
@@ -400,6 +399,14 @@ fn ir_branch_values_are_owned(idx: Int) -> Bool:
             if not retains and ir_expr_is_borrowed(v) and not ir_select_value_is_binding(idx, v):
                 return false
     return true
+
+# whether nothing that has a count to lend comes from the value at `idx`: a bare `none` lands a
+# null, a `return` lands nothing, and so does an inner `if` with only such branches
+fn ir_lands_no_count(idx: Int) -> Bool:
+    if node_kind(idx) == "none_lit" or statement_always_diverges(idx):
+        return true
+    values := ir_branch_value_nodes(idx)
+    return not values.is_empty() and values.filter(fn(v: Int) => v < 0 or not ir_lands_no_count(v)).is_empty()
 
 # whether value v of the select at idx is a receive arm's own binding, whose
 # count the arm hands over (ir_select_arm_returns_binding) rather than lends
@@ -438,65 +445,13 @@ fn ir_branch_retain_kind(idx: Int) -> String:
 # the value nodes of a match or if expression's branches, skipping block arms
 # that always leave the function. -1 stands for a branch whose value cannot be
 # named (a block arm that can fall through, or a malformed node).
-fn ir_push_if_branch_value(branch_idx: Int, values: List[Int]) -> Bool:
-    if node_kind(branch_idx) == "block":
-        return statement_always_diverges(branch_idx)
-    values.push(branch_idx)
-    return true
-
 fn ir_branch_value_nodes(idx: Int) -> List[Int]:
-    node := get_node(idx)
     mut values: List[Int] := []
-    if node.kind == "if_expr" or node.kind == "if_let_expr":
-        min_children := if node.kind == "if_let_expr": 4 else: 3
-        first_branch := if node.kind == "if_let_expr": 2 else: 1
-        if node.children.len() < min_children:
+    for end in branch_ends(idx):
+        if end >= 0 and node_kind(end) != "block":
+            values.push(end)
+        elif end < 0 or not statement_always_diverges(end):
             return [-1]
-        if not ir_push_if_branch_value(node.children[first_branch], values):
-            return [-1]
-        mut i := first_branch + 1
-        while i < node.children.len() - 1:
-            branch := get_node(node.children[i])
-            if branch.kind == "elif_let_branch":
-                if branch.children.len() < 3 or not ir_push_if_branch_value(branch.children[2], values):
-                    return [-1]
-            else:
-                if branch.children.len() < 2 or not ir_push_if_branch_value(branch.children[1], values):
-                    return [-1]
-            i += 1
-        if not ir_push_if_branch_value(node.children[node.children.len() - 1], values):
-            return [-1]
-        return values
-    # a match arm starts with its pattern after the subject; a select has no
-    # subject, and an arm's value is its last part (after the receive, send
-    # or timeout, or alone in a default arm)
-    mut first := 1
-    if node.kind == "select_expr":
-        first = 0
-    elif node.children.len() < 2:
-        return [-1]
-    mut i := first
-    while i < node.children.len():
-        arm := get_node(node.children[i])
-        mut body_idx := -1
-        mut j := first
-        while j < arm.children.len():
-            if node_kind(arm.children[j]) != "guard":
-                body_idx = arm.children[j]
-            j += 1
-        if body_idx < 0:
-            return [-1]
-        body := get_node(body_idx)
-        if body.kind == "block":
-            if not statement_always_diverges(body_idx):
-                return [-1]
-        elif body.kind == "body":
-            if body.children.len() == 0:
-                return [-1]
-            values.push(body.children[0])
-        else:
-            values.push(body_idx)
-        i += 1
     return values
 
 # whether the branches of the match or if expression at idx are emitted
@@ -567,9 +522,9 @@ fn ir_string_method_returns_fresh(mname: String) -> Bool:
 # the function before that label, so release here (innermost loop first) to
 # free what the end label would have. break/continue reach the end label and are
 # not function exits, so they never call this.
-pub fn ir_loop_iter_emit_releases():
+pub fn ir_loop_iter_emit_releases(base: Int = 0):
     mut i := ir_loop_iter_vars.len() - 1
-    while i >= 0:
+    while i >= base:
         r := ir_reg()
         ir_emit("load {r} {ir_loop_iter_vars[i]}")
         ir_rc_release_reg(r, ir_loop_iter_kinds[i])
@@ -707,7 +662,7 @@ pub fn ir_builds_its_own_box(idx: Int) -> Bool:
 # whether a branch, a fallback or a starting value hands on a box as it is that others can
 # hold. a borrowed one is unshared.
 fn ir_shares_its_box(idx: Int) -> Bool:
-    return not ir_expr_is_borrowed(idx) and not ir_builds_its_own_box(idx)
+    return not c_argument_widens_to_result(idx) and not ir_expr_is_borrowed(idx) and not ir_builds_its_own_box(idx)
 
 # a built-in method can hand out what its receiver holds, `boxes.take(key)`
 fn ir_method_builds_its_own_box(idx: Int, node: Node) -> Bool:
@@ -839,7 +794,10 @@ pub fn ir_emit_clear_result_box_dtor(box_r: Int):
 pub fn ir_emit_inflight_for_loop_jump():
     if ir_inflight_loop_base_stack.len() == 0:
         return
-    base := ir_inflight_loop_base_stack[ir_inflight_loop_base_stack.len() - 1]
+    ir_emit_inflight_releases(ir_inflight_loop_base_stack[ir_inflight_loop_base_stack.len() - 1])
+
+## release the values that are in flight, without the first `base` of them.
+pub fn ir_emit_inflight_releases(base: Int):
     mut i := ir_inflight_regs.len() - 1
     while i >= base:
         ir_release_inflight_kind(ir_inflight_regs[i], ir_inflight_kinds[i])
@@ -2612,45 +2570,33 @@ pub fn ir_fn_arg_bindings(node: Node, positions: List[Int], arg_regs: List[Int])
                 bound = "fn:" + target
         if bound.len() > 0:
             parts.push("{pos}:{bound}")
-    return parts.join(",")
+    return parts.join(";")
 
-# a copy of the specialization spec_name whose closure parameters call the
-# functions `bindings` names directly (ir_bind_fn_specialization's format).
-# the closure value is still passed, so nothing but the calls changes.
-pub fn ir_bind_fn_specialization(spec_name: String, bindings: String) -> String:
-    if bindings.len() == 0 or not ir_generic_specialization_by_symbol.contains_key(spec_name):
-        return spec_name
-    key := ir_generic_specialization_by_symbol[spec_name]
-    bound_key := key + "\t" + "fnb" + "\t" + bindings
-    if ir_generic_specialization_names.contains_key(bound_key):
-        return ir_generic_specialization_names[bound_key]
-    bound_name := "{spec_name}__fb{ir_generic_spec_fn_bindings.len()}"
-    ir_generic_specialization_by_symbol.insert(bound_name, bound_key)
-    ir_generic_specialization_keys = ir_push_string(ir_generic_specialization_keys, bound_key)
-    ir_generic_specialization_names.insert(bound_key, bound_name)
-    ir_generic_specialization_type_lists.insert(bound_key, ir_generic_specialization_type_lists[key])
-    if ir_generic_specialization_subst_tids.contains_key(key):
-        ir_generic_specialization_subst_tids.insert(bound_key, ir_generic_specialization_subst_tids[key])
-    if ir_func_returns.contains_key(spec_name):
-        ir_func_returns.insert(bound_name, ir_func_returns[spec_name])
-    if ir_result_reg_funcs.contains_key(spec_name):
-        ir_result_reg_funcs.insert(bound_name, true)
-        ir_func_result_ok_kinds.insert(bound_name, ir_func_result_ok_kinds[spec_name])
-    ir_generic_spec_fn_bindings.insert(bound_key, bindings)
-    return bound_name
+# a copy of the instance `symbol` whose closure parameters call the functions that
+# `bindings` names directly. the closure value is still passed, so nothing but the calls
+# changes.
+pub fn ir_bind_generic_instance(symbol: String, bindings: String) -> String:
+    if bindings == "" or not ir_generic_instances.contains_key(symbol):
+        return symbol
+    instance := ir_generic_instances[symbol]
+    bound := "{symbol}({bindings})"
+    ir_add_generic_instance(bound, GenericInstance(instance.declaration, instance.type_arguments, bindings), ir_func_returns[symbol])
+    if ir_result_reg_funcs.contains_key(symbol):
+        ir_result_reg_funcs.insert(bound, true)
+        ir_func_result_ok_kinds.insert(bound, ir_func_result_ok_kinds[symbol])
+    return bound
 
-# the bindings of a keyed specialization, by the parameter names of its
-# declaration
-pub fn ir_fn_bindings_by_param(key: String, decl_idx: Int) -> Map[String, String]:
+# the bindings of an instance, by the parameter names of its declaration
+pub fn ir_fn_bindings_by_param(instance: GenericInstance, decl_idx: Int) -> Map[String, String]:
     mut out: Map[String, String] := {}
-    if not ir_generic_spec_fn_bindings.contains_key(key):
+    if instance.bindings == "":
         return out
     mut names: List[String] := []
     for child in get_node(decl_idx).children:
         cn := get_node(child)
         if cn.kind == "param":
             names.push(cn.value)
-    for part in ir_generic_spec_fn_bindings[key].split(","):
+    for part in instance.bindings.split(";"):
         colon := part.index_of(":")
         pos := parse_int(part.substring(0, colon)) catch -1
         if pos >= 0 and pos < names.len():
@@ -2697,7 +2643,7 @@ pub fn ir_expr_is_fresh_optional_shell(expr_idx: Int) -> Bool:
 # temporary goes.
 fn ir_read_hands_over_a(expr_idx: Int, kind: String) -> Bool:
     # a value that is wrapped on its way belongs to the wrapper, and the frame has that
-    if c_argument_widens_to_optional(expr_idx) or c_argument_widens_to_result(expr_idx):
+    if c_argument_widens(expr_idx):
         return false
     en := get_node(expr_idx)
     tid := c_get_expr_type(expr_idx)
@@ -2793,6 +2739,8 @@ pub fn ir_field_receiver_is_owned_temp(recv_idx: Int) -> Bool:
 #   - is bound once, from a call, and never assigned, so its slot is never
 #     rebuilt over a value still waiting for release
 #   - is not bound inside a loop, where one slot would be rebuilt every pass
+#   - has the call's own box. in `r: (Int!)! := parse(s)` the box of the call is the value
+#     that the box of `r` holds, and the release of `r` frees it as a heap block
 fn ir_stack_tuple_binds(body_idx: Int) -> List[String]:
     mut names: List[String] := []
     if body_idx < 0:
@@ -2814,7 +2762,8 @@ fn ir_count_call_binds(idx: Int, name: String, inside_loop: Bool) -> Int:
     if ir_is_binding_kind(node.kind):
         parts := ir_collect_bind_parts(node)
         if parts.name == name:
-            if not in_loop and parts.val_idx >= 0 and (node_kind(parts.val_idx) == "call" or node_kind(parts.val_idx) == "method_call"):
+            is_call := parts.val_idx >= 0 and (node_kind(parts.val_idx) == "call" or node_kind(parts.val_idx) == "method_call")
+            if is_call and not in_loop and not c_argument_widens(parts.val_idx):
                 n = 1
             else:
                 n = 2

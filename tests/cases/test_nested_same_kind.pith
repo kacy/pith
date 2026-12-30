@@ -1,0 +1,76 @@
+# an expression inside another one of its kind: the inner one must not take over what the
+# compiler keeps for the outer one while it handles it.
+
+struct Item:
+    name: String
+
+fn parse(text: String) -> Int!:
+    if text.is_empty():
+        fail "no text"
+    return text.len()
+
+fn shout(n: Int) -> String!:
+    if n > 3:
+        fail "{n} is too loud"
+    return "a{n}"
+
+# the key of a lookup is a lookup too, in each construct that reads the outer one in place
+fn lookups(items: Map[String, Item], names: Map[Int, String], i: Int) -> List[String]:
+    mut found: List[String] := []
+    if let item = items.get(names.get(i).unwrap_or("a")):
+        found.push(item.name)
+    match items.get(names.get(i).unwrap_or("b")):
+        none => found.push("none")
+        item => found.push(item.name)
+    found.push(items.get(names.get(i).unwrap_or("c")).unwrap_or(Item("nobody")).name)
+    if items.get(names.get(i).unwrap_or("d")) == none:
+        found.push("no {i}")
+    found.push(match items.get(match names.get(i):
+        none => "a"
+        name => name):
+        none => "none"
+        item => item.name)
+    found.push(if let item = items.get(if let name = names.get(i): name else: "b"): item.name else: "none")
+    return found
+
+# the argument of a bound call holds a block that binds a result itself
+fn bound(text: String) -> String:
+    r := shout(match text.len():
+        0 => 1
+        _ =>
+            inner := parse(text + "!")
+            if inner.is_err:
+                return inner.err
+            if inner.ok > 5:
+                return "{inner.ok} is too long"
+            return shout(inner.ok) catch "failed")
+    if r.is_err:
+        return r.err
+    return r.ok
+
+# the block of a `catch` reads its own error before and after a `catch` in it
+fn errors(a: String, b: String) -> String:
+    n := parse(a) catch outer:
+        before := outer
+        m := shout(parse(b) catch 9) catch inner:
+            return "{before}, {inner}, {outer}"
+        return "{before}, {m}, {outer}"
+    return "{n}"
+
+fn doubled(xs: List[List[Int]]) -> List[Int]:
+    return xs.map(fn(ys: List[Int]) => ys.map(fn(y: Int) => y * 2).reduce(0, fn(sum: Int, y: Int) => sum + y))
+
+fn main():
+    items := {"a": Item("anna"), "b": Item("bert")}
+    names := {0: "a", 1: "b", 2: "z"}
+    assert_eq(lookups(items, names, 0), ["anna", "anna", "anna", "anna", "anna"])
+    assert_eq(lookups(items, names, 1), ["bert", "bert", "bert", "bert", "bert"])
+    assert_eq(lookups(items, names, 2), ["none", "nobody", "no 2", "none", "none"])
+    assert_eq(lookups(items, names, 3), ["anna", "bert", "nobody", "no 3", "anna", "bert"])
+    print("lookups: ok")
+    assert_eq(["", "a", "abc", "abcdef"].map(bound), ["a1", "a2", "failed", "7 is too long"])
+    print("bound results: ok")
+    assert_eq([errors("ab", ""), errors("", "abc"), errors("", "")], ["2", "no text, a3, no text", "no text, 9 is too loud, no text"])
+    print("errors: ok")
+    assert_eq(doubled([[1, 2], [], [3]]), [6, 0, 6])
+    print("closures: ok")

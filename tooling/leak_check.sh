@@ -101,6 +101,18 @@ cases=(
   "tests/leaks/leak_errdefer_returned_result SHAPE=5"
   "tests/leaks/leak_errdefer_returned_result SHAPE=6"
   "tests/leaks/leak_errdefer_returned_result SHAPE=7"
+  "tests/leaks/leak_deferred_miss SHAPE=1"
+  "tests/leaks/leak_deferred_miss SHAPE=2"
+  "tests/leaks/leak_deferred_miss SHAPE=3"
+  "tests/leaks/leak_deferred_miss SHAPE=4"
+  "tests/leaks/leak_deferred_miss SHAPE=5"
+  "tests/leaks/leak_deferred_miss SHAPE=6"
+  "tests/leaks/leak_deferred_miss SHAPE=7"
+  "tests/leaks/leak_deferred_miss SHAPE=8"
+  "tests/leaks/leak_imported_generics SHAPE=1"
+  "tests/leaks/leak_imported_generics SHAPE=2"
+  "tests/leaks/leak_imported_generics SHAPE=3"
+  "tests/leaks/leak_imported_generics SHAPE=4"
   tests/leaks/leak_sort_engine
   tests/leaks/leak_interface_values
   tests/leaks/leak_interface_pair_adapter
@@ -229,6 +241,8 @@ cases=(
   tests/leaks/leak_arena_truncate
   tests/leaks/leak_task_threadlocal
   tests/leaks/leak_stack_result_box
+  tests/leaks/leak_wrapped_result_local
+  tests/leaks/leak_none_only_branches
   tests/leaks/leak_json_decode_struct
   tests/leaks/leak_json_fill_struct
   tests/leaks/leak_json_fill_nested
@@ -242,6 +256,7 @@ cases=(
   tests/leaks/leak_module_global_store
   tests/leaks/leak_shadowed_names
   tests/leaks/leak_result_box_reads
+  tests/leaks/leak_generic_nested_results
   tests/leaks/leak_temporary_container_reads
   tests/leaks/leak_interpolated_collection
   tests/leaks/leak_interp_early_exit

@@ -878,9 +878,9 @@ writes an `import` line for each function of the library that live code calls. `
 `library.start` ahead of the program's own globals. If the program needs nothing else from
 the library, the call is removed and the object is not linked.
 
-A program or a std module can import one of these modules: `std.os` changes the environment
-with `std.runtime.environment`. A program with such an import compiles the module, and gets its
-builtins from there and not from the library, so `env` sees the change. The library has its own
+Another std module can import one of these modules: `std.os` changes the environment with
+`std.runtime.environment`. A program that imports `std.os` compiles both modules, and gets the
+builtins from them and not from the library, so `env` sees the change. The library has its own
 copy of the module's functions, whose symbols start with another letter, and of its globals. A
 module in the library must therefore not call functions of another module that read or change
 globals which std changes too.

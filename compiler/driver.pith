@@ -232,6 +232,10 @@ mut visited_files: Map[String, Bool] := {}
 # tracks files currently being processed to detect circular imports.
 mut files_being_checked: Map[String, Bool] := {}
 
+# whether each file that an import has named is a module of std.runtime, since a look at the links
+# of a path takes time
+mut runtime_files: Map[String, Bool] := {}
+
 # whether the walk keeps the tests of imported files, and of the standard library's
 mut keeps_tests := false
 mut keeps_std_tests := false
@@ -1018,10 +1022,28 @@ pub fn dr_trusted_stdlib_root() -> String:
 ## its path says so, as it is or with its links resolved. the name of its module doesn't, since
 ## a program can have a folder named `std` too.
 pub fn is_std_file(file_path: String) -> Bool:
+    return is_toolchain_file(file_path, "std", fn(path: String) => path)
+
+# whether a file is below this directory of the toolchain, by paths that `written` has changed
+fn is_toolchain_file(file_path: String, directory: String, written: fn(String) -> String) -> Bool:
     if file_path == "" or stdlib_root_directory == "":
         return false
-    std := pm_join_path(stdlib_root_directory, "std")
-    return dr_abs_path(file_path).starts_with(dr_abs_path(std) + "/") or dr_real_path(file_path).starts_with(dr_real_path(std) + "/")
+    top := pm_join_path(stdlib_root_directory, directory)
+    in_top := fn(path: String, top_path: String) => written(path).starts_with(written(top_path) + "/")
+    return in_top(dr_abs_path(file_path), dr_abs_path(top)) or in_top(dr_real_path(file_path), dr_real_path(top))
+
+# whether a file is a module of `std.runtime`. the functions there trust their arguments, so
+# only the standard library can import it. a file system may take capital letters for small ones.
+fn is_runtime_file(file_path: String) -> Bool:
+    if let known = runtime_files.get(file_path):
+        return known
+    found := is_toolchain_file(file_path, "std/runtime", fn(path: String) => path.to_lower())
+    runtime_files[file_path] = found
+    return found
+
+## whether the file at `source_path` can import the module in `file_path`, if it finds it.
+pub fn can_import(source_path: String, file_path: String) -> Bool:
+    return not is_runtime_file(file_path) or is_std_file(source_path)
 
 ## the toolchain root whose std/ is used: the trusted toolchain root first
 ## (`PITH_HOME` or compiler-binary-relative), falling back to walking upward
@@ -1105,7 +1127,7 @@ pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool, linked: Li
         # the order of a set varies
         wanted = wanted.sort()
         nowhere := wanted.map(fn(_module: String) => 0)
-        roots.extend(resolve_import_list(wanted, nowhere, nowhere, source_path)!)
+        roots.extend(walk_imports(wanted, nowhere, nowhere, source_path, true)!)
         wanted.clear()
     return roots
 
@@ -1156,6 +1178,10 @@ pub fn startup_order(import_roots: List[Int]) -> List[Int]:
 # arena — the language server does that so the imports' nodes come
 # first and keep their indices from one analysis to the next.
 pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[Int], source_path: String) -> List[Int]!:
+    return walk_imports(imports, lines, cols, source_path, false)!
+
+# `for_builtins` is set when the compiler itself asks for the modules, and not the file
+fn walk_imports(imports: List[String], lines: List[Int], cols: List[Int], source_path: String, for_builtins: Bool) -> List[Int]!:
     mut roots: List[Int] := []
     if driver_parse_diagnostics.len() > 0:
         return roots
@@ -1172,6 +1198,10 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
             if hint.len() == 0:
                 hint = "check the module path; standard modules are imported as std.<name>"
             driver_parse_diagnostics = [Diagnostic("error", "E247", "cannot find module '" + mod_path + "'", source_path, lines[position], cols[position], hint)]
+            return roots
+        # the place of the file counts, since a link or a package gives it another module path
+        if not for_builtins and not can_import(source_path, file_path):
+            driver_parse_diagnostics = [Diagnostic("error", "E333", "only the standard library can import '" + mod_path + "', which is a part of Pith's runtime", source_path, lines[position], cols[position], "use a builtin or another module of std that has what you need")]
             return roots
         walk_edge_paths.push(mod_path)
         walk_edge_sources.push(source_path)
@@ -1249,6 +1279,7 @@ pub fn begin_driver(source_path: String, with_tests: Bool):
     driver_cwd = os.cwd()
     keeps_tests = with_tests
     keeps_std_tests = is_std_file(source_path)
+    runtime_files.clear()
     visited_files.clear()
     files_being_checked.clear()
     driver_parse_diagnostics.clear()

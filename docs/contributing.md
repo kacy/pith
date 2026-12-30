@@ -153,6 +153,8 @@ check-bootstrap-seed smoke-bootstrap-seed`.
 
 A builtin can be a function in Pith instead. Put it in a module under `std/runtime/`,
 with its tests, and add its name to `compiler/pith_builtins.pith`. It needs no table rows.
+A program can't import such a module (E333), so a test that needs one belongs in
+`std/runtime/` too, in the module or in a file `NAME_test.pith` beside it.
 A method of `String` is a function named `string_` and the method's name, and
 `TYPES_WITH_METHODS` in the same file has the other types with such methods.
 It can call the system through `extern "c"`, and the runtime through `extern "pith"`, which

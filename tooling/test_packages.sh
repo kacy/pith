@@ -1107,6 +1107,60 @@ else
     bad "SH-C15 / SH-C16 package hardening" "shc15=$shc15_rc($shc15_out) | shc16=$shc16_rc($shc16_out)"
 fi
 
+# Only std can import std.runtime, whatever path leads to its files
+rt="$TMPDIR/runtime"
+mkdir -p "$rt/package" "$rt/std/runtime" "$rt/home"
+ln -s "$ROOT_DIR/std" "$rt/lib"
+ln -s "$ROOT_DIR/std/runtime" "$rt/directory"
+ln -s "$ROOT_DIR/std/runtime/table.pith" "$rt/file.pith"
+ln -s "$ROOT_DIR/std" "$rt/home/std"
+cat > "$rt/package/pith.toml" <<EOF
+[package]
+name = "app"
+version = "0.1.0"
+root = "main.pith"
+
+[dependencies]
+dep = "$ROOT_DIR/std"
+EOF
+
+# write_import MODULE FILE
+write_import() {
+    printf 'import %s as table\n\ntest "nothing":\n    assert(true)\n\nfn main():\n    table.release_value(4096, 5)\n' "$1" > "$2"
+}
+write_import std.runtime.table "$rt/plain.pith"
+write_import std.runtime.table "$rt/std/runtime/own_std.pith"
+write_import lib.runtime.table "$rt/std_link.pith"
+write_import directory.table "$rt/directory_link.pith"
+write_import file "$rt/file_link.pith"
+write_import dep.runtime.table "$rt/package/main.pith"
+printf '```pith\nimport std.runtime.table as table\ntable.release_value(4096, 5)\n```\n' > "$rt/guide.md"
+
+# expect_e333 LABEL COMMAND...
+expect_e333() {
+    label=$1
+    shift
+    set +e
+    rt_out=$("$@" 2>&1)
+    rt_rc=$?
+    set -e
+    if [ "$rt_rc" -ne 0 ] && echo "$rt_out" | grep -q "E333"; then
+        ok "no import of std.runtime: $label"
+    else
+        bad "no import of std.runtime: $label" "$rt_out"
+    fi
+}
+for command in check build run test lint; do
+    expect_e333 "$command" "$PITH_BIN" "$command" "$rt/plain.pith"
+done
+expect_e333 "doc --check" "$PITH_BIN" doc --check "$rt/guide.md"
+for file in std_link directory_link file_link std/runtime/own_std package/main; do
+    expect_e333 "$file" "$PITH_BIN" check "$rt/$file.pith"
+done
+for file in plain directory_link; do
+    expect_e333 "$file with a link in PITH_HOME" env PITH_HOME="$rt/home" "$PITH_BIN" check "$rt/$file.pith"
+done
+
 echo "$pass passed, $fail failed"
 if [ "$fail" -gt 0 ]; then
     exit 1

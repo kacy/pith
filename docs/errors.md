@@ -2198,3 +2198,19 @@ error[E332]: index 3 is outside Array[Int, 3], whose last index is 2
 ```
 
 An index that is only known when the program runs is looked at then, as for a list.
+
+### E333: a module of Pith's runtime outside the standard library
+
+The modules of `std.runtime` hold the builtins that are written in Pith. Their functions trust
+their arguments, and many take a number for the address of a value. Only the files of the
+standard library can import them, and any version of Pith can change or remove them.
+
+```
+error[E333]: only the standard library can import 'std.runtime.table', which is a part of Pith's runtime
+  1 | from std.runtime.table import release_value
+                                    ^
+  fix: use a builtin or another module of std that has what you need
+```
+
+The compiler looks at where the imported file is, so a link to it, or a package that contains
+it, gives the same error.

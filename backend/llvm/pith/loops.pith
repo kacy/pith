@@ -128,10 +128,6 @@ struct LoopReader:
     has_calls: Bool
 
 impl LoopReader:
-    # whether this is a variable that nothing in the loop stores to.
-    fn is_fixed(name: String) -> Bool:
-        return self.variables.contains(name) and self.code.stores(name).is_empty()
-
     # whether a store in the loop could free the list being measured.
     fn has_release() -> Bool:
         return any(self.code.lines, frees_element)
@@ -141,13 +137,13 @@ impl LoopReader:
         if let Instruction.CallFunction(call) = self.code.definition(register):
             if let kind = length_kind(call.callee):
                 if let name = self.code.loaded(call.arguments[0]):
-                    if self.program.is_builtin(call.callee) and self.is_fixed(name) and not self.has_release():
+                    if self.program.is_builtin(call.callee) and self.code.is_fixed(name, self.variables) and not self.has_release():
                         return Bound.Length(kind, name, more)
         return none
 
     fn bound(register: String) -> Bound?:
         match self.code.definition(register):
-            Instruction.Load(_, name) => return if self.is_fixed(name): Bound.Variable(name) else: none
+            Instruction.Load(_, name) => return if self.code.is_fixed(name, self.variables): Bound.Variable(name) else: none
             Instruction.Integer(_, value) => return Bound.Constant(value)
             Instruction.Binary("subc" | "sub", _, whole, less) =>
                 # a length is never negative, so taking a little off can't overflow
@@ -158,7 +154,7 @@ impl LoopReader:
     # the variable a register was loaded from, if the loop also stores to it.
     fn counter(register: String) -> String?:
         if let name = self.code.loaded(register):
-            if self.variables.contains(name) and not self.is_fixed(name):
+            if self.variables.contains(name) and not self.code.is_fixed(name, self.variables):
                 return name
         return none
 

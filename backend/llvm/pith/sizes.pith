@@ -6,9 +6,9 @@
 #
 # lines here count from the loop's label.
 
-from std.collections import any, count_where
+from std.collections import all, count_where
 from ir import Call, Instruction, number
-from jumps import LoopCode
+from jumps import LoopCode, label_in
 from loops import Counted, UNKNOWN
 from program import Program
 from runtime_info import Container, element_kind, is_list_store, is_releasing_store, length_kind
@@ -202,21 +202,15 @@ impl Sizes:
     fn is_on_every_pass(line: Int) -> Bool:
         if let stay = self.code.label(self.counted.stay):
             entry := if self.counted.exit == none: 0 else: stay
-            return line > entry and not any(self.code.lines.slice(entry + 1, line), is_label)
+            return line > entry and all(self.code.lines.slice(entry + 1, line), fn(line: Instruction) => label_in(line) == "")
         return false
-
-    # the variable that a register was loaded from, if the loop never stores to it.
-    fn fixed_variable(register: String) -> String?:
-        if let name = self.code.loaded(register):
-            if self.variables.contains(name) and self.code.stores(name).is_empty():
-                return name
-        return none
 
     # the access that a call makes, when one test per batch can cover it.
     fn access(call: Call, kind: Container, line: Int) -> Access?:
-        if let variable = self.fixed_variable(call.arguments[0]):
-            if let offset = self.offset(call.arguments[1], line):
-                return Access(line, variable, offset, kind, is_list_store(call.callee))
+        if let variable = self.code.loaded(call.arguments[0]):
+            if self.code.is_fixed(variable, self.variables):
+                if let offset = self.offset(call.arguments[1], line):
+                    return Access(line, variable, offset, kind, is_list_store(call.callee))
         return none
 
     # the accesses that one test per batch can cover.
@@ -340,11 +334,6 @@ impl Sizes:
             if op == "addc" and self.code.loaded(right) == variable:
                 return left
         return none
-
-fn is_label(instruction: Instruction) -> Bool:
-    return match instruction:
-        Instruction.Label(_, _) => true
-        _ => false
 
 # whether each store to a list that is also read comes after the read, and to
 # the same element.

@@ -1,0 +1,44 @@
+# a function that puts a list into its argument and also returns it. the result can go to a task as a
+# copy, or when nobody uses the argument any more.
+struct Shelf:
+    rows: List[List[Int]]
+
+impl Shelf:
+    fn get(at: Int) -> List[Int]:
+        if at < self.rows.len():
+            return self.rows[at]
+        made := [at]
+        self.rows.push(made)
+        return made
+
+    fn get_copy(at: Int) -> List[Int]:
+        made := [at]
+        self.rows.push(made.copy())
+        return made
+
+fn change(rows: List[Int]) -> Int:
+    rows.push(1)
+    return rows.len()
+
+fn change_all(shelf: Shelf) -> Int:
+    mut sum := 0
+    for rows in shelf.rows:
+        sum += change(rows)
+    return sum
+
+fn main():
+    shelf := Shelf([])
+    # the same list as the one in the shelf
+    shelf.get(0).push(5)
+    print("{shelf.rows[0].len()}")
+
+    mine := shelf.get(0).copy()
+    copy := spawn change(mine)
+    print("{shelf.rows[0].len()} {await copy}")
+
+    other := shelf.get_copy(1)
+    changed := spawn change(other)
+    print("{shelf.rows[1].len()} {await changed}")
+
+    all := spawn change_all(shelf)
+    print("{await all}")

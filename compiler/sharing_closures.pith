@@ -395,6 +395,21 @@ fn flow_task_part(flow: TaskFlow, idx: Int, why: String):
         else:
             flow_task_part(flow, part, why)
 
+# a builtin such as `map` calls its closure with what the receiver holds. `reduce` also gives it the
+# value that it starts with, and then what the closure returned, so that is all of the call.
+fn flow_into_callbacks(flow: TaskFlow, idx: Int):
+    call := get_node(idx)
+    for child, i in call.children:
+        callback := arg_value(child)
+        if i == 0 or not expr_is_function_type(callback):
+            continue
+        decl := flow.defs.get_default(callback, -1)
+        mut slots := ["u"]
+        if node_kind(callback) == "lambda" or (node_kind(callback) == "ident" and node_kind(decl) == "fn_decl"):
+            slots = params_of(if node_kind(callback) == "lambda": callback else: decl).map(fn(param: Int) => "n{param}")
+        for slot, k in slots:
+            add_flow(flow, slot, if call.value == "reduce" and (k == 0 or slot == "u"): idx else: call.children[0])
+
 # whether a call is one of a builtin method, such as `map`, that only calls the closures it gets
 fn runs_at_once(call: Node) -> Bool:
     return is_builtin_method(call) and HIGHER_ORDER_METHODS.contains(",{call.value},")
@@ -437,6 +452,8 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
                         add_flow(flow, slot, av)
                         add_write(flow, slot, av)
             return
+    if runs_at_once(node):
+        flow_into_callbacks(flow, idx)
     if is_function_value_call(flow, idx):
         for child, i in node.children:
             if i >= 1:

@@ -1,0 +1,63 @@
+# a builtin such as `map` can call a function that starts a task with each element, if nothing else has
+# the elements.
+fn total(rows: List[Int]) -> Int:
+    rows.push(1)
+    return rows.reduce(0, fn(sum: Int, n: Int) => sum + n)
+
+fn start(rows: List[Int]) -> Task[Int]:
+    return spawn total(rows)
+
+fn double(n: Int) -> Int:
+    return n * 2
+
+fn start_number(n: Int) -> Task[Int]:
+    return spawn double(n)
+
+fn run(job: fn() -> Int) -> Task[Int]:
+    return spawn job()
+
+fn size(rows: List[Int]) -> Int:
+    return rows.len()
+
+fn copied(rows: List[Int]) -> List[Int]:
+    return rows.copy()
+
+fn next(sum: List[Int], n: Int) -> List[Int]:
+    task := spawn total(sum)
+    task.detach()
+    return [n]
+
+fn show(name: String, tasks: List[Task[Int]]):
+    for task in tasks:
+        print("{name} {await task}")
+
+fn main():
+    show("new", [[1], [2, 3]].map(start))
+
+    mut all: List[List[Int]] := []
+    for i in 0..3:
+        all.push([i, i])
+    show("filled", all.map(start))
+
+    numbers := [1, 2]
+    show("numbers", numbers.map(start_number))
+    print("still here {numbers.len()}")
+
+    k := 5
+    jobs := [fn() => k + 1, fn() => k + 2]
+    show("jobs", jobs.map(run))
+
+    # a copy of each element can go to a task while the list stays here
+    kept := [[1], [2, 3]]
+    show("copies", kept.map(fn(row: List[Int]) => row.copy()).map(start))
+    show("named copies", kept.map(copied).map(start))
+    print("kept {kept[0].len()} {kept[1].len()}")
+
+    # each call gets a new list from the last one
+    print("reduced {[1, 2].reduce([0], next).len()}")
+
+    # this function only reads, so the lists stay here
+    rows := [[1], [2, 3]]
+    print("sizes {rows.map(size).len()}")
+    rows[0].push(4)
+    print("changed {rows[0].len()}")

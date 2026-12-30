@@ -844,6 +844,19 @@ A value may cross only when nothing else holds what it holds:
   or `ch.send` while the local stays reachable is refused as well. A copy is
   fresh as far as it copies: `.copy()` (or `copy_list`) of a `List[Int]` is
   fresh, while a copy of a `List[List[Int]]` shares the inner lists.
+- A function that stores a value in an argument and also returns it returns a
+  part of that argument. If `shelf.get(name)` makes a list, stores it in `shelf`
+  and returns it, then `rows := shelf.get(name)` followed by `spawn count(rows)`
+  is refused as long as the scope uses `shelf`. The same applies to a value that
+  the function stores in two arguments, and to a value that a closure in the
+  argument uses. Hand over a copy.
+- `map`, `filter` and `reduce` pass each element to the function they get. If
+  `start` spawns a task with its parameter, `lists.map(start)` hands over every
+  list in `lists`. The scope can't use `lists` after that, and no list can be in
+  it twice. The function for `filter` can't hand over an element, because the
+  result still has it. What `map` returns is fresh if its function returns a
+  fresh value. So `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)` is
+  accepted while the scope still uses `lists`.
 - A local is moved when the scope does not use it again and nothing else
   holds it: no other local, field or closure, and no loop or closure around
   the handoff that the local was declared outside of, since that hands the

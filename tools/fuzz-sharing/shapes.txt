@@ -410,6 +410,17 @@ do:
     v$N := $e.copy()
 gives: v$N
 
+[copy mapped]
+do:
+    m$N := [$e].map(fn(x: $T) => x.copy())
+gives: m$N[0]
+
+[copy mapped]
+declare:
+    fn new$N(x: $T) -> $T:
+        return x.copy()
+gives: [$e].map(new$N)[0]
+
 [step copied_outside]
 gives: [$e].copy()[0]
 
@@ -668,6 +679,128 @@ do:
         timeout 50 => 0
     c$N.close()
 gives: n$N + await t$N
+
+# a function puts the value into an argument, and also returns it or puts it into another one
+
+[start kept_and_returned]
+declare:
+    struct Shelf$N:
+        pub all: List[$T]
+    fn keep$N(s: Shelf$N, x: $T) -> $T:
+        s.all.push(x)
+        return x
+do:
+    s$N := Shelf$N([])
+    r$N := keep$N(s$N, $e)
+    t$N := spawn $k(r$N)
+gives: await t$N
+other: s$N.all[0]
+
+[start kept_and_returned]
+declare:
+    struct Shelf$N:
+        pub all: List[$T]
+    impl Shelf$N:
+        fn make() -> $T:
+            x := $f
+            self.all.push(x)
+            return x
+do:
+    s$N := Shelf$N([$e])
+    r$N := s$N.make()
+    t$N := spawn $k(r$N)
+gives: await t$N
+other: s$N.all[1]
+
+[start kept_and_returned]
+declare:
+    struct Shelf$N:
+        pub mut run: fn() -> Int = fn() => 0
+    fn keep$N(s: Shelf$N, x: $T) -> $T:
+        s.run = fn() => $k(x)
+        return x
+do:
+    s$N := Shelf$N()
+    r$N := keep$N(s$N, $e)
+    t$N := spawn $k(r$N)
+gives: (s$N.run)() + await t$N
+
+[start kept_twice]
+declare:
+    struct Shelf$N:
+        pub all: List[$T]
+    fn both$N(a: Shelf$N, b: Shelf$N, x: $T):
+        a.all.push(x)
+        b.all.push(x)
+    fn first$N(s: Shelf$N) -> Int:
+        return $k(s.all[0])
+do:
+    a$N := Shelf$N([])
+    b$N := Shelf$N([])
+    both$N(a$N, b$N, $e)
+    t$N := spawn first$N(b$N)
+gives: await t$N
+other: a$N.all[0]
+
+# a builtin calls the function that starts the task, or the elements come out of a channel
+
+[start mapped]
+declare:
+    fn go$N(v: $T) -> Task[Int]:
+        return spawn $k(v)
+do:
+    t$N := [$e].map(go$N)
+gives: await t$N[0]
+
+[start mapped]
+declare:
+    fn go$N(v: $T) -> Task[Int]:
+        return spawn $k(v)
+    fn all$N(all: List[$T]) -> List[Task[Int]]:
+        return all.map(go$N)
+do:
+    t$N := all$N([$e, $e])
+gives: await t$N[1]
+
+[start filtered]
+declare:
+    fn yes$N(v: $T) -> Bool:
+        t := spawn $k(v)
+        t.detach()
+        return true
+do:
+    r$N := [$e].filter(yes$N)
+gives: $k(r$N[0])
+
+[start reduced]
+declare:
+    fn go$N(v: $T, n: Int) -> $T:
+        spawn $k(v)
+        return $f
+do:
+    r$N := [1].reduce($e, go$N)
+gives: $k(r$N)
+
+[start reduced]
+declare:
+    fn go$N(v: $T, w: $T) -> $T:
+        t := spawn $k(v)
+        t.detach()
+        return w
+do:
+    a$N := $e
+    r$N := [a$N, $f].reduce($f, go$N)
+gives: $k(r$N)
+other: a$N
+
+[start received_in_a_loop]
+do:
+    c$N := Channel[List[$T]](1)
+    c$N.send([$e, $e])
+    mut t$N: List[Task[Int]] := []
+    for v$N in c$N.recv().unwrap_or([]):
+        t$N.push(spawn $k(v$N))
+gives: await t$N[1]
 
 [start guard]
 declare:

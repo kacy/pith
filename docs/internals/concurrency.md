@@ -749,8 +749,9 @@ where an OS thread would only cost the one task making the call.
 
 File metadata is where the last of that lives. Opening, reading, writing and
 appending are `blocking` C calls, and what goes through a directory or a whole
-tree is an errand (see below), so both can go to a thread pool. But `exists`, `size`, `rename`, `mkdir` and removing a single file still call
-the kernel directly on the worker. Each of those is one lookup that the kernel
+tree is an errand (see below), so both can go to a thread pool. But `exists`,
+`size`, `rename`, `mkdir` and removing a single file still call the kernel
+directly on the worker. Each of those is one lookup that the kernel
 answers out of its cache, which costs about what handing it to another thread
 would; on a slow network mount it is not, and a task doing one there holds its
 worker until it returns. `PITH_GREEN=0` is still the answer if that bites you.
@@ -763,15 +764,22 @@ the task's thread-locals, the cycle collector counts it as running Pith code,
 and a runtime error in it has the usual message and stack trace. It must not wait
 for another task.
 
+`fs.read`, `fs.write`, `fs.append` and the similar functions for bytes, for part of
+a file and for a new file make two or three calls each: they open the file, use it
+and close it. If the first of these calls would go to the pool, the whole operation
+goes there as one errand (`std/runtime/files.pith`). If the task can make the calls
+on its own worker, it does so without an errand.
+
 The pool has a cost too. A file call costs a thread handoff when its worker has
-other tasks to run. A task that reads small cached files in a tight loop then
-takes several times as long as it would alone. The last worker also hands its
-calls over, so that one worker is free when all the others are inside a call. It
-makes a call itself after 16 in a row that took at most 5 µs each, because a task
-waits that long on its worker for a pool thread anyway. The first slower call ends
-this. If all the workers are inside a call at that moment, the other tasks wait
-until the monitor starts one more worker, which takes 10 to 20 ms. Calls made from
-`main`, which is not a green task, never use the pool.
+other tasks to run, and so does a whole operation on a file. A task that reads
+small cached files in a tight loop then takes about twice as long as it would
+alone. The last worker also hands its calls over, so that one worker is free when
+all the others are inside a call. It makes a call itself after 16 in a row that took
+at most 5 µs each, because a task waits that long on its worker for a pool thread
+anyway. An errand counts as one call here. The first slower call ends this. If all
+the workers are inside a call at that moment, the other tasks wait until the monitor
+starts one more worker, which takes 10 to 20 ms. Calls made from `main`, which is
+not a green task, never use the pool.
 
 Preemption is the other thing the kernel used to hand you, and green builds now
 emit it: a compute-only task that never touches a channel, await, or socket is

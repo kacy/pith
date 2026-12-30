@@ -147,8 +147,73 @@ fn literals_with_an_optional_or_a_result_beside_none():
     n := {"a": r, "b": none}
     assert_eq("{show_result(n["a"])} {show_result(n["b"])}", "5 none")
 
+struct Item:
+    name: String
+
+fn waiting(full: Bool) -> Channel[Int]:
+    ch := Channel[Int](1)
+    if full:
+        ch.send(1)
+    return ch
+
+# the arms of an inner `match` or `select` are values of the inner expression alone, and the
+# inner expression is one value of the outer one, which `none` makes an optional
+fn match_in_match(c: Bool, d: Bool, a: Item, b: Item) -> Item?:
+    return match c:
+        true => none
+        _ => match d:
+            true => a
+            _ => b
+
+fn match_in_select(c: Bool, d: Bool, a: Item, b: Item) -> Item?:
+    x := select:
+        _ := waiting(c).recv() => none
+        default => match d:
+            true => a
+            _ => b
+    return x
+
+fn select_in_match(c: Bool, d: Bool, a: Item, b: Item) -> Item?:
+    x := match c:
+        true => none
+        _ => select:
+            _ := waiting(d).recv() => a
+            default => b
+    return x
+
+fn select_in_select(c: Bool, d: Bool, a: Item, b: Item) -> Item?:
+    return select:
+        _ := waiting(c).recv() => none
+        default => select:
+            _ := waiting(d).recv() => a
+            default => b
+
+fn number_in_matches(c: Int, d: Bool, k: Int) -> Int?:
+    x := match c:
+        0 => none
+        1 => match d:
+            true => match k:
+                7 => k
+                _ => 8
+            _ => 9
+        _ => k + 1
+    return x
+
+fn a_match_or_a_select_in_an_arm():
+    for c in [true, false]:
+        for d in [true, false]:
+            a := Item("a{d}")
+            b := Item("b{d}")
+            wanted := if c: "none" elif d: "atrue" else: "bfalse"
+            for x in [match_in_match(c, d, a, b), match_in_select(c, d, a, b), select_in_match(c, d, a, b), select_in_select(c, d, a, b)]:
+                assert_eq(if let item = x: item.name else: "none", wanted)
+    numbers := [[0, 1, 7], [1, 1, 7], [1, 1, 6], [1, 0, 7], [2, 0, 7]].map(fn(at: List[Int]) => number_in_matches(at[0], at[1] == 1, at[2]))
+    assert_eq(numbers, [none, 7, 8, 9, 8])
+
 fn main():
     a_none_in_a_branch_is_the_outer_one()
     print("a none in a branch is the outer one: ok")
     literals_with_an_optional_or_a_result_beside_none()
     print("literals with an optional or a result beside none: ok")
+    a_match_or_a_select_in_an_arm()
+    print("a match or a select in an arm: ok")

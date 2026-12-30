@@ -757,9 +757,26 @@ fn parse_prefix_operator() -> Int:
 
 # whether what was parsed last ended with a block, as `f := fn(x: Int):` and `select:` do. the
 # next line is a statement then, also when it starts with a `(`, a `[` or a `-` that could go on
-# with an expression.
+# with an expression. between brackets it can only go on, since no statement starts there.
 fn is_after_block() -> Bool:
-    return _prev_tok_kind() == "dedent"
+    if _prev_tok_kind() != "dedent":
+        return false
+    # back to the bracket that the block is in, or to the start of the statement
+    mut closed := 0
+    mut at := current_token_position - 1
+    while at >= 0:
+        kind := tok_kind(at)
+        if kind == "rparen" or kind == "rbracket" or kind == "rbrace" or kind == "dedent":
+            closed += 1
+        elif closed > 0:
+            if kind == "lparen" or kind == "lbracket" or kind == "lbrace" or kind == "indent":
+                closed -= 1
+        elif kind == "lparen" or kind == "lbracket" or kind == "lbrace":
+            return false
+        elif kind == "indent" or kind == "newline" and tok_kind(at + 1) != "indent":
+            return true
+        at -= 1
+    return true
 
 fn parse_postfix() -> Int:
     mark := current_token_position

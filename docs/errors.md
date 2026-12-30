@@ -850,6 +850,10 @@ A value may cross only when nothing else holds what it holds:
   is refused as long as the scope uses `shelf`. The same applies to a value that
   the function stores in two arguments, and to a value that a closure in the
   argument uses. Hand over a copy.
+- An error is a part of the result as well. If `check(rows)` can fail with a
+  struct that holds `rows`, its result shares `rows` with the scope. The same
+  applies to a function that passes the error on with `!`, and to a closure. Let
+  the function fail with a copy.
 - `map`, `filter` and `reduce` pass each element to the function they get. If
   `start` spawns a task with its parameter, `lists.map(start)` hands over every
   list in `lists`. The scope can't use `lists` after that, and no list can be in

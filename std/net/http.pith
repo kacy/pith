@@ -5194,25 +5194,13 @@ fn request_sends_chunked(req: ClientRequest) -> Bool:
     for item in req.extra_headers:
         if header_key_matches(item.name, "Transfer-Encoding"):
             te = item.value
-    return te.trim().to_lower() == "chunked"
+    return te != "" and te.trim().to_lower() == "chunked"
 
 # whether a request with an empty body still says Content-Length: 0. as in
 # net/http, only the methods that expect a body do.
 fn method_expects_body(method: String) -> Bool:
     return method == "POST" or method == "PUT" or method == "PATCH"
 
-# the head of `req` for the request-target `target`. the request's own fields
-# are written with CR, LF and NUL stripped, then Host when the request names
-# none, `connection` when it is not empty and the request names no
-# Connection, Accept-Encoding: gzip when `accept_gzip` is set and the request
-# names none, and the framing of the body. a Content-Length or
-# Transfer-Encoding the request names is replaced by the framing that matches
-# the body. an empty Host or Connection counts as not named and writes no line
-# of its own. an empty Accept-Encoding is kept, since it asks for no encoding
-# (rfc 9110 12.5.3). a field name that is not a token fails the request.
-# write the head of `req` for `target` directly into `out`. returns bit flags:
-# bit 0 = request body must be sent chunked, bit 1 = request's own Connection
-# header asks to close.
 # RFC 9112 §3.2: request-target is non-empty visible ASCII without whitespace or CTLs.
 fn is_valid_request_target(target: String) -> Bool:
     if target.len() == 0:
@@ -5229,107 +5217,83 @@ fn is_valid_authority_str(authority: String) -> Bool:
     b := bytes.from_string_utf8(authority)
     return valid_host(b, 0, b.len())
 
+# what the fields that a request names itself say about the rest of its head.
+OWN_HOST := 1
+OWN_CONNECTION := 2
+OWN_CLOSE := 4
+OWN_ACCEPT_ENCODING := 8
+
+# the OWN_ bits of one field. an empty Host or Connection counts as not named.
+# an empty Accept-Encoding does count, since it asks for no encoding (rfc 9110
+# 12.5.3).
+fn own_field_bits(name: String, value: String) -> Int!:
+    if not is_field_name(name):
+        fail "invalid header field name: " + strip_header_controls(name)
+    if header_key_matches(name, "Accept-Encoding"):
+        return OWN_ACCEPT_ENCODING
+    if value == "":
+        return 0
+    if header_key_matches(name, "Host"):
+        return OWN_HOST
+    if header_key_matches(name, "Connection"):
+        raw := bytes.from_string_utf8(value)
+        closes := list_has_token(raw, 0, raw.len(), "close")
+        return if closes: OWN_CONNECTION + OWN_CLOSE else: OWN_CONNECTION
+    return 0
+
+# write one of the request's own fields, with CR, LF and NUL stripped. framing
+# is left to write_request_head_into, and a field that counts as not named
+# writes no line.
+fn write_own_field(out: ByteBuffer, name: String, value: String):
+    if header_key_matches(name, "Content-Length") or header_key_matches(name, "Transfer-Encoding"):
+        return
+    if value == "" and (header_key_matches(name, "Host") or header_key_matches(name, "Connection")):
+        return
+    out.write_string_utf8(name) catch 0
+    out.write_word(8250, 2)
+    out.write_string_utf8(strip_header_controls(value)) catch 0
+    out.write_word(2573, 2)
+
+# write the head of `req` for the request-target `target` into `out`: Host when
+# the request names none, the request's own fields, `connection` when it is not
+# empty and the request names no Connection, Accept-Encoding: gzip when
+# `accept_gzip` is set and the request names none, and the framing that matches
+# the body, whatever Content-Length or Transfer-Encoding the request names. a
+# field name that is not a token fails the request.
+#
+# returns bit flags: bit 0 = the body must be sent chunked, bit 1 = the
+# request's own Connection header asks to close.
 fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Int!:
     if not is_field_name(req.method):
         fail "http: invalid request method"
     if not is_valid_request_target(target):
         fail "http: invalid request target"
-    mut has_host := false
-    mut has_connection := false
-    mut has_accept_encoding := false
-    mut req_wants_close := false
-    has_map := req.headers.len() > 0
-    if has_map:
-        names := req.headers.keys()
-        for key in names:
-            if not is_field_name(key):
-                fail "invalid header field name: " + strip_header_controls(key)
-            if header_key_matches(key, "Host"):
-                has_host = has_host or req.headers[key] != ""
-            elif header_key_matches(key, "Connection"):
-                cv := req.headers[key]
-                if cv != "":
-                    has_connection = true
-                    cb := bytes.from_string_utf8(cv)
-                    if list_has_token(cb, 0, cb.len(), "close"):
-                        req_wants_close = true
-            elif header_key_matches(key, "Accept-Encoding"):
-                has_accept_encoding = true
-        for item in req.extra_headers:
-            if not is_field_name(item.name):
-                fail "invalid header field name: " + strip_header_controls(item.name)
-            if header_key_matches(item.name, "Host"):
-                has_host = has_host or item.value != ""
-            elif header_key_matches(item.name, "Connection"):
-                if item.value != "":
-                    has_connection = true
-                    cb := bytes.from_string_utf8(item.value)
-                    if list_has_token(cb, 0, cb.len(), "close"):
-                        req_wants_close = true
-            elif header_key_matches(item.name, "Accept-Encoding"):
-                has_accept_encoding = true
-
-        out.write_string_utf8(req.method) catch 0
-        out.write_word(32, 1)
-        out.write_string_utf8(target) catch 0
-        out.write_string_utf8(" HTTP/1.1\r\n") catch 0
-        if not has_host:
-            host_val := host_header_value(req.host, req.port, req.use_tls)
-            if not is_valid_authority_str(host_val):
-                fail "http: invalid request host"
-            out.write_string_utf8("Host: ") catch 0
-            out.write_string_utf8(host_val) catch 0
-            out.write_word(2573, 2)
-        for key in names:
-            if header_key_matches(key, "Content-Length") or header_key_matches(key, "Transfer-Encoding"):
-                continue
-            val := req.headers[key]
-            if val == "" and (header_key_matches(key, "Host") or header_key_matches(key, "Connection")):
-                continue
-            out.write_string_utf8(key) catch 0
-            out.write_word(8250, 2)
-            out.write_string_utf8(strip_header_controls(val)) catch 0
-            out.write_word(2573, 2)
-    else:
-        for item in req.extra_headers:
-            if not is_field_name(item.name):
-                fail "invalid header field name: " + strip_header_controls(item.name)
-            if header_key_matches(item.name, "Host"):
-                has_host = has_host or item.value != ""
-            elif header_key_matches(item.name, "Connection"):
-                if item.value != "":
-                    has_connection = true
-                    cb := bytes.from_string_utf8(item.value)
-                    if list_has_token(cb, 0, cb.len(), "close"):
-                        req_wants_close = true
-            elif header_key_matches(item.name, "Accept-Encoding"):
-                has_accept_encoding = true
-
-        out.write_string_utf8(req.method) catch 0
-        out.write_word(32, 1)
-        out.write_string_utf8(target) catch 0
-        out.write_string_utf8(" HTTP/1.1\r\n") catch 0
-        if not has_host:
-            host_val := host_header_value(req.host, req.port, req.use_tls)
-            if not is_valid_authority_str(host_val):
-                fail "http: invalid request host"
-            out.write_string_utf8("Host: ") catch 0
-            out.write_string_utf8(host_val) catch 0
-            out.write_word(2573, 2)
+    mut own := 0
+    names := req.headers.keys()
+    for name in names:
+        own = bit_or(own, own_field_bits(name, req.headers[name])!)
     for item in req.extra_headers:
-        if header_key_matches(item.name, "Content-Length") or header_key_matches(item.name, "Transfer-Encoding"):
-            continue
-        if item.value == "" and (header_key_matches(item.name, "Host") or header_key_matches(item.name, "Connection")):
-            continue
-        out.write_string_utf8(item.name) catch 0
-        out.write_word(8250, 2)
-        out.write_string_utf8(strip_header_controls(item.value)) catch 0
+        own = bit_or(own, own_field_bits(item.name, item.value)!)
+    out.write_string_utf8(req.method) catch 0
+    out.write_word(32, 1)
+    out.write_string_utf8(target) catch 0
+    out.write_string_utf8(" HTTP/1.1\r\n") catch 0
+    if bit_and(own, OWN_HOST) == 0:
+        host_val := host_header_value(req.host, req.port, req.use_tls)
+        if not is_valid_authority_str(host_val):
+            fail "http: invalid request host"
+        out.write_string_utf8("Host: ") catch 0
+        out.write_string_utf8(host_val) catch 0
         out.write_word(2573, 2)
-    if connection != "" and not has_connection:
+    for name in names:
+        write_own_field(out, name, req.headers[name])
+    for item in req.extra_headers:
+        write_own_field(out, item.name, item.value)
+    if connection != "" and bit_and(own, OWN_CONNECTION) == 0:
         out.write_string_utf8("Connection: ") catch 0
         out.write_string_utf8(connection) catch 0
         out.write_word(2573, 2)
-    if accept_gzip and not has_accept_encoding:
+    if accept_gzip and bit_and(own, OWN_ACCEPT_ENCODING) == 0:
         out.write_string_utf8("Accept-Encoding: gzip\r\n") catch 0
     chunked := request_sends_chunked(req)
     if chunked:
@@ -5339,12 +5303,7 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
         out.write_string_utf8(req.body.len().to_string()) catch 0
         out.write_word(2573, 2)
     out.write_word(2573, 2)
-    mut flags := 0
-    if chunked:
-        flags = flags + 1
-    if req_wants_close:
-        flags = flags + 2
-    return flags
+    return (if chunked: 1 else: 0) + (if bit_and(own, OWN_CLOSE) != 0: 2 else: 0)
 
 fn request_head_bytes(req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Bytes!:
     out := bytes.buffer_with_capacity(512)

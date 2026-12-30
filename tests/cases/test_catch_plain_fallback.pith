@@ -1,0 +1,91 @@
+# a `catch` whose ok value is an optional takes a plain value as its fallback, as `if` and
+# `match` do.
+
+type Maybe = Int?
+
+struct Box:
+    pub mut names: List[String]
+
+interface Shape:
+    fn area() -> Int
+
+struct Square:
+    pub side: Int
+
+impl Shape for Square:
+    fn area() -> Int:
+        return self.side * self.side
+
+fn load[T](x: T, fails: Bool) -> T!:
+    if fails:
+        fail "no value"
+    return x
+
+fn number(n: Int) -> Int?!:
+    return load(if n > 1: n else: none, n == 0)
+
+fn a_float(n: Int) -> Float?!:
+    return load(if n > 1: 1.5 else: none, n == 0)
+
+fn words(n: Int) -> List[String]?!:
+    return load(if n > 1: ["w{n}"] else: none, n == 0)
+
+fn table(n: Int) -> Map[String, Int]?!:
+    return load(if n > 1: {"k{n}": n} else: none, n == 0)
+
+fn pair(n: Int) -> (Int, String)?!:
+    return load(if n > 1: (n, "p{n}") else: none, n == 0)
+
+fn a_box(n: Int) -> Box?!:
+    return load(if n > 1: Box(["b{n}"]) else: none, n == 0)
+
+fn shape(n: Int) -> Shape?!:
+    found: Shape? := if n > 1: Square(n) else: none
+    return load(found, n == 0)
+
+fn deep(n: Int) -> Maybe?!:
+    inner: Int? := if n > 1: n else: none
+    found: Maybe? := if n > 0: inner else: none
+    return load(found, n == 0)
+
+fn made(n: Int) -> List[String]:
+    return ["made", "{n}"]
+
+fn or_plain[T](x: T?!, other: T) -> T?:
+    y := x catch other
+    return y
+
+fn in_a_variable(n: Int):
+    a := number(n) catch 7
+    b := a_float(n) catch 2.5
+    c := words(n) catch ["none"]
+    d := words(n) catch made(n)
+    e := table(n) catch {"other": 0}
+    f := pair(n) catch (0, "other")
+    g := a_box(n) catch Box(["other"])
+    h := shape(n) catch Square(9)
+    print("{a} {b} {c} {d} {e} {f}")
+    print("{if let x = g: "{x.names}" else: "none"} {if let x = h: "{x.area()}" else: "none"}")
+
+fn in_other_places(n: Int):
+    if let x = words(n) catch made(n):
+        print("if let {x}")
+    match pair(n) catch (0, "other"):
+        none => print("match none")
+        p => print("match {p.1}")
+    list := [number(n) catch 7, none, number(n) catch (number(0) catch 8)]
+    print("{list} {(a_float(n) catch 2.5).unwrap_or(0.5)}")
+    kept := made(3)
+    twice := words(n) catch kept
+    print("{twice} {kept}")
+    chosen := number(n) catch if n == 0: 4 else: none
+    whole := if n < 5: number(n) catch 7 else: 1
+    print("{chosen} {whole} {or_plain(words(n), ["g"])} {or_plain(a_float(n), 3.5)}")
+    two: Maybe := 2
+    d := deep(n) catch two
+    print(if let x = d: "{x}" else: "nothing")
+
+fn main():
+    for n in 0..3:
+        in_a_variable(n)
+        in_other_places(n)

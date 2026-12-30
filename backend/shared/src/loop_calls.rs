@@ -23,17 +23,12 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "bytes_index_of_multi_from",
     "bytes_mask_eq16",
     "pith_mask_eq16",
+    "pith_json_mask16",
+    "pith_known_length",
     "bytes_mask_any4_16",
     "bytes_mask_lt16",
     "pith_bytes_data_ptr",
     "pith_bytes_retain",
-    "byte_buffer_len",
-    "byte_buffer_write_word",
-    "byte_buffer_write_byte",
-    "byte_buffer_write_range",
-    "byte_buffer_copy_within",
-    "pith_byte_buffer_write_int",
-    "byte_buffer_write_json_text",
     "pith_cstring_byte_at",
     "pith_cstring_byte_at_strict",
     "pith_cstring_len",
@@ -146,15 +141,19 @@ pub const LOOP_RELEASE_OTHER_CALLS: &[&str] = &[
 pub const LOOP_PRESERVE_LIVE_CALLS: &[&str] = &[
     "pith_list_push_value",
     "list_push_kind",
-    "byte_buffer_new",
-    "byte_buffer_with_capacity",
     "bytes_scan_json_structural",
 ];
+
+/// The C functions that a ByteBuffer grows and is filled with, by what the IR calls them.
+/// Its storage has no header.
+pub const LOOP_STORAGE_CALLS: &[&str] =
+    &["c.memcpy", "c.realloc", "c.pith_storage_take", "c.pith_runtime_error"];
 
 /// Every call that leaves the headers of the lists, bytes and strings a loop
 /// already holds alone.
 pub const KEEPING_CALLS: &[&[&str]] = &[
     LOOP_KEEP_CALLS,
+    LOOP_STORAGE_CALLS,
     LOOP_ALLOC_LIST_CALLS,
     LOOP_ALLOC_BYTES_CALLS,
     LOOP_ALLOC_CSTRING_CALLS,

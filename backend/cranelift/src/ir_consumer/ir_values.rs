@@ -18,22 +18,6 @@ pub(super) fn push_return_types(returns: &mut Vec<AbiParam>, retkind: &str) {
     }
 }
 
-pub(super) fn normalize_runtime_result(
-    builder: &mut FunctionBuilder<'_>,
-    value: Value,
-    retkind: &str,
-) -> Value {
-    if retkind != "result_int" && retkind != "result_bool" {
-        return value;
-    }
-
-    let zero = builder.ins().iconst(types::I64, 0);
-    let one = builder.ins().iconst(types::I64, 1);
-    let is_error = builder.ins().icmp(IntCC::Equal, value, zero);
-    let encoded = builder.ins().iadd(value, one);
-    builder.ins().select(is_error, zero, encoded)
-}
-
 pub(super) fn get_reg(regs: &HashMap<usize, Value>, s: &str) -> Result<Value, CompileError> {
     let reg = s.parse::<usize>().map_err(|_| {
         CompileError::ModuleError(format!("IR consumer: invalid register reference '{}'", s))

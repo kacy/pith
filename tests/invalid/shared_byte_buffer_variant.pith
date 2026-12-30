@@ -1,0 +1,23 @@
+# a variant that a task takes has the ByteBuffer of the scope that spawned it. two tasks that
+# write to one would free its storage under each other.
+import std.bytes as bytes
+from std.bytes import ByteBuffer
+
+fn fill(out: ByteBuffer) -> Int:
+    out.write_word(65, 1)
+    return out.len()
+
+enum Maybe:
+    Some(ByteBuffer)
+    Nothing
+
+fn fill_some(maybe: Maybe) -> Int:
+    return match maybe:
+        Maybe.Some(out) => fill(out)
+        Maybe.Nothing => 0
+
+fn main():
+    out := bytes.buffer()
+    task := spawn fill_some(Maybe.Some(out))
+    fill(out)
+    print("{await task}")

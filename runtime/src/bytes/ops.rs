@@ -1,6 +1,6 @@
 //! Immutable `Bytes` operations, raw codegen word loads/stores, and RNG helpers.
 
-use super::{pith_bytes_from_slice, pith_bytes_from_vec, pith_bytes_retain, with_bytes, with_bytes2};
+use super::{pith_bytes_from_slice, pith_bytes_from_two, pith_bytes_from_vec, pith_bytes_retain, with_bytes, with_bytes2};
 use crate::ffi_util::with_cstr_bytes;
 use crate::strings::search::{find_any_from, find_from};
 
@@ -286,16 +286,7 @@ fn bytes_concat_impl(a_data: &[u8], b_data: &[u8]) -> ConcatOutcome {
     if b_data.is_empty() {
         return ConcatOutcome::ShareLeft;
     }
-    let Some(total) = a_data.len().checked_add(b_data.len()) else {
-        crate::failure::fail_static("bytes concat length overflow");
-    };
-    let mut out = Vec::new();
-    if out.try_reserve_exact(total).is_err() {
-        crate::failure::fail_static("bytes concat allocation failed");
-    }
-    out.extend_from_slice(a_data);
-    out.extend_from_slice(b_data);
-    ConcatOutcome::Owned(pith_bytes_from_vec(out))
+    ConcatOutcome::Owned(pith_bytes_from_two(a_data, b_data))
 }
 
 #[no_mangle]
@@ -742,6 +733,23 @@ pub unsafe extern "C" fn pith_mask_eq16(start: i64, byte: i64) -> i64 {
     // SAFETY: Caller guarantees that the 16 bytes are readable.
     let window = unsafe { (start as *const [u8; 16]).read() };
     equal_bytes(&window, byte as u8)
+}
+
+/// Which of 16 bytes JSON escapes in a text: bit `j` is set if byte `j` is a control byte, a
+/// quote or a backslash. `low` has the first 8 of them, and the first byte of each word is
+/// its lowest. The codegen inlines this, as it does `pith_mask_eq16`.
+#[no_mangle]
+pub extern "C" fn pith_json_mask16(low: i64, high: i64) -> i64 {
+    let window = (low as u64 as u128 | (high as u64 as u128) << 64).to_le_bytes();
+    let bits = window.iter().enumerate();
+    bits.fold(0, |mask, (j, &b)| mask | i64::from(b < b' ' || b == b'"' || b == b'\\') << j)
+}
+
+/// How long a text is if the compiler knows it, as LLVM does for a short literal, or -1. The
+/// codegen writes out the answer, and this is the one of a backend that never knows.
+#[no_mangle]
+pub extern "C" fn pith_known_length(_text: *const i8) -> i64 {
+    -1
 }
 
 /// 16-bit mask over `handle[off..off + 16)` where bit `j` is set iff

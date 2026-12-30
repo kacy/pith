@@ -7,11 +7,8 @@
 //! through its own release functions, so a leak, a double free or a read
 //! after free inside the runtime is visible to the sanitizer.
 
-use pith_runtime::bytes::{
-    pith_byte_buffer_free, pith_byte_buffer_string, pith_byte_buffer_take_bytes,
-    pith_byte_buffer_with_capacity, pith_byte_buffer_write_word, pith_bytes_len, pith_bytes_release,
-};
-use pith_runtime::pith_cstring_len;
+use pith_runtime::bytes::{pith_bytes_data_ptr, pith_bytes_len, pith_bytes_new, pith_bytes_release};
+use pith_runtime::{pith_cstring_len, pith_string_copy};
 
 /// Define `LLVMFuzzerTestOneInput` (and an initializer) around a body that
 /// takes the input as `&[u8]`.
@@ -233,37 +230,21 @@ fn literal_words(bytes: &[u8]) -> Vec<u64> {
     words
 }
 
-/// A fresh counted runtime string holding exactly `bytes`, built through a
-/// byte buffer, the path `std.io`'s StringBuffer takes.
+/// A fresh counted runtime string holding exactly `bytes`, copied the way
+/// `ByteBuffer.string` does it.
 pub fn heap_cstring(bytes: &[u8]) -> *mut i8 {
-    unsafe {
-        let buffer = fill_buffer(bytes);
-        let s = pith_byte_buffer_string(buffer);
-        pith_byte_buffer_free(buffer);
-        s
-    }
+    unsafe { pith_string_copy(bytes.as_ptr(), bytes.len() as i64) }
 }
 
 /// A fresh bytes value holding exactly `data`.
 pub fn bytes_value(data: &[u8]) -> i64 {
+    let handle = pith_bytes_new(data.len() as i64);
     unsafe {
-        let buffer = fill_buffer(data);
-        let handle = pith_byte_buffer_take_bytes(buffer);
-        // taking the bytes leaves an empty buffer that is still ours
-        pith_byte_buffer_free(buffer);
+        let start = pith_bytes_data_ptr(handle) as *mut u8;
+        std::ptr::copy_nonoverlapping(data.as_ptr(), start, data.len());
         assert_eq!(pith_bytes_len(handle), data.len() as i64);
-        handle
     }
-}
-
-unsafe fn fill_buffer(data: &[u8]) -> i64 {
-    let buffer = pith_byte_buffer_with_capacity(data.len() as i64);
-    for word in data.chunks(8) {
-        let mut le = [0u8; 8];
-        le[..word.len()].copy_from_slice(word);
-        assert_eq!(pith_byte_buffer_write_word(buffer, i64::from_le_bytes(le), word.len() as i64), 1);
-    }
-    buffer
+    handle
 }
 
 /// A bytes value released when it goes out of scope.

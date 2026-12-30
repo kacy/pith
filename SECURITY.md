@@ -24,7 +24,7 @@ tasks, or reach runtime memory they do not own:
 | Code | What it refuses |
 |---|---|
 | E248 | Handing a task (by spawn, closure capture or channel send) a value whose buffer the sender still holds |
-| E251 | Naming a private field or calling a private function outside its module, or calling a raw-handle `byte_buffer_*` builtin outside the trusted toolchain's `std/bytes.pith` (resolved from `PITH_HOME` or relative to the compiler binary, never an untrusted local repo copy) |
+| E251 | Naming a private field or calling a private function outside its module, such as the storage of a `ByteBuffer` |
 | E271 | Touching a guarded field without holding its lock |
 | E276 | A guarded buffer that is still reachable after the lock is released |
 | E309 | A module global that every task can reach and that is changed after init |

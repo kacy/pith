@@ -364,15 +364,14 @@ fn count_calls_on_null_and_literals_are_noops() {
 }
 
 #[test]
-fn rcall_reaches_a_runtime_pair_builtin() {
-    // both functions return their (is_ok, payload) pair in two registers;
+fn rcall_reaches_a_runtime_pair_function() {
+    // both functions return a flag and a payload in two registers;
     // rcall resolves them from the runtime table, the float payload arriving
     // as bits in an integer word.
     let ir = "string 0 \"12\"\n\
               func main 0 int\n\
               strref 1 0\n\
-              iconst 6 0\n\
-              rcall 2 3 byte_buffer_write_string_utf8 int 2 6 1\n\
+              rcall 2 3 pith_list_first_opt_pair int 1 1\n\
               rcall 4 5 parse_float float 1 1\n\
               ret 3\n\
               endfunc\n";
@@ -2098,6 +2097,18 @@ fn mask_eq16_inlines_to_one_compare_of_16_bytes() {
     // the address can be any, so the load must not claim to be aligned
     assert!(clif.contains("load.i8x16 notrap little"), "one load of 16 bytes:\n{clif}");
     assert!(clif.contains("vhigh_bits"), "a bit for each byte:\n{clif}");
+    assert!(!clif.contains(" = call "), "no runtime call:\n{clif}");
+}
+
+#[test]
+fn json_mask16_and_known_length_call_nothing() {
+    let body = ["load 1 low", "load 2 high", "call 3 pith_json_mask16 int 2 1 2", "ret 3"];
+    let clif = compile_test_fn(&["low", "high"], &body).display().to_string();
+    assert!(clif.contains("vhigh_bits"), "a bit for each byte:\n{clif}");
+    assert!(!clif.contains(" = call "), "no runtime call:\n{clif}");
+    let clif = compile_test_fn(&["text"], &["load 1 text", "call 2 pith_known_length int 1 1", "ret 2"]);
+    let clif = clif.display().to_string();
+    assert!(clif.contains("iconst.i64 -1"), "no text is known:\n{clif}");
     assert!(!clif.contains(" = call "), "no runtime call:\n{clif}");
 }
 

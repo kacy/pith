@@ -65,16 +65,10 @@ pub fn map_find_substring(map: Table, text: Pointer, from_byte: Int, to: Int) ->
         return place
     return place_of_text(map, text.offset(start), end - start, false)
 
-# a buffer has the address and the number of its bytes first, and later this number
-BUFFER := 0x50425546
-BUFFER_AT := 24
-
-## where the value of the text of a buffer is, or null. a buffer that is freed has an empty text.
-pub fn map_find_buffer(map: Table, buffer: Pointer) -> Pointer:
-    unsafe:
-        if buffer.is_null() or buffer.load[UInt32](BUFFER_AT).to_int() != BUFFER:
-            return place_of_text(map, buffer, 0, false)
-        return place_of_text(map, buffer.load[Pointer](), buffer.load[Int](8), false)
+## where the value of a text with these bytes is, or null. the bytes are those of a ByteBuffer,
+## which has no address for them while it is empty.
+pub fn map_find_span(map: Table, start: Pointer, count: Int) -> Pointer:
+    return place_of_text(map, start, count, false)
 
 ## what is at the place that a search found, or none.
 pub fn map_value_opt(place: Pointer) -> Int?:

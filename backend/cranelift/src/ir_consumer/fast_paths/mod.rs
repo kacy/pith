@@ -13,9 +13,8 @@ mod list;
 mod structs;
 
 use self::bytes::{
-    inline_byte_buffer_len, inline_byte_buffer_write_byte, inline_byte_buffer_write_word,
     inline_bytes_field, inline_bytes_get, inline_bytes_get_strict, inline_bytes_mask_any4_16,
-    inline_bytes_mask_eq16, inline_bytes_mask_lt16, inline_bytes_read_word, inline_mask_eq16,
+    inline_bytes_mask_eq16, inline_bytes_mask_lt16, inline_bytes_read_word, inline_json_mask16, inline_mask_eq16,
 };
 use self::closure::{inline_closure_get_env, inline_closure_set_env};
 use self::cstring::{inline_cstring_byte_at, inline_cstring_len};
@@ -105,7 +104,6 @@ pub(super) fn inline_runtime_call(
     invalid_sentinel: Option<DataId>,
     first_param_is_closure: bool,
     fname: &str,
-    retkind: &str,
     args: &[Value],
     disabled: bool,
 ) -> Result<Option<Value>, CompileError> {
@@ -175,9 +173,7 @@ pub(super) fn inline_runtime_call(
             );
             builder.ins().iconst(types::I64, 0)
         }
-        ("pith_list_get_value_strict", 2)
-            if retkind != "result_int" && retkind != "result_bool" =>
-        {
+        ("pith_list_get_value_strict", 2) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
@@ -347,6 +343,8 @@ pub(super) fn inline_runtime_call(
             }
         }
         ("pith_mask_eq16", 2) => inline_mask_eq16(builder, args[0], args[1]),
+        ("pith_json_mask16", 2) => inline_json_mask16(builder, args[0], args[1]),
+        ("pith_known_length", 1) => builder.ins().iconst(types::I64, -1),
         ("bytes_read_word", 3) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
@@ -437,36 +435,6 @@ pub(super) fn inline_runtime_call(
                 args[2],
                 fallback,
             )
-        }
-        ("byte_buffer_write_word" | "pith_byte_buffer_write_word", 3) => {
-            let fallback = runtime_func_ref(
-                codegen,
-                builder,
-                func_ref_cache,
-                runtime_funcs,
-                "byte_buffer_write_word",
-            )?;
-            inline_byte_buffer_write_word(builder, args[0], args[1], args[2], fallback)
-        }
-        ("byte_buffer_len" | "pith_byte_buffer_len", 1) => {
-            let fallback = runtime_func_ref(
-                codegen,
-                builder,
-                func_ref_cache,
-                runtime_funcs,
-                "byte_buffer_len",
-            )?;
-            inline_byte_buffer_len(builder, args[0], fallback)
-        }
-        ("byte_buffer_write_byte" | "pith_byte_buffer_write_byte", 2) => {
-            let fallback = runtime_func_ref(
-                codegen,
-                builder,
-                func_ref_cache,
-                runtime_funcs,
-                "byte_buffer_write_byte",
-            )?;
-            inline_byte_buffer_write_byte(builder, args[0], args[1], fallback)
         }
         ("pith_cstring_byte_at" | "pith_cstring_byte_at_strict", 2) => {
             let Some(sentinel) = invalid_sentinel else {

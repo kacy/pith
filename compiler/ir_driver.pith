@@ -2,7 +2,7 @@ from lexer import lex_all
 from parser import drop_deferred_bodies, parse_with_file, parser_diagnostics, parser_has_errors
 from pith_builtins import LIBRARY, LIBRARY_MODULES, TESTING, builtins_of, is_in_library, library_builtins
 from ast import reset_arena, get_node, unwrap_pub
-from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
+from ir_metadata import ir_builtin_result_ok_kind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import add_startup_call, begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
 from driver import init_driver, is_std_file, set_defers_std_bodies, resolve_builtin_modules, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line, startup_order
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module
@@ -55,7 +55,7 @@ fn is_explicit_ir_retkind(kind: String) -> Bool:
         return true
     if kind.starts_with("opaque:"):
         return true
-    return kind == "unknown" or kind == "void" or kind == "int" or kind == "result_int" or kind == "float" or kind == "bool" or kind == "result_bool" or kind == "string" or kind == "bytes" or kind == "list" or kind == "list_string" or kind == "map" or kind == "map_int" or kind == "set" or kind == "set_int" or kind == "tuple" or kind == "closure" or kind == "channel" or kind == "task" or kind == "result_reg" or kind == "result_reg_f"
+    return kind == "unknown" or kind == "void" or kind == "int" or kind == "float" or kind == "bool" or kind == "string" or kind == "bytes" or kind == "list" or kind == "list_string" or kind == "map" or kind == "map_int" or kind == "set" or kind == "set_int" or kind == "tuple" or kind == "closure" or kind == "channel" or kind == "task" or kind == "result_reg" or kind == "result_reg_f"
 
 fn ir_contract_error(line_no: Int, message: String):
     print_err("ir contract error on line {line_no}: {message}")
@@ -90,9 +90,6 @@ fn validate_call_retkind(line_no: Int, parts: List[String], struct_names: Map[St
         return
     if ir_is_pair_builtin_name(callee):
         ir_contract_error(line_no, "call to builtin " + callee + ", which returns a register pair: it must be an rcall")
-    builtin_kind := ir_builtin_result_retkind(callee)
-    if (builtin_kind == "result_int" or builtin_kind == "result_bool") and builtin_kind != retkind:
-        ir_contract_error(line_no, "builtin call retkind '" + retkind + "' does not match expected '" + builtin_kind + "' for " + callee)
 
 # `rcall FLAG VAL FNAME PAYLOAD_KIND NARGS ARG...` must name a function that
 # returns the register pair: a declared result_reg / result_reg_f function,

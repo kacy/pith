@@ -1,0 +1,94 @@
+# a ByteBuffer that a failure stops in the middle of an append, or that a cancelled task drops. an isolated
+# call skips the frames between the failure and itself, so a buffer it was handed has to be as
+# it was before the append, and has to work and die like any other afterwards.
+import std.bytes as bytes
+import std.concurrent as concurrent
+import std.time as time
+from std.bytes import ByteArray, ByteBuffer
+
+# more than any machine has, and less than what adding to it would overflow
+TOO_MUCH := 4611686018427387904
+
+struct Page:
+    name: String
+    out: ByteBuffer
+
+impl Drop for Page:
+    fn drop():
+        print("{self.name} dropped with [{self.out.string()}]")
+
+fn why(message: String) -> String:
+    return message.split(chr(10))[0]
+
+fn numbers(out: ByteBuffer, sizes: List[Int], count: Int) -> Int:
+    for i in 0..count:
+        out.write_string_utf8(sizes[i].to_string()) catch 0
+        out.write_byte(sizes[i + 1] % 10 + 48) catch 0
+    return out.len()
+
+fn fails_between(out: ByteBuffer) -> String:
+    sizes := [7, 1234, 56789012]
+    return isolate_call(fn() -> Int => numbers(out, sizes, 3))
+
+fn capacity() -> Int:
+    return bytes.buffer_with_capacity(TOO_MUCH).len()
+
+fn no_memory() -> Int!:
+    out := bytes.buffer()
+    print(why(isolate_call(capacity)))
+    # a small storage of an earlier buffer may be what the failed one tried to start with
+    out.write_string_utf8("still works")!
+    print("{out.copy_within(0, TOO_MUCH)} {out.copy_within(0, 5)} {out.string()}")
+    print("{(unsafe out.room(TOO_MUCH)).is_null()} {(unsafe out.room(-1)).is_null()} {out.string()}")
+    return 0
+
+fn stopped() -> Int!:
+    page := Page("page", bytes.buffer())
+    print(why(fails_between(page.out)))
+    print("holds {page.out.string()}")
+    page.out.write_string_utf8(" and more")!
+    lost := isolate_call(fn() -> Int => numbers(bytes.buffer(), [1], 1))
+    print(why(lost))
+    return 0
+
+fn stopped_array() -> Int!:
+    held := bytes.array()
+    values := [1, 2]
+    why_not := isolate_call(fn() -> Int => held.push(values[held.len()]) catch 0)
+    print("[{why_not}] {held.len()}")
+    held.push(3)!
+    print(why(isolate_call(fn() -> Int => held.push(values[held.len()]) catch 0)))
+    held.push(4)!
+    print("{held.len()} {held.get(2)}")
+    return 0
+
+fn append_until_cancelled(ctx: concurrent.Context, ready: Channel[Int]) -> Int!:
+    page := Page("cancelled", bytes.buffer())
+    mut appended := 0
+    while not ctx.is_cancelled():
+        page.out.write_string_utf8("0123456789")!
+        appended += 10
+        if appended == 5000:
+            ready.send(1)
+        time.delay(0)
+    whole := page.out.len() == appended and page.out.get(appended - 1) == 57
+    page.out.clear()
+    page.out.write_string_utf8("whole: {whole}")!
+    fail "cancelled"
+
+fn cancelled() -> Int!:
+    ready := Channel[Int](1)
+    pair := concurrent.with_cancel(concurrent.background())
+    task := spawn append_until_cancelled(pair.0, ready)
+    ready.recv()
+    pair.1.cancel()
+    result := await task
+    print("{result.is_err}")
+    return 0
+
+fn main() -> Int!:
+    no_memory()!
+    stopped()!
+    stopped_array()!
+    cancelled()!
+    return 0

@@ -8,7 +8,7 @@ use crate::ir_consumer::fast_paths::{
     inline_list_set_value_branch, inline_runtime_call, is_noop_count_call, is_null_safe_release,
 };
 use crate::ir_consumer::instrumentation::{cached_func_ref, coerce_call_args, runtime_func_ref};
-use crate::ir_consumer::ir_values::{get_label, get_reg, normalize_runtime_result};
+use crate::ir_consumer::ir_values::{get_label, get_reg};
 use crate::CompileError;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
@@ -421,12 +421,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                     .bitcast(types::I64, MemFlags::new(), result);
                 self.regs.insert(reg, cast);
             } else {
-                let normalized = if runtime_call {
-                    normalize_runtime_result(&mut self.builder, result, retkind)
-                } else {
-                    result
-                };
-                self.regs.insert(reg, normalized);
+                self.regs.insert(reg, result);
             }
         } else {
             if retkind_expects_a_value(retkind) {
@@ -491,8 +486,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                 )?;
                 let value =
                     inline_cstring_eq_literal(&mut self.builder, s, lit, prefix, fallback);
-                let normalized = normalize_runtime_result(&mut self.builder, value, retkind);
-                self.regs.insert(reg, normalized);
+                self.regs.insert(reg, value);
                 return Ok(());
             }
         }
@@ -549,12 +543,10 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             self.mctx.invalid_sentinel,
             self.first_param_is_closure,
             fname,
-            retkind,
             &args,
             is_own || !self.mctx.fast_paths,
         )? {
-            let normalized = normalize_runtime_result(&mut self.builder, value, retkind);
-            self.regs.insert(reg, normalized);
+            self.regs.insert(reg, value);
             return Ok(());
         }
 

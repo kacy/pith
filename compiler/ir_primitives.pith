@@ -1043,10 +1043,6 @@ pub fn ir_emit_struct_attach_dtor(struct_r: Int, name: String):
         ir_emit("funcref {dtor_r} {ir_local_sym("__dtor_" + base)}")
         ir_emit("call {ir_reg()} pith_struct_set_dtor void 2 {struct_r} {dtor_r}")
 
-## true when a fallible call uses a single-register sentinel result kind.
-pub fn ir_uses_result_abi(result_kind: String) -> Bool:
-    return result_kind.len() > 0 and result_kind != "tuple"
-
 ## register pair `(flag_r, val_r)` returned by an `rcall` instruction.
 pub struct IrRcallPair:
     pub flag_r: Int
@@ -1091,16 +1087,6 @@ pub fn ir_emit_return_call(fname: String, arg_count: Int, arg_text: String):
     result := ir_reg()
     ir_emit_call_text(result, fname, "tuple", arg_count, arg_text)
     ir_emit("ret {result}")
-
-## unbias a single-register `+1` sentinel ok value.
-pub fn ir_decode_result_value(value_reg: Int, result_kind: String) -> Int:
-    if ir_uses_result_abi(result_kind):
-        one := ir_reg()
-        ir_emit("iconst {one} 1")
-        decoded := ir_reg()
-        ir_emit("sub {decoded} {value_reg} {one}")
-        return decoded
-    return value_reg
 
 ## load a result box's `is_ok` flag (negated for `is_err`).
 pub fn ir_emit_result_flag_field(obj_r: Int, fname: String) -> Int:

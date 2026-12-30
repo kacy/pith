@@ -1,0 +1,157 @@
+# random operations on a ByteBuffer, with arguments in and out of range, against a list of
+# numbers that does the same byte by byte. buffers come and go with storage of many sizes, so
+# one often starts with what an earlier one left.
+import std.bytes as bytes
+from std.bytes import ByteBuffer
+
+MOST := 9223372036854775807
+
+struct Numbers:
+    mut state: Int
+
+impl Numbers:
+    fn below(bound: Int) -> Int:
+        self.state = (self.state * 1103515245 + 12345) % 2147483648
+        return self.state / 256 % bound
+
+    # an index into something of `size` elements, and now and then one outside of it
+    fn index(size: Int) -> Int:
+        return match self.below(12):
+            0 => -1
+            1 => size
+            2 => MOST
+            3 => -MOST - 1
+            _ => if size == 0: 0 else: self.below(size)
+
+    fn text(size: Int) -> String:
+        out := bytes.buffer()
+        for _ in 0..size:
+            out.write_word(self.below(128), 1)
+        return out.string()
+
+fn counted(start: Int, end: Int) -> List[Int]:
+    mut numbers: List[Int] := []
+    for i in start..end:
+        numbers.push(i)
+    return numbers
+
+fn word_bytes(word: Int, count: Int) -> List[Int]:
+    return counted(0, count).map(fn(i: Int) => bit_and(bit_shr(word, i * 8), 255))
+
+fn as_numbers(data: Bytes) -> List[Int]:
+    mut numbers: List[Int] := []
+    for i in 0..data.len():
+        numbers.push(data[i])
+    return numbers
+
+struct Pair:
+    out: ByteBuffer
+    mut model: List[Int]
+
+impl Pair:
+    fn step(numbers: Numbers) -> Int!:
+        size := self.model.len()
+        match numbers.below(13):
+            0 =>
+                byte := numbers.below(300) - 20
+                is_byte := byte >= 0 and byte < 256
+                assert_eq(self.out.write_byte(byte).is_ok, is_byte)
+                if is_byte:
+                    self.model.push(byte)
+            1 =>
+                data := bytes.from_string_utf8(numbers.text(numbers.below(100)))
+                assert_eq(self.out.write(data)!, data.len())
+                self.model.extend(as_numbers(data))
+            2 =>
+                text := numbers.text(numbers.below(30))
+                assert_eq(self.out.write_string_utf8(text)!, text.len())
+                self.model.extend(as_numbers(bytes.from_string_utf8(text)))
+            3 =>
+                number := numbers.below(1000000) * numbers.below(1000000) * (numbers.below(3) - 1)
+                assert_eq(self.out.write_string_utf8(number.to_string())!, "{number}".len())
+                self.model.extend(as_numbers(bytes.from_string_utf8("{number}")))
+            4 =>
+                at := numbers.index(size)
+                count := numbers.index(64)
+                is_there := at >= 0 and at < size and count >= 0 and count <= 64
+                if count != MOST:
+                    assert_eq(self.out.copy_within(at, count), is_there)
+                    for i in 0..if is_there: count else: 0:
+                        self.model.push(self.model[at + i])
+            5 =>
+                data := bytes.from_string_utf8(numbers.text(numbers.below(40)))
+                start := numbers.index(data.len())
+                count := numbers.index(data.len())
+                is_there := start >= 0 and count >= 0 and start <= data.len() and count <= data.len() - start
+                assert_eq(self.out.write_range(data, start, count), is_there)
+                if is_there:
+                    self.model.extend(as_numbers(data.slice(start, start + count)))
+            6 =>
+                word := numbers.below(1000000) * 9007199254740
+                count := numbers.below(12) - 1
+                assert_eq(self.out.write_word(word, count), count >= 1 and count <= 8)
+                if count >= 1 and count <= 8:
+                    self.model.extend(word_bytes(word, count))
+            7 | 8 =>
+                at := numbers.index(size)
+                byte := numbers.below(300) - 20
+                is_there := at >= 0 and at < size
+                assert_eq(self.out.get(at), if is_there: self.model[at] else: 0)
+                assert_eq(self.out.set(at, byte), is_there and byte >= 0 and byte < 256)
+                if is_there and byte >= 0 and byte < 256:
+                    self.model[at] = byte
+            9 =>
+                self.out.write(self.out.bytes())!
+                self.model.extend(self.model.slice(0, size))
+            10 =>
+                if numbers.below(4) == 0:
+                    self.out.clear()
+                    self.model = []
+            11 =>
+                if numbers.below(4) == 0:
+                    assert_eq(as_numbers(self.out.take_bytes()), self.model)
+                    self.model = []
+            _ =>
+                if numbers.below(4) == 0:
+                    self.out.free()
+                    self.model = []
+        assert_eq(self.out.len(), self.model.len())
+        return 0
+
+# every byte, also those that are no text, comes back the way it went in
+fn verbatim() -> Int!:
+    out := bytes.buffer()
+    for byte in 0..256:
+        out.write_byte(byte)!
+    text := out.string()
+    copy := bytes.buffer()
+    copy.write_string_utf8(text)!
+    assert_eq(text.len(), 256)
+    assert_eq(as_numbers(copy.bytes()), counted(0, 256))
+    assert_eq(as_numbers(out.take_bytes()), counted(0, 256))
+    # a word gives its low bytes, into a buffer with and without room for all eight
+    for room in 1..10:
+        for count in 1..9:
+            word := bytes.buffer_with_capacity(room)
+            word.write_word(0x0807060504030201, count)
+            word.write_word(-1, 1)
+            wanted := counted(1, count + 1)
+            wanted.push(255)
+            assert_eq(as_numbers(word.bytes()), wanted)
+    return 0
+
+fn main() -> Int!:
+    verbatim()!
+    numbers := Numbers(7)
+    mut steps := 0
+    for _ in 0..400:
+        capacity := numbers.below(5000) - 1000
+        pair := Pair(if capacity < 0: bytes.buffer() else: bytes.buffer_with_capacity(capacity), [])
+        for _ in 0..numbers.below(60):
+            pair.step(numbers)!
+            steps += 1
+            if pair.model.len() > 20000:
+                break
+        assert_eq(as_numbers(pair.out.bytes()), pair.model)
+    print("{steps} steps agree")
+    return 0

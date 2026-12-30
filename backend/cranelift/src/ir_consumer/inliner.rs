@@ -29,6 +29,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 /// fallback/trap blocks from the budget.
 const INLINE_MAX_INSTS: usize = 48;
 
+/// Callees with more bytes of stack slots than this keep their call, because the
+/// caller's frame gets a copy of the slots for each call.
+const INLINE_MAX_SLOT_BYTES: u32 = 256;
+
 pub(super) struct BuiltFunc {
     pub(super) func_id: FuncId,
     pub(super) func_name: String,
@@ -834,10 +838,13 @@ fn calls_any_inline_candidate(func: &Function, caller: FuncId, bodies: &InlineBo
     false
 }
 
-/// Whether calls to this function may be inlined: small, and not one of the
-/// entry points the runtime calls by name.
+/// Whether calls to this function may be inlined: small, in its code and in its
+/// frame, and not one of the entry points the runtime calls by name.
 pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
     if name == "main" || name.starts_with(INIT_GLOBALS) {
+        return false;
+    }
+    if func.sized_stack_slots.values().map(|slot| slot.size).sum::<u32>() > INLINE_MAX_SLOT_BYTES {
         return false;
     }
     let mut hot_insts = 0usize;

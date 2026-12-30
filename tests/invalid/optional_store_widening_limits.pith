@@ -1,21 +1,11 @@
-# a plain value widens into a container's optional element where the container
-# compares that element structurally — every store, and a list's contains and
-# index_of. the positions below take no widening and stay compile errors. the
-# list search positions that used to sit here are now legal and are covered by
-# tests/cases/test_list_optional_element_search.pith; the hashed positions that
-# used to sit here — a Set[Int?] element and a Map[Int?, V] key — are now
-# rejected as types (E254) and live in optional_set_element.pith and
-# optional_map_key.pith.
+# a plain value widens into the optional that an argument of a container method
+# takes: every store, a list's contains and index_of, and the default of
+# get_default (tests/cases/test_builtin_argument_types.pith). the hashed
+# positions, a Set[Int?] element and a Map[Int?, V] key, are rejected as types
+# (E254) in optional_set_element.pith and optional_map_key.pith.
 
 fn main():
-    # get_default's fallback is handed straight back out when the key is
-    # missing, so it is neither a store nor a query and takes no widening:
-    # the result may BE this argument, and the count handshake that makes
-    # that safe is written against a value the caller still owns.
-    mut byname: Map[String, Int?] := {}
-    print("{byname.get_default("a", 3).unwrap_or(0)}")
-
-    # widening still runs in one direction only, and only when the inner type
+    # widening runs in one direction only, and only when the inner type
     # matches: an optional does not narrow into a plain element, and a String
     # is not the inner type of Int?.
     mut plain: List[Int] := []
@@ -24,3 +14,8 @@ fn main():
     mut xs: List[Int?] := []
     xs.push("three")
     print("{xs.contains("three")}")
+    byname: Map[String, Int?] := {}
+    print("{byname.get_default("a", "three")}")
+    # an Int is no Int?
+    deeper: Map[String, (Int?)?] := {}
+    print("{deeper.get_default("a", 3)}")

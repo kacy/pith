@@ -1,0 +1,238 @@
+# a literal that holds only `none` does not say what its optionals hold. the other branches do,
+# or the first use of a name that is bound to it, and everything that uses the value has that
+# one type: the binding, what is stored later, and the literal itself.
+
+struct Item:
+    pub name: String
+
+struct Pack:
+    pub text: String?
+    pub item: Item?
+    pub count: Int?
+    pub texts: List[String?]
+
+fn make_pack(n: Int) -> Pack:
+    return Pack("text-{n}-on-the-heap", Item("item-{n}-on-the-heap"), n, ["texts-{n}-on-the-heap", none])
+
+fn text(x: String?) -> String:
+    return x.unwrap_or("none")
+
+fn item(x: Item?) -> String:
+    return if let y = x: y.name else: "none"
+
+fn count(x: Int?) -> String:
+    return if let y = x: "{y}" else: "none"
+
+fn texts(xs: List[String?]) -> String:
+    return xs.map(text).join(" ")
+
+fn or_texts(xs: List[String?], fails: Bool) -> List[String?]!:
+    if fails:
+        fail "no texts"
+    return xs
+
+# --- the other branch has the type ---
+
+fn pushed(p: Pack, c: Bool) -> String:
+    xs := if c: [none] else: [p.text]
+    xs.push(p.text)
+    xs.push("lit")
+    xs.push(none)
+    xs.push(if c: p.text else: none)
+    return texts(xs)
+
+fn pushed_struct(p: Pack, c: Bool) -> String:
+    xs := if c: [none] else: [p.item]
+    xs.push(p.item)
+    xs.insert(0, p.item)
+    return xs.map(item).join(" ")
+
+fn pushed_int(p: Pack, c: Bool) -> String:
+    xs := if c: [none] else: [p.count]
+    xs.push(p.count)
+    xs.push(8)
+    return xs.map(count).join(" ")
+
+fn other_order(p: Pack, c: Bool) -> String:
+    xs := if c: [p.text] else: [none, none]
+    xs.push(p.text)
+    return texts(xs)
+
+fn searched(p: Pack, c: Bool) -> String:
+    xs := if c: [none] else: [p.text]
+    return "{xs.contains(p.text)} {count(xs.index_of(p.text))} {xs.contains(none)} {xs.contains("x")}"
+
+fn read(p: Pack, c: Bool) -> String:
+    xs := if c: [none] else: [p.text]
+    first := xs[0]
+    return "{text(first)} {text(xs.get(5).unwrap_or(p.text))} {xs[0] == p.text}"
+
+fn copied(p: Pack, c: Bool) -> String:
+    xs := (if c: [none] else: [p.text]).copy()
+    xs.push(p.text)
+    return texts(xs)
+
+fn from_map(p: Pack, c: Bool) -> String:
+    m := if c: {"a": none} else: {"a": p.text}
+    m["b"] = p.text
+    m.insert("c", p.text)
+    found := m.get_default("d", p.text)
+    return "{text(m["a"])} {text(m["b"])} {text(m["c"])} {text(found)}"
+
+fn nested(p: Pack, c: Bool) -> String:
+    xs := if c: [[none]] else: [[p.text]]
+    xs[0].push(p.text)
+    xs.push([p.text, none])
+    return xs.map(texts).join("/")
+
+fn in_map_in_list(p: Pack, c: Bool) -> String:
+    xs := if c: [{"a": [none]}] else: [{"a": [p.text]}]
+    xs[0]["a"].push(p.text)
+    return texts(xs[0]["a"])
+
+fn in_tuple(p: Pack, c: Bool) -> String:
+    pair := if c: ([none], none) else: (p.texts.copy(), p.text)
+    pair.0.push(p.text)
+    return "{texts(pair.0)}, {text(pair.1)}"
+
+fn by_elif(p: Pack, n: Int) -> String:
+    xs := if n == 0: [none] elif n == 1: [] else: [p.text]
+    xs.push(p.text)
+    return texts(xs)
+
+fn by_match(p: Pack, n: Int) -> String:
+    xs := match n:
+        0 => [none]
+        1 => if p.count == none: [none] else: [none, none]
+        _ => [p.text]
+    xs.push(p.text)
+    return texts(xs)
+
+fn by_select(p: Pack, c: Bool) -> String:
+    ready := Channel[Int](1)
+    if c:
+        ready.send(1)
+    xs := select:
+        n := ready.recv() => [none]
+        default => [p.text]
+    xs.push(p.text)
+    return texts(xs)
+
+fn by_catch(p: Pack, c: Bool) -> String:
+    xs := or_texts(p.texts, c) catch [none]
+    xs.push(p.text)
+    return texts(xs)
+
+fn optional_list(p: Pack, n: Int) -> String:
+    xs := match n:
+        0 => none
+        1 => [none]
+        _ => [p.text]
+    return if let ys = xs: texts(ys) else: "no list"
+
+fn elements(p: Pack) -> String:
+    xs := [[none], [p.text], []]
+    xs[0].push(p.text)
+    m := {"a": [none], "b": [p.text]}
+    m["a"].push(p.text)
+    return "{xs.map(texts).join("/")} {texts(m["a"])}"
+
+# --- a use has the type ---
+
+fn first_push(p: Pack) -> String:
+    xs := [none]
+    size := xs.len()
+    xs.push(none)
+    xs.push(p.text)
+    return "{size} {texts(xs)}"
+
+fn first_plain_value() -> String:
+    xs := [none]
+    xs.push("lit-{1}")
+    return texts(xs)
+
+fn first_search(p: Pack) -> String:
+    xs := [none, none]
+    return "{xs.contains(p.text)} {count(xs.index_of(p.text))}"
+
+fn first_store(p: Pack) -> String:
+    xs := [none]
+    xs[0] = p.text
+    m := {"a": none}
+    m["b"] = p.text
+    m.insert("c", p.text)
+    return "{texts(xs)} {text(m["b"])} {text(m.get_default("z", p.text))}"
+
+fn first_argument() -> String:
+    xs := [none]
+    shown := texts(xs)
+    xs.push("lit-{2}")
+    return "{shown} {texts(xs)}"
+
+fn first_return(p: Pack) -> List[String?]:
+    xs := [none]
+    return xs
+
+fn first_branch(p: Pack, c: Bool) -> String:
+    xs := [none]
+    ys := if c: xs else: [p.text]
+    ys.push(p.text)
+    return "{texts(xs)}/{texts(ys)}"
+
+fn first_nested(p: Pack) -> String:
+    xs := [[none]]
+    xs[0].push(p.text)
+    return xs.map(texts).join("/")
+
+fn never_named() -> String:
+    xs := [none]
+    xs.push(none)
+    return "{xs.len()} {xs.contains(none)} {count(xs.index_of(none))} {xs[0] == none}"
+
+# --- a type parameter has one type for all arguments ---
+
+fn second[T](a: T, b: T) -> T:
+    return b
+
+fn with_value[T](xs: List[T], x: T) -> List[T]:
+    xs.push(x)
+    return xs
+
+fn by_parameter(p: Pack) -> String:
+    xs := second([none], [p.text])
+    xs.push(p.text)
+    ys := with_value([none], p.text)
+    ys.push(p.text)
+    return "{texts(xs)}, {texts(ys)}"
+
+fn is_some[A](x: A?) -> Bool:
+    return x != none
+
+fn or_other[A](x: A?, y: A?) -> A?:
+    return if x == none: y else: x
+
+# nothing gives the type parameter here, and there is no value of it
+fn by_nothing(p: Pack) -> String:
+    xs := [none]
+    m := {"a": none}
+    return "{is_some(xs[0])} {is_some(m["a"])} {text(or_other(xs[0], p.text))}"
+
+fn by_closure(p: Pack) -> String:
+    f := if p.text == none: fn() => none else: fn() => p.text
+    return text(f())
+
+fn main():
+    p := make_pack(7)
+    empty := Pack(none, none, none, [])
+    for q in [p, empty]:
+        for c in [true, false]:
+            print("push: {pushed(q, c)}; {pushed_struct(q, c)}; {pushed_int(q, c)}; {other_order(q, c)}")
+            print("search: {searched(q, c)}; {read(q, c)}; {copied(q, c)}")
+            print("map: {from_map(q, c)}; {in_map_in_list(q, c)}")
+            print("nested: {nested(q, c)}; {in_tuple(q, c)}")
+            print("branches: {by_select(q, c)}; {by_catch(q, c)}; {first_branch(q, c)}")
+        for n in 0..3:
+            print("arms: {by_elif(q, n)}; {by_match(q, n)}; {optional_list(q, n)}")
+        print("elements: {elements(q)}")
+        print("uses: {first_push(q)}; {first_plain_value()}; {first_search(q)}; {first_store(q)}; {first_argument()}; {texts(first_return(q))}; {first_nested(q)}; {never_named()}")
+        print("generic: {by_parameter(q)}; {by_nothing(q)}; {by_closure(q)}")

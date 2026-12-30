@@ -1,6 +1,7 @@
 # facts.pith - what the lowering finds out about a function ahead of its first line:
 # its variables, and what its loops may assume
 
+import arrays
 from std.collections import all, any
 from forks import find_forks
 from ir import Call, Instruction, number
@@ -29,6 +30,7 @@ fn find_float_variables(code: List[Instruction], variables: Set[String]) -> Set[
                 stored.get_or_insert(name, []).push(value)
             Instruction.Float(register, _) | Instruction.Binary("fadd" | "fsub" | "fmul" | "fdiv", register, _, _) => floats.add(register)
             Instruction.ReadField(field) if field.kind == "float" => floats.add(field.result)
+            Instruction.ArrayLoad(register, element) if element.kind == "f64" => floats.add(register)
             Instruction.CallFunction(call) if call.kind == "float" => floats.add(call.result)
             _ => continue
     mut before := -1
@@ -55,7 +57,10 @@ impl Lowering:
     ## give each variable a slot, and note what is known about the values it gets.
     pub fn declare_variables():
         callback := self.program.callbacks.get(self.function.name)
+        self.declare_arrays()
         for name, i in self.function.params:
+            if self.arrays.contains_key(name):
+                continue
             value := if let types = callback: self.to_word(types.params[i], "%a{i}") else: "%a{i}"
             self.reserve("%\"x.{name}\"", "i64", 8)
             self.statement("store i64 {value}, ptr %\"x.{name}\", align 8")

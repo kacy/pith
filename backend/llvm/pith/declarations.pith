@@ -5,6 +5,7 @@ import std.bytes as bytes
 from std.collections import any
 from externs import ExternFunction, read_extern
 from ir import number
+from ir.arrays import first_elements
 from text import byte_at, integer_operand, literal_bytes
 from traces import SourceFunction, Sources, new_sources
 
@@ -27,6 +28,14 @@ struct Described:
     line: Int
     name: String
 
+## a global array.
+pub struct GlobalArray:
+    pub size: Int
+    ## "constant" when nothing ever writes to it, or "global"
+    pub word: String
+    ## its type and what it starts with, as llvm writes them
+    pub text: String
+
 ## the declarations of a program.
 pub struct Declarations:
     pub literals: List[Literal] = []
@@ -36,6 +45,8 @@ pub struct Declarations:
     pub structs: Set[String] = {}
     ## each global and what it starts as
     pub globals: Map[String, Int] = {}
+    ## the bytes of each global that is an array
+    pub arrays: Map[String, GlobalArray] = {}
     ## a global that starts as a literal, and the literal's id
     pub literal_globals: List[(String, String)] = []
     ## the C functions that the program calls, by the name that the ir calls them
@@ -72,11 +83,22 @@ fn quoted_text(line: String) -> String:
     return bytes.to_string_utf8(literal_bytes(line)) catch ""
 
 ## what a global starts as. a literal, a list, a map or a set is only made when the
-## program runs.
+## program runs, and `read_array` reads what is in an array.
 fn initial_value(text: String) -> Int?:
     return match text:
         "list" | "map" | "set" | "set_int" => 0
-        _ => if text.starts_with("str:"): 0 else: integer_operand(text)
+        _ => if text.starts_with("str:") or text.starts_with("array:"): 0 else: integer_operand(text)
+
+## read the `global` line of an array.
+fn read_array(words: List[String]) -> GlobalArray!:
+    size := number(words[2].split(":")[1]).unwrap_or(0)
+    if let first = first_elements(words[2]):
+        kind := "i{size * 8 / first.numbers.len()}"
+        mut numbers: List[String] := []
+        for text in first.numbers:
+            numbers.push("{kind} {if first.kind == "f64": float_to_bits(parse_float(text)!).to_string() else: text}")
+        return GlobalArray(size, if words.get(3) == "lasts": "constant" else: "global", "[{numbers.len()} x {kind}] [{numbers.join(", ")}]")
+    return GlobalArray(size, "global", "[{size} x i8] zeroinitializer")
 
 ## read the lines outside functions. fails when a global starts as nothing known.
 pub fn read_declarations(lines: List[String]) -> Declarations!:
@@ -99,6 +121,8 @@ pub fn read_declarations(lines: List[String]) -> Declarations!:
                     found.globals.get_or_insert(words[1], value)
                 else:
                     fail "bad global initializer {words[2]} for {words[1]}"
+                if words[2].starts_with("array:"):
+                    found.arrays[words[1]] = read_array(words)!
                 if words[2].starts_with("str:"):
                     found.literal_globals.push((words[1], words[2].substring(4, words[2].len())))
             _ => continue

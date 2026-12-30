@@ -65,6 +65,15 @@ pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
     crate::failure::fail_static(message)
 }
 
+/// What compiled code calls for an index that is outside an array.
+#[no_mangle]
+#[cold]
+pub extern "C" fn pith_array_index_error(index: i64, count: i64) {
+    crate::failure::fail(format!(
+        "array index out of bounds: {index} for array of length {count}"
+    ))
+}
+
 pub(crate) fn pith_layout(size: usize, align: usize) -> Layout {
     match Layout::from_size_align(size, align) {
         Ok(layout) => layout,

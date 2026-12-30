@@ -5,22 +5,25 @@
 # without introducing an import cycle.
 
 from ast import Node, get_node, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion, c_result_widening_target
+from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion, c_is_interface_value_type, c_result_widening_target
+from checker_equality import is_same_type
 from checker_tables import struct_declared_module
-from types import get_type_info
+from global_values import constant_array_text
+from types import get_type_info, stored_bytes
 from ir_common import ir_copy_var_regs, ir_copy_var_types, ir_default_symbol
 from ir_symbols import ir_plain_method_name
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
 from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_return_move_candidates, ir_return_moved_names, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
 from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
-from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_join_arg_regs, ir_kinded_rebind, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
+from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_of, ir_join_arg_regs, ir_kinded_rebind, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
-from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store
-from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_store_carries_kind, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
+from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store, ir_new_array
+from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional, ir_store_carries_kind
 from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_rc_local_kind, ir_release_fresh_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand, ir_attach_result_box_dtor_for_tid, ir_builds_its_own_box
 from ir_display_emit import ir_emit_stringify_value, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
+from ir_arrays import ir_array_until_use, ir_is_array, ir_is_array_constructor
 from ir_dtors_tracers import ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_of
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_ok_result_tuple, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id, IrSelectParts
 
@@ -74,7 +77,7 @@ fn ir_emit_weak_default(sname: String, tid: Int, field_name: String, hooks: IrEm
 # expects rather than the bare integer. everything else emits unchanged.
 ## lower call arg.
 pub fn ir_emit_call_arg_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
-    if c_argument_widens_to_optional(expr_idx) or c_argument_widens_to_result(expr_idx):
+    if c_argument_widens(expr_idx):
         return ir_emit_value_for_target_with(expr_idx, "tuple", hooks)
     return hooks.emit_expr(expr_idx)
 
@@ -83,7 +86,7 @@ pub fn ir_emit_call_arg_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
 ## lower owned branch value.
 pub fn ir_emit_owned_branch_value_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
     r := ir_emit_call_arg_with(expr_idx, hooks)
-    if not c_argument_widens_to_optional(expr_idx) and not c_argument_widens_to_result(expr_idx) and ir_expr_is_borrowed(expr_idx):
+    if not c_argument_widens(expr_idx) and ir_expr_is_borrowed(expr_idx):
         ir_rc_retain_reg(r, ir_rc_kind(ir_infer_type(expr_idx)))
         # whoever takes a call's result apart owns its box alone
         tid := c_get_expr_type(expr_idx)
@@ -485,7 +488,8 @@ pub fn ir_default_is_inline(default_idx: Int) -> Bool:
     node := get_node(default_idx)
     return match node.kind:
         "int_lit" | "float_lit" | "bool_lit" | "string_lit" | "none_lit" => true
-        "list" | "map" | "set" => node.children.is_empty()
+        "list" | "map" | "set" => node.children.is_empty() or constant_array_text(default_idx) != ""
+        "call" => ir_is_array_constructor(node) and ir_default_is_inline(ir_call_arg_expr_index(node.children[1]))
         "unary" => node.value == "negate" and ir_default_is_inline(node.children[0])
         "field_access" => ir_default_variant(default_idx) >= 0
         _ => false
@@ -538,8 +542,13 @@ fn ir_emit_inline_default(sname: String, tid: Int, field_name: String, default_i
 pub fn ir_emit_owned_field_default(sname: String, tid: Int, field_name: String, default_idx: Int, hooks: IrEmitHooks) -> Int:
     field_type := ir_ctor_field_type_name(sname, tid, field_name)
     if not ir_default_is_inline(default_idx):
+        symbol := ir_default_symbol(struct_declared_module(tid), sname, field_name)
+        if ir_is_array(default_idx):
+            array_r := ir_new_array(stored_bytes(c_get_expr_type(default_idx)))
+            ir_emit_call1(ir_reg(), symbol, field_type, array_r)
+            return array_r
         r := ir_reg()
-        ir_emit_call0(r, ir_default_symbol(struct_declared_module(tid), sname, field_name), field_type)
+        ir_emit_call0(r, symbol, field_type)
         return r
     value := ir_emit_inline_default(sname, tid, field_name, default_idx, hooks)
     kind := ir_rc_kind(field_type)
@@ -588,7 +597,9 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
             else:
                 field_regs.push(ir_emit_weak_default(sname, tid, field_name, hooks))
         elif value_node >= 0:
-            fr := ir_emit_holder_value_with(value_node, field_type, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
+            mut fr := ir_emit_holder_value_with(value_node, field_type, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
+            if ir_is_array(value_node):
+                fr = ir_array_until_use(value_node, fr, arg_nodes)
             named_field_kind := ir_rc_kind(field_type)
             # tuple-typed (optional) field values arrive already owned from
             # ir_emit_value_for_target_with, so they must not be retained again.
@@ -632,7 +643,9 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
             field_regs.push(ir_emit_weak_payload_with(value_idx, hooks))
             field_idx += 1
             continue
-        fr := ir_emit_holder_value_with(value_idx, ftype, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
+        mut fr := ir_emit_holder_value_with(value_idx, ftype, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
+        if ir_is_array(value_idx):
+            fr = ir_array_until_use(value_idx, fr, arg_nodes)
         pos_field_kind := ir_rc_kind(ftype)
         # tuple-typed (optional) field values arrive already owned; don't retain.
         if pos_field_kind.len() > 0 and pos_field_kind != "tuple" and ir_expr_is_borrowed(value_idx):
@@ -729,7 +742,7 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
         # arrived; retaining it there would strand the shell.
         payload_kind := ir_rc_kind(kinds[i])
         if payload_kind.len() > 0:
-            if ir_expr_is_borrowed(arg_idx) and not c_argument_widens_to_optional(arg_idx) and not c_argument_widens_to_result(arg_idx):
+            if ir_expr_is_borrowed(arg_idx) and not c_argument_widens(arg_idx):
                 if not ir_try_claim_return_move(arg_idx, payload_kind):
                     ir_rc_retain_reg(arg_r, payload_kind)
             # it is in flight while the rest of the payload is built:
@@ -952,7 +965,7 @@ pub fn ir_emit_tuple_literal(node: Node, hooks: IrEmitHooks) -> Int:
             # through the optional machinery.
             elem_regs.push(ir_emit_optional_none_value())
             elem_pins.push("")
-        elif c_argument_widens_to_optional(child) or c_argument_widens_to_result(child):
+        elif c_argument_widens(child):
             # a plain value stored into an optional/result slot is wrapped in
             # its Some/Ok box, and tracked in flight so an early exit in a
             # later tuple element releases it cleanly.
@@ -994,7 +1007,7 @@ fn ir_emit_select_value(call: Node, hooks: IrEmitHooks) -> Int:
     arg_idx := ir_method_call_arg_expr(call, 0)
     r := ir_emit_call_arg_with(arg_idx, hooks)
     # widening has built a shell of its own around the value
-    is_shell := c_argument_widens_to_optional(arg_idx) or c_argument_widens_to_result(arg_idx)
+    is_shell := c_argument_widens(arg_idx)
     kind := if is_shell: "tuple" else: ir_rc_kind(ir_infer_type(arg_idx))
     if kind.len() > 0 and not is_shell and ir_expr_is_borrowed(arg_idx):
         ir_rc_retain_reg(r, kind)
@@ -1058,7 +1071,7 @@ fn ir_emit_select_arm_body(body_idx: Int, bind_name: String, bind_r: Int, bind_t
 fn ir_emit_select_arm_value(expr_idx: Int, hooks: IrEmitHooks) -> Int:
     if ir_select_takes_counts:
         return ir_emit_owned_branch_value_with(expr_idx, hooks)
-    return ir_emit_call_arg_with(expr_idx, hooks)
+    return hooks.emit_value(expr_idx)
 
 # the body of the arm that received: its name has the optional with the value.
 fn ir_emit_select_received(arm: Node, select_r: Int, hooks: IrEmitHooks) -> Int:
@@ -1159,6 +1172,10 @@ pub fn ir_emit_interface_value(idx: Int, hooks: IrEmitHooks) -> Int:
     ir_interface_coercion_bypass.remove(idx)
     if inner_kind.len() > 0 and borrowed:
         ir_rc_retain_reg(inner_r, inner_kind)
+    return ir_emit_interface_over(inner_r, inner_kind, concrete, iface_name)
+
+# an interface value over an owned value of the type `concrete`
+fn ir_emit_interface_over(inner_r: Int, inner_kind: String, concrete: String, iface_name: String) -> Int:
     methods := ir_interface_methods(iface_name)
     count_r := ir_reg()
     ir_emit("iconst {count_r} {methods.len() + 2}")
@@ -1181,3 +1198,21 @@ pub fn ir_emit_interface_value(idx: Int, hooks: IrEmitHooks) -> Int:
         ir_emit("funcref {dtor_r} {ir_tuple_dtor_name(sig)}")
         ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {r} {dtor_r}")
     return r
+
+## convert an owned value of the type `source` to the type `to`, which the checker found it goes
+## to: an interface value, a `T?` or a `T!` over it, or itself.
+pub fn ir_emit_converted(value_r: Int, source: Int, to: Int) -> Int:
+    if is_same_type(source, to):
+        return value_r
+    target := get_type_info(to)
+    if c_is_interface_value_type(to):
+        return ir_emit_interface_over(value_r, ir_rc_kind(ir_type_from_tid(source)), get_type_info(source).name, target.name)
+    if target.kind != "optional" and target.kind != "result":
+        return value_r
+    inner_r := ir_emit_converted(value_r, source, target.inner)
+    ir_attach_result_box_dtor_for_tid(inner_r, target.inner)
+    if target.kind == "result":
+        return ir_emit_ok_result_tuple(inner_r)
+    if ir_type_from_tid(target.inner) == "tuple":
+        ir_optional_tuple_dtor_needed = true
+    return ir_emit_optional_of(inner_r, target.inner)

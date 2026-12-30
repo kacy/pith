@@ -1,0 +1,76 @@
+# a struct stays alive while an array in it is used
+
+struct Log:
+    name: String
+
+impl Drop for Log:
+    fn drop():
+        print("drop {self.name}")
+
+struct Row:
+    log: Log
+    cells: Array[Int, 4]
+    grid: Array[Array[Int, 2], 2] = [[1, 2], [3, 4]]
+
+mut CURRENT: Row := row("first", 1)
+mut ROWS: List[Row] := []
+
+fn row(name: String, n: Int) -> Row:
+    return Row(Log(name), [n, n + 1, n + 2, n + 3])
+
+fn swap(n: Int) -> Int:
+    CURRENT = row("swap {n}", n)
+    return 1
+
+fn sum(numbers: Array[Int, 4]) -> Int:
+    before := numbers[0]
+    swap(100)
+    return before + numbers[0] + numbers[1] + numbers[2] + numbers[3]
+
+fn sum_two(numbers: Array[Int, 4], extra: Int) -> Int:
+    return numbers[0] + numbers[3] + extra
+
+fn cells() -> Array[Int, 4]:
+    return CURRENT.cells
+
+fn failing(n: Int) -> Int!:
+    CURRENT = row("failing", 7)
+    if n > 0:
+        fail "no"
+    return 2
+
+fn store(n: Int) -> Int!:
+    CURRENT.cells[failing(n)!] = 5
+    CURRENT.cells = [failing(n - 1)!, failing(n)!, 0, 0]
+    return CURRENT.cells[0]
+
+fn main():
+    print("{sum(CURRENT.cells)}")
+    print("{sum_two(CURRENT.cells, swap(1))}")
+    print("{CURRENT.cells[swap(2)]}")
+    CURRENT.cells[swap(3)] = swap(4)
+    print("{CURRENT.cells}")
+    CURRENT.cells[swap(5)] += swap(6) * 10
+    print("{CURRENT.cells}")
+    CURRENT.cells = [swap(7), swap(8), CURRENT.cells[0], 0]
+    print("{CURRENT.cells}")
+    CURRENT.grid[swap(9)] = [swap(10), CURRENT.grid[0][1]]
+    print("{CURRENT.grid}")
+    print("{CURRENT.cells == cells()} {CURRENT.cells == [swap(11), 12, 13, 14]} {cells() == CURRENT.cells}")
+    print("{row("made", 5).cells[2]} {row("list", 6).cells} {row("len", 7).cells.len()}")
+    for n in CURRENT.cells:
+        swap(n)
+    for n in row("loop", 1).cells:
+        print("in the loop {n}")
+        if n == 2:
+            break
+    kept := row("kept", 3).cells
+    print("{kept}")
+    ROWS.push(row("in a list", 1))
+    ROWS.push(row("in a list too", 2))
+    ROWS[0].cells[1] = ROWS[1].cells[ROWS.len()]
+    ROWS[1].cells = ROWS[0].cells
+    ROWS[0].cells[ROWS.pop().unwrap_or(row("none", 0)).cells[0]] = 8
+    print("{ROWS[0].cells} {ROWS.len()}")
+    print("{store(1)} {store(0)}")
+    print("end")

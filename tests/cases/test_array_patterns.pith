@@ -1,0 +1,83 @@
+# a pattern that names a field with an array gives the name a copy of the array.
+
+struct Row:
+    id: Int
+    cells: Array[Int, 3]
+    note: String
+
+struct Wide:
+    cells: Array[Float, 4]
+    row: Row
+
+struct Pair[T]:
+    first: T
+    cells: Array[Array[UInt8, 2], 2]
+
+enum Item:
+    One(Row)
+    Both(Row, Wide)
+    Nothing
+
+fn row(id: Int) -> Row:
+    return Row(id, [id, id + 1, id + 2], "row {id}")
+
+fn wide(id: Int) -> Wide:
+    return Wide(Array[Float, 4](id.to_float()), row(id + 10))
+
+fn cells_of(r: Row?) -> Array[Int, 3]:
+    match r:
+        Row(id: 0, cells: _) => return [0, 0, 0]
+        Row(cells: cells) => return cells
+        none => return [-1, -1, -1]
+
+# the arms use one name for arrays of different types
+fn describe(item: Item) -> String:
+    return match item:
+        Item.One(Row(id: 1, cells: c)) => "one {c}"
+        Item.One(Row(cells: c, note: note)) => "{note} {c[0] + c[2]}"
+        Item.Both(Row(id: 5), Wide(cells: c)) => "five {c}"
+        Item.Both(_, Wide(row: Row(cells: c), cells: d)) => "{c} {d}"
+        Item.Nothing => "nothing"
+
+fn total(cells: Array[Int, 3]) -> Int:
+    mut sum := 0
+    for cell in cells:
+        sum += cell
+    return sum
+
+fn main():
+    print("{cells_of(row(0))} {cells_of(row(4))} {cells_of(none)}")
+    for item in [Item.One(row(1)), Item.One(row(2)), Item.Both(row(5), wide(6)), Item.Both(row(7), wide(8)), Item.Nothing]:
+        print(describe(item))
+
+    # the name keeps its elements, whatever the arm does to the struct
+    mut r := row(20)
+    match r:
+        Row(cells: cells, note: note) =>
+            r.cells[0] = 99
+            print("{cells} {r.cells}")
+            r = row(30)
+            print("{cells} {r.cells} {note} {total(cells)}")
+
+    if let Row(cells: cells) = row(40):
+        print("{cells}")
+    maybe: Row? := row(50)
+    if let Row(id: id, cells: cells) = maybe:
+        print("{id} {cells}")
+    mut left := [row(60), row(70)]
+    while let Row(cells: cells) = left.pop():
+        print("{total(cells)}")
+
+    match Pair("text" + "", [[1, 2], [3, 4]]):
+        Pair(first, cells) => print("{first} {cells[1]}")
+    match (row(80), 1):
+        (Row(cells: cells), n) => print("{cells[n]}")
+    match row(90):
+        Row(id: 1, cells: c) | Row(id: 90, cells: c) => print("{c}")
+        _ => print("neither")
+
+    # a closure in the arm can't take the array, but it can take what is made from it
+    match row(100):
+        Row(cells: cells) =>
+            list := cells.to_list()
+            print("{[0, 1].map(fn(i: Int) => list[i])}")

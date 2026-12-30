@@ -1,0 +1,42 @@
+# an owned value beside an inner `if` or `match` that has no value of its own.
+#
+# the branches of an expression that are calls hand over their value, and so
+# the whole is released once. a branch that is only `none`, or that leaves the
+# function, has nothing to hand over, and an inner `if` or `match` of such
+# branches has nothing either: it must not turn the value of the call into a
+# borrowed one, which nobody releases.
+import leakprobe as probe
+
+struct Item:
+    pub name: String
+
+fn made(i: Int) -> Item?:
+    return if i % 5 == 0: none else: Item(probe.fresh_string(i))
+
+fn inner_match(i: Int) -> Item?:
+    return match i % 3:
+        0 => made(i)
+        _ => match i % 2:
+            0 => return none
+            _ => none
+
+fn inner_if(i: Int) -> Item?:
+    return if i % 3 == 0: made(i) else: (if i % 2 == 0: return made(i) else: none)
+
+fn inner_local(i: Int) -> Int:
+    x := match i % 3:
+        0 => made(i)
+        _ => if i % 2 == 0: none else: none
+    return if let y = x: y.name.len() else: 0
+
+fn main():
+    mut acc := 0
+    for i in 0..probe.rounds():
+        for x in [inner_match(i), inner_if(i)]:
+            if let y = x:
+                acc += y.name.len()
+        acc += inner_local(i)
+    if acc < 0:
+        print("unreachable")
+    kb := probe.peak_kb()
+    print(kb.to_string())

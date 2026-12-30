@@ -11,7 +11,7 @@ from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains
 from pith_builtins import makes_text
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_import_impl_method_name, ir_method_symbol, ir_root_items
 from ir_metadata import ir_is_known_returning_func
-from ir_state import ir_assigned_field_names, ir_assigned_names, ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_is_node_reachable, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_nodes_scanned, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types
+from ir_state import ir_assigned_field_names, ir_assigned_names, ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_is_node_reachable, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_nodes_scanned, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types, ir_changed_elements
 from ir_types import ir_checked_index_type, ir_drop_runs_code, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ir_capture_blocked_names, ir_function_symbol, ir_has_generic_params, ir_ident_callee, ir_is_fn_decl_kind, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
@@ -1505,6 +1505,10 @@ pub fn ir_value_mentions_name(value: String, name: String) -> Bool:
 pub fn ir_is_ever_assigned(name: String) -> Bool:
     return ir_assigned_names.contains(name) or ir_assigned_field_names.contains(name)
 
+## true for a global array that only its initializer writes.
+pub fn ir_global_array_lasts(name: String) -> Bool:
+    return not ir_is_ever_assigned(name) and not ir_changed_elements.contains(name)
+
 # whether a bare name reads a `mut` global, this module's or an imported one,
 # rather than a local, a parameter or a loop variable of the same spelling.
 # the name resolves the way its load does (ir_resolve_storage_name). a global
@@ -2171,6 +2175,10 @@ fn ir_mark_index_offset(n: Node):
         if lhs.kind == "ident" and lit.kind == "int_lit" and lit.value.len() < 10:
             ir_index_offset_targets.insert(n.children[1], n.children[0])
 
+# what `a[i][j]` indexes: the node of `a`
+fn ir_indexed_node(node: Node) -> Node:
+    return if node.kind == "index": ir_indexed_node(get_node(node.children[0])) else: node
+
 ## collect the facts that depend on the whole program: the index offsets that
 ## need no overflow check, and the names and fields that are ever assigned.
 ## every module is parsed before the first one is emitted, so the first call
@@ -2187,6 +2195,8 @@ pub fn ir_scan_new_nodes():
                 ir_assigned_field_names.add(target.value)
             elif target.kind == "ident":
                 ir_assigned_names.add(target.value)
+            elif target.kind == "index":
+                ir_changed_elements.add(ir_indexed_node(target).value)
         ir_nodes_scanned += 1
 
 ## index offset unchecked.
@@ -2195,6 +2205,7 @@ pub fn ir_index_offset_unchecked(idx: Int) -> Bool:
         return false
     target_tid := c_get_expr_type(ir_index_offset_targets[idx])
     target_name := get_type_name(target_tid)
-    if get_type_info(target_tid).kind != "list" and target_name != "Bytes":
+    target_kind := get_type_info(target_tid).kind
+    if target_kind != "list" and target_kind != "array" and target_name != "Bytes":
         return false
     return get_type_name(c_get_expr_type(node_child(idx, 0))) == "Int"

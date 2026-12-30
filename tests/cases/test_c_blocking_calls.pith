@@ -2,6 +2,7 @@
 
 import std.bytes as bytes
 import std.c as c
+import std.time as time
 
 extern "c":
     struct LongDiv:
@@ -86,8 +87,33 @@ fn fill(file: Int32, count: Int) -> Int:
         written += unsafe write(file, bytes.from_string_utf8("+"), 1)
     return written
 
+# quick calls first, so that every worker makes the last one itself, and it waits
+fn read_after_quick_calls(file: Int32) -> Int!:
+    for _ in 0..100:
+        unsafe getpid()
+    return read_byte(file)!
+
+# all the workers can be inside a call when the task that ends the calls starts
+fn late_writer() -> Int!:
+    ends := c.buffer(8)!
+    unsafe pipe(ends.pointer())
+    from_end := unsafe ends.pointer().load[Int32]()
+    to_end := unsafe ends.pointer().load[Int32](4)
+    mut readers: List[Task[Int!]] := []
+    for _ in 0..100:
+        readers.push(spawn read_after_quick_calls(from_end))
+    time.delay(100)
+    mut sum := await spawn fill(to_end, 100)
+    for reader in readers:
+        sum += (await reader)!
+    unsafe:
+        close(from_end)
+        close(to_end)
+    return sum
+
 fn main():
     print(both() catch "failed")
     print((await spawn both()) catch "failed")
     print("{many_readers() catch -1}")
+    print("{late_writer() catch -1}")
     print("{blocking(1)}")

@@ -26,22 +26,24 @@ impl Lowering:
     ## one of the runtime.
     pub fn call(call: Call):
         name := call.callee
-        values := self.values(call.arguments)
         if let function = self.program.functions.get(name):
-            self.call_function(call.result, function, values)
-        elif let function = self.program.externs.get(name):
+            self.call_function(function, call)
+            return
+        values := self.values(call.arguments)
+        if let function = self.program.externs.get(name):
             self.call_extern(call.result, function, values)
         else:
             self.call_runtime(call, values)
 
-    fn call_function(result: String, function: IrFunction, values: List[String]):
+    fn call_function(function: IrFunction, call: Call):
         name := function.name
-        if function.params.len() != values.len():
-            self.fail_with("{name} takes {function.params.len()} arguments, not {values.len()}")
+        if function.params.len() != call.arguments.len():
+            self.fail_with("{name} takes {function.params.len()} arguments, not {call.arguments.len()}")
         elif return_type(function.retkind) != "i64":
             self.fail_with("call to {name} in {self.function.name} must be an rcall: it returns a pair")
         else:
-            self.set(result, self.instruction("call i64 {self.program.symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"))
+            text := self.arguments_text(call.arguments)
+            self.set(call.result, self.instruction("call i64 {self.program.symbol_of(name)}({text}){self.program.keeps(name)}"))
 
     # a struct that comes back in parts goes to the address that the first value has
     fn call_extern(result: String, function: ExternFunction, given: List[String]):
@@ -92,32 +94,36 @@ impl Lowering:
     ## a call whose result is a flag and a value.
     pub fn call_for_pair(flag: String, call: Call):
         name := call.callee
+        if let function = self.program.functions.get(name):
+            returns := return_type(function.retkind)
+            text := self.arguments_text(call.arguments)
+            self.set_pair(flag, call.result, returns, self.instruction("call {returns} {self.program.symbol_of(name)}({text}){self.program.keeps(name)}"))
+            return
         values := self.values(call.arguments)
         if let elements = self.covered_elements():
             element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
             self.set(flag, "1")
             self.set(call.result, self.instruction("load i64, ptr {element}, align 8, !tbaa !2"))
             return
-        mut returns := "\{i64, i64}"
-        if let function = self.program.functions.get(name):
-            returns = return_type(function.retkind)
-        pair := self.instruction("call {returns} {self.pair_callee(name, values)}")
+        returns := "\{i64, i64}"
+        self.set_pair(flag, call.result, returns, self.instruction("call {returns} {self.pair_callee(name, values)}"))
+
+    ## set two registers to the parts of a pair.
+    fn set_pair(flag: String, result: String, returns: String, pair: String):
         self.set(flag, self.instruction("extractvalue {returns} {pair}, 0"))
         value := self.instruction("extractvalue {returns} {pair}, 1")
         if returns.contains("double"):
-            self.set_double(call.result, value)
+            self.set_double(result, value)
         else:
-            self.set(call.result, value)
+            self.set(result, value)
 
-    ## the function that a call for a pair reaches, with its arguments.
+    ## the runtime function that a call for a pair reaches, with its arguments.
     fn pair_callee(name: String, values: List[String]) -> String:
         if values.len() == 2 and not self.runtime.is_on("quarantine"):
             if name == "pith_list_get_opt_pair":
                 return "@pith.list_get_opt({words_text(values)})"
             if name == "pith_byte_buffer_write_int":
                 return "@pith.buffer_write_int({words_text(values)})"
-        if self.program.functions.contains_key(name):
-            return "{self.program.symbol_of(name)}({words_text(values)}){self.program.keeps(name)}"
         if let function = self.runtime.functions.get(name):
             return self.runtime_callee(name, function, values)
         self.fail_with("rcall to unknown function {name}")

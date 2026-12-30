@@ -15,6 +15,9 @@ mut ir_next_reg := 0
 mut ir_next_label := 0
 mut ir_last_emitted_line := -1
 mut ir_strings: List[String] := []
+mut ir_constant_arrays: Map[String, Int] := {}
+# their declarations, in the order of their numbers
+mut ir_array_lines: List[String] := []
 mut ir_string_indices: Map[String, Int] := {}
 mut ir_string_module_count := 0
 mut ir_combined_strings_active := false
@@ -62,6 +65,8 @@ pub fn ir_builder_reset():
     ir_last_emitted_line = -1
     ir_strings = []
     ir_string_indices = {}
+    ir_constant_arrays = {}
+    ir_array_lines = []
     ir_new_files = []
     if not ir_combined_strings_active:
         ir_file_ids = {}
@@ -173,6 +178,10 @@ pub fn ir_emit_loc(line: Int):
         ir_last_emitted_line = line
         ir_emit("loc " + line.to_string())
 
+## the line of the source that the emitted code is for.
+pub fn ir_current_line() -> Int:
+    return ir_last_emitted_line
+
 ## reset sparse line deduplication at a function boundary.
 pub fn ir_reset_loc():
     ir_last_emitted_line = -1
@@ -189,12 +198,23 @@ pub fn ir_str(s: String) -> String:
     ir_string_indices.insert(cleaned, idx)
     return ir_string_symbol_name(idx)
 
-## write the tables of the files and the strings that the module is the first to name. they
-## come after the bodies, which add to them as they refer to something.
+## the name of an array of constants. `text` is its kind with its elements, as the declaration
+## of a global has them.
+pub fn ir_table(text: String) -> String:
+    at := ir_constant_arrays.get_or_insert(text, ir_constant_arrays.len())
+    name := "m{ir_string_module_count}$a{at}"
+    if at == ir_array_lines.len():
+        ir_array_lines.push("global {name} {text} lasts")
+    return name
+
+## write the tables of the files, the constant arrays and the strings that the module is the
+## first to name. they come after the bodies, which add to them as they refer to something.
 pub fn ir_emit_tables():
     for path in ir_new_files:
         ir_emit("file {ir_file_ids[path]} \"{ir_escape_meta_string(path)}\"")
     ir_new_files = []
+    for line in ir_array_lines:
+        ir_emit(line)
     for value, i in ir_strings:
         sym := ir_string_symbol_name(i)
         if ir_combined_strings_active:

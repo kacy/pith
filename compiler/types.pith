@@ -41,7 +41,7 @@ pub TID_FIRST_USER := 18
 # ---------------------------------------------------------------
 #
 # kind values: "primitive", "struct", "enum", "function", "optional",
-#   "result", "tuple", "task", "channel", "list", "map", "set"
+#   "result", "tuple", "task", "channel", "list", "array", "map", "set"
 #
 # unused fields default to empty/0/-1 depending on kind.
 
@@ -52,6 +52,7 @@ pub TID_FIRST_USER := 18
 #   struct     fields, field_types, field_pub, field_mut
 #   function   param_types, return_type
 #   optional / list / set / task / channel   inner
+#   array      inner, length
 #   map        key_type, value_type
 #   tuple      elements
 #   enum       variants, variant_types
@@ -82,6 +83,8 @@ pub struct TypeInfo:
     # enum variants
     pub variants: List[String] = []
     pub variant_types: List[List[Int]] = []
+    # how many elements an array has
+    pub length: Int = 0
 
 # ---------------------------------------------------------------
 # constructors - one per kind for clarity
@@ -149,6 +152,25 @@ pub fn ti_tuple(elements: List[Int]) -> TypeInfo:
 # equal by id alone.
 pub fn ti_list(element: Int) -> TypeInfo:
     return TypeInfo(kind: "list", inner: element)
+
+## the most bytes of an array, which is kept in the frame of a function.
+pub MAX_ARRAY_BYTES := 65536
+
+## the most bytes of all arrays that a function has in its frame. a task's stack has a
+## mebibyte.
+pub MAX_FRAME_BYTES := 262144
+
+mut made_array_type := false
+
+## whether an array type was made. a program without one skips the rules of arrays.
+pub fn program_has_arrays() -> Bool:
+    return made_array_type
+
+# `Array[element, length]`. prefer intern_array_type, which hands back one shared id for
+# each element type and length.
+pub fn ti_array(element: Int, length: Int) -> TypeInfo:
+    made_array_type = true
+    return TypeInfo(kind: "array", inner: element, length: length)
 
 # `Map[key_type, val_type]`, the only kind that fills both `key_type`
 # and `value_type`. prefer intern_map_type, which hands back one shared
@@ -315,6 +337,8 @@ pub fn get_type_name(tid: Int) -> String:
         return "Channel"
     if info.kind == "list":
         return "List"
+    if info.kind == "array":
+        return "Array"
     if info.kind == "map":
         return "Map"
     if info.kind == "set":
@@ -333,6 +357,8 @@ pub fn type_text(tid: Int) -> String:
     info := get_type_info(tid)
     if info.kind == "list":
         return "List[" + type_text(info.inner) + "]"
+    if info.kind == "array":
+        return "Array[{type_text(info.inner)}, {info.length}]"
     if info.kind == "set":
         return "Set[" + type_text(info.inner) + "]"
     if info.kind == "task":
@@ -342,6 +368,9 @@ pub fn type_text(tid: Int) -> String:
     if info.kind == "map":
         return "Map[" + type_text(info.key_type) + ", " + type_text(info.value_type) + "]"
     if info.kind == "optional":
+        # an element of `[none]`, of which no more is known
+        if is_error_type(info.inner):
+            return "none"
         return wrapped_type_text(info.inner) + "?"
     if info.kind == "result":
         failure := if info.value_type < 0 or info.value_type == TID_STRING: "" else: type_text(info.value_type)
@@ -383,6 +412,37 @@ pub fn is_numeric_type(tid: Int) -> Bool:
 # good enough, such as a string, bytes, or list index.
 pub fn is_integer_type(tid: Int) -> Bool:
     return tid == TID_INT or tid == TID_UINT or (tid >= TID_INT8 and tid <= TID_UINT64)
+
+## true for `Array[T, N]`.
+pub fn is_array_type(tid: Int) -> Bool:
+    return tid >= 0 and get_type_info(tid).kind == "array"
+
+## the bytes that a value of `tid` takes in an array: its width for a number, one for a
+## Bool, and all the elements for an array.
+pub fn stored_bytes(tid: Int) -> Int:
+    info := get_type_info(tid)
+    if info.kind == "array":
+        return info.length * stored_bytes(info.inner)
+    if tid == TID_BOOL or tid == TID_INT8 or tid == TID_UINT8:
+        return 1
+    if tid == TID_INT16 or tid == TID_UINT16:
+        return 2
+    return if tid == TID_INT32 or tid == TID_UINT32: 4 else: 8
+
+## the type of the numbers in an array, also when its elements are arrays.
+pub fn array_number_type(tid: Int) -> Int:
+    return if is_array_type(tid): array_number_type(get_type_info(tid).inner) else: tid
+
+## the word of a struct where the array of its field number `at` starts. each field has a
+## word of its own first, which stays 0 for an array, and the arrays follow. the words of the
+## whole struct for the number after the last field.
+pub fn array_field_word(struct_tid: Int, at: Int) -> Int:
+    field_types := get_type_info(struct_tid).field_types
+    mut word := field_types.len()
+    for tid in field_types.slice(0, at):
+        if is_array_type(tid):
+            word += (stored_bytes(tid) + 7) / 8
+    return word
 
 # true only for the sentinel the checker returns from an expression it
 # could not type. that sentinel is TID_ERR == 15, an ordinary positive

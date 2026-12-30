@@ -4,17 +4,19 @@
 # display formatting, and owned `to_string` rendering for Result and Optional
 # values.
 
-from types import TID_BYTES, TID_STRING, get_type_info, get_type_name, type_text
+from types import TID_STRING, get_type_info, get_type_name, is_array_type, type_text, TID_BYTES
 from type_names import written_names
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str
 from ir_collections_ops import ir_for_iter_conversion_call
 from ir_state import ir_boxed_enums, ir_internal_error, ir_reset_func_frame, ir_struct_names, ir_var_types
-from ir_storage_emit import ir_emit_func_header
+from ir_storage_emit import ir_emit_func_header, ir_struct_array
 from ir_count_marks import ir_emit_count_marks
 from ir_types import ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
 from ir_primitives import ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_text, ir_emit_call4
 from ir_type_infer import ir_is_unsigned_word, ir_lookup_impl_method_name, ir_struct_field_is_guarded, ir_struct_field_is_weak
 from checker import c_text_method, type_supports_stringify
+from checker_arrays import array_as_list_type
+from ir_arrays import ir_emit_array_list
 
 ALIGN_LEFT_BYTE := 60 # '<'
 ALIGN_CENTER_BYTE := 94 # '^'
@@ -294,6 +296,10 @@ fn ir_emit_struct_text(obj_r: Int, tid: Int) -> Int:
         field_tid := ir_shown_field_tid(tid, at)
         if field_tid < 0:
             acc_r = ir_emit_joined(acc_r, ir_text("..."), TID_STRING)
+        elif is_array_type(field_tid):
+            list_r := ir_emit_array_list(ir_struct_array(obj_r, tid, at), field_tid)
+            acc_r = ir_emit_joined(acc_r, list_r, array_as_list_type(field_tid))
+            ir_rc_release_reg(list_r, "list")
         else:
             acc_r = ir_emit_joined(acc_r, ir_emit_slot(obj_r, at, field_tid, name), field_tid)
     ir_text_holder = -1

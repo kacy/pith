@@ -30,6 +30,8 @@ pub struct IrEmitHooks:
     # a block, and the pattern that has just bound names for it or -1
     pub emit_block: fn(Int, Int) -> Int
     pub emit_ret: fn(Int)
+    # the way out of a function that can fail, for an error with this message
+    pub emit_miss: fn(String)
 
 ## a deferred line can't leave the function: a failure in it ends the line, at `end_label`.
 ## the other two are how many values were in flight and how many loops were open before it.
@@ -86,6 +88,8 @@ pub mut ir_nodes_scanned := 0
 pub mut ir_assigned_field_names: Set[String] := {}
 ## the bare names that some assignment in the program sets.
 pub mut ir_assigned_names: Set[String] := {}
+## the names of the variables that some assignment in the program sets an element of.
+pub mut ir_changed_elements: Set[String] := {}
 # receivers of the field reads whose value lasts the whole call, by node: `h` in
 # `counts := h.counts` (ir_field_lasts_the_call).
 pub mut ir_lasting_field_receivers: Set[Int] := {}
@@ -452,6 +456,8 @@ pub mut ir_return_moved_names: Set[String] := {}
 ## lazy shared cold error-return epilogue labels for the current function.
 pub mut ir_shared_err_label := ""
 pub mut ir_shared_oob_label := ""
+## the arrays that have their storage in the frame, with their sizes.
+pub mut ir_frame_arrays: Map[String, Int] := {}
 ## subset of ir_untracked_rc_binds tracked dynamically via a tag side slot.
 pub mut ir_kinded_rc_binds: List[String] := []
 ## locals that own a spawned task handle detached on rebind/exit.
@@ -541,6 +547,13 @@ pub mut ir_caught_error_reg := 0
 ## true when the active `select` expression lands owned arm values.
 pub mut ir_select_takes_counts := false
 
+## the storage that a branch, or the call below, writes its array to.
+pub mut ir_array_target := -1
+## the call that writes its array to ir_array_target, or -1.
+pub mut ir_array_call_idx := -1
+## the `mut` parameters whose array the prologue copies.
+pub mut ir_copied_params: List[String] := []
+
 ## register-pair rcall handshake state.
 pub mut ir_rcall_defer_idx := -1
 ## current call node index in rcall evaluation.
@@ -604,6 +617,7 @@ pub struct IrFuncFrame:
     pub locals_may_drop: Map[String, Bool]
     pub shared_err_label: String
     pub shared_oob_label: String
+    pub frame_arrays: Map[String, Int]
     pub kinded_rc_binds: List[String]
     pub task_owner_locals: List[String]
     pub rc_prologue_captures: List[String]
@@ -682,6 +696,7 @@ fn ir_reset_func_body_globals():
     ir_return_moved_names = {}
     ir_shared_err_label = ""
     ir_shared_oob_label = ""
+    ir_frame_arrays = {}
     ir_kinded_rc_binds = []
     ir_task_owner_locals = []
     ir_rc_prologue_captures = []
@@ -761,6 +776,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_locals_may_drop,
         ir_shared_err_label,
         ir_shared_oob_label,
+        ir_frame_arrays,
         ir_kinded_rc_binds,
         ir_task_owner_locals,
         ir_rc_prologue_captures,
@@ -850,6 +866,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_locals_may_drop = saved.locals_may_drop
     ir_shared_err_label = saved.shared_err_label
     ir_shared_oob_label = saved.shared_oob_label
+    ir_frame_arrays = saved.frame_arrays
     ir_kinded_rc_binds = saved.kinded_rc_binds
     ir_task_owner_locals = saved.task_owner_locals
     ir_rc_prologue_captures = saved.rc_prologue_captures

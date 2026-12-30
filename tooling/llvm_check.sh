@@ -79,14 +79,46 @@ bash tooling/c_library_check.sh cranelift llvm || bad=1
 
 echo "--- programs in four llvm modules, beside the pith library ---"
 # a function that several modules use has a symbol that the linker sees, and none of these may
-# be a symbol of the library as well
-for name in library_modules_imported own_modules_named_like_builtins table_without_map test_library_state; do
+# be a symbol of the library as well. the first program makes the library again, without the
+# setting for its own modules
+rm -f target/release/pith_library.llvm.o
+for name in test_sets library_modules_imported own_modules_named_like_builtins table_without_map test_library_state; do
   out=$(PITH_LLVM_SHARDS=4 timeout 60 ./target/release/pith run "tests/cases/$name.pith" 2>&1) || true
   [ "$out" = "$(cat "tests/expected/$name.txt")" ] && continue
   echo "FAIL $name in four llvm modules"
   echo "$out" | head -n 10
   bad=1
 done
+
+# whether the library made for a mac has what a program for a mac calls. apple's `ld -r` would
+# hide that, and the one here can't read these objects, so neither may go through it.
+mac_library() {
+  local dir="$work/mac" cpu finish part
+  cpu=$(uname -m | sed 's/aarch64/arm64/')
+  finish=$(./target/release/pith build-info | sed -n 's/^finish //p')
+  mkdir -p "$dir/program" "$dir/library"
+  ./compiler/ir_driver --combined "$finish" --with-library --output "$dir/program/program.ir" tests/cases/test_sets.pith &&
+    ./compiler/ir_driver --combined "$finish" --library --output "$dir/library/program.ir" std/runtime/library.pith || return 1
+  for part in program library; do
+    ./target/release/pith runtime-facts "$dir/$part" || return 1
+    # only linux has the inline allocation
+    sed -i 's/^option inline_alloc 1$/option inline_alloc 0/' "$dir/$part/runtime.txt"
+    PITH_LLVM_FLAGS="--target=$cpu-apple-macos12" ./backend/llvm/pith/llvm_driver build "$dir/$part" --quiet || return 1
+    # without this, a program gets the whole library
+    llvm-objdump --macho --private-header "$dir/$part/all.o" | grep -q SUBSECTIONS_VIA_SYMBOLS ||
+      { echo "the functions of the $part can't be left out one by one"; return 1; }
+  done
+  llvm-nm --undefined-only --just-symbol-name "$dir/program/all.o" | grep '^_l\.' | sort >"$dir/called"
+  llvm-nm --defined-only --extern-only --just-symbol-name "$dir/library/all.o" | sort >"$dir/visible"
+  [ -s "$dir/called" ] || { echo "the program calls nothing of the library"; return 1; }
+  comm -23 "$dir/called" "$dir/visible" | sed 's/^/not visible in the library: /' | tee "$dir/missing"
+  [ ! -s "$dir/missing" ]
+}
+
+if [ "$(uname -s)" = Linux ]; then
+  echo "--- the library for a mac ---"
+  mac_library || { echo "FAIL the library for a mac"; bad=1; }
+fi
 
 echo "--- random loops, both backends ---"
 ./target/release/pith build tools/fuzz-loops/fuzz_loops.pith >/dev/null

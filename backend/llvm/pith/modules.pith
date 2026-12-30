@@ -8,7 +8,7 @@ import std.bytes as bytes
 from std.collections import any
 from declarations import Literal
 from lower import lower_function
-from lowering import return_type
+from lowering import parameter_types, return_type
 from program import COPIED_LINES, IrFunction, Program
 from text import sorted_names
 from traces import descriptor
@@ -33,6 +33,10 @@ COPY_DEPTH := 2
 ## a literal of up to this many bytes is copied into the modules that use it, so that
 ## llvm knows what is in it. `buffer_write_json_text` in `prelude.ll` needs that.
 COPIED_BYTES := 16
+
+## a constant array of up to this many bytes is copied too, so that an element with a known
+## index becomes a number.
+COPIED_ARRAY_BYTES := 2048
 
 ## no tail calls: runaway recursion has to run out of stack, not loop, and a stack
 ## trace names every caller.
@@ -161,8 +165,8 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
 
 ## the line that declares a function of another module.
 fn declaration_of(program: Program, function: IrFunction) -> String:
-    parameters := function.params.map(fn(name: String) => "i64")
-    return "declare hidden {return_type(function.retkind)} {program.symbol_of(function.name)}({parameters.join(", ")}) nounwind nomerge\n"
+    types := parameter_types(function).join(", ")
+    return "declare hidden {return_type(function.retkind)} {program.symbol_of(function.name)}({types}) nounwind nomerge\n"
 
 impl ModuleWriter:
     ## how many functions the program has.
@@ -236,7 +240,10 @@ impl ModuleWriter:
         for literal in self.program.literals:
             self.write_literal(out, literal, linkage)
         for name in self.program.globals.keys().sort():
-            out.write_string_utf8("@\"g.{name}\" = {linkage} global i64 {self.program.globals[name]}, align 8\n")
+            if let array = self.program.arrays.get(name):
+                out.write_string_utf8("@\"g.{name}\" = {linkage} {array.word} {array.text}, align 16\n")
+            else:
+                out.write_string_utf8("@\"g.{name}\" = {linkage} global i64 {self.program.globals[name]}, align 8\n")
 
     ## declare the literals and globals that some functions use.
     fn declare_data(out: ByteBuffer, functions: List[Int]):
@@ -255,7 +262,12 @@ impl ModuleWriter:
                 continue
             out.write_string_utf8("{literal.symbol} = external hidden constant \{ i32, i32, i64, [{literal.length + 1} x i8] }, align {align}\n")
         for name in sorted_names(globals):
-            out.write_string_utf8("@\"g.{name}\" = external hidden global i64, align 8\n")
+            mut kind := "external hidden global i64, align 8"
+            if let array = self.program.arrays.get(name):
+                kind = "external hidden {array.word} [{array.size} x i8], align 16"
+                if array.word == "constant" and array.size <= COPIED_ARRAY_BYTES:
+                    kind = "available_externally hidden constant {array.text}, align 16"
+            out.write_string_utf8("@\"g.{name}\" = {kind}\n")
 
     ## declare the functions of other modules that these call.
     fn declare_functions(out: ByteBuffer, functions: List[Int], at: Int):

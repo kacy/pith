@@ -2,9 +2,10 @@
 
 import std.algo as algo
 from std.collections import any
-from declarations import Literal, read_declarations
+from declarations import GlobalArray, Literal, read_declarations
 from externs import ExternFunction
 from ir import Call, Instruction
+from ir.arrays import Storage, array_parameters
 from ir.functions import FunctionText, read_program_text
 from ir.reach import CC_REGISTER_TRACERS, INIT_GLOBALS
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, is_inline_call, is_releasing_store
@@ -19,6 +20,8 @@ pub struct IrFunction:
     pub name: String
     pub retkind: String
     pub params: List[String]
+    ## the storage that a parameter has the address of, by its number
+    pub arrays: Map[Int, Storage]
     pub code: List[Instruction]
 
 ## a function that only passes its arguments to a runtime call, so that a call to
@@ -42,6 +45,8 @@ pub struct Program:
     ## the names of both: functions of the library
     in_library: Set[String]
     pub globals: Map[String, Int]
+    ## the bytes of each global that is an array
+    pub arrays: Map[String, GlobalArray]
     ## the C functions that it calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction]
     ## its own functions that C calls, by name
@@ -55,8 +60,9 @@ pub struct Program:
     ## functions that `main` calls first
     pub startup: List[String]
     ## short functions with no loop that call nothing but these and inline
-    ## runtime calls. a loop that calls one still counts as calling nothing.
-    leaves: Set[String] = {}
+    ## runtime calls. a loop that calls one still counts as calling nothing. the most ir
+    ## lines that a call of each runs.
+    leaves: Map[String, Int] = {}
     ## functions that can't change some headers, and the mark that says which
     keepers: Map[String, String] = {}
     pub forwards: Map[String, Forward] = {}
@@ -114,7 +120,7 @@ impl Program:
     ## whether a call takes a few instructions and frees nothing.
     pub fn is_steady_call(name: String) -> Bool:
         if self.functions.contains_key(name):
-            return self.leaves.contains(name)
+            return self.leaves.contains_key(name)
         return is_inline_call(name)
 
     ## give the literals with the same text one symbol.
@@ -175,8 +181,17 @@ impl Program:
         while before != self.leaves.len():
             before = self.leaves.len()
             for function in short:
-                if not self.leaves.contains(function.name) and self.is_leaf(function):
-                    self.leaves.add(function.name)
+                if not self.leaves.contains_key(function.name) and self.is_leaf(function):
+                    self.leaves[function.name] = self.lines_run(function.code)
+
+    ## the most ir lines that a run of lines without a jump back runs, with those of the
+    ## leaves that it calls.
+    pub fn lines_run(code: List[Instruction]) -> Int:
+        mut total := code.len()
+        for instruction in code:
+            if let call = instruction.named_call():
+                total += self.leaves.get(call.callee).unwrap_or(0)
+        return total
 
     ## the program's own functions that this one calls, or none when it does
     ## something else that `mark` is not true of.
@@ -228,7 +243,7 @@ fn startup_functions(functions: Map[String, IrFunction]) -> List[String]:
     return startup
 
 fn read_function(text: FunctionText) -> IrFunction:
-    return IrFunction(name: text.name, retkind: text.retkind, params: text.params, code: text.code())
+    return IrFunction(name: text.name, retkind: text.retkind, params: text.params, arrays: array_parameters(text), code: text.code())
 
 ## read a program from the text of its finished ir.
 pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
@@ -249,6 +264,7 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         exports: declared.exports,
         in_library: declared.exports.copy(),
         globals: declared.globals,
+        arrays: declared.arrays,
         structs: declared.structs,
         literal_globals: declared.literal_globals,
         externs: declared.externs,
@@ -261,7 +277,7 @@ pub fn read_program(text: String, runtime: RuntimeInfo) -> Program!:
         mut params: List[String] := []
         for at in 0..count:
             params.push("a{at}")
-        function := IrFunction(name: name, retkind: kind, params: params, code: [])
+        function := IrFunction(name: name, retkind: kind, params: params, arrays: {}, code: [])
         functions[name] = function
         program.imports.push(function)
         program.in_library.add(name)

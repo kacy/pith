@@ -129,24 +129,32 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
         _ =>
             return false
 
-## whether two types are one and the same, where the table can have a container of a type more
-## than once. unlike types_structurally_equal it takes no unknown part for a match.
+## whether two types are one and the same. the table can have a type that is made of others,
+## such as a function or an optional, more than once. unlike types_structurally_equal it takes
+## no unknown part for a match.
 pub fn is_same_type(a: Int, b: Int) -> Bool:
     if a == b:
         return true
     ai := get_type_info(a)
     bi := get_type_info(b)
-    if ai.kind != bi.kind or ai.elements.len() != bi.elements.len():
+    if ai.kind != bi.kind:
         return false
-    for element, i in ai.elements:
-        if not is_same_type(element, bi.elements[i]):
-            return false
     return match ai.kind:
-        "tuple" => true
-        "optional" | "list" | "set" => is_same_type(ai.inner, bi.inner)
+        "optional" | "list" | "set" | "task" | "channel" => is_same_type(ai.inner, bi.inner)
+        "array" => ai.length == bi.length and is_same_type(ai.inner, bi.inner)
         "map" => is_same_type(ai.key_type, bi.key_type) and is_same_type(ai.value_type, bi.value_type)
         "result" => is_same_type(ai.inner, bi.inner) and is_same_type(ai.value_type, bi.value_type)
+        "tuple" => are_same_types(ai.elements, bi.elements)
+        "function" => are_same_types(ai.param_types, bi.param_types) and is_same_type(ai.return_type, bi.return_type)
         _ => false
+
+fn are_same_types(a: List[Int], b: List[Int]) -> Bool:
+    if a.len() != b.len():
+        return false
+    for tid, i in a:
+        if not is_same_type(tid, b[i]):
+            return false
+    return true
 
 ## return true when `actual` satisfies `expected` (identically or structurally).
 pub fn types_compatible(actual: Int, expected: Int) -> Bool:

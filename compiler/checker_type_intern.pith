@@ -1,60 +1,51 @@
 # checker_type_intern.pith — shared generic type interning
 
-from types import ti_list, ti_map, ti_set, ti_task, ti_channel, add_type_info, get_type_count, register_type_name, lookup_type_id, get_type_name, get_type_info
+from types import ti_array, ti_list, ti_map, ti_set, ti_task, ti_channel, add_type_info, get_type_count, register_type_name, lookup_type_id, get_type_name, get_type_info, TID_INT, TID_STRING, initialize_type_table, ti_function, ti_optional, ti_result, ti_struct, ti_tuple
+from checker_equality import is_same_type
 
-# interning keys must name the type unambiguously. display names print
-# unnamed composites bare ("List", "fn"), which once merged
-# List[List[Int]] and List[List[String]] into one interned id when two
-# modules built them in the wrong order — so the key spells nested
-# structure out fully. the same hazard applies to a named leaf: two modules
-# can each declare a struct (or enum) called "Field", so keying by the bare
-# name alone merged List[log.Field] and List[protogen.Field] into one id. the
-# type id is unique per declaration, so a struct/enum leaf carries it in the
-# key; primitives keep their plain name (their names are already unique, and
-# lookups like "List[String]" rely on it).
-fn intern_key_name(tid: Int) -> String:
+# a type, spelled so that no other type has the same spelling. get_type_name answers with the
+# bare kind for every composite, "List" for every list, and once that merged List[List[Int]]
+# and List[List[String]] into one id. every composite has brackets around its parts. without
+# them, a function that returns an `Int!` had the spelling of an Int with a function as its
+# error type.
+#
+# a primitive is spelled by its name, and lookups like "List[String]" rely on it. two modules
+# can each declare a struct or an enum called "Field", so `with_ids` adds the type id to such
+# a name.
+fn spelled_type(tid: Int, with_ids: Bool) -> String:
+    if tid < 0:
+        return get_type_name(tid)
     info := get_type_info(tid)
-    if info.kind == "list":
-        return "List[" + intern_key_name(info.inner) + "]"
-    if info.kind == "set":
-        return "Set[" + intern_key_name(info.inner) + "]"
-    if info.kind == "task":
-        return "Task[" + intern_key_name(info.inner) + "]"
-    if info.kind == "channel":
-        return "Channel[" + intern_key_name(info.inner) + "]"
-    if info.kind == "map":
-        return "Map[" + intern_key_name(info.key_type) + "," + intern_key_name(info.value_type) + "]"
-    if info.kind == "optional":
-        inner := intern_key_name(info.inner)
-        # the brackets keep `(Int!)?` apart from `(Int?)!`, and `(fn() -> Int)?` apart from
-        # `fn() -> Int?`
-        inner_kind := get_type_info(info.inner).kind
-        return if inner_kind == "result" or inner_kind == "function": "(" + inner + ")?" else: inner + "?"
-    if info.kind == "result":
-        return intern_key_name(info.value_type) + "!" + intern_key_name(info.inner)
-    if info.kind == "tuple":
-        mut out := "("
-        for e, i in info.elements:
-            if i > 0:
-                out = out + ","
-            out = out + intern_key_name(e)
-        return out + ")"
-    if info.kind == "function":
-        mut out := "fn("
-        for pt, i in info.param_types:
-            if i > 0:
-                out = out + ","
-            out = out + intern_key_name(pt)
-        return out + ")->" + intern_key_name(info.return_type)
-    if info.kind == "struct" or info.kind == "enum":
-        # two modules can declare a same-named struct/enum; the id disambiguates.
-        return "{info.name}#{tid}"
-    return get_type_name(tid)
+    return match info.kind:
+        "list" => "List[{spelled_type(info.inner, with_ids)}]"
+        "array" => "Array[{spelled_type(info.inner, with_ids)},{info.length}]"
+        "set" => "Set[{spelled_type(info.inner, with_ids)}]"
+        "task" => "Task[{spelled_type(info.inner, with_ids)}]"
+        "channel" => "Channel[{spelled_type(info.inner, with_ids)}]"
+        "optional" => "optional[{spelled_type(info.inner, with_ids)}]"
+        "map" => "Map[{spelled_types([info.key_type, info.value_type], with_ids)}]"
+        "result" => "result[{spelled_types([info.value_type, info.inner], with_ids)}]"
+        "tuple" => "tuple[{spelled_types(info.elements, with_ids)}]"
+        "function" => "fn[{spelled_types(info.param_types, with_ids)}][{spelled_type(info.return_type, with_ids)}]"
+        "struct" | "enum" => if with_ids: "{info.name}#{tid}" else: get_type_name(tid)
+        _ => get_type_name(tid)
+
+fn spelled_types(tids: List[Int], with_ids: Bool) -> String:
+    mut names: List[String] := []
+    for tid in tids:
+        names.push(spelled_type(tid, with_ids))
+    return names.join(",")
+
+## a type argument in the name of an instance, as in `Pair[Int,List[String]]`. the symbols
+## of the emitter have these names too: no two types of a program share one, and there is no
+## space in it.
+pub fn instance_type_arg_name(tid: Int) -> String:
+    return spelled_type(tid, false)
 
 fn build_collection_type_name(base: String, key_or_elem: Int, val: Int) -> String:
     if val < 0:
-        return base + "[" + intern_key_name(key_or_elem) + "]"
-    return base + "[" + intern_key_name(key_or_elem) + "," + intern_key_name(val) + "]"
+        return base + "[" + spelled_type(key_or_elem, true) + "]"
+    return base + "[" + spelled_type(key_or_elem, true) + "," + spelled_type(val, true) + "]"
 
 # the one type id for `List[elem]`, minted on first request and handed
 # back to everyone after. every written `List[T]` annotation and every
@@ -74,6 +65,16 @@ pub fn intern_list_type(elem: Int) -> Int:
         register_type_name(name, tid)
         return tid
     return existing
+
+# the one type id for `Array[elem, length]`.
+pub fn intern_array_type(elem: Int, length: Int) -> Int:
+    name := "Array[{spelled_type(elem, true)},{length}]"
+    existing := lookup_type_id(name)
+    if existing >= 0:
+        return existing
+    tid := add_type_info(ti_array(elem, length))
+    register_type_name(name, tid)
+    return tid
 
 # the one type id for `Set[elem]`, on the same contract as
 # intern_list_type: created on first use, shared afterwards. reached
@@ -136,3 +137,43 @@ pub fn intern_channel_type(inner: Int) -> Int:
         register_type_name(name, tid)
         return tid
     return existing
+
+# every type that one more level makes of `parts`
+fn grown(parts: List[Int]) -> List[Int]:
+    mut out: List[Int] := []
+    for a in parts:
+        for info in [ti_list(a), ti_set(a), ti_task(a), ti_channel(a), ti_optional(a), ti_tuple([a]), ti_function([], a), ti_array(a, 2), ti_array(a, 3)]:
+            out.push(add_type_info(info))
+        for b in parts:
+            for info in [ti_map(a, b), ti_result(a, b), ti_tuple([a, b]), ti_function([a], b)]:
+                out.push(add_type_info(info))
+    return out
+
+# every type of up to two levels over `leaves`
+fn grown_twice(leaves: List[Int]) -> List[Int]:
+    mut small := grown(leaves)
+    small.extend(leaves)
+    mut types := grown(small)
+    types.extend(leaves)
+    return types
+
+test "no two types have the same spelling":
+    initialize_type_table()
+    leaves := [TID_INT, TID_STRING, add_type_info(ti_struct("Item", [], [], [], []))]
+    types := grown_twice(leaves)
+    mut keys: Set[Int] := {}
+    mut names: Set[String] := {}
+    for tid in types:
+        keys.add(intern_list_type(tid))
+        names.add(instance_type_arg_name(tid))
+    assert_eq(keys.len(), types.len())
+    assert_eq(names.len(), types.len())
+
+test "a type that is in the table twice is one type":
+    initialize_type_table()
+    leaves := [TID_INT, TID_STRING]
+    types := grown_twice(leaves)
+    again := grown_twice(leaves)
+    for tid, i in types:
+        assert(is_same_type(tid, again[i]))
+        assert(not is_same_type(tid, again[(i + 1) % again.len()]))

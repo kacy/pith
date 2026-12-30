@@ -5,7 +5,8 @@
 # ir_alias_registry onto ir_state and ir_types with zero *_with_state wrappers.
 
 from ast import Node, get_node, from_import_names, from_import_name_aliases, from_import_alias_receiver
-from checker import c_ident_is_shadowed_alias, instance_type_arg_name
+from checker import c_ident_is_shadowed_alias
+from checker_type_intern import instance_type_arg_name
 from types import is_error_type
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
 from ir_common import ir_base_decl_name, ir_import_target_name, ir_global_storage_symbol, ir_method_symbol, ir_module_default_alias, ir_root_items
@@ -297,6 +298,8 @@ pub fn ir_resolve_type_node_with_subst(type_idx: Int, generic_params: List[Strin
     if tn.kind == "type" or tn.kind == "ident":
         return ir_resolve_type_hint(ir_specialize_type_name(tn.value, generic_params, concrete_types))
     if tn.kind == "generic_type":
+        if tn.value == "Array":
+            return ir_resolve_plain_type_node(type_idx)
         if tn.value == "List":
             if tn.children.len() > 0:
                 inner := ir_resolve_type_node_with_subst(tn.children[0], generic_params, concrete_types)

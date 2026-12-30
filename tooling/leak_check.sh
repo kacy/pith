@@ -64,6 +64,7 @@ cases=(
   tests/leaks/leak_template_markdown
   tests/leaks/leak_io_registry_drop
   tests/leaks/leak_byte_array_drop
+  tests/leaks/leak_array_in_struct
   tests/leaks/leak_returned_shell_dtor
   tests/leaks/leak_weak_if_let_shell
   tests/leaks/leak_match_call_subject
@@ -241,6 +242,8 @@ cases=(
   tests/leaks/leak_arena_truncate
   tests/leaks/leak_task_threadlocal
   tests/leaks/leak_stack_result_box
+  tests/leaks/leak_wrapped_result_local
+  tests/leaks/leak_none_only_branches
   tests/leaks/leak_json_decode_struct
   tests/leaks/leak_json_fill_struct
   tests/leaks/leak_json_fill_nested

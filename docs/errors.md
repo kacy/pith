@@ -446,7 +446,9 @@ error[E222]: cannot infer type parameter T of 'Bag' from this constructor
 
 A generic function or method whose type parameter would be fixed only by an
 empty collection literal reports here too, since the literal has no element
-type to give it. Annotate the value first, as in `xs: List[Int] := []`.
+type to give it. Annotate the value first, as in `xs: List[Int] := []`. An
+element of a literal that holds only `none` doesn't fix the parameter either.
+Such a call is refused only when it returns a value of that type.
 
 ```
 error[E222]: cannot infer type parameter T from an empty collection literal; annotate the value
@@ -459,7 +461,10 @@ error[E222]: cannot infer type parameter T from an empty collection literal; ann
 The compiler couldn't determine the element type of a collection literal,
 or the elements disagree. A `none` element is folded in rather than compared
 (`[none, 1]` is a `List[Int?]`), but a set element and a map key are hashed
-and compared, so neither accepts `none`.
+and compared, so neither accepts `none`. Where the type of the list or the map
+is declared, each element is held to the declared element type: with
+`x: Int?`, `[x, 5]` is accepted as a `List[Int?]` and refused where no type is
+declared.
 
 ```
 error[E223]: set element cannot be none
@@ -478,6 +483,17 @@ error[E223]: the type of 'found' is not known yet: it is bound to an empty liter
   12 |         for earlier in found:
                               ^
   fix: write the type where 'found' is bound, as in `names: List[String] := []`
+```
+
+A literal that holds only `none`, as in `xs := [none]`, takes the type of what
+its optionals hold in the same way. The name can be used before that, but an
+element that is taken out of its optional has no type yet:
+
+```
+error[E223]: the type of 'x' is not known: it comes from a literal that holds only `none`, and nothing above says what else goes there
+  7 |             print(x)
+                        ^
+  fix: write the type where the literal is bound, as in `names: List[String?] := [none]`
 ```
 
 ### E224: invalid unwrap/try target
@@ -501,10 +517,35 @@ a mismatch: the branches settle on the value's optional, so
 `match v: none => none; x => x` is a `T?`, and a value beside its own optional
 settles on the optional the same way.
 
-A `none` in a branch takes the type that is declared for the whole expression,
-as the `none` in `return none` does. In a function that returns an `(Int?)?`,
-`return if c: x else: none` with `x: Int?` returns the outer `none` when `c` is
-false. With no declared type, as in `z := if c: x else: none`, `z` is an `Int?`.
+Where a type is declared for the whole expression, each branch means what it
+would mean if it stood there alone. In a function that returns an `(Int?)?`,
+`return if c: x else: none` with `x: Int?` returns `x` as `return x` does, and
+the outer `none` as `return none` does. A branch that is refused alone is
+refused beside other branches too: `return k` with `k: Int` does not compile in
+this function, so `return if c: k else: none` does not compile either.
+
+```
+error[E225]: branch type mismatch: expected Int??, got Int
+  14 |     return if c: k else: none
+                        ^
+```
+
+To store "present, but empty" in an `(Int?)?` or a `(String?)?`, name the inner
+value: with `cleared: String? := none`, `Patch(nick: if clear: cleared else: none)`
+holds an empty nickname when `clear` is true and no nickname otherwise.
+
+With no declared type, as in `z := if c: x else: none`, the branches settle on
+one type among themselves, and `z` is an `Int?`.
+
+A plain value inside of a list or a map isn't wrapped to match the other
+branch. Write the type, and each literal is built for it:
+
+```
+error[E225]: if branches have different types: List[String?] vs List[String]
+  3 |     xs := if c: [none] else: [s]
+                  ^
+  fix: write the type where the value goes, as in `x: List[String?] := ...`; each branch is held to it then
+```
 
 The arms of a `match` or `select` that is a statement of its own can have
 different types, because nothing uses their values.
@@ -1454,7 +1495,7 @@ error[E276]: 'messages' is guarded, and this returns its value out of the block,
 
 `E300` to `E308` and `E310` to `E312` are lint warnings reported by `pith lint`.
 `pith lint` exits non-zero when any warning is reported, though warnings do not
-block `pith build` or `pith run`. `E309` and `E313` to `E330` are hard checker
+block `pith build` or `pith run`. `E309` and `E313` to `E332` are hard checker
 errors emitted during `pith check` / `build` / `run` / `test` (`E309` is also
 reported by `pith lint`).
 
@@ -1956,8 +1997,9 @@ and `Pointer`, and structs that are declared in an `extern` block. It can also t
 
 - a `String` or a `Bytes` result. Return a `Pointer`, and copy the data with `std.c`.
 - type parameters, a default value or a body
+- an array as a parameter or a result. C has its address there, so use a `Pointer`.
 - a struct in an `extern` block with a field of another type, one that contains itself, or
-  one with type parameters
+  one with type parameters. A field can also be an [array](arrays.md) of numbers or `Bool`.
 - a struct by value in a function that takes `...`
 - a name that Pith's runtime uses: `main`, or one that starts with `pith_`
 - two declarations of one function with different types, in any two modules of the
@@ -2101,3 +2143,61 @@ error[E330]: only the standard library can use an `extern` block for "pith", whi
 Use the module of the standard library that has what you need. A program can have a folder
 named `std`, but its files are not part of the standard library.
 [Call a C library](c.md) explains the blocks for other libraries.
+
+### E331: an array where none can go
+
+An `Array[T, N]` holds numbers, `Bool` or other arrays, and `N` is a number that you write
+out, from 1 up:
+
+```
+error[E331]: an array holds numbers, Bool or other arrays, and not String
+  2 |     names: Array[String, 2] := ["ada", "grace"]
+                 ^
+  fix: use a list
+```
+
+A variable, a parameter, a return value, a field, a global and another array can hold an
+array. Everything else reports here: a list, a map, a tuple, an optional, a result, a
+channel, an enum variant, a `threadlocal`, a type parameter, a method of an interface, a
+function that you use as a value, the subject of a `match`, the result of `main` and a
+variable that a closure captures.
+
+```
+error[E331]: only a variable, a field or another array can hold an array, and this is List[Array[Int, 2]]
+  3 |     rows := [a]
+                  ^
+  fix: use a list, which `to_list()` makes from an array, or a struct that holds the array
+```
+
+A struct can go anywhere, so one with the array as its field is the usual way out:
+
+```pith
+struct Row:
+    cells: Array[Int, 2]
+
+fn main():
+    rows := [Row([1, 2]), Row([3, 4])]
+    print("{rows[1].cells[0]}")
+```
+
+An array has at most 64 KiB, and the arrays that a function has in its variables at most
+256 KiB together. `pith build` finds a function with more, and `pith check` doesn't:
+
+```
+app.pith:8: error[E331]: the arrays in `resample` take more than 262144 bytes of its frame
+  fix: use lists, or put the arrays in a struct
+```
+
+[Arrays of a fixed length](arrays.md) has more about the type.
+
+### E332: an index outside of an array
+
+The index is a number in the source, and the array is too short for it:
+
+```
+error[E332]: index 3 is outside Array[Int, 3], whose last index is 2
+  3 |     print("{a[3]}")
+                    ^
+```
+
+An index that is only known when the program runs is looked at then, as for a list.

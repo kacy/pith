@@ -113,6 +113,9 @@ result, or made an interface value. A mark belongs to one specialization:
 where an `Int?` is wanted, an `x: T` is wrapped if T is `Int`, and is used
 unchanged if T is `Int?`. The checker removes the marks of a body
 (`forget_conversions`) before it walks the body for another specialization.
+Where a type is declared for an `if`, a `match`, a `select` or a `catch`, the
+marks are on the branches, and each branch is converted on its own
+(`settle_branches`).
 
 A specialization is keyed by those recorded type arguments, and its symbol has
 their names in brackets: `first[Int]`, `nothing[CounterMsg]`, `walk[List[Int]]`,

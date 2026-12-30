@@ -272,6 +272,21 @@ impl IntRange {
         }
     }
 
+    /// What an array element of some kind can be, as a word.
+    pub(crate) fn of_element(kind: &str) -> Self {
+        let (lo, hi) = match kind {
+            "bool" => (0, 1),
+            "u8" => (0, u8::MAX.into()),
+            "u16" => (0, u16::MAX.into()),
+            "u32" => (0, u32::MAX.into()),
+            "i8" => (i8::MIN.into(), i8::MAX.into()),
+            "i16" => (i16::MIN.into(), i16::MAX.into()),
+            "i32" => (i32::MIN.into(), i32::MAX.into()),
+            _ => return Self::ANY,
+        };
+        IntRange { lo, hi }
+    }
+
     /// Fixed result range of an unshadowed runtime builtin call, when known.
     pub(crate) fn call_result(fname: &str) -> Option<Self> {
         if LENGTH_CALLS.contains(&fname) {
@@ -402,13 +417,16 @@ fn is_single_dest_ir_op(op: &str) -> bool {
             | "closure_ref"
             | "closure_stack"
             | "tuple_stack"
+            | "array_addr"
+            | "array_field"
+            | "array_at"
     )
 }
 
 fn is_no_dest_ir_op(op: &str) -> bool {
     matches!(
         op,
-        "sstore" | "ret" | "ret2" | "brif" | "jmp" | "label" | "mark" | "loc"
+        "sstore" | "ret" | "ret2" | "brif" | "jmp" | "label" | "mark" | "loc" | "array" | "array_store" | "array_copy"
     ) || op.starts_with(';')
         || op.starts_with('#')
         || op.starts_with("//")
@@ -519,6 +537,7 @@ pub(crate) fn var_ranges(
                     IntRange::call_result(fname).map_or(RangeDef::Unknown, RangeDef::Bounded)
                 }
             }
+            "array_load" if parts.len() >= 3 => RangeDef::Bounded(IntRange::of_element(parts[2])),
             op if is_single_dest_ir_op(op) => RangeDef::Unknown,
             _ => {
                 for reg in parts[1..].iter().filter_map(|t| reg_of(t)) {

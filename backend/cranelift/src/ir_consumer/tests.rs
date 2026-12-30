@@ -1925,8 +1925,10 @@ endfunc
         "expected __pith_safepoint_yield PreserveAll trampoline in compiled object"
     );
     if let (Some(stub), Some(spin)) = (stub_sym, spin_sym) {
-        // each function has a section of its own
-        let place = |symbol: &cranelift_object::object::Symbol<'_, '_>| symbol.section_index().map(|section| section.0);
+        // each function has a section of its own on linux, and an address in the only one on macos
+        let place = |symbol: &cranelift_object::object::Symbol<'_, '_>| {
+            (symbol.section_index().map(|section| section.0), symbol.address())
+        };
         assert!(
             place(&stub) > place(&spin),
             "expected __pith_safepoint_yield to be emitted after user functions (stub={:?}, spin={:?})",
@@ -2279,4 +2281,49 @@ endfunc
 ",
     )
     .expect("inlined multi-def read-only param must compile cleanly");
+}
+
+/// The CLIF of a `main` with the array `xs` of 40 bytes, and its address in 1 and a 3 in 2.
+fn with_array(body: &str) -> String {
+    let ir = format!("func main 0 int\narray xs 40\narray_addr 1 xs\niconst 2 3\n{body}\nret 2\nlabel out\nret 2\nendfunc\n");
+    compile_main(&ir, false).0
+}
+
+#[test]
+fn an_array_index_is_tested_only_when_the_ir_asks() {
+    let trap = with_array("array_load 3 f64 1 2 5 trap");
+    assert!(trap.contains("explicit_slot 40, align = 16"), "{trap}");
+    assert_eq!(trap.matches("icmp_imm ult").count(), 1, "{trap}");
+    assert!(trap.contains("load.f64 notrap aligned"), "{trap}");
+    assert_eq!(trap.matches("trap user1").count(), 1, "{trap}");
+    let label = with_array("array_store 2 u8 1 2 40 out");
+    assert_eq!(label.matches("icmp_imm ult").count(), 1, "{label}");
+    assert!(!label.contains("trap user1"), "{label}");
+    let unchecked = with_array("array_at 3 8 1 2 5 -\narray_load 4 i16 3 2 4 -");
+    assert!(!unchecked.contains("icmp_imm ult"), "{unchecked}");
+    assert!(unchecked.contains("sextend.i64"), "{unchecked}");
+}
+
+#[test]
+fn an_array_in_a_struct_is_at_its_offset() {
+    let clif = with_array("array_field 3 2 16 40\narray_copy 1 3 40");
+    assert!(clif.contains("iadd_imm v"), "{clif}");
+    assert_eq!(clif.matches("load.i64 v").count(), 5, "{clif}");
+}
+
+#[test]
+fn a_long_array_is_copied_by_a_call() {
+    let short = with_array("array ys 40\narray_addr 3 ys\narray_copy 3 1 40");
+    let long = with_array("array ys 4096\narray zs 4096\narray_addr 3 ys\narray_addr 4 zs\narray_copy 3 4 4096");
+    assert_eq!(short.matches("load.i64 v").count(), 5, "{short}");
+    assert!(!short.contains("%Memcpy"), "{short}");
+    assert!(long.contains("%Memcpy"), "{long}");
+}
+
+#[test]
+fn no_word_can_be_an_array() {
+    for line in ["store t 1", "add 3 1 2", "array_load 3 i64 2 2 5 trap", "call 3 pith_list_len int 1 1"] {
+        let built = std::panic::catch_unwind(|| with_array(line));
+        assert!(built.is_err(), "{line}");
+    }
 }

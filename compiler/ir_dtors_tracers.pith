@@ -8,7 +8,7 @@
 # `__cc_register_tracers_mN` startup registration table.
 
 from checker import c_get_expr_type, c_result_widening_target, has_generic_declaration, struct_instance_base_name
-from types import get_type_info, get_type_name, lookup_type_id
+from types import array_field_word, get_type_info, get_type_name, is_array_type, lookup_type_id, program_has_arrays, stored_bytes
 from pith_builtins import TABLE_TRACE
 from ir_count_marks import ir_emit_drop_mark
 from ir_builder import ir_emit, ir_label, ir_reg
@@ -17,7 +17,7 @@ from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_kinded_code_count, ir_kinded_code_kind, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
 from ir_match_emit import ir_payload_kind_is_unresolved, ir_resolved_variant_kinds_for_tid
 from ir_type_infer import ir_ctor_field_count, ir_ctor_field_name_at, ir_ctor_field_type_name, ir_infer_type, ir_struct_field_is_weak, ir_tuple_dtor_code_kind, ir_tuple_dtor_name, ir_tuple_dtor_signature, ir_tuple_sig_has_rc, ir_tuple_tracer_name
-from ir_storage_emit import ir_element_tag_code, ir_emit_func_header, ir_emit_zero_ret_endfunc
+from ir_storage_emit import ir_copy_array, ir_element_tag_code, ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_struct_array
 from ir_analysis import ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_tuple_cascade_helper_name, ir_tuple_stack_cascade_helper_name
 from ir_rc_lifecycle import ir_attach_result_box_dtor_for_tid, ir_emit_clear_result_box_dtor
 
@@ -569,15 +569,19 @@ fn ir_generic_enum_instance_dtor(ename: String, tid: Int) -> String:
     ir_generic_enum_dtor_kinds.insert(sym, sig)
     return sym
 
-## build a struct from the registers of its fields, which it takes over. `tid` is its
-## type id, or -1.
+## build a struct from the registers of its fields, which it takes over, or copies for an
+## array. `tid` is its type id, or -1.
 pub fn ir_emit_struct_of(name: String, tid: Int, field_regs: List[Int]) -> Int:
     r := ir_reg()
     count_r := ir_reg()
-    ir_emit("iconst {count_r} {field_regs.len()}")
+    field_types := if program_has_arrays() and tid >= 0: get_type_info(tid).field_types else: []
+    ir_emit("iconst {count_r} {if field_types.is_empty(): field_regs.len() else: array_field_word(tid, field_types.len())}")
     ir_emit_call1(r, "__struct_alloc", "struct:" + name, count_r)
     for field_r, i in field_regs:
-        ir_emit("sstore {r} {i} {field_r}")
+        if i < field_types.len() and is_array_type(field_types[i]):
+            ir_copy_array(ir_struct_array(r, tid, i), field_r, stored_bytes(field_types[i]))
+        else:
+            ir_emit("sstore {r} {i} {field_r}")
     ir_emit_attach_instance_dtor(r, name, tid)
     return r
 

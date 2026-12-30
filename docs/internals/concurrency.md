@@ -682,14 +682,16 @@ doesn't, the task makes a file call directly and holds its worker for that time
 
 - A worker is held only when no task is waiting to run and no socket or timer
   is registered with it. A worker that was woken to look for work looks first.
-- The last worker is never held, so with one worker every file call goes to the
-  pool.
+- The last worker is held only after many quick calls in a row (see the cost of
+  the pool below). A worker that is the only one is never held, so all its file
+  calls go to the pool.
 - A task woken onto a held worker is offered to the other workers.
 - When the monitor sees one call last a whole 10 ms tick, it moves the tasks
   waiting behind that call to other workers, and every file call goes to the
   pool for the next second.
 
-A host lookup always goes to a pool thread, because it can take seconds.
+A host lookup follows the same rules. It can take seconds, and then the last rule
+applies.
 
 Nothing in your program changes. The same `spawn`, `Channel`, `Mutex`, and
 `await` run on either backend, and a correct program prints the same thing
@@ -780,9 +782,14 @@ and a runtime error in it has the usual message and stack trace. It must not wai
 for another task.
 
 The pool has a cost too. A file call costs a thread handoff when its worker has
-other tasks to run, or is the last worker. A task that reads small cached files
-in a tight loop then takes several times as long as it would alone. Calls made
-from `main`, which is not a green task, never use the pool.
+other tasks to run. A task that reads small cached files in a tight loop then
+takes several times as long as it would alone. The last worker also hands its
+calls over, so that one worker is free when all the others are inside a call. It
+makes a call itself after 16 in a row that took at most 5 µs each, because a task
+waits that long on its worker for a pool thread anyway. The first slower call ends
+this. If all the workers are inside a call at that moment, the other tasks wait
+until the monitor starts one more worker, which takes 10 to 20 ms. Calls made from
+`main`, which is not a green task, never use the pool.
 
 Preemption is the other thing the kernel used to hand you, and green builds now
 emit it: a compute-only task that never touches a channel, await, or socket is

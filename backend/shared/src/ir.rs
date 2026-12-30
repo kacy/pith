@@ -55,12 +55,14 @@ pub fn decode_string_literal(line: &str) -> String {
 }
 
 /// One `func ... endfunc` block of the IR: its name, its declared return
-/// kind, its parameter names in order, and its other lines.
+/// kind, its parameter names in order, the numbers of those that take an array's
+/// address, and its other lines.
 pub struct IrFunction<'a> {
     pub name: &'a str,
     pub declared_nparam: Option<usize>,
     pub retkind: &'a str,
     pub params: Vec<String>,
+    pub arrays: Vec<usize>,
     pub body: Vec<&'a str>,
 }
 
@@ -82,6 +84,7 @@ pub fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
         let declared_nparam = header.next().and_then(|tok| tok.parse::<usize>().ok());
         let retkind = header.next().unwrap_or("");
         let mut params: Vec<String> = Vec::new();
+        let mut arrays: Vec<usize> = Vec::new();
         let mut body: Vec<&'a str> = Vec::new();
         while i < lines.len() {
             let mut parts = lines[i].split_whitespace();
@@ -91,13 +94,17 @@ pub fn ir_functions<'a>(lines: &[&'a str]) -> Vec<IrFunction<'a>> {
                     break;
                 }
                 (Some("param"), Some(param)) => {
+                    let kind = parts.next().unwrap_or("");
+                    if kind.starts_with("array:") || kind.starts_with("result:") {
+                        arrays.push(params.len());
+                    }
                     params.push(param.to_string());
                 }
                 _ => body.push(lines[i]),
             }
             i += 1;
         }
-        out.push(IrFunction { name, declared_nparam, retkind, params, body });
+        out.push(IrFunction { name, declared_nparam, retkind, params, arrays, body });
     }
     out
 }
@@ -241,15 +248,17 @@ mod tests {
     }
 
     #[test]
-    fn ir_functions_parses_param_names_and_ignores_optional_kind() {
+    fn ir_functions_parses_param_names_and_finds_the_arrays() {
         let ir = "\
-    func f 6 int
+    func f 8 int
     param float
     param word
     param string
     param s string
     param x float
     param y int float
+    param z array:40
+    param .result result:16
     ret 0
     endfunc
     ";
@@ -258,7 +267,8 @@ mod tests {
         assert_eq!(funcs.len(), 1);
         assert_eq!(
             funcs[0].params,
-            vec!["float", "word", "string", "s", "x", "y"]
+            vec!["float", "word", "string", "s", "x", "y", "z", ".result"]
         );
+        assert_eq!(funcs[0].arrays, vec![6, 7]);
     }
 }

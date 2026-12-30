@@ -1,0 +1,18 @@
+# a frame of arrays that is three times the 64 KiB of the stack. the task stops at the
+# guard page, although it first writes to the far end of its frame.
+
+fn far_end(n: Int, at: Int) -> Int:
+    mut a := Array[Array[Int, 1024], 8](Array[Int, 1024](n))
+    mut b := a
+    mut c := b
+    a[at][at + n] = 1
+    b[at + n][at] = 2
+    c[at + n][at + n] = 3
+    if n == 0:
+        return a[0][at] + b[at][0] + c[at][at]
+    return far_end(n - 1, at) + a[1][at] + b[at][1] + c[at][at]
+
+fn main():
+    print("{far_end(3, 0)}")
+    t := spawn far_end(3, 0)
+    print("{await t}")

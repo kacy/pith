@@ -34,6 +34,7 @@ from std.concurrent import Context, BlockingError, as_blocking, blocking_failed
 from std.io import BufferedBytesReader, BufferedBytesWriter, BufferedReader, TcpStream, FileStream
 import std.io as io
 from std.bytes import ByteBuffer
+from std.runtime.handle import TIMED_OUT
 # ===============================================================
 # MIME Types
 # ===============================================================
@@ -4064,6 +4065,15 @@ fn connection_value(wants_close: Bool, http10: Bool, resp: HttpResponse) -> Stri
 fn connection_value_for(req: HttpRequestBytes, resp: HttpResponse) -> String:
     return connection_value(request_prefers_close(req), req.version_text == "HTTP/1.0", resp)
 
+# a refused request ends its reader, and what the reader had cached is dropped.
+# where the next request starts is unknown then, so reading on could take bytes
+# that a client smuggled in for one. ending a reader leaves its source open, so
+# the caller can still answer. a failure of the source before or inside a head
+# refuses nothing, and the head can be read again.
+fn refuse_long_head(reader: BufferedBytesReader) -> String:
+    reader.free()
+    return HEADER_LIMIT_MESSAGE
+
 # one read through the end of a request head, with the reader's cap failure
 # reported as the head limit. the cap bounds an endless head (slowloris, memory
 # exhaustion). a head whose end sits inside the chunk that crossed the cap is
@@ -4073,10 +4083,10 @@ fn read_head_once(src: ByteSource, cap: Int) -> Bytes!:
     if head.is_err:
         # any other failure, a dropped socket or a deadline, passes through
         if io.is_read_until_limit_error(head.err):
-            fail HEADER_LIMIT_MESSAGE
+            fail refuse_long_head(src.reader)
         fail head.err
     if head.ok.len() > cap:
-        fail HEADER_LIMIT_MESSAGE
+        fail refuse_long_head(src.reader)
     return head.ok
 
 # the next message head, at most `cap` bytes: a request head on the server, a
@@ -4092,17 +4102,17 @@ fn read_request_head(src: ByteSource, cap: Int) -> Bytes!:
     while only_empty_lines(head):
         skipped = skipped + head.len()
         if skipped > cap:
-            fail HEADER_LIMIT_MESSAGE
+            fail refuse_long_head(src.reader)
         head = read_head_once(src, cap)!
     return head
 
 fn read_head_once_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
     head := reader.read_head_bounded(cap) catch err:
         if io.is_read_until_limit_error(err):
-            fail HEADER_LIMIT_MESSAGE
+            fail refuse_long_head(reader)
         fail err
     if head.len() > cap:
-        fail HEADER_LIMIT_MESSAGE
+        fail refuse_long_head(reader)
     return head
 
 fn read_request_head_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
@@ -4116,7 +4126,7 @@ fn read_request_head_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
     while only_empty_lines(head):
         skipped = skipped + head.len()
         if skipped > cap:
-            fail HEADER_LIMIT_MESSAGE
+            fail refuse_long_head(reader)
         head = read_head_once_reader(reader, cap)!
     return head
 
@@ -4150,6 +4160,7 @@ fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
             else:
                 buf = raw
             start = 0
+        errdefer reader.free()
 
         n := buf.len()
         mut pos := start
@@ -4449,6 +4460,7 @@ fn read_server_request(conn: ServerConn, body_due: Int, rearm: Bool) -> ServerRe
     raw := read_request_head(src, config.max_header_bytes)!
     if raw.is_empty():
         return ServerRequest(empty_request(), true)
+    errdefer src.reader.free()
     parsed := parse_request_head(raw, true)!
 
     if not config.stream_request_bodies:
@@ -4487,6 +4499,7 @@ fn read_request_into(src: ByteSource, writer: BufferedBytesWriter) -> StreamedHt
     raw := read_request_head(src, MAX_HEADER_BYTES)!
     if raw.is_empty():
         return StreamedHttpRequest(empty_request(), 0)
+    errdefer src.reader.free()
     parsed := parse_request_head(raw, false)!
     check_declared_length(parsed, MAX_REQUEST_BODY)!
     mut body_size := 0
@@ -4505,11 +4518,17 @@ fn read_request_into(src: ByteSource, writer: BufferedBytesWriter) -> StreamedHt
 # instead of buffering forever, and the buffered reader's cursor makes the
 # per-character reads linear, not quadratic. end of stream returns what
 # arrived, and a CR before the newline is dropped, exactly like `read_line`.
+#
+# a failure ends the reader (see refuse_long_head), unless a deadline passed
+# before the first character of the line.
 fn read_head_line_bounded(reader: BufferedReader, cap: Int) -> String!:
     mut parts: List[String] := []
     mut pending := 0
     while true:
-        piece := reader.read(1)!
+        piece := reader.read(1) catch err:
+            if pending > 0 or err != TIMED_OUT:
+                reader.close()
+            fail err
         if piece == "":
             return parts.join("")
         # `ord(piece[0])` reads the first byte in place; a multi-byte character
@@ -4525,6 +4544,7 @@ fn read_head_line_bounded(reader: BufferedReader, cap: Int) -> String!:
         parts.push(piece)
         pending = pending + piece.len()
         if pending > cap:
+            reader.close()
             fail HEADER_LIMIT_MESSAGE
     return ""
 
@@ -4533,6 +4553,7 @@ fn read_request_from_buffered_string(reader: BufferedReader) -> HttpRequestBytes
     request_line := read_head_line_bounded(reader, MAX_HEADER_BYTES)!
     if request_line == "":
         return empty_request()
+    errdefer reader.close()
     raw := bytes.buffer_with_capacity(1024)
     defer raw.free()
     raw.write(bytes.from_string_utf8(request_line + crlf))!

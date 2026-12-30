@@ -410,7 +410,8 @@ impl BufferedBytesReader:
     # head_end), so a head whose lines end in LF alone is found as quickly as
     # one whose lines end in CRLF. fails like read_until_bytes_including_bounded
     # once more than `cap` bytes arrive without that line, and returns what
-    # arrived at end of stream.
+    # arrived at end of stream. a call that fails leaves the reader where it
+    # was, so after a passed deadline the next call reads the same head.
     fn read_head_bounded(cap: Int) -> Bytes!:
         return buffered_bytes_reader_read_head_internal(self, cap)
 
@@ -1422,8 +1423,7 @@ fn buffered_bytes_reader_read_head_internal(reader: BufferedBytesReader, cap: In
                     state.cursor = end
                 return cached.slice(cursor, end)
         buf := bytes.buffer()
-        # as in the read_until loop, the buffer has no destructor
-        errdefer buf.free()
+        errdefer buffered_bytes_reader_put_back(state, buf)
         while true:
             avail := cached.len() - cursor
             if avail > HEAD_END_OVERLAP:
@@ -1479,6 +1479,12 @@ fn buffered_bytes_reader_consume(state: BufferedBytesReaderState, consumed: Int)
         state.cursor = 0
     else:
         state.cursor = next
+
+# put the bytes in `buf`, which a read took and could not use, back in front of
+# what the reader has cached. this frees the buffer.
+fn buffered_bytes_reader_put_back(state: BufferedBytesReaderState, buf: ByteBuffer):
+    state.cache = buf.take_bytes().concat(state.cache.slice(state.cursor, state.cache.len()))
+    state.cursor = 0
 
 # move whatever a reader has cached to `buf`, at end of stream.
 fn buffered_bytes_reader_drain_into(state: BufferedBytesReaderState, buf: ByteBuffer) -> Int!:

@@ -3550,7 +3550,8 @@ fn result_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: In
     expected_info := get_type_info(expected_tid)
     if expected_info.kind != "result" or expected_info.inner < 0:
         return false
-    if get_type_info(actual_tid).kind == "result":
+    # a result is the ok value of a deeper one, as a `T` is of a `T!` where T is `Int!`
+    if types_structurally_equal(actual_tid, expected_tid):
         return false
     ok_tid := expected_info.inner
     if is_none_type(actual_tid):
@@ -7678,6 +7679,18 @@ fn generic_enum_target(call_idx: Int, decl_idx: Int) -> Int:
         return -1
     return target
 
+# whether values of the types `types` can be the payloads of a variant, as they are or wrapped
+# in an optional or a result
+fn payloads_accept(payloads: List[Int], types: List[Int]) -> Bool:
+    for payload, i in payloads:
+        if i >= types.len():
+            return false
+        info := get_type_info(payload)
+        wraps := info.kind == "optional" or info.kind == "result"
+        if not types_structurally_equal(types[i], payload) and not (wraps and types_structurally_equal(types[i], info.inner)):
+            return false
+    return not payloads.is_empty()
+
 # `Opt.Some(5)`: a variant constructor on a generic enum's bare name, or
 # through an import alias (`ev.Slot.Full(5)`). infer the instance from the
 # payload arguments, instantiate it, and check the arguments against the
@@ -7751,8 +7764,10 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
             inferred = false
         type_args.push(bound)
     generic_inference_subst = saved_subst
+    # an `x: Int?` for a payload `T?` can be the payload where T is Int, or be wrapped where
+    # T is `Int?`. the type that is wanted decides.
     mut tid := target
-    if inferred:
+    if inferred and not payloads_accept(target_payloads, arg_types):
         tid = instantiate_checked_generic_type(decl_idx, type_args)
     if tid < 0 or is_error_type(tid):
         untyped_empties.push(call_idx)
@@ -7785,7 +7800,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
                             # recursive variant's tail (Chain[T]?) is handed
                             # a plain Chain[Int] all over the tree.
                             if optional_target_accepts_value(arg_exprs[pi], at, payload_types[pi]) == false:
-                                if types_structurally_equal(at, payload_types[pi]) == false:
+                                if types_structurally_equal(at, payload_types[pi]) == false and not result_target_accepts_value(arg_exprs[pi], at, payload_types[pi]):
                                     report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(at))
                     pi += 1
         vi += 1

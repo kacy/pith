@@ -1,0 +1,57 @@
+# a function that is passed on and gives back `none`, or a list, a tuple or a branch with one: the
+# type is the one that another argument knows.
+import std.collections as collections
+
+struct Item:
+    pub name: String
+
+fn size(x: Item) -> Int?:
+    return x.name.len()
+
+fn some(x: Item) -> Item?:
+    return x
+
+fn fold[T, U](items: List[T], init: U, f: fn(U, T) -> U) -> U:
+    mut acc := init
+    for x in items:
+        acc = f(acc, x)
+    return acc
+
+fn made[T](f: fn() -> T) -> T:
+    return f()
+
+fn or_made[T](x: T?, f: fn() -> T) -> T:
+    return x.unwrap_or(f())
+
+fn both[T](a: fn() -> T, b: fn() -> T) -> List[T]:
+    return [a(), b()]
+
+fn shown(x: Item?) -> String:
+    return if let i = x: i.name else: "-"
+
+fn main():
+    xs := [Item("ab"), Item("cde")]
+    m := {"k": Item("mm")}
+    a := both(fn() => none, fn() => size(xs[0]))
+    b := both(fn() => size(xs[1]), fn() => none)
+    c := both(fn() => [none], fn() => [some(xs[0])])
+    d := both(fn() => [some(xs[1])], fn() => [none, none])
+    print("{a[0].unwrap_or(-1)} {a[1].unwrap_or(-1)} {b[0].unwrap_or(-1)} {b[1].unwrap_or(-1)}")
+    print("{shown(c[0][0])} {shown(c[1][0])} {shown(d[0][0])} {d[1].len()}")
+    e := fold(xs, none, fn(a: Item?, x: Item) => none)
+    f := xs.reduce(none, fn(a: Item?, x: Item) => none)
+    g := fold(xs, none, fn(a: Item?, x: Item) => if x.name.len() > 2: some(x) else: none)
+    print("{shown(e)} {shown(f)} {shown(g)}")
+    h := made(fn() => [none])
+    j := collections.map_list(xs, fn(x: Item) => none)
+    print("{h.len()} {j.len()} {j[0] == none}")
+    k := made[Item?](fn() => none)
+    l := or_made(some(xs[0]), fn() => xs[1])
+    n := collections.flat_map(xs, fn(x: Item) => [none])
+    o := collections.flat_map(xs, fn(x: Item) => [some(x), none])
+    print("{shown(k)} {l.name} {n.len()} {o.map(shown)}")
+    p := made(fn() => if xs.len() > 1: none else: some(xs[0]))
+    q := both(fn() => (none, 1), fn() => (some(xs[0]), 2))
+    print("{shown(p)} {shown(q[1].0)} {q[0].1}")
+    kept := collections.map_values(m, fn(x: Item) => none)
+    print("{kept.len()} {kept.get_default("k", none) == none}")

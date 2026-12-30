@@ -283,13 +283,16 @@ fn path_to_module(rel_path: String) -> String:
 
 # find every stdlib module under `root`, sorted by group and then by name, so
 # each group's modules are adjacent. sorting by name alone splits a group:
-# `std.data.table` lands between `std.cli` and `std.datetime`.
+# `std.data.table` lands between `std.cli` and `std.datetime`. those of `std.runtime` aren't
+# there, since a program can't import them.
 pub fn load_modules(root: String) -> List[Module]!:
     mut modules: List[Module] := []
     for entry in fs.walk(root + "/std")!:
         if entry.is_dir or not entry.name.ends_with(".pith"):
             continue
         rel := entry.path.substring(root.len() + 1, entry.path.len())
+        if rel.starts_with("std/runtime/"):
+            continue
         source := fs.read(entry.path)!
         modules.push(extract_module(source, path_to_module(rel), rel))
     # a space sorts before a dot, so the `std` group comes before `std.data`.

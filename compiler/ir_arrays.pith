@@ -339,28 +339,48 @@ fn push_element(list_r: Int, element: IrElement):
     else:
         ir_emit_call2(ir_reg(), "pith_list_push_value", "void", list_r, loaded(element))
 
-# two arrays of the same type, read as one row of numbers
-struct ArrayPair:
-    left_r: Int
-    right_r: Int
-    number_tid: Int
+## the numbers of an array as one row, with those of the arrays in it one after another.
+pub struct IrRow:
+    array_r: Int
+    # their machine type
+    kind: String
     count: Int
 
-impl ArrayPair:
-    # whether the elements with one number are equal
-    fn is_equal_at(at_r: Int) -> Int:
-        kind := machine_type(self.number_tid)
-        left_r := ir_reg()
-        ir_emit("array_load {left_r} {kind} {self.left_r} {at_r} {self.count} {NO_MISS}")
-        right_r := ir_reg()
-        ir_emit("array_load {right_r} {kind} {self.right_r} {at_r} {self.count} {NO_MISS}")
+pub fn ir_row(array_r: Int, tid: Int) -> IrRow:
+    number_tid := array_number_type(tid)
+    return IrRow(array_r, machine_type(number_tid), stored_bytes(tid) / stored_bytes(number_tid))
+
+impl IrRow:
+    ## the number at an index that is below the count.
+    pub fn read(at_r: Int) -> Int:
         r := ir_reg()
-        ir_emit("{if self.number_tid == TID_FLOAT: "feq" else: "eq"} {r} {left_r} {right_r}")
+        ir_emit("array_load {r} {self.kind} {self.array_r} {at_r} {self.count} {NO_MISS}")
+        return r
+
+    pub fn write(at_r: Int, value_r: Int):
+        ir_emit("array_store {value_r} {self.kind} {self.array_r} {at_r} {self.count} {NO_MISS}")
+
+    ## run `body` for the index of each number.
+    pub fn for_each(body: fn(Int)):
+        emit_for_each(self.count, body)
+
+# two arrays of the same type
+struct ArrayPair:
+    left: IrRow
+    right: IrRow
+
+impl ArrayPair:
+    # whether the numbers at one index are equal
+    fn is_equal_at(at_r: Int) -> Int:
+        left_r := self.left.read(at_r)
+        right_r := self.right.read(at_r)
+        r := ir_reg()
+        ir_emit("{if self.left.kind == "f64": "feq" else: "eq"} {r} {left_r} {right_r}")
         return r
 
     fn all_equal() -> Int:
         mut all_r := self.is_equal_at(const_reg(0))
-        for at in 1..self.count:
+        for at in 1..self.left.count:
             both_r := ir_reg()
             ir_emit("band {both_r} {all_r} {self.is_equal_at(const_reg(at))}")
             all_r = both_r
@@ -372,7 +392,7 @@ impl ArrayPair:
         differ := ir_label()
         done := ir_label()
         ir_emit("store {out} {const_reg(0)}")
-        emit_times(self.count, fn(at_r: Int) => leave_unless(self.is_equal_at(at_r), differ))
+        emit_times(self.left.count, fn(at_r: Int) => leave_unless(self.is_equal_at(at_r), differ))
         ir_emit("store {out} {const_reg(1)}")
         ir_emit("jmp {done}")
         ir_emit_label(differ)
@@ -389,9 +409,8 @@ fn leave_unless(condition_r: Int, label: String):
 
 ## `left == right`, or `!=`: whether every element of one array equals the one in the other.
 pub fn ir_compare_arrays(left_r: Int, right_r: Int, tid: Int, is_equal: Bool) -> Int:
-    number_tid := array_number_type(tid)
-    pair := ArrayPair(left_r, right_r, number_tid, stored_bytes(tid) / stored_bytes(number_tid))
-    equal_r := if pair.count > UNROLLED: pair.all_equal_in_loop() else: pair.all_equal()
+    pair := ArrayPair(ir_row(left_r, tid), ir_row(right_r, tid))
+    equal_r := if pair.left.count > UNROLLED: pair.all_equal_in_loop() else: pair.all_equal()
     if is_equal:
         return equal_r
     r := ir_reg()

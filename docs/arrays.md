@@ -121,6 +121,10 @@ get an error.
 A loop over `0..a.len()`, or over a range whose numbers are inside of the array, needs no
 test at all.
 
+In a [release build](performance.md#release-builds), a loop over a whole array of up to 16
+elements that has another loop inside is written out, one pass after another. BLAKE2b,
+written as loops over its rounds and over a table, takes 28% less time that way.
+
 ## Lists
 
 `len()` and `to_list()` are the only methods of an array. For the others, make a list
@@ -157,8 +161,8 @@ array. Nothing else can, and you get E331 for the rest:
 - A type parameter, so `first[T](x: T)` doesn't take one.
 - A method of an interface, or a function that you use as a value.
 
-Put the array in a struct for these, or use a list. C functions, C structs and `json` don't
-take arrays either.
+Put the array in a struct for these, or use a list. A [C struct](c.md#use-a-c-struct) can
+have an array, but a C function can't take one by itself, and `json` doesn't take arrays.
 
 An array has at most 64 KiB, and the arrays that one function has as variables at most
 256 KiB together. The stack of a task has 1 MiB, so an array that is much larger than a few

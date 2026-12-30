@@ -1964,8 +1964,9 @@ and `Pointer`, and structs that are declared in an `extern` block. It can also t
 
 - a `String` or a `Bytes` result. Return a `Pointer`, and copy the data with `std.c`.
 - type parameters, a default value or a body
+- an array as a parameter or a result. C has its address there, so use a `Pointer`.
 - a struct in an `extern` block with a field of another type, one that contains itself, or
-  one with type parameters
+  one with type parameters. A field can also be an [array](arrays.md) of numbers or `Bool`.
 - a struct by value in a function that takes `...`
 - a name that Pith's runtime uses: `main`, or one that starts with `pith_`
 - two declarations of one function with different types, in any two modules of the

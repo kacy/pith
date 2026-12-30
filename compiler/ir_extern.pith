@@ -19,21 +19,22 @@
 
 from ast import Node, extern_library, get_node, is_blocking, is_variadic
 from checker import c_get_expr_type
-from c_layout import CPart, CSpill, fields_of, host_rules, is_c_struct, plan_call, size_of
+from c_layout import CPart, CSpill, fields_of, host_rules, is_c_struct, plan_call, row_of, size_of
 from checker_extern import c_type, extra_machine_type, machine_type
 from checker_tables import definition_of_get, extern_signature
+from ir_arrays import IrRow, ir_row
 from ir_builder import ir_emit, ir_emit_func_meta, ir_reg, ir_str
 from ir_count_marks import ir_emit_count_marks
 from ir_dtors_tracers import ir_emit_struct_of
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_join_arg_regs
 from ir_rc_lifecycle import ir_inflight_pop_n, ir_pin_arg_inflight, ir_release_owned_operand, ir_unpin_args
 from ir_state import IrEmitHooks, ir_body_source_file, ir_enter_nested_func, ir_leave_nested_func
-from ir_storage_emit import ir_emit_func_header
+from ir_storage_emit import ir_emit_func_header, ir_new_array, ir_struct_array
 from ir_symbols import ir_resolve_static_callee
 from ir_synth_helpers import ir_emit_named_param
 from ir_type_infer import ir_infer_type, ir_method_call_arg_expr, ir_wrap_to_tid
 from ir_types import ir_type_from_tid
-from types import TID_BYTES, TID_INT16, TID_INT32, TID_INT8, TID_STRING, TypeInfo, get_type_info, type_text
+from types import TID_BYTES, TID_INT16, TID_INT32, TID_INT8, TID_STRING, TypeInfo, get_type_info, is_array_type, stored_bytes, type_text
 
 # the C functions that the program calls, by what the ir calls them: their machine
 # types, and the library of each
@@ -167,20 +168,44 @@ fn ir_emit_store_as(kind: String, address_r: Int, offset_r: Int, value_r: Int):
         ir_emit_call1(word_r, if kind == "f32": "pith_float_to_bits32" else: "float_to_bits", "int", value_r)
     ir_emit_call3(ir_reg(), "pith_store_u{size_of(kind) * 8}", "void", address_r, offset_r, word_r)
 
-# read a value of a C type, and build the struct when it is one
+fn ir_emit_sum(left_r: Int, right_r: Int) -> Int:
+    r := ir_reg()
+    ir_emit("add {r} {left_r} {right_r}")
+    return r
+
+# where a number of an array is in C's memory, from the start of the array
+fn ir_emit_row_offset(kind: String, at_r: Int) -> Int:
+    r := ir_reg()
+    ir_emit("mul {r} {at_r} {ir_emit_const(size_of(kind))}")
+    return r
+
+# read the numbers of an array from C's memory
+fn ir_emit_read_row(row: IrRow, kind: String, start_r: Int):
+    row.for_each(fn(at_r: Int) => row.write(at_r, ir_emit_load_as(kind, start_r, ir_emit_row_offset(kind, at_r))))
+
+# write them there
+fn ir_emit_write_row(row: IrRow, kind: String, start_r: Int):
+    row.for_each(fn(at_r: Int) => ir_emit_store_as(kind, start_r, ir_emit_row_offset(kind, at_r), row.read(at_r)))
+
+# read a value of a C type, and build the struct when it is one. for an array this gives its
+# address.
 fn ir_emit_read_c(tid: Int, kind: String, address_r: Int, offset_r: Int) -> Int:
+    if is_array_type(tid):
+        array_r := ir_new_array(stored_bytes(tid))
+        ir_emit_read_row(ir_row(array_r, tid), row_of(kind).kind, ir_emit_sum(address_r, offset_r))
+        return array_r
     if not is_c_struct(kind):
         return ir_emit_load_as(kind, address_r, offset_r)
     info := get_type_info(tid)
-    start_r := ir_reg()
-    ir_emit("add {start_r} {address_r} {offset_r}")
+    start_r := ir_emit_sum(address_r, offset_r)
     mut field_regs: List[Int] := []
     for field, i in fields_of(kind):
         field_regs.push(ir_emit_read_c(info.field_types[i], field.kind, start_r, ir_emit_const(field.offset)))
     return ir_emit_struct_of(info.name, tid, field_regs)
 
-# a number in a struct, or in one inside it: its machine type, place and register
+# a number or an array in a struct, or in one inside it: its types, place and register
 struct FieldValue:
+    tid: Int
     kind: String
     offset: Int
     register: Int
@@ -191,26 +216,32 @@ fn ir_emit_field_values(tid: Int, kind: String, start: Int, value_r: Int) -> Lis
     mut values: List[FieldValue] := []
     for field, i in fields_of(kind):
         field_tid := info.field_types[i]
+        offset := start + field.offset
+        if is_array_type(field_tid):
+            values.push(FieldValue(field_tid, field.kind, offset, ir_struct_array(value_r, tid, i)))
+            continue
         r := ir_reg()
         ir_emit("field {r} {value_r} {i * 8} {ir_type_from_tid(field_tid)} {info.fields[i]}")
-        offset := start + field.offset
         if is_c_struct(field.kind):
             values.extend(ir_emit_field_values(field_tid, field.kind, offset, r))
         else:
-            values.push(FieldValue(field.kind, offset, r))
+            values.push(FieldValue(field_tid, field.kind, offset, r))
     return values
 
-# write a value of a C type, or the fields of a struct. they are all read first: nothing
-# says that the memory isn't the struct's own.
+# write a value of a C type, or the fields of a struct. its numbers are all read first:
+# nothing says that the memory isn't the struct's own.
 fn ir_emit_write_c(tid: Int, kind: String, address_r: Int, offset_r: Int, value_r: Int):
     if not is_c_struct(kind):
         ir_emit_store_as(kind, address_r, offset_r, value_r)
         return
     values := ir_emit_field_values(tid, kind, 0, value_r)
-    start_r := ir_reg()
-    ir_emit("add {start_r} {address_r} {offset_r}")
+    start_r := ir_emit_sum(address_r, offset_r)
     for value in values:
-        ir_emit_store_as(value.kind, start_r, ir_emit_const(value.offset), value.register)
+        offset_in_r := ir_emit_const(value.offset)
+        if is_array_type(value.tid):
+            ir_emit_write_row(ir_row(value.register, value.tid), row_of(value.kind).kind, ir_emit_sum(start_r, offset_in_r))
+        else:
+            ir_emit_store_as(value.kind, start_r, offset_in_r, value.register)
 
 # room for this many bytes in the function's own stack memory
 fn ir_emit_stack_room(size: Int) -> Int:

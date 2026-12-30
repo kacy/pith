@@ -234,11 +234,38 @@ fn main():
     print("{sleep_for(Time(0, 1000)).is_ok}")
 ```
 
-A field is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, or another struct from
-an `extern` block. For a `char *`, use `Pointer`. For an array inside a struct, declare a
-field for each element. C leaves room between fields so that each number starts at a
-multiple of its own size, and Pith does the same. A struct that the header marks as packed
-needs `load` and `store` with the offset of each field.
+A field is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, another struct from an
+`extern` block, or an [array](arrays.md) of numbers or `Bool`. For a `char *`, use
+`Pointer`. For an array of pointers or structs, declare a field for each element. C leaves
+room between fields so that each number starts at a multiple of its own size, and Pith does
+the same. A struct that the header marks as packed needs `load` and `store` with the offset
+of each field.
+
+A `float cells[4]` in the header is an `Array[Float32, 4]`, and a `char name[16]` is an
+`Array[UInt8, 16]`:
+
+```pith
+import std.c as c
+
+extern "c":
+    struct Row:
+        id: Int32
+        cells: Array[Float32, 4]
+
+fn main() -> Int!:
+    room := c.buffer(20)!
+    memory := room.pointer()
+    unsafe memory.store[Row](Row(7, [0.5, 1.5, 2.5, 3.5]))
+    print("{unsafe memory.load[Float32](16)} {(unsafe memory.load[Row]()).cells}")
+    return 0
+```
+
+```
+3.5 [0.5, 1.5, 2.5, 3.5]
+```
+
+A function whose parameter is an array gets its address from C, so declare that parameter
+as a `Pointer`.
 
 ## Read what C returns
 

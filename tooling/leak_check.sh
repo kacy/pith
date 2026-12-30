@@ -424,6 +424,7 @@ cases=(
   tests/leaks/leak_text_methods
   tests/leaks/leak_element_of_temporary
   tests/leaks/leak_early_exits
+  tests/leaks/leak_unreachable_statements
   tests/leaks/leak_sets
   tests/leaks/leak_maps
   tests/leaks/leak_start_values

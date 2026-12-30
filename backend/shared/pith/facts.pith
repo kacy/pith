@@ -1,8 +1,8 @@
 # facts.pith - what the count checker has to know about the runtime and the emitter
 #
 # what each runtime function does with counts comes from the runtime's own table, in
-# `facts.txt`, which `pith runtime-facts` writes. what the maps and channels in Pith do is in
-# a table here. a list names functions of both, and a test looks for each of them in the tables.
+# `facts.txt`, which `pith runtime-facts` writes. what the maps, channels and lists in Pith do
+# is in a table here. a list names functions of both, and a test looks for each of them in the tables.
 
 import std.collections as collections
 import std.fs as fs
@@ -19,7 +19,7 @@ pub RELEASES := {
     "pith_bytes_release", "pith_sync_release", "pith_channel_release"
 }
 
-## what the functions of std.runtime.maps and std.runtime.channel do with counts, in the words
+## what the functions of std.runtime.maps, .channel and .lists do with counts, in the words
 ## of `facts.txt`. to these functions the values of a program are plain numbers. a name has no
 ## kind of key: `map_get_opt` is for `map_get_ikey_opt` and `map_get_bkey_opt` too.
 pub BUILTIN_FUNCTIONS := {
@@ -36,10 +36,14 @@ pub BUILTIN_FUNCTIONS := {
     "channel_recv_pair": "own", "channel_try_recv_pair": "own",
     "channel_close": "-", "channel_is_closed": "-", "channel_len": "-", "channel_cap": "-",
     "select_new": "-", "select_recv": "- - - c", "select_send": "- - - c c", "select_wait": "-",
-    "select_received": "own", "select_end": "-"
+    "select_received": "own", "select_end": "-",
+    "list_join": "own", "list_join_int": "own", "list_join_uint": "own", "list_join_float": "own",
+    "list_slice_copy": "own", "list_copy": "own", "list_sort_copy": "own", "list_sort_uints_copy": "own",
+    "list_sort_floats_copy": "own", "list_sort_strings_copy": "own", "list_move_last": "-", "list_remove": "-",
+    "entries_text": "own", "entries_text_int": "own", "entries_text_uint": "own"
 }
 # how their names start. a program's own functions have the name of their module in front.
-BUILTIN_STARTS := ["map_", "channel_", "select_"]
+BUILTIN_STARTS := ["map_", "channel_", "select_", "list_", "entries_text"]
 
 ## constructors of containers that take no count of what a plain store puts in them.
 pub UNTAGGED_CONSTRUCTORS := {"map_new", "map_new_int", "pith_list_new_default"}
@@ -87,6 +91,10 @@ pub EVICTING := [
 
 ## and of those that copy what a container holds into a new one, for a loop.
 pub COPYING := ["map_entries", "map_values", "list_slice_copy"]
+
+## a loop copies a list by filling a new one, which these two do.
+pub EMPTY_LIST := "pith_list_new_default"
+pub FILL_LIST := "list_extend"
 
 ## how the names of the emitter's helpers start: a tuple's cascade, the same for a
 ## tuple on the stack, a fallible argument's release, the release that looks at a side
@@ -176,9 +184,14 @@ impl Facts:
     ## what a function of the runtime, or one in `BUILTIN_FUNCTIONS`, does with counts. none for
     ## any other.
     pub fn ownership(name: String) -> Ownership?:
-        if has_builtin_start(name):
-            return self.builtins.get(name.replace("_ikey", "").replace("_ukey", "").replace("_bkey", ""))
+        if let known = self.builtin_ownership(name):
+            return known
         return self.runtime.get(name)
+
+    fn builtin_ownership(name: String) -> Ownership?:
+        if not has_builtin_start(name):
+            return none
+        return self.builtins.get(name.replace("_ikey", "").replace("_ukey", "").replace("_bkey", ""))
 
     ## the names of the runtime's functions.
     pub fn runtime_functions() -> List[String]:
@@ -186,7 +199,7 @@ impl Facts:
 
     ## whether this is one of the functions in `BUILTIN_FUNCTIONS`.
     pub fn is_builtin(name: String) -> Bool:
-        return has_builtin_start(name) and self.ownership(name) != none
+        return self.builtin_ownership(name) != none
 
     ## whether this is a search, whose result is an address in the map.
     pub fn is_map_search(name: String) -> Bool:

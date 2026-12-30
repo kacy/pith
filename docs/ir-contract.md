@@ -807,7 +807,9 @@ and call `pith_runtime_error`.
 `ir_driver --with-library` leaves the three modules out of a program. Dead code removal then
 writes an `import` line for each function of the library that live code calls. `main` calls
 `library.start` ahead of the program's own globals. If the program needs nothing else from
-the library, the call is removed and the object is not linked.
+the library, the call is removed and the object is not linked. A program that imports one
+of the three modules compiles them all and doesn't use the library, so it never has two
+copies of one function.
 
 The library is compiled with the usual settings. These builds compile the modules from
 source, because they need other code or the whole IR: `PITH_QUARANTINE`, `PITH_SANITIZE`,

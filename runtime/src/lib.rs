@@ -8,7 +8,7 @@
 //! - **ABI & Core Memory**: [`abi`], [`runtime_core`] (ARC structs, weak refs,
 //!   closures, headered cstrings, per-thread object pools, TLS globals, scalar
 //!   builtins), [`cycle`] (stop-the-world cycle collector), [`share`],
-//!   [`child_kind`], [`quarantine`], [`switches`], [`handle_registry`],
+//!   [`child_kind`], [`quarantine`], [`switches`], [`handle`],
 //!   [`failure`], [`atomics`], [`stack_guard`], [`overflow_trap`], [`ffi_util`], [`sync`],
 //!   [`perf`], [`sampler`], [`alloc_sites`], [`int_hash`].
 //! - **Strings, Bytes & Collections**: [`strings`] (length, UTF-8 slicing,
@@ -81,7 +81,7 @@ pub mod child_kind;
 pub mod cycle;
 pub mod failure;
 pub mod ffi_util;
-pub mod handle_registry;
+pub mod handle;
 pub(crate) mod int_hash;
 pub(crate) mod overflow_trap;
 pub mod perf;
@@ -149,11 +149,7 @@ mod loom_models;
 pub use concurrency::blocking;
 
 // Crate-root FFI re-exports used by codegen, tests, and fuzz targets.
-pub use collections::list::{
-    pith_list_slice, pith_list_slice_copy, pith_list_sort_copy,
-    pith_list_sort_floats_copy, pith_list_sort_strings_copy,
-    pith_list_sort_uints_copy,
-};
+pub use collections::list::pith_sort_texts;
 pub use concurrency::{
     pith_atomic_int_compare_set, pith_atomic_int_fetch_add, pith_atomic_int_fetch_sub,
     pith_atomic_int_get, pith_atomic_int_new, pith_atomic_int_set, pith_cell_limit, pith_cell_wait,

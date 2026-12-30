@@ -18,7 +18,6 @@ pub(crate) const TRAP: &str = "asm sideeffect \"ud2\", \"~{memory}\"() cold nore
 
 /// Every spelling of `xs[i] = v`.
 const LIST_STORES: &[&str] = &[
-    "pith_list_set_value", "pith_list_set_value_owned", "pith_list_set_scalar",
     "pith_list_set_value_strict", "pith_list_set_value_owned_strict", "pith_list_set_scalar_strict",
     "pith_list_set_value_checked", "pith_list_set_value_owned_checked", "pith_list_set_scalar_checked",
 ];
@@ -26,7 +25,6 @@ const LIST_STORES: &[&str] = &[
 pub(crate) fn llvm_type(ty: AbiType) -> &'static str {
     match ty {
         AbiType::I64 => "i64",
-        AbiType::I32 => "i32",
         AbiType::F64 => "double",
     }
 }
@@ -46,10 +44,9 @@ pub(crate) const LAYOUT: &[(&str, i64)] = &[
     ("ERR_DIV_OVERFLOW", ERR_DIV_OVERFLOW),
     ("LIST_HANDLE_ALIGN", LIST_HANDLE_ALIGN),
     ("LIST_MAGIC", LIST_MAGIC as i64),
-    ("LIST_LEN", LIST_IMPL_VALUES8_LEN_OFFSET as i64),
-    ("LIST_PTR", LIST_IMPL_VALUES8_PTR_OFFSET as i64),
-    ("LIST_CAP", LIST_IMPL_VALUES8_CAP_OFFSET as i64),
-    ("LIST_ELEM_SIZE", LIST_IMPL_ELEM_SIZE_OFFSET as i64),
+    ("LIST_LEN", LIST_IMPL_VALUES_LEN_OFFSET as i64),
+    ("LIST_PTR", LIST_IMPL_VALUES_PTR_OFFSET as i64),
+    ("LIST_CAP", LIST_IMPL_VALUES_CAP_OFFSET as i64),
     ("LIST_TAG", LIST_IMPL_TYPE_TAG_OFFSET as i64),
     ("LIST_TAG_PRIMITIVE", LIST_TYPE_TAG_PRIMITIVE as i64),
     ("BYTES_HANDLE_ALIGN", BYTES_HANDLE_ALIGN),

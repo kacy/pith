@@ -1,10 +1,9 @@
 # a local bound under different kinds at different sites (a String in one
-# branch and an Int in another, a List here and a Bytes there) is a kinded
-# local: each binding site records the kind of the count it took, a rebind
-# drops the outgoing value under that kind, and the exit cleanup drops what
-# the last binding on the path taken left behind. before that, the prepass
-# dropped such a name from the exit cleanup altogether, and every owned value
-# bound under it leaked (issue #1137: about 47 bytes a string for shape 1).
+# branch and an Int in another, a List here and a Bytes there) gets a slot of its
+# own for each site, and the exit cleanup drops what each one holds. with one
+# slot for all, the prepass dropped the name from the exit cleanup, and every
+# owned value bound under it leaked (issue #1137: about 47 bytes a string for
+# shape 1).
 # one SHAPE per registration in tooling/leak_check.sh.
 import std.bytes as bytes
 import std.env as env
@@ -106,6 +105,13 @@ fn generic_pick[T](x: T, i: Int) -> Int:
     v := x
     return 1
 
+# shape 9: an or-pattern with a name that one alternative takes out of a payload, with a
+# count, and the other out of the tuple. both take one.
+fn alternatives(pair: (Token, String)) -> Int:
+    return match pair:
+        (Token.Word(x), "") | (Token.Count(_), x) => x.len()
+        _ => 0
+
 fn main():
     shape := env.int_or("SHAPE", 1)
     items := ["one", "two", "three"]
@@ -126,6 +132,8 @@ fn main():
             acc = acc + loop_rebind(i)
         elif shape == 7:
             acc = acc + three_arms(token_for(i))
+        elif shape == 9:
+            acc = acc + alternatives((Token.Word("word-{i}"), "")) + alternatives((Token.Count(i), "text-{i}"))
         else:
             acc = acc + generic_pick(i, i) + generic_pick("s-{i}", i)
         i = i + 1

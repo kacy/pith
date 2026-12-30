@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar};
 use std::time::{Duration, Instant};
 
 use crate::collections::list::{
-    pith_list_len, pith_list_push_value, pith_list_release, pith_list_retain_handle,
+    new_list, pith_list_len, pith_list_push_value, pith_list_release, pith_list_retain_handle,
+    ListTypeTag,
 };
 use crate::runtime_core::{
     closure_buffered_for_tests, pith_closure_get_fn, pith_closure_new, pith_closure_release,
@@ -106,7 +107,7 @@ fn flag_off_release_paths_stay_untouched() {
     assert_eq!(suspect_count_for_tests(s as usize), 0);
     unsafe { pith_struct_release(s) }; // frees normally
 
-    let list = unsafe { crate::collections::list::pith_list_new(8, 0) };
+    let list = new_list(ListTypeTag::Primitive);
     unsafe { pith_list_retain_handle(list.ptr as i64) };
     unsafe { pith_list_release(list) };
     assert_eq!(
@@ -204,7 +205,7 @@ fn buffered_list_dies_into_the_graveyard() {
     let elem = unsafe { pith_struct_alloc(1) };
     unsafe { pith_struct_weak_retain(elem) };
 
-    let list = unsafe { crate::collections::list::pith_list_new(8, 4) }; // struct elements
+    let list = new_list(ListTypeTag::Struct); // struct elements
     unsafe { pith_list_push_value(list, elem) }; // list retains
     unsafe { pith_struct_release(elem) }; // list holds the only strong count
     assert_eq!(unsafe { pith_struct_weak_upgrade(elem) }, elem);
@@ -1223,7 +1224,7 @@ fn a_collection_drains_the_graveyard() {
     set_stop_timeout_for_tests(50);
     reset_for_tests();
 
-    let list = unsafe { crate::collections::list::pith_list_new(8, 0) };
+    let list = new_list(ListTypeTag::Primitive);
     unsafe { pith_list_retain_handle(list.ptr as i64) };
     unsafe { pith_list_release(list) }; // 2 -> 1: buffered
     unsafe { pith_list_release(list) }; // 1 -> 0: dies into the graveyard
@@ -1372,7 +1373,7 @@ extern "C" fn channel_holder_tracer(ptr: i64) {
 #[test]
 fn channel_children_and_list_channel_code_are_traced_for_cycle_gc() {
     use crate::child_kind::{CHANNEL as CHILD_KIND_CHANNEL, STRUCT as CK_STRUCT};
-    use crate::collections::list::{cycle_child_code, ListTypeTag};
+    use crate::collections::list::cycle_child_code;
     use crate::concurrency::channel::{
         pith_channel_new, pith_channel_release, put_for_tests,
     };
@@ -1443,7 +1444,6 @@ fn trial_deletion_keeps_cycle_reaching_user_drop_through_channel() {
 #[test]
 #[ignore = "stops the world or spawns the collector; run serially via make test-cycle-gc"]
 fn a_garbage_cycle_holding_buffered_channel_with_user_drop_does_not_drop_during_stw() {
-    use crate::collections::list::ListTypeTag;
     use crate::concurrency::channel::{
         cycle_channel_strong_count, pith_channel_new, pith_channel_release, put_for_tests,
     };
@@ -1527,7 +1527,6 @@ fn a_garbage_cycle_holding_buffered_channel_with_user_drop_does_not_drop_during_
 #[test]
 #[ignore = "stops the world or spawns the collector; run serially via make test-cycle-gc"]
 fn a_garbage_cycle_holding_list_of_channels_with_user_drop_is_left_alone() {
-    use crate::collections::list::{pith_list_new, ListTypeTag};
     use crate::concurrency::channel::{pith_channel_new, pith_channel_release, put_for_tests};
     let _guard = locked();
     force_enabled_for_tests(true);
@@ -1552,7 +1551,7 @@ fn a_garbage_cycle_holding_list_of_channels_with_user_drop_is_left_alone() {
     unsafe { pith_struct_set_dtor(drop_s, dtor_addr) };
     let ch = pith_channel_new(1, ListTypeTag::Struct as i64);
     unsafe { put_for_tests(ch, drop_s) };
-    let list = unsafe { pith_list_new(8, ListTypeTag::Channel as i32) };
+    let list = new_list(ListTypeTag::Channel);
     unsafe {
         pith_list_push_value(list, ch); // list retains ch
         pith_channel_release(ch); // list is sole owner of ch
@@ -1592,7 +1591,6 @@ fn a_garbage_cycle_holding_list_of_channels_with_user_drop_is_left_alone() {
 #[test]
 #[ignore = "stops the world or spawns the collector; run serially via make test-cycle-gc"]
 fn a_drop_free_cycle_through_a_channel_is_collected() {
-    use crate::collections::list::ListTypeTag;
     use crate::concurrency::channel::{
         cycle_channel_strong_count, pith_channel_new, pith_channel_release, pith_channel_retain,
         put_for_tests,

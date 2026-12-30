@@ -1,0 +1,61 @@
+# lists with elements of every kind that has a count, in each place where a list gives one up or
+# takes one: insert, remove, a copy, a slice, a sort, the first and the last element, a join, and
+# the text of a list, a set and a map.
+import leakprobe as probe
+
+struct Item:
+    id: Int
+    names: List[String]
+
+fn text(i: Int, kind: String) -> String:
+    return "{kind} number {i}"
+
+fn changed[T](one: T, other: T) -> List[T]:
+    mut list: List[T] := []
+    list.insert(3, one)
+    list.insert(-1, other)
+    list.insert(1, one)
+    list.remove(0)
+    list.remove(9)
+    list.insert(0, list[1])
+    mut part := list.slice(1, 3)
+    part.extend(list.copy())
+    part.remove(1)
+    return part
+
+fn texts(i: Int) -> Int:
+    mut names := changed(text(i, "name"), text(i, "other"))
+    names.insert(1, text(i, "inserted"))
+    names.insert(names.len(), names[0])
+    mut size := names.join(", ").len() + names.sort()[0].len() + names.sort().last().unwrap_or("").len()
+    if let first = names.first():
+        size += first.len()
+    kept := names.last()
+    names.clear()
+    return size + kept.unwrap_or("").len()
+
+fn shown(i: Int) -> Int:
+    items := changed(Item(i, [text(i, "item")]), Item(i + 1, []))
+    pairs := changed((i, text(i, "pair")), (0, ""))
+    some: String? := text(i, "some")
+    maybe := changed(some, none)
+    names: Set[String] := {text(i, "b"), text(i, "a")}
+    by_name: Map[String, List[Int]] := {text(i, "key"): [i], text(i, "a key"): []}
+    by_number: Map[Int, String] := {i: text(i, "value"), 0 - i: "none"}
+    size := "{items} {pairs} {maybe}".len() + "{names} {by_name} {by_number} {[0.5 + i.to_float()]}".len()
+    return size + items.first().unwrap_or(items[0]).names.len()
+
+fn main():
+    n := probe.rounds()
+    mut size := 0
+    for i in 0..n / 16:
+        size += texts(i) + shown(i)
+        size += changed([i, i], [i]).len() + changed({text(i, "in a set")}, {"few"}).len()
+        size += changed({text(i, "key"): text(i, "value")}, {"few": "one"}).len()
+        size += changed(bytes_from_string_utf8(text(i, "bytes")), bytes_from_string_utf8("few")).len()
+        size += changed(fn(n: Int) => n + i, fn(n: Int) => n).len()
+        size += changed(Channel[Int](1), Channel[Int](1)).len()
+        size += changed([i, i + 1, 0].sort(), [i].copy()).len()
+    if size < 0:
+        print("unreachable")
+    print("{probe.peak_kb()}")

@@ -2,12 +2,11 @@
 
 import std.collections as collections
 from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import RETAINS, VALUE_READ, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
+from facts import RETAINS, VALUE_READ, WORD_STORE, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
 
 MEETS_UNKNOWN := "a value of unknown kind meets a count"
-pub NOT_DEFINED := "a call of a function that nothing defines"
 
 ## calls that keep the count of an argument only when they succeed, which their
 ## result says.
@@ -97,6 +96,9 @@ impl Transfer:
     fn make_on_stack(register: String, bits: Int):
         self.make(register, 0)
         self.state.note(self.state.value(register), bits)
+
+    fn is_on_stack(register: String) -> Bool:
+        return if let object = self.state.object_in(register): self.state.is(object, STACK_SHELL) else: false
 
     ## what a register is called in the name of a field, so that a read and a store
     ## through two loads of the same struct name the same field.
@@ -312,7 +314,7 @@ impl Transfer:
         is_shell := is_tuple(kind)
         object := self.new_object(target, 1)
         if is_shell:
-            state.note(object, if self.is_result_box(values): SHELL + RESULT_SHELL else: SHELL)
+            state.note(object, if self.check.function.result_boxes.contains(target): SHELL + RESULT_SHELL else: SHELL)
         for register, index in values:
             if state.spend_weak_credit(register):
                 continue
@@ -327,13 +329,6 @@ impl Transfer:
         self.set(target, object)
         return 0
 
-    ## whether a shell holds a flag, a value and an error, with the value or the error
-    ## empty.
-    fn is_result_box(values: List[String]) -> Bool:
-        if values.len() != 3 or not ["0", "1"].contains(self.constant(values[0]).unwrap_or("")):
-            return false
-        return collections.any([self.state.value(values[1]), self.state.value(values[2])], fn(value: String) => value == NULL or value == PLAIN)
-
     ## what a runtime function does with counts, also when it is one of the builtins in Pith. none
     ## for any other function of the program, whatever its name is.
     fn runtime_ownership(callee: String) -> Ownership?!Undecided:
@@ -341,7 +336,7 @@ impl Transfer:
             return none
         if let ownership = self.check.facts.ownership(callee):
             return ownership
-        fail Undecided.Because(NOT_DEFINED)
+        fail Undecided.Because("a call of a function that nothing defines")
 
     ## a call of a function by its name. returns the value of its result.
     fn call(call: Call) -> String!Undecided:
@@ -359,6 +354,9 @@ impl Transfer:
             self.release_with_fields(callee, first)!
             return PLAIN
         if is_emitted_unshare(callee):
+            # the box that comes back has a count of what is in it
+            if let object = self.state.object_in(first):
+                self.hand_over(object, callee)
             self.take(first, callee)!
             return self.new_object(call.result, 1)
         if RETAINS.contains(callee):
@@ -494,6 +492,9 @@ impl Transfer:
     fn consume(call: Call, ownership: Ownership) -> Int!Undecided:
         for index in ownership.consumed:
             if let argument = call.arguments.get(index):
+                # C also gets the address of room on the stack, which has no count
+                if call.callee == WORD_STORE and self.is_on_stack(argument):
+                    continue
                 self.take(argument, call.callee)!
                 if CONDITIONAL_TAKES.contains(call.callee):
                     if let object = self.state.object_in(argument):
@@ -520,9 +521,8 @@ impl Transfer:
     ## what is known of a call's result besides its count.
     fn note_result(object: String, call: Call):
         state := self.state
-        if call.callee == "pith_struct_alloc" and is_tuple(call.kind):
-            is_result := self.constant(call.arguments.first().unwrap_or("")) == "3"
-            state.note(object, if is_result: SHELL + RESULT_SHELL else: SHELL)
+        if call.callee == "pith_struct_alloc":
+            state.note(object, if self.check.function.result_boxes.contains(call.result): SHELL + RESULT_SHELL else: SHELL)
         elif OPTIONAL_RESULTS.contains(call.callee):
             state.note(object, SHELL + NONE_IS_NULL)
 

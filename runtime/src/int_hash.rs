@@ -4,7 +4,7 @@
 //! default siphash spends time on flooding protection these tables do not
 //! need, on paths an http server takes several times per request.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 #[derive(Default)]
@@ -55,7 +55,6 @@ impl Hasher for IntHasher {
 
 pub(crate) type IntBuildHasher = BuildHasherDefault<IntHasher>;
 pub(crate) type IntMap<K, V> = HashMap<K, V, IntBuildHasher>;
-pub(crate) type IntSet<K> = HashSet<K, IntBuildHasher>;
 
 #[cfg(test)]
 mod tests {
@@ -93,7 +92,7 @@ mod tests {
     }
 
     #[test]
-    fn maps_and_sets_behave_like_the_std_ones() {
+    fn maps_behave_like_the_std_ones() {
         let mut map: IntMap<(i32, u8), i64> = IntMap::default();
         for fd in 0..1000 {
             map.insert((fd, (fd % 2) as u8), fd as i64 * 3);
@@ -102,10 +101,5 @@ mod tests {
             assert_eq!(map.get(&(fd, (fd % 2) as u8)), Some(&(fd as i64 * 3)));
             assert_eq!(map.get(&(fd, ((fd + 1) % 2) as u8)), None);
         }
-        let mut set: IntSet<usize> = IntSet::default();
-        assert!(set.insert(8));
-        assert!(!set.insert(8));
-        assert!(set.remove(&8));
-        assert!(set.is_empty());
     }
 }

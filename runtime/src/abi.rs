@@ -34,9 +34,9 @@
 //!   [ ..] env: [i64; N], env_tags: [u8; N] (tagged via `child_kind::*`)
 //!
 //! ListImpl (ptr points to ListImpl; field offsets exported in `collections::list`):
-//!   [  0] magic: u32 ("PLST"), rc: AtomicU32, identity: u64, ...
-//!   [ ..] values8: VecParts<i64> (ptr, len, cap: for inlined `xs[i]` and `push`)
-//!   [ ..] elem_size, type_tag (`ListTypeTag`), cycle_flags
+//!   [  0] magic: u32 ("FORG"), rc: AtomicU32
+//!   [ ..] values: VecParts<i64> (ptr, len, cap: for inlined `xs[i]` and `push`)
+//!   [ ..] type_tag (`ListTypeTag`), cycle_flags
 //!
 //! PithBytes (ptr points to PithBytes; data_ptr/len pinned at 0/8 for inlined `b[i]`):
 //!   [  0] data_ptr: *const u8   [  8] data_len: usize
@@ -91,7 +91,6 @@
 //!    arbitrary user `Drop` call.** Detach owned values/pipes/handles under the
 //!    lock, drop the guard, then close/release/park.
 //! 2. **Leaf locks** (never acquire another lock while held):
-//!    - `handle_registry::HANDLES` shards (page-crossing lists)
 //!    - `host_fs::handles::FILE_HANDLES`
 //!    - `runtime_core::pool::POOL_REGISTRY`
 //!    - `runtime_core::struct_weak` striped weak-field locks
@@ -113,8 +112,8 @@ pub use crate::bytes::{
 };
 pub use crate::child_kind;
 pub use crate::collections::list::{
-    LIST_HANDLE_ALIGN, LIST_IMPL_ELEM_SIZE_OFFSET, LIST_IMPL_TYPE_TAG_OFFSET,
-    LIST_IMPL_VALUES8_CAP_OFFSET, LIST_IMPL_VALUES8_LEN_OFFSET, LIST_IMPL_VALUES8_PTR_OFFSET, LIST_MAGIC,
+    LIST_HANDLE_ALIGN, LIST_IMPL_TYPE_TAG_OFFSET,
+    LIST_IMPL_VALUES_CAP_OFFSET, LIST_IMPL_VALUES_LEN_OFFSET, LIST_IMPL_VALUES_PTR_OFFSET, LIST_MAGIC,
     LIST_TYPE_TAG_PRIMITIVE,
 };
 pub use crate::runtime_core::{

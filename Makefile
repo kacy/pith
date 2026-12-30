@@ -1,4 +1,4 @@
-.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-edge-waits green-channel-rounds green-errands green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only library-bodies-check library-bodies-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces fuzz-sharing-check fuzz-sharing llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
+.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-edge-waits green-channel-rounds green-errands green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only library-bodies-check library-bodies-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces fuzz-sharing-check fuzz-sharing llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check count-marks-check-result-box-only
 
 
 # prints a bounded account of a failed regression case: exit status, the
@@ -1584,6 +1584,7 @@ MEMCHECK_CASES := \
 	tests/cases/test_result_box_shared_release \
 	tests/cases/test_optional_result_plain_payload \
 	tests/cases/test_crosskind_binding_release \
+	tests/cases/test_or_pattern_counts \
 	tests/cases/test_if_let_crosskind_binding \
 	tests/cases/test_mixed_kind_match_binding \
 	tests/cases/test_match_binding_reuse \
@@ -1795,9 +1796,10 @@ leak-check-only:
 # the two-register result abi is the default. PITH_RESULT_REG=0 turns it off
 # and every `-> T!` function returns its three-slot box again, which is also
 # what generic functions, most interface impl methods, `Float!` and multi-word
-# payloads do. these run the regression corpus, the memcheck set and the leak
-# cases with it off, so the box path keeps its own coverage. the emitter
-# reads the variable, and `pith run` and `pith build` pass it on.
+# payloads do. these run the regression corpus, the memcheck set, the leak
+# cases and the count checker with it off, so the box path keeps its own
+# coverage. the emitter reads the variable, and `pith run` and `pith build`
+# pass it on.
 run-regressions-result-box-only:
 	@PITH_RESULT_REG=0 $(MAKE) --no-print-directory run-regressions-only
 
@@ -1808,6 +1810,9 @@ memcheck-result-box-only:
 
 leak-check-result-box-only:
 	@PITH_RESULT_REG=0 bash tooling/leak_check.sh
+
+count-marks-check-result-box-only:
+	@PITH_RESULT_REG=0 bash tooling/ir_corpus_check.sh count-marks
 
 # --- IR contract over the corpus ---
 # every program with a main is emitted with --validate, which refuses a call

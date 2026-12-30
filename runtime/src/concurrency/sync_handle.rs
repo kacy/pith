@@ -20,7 +20,7 @@
 //! count of what it passes.
 
 use crate::concurrency::atomic_int::Cell;
-use crate::handle_registry;
+use crate::handle;
 use crate::quarantine::{self, Op};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -65,7 +65,7 @@ pub(crate) unsafe fn with_cell_ptr<R>(
     f: impl FnOnce(*const Cell) -> R,
 ) -> Option<R> {
     let ptr = handle as *const Cell;
-    if !handle_registry::plausibly_aligned::<Cell>(ptr as *const ()) {
+    if !handle::plausibly_aligned::<Cell>(ptr as *const ()) {
         return None;
     }
     let header = ptr as *const SyncHeader;

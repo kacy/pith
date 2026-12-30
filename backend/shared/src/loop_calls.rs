@@ -6,7 +6,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_green_maybe_yield",
     "pith_list_get_value_strict",
     "pith_list_len",
-    "pith_list_set_scalar",
     "pith_list_set_scalar_strict",
     "pith_list_set_scalar_checked",
     "pith_list_retain_handle",
@@ -57,14 +56,11 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "max",
     "clamp",
     "pith_list_get_opt_pair",
-    "pith_list_first_opt_pair",
-    "pith_list_last_opt_pair",
 ];
 
 /// Non-mutating runtime constructors that return a freshly allocated, live
 /// `List` handle (magic at offset 0) without freeing or modifying any other handle.
 pub const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
-    "pith_list_new",
     "pith_list_new_default",
     "pith_list_new_cstr",
     "pith_list_new_nested_list",
@@ -74,12 +70,6 @@ pub const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
     "pith_list_new_channel",
     "pith_list_new_sync",
     "pith_list_of",
-    "list_slice_copy",
-    "list_copy",
-    "list_sort_copy",
-    "list_sort_strings_copy",
-    "list_sort_floats_copy",
-    "list_sort_uints_copy",
 ];
 
 /// Non-mutating runtime constructors that return a freshly allocated, live
@@ -101,9 +91,6 @@ pub const LOOP_ALLOC_CSTRING_CALLS: &[&str] = &[
     "bytes_substring_utf8",
     "int_to_string",
     "float_to_string",
-    "list_join",
-    "list_join_int",
-    "list_join_uint",
 ];
 
 /// Runtime retain calls that validate/dereference their `List` handle argument
@@ -149,11 +136,26 @@ pub const LOOP_PRESERVE_LIVE_CALLS: &[&str] = &[
 pub const LOOP_STORAGE_CALLS: &[&str] =
     &["c.memcpy", "c.realloc", "c.pith_storage_take", "c.pith_runtime_error"];
 
+/// The functions of `std/runtime/lists.pith` that make a new list or text and change nothing
+/// else. LLVM reads the bodies of a program's own functions, and these are in the library.
+pub const LOOP_LIBRARY_CALLS: &[&str] = &[
+    "list_slice_copy",
+    "list_copy",
+    "list_sort_copy",
+    "list_sort_strings_copy",
+    "list_sort_floats_copy",
+    "list_sort_uints_copy",
+    "list_join",
+    "list_join_int",
+    "list_join_uint",
+];
+
 /// Every call that leaves the headers of the lists, bytes and strings a loop
 /// already holds alone.
 pub const KEEPING_CALLS: &[&[&str]] = &[
     LOOP_KEEP_CALLS,
     LOOP_STORAGE_CALLS,
+    LOOP_LIBRARY_CALLS,
     LOOP_ALLOC_LIST_CALLS,
     LOOP_ALLOC_BYTES_CALLS,
     LOOP_ALLOC_CSTRING_CALLS,

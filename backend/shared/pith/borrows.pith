@@ -14,7 +14,7 @@
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
 from blocks import Block, blocks_of
-from facts import INIT_GLOBALS, RETAINS, VALUE_READ, Facts, Ownership, ResultValue, is_copying, is_scalar
+from facts import EMPTY_LIST, FILL_LIST, INIT_GLOBALS, RETAINS, VALUE_READ, Facts, Ownership, ResultValue, is_copying, is_scalar
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain, operands
 from writes import FIELD, KnownFunction, LIST, MAP, Writes, find_writes
@@ -554,18 +554,22 @@ fn arrive(start: Map[String, View], end: Map[String, View]) -> Bool:
             has_changed = true
     return has_changed
 
-## the registers and slots with a copy that the runtime made for a loop of this function
+## the registers and slots with a copy that was made for a loop of this function
 ## and that goes nowhere else: the function reads and releases it, and that is all.
 fn private_copies(module: Module, function: Function) -> Map[String, String?]:
     facts := module.facts
     mut copies: Map[String, String?] := {}
+    mut empty_lists: Set[String] := {}
     mut shared: Set[String] := {}
     mut same: List[(String, String)] := []
     for instruction in function.body:
         match instruction:
+            Instruction.CallFunction(call) if call.callee == EMPTY_LIST => empty_lists.add(call.result)
             Instruction.CallFunction(call) if not call.arguments.is_empty() and not module.writes.is_defined(call.callee) =>
                 if is_copying(call.callee):
                     copies[call.result] = if call.callee.ends_with("_borrowed"): call.arguments[0] else: none
+                elif call.callee == FILL_LIST and empty_lists.contains(call.arguments[0]):
+                    copies[call.arguments[0]] = none
                 if not facts.is_release(call.callee):
                     share_arguments(module, shared, call)
             Instruction.Load(to, source) | Instruction.Store(to, source) if copies.contains_key(source) =>

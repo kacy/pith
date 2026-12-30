@@ -9,7 +9,6 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AbiType {
     I64,
-    I32,
     F64,
 }
 

@@ -27,7 +27,7 @@ PAIR_INT_FUNCS := "parse_int,tcp_connect,tcp_listen,tcp_accept,tcp_write,tcp_wri
 PAIR_BOOL_FUNCS := "write_file,append_file,write_file_bytes,append_file_bytes"
 PAIR_STRING_FUNCS := "read_file,exec_output,dns_resolve,tcp_read"
 PAIR_BYTES_FUNCS := "read_file_bytes,read_file_bytes_range,tcp_read_bytes"
-OPT_PAIR_BUILTINS := "pith_list_get_opt_pair,pith_list_first_opt_pair,pith_list_last_opt_pair,channel_recv_pair,channel_try_recv_pair"
+OPT_PAIR_BUILTINS := "pith_list_get_opt_pair,channel_recv_pair,channel_try_recv_pair"
 
 # the tables above as sets, one per table, built the first time any of them
 # is asked and read by key from then on. the comma-joined strings stay the
@@ -173,8 +173,6 @@ pub fn ir_is_opt_pair_builtin_name(name: String) -> Bool:
 pub fn ir_opt_getter_pair_name(name: String) -> String:
     return match name:
         "pith_list_get_opt" => "pith_list_get_opt_pair"
-        "pith_list_first_opt" => "pith_list_first_opt_pair"
-        "pith_list_last_opt" => "pith_list_last_opt_pair"
         "map_get_opt" => "map_find"
         "map_get_ikey_opt" => "map_find_ikey"
         "map_get_bkey_opt" => "map_find_bkey"
@@ -235,7 +233,6 @@ pub fn ir_runtime_call_name(name: String) -> String:
         "int_to_string" => "int_to_string"
         "float_to_string" => "float_to_string"
         "bool_to_string" => "bool_to_string"
-        "len" => "pith_auto_len"
         "substring" => "pith_cstring_substring"
         "split" => "pith_string_split_to_list"
         "split_exact" => "pith_string_split_exact_to_list"
@@ -316,9 +313,8 @@ fn ir_method_list_emit_name(mname: String, obj_type: String) -> String:
         "join" => "list_join"
         "reverse" => "list_reverse"
         "clear" => "list_clear"
-        "get" => "pith_list_get_opt"
-        "first" => "pith_list_first_opt"
-        "last" => "pith_list_last_opt"
+        "get" | "first" | "last" => "pith_list_get_opt"
+        "remove" => "list_remove"
         "pop" => "pith_list_pop_opt"
         "extend" => "list_extend"
         "copy" => "list_copy"
@@ -390,7 +386,7 @@ pub fn ir_method_emit_name(mname: String, obj_type: String) -> String:
             # identity hands back the receiver register itself (no fresh
             # buffer), so its result must never be given an rc kind (the
             # known-return-kind tables deliberately skip string-receiver
-            # to_string): a kinded identity result classifies owned, and the
+            # to_string): an identity result with a kind classifies owned, and the
             # consumer's release would strip a count the receiver's owner
             # still holds.
             "string" => "identity"

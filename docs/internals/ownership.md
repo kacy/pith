@@ -68,10 +68,9 @@ Variables:
   or a list in one match arm and bytes in the next) is alpha-renamed to its own
   monomorphic IR slot (`__sh_<decl_idx>_<name>`) by
   `compiler/ir_alpha_rename.pith` before IR analysis and lowering (#1548).
-  Where a single slot still observes multiple kinds (fallback path
-  `ir_kinded_rc_binds`), it gets a side slot recording the kind of the count
-  its current value holds, releases outgoing values under the recorded kind,
-  and retains returned values instead of transferring the slot's count (#1137).
+  Only the alternatives of an or-pattern share a slot. When one of them takes a
+  count of the value, as a payload does, the others take one too, so a single
+  release at the exit fits them all (`ir_bind_view`).
 - A return hands its count to the caller: a returned variable is
   excluded from the function's exit cleanup, and a returned borrow is
   retained.
@@ -219,9 +218,10 @@ Call arguments:
   ending with the call. The store completes that transfer: an owned
   value goes through the variant of the store that keeps the caller's
   count instead of taking a second one, namely
-  `pith_list_push_value_owned`, `pith_list_set_value_owned`,
-  `pith_list_insert_value_owned`, `map_insert_owned_kind` and its
-  `_ikey` and `_bkey` twins. The emitter picks the variant from the
+  `pith_list_push_value_owned`, `pith_list_set_value_owned_strict` and its
+  `_checked` twin, `map_insert_owned_kind` and its `_ikey` and `_bkey` twins.
+  An insert into a list is a push, after which `list_move_last` moves the element
+  to its place. The emitter picks the variant from the
   value's ownership alone (`ir_owned_container_store_name` and
   `ir_map_kind_store_name`). Whether there is a count to take is the list's
   own business, since only it knows if it was built tagged. An untagged list
@@ -229,8 +229,8 @@ Call arguments:
   rather than an element nothing keeps alive.
 - A *borrowed* heap value stored into a container carries its kind with
   it, and the container takes the one count it needs. The list stores
-  are `pith_list_push_value_kind`, `pith_list_insert_value_kind` and
-  `pith_list_set_value_kind`, and the map stores are `map_insert_kind`,
+  are `pith_list_push_value_kind` and `pith_list_set_value_kind_strict`, and
+  the map stores are `map_insert_kind`,
   `map_insert_ikey_kind`, `map_insert_bkey_kind` and their `_owned_`
   twins. They are chosen by `ir_list_kind_store_name` and
   `ir_map_kind_store_name` and gated on `ir_store_carries_kind`. The
@@ -375,8 +375,7 @@ have one type, so every store gives the same kind. A map without a
 recorded kind holds plain words and releases nothing.
 
 A list store carries the element's kind too (`pith_list_push_value_kind`,
-`pith_list_insert_value_kind`, `pith_list_set_value_kind`, and
-`ListImpl::adopt_element_tag`), but it fixes the opposite error. A list
+`pith_list_set_value_kind_strict`, and `ListImpl::adopt_element_tag`), but it fixes the opposite error. A list
 was tagged correctly nearly always, so the runtime store already
 retained what it was handed, and the emitter, with nothing at the store
 to tell a tagged list from an untagged one, retained a second time. Only

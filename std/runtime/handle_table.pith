@@ -23,6 +23,8 @@
 # `make loom-check` runs these functions side by side in every order that the memory model
 # allows (`runtime/loom_pith/models/handle_table.pith`). change the model with the code.
 
+from std.runtime.table import allocate_zeros
+
 extern "c":
     fn calloc(count: Int, size: Int) -> Pointer
     fn free(memory: Pointer)
@@ -59,7 +61,7 @@ LIMITS := 3
 # the address of each, and both stay until the program ends.
 BLOCK_BITS := 12
 BLOCK := 4096
-TABLE := unsafe calloc(4096, 8)
+TABLE := allocate_zeros(4096 * WORD)
 
 ## where a handle is after `release` or `close`.
 pub enum State:
@@ -89,7 +91,7 @@ fn record_of(handle: Int) -> Pointer:
 
 # the same for a number that is about to get its first handle. null when it can't have one
 fn record_for(number: Int) -> Pointer:
-    if number < 0 or number >= NUMBERS or TABLE.is_null():
+    if number < 0 or number >= NUMBERS:
         return Pointer(0)
     unsafe:
         place := TABLE.offset(bit_shr(number, BLOCK_BITS) * WORD)

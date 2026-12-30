@@ -315,6 +315,7 @@ cases=(
   "tests/leaks/leak_crosskind_binding SHAPE=6"
   "tests/leaks/leak_crosskind_binding SHAPE=7"
   "tests/leaks/leak_crosskind_binding SHAPE=8"
+  "tests/leaks/leak_crosskind_binding SHAPE=9"
   "tests/leaks/leak_match_if_expr SHAPE=1"
   "tests/leaks/leak_match_if_expr SHAPE=2"
   "tests/leaks/leak_match_if_expr SHAPE=3"
@@ -424,6 +425,9 @@ cases=(
   tests/leaks/leak_text_methods
   tests/leaks/leak_element_of_temporary
   tests/leaks/leak_early_exits
+  tests/leaks/leak_unreachable_statements
+  tests/leaks/leak_lists
+  tests/leaks/leak_empty_collections
   tests/leaks/leak_sets
   tests/leaks/leak_maps
   tests/leaks/leak_start_values

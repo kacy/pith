@@ -8,7 +8,7 @@
 //! handle from something that another task owns, and that task can let go meanwhile.
 
 use crate::collections::list::{cycle_child_code, element_tag_from_code, release_element, ListTypeTag};
-use crate::handle_registry;
+use crate::handle;
 use crate::quarantine::{self, Kind, Op};
 use std::alloc::Layout;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU8, AtomicUsize, Ordering};
@@ -65,7 +65,7 @@ struct Slot {
 }
 
 // SAFETY: `magic` is a word of the channel that is cleared before the channel is freed.
-unsafe impl handle_registry::MagicHandle for Channel {
+unsafe impl handle::MagicHandle for Channel {
     const MAGIC: u32 = MAGIC;
     #[inline(always)]
     fn magic_ptr(channel: *const Self) -> *const u32 {
@@ -185,7 +185,7 @@ unsafe fn with_channel<R>(handle: i64, op: Op, look: impl FnOnce(&Channel) -> R)
         look(unsafe { &*channel })
     };
     // SAFETY: as above.
-    unsafe { handle_registry::with_handle_ptr_for(handle as *const (), op, look) }
+    unsafe { handle::with_handle_ptr_for(handle as *const (), op, look) }
 }
 
 /// Make a channel that holds up to `capacity` values, and has values of this element tag.

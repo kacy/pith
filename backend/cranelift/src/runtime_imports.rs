@@ -11,7 +11,6 @@ use std::collections::HashMap;
 pub(crate) fn clif_type(ty: AbiType) -> Type {
     match ty {
         AbiType::I64 => types::I64,
-        AbiType::I32 => types::I32,
         AbiType::F64 => types::F64,
     }
 }

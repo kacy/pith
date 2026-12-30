@@ -1,0 +1,74 @@
+# places where the compiler takes or gives up a count only when a type has one, and that no other
+# program reaches with such a type. each value here is read again after its first owner is gone.
+import std.bytes as bytes
+from std.bytes import ByteBuffer
+
+shared_names := ["one", "two"]
+same_names := shared_names
+threadlocal mut own_names := shared_names
+
+struct Record:
+    pub label: String = make_label()
+    pub notes: List[String] = make_notes()
+    pub size: Int = 0
+
+fn make_label() -> String:
+    return "label-{shared_names.len()}"
+
+fn make_notes() -> List[String]:
+    return ["note-{shared_names.len()}"]
+
+fn sized(n: Int) -> Int!String:
+    if n > 1:
+        fail "size {n}"
+    return n
+
+# a field after one with a default can fail, and the default goes with it
+fn record(n: Int) -> Record!String:
+    return Record(size: sized(n)!)
+
+fn table(i: Int) -> Map[String, Int]:
+    return {"ab{i}": i, "cd{i}": i + 1}
+
+# a map that only the call holds is searched with a part of a text
+fn finds(text: String, i: Int) -> Bool:
+    return table(i).contains_key(text.substring(0, 3))
+
+fn buffer(i: Int) -> ByteBuffer:
+    out := bytes.buffer()
+    out.write_string_utf8("start-{i} ")
+    return out
+
+fn writes(i: Int) -> Int!:
+    return buffer(i).write_string_utf8(i.to_string())!
+
+fn made(s: String) -> String!:
+    if s == "":
+        fail "nothing was given, so there is no text"
+    return s + "!"
+
+# the handler drops the box that its error came from
+fn recovered(boxes: List[String!], i: Int) -> String!:
+    return boxes[0].or_else(fn(message: String) -> String!:
+        boxes.clear()
+        filler := ["filler-{i}-abcdefghijklmnopqrstuvwxyz", "more-{i}-abcdefghijklmnopqrstuvwxyz"]
+        return message + "," + filler[0]
+    )
+
+fn some_names(i: Int) -> List[String]:
+    names: List[String] := if i % 2 == 0: [] else: ["name-{i}"]
+    names.push("last-{i}")
+    return names
+
+fn main():
+    for i in 0..4:
+        own_names.push("own-{i}")
+        print("{shared_names.len()} {same_names[1]} {own_names.len()}")
+        kept := record(i) catch err:
+            print("failed: {err}")
+            continue
+        print("{kept.label} {kept.notes} {kept.size}")
+    for i in 0..4:
+        print("{finds("ab{i} and more", i)} {finds("xx{i} and more", i)} {writes(i) catch 0}")
+        print("{recovered([made(""), made("b")], i) catch "none"} {recovered([made("a{i}")], i) catch "none"}")
+        print("{some_names(i)}")

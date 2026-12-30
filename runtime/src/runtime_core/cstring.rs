@@ -12,7 +12,7 @@ pub(crate) fn pith_strdup_string(text: &str) -> *mut i8 {
     // routing through pith_strdup would probe 16 bytes in front of the rust
     // string's buffer looking for a header no rust allocation has: a read of
     // memory this process does not own whenever the buffer starts its heap
-    // block. pith_alloc_cstring writes the nul terminator itself.
+    // block. alloc_cstring_raw writes the nul terminator itself.
     pith_copy_bytes_to_cstring(text.as_bytes())
 }
 
@@ -90,10 +90,6 @@ pub(super) fn cstring_alloc_size_checked(data_len: usize) -> Option<usize> {
     Some(size)
 }
 
-pub(crate) fn cstring_len_valid(data_len: usize) -> bool {
-    cstring_alloc_size_checked(data_len).is_some()
-}
-
 pub(super) fn cstring_alloc_size(data_len: usize) -> usize {
     match cstring_alloc_size_checked(data_len) {
         Some(size) => size,
@@ -142,7 +138,7 @@ unsafe fn with_cstring_preview<R>(
     f(bytes)
 }
 
-pub(super) fn preview_lossy(bytes: &[u8]) -> String {
+fn preview_lossy(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
@@ -194,12 +190,6 @@ pub fn report_leaked_cstrings() {
     for (n, k) in rows.iter().take(40) {
         eprintln!("  {} x {}", n, k);
     }
-}
-
-/// Allocate a heap cstring with `data_len` data bytes, refcount 1, and the
-/// trailing NUL already written. The caller fills bytes 0..data_len.
-pub(crate) unsafe fn pith_alloc_cstring(data_len: usize) -> *mut i8 {
-    alloc_cstring_raw(data_len)
 }
 
 /// Fallible heap cstring allocator: allocates a headered cstring for `data_len`
@@ -306,7 +296,7 @@ fn alloc_cstring<const HOOKED: bool>(data_len: usize) -> *mut i8 {
 }
 
 /// Find the header of a heap cstring, or None for null pointers, static
-/// literals, and anything else that never came from pith_alloc_cstring.
+/// literals, and anything else that never came from alloc_cstring.
 /// Heap cstring data is always 8-aligned, which rejects most literals
 /// before the header word is ever read; an aligned literal gets one read
 /// of the 16 bytes in front of it (mapped binary data) and fails the magic

@@ -84,11 +84,7 @@ pub static PERF_LIST_GET_VALUE_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_LIST_GET_VALUE_CHECKED_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_LIST_GET_VALUE_UNCHECKED_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_LIST_GET_BYTES_CALLS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_LIST_GET_ELEM8: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_LIST_GET_ELEM_OTHER: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_LIST_SETS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_LIST_INSERTS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_LIST_REMOVES: AtomicUsize = AtomicUsize::new(0);
 
 static PERF_STATS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -290,17 +286,13 @@ pub fn dump_perf_stats() {
             - PERF_LIST_FREES.load(Ordering::Relaxed) as i64,
     );
     eprintln!(
-        "  list ops: push={} get={} get_value={} checked={} unchecked={} get_bytes={} elem8={} elem_other={} set={} insert={} remove={}",
+        "  list ops: push={} get={} get_value={} checked={} unchecked={} get_bytes={} set={}",
         PERF_LIST_PUSHES.load(Ordering::Relaxed),
         PERF_LIST_GETS.load(Ordering::Relaxed),
         PERF_LIST_GET_VALUE_CALLS.load(Ordering::Relaxed),
         PERF_LIST_GET_VALUE_CHECKED_CALLS.load(Ordering::Relaxed),
         PERF_LIST_GET_VALUE_UNCHECKED_CALLS.load(Ordering::Relaxed),
         PERF_LIST_GET_BYTES_CALLS.load(Ordering::Relaxed),
-        PERF_LIST_GET_ELEM8.load(Ordering::Relaxed),
-        PERF_LIST_GET_ELEM_OTHER.load(Ordering::Relaxed),
-        PERF_LIST_SETS.load(Ordering::Relaxed),
-        PERF_LIST_INSERTS.load(Ordering::Relaxed),
-        PERF_LIST_REMOVES.load(Ordering::Relaxed)
+        PERF_LIST_SETS.load(Ordering::Relaxed)
     );
 }

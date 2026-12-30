@@ -27,8 +27,6 @@ pub struct Function:
     ## the locals that the exit cleanup releases, and those of them that are weak
     pub owns: Set[String] = {}
     pub weak_owns: Set[String] = {}
-    ## the locals whose kind changes by path
-    pub mixed: Set[String] = {}
     ## the field each `mark sets FIELD` names, by the place in `body` of the store
     ## that follows it
     pub sets: Map[Int, String] = {}
@@ -42,6 +40,8 @@ pub struct Function:
     ## the kind of an element of the list or the channel in a register, from `mark element`,
     ## when that has a count or isn't known
     pub elements: Map[String, String] = {}
+    ## the registers with a new result box.
+    pub result_boxes: Set[String] = {}
     ## whether it has a mark that says something about its locals
     pub is_marked: Bool = false
     ## the number in each register that an `iconst` sets
@@ -130,17 +130,17 @@ impl Function:
         name := words[2]
         # a mark on one value says nothing about the locals, so the balance rule still can't
         # check a function that has no other marks
-        is_on_value := words[1] == "sets" or count > 3 and ["holds", "payload", "element"].contains(words[1])
+        is_on_value := ["sets", "result"].contains(words[1]) or count > 3 and ["holds", "payload", "element"].contains(words[1])
         self.is_marked = self.is_marked or not is_on_value
         match words[1]:
             "sets" =>
                 self.sets[self.body.len()] = name
                 if ["int", "float", "bool"].contains(words.get(3).unwrap_or("")):
                     self.plain_sets.add(self.body.len())
+            "result" => self.result_boxes.add(name)
             "holds" if count > 3 => self.holds[name] = words.slice(3, count)
             "payload" if count > 3 => self.payloads[name] = words.slice(3, count)
             "element" if count > 3 => self.elements[name] = words[3]
-            "mixed" => self.mixed.add(name)
             "kind" if count > 3 =>
                 self.kinds[name] = words[3]
                 self.raw_kinds[name] = words[3]

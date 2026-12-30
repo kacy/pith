@@ -16,8 +16,8 @@ use std::collections::HashMap;
 /// never alias `loop_hoist::HEADER_FLAGS` (`AliasRegion::Table`).
 const ELEM_FLAGS: MemFlags = MemFlags::new().with_alias_region(Some(AliasRegion::Heap));
 use pith_runtime::abi::{
-    LIST_HANDLE_ALIGN, LIST_IMPL_ELEM_SIZE_OFFSET, LIST_IMPL_TYPE_TAG_OFFSET,
-    LIST_IMPL_VALUES8_LEN_OFFSET, LIST_IMPL_VALUES8_PTR_OFFSET, LIST_MAGIC,
+    LIST_HANDLE_ALIGN, LIST_IMPL_TYPE_TAG_OFFSET, LIST_IMPL_VALUES_LEN_OFFSET,
+    LIST_IMPL_VALUES_PTR_OFFSET, LIST_MAGIC,
     LIST_TYPE_TAG_PRIMITIVE,
 };
 
@@ -37,20 +37,10 @@ pub(super) fn inline_list_get_value(
     let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel_data, list);
 
     let data_ptr = if checked {
-        // `ListImpl::values8` stays empty whenever `elem_size != 8`, so `list_index_in_bounds` alone enforces both
-        // `elem_size == 8` and `0 <= index < len`.
         let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
         exit_unless(builder, in_bounds, done, [zero]);
         data_ptr
     } else {
-        let elem_size = builder.ins().load(
-            types::I64,
-            loop_hoist::HEADER_FLAGS,
-            base,
-            LIST_IMPL_ELEM_SIZE_OFFSET,
-        );
-        let is_eight = builder.ins().icmp_imm(IntCC::Equal, elem_size, 8);
-        let usable = builder.ins().band(live, is_eight);
         let index_nonneg = builder
             .ins()
             .icmp_imm(IntCC::SignedGreaterThanOrEqual, index, 0);
@@ -58,16 +48,16 @@ pub(super) fn inline_list_get_value(
             types::I64,
             loop_hoist::HEADER_FLAGS,
             base,
-            LIST_IMPL_VALUES8_PTR_OFFSET,
+            LIST_IMPL_VALUES_PTR_OFFSET,
         );
         let len = builder.ins().load(
             types::I64,
             loop_hoist::HEADER_FLAGS,
             base,
-            LIST_IMPL_VALUES8_LEN_OFFSET,
+            LIST_IMPL_VALUES_LEN_OFFSET,
         );
         let has_elements = builder.ins().icmp_imm(IntCC::NotEqual, len, 0);
-        let ok = builder.ins().band(usable, index_nonneg);
+        let ok = builder.ins().band(live, index_nonneg);
         let ok = builder.ins().band(ok, has_elements);
         exit_unless(builder, ok, done, [zero]);
         data_ptr
@@ -101,10 +91,6 @@ pub(in crate::ir_consumer) fn inline_list_get_opt(
     builder.append_block_param(done, types::I64); // is_some
     builder.append_block_param(done, types::I64); // value
 
-    // `ListImpl::values8` stays empty for non-8-byte lists and the
-    // invalid-handle sentinel is zeroed, so `list_header` +
-    // `list_index_in_bounds` enforces addressability, magic, `elem_size == 8`
-    // and `0 <= index < len` without an extra load.
     let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel, list);
     let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
 
@@ -280,18 +266,18 @@ fn list_index_in_bounds(
     let flags = loop_hoist::HEADER_FLAGS;
     let len = builder
         .ins()
-        .load(types::I64, flags, base, LIST_IMPL_VALUES8_LEN_OFFSET);
+        .load(types::I64, flags, base, LIST_IMPL_VALUES_LEN_OFFSET);
     let zero = builder.ins().iconst(types::I64, 0);
     let limit = builder.ins().select(usable, len, zero);
     let in_bounds = builder.ins().icmp(IntCC::UnsignedLessThan, index, limit);
     let data_ptr = builder
         .ins()
-        .load(types::I64, flags, base, LIST_IMPL_VALUES8_PTR_OFFSET);
+        .load(types::I64, flags, base, LIST_IMPL_VALUES_PTR_OFFSET);
     (in_bounds, data_ptr)
 }
 
 /// Inline strict `xs[i]` (`pith_list_get_value_strict`), falling back to the
-/// runtime on any invalid handle, non-8-byte list, or out-of-bounds index.
+/// runtime on any invalid handle or out-of-bounds index.
 pub(super) fn inline_list_get_value_strict(
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
@@ -328,26 +314,18 @@ pub(super) fn inline_list_len(
     fallback: FuncRef,
 ) -> Value {
     let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel_data, list);
-    let elem_size = builder.ins().load(
-        types::I64,
-        loop_hoist::HEADER_FLAGS,
-        base,
-        LIST_IMPL_ELEM_SIZE_OFFSET,
-    );
-    let eight = builder.ins().icmp_imm(IntCC::Equal, elem_size, 8);
-    let values8 = builder.ins().band(live, eight);
     let len = builder.ins().load(
         types::I64,
         loop_hoist::HEADER_FLAGS,
         base,
-        LIST_IMPL_VALUES8_LEN_OFFSET,
+        LIST_IMPL_VALUES_LEN_OFFSET,
     );
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
     let fast = builder.create_block();
     let slow = builder.create_block();
     builder.set_cold_block(slow);
-    builder.ins().brif(values8, fast, &[], slow, &[]);
+    builder.ins().brif(live, fast, &[], slow, &[]);
 
     builder.switch_to_block(fast);
     jump_with_i64_arg(builder, done, len);

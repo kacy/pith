@@ -1,0 +1,41 @@
+# reduce with each kind of accumulator, from a new and from a borrowed initial value
+struct Total:
+    pub names: List[String]
+    pub n: Int
+
+fn load(ok: Bool) -> List[String]!:
+    if not ok:
+        fail "no list"
+    return ["start"]
+
+fn with(words: List[String], word: String) -> List[String]:
+    mut all := words.copy()
+    all.push(word)
+    return all
+
+fn grown(r: List[String]!, word: String) -> List[String]!:
+    return with(r!, word)
+
+fn main():
+    words := ["a", "bb", "ccc"]
+    empty: List[String] := []
+    text := "=" + words[0]
+    print(words.reduce(text, fn(all: String, word: String) => all + word))
+    print(empty.reduce(text, fn(all: String, word: String) => all + word))
+    base := ["x"]
+    joined := words.reduce(base, with)
+    same := empty.reduce(base, with)
+    print("{joined} {base} {same}")
+    first := Total(["t"], 0)
+    total := words.reduce(first, fn(t: Total, word: String) => Total(with(t.names, word), t.n + word.len()))
+    print("{total.names} {total.n} {first.names}")
+    pair := words.reduce(("", 0), fn(p: (String, Int), word: String) => (p.0 + word, p.1 + 1))
+    print("{pair.0} {pair.1}")
+    print("{reduce([1, 2, 3], 0, fn(a: Int, b: Int) => a + b)}")
+    seen := empty.reduce(["none"], with)
+    print("{seen}")
+    for ok in [true, false]:
+        start := load(ok)
+        kept := empty.reduce(start, fn(r: List[String]!, word: String) => r)
+        got := words.reduce(start, grown)
+        print("{start.is_ok} {kept.is_ok} {if got.is_ok: got.ok.len() else: got.err.len()}")

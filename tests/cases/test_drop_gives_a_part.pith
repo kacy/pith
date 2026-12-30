@@ -1,0 +1,95 @@
+# a `drop` puts its list into a frozen field and sends that to another task. the list can be filled
+# before the value is made and through the value itself. after that everybody only reads it.
+struct Page:
+    pub frozen rows: List[String]
+
+struct Own:
+    mut rows: List[String]
+    out: Channel[Page]
+
+impl Own:
+    fn add(row: String):
+        self.rows.push(row)
+
+    fn all() -> List[String]:
+        return self.rows
+
+impl Drop for Own:
+    fn drop():
+        self.out.send(Page(self.rows))
+
+struct Ending:
+    mut rows: List[String]
+    out: Channel[Page]
+
+impl Drop for Ending:
+    fn drop():
+        self.rows.push("last")
+        self.out.send(Page(self.rows))
+
+fn read(out: Channel[Page]) -> String:
+    if let page = out.recv():
+        return page.rows.join(" ")
+    return "nothing"
+
+fn close(rows: List[String], out: Channel[Page]):
+    own := Own(rows, out)
+
+fn filled_before(out: Channel[Page]):
+    mut rows: List[String] := []
+    for i in 0..3:
+        rows.push("row{i}")
+    own := Own(rows, out)
+
+fn filled_before_a_function(out: Channel[Page]):
+    mut rows: List[String] := []
+    for i in 0..3:
+        rows.push("given{i}")
+    close(rows, out)
+
+fn filled_through_the_value(out: Channel[Page]):
+    rows := ["a"]
+    own := Own(rows, out)
+    own.rows.push("b")
+    own.add("c")
+
+fn read_after(out: Channel[Page]) -> Int:
+    rows := ["read"]
+    if true:
+        own := Own(rows, out)
+    return rows.len()
+
+fn part_read(out: Channel[Page]) -> Int:
+    own := Own(["part"], out)
+    rows := own.all()
+    return rows.len()
+
+fn copy_changed(out: Channel[Page]) -> Int:
+    mut rows: List[String] := []
+    if true:
+        own := Own(["copied"], out)
+        rows = own.rows.copy()
+    rows.push("mine")
+    return rows.len()
+
+fn in_a_loop(out: Channel[Page]):
+    for i in 0..2:
+        rows := ["round{i}"]
+        rows.push("x")
+        own := Own(rows, out)
+
+fn changed_by_the_drop(out: Channel[Page]):
+    rows := ["first"]
+    rows.push("second")
+    ending := Ending(rows, out)
+
+fn main():
+    out := Channel[Page](10)
+    filled_before(out)
+    filled_before_a_function(out)
+    filled_through_the_value(out)
+    print("{read_after(out)} {part_read(out)} {copy_changed(out)}")
+    in_a_loop(out)
+    changed_by_the_drop(out)
+    for i in 0..9:
+        print(await spawn read(out))

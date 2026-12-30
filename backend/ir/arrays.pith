@@ -8,44 +8,44 @@ from std.collections import any, count_where
 from functions import FunctionText, functions_in
 from ir import Call, Element, Instruction, number
 
-## the bytes of an element, by its machine type.
+# the bytes of an element, by its machine type.
 WIDTHS := {"i8": 1, "u8": 1, "bool": 1, "i16": 2, "u16": 2, "i32": 4, "u32": 4, "i64": 8, "f64": 8}
 
-## the most that one array can take, and all the arrays in one frame. a task's stack has
-## a mebibyte.
+# the most that one array can take, and all the arrays in one frame. a task's stack has
+# a mebibyte.
 MAX_BYTES := 65536
 MAX_FRAME_BYTES := 262144
 
-## storage that a function can reach.
+# storage that a function can reach.
 pub struct Storage:
     pub size: Int
-    ## a parameter is the caller's storage, and only read
+    # a parameter is the caller's storage, and only read
     pub is_writable: Bool
-    ## the name of the array that it is, or is a part of
+    # the name of the array that it is, or is a part of
     root: String = ""
-    ## whether a function that is called can write to it in another way
+    # whether a function that is called can write to it in another way
     is_exposed: Bool = false
 
-## the arrays that a program's functions share.
+# the arrays that a program's functions share.
 pub struct SharedArrays:
-    ## each global array
+    # each global array
     globals: Map[String, Storage] = {}
-    ## the array that each parameter of a function takes, by the number of the parameter
+    # the array that each parameter of a function takes, by the number of the parameter
     parameters: Map[String, Map[Int, Storage]] = {}
 
-## the elements that the declaration of a global array gives.
+# the elements that the declaration of a global array gives.
 pub struct FirstElements:
-    ## their machine type
+    # their machine type
     pub kind: String
     pub numbers: List[String]
 
-## what a global array starts with: `array:24:i64:1,2,3`. none for zeros.
+# what a global array starts with: `array:24:i64:1,2,3`. none for zeros.
 pub fn first_elements(kind: String) -> FirstElements?:
     parts := kind.split(":")
     return if parts.len() == 4: FirstElements(parts[2], parts[3].split(",")) else: none
 
-## the storage that a declaration says: `array:40`, or `result:40` for a parameter that the
-## function writes its result to.
+# the storage that a declaration says: `array:40`, or `result:40` for a parameter that the
+# function writes its result to.
 fn storage_in(name: String, kind: String, writable: String) -> Storage?:
     parts := kind.split(":")
     if parts.len() > 1 and (parts[0] == "array" or parts[0] == "result"):
@@ -53,7 +53,7 @@ fn storage_in(name: String, kind: String, writable: String) -> Storage?:
             return Storage(size, parts[0] == writable, name)
     return none
 
-## the storage of the parameters of a function that take an array, by their number.
+# the storage of the parameters of a function that take an array, by their number.
 pub fn array_parameters(function: FunctionText) -> Map[Int, Storage]:
     mut found: Map[Int, Storage] := {}
     for line, at in function.head.slice(1, function.head.len()):
@@ -62,7 +62,7 @@ pub fn array_parameters(function: FunctionText) -> Map[Int, Storage]:
             found[at] = storage
     return found
 
-## the arrays in the declarations and the parameters of a program.
+# the arrays in the declarations and the parameters of a program.
 pub fn shared_arrays(functions: List[FunctionText], declarations: List[String]) -> SharedArrays:
     shared := SharedArrays()
     for line in declarations:
@@ -79,14 +79,14 @@ pub fn shared_arrays(functions: List[FunctionText], declarations: List[String]) 
             shared.parameters[function.name] = parameters
     return shared
 
-## one function while its lines are looked at.
+# one function while its lines are looked at.
 struct ArrayCheck:
     shared: SharedArrays
     function: FunctionText
     code: List[Instruction]
-    ## the arrays that the function can name
+    # the arrays that the function can name
     named: Map[String, Storage] = {}
-    ## the storage that each register has the address of
+    # the storage that each register has the address of
     addresses: Map[String, Storage] = {}
 
 impl ArrayCheck:
@@ -115,7 +115,7 @@ impl ArrayCheck:
                         self.addresses[result] = Storage(number(element.kind).unwrap_or(0), around.is_writable, around.root, around.is_exposed)
                 _ => continue
 
-    ## the storage that a register has the address of.
+    # the storage that a register has the address of.
     fn array_in(register: String) -> Storage!:
         if let storage = self.addresses.get(register):
             return storage
@@ -124,8 +124,8 @@ impl ArrayCheck:
     fn has_address(registers: List[String]) -> Bool:
         return any(registers, fn(register: String) => self.addresses.contains_key(register))
 
-    ## the array around an element. fails when it has no room for as many as the element
-    ## says.
+    # the array around an element. fails when it has no room for as many as the element
+    # says.
     fn array_around(element: Element, size: Int) -> Storage!:
         around := self.array_in(element.array)!
         if size < 1 or element.count < 1 or size * element.count > around.size:
@@ -143,9 +143,9 @@ impl ArrayCheck:
             fail "a copy to an array that is only read"
         return true
 
-    ## fail unless a call passes arrays where the function takes some of that size, and
-    ## nowhere else. what the function reads must stay as it is until it returns, so the
-    ## result can't go to an array that is also an argument.
+    # fail unless a call passes arrays where the function takes some of that size, and
+    # nowhere else. what the function reads must stay as it is until it returns, so the
+    # result can't go to an array that is also an argument.
     fn check_call(call: Call) -> Bool!:
         takes := self.shared.parameters.get(call.callee).unwrap_or({})
         for argument, at in call.arguments:
@@ -161,13 +161,13 @@ impl ArrayCheck:
                 fail "the result of {call.callee} in one of its arguments"
         return true
 
-    ## the name of the array that a register has an address in, or none for a word.
+    # the name of the array that a register has an address in, or none for a word.
     fn root_of(register: String) -> String?:
         if let storage = self.addresses.get(register):
             return storage.root
         return none
 
-    ## fail when an instruction does with an array what only the array instructions may.
+    # fail when an instruction does with an array what only the array instructions may.
     fn check_line(instruction: Instruction) -> Bool!:
         match instruction:
             Instruction.ArrayRoom(_, size) =>
@@ -207,7 +207,7 @@ impl ArrayCheck:
                     fail "an address where the ir has a word"
         return true
 
-    ## the bytes of all arrays in the frame.
+    # the bytes of all arrays in the frame.
     fn frame_bytes() -> Int:
         mut total := 0
         for instruction in self.code:
@@ -218,7 +218,7 @@ impl ArrayCheck:
 fn width_of(kind: String) -> Int:
     return WIDTHS.get(kind).unwrap_or(0)
 
-## whether a function that takes one storage can be given the other.
+# whether a function that takes one storage can be given the other.
 fn has_place(given: Storage, wanted: Storage) -> Bool:
     return given.size == wanted.size and (given.is_writable or not wanted.is_writable)
 
@@ -233,7 +233,7 @@ fn check_function(function: FunctionText, shared: SharedArrays) -> Bool!:
         fail "{function.name} has {check.frame_bytes()} bytes of arrays in its frame, and {MAX_FRAME_BYTES} is the most"
     return true
 
-## fail unless a program keeps every array's address to the instructions for arrays.
+# fail unless a program keeps every array's address to the instructions for arrays.
 pub fn check_arrays(functions: List[FunctionText], declarations: List[String]) -> Bool!:
     shared := shared_arrays(functions, declarations)
     for line in declarations.filter(fn(line: String) => line.starts_with("global ")):
@@ -248,7 +248,7 @@ pub fn check_arrays(functions: List[FunctionText], declarations: List[String]) -
             check_function(function, shared)!
     return true
 
-## what is wrong with the functions in some text, or nothing.
+# what is wrong with the functions in some text, or nothing.
 fn problem_in(texts: List[String]) -> String:
     functions := functions_in(texts)
     result := check_arrays(functions, [

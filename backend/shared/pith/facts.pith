@@ -7,21 +7,21 @@
 import std.collections as collections
 import std.fs as fs
 
-## each of these gives its argument one more count.
+# each of these gives its argument one more count.
 pub RETAINS := {
     "pith_cstring_retain", "pith_list_retain_handle", "pith_closure_retain", "pith_struct_retain",
     "pith_bytes_retain", "pith_sync_retain", "pith_channel_retain"
 }
 
-## each of these gives up one count of its argument.
+# each of these gives up one count of its argument.
 pub RELEASES := {
     "pith_cstring_release", "pith_list_release_handle", "pith_closure_release", "pith_struct_release",
     "pith_bytes_release", "pith_sync_release", "pith_channel_release"
 }
 
-## what the functions of std.runtime.maps, .channel and .lists do with counts, in the words
-## of `facts.txt`. to these functions the values of a program are plain numbers. a name has no
-## kind of key: `map_get_opt` is for `map_get_ikey_opt` and `map_get_bkey_opt` too.
+# what the functions of std.runtime.maps, .channel and .lists do with counts, in the words
+# of `facts.txt`. to these functions the values of a program are plain numbers. a name has no
+# kind of key: `map_get_opt` is for `map_get_ikey_opt` and `map_get_bkey_opt` too.
 pub BUILTIN_FUNCTIONS := {
     "map_new": "own", "map_new_int": "own", "map_copy": "own", "map_len": "-", "map_is_empty": "-",
     "map_find": "borrow:0", "map_find_substring": "borrow:0", "map_find_span": "borrow:0", "map_find_slice": "borrow:0",
@@ -45,141 +45,141 @@ pub BUILTIN_FUNCTIONS := {
 # how their names start. a program's own functions have the name of their module in front.
 BUILTIN_STARTS := ["map_", "channel_", "select_", "list_", "entries_text"]
 
-## stores that count the value only when the list, their first argument, was built with a
-## tag. the number says which argument the value is.
+# stores that count the value only when the list, their first argument, was built with a
+# tag. the number says which argument the value is.
 pub LIST_STORES := {
     "pith_list_push_value": 1, "pith_list_push_value_owned": 1,
     "pith_list_set_value_strict": 2, "pith_list_set_value_owned_strict": 2,
     "pith_list_set_value_checked": 2, "pith_list_set_value_owned_checked": 2
 }
 
-## the same for the stores that leave out the kind of a map's value.
+# the same for the stores that leave out the kind of a map's value.
 pub MAP_STORES := {
     "map_insert": 2, "map_insert_ikey": 2, "map_insert_bkey": 2,
     "map_get_or_insert": 2, "map_get_or_insert_ikey": 2, "map_get_or_insert_bkey": 2
 }
 
-## the runtime functions that end the process, ...
+# the runtime functions that end the process, ...
 pub NEVER_RETURN := {"exit", "pith_runtime_error", "pith_main_error_exit"}
 # ... and the builtins in std.runtime that do
 BUILTINS_NEVER_RETURN := {
     "assert_failed", "test_failed", "test_error", "skip_test", "end_test", "finish_tests"
 }
 
-## whether a call to this function ends the process. one that the IR has a body for is a
-## builtin or a function of the program, and any other is the runtime's.
+# whether a call to this function ends the process. one that the IR has a body for is a
+# builtin or a function of the program, and any other is the runtime's.
 pub fn never_returns(function: String, has_body: Bool) -> Bool:
     return (if has_body: BUILTINS_NEVER_RETURN else: NEVER_RETURN).contains(function)
 
-## how the name of a C function starts in a call.
+# how the name of a C function starts in a call.
 pub C_FUNCTION := "c."
 
-## the runtime function that std gives a closure to, which it calls.
+# the runtime function that std gives a closure to, which it calls.
 pub RUNS_CLOSURE := "c.pith_run_errand"
 
-## the kinds that never have a count: numbers, and the handle of a task.
+# the kinds that never have a count: numbers, and the handle of a task.
 SCALAR_KINDS := {
     "int", "bool", "float", "void", "Void", "uint", "byte", "char", "i32", "u8", "task", "UInt",
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Pointer"
 }
 
-## how the names of the searches of a map start. each returns the address of the value, ...
+# how the names of the searches of a map start. each returns the address of the value, ...
 MAP_SEARCH := "map_find"
-## ... and this reads it.
+# ... and this reads it.
 pub VALUE_READ := "pith_load_u64"
 
-## stores a word: a value in a map, or one that a C call gets.
+# stores a word: a value in a map, or one that a C call gets.
 pub WORD_STORE := "pith_store_u64"
 
-## parts of the names of the runtime calls that can drop a stored value.
+# parts of the names of the runtime calls that can drop a stored value.
 pub EVICTING := [
     "clear", "remove", "pop", "set_value", "set_kind", "map_insert", "map_drop", "take", "tls_set"
 ]
 
-## and of those that copy what a container holds into a new one, for a loop.
+# and of those that copy what a container holds into a new one, for a loop.
 pub COPYING := ["map_entries", "map_values", "list_slice_copy"]
 
-## a loop copies a list by filling a new one, which these two do.
+# a loop copies a list by filling a new one, which these two do.
 pub EMPTY_LIST := "pith_list_new_default"
 pub FILL_LIST := "list_extend"
 
-## how the names of the emitter's helpers start: a tuple's cascade, the same for a
-## tuple on the stack, a fallible argument's release, and the one that hands back a result
-## box the caller owns alone.
+# how the names of the emitter's helpers start: a tuple's cascade, the same for a
+# tuple on the stack, a fallible argument's release, and the one that hands back a result
+# box the caller owns alone.
 TUPLE_CASCADE := "__tuple_cascade_"
 pub TUPLE_STACK_CASCADE := "__tuple_stack_cascade_"
 RESULT_ARG_RELEASE := "__result_arg_release_"
 RESULT_UNSHARE := "__result_unshare_"
 
-## is in the names of the functions that give the globals their first values.
+# is in the names of the functions that give the globals their first values.
 pub INIT_GLOBALS := "__init_globals"
 
-## what a runtime function's result is.
+# what a runtime function's result is.
 pub enum ResultValue:
-    ## void, or not a counted value
+    # void, or not a counted value
     Plain
-    ## the caller gets a count it must give up
+    # the caller gets a count it must give up
     Owned
-    ## valid only while the argument with this index lives and is unchanged
+    # valid only while the argument with this index lives and is unchanged
     Borrowed(Int)
-    ## an optional with a count that the caller must give up, around a value that is
-    ## borrowed from the argument with this index
+    # an optional with a count that the caller must give up, around a value that is
+    # borrowed from the argument with this index
     Shell(Int)
 
-## what a runtime function does with counts.
+# what a runtime function does with counts.
 pub struct Ownership:
-    ## the arguments whose count it takes over
+    # the arguments whose count it takes over
     pub consumed: List[Int]
     pub result: ResultValue
 
 impl Ownership:
-    ## whether the result is a part of an argument.
+    # whether the result is a part of an argument.
     pub fn is_borrowed() -> Bool:
         return match self.result:
             ResultValue.Borrowed(_) => true
             _ => false
 
 pub struct Facts:
-    ## the runtime functions, by the name the ir calls them
+    # the runtime functions, by the name the ir calls them
     runtime: Map[String, Ownership] = {}
-    ## the ones in `BUILTIN_FUNCTIONS`
+    # the ones in `BUILTIN_FUNCTIONS`
     builtins: Map[String, Ownership] = {}
-    ## the tag of a closure's weak capture
+    # the tag of a closure's weak capture
     pub weak_tag: String = ""
-    ## what `is_helper` said of each name
+    # what `is_helper` said of each name
     helpers: Map[String, Bool] = {}
 
-## whether a value of this kind has a count.
+# whether a value of this kind has a count.
 pub fn has_count(kind: String) -> Bool:
     return kind != "unknown" and not SCALAR_KINDS.contains(kind) and not kind.starts_with("result_reg")
 
-## whether this is one of the kinds that never have a count.
+# whether this is one of the kinds that never have a count.
 pub fn is_scalar(kind: String) -> Bool:
     return SCALAR_KINDS.contains(kind)
 
-## whether this is a release helper that the emitter writes into a module. each gives
-## up its first argument's count.
+# whether this is a release helper that the emitter writes into a module. each gives
+# up its first argument's count.
 pub fn is_emitted_release(callee: String) -> Bool:
     return callee.contains(TUPLE_CASCADE) or callee.contains(RESULT_ARG_RELEASE)
 
-## whether this is the helper that hands back a result box the caller owns alone.
+# whether this is the helper that hands back a result box the caller owns alone.
 pub fn is_emitted_unshare(callee: String) -> Bool:
     return callee.contains(RESULT_UNSHARE)
 
-## whether this helper releases the fields of a tuple on the stack.
+# whether this helper releases the fields of a tuple on the stack.
 pub fn is_stack_cascade(callee: String) -> Bool:
     return callee.contains(TUPLE_STACK_CASCADE)
 
-## whether a runtime call's name says that it can drop a stored value.
+# whether a runtime call's name says that it can drop a stored value.
 pub fn is_evicting(callee: String) -> Bool:
     return collections.any(EVICTING, fn(part: String) => callee.contains(part))
 
-## whether it says that the call copies a container for a loop.
+# whether it says that the call copies a container for a loop.
 pub fn is_copying(callee: String) -> Bool:
     return collections.any(COPYING, fn(part: String) => callee.contains(part))
 
 impl Facts:
-    ## whether this is one of the emitter's helpers. each takes a value apart.
+    # whether this is one of the emitter's helpers. each takes a value apart.
     pub fn is_helper(callee: String) -> Bool:
         if let known = self.helpers.get(callee):
             return known
@@ -187,8 +187,8 @@ impl Facts:
         self.helpers[callee] = is_one
         return is_one
 
-    ## what a function of the runtime, a C function, or one in `BUILTIN_FUNCTIONS`, does with
-    ## counts. none for any other.
+    # what a function of the runtime, a C function, or one in `BUILTIN_FUNCTIONS`, does with
+    # counts. none for any other.
     pub fn ownership(name: String) -> Ownership?:
         # C gets numbers and addresses, and a counted value that it makes is the caller's
         if name.starts_with(C_FUNCTION):
@@ -202,19 +202,19 @@ impl Facts:
             return none
         return self.builtins.get(name.replace("_ikey", "").replace("_ukey", "").replace("_bkey", ""))
 
-    ## the names of the runtime's functions.
+    # the names of the runtime's functions.
     pub fn runtime_functions() -> List[String]:
         return self.runtime.keys()
 
-    ## whether this is one of the functions in `BUILTIN_FUNCTIONS`.
+    # whether this is one of the functions in `BUILTIN_FUNCTIONS`.
     pub fn is_builtin(name: String) -> Bool:
         return self.builtin_ownership(name) != none
 
-    ## whether this is a search, whose result is an address in the map.
+    # whether this is a search, whose result is an address in the map.
     pub fn is_map_search(name: String) -> Bool:
         return name.starts_with(MAP_SEARCH) and self.is_builtin(name)
 
-    ## whether a call gives up a count of its first argument.
+    # whether a call gives up a count of its first argument.
     pub fn is_release(callee: String) -> Bool:
         return self.is_helper(callee) or RELEASES.contains(callee) or callee == "pith_struct_weak_release"
 
@@ -236,11 +236,11 @@ fn ownership_of(words: List[String]) -> Ownership!:
             consumed.push(at)
     return Ownership(consumed: consumed, result: result)
 
-## read `facts.txt` in a directory.
+# read `facts.txt` in a directory.
 pub fn read_facts(directory: String) -> Facts!:
     return parse_facts(fs.read("{directory}/facts.txt")!)!
 
-## the same, from its text.
+# the same, from its text.
 pub fn parse_facts(text: String) -> Facts!:
     facts := Facts()
     for name, ownership in BUILTIN_FUNCTIONS:

@@ -12,21 +12,21 @@ pub struct Binding:
     pub name: String
     pub result: Result
 
-## the names that an expression can use.
+# the names that an expression can use.
 pub struct Reach:
     pub names: List[Binding]
-    ## the `Int` that the conditions look at
+    # the `Int` that the conditions look at
     pub number: String
 
-## an expression that can take several lines: what comes before it, the line that opens
-## it, and its arms.
+# an expression that can take several lines: what comes before it, the line that opens
+# it, and its arms.
 pub struct Form:
     pub before: List[String] = []
     pub head: String
     pub arms: List[String] = []
     pub says: Says
     pub value: fn(Env) -> Value
-    ## whether it can end a function without a `return`
+    # whether it can end a function without a `return`
     pub can_end: Bool = false
 
 struct Condition:
@@ -38,32 +38,32 @@ pub struct Branches:
     pub names: Names
 
 impl Reach:
-    ## this, and one more name.
+    # this, and one more name.
     pub fn with(name: String, result: Result) -> Reach:
         names := self.names.copy()
         names.push(Binding(name, result))
         return Reach(names, self.number)
 
-    ## the value of the `Int`.
+    # the value of the `Int`.
     pub fn number_in(env: Env) -> Int:
         return env[self.number].number()
 
-    ## the code of a string with the `Int` in it.
+    # the code of a string with the `Int` in it.
     fn heap_code(stem: String) -> String:
         return "\"{stem}-{{{self.number}}}-on-the-heap\""
 
-## the environment, and one more value.
+# the environment, and one more value.
 pub fn with_value(env: Env, name: String, value: Value) -> Env:
     more := env.copy()
     more[name] = value
     return more
 
 impl Branches:
-    ## a new name.
+    # a new name.
     pub fn name(stem: String) -> String:
         return self.names.numbered("b{stem}")
 
-    ## a value that says its whole type.
+    # a value that says its whole type.
     pub fn exact(result: Result, reach: Reach) -> Branch:
         return match result:
             Result.OptionalText => self.field("maybe", reach)
@@ -78,7 +78,7 @@ impl Branches:
         owner := self.pack_value(reach)
         return Branch("{owner.code}.{name}", Says.All, fn(env: Env) => field_of(owner.value(env), name))
 
-    ## a pack. most of them have a name.
+    # a pack. most of them have a name.
     fn pack_value(reach: Reach) -> Branch:
         if self.rng.chance(70):
             return self.named(Result.Pack, reach).value()
@@ -92,7 +92,7 @@ impl Branches:
         name := self.rng.pick(known).name
         return Branch(name, Says.All, fn(env: Env) => env[name])
 
-    ## a value without a branch.
+    # a value without a branch.
     fn plain(result: Result, reach: Reach) -> Branch:
         if result.is_optional() and self.rng.chance(35):
             return Branch("none", Says.Nothing, fn(env: Env) => Value.Absent)
@@ -108,7 +108,7 @@ impl Branches:
             return Branch("bpass_{result.letter()}({value.code})", Says.All, value.value)
         return self.exact(result, reach)
 
-    ## a value of a form that only this type has. each form has some of the ten rolls.
+    # a value of a form that only this type has. each form has some of the ten rolls.
     fn special(result: Result, roll: Int, tag: String, reach: Reach) -> Branch?:
         code := reach.heap_code(tag)
         made := fn(env: Env) => heap_text(tag, reach.number_in(env))
@@ -139,7 +139,7 @@ impl Branches:
                 return Branch("({part.code}, {reach.number})", Says.All, pair)
             _ => return none
 
-    ## a value on one line. it can have an `if` in it, `depth` levels of them at most.
+    # a value on one line. it can have an `if` in it, `depth` levels of them at most.
     pub fn inline(result: Result, depth: Int, reach: Reach) -> Branch:
         if depth == 0 or self.rng.chance(40):
             return self.plain(result, reach)
@@ -158,7 +158,7 @@ impl Branches:
         chosen := fn(env: Env) => if condition.holds(env): yes.value(env) else: no.value(env)
         return Branch("(if {condition.code}: {yes.code} else: {no.code})", said_by([yes, no]), chosen)
 
-    ## the other branch of an `if`. it says the type when the first one doesn't.
+    # the other branch of an `if`. it says the type when the first one doesn't.
     fn other(result: Result, depth: Int, reach: Reach, first: Branch) -> Branch:
         value := self.inline(result, depth - 1, reach)
         return if said_by([first, value]) == Says.Nothing: self.exact(result, reach) else: value
@@ -169,7 +169,7 @@ impl Branches:
             return Condition("{reach.number} == {limit}", fn(env: Env) => reach.number_in(env) == limit)
         return Condition("{reach.number} < {limit}", fn(env: Env) => reach.number_in(env) < limit)
 
-    ## a value from an expression that can take several lines.
+    # a value from an expression that can take several lines.
     pub fn form(result: Result, reach: Reach) -> Form:
         tag := self.name("tag")
         part := self.name("part")
@@ -188,7 +188,7 @@ impl Branches:
         value := if first.says == Says.Nothing: self.exact(result, reach) else: first
         return Form(head: value.code, says: value.says, value: value.value)
 
-    ## a value for each arm. one of them says the type.
+    # a value for each arm. one of them says the type.
     fn arms(result: Result, reaches: List[Reach]) -> List[Branch]:
         mut values: List[Branch] := []
         for reach in reaches:
@@ -206,7 +206,7 @@ impl Branches:
             return values[chosen].value(env)
         )
 
-    ## both arms name the whole subject, and the first has a guard.
+    # both arms name the whole subject, and the first has a guard.
     fn match_pack(result: Result, reach: Reach, part: String) -> Form:
         subject := self.pack_value(reach)
         inside := reach.with(part, Result.Pack)
@@ -217,7 +217,7 @@ impl Branches:
             return values[chosen].value(with_value(env, part, subject.value(env)))
         )
 
-    ## the subject is a new result, which is an error for a negative number.
+    # the subject is a new result, which is an error for a negative number.
     fn match_loaded(result: Result, reach: Reach, tag: String, part: String) -> Form:
         loaded := "{part}.ok"
         values := self.arms(result, [reach, reach.with(loaded, Result.Pack)])
@@ -229,7 +229,7 @@ impl Branches:
             return values[1].value(with_value(env, loaded, pack(tag, number)))
         )
 
-    ## the subject is a tuple that nothing else has.
+    # the subject is a tuple that nothing else has.
     fn match_tuple(result: Result, reach: Reach, part: String) -> Form:
         left := self.pack_value(reach)
         right := self.pack_value(reach)
@@ -246,7 +246,7 @@ impl Branches:
             return values[1].value(with_value(named, text, heap_text(text, reach.number_in(env))))
         )
 
-    ## the subject is an enum in a field, and the arms name what is in it.
+    # the subject is an enum in a field, and the arms name what is in it.
     fn match_slot(result: Result, reach: Reach, part: String) -> Form:
         subject := self.pack_value(reach)
         values := self.arms(result, [reach, reach.with(part, Result.Text), reach.with(part, Result.OptionalText)])
@@ -257,7 +257,7 @@ impl Branches:
             return chosen.value(if slot.parts().is_empty(): env else: with_value(env, part, slot.parts()[0]))
         )
 
-    ## the subject is a new string, and the first arm a literal.
+    # the subject is a new string, and the first arm a literal.
     fn match_text(result: Result, reach: Reach, tag: String, part: String) -> Form:
         values := self.arms(result, [reach, reach.with(part, Result.Text)])
         patterns := ["\"{tag}-2-on-the-heap\"", part]
@@ -268,7 +268,7 @@ impl Branches:
             return values[1].value(with_value(env, part, heap_text(tag, number)))
         )
 
-    ## a value that came over a channel, or another when nothing was sent.
+    # a value that came over a channel, or another when nothing was sent.
     fn receive(result: Result, reach: Reach, tag: String, part: String) -> Form:
         channel := self.name("channel")
         first_sent := self.rng.range(1, 3)
@@ -300,7 +300,7 @@ impl Branches:
             value: fn(env: Env) => if is_sent(env): received(env) else: other.value(env)
         )
 
-## a `match` with a value for each of its patterns.
+# a `match` with a value for each of its patterns.
 fn matching(head: String, patterns: List[String], values: List[Branch], value: fn(Env) -> Value) -> Form:
     mut arms: List[String] := []
     for pattern, i in patterns:

@@ -11,60 +11,60 @@ from facts import C_FUNCTION, RUNS_CLOSURE, TUPLE_STACK_CASCADE, Facts, is_emitt
 from ir import Call, FieldRead, Instruction
 from marked_ir import Function, MarkedIr
 
-## the kinds of values that hold nothing with a destructor of the program's. a set has only
-## strings and numbers.
+# the kinds of values that hold nothing with a destructor of the program's. a set has only
+# strings and numbers.
 PLAIN_KINDS := {
     "int", "float", "bool", "string", "bytes", "set", "set_int", "list_string", "AtomicInt", "Mutex", "Semaphore",
     "WaitGroup"
 }
 
-## the kinds that are not the name of a struct in the program.
+# the kinds that are not the name of a struct in the program.
 OTHER_KINDS := {
     "", "unknown", "void", "int", "float", "bool", "string", "bytes", "list", "list_string", "map", "map_int", "set",
     "set_int", "struct", "tuple", "closure", "optional", "result", "result_reg", "channel", "task"
 }
 
-## the destructor of a map or a set.
+# the destructor of a map or a set.
 TABLE_DESTRUCTOR := "std$runtime$table$__dtor_Table"
 
-## the places, as bits: a field of a struct, a global or a threadlocal.
+# the places, as bits: a field of a struct, a global or a threadlocal.
 pub FIELD := 1
 pub LIST := 2
 pub MAP := 4
-## all of them, and whatever else may hold a value.
+# all of them, and whatever else may hold a value.
 pub ANYWHERE := FIELD + LIST + MAP
 
-## a function, with what it says about its registers.
+# a function, with what it says about its registers.
 pub struct KnownFunction:
     pub function: Function
-    ## the registers that hold its own allocations. a store to a field of one fills a new
-    ## struct, and drops nothing.
+    # the registers that hold its own allocations. a store to a field of one fills a new
+    # struct, and drops nothing.
     fresh: Set[String]
-    ## the kind of each register
+    # the kind of each register
     pub kinds: Map[String, String]
-    ## the kinds of the values in the container in a register
+    # the kinds of the values in the container in a register
     holds: Map[String, List[String]]
-    ## the function in a register that holds a closure or a function made there
+    # the function in a register that holds a closure or a function made there
     made: Map[String, String]
 
 pub struct Writes:
     facts: Facts
     ir: MarkedIr
     pub functions: List[KnownFunction]
-    ## the destructors that the module registers, and the same by struct name
+    # the destructors that the module registers, and the same by struct name
     destructors: Set[String] = {}
     by_struct: Map[String, List[String]] = {}
-    ## where each function can take a value out of
+    # where each function can take a value out of
     places: Map[String, Int] = {}
-    ## the same for all the destructors together
+    # the same for all the destructors together
     destructor_places: Int = 0
-    ## the fields that the module writes in a struct that already exists. none when a
-    ## store does not say which field it writes.
+    # the fields that the module writes in a struct that already exists. none when a
+    # store does not say which field it writes.
     written_fields: Set[String]? = none
-    ## what `evicts_from` said of each call
+    # what `evicts_from` said of each call
     evictions: Map[String, Int] = {}
 
-## look through a whole module.
+# look through a whole module.
 pub fn find_writes(facts: Facts, ir: MarkedIr) -> Writes:
     mut writes := Writes(
         facts: facts,
@@ -99,19 +99,19 @@ fn set_of(words: List[String]) -> Set[String]:
         set.add(word)
     return set
 
-## whether a stack tuple's cascade releases only numbers, strings, bytes and locks,
-## which its name spells out. that runs no destructor of the program's.
+# whether a stack tuple's cascade releases only numbers, strings, bytes and locks,
+# which its name spells out. that runs no destructor of the program's.
 fn has_plain_fields(callee: String) -> Bool:
     if let parts = callee.split_once(TUPLE_STACK_CASCADE):
         letters := until(parts.1, "_")
         return letters != "" and collections.all(letters.chars(), fn(letter: String) => "0sby".contains(letter))
     return false
 
-## the text up to the first `mark`.
+# the text up to the first `mark`.
 fn until(text: String, mark: String) -> String:
     return if let parts = text.split_once(mark): parts.0 else: text
 
-## the kind of each register in a function, where the ir says it.
+# the kind of each register in a function, where the ir says it.
 fn register_kinds(ir: MarkedIr, function: Function) -> Map[String, String]:
     mut kinds: Map[String, String] := {}
     for instruction in function.body:
@@ -125,8 +125,8 @@ fn register_kinds(ir: MarkedIr, function: Function) -> Map[String, String]:
             kinds[found.0] = kind
     return kinds
 
-## the function in each register that holds a closure or a function made here, also one
-## read back from a slot that never holds another.
+# the function in each register that holds a closure or a function made here, also one
+# read back from a slot that never holds another.
 fn made_functions(function: Function) -> Map[String, String]:
     mut made: Map[String, String] := {}
     for instruction in function.body:
@@ -137,7 +137,7 @@ fn made_functions(function: Function) -> Map[String, String]:
     if made.is_empty():
         return made
     mut slots: Map[String, String] := {}
-    ## those with more than one function, or with one that isn't known
+    # those with more than one function, or with one that isn't known
     mut unknown := set_of(function.params)
     for instruction in function.body:
         if let Instruction.Store(slot, value) = instruction:
@@ -154,8 +154,8 @@ fn made_functions(function: Function) -> Map[String, String]:
                     made[result] = name
     return made
 
-## the kinds of the values in the container in each register: what a mark says, or what
-## every store to the slot it came from says.
+# the kinds of the values in the container in each register: what a mark says, or what
+# every store to the slot it came from says.
 fn held_kinds(function: Function) -> Map[String, List[String]]:
     mut holds := function.holds.copy()
     mut has_changed := not holds.is_empty()
@@ -175,8 +175,8 @@ fn held_kinds(function: Function) -> Map[String, List[String]]:
         has_changed = holds.len() != before
     return holds
 
-## what every store to a slot says that its container holds. nothing for a parameter, or
-## for a slot that a store says nothing of.
+# what every store to a slot says that its container holds. nothing for a parameter, or
+# for a slot that a store says nothing of.
 fn kinds_of_slots(function: Function, holds: Map[String, List[String]]) -> Map[String, List[String]]:
     mut slots: Map[String, List[String]] := {}
     mut unknown := function.params.copy()
@@ -194,13 +194,13 @@ fn kinds_of_slots(function: Function, holds: Map[String, List[String]]) -> Map[S
     return slots
 
 impl KnownFunction:
-    ## the kind of an argument.
+    # the kind of an argument.
     fn kind_of(call: Call, at: Int) -> String?:
         if let argument = call.arguments.get(at):
             return self.kinds.get(argument)
         return none
 
-    ## the kinds of the values in an argument.
+    # the kinds of the values in an argument.
     fn held_by(call: Call, at: Int) -> List[String]?:
         if let argument = call.arguments.get(at):
             return self.holds.get(argument)
@@ -222,8 +222,8 @@ impl Writes:
                             self.add_destructor(destructor)
                 _ => continue
 
-    ## `module$__dtor_Type` and `__dtor_Type` are destructors of `Type`, and
-    ## `__dtor_Type[string]` is one of an instance of it.
+    # `module$__dtor_Type` and `__dtor_Type` are destructors of `Type`, and
+    # `__dtor_Type[string]` is one of an instance of it.
     fn add_destructor(destructor: String):
         self.destructors.add(destructor)
         at := destructor.last_index_of("__dtor_")
@@ -234,12 +234,12 @@ impl Writes:
                 if not known.contains(destructor):
                     known.push(destructor)
 
-    ## whether the module has a function of this name that the ownership table doesn't describe.
+    # whether the module has a function of this name that the ownership table doesn't describe.
     pub fn is_defined(name: String) -> Bool:
         return self.ir.function_names.contains(name) and not self.facts.is_builtin(name)
 
-    ## the helpers that take a dead value apart don't count: nothing reads the value
-    ## after them.
+    # the helpers that take a dead value apart don't count: nothing reads the value
+    # after them.
     fn find_written_fields() -> Set[String]?:
         mut written: Set[String] := {}
         for known in self.functions:
@@ -286,13 +286,13 @@ impl Writes:
                 break
         return all
 
-    ## a helper of the emitter's takes its own argument apart, which only runs
-    ## destructors.
+    # a helper of the emitter's takes its own argument apart, which only runs
+    # destructors.
     fn helper_places(name: String) -> Int:
         is_harmless := is_emitted_unshare(name) or has_plain_fields(name)
         return if is_harmless: 0 else: self.destructor_places
 
-    ## where the instruction at `at` in a function can take a value out of.
+    # where the instruction at `at` in a function can take a value out of.
     pub fn places_at(known: KnownFunction, at: Int) -> Int:
         return match known.function.body[at]:
             # a number over a number drops nothing
@@ -304,15 +304,15 @@ impl Writes:
             Instruction.Unknown(_) => ANYWHERE
             _ => 0
 
-    ## where the function or closure in a register can. one that was not made here may do
-    ## anything.
+    # where the function or closure in a register can. one that was not made here may do
+    # anything.
     fn places_through(known: KnownFunction, register: String) -> Int:
         if let target = known.made.get(register):
             return self.places.get(target).unwrap_or(0)
         return ANYWHERE
 
-    ## where a runtime call can take a value out of a container, apart from what the
-    ## destructor of that value does.
+    # where a runtime call can take a value out of a container, apart from what the
+    # destructor of that value does.
     pub fn evicts_from(callee: String) -> Int:
         if let places = self.evictions.get(callee):
             return places
@@ -357,7 +357,7 @@ impl Writes:
                 return bit_or(places, self.drop_all_places(kinds))
         return bit_or(places, if let kind = known.kind_of(call, 2): self.drop_places(kind) else: self.destructor_places)
 
-    ## what the destructors that a release of a value of this kind can run may do.
+    # what the destructors that a release of a value of this kind can run may do.
     fn release_places(callee: String, kind: String?) -> Int:
         # the keys of a `map_int` are numbers too, but its values may be anything
         if kind == "list_string" or collections.any(["cstring", "bytes", "sync"], fn(part: String) => callee.contains(part)):
@@ -370,7 +370,7 @@ impl Writes:
     fn drop_all_places(kinds: List[String]) -> Int:
         return kinds.reduce(0, fn(all: Int, kind: String) => bit_or(all, self.drop_places(kind)))
 
-    ## what dropping a value of this kind may do.
+    # what dropping a value of this kind may do.
     fn drop_places(kind: String) -> Int:
         if PLAIN_KINDS.contains(kind):
             return 0
@@ -387,10 +387,10 @@ impl Writes:
         is_struct := declared.is_empty() or declared.contains(generic) or declared.contains(bare)
         return if is_struct: 0 else: self.destructor_places
 
-    ## whether the value that an instruction reads stays for the whole call. it does when
-    ## it comes from a parameter that the function never stores to, and no store in the
-    ## module writes a field of its name: the caller's count keeps the struct, and the
-    ## struct the value.
+    # whether the value that an instruction reads stays for the whole call. it does when
+    # it comes from a parameter that the function never stores to, and no store in the
+    # module writes a field of its name: the caller's count keeps the struct, and the
+    # struct the value.
     pub fn field_lasts(function: Function, field: FieldRead) -> Bool:
         is_written := if let written = self.written_fields: written.contains(field.name) else: true
         if is_written:

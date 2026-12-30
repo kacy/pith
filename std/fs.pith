@@ -81,11 +81,6 @@ TEMP_NAME_RANDOM_BYTES := 8
 TEMP_CREATE_ATTEMPTS := 100
 # errno for a path that already exists (the same on linux and macos).
 EEXIST := 17
-# permission bits: temp files and dirs are private to their owner, and the
-# file write_atomic renames into place gets what write would have given it.
-TEMP_FILE_MODE := 384
-TEMP_DIR_MODE := 448
-ATOMIC_FILE_MODE := 438
 
 fn temp_path_impl(dir_path: String, prefix: String, suffix: String) -> String:
     # a failed random read leaves the name without its random part; the
@@ -95,11 +90,12 @@ fn temp_path_impl(dir_path: String, prefix: String, suffix: String) -> String:
 
 # create a new file under a fresh temp name and write data to it, retrying
 # while the name is taken. the create never follows a symlink and never
-# opens an existing file.
-fn create_temp_file(dir_path: String, prefix: String, suffix: String, data: Bytes, mode: Int) -> String!:
+# opens an existing file. the file is private to its owner, or can be used by
+# the same people as the one that it is going to replace.
+fn create_temp_file(dir_path: String, prefix: String, suffix: String, data: Bytes, replaces: String) -> String!:
     for attempt in 0..TEMP_CREATE_ATTEMPTS:
         file_path := temp_path_impl(dir_path, prefix, suffix)
-        errno := files.create_new(file_path, data, mode)
+        errno := if replaces == "": files.create_new(file_path, data, fd.OWNER_WRITES) else: files.create_replacement(file_path, data, replaces)
         if errno == 0:
             return file_path
         if errno != EEXIST:
@@ -113,7 +109,7 @@ fn create_temp_dir(dir_path: String, prefix: String) -> String!:
         fail "could not create temp dir parent: " + dir_path
     for attempt in 0..TEMP_CREATE_ATTEMPTS:
         temp_dir_path := temp_path_impl(dir_path, prefix, "")
-        errno := fd.create_directory(temp_dir_path, TEMP_DIR_MODE)
+        errno := fd.create_directory(temp_dir_path, fd.OWNER_ENTERS)
         if errno == 0:
             return temp_dir_path
         if errno != EEXIST:
@@ -237,7 +233,7 @@ fn write_bytes_atomic_impl(target_path: String, data: Bytes) -> Bool!:
         if not make_dirs(dir_path):
             fail "could not create parent dir: " + dir_path
     prefix := "." + path.base(target_path) + "."
-    temp_path := create_temp_file(dir_path, prefix, ".tmp", data, ATOMIC_FILE_MODE)!
+    temp_path := create_temp_file(dir_path, prefix, ".tmp", data, target_path)!
     if not rename(temp_path, target_path):
         remove(temp_path)
         fail "could not replace file atomically: " + target_path
@@ -316,11 +312,14 @@ pub fn write_new(path: String, data: Bytes) -> Bool!:
         fail "write_new failed: {path}: {fd.error_text(code)}"
     return true
 
-# write text to a temp file and rename it into place.
+# write text to a temp file and rename it into place. the new file gets the
+# permissions and the group of the one that it replaces, and its owner if the
+# program runs as root. without those rights, it belongs to the program's user,
+# and a group that can't be kept can do no more than all other users.
 pub fn write_atomic(target_path: String, data: String) -> Bool!:
     return write_bytes_atomic_impl(target_path, bytes.from_string_utf8(data))
 
-# write bytes to a temp file and rename it into place.
+# write bytes to a temp file and rename it into place, as write_atomic does.
 pub fn write_bytes_atomic(target_path: String, data: Bytes) -> Bool!:
     return write_bytes_atomic_impl(target_path, data)
 
@@ -334,15 +333,15 @@ pub fn append_bytes(path: String, data: Bytes) -> Bool!:
 
 # open an existing file for reading.
 pub fn open(path: String) -> FileStream!:
-    return io.file_stream(fd.open_shared(path, fd.READ)!)
+    return io.file_stream(fd.open_shared(path, fd.READ, 0)!)
 
 # create or truncate a file for writing.
 pub fn create(path: String) -> FileStream!:
-    return io.file_stream(fd.open_shared(path, fd.WRITE)!)
+    return io.file_stream(fd.open_shared(path, fd.WRITE, fd.ANYONE_WRITES)!)
 
 # open a file for appending.
 pub fn open_append(path: String) -> FileStream!:
-    return io.file_stream(fd.open_shared(path, fd.APPEND)!)
+    return io.file_stream(fd.open_shared(path, fd.APPEND, fd.ANYONE_WRITES)!)
 
 # FileStream's methods live on the struct's home module: std.io declares
 # read/read_all/write/write_all/close and the rest, and they resolve from
@@ -463,14 +462,15 @@ pub fn tree_usage_dedup(dir_path: String, max_depth: Int) -> Bytes!:
     return directory.tree_size_and_shared(dir_path, max_depth) catch reason:
         fail "could not read directory: {dir_path}: {reason}"
 
-# copy one file from one path to another.
+# copy one file from one path to another. a new file gets the permissions of the
+# old one, without what the umask takes away. a file that is there keeps its own.
 pub fn copy(from_path: String, to_path: String) -> Bool!:
     parent := path.dir(to_path)
     if parent != "." and not is_dir(parent):
         if not make_dirs(parent):
             fail "could not create parent dir: " + parent
-    data := read_bytes(from_path)!
-    return write_bytes(to_path, data)
+    found := files.read_with_permissions(from_path)!
+    return files.write_with_permissions(to_path, found.0, found.1)
 
 fn copy_read_file_to(rf: ReadFile, to_path: String) -> Bool!:
     defer rf.close()
@@ -478,7 +478,8 @@ fn copy_read_file_to(rf: ReadFile, to_path: String) -> Bool!:
     if parent != "." and not is_dir(parent):
         if not make_dirs(parent):
             fail "could not create parent dir: " + parent
-    out := create(to_path)!
+    permissions := rf.file.get()!.permissions()!
+    out := io.file_stream(fd.open_shared(to_path, fd.WRITE, permissions)!)
     defer out.close()
     # read to the end and not to `rf.size`: a file under /proc says it is empty,
     # and a log can grow while it is copied
@@ -505,14 +506,12 @@ fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
     if depth > MAX_WALK_DEPTH:
         fail "maximum directory copy depth exceeded: " + from_path
     if is_dir(from_path):
-        if not make_dirs(to_path):
-            fail "could not create dir: " + to_path
+        permissions := fd.path_permissions(from_path)
+        is_new := files.create_directory_with(path.clean(to_path), permissions) catch reason:
+            fail "could not create dir: {to_path}: {reason}"
         slab := dir_slab(from_path, 0)!
-        records := decode_dir_slab(slab, false)!
-        if records.len() == 0:
-            return true
         prefix := dir_entry_prefix(from_path)
-        for rec in records:
+        for rec in decode_dir_slab(slab, false)!:
             entry_path := prefix + rec.name
             dst_path := path.join(to_path, rec.name)
             if rec.kind == SLAB_KIND_LINK:
@@ -525,6 +524,8 @@ fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
                 copy_tree_file(entry_path, dst_path)!
                 continue
             copy_tree_depth(entry_path, dst_path, depth + 1)!
+        if is_new:
+            files.finish_directories([(to_path, permissions)])!
         return true
     if not exists(from_path):
         fail "path does not exist: " + from_path
@@ -532,7 +533,8 @@ fn copy_tree_depth(from_path: String, to_path: String, depth: Int) -> Bool!:
 
 # copy a whole file tree recursively. a link to a file is copied as that file. a
 # link to a directory fails the copy, since following it could copy the same
-# files without end. a socket, a pipe or a device is left out.
+# files without end. a socket, a pipe or a device is left out. permissions are as
+# with copy, for directories too.
 pub fn copy_tree(from_path: String, to_path: String) -> Bool!:
     return copy_tree_depth(from_path, to_path, 0)
 
@@ -594,11 +596,11 @@ pub fn make_temp_dir_in(dir_path: String, prefix: String) -> String!:
 # create a new empty temporary file, readable only by its owner, and return
 # its path.
 pub fn make_temp_file(prefix: String, suffix: String) -> String!:
-    return create_temp_file(os.temp_dir(), prefix, suffix, bytes.empty(), TEMP_FILE_MODE)
+    return create_temp_file(os.temp_dir(), prefix, suffix, bytes.empty(), "")
 
 # create a new empty temporary file inside a specific directory.
 pub fn make_temp_file_in(dir_path: String, prefix: String, suffix: String) -> String!:
-    return create_temp_file(dir_path, prefix, suffix, bytes.empty(), TEMP_FILE_MODE)
+    return create_temp_file(dir_path, prefix, suffix, bytes.empty(), "")
 
 # walk a file tree in preorder starting at root_path.
 # a link is listed as the file or directory it leads to, and a link to a directory

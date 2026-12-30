@@ -11,19 +11,19 @@ import std.os.process as process
 # the ir of `ir_driver`, which every checkout has
 SEED := "compiler/bootstrap/ir_driver.ir"
 
-## the native program, and what it says about this build.
+# the native program, and what it says about this build.
 pub struct Native:
     pub path: String
-    ## its own directory
+    # its own directory
     dir: String
-    ## the runtime's function table, by its hash
+    # the runtime's function table, by its hash
     pub abi: String
-    ## the option that has `ir_driver` finish the ir
+    # the option that has `ir_driver` finish the ir
     pub finish: String
-    ## whether the settings of this build are those that the library is compiled with
+    # whether the settings of this build are those that the library is compiled with
     pub fits_library: Bool
 
-## ask the native program about itself. an unknown value of a setting is an error.
+# ask the native program about itself. an unknown value of a setting is an error.
 pub fn read_native(path: String) -> Native!:
     said := process.command(path).arg("build-info").output()!
     if said.failed():
@@ -35,8 +35,8 @@ pub fn read_native(path: String) -> Native!:
     return Native(path, paths.dir(fs.real_path(path)!), facts["abi"], facts["finish"], facts["library"] == "yes")
 
 impl Native:
-    ## the checkout that it was built in, or none for an install. a directory named
-    ## `compiler` is not enough, since any project can have one.
+    # the checkout that it was built in, or none for an install. a directory named
+    # `compiler` is not enough, since any project can have one.
     pub fn checkout() -> String?:
         mut dir := self.dir
         for _ in 0..4:
@@ -45,9 +45,9 @@ impl Native:
             dir = paths.dir(dir)
         return none
 
-    ## the runtime library to link: what PITH_RUNTIME_LIB names, or else the one that was
-    ## built with this program. another one could be for other source code, and the link
-    ## would not notice.
+    # the runtime library to link: what PITH_RUNTIME_LIB names, or else the one that was
+    # built with this program. another one could be for other source code, and the link
+    # would not notice.
     pub fn runtime_library() -> String!:
         named := env("PITH_RUNTIME_LIB")
         beside := paths.join(self.dir, "libpith_runtime.a")
@@ -59,8 +59,8 @@ impl Native:
             fail "Runtime library not found at {library}"
         return library
 
-    ## where the library for a backend is, or none for an install that does not have all of it.
-    ## in a checkout, it may have to be built first.
+    # where the library for a backend is, or none for an install that does not have all of it.
+    # in a checkout, it may have to be built first.
     pub fn library(backend: String) -> String?:
         name := "pith_library.{backend}.o"
         beside := paths.join(self.dir, name)
@@ -93,7 +93,7 @@ pub fn files_in(dir: String, ending: String) -> List[String]:
     entries := fs.walk(dir) catch []
     return entries.map(fn(entry: fs.Entry) => entry.path).filter(fn(path: String) => path.ends_with(ending))
 
-## whether a program is missing, or older than one of the files that made it.
+# whether a program is missing, or older than one of the files that made it.
 pub fn is_older(program: String, sources: List[String]) -> Bool:
     built := modified(program)
     for source in sources:
@@ -114,13 +114,13 @@ fn object_end(data: Bytes) -> Int:
         at += bytes.read_word(data, at + 4, 4)
     return 0
 
-## whether a file is an object with all its bytes. a full disk or a crash can leave a part.
+# whether a file is an object with all its bytes. a full disk or a crash can leave a part.
 pub fn is_whole_object(path: String) -> Bool:
     data := fs.read_bytes(path) catch bytes.empty()
     end := object_end(data)
     return end > 0 and end <= data.len()
 
-## the program that a setting names, or none when it is not set.
+# the program that a setting names, or none when it is not set.
 pub fn program_from(setting: String) -> String?!:
     path := env(setting)
     if path == "":
@@ -129,21 +129,21 @@ pub fn program_from(setting: String) -> String?!:
         fail "{setting} is set to {path}, which does not exist"
     return path
 
-## a program of the install, if there is an install and it has one.
+# a program of the install, if there is an install and it has one.
 pub fn installed(name: String) -> String?:
     home := env("PITH_HOME")
     path := paths.join(paths.join(home, "lib"), name)
     return if home != "" and fs.exists(path): path else: none
 
-## the runtime abi that the ir in a file was made for, from its first line, or "" when it
-## does not say.
+# the runtime abi that the ir in a file was made for, from its first line, or "" when it
+# does not say.
 pub fn abi_of(ir: String) -> String!:
     first := fs.read(ir)!.split_once("\n").unwrap_or(("", "")).0
     return first.strip_prefix("runtime_abi ").unwrap_or("").trim()
 
-## why a checkout can't use its `ir_driver` as it is, or "" when it can. one for another
-## function table can call the wrong function, and one from before the seed is from before
-## a change to what it does.
+# why a checkout can't use its `ir_driver` as it is, or "" when it can. one for another
+# function table can call the wrong function, and one from before the seed is from before
+# a change to what it does.
 fn driver_problem(root: String, abi: String) -> String:
     driver := paths.join(root, "compiler/ir_driver")
     if not fs.exists(driver):
@@ -157,11 +157,11 @@ fn driver_problem(root: String, abi: String) -> String:
         return "{driver} is older than {paths.join(root, SEED)}"
     return ""
 
-## whether a source is that of `ir_driver`.
+# whether a source is that of `ir_driver`.
 pub fn is_ir_driver(source: String) -> Bool:
     return paths.base(source) == "ir_driver.pith"
 
-## the `ir_driver` to compile a source with.
+# the `ir_driver` to compile a source with.
 pub fn find_ir_driver(native: Native, source: String) -> String!:
     if let named = program_from("PITH_IR_DRIVER")!:
         return named
@@ -191,7 +191,7 @@ pub fn find_ir_driver(native: Native, source: String) -> String!:
         fail "could not build {driver}"
     return driver
 
-## remember which function table a new `ir_driver` was built against.
+# remember which function table a new `ir_driver` was built against.
 pub fn record_abi(program: String, abi: String) -> Bool!:
     return paths.base(program) != "ir_driver" or fs.write_atomic("{program}.abi", abi)!
 

@@ -18,16 +18,16 @@ extern "c":
 # how many bytes an address has
 ADDRESS_SIZE := 8
 
-## the error code of the last C call that failed on this thread. read it right
-## after the call, before anything else can run.
+# the error code of the last C call that failed on this thread. read it right
+# after the call, before anything else can run.
 pub fn errno() -> Int:
     return os_errno()
 
-## what an error code means, such as "No such file or directory".
+# what an error code means, such as "No such file or directory".
 pub fn error_text(code: Int) -> String:
     return unsafe text(strerror(Int32(code))) catch "error {code}"
 
-## a copy of `count` bytes at an address, which must be readable.
+# a copy of `count` bytes at an address, which must be readable.
 pub unsafe fn copy_bytes(start: Pointer, count: Int) -> Bytes:
     copy := bytes.buffer_with_capacity(max(count, 0))
     if count > 0:
@@ -37,22 +37,22 @@ pub unsafe fn copy_bytes(start: Pointer, count: Int) -> Bytes:
         copy.grew(count)
     return copy.take_bytes()
 
-## a copy of the text at an address, up to its NUL byte. fails when the address is
-## null or the text isn't UTF-8.
+# a copy of the text at an address, up to its NUL byte. fails when the address is
+# null or the text isn't UTF-8.
 pub unsafe fn text(start: Pointer) -> String!:
     if start.is_null():
         fail "null has no text"
     return bytes.to_string_utf8(copy_bytes(start, strlen(start)))!
 
-## memory for C to read and write, which is freed with the last use of the value.
+# memory for C to read and write, which is freed with the last use of the value.
 pub struct Buffer:
     memory: Pointer
     # how large the memory is. a program can change `size`, so nothing here relies on that
     room: Int
-    ## how many bytes it was made with
+    # how many bytes it was made with
     pub size: Int
 
-## a buffer of `size` zero bytes.
+# a buffer of `size` zero bytes.
 pub fn buffer(size: Int) -> Buffer!:
     if size < 0:
         fail "a buffer can't have {size} bytes"
@@ -62,20 +62,20 @@ pub fn buffer(size: Int) -> Buffer!:
     return Buffer(memory, size, size)
 
 impl Buffer:
-    ## where the memory starts. it is valid while the buffer is.
+    # where the memory starts. it is valid while the buffer is.
     fn pointer() -> Pointer:
         return self.memory
 
-    ## a copy of the first `count` bytes, or of all of them if there are fewer.
+    # a copy of the first `count` bytes, or of all of them if there are fewer.
     fn bytes(count: Int) -> Bytes:
         return unsafe copy_bytes(self.memory, clamp(count, 0, self.room))
 
-    ## a copy of the text at the start, up to its NUL byte or the end. fails when it
-    ## isn't UTF-8.
+    # a copy of the text at the start, up to its NUL byte or the end. fails when it
+    # isn't UTF-8.
     fn text() -> String!:
         return bytes.to_string_utf8(self.bytes(unsafe strnlen(self.memory, self.room)))!
 
-    ## overwrites the memory with zeros, for a buffer that held a secret.
+    # overwrites the memory with zeros, for a buffer that held a secret.
     fn wipe():
         unsafe memset(self.memory, 0, self.room)
 
@@ -83,17 +83,17 @@ impl Drop for Buffer:
     fn drop():
         unsafe free(self.memory)
 
-## whether text has a NUL byte in it, where C would take the text to end.
+# whether text has a NUL byte in it, where C would take the text to end.
 pub fn has_nul(text: String) -> Bool:
     return (unsafe strlen(text.pointer())) != text.len()
 
-## texts as C takes a list of them, such as the arguments of a program: the address of
-## each, and null after the last.
+# texts as C takes a list of them, such as the arguments of a program: the address of
+# each, and null after the last.
 pub struct TextList:
     texts: List[String]
     addresses: Buffer
 
-## a list of texts for C. fails when one of them has a NUL byte.
+# a list of texts for C. fails when one of them has a NUL byte.
 pub fn text_list(texts: List[String]) -> TextList!:
     # its own list, so that nothing takes a text away while C can see it
     kept := texts.copy()
@@ -105,7 +105,7 @@ pub fn text_list(texts: List[String]) -> TextList!:
     return TextList(kept, addresses)
 
 impl TextList:
-    ## where the list starts. it is valid while the value is.
+    # where the list starts. it is valid while the value is.
     fn pointer() -> Pointer:
         return self.addresses.memory
 

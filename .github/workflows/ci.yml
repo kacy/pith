@@ -206,7 +206,7 @@ jobs:
           # reaches without globstar, so the file list comes from find. the
           # two lsp fixtures are misformatted on purpose: the lsp tests format
           # them.
-          for f in $(find compiler std runtime tools tooling bench examples tests -name '*.pith' \
+          for f in $(find backend compiler std runtime tools tooling bench examples tests -name '*.pith' \
               -not -path tests/lsp/fixtures/misformat.pith \
               -not -path tests/lsp/fixtures/multibyte_misformat.pith | sort); do
             ./compiler/pith_main fmt --check "$f"
@@ -215,6 +215,11 @@ jobs:
               exit 1
             fi
           done
+          # comments open with one #. the sample tests that `pith doc` also reads ##.
+          if git grep -nE '^[[:space:]]*##' -- '*.pith' ':!tools/docsite/sample'; then
+            echo "FAIL a comment opens with more than one #"
+            exit 1
+          fi
 
       - name: check doc coverage
         run: |

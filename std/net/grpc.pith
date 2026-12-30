@@ -159,17 +159,17 @@ fn no_credentials() -> List[String]:
 NO_METADATA := no_credentials()
 
 impl Conn:
-    ## send `metadata` — flat key, value, key, value — on every call over this
-    ## channel, so a credential is attached once at dial instead of threaded
-    ## through every call site:
-    ##
-    ##   conn := grpc.dial_h2c("localhost", 50051)!
-    ##   conn.set_credentials(["authorization", "Bearer " + token])
-    ##
-    ## this mutates the channel rather than returning a configured copy: two
-    ## Conn values sharing one http/2 client would each close it. per-call
-    ## metadata still goes through the *_with_headers forms, and is appended
-    ## after these, so a call can add to them but not silently drop them.
+    # send `metadata` — flat key, value, key, value — on every call over this
+    # channel, so a credential is attached once at dial instead of threaded
+    # through every call site:
+    #
+    #   conn := grpc.dial_h2c("localhost", 50051)!
+    #   conn.set_credentials(["authorization", "Bearer " + token])
+    #
+    # this mutates the channel rather than returning a configured copy: two
+    # Conn values sharing one http/2 client would each close it. per-call
+    # metadata still goes through the *_with_headers forms, and is appended
+    # after these, so a call can add to them but not silently drop them.
     pub fn set_credentials(metadata: List[String]):
         present := if metadata.len() > 0: 1 else: 0
         locked self.credentials_mu:
@@ -1561,12 +1561,12 @@ fn grpc_unary_response(req: http.HttpRequestBytes, dispatch: fn(String, Bytes) -
 # is built by a named helper and returned as a value. the ready-made
 # interceptors below are shaped that way for the same reason.
 
-## the refusal an interceptor returns instead of calling next: a failed result
-## carrying `status` and `message`, which the server sends back as the call's
-## grpc-status and grpc-message.
-##
-##   if not limiter.allow():
-##       return grpc.refuse(grpc.GRPC_RESOURCE_EXHAUSTED, "rate limited")
+# the refusal an interceptor returns instead of calling next: a failed result
+# carrying `status` and `message`, which the server sends back as the call's
+# grpc-status and grpc-message.
+#
+#   if not limiter.allow():
+#       return grpc.refuse(grpc.GRPC_RESOURCE_EXHAUSTED, "rate limited")
 pub fn refuse(status: Int, message: String) -> Bytes!GrpcError:
     fail GrpcError(status, message)
 
@@ -1588,9 +1588,9 @@ fn run_chain(chain: Chain, index: Int, path: String, request: Bytes) -> Bytes!Gr
     next := fn(p: String, r: Bytes) => run_chain(chain, index + 1, p, r)
     return interceptor(next, path, request)!
 
-## wrap `dispatch` in `interceptors` and return the composed dispatch. the
-## first interceptor in the list runs outermost. an empty list returns a
-## dispatch that behaves exactly like the one passed in.
+# wrap `dispatch` in `interceptors` and return the composed dispatch. the
+# first interceptor in the list runs outermost. an empty list returns a
+# dispatch that behaves exactly like the one passed in.
 pub fn intercept(dispatch: fn(String, Bytes) -> Bytes!GrpcError, interceptors: List[fn(fn(String, Bytes) -> Bytes!GrpcError, String, Bytes) -> Bytes!GrpcError]) -> fn(String, Bytes) -> Bytes!GrpcError:
     chain := Chain(interceptors, dispatch)
     return fn(path: String, request: Bytes) => run_chain(chain, 0, path, request)
@@ -1600,18 +1600,18 @@ pub fn intercept(dispatch: fn(String, Bytes) -> Bytes!GrpcError, interceptors: L
 struct Authorizer:
     verify: fn(Map[String, String]) -> Bool
 
-## an interceptor that authorizes every call from its metadata. `verify` gets
-## the caller's metadata — the headers the client attached, minus the ones grpc
-## and the transport own — and returns whether the call may proceed; a refusal
-## is UNAUTHENTICATED and never reaches the dispatch.
-##
-## this is the transport-level hook: it runs before any method body, so one
-## interceptor covers every rpc a server exposes.
-##
-##   fn check_token(md: Map[String, String]) -> Bool:
-##       return jwt.verify_hs256(grpc.bearer_token(md), SECRET).is_ok
-##
-##   grpc.serve(host, port, grpc.intercept(serve_Chat, [grpc.authorize(check_token)]))!
+# an interceptor that authorizes every call from its metadata. `verify` gets
+# the caller's metadata — the headers the client attached, minus the ones grpc
+# and the transport own — and returns whether the call may proceed; a refusal
+# is UNAUTHENTICATED and never reaches the dispatch.
+#
+# this is the transport-level hook: it runs before any method body, so one
+# interceptor covers every rpc a server exposes.
+#
+#   fn check_token(md: Map[String, String]) -> Bool:
+#       return jwt.verify_hs256(grpc.bearer_token(md), SECRET).is_ok
+#
+#   grpc.serve(host, port, grpc.intercept(serve_Chat, [grpc.authorize(check_token)]))!
 pub fn authorize(verify: fn(Map[String, String]) -> Bool) -> fn(fn(String, Bytes) -> Bytes!GrpcError, String, Bytes) -> Bytes!GrpcError:
     guard := Authorizer(verify)
     return fn(next: fn(String, Bytes) -> Bytes!GrpcError, path: String, request: Bytes):
@@ -1619,9 +1619,9 @@ pub fn authorize(verify: fn(Map[String, String]) -> Bool) -> fn(fn(String, Bytes
             return refuse(GRPC_UNAUTHENTICATED, "unauthenticated")
         return next(path, request)
 
-## the bearer token in `metadata`, or "" when the authorization entry is absent
-## or is not a bearer credential. the scheme is matched case-insensitively, as
-## rfc 7235 requires; the token itself is returned untouched.
+# the bearer token in `metadata`, or "" when the authorization entry is absent
+# or is not a bearer credential. the scheme is matched case-insensitively, as
+# rfc 7235 requires; the token itself is returned untouched.
 pub fn bearer_token(metadata: Map[String, String]) -> String:
     value := metadata.get("authorization").unwrap_or("")
     if value.len() < 7:
@@ -1640,30 +1640,30 @@ pub fn bearer_token(metadata: Map[String, String]) -> String:
         position += 1
     return value.substring(7, value.len())
 
-## an interceptor that spends one token from `limiter` per call and answers
-## RESOURCE_EXHAUSTED when the bucket is empty. build one limiter and share it:
-## every serving task drains the same bucket, so the cap holds for the whole
-## server no matter how many connections are open. the same limiter can guard
-## an http surface through web.rate_limit.
-##
-##   limiter := resilience.rate_limiter(100, 20)
-##   grpc.serve(host, port, grpc.intercept(serve_Chat, [grpc.rate_limit(limiter)]))!
+# an interceptor that spends one token from `limiter` per call and answers
+# RESOURCE_EXHAUSTED when the bucket is empty. build one limiter and share it:
+# every serving task drains the same bucket, so the cap holds for the whole
+# server no matter how many connections are open. the same limiter can guard
+# an http surface through web.rate_limit.
+#
+#   limiter := resilience.rate_limiter(100, 20)
+#   grpc.serve(host, port, grpc.intercept(serve_Chat, [grpc.rate_limit(limiter)]))!
 pub fn rate_limit(limiter: resilience.Limiter) -> fn(fn(String, Bytes) -> Bytes!GrpcError, String, Bytes) -> Bytes!GrpcError:
     return fn(next: fn(String, Bytes) -> Bytes!GrpcError, path: String, request: Bytes):
         if not limiter.allow():
             return refuse(GRPC_RESOURCE_EXHAUSTED, "rate limited")
         return next(path, request)
 
-## an interceptor that runs calls through a circuit breaker. a dispatch failure
-## that is the server's own fault — INTERNAL, UNAVAILABLE, DATA_LOSS, or an
-## expired deadline — trips the breaker; a caller's fault (NOT_FOUND, an invalid
-## argument, a refused credential) does not, because a client sending bad
-## requests is not a reason to stop serving good ones. while the circuit is
-## open, callers get UNAVAILABLE immediately instead of waiting on a dependency
-## that is already drowning.
-##
-##   breaker := resilience.circuit_breaker(5, 10_000)
-##   grpc.serve(host, port, grpc.intercept(serve_Chat, [grpc.circuit(breaker)]))!
+# an interceptor that runs calls through a circuit breaker. a dispatch failure
+# that is the server's own fault — INTERNAL, UNAVAILABLE, DATA_LOSS, or an
+# expired deadline — trips the breaker; a caller's fault (NOT_FOUND, an invalid
+# argument, a refused credential) does not, because a client sending bad
+# requests is not a reason to stop serving good ones. while the circuit is
+# open, callers get UNAVAILABLE immediately instead of waiting on a dependency
+# that is already drowning.
+#
+#   breaker := resilience.circuit_breaker(5, 10_000)
+#   grpc.serve(host, port, grpc.intercept(serve_Chat, [grpc.circuit(breaker)]))!
 pub fn circuit(breaker: resilience.Breaker) -> fn(fn(String, Bytes) -> Bytes!GrpcError, String, Bytes) -> Bytes!GrpcError:
     return fn(next: fn(String, Bytes) -> Bytes!GrpcError, path: String, request: Bytes):
         if not breaker.allow():
@@ -1675,8 +1675,8 @@ pub fn circuit(breaker: resilience.Breaker) -> fn(fn(String, Bytes) -> Bytes!Grp
             breaker.success()
         return result
 
-## whether `status` names a failure the server is responsible for, and so one
-## worth counting against a circuit breaker. a caller's own error is not.
+# whether `status` names a failure the server is responsible for, and so one
+# worth counting against a circuit breaker. a caller's own error is not.
 pub fn server_fault(status: Int) -> Bool:
     return status == GRPC_INTERNAL or status == GRPC_UNAVAILABLE or status == GRPC_DATA_LOSS or status == GRPC_DEADLINE_EXCEEDED
 
@@ -1965,12 +1965,12 @@ guard live_mu:
     mut closed_by_shutdown := 0
 mut stream_watch_started := false
 
-## how many rpcs a graceful shutdown had to close because their handler did not.
-##
-## a healthy service reports 0: every long-lived handler noticed
-## GrpcStream.closing() and ended its own stream. anything else names the
-## handlers to fix, and is the difference between a deploy that hands over and
-## one that only looks like it did.
+# how many rpcs a graceful shutdown had to close because their handler did not.
+#
+# a healthy service reports 0: every long-lived handler noticed
+# GrpcStream.closing() and ended its own stream. anything else names the
+# handlers to fix, and is the difference between a deploy that hands over and
+# one that only looks like it did.
 pub fn streams_closed_by_shutdown() -> Int:
     locked live_mu:
         n := closed_by_shutdown

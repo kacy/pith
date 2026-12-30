@@ -24,26 +24,26 @@ extern "pith":
     fn pith_file_ready(number: Int, to_read: Int, timeout_ms: Int, state: Pointer) -> Int
     fn pith_file_wait(number: Int, to_read: Int, timeout_ms: Int, state: Pointer) -> Int
 
-## what a handle is for. sockets have system calls of their own, which are a little faster and
-## refuse everything else.
+# what a handle is for. sockets have system calls of their own, which are a little faster and
+# refuse everything else.
 pub enum Kind:
     Socket
     Pipe
 
-## why a call fails on a handle that is closed, or that another task closes meanwhile.
+# why a call fails on a handle that is closed, or that another task closes meanwhile.
 pub CLOSED := "it is closed"
 
-## why a call fails that reaches one of its limits.
+# why a call fails that reaches one of its limits.
 pub TIMED_OUT := "it timed out"
 
 # what a wait returns when the time was up first
 TIME_UP := 0
 
-## the limits of a handle, in nanoseconds, where 0 is none: how long one read may wait, ...
+# the limits of a handle, in nanoseconds, where 0 is none: how long one read may wait, ...
 pub READ_TIMEOUT := 0
-## ... until when reads may wait, by the clock of `time_nanos`, ...
+# ... until when reads may wait, by the clock of `time_nanos`, ...
 pub READ_DEADLINE := 1
-## ... and until when writes may.
+# ... and until when writes may.
 pub WRITE_DEADLINE := 2
 
 NANOS_PER_MS := 1000000
@@ -68,8 +68,8 @@ NOT_CONNECTED := [107, 57]
 # what `shutdown` ends: reading and writing. it has this number on every system
 BOTH_SIDES := 2
 
-## the handle for a file that a call just opened, which returned its number. a number below 0
-## is the error code of the call, which this returns too.
+# the handle for a file that a call just opened, which returned its number. a number below 0
+# is the error code of the call, which this returns too.
 pub fn of_new(number: Int) -> Int:
     if number < 0:
         return number
@@ -79,7 +79,7 @@ pub fn of_new(number: Int) -> Int:
         return -EMFILE
     return handle
 
-## the number behind a handle, which stays the file's until `release`.
+# the number behind a handle, which stays the file's until `release`.
 pub fn hold(handle: Int) -> Int!:
     number := table.hold(handle)
     if number < 0:
@@ -100,26 +100,26 @@ fn finish(handle: Int, state: State):
         unsafe pith_file_forget(number)
         fd.close_number(number)
 
-## end a hold after a system call that returned `result`. returns 0, or the code of what
-## went wrong, for `failure` and `wait_after`.
+# end a hold after a system call that returned `result`. returns 0, or the code of what
+# went wrong, for `failure` and `wait_after`.
 pub fn release(handle: Int, result: Int) -> Int:
     code := if result < 0: c.errno() else: 0
     is_open := let_go(handle)
     # a close ends the stream, which looks as if the other end had done it
     return if is_open or result > 0: code else: WAS_CLOSED
 
-## what a code from `release` means.
+# what a code from `release` means.
 pub fn failure(code: Int) -> String:
     return if code == WAS_CLOSED: CLOSED else: fd.error_text(code)
 
-## wait until a read or a write returns at once, but for at most `most_ms`, or for as long
-## as it takes when that is negative. returns 1 then, 0 when the time is up, and -1 when the
-## handle is closed.
+# wait until a read or a write returns at once, but for at most `most_ms`, or for as long
+# as it takes when that is negative. returns 1 then, 0 when the time is up, and -1 when the
+# handle is closed.
 pub fn ready(handle: Int, to_read: Bool, most_ms: Int) -> Int:
     return wait_with_hold(handle, to_read, most_ms, true)
 
-## wait until a call that just found the file not to be ready can go on, or for at most
-## `most_ms`. returns what `ready` does.
+# wait until a call that just found the file not to be ready can go on, or for at most
+# `most_ms`. returns what `ready` does.
 pub fn wait(handle: Int, to_read: Bool, most_ms: Int) -> Int:
     return wait_with_hold(handle, to_read, most_ms, false)
 
@@ -161,8 +161,8 @@ fn wait_after(handle: Int, code: Int, to_read: Bool, end: Int) -> Int!:
         fail TIMED_OUT
     return limit
 
-## read some of what there is, but at most `count` bytes, or none once the other end is
-## closed and everything has been read.
+# read some of what there is, but at most `count` bytes, or none once the other end is
+# closed and everything has been read.
 pub fn read_some(handle: Int, kind: Kind, count: Int) -> Bytes!:
     mut code := 0
     mut end := NOT_KNOWN
@@ -190,7 +190,7 @@ fn read_once(handle: Int, kind: Kind, buffer: bytes.ByteBuffer, count: Int) -> I
         unsafe buffer.grew(got)
     return code
 
-## read until the other end is closed, and at most `step` bytes at once.
+# read until the other end is closed, and at most `step` bytes at once.
 pub fn read_rest(handle: Int, kind: Kind, step: Int) -> Bytes!:
     data := bytes.buffer()
     mut end := NOT_KNOWN
@@ -205,7 +205,7 @@ pub fn read_rest(handle: Int, kind: Kind, step: Int) -> Bytes!:
             end = NOT_KNOWN
     return bytes.empty()
 
-## write some of the `count` bytes at an address, which must be readable. returns how many.
+# write some of the `count` bytes at an address, which must be readable. returns how many.
 pub unsafe fn write_some(handle: Int, kind: Kind, start: Pointer, count: Int) -> Int!:
     mut end := NOT_KNOWN
     while true:
@@ -220,8 +220,8 @@ pub unsafe fn write_some(handle: Int, kind: Kind, start: Pointer, count: Int) ->
         end = wait_after(handle, code, false, end)!
     return 0
 
-## close a handle, which ends the calls that wait for it. returns false when it was closed
-## already.
+# close a handle, which ends the calls that wait for it. returns false when it was closed
+# already.
 pub fn close(handle: Int) -> Bool:
     state := table.close(handle)
     finish(handle, state)
@@ -234,9 +234,9 @@ pub fn close(handle: Int) -> Bool:
         let_go(handle)
     return state != State.Stale
 
-## shut a socket down in both directions, without closing it: the calls that wait for it
-## end, and so does the stream for the other end. returns false when it is closed or the
-## system refuses.
+# shut a socket down in both directions, without closing it: the calls that wait for it
+# end, and so does the stream for the other end. returns false when it is closed or the
+# system refuses.
 pub fn shut_down(handle: Int) -> Bool:
     number := table.hold(handle)
     if number < 0:
@@ -248,12 +248,12 @@ pub fn shut_down(handle: Int) -> Bool:
     let_go(handle)
     return is_done
 
-## whether a handle is open, and not shut down.
+# whether a handle is open, and not shut down.
 pub fn is_active(handle: Int) -> Bool:
     return table.is_active(handle)
 
-## change one of the limits of a handle: `ms` milliseconds, or none when that isn't
-## positive. a deadline counts from now.
+# change one of the limits of a handle: `ms` milliseconds, or none when that isn't
+# positive. a deadline counts from now.
 pub fn set_limit(handle: Int, which: Int, ms: Int):
     mut limit := 0
     if ms > 0:

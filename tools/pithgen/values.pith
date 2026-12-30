@@ -9,81 +9,81 @@ pub enum Value:
     Number(Int)
     Text(String)
     Flag(Bool)
-    ## an optional that is `none`. any other optional is the value in it.
+    # an optional that is `none`. any other optional is the value in it.
     Absent
     Items(List[Value])
-    ## a map, as its size. nothing prints more of one.
+    # a map, as its size. nothing prints more of one.
     Entries(Int)
-    ## a struct, as its fields in order
+    # a struct, as its fields in order
     Record(List[Value])
-    ## an enum, as the number of its variant and the payload
+    # an enum, as the number of its variant and the payload
     Variant(Int, List[Value])
 
 impl Value:
-    ## the number in an `Int`.
+    # the number in an `Int`.
     pub fn number() -> Int:
         number: Int? := if let Value.Number(number) = self: number else: none
         return number.value()
 
-    ## the text in a `String`.
+    # the text in a `String`.
     pub fn text() -> String:
         text: String? := if let Value.Text(text) = self: text else: none
         return text.value()
 
-    ## whether a `Bool` is true.
+    # whether a `Bool` is true.
     pub fn is_true() -> Bool:
         return self == Value.Flag(true)
 
-    ## whether an optional is `none`.
+    # whether an optional is `none`.
     pub fn is_absent() -> Bool:
         return self == Value.Absent
 
-    ## the fields of a struct, the elements of a list or the payload of an enum.
+    # the fields of a struct, the elements of a list or the payload of an enum.
     pub fn parts() -> List[Value]:
         return match self:
             Value.Record(parts) | Value.Items(parts) | Value.Variant(_, parts) => parts
             _ => []
 
-    ## the number of an enum's variant.
+    # the number of an enum's variant.
     pub fn variant() -> Int:
         number: Int? := if let Value.Variant(number, _) = self: number else: none
         return number.value()
 
-    ## the length of a string, a list or a map.
+    # the length of a string, a list or a map.
     pub fn length() -> Int:
         return match self:
             Value.Items(items) => items.len()
             Value.Entries(count) => count
             _ => self.text().len()
 
-    ## the text of a number, a string or a `Bool` in an interpolation.
+    # the text of a number, a string or a `Bool` in an interpolation.
     pub fn shown() -> String:
         return match self:
             Value.Number(number) => "{number}"
             Value.Flag(flag) => "{flag}"
             _ => self.text()
 
-## the values of the names in scope.
+# the values of the names in scope.
 pub type Env = Map[String, Value]
 
-## an expression, and how to get its value.
+# an expression, and how to get its value.
 pub struct Expression:
     pub code: String
     pub value: fn(Env) -> Value
 
-## an expression with the same value everywhere.
+# an expression with the same value everywhere.
 pub fn literal(code: String, value: Value) -> Expression:
     return Expression(code, fn(env: Env) => value)
 
-## a number.
+# a number.
 pub fn number_literal(number: Int) -> Expression:
     return literal("{number}", Value.Number(number))
 
-## the code of some expressions, as arguments.
+# the code of some expressions, as arguments.
 pub fn codes(expressions: List[Expression]) -> String:
     return expressions.map(fn(expression: Expression) => expression.code).join(", ")
 
-## the values of some expressions.
+# the values of some expressions.
 pub fn values_of(expressions: List[Expression], env: Env) -> List[Value]:
     return expressions.map(fn(expression: Expression) => expression.value(env))
 

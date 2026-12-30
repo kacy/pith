@@ -8,6 +8,7 @@ import std.bytes as bytes
 import std.fs as fs
 import std.io as io
 import std.net.http as http
+import std.os.path as paths
 import std.time as time
 
 # One stored HTTP cookie.
@@ -223,6 +224,12 @@ pub fn save_cookie_file(jar: CookieJar, file_path: String) -> Int!:
         if written.is_err:
             fail "failed writing cookie jar to stdout"
         return written.ok
+    # cookies can be as good as a password, so a new file is for its owner only
+    if not fs.exists(file_path):
+        fresh := fs.make_temp_file_in(paths.dir(file_path), ".cookies-", "")!
+        if not fs.rename(fresh, file_path):
+            fs.remove(fresh)
+            fail "could not create " + file_path
     fs.write(file_path, text)!
     return text.len()
 

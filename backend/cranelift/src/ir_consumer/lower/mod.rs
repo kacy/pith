@@ -201,6 +201,9 @@ pub(super) fn compile_ir_function_with_loc(
         emit_main_prologue(func_name, codegen, &mut builder, &mut data_gv_cache, mctx, &tokenized);
     }
 
+    // cranelift counts locations from the first one, where the line above that would be its "no
+    // location". counted from 0, no line is
+    builder.func.params.ensure_base_srcloc(cranelift::codegen::ir::SourceLoc::new(0));
     let initial_loc = pith_runtime::backtrace::pack_loc(func_file_id, func_def_line);
     if initial_loc != 0 {
         builder.set_srcloc(cranelift::codegen::ir::SourceLoc::new(initial_loc));

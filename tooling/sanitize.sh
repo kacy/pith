@@ -81,6 +81,12 @@ races_on_purpose=(
   test_scalar_field_race
 )
 
+# a case that uses up the memory it may have, and then needs what it freed. asan
+# keeps freed memory, so it skips these; tsan still runs them.
+needs_freed_memory=(
+  test_read_without_room
+)
+
 export ASAN_OPTIONS="${ASAN_OPTIONS:-detect_leaks=0:detect_stack_use_after_return=0:allocator_may_return_null=1}"
 # tsan's thread leak report is off: on the os-thread backend a task whose
 # handle was stored or passed on and never awaited (a deadline that gave up on
@@ -221,6 +227,7 @@ if [ "$scope" = all ] || [ "$scope" = corpus ]; then
   for expected in tests/expected/*.txt; do
     name="$(basename "$expected" .txt)"
     [ "$kind" = tsan ] && [[ " ${races_on_purpose[*]} " == *" $name "* ]] && continue
+    [ "$kind" = asan ] && [[ " ${needs_freed_memory[*]} " == *" $name "* ]] && continue
     [ -f "tests/cases/$name.pith" ] && echo "tests/cases/$name"
   done | xargs -P "$jobs" -I{} "$0" "$kind" --case "$work" {} "$backends" >>"$results"
 fi

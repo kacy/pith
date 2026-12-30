@@ -6,7 +6,7 @@
 
 import std.os as os
 
-## Package metadata parsed from the `[package]` table of `pith.toml`.
+# Package metadata parsed from the `[package]` table of `pith.toml`.
 pub struct PackageMetadata:
     pub name: String
     pub version: String
@@ -15,7 +15,7 @@ pub struct PackageMetadata:
     pub license: String
     pub pith_req: String
 
-## One dependency or override specification from `pith.toml`.
+# One dependency or override specification from `pith.toml`.
 pub struct DependencySpec:
     pub name: String
     pub path: String = ""
@@ -28,13 +28,13 @@ pub struct DependencySpec:
     pub url: String = ""
     pub hash: String = ""
 
-## Parsed contents of a `pith.toml` manifest file.
+# Parsed contents of a `pith.toml` manifest file.
 pub struct PackageManifest:
     pub meta: PackageMetadata
     pub deps: List[DependencySpec]
     pub overrides: List[DependencySpec]
 
-## One resolved package node in `pith.lock`.
+# One resolved package node in `pith.lock`.
 pub struct LockedPackage:
     pub id: String
     pub name: String
@@ -47,13 +47,13 @@ pub struct LockedPackage:
     pub hash: String
     pub deps: Map[String, String]
 
-## Parsed `pith.lock` file (supports v1 lockfiles and legacy v0 lockfiles).
+# Parsed `pith.lock` file (supports v1 lockfiles and legacy v0 lockfiles).
 pub struct Lockfile:
     pub lock_version: Int
     pub root_deps: Map[String, String]
     pub packages: List[LockedPackage]
 
-## Join two filesystem paths without introducing redundant `./` prefixes.
+# Join two filesystem paths without introducing redundant `./` prefixes.
 pub fn pm_join_path(base: String, child: String) -> String:
     if child.len() == 0:
         return base
@@ -65,7 +65,7 @@ pub fn pm_join_path(base: String, child: String) -> String:
         return base + child
     return base + "/" + child
 
-## Normalize a filesystem path by collapsing `.` and interior `..` segments.
+# Normalize a filesystem path by collapsing `.` and interior `..` segments.
 pub fn pm_normalize_path(raw: String) -> String:
     if raw.len() == 0:
         return "."
@@ -90,7 +90,7 @@ pub fn pm_normalize_path(raw: String) -> String:
         return "."
     return joined
 
-## Resolve `raw` against a pre-fetched `cwd` without invoking `os.cwd()`.
+# Resolve `raw` against a pre-fetched `cwd` without invoking `os.cwd()`.
 pub fn pm_abs_path_with_cwd(raw: String, cwd: String) -> String:
     if raw.starts_with("/"):
         return pm_normalize_path(raw)
@@ -98,13 +98,13 @@ pub fn pm_abs_path_with_cwd(raw: String, cwd: String) -> String:
         return pm_normalize_path(raw)
     return pm_normalize_path(pm_join_path(cwd, raw))
 
-## Resolve a path to a normalized absolute path using the current directory.
+# Resolve a path to a normalized absolute path using the current directory.
 pub fn pm_abs_path(raw: String) -> String:
     if raw.starts_with("/"):
         return pm_normalize_path(raw)
     return pm_abs_path_with_cwd(raw, os.cwd())
 
-## Return true if `text` contains any ASCII control character (< 0x20 or 0x7f).
+# Return true if `text` contains any ASCII control character (< 0x20 or 0x7f).
 pub fn pm_has_control_char(text: String) -> Bool:
     for ch in text:
         code := ord(ch)
@@ -112,8 +112,8 @@ pub fn pm_has_control_char(text: String) -> Bool:
             return true
     return false
 
-## Return true if `rel` is a non-empty relative path contained inside a root
-## directory (no leading `/`, no `\`, no `.`/`..`/`//`, no control chars).
+# Return true if `rel` is a non-empty relative path contained inside a root
+# directory (no leading `/`, no `\`, no `.`/`..`/`//`, no control chars).
 pub fn pm_safe_rel_path(rel: String) -> Bool:
     if rel.len() == 0 or rel.starts_with("/") or rel.ends_with("/") or rel.contains("//") or rel.contains("\\") or pm_has_control_char(rel):
         return false
@@ -124,13 +124,13 @@ pub fn pm_safe_rel_path(rel: String) -> Bool:
             return false
     return true
 
-## Return true if `subdir` is empty or a safe relative subdirectory path.
+# Return true if `subdir` is empty or a safe relative subdirectory path.
 pub fn pm_safe_subdir(subdir: String) -> Bool:
     if subdir.len() == 0:
         return true
     return pm_safe_rel_path(subdir)
 
-## Return true if `hash` is a valid `sha256-<64 hex chars>` content digest.
+# Return true if `hash` is a valid `sha256-<64 hex chars>` content digest.
 pub fn pm_is_valid_sha256_hash(hash: String) -> Bool:
     if not hash.starts_with("sha256-"):
         return false
@@ -143,7 +143,7 @@ pub fn pm_is_valid_sha256_hash(hash: String) -> Bool:
             return false
     return true
 
-## Sanitize a package identifier into a filesystem-safe directory name.
+# Sanitize a package identifier into a filesystem-safe directory name.
 pub fn pm_sanitize_id_segment(pkg_id: String) -> String:
     mut parts: List[String] := []
     allowed := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-@"
@@ -163,9 +163,9 @@ fn pm_hex_byte(code: Int) -> String:
     lo := code % 16
     return digits[hi] + digits[lo]
 
-## Injectively encode a canonical package ID into a valid Pith module prefix
-## (`pkg__...`). Distinct package IDs (e.g. `foo-bar@1.0` vs `foo_bar@1.0`)
-## always produce distinct module prefixes.
+# Injectively encode a canonical package ID into a valid Pith module prefix
+# (`pkg__...`). Distinct package IDs (e.g. `foo-bar@1.0` vs `foo_bar@1.0`)
+# always produce distinct module prefixes.
 pub fn pm_canonical_module_prefix(pkg_id: String) -> String:
     mut parts: List[String] := ["pkg__"]
     for ch in pkg_id:
@@ -183,7 +183,7 @@ pub fn pm_canonical_module_prefix(pkg_id: String) -> String:
             parts.push("_x" + pm_hex_byte(bit_and(ord(ch), 255)))
     return parts.join("")
 
-## Return the global package cache root directory.
+# Return the global package cache root directory.
 pub fn pm_global_cache_dir() -> String:
     explicit := env("PITH_CACHE_DIR")
     if explicit.len() > 0:
@@ -196,18 +196,18 @@ pub fn pm_global_cache_dir() -> String:
         return pm_normalize_path(pm_join_path(home, ".cache/pith/pkg"))
     return ".pith/cache"
 
-## Return the global cache directory path for a verified `sha256-...` hash.
+# Return the global cache directory path for a verified `sha256-...` hash.
 pub fn pm_cache_dir_for_hash(hash: String) -> String:
     if not pm_is_valid_sha256_hash(hash):
         return ""
     return pm_join_path(pm_global_cache_dir(), hash.to_lower())
 
-## Return the vendored directory path under `<root>/.pith/vendor/<id>`.
+# Return the vendored directory path under `<root>/.pith/vendor/<id>`.
 pub fn pm_vendor_dir_for_id(root_dir: String, pkg_id: String) -> String:
     return pm_normalize_path(pm_join_path(root_dir, ".pith/vendor/" + pm_sanitize_id_segment(pkg_id)))
 
-## Resolve the on-disk directory for a locked package relative to `root_dir`.
-## Prefers `.pith/vendor/<id>`, then live local path or global cache.
+# Resolve the on-disk directory for a locked package relative to `root_dir`.
+# Prefers `.pith/vendor/<id>`, then live local path or global cache.
 pub fn pm_resolve_locked_package_dir(root_dir: String, pkg: LockedPackage) -> String:
     vendored := pm_vendor_dir_for_id(root_dir, pkg.id)
     if dir_exists(vendored):
@@ -218,7 +218,7 @@ pub fn pm_resolve_locked_package_dir(root_dir: String, pkg: LockedPackage) -> St
         return pm_cache_dir_for_hash(pkg.hash)
     return ""
 
-## Return an empty `DependencySpec` with only `name` populated.
+# Return an empty `DependencySpec` with only `name` populated.
 pub fn pm_empty_dep_spec(name: String) -> DependencySpec:
     return DependencySpec(name, "", "", "", "", "", "", "", "", "")
 
@@ -226,8 +226,8 @@ pub fn pm_empty_dep_spec(name: String) -> DependencySpec:
 # Quote-aware TOML scanning & parsing helpers
 # ---------------------------------------------------------------
 
-## Find the index of the first unquoted occurrence of `target` in `text` at or
-## after `start` (at bracket/brace nesting depth 0 when `respect_depth` is true).
+# Find the index of the first unquoted occurrence of `target` in `text` at or
+# after `start` (at bracket/brace nesting depth 0 when `respect_depth` is true).
 pub fn pm_find_unquoted_char(text: String, target: String, start: Int, respect_depth: Bool) -> Int:
     mut in_double := false
     mut in_single := false
@@ -263,15 +263,15 @@ pub fn pm_find_unquoted_char(text: String, target: String, start: Int, respect_d
         i += 1
     return -1
 
-## Strip a `# ...` comment outside quotes and trim surrounding whitespace.
+# Strip a `# ...` comment outside quotes and trim surrounding whitespace.
 pub fn pm_strip_comment(line: String) -> String:
     pos := pm_find_unquoted_char(line, "#", 0, false)
     if pos >= 0:
         return line.substring(0, pos).trim()
     return line.trim()
 
-## Parse a quoted TOML string literal (`"..."` or `'...'`). Rejects unquoted
-## values, unterminated quotes, and trailing tokens after the closing quote.
+# Parse a quoted TOML string literal (`"..."` or `'...'`). Rejects unquoted
+# values, unterminated quotes, and trailing tokens after the closing quote.
 pub fn pm_parse_toml_string(raw: String) -> String!:
     trimmed := raw.trim()
     if trimmed.len() < 2:
@@ -335,7 +335,7 @@ pub fn pm_parse_toml_string(raw: String) -> String!:
         return parts.join("")
     fail "expected quoted TOML string, got '" + trimmed + "'"
 
-## Unquote a bare or quoted TOML key.
+# Unquote a bare or quoted TOML key.
 pub fn pm_unquote_key(raw: String) -> String!:
     trimmed := raw.trim()
     if trimmed.len() == 0:
@@ -433,8 +433,8 @@ fn pm_upsert_dep_list(list: List[DependencySpec], spec: DependencySpec):
     else:
         list.push(spec)
 
-## Parse a `pith.toml` manifest string into structured metadata, dependencies,
-## and overrides. Rejects malformed TOML lines and unsafe `[package].root` paths.
+# Parse a `pith.toml` manifest string into structured metadata, dependencies,
+# and overrides. Rejects malformed TOML lines and unsafe `[package].root` paths.
 pub fn pm_parse_manifest(text: String) -> PackageManifest!:
     mut pkg_name := ""
     mut pkg_version := ""
@@ -520,7 +520,7 @@ pub fn pm_parse_manifest(text: String) -> PackageManifest!:
     meta := PackageMetadata(pkg_name, pkg_version, pkg_desc, pkg_root, pkg_license, pkg_pith_req)
     return PackageManifest(meta, deps, overrides)
 
-## Parse a `pith.toml` file from disk.
+# Parse a `pith.toml` file from disk.
 pub fn pm_read_manifest(path: String) -> PackageManifest!:
     text := read_file(path)!
     res := pm_parse_manifest(text)
@@ -607,8 +607,8 @@ fn pm_apply_lock_pkg_field(pkg: LockedPackage, key: String, raw_val: String) -> 
         out.hash = val
     return out
 
-## Parse a `pith.lock` file string (supports `lock_version = 1` and legacy v0
-## `[dependencies]` lockfiles; rejects future unsupported lock versions).
+# Parse a `pith.lock` file string (supports `lock_version = 1` and legacy v0
+# `[dependencies]` lockfiles; rejects future unsupported lock versions).
 pub fn pm_parse_lockfile(text: String) -> Lockfile!:
     lines := text.split("\n")
     mut is_v1 := false
@@ -696,7 +696,7 @@ pub fn pm_parse_lockfile(text: String) -> Lockfile!:
 
     return Lockfile(lock_version, root_deps, packages)
 
-## Read and parse a `pith.lock` file from disk.
+# Read and parse a `pith.lock` file from disk.
 pub fn pm_read_lockfile(path: String) -> Lockfile!:
     text := read_file(path)!
     res := pm_parse_lockfile(text)

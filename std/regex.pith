@@ -50,18 +50,18 @@ MAX_PROGRAM_LEN := 12288
 MAX_GROUP_DEPTH := 64
 TOO_LARGE := "pattern too large after expanding counted repeats"
 
-## one compiled instruction: an opcode and up to two arguments.
+# one compiled instruction: an opcode and up to two arguments.
 pub struct Inst:
     pub op: Int
     pub a: Int
     pub b: Int
 
-## a character class: flat lo,hi code pairs, optionally negated.
+# a character class: flat lo,hi code pairs, optionally negated.
 pub struct ClassDef:
     pub ranges: List[Int]
     pub negate: Bool
 
-## a compiled pattern, ready to match.
+# a compiled pattern, ready to match.
 pub struct Regex:
     pub insts: List[Inst]
     pub classes: List[ClassDef]
@@ -110,7 +110,7 @@ pub struct Regex:
     alt_lits: List[String] = []
     alt_exact: Bool = false
 
-## one match: the half-open [start, stop) range and its text.
+# one match: the half-open [start, stop) range and its text.
 pub struct Match:
     pub start: Int
     pub stop: Int
@@ -611,7 +611,7 @@ fn parse_class(c: Compiler):
         return
     c_emit(c, OP_CLASS, add_class(c, ranges, negate), 0)
 
-## compile a pattern; errors carry the offending position.
+# compile a pattern; errors carry the offending position.
 pub fn compile(pattern: String) -> Regex!:
     if pattern.len() > MAX_PATTERN_LEN:
         fail "regex: pattern exceeds maximum length"
@@ -3035,7 +3035,7 @@ fn find_all_from_spans(spans: List[Int], input: String) -> List[Match]:
     return out
 
 impl Regex:
-    ## true when the pattern matches anywhere in the input.
+    # true when the pattern matches anywhere in the input.
     pub fn is_match(input: String) -> Bool:
         if self.insts.len() == 0:
             return false
@@ -3045,11 +3045,11 @@ impl Regex:
             return false
         return search(self, input, 0).len() >= 2
 
-    ## the leftmost match, or none.
+    # the leftmost match, or none.
     pub fn find(input: String) -> Match?:
         return self.find_from(input, 0)
 
-    ## the leftmost match starting at or after byte offset `start_at`, or none.
+    # the leftmost match starting at or after byte offset `start_at`, or none.
     pub fn find_from(input: String, start_at: Int) -> Match?:
         if self.insts.len() == 0:
             return none
@@ -3071,8 +3071,8 @@ impl Regex:
             return none
         return Match(slots[0], slots[1], input.substring(slots[0], slots[1]))
 
-    ## byte start offset of the leftmost match at or after `start_at`, or -1.
-    ## avoids allocating a Match or slicing the matched text.
+    # byte start offset of the leftmost match at or after `start_at`, or -1.
+    # avoids allocating a Match or slicing the matched text.
     pub fn find_pos_from(input: String, start_at: Int) -> Int:
         if self.insts.len() == 0:
             return -1
@@ -3094,9 +3094,9 @@ impl Regex:
             return -1
         return slots[0]
 
-    ## required ASCII literal prefixes that every match of an unanchored pattern
-    ## must begin with (1 for a common prefix, 2..8 for a literal alternation),
-    ## or an empty list when no prefix prefilter applies.
+    # required ASCII literal prefixes that every match of an unanchored pattern
+    # must begin with (1 for a common prefix, 2..8 for a literal alternation),
+    # or an empty list when no prefix prefilter applies.
     pub fn literal_prefixes() -> List[String]:
         if self.bol_anchored or self.has_eol:
             return []
@@ -3106,8 +3106,8 @@ impl Regex:
             return self.alt_lits.copy()
         return []
 
-    ## true when `literal_prefixes()` is exact: any occurrence of one of those
-    ## prefixes in an unanchored search is itself a complete match of the pattern.
+    # true when `literal_prefixes()` is exact: any occurrence of one of those
+    # prefixes in an unanchored search is itself a complete match of the pattern.
     pub fn is_exact_literal_prefixes() -> Bool:
         if self.bol_anchored or self.has_eol:
             return false
@@ -3115,13 +3115,13 @@ impl Regex:
             return true
         return self.alt_exact and self.alt_lits.len() >= 2
 
-    ## required ASCII literal substring that must appear somewhere in every
-    ## match, or "" when none was extracted.
+    # required ASCII literal substring that must appear somewhere in every
+    # match, or "" when none was extracted.
     pub fn required_literal() -> String:
         return self.req_lit
 
-    ## capture groups of the leftmost match: index 0 is the whole
-    ## match, then one entry per group (empty string when unmatched).
+    # capture groups of the leftmost match: index 0 is the whole
+    # match, then one entry per group (empty string when unmatched).
     pub fn captures(input: String) -> List[String]?:
         if self.insts.len() == 0:
             return none
@@ -3152,14 +3152,14 @@ impl Regex:
             return none
         return materialize_captures(input, slots, self.ngroups)
 
-    ## every non-overlapping match, left to right, in time linear in the
-    ## input. an empty match right after the previous match is skipped.
+    # every non-overlapping match, left to right, in time linear in the
+    # input. an empty match right after the previous match is skipped.
     pub fn find_all(input: String) -> List[Match]:
         regex_scratch.spans.clear()
         collect_match_spans(self, input, regex_scratch.spans)
         return find_all_from_spans(regex_scratch.spans, input)
 
-    ## replace every match that find_all reports with the replacement text.
+    # replace every match that find_all reports with the replacement text.
     pub fn replace_all(input: String, replacement: String) -> String:
         regex_scratch.spans.clear()
         collect_match_spans(self, input, regex_scratch.spans)

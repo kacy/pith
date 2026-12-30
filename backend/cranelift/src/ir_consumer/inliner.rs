@@ -8,16 +8,17 @@ use super::post_passes::{
     float_regs, loop_bce, loop_hoist, loop_overflow, loop_poll, range_check,
     select_fold, stack_slot_elim,
 };
-use super::symtab::{collect_compiled_sym, CompiledSym};
+use super::symtab::{collect_compiled_sym, CompiledSym, InlinedLine};
 use pith_backend_shared::ir_symbols::INIT_GLOBALS;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::{
     AliasRegion, ExtFuncData, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, Inst,
-    InstructionData, RelSourceLoc, TrapCode, UserExternalName,
+    InstructionData, SourceLoc, TrapCode, UserExternalName,
 };
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
+use cranelift::codegen::traversals::Dfs;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module, ModuleReloc};
 use std::collections::{HashMap, HashSet};
@@ -46,7 +47,15 @@ pub(super) struct CompiledMetadata {
     pub(super) syms: Vec<CompiledSym>,
 }
 
-type InlineBodies = HashMap<FuncId, (Function, Vec<Option<UserExternalName>>)>;
+/// A small function whose calls may be replaced by copies of its code.
+struct InlineBody {
+    func: Function,
+    global_names: Vec<Option<UserExternalName>>,
+    /// The line of each instruction, in the order Cranelift's inliner copies them.
+    lines: Vec<u32>,
+}
+
+type InlineBodies = HashMap<FuncId, InlineBody>;
 
 /// Compiled output of one function ready for sequential emission into `ObjectModule`.
 struct CompiledFuncOutput {
@@ -111,10 +120,10 @@ fn compile_one_built_function(
     } = item;
     let mut ctx = cranelift::codegen::Context::new();
     ctx.func = func;
-    let did_inline = inline_small_callees(&mut ctx, func_id, &func_name, bodies, enabled)?;
+    let inlined = inline_small_callees(&mut ctx, func_id, &func_name, bodies, enabled)?;
     run_post_inline_passes(
         &mut ctx.func,
-        did_inline,
+        inlined.is_some(),
         effective_hoist_calls,
         overflow_code,
         preempt_yield_id,
@@ -181,7 +190,7 @@ fn compile_one_built_function(
             overflow_traps.push((func_id, trap.offset));
         }
     }
-    let sym = collect_compiled_sym(func_id, &func_name, display_name, def_loc, code);
+    let sym = collect_compiled_sym(func_id, &func_name, display_name, def_loc, inlined, code);
     let alignment = code.buffer.alignment as u64;
     let bytes = code.buffer.data().to_vec();
     let relocs: Vec<ModuleReloc> = code
@@ -363,11 +372,10 @@ pub(super) fn define_with_inlining(
     {
         let mut ctx = codegen.module.make_context();
         ctx.func = func;
-        let did_inline =
-            inline_small_callees(&mut ctx, func_id, &func_name, &bodies, enabled)?;
+        let inlined = inline_small_callees(&mut ctx, func_id, &func_name, &bodies, enabled)?;
         run_post_inline_passes(
             &mut ctx.func,
-            did_inline,
+            inlined.is_some(),
             &effective_hoist_calls,
             overflow_code,
             preempt_yield_id,
@@ -397,7 +405,7 @@ pub(super) fn define_with_inlining(
                 }
             }
             if let Some(sym) =
-                collect_compiled_sym(func_id, &func_name, display_name, def_loc, code)
+                collect_compiled_sym(func_id, &func_name, display_name, def_loc, inlined, code)
             {
                 syms.push(sym);
             }
@@ -716,7 +724,7 @@ fn collect_inline_bodies(codegen: &mut CodeGen, built: &[BuiltFunc]) -> InlineBo
         let mut ctx = codegen.module.make_context();
         ctx.func = item.func.clone();
         if ctx.legalize(codegen.module.isa()).is_ok() {
-            let gv_names: Vec<Option<UserExternalName>> = ctx
+            let global_names: Vec<Option<UserExternalName>> = ctx
                 .func
                 .global_values
                 .values()
@@ -728,64 +736,82 @@ fn collect_inline_bodies(codegen: &mut CodeGen, built: &[BuiltFunc]) -> InlineBo
                     _ => None,
                 })
                 .collect();
-            bodies.insert(item.func_id, (ctx.func, gv_names));
+            let lines = Dfs::new()
+                .pre_order_iter(&ctx.func)
+                .flat_map(|block| ctx.func.layout.block_insts(block))
+                .map(|inst| line_of(&ctx.func, inst))
+                .collect();
+            bodies.insert(item.func_id, InlineBody { func: ctx.func, global_names, lines });
         }
     }
     bodies
 }
 
+/// The packed source line of an instruction, or 0.
+fn line_of(func: &Function, inst: Inst) -> u32 {
+    let loc = func.srcloc(inst);
+    if loc.is_default() { 0 } else { loc.bits() }
+}
+
+/// Replace calls of small functions by copies of their code. Returns the lines the
+/// copies stand for, or none when there is no such call.
 fn inline_small_callees(
     ctx: &mut cranelift::codegen::Context,
     func_id: FuncId,
     func_name: &str,
     bodies: &InlineBodies,
     enabled: bool,
-) -> Result<bool, CompileError> {
+) -> Result<Option<Vec<InlinedLine>>, CompileError> {
     if !enabled || bodies.is_empty() || !calls_any_inline_candidate(&ctx.func, func_id, bodies) {
-        return Ok(false);
+        return Ok(None);
     }
     let gv_len_before = ctx.func.global_values.len();
     let caller_is_recursive = is_self_recursive(&ctx.func, func_id);
-    let mut inlined_gvs: Vec<Option<UserExternalName>> = Vec::new();
-    let mut inlined_locs: Vec<(usize, RelSourceLoc)> = Vec::new();
+    let mut calls: Vec<InlinedCall> = Vec::new();
     let inliner = SmallFnInliner {
         caller: func_id,
         caller_is_recursive,
         bodies,
-        inlined_gvs: &mut inlined_gvs,
-        inlined_locs: &mut inlined_locs,
+        calls: &mut calls,
     };
     ctx.inline(inliner).map_err(|e| {
         CompileError::ModuleError(format!("IR consumer: inlining into {func_name}: {e}"))
     })?;
-    fixup_inlined_srclocs(&mut ctx.func, &inlined_locs);
-    fixup_inlined_global_values(&mut ctx.func, func_name, gv_len_before, inlined_gvs)?;
-    Ok(true)
+    let inlined = locate_inlined_code(&mut ctx.func, func_name, &calls, bodies)?;
+    fixup_inlined_global_values(&mut ctx.func, func_name, gv_len_before, &calls, bodies)?;
+    Ok(Some(inlined))
 }
 
-/// Cranelift's inliner leaves `srclocs` at default on cloned callee
-/// instructions; attribute each inlined range to its call site's source
-/// location so caller frames report the exact call line.
-fn fixup_inlined_srclocs(func: &mut Function, inlined_locs: &[(usize, RelSourceLoc)]) {
-    if inlined_locs.is_empty() {
-        return;
-    }
-    let total_insts = func.dfg.num_insts();
-    for (idx, &(start, call_loc)) in inlined_locs.iter().enumerate() {
-        if call_loc.is_default() {
-            continue;
+/// Cranelift's inliner leaves the copied instructions without a source location. Give each
+/// the line of its original, together with the line of the call.
+fn locate_inlined_code(
+    func: &mut Function,
+    func_name: &str,
+    calls: &[InlinedCall],
+    bodies: &InlineBodies,
+) -> Result<Vec<InlinedLine>, CompileError> {
+    let mut inlined: Vec<InlinedLine> = Vec::new();
+    for (i, call) in calls.iter().enumerate() {
+        let lines = &bodies[&call.callee].lines;
+        let end = calls.get(i + 1).map_or(func.dfg.num_insts(), |next| next.first_inst);
+        if end - call.first_inst != lines.len() {
+            return Err(CompileError::ModuleError(format!(
+                "IR consumer: inlined instruction count mismatch in {func_name} ({} != {})",
+                end - call.first_inst,
+                lines.len()
+            )));
         }
-        let end = inlined_locs
-            .get(idx + 1)
-            .map_or(total_insts, |&(next_start, _)| next_start)
-            .min(total_insts);
-        for raw in start..end {
-            let inst = Inst::from_u32(raw as u32);
-            if func.srclocs[inst].is_default() {
-                func.srclocs[inst] = call_loc;
+        for (copy, &line) in (call.first_inst..end).zip(lines) {
+            let place = InlinedLine { callee: call.callee, line, call_line: call.line };
+            if inlined.last() != Some(&place) {
+                inlined.push(place);
             }
+            // past the last index, a trace lacks the frame of the callee
+            let location = InlinedLine::location(inlined.len() - 1).unwrap_or(SourceLoc::new(call.line));
+            func.set_srcloc(Inst::from_u32(copy as u32), location);
         }
     }
+    Ok(inlined)
 }
 
 /// Cranelift's inliner clones `GlobalValueData::Symbol` verbatim without
@@ -795,11 +821,11 @@ fn fixup_inlined_global_values(
     func: &mut Function,
     func_name: &str,
     gv_len_before: usize,
-    inlined_gvs: Vec<Option<UserExternalName>>,
+    calls: &[InlinedCall],
+    bodies: &InlineBodies,
 ) -> Result<(), CompileError> {
-    if inlined_gvs.is_empty() {
-        return Ok(());
-    }
+    let inlined_gvs: Vec<&Option<UserExternalName>> =
+        calls.iter().flat_map(|call| &bodies[&call.callee].global_names).collect();
     let added = func.global_values.len().saturating_sub(gv_len_before);
     if added != inlined_gvs.len() {
         return Err(CompileError::ModuleError(format!(
@@ -810,7 +836,7 @@ fn fixup_inlined_global_values(
     for (offset, maybe_uname) in inlined_gvs.into_iter().enumerate() {
         if let Some(uname) = maybe_uname {
             let gv = GlobalValue::from_u32((gv_len_before + offset) as u32);
-            let caller_ref = func.declare_imported_user_function(uname);
+            let caller_ref = func.declare_imported_user_function(uname.clone());
             if let GlobalValueData::Symbol { name, .. } = &mut func.global_values[gv] {
                 *name = ExternalName::User(caller_ref);
             }
@@ -880,14 +906,22 @@ fn is_self_recursive(func: &Function, caller: FuncId) -> bool {
     false
 }
 
+/// A call that was replaced by a copy of the callee's code.
+struct InlinedCall {
+    callee: FuncId,
+    /// The number of the first copied instruction. The others follow it.
+    first_inst: usize,
+    /// The packed source line of the call.
+    line: u32,
+}
+
 /// Directs Cranelift's inliner: a direct call to a small Pith function is
 /// inlined, everything else keeps its call.
 struct SmallFnInliner<'a> {
     caller: FuncId,
     caller_is_recursive: bool,
     bodies: &'a InlineBodies,
-    inlined_gvs: &'a mut Vec<Option<UserExternalName>>,
-    inlined_locs: &'a mut Vec<(usize, RelSourceLoc)>,
+    calls: &'a mut Vec<InlinedCall>,
 }
 
 impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
@@ -912,15 +946,17 @@ impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
             return InlineCommand::KeepCall;
         }
         match self.bodies.get(&id) {
-            Some((body, gv_names)) => {
+            Some(body) => {
                 if self.caller_is_recursive {
                     return InlineCommand::KeepCall;
                 }
-                self.inlined_gvs.extend(gv_names.iter().cloned());
-                self.inlined_locs
-                    .push((caller.dfg.num_insts(), caller.srclocs[call_inst]));
+                self.calls.push(InlinedCall {
+                    callee: id,
+                    first_inst: caller.dfg.num_insts(),
+                    line: line_of(caller, call_inst),
+                });
                 InlineCommand::Inline {
-                    callee: std::borrow::Cow::Borrowed(body),
+                    callee: std::borrow::Cow::Borrowed(&body.func),
                     visit_callee: false,
                 }
             }

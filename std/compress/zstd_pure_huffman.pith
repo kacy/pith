@@ -17,35 +17,35 @@ import std.compress.zstd_pure_bits as stream
 import std.compress.zstd_pure_fse as fse
 from std.bytes import ByteBuffer
 
-## literals section block types, from the header's low two bits.
+# literals section block types, from the header's low two bits.
 pub LITERALS_RAW := 0
 pub LITERALS_RLE := 1
 pub LITERALS_COMPRESSED := 2
 LITERALS_TREELESS := 3
 
-## the largest huffman table log zstd allows for literals.
+# the largest huffman table log zstd allows for literals.
 pub MAX_TABLE_LOG := 11
 
-## a built huffman decode table: 2^log flat entries.
-##
-## an entry is one packed Int rather than a two-field struct — symbol in the
-## high bits, code length in the low eight. the decode loop indexes this
-## table once per output byte, and a struct there means a heap handle and a
-## reference-count round trip per byte; an Int is a plain load. use
-## entry_symbol/entry_nbits to read one.
+# a built huffman decode table: 2^log flat entries.
+#
+# an entry is one packed Int rather than a two-field struct — symbol in the
+# high bits, code length in the low eight. the decode loop indexes this
+# table once per output byte, and a struct there means a heap handle and a
+# reference-count round trip per byte; an Int is a plain load. use
+# entry_symbol/entry_nbits to read one.
 pub struct HuffTable:
     pub log: Int
     pub entries: List[Int]
 
-## pack a symbol and its code length into one table entry.
+# pack a symbol and its code length into one table entry.
 fn huff_entry(symbol: Int, nbits: Int) -> Int:
     return bits.shl(symbol, 8) + nbits
 
-## the symbol a packed entry decodes to.
+# the symbol a packed entry decodes to.
 fn entry_symbol(entry: Int) -> Int:
     return bits.shr(entry, 8)
 
-## the code length of a packed entry; 0 means no symbol is assigned here.
+# the code length of a packed entry; 0 means no symbol is assigned here.
 fn entry_nbits(entry: Int) -> Int:
     return bits.band(entry, 255)
 
@@ -74,10 +74,10 @@ fn bit_length(v: Int) -> Int:
         n += 1
     return n
 
-## complete a weight list by inferring the last symbol's weight, then build
-## the decode table. `weights` holds the explicitly coded weights; the
-## inferred one is appended. fails when the weights overflow the space or
-## leave a gap that is not a power of two.
+# complete a weight list by inferring the last symbol's weight, then build
+# the decode table. `weights` holds the explicitly coded weights; the
+# inferred one is appended. fails when the weights overflow the space or
+# leave a gap that is not a power of two.
 pub fn build_table(weights: List[Int]) -> HuffTable!:
     # RFC 8878 §4.2.1: at most 255 explicit weights plus the 1 inferred weight
     # cover the 256 possible byte symbols (0..255).
@@ -151,9 +151,9 @@ pub fn build_table(weights: List[Int]) -> HuffTable!:
 
     return HuffTable(max_bits, entries)
 
-## decode `count` symbols straight into `out`: peek the table log, index,
-## append the symbol, consume that entry's code length. writing into the
-## buffer as it goes avoids a second per-byte pass over an intermediate list.
+# decode `count` symbols straight into `out`: peek the table log, index,
+# append the symbol, consume that entry's code length. writing into the
+# buffer as it goes avoids a second per-byte pass over an intermediate list.
 fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: Int, out: ByteBuffer) -> Int!:
     # the loop runs once per literal byte, so the reader's window arithmetic
     # is inlined here rather than paid as method calls per byte. MAX_TABLE_LOG
@@ -244,7 +244,7 @@ fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: Int, o
     reader.window_base = window_base
     return count
 
-## the same, collected into a list — for tests and small callers.
+# the same, collected into a list — for tests and small callers.
 fn decode_stream(table: HuffTable, reader: stream.BackReader, count: Int) -> List[Int]!:
     mut buf := bytes.buffer_with_capacity(count)
     errdefer buf.free()
@@ -255,10 +255,10 @@ fn decode_stream(table: HuffTable, reader: stream.BackReader, count: Int) -> Lis
         out.push(data[i])
     return out
 
-## the code assigned to each symbol by `table`, as (code, nbits) pairs
-## indexed by symbol; nbits 0 means the symbol is absent. this is what an
-## encoder writes, and it is derived from the table so the two can never
-## disagree.
+# the code assigned to each symbol by `table`, as (code, nbits) pairs
+# indexed by symbol; nbits 0 means the symbol is absent. this is what an
+# encoder writes, and it is derived from the table so the two can never
+# disagree.
 pub fn build_codes(table: HuffTable) -> (List[Int], List[Int]):
     mut codes: List[Int] := []
     mut lengths: List[Int] := []
@@ -277,9 +277,9 @@ pub fn build_codes(table: HuffTable) -> (List[Int], List[Int]):
             codes[symbol] = bits.shr(index, table.log - nbits)
     return (codes, lengths)
 
-## the weights of the first `count` symbols, packed 4 bits each, high nibble
-## first — the "direct" tree description zstd uses when the weight list is
-## small enough not to be worth entropy-coding.
+# the weights of the first `count` symbols, packed 4 bits each, high nibble
+# first — the "direct" tree description zstd uses when the weight list is
+# small enough not to be worth entropy-coding.
 fn read_direct_weights(data: Bytes, off: Int, count: Int) -> List[Int]!:
     needed := (count + 1) / 2
     if off + needed > data.len():
@@ -293,21 +293,21 @@ fn read_direct_weights(data: Bytes, off: Int, count: Int) -> List[Int]!:
             weights.push(bits.band(byte, 15))
     return weights
 
-## the largest weight value a huffman description can carry.
+# the largest weight value a huffman description can carry.
 MAX_WEIGHT_SYMBOL := 12
 # the largest accuracy log of the fse table that codes huffman weights
 # (rfc 8878 §4.2.1.2)
 MAX_WEIGHT_LOG := 6
 
-## a huffman tree description read off the wire, and the bytes it took.
+# a huffman tree description read off the wire, and the bytes it took.
 pub struct TreeDescription:
     pub table: HuffTable
     pub bytes_used: Int
 
-## read a huffman tree description. a leading byte of 128 or more means the
-## weights follow directly, 4 bits each; anything less is the byte length of
-## an fse-coded weight stream, whose table description comes first and whose
-## payload carries two interleaved states.
+# read a huffman tree description. a leading byte of 128 or more means the
+# weights follow directly, 4 bits each; anything less is the byte length of
+# an fse-coded weight stream, whose table description comes first and whose
+# payload carries two interleaved states.
 pub fn read_tree_description(data: Bytes, off: Int, end: Int) -> TreeDescription!:
     if off >= end:
         fail "zstd: truncated huffman tree description"
@@ -339,10 +339,10 @@ pub fn read_tree_description(data: Bytes, off: Int, end: Int) -> TreeDescription
 fn read_le16(data: Bytes, off: Int) -> Int:
     return bytes_read_word(data, off, 2)
 
-## decode the huffman-coded literals in [start, end) against `table`,
-## producing exactly `regenerated` bytes. four-stream layouts open with a
-## six-byte jump table giving the first three stream lengths; the output
-## splits into four equal segments, the last taking the remainder.
+# decode the huffman-coded literals in [start, end) against `table`,
+# producing exactly `regenerated` bytes. four-stream layouts open with a
+# six-byte jump table giving the first three stream lengths; the output
+# splits into four equal segments, the last taking the remainder.
 pub fn decode_literals(table: HuffTable, data: Bytes, start: Int, end: Int, regenerated: Int, streams: Int) -> Bytes!:
     mut out := bytes.buffer_with_capacity(regenerated)
     errdefer out.free()
@@ -510,7 +510,7 @@ pub fn decode_literals(table: HuffTable, data: Bytes, start: Int, end: Int, rege
     decode_stream_into(table, r3, want3, out)!
     return out.take_bytes()
 
-## a parsed literals section header.
+# a parsed literals section header.
 pub struct LiteralsHeader:
     pub kind: Int
     pub regenerated_size: Int
@@ -521,7 +521,7 @@ pub struct LiteralsHeader:
 fn read_le(data: Bytes, off: Int, count: Int) -> Int:
     return bytes_read_word(data, off, count)
 
-## parse the literals section header at `off`, failing if it runs past `end`.
+# parse the literals section header at `off`, failing if it runs past `end`.
 pub fn parse_literals_header_bounded(data: Bytes, off: Int, end: Int) -> LiteralsHeader!:
     mut bound := end
     if bound > data.len():
@@ -568,9 +568,9 @@ pub fn parse_literals_header_bounded(data: Bytes, off: Int, end: Int) -> Literal
     compressed := bits.band(bits.shr(word, 22), 262143)
     return LiteralsHeader(kind, regenerated, compressed, streams, 5)
 
-## parse the literals section header at `off`. the size fields are packed at
-## bit offsets that depend on the block type and size format, which is why
-## this reads a little-endian word and shifts rather than taking bytes.
+# parse the literals section header at `off`. the size fields are packed at
+# bit offsets that depend on the block type and size format, which is why
+# this reads a little-endian word and shifts rather than taking bytes.
 pub fn parse_literals_header(data: Bytes, off: Int) -> LiteralsHeader!:
     return parse_literals_header_bounded(data, off, data.len())
 

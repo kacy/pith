@@ -38,19 +38,19 @@ mut timing_snapshot_ms := 0
 mut timing_check_files: List[String] := []
 mut timing_check_us: List[Int] := []
 
-## the last pipeline run's phase split, rendered for a log line:
-## reading and lexing the entry file, parsing it, resolving (which
-## lexes, parses, and reads every import), and checking the closure.
+# the last pipeline run's phase split, rendered for a log line:
+# reading and lexing the entry file, parsing it, resolving (which
+# lexes, parses, and reads every import), and checking the closure.
 pub fn last_timing_line() -> String:
     total := timing_lex_ms + timing_parse_ms + timing_imports_ms + timing_check_ms
     return "total={total}ms lex={timing_lex_ms}ms parse={timing_parse_ms}ms imports={timing_imports_ms}ms check={timing_check_ms}ms modules={timing_module_count} cache={timing_cache} snapshot={timing_snapshot_ms}ms"
 
-## the last run broken down one line per module: an "import" line per
-## file the walk read (locating, reading, lexing, and parsing it) and a
-## "check" line per module the checker ran over, both in microseconds.
-## the leading line splits the import phase by activity, so a closure
-## that spends its time probing the filesystem is told apart from one
-## that spends it parsing.
+# the last run broken down one line per module: an "import" line per
+# file the walk read (locating, reading, lexing, and parsing it) and a
+# "check" line per module the checker ran over, both in microseconds.
+# the leading line splits the import phase by activity, so a closure
+# that spends its time probing the filesystem is told apart from one
+# that spends it parsing.
 pub fn last_module_timing_lines() -> List[String]:
     mut lines: List[String] := []
     lines.push("imports " + import_timing_line())
@@ -62,11 +62,11 @@ pub fn last_module_timing_lines() -> List[String]:
         i += 1
     return lines
 
-## one front-end run's result. a parse failure carries the parser's
-## diagnostics with parse_ok false; an unresolvable or unparsable
-## import carries the driver's diagnostics with import_ok false; only
-## when both flags are true did the checker run, and diags holds what
-## it reported (possibly nothing).
+# one front-end run's result. a parse failure carries the parser's
+# diagnostics with parse_ok false; an unresolvable or unparsable
+# import carries the driver's diagnostics with import_ok false; only
+# when both flags are true did the checker run, and diags holds what
+# it reported (possibly nothing).
 pub struct CheckOutcome:
     pub parse_ok: Bool
     pub import_ok: Bool
@@ -74,21 +74,21 @@ pub struct CheckOutcome:
     pub root: Int
     pub import_roots: List[Int]
 
-## how long the last run_parse_only call took, in milliseconds.
+# how long the last run_parse_only call took, in milliseconds.
 pub fn last_parse_only_ms() -> Int:
     return timing_parse_only_ms
 
-## lex and parse one file and hand back only what the parser found.
-## no imports are resolved and the checker never runs, so this costs
-## what one file costs to parse rather than what its whole closure
-## costs to check — the difference between tens of milliseconds and
-## seconds on a large closure.
-##
-## the node arena is restored to exactly what it held on entry, so this
-## can run against an arena a completed analysis is still being read
-## from: the type cache, the definition map and the module ranges all
-## still describe the same nodes afterwards. sources are read through
-## the driver's overlays like every other entry point.
+# lex and parse one file and hand back only what the parser found.
+# no imports are resolved and the checker never runs, so this costs
+# what one file costs to parse rather than what its whole closure
+# costs to check — the difference between tens of milliseconds and
+# seconds on a large closure.
+#
+# the node arena is restored to exactly what it held on entry, so this
+# can run against an arena a completed analysis is still being read
+# from: the type cache, the definition map and the module ranges all
+# still describe the same nodes afterwards. sources are read through
+# the driver's overlays like every other entry point.
 pub fn run_parse_only(path: String) -> List[Diagnostic]!:
     started := time.mono_millis()
     source := dr_read_source(path)!
@@ -145,13 +145,13 @@ mut cache_import_roots: List[Int] := []
 mut cache_driver: List[DriverSnapshot] := []
 mut cache_checker: List[CheckerSnapshot] := []
 
-## turn the closure cache on for every run_check_pipeline from here on.
-## the language server calls this once; `pith check` never does, so a
-## one-shot compile keeps the plain pipeline and the entry-first arena.
+# turn the closure cache on for every run_check_pipeline from here on.
+# the language server calls this once; `pith check` never does, so a
+# one-shot compile keeps the plain pipeline and the entry-first arena.
 pub fn enable_closure_cache():
     closure_cache_enabled = true
 
-## drop whatever the cache holds. the next run walks the closure again.
+# drop whatever the cache holds. the next run walks the closure again.
 pub fn clear_closure_cache():
     closure_cache_ready = false
     cache_driver = []
@@ -159,8 +159,8 @@ pub fn clear_closure_cache():
     cache_imports = []
     cache_import_roots = []
 
-## the module files the last run's closure covered, in walk order — what
-## a change to any of those files invalidates.
+# the module files the last run's closure covered, in walk order — what
+# a change to any of those files invalidates.
 pub fn last_closure_files() -> List[String]:
     return walk_module_files()
 
@@ -172,8 +172,8 @@ fn same_imports(imports: List[String]) -> Bool:
             return false
     return true
 
-## check every imported module root in dependency order, recording per-module
-## check timings. shared by the cached pipeline, plain pipeline, and ir_driver.
+# check every imported module root in dependency order, recording per-module
+# check timings. shared by the cached pipeline, plain pipeline, and ir_driver.
 pub fn check_import_roots(import_roots: List[Int]):
     separate_import_types(import_roots, import_roots.map(fn(root: Int) => get_resolved_module_path(root)))
     for imp_root in import_roots:
@@ -279,16 +279,16 @@ fn run_cached_pipeline(path: String) -> CheckOutcome!:
     timing_snapshot_ms = time.mono_millis() - snapshot_started
     return check_entry(path, root, import_roots, resolved, true)
 
-## run the whole front end for one entry file. sources are read through
-## the driver's overlays, so a caller can check unsaved buffers.
+# run the whole front end for one entry file. sources are read through
+# the driver's overlays, so a caller can check unsaved buffers.
 pub fn run_check_pipeline(path: String) -> CheckOutcome!:
     if closure_cache_enabled:
         return run_cached_pipeline(path)!
     return run_plain_pipeline(path, true)!
 
-## run lex → parse → resolve imports → type check without the whole-program
-## sharing soundness pass. `pith lint` uses this because it runs `lint_module`,
-## `lint_shared_globals`, and `lint_lock_order` directly on the typed AST.
+# run lex → parse → resolve imports → type check without the whole-program
+# sharing soundness pass. `pith lint` uses this because it runs `lint_module`,
+# `lint_shared_globals`, and `lint_lock_order` directly on the typed AST.
 pub fn run_check_pipeline_without_sharing(path: String) -> CheckOutcome!:
     return run_plain_pipeline(path, false)!
 
@@ -326,9 +326,9 @@ fn run_plain_pipeline(path: String, run_sharing: Bool) -> CheckOutcome!:
     check_import_roots(import_roots)
     return check_entry(path, root, import_roots, resolved, run_sharing)
 
-## the checker's use-site -> declaration map rendered by position, one
-## "useLine:useCol -> defLine:defCol" entry per resolution, sorted so
-## callers and tests see a deterministic order.
+# the checker's use-site -> declaration map rendered by position, one
+# "useLine:useCol -> defLine:defCol" entry per resolution, sorted so
+# callers and tests see a deterministic order.
 pub fn definition_pairs() -> List[String]:
     defs := get_definition_of()
     mut pairs: List[String] := []

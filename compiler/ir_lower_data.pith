@@ -34,7 +34,7 @@ from ir_synth_helpers import ir_collect_select_parts, ir_emit_some_over, ir_emit
 # struct value is the target directly. pith_struct_weak_retain(0) is a no-op,
 # so the null cases need no branch. the returned pointer is what the field
 # slot holds: no owning tuple, which is what keeps the ring from cycling.
-## lower weak payload.
+# lower weak payload.
 pub fn ir_emit_weak_payload_with(val_idx: Int, hooks: IrEmitHooks) -> Int:
     vnode := get_node(val_idx)
     if vnode.kind == "none_lit" or vnode.kind == "none":
@@ -76,7 +76,7 @@ fn ir_emit_weak_default(sname: String, tid: Int, field_name: String, hooks: IrEm
 # parameter goes through the same target-shaped emitter every other widening
 # position already uses, so a `f(x: Int?)` body reads the Some(3) tuple it
 # expects rather than the bare integer. everything else emits unchanged.
-## lower call arg.
+# lower call arg.
 pub fn ir_emit_call_arg_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
     if c_argument_widens(expr_idx):
         return ir_emit_value_for_target_with(expr_idx, "tuple", hooks)
@@ -84,7 +84,7 @@ pub fn ir_emit_call_arg_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
 
 # emit one branch value of a match or if expression whose branches all land
 # owned (see ir_branch_values_are_owned): a borrowed one takes its own count.
-## lower owned branch value.
+# lower owned branch value.
 pub fn ir_emit_owned_branch_value_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
     r := ir_emit_call_arg_with(expr_idx, hooks)
     if not c_argument_widens(expr_idx) and ir_expr_is_borrowed(expr_idx):
@@ -133,7 +133,7 @@ fn ir_emit_optional_for_target(val_idx: Int, vn: Node, target_inner: String, hoo
             return value_r
     return ir_emit_some_over(value_r, val_idx, true)
 
-## lower value for target inner.
+# lower value for target inner.
 pub fn ir_emit_value_for_target_inner_with(val_idx: Int, target_type: String, target_inner: String, hooks: IrEmitHooks) -> Int:
     vn := get_node(val_idx)
     if target_type == "tuple":
@@ -151,12 +151,12 @@ pub fn ir_emit_value_for_target_inner_with(val_idx: Int, target_type: String, ta
         return r
     return hooks.emit_expr(val_idx)
 
-## emit value for target.
+# emit value for target.
 pub fn ir_emit_value_for_target_with(val_idx: Int, target_type: String, hooks: IrEmitHooks) -> Int:
     return ir_emit_value_for_target_inner_with(val_idx, target_type, "", hooks)
 
 # emit a value bound for a holder: a struct field, or a list or map element.
-## lower holder value.
+# lower holder value.
 pub fn ir_emit_holder_value_with(val_idx: Int, target_type: String, target_inner: String, hooks: IrEmitHooks) -> Int:
     r := ir_emit_value_for_target_inner_with(val_idx, target_type, target_inner, hooks)
     ir_attach_result_box_dtor(r, val_idx)
@@ -166,7 +166,7 @@ pub fn ir_emit_holder_value_with(val_idx: Int, target_type: String, target_inner
 # when the expression can't be read as a byte. covers s[i] on strings
 # (an allocation-free byte_at instead of a fresh one-char string) and
 # single-character literals.
-## lower byte operand.
+# lower byte operand.
 pub fn ir_emit_byte_operand_with(idx: Int, hooks: IrEmitHooks) -> Int:
     node := get_node(idx)
     if node.kind == "index" and node.children.len() >= 2:
@@ -280,7 +280,7 @@ fn ir_string_part_is_static_lit(idx: Int, is_interp: Bool) -> Bool:
         return cn.kind == "lit"
     return cn.kind == "string_lit" or cn.kind == "string" or cn.kind == "str_lit"
 
-## return the inner signed-Int expression if `idx` formats a signed Int directly, or -1.
+# return the inner signed-Int expression if `idx` formats a signed Int directly, or -1.
 pub fn ir_string_part_inline_int_expr(idx: Int, is_interp: Bool) -> Int:
     cn := get_node(idx)
     if is_interp:
@@ -425,7 +425,7 @@ fn ir_emit_single_string_part(pidx: Int, is_interp: Bool, hooks: IrEmitHooks) ->
         ir_string_retain_reg(part_r)
     return part_r
 
-## lower string interp.
+# lower string interp.
 pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
     mut part_nodes: List[Int] := []
     mut part_is_interp: List[Bool] := []
@@ -439,7 +439,7 @@ pub fn ir_emit_string_interp(idx: Int, hooks: IrEmitHooks) -> Int:
         return ir_emit_single_string_part(part_nodes[0], part_is_interp[0], hooks)
     return ir_emit_string_parts_join(part_nodes, part_is_interp, 0, "", false, hooks)
 
-## lower a flattened string concatenation expression directly to concat/concatn/appendn.
+# lower a flattened string concatenation expression directly to concat/concatn/appendn.
 pub fn ir_emit_string_add_expr(node: Node, hooks: IrEmitHooks) -> Int:
     mut part_nodes: List[Int] := []
     mut part_is_interp: List[Bool] := []
@@ -454,7 +454,7 @@ pub fn ir_emit_string_add_expr(node: Node, hooks: IrEmitHooks) -> Int:
         return ir_emit_single_string_part(part_nodes[0], part_is_interp[0], hooks)
     return ir_emit_string_parts_join(part_nodes, part_is_interp, 0, "", false, hooks)
 
-## emit an in-place local string self-append (`s = s + ...` or `s = "{s}..."`) via appendn.
+# emit an in-place local string self-append (`s = s + ...` or `s = "{s}..."`) via appendn.
 pub fn ir_try_emit_string_self_append(name: String, val_idx: Int, update_var_regs: Bool, hooks: IrEmitHooks) -> Bool:
     mut part_nodes: List[Int] := []
     mut part_is_interp: List[Bool] := []
@@ -474,9 +474,9 @@ pub fn ir_try_emit_string_self_append(name: String, val_idx: Int, update_var_reg
     ir_emit_string_parts_join(part_nodes, part_is_interp, 1, name, update_var_regs, hooks)
     return true
 
-## whether the default of a field is written where the struct is built: a literal without
-## names in it, or a variant that is a number. any other default is an expression of the
-## struct's own module, and gets a function there (ir_emit_default_functions).
+# whether the default of a field is written where the struct is built: a literal without
+# names in it, or a variant that is a number. any other default is an expression of the
+# struct's own module, and gets a function there (ir_emit_default_functions).
 pub fn ir_default_is_inline(default_idx: Int) -> Bool:
     node := get_node(default_idx)
     return match node.kind:
@@ -532,7 +532,7 @@ fn ir_emit_inline_default(sname: String, tid: Int, field_name: String, default_i
                 return r
     return ir_emit_holder_value_with(default_idx, ir_ctor_field_type_name(sname, tid, field_name), ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
 
-## the default of a field of the struct `tid`, with a count for the struct that gets it.
+# the default of a field of the struct `tid`, with a count for the struct that gets it.
 pub fn ir_emit_owned_field_default(sname: String, tid: Int, field_name: String, default_idx: Int, hooks: IrEmitHooks) -> Int:
     field_type := ir_ctor_field_type_name(sname, tid, field_name)
     if not ir_default_is_inline(default_idx):
@@ -612,7 +612,7 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
 
     return ir_emit_struct_of(sname, tid, field_regs)
 
-## lower struct positional init.
+# lower struct positional init.
 pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> Int:
     if ir_struct_args_have_names(arg_nodes):
         return ir_emit_struct_named_init(sname, arg_nodes, tid, hooks)
@@ -659,11 +659,11 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
 
     return ir_emit_struct_of(sname, tid, field_regs)
 
-## lower struct init.
+# lower struct init.
 pub fn ir_emit_struct_init(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     return ir_emit_struct_positional_init(node.value, node.children, c_get_expr_type(idx), hooks)
 
-## lower static struct init call.
+# lower static struct init call.
 pub fn ir_static_struct_init_call(idx: Int, node: Node, callee_name: String, hooks: IrEmitHooks) -> Int:
     expr_tid := c_get_expr_type(idx)
     mut checked_kind := ""
@@ -700,7 +700,7 @@ pub fn ir_static_struct_init_call(idx: Int, node: Node, callee_name: String, hoo
     return ir_emit_struct_positional_init(init_name, arg_nodes, init_tid, hooks)
 
 # Shape.Circle(2.5): build each payload argument, then the boxed value.
-## lower variant construction.
+# lower variant construction.
 pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, variant_key: String, hooks: IrEmitHooks) -> Int:
     mut kinds: List[String] := []
     if ir_enum_payload_kinds.contains_key(variant_key):
@@ -799,7 +799,7 @@ fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tar
     ir_release_owned_index_key(entry.children[0], k_r)
     ir_unpin_operand(k_r, k_pin)
 
-## lower map literal.
+# lower map literal.
 pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     map_r := ir_reg()
     # the syntactic probe only recognizes an int *literal* key, so a literal
@@ -833,7 +833,7 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     ir_inflight_drop(map_r)
     return map_r
 
-## lower set literal.
+# lower set literal.
 pub fn ir_emit_set_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     set_r := ir_reg()
     # an empty literal carries no element evidence; the checked type
@@ -881,7 +881,7 @@ fn ir_emit_small_list_literal(node: Node, elem_kind: String, elem_target: String
     ir_emit_call_text(list_r, "pith_list_of", "list", IR_LIST_OF_MAX + 2, " {tag_r} {count_r}{ir_join_arg_regs(arg_regs)}")
     return list_r
 
-## lower list literal.
+# lower list literal.
 pub fn ir_emit_list_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # a tagged list owns its heap elements: the runtime push retains, and
     # release cascades. the checker's type covers empty literals in any
@@ -930,7 +930,7 @@ pub fn ir_emit_list_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     ir_inflight_drop(list_r)
     return list_r
 
-## lower tuple literal.
+# lower tuple literal.
 pub fn ir_emit_tuple_literal(node: Node, hooks: IrEmitHooks) -> Int:
     mut elem_regs: List[Int] := []
     mut elem_nodes: List[Int] := []
@@ -1087,7 +1087,7 @@ fn ir_emit_select_arm(arm_idx: Int, select_r: Int, hooks: IrEmitHooks) -> Int:
     # a `default` arm has only a body, and the others something before it
     return ir_emit_select_arm_body(arm.children[arm.children.len() - 1], "", 0, "", hooks)
 
-## the limit of a select that waits without end.
+# the limit of a select that waits without end.
 SELECT_FOREVER := 9223372036854775807
 
 # how long the select waits, in milliseconds: not at all with a `default` arm, and
@@ -1099,7 +1099,7 @@ fn ir_emit_select_limit(parts: IrSelectParts, hooks: IrEmitHooks) -> Int:
     ir_emit("iconst {limit_r} {if parts.default_idx >= 0: 0 else: SELECT_FOREVER}")
     return limit_r
 
-## lower select expr. `std.runtime.channel` picks the arm.
+# lower select expr. `std.runtime.channel` picks the arm.
 pub fn ir_emit_select_expr(idx: Int, hooks: IrEmitHooks) -> Int:
     saved_takes := ir_select_takes_counts
     ir_select_takes_counts = ir_branches_take_counts(idx)
@@ -1140,7 +1140,7 @@ pub fn ir_emit_select_expr(idx: Int, hooks: IrEmitHooks) -> Int:
 # build the interface value for the expression at idx, which the checker
 # recorded as a conversion. the concrete value moves into slot 1 when the
 # expression owns it and is retained when it is a borrow.
-## lower interface value.
+# lower interface value.
 pub fn ir_emit_interface_value(idx: Int, hooks: IrEmitHooks) -> Int:
     iface_name := get_type_info(c_interface_coercion(idx)).name
     concrete := get_type_info(c_get_expr_type(idx)).name
@@ -1178,8 +1178,8 @@ fn ir_emit_interface_over(inner_r: Int, inner_kind: String, concrete: String, if
         ir_emit_call_text(ir_reg(), "pith_struct_set_dtor", "void", 2, " {r} {dtor_r}")
     return r
 
-## convert an owned value of the type `source` to the type `to`, which the checker found it goes
-## to: an interface value, a `T?` or a `T!` over it, or itself.
+# convert an owned value of the type `source` to the type `to`, which the checker found it goes
+# to: an interface value, a `T?` or a `T!` over it, or itself.
 pub fn ir_emit_converted(value_r: Int, source: Int, to: Int) -> Int:
     if is_same_type(source, to):
         return value_r

@@ -50,8 +50,8 @@ fn extract(data: Bytes, at: Int, n: Int) -> Int:
 # backward reader
 # ---------------------------------------------------------------
 
-## a backward bitstream over data[start..end). `pos` is an absolute bit index
-## (bit i lives at byte i/8, lsb-first); reads move it down toward start*8.
+# a backward bitstream over data[start..end). `pos` is an absolute bit index
+# (bit i lives at byte i/8, lsb-first); reads move it down toward start*8.
 pub struct BackReader:
     pub data: Bytes
     pub start_bit: Int
@@ -64,8 +64,8 @@ pub struct BackReader:
     pub window: Int
     pub window_base: Int
 
-## open the stream: find the sentinel in the last byte and stand just below
-## it. an all-zero final byte has no sentinel and marks the stream corrupt.
+# open the stream: find the sentinel in the last byte and stand just below
+# it. an all-zero final byte has no sentinel and marks the stream corrupt.
 pub fn back_reader(data: Bytes, start: Int, end: Int) -> BackReader:
     if start < 0 or end <= start or end > data.len():
         return BackReader(data, 0, 0, 0, false, 0, WINDOW_UNSET)
@@ -76,14 +76,14 @@ pub fn back_reader(data: Bytes, start: Int, end: Int) -> BackReader:
     return BackReader(data, start * 8, end, (end - 1) * 8 + top, true, 0, WINDOW_UNSET)
 
 impl BackReader:
-    ## how many readable bits remain.
+    # how many readable bits remain.
     fn remaining() -> Int:
         return self.pos - self.start_bit
 
-    ## read `n` bits (0 to 32), moving down. reading past the start returns
-    ## the bits that exist padded with zeros below, which mirrors the
-    ## reference decoder's tolerance for the final state reads; callers that
-    ## must not over-read check remaining() first.
+    # read `n` bits (0 to 32), moving down. reading past the start returns
+    # the bits that exist padded with zeros below, which mirrors the
+    # reference decoder's tolerance for the final state reads; callers that
+    # must not over-read check remaining() first.
     fn read(n: Int) -> Int:
         if n == 0:
             return 0
@@ -125,15 +125,15 @@ impl BackReader:
             k -= 1
         self.window = word
 
-    ## look at the next `n` bits without consuming them. huffman decoding
-    ## needs this: it peeks a full table-log worth of bits to index the
-    ## table, then consumes only the code length the entry names.
+    # look at the next `n` bits without consuming them. huffman decoding
+    # needs this: it peeks a full table-log worth of bits to index the
+    # table, then consumes only the code length the entry names.
     fn peek(n: Int) -> Int:
         if n == 0:
             return 0
         return self.at(self.pos - n, n)
 
-    ## consume `n` bits without decoding them.
+    # consume `n` bits without decoding them.
     fn skip(n: Int):
         self.pos = self.pos - n
 
@@ -141,13 +141,13 @@ impl BackReader:
 # forward reader (table descriptions)
 # ---------------------------------------------------------------
 
-## a forward lsb-first bitstream, for fse table descriptions.
+# a forward lsb-first bitstream, for fse table descriptions.
 pub struct ForwardReader:
     data: Bytes
     limit_bit: Int
     pos: Int
 
-## open a forward lsb-first reader over data[start..end).
+# open a forward lsb-first reader over data[start..end).
 pub fn forward_reader(data: Bytes, start: Int, end: Int) -> ForwardReader:
     return ForwardReader(data, end * 8, start * 8)
 
@@ -155,7 +155,7 @@ impl ForwardReader:
     fn remaining() -> Int:
         return self.limit_bit - self.pos
 
-    ## bytes fully or partially consumed so far, relative to the stream start.
+    # bytes fully or partially consumed so far, relative to the stream start.
     fn bytes_used(start: Int) -> Int:
         return (self.pos - start * 8 + 7) / 8
 
@@ -169,20 +169,20 @@ impl ForwardReader:
         self.pos = self.pos + n
         return value
 
-    ## look at `n` bits without consuming them.
+    # look at `n` bits without consuming them.
     fn peek(n: Int) -> Int:
         saved := self.pos
         value := self.read(n)
         self.pos = saved
         return value
 
-    ## give back `n` bits.
+    # give back `n` bits.
     fn unread(n: Int):
         self.pos = self.pos - n
 
-    ## consume `n` bits without decoding them. the fse table description
-    ## peeks a wide field and then consumes only the width it turned out to
-    ## need, so peek/skip is its natural shape.
+    # consume `n` bits without decoding them. the fse table description
+    # peeks a wide field and then consumes only the width it turned out to
+    # need, so peek/skip is its natural shape.
     fn skip(n: Int):
         self.pos = self.pos + n
 
@@ -190,19 +190,19 @@ impl ForwardReader:
 # forward writer (table descriptions)
 # ---------------------------------------------------------------
 
-## packs bits lsb-first, forward — the mirror of ForwardReader, used to
-## build table descriptions the reader must accept.
+# packs bits lsb-first, forward — the mirror of ForwardReader, used to
+# build table descriptions the reader must accept.
 pub struct ForwardWriter:
     out: List[Int]
     acc: Int
     nbits: Int
 
-## an empty forward writer.
+# an empty forward writer.
 pub fn forward_writer() -> ForwardWriter:
     return ForwardWriter([], 0, 0)
 
 impl ForwardWriter:
-    ## append the low `n` bits of `value`.
+    # append the low `n` bits of `value`.
     fn write(value: Int, n: Int):
         self.acc = bits.bor(self.acc, bits.shl(bits.band(value, bits.shl(1, n) - 1), self.nbits))
         self.nbits = self.nbits + n
@@ -211,7 +211,7 @@ impl ForwardWriter:
             self.acc = bits.shr(self.acc, 8)
             self.nbits = self.nbits - 8
 
-    ## flush the partial byte and return the packed bytes.
+    # flush the partial byte and return the packed bytes.
     fn finish() -> List[Int]:
         if self.nbits > 0:
             self.out.push(bits.band(self.acc, 255))
@@ -223,26 +223,26 @@ impl ForwardWriter:
 # backward writer
 # ---------------------------------------------------------------
 
-## builds a stream the BackReader (and any zstd decoder) reads correctly:
-## record values in the order the decoder will read them, and finish()
-## reverses, packs lsb-first, and adds the sentinel.
+# builds a stream the BackReader (and any zstd decoder) reads correctly:
+# record values in the order the decoder will read them, and finish()
+# reverses, packs lsb-first, and adds the sentinel.
 pub struct BackWriter:
     values: List[Int]
     widths: List[Int]
 
-## an empty backward writer; record reads with write(), pack with finish().
+# an empty backward writer; record reads with write(), pack with finish().
 pub fn back_writer() -> BackWriter:
     return BackWriter([], [])
 
 impl BackWriter:
-    ## record the next value the decoder will read (n up to 32 bits).
+    # record the next value the decoder will read (n up to 32 bits).
     fn write(value: Int, n: Int):
         self.values.push(value)
         self.widths.push(n)
 
-    ## pack everything into bytes: last-recorded lands deepest, first-recorded
-    ## sits just under the sentinel, so a backward reader yields the recorded
-    ## order. returns the byte list.
+    # pack everything into bytes: last-recorded lands deepest, first-recorded
+    # sits just under the sentinel, so a backward reader yields the recorded
+    # order. returns the byte list.
     fn finish() -> List[Int]:
         mut out: List[Int] := []
         mut acc := 0
@@ -265,27 +265,27 @@ impl BackWriter:
 # backward packer
 # ---------------------------------------------------------------
 
-## the same stream shape BackWriter produces, packed straight into a byte
-## buffer instead of recorded and reversed. BackWriter costs two list
-## pushes per bit-field and a second pass; the encoder emits one field per
-## huffman symbol and six per sequence, so that dominated it.
-##
-## the price is that the caller emits in REVERSE of the decoder's read
-## order — deepest field first — because that is the order the bytes are
-## laid down in. `back_writer` remains for callers that would rather
-## record forward and pay for it.
+# the same stream shape BackWriter produces, packed straight into a byte
+# buffer instead of recorded and reversed. BackWriter costs two list
+# pushes per bit-field and a second pass; the encoder emits one field per
+# huffman symbol and six per sequence, so that dominated it.
+#
+# the price is that the caller emits in REVERSE of the decoder's read
+# order — deepest field first — because that is the order the bytes are
+# laid down in. `back_writer` remains for callers that would rather
+# record forward and pay for it.
 struct BitPacker:
     out: ByteBuffer
     acc: Int
     nbits: Int
 
-## a packer appending to `out`. everything already in the buffer is left
-## alone; the stream starts at the current end.
+# a packer appending to `out`. everything already in the buffer is left
+# alone; the stream starts at the current end.
 fn bit_packer(out: ByteBuffer) -> BitPacker:
     return BitPacker(out, 0, 0)
 
 impl BitPacker:
-    ## append the low `n` bits of `value` (n up to 32), deepest field first.
+    # append the low `n` bits of `value` (n up to 32), deepest field first.
     fn push(value: Int, n: Int):
         self.acc = bits.bor(self.acc, bits.shl(bits.band(value, bits.shl(1, n) - 1), self.nbits))
         self.nbits = self.nbits + n
@@ -297,9 +297,9 @@ impl BitPacker:
             self.acc = bits.shr(self.acc, 32)
             self.nbits = self.nbits - 32
 
-    ## close the stream: the sentinel 1 above the last real bit, then the
-    ## bytes still held in the accumulator. after this every byte of the
-    ## stream is in the buffer.
+    # close the stream: the sentinel 1 above the last real bit, then the
+    # bytes still held in the accumulator. after this every byte of the
+    # stream is in the buffer.
     fn finish():
         acc := bits.bor(self.acc, bits.shl(1, self.nbits))
         self.out.write_word(acc, bits.shr(self.nbits + 8, 3))

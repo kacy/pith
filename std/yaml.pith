@@ -31,37 +31,37 @@ YAML_FILE_CHUNK_SIZE := 4096
 # constants rather than a table built on first use: a lazily initialized table
 # is a data race under the green runtime, and a constant costs nothing.
 
-## largest document this parser will look at, in bytes. matches the 4 MiB
-## receive cap std.net.grpc uses, so a service that accepts both agrees with
-## itself about what "too big" means.
+# largest document this parser will look at, in bytes. matches the 4 MiB
+# receive cap std.net.grpc uses, so a service that accepts both agrees with
+# itself about what "too big" means.
 pub MAX_DOCUMENT_BYTES := 4194304
 
-## deepest nesting of mappings, sequences and flow collections. indentation
-## drives recursion here, so a crafted file of nothing but indentation would
-## otherwise overflow the native stack — and a stack overflow is a SIGSEGV that
-## no error handler can catch. 64 levels is far past anything a human writes.
+# deepest nesting of mappings, sequences and flow collections. indentation
+# drives recursion here, so a crafted file of nothing but indentation would
+# otherwise overflow the native stack — and a stack overflow is a SIGSEGV that
+# no error handler can catch. 64 levels is far past anything a human writes.
 pub MAX_NESTING_DEPTH := 64
 
-## most nodes one parse may allocate. a document under the size cap can still
-## ask for a very large number of tiny nodes; this bounds the node pool.
+# most nodes one parse may allocate. a document under the size cap can still
+# ask for a very large number of tiny nodes; this bounds the node pool.
 pub MAX_NODES := 262144
 
-## most entries in a single mapping or sequence.
+# most entries in a single mapping or sequence.
 pub MAX_COLLECTION_ENTRIES := 65536
 
-## longest single scalar, including a block scalar's folded body.
+# longest single scalar, including a block scalar's folded body.
 pub MAX_SCALAR_BYTES := 1048576
 
-## longest mapping key. keys are short by nature, and a small cap keeps a
-## document that is one enormous key from becoming one enormous allocation.
+# longest mapping key. keys are short by nature, and a small cap keeps a
+# document that is one enormous key from becoming one enormous allocation.
 pub MAX_KEY_BYTES := 4096
 
-## YAML decode failure with a human-readable message.
+# YAML decode failure with a human-readable message.
 pub struct YamlDecodeError:
     pub message: String
 
-## An open node-pool scope. Treat it as opaque and hand it straight back to
-## close_scope(); the fields are the pool positions the scope rolls back to.
+# An open node-pool scope. Treat it as opaque and hand it straight back to
+# close_scope(); the fields are the pool positions the scope rolls back to.
 pub struct YamlScope:
     pub depth: Int
     pub node_mark: Int
@@ -228,37 +228,37 @@ fn yaml_restore_to(node_id_mark: Int, map_flat_mark: Int, seq_flat_mark: Int):
     truncate_list(map_values_flat, map_flat_mark)
     truncate_list(seq_items_flat, seq_flat_mark)
 
-## opens a node-pool scope. every node parsed between here and the matching
-## close_scope() is reclaimed when the scope closes. pair it with defer:
-##
-##     scope := yaml.open_scope()
-##     defer yaml.close_scope(scope)
-##     root := yaml.parse(text)
-##
-## most programs read their configuration once at startup and never need this.
-## it exists for the ones that reload on a signal or a timer, and for request
-## handlers that parse a document per request — without a scope the pool grows
-## for the life of the task. copy what you need out of the tree before the
-## scope closes.
+# opens a node-pool scope. every node parsed between here and the matching
+# close_scope() is reclaimed when the scope closes. pair it with defer:
+#
+#     scope := yaml.open_scope()
+#     defer yaml.close_scope(scope)
+#     root := yaml.parse(text)
+#
+# most programs read their configuration once at startup and never need this.
+# it exists for the ones that reload on a signal or a timer, and for request
+# handlers that parse a document per request — without a scope the pool grows
+# for the life of the task. copy what you need out of the tree before the
+# scope closes.
 pub fn open_scope() -> YamlScope:
     open_scope_depth += 1
     return YamlScope(open_scope_depth, next_node_id, map_keys_flat.len(), seq_items_flat.len())
 
-## closes a scope opened by open_scope() and reclaims the nodes parsed inside.
-##
-## scopes nest and close innermost-first. closing an outer scope while an inner
-## one is still open also closes the inner one — an arena can only give back a
-## suffix of what it handed out. closing a scope twice does nothing. no handle
-## from a closed scope can come back to life: node ids are never reused, so
-## reading one reports "invalid" rather than some later document's value.
+# closes a scope opened by open_scope() and reclaims the nodes parsed inside.
+#
+# scopes nest and close innermost-first. closing an outer scope while an inner
+# one is still open also closes the inner one — an arena can only give back a
+# suffix of what it handed out. closing a scope twice does nothing. no handle
+# from a closed scope can come back to life: node ids are never reused, so
+# reading one reports "invalid" rather than some later document's value.
 pub fn close_scope(scope: YamlScope):
     if scope.depth > open_scope_depth:
         return
     yaml_restore_to(scope.node_mark, scope.map_mark, scope.seq_mark)
     open_scope_depth = scope.depth - 1
 
-## how many nodes the pool currently holds. useful for asserting in a test that
-## a parse loop gives its nodes back.
+# how many nodes the pool currently holds. useful for asserting in a test that
+# a parse loop gives its nodes back.
 pub fn pool_live_nodes() -> Int:
     return node_kinds.len()
 
@@ -318,8 +318,8 @@ fn yaml_fail(message: String):
 fn yaml_fail_at(message: String, line_index: Int):
     yaml_fail("{message} (line {line_index + 1})")
 
-## the message from the most recent failed parse, or "" after a parse that
-## succeeded. parse() reports failure as -1; this says what went wrong.
+# the message from the most recent failed parse, or "" after a parse that
+# succeeded. parse() reports failure as -1; this says what went wrong.
 pub fn last_error() -> String:
     return parser_message
 
@@ -1408,9 +1408,9 @@ fn begin_parse(input: String) -> Bool:
 # Public API — Parsing
 # ===============================================================
 
-## parses a YAML document and returns the root node handle, or -1 on failure.
-## last_error() carries the reason. when the input holds several documents this
-## returns the first one; use parse_all for the rest.
+# parses a YAML document and returns the root node handle, or -1 on failure.
+# last_error() carries the reason. when the input holds several documents this
+# returns the first one; use parse_all for the rest.
 pub fn parse(input: String) -> Int:
     node_mark := next_node_id
     map_mark := map_keys_flat.len()
@@ -1426,8 +1426,8 @@ pub fn parse(input: String) -> Int:
         return -1
     return roots[0]
 
-## parses every document in the input and returns a sequence handle holding one
-## root per document. returns -1 on failure.
+# parses every document in the input and returns a sequence handle holding one
+# root per document. returns -1 on failure.
 pub fn parse_all(input: String) -> Int:
     node_mark := next_node_id
     map_mark := map_keys_flat.len()
@@ -1443,12 +1443,12 @@ pub fn parse_all(input: String) -> Int:
         return -1
     return finish_seq(roots)
 
-## parses a YAML file from disk. returns -1 when the file cannot be read or the
-## document is invalid.
+# parses a YAML file from disk. returns -1 when the file cannot be read or the
+# document is invalid.
 pub fn parse_file(path: String) -> Int:
     return parse_file_chunked(path, YAML_FILE_CHUNK_SIZE)
 
-## parses a YAML file using a custom read chunk size.
+# parses a YAML file using a custom read chunk size.
 pub fn parse_file_chunked(path: String, chunk_size: Int) -> Int:
     data := io.read_file_text_chunked(path, chunk_size)
     if data.is_err:
@@ -1470,9 +1470,9 @@ pub fn parse_file_chunked(path: String, chunk_size: Int) -> Int:
 # skipping the field. a scanner that silently drops what it does not understand
 # is worse than no scanner, so callers needing the whole grammar call parse().
 
-## the scalar fields of a flat yaml mapping, scanned without building nodes.
-## `ok` is false when the document is not flat scalars end to end, in which
-## case the maps are empty and parse() is the tool to reach for.
+# the scalar fields of a flat yaml mapping, scanned without building nodes.
+# `ok` is false when the document is not flat scalars end to end, in which
+# case the maps are empty and parse() is the tool to reach for.
 pub struct YamlScalars:
     pub ok: Bool
     pub strings: Map[String, String]
@@ -1607,8 +1607,8 @@ fn set_scanned_bool(out: YamlScalars, key: String, val: Bool):
     out.ints.remove(key)
     out.bools.insert(key, val)
 
-## scan a flat yaml mapping's scalar fields in one pass. see the note above for
-## what "flat" means and why anything else reports `ok: false`.
+# scan a flat yaml mapping's scalar fields in one pass. see the note above for
+# what "flat" means and why anything else reports `ok: false`.
 pub fn scan_scalars(input: String) -> YamlScalars:
     if input.len() > MAX_DOCUMENT_BYTES:
         return empty_yaml_scalars(false)
@@ -1738,8 +1738,8 @@ pub fn scan_scalars(input: String) -> YamlScalars:
         pos = advance_line_end(data, line_end)
     return out
 
-## scan a flat yaml mapping's scalars, or fail with a typed error when it is
-## not flat. the loud form of scan_scalars.
+# scan a flat yaml mapping's scalars, or fail with a typed error when it is
+# not flat. the loud form of scan_scalars.
 pub fn decode_scalars(input: String) -> YamlScalars!YamlDecodeError:
     out := scan_scalars(input)
     if not out.ok:
@@ -1747,58 +1747,58 @@ pub fn decode_scalars(input: String) -> YamlScalars!YamlDecodeError:
     return out
 
 impl YamlScalars:
-    ## the string at `key`, or a typed error when the mapping has no such
-    ## string field.
+    # the string at `key`, or a typed error when the mapping has no such
+    # string field.
     pub fn require_string(key: String) -> String!YamlDecodeError:
         if self.strings.contains_key(key):
             return self.strings[key]
         fail yaml_decode_fail("missing string field: " + key)
 
-    ## the integer at `key`, or a typed error.
+    # the integer at `key`, or a typed error.
     pub fn require_int(key: String) -> Int!YamlDecodeError:
         if self.ints.contains_key(key):
             return self.ints[key]
         fail yaml_decode_fail("missing int field: " + key)
 
-    ## the boolean at `key`, or a typed error.
+    # the boolean at `key`, or a typed error.
     pub fn require_bool(key: String) -> Bool!YamlDecodeError:
         if self.bools.contains_key(key):
             return self.bools[key]
         fail yaml_decode_fail("missing bool field: " + key)
 
-    ## the string at `key`, or `fallback` when it is absent.
+    # the string at `key`, or `fallback` when it is absent.
     pub fn string_or(key: String, fallback: String) -> String:
         return self.strings.get_default(key, fallback)
 
-    ## the integer at `key`, or `fallback` when it is absent.
+    # the integer at `key`, or `fallback` when it is absent.
     pub fn int_or(key: String, fallback: Int) -> Int:
         return self.ints.get_default(key, fallback)
 
-    ## the boolean at `key`, or `fallback` when it is absent.
+    # the boolean at `key`, or `fallback` when it is absent.
     pub fn bool_or(key: String, fallback: Bool) -> Bool:
         return self.bools.get_default(key, fallback)
 
-    ## whether a string field named `key` was scanned.
+    # whether a string field named `key` was scanned.
     pub fn has_string(key: String) -> Bool:
         return self.strings.contains_key(key)
 
-    ## whether an integer field named `key` was scanned.
+    # whether an integer field named `key` was scanned.
     pub fn has_int(key: String) -> Bool:
         return self.ints.contains_key(key)
 
-    ## whether a boolean field named `key` was scanned.
+    # whether a boolean field named `key` was scanned.
     pub fn has_bool(key: String) -> Bool:
         return self.bools.contains_key(key)
 
-## parses YAML and fails with a typed error when the input is invalid.
+# parses YAML and fails with a typed error when the input is invalid.
 pub fn parse_required(input: String) -> Int!YamlDecodeError:
     root := parse(input)
     if root < 0:
         fail yaml_decode_fail("invalid yaml document: " + parser_message)
     return root
 
-## parses a YAML file and fails with a typed error when it cannot be read or is
-## invalid.
+# parses a YAML file and fails with a typed error when it cannot be read or is
+# invalid.
 pub fn parse_file_required(file_path: String) -> Int!YamlDecodeError:
     root := parse_file(file_path)
     if root < 0:
@@ -1809,15 +1809,15 @@ pub fn parse_file_required(file_path: String) -> Int!YamlDecodeError:
 # Public API — Type and Introspection
 # ===============================================================
 
-## the kind of a node: "map", "seq", "string", "int", "float", "bool" or
-## "null", and "invalid" for a handle that names no live node.
+# the kind of a node: "map", "seq", "string", "int", "float", "bool" or
+# "null", and "invalid" for a handle that names no live node.
 pub fn type_of(handle: Int) -> String:
     kind := node_kind(handle)
     if kind == "":
         return "invalid"
     return kind
 
-## true when the node is the YAML null value (`null`, `~` or an empty value).
+# true when the node is the YAML null value (`null`, `~` or an empty value).
 pub fn is_null(handle: Int) -> Bool:
     return node_kind(handle) == "null"
 
@@ -1838,26 +1838,26 @@ fn map_lookup(handle: Int, key: String) -> Int:
 # Public API — Reading a node directly
 # ===============================================================
 
-## the text of a string node, or "" for anything else. use this on a sequence
-## element, where there is no key to look the value up by.
+# the text of a string node, or "" for anything else. use this on a sequence
+# element, where there is no key to look the value up by.
 pub fn scalar_string(handle: Int) -> String:
     if node_kind(handle) == "string":
         return node_strings[node_payload(handle)]
     return ""
 
-## the value of an int node, or 0 for anything else.
+# the value of an int node, or 0 for anything else.
 pub fn scalar_int(handle: Int) -> Int:
     if node_kind(handle) == "int":
         return node_payload(handle)
     return 0
 
-## the value of a float node, or 0.0 for anything else.
+# the value of a float node, or 0.0 for anything else.
 pub fn scalar_float(handle: Int) -> Float:
     if node_kind(handle) == "float":
         return float_from_bits(node_payload(handle))
     return 0.0
 
-## the value of a bool node, or false for anything else.
+# the value of a bool node, or false for anything else.
 pub fn scalar_bool(handle: Int) -> Bool:
     if node_kind(handle) == "bool":
         return (node_payload(handle) != 0)
@@ -1867,15 +1867,15 @@ pub fn scalar_bool(handle: Int) -> Bool:
 # Public API — Mapping accessors
 # ===============================================================
 
-## the child handle for a key in a mapping, or -1 when there is no such key.
+# the child handle for a key in a mapping, or -1 when there is no such key.
 pub fn get_value(handle: Int, key: String) -> Int:
     return map_lookup(handle, key)
 
-## a string field, or "" when it is missing or holds another kind.
+# a string field, or "" when it is missing or holds another kind.
 pub fn get_string(handle: Int, key: String) -> String:
     return scalar_string(map_lookup(handle, key))
 
-## a required string field, or a typed decode error.
+# a required string field, or a typed decode error.
 pub fn require_string(handle: Int, key: String) -> String!YamlDecodeError:
     node := map_lookup(handle, key)
     if node < 0:
@@ -1884,18 +1884,18 @@ pub fn require_string(handle: Int, key: String) -> String!YamlDecodeError:
         fail yaml_decode_fail("expected string field: " + key)
     return node_strings[node_payload(node)]
 
-## a string field with a fallback used when it is missing or holds another kind.
+# a string field with a fallback used when it is missing or holds another kind.
 pub fn get_string_or(handle: Int, key: String, default_value: String) -> String:
     node := map_lookup(handle, key)
     if node_kind(node) == "string":
         return node_strings[node_payload(node)]
     return default_value
 
-## an int field, or 0 when it is missing or holds another kind.
+# an int field, or 0 when it is missing or holds another kind.
 pub fn get_int(handle: Int, key: String) -> Int:
     return scalar_int(map_lookup(handle, key))
 
-## a required int field, or a typed decode error.
+# a required int field, or a typed decode error.
 pub fn require_int(handle: Int, key: String) -> Int!YamlDecodeError:
     node := map_lookup(handle, key)
     if node < 0:
@@ -1904,29 +1904,29 @@ pub fn require_int(handle: Int, key: String) -> Int!YamlDecodeError:
         fail yaml_decode_fail("expected int field: " + key)
     return node_payload(node)
 
-## an int field with a fallback used when it is missing or holds another kind.
+# an int field with a fallback used when it is missing or holds another kind.
 pub fn get_int_or(handle: Int, key: String, default_value: Int) -> Int:
     node := map_lookup(handle, key)
     if node_kind(node) == "int":
         return node_payload(node)
     return default_value
 
-## a float field, or 0.0 when it is missing or holds another kind.
+# a float field, or 0.0 when it is missing or holds another kind.
 pub fn get_float(handle: Int, key: String) -> Float:
     return scalar_float(map_lookup(handle, key))
 
-## a float field with a fallback used when it is missing or holds another kind.
+# a float field with a fallback used when it is missing or holds another kind.
 pub fn get_float_or(handle: Int, key: String, default_value: Float) -> Float:
     node := map_lookup(handle, key)
     if node_kind(node) == "float":
         return float_from_bits(node_payload(node))
     return default_value
 
-## a bool field, or false when it is missing or holds another kind.
+# a bool field, or false when it is missing or holds another kind.
 pub fn get_bool(handle: Int, key: String) -> Bool:
     return scalar_bool(map_lookup(handle, key))
 
-## a required bool field, or a typed decode error.
+# a required bool field, or a typed decode error.
 pub fn require_bool(handle: Int, key: String) -> Bool!YamlDecodeError:
     node := map_lookup(handle, key)
     if node < 0:
@@ -1935,34 +1935,34 @@ pub fn require_bool(handle: Int, key: String) -> Bool!YamlDecodeError:
         fail yaml_decode_fail("expected bool field: " + key)
     return (node_payload(node) != 0)
 
-## a bool field with a fallback used when it is missing or holds another kind.
+# a bool field with a fallback used when it is missing or holds another kind.
 pub fn get_bool_or(handle: Int, key: String, default_value: Bool) -> Bool:
     node := map_lookup(handle, key)
     if node_kind(node) == "bool":
         return (node_payload(node) != 0)
     return default_value
 
-## a nested mapping by key, or -1 when it is missing or is not a mapping.
+# a nested mapping by key, or -1 when it is missing or is not a mapping.
 pub fn get_map(handle: Int, key: String) -> Int:
     node := map_lookup(handle, key)
     if node_kind(node) == "map":
         return node
     return -1
 
-## a nested mapping by key. the same thing get_map returns, under the name
-## std.toml uses for it, so code that moves between the two formats reads the
-## same either way.
+# a nested mapping by key. the same thing get_map returns, under the name
+# std.toml uses for it, so code that moves between the two formats reads the
+# same either way.
 pub fn get_table(handle: Int, key: String) -> Int:
     return get_map(handle, key)
 
-## a sequence by key, or -1 when it is missing or is not a sequence.
+# a sequence by key, or -1 when it is missing or is not a sequence.
 pub fn get_array(handle: Int, key: String) -> Int:
     node := map_lookup(handle, key)
     if node_kind(node) == "seq":
         return node
     return -1
 
-## the keys of a mapping in document order. empty for anything else.
+# the keys of a mapping in document order. empty for anything else.
 pub fn keys(handle: Int) -> List[String]:
     mut result: List[String] := []
     if node_kind(handle) != "map":
@@ -1973,12 +1973,12 @@ pub fn keys(handle: Int) -> List[String]:
         result.push(map_keys_flat[off + i])
     return result
 
-## true when a mapping holds the given key.
+# true when a mapping holds the given key.
 pub fn has(handle: Int, key: String) -> Bool:
     return map_lookup(handle, key) >= 0
 
-## whether a mapping holds a value under the key that is not null. the typed
-## decoder treats a null as a field that is not there.
+# whether a mapping holds a value under the key that is not null. the typed
+# decoder treats a null as a field that is not there.
 pub fn has_value(handle: Int, key: String) -> Bool:
     value := map_lookup(handle, key)
     return value >= 0 and node_kind(value) != "null"
@@ -1987,13 +1987,13 @@ pub fn has_value(handle: Int, key: String) -> Bool:
 # Public API — Sequence accessors
 # ===============================================================
 
-## the number of elements in a sequence, or 0 for anything else.
+# the number of elements in a sequence, or 0 for anything else.
 pub fn array_len(handle: Int) -> Int:
     if node_kind(handle) != "seq":
         return 0
     return node_count(handle)
 
-## the handle of a sequence element, or -1 when the index is out of bounds.
+# the handle of a sequence element, or -1 when the index is out of bounds.
 pub fn array_get(handle: Int, index: Int) -> Int:
     if node_kind(handle) != "seq":
         return -1
@@ -2025,19 +2025,19 @@ fn field_bool(handle: Int, key: String) -> Bool!YamlDecodeError:
 fn field_struct[T](handle: Int, key: String) -> T!YamlDecodeError:
     return decode_fields[T](require_table(handle, key)!)
 
-## decodes a YAML mapping handle into a concrete struct with public
-## string/int/bool fields.
+# decodes a YAML mapping handle into a concrete struct with public
+# string/int/bool fields.
 pub fn decode[T](handle: Int) -> T!YamlDecodeError:
     return decode_fields[T](handle)
 
-## parses YAML text and decodes it into a concrete struct.
+# parses YAML text and decodes it into a concrete struct.
 pub fn decode_text[T](input: String) -> T!YamlDecodeError:
     scope := open_scope()
     defer close_scope(scope)
     return decode[T](parse_required(input)!)!
 
-## the nested mapping a key names, or a typed error when the key is missing or
-## does not hold a mapping. this is the step a dotted decode path walks with.
+# the nested mapping a key names, or a typed error when the key is missing or
+# does not hold a mapping. this is the step a dotted decode path walks with.
 pub fn require_table(handle: Int, key: String) -> Int!YamlDecodeError:
     child := map_lookup(handle, key)
     if child < 0:
@@ -2046,7 +2046,7 @@ pub fn require_table(handle: Int, key: String) -> Int!YamlDecodeError:
         fail yaml_decode_fail("expected table field: " + key)
     return child
 
-## decodes a nested mapping selected by a dotted path.
+# decodes a nested mapping selected by a dotted path.
 pub fn decode_path[T](handle: Int, dotted_path: String) -> T!YamlDecodeError:
     mut current := handle
     for part in dotted_path.split("."):
@@ -2055,19 +2055,19 @@ pub fn decode_path[T](handle: Int, dotted_path: String) -> T!YamlDecodeError:
         current = require_table(current, part)!
     return decode[T](current)!
 
-## parses YAML text and decodes a nested mapping selected by a dotted path.
+# parses YAML text and decodes a nested mapping selected by a dotted path.
 pub fn decode_text_path[T](input: String, dotted_path: String) -> T!YamlDecodeError:
     scope := open_scope()
     defer close_scope(scope)
     return decode_path[T](parse_required(input)!, dotted_path)!
 
-## loads a YAML file and decodes it into a concrete struct.
+# loads a YAML file and decodes it into a concrete struct.
 pub fn decode_file[T](file_path: String) -> T!YamlDecodeError:
     scope := open_scope()
     defer close_scope(scope)
     return decode[T](parse_file_required(file_path)!)!
 
-## loads a YAML file and decodes a nested mapping selected by a dotted path.
+# loads a YAML file and decodes a nested mapping selected by a dotted path.
 pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!YamlDecodeError:
     scope := open_scope()
     defer close_scope(scope)

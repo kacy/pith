@@ -14,7 +14,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type, sho
 
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
-## the methods that write to a value for which writes_through_pointer is true.
+# the methods that write to a value for which writes_through_pointer is true.
 pub BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,room,grew,wipe,"
 
 # the kinds of nodes that always go on to what comes next, when the nodes under them do. any other
@@ -51,7 +51,7 @@ mut guarded_alias_types: Map[Int, String] := {}
 # memo for whether a function returns one of its parameters
 mut returns_parameter_cache: Map[Int, Bool] := {}
 
-## snapshot of guard, frozen, weak, and shared-field checker state for rollback.
+# snapshot of guard, frozen, weak, and shared-field checker state for rollback.
 pub struct GuardStateSnapshot:
     pub locked_paths: List[String]
     pub guard_lambda_depth: Int
@@ -68,7 +68,7 @@ pub struct GuardStateSnapshot:
     pub guarded_alias_types: Map[Int, String]
     pub returns_parameter_cache: Map[Int, Bool]
 
-## reset all concurrency-guard and field-modifier tables in place.
+# reset all concurrency-guard and field-modifier tables in place.
 pub fn reset_guard_state():
     locked_paths.clear()
     guard_lambda_depth = 0
@@ -85,7 +85,7 @@ pub fn reset_guard_state():
     guarded_alias_types.clear()
     returns_parameter_cache.clear()
 
-## capture a snapshot of all guard and field-modifier checker state.
+# capture a snapshot of all guard and field-modifier checker state.
 pub fn take_guard_snapshot() -> GuardStateSnapshot:
     return GuardStateSnapshot(
         locked_paths: locked_paths.copy(),
@@ -103,7 +103,7 @@ pub fn take_guard_snapshot() -> GuardStateSnapshot:
         guarded_alias_types: guarded_alias_types.copy(),
         returns_parameter_cache: returns_parameter_cache.copy())
 
-## restore guard and field-modifier checker state from a prior snapshot.
+# restore guard and field-modifier checker state from a prior snapshot.
 pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     locked_paths = s.locked_paths.copy()
     guard_lambda_depth = s.guard_lambda_depth
@@ -120,56 +120,56 @@ pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     guarded_alias_types = s.guarded_alias_types.copy()
     returns_parameter_cache = s.returns_parameter_cache.copy()
 
-## mark entry into a lambda body so lock checks run even in module initializers.
+# mark entry into a lambda body so lock checks run even in module initializers.
 pub fn enter_guard_lambda():
     guard_lambda_depth += 1
 
-## mark exit from a lambda body.
+# mark exit from a lambda body.
 pub fn leave_guard_lambda():
     if guard_lambda_depth > 0:
         guard_lambda_depth -= 1
 
-## record that `fname` on struct `tid` is guarded by sibling mutex field `guard`.
+# record that `fname` on struct `tid` is guarded by sibling mutex field `guard`.
 pub fn register_struct_field_guard(tid: Int, fname: String, guard: String):
     struct_field_guards.insert(tid.to_string() + "." + fname, guard)
 
-## return the sibling mutex field guarding `fname` on struct `tid`, or "".
+# return the sibling mutex field guarding `fname` on struct `tid`, or "".
 pub fn struct_field_guard_of(tid: Int, fname: String) -> String:
     key := "{tid}.{fname}"
     return struct_field_guards.get_default(key, "")
 
-## record that `fname` on struct `tid` is declared `frozen`.
+# record that `fname` on struct `tid` is declared `frozen`.
 pub fn register_struct_field_frozen(tid: Int, fname: String):
     struct_field_frozen.insert(tid.to_string() + "." + fname, true)
 
-## record that `fname` on struct `tid` is declared `weak`.
+# record that `fname` on struct `tid` is declared `weak`.
 pub fn register_struct_field_weak(tid: Int, fname: String):
     struct_field_weak.insert(tid.to_string() + "." + fname, true)
 
-## return true when `fname` on struct `tid` is declared `weak`.
+# return true when `fname` on struct `tid` is declared `weak`.
 pub fn is_weak_field(tid: Int, fname: String) -> Bool:
     return struct_field_weak.contains_key(tid.to_string() + "." + fname)
 
-## return true when `path` is currently held in the active lock stack.
+# return true when `path` is currently held in the active lock stack.
 pub fn locked_paths_contains(path: String) -> Bool:
     return locked_paths.contains(path)
 
-## push a mutex path onto the active lock stack.
+# push a mutex path onto the active lock stack.
 pub fn push_locked_path(path: String):
     locked_paths.push(path)
 
-## pop the innermost mutex path from the active lock stack.
+# pop the innermost mutex path from the active lock stack.
 pub fn pop_locked_path():
     if locked_paths.len() > 0:
         locked_paths.pop()
 
-## replace the active lock stack with `next` and return the previous stack.
+# replace the active lock stack with `next` and return the previous stack.
 pub fn swap_locked_paths(next: List[String]) -> List[String]:
     saved := locked_paths
     locked_paths = next
     return saved
 
-## restore the active lock stack previously returned by `swap_locked_paths`.
+# restore the active lock stack previously returned by `swap_locked_paths`.
 pub fn restore_locked_paths(saved: List[String]):
     locked_paths = saved
 
@@ -194,8 +194,8 @@ pub fn path_is_held(path: String, scope_id: Int) -> Bool:
             return true
     return false
 
-## true when either the whole sharded guard `guard_key` is held (via `holding`)
-## or every shard `0..shard_count-1` is simultaneously locked.
+# true when either the whole sharded guard `guard_key` is held (via `holding`)
+# or every shard `0..shard_count-1` is simultaneously locked.
 pub fn all_shards_are_held(guard_key: String, shard_count: Int, scope_id: Int) -> Bool:
     if path_is_held(guard_key, scope_id):
         return true
@@ -208,8 +208,8 @@ pub fn all_shards_are_held(guard_key: String, shard_count: Int, scope_id: Int) -
         i += 1
     return true
 
-## canonical (display_text, lock_key) pair for a shard index expression
-## (identifier or integer literal), or ("", "") when not a matchable shard key.
+# canonical (display_text, lock_key) pair for a shard index expression
+# (identifier or integer literal), or ("", "") when not a matchable shard key.
 pub fn shard_index_key_pair(idx: Int) -> (String, String):
     if idx < 0:
         return ("", "")
@@ -220,8 +220,8 @@ pub fn shard_index_key_pair(idx: Int) -> (String, String):
         return (key.value, key.value)
     return ("", "")
 
-## report E271 at `at` unless either all shards of `guard_key` are held or the
-## specific matching shard `guard_key[idx_key]` is currently held in `scope_id`.
+# report E271 at `at` unless either all shards of `guard_key` are held or the
+# specific matching shard `guard_key[idx_key]` is currently held in `scope_id`.
 pub fn require_sharded_held_key(at: Int, what: String, guard_path: String, guard_key: String, shard_count: Int, idx_text: String, idx_key: String, scope_id: Int):
     if all_shards_are_held(guard_key, shard_count, scope_id):
         return
@@ -232,8 +232,8 @@ pub fn require_sharded_held_key(at: Int, what: String, guard_path: String, guard
     else:
         report_error_with_fix_at(at, "E271", what + ", which requires holding all shards or indexing by the locked shard", "index with the same shard key as `locked " + guard_path + "[k]:`, or declare the function `holding " + guard_path + "`")
 
-## report E271 at `at` unless mutex `key` is currently held in `scope_id`.
-## `path` is the human-readable mutex spelling for the diagnostic message.
+# report E271 at `at` unless mutex `key` is currently held in `scope_id`.
+# `path` is the human-readable mutex spelling for the diagnostic message.
 pub fn require_held_key(at: Int, what: String, path: String, key: String, scope_id: Int):
     if path_is_held(key, scope_id):
         return
@@ -320,17 +320,17 @@ fn locked_path_variables(idx: Int) -> List[String]:
         variables.extend(locked_path_variables(child))
     return variables
 
-## the first part of the mutex path at `path_idx` that the body assigns or changes in place, or
-## "". an assignment counts when its target is the path or a prefix of it, or
-## one of the variables the path reads. call this once the body is checked: a target is
-## known by its declaration, so a new local that shares its name is another variable. a
-## closure body runs later, so it is not searched.
+# the first part of the mutex path at `path_idx` that the body assigns or changes in place, or
+# "". an assignment counts when its target is the path or a prefix of it, or
+# one of the variables the path reads. call this once the body is checked: a target is
+# known by its declaration, so a new local that shares its name is another variable. a
+# closure body runs later, so it is not searched.
 pub fn locked_body_reassigns(body_idx: Int, path_idx: Int) -> String:
     return reassigned_part(body_idx, locked_path_key(path_idx), locked_path_variables(path_idx))
 
-## whether the mutex path at `path_idx` names the same mutex on each pass of `loop_node`, in the
-## function `fn_decl`. the path can use a mutex global, a number as its shard, `self`, and locals
-## from outside of the loop.
+# whether the mutex path at `path_idx` names the same mutex on each pass of `loop_node`, in the
+# function `fn_decl`. the path can use a mutex global, a number as its shard, `self`, and locals
+# from outside of the loop.
 pub fn is_one_lock_in(fn_decl: Int, loop_node: Int, path_idx: Int) -> Bool:
     node := get_node(path_idx)
     if node.kind == "index" and node.children.len() >= 2:
@@ -466,16 +466,16 @@ struct LockedPathFieldSite:
     # an `unlock()` by hand reads the path again
     is_read_again: Bool
 
-## return true when a dotted `locked` mutex path indexes through a mutable
-## container prefix (e.g. `locked boxes[0].mu:`), where a callee could swap the
-## container element while the block holds the original mutex.
+# return true when a dotted `locked` mutex path indexes through a mutable
+# container prefix (e.g. `locked boxes[0].mu:`), where a callee could swap the
+# container element while the block holds the original mutex.
 pub fn locked_path_has_indexed_prefix(idx: Int) -> Bool:
     node := get_node(idx)
     if node.kind == "field_access" and node.children.len() >= 1:
         return locked_path_contains_index(node.children[0])
     return false
 
-## whether a mutex path has an index in it, at any place.
+# whether a mutex path has an index in it, at any place.
 pub fn locked_path_contains_index(idx: Int) -> Bool:
     node := get_node(idx)
     if node.kind == "index":
@@ -484,9 +484,9 @@ pub fn locked_path_contains_index(idx: Int) -> Bool:
         return locked_path_contains_index(node.children[0])
     return false
 
-## record every struct field traversed by a `locked <path>:` mutex expression so
-## `shared_field_errors` can reject paths whose fields are reassigned elsewhere. an `unlock()` by
-## hand reads the whole path again (`is_read_again`), so the field with the mutex counts as well.
+# record every struct field traversed by a `locked <path>:` mutex expression so
+# `shared_field_errors` can reject paths whose fields are reassigned elsewhere. an `unlock()` by
+# hand reads the whole path again (`is_read_again`), so the field with the mutex counts as well.
 pub fn note_locked_path_fields(mutex_idx: Int, path: String, is_read_again: Bool = false):
     if not checker_is_reporting():
         return
@@ -515,7 +515,7 @@ pub fn note_locked_path_fields(mutex_idx: Int, path: String, is_read_again: Bool
         else:
             break
 
-## record the first post-init write site for struct field `fname` on `receiver_tid`.
+# record the first post-init write site for struct field `fname` on `receiver_tid`.
 pub fn note_field_write(receiver_tid: Int, fname: String, at: Int):
     if receiver_tid < 0 or is_error_type(receiver_tid) or get_type_info(receiver_tid).kind != "struct":
         return
@@ -540,10 +540,10 @@ pub fn note_shared_field_site(at: Int, code: String, lead: String):
     shared_field_site_seen.insert(key, true)
     shared_field_sites.push(SharedFieldSite(at: at, tid: tid, code: code, lead: lead, file: checker_current_file_path()))
 
-## whether a value of this type is a counted pointer: a string, bytes, a
-## struct, a handle, an optional, a result, a tuple, a function value, a
-## collection, or an enum with a payload. a number, a bool, an array of those and a
-## tag-only enum are plain values.
+# whether a value of this type is a counted pointer: a string, bytes, a
+# struct, a handle, an optional, a result, a tuple, a function value, a
+# collection, or an enum with a payload. a number, a bool, an array of those and a
+# tag-only enum are plain values.
 pub fn is_counted_type(tid: Int) -> Bool:
     if tid < 0 or is_error_type(tid) or is_none_type(tid):
         return false
@@ -622,9 +622,9 @@ fn reassigned_counted_field(tid: Int, seen: Map[Int, Bool]) -> (String, String):
             return (fname + "." + found.0, found.1)
     return none_found
 
-## the first field under a type that some code reassigns, is counted, and is
-## neither guarded nor frozen, as "path (file:line)" with the first write, or
-## "". see reassigned_counted_field.
+# the first field under a type that some code reassigns, is counted, and is
+# neither guarded nor frozen, as "path (file:line)" with the first write, or
+# "". see reassigned_counted_field.
 pub fn reassigned_field_of(tid: Int) -> String:
     mut seen: Map[Int, Bool] := {}
     found := reassigned_counted_field(tid, seen)
@@ -632,11 +632,11 @@ pub fn reassigned_field_of(tid: Int) -> String:
         return ""
     return "'" + found.0 + "' is reassigned at " + struct_field_writes[found.1]
 
-## why a closure that runs on another task may not capture a value of this
-## type, as a phrase naming the type ("a list", "a Bag whose field ..."), or
-## "" when it may. the capture is held by the scope that made the closure, so
-## it is judged like a held spawn argument: no collection outside a `guard`
-## block, and no counted field that some code reassigns.
+# why a closure that runs on another task may not capture a value of this
+# type, as a phrase naming the type ("a list", "a Bag whose field ..."), or
+# "" when it may. the capture is held by the scope that made the closure, so
+# it is judged like a held spawn argument: no collection outside a `guard`
+# block, and no counted field that some code reassigns.
 pub fn capture_refusal(tid: Int) -> String:
     if tid < 0 or is_error_type(tid):
         return ""
@@ -654,17 +654,17 @@ pub fn capture_refusal(tid: Int) -> String:
         return "a " + shown_type(tid) + " whose field " + reassigned
     return ""
 
-## whether a struct type's field is declared `frozen`
+# whether a struct type's field is declared `frozen`
 pub fn is_frozen_field(tid: Int, fname: String) -> Bool:
     return struct_field_frozen.contains_key(tid.to_string() + "." + fname)
 
-## whether a struct type's field is declared in a `guard` block
+# whether a struct type's field is declared in a `guard` block
 pub fn is_guarded_field(tid: Int, fname: String) -> Bool:
     return struct_field_guards.contains_key(tid.to_string() + "." + fname)
 
-## the E248 and E276 errors for values shared with another task that reach a
-## counted field the program reassigns. run once every module is checked,
-## since a write in any module unsettles a field.
+# the E248 and E276 errors for values shared with another task that reach a
+# counted field the program reassigns. run once every module is checked,
+# since a write in any module unsettles a field.
 pub fn shared_field_errors() -> List[Diagnostic]:
     mut out: List[Diagnostic] := []
     for site in shared_field_sites:
@@ -738,7 +738,7 @@ fn is_frozen_mutator_call(node: Node) -> Bool:
             return true
     return false
 
-## run frozen-mutation (E275) and lock-escape (E276) checks over `body_idx`.
+# run frozen-mutation (E275) and lock-escape (E276) checks over `body_idx`.
 pub fn check_guard_rules(body_idx: Int):
     check_frozen_writes(body_idx)
     check_lock_escapes(body_idx, body_idx)
@@ -779,9 +779,9 @@ fn check_frozen_writes(idx: Int):
     for child in node.children:
         check_frozen_writes(child)
 
-## whether a value of type `tid` reaches a buffer another task could change:
-## a collection, or a struct, tuple, optional or enum that reaches one outside
-## a guard block
+# whether a value of type `tid` reaches a buffer another task could change:
+# a collection, or a struct, tuple, optional or enum that reaches one outside
+# a guard block
 pub fn holds_shared_buffer_type(tid: Int) -> Bool:
     if tid < 0 or is_error_type(tid):
         return false
@@ -806,7 +806,7 @@ fn escaping_guarded_read(idx: Int) -> String:
         return ""
     return guarded_segment(idx)
 
-## canonical lock identity for a guarded module-level binding declaration, or "".
+# canonical lock identity for a guarded module-level binding declaration, or "".
 pub fn global_guard_key_of(decl_idx: Int) -> String:
     if decl_idx < 0:
         return ""
@@ -822,8 +822,8 @@ pub fn global_guard_key_of(decl_idx: Int) -> String:
         return "m:#" + d.to_string()
     return "m:" + owner + ":" + guard
 
-## which shard of its guard the path `idx` reads, as in "[0]", when it is an element of a global
-## with a guard such as `shard[4]`. "[?]" is any shard, and "" is every other path.
+# which shard of its guard the path `idx` reads, as in "[0]", when it is an element of a global
+# with a guard such as `shard[4]`. "[?]" is any shard, and "" is every other path.
 pub fn shard_of(idx: Int) -> String:
     node := get_node(idx)
     if node.kind != "index" or node.children.len() < 2 or not definition_of_contains(node.children[0]):
@@ -837,7 +837,7 @@ pub fn shard_of(idx: Int) -> String:
     key := shard_index_key_pair(node.children[1]).1
     return if key == "": "[?]" else: "[{key}]"
 
-## the first guarded field or guarded global a path passes through, or ""
+# the first guarded field or guarded global a path passes through, or ""
 pub fn guarded_segment(idx: Int) -> String:
     node := get_node(idx)
     if node.kind == "ident":
@@ -862,9 +862,9 @@ pub fn guarded_segment(idx: Int) -> String:
         return guarded_segment(node.children[0])
     return ""
 
-## canonical lock identity of the guard protecting the path `idx`, or "".
-## distinguishes distinct instances (`a.items` vs `b.items`), distinct structs, distinct shards,
-## and struct fields vs module globals so cross-lock aliasing cannot pass E276.
+# canonical lock identity of the guard protecting the path `idx`, or "".
+# distinguishes distinct instances (`a.items` vs `b.items`), distinct structs, distinct shards,
+# and struct fields vs module globals so cross-lock aliasing cannot pass E276.
 pub fn guarded_lock_key(idx: Int) -> String:
     node := get_node(idx)
     if node.kind == "ident":
@@ -898,10 +898,10 @@ pub fn guarded_lock_key(idx: Int) -> String:
         return if shard == "[?]": "" else: guarded_lock_key(node.children[0]) + shard
     return ""
 
-## type-level guard identity of the guard protecting `idx` (struct-type + guard
-## field or module-global mutex), used for cross-function internal-aliasing sets.
-## with `through_names`, a path can also start at a name that a `locked` block has for something of
-## the guard, as `s.logs` does in `for s in sessions`.
+# type-level guard identity of the guard protecting `idx` (struct-type + guard
+# field or module-global mutex), used for cross-function internal-aliasing sets.
+# with `through_names`, a path can also start at a name that a `locked` block has for something of
+# the guard, as `s.logs` does in `for s in sessions`.
 pub fn guarded_type_key(idx: Int, through_names: Bool = false) -> String:
     node := get_node(idx)
     if node.kind == "ident":
@@ -1074,9 +1074,9 @@ fn alias_pattern(idx: Int, name: String, value: Int):
     for child in get_node(idx).children:
         alias_pattern(child, name, value)
 
-## check a single block (such as a `holding` function body or a `locked` body)
-## for guarded handles that escape out of the held lock. `lock` is the key of the lock that ends
-## with the block, as guarded_lock_key writes it, or "" when it ends with the function.
+# check a single block (such as a `holding` function body or a `locked` body)
+# for guarded handles that escape out of the held lock. `lock` is the key of the lock that ends
+# with the block, as guarded_lock_key writes it, or "" when it ends with the function.
 pub fn check_lock_escapes_in_block(block: Int, fn_body: Int, lock: String):
     mut inner: Map[Int, Bool] := {}
     collect_bound_decls(block, inner)
@@ -1122,8 +1122,8 @@ fn collect_guarded_aliases_in_block(idx: Int, inner: Map[Int, Bool], block: Int)
     for child in node.children:
         collect_guarded_aliases_in_block(child, inner, block)
 
-## the key of the lock that a `locked` statement or a `holding` names, as guarded_lock_key writes
-## it for what the lock guards.
+# the key of the lock that a `locked` statement or a `holding` names, as guarded_lock_key writes
+# it for what the lock guards.
 pub fn key_of_lock(mutex: Int) -> String:
     node := get_node(mutex)
     if node.kind == "index" and node.children.len() >= 2:
@@ -1261,9 +1261,9 @@ struct Take:
     # has left the value with the guard alone.
     mut unused: Int
 
-## whether a `locked` block always takes the value read at `read_idx` out of its guard *after* the
-## read: it assigns the path a new value, or removes the element (`v = xs[k]` then `xs.remove(k)`).
-## until then, nothing may happen that can fail or that gives the path another meaning.
+# whether a `locked` block always takes the value read at `read_idx` out of its guard *after* the
+# read: it assigns the path a new value, or removes the element (`v = xs[k]` then `xs.remove(k)`).
+# until then, nothing may happen that can fail or that gives the path another meaning.
 pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
     path := locked_path_key(read_idx)
     if path == "":

@@ -1,0 +1,43 @@
+# a comparison reads both of its sides when the second one is there. by then a task has the list
+# that the first side holds (E248).
+
+enum Message:
+    Rows(List[String])
+    Stop
+
+fn grow(rows: List[String]) -> Int:
+    rows.push("b")
+    return rows.len()
+
+fn hand_over(rows: List[String]) -> List[String]:
+    task := spawn grow(rows)
+    task.detach()
+    return ["a"]
+
+fn tuples(rows: List[String]) -> Bool:
+    return (rows, 1) == (hand_over(rows), 1)
+
+fn variants(rows: List[String]) -> Bool:
+    return Message.Rows(rows) != Message.Rows(hand_over(rows))
+
+# these are done with the list before the task has it
+fn compares_the_length() -> Bool:
+    rows := ["a"]
+    return rows.len() == hand_over(rows).len()
+
+fn compares_a_copy() -> Bool:
+    rows := ["a"]
+    mine := rows.copy()
+    return (mine, 1) == (hand_over(rows), 1)
+
+fn makes_text() -> String:
+    rows := ["a"]
+    return "{rows} {hand_over(rows)}"
+
+fn compares_before() -> Bool:
+    rows := ["a"]
+    return (rows, 1) == (["a"], 1) and hand_over(rows).len() == 1
+
+fn main():
+    print("{tuples(["a"])} {variants(["a"])} {compares_the_length()} {compares_a_copy()}")
+    print("{makes_text()} {compares_before()}")

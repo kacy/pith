@@ -3467,9 +3467,13 @@ fn is_used_after(af: AliasFlow, body: AliasBody, members: List[Int], value: Int,
                 return true
     return false
 
+# the expressions that use the values of all their parts when the last one is there. an interpolated
+# string is none of them: it makes the text of a part before it goes on to the next one.
+KINDS_THAT_KEEP_THEIR_PARTS := ",method_call,call,index,list,map,set,tuple,struct_init,entry,binary,pipe,"
+
 # whether `u` sits in an earlier sibling operand of an expression enclosing
 # `value` (such as `xs.push(hand_off(xs))`, `xs[0] = hand_off(xs)`, or
-# `pair(xs, hand_off(xs))`) whose buffer stays live and is operated on AFTER
+# `(xs, 1) == (hand_off(xs), 1)`) whose buffer stays live and is operated on AFTER
 # `value` is handed over. pure reads that return non-shared values (such as
 # `use(xs.len(), hand_off(xs))`) finish before `value` and stay allowed.
 fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, Int], u: Int) -> Bool:
@@ -3480,12 +3484,9 @@ fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, In
             if path[parent] == at:
                 return false
             pn := get_node(parent)
-            pk := pn.kind
-            if pk == "assignment" and pn.children.len() > 0 and pn.children[0] == at:
+            if pn.kind == "assignment" and pn.children.len() > 0 and pn.children[0] == at:
                 return true
-            if pk == "method_call" or pk == "call" or pk == "index" or pk == "list" or pk == "map" or pk == "set" or pk == "tuple" or pk == "struct_init" or pk == "entry":
-                return node_may_share(af, arg_value(at))
-            return false
+            return KINDS_THAT_KEEP_THEIR_PARTS.contains(",{pn.kind},") and node_may_share(af, arg_value(at))
         at = parent
     return false
 

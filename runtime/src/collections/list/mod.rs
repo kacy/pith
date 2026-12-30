@@ -382,3 +382,11 @@ pub extern "C" fn pith_list_len(list: PithList) -> i64 {
     // SAFETY: `with_list_ref` validates `list` before reading its length.
     unsafe { with_list_ref(list, |impl_ref| impl_ref.len() as i64) }.unwrap_or(0)
 }
+
+/// The kind of a list's elements, or that of numbers for a handle that is no list.
+#[no_mangle]
+pub extern "C" fn pith_list_kind(list: PithList) -> i64 {
+    // SAFETY: `with_list_ref` validates `list` before reading its kind.
+    unsafe { with_list_ref(list, |impl_ref| impl_ref.type_tag as i64) }
+        .unwrap_or(ListTypeTag::Primitive as i64)
+}

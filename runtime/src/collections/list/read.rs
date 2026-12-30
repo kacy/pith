@@ -166,17 +166,12 @@ pub unsafe extern "C" fn pith_list_join_uint(list: PithList, sep: *const i8) -> 
 
 #[inline(always)]
 fn list_pop_impl(impl_ref: &mut ListImpl) -> i64 {
-    if impl_ref.elem_size != 8 {
-        eprintln!("pith: list element size mismatch");
-        return 0;
-    }
-
     // The list's count transfers to the caller with the element,
     // so there is no release here.
     impl_ref.pop_value().unwrap_or(0)
 }
 
-/// Pop the last 8-byte element from the list, transferring the list's
+/// Pop the last element from the list, transferring the list's
 /// ownership count to the caller.
 ///
 /// Returns the popped word, or `0` when the list is empty or invalid.
@@ -188,15 +183,11 @@ pub unsafe extern "C" fn pith_list_pop(list: PithList) -> i64 {
 
 #[inline(always)]
 fn list_pop_opt_impl(impl_ref: &mut ListImpl) -> Option<i64> {
-    if impl_ref.elem_size != 8 {
-        eprintln!("pith: list element size mismatch");
-        return None;
-    }
     // The list's count transfers into the returned optional shell.
     impl_ref.pop_value()
 }
 
-/// Pop the last 8-byte element wrapped in an Optional tuple (`Some(value)` or
+/// Pop the last element wrapped in an Optional tuple (`Some(value)` or
 /// `none`). Transfers the list's ownership count on a heap element into the
 /// returned optional shell; the caller attaches the payload destructor.
 #[no_mangle]
@@ -208,7 +199,7 @@ pub unsafe extern "C" fn pith_list_pop_opt(list: PithList) -> i64 {
 
 #[inline(always)]
 fn list_get_opt_impl(impl_ref: &ListImpl, index: i64) -> Option<i64> {
-    if index < 0 || index >= impl_ref.len() as i64 || impl_ref.elem_size != 8 {
+    if index < 0 || index >= impl_ref.len() as i64 {
         return None;
     }
     crate::perf_stats!(PERF_LIST_GETS += 1);
@@ -241,7 +232,7 @@ pub unsafe extern "C" fn pith_list_get_opt_pair(list: PithList, index: i64) -> R
 
 #[inline(always)]
 fn list_first_impl(impl_ref: &ListImpl) -> Option<i64> {
-    if impl_ref.len() == 0 || impl_ref.elem_size != 8 {
+    if impl_ref.len() == 0 {
         return None;
     }
     crate::perf_stats!(PERF_LIST_GETS += 1);
@@ -274,7 +265,7 @@ pub unsafe extern "C" fn pith_list_first_opt_pair(list: PithList) -> ResultPair 
 
 #[inline(always)]
 fn list_last_impl(impl_ref: &ListImpl) -> Option<i64> {
-    if impl_ref.len() == 0 || impl_ref.elem_size != 8 {
+    if impl_ref.len() == 0 {
         return None;
     }
     crate::perf_stats!(PERF_LIST_GETS += 1);
@@ -311,7 +302,7 @@ pub unsafe extern "C" fn pith_list_last_opt_pair(list: PithList) -> ResultPair {
 ///
 /// # Safety
 /// * `list` must be a valid `PithList` handle or all-zero.
-// The three ways `list[i]` can fail, each behind a `#[cold]` call that never
+// The two ways `list[i]` can fail, each behind a `#[cold]` call that never
 // returns. Formatting a diagnostic needs stack for the format arguments, and
 // leaving that inline made every successful index (the overwhelming majority,
 // hundreds of millions per compiler run) build a stack frame for a message it
@@ -331,24 +322,12 @@ fn strict_index_out_of_bounds(index: i64, len: i64) -> ! {
     ))
 }
 
-#[cold]
-#[inline(never)]
-fn strict_index_bad_elem_size(elem_size: usize) -> ! {
-    runtime_fatal!(
-        "list index requires 8-byte element (elem_size={})",
-        elem_size
-    );
-}
-
 #[inline(always)]
 fn list_get_value_strict_impl(impl_ref: &ListImpl, index: i64) -> i64 {
     crate::perf_stats!(PERF_LIST_GETS += 1);
     let len = impl_ref.len() as i64;
     if index < 0 || index >= len {
         strict_index_out_of_bounds(index, len);
-    }
-    if impl_ref.elem_size != 8 {
-        strict_index_bad_elem_size(impl_ref.elem_size);
     }
     // SAFETY: `0 <= index < len` checked above.
     unsafe { impl_ref.get_value_unchecked(index as usize) }
@@ -375,12 +354,6 @@ fn list_get_value_impl(impl_ref: &ListImpl, index: i64) -> i64 {
         return 0;
     }
 
-    if impl_ref.elem_size != 8 {
-        crate::perf_count(&crate::PERF_LIST_GET_ELEM_OTHER, 1);
-        return 0;
-    }
-
-    crate::perf_count(&crate::PERF_LIST_GET_ELEM8, 1);
     // SAFETY: `0 <= index < impl_ref.len()` checked above.
     unsafe { impl_ref.get_value_unchecked(index as usize) }
 }
@@ -400,16 +373,10 @@ fn list_get_value_unchecked_impl(impl_ref: &ListImpl, index: i64) -> i64 {
         PERF_LIST_GET_VALUE_CALLS += 1,
         PERF_LIST_GET_VALUE_UNCHECKED_CALLS += 1,
     );
-
-    if impl_ref.elem_size != 8 {
-        crate::perf_count(&crate::PERF_LIST_GET_ELEM_OTHER, 1);
-        return 0;
-    }
     if index >= impl_ref.len() as i64 {
         return 0;
     }
 
-    crate::perf_count(&crate::PERF_LIST_GET_ELEM8, 1);
     // SAFETY: `0 <= index < impl_ref.len()` checked by caller and above.
     unsafe { impl_ref.get_value_unchecked(index as usize) }
 }

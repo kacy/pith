@@ -1,8 +1,8 @@
 //! List sorting and slicing entrypoints (`pith_list_sort*`, `pith_list_slice*`).
 
 use super::{
-    pith_list_new, pith_list_push_value, with_list_mut_handle, with_list_ref_handle, ListImpl,
-    PithList,
+    ctor::new_list, pith_list_push_value, with_list_mut_handle, with_list_ref_handle, ListImpl,
+    ListTypeTag, PithList,
 };
 use crate::ffi_util::with_cstr_bytes2;
 
@@ -29,20 +29,14 @@ unsafe fn compare_cstr_handles(a: i64, b: i64) -> std::cmp::Ordering {
 }
 
 unsafe fn sort_strings_impl(impl_ref: &mut ListImpl) {
-    if impl_ref.elem_size != 8 {
-        return;
-    }
-    impl_ref.values8.sort_by(|&a, &b| {
-        // SAFETY: Caller guarantees every 8-byte element is null or a valid C string.
+    impl_ref.values.sort_by(|&a, &b| {
+        // SAFETY: Caller guarantees every element is null or a valid C string.
         unsafe { compare_cstr_handles(a, b) }
     });
 }
 
 fn sort_i64_impl(impl_ref: &mut ListImpl) {
-    if impl_ref.elem_size != 8 {
-        return;
-    }
-    impl_ref.values8.sort();
+    impl_ref.values.sort();
 }
 
 /// Order two floats held as raw bits: by value, `-0.0` before `0.0`, and NaN
@@ -58,23 +52,16 @@ fn compare_f64_bits(a: i64, b: i64) -> std::cmp::Ordering {
 
 /// Sort a list of `f64` values, stored as their bits, in numeric order.
 fn sort_f64_impl(impl_ref: &mut ListImpl) {
-    if impl_ref.elem_size != 8 {
-        return;
-    }
-    impl_ref.values8.sort_by(|&a, &b| compare_f64_bits(a, b));
+    impl_ref.values.sort_by(|&a, &b| compare_f64_bits(a, b));
 }
 
 /// Sort 64-bit unsigned values, whose top bit is part of the number.
 fn sort_u64_impl(impl_ref: &mut ListImpl) {
-    if impl_ref.elem_size != 8 {
-        return;
-    }
-    impl_ref.values8.sort_by_key(|&value| value as u64);
+    impl_ref.values.sort_by_key(|&value| value as u64);
 }
 
 fn list_slice_impl(impl_ref: &ListImpl, start: i64, end: i64) -> PithList {
-    // SAFETY: Allocates a fresh list with the source list's element tag.
-    let new_list = unsafe { pith_list_new(8, impl_ref.type_tag as i32) };
+    let new_list = new_list(impl_ref.type_tag);
     let len = impl_ref.len() as i64;
     let s = start.max(0).min(len) as usize;
     let e = end.max(0).min(len) as usize;
@@ -88,27 +75,20 @@ fn list_slice_impl(impl_ref: &ListImpl, start: i64, end: i64) -> PithList {
 }
 
 fn clone_list_elements(impl_ref: &ListImpl) -> PithList {
-    // SAFETY: Allocates a fresh list with the source list's element tag.
-    let new_list = unsafe { pith_list_new(8, impl_ref.type_tag as i32) };
-    if impl_ref.uses_value_storage() && !impl_ref.values8.is_empty() {
-        // SAFETY: `new_list` was just freshly allocated with exclusive access.
-        let dst = unsafe { &mut *(new_list.ptr as *mut ListImpl) };
-        let tag = impl_ref.type_tag;
-        if tag != super::ListTypeTag::Primitive {
-            for &val in impl_ref.values8.iter() {
-                // SAFETY: Elements in `impl_ref` match `tag`.
-                unsafe { super::retain_element(tag, val) };
-            }
-        }
-        dst.values8 = impl_ref.values8.to_vec().into();
+    let new_list = new_list(impl_ref.type_tag);
+    if impl_ref.values.is_empty() {
         return new_list;
     }
-    for i in 0..impl_ref.len() {
-        if let Some(val) = impl_ref.get_value(i) {
-            // SAFETY: `new_list` is freshly allocated and `val` matches its element tag.
-            unsafe { pith_list_push_value(new_list, val) };
+    // SAFETY: `new_list` was just freshly allocated with exclusive access.
+    let dst = unsafe { &mut *(new_list.ptr as *mut ListImpl) };
+    let tag = impl_ref.type_tag;
+    if tag != ListTypeTag::Primitive {
+        for &val in impl_ref.values.iter() {
+            // SAFETY: Elements in `impl_ref` match `tag`.
+            unsafe { super::retain_element(tag, val) };
         }
     }
+    dst.values = impl_ref.values.to_vec().into();
     new_list
 }
 
@@ -118,8 +98,7 @@ fn clone_list_elements(impl_ref: &ListImpl) -> PithList {
 pub unsafe extern "C" fn pith_list_copy(list_ptr: i64) -> i64 {
     // SAFETY: `list_ptr` is validated by `with_list_ref_handle` before reading.
     let new_list = unsafe { with_list_ref_handle(list_ptr, clone_list_elements) }
-        // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
-        .unwrap_or_else(|| unsafe { pith_list_new(8, 0) });
+        .unwrap_or_else(|| new_list(ListTypeTag::Primitive));
     new_list.ptr as i64
 }
 
@@ -128,8 +107,7 @@ pub unsafe fn pith_list_slice(list_ptr: i64, start: i64, end: i64) -> i64 {
     // SAFETY: `list_ptr` is validated by `with_list_ref_handle` before reading.
     let new_list =
         unsafe { with_list_ref_handle(list_ptr, |impl_ref| list_slice_impl(impl_ref, start, end)) }
-            // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
-            .unwrap_or_else(|| unsafe { pith_list_new(8, 0) });
+            .unwrap_or_else(|| new_list(ListTypeTag::Primitive));
     new_list.ptr as i64
 }
 
@@ -137,8 +115,7 @@ pub unsafe fn pith_list_slice(list_ptr: i64, start: i64, end: i64) -> i64 {
 pub unsafe extern "C" fn pith_list_sort_copy(list_ptr: i64) -> i64 {
     // SAFETY: `list_ptr` is validated by `with_list_ref_handle` before reading.
     let new_list = unsafe { with_list_ref_handle(list_ptr, clone_list_elements) }
-        // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
-        .unwrap_or_else(|| unsafe { pith_list_new(8, 0) });
+        .unwrap_or_else(|| new_list(ListTypeTag::Primitive));
     // SAFETY: `new_list` is a freshly allocated valid list.
     unsafe { with_list_mut_handle(new_list.ptr as i64, sort_i64_impl) };
     new_list.ptr as i64
@@ -168,8 +145,7 @@ pub unsafe extern "C" fn pith_list_sort_uints_copy(list_ptr: i64) -> i64 {
 pub unsafe extern "C" fn pith_list_sort_strings_copy(list_ptr: i64) -> i64 {
     // SAFETY: `list_ptr` is validated by `with_list_ref_handle` before reading.
     let new_list = unsafe { with_list_ref_handle(list_ptr, clone_list_elements) }
-        // SAFETY: Allocates an empty primitive list when `list_ptr` is invalid.
-        .unwrap_or_else(|| unsafe { pith_list_new(8, 0) });
+        .unwrap_or_else(|| new_list(ListTypeTag::Primitive));
     // SAFETY: `new_list` is a fresh list with the strings of the first one, or empty.
     unsafe { with_list_mut_handle(new_list.ptr as i64, |list| sort_strings_impl(list)) };
     new_list.ptr as i64

@@ -8,7 +8,7 @@
 //! - **ABI & Core Memory**: [`abi`], [`runtime_core`] (ARC structs, weak refs,
 //!   closures, headered cstrings, per-thread object pools, TLS globals, scalar
 //!   builtins), [`cycle`] (stop-the-world cycle collector), [`share`],
-//!   [`child_kind`], [`quarantine`], [`switches`], [`handle_registry`],
+//!   [`child_kind`], [`quarantine`], [`switches`], [`handle`],
 //!   [`failure`], [`atomics`], [`stack_guard`], [`overflow_trap`], [`ffi_util`], [`sync`],
 //!   [`perf`], [`sampler`], [`alloc_sites`], [`int_hash`].
 //! - **Strings, Bytes & Collections**: [`strings`] (length, UTF-8 slicing,
@@ -81,7 +81,7 @@ pub mod child_kind;
 pub mod cycle;
 pub mod failure;
 pub mod ffi_util;
-pub mod handle_registry;
+pub mod handle;
 pub(crate) mod int_hash;
 pub(crate) mod overflow_trap;
 pub mod perf;

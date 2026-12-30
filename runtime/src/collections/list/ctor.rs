@@ -1,12 +1,10 @@
 //! List constructors and literal builders.
 
-use super::{crosses_page, element_tag_from_code, identity_tag, ListImpl, PithList};
-use crate::handle_registry;
+use super::{element_tag_from_code, ListImpl, ListTypeTag, PithList};
 
+/// A new list without any elements yet, of the kind `tag`.
 #[inline(always)]
-fn list_new_impl(elem_size: i64, type_tag: i32) -> PithList {
-    let tag = element_tag_from_code(type_tag);
-
+pub(crate) fn new_list(tag: ListTypeTag) -> PithList {
     // written straight into the allocation (reusing a pooled shell when one is
     // available). building the struct on the stack and moving it into a box
     // copies it in 16-byte pieces, each read back while the field stores it
@@ -17,42 +15,28 @@ fn list_new_impl(elem_size: i64, type_tag: i32) -> PithList {
     } else {
         Box::into_raw(Box::<ListImpl>::new_uninit()) as *mut ListImpl
     };
-    let ptr = slot as *mut ();
-    let id = identity_tag(ptr);
     // SAFETY: `slot` is freshly allocated or recycled and exclusively owned; writing initializes it.
-    unsafe {
-        slot.write(ListImpl::new(elem_size as usize, tag));
-        (*slot).identity = id;
-    }
-    if crosses_page(ptr) {
-        handle_registry::register(ptr as *const ());
-    }
-
-    PithList { ptr }
+    unsafe { slot.write(ListImpl::new(tag)) };
+    PithList { ptr: slot as *mut () }
 }
 
-/// Create a new empty list
-///
-/// # Arguments
-/// * `elem_size` - Size of each element in bytes
-/// * `type_tag` - Type tag for element handling (0=primitive, 1=string, 2=list, 3=map)
-///   Create a new list with default element size (8 bytes, primitive)
+/// Create a list of plain words: Int, Float or Bool.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_default() -> PithList {
-    list_new_impl(8, 0)
+    new_list(ListTypeTag::Primitive)
 }
 
 /// Create a list that owns cstring elements: push/insert retain, remove and
 /// free release. The emitter uses this for List[String].
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_cstr() -> PithList {
-    list_new_impl(8, 1)
+    new_list(ListTypeTag::String)
 }
 
 /// List of list handles (List[List[T]]): elements retain/release recursively.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_nested_list() -> PithList {
-    list_new_impl(8, 2)
+    new_list(ListTypeTag::List)
 }
 
 /// List that owns struct-handle elements (List[SomeStruct]): push/insert
@@ -61,7 +45,7 @@ pub unsafe extern "C" fn pith_list_new_nested_list() -> PithList {
 /// a variable or another list is not double-freed.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_struct() -> PithList {
-    list_new_impl(8, 4)
+    new_list(ListTypeTag::Struct)
 }
 
 /// List that owns Bytes elements (List[Bytes]): push/insert retain, and the
@@ -70,7 +54,7 @@ pub unsafe extern "C" fn pith_list_new_struct() -> PithList {
 /// not own and the element was freed out from under it at scope exit.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_bytes() -> PithList {
-    list_new_impl(8, 5)
+    new_list(ListTypeTag::Bytes)
 }
 
 /// List that owns closure elements (List[fn(...) -> T]): push/insert retain,
@@ -80,26 +64,21 @@ pub unsafe extern "C" fn pith_list_new_bytes() -> PithList {
 /// was freed at the call site while the list still pointed at it.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_closure() -> PithList {
-    list_new_impl(8, 6)
+    new_list(ListTypeTag::Closure)
 }
 
 /// a list of channel handles owns one count per element, like a list of any
 /// other counted handle; without the tag it held handles it did not own.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_channel() -> PithList {
-    list_new_impl(8, 8)
+    new_list(ListTypeTag::Channel)
 }
 
 /// a list of sync primitive handles (Mutex, WaitGroup, Semaphore, AtomicInt)
 /// owns one count per element, like a list of channels.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_sync() -> PithList {
-    list_new_impl(8, 9)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new(elem_size: i64, type_tag: i32) -> PithList {
-    list_new_impl(elem_size, type_tag)
+    new_list(ListTypeTag::Sync)
 }
 
 /// The most elements one `pith_list_of` call takes.
@@ -107,11 +86,11 @@ pub const LIST_OF_MAX: usize = 8;
 
 /// A new list holding the first `count` of up to eight values, for a list
 /// literal: `["a", "b", label]` is one call instead of a constructor and a
-/// push per element. `type_tag` is the element tag code `pith_list_new`
-/// takes. The storage is allocated once at its final size. For a counted
-/// element kind the list takes over the count the caller holds on each
-/// value, the way `pith_list_push_value_owned` does, so the caller must not
-/// release them afterwards.
+/// push per element. `type_tag` is the code of an element tag. The storage is
+/// allocated once at its final size. For a counted element kind the list
+/// takes over the count the caller holds on each value, the way
+/// `pith_list_push_value_owned` does, so the caller must not release them
+/// afterwards.
 #[no_mangle]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "C" fn pith_list_of(
@@ -127,7 +106,7 @@ pub unsafe extern "C" fn pith_list_of(
     v7: i64,
 ) -> PithList {
     let count = (count.max(0) as usize).min(LIST_OF_MAX);
-    let list = list_new_impl(8, type_tag as i32);
+    let list = new_list(element_tag_from_code(type_tag as i32));
     crate::perf_stats!(PERF_LIST_PUSHES += count);
     let mut values: Vec<i64> = crate::runtime_core::pool::list_buf_pool_take(count);
     // one store per value, from the register it arrived in. gathering them
@@ -146,11 +125,11 @@ pub unsafe extern "C" fn pith_list_of(
     unsafe { values.set_len(count) };
     // SAFETY: `list` was freshly allocated above and is exclusively owned.
     let impl_ref = unsafe { &mut *(list.ptr as *mut ListImpl) };
-    impl_ref.values8 = values.into();
+    impl_ref.values = values.into();
     list
 }
 
-/// Build an 8-byte `PithList` directly from a pre-populated `Vec<i64>`,
+/// Build a `PithList` directly from a pre-populated `Vec<i64>`,
 /// avoiding per-element handle checks and reallocations (used by map views).
 /// When `retain` is true and `type_tag != Primitive`, retains every element so
 /// the new list owns its own count on each stored heap handle.
@@ -159,14 +138,14 @@ pub unsafe extern "C" fn pith_list_of(
 /// Every word in `words` must match `type_tag`.
 pub(crate) unsafe fn list_from_words(
     words: Vec<i64>,
-    type_tag: super::ListTypeTag,
+    type_tag: ListTypeTag,
     retain: bool,
 ) -> PithList {
-    let list = list_new_impl(8, type_tag as i32);
+    let list = new_list(type_tag);
     crate::perf_stats!(PERF_LIST_PUSHES += words.len());
-    if retain && type_tag != super::ListTypeTag::Primitive {
+    if retain && type_tag != ListTypeTag::Primitive {
         match type_tag {
-            super::ListTypeTag::Struct => {
+            ListTypeTag::Struct => {
                 let switches = crate::switches::get();
                 for &w in &words {
                     if w != 0 {
@@ -175,7 +154,7 @@ pub(crate) unsafe fn list_from_words(
                     }
                 }
             }
-            super::ListTypeTag::String => {
+            ListTypeTag::String => {
                 for &w in &words {
                     if w != 0 {
                         crate::perf_count(&crate::PERF_CSTRING_RETAINS_PUSH, 1);
@@ -194,6 +173,6 @@ pub(crate) unsafe fn list_from_words(
     }
     // SAFETY: `list` was freshly allocated above and is exclusively owned.
     let impl_ref = unsafe { &mut *(list.ptr as *mut ListImpl) };
-    impl_ref.values8 = words.into();
+    impl_ref.values = words.into();
     list
 }

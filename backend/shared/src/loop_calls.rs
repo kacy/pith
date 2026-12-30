@@ -6,7 +6,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_green_maybe_yield",
     "pith_list_get_value_strict",
     "pith_list_len",
-    "pith_list_set_scalar",
     "pith_list_set_scalar_strict",
     "pith_list_set_scalar_checked",
     "pith_list_retain_handle",
@@ -64,7 +63,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
 /// Non-mutating runtime constructors that return a freshly allocated, live
 /// `List` handle (magic at offset 0) without freeing or modifying any other handle.
 pub const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
-    "pith_list_new",
     "pith_list_new_default",
     "pith_list_new_cstr",
     "pith_list_new_nested_list",

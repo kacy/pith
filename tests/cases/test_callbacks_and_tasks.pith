@@ -27,6 +27,16 @@ fn next(sum: List[Int], n: Int) -> List[Int]:
     task.detach()
     return [n]
 
+fn start_more(tasks: List[Task[Int]], rows: List[Int]) -> List[Task[Int]]:
+    tasks.push(spawn total(rows))
+    return tasks
+
+fn halves(all: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    out.push(all.slice(0, all.len() / 2))
+    out.push(all.slice(all.len() / 2, all.len()))
+    return out
+
 fn show(name: String, tasks: List[Task[Int]]):
     for task in tasks:
         print("{name} {await task}")
@@ -39,6 +49,11 @@ fn main():
         all.push([i, i])
     show("filled", all.map(start))
 
+    none_yet: List[Task[Int]] := []
+    parts := halves([1, 2, 3])
+    reduced := parts.reduce(none_yet, start_more)
+    show("reduced into tasks", reduced)
+
     numbers := [1, 2]
     show("numbers", numbers.map(start_number))
     print("still here {numbers.len()}")
@@ -46,6 +61,10 @@ fn main():
     k := 5
     jobs := [fn() => k + 1, fn() => k + 2]
     show("jobs", jobs.map(run))
+
+    # `map(xs, f)` is the same as `xs.map(f)`
+    show("two arguments", map([[1], [2, 3]], start))
+    show("two arguments and jobs", map([fn() => k + 1, fn() => k + 2], run))
 
     # a copy of each element can go to a task while the list stays here
     kept := [[1], [2, 3]]
@@ -58,6 +77,6 @@ fn main():
 
     # this function only reads, so the lists stay here
     rows := [[1], [2, 3]]
-    print("sizes {rows.map(size).len()}")
+    print("sizes {rows.map(size).len()} {map(rows, size).len()}")
     rows[0].push(4)
     print("changed {rows[0].len()}")

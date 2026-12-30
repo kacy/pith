@@ -16,7 +16,8 @@ import std.json as json
 import std.net.http as http
 from std.net.http import ClientRequest, HttpRequestBytes, HttpResponse
 
-FILES_ROOT := fs.make_temp_dir("pith-http-apps-") catch "/tmp"
+# empty when the directory could not be made
+FILES_ROOT := fs.make_temp_dir("pith-http-apps-") catch ""
 
 fn create_item(req: HttpRequestBytes) -> HttpResponse:
     payload := req.body_json() catch:
@@ -68,6 +69,8 @@ fn signed_in(req: ClientRequest, session: String) -> ClientRequest:
     return req.cookie("session", session)
 
 fn main() -> Int!:
+    if FILES_ROOT == "":
+        fail "could not make a directory for the files"
     defer fs.remove_tree(FILES_ROOT)
     fs.write("{FILES_ROOT}/notes.txt", "steep for three minutes\n")!
 

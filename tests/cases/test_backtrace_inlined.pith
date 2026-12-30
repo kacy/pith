@@ -1,0 +1,94 @@
+# a trace has a frame for every function on the way, with its line, also for small functions
+# that a back end copies into their callers.
+
+import std.debug as debug
+
+# the frames that led here as `inner:line < outer:line`
+fn frames() -> String:
+    mut found: List[String] := []
+    for line in debug.backtrace().split("\n"):
+        if line.starts_with("  at ") and line.contains(":"):
+            name := line.split(" ")[1]
+            parts := line.replace(")", "").split(":")
+            if name != "frames" and name != "std.debug.backtrace":
+                found.push("{name}:{parts[parts.len() - 1]}")
+    return found.join(" < ")
+
+fn branch(kind: Int) -> String:
+    if kind == 0:
+        return frames()
+    elif kind == 1:
+        return "one {frames()}"
+    for i in 0..kind:
+        if i == 2:
+            return frames()
+    return "other {frames()}"
+
+fn pass_on(kind: Int) -> String:
+    text := branch(kind)
+    return "{text};"
+
+fn both(kind: Int) -> String:
+    return pass_on(kind) + pass_on(kind + 1)
+
+struct Shelf:
+    names: List[String]
+
+impl Shelf:
+    fn show(at: Int) -> String:
+        return self.names[at] + " " + frames()
+
+    fn twice() -> String:
+        first := self.show(0)
+        return first + ", " + self.show(1)
+
+impl Drop for Shelf:
+    fn drop():
+        print("drop {frames()}")
+
+fn same[T](value: T) -> T:
+    print("same {frames()}")
+    return value
+
+interface Named:
+    fn name() -> String
+
+struct Dog:
+    age: Int
+
+impl Named for Dog:
+    fn name() -> String:
+        return "dog {self.age} {frames()}"
+
+fn name_of(value: Named) -> String:
+    return value.name()
+
+fn report():
+    print("report {frames()}")
+
+fn deferred(count: Int) -> Int:
+    defer report()
+    print("deferred {count}")
+    return count + 1
+
+fn down(count: Int):
+    if count == 0:
+        print("down {frames()}")
+    else:
+        down(count - 1)
+
+fn shelf_text() -> String:
+    shelf := Shelf(["a", "b"])
+    return shelf.twice()
+
+fn main():
+    print(branch(0))
+    for kind in 0..3:
+        print(both(kind))
+    print(branch(4))
+    print(shelf_text())
+    print("{same(1)} {same("text")}")
+    print(name_of(Dog(3)))
+    print("{deferred(1)}")
+    down(2)
+    print(await spawn both(1))

@@ -30,6 +30,9 @@ LOOPS := 1000000000
 LINES := 1048576
 MAX_FILE := 4094
 
+# from here on, such a number is the one of a place. a module has far fewer than a million.
+PLACE := (MAX_FILE + 1) * LINES
+
 # what the traces say about one function.
 pub struct SourceFunction:
     # empty for a function that has no frame
@@ -124,7 +127,9 @@ impl Sources:
     # the metadata number of a line in a function, which was inlined at the place
     # numbered `caller` unless that is 0.
     pub fn place(function: Int, line: Int, caller: Int) -> Int:
-        return SCOPES + self.functions.len() + self.places.index(function, line, caller)
+        # a function that the compiler made has the line 0. llvm would leave that out after
+        # another line 0, even one of another function
+        return SCOPES + self.functions.len() + self.places.index(function, max(line, 1), caller)
 
     # a metadata number for a loop.
     pub fn new_loop() -> Int:
@@ -290,7 +295,7 @@ struct Tables:
     symbols: List[Symbol] = []
     # the function that the code read last is in
     current: Symbol? = none
-    # for each entry, the number of the place at its label
+    # for each entry, what the runtime reads as the place at its label
     lines: List[Int] = []
     # a place's number is its index here plus one, and so is `caller`
     places: Places = Places()
@@ -325,9 +330,9 @@ impl Tables:
             mut number := 0
             for place in chain:
                 number = self.places.index(place.function, place.line, number) + 1
-            if self.lines.len() > symbol.first_line and self.lines.last() == number:
+            if self.lines.len() > symbol.first_line and self.lines.last() == PLACE + number:
                 return none
-            self.lines.push(number)
+            self.lines.push(PLACE + number)
             return "{self.format.label}pith_at{self.lines.len() - 1}"
         return none
 
@@ -375,10 +380,11 @@ impl Tables:
         return self.names.get(function).unwrap_or(Named())
 
     fn location(place: Place) -> Int:
+        source := self.sources.functions[place.function]
         # llvm gives code it merged from several lines the line 0
-        if place.line == 0:
+        if place.line == 0 or source.line == 0:
             return self.named(place.function).location
-        return pack_location(self.sources.functions[place.function].file, place.line)
+        return pack_location(source.file, place.line)
 
 fn write_byte_lines(out: ByteBuffer, text: Bytes):
     mut start := 0
@@ -431,7 +437,7 @@ test "trace tables take the place of debug info":
         note
     ].join("\n")
     assert_eq(text.substring(0, text.index_of("\t.section\t.data.rel.ro")), code)
-    assert_eq(words_at(text, ".Lpith_lines").join(" "), ".Lpith_at0-.Lfunc_begin0,3 .Lpith_at1-.Lfunc_begin0,6")
+    assert_eq(words_at(text, ".Lpith_lines").join(" "), ".Lpith_at0-.Lfunc_begin0,{PLACE + 3} .Lpith_at1-.Lfunc_begin0,{PLACE + 6}")
     # names are slices of "mainmidleaf...": main, mid in main, leaf in mid, then
     # main again, a thunk with no name, and leaf at an unknown line
     mut wanted: List[String] := []
@@ -455,7 +461,7 @@ test "trace tables for a mac use its object format":
         "\t.globl\t\"_pith.traces.0\"\n\t.private_extern\t\"_pith.traces.0\"\n\"_pith.traces.0\":",
         "\t.quad\tLpith_symbols,1,Lpith_lines,1,Lpith_files,1",
         "\t.quad\tLpith_strings,12,Lpith_places,1,0",
-        "\t.section\t__TEXT,__const\n\t.p2align\t2\nLpith_lines:\n\t.long\tLpith_at0-Lfunc_begin0,1",
+        "\t.section\t__TEXT,__const\n\t.p2align\t2\nLpith_lines:\n\t.long\tLpith_at0-Lfunc_begin0,{PLACE + 1}",
         "Lpith_places:\n\t.long\t0,4,{pack_location(1, 7)},0\nLpith_files:\n\t.long\t4,8\nLpith_strings:",
         "\t.byte\t109,97,105,110,97,112,112,46,112,105,116,104\n"
     ].join("\n")

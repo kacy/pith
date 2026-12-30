@@ -853,10 +853,11 @@ A value may cross only when nothing else holds what it holds:
 - `map`, `filter` and `reduce` pass each element to the function they get. If
   `start` spawns a task with its parameter, `lists.map(start)` hands over every
   list in `lists`. The scope can't use `lists` after that, and no list can be in
-  it twice. The function for `filter` can't hand over an element, because the
-  result still has it. What `map` returns is fresh if its function returns a
-  fresh value. So `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)` is
-  accepted while the scope still uses `lists`.
+  it twice. `map(lists, start)` is judged like `lists.map(start)`. The function
+  for `filter` can't hand over an element, because the result still has it. What
+  `map` returns is fresh if its function returns a fresh value. So
+  `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)` is accepted while
+  the scope still uses `lists`.
 - A local is moved when the scope does not use it again and nothing else
   holds it: no other local, field or closure, and no loop or closure around
   the handoff that the local was declared outside of, since that hands the
@@ -869,7 +870,8 @@ A value may cross only when nothing else holds what it holds:
   only the closure still has uses `rows` in its `drop`. A closure that isn't used
   after the handoff doesn't count, and neither does one that captured a copy or
   `n := rows.len()`. If a function stores the closure in a `threadlocal`, `rows`
-  can't cross at all.
+  can't cross at all, and that includes a function that the scope passes to `map`,
+  `filter` or `reduce`.
 - A parameter can be moved the same way. The function then keeps what it is
   handed, and each call to it is judged as a handoff of its argument.
 - A part of a value can't cross by itself if the value's `drop` uses it. That
@@ -1449,6 +1451,10 @@ a frozen `List[Int]`. Nor may it be stored into a value a caller handed in,
 laundered through a higher-order builtin (`map`, `or_else`, and the like), or
 go where the checker cannot follow it, such as a closure's argument.
 
+A function that `map`, `filter`, `reduce` or `or_else` calls is judged as if the scope called it.
+`numbers.reduce(page.rows, add)` is refused if `add` pushes to its first argument, and accepted if
+`add` returns a new list instead.
+
 ```
 error[E275]: 'rows' is frozen, and its value is changed in place through another name, while another task may be reading it
   13 |     xs.push("main")
@@ -1495,12 +1501,24 @@ it. A call that only reads its argument keeps nothing and stays allowed:
 `len`, iteration, indexing, and a function that reads the list and returns a
 count.
 
+A container stays in the block if the block makes it: a literal, a copy, the
+result of `map`, or a list that a called function builds. The value of a
+`threadlocal` and the result of a function value can be reached after the
+block, and so can a struct around either of them, so a guarded value can't be
+stored there. The same applies to a second name. If `stash` is a
+`threadlocal`, `rows.push(items)` is refused after `rows := stash`.
+
 ```
 error[E276]: this value holds the guarded global 'items', and 'keep' stores it in an argument that outlives the block, so the buffer is reached after the lock is released
   22 |         keep(out, ident(items))
                          ^
   fix: copy what is needed inside the block
 ```
+
+`map`, `filter` and `reduce` pass each element to the function they get, which is judged like a call
+of that function in the block. `all.map(fn(rows: List[String]) => shelf.put(rows))` is refused if
+`put` stores its argument in `shelf`. `all.map(size)` is accepted if `size` returns `rows.len()`. A
+parameter that is a function is refused, because the checker doesn't know what it keeps.
 
 A value stored under the lock can't be a part of something whose `drop` uses it
 either, since that `drop` runs without the lock. Store a copy.

@@ -12,6 +12,8 @@ extern "c":
     blocking fn write(file: Int32, source: Pointer, count: Int) -> Int
     fn close(file: Int32) -> Int32
     fn chdir(path: String) -> Int32
+    fn fchmod(file: Int32, permissions: UInt32) -> Int32
+    fn fchown(file: Int32, owner: UInt32, group: UInt32) -> Int32
     fn free(memory: Pointer)
     fn getcwd(into: Pointer, room: Int) -> Pointer
     fn mkdir(path: String, permissions: UInt32) -> Int32
@@ -68,8 +70,11 @@ pub READ_NO_LINK := 5
 MODE := 0
 # ... how many bytes it has, ...
 pub SIZE := 1
-# ... or when it last changed, in nanoseconds since the start of 1970.
+# ... when it last changed, in nanoseconds since the start of 1970, ...
 pub MODIFIED := 2
+# ... and which user and which group it belongs to
+OWNER := 3
+GROUP := 4
 
 # a file's kind is in these bits of its mode
 KIND_BITS := 61440
@@ -80,8 +85,24 @@ KIND_SOCKET := 49152
 # why `open_regular` doesn't open a pipe, a socket or a device.
 pub NOT_REGULAR := "not a regular file"
 
+# the bits of a mode that say who can read, write and run a file: three for its owner, three
+# for its group and three for all others
+PERMISSION_BITS := 0o777
+# ... and the ones that let a program run as another user, or change what a directory does.
+# a file with other content never gets them.
+SPECIAL_BITS := 0o7000
+
 # the default permissions of a new file, before the process takes its umask away.
-pub ANYONE_WRITES := 438
+pub ANYONE_WRITES := 0o666
+# ... and of a new directory, ...
+pub ANYONE_ENTERS := 0o777
+# ... the ones of a new file that is for nobody else, ...
+pub OWNER_WRITES := 0o600
+# ... and what the owner of a directory needs to work in it.
+pub OWNER_ENTERS := 0o700
+
+# the owner of a file, for a call that changes only its group
+SAME_OWNER := 4294967295
 
 # a system error as text.
 pub fn error_text(code: Int) -> String:
@@ -109,6 +130,20 @@ pub fn is_directory(path: String) -> Bool:
 # whether a path leads to a file on a disk, and not to a pipe, a device or a directory.
 pub fn is_regular(path: String) -> Bool:
     return is_kind(path_info(path, MODE), KIND_REGULAR)
+
+# who can do what with the file that a path leads to, or 0 when it can't be looked up.
+pub fn path_permissions(path: String) -> Int:
+    return permissions_in(max(path_info(path, MODE), 0))
+
+# the permissions in a mode, which can be -1 for one that isn't known.
+pub fn permissions_in(mode: Int) -> Int:
+    return if mode < 0: mode else: bit_and(mode, PERMISSION_BITS)
+
+# the permissions for a file that can't have its old group. a member of its new group had the
+# old group's permissions or those of all others, so they all get what both had.
+fn without_group(permissions: Int) -> Int:
+    both := bit_and(bit_and(permissions / 8, permissions), 7)
+    return bit_and(permissions, OWNER_ENTERS) + both * 9
 
 # the directory that the process is in, or "" when that is gone or isn't UTF-8.
 pub fn current_directory() -> String:
@@ -174,13 +209,26 @@ pub fn open_regular(path: String, purpose: Int) -> OpenFile!:
         fail NOT_REGULAR
     return file
 
+# take away what these permissions don't allow with a directory. returns 0, or the error code.
+pub fn restrict_directory(path: String, permissions: Int) -> Int:
+    number := open_number(HERE, path, READ_NO_LINK, 0)
+    if number < 0:
+        return -number
+    directory := OpenFile(number)
+    mode := directory.info(MODE)
+    return if mode < 0: c.errno() else: directory.set_mode(bit_and(mode, SPECIAL_BITS + permissions))
+
 # open a file to write `count` bytes from an address, which must be readable. returns 0, or
-# the error code. with `CREATE`, nothing is left of a file that can't be written.
-pub unsafe fn write_file(path: String, purpose: Int, permissions: Int, start: Pointer, count: Int) -> Int:
+# the error code. with `CREATE`, nothing is left of a file that can't be written. when the
+# file is going to replace the one at `old`, it can be used by the same people afterwards.
+pub unsafe fn write_file(path: String, purpose: Int, permissions: Int, old: String, start: Pointer, count: Int) -> Int:
     number := open_number(HERE, path, purpose, permissions)
     if number < 0:
         return -number
-    code := OpenFile(number).write_all(start, count)
+    file := OpenFile(number)
+    mut code := file.write_all(start, count)
+    if code == 0 and old != "":
+        code = file.take_over(old)
     if code != 0 and purpose == CREATE:
         unlink(path)
     return code
@@ -194,11 +242,51 @@ impl OpenFile:
     fn is_regular() -> Bool:
         return is_kind(self.info(MODE), KIND_REGULAR)
 
+    # who can do what with the file.
+    fn permissions() -> Int!:
+        found := permissions_in(self.info(MODE))
+        if found < 0:
+            fail error_text(c.errno())
+        return found
+
+    # returns 0, or the error code
+    fn set_mode(mode: Int) -> Int:
+        return if unsafe fchmod(Int32(self.number), UInt32(mode)) == 0: 0 else: c.errno()
+
+    # give a new file, which only its owner can open, the owner, the group and the permissions
+    # of the one at a path. when there's no file on a disk any more, nothing changes. returns
+    # 0, or the error code.
+    fn take_over(path: String) -> Int:
+        mode := path_info(path, MODE)
+        if not is_kind(mode, KIND_REGULAR):
+            return 0
+        permissions := permissions_in(mode)
+        # the group comes first: for a moment, these permissions would be those of another one
+        allowed := if self.has_group_of(path): permissions else: without_group(permissions)
+        return if permissions_in(self.info(MODE)) == allowed: 0 else: self.set_mode(allowed)
+
+    # give the file the owner and the group of the one at a path. only root can give a file to
+    # another user. returns false when it can't have that group either.
+    fn has_group_of(path: String) -> Bool:
+        owner := path_info(path, OWNER)
+        group := path_info(path, GROUP)
+        if owner < 0 or group < 0:
+            return false
+        if owner == self.info(OWNER) and group == self.info(GROUP):
+            return true
+        file := Int32(self.number)
+        return unsafe fchown(file, UInt32(owner), UInt32(group)) == 0 or fchown(file, UInt32(SAME_OWNER), UInt32(group)) == 0
+
     # add up to `count` bytes to a buffer: the ones from `offset` on, or the ones after
     # the last read for `NEXT`. returns how many there were, which is 0 at the end of the
     # file.
     fn read_into(buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int!:
         return read_from(self.number, buffer, count, offset)!
+
+    # read up to `count` bytes that follow the last read to an address, which must have room
+    # for them. returns how many, or the error code as a negative number.
+    unsafe fn read_some(into: Pointer, count: Int) -> Int:
+        return read_to(self.number, into, count, NEXT)
 
     # write some of the `count` bytes at an address, which must be readable. returns how
     # many, or the error code as a negative number.
@@ -223,21 +311,26 @@ unsafe fn read_once(number: Int, into: Pointer, count: Int, offset: Int) -> Int:
         return read(Int32(number), into, count)
     return pread(Int32(number), into, count, offset)
 
+# the same, again when a signal came first. returns the error code as a negative number.
+unsafe fn read_to(number: Int, into: Pointer, count: Int, offset: Int) -> Int:
+    while true:
+        got := read_once(number, into, count, offset)
+        code := if got < 0: c.errno() else: 0
+        if code == 0:
+            return got
+        if code != EINTR:
+            return -code
+    return 0
+
 # `OpenFile.read_into` for a file that has its number from somewhere else. returns the error
 # code as a negative number.
 pub fn try_read(number: Int, buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int:
     room := unsafe buffer.room(count)
     if room.is_null():
         return -ENOMEM
-    while true:
-        got := unsafe read_once(number, room, count, offset)
-        code := if got < 0: c.errno() else: 0
-        if code == 0:
-            unsafe buffer.grew(got)
-            return got
-        if code != EINTR:
-            return -code
-    return 0
+    got := unsafe read_to(number, room, count, offset)
+    unsafe buffer.grew(got)
+    return got
 
 # the same, but with an error that says what went wrong.
 pub fn read_from(number: Int, buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int!:
@@ -264,9 +357,9 @@ pub struct SharedFile:
 pub fn share(file: OpenFile) -> SharedFile:
     return SharedFile(file)
 
-# open a file for a stream, or create it.
-pub fn open_shared(path: String, purpose: Int) -> SharedFile!:
-    file := open_file(path, purpose, ANYONE_WRITES) catch reason:
+# open a file for a stream, or create it with these permissions.
+pub fn open_shared(path: String, purpose: Int, permissions: Int) -> SharedFile!:
+    file := open_file(path, purpose, permissions) catch reason:
         fail "open failed: {path}: {reason}"
     return SharedFile(file)
 
@@ -301,3 +394,7 @@ impl SharedFile:
         locked self.mu:
             file = self.file
             self.file = none
+
+test "a group that can't be kept leaves nobody with more than before":
+    for before, after in {0o660: 0o600, 0o640: 0o600, 0o664: 0o644, 0o644: 0o644, 0o755: 0o755, 0o604: 0o600, 0o777: 0o777, 0o444: 0o444}:
+        assert_eq(without_group(before), after)

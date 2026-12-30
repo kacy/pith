@@ -282,6 +282,8 @@ mut checking_receiver_idx := -1
 # the type aliases of the module being registered that nothing has used yet, each with
 # its declaration, and those whose type is being read right now.
 mut waiting_aliases: Map[String, Int] := {}
+# the declaration of each type alias of the program. two of them never share a name.
+mut alias_declarations: Map[String, Int] := {}
 mut waiting_aliases_module := ""
 mut settling_aliases: Set[String] := {}
 # the value of a lambda node that stands for a method without a call (see
@@ -322,6 +324,7 @@ pub fn initialize_checker(file_path: String):
     name_visibility.clear()
     declaring_modules.clear()
     struct_field_default_nodes.clear()
+    alias_declarations.clear()
     predeclared_type_ids.clear()
     generic_declaration_map.clear()
     interface_assoc_types.clear()
@@ -1768,6 +1771,7 @@ fn settle_waiting_alias(name: String):
     settling_aliases.remove(name)
     if waiting_aliases.contains_key(name):
         register_module_type_name(name, target)
+        alias_declarations[name] = alias_idx
         # an alias of an enum names its variants too, and the enum's name is a binding
         if get_type_info(target).kind == "enum":
             define_binding_at(current_scope, name, target, false, alias_idx)
@@ -3591,18 +3595,19 @@ fn optional_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: 
     argument_widens_to_optional(value_idx, actual_tid, expected_tid)
     return true
 
-fn struct_field_has_default(struct_name: String, field_name: String) -> Bool:
-    return struct_field_default_nodes.contains_key(struct_name + "." + field_name)
+# the name comes from the type, since a constructor can be called by an alias of it.
+fn struct_field_has_default(info: TypeInfo, field_name: String) -> Bool:
+    return c_struct_field_default_node(info.name, field_name) >= 0
 
 ## return the AST node index for a struct field's default expression, or -1.
 pub fn c_struct_field_default_node(struct_name: String, field_name: String) -> Int:
     return struct_field_default_nodes.get_default(struct_name + "." + field_name, -1)
 
-fn struct_min_required_fields(struct_name: String, info: TypeInfo) -> Int:
+fn struct_min_required_fields(info: TypeInfo) -> Int:
     mut min_required := info.fields.len()
     while min_required > 0:
         field_name := info.fields[min_required - 1]
-        if struct_field_has_default(struct_name, field_name):
+        if struct_field_has_default(info, field_name):
             min_required -= 1
         else:
             break
@@ -6093,11 +6098,13 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 return TID_ERR
             info := get_type_info(struct_tid)
             if info.kind == "struct":
-                # opaque types (0 fields) with args use a constructor function
-                # e.g. Semaphore(10) — registered via register_sync_primitive_type
-                if info.fields.len() == 0:
-                    if arg_indices.len() > 0:
-                        return check_function_call_expression(callee_idx, arg_indices, scope_id)
+                # what the emitter knows an alias by (type_aliases.pith)
+                record_definition(callee_idx, alias_declarations.get_default(name, -1))
+                if is_builtin_type_name(info.name):
+                    return check_lock_constructor(name, struct_tid, arg_indices, scope_id)
+                # an interface has no fields and no constructor
+                if info.fields.len() == 0 and arg_indices.len() > 0:
+                    return check_function_call_expression(callee_idx, arg_indices, scope_id)
                 return check_struct_constructor(name, struct_tid, info, arg_indices, [], scope_id)
             if info.kind == "enum":
                 # enum variant constructor (qualified as EnumName.Variant)
@@ -6134,6 +6141,15 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
 
     # non-ident callee (e.g. lambda call)
     return check_function_call_expression(callee_idx, arg_indices, scope_id)
+
+# a call that makes a value of `tid`, one of the builtin types without fields, by its name or
+# by an alias.
+fn check_lock_constructor(name: String, tid: Int, arg_indices: List[Int], scope_id: Int) -> Int:
+    if ["Semaphore", "AtomicInt"].contains(get_type_name(tid)):
+        expect_one_typed_argument(name, arg_indices, TID_INT, scope_id)
+    else:
+        expect_no_arguments(name, arg_indices)
+    return tid
 
 # check a Channel[T]() constructor call — resolves the type argument
 # and returns the channel type id
@@ -6293,7 +6309,7 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
     # every field without a default must be supplied.
     for fld in info.fields:
         if provided.contains_key(fld) == false:
-            if struct_field_has_default(name, fld) == false:
+            if struct_field_has_default(info, fld) == false:
                 report_error("E242", name + ": missing field '" + fld + "'")
                 ok = false
     if ok == false:
@@ -6343,7 +6359,7 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
     if arg_indices.len() > info.fields.len():
         report_error("E207", name + " expects at most " + info.fields.len().to_string() + " fields, got " + arg_indices.len().to_string())
         return TID_ERR
-    min_required := struct_min_required_fields(name, info)
+    min_required := struct_min_required_fields(info)
     if arg_indices.len() < min_required:
         report_error("E207", name + " expects at least " + min_required.to_string() + " fields, got " + arg_indices.len().to_string())
         return TID_ERR
@@ -8069,9 +8085,9 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if ctor_tid >= 0:
                 ctor_info := get_type_info(ctor_tid)
                 if ctor_info.kind == "struct":
-                    # opaque zero-field types built with args use a constructor
-                    # function (e.g. sync primitives), so leave those to the
-                    # function path; only intercept real field structs.
+                    if is_builtin_type_name(ctor_info.name):
+                        return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
+                    # an interface has no fields and no constructor
                     if ctor_info.fields.len() > 0 or arg_indices.len() == 0:
                         return check_struct_constructor(ctor_type_name, ctor_tid, ctor_info, arg_indices, [], scope_id)
             # a cross-module generic struct: `m.Pair(...)`
@@ -11044,7 +11060,7 @@ fn check_struct_initialization(node: Node, scope_id: Int) -> Int:
     if node.children.len() > info.fields.len():
         report_error("E207", struct_name + " expects at most " + info.fields.len().to_string() + " fields, got " + node.children.len().to_string())
         return TID_ERR
-    min_required := struct_min_required_fields(struct_name, info)
+    min_required := struct_min_required_fields(info)
     if node.children.len() < min_required:
         report_error("E207", struct_name + " expects at least " + min_required.to_string() + " fields, got " + node.children.len().to_string())
         return TID_ERR
@@ -11805,6 +11821,7 @@ pub struct CheckerSnapshot:
     pub declaring_modules: Map[String, List[String]]
     pub predeclared_type_ids: Map[Int, Int]
     pub struct_field_default_nodes: Map[String, Int]
+    pub alias_declarations: Map[String, Int]
     pub generic_declaration_map: Map[String, Int]
     pub checking_test_decl: Bool
     pub interface_assoc_types: Map[String, String]
@@ -11887,6 +11904,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         declaring_modules: copy_lists(declaring_modules),
         predeclared_type_ids: predeclared_type_ids.copy(),
         struct_field_default_nodes: struct_field_default_nodes.copy(),
+        alias_declarations: alias_declarations.copy(),
         generic_declaration_map: generic_declaration_map.copy(),
         checking_test_decl: checking_test_decl,
         interface_assoc_types: interface_assoc_types.copy(),
@@ -11970,6 +11988,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     declaring_modules = copy_lists(s.declaring_modules)
     predeclared_type_ids = s.predeclared_type_ids.copy()
     struct_field_default_nodes = s.struct_field_default_nodes.copy()
+    alias_declarations = s.alias_declarations.copy()
     generic_declaration_map = s.generic_declaration_map.copy()
     checking_test_decl = s.checking_test_decl
     interface_assoc_types = s.interface_assoc_types.copy()

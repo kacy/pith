@@ -196,19 +196,14 @@ fn current_library(library: String, job: Job, native: Native) -> String!:
     return built
 
 # make the library of the checkout `root` with its own std, since `PITH_HOME` can name another one.
-fn compile_library(root: String, work: String, output: String, is_llvm: Bool, native: String) -> Bool!:
-    home := env("PITH_HOME")
-    os.set_env("PITH_HOME", root)
-    os.set_env("PITH_LLVM_FLAGS", LIBRARY_FLAGS)
+fn compile_library(root: String, work: String, output: String, is_llvm: Bool, native_path: String) -> Bool!:
+    settings := {"PITH_HOME": root, "PITH_LLVM_FLAGS": LIBRARY_FLAGS}
+    before := change_settings(settings.keys(), settings)
+    defer change_settings(settings.keys(), before)
+    native := read_native(native_path)!
     job := Job(source: paths.join(root, LIBRARY_SOURCE), output: output, work: work, is_llvm: is_llvm, quiet: true)
-    built := write_library(job, read_native(native)!)
-    os.set_env("PITH_HOME", home)
-    os.unset_env("PITH_LLVM_FLAGS")
-    return built!
-
-fn write_library(job: Job, native: Native) -> Bool!:
-    emit(job.source, ["--combined", "--library", native.finish], "{job.work}/program.ir", native)!
-    return fs.copy(make_object(job, native)!, job.output)!
+    emit(job.source, ["--combined", "--library", native.finish], "{work}/program.ir", native)!
+    return fs.copy(make_object(job, native)!, output)!
 
 # compile the finished ir in the work directory, and link it.
 fn compile_finished(job: Job, native: Native) -> Bool!:
@@ -259,21 +254,28 @@ fn find_tool(tool: Tool, job: Job, native: Native) -> String!:
 fn build_part(program: String, work: String, make: fn(String, String) -> Bool!) -> Bool!:
     if not fs.make_dirs(work):
         fail "cannot create {work}"
-    mut saved: Map[String, String] := {}
-    for name in BUILD_SETTINGS:
-        if let value = os.get_env(name):
-            saved[name] = value
-            os.unset_env(name)
+    before := change_settings(BUILD_SETTINGS, {})
+    defer change_settings(BUILD_SETTINGS, before)
     # it has another name until it is done, so that builds that run at once never start
     # half of one
     unfinished := "{program}.{paths.base(paths.dir(work))}"
-    built := make(work, unfinished)
-    for name, value in saved:
-        os.set_env(name, value)
-    built!
+    make(work, unfinished)!
     if not fs.rename(unfinished, program):
         fail "cannot replace {program}"
     return true
+
+# give settings of this process new values, and unset the ones that get none. returns the
+# values that they had.
+fn change_settings(names: List[String], values: Map[String, String]) -> Map[String, String]:
+    mut before: Map[String, String] := {}
+    for name in names:
+        if let value = os.get_env(name):
+            before[name] = value
+        if let value = values.get(name):
+            os.set_env(name, value)
+        else:
+            os.unset_env(name)
+    return before
 
 # the native program answers for the settings of this moment.
 fn compile_tool(job: Job, native: String) -> Bool!:
@@ -291,3 +293,12 @@ test "the libraries come from the declarations":
     ir := "string 1 \"link no\"\nlink m\nextern f i32\nlink sqlite3\nfunc main 0 int\nlink late\nendfunc\n"
     assert_eq(declared_in(ir, "link"), ["m", "sqlite3"])
     assert(declared_in("func main 0 int\nendfunc", "link").is_empty())
+
+test "settings are changed for a while":
+    names := ["PITH_TEST_KEPT", "PITH_TEST_NEW"]
+    os.set_env("PITH_TEST_KEPT", "1")
+    before := change_settings(names, {"PITH_TEST_NEW": "2"})
+    assert_eq(before.keys(), ["PITH_TEST_KEPT"])
+    assert_eq("{os.get_env("PITH_TEST_KEPT")} {os.get_env("PITH_TEST_NEW")}", "none 2")
+    change_settings(names, before)
+    assert_eq("{os.get_env("PITH_TEST_KEPT")} {os.get_env("PITH_TEST_NEW")}", "1 none")

@@ -222,9 +222,8 @@ Call arguments:
   `_checked` twin, `map_insert_owned_kind` and its `_ikey` and `_bkey` twins.
   An insert into a list is a push, after which `list_move_last` moves the element
   to its place. The emitter picks the variant from the
-  value's ownership alone (`ir_owned_container_store_name` and
-  `ir_map_kind_store_name`). Whether there is a count to take is the list's
-  own business, since only it knows if it was built tagged. An untagged list
+  value's ownership alone (`ir_store_of`). Whether there is a count to take is
+  the list's own business, since only it knows if it was built tagged. An untagged list
   takes nothing and the caller's count stays outstanding, which is a leak
   rather than an element nothing keeps alive.
 - A *borrowed* heap value stored into a container carries its kind with
@@ -232,21 +231,20 @@ Call arguments:
   are `pith_list_push_value_kind` and `pith_list_set_value_kind_strict`, and
   the map stores are `map_insert_kind`,
   `map_insert_ikey_kind`, `map_insert_bkey_kind` and their `_owned_`
-  twins. They are chosen by `ir_list_kind_store_name` and
-  `ir_map_kind_store_name` and gated on `ir_store_carries_kind`. The
-  emitter adds no count of its own at a container store, which is what
+  twins. `ir_store_of` chooses them too, and says whether the store takes the
+  kind as an argument. The emitter adds no count of its own at a container store, which is what
   stopped a tagged list counting its elements twice. See "Container
   flavors" for why the count is taken at the store and not by the
   constructor.
 - `m[k] = m[k] + d` and `m.insert(k, m[k] + d)` lower to one call that
   reads, adds and writes the slot in a single probe
-  (`map_upsert_add` and its `_ikey`, `_ukey` and `_bkey` twins, chosen by
-  `ir_map_upsert_add_call_name`). The `_ukey` twin reports a missing key as
+  (`map_upsert_add` and its `_ikey`, `_ukey` and `_bkey` twins, chosen in
+  `ir_try_emit_map_upsert_add`). The `_ukey` twin reports a missing key as
   an unsigned number. The call is not an exception to any of the above: the
   emitter only reaches for it when the map's values are integers, which is
   a map that owns no counts at all.
 - A channel send is a store into a counted container, so a borrowed value
-  sent takes a count there (`ir_channel_send_needs_retain`), and an owned
+  sent takes a count there (`ir_resolve_container_store_call`), and an owned
   value transfers. `channel_send` and `channel_try_send` consume that
   transferred or retained count only on success (`1`): whoever receives
   the value consumes the count (the receive hands its optional shell a
@@ -489,8 +487,7 @@ keys are strings, and `map.values()` when the values are heap values.
   `runtime/src/collections/list/mod.rs`, the
   `pith_list_*_value_kind` entry points in `runtime/src/collections/list/write.rs`,
   and the `map_insert_*_kind` functions in `std/runtime/maps.pith`.
-  The emitter side is `ir_store_carries_kind`, `ir_list_kind_store_name`,
-  `ir_map_kind_store_name` (`compiler/ir_type_infer.pith`) and
+  The emitter side is `ir_store_of` (`compiler/ir_type_infer.pith`) and
   `ir_element_tag_code` (`compiler/ir_storage_emit.pith`). That last one
   writes the wire codes, which are part of the IR contract and must not be
   renumbered.

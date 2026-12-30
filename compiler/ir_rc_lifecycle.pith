@@ -1833,7 +1833,7 @@ pub fn ir_unpin_args(regs: List[Int], pins: List[String]):
 # can never drift from the collector's. skip_pos marks a container-store
 # argument: ownership transfers to the container there, and the store
 # itself completes the transfer by taking the caller's count rather than
-# adding one (see ir_owned_container_store_name).
+# adding one (see ir_store_of).
 pub fn ir_release_owned_method_args(node: Node, arg_regs: List[Int], skip_pos: Int):
     for reg, i in arg_regs:
         if i == skip_pos:
@@ -2367,7 +2367,7 @@ fn ir_higher_order_walks_copy(list_idx: Int, may_drop: Bool) -> Bool:
     return may_drop and node_kind(list_idx) != "list"
 
 # true when `ir_higher_order_walk_list` hands back an owned list handle that
-# must be tracked in `ir_inflight` across later higher-order argument expressions.
+# must be tracked in `ir_inflight_regs` across later higher-order argument expressions.
 pub fn ir_higher_order_walk_list_owned(list_idx: Int, may_drop: Bool) -> Bool:
     if ir_higher_order_walks_copy(list_idx, may_drop):
         return true
@@ -2513,10 +2513,9 @@ pub fn ir_release_owned_field_receiver(recv_idx: Int, obj_r: Int, field_r: Int, 
 # its own (ir_count_opt_payload), so those are ordinary owned temporaries and
 # an owned-receiver release balances the count the extract took. where the
 # receiver's type is unprovable that arm never fires, no retain is emitted, and
-# the value is still the uncounted view it always was: releasing it would drop
-# a count the read never took, which is what dropped a weak referent's count
-# and took test_weak_read_loop from 7000 to 7. refuse there: a refusal can
-# only leak, never dangle.
+# the value is an uncounted view: releasing it would drop a count that the
+# read never took, and free the target of a weak field too early. refuse
+# there: a refusal can only leak, never dangle.
 fn ir_value_extraction_is_uncounted(recv_idx: Int) -> Bool:
     recv := get_node(recv_idx)
     if recv.kind != "method_call" or recv.children.len() == 0:
@@ -2891,13 +2890,10 @@ pub fn ir_let_unwraps_payload(pat_idx: Int, subj_idx: Int) -> Bool:
 # pith_await hands that count to the single awaiter, the same transfer
 # ir_expr_is_borrowed and ir_extraction_operand_class already read it as.
 # borrowed subjects (a variable, field, element, self) are owned at their own
-# scope and released there, so releasing here would double-free. this used to
-# answer false inside a generic body, where the shape could not be trusted
-# before the body was typed; with each specialization type-checked before it
-# is emitted the answer is the concrete body's, and the twin comparison
-# (tooling/spec_twin_diff.sh) is what showed the refusal leaking one shell per
-# `if let w = f()` in a specialization. one of the four fresh-temporary predicates;
-# see the block above ir_expr_is_transferred_call_temp.
+# scope and released there, so releasing here would double-free. the answer
+# holds in a generic body too, because each specialization is checked before
+# it is emitted. one of the four fresh-temporary predicates; see the block
+# above ir_expr_is_transferred_call_temp.
 pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
     node := get_node(idx)
     # tag-only enums (and scalars) are unboxed integers, never heap shells:

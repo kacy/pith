@@ -22,7 +22,7 @@ its sources change, which takes less than a second.
 | Step | Files in `pith/` |
 |---|---|
 | Reading a program | `program.pith`, `text.pith`, `declarations.pith`, `externs.pith`, `runtime_info.pith` |
-| Lowering | `lower.pith`, `lowering.pith`, `facts.pith`, `arithmetic.pith`, `calls.pith`, `inline_calls.pith`, `objects.pith` |
+| Lowering | `lowering.pith`, `lower_function.pith`, `function_facts.pith`, `arithmetic.pith`, `arrays.pith`, `calls.pith`, `inline_calls.pith`, `objects.pith`, `metadata.pith` |
 | Loops with one check for many passes | `jumps.pith`, `loops.pith`, `sizes.pith`, `batches.pith` |
 | Short branches that run both ways | `forks.pith` |
 | Writing the modules | `modules.pith` |
@@ -30,7 +30,8 @@ its sources change, which takes less than a second.
 | Finding and running the LLVM tools | `find_llvm.pith`, `tools.pith` |
 
 Each IR line becomes an `Instruction`, which the package in `backend/ir/` defines. `lowering.pith`
-holds the state of one function, and `lower.pith` goes through its lines.
+holds the state of one function, `function_facts.pith` finds out what is known ahead of its
+first line, and `lower_function.pith` goes through its lines.
 
 The crate in `src/` holds what only the native program knows. `handoff.rs` writes two
 files: `runtime.txt`, with the layout of the runtime's objects and the list of runtime

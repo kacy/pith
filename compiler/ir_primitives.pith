@@ -10,7 +10,7 @@ from lexer import int_literal_value
 from types import get_type_info
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
-from ir_metadata import ir_runtime_call_name
+from ir_metadata import ir_map_call, ir_runtime_call_name, ir_set_call
 from ir_state import ir_count_marks, ir_last_was_ret, ir_local_sym, ir_var_types, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_func_result_ok_kinds, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors, ir_current_func_return_kind, ir_result_reg_funcs
 from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_rc_kind, ir_retkind, ir_tuple_element_kind, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
@@ -734,20 +734,10 @@ fn ir_emit_list_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
 fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
     key_kind := if key_tid >= 0: ir_type_from_tid(key_tid) else: "string"
     val_kind := if val_tid >= 0: ir_type_from_tid(val_tid) else: "unknown"
-    mut keys_fn := "map_keys"
-    mut contains_fn := "map_contains_key"
-    mut get_fn := "map_get_strict"
-    mut key_ret := "string"
-    if key_kind == "int":
-        keys_fn = "map_keys_ikey"
-        contains_fn = "map_contains_ikey"
-        get_fn = "map_get_ikey_strict"
-        key_ret = "int"
-    elif key_kind == "bytes":
-        keys_fn = "map_keys_bkey"
-        contains_fn = "map_contains_bkey"
-        get_fn = "map_get_bkey_strict"
-        key_ret = "bytes"
+    map_type := match key_kind:
+        "int" => "map_int"
+        "bytes" => "map_bytes"
+        _ => "map"
     res_slot := ir_new_temp_name("map_eq")
     idx_slot := ir_new_temp_name("map_eq_i")
     zero_r := ir_reg()
@@ -782,7 +772,7 @@ fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
     ir_emit("brif {len_eq} {scan_l} {false_l}")
     ir_emit_label(scan_l)
     keys_r := ir_reg()
-    ir_emit_call1(keys_r, keys_fn, "list", a_r)
+    ir_emit_call1(keys_r, ir_map_call("map_keys", map_type), "list", a_r)
     ir_emit("store {idx_slot} {zero_r}")
     ir_emit("store {res_slot} {one_r}")
     loop_l := ir_label()
@@ -798,13 +788,14 @@ fn ir_emit_map_value_eq(key_tid: Int, val_tid: Int, a_r: Int, b_r: Int) -> Int:
     ir_emit("brif {more_r} {body_l} {cleanup_l}")
     ir_emit_label(body_l)
     k_r := ir_reg()
-    ir_emit_call2(k_r, "__list_get", key_ret, keys_r, i_r)
+    ir_emit_call2(k_r, "__list_get", key_kind, keys_r, i_r)
     has_r := ir_reg()
-    ir_emit_call2(has_r, contains_fn, "bool", b_r, k_r)
+    ir_emit_call2(has_r, ir_map_call("map_contains_key", map_type), "bool", b_r, k_r)
     ir_emit("brif {has_r} {val_cmp_l} {miss_l}")
     ir_emit_label(val_cmp_l)
     val_ret := if val_kind == "float": "float" else: "unknown"
     va := ir_reg()
+    get_fn := ir_map_call("map_get_strict", map_type)
     ir_emit_call2(va, get_fn, val_ret, a_r, k_r)
     vb := ir_reg()
     ir_emit_call2(vb, get_fn, val_ret, b_r, k_r)
@@ -850,7 +841,7 @@ pub fn ir_emit_value_eq_for_tid(tid: Int, a_r: Int, b_r: Int) -> Int:
         return ir_emit_list_value_eq(info.inner, a_r, b_r)
     if info.kind == "set":
         same_r := ir_reg()
-        ir_emit_call2(same_r, if ir_type_from_tid(tid) == "set_int": "set_equal_int" else: "set_equal", "bool", a_r, b_r)
+        ir_emit_call2(same_r, ir_set_call("set_equal", ir_type_from_tid(tid)), "bool", a_r, b_r)
         return same_r
     if info.kind == "map":
         return ir_emit_map_value_eq(info.key_type, info.value_type, a_r, b_r)

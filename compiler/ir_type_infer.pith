@@ -9,7 +9,7 @@ from checker_tables import c_has_expr_type
 from types import TID_ERR, TID_NONE, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name
-from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_pair_builtin_name, ir_method_emit_name, ir_obj_type_is_primitive
+from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_list_type, ir_is_map_type, ir_is_pair_builtin_name, ir_map_call, ir_map_calls, ir_method_emit_name, ir_obj_type_is_primitive
 from ir_builder import ir_emit, ir_label, ir_reg
 from ir_state import ir_active_fn_bindings, ir_active_generic_params, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_closure_return_kinds, ir_current_arc_func, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_enum_variant_lists, ir_exact_int_arith, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_indices, ir_generic_instance_queue, ir_generic_method_owners, ir_impl_method_owner, ir_impl_method_specializations, ir_impl_methods, ir_interface_coercion_bypass, ir_interface_decl_index, ir_internal_error, ir_lasting_field_receivers, ir_local_lambda_targets, ir_local_sym, ir_module_aliases, ir_module_count, ir_plain_int_arith, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_result_reg_flag, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_returns_result
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_result_kind, ir_checked_type, ir_declared_callable_ir_retkind, ir_declared_callable_return_type, ir_impl_method_key, ir_impl_tid_key, ir_is_declared_callable, ir_known_collection_method_return_type, ir_known_collection_return_type, ir_known_scalar_return_type, ir_known_string_method_return_type, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_retkind, ir_strip_type_args, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_type_name, ir_struct_layout_name, ir_type_from_tid, ir_unary_expr_type
@@ -987,32 +987,19 @@ pub fn ir_store_carries_kind(store: String, store_kind: String) -> Bool:
         return false
     return ir_store_learns_kind(store_kind) or (store_kind == "string" and store.starts_with("map_"))
 
+MAP_INSERTS := ir_map_calls(["map_insert"])
+MAP_GET_OR_INSERTS := ir_map_calls(["map_get_or_insert"])
+
 # the map store that carries the value's kind with it, or "" when this is not
 # a map store.
 pub fn ir_map_kind_store_name(emit_name: String, owned: Bool) -> String:
-    if emit_name == "insert" or emit_name == "map_insert":
-        if owned:
-            return "map_insert_owned_kind"
-        return "map_insert_kind"
-    if emit_name == "map_insert_ikey":
-        if owned:
-            return "map_insert_ikey_owned_kind"
-        return "map_insert_ikey_kind"
-    if emit_name == "map_insert_bkey":
-        if owned:
-            return "map_insert_bkey_owned_kind"
-        return "map_insert_bkey_kind"
-    return ""
+    if not MAP_INSERTS.contains(emit_name):
+        return ""
+    return emit_name + (if owned: "_owned_kind" else: "_kind")
 
-## the kind-carrying `get_or_insert` runtime symbol, or "" for other methods.
+# the kind-carrying `get_or_insert` runtime symbol, or "" for other methods.
 pub fn ir_map_get_or_insert_kind_name(emit_name: String) -> String:
-    if emit_name == "map_get_or_insert":
-        return "map_get_or_insert_kind"
-    if emit_name == "map_get_or_insert_ikey":
-        return "map_get_or_insert_ikey_kind"
-    if emit_name == "map_get_or_insert_bkey":
-        return "map_get_or_insert_bkey_kind"
-    return ""
+    return if MAP_GET_OR_INSERTS.contains(emit_name): emit_name + "_kind" else: ""
 
 # true when a *borrowed* value sent down a channel needs a count added here
 # rather than by the receiving end. a channel is a counted container like a
@@ -1481,30 +1468,14 @@ pub fn ir_ctor_field_type_name(sname: String, tid: Int, field_name: String) -> S
                     return ir_type_from_tid(info.field_types[i])
     return ir_struct_field_type_name(sname, field_name)
 
-# true when obj_type has an `_opt` runtime we can dispatch to for
-# fail-propagate. Maps and lists ship the opt variants; string, bytes,
-# and set fall through to the strict runtime (they don't have _opt
-# accessors yet).
+# whether a miss of `obj[i]` can fail the function around it. text and Bytes have no getter
+# that returns an optional, so there a miss ends the program.
 pub fn ir_index_supports_propagate(obj_type: String) -> Bool:
-    if obj_type == "map":
-        return true
-    if obj_type == "map_int" or obj_type == "map_bytes":
-        return true
-    if obj_type == "list":
-        return true
-    if obj_type == "list_string":
-        return true
-    return false
+    return ir_is_map_type(obj_type) or ir_is_list_type(obj_type)
 
-## index get opt call name.
+# the runtime getter of a map or a list that returns an optional
 pub fn ir_index_get_opt_call_name(obj_type: String) -> String:
-    if obj_type == "map":
-        return "map_get_opt"
-    if obj_type == "map_int":
-        return "map_get_ikey_opt"
-    if obj_type == "map_bytes":
-        return "map_get_bkey_opt"
-    return "pith_list_get_opt"
+    return if ir_is_map_type(obj_type): ir_map_call("map_get_opt", obj_type) else: "pith_list_get_opt"
 
 # the kind an await's value is typed with. a task returning a result hands
 # back its box, typed `tuple` so the count checker sees the box it opens. a

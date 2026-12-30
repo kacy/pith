@@ -17,7 +17,8 @@ from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx,
 from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_of, ir_join_arg_regs, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_emit_ok_result_tuple
 from ir_count_marks import ir_emit_holds_mark
-from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
+from ir_metadata import ir_map_call, ir_set_call
+from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_new_name
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
 from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store, ir_new_array
 from ir_type_infer import ir_bytes_keyed_target, ir_container_store_takes_count, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_owned_container_store_name, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional, ir_store_carries_kind
@@ -808,12 +809,7 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # cstring pointer was expected. the checked type already knows the key
     # kind, so let it decide, the same way ir_emit_set_literal does. the
     # probe stays as the fallback for a literal the checker left untyped.
-    mut has_int_keys := ir_map_uses_int_keys(node)
-    if ir_checked_type(idx) == "map_int":
-        has_int_keys = true
-    # a bytes-keyed literal has no syntactic tell at all: only the checked
-    # type says so, and it picks the constructor and the store together
-    has_bytes_keys := ir_bytes_keyed_type(idx, "map") == "map_bytes"
+    has_int_keys := ir_map_uses_int_keys(node) or ir_checked_type(idx) == "map_int"
     mut val_target := ""
     mut val_inner := ""
     tid := c_get_expr_type(idx)
@@ -826,7 +822,7 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         ir_emit_call0(map_r, "map_new_int", "map_int")
     else:
         ir_emit_call0(map_r, "map_new", "map")
-    store_name := if has_int_keys: "map_insert_ikey" elif has_bytes_keys: "map_insert_bkey" else: "map_insert"
+    store_name := ir_map_call("map_insert", if has_int_keys: "map_int" else: ir_bytes_keyed_type(idx, "map"))
     ir_inflight_push(map_r, "struct")
     for child in node.children:
         ir_emit_map_entry_insert(map_r, store_name, get_node(child), val_target, val_inner, hooks)
@@ -846,7 +842,7 @@ pub fn ir_emit_set_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     ir_inflight_push(set_r, "struct")
     for child in node.children:
         elem_r := hooks.emit_expr(child)
-        ir_emit_call2(ir_reg(), ir_set_add_name(literal_type), "void", set_r, elem_r)
+        ir_emit_call2(ir_reg(), ir_set_call("set_add", literal_type), "void", set_r, elem_r)
         # a set copies the element bytes into its own storage rather than
         # keeping the caller's value, so a freshly built element dies right
         # here. `s.add("s-" + tag)` gets that release from the general call

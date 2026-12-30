@@ -5,6 +5,7 @@
 
 from ast import get_node, Node
 from ir_builder import ir_emit, ir_reg, ir_label
+from ir_metadata import ir_is_list_type, ir_is_map_type, ir_is_set_type, ir_map_call, ir_set_call
 from ir_state import ir_map_value_types
 from ir_primitives import ir_emit_callc_text_raw, ir_emit_call0_raw, ir_emit_call1_raw, ir_emit_call2_raw, ir_emit_value_eq_for_tid, ir_rc_release_reg
 
@@ -22,19 +23,9 @@ pub fn ir_map_uses_int_keys(node: Node) -> Bool:
     key_node := get_node(first_entry.children[0])
     return key_node.kind == "int_lit" or key_node.kind == "int"
 
-## runtime constructor symbol for a set literal flavor.
+# runtime constructor for a set literal. a set of Bytes starts like one of Strings.
 pub fn ir_set_new_name(literal_type: String) -> String:
-    if literal_type == "set_int":
-        return "set_new_int"
-    return "set_new"
-
-## runtime insert symbol matching ir_set_new_name.
-pub fn ir_set_add_name(literal_type: String) -> String:
-    if literal_type == "set_int":
-        return "set_add_int"
-    if literal_type == "set_bytes":
-        return "set_add_bytes"
-    return "set_add"
+    return if literal_type == "set_int": "set_new_int" else: "set_new"
 
 ## recorded map value-type kind for a map identifier expression, or "".
 pub fn ir_lookup_map_value_type_for_expr(idx: Int) -> String:
@@ -43,57 +34,18 @@ pub fn ir_lookup_map_value_type_for_expr(idx: Int) -> String:
         return ir_map_value_types[node.value]
     return ""
 
-## strict runtime getter symbol behind `obj[i]`.
+# runtime getter behind `obj[i]`, which ends the program on a miss
 pub fn ir_index_get_call_name(obj_type: String) -> String:
-    if obj_type == "string":
-        return "char_at_strict"
-    if obj_type == "bytes":
-        return "bytes_get_strict"
-    if obj_type == "map_int":
-        return "map_get_ikey_strict"
-    if obj_type == "map_uint":
-        return "map_get_ukey_strict"
-    if obj_type == "map_bytes":
-        return "map_get_bkey_strict"
-    if obj_type == "map":
-        return "map_get_strict"
-    return "__list_get_strict"
+    if ir_is_map_type(obj_type):
+        return ir_map_call("map_get_strict", obj_type)
+    return match obj_type:
+        "string" => "char_at_strict"
+        "bytes" => "bytes_get_strict"
+        _ => "__list_get_strict"
 
-## runtime store symbol behind `obj[i] = v`.
+# runtime store behind `obj[i] = v`
 pub fn ir_index_set_call_name(obj_type: String) -> String:
-    if obj_type == "map_int":
-        return "map_insert_ikey"
-    if obj_type == "map_bytes":
-        return "map_insert_bkey"
-    if obj_type == "map":
-        return "map_insert"
-    return "pith_list_set_value"
-
-## fused runtime upsert-add symbol for `m[k] = m[k] + d`.
-pub fn ir_map_upsert_add_call_name(obj_type: String) -> String:
-    if obj_type == "map_int":
-        return "map_upsert_add_ikey"
-    if obj_type == "map_uint":
-        return "map_upsert_add_ukey"
-    if obj_type == "map_bytes":
-        return "map_upsert_add_bkey"
-    return "map_upsert_add"
-
-## propagating fused runtime upsert-add symbol for `-> T!` functions.
-pub fn ir_map_try_upsert_add_call_name(obj_type: String) -> String:
-    if obj_type == "map_int":
-        return "map_try_upsert_add_ikey"
-    if obj_type == "map_bytes":
-        return "map_try_upsert_add_bkey"
-    return "map_try_upsert_add"
-
-## fused runtime add-or-insert symbol for counting branches.
-pub fn ir_map_add_or_insert_call_name(obj_type: String) -> String:
-    if obj_type == "map_int":
-        return "map_add_or_insert_ikey"
-    if obj_type == "map_bytes":
-        return "map_add_or_insert_bkey"
-    return "map_add_or_insert"
+    return if ir_is_map_type(obj_type): ir_map_call("map_insert", obj_type) else: "pith_list_set_value"
 
 ## runtime element getter for a counted `for` loop.
 pub fn ir_for_loop_item_call_name(item_kind: String) -> String:
@@ -115,45 +67,33 @@ pub fn ir_for_loop_item_return_kind(item_kind: String) -> String:
 
 ## item kind yielded by iterating `iter_type` in a `for` loop.
 pub fn ir_for_iter_item_kind(iter_type: String) -> String:
-    if iter_type == "string":
-        return "char"
-    if iter_type == "list_string" or iter_type == "map" or iter_type == "set":
-        return "string"
-    if iter_type == "map_int" or iter_type == "set_int":
-        return "int"
-    if iter_type == "map_bytes" or iter_type == "set_bytes":
-        return "bytes"
-    return "unknown"
+    return match iter_type:
+        "string" => "char"
+        "list_string" | "map" | "set" => "string"
+        "map_int" | "set_int" => "int"
+        "map_bytes" | "set_bytes" => "bytes"
+        _ => "unknown"
 
 ## runtime call that flattens a map/set iterable into a list, or "".
 pub fn ir_for_iter_conversion_call(iter_type: String) -> String:
-    if iter_type == "map":
-        return "map_keys"
-    if iter_type == "map_int":
-        return "map_keys_ikey"
-    if iter_type == "map_bytes":
-        return "map_keys_bkey"
-    if iter_type == "set":
-        return "set_to_list"
-    if iter_type == "set_int":
-        return "set_to_list_int"
-    if iter_type == "set_bytes":
-        return "set_to_list_bytes"
+    if ir_is_map_type(iter_type):
+        return ir_map_call("map_keys", iter_type)
+    if ir_is_set_type(iter_type):
+        return ir_set_call("set_to_list", iter_type)
     return ""
 
 ## IR return kind of ir_for_iter_conversion_call, or "".
 pub fn ir_for_iter_conversion_return_kind(iter_type: String) -> String:
-    if iter_type == "map" or iter_type == "set":
-        return "list_string"
-    if iter_type == "map_int" or iter_type == "set_int" or iter_type == "map_bytes" or iter_type == "set_bytes":
-        return "list"
-    return ""
+    return match iter_type:
+        "map" | "set" => "list_string"
+        "map_int" | "set_int" | "map_bytes" | "set_bytes" => "list"
+        _ => ""
 
 ## runtime length call for a counted `for` loop's trip count.
 pub fn ir_for_len_call_name(item_kind: String, iter_type: String, converted: Bool) -> String:
     if item_kind == "char":
         return "pith_cstring_len"
-    if converted or ir_is_list_runtime_type(iter_type):
+    if converted or ir_is_list_type(iter_type):
         return "pith_list_len"
     if iter_type == "bytes":
         return "bytes_len"
@@ -199,10 +139,6 @@ fn ir_emit_list_loop_step(idx_name: String, i_r: Int, loop_l: String):
     ir_emit("add {next_i_r} {i_r} {one_r}")
     ir_emit("store {idx_name} {next_i_r}")
     ir_emit("jmp " + loop_l)
-
-## true for receiver types backed by the runtime list.
-pub fn ir_is_list_runtime_type(obj_type: String) -> Bool:
-    return obj_type == "list" or obj_type == "list_string" or obj_type.starts_with("list:")
 
 ## emit the loop behind `xs.map(f)`.
 pub fn ir_emit_list_map_loop(list_r: Int, ctor: String, mapper_name: String, result_kind: String, elem_kind: String, mapped_kind: String, mapped_dtor_sym: String, idx_name: String) -> Int:

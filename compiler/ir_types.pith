@@ -10,7 +10,7 @@ from lexer import int_literal_value
 from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, stored_bytes, TID_NONE
 from ir_common import ir_import_impl_method_name
 from ir_ast_helpers import ir_unwrap_pub_node
-from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
+from ir_metadata import ir_is_list_type, ir_is_map_type, ir_is_set_type, ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
 from ir_state import ir_has_all_layouts, ir_internal_error, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs, ir_var_regs, ir_func_local_names
 from pith_builtins import TABLE
 from type_names import module_of_type
@@ -314,21 +314,14 @@ pub fn ir_known_collection_method_return_type(obj_type: String, meth: String) ->
             return "bool"
     if (obj_type == "task" or obj_type.starts_with("task:")) and meth == "is_done":
         return "bool"
-    if meth == "index_of" and (obj_type == "list" or obj_type == "list_string" or obj_type.starts_with("list:")):
+    if meth == "index_of" and ir_is_list_type(obj_type):
         return "int"
-    if meth == "slice" or meth == "sort" or meth == "copy":
-        if obj_type == "list_string":
-            return "list_string"
-        if obj_type == "list" or obj_type.starts_with("list:"):
-            return "list"
-    if meth == "copy":
-        if obj_type == "map" or obj_type == "map_int" or obj_type == "map_bytes":
-            return obj_type
-        if obj_type == "set" or obj_type == "set_int" or obj_type == "set_bytes":
-            return obj_type
-    if meth == "pop":
-        if obj_type == "list" or obj_type == "list_string" or obj_type.starts_with("list:") or obj_type == "map" or obj_type == "map_int" or obj_type == "map_bytes":
-            return "tuple"
+    if (meth == "slice" or meth == "sort" or meth == "copy") and ir_is_list_type(obj_type):
+        return obj_type
+    if meth == "copy" and (ir_is_map_type(obj_type) or ir_is_set_type(obj_type)):
+        return obj_type
+    if meth == "pop" and (ir_is_list_type(obj_type) or ir_is_map_type(obj_type)):
+        return "tuple"
     if obj_type == "string" and (meth == "strip_prefix" or meth == "strip_suffix" or meth == "split_once"):
         return "tuple"
     return ""

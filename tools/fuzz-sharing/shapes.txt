@@ -1,0 +1,680 @@
+# The shapes that a program is made of. README.md says how they fit together.
+#
+# [kind name flags]    a shape. several can have the same kind and name.
+# type:                the type of the result, when it isn't the type of the value
+# declare:             declarations for the top level
+# do:                  statements for the function. what comes next goes into a last line that ends in `:`
+# gives:               the result, as an expression
+#
+# new:                 a new one, for a cell
+# other:               what the first task goes on with, when it isn't the value it had
+# helper:              for a change outside a function, the shape with the same change in one. it
+#                      gives a name to the same values, because the rules may depend on names
+#
+# an expression in `gives` can end up in a loop, so a step that does something keeps the result
+# in a local.
+#
+# $e the value    $T its type    $f a new value of that type    $N a number that only this shape has
+# $change x       the lines that change or read x, which is what is inside all wrappers
+#
+# flags: guards   has a guard            holds    has the lock for the rest of the function
+#        freezes  has a frozen field     late     can use the value after the lock is gone
+#        named    $e gets a name first   copies   a cell that has `copy()`
+#        open     the checker is known to be wrong about it: only with --open
+
+# ---------------------------------------------------------------- what is shared
+# `do` changes $x once, and `gives` reads it as a number.
+
+[cell list copies]
+type: List[String]
+new: ["a", "b"]
+do:
+    $x.push("t{i$N}")
+    if $x.len() > 40:
+        $x.clear()
+gives: $x.join(",").len()
+
+[cell list copies]
+type: List[String]
+new: ["a", "b"]
+do:
+    $x[0] = "s{i$N}"
+gives: $x[0].len()
+
+[cell map copies]
+type: Map[String, String]
+new: {"k1": "a"}
+do:
+    $x["k{i$N}"] = "v{i$N}"
+    if $x.len() > 40:
+        $x.clear()
+gives: $x.get("k1").unwrap_or("").len()
+
+[cell set copies]
+type: Set[String]
+new: {"a"}
+do:
+    $x.add("t{i$N % 7}")
+    $x.remove("t{i$N % 5}")
+gives: $x.len()
+
+[cell field]
+type: Owner
+declare:
+    struct Owner:
+        pub mut name: String
+new: Owner("o".repeat(2))
+do:
+    $x.name = "n{i$N}".repeat(2)
+gives: $x.name.len()
+
+[cell optional_field]
+type: Owner
+declare:
+    struct Owner:
+        pub mut name: String?
+new: Owner("o".repeat(2))
+do:
+    $x.name = "n{i$N}".repeat(2)
+gives: $x.name.unwrap_or("").len()
+
+# ---------------------------------------------------------------- wrappers
+# $e goes into `gives`. $M is the number of the wrapper, for the shapes that open it.
+
+[wrap list]
+type: List[$T]
+gives: [$e]
+
+[open list]
+gives: $e[0]
+
+[open list]
+do:
+    for v$N in $e:
+gives: v$N
+
+[open list]
+do:
+    if let v$N = $e.get(0):
+gives: v$N
+
+[wrap map]
+type: Map[String, $T]
+gives: {"k": $e}
+
+[open map]
+gives: $e["k"]
+
+[open map]
+do:
+    for k$N, v$N in $e:
+gives: v$N
+
+[open map]
+gives: $e.get("k").unwrap_or($f)
+
+[wrap tuple]
+type: ($T, Int)
+gives: ($e, 1)
+
+[open tuple]
+gives: $e.0
+
+[open tuple]
+do:
+    (v$N, n$N) := $e
+gives: v$N
+
+[wrap struct]
+type: S$N
+declare:
+    struct S$N:
+        pub mut v: $T
+        pub n: Int = 0
+    impl S$N:
+        fn part() -> $T:
+            return self.v
+gives: S$N($e)
+
+[open struct]
+gives: $e.v
+
+[open struct]
+gives: $e.part()
+
+[open struct]
+declare:
+    fn opened$N(x: S$M) -> $T:
+        return x.v
+gives: opened$N($e)
+
+[wrap box]
+type: Box$N[$T]
+declare:
+    struct Box$N[A]:
+        pub mut value: A
+    impl Box$N[A]:
+        fn get() -> A:
+            return self.value
+gives: Box$N($e)
+
+[open box]
+gives: $e.value
+
+[open box]
+gives: $e.get()
+
+[wrap enum]
+type: Either$N
+declare:
+    enum Either$N:
+        Full($T)
+        Empty
+gives: Either$N.Full($e)
+
+[open enum]
+do:
+    v$N := match $e:
+        Either$M.Full(w$N) => w$N
+        Either$M.Empty => $f
+gives: v$N
+
+[open enum]
+do:
+    if let Either$M.Full(v$N) = $e:
+gives: v$N
+
+[wrap closure named late]
+type: fn() -> $T
+gives: (fn() => $e)
+
+[open closure]
+do:
+    f$N := $e
+gives: f$N()
+
+[wrap interface]
+type: Holds$N
+declare:
+    interface Holds$N:
+        fn get_v() -> $T
+    struct Carrier$N:
+        pub mut v: $T
+    impl Holds$N for Carrier$N:
+        fn get_v() -> $T:
+            return self.v
+    fn held$N(x: $T) -> Holds$N:
+        return Carrier$N(x)
+gives: held$N($e)
+
+[open interface]
+gives: $e.get_v()
+
+[wrap frozen freezes]
+type: Z$N
+declare:
+    struct Z$N:
+        pub frozen v: $T
+gives: Z$N($e)
+
+[open frozen]
+gives: $e.v
+
+[wrap guarded guards]
+type: G$N
+declare:
+    struct G$N:
+        guard mu:
+            v: $T
+        n: Int
+gives: G$N(v: $e, n: 0)
+
+[open guarded holds]
+do:
+    g$N := $e
+    locked g$N.mu:
+gives: g$N.v
+
+[open guarded]
+do:
+    g$N := $e
+    mut v$N: $T := $f
+    locked g$N.mu:
+        v$N = g$N.v
+gives: v$N
+
+[open guarded]
+declare:
+    fn peek$N(g: G$M) -> $T:
+        locked g.mu:
+            return g.v
+gives: peek$N($e)
+
+[wrap dropped]
+type: D$N
+declare:
+    struct D$N:
+        pub mut v: $T
+        pub n: Int = 0
+    impl Drop for D$N:
+        fn drop():
+            if self.n > 7:
+                print("drop")
+gives: D$N($e)
+
+[open dropped]
+gives: $e.v
+
+# ---------------------------------------------------------------- steps that give the same value back
+# a `copy` gives another one, for a cell that has `copy()`.
+
+[copy copied]
+gives: $e.copy()
+
+[copy rebuilt]
+do:
+    v$N := $e.copy()
+gives: v$N
+
+[step copied_outside]
+gives: [$e].copy()[0]
+
+[step function]
+declare:
+    fn same$N(x: $T) -> $T:
+        return x
+gives: same$N($e)
+
+[step generic]
+declare:
+    fn same$N[A](x: A) -> A:
+        return x
+gives: same$N($e)
+
+[step recursion]
+declare:
+    fn down$N(x: $T, k: Int) -> $T:
+        if k > 0:
+            return down$N(x, k - 1)
+        return x
+gives: down$N($e, 2)
+
+[step method]
+declare:
+    struct Keeper$N:
+        pub n: Int
+    impl Keeper$N:
+        fn keep(x: $T) -> $T:
+            return x
+gives: Keeper$N(1).keep($e)
+
+[step if]
+do:
+    v$N: $T := if "k".len() == 1: $e else: $f
+gives: v$N
+
+[step match]
+do:
+    v$N: $T := match "k".len():
+        1 => $e
+        _ => $f
+gives: v$N
+
+[step assign]
+do:
+    mut v$N: $T := $f
+    if "k".len() == 1:
+        v$N = $e
+gives: v$N
+
+[step assign_in_a_loop]
+do:
+    mut v$N: $T := $f
+    for i$N in 0..2:
+        v$N = $e
+gives: v$N
+
+[step catch]
+declare:
+    fn maybe$N(x: $T, k: Int) -> ($T)!:
+        if k > 9:
+            fail "k"
+        return x
+gives: (maybe$N($e, 1) catch $f)
+
+[step map]
+gives: [$e].map(fn(x: $T) => x)[0]
+
+[step filter]
+gives: [$e].filter(fn(x: $T) => true)[0]
+
+[step slice]
+gives: [$e, $f].slice(0, 1)[0]
+
+[step pushed]
+do:
+    mut v$N: List[$T] := []
+    v$N.push($e)
+gives: v$N[0]
+
+[step for]
+do:
+    for v$N in [$e]:
+gives: v$N
+
+[step pair]
+do:
+    (v$N, n$N) := ($e, 2)
+gives: v$N
+
+[step closure_call]
+do:
+    f$N := fn(x: $T) => x
+gives: f$N($e)
+
+[step captured named late]
+do:
+    f$N := fn() => $e
+gives: f$N()
+
+[step function_value]
+declare:
+    fn same$N(x: $T) -> $T:
+        return x
+do:
+    f$N := same$N
+gives: f$N($e)
+
+[step channel]
+do:
+    c$N := Channel[$T](1)
+    c$N.send($e)
+    v$N := c$N.recv().unwrap_or($f)
+gives: v$N
+
+[step task named]
+declare:
+    fn same$N(x: $T) -> $T:
+        return x
+do:
+    v$N := await spawn same$N($e)
+gives: v$N
+
+[step captured_in_a_loop late open]
+do:
+    mut f$N := fn() => $f
+    for v$N in [$e]:
+        f$N = fn() => v$N
+gives: f$N()
+
+[step threadlocal]
+declare:
+    threadlocal mut own$N: $T := $f
+do:
+    own$N = $e
+gives: own$N
+
+# ---------------------------------------------------------------- ways to another task
+# $k is a function that takes the value. `gives` waits for the task.
+
+[start spawn]
+do:
+    t$N := spawn $k($e)
+gives: await t$N
+
+[start closure]
+do:
+    f$N := fn() => $k($e)
+    t$N := spawn f$N()
+gives: await t$N
+
+[start method]
+declare:
+    struct Worker$N:
+        pub n: Int
+    impl Worker$N:
+        fn run(p: $T) -> Int:
+            return $k(p)
+do:
+    t$N := spawn Worker$N(1).run($e)
+gives: await t$N
+
+[start interface]
+declare:
+    interface Runs$N:
+        fn run() -> Int
+    struct Job$N:
+        pub p: $T
+    impl Runs$N for Job$N:
+        fn run() -> Int:
+            return $k(self.p)
+do:
+    j$N: Runs$N := Job$N($e)
+    t$N := spawn j$N.run()
+gives: await t$N
+
+[start in_a_function]
+declare:
+    fn launch$N(p: $T) -> Task[Int]:
+        return spawn $k(p)
+do:
+    t$N := launch$N($e)
+gives: await t$N
+
+[start runner]
+declare:
+    fn runs$N(f: fn() -> Int) -> Task[Int]:
+        return spawn f()
+do:
+    t$N := runs$N(fn() => $k($e))
+gives: await t$N
+
+[start generic]
+declare:
+    fn launch$N[A](x: A, use: fn(A) -> Int) -> Task[Int]:
+        return spawn use(x)
+do:
+    t$N := launch$N($e, $k)
+gives: await t$N
+
+[start channel]
+declare:
+    fn taker$N(c: Channel[$T]) -> Int:
+        mut n := 0
+        while let p = c.recv():
+            n += $k(p)
+        return n
+do:
+    c$N := Channel[$T](1)
+    t$N := spawn taker$N(c$N)
+    c$N.send($e)
+    c$N.close()
+gives: await t$N
+
+[start select]
+declare:
+    fn taker$N(c: Channel[$T]) -> Int:
+        if let p = c.recv():
+            return $k(p)
+        return 0
+do:
+    c$N := Channel[$T](1)
+    t$N := spawn taker$N(c$N)
+    n$N := select:
+        c$N.send($e) => 1
+        timeout 50 => 0
+    c$N.close()
+gives: n$N + await t$N
+
+[start guard guards]
+declare:
+    guard mu$N:
+        mut held$N: $T := $f
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N)
+do:
+    locked mu$N:
+        held$N = $e
+    t$N := spawn under$N()
+gives: await t$N
+
+[start in_a_loop open]
+do:
+    mut t$N: List[Task[Int]] := []
+    for v$N in [$e]:
+        t$N.push(spawn $k(v$N))
+gives: await t$N[0]
+
+[start two_in_a_list open]
+declare:
+    fn twice$N(x: $T) -> List[$T]:
+        return [x, x]
+do:
+    mut t$N: List[Task[Int]] := []
+    for v$N in twice$N($e):
+        t$N.push(spawn $k(v$N))
+gives: await t$N[0]
+
+[start list_of_closures open]
+do:
+    f$N := [fn() => $k($e)]
+    t$N := spawn f$N[0]()
+gives: await t$N
+
+[start two_shards guards holds open]
+declare:
+    guard shard$N[2]:
+        mut rows$N: List[$T] := [$f, $f]
+    fn under$N() -> Int:
+        locked shard$N[1]:
+            return $k(rows$N[1])
+do:
+    t$N := spawn under$N()
+    locked shard$N[0]:
+        locked shard$N[1]:
+            rows$N[0] = rows$N[1]
+    locked shard$N[0]:
+gives: await t$N
+other: rows$N[0]
+
+# ---------------------------------------------------------------- ways to change or read what is inside
+
+[act here]
+helper: named
+do:
+    x$N := $e
+    $change x$N
+
+[act path]
+helper: function
+do:
+    $change $e
+
+[act named]
+declare:
+    fn act$N(x: $T) -> Int:
+        $change x
+        return 1
+do:
+    x$N := $e
+    act$N(x$N)
+
+[act function]
+declare:
+    fn act$N(x: $T) -> Int:
+        $change x
+        return 1
+do:
+    act$N($e)
+
+[act two_functions]
+declare:
+    fn act$N(x: $T) -> Int:
+        $change x
+        return 1
+    fn over$N(x: $T) -> Int:
+        y := x
+        return act$N(y) + 1
+do:
+    over$N($e)
+
+[act callback]
+declare:
+    fn act$N(x: $T) -> Int:
+        $change x
+        return 1
+    fn call$N[A](x: A, use: fn(A) -> Int) -> Int:
+        return use(x)
+do:
+    call$N($e, act$N)
+
+[act closure late]
+declare:
+    fn act$N(x: $T) -> Int:
+        $change x
+        return 1
+do:
+    x$N := $e
+    f$N := fn() => act$N(x$N)
+    f$N()
+
+[act defer]
+declare:
+    fn act$N(x: $T) -> Int:
+        $change x
+        return 1
+do:
+    x$N := $e
+    defer act$N(x$N)
+
+[act method]
+declare:
+    struct Act$N:
+        pub mut v: $T
+    impl Act$N:
+        fn run() -> Int:
+            $change self.v
+            return 1
+do:
+    a$N := Act$N($e)
+    a$N.run()
+
+[act drop late]
+declare:
+    struct Act$N:
+        pub mut v: $T
+    impl Drop for Act$N:
+        fn drop():
+            $change self.v
+do:
+    a$N := Act$N($e)
+
+[act show]
+declare:
+    struct Act$N:
+        pub mut v: $T
+    impl Act$N:
+        fn show() -> String:
+            $change self.v
+            return "s"
+do:
+    a$N := Act$N($e)
+    print(if "{a$N}" == "": "x" else: "")
+
+[act iterator]
+declare:
+    struct Act$N:
+        pub mut v: $T
+        pub mut left: Int = 2
+    impl Act$N:
+        fn next() -> Int?:
+            if self.left == 0:
+                return none
+            self.left -= 1
+            $change self.v
+            return 1
+do:
+    a$N := Act$N($e)
+    for k$N in a$N:
+        n$N := k$N

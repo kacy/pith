@@ -1,5 +1,6 @@
 # whole files read and written in a loop, with the calls that fail: a missing file, a
-# directory, text that isn't utf-8, and a range of something without one.
+# directory, text that isn't utf-8, and a range of something without one. on linux, also a
+# file that says it has no size.
 
 import leakprobe as probe
 import std.bytes as bytes
@@ -13,7 +14,7 @@ fn round(dir: String, i: Int) -> Int!:
     write_file(path, "line {i}\n".repeat(20))!
     append_file_bytes(path, bytes.from_string_utf8("é"))!
     mut sum := read_file(path)!.len() + read_file_bytes(path)!.len()
-    sum += read_file_bytes_range(path, 3, 9)!.len()
+    sum += read_file_bytes_range(path, 3, 9)!.len() + (read_file("/proc/self/stat") catch "").len()
     sum += failed(read_file(dir)) + failed(read_file(path + "/none")) + failed(write_file(dir, path))
     sum += failed(read_file_bytes_range(dir, 0, 5)) + failed(fs.real_path(path + "/none"))
     sum += failed(append_file(path, "é"[0]))

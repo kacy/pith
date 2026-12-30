@@ -198,6 +198,43 @@ pub extern "C" fn pith_string_new(length: i64) -> *mut i8 {
     room.unwrap_or_else(|| crate::failure::fail_static("out of memory for a string"))
 }
 
+/// A string of `length` bytes for the caller to write: a new one for null, and otherwise the
+/// one that an earlier call gave, with another length. Its address can change. The caller can
+/// write one byte more, in the place of the final zero, and what fits of the bytes stays. Null
+/// when there is no memory, and then the old one is as it was.
+///
+/// # Safety
+/// `text` must be null or from this function, and nothing else has it.
+#[no_mangle]
+pub unsafe extern "C" fn pith_string_room(text: *mut i8, length: i64) -> *mut i8 {
+    let Ok(length) = usize::try_from(length) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the caller has the only count of `text`.
+    let room = unsafe {
+        if text.is_null() {
+            crate::runtime_core::try_alloc_cstring(length)
+        } else {
+            crate::runtime_core::try_resize_cstring(text, length)
+        }
+    };
+    room.unwrap_or(std::ptr::null_mut())
+}
+
+/// The string that is the first `length` bytes of what `pith_string_room` gave.
+///
+/// # Safety
+/// As for `pith_string_room`, and the caller has written the bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_string_in_room(text: *mut i8, length: i64) -> *mut i8 {
+    // SAFETY: Preconditions forwarded from caller.
+    let string = unsafe { pith_string_room(text, length) };
+    if string.is_null() {
+        crate::failure::fail_static("out of memory for a string");
+    }
+    string
+}
+
 /// A new string with a copy of `length` bytes from `start` on, which are not in it.
 #[no_mangle]
 pub unsafe extern "C" fn pith_string_copy(start: *const u8, length: i64) -> *mut i8 {
@@ -495,6 +532,33 @@ mod tests {
         assert_eq!(last(b"\xff", b""), Some(1));
         assert_eq!(last(b"\xff", b"\xff\xff"), None);
         assert_eq!(last("é.é".as_bytes(), "é".as_bytes()), Some(3));
+    }
+
+    #[test]
+    fn a_string_keeps_its_bytes_when_its_room_changes() {
+        let text: Vec<u8> = (0..300u16).map(|i| b'a' + (i % 26) as u8).collect();
+        // SAFETY: each length is written before the string is read, and has one owner here.
+        unsafe {
+            let mut room = pith_string_room(std::ptr::null_mut(), 300);
+            // longer and shorter, inside of a size class and across many
+            for length in [301, 5000, 298, 299, 1 << 20, 120, 121, 20, 1] {
+                let written = with_cstr_bytes(room, <[u8]>::len).unwrap().min(299) + 1;
+                std::ptr::copy_nonoverlapping(text.as_ptr(), room.cast(), written);
+                room = pith_string_room(room, length);
+                let kept = with_cstr_bytes(room, <[u8]>::to_vec).unwrap();
+                assert_eq!(kept.len(), length as usize);
+                let same = kept.len().min(written);
+                assert_eq!(kept[..same], text[..same]);
+                assert_eq!(*room.add(length as usize), 0);
+            }
+            // no memory is that large, and the string stays
+            assert!(pith_string_room(room, i64::MAX).is_null());
+            assert!(pith_string_room(room, -1).is_null());
+            let text = pith_string_in_room(room, 1);
+            assert_eq!(with_cstr_bytes(text, <[u8]>::to_vec).unwrap(), b"a");
+            crate::pith_cstring_release(text);
+            assert!(pith_string_room(std::ptr::null_mut(), i64::MAX).is_null());
+        }
     }
 
     fn replace(text: &str, from: &str, to: &str) -> String {

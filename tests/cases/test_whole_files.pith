@@ -124,6 +124,58 @@ fn made_up_files() -> Bool!:
         assert_eq(why(write_file("/dev/full", "x")), "No space left on device")
     return true
 
+# text is read to where it stays, also when the size that a file gives isn't the size it has
+fn text_of_any_size(dir: String) -> Bool!:
+    path := dir + "/text"
+    mixed := "línea ✓ 😀 plain text and more of it\n"
+    for times in [1, 3, 1700, 9000]:
+        text := mixed.repeat(times)
+        write_file(path, text)!
+        assert(read_file(path)! == text)
+        data := bytes.from_string_utf8(text)
+        # a letter that is cut off at the end, and one in the middle
+        write_file_bytes(path, data.slice(0, 2))!
+        assert_eq(why(read_file(path)), "stream did not contain valid UTF-8")
+        write_file_bytes(path, bytes.concat(data.slice(0, data.len() - 1), bytes.concat(data.slice(1, 2), data)))!
+        assert_eq(why(read_file(path)), "stream did not contain valid UTF-8")
+        assert(read_file_bytes(path)!.len() == data.len() * 2)
+    write_file(path, "a\0b")!
+    assert_eq(read_file(path)!, "a\0b")
+    return true
+
+# a pipe has no size, and what it gives comes in parts
+fn text_of_a_pipe(dir: String) -> Bool!:
+    path := dir + "/texts"
+    unsafe mkfifo(path, 384)
+    for size in [0, 1, 4096, 65535, 65536, 65537, 131073, 700000]:
+        writer := spawn write_file(path, "é" + "p".repeat(size))
+        text := read_file(path)!
+        assert((await writer)!)
+        assert(text.len() == size + 2 and text.starts_with("é") and text == "é" + "p".repeat(size))
+    return true
+
+fn append_lines(path: String, is_done: AtomicInt) -> Int:
+    mut lines := 0
+    while is_done.load() == 0:
+        append_file(path, "a line\n") catch false
+        lines += 1
+    return lines
+
+# a file that grows meanwhile gives what it had at some point
+fn text_that_grows(dir: String) -> Bool!:
+    path := dir + "/growing"
+    write_file(path, "a line\n")!
+    is_done := AtomicInt(0)
+    writer := spawn append_lines(path, is_done)
+    mut seen := 0
+    for _i in 0..300:
+        text := read_file(path)!
+        assert(text.len() >= seen and text == "a line\n".repeat(text.len() / 7))
+        seen = text.len()
+    is_done.store(1)
+    assert((await writer) > 0)
+    return true
+
 fn check() -> Bool!:
     dir := fs.make_temp_dir("pith-whole-files")!
     defer fs.remove_tree(dir)
@@ -134,6 +186,9 @@ fn check() -> Bool!:
     too_large(dir)!
     made_up_files()!
     in_parts()!
+    text_of_any_size(dir)!
+    text_of_a_pipe(dir)!
+    text_that_grows(dir)!
     return true
 
 # tasks that share a file each see all of what one of them wrote, or nothing

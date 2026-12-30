@@ -1344,11 +1344,11 @@ fn ir_emit_module_alias_method(idx: Int, hooks: IrEmitHooks) -> Int:
 struct IrStoreCallSpec:
     call_name: String
     # the argument whose count goes to the container, or -1
-    store_value_pos: Int
+    store_value_pos: Int = -1
     # the register with the kind of the value for a store that takes it, or -1
-    store_tag_r: Int
+    store_tag_r: Int = -1
     # the kind of a value to release if a channel didn't take it, or ""
-    fail_release_kind: String
+    fail_release_kind: String = ""
 
 # `recv.f(args)` where `f` is a closure-typed field of recv's struct: load the
 # field, pin the closure handle and arguments across the call, dispatch through
@@ -1400,7 +1400,7 @@ fn ir_resolve_container_store_call(node: Node, emit_name: String, impl_dispatch:
     elif lends or emit_name == "list_insert" or ir_is_map_insert(emit_name):
         value_pos = 1
     if impl_dispatch or value_pos < 0:
-        return IrStoreCallSpec(emit_name, -1, -1, "")
+        return IrStoreCallSpec(emit_name)
     value_expr := ir_method_call_arg_expr(node, value_pos)
     value_r := arg_regs[value_pos]
     mut kind := ir_rc_kind(ir_infer_type(value_expr))
@@ -1418,7 +1418,7 @@ fn ir_resolve_container_store_call(node: Node, emit_name: String, impl_dispatch:
     ir_attach_result_box_dtor(value_r, value_expr)
     ir_emit_share_into_map(store.call, obj_r, value_r, kind)
     if not is_send:
-        return IrStoreCallSpec(store.call, if lends: -1 else: value_pos, tag_r, "")
+        return IrStoreCallSpec(store.call, if lends: -1 else: value_pos, tag_r)
     if c_argument_widens(value_expr):
         ir_emit_share_reg(value_r, "tuple")
     else:

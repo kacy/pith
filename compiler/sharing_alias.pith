@@ -331,7 +331,15 @@ fn add_global_inits(af: AliasFlow, root: Int, module: Int):
             for fchild in node.children:
                 fnode := get_node(fchild)
                 if fnode.kind == "field" and fnode.children.len() > 1:
-                    alias_collect(af, body, fnode.children[1], false, -1, -1)
+                    add_default_body(af, fnode.children[1], module)
+    af.bodies.push(body)
+
+# the default of a field runs in each place that uses it. so it is a body of its own, like a
+# function without parameters, and has a summary like one.
+fn add_default_body(af: AliasFlow, value: Int, module: Int):
+    body := AliasBody(decl: value, module: module, events: [], initial: {}, parents: {})
+    alias_collect(af, body, value, false, -1, -1)
+    push_alias_event(body, "return", -1, value, value, -1, "")
     af.bodies.push(body)
 
 fn push_alias_event(body: AliasBody, kind: String, a: Int, b: Int, site: Int, block: Int, what: String):
@@ -1048,10 +1056,18 @@ fn alias_roots(af: AliasFlow, st: AliasSolve, idx: Int) -> Roots:
         return empty_roots()
     if st.roots.contains_key(idx):
         return st.roots[idx]
-    r := empty_roots()
-    collect_roots(af, idx, r)
+    mut r := empty_roots()
+    if af.summaries.contains_key(idx) and af.bodies[af.current].decl != idx:
+        r = default_value_roots(af, idx)
+    else:
+        collect_roots(af, idx, r)
     st.roots.insert(idx, r)
     return r
+
+# where the buffers of the default at `value` come from.
+fn default_value_roots(af: AliasFlow, value: Int) -> Roots:
+    s := summary_of(af, value).unwrap_or(af.nothing)
+    return Roots(locals: [], sources: s.direct, held_locals: [], held_sources: s.content, part: false)
 
 fn push_local(list: List[Int], l: Int):
     if not list.contains(l):
@@ -1312,9 +1328,10 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
 # add what the result of a call or a literal has from the defaults of fields. a result
 # without the struct in its type can still be the value of a default itself, or a part of it.
 fn default_roots(af: AliasFlow, idx: Int, r: Roots):
-    for used in used_defaults(idx, af.targets.get_default(idx, []), af.reporting):
-        sub := empty_roots()
-        collect_roots(af, used.node, sub)
+    # only a function has instances
+    every_instance := af.reporting or get_node(af.bodies[af.current].decl).kind != "fn_decl"
+    for used in used_defaults(idx, af.targets.get_default(idx, []), every_instance):
+        sub := default_value_roots(af, used.node)
         if is_frozen_field(used.tid, used.field) and only_unchanging_sources(sub):
             continue
         mut held := false

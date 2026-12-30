@@ -173,15 +173,10 @@ fn main():
 0 left
 ```
 
-Put the new value in right after you read the old one. Anything that can fail, such as a call,
-goes before or after those two lines:
-
-```pith no-check
-unread := load_unread()
-locked inbox_mu:
-    taken := inbox
-    inbox = unread
-```
+Put the new value in right after you read the old one. Something that can fail,
+such as a call, may be between the two only while nothing has used `taken` yet.
+`inbox = load_unread()` is fine there, unless `load_unread` is a `holding`
+function.
 
 To take one entry out of a guarded map, use `m.take(key)`, or read `m[key]` and
 then call `m.remove(key)` in the same block. That stops working if you change the

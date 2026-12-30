@@ -1410,8 +1410,8 @@ fn operator_goes_on(node: Node, take: Take) -> Bool:
     tid := c_get_expr_type(node.children[0])
     return node.value == "not" or ",and,or,eq,neq,lt,gt,lte,gte,".contains(",{node.value},") and not is_error_type(tid) and get_type_info(tid).kind == "primitive"
 
-# whether a call goes on: one that makes a struct or an enum, or one of a few methods of the
-# builtin collections
+# whether a call goes on: one that makes a struct or an enum, one of a few methods of the builtin
+# collections, or one that can only fail
 fn call_goes_on(idx: Int, node: Node, take: Take) -> Bool:
     if node.kind != "call" and node.kind != "method_call":
         return false
@@ -1420,6 +1420,10 @@ fn call_goes_on(idx: Int, node: Node, take: Take) -> Bool:
     if makes_struct(idx, node, decl, made):
         info := get_type_info(made)
         return info.fields.filter(fn(field: String) => default_can_fail(struct_default_of(info.name, field), take)).is_empty()
+    # a function that doesn't say `holding` can't reach what the lock guards, and when it fails,
+    # nothing has the value
+    if take.unused >= 0 and decl >= 0 and node_kind(decl) == "fn_decl":
+        return get_node(decl).children.filter(fn(part: Int) => node_kind(part) == "holding").is_empty()
     tid := c_get_expr_type(node.children[0])
     if node.kind == "call" or decl >= 0 or is_error_type(tid):
         return false

@@ -1,0 +1,86 @@
+# the new value for what a block takes out of its lock can come from a call. when the call fails,
+# nobody has the old value, as long as nothing has used the local with it. a `holding` function can
+# change what the lock guards, and any other call could be one (E276).
+
+interface Makes:
+    fn make() -> List[String]
+
+struct Maker:
+    size: Int
+
+impl Makes for Maker:
+    fn make() -> List[String]:
+        return []
+
+guard mu:
+    mut held: List[String] := ["a"]
+    mut lists: List[List[String]] := [["a"], ["b"]]
+
+fn fresh(sizes: List[Int]) -> List[String]:
+    return ["{sizes[0]}"]
+
+fn take_held() -> List[String] holding mu:
+    rows := held
+    held = []
+    return rows
+
+fn reorder() holding mu:
+    lists.reverse()
+
+fn takes(sizes: List[Int]) -> List[String]:
+    locked mu:
+        old := held
+        held = fresh(sizes)
+        return old
+
+fn takes_an_element(sizes: List[Int]) -> List[String]:
+    locked mu:
+        old := lists[0]
+        n := fresh(sizes).len()
+        lists[0] = []
+        print("{n}")
+        return old
+
+fn gets_the_same_back() -> List[String]:
+    locked mu:
+        old := held
+        held = take_held()
+        return old
+
+fn moves_the_element() -> List[String]:
+    locked mu:
+        old := lists[0]
+        reorder()
+        lists[0] = []
+        return old
+
+fn used_before(out: List[List[String]], sizes: List[Int]) -> List[String]:
+    locked mu:
+        old := held
+        out.push(old)
+        held = fresh(sizes)
+        return old
+
+fn used_when_it_fails(out: List[List[String]], sizes: List[Int]) -> List[String]:
+    locked mu:
+        old := held
+        defer out.push(old)
+        held = fresh(sizes)
+        return old
+
+fn through_an_interface(maker: Makes) -> List[String]:
+    locked mu:
+        old := held
+        held = maker.make()
+        return old
+
+fn through_a_value(make: fn() -> List[String]) -> List[String]:
+    locked mu:
+        old := held
+        held = make()
+        return old
+
+fn main():
+    print("{takes([1]).len()} {takes_an_element([1]).len()} {gets_the_same_back().len()}")
+    print("{moves_the_element().len()} {used_before([], [1]).len()} {used_when_it_fails([], [1]).len()}")
+    print("{through_an_interface(Maker(1)).len()} {through_a_value(fn() => ["c"]).len()}")

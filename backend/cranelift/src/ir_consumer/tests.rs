@@ -1925,8 +1925,10 @@ endfunc
         "expected __pith_safepoint_yield PreserveAll trampoline in compiled object"
     );
     if let (Some(stub), Some(spin)) = (stub_sym, spin_sym) {
-        // each function has a section of its own
-        let place = |symbol: &cranelift_object::object::Symbol<'_, '_>| symbol.section_index().map(|section| section.0);
+        // each function has a section of its own on linux, and an address in the only one on macos
+        let place = |symbol: &cranelift_object::object::Symbol<'_, '_>| {
+            (symbol.section_index().map(|section| section.0), symbol.address())
+        };
         assert!(
             place(&stub) > place(&spin),
             "expected __pith_safepoint_yield to be emitted after user functions (stub={:?}, spin={:?})",

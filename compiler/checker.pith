@@ -5273,6 +5273,11 @@ fn is_program_generic(name: String) -> Bool:
         return false
     return current_module_imports_name(name) or declaration_module(get_generic_declaration_index(name)) == current_checker_module_path
 
+# whether a call of `name` means something of the program, and not the builtin that has the name
+# as well.
+fn hides_builtin(name: String, scope_id: Int) -> Bool:
+    return is_program_name(name, scope_id) or is_program_generic(name)
+
 # report a generic of another module that no import brings here.
 fn refuse_foreign_generic(at: Int, name: String) -> Bool:
     if not has_generic_declaration(name) or is_program_generic(name):
@@ -5285,7 +5290,7 @@ fn refuse_foreign_generic(at: Int, name: String) -> Bool:
 fn builtin_reachable_here(node_idx: Int, name: String, scope_id: Int) -> Bool:
     if not is_raw_handle_builtin(name) or in_std_bytes():
         return true
-    if is_program_name(name, scope_id):
+    if hides_builtin(name, scope_id):
         return true
     report_error_with_fix_at(node_idx, "E251", "'" + name + "' is internal to std.bytes", "use bytes.buffer() or bytes.array() and their methods")
     return false
@@ -6056,9 +6061,11 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         if callee_node.children.len() >= 2:
             obj_node := get_node(callee_node.children[0])
             if obj_node.kind == "ident":
-                if obj_node.value == "Channel":
+                if obj_node.value == "Channel" and not is_program_generic("Channel"):
+                    note_constructor_name(callee_idx)
                     return check_channel_constructor(callee_node, arg_indices, scope_id)
-                if obj_node.value == "Array":
+                if obj_node.value == "Array" and not is_program_generic("Array"):
+                    note_constructor_name(callee_idx)
                     return check_array_constructor(callee_idx, arg_indices, scope_id)
         explicit_name := check_explicit_generic_callee_name(callee_node)
         if explicit_name.len() > 0 and has_generic_declaration(explicit_name):
@@ -6089,24 +6096,29 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         # every case had to be spelled out inline instead. a module that defines
         # or imports its own assert_eq still wins: the builtin only fills a name
         # nothing else has claimed.
-        if (name == "assert_eq" or name == "assert_ne") and not is_program_name(name, scope_id) and not is_program_generic(name):
+        if (name == "assert_eq" or name == "assert_ne") and not hides_builtin(name, scope_id):
             return check_assertion_equality(checker_current_node_index(), name, arg_indices, scope_id)
-        if (name == "map" or name == "filter" or name == "reduce") and not is_program_name(name, scope_id):
+        if (name == "map" or name == "filter" or name == "reduce") and not hides_builtin(name, scope_id):
             return check_higher_order_builtin(name, arg_indices, scope_id)
-        if name == "isolate_call" and not is_program_name(name, scope_id):
+        if name == "isolate_call" and not hides_builtin(name, scope_id):
             return check_isolate_call(arg_indices, scope_id)
-        if name == "Pointer" and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id):
+        if name == "Pointer" and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id) and not hides_builtin(name, scope_id):
+            note_constructor_name(callee_idx)
             return check_function_pointer(call_arg_expr_index(arg_indices[0]), scope_id)
         # a function of the same name that another module declares is not the one meant
         visible := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
-        is_function := visible >= 0 and get_type_info(binding_type_at(visible)).kind == "function"
+        is_variable := visible >= 0 and binding_is_local(scope_id, name)
+        # a generic function has no binding, so the one that is found is of the builtin
+        is_builtin := visible >= 0 and not is_variable and binding_decl_node_at(visible) < 0
+        is_own_generic := (visible < 0 or is_builtin) and is_program_generic(name)
+        is_function := visible >= 0 and not is_own_generic and get_type_info(binding_type_at(visible)).kind == "function"
         # check if it's a struct constructor, of the type that this module means by the
         # name. a variable hides any type. a type of that name in another module, or a builtin
         # one, is not meant when the program has a function here: `fn Mutex(x: Int, y: Int)`
         # hides `Mutex()`.
-        is_variable := is_function and binding_is_local(scope_id, name)
-        mut struct_tid := if is_variable: -1 else: resolve_type_name_module_scoped(name)
-        if struct_tid < 0 and not is_variable and not (is_function and (module_of_type(name) != none or binding_decl_node_at(visible) >= 0)):
+        hides_types := is_function and is_variable
+        mut struct_tid := if hides_types: -1 else: resolve_type_name_module_scoped(name)
+        if struct_tid < 0 and not hides_types and not is_own_generic and not (is_function and (module_of_type(name) != none or not is_builtin)):
             struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
             if refuse_foreign_type(callee_idx, name):

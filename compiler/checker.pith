@@ -30,7 +30,7 @@ from checker_extern import check_c_callback, check_extern_function, check_extern
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import intern_list_type, intern_set_type, intern_map_type
 from checker_builtins import is_builtin_binding
-from checker_diagnostics import checker_add_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup
+from checker_diagnostics import checker_add_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, checker_reported_code, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup
 from checker_methods import has_method_declaration, get_method_declaration_index, method_tid_key, method_declaration_owner
 from return_paths import missing_return_sites, statement_always_diverges
 from checker_state import DeferredCheck, Takes, program, walk
@@ -123,6 +123,9 @@ fn c_check_all(root_idx: Int):
     prev_root := walk.current_checked_root_idx
     walk.current_checked_root_idx = root_idx
     root := get_node(root_idx)
+    # the declarations first, since a call of one can stand above it (see is_refused_interface)
+    for child in root.children:
+        check_interface_value_types(get_node(unwrap_pub(child)))
     for child in root.children:
         check_top_level_declarations(child)
     walk.current_checked_root_idx = prev_root
@@ -240,6 +243,10 @@ fn type_implements_interface_value(type_name: String, iface_name: String) -> Boo
 # refuse every interface that can't be a value type in the signature, the fields, the variants or
 # the methods of a declaration. the types in a body go through resolve_written_type.
 fn check_interface_value_types(node: Node):
+    if node.kind == "type_alias":
+        # an alias of the interface itself is refused where a type is written with it
+        for part in get_node(node.children[0]).children:
+            refuse_interface_value_type(part)
     for child in node.children:
         part := get_node(unwrap_pub(child))
         if part.kind == "param" or part.kind == "returns" or part.kind == "field":
@@ -250,6 +257,11 @@ fn check_interface_value_types(node: Node):
                 refuse_interface_value_type(payload)
         elif part.kind == "fn_decl" or part.kind == "fn_sig":
             check_interface_value_types(part)
+
+# whether the type is an interface that can't be a value type and E316 has said so. a value that
+# doesn't fit it needs no second report then.
+fn is_refused_interface(tid: Int) -> Bool:
+    return is_interface_type(tid) and not is_interface_value_type(tid) and checker_reported_code("E316")
 
 # validate interface bounds on concrete generic type annotations appearing in
 # Pass 1 declarations (fn params/returns, struct fields, enum variants) once
@@ -299,7 +311,6 @@ fn check_declaration(node_idx: Int):
         leave_guard_lambda()
         refuse_array(node.children[0], c_get_expr_type(node.children[0]), "a threadlocal")
         return
-    check_interface_value_types(node)
     if node.kind == "fn_decl" or node.kind == "struct_decl" or node.kind == "enum_decl":
         check_declaration_type_bounds(node)
     if node.kind == "fn_decl":
@@ -329,10 +340,6 @@ fn check_declaration(node_idx: Int):
         check_implementation_declaration(node)
     elif node.kind == "test_decl":
         check_test_declaration(node)
-    elif node.kind == "type_alias":
-        # an alias of the interface itself is refused where a type is written with it
-        for part in get_node(node.children[0]).children:
-            refuse_interface_value_type(part)
     check_missing_returns(node_idx)
 
 fn check_generic_struct_non_param_fields(node: Node):
@@ -5283,9 +5290,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                 if field_guard != "":
                     check_guarded_field(call_idx, recv_idx, method_name, field_guard, scope_id)
                 return check_callable_type_with_args(field_type, args, scope_id)
-    # the table of a container may have reported something about this method already, and an
-    # interface that cannot be a value was refused where the receiver's type is written (E316)
-    if not checker_reported_at_current() and not is_interface_type(receiver_type):
+    # the table of a container may have reported something about this method already
+    if not checker_reported_at_current() and not is_refused_interface(receiver_type):
         if recv_info.kind == "enum":
             # `Local.Nope(1)` reads as a variant constructor, so name both
             report_error_at_name(call_idx, "E212", type_text(receiver_type) + " has no variant or method '" + method_name + "'")
@@ -6101,9 +6107,7 @@ fn hold_argument_to(expr_idx: Int, expected: Int, takes: Takes, report_idx: Int,
     refuse_unfit_argument(expr_idx, actual, expected, takes, report_idx, scope_id)
 
 fn refuse_unfit_argument(expr_idx: Int, actual: Int, expected: Int, takes: Takes, report_idx: Int, scope_id: Int):
-    # an unknown type was refused where the parameter names it, and so was an interface that cannot
-    # be a value (E316)
-    if is_error_type(actual) or is_error_type(expected) or (is_interface_type(expected) and not is_interface_value_type(expected)):
+    if is_error_type(actual) or is_error_type(expected) or is_refused_interface(expected):
         return
     if not value_fits(expr_idx, actual, expected, takes, scope_id):
         report_error_at(report_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))

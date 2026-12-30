@@ -241,6 +241,23 @@ fn one_type_in_a_match(name: String, c: Bool, d: Bool) -> Shape?:
             true => Dog(name + "1")
             _ => if name.is_empty(): Dog("none") else: Dog(name + "2")
 
+# the type of the parameter says what each branch of the closure returns
+fn made(make: fn(Int) -> Shape?, i: Int) -> String:
+    return if let pet = make(i): pet.name() else: "none"
+
+fn picked(find: fn(Int) -> Int?, i: Int) -> String:
+    return if let n = find(i): "{n}" else: "none"
+
+fn listed(list: fn(Int) -> List[String], i: Int) -> List[String]:
+    return list(i)
+
+fn branches_of_a_closure():
+    for i in 0..3:
+        assert_eq(made(fn(n: Int) => if n == 0: Dog("Rex") elif n == 1: Cat("Tom") else: none, i), ["dog Rex", "cat Tom", "none"][i])
+        assert_eq(picked(fn(n: Int) => if n == 0: none else: n, i), ["none", "1", "2"][i])
+        assert_eq(listed(fn(n: Int) => if n == 0: [] else: ["a{n}"], i).len(), if i == 0: 0 else: 1)
+        assert_eq(listed(fn(n: Int) => if n == 0: [] else: [], i).len(), 0)
+
 fn lost() -> (Int?)!:
     fail "lost"
 
@@ -260,7 +277,7 @@ fn branches_in_branches():
         assert_eq(show_optional(inner(none, false, true, form)), "holds none")
     assert_eq(show_optional(inner(none, true, true, 3)), "holds none")
     assert_eq([one_type(7, true, true), one_type(7, false, true), one_type(7, false, false), none], [7, 8, 9, none])
-    names := [[true, true], [false, true], [false, false]].map(fn(at: List[Bool]) => if let s = one_type_in_a_match("Rex", at[0], at[1]): s.name() else: "none")
+    names := [0, 1, 2].map(fn(form: Int) => if let pet = one_type_in_a_match("Rex", form == 0, form == 1): pet.name() else: "none")
     assert_eq(names, ["dog Rex", "dog Rex1", "dog Rex2"])
 
 struct Pair[T]:
@@ -298,6 +315,8 @@ fn main():
     print("literals: ok")
     values_beside_values_of_other_types()
     print("values beside values of other types: ok")
+    branches_of_a_closure()
+    print("branches of a closure: ok")
     branches_in_branches()
     print("branches in branches: ok")
     a_field_type_from_another_field()

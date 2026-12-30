@@ -538,14 +538,26 @@ define internal i64 @pith.mask_eq16(i64 %p, i64 %b) alwaysinline nounwind {
   %z = zext i16 %m to i64
   ret i64 %z
 }
-; whether llvm knows a text, which is so for a short literal once the functions that pass it on
-; are inlined. `llvm.objectsize` is -1 for a text that is only known when the program runs.
-define internal i64 @pith.text_is_known(i64 %s) alwaysinline nounwind {
+; how long a text is if llvm knows it, or -1. it knows a short literal once the functions that
+; pass it on are inlined. `llvm.objectsize` is -1 for a text that is only known when the program
+; runs.
+define internal i64 @pith.known_length(i64 %s) alwaysinline nounwind {
   %t = inttoptr i64 %s to ptr
   %size = call i64 @llvm.objectsize.i64.p0(ptr %t, i1 false, i1 true, i1 false)
   %known = icmp ule i64 %size, 24
-  %r = zext i1 %known to i64
+  br i1 %known, label %k, label %n
+k:
+  %mp = getelementptr i8, ptr %t, i64 -16
+  %m = load i32, ptr %mp, align 4, !tbaa !26
+  %mok = icmp eq i32 %m, {CSTRING_STATIC_MAGIC}
+  %np = getelementptr i8, ptr %t, i64 -8
+  %len = load i64, ptr %np, align 8, !tbaa !26
+  %within = icmp ult i64 %len, %size
+  %ok = and i1 %mok, %within
+  %r = select i1 %ok, i64 %len, i64 -1
   ret i64 %r
+n:
+  ret i64 -1
 }
 define internal i64 @pith.bytes_mask_lt16({ptr, i64} %w, i64 %h, i64 %o, i64 %b) alwaysinline nounwind {
   %b1 = sub i64 %b, 1

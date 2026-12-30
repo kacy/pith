@@ -40,7 +40,7 @@ extern "pith":
     fn pith_bytes_new(length: Int) -> Bytes
     fn pith_string_copy(start: Pointer, length: Int) -> String
     fn pith_runtime_error(code: Int) -> Int
-    fn pith_text_is_known(text: String) -> Bool
+    fn pith_known_length(text: String) -> Int
 
 EMPTY_BYTES := bytes_from_string_utf8("")
 
@@ -451,6 +451,17 @@ unsafe fn copy_short(text: Pointer, size: Int, target: Pointer) -> Int:
     last := size.wrapping_sub(8)
     return min(copy_words(text.load[Int](), text.load[Int](last), target, last), size)
 
+# the same for a literal of 1 to 16 bytes, in less code. one with less than 8 is read with the
+# end of its header, which is then shifted out.
+unsafe fn copy_literal(text: Pointer, size: Int, target: Pointer) -> Int:
+    last := size.wrapping_sub(8)
+    bits := if last < 0: bit_and(size.wrapping_mul(8), 63) else: 0
+    header := bit_and((0).wrapping_sub(bits), 63)
+    after := if last < 0: bit_shl(-1, bits) else: 0
+    head := bit_or(bit_shr(text.load[Int](min(last, 0)), header), after)
+    tail := bit_or(bit_shr(text.load[Int](last), header), after)
+    return copy_words(head, tail, target, max(last, 0))
+
 # the same for a text of 16 bytes or more. the last 16 bytes end with the text, and overlap
 # those before them.
 unsafe fn copy_long(text: Pointer, size: Int, target: Pointer) -> Int:
@@ -686,15 +697,15 @@ impl ByteBuffer:
     fn write_json_text(text: String, lead: Int, lead_len: Int, trail: Int, trail_len: Int) -> Int:
         # most keys are literals of up to 16 bytes. of those the stores are all that is left to do
         # when the program runs.
-        size := text.len()
-        if unsafe pith_text_is_known(text) and size <= 16 and lead_len >= 0 and lead_len <= 8 and trail_len >= 0 and trail_len <= 8:
+        size := unsafe pith_known_length(text)
+        if size >= 1 and size <= 16 and lead_len >= 0 and lead_len <= 8 and trail_len >= 0 and trail_len <= 8:
             if room_in(self) < AROUND_TEXT:
                 reserve(self, AROUND_TEXT)
             target := end_of(self).offset(lead_len)
             unsafe end_of(self).store[Int](lead)
-            if unsafe copy_short(text.pointer(), size, target) == size:
+            if unsafe copy_literal(text.pointer(), size, target) >= size:
                 unsafe target.store[Int](trail, size)
-                written := lead_len + size + trail_len
+                written := lead_len.wrapping_add(size).wrapping_add(trail_len)
                 self.count = self.count.wrapping_add(written)
                 return written
         return write_text(self, text, lead, lead_len, trail, trail_len)

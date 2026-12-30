@@ -744,11 +744,11 @@ pub unsafe extern "C" fn pith_mask_eq16(start: i64, byte: i64) -> i64 {
     equal_bytes(&window, byte as u8)
 }
 
-/// Whether the compiler knows the text while it compiles, as LLVM does for a literal. The
-/// codegen writes out the answer, and this is the one for a backend that never knows.
+/// How long a text is if the compiler knows it, as LLVM does for a short literal, or -1. The
+/// codegen writes out the answer, and this is the one of a backend that never knows.
 #[no_mangle]
-pub extern "C" fn pith_text_is_known(_text: *const i8) -> i64 {
-    0
+pub extern "C" fn pith_known_length(_text: *const i8) -> i64 {
+    -1
 }
 
 /// 16-bit mask over `handle[off..off + 16)` where bit `j` is set iff

@@ -1,7 +1,7 @@
 //! List sorting and slicing entrypoints (`pith_list_sort*`, `pith_list_slice*`).
 
 use super::{
-    ctor::new_list, pith_list_push_value, with_list_mut_handle, with_list_ref_handle, ListImpl,
+    ctor::new_list, pith_list_push_value, with_list_mut, with_list_mut_handle, with_list_ref_handle, ListImpl,
     ListTypeTag, PithList,
 };
 use crate::ffi_util::with_cstr_bytes2;
@@ -155,4 +155,44 @@ pub unsafe extern "C" fn pith_list_sort_strings_copy(list_ptr: i64) -> i64 {
 pub unsafe extern "C" fn pith_list_slice_copy(list_ptr: i64, start: i64, end: i64) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe { pith_list_slice(list_ptr, start, end) }
+}
+
+/// Sort a list of `Int` where it is.
+///
+/// # Safety
+/// `list` must be a valid list handle of that kind.
+#[no_mangle]
+pub unsafe extern "C" fn pith_sort_ints(list: PithList) {
+    // SAFETY: Forwarded from the caller.
+    unsafe { with_list_mut(list, |list| list.values.sort()) };
+}
+
+/// The same for `UInt`, whose top bit is part of the number.
+///
+/// # Safety
+/// As for `pith_sort_ints`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_sort_uints(list: PithList) {
+    // SAFETY: Forwarded from the caller.
+    unsafe { with_list_mut(list, |list| list.values.sort_by_key(|&word| word as u64)) };
+}
+
+/// The same for `Float`, which the words have the bits of.
+///
+/// # Safety
+/// As for `pith_sort_ints`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_sort_floats(list: PithList) {
+    // SAFETY: Forwarded from the caller.
+    unsafe { with_list_mut(list, |list| list.values.sort_by(|&a, &b| compare_f64_bits(a, b))) };
+}
+
+/// The same for `String`, by bytes.
+///
+/// # Safety
+/// As for `pith_sort_ints`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_sort_texts(list: PithList) {
+    // SAFETY: Forwarded from the caller, and each element is null or a string.
+    unsafe { with_list_mut(list, |list| list.values.sort_by(|&a, &b| compare_cstr_handles(a, b))) };
 }

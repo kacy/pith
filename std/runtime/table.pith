@@ -41,6 +41,7 @@ extern "pith":
     fn pith_release_value(value: Int, kind: Int)
     fn pith_release_values(words: Pointer, count: Int, kind: Int)
     fn pith_value_list(words: Pointer, count: Int, kind: Int) -> List[Int]
+    fn pith_retain_values(words: Pointer, count: Int, kind: Int)
     fn pith_cc_visit(value: Int, kind: Int)
 
 ## the size of an entry that is a number.
@@ -568,7 +569,10 @@ pub fn values_of(map: Table, counted: Bool) -> List[Int]:
 
 ## a list of the words of all values, which `words` has. the memory belongs to the list then.
 pub fn list_of_values(map: Table, words: Pointer, counted: Bool) -> List[Int]:
-    return unsafe pith_value_list(words, map.len, if counted: kind_of(map) else: 0)
+    kind := if counted: kind_of(map) else: 0
+    if kind != 0:
+        unsafe pith_retain_values(words, map.len, kind)
+    return unsafe pith_value_list(words, map.len, kind)
 
 # what the cycle collector and the marking of shared values call a kind of value, or 0 if it
 # can't lead to other values

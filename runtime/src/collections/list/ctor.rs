@@ -129,50 +129,35 @@ pub unsafe extern "C" fn pith_list_of(
     list
 }
 
-/// Build a `PithList` directly from a pre-populated `Vec<i64>`,
-/// avoiding per-element handle checks and reallocations (used by map views).
-/// When `retain` is true and `type_tag != Primitive`, retains every element so
-/// the new list owns its own count on each stored heap handle.
+/// A list of the kind `tag` with the words in `words`, which have the counts for it.
+pub(crate) fn list_from_words(words: Vec<i64>, tag: ListTypeTag) -> PithList {
+    let list = new_list(tag);
+    crate::perf_stats!(PERF_LIST_PUSHES += words.len());
+    // SAFETY: `list` was freshly allocated above and is exclusively owned.
+    unsafe { (*(list.ptr as *mut ListImpl)).values = words.into() };
+    list
+}
+
+/// Take a count of each of `words`, for a new list with them. The kind is chosen once for
+/// all of them.
 ///
 /// # Safety
-/// Every word in `words` must match `type_tag`.
-pub(crate) unsafe fn list_from_words(
-    words: Vec<i64>,
-    type_tag: ListTypeTag,
-    retain: bool,
-) -> PithList {
-    let list = new_list(type_tag);
-    crate::perf_stats!(PERF_LIST_PUSHES += words.len());
-    if retain && type_tag != ListTypeTag::Primitive {
-        match type_tag {
-            ListTypeTag::Struct => {
-                let switches = crate::switches::get();
-                for &w in &words {
-                    if w != 0 {
-                        // SAFETY: Caller guarantees every word in `words` is a struct handle.
-                        unsafe { crate::runtime_core::retain_struct_for(w, switches) };
-                    }
-                }
-            }
-            ListTypeTag::String => {
-                for &w in &words {
-                    if w != 0 {
-                        crate::perf_count(&crate::PERF_CSTRING_RETAINS_PUSH, 1);
-                        // SAFETY: Caller guarantees every word in `words` is a cstring handle.
-                        unsafe { crate::pith_cstring_retain(w as *const i8) };
-                    }
-                }
-            }
-            _ => {
-                for &w in &words {
-                    // SAFETY: Caller guarantees every word in `words` matches `type_tag`.
-                    unsafe { super::retain_element(type_tag, w) };
-                }
-            }
+/// Each word must be 0 or a live value of the kind `tag`.
+pub(crate) unsafe fn retain_words(words: &[i64], tag: ListTypeTag) {
+    let values = words.iter().copied().filter(|&word| word != 0);
+    match tag {
+        ListTypeTag::Primitive => {}
+        ListTypeTag::Struct => {
+            let switches = crate::switches::get();
+            // SAFETY: Forwarded from the caller.
+            values.for_each(|word| unsafe { crate::runtime_core::retain_struct_for(word, switches) });
         }
+        ListTypeTag::String => values.for_each(|word| {
+            crate::perf_count(&crate::PERF_CSTRING_RETAINS_PUSH, 1);
+            // SAFETY: Forwarded from the caller.
+            unsafe { crate::pith_cstring_retain(word as *const i8) };
+        }),
+        // SAFETY: Forwarded from the caller.
+        _ => values.for_each(|word| unsafe { super::retain_element(tag, word) }),
     }
-    // SAFETY: `list` was freshly allocated above and is exclusively owned.
-    let impl_ref = unsafe { &mut *(list.ptr as *mut ListImpl) };
-    impl_ref.values = words.into();
-    list
 }

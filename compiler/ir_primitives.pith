@@ -48,6 +48,14 @@ pub fn ir_emit_call3(result_reg: Int, fname: String, ret_type: String, arg0: Int
 pub fn ir_emit_call4(result_reg: Int, fname: String, ret_type: String, arg0: Int, arg1: Int, arg2: Int, arg3: Int):
     ir_emit_call_text(result_reg, fname, ret_type, 4, " {arg0} {arg1} {arg2} {arg3}")
 
+## emit a copy of a list, which has a count of each element. an empty list takes over the kind
+## of the elements that it gets.
+pub fn ir_emit_list_copy(list_r: Int) -> Int:
+    copy_r := ir_reg()
+    ir_emit_call0(copy_r, "pith_list_new_default", "list")
+    ir_emit_call2(ir_reg(), "list_extend", "void", copy_r, list_r)
+    return copy_r
+
 ## emit an explicit closure call (`callc REG CLOSURE_REG RETKIND NARGS ARG...`).
 pub fn ir_emit_callc_text(result_reg: Int, closure_reg: Int, ret_type: String, arg_count: Int, arg_text: String):
     ir_emit_callc_text_raw(result_reg, closure_reg, ir_retkind(ret_type), arg_count, arg_text)
@@ -708,14 +716,6 @@ fn ir_emit_plain_eq(a_r: Int, b_r: Int) -> Int:
 
 fn ir_emit_list_value_eq(elem_tid: Int, a_r: Int, b_r: Int) -> Int:
     elem_kind := if elem_tid >= 0: ir_type_from_tid(elem_tid) else: ""
-    if elem_kind == "string":
-        r := ir_reg()
-        ir_emit_call2(r, "pith_list_eq_string", "bool", a_r, b_r)
-        return r
-    if elem_kind == "int" or elem_kind == "bool":
-        r := ir_reg()
-        ir_emit_call2(r, "pith_list_eq_scalar", "bool", a_r, b_r)
-        return r
     res_slot := ir_new_temp_name("list_eq")
     idx_slot := ir_new_temp_name("list_eq_i")
     zero_r := ir_reg()

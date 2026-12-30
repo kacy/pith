@@ -1,6 +1,6 @@
 //! What `std/runtime/table.pith` and the modules for sets and maps need of the runtime.
 
-use super::list::{element_tag_from_code, list_from_words, release_element, retain_element, ListTypeTag, PithList};
+use super::list::{element_tag_from_code, list_from_words, release_element, retain_element, retain_words, ListTypeTag, PithList};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
@@ -63,37 +63,48 @@ pub extern "C" fn pith_prefetch(address: *const u8) {
 /// A list of the `count` numbers at `words`.
 ///
 /// # Safety
-/// `words` must be initialized memory of `count` words from `malloc`, and `count` more
-/// than 0. The memory belongs to the list then.
+/// `words` must be initialized memory of `count` words from `malloc`, which belongs to the list
+/// then. For no words it can be any address.
 #[no_mangle]
 pub unsafe extern "C" fn pith_number_list(words: *mut i64, count: i64) -> PithList {
-    // SAFETY: forwarded from the caller. Rust's allocator is `malloc`.
-    unsafe { list_of(words, count, ListTypeTag::Primitive, false) }
+    // SAFETY: forwarded from the caller.
+    unsafe { pith_value_list(words, count, ListTypeTag::Primitive as i64) }
 }
 
-/// The same for strings. The counts that they have are for the list.
+/// The same for strings.
 ///
 /// # Safety
-/// As for `pith_number_list`, and each word must be a string.
+/// As for `pith_value_list`.
 #[no_mangle]
 pub unsafe extern "C" fn pith_text_list(words: *mut i64, count: i64) -> PithList {
     // SAFETY: forwarded from the caller.
-    unsafe { list_of(words, count, ListTypeTag::String, false) }
+    unsafe { pith_value_list(words, count, ListTypeTag::String as i64) }
 }
 
-/// The same for values of any kind. The list takes a count of each.
+/// The same for values of any kind. The counts that they have are for the list.
 ///
 /// # Safety
 /// As for `pith_number_list`, and each word must be 0 or a live value of the kind.
 #[no_mangle]
 pub unsafe extern "C" fn pith_value_list(words: *mut i64, count: i64, kind: i64) -> PithList {
-    // SAFETY: forwarded from the caller.
-    unsafe { list_of(words, count, element_tag_from_code(kind as i32), true) }
+    let words = match count {
+        0 => Vec::new(),
+        // SAFETY: forwarded from the caller. Rust's allocator is `malloc`.
+        _ => unsafe { Vec::from_raw_parts(words, count as usize, count as usize) },
+    };
+    list_from_words(words, element_tag_from_code(kind as i32))
 }
 
-unsafe fn list_of(words: *mut i64, count: i64, tag: ListTypeTag, retain: bool) -> PithList {
-    // SAFETY: forwarded from the caller.
-    unsafe { list_from_words(Vec::from_raw_parts(words, count as usize, count as usize), tag, retain) }
+/// Take a count of each of the `count` values at `words`.
+///
+/// # Safety
+/// `words` must have `count` words, each of them 0 or a live value of the kind.
+#[no_mangle]
+pub unsafe extern "C" fn pith_retain_values(words: *const i64, count: i64, kind: i64) {
+    // SAFETY: forwarded from the caller. The memory of an empty list has an address too.
+    unsafe {
+        retain_words(std::slice::from_raw_parts(words, count as usize), element_tag_from_code(kind as i32));
+    }
 }
 
 /// Take a count of a map's value.

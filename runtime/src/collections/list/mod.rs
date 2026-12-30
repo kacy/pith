@@ -58,7 +58,7 @@ pub const LIST_MAGIC: u32 = 0x464F5247;
 /// Type tag for a list's elements, and for the values of a map in
 /// `std/runtime/maps.pith`, which is a struct itself. Each value is its code in
 /// the IR (`element_tag_from_code`).
-#[repr(C)]
+#[repr(i64)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ListTypeTag {
     Primitive, // Int, Float, Bool - stored by value
@@ -75,6 +75,13 @@ pub const LIST_IMPL_VALUES_PTR_OFFSET: i32 = std::mem::offset_of!(ListImpl, valu
 pub const LIST_IMPL_VALUES_LEN_OFFSET: i32 = std::mem::offset_of!(ListImpl, values.len) as i32;
 pub const LIST_IMPL_VALUES_CAP_OFFSET: i32 = std::mem::offset_of!(ListImpl, values.cap) as i32;
 pub const LIST_IMPL_TYPE_TAG_OFFSET: i32 = std::mem::offset_of!(ListImpl, type_tag) as i32;
+// `Values` in std/runtime/lists.pith has these words too, one after another.
+const _: () = assert!(
+    std::mem::offset_of!(ListImpl, type_tag) == 8
+        && LIST_IMPL_VALUES_PTR_OFFSET == 16
+        && LIST_IMPL_VALUES_LEN_OFFSET == 24
+);
+
 /// The Primitive tag's discriminant, for the codegen fast path: primitive
 /// elements carry no counts, so an in-bounds store needs no retain/release.
 pub const LIST_TYPE_TAG_PRIMITIVE: i32 = ListTypeTag::Primitive as i32;

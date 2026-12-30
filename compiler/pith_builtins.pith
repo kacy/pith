@@ -14,6 +14,7 @@ FILES := "std.runtime.files"
 STANDARD := "std.runtime.standard"
 ENVIRONMENT := "std.runtime.environment"
 SYNC := "std.runtime.sync"
+LISTS := "std.runtime.lists"
 ## the one with what a program does with a Set. `names.len()` is a call of its `set_len`.
 pub SETS := "std.runtime.sets"
 ## the same for a Map.
@@ -27,7 +28,7 @@ pub CHANNEL := "std.runtime.channel"
 
 ## the modules whose builtins are also in the library: an object that is made with the compiler,
 ## so that a build links them and doesn't compile them. std.runtime.library is its program.
-pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, FILES, STANDARD, ENVIRONMENT]
+pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, FILES, STANDARD, ENVIRONMENT, LISTS]
 pub LIBRARY := "std.runtime.library"
 # the other modules with functions in the library
 LIBRARY_PARTS := ["std.bytes", "std.c", "std.os.path", "std.runtime.assertions", "std.runtime.fd", "std.runtime.sync", "std.runtime.text"]
@@ -38,7 +39,7 @@ STRING_METHOD := "string_"
 ## the emitter's names of the types that have such methods.
 pub TYPES_WITH_METHODS := {"string": STRING_METHOD, "Semaphore": "semaphore_", "WaitGroup": "waitgroup_"}
 
-BUILTINS_WITHOUT_MAPS := {
+BUILTINS_BY_NAME := {
     "parse_int": "std.runtime.numbers",
     "format_time": "std.runtime.calendar",
     "random_float": "std.runtime.random",
@@ -160,6 +161,15 @@ BUILTINS_WITHOUT_MAPS := {
     "select_end": CHANNEL,
 }
 
+## the methods of a List that are written in Pith, each with its builtins: one for every kind of
+## element that needs its own.
+pub LIST_BUILTINS := {
+    "join": ["list_join", "list_join_int", "list_join_uint"],
+    "slice": ["list_slice_copy"],
+    "copy": ["list_copy"],
+    "sort": ["list_sort_copy", "list_sort_uints_copy", "list_sort_floats_copy", "list_sort_strings_copy"],
+}
+
 # what a program does with a Map. `_ikey` is for a number as the key, and `_bkey` for Bytes.
 MAP_BUILTINS := ["map_find_substring", "map_find_span", "map_find_slice", "map_value_opt", "map_drop", "map_insert_span", "map_new", "map_new_int", "map_len", "map_is_empty", "map_clear", "map_copy", "map_values", "map_values_borrowed"]
 MAP_KEY_BUILTINS := ["map_contains_key", "map_find", "map_get_strict", "map_get_opt", "map_get_default", "map_insert", "map_insert_kind", "map_insert_owned_kind", "map_get_or_insert", "map_get_or_insert_kind", "map_upsert_add", "map_try_upsert_add", "map_add_or_insert", "map_remove", "map_take", "map_pop_opt", "map_keys", "map_entries", "map_entries_borrowed"]
@@ -174,7 +184,7 @@ fn for_key(name: String, key: String) -> String:
     return name + key
 
 fn all_builtins() -> Map[String, String]:
-    mut all := BUILTINS_WITHOUT_MAPS.copy()
+    mut all := BUILTINS_BY_NAME.copy()
     for name in MAP_BUILTINS:
         all[name] = MAPS
     for name in MAP_KEY_BUILTINS:
@@ -183,6 +193,9 @@ fn all_builtins() -> Map[String, String]:
     # these two show a missing key, and one without a sign has another text
     for name in ["map_get_strict", "map_upsert_add"]:
         all[for_key(name, "_ukey")] = MAPS
+    for method, names in LIST_BUILTINS:
+        for name in names:
+            all[name] = LISTS
     return all
 
 PITH_BUILTINS := all_builtins()
@@ -203,8 +216,10 @@ fn modules_by_name() -> Map[String, String]:
     for name, module in PITH_BUILTINS:
         if name.starts_with(STRING_METHOD):
             modules[name.substring(STRING_METHOD.len(), name.len())] = module
-        elif not [SETS, MAPS, TABLE, SYNC, CHANNEL].contains(module):
+        elif not [SETS, MAPS, TABLE, SYNC, CHANNEL, LISTS].contains(module):
             modules[name] = module
+    for method in LIST_BUILTINS.keys():
+        modules[method] = LISTS
     return modules
 
 MODULES_BY_NAME := modules_by_name()

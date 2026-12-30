@@ -881,14 +881,13 @@ A value may cross only when nothing else holds what it holds:
   make_batch().lines`. A task can't return such a part of an argument that the
   scope still has. For a `frozen` field, a `drop` that only reads the part
   doesn't count, unless something else changes the part.
-- A `drop` can give a part away: it sends it, stores it under a lock or puts it
-  into a `frozen` field. The source doesn't show when that happens, so the part is
-  judged where it goes into the value. If the `drop` of `Own` sends `rows`, nothing
-  else may use `rows` after `own := Own(rows, out)`. If the `drop` puts `rows` into
-  a `frozen` field, other names may read `rows` but not change it. Filling `rows`
-  before that line or through `own` is accepted. A part that is taken out, as in
-  `rows := own.rows`, can't be kept in the first case, and can't be changed in the
-  second (E275).
+- A `drop` can't hand over or store a part of its value that can still be changed. It
+  can't send the part, start a task with it, or store it under a lock, in a
+  `threadlocal`, in a `frozen` field or in another part of the value. Other code can
+  have that part too, and the source doesn't show when the `drop` runs. A copy, a new
+  value, a `String` and a part that is already `frozen` can go. So can a part that the
+  `drop` takes out of the value's own guard. [Hand something over in a
+  `drop`](ownership.md#hand-something-over-in-a-drop) has two examples.
 - The name of a `for` loop, or one of several names in a pattern, can be moved
   if the value it comes from can't hold one buffer twice. `twice(job)`, which
   returns `[job, job]`, can, so a loop over it can't send each element. A

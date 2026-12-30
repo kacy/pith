@@ -205,9 +205,8 @@ There are a few rules, and the compiler checks these:
 - Only a struct can have a `Drop`, declared in the same module (E268).
 - The method is exactly `fn drop()`, with no parameters and no result (E268).
 - A part that the `drop` uses can't go to another task without the value (E248).
-- If the `drop` gives a part to another task, nothing else may use that part once
-  the value has it. If it puts the part into a `frozen` field, nothing else may
-  change it (E248, E275).
+- The `drop` can't hand over or store a part of its value that can still be changed
+  (E248). The next section shows what to do instead.
 - You can't call it yourself (E320). To release something early, give the type a
   `close` method, as `Lease` does.
 - `self` can't outlive the call. Don't store it, return it or send it anywhere
@@ -215,6 +214,85 @@ There are a few rules, and the compiler checks these:
 
 One rule is up to you: make `close` safe to run twice. In a real type, `drop` runs
 after somebody has already called it.
+
+### Hand something over in a `drop`
+
+A `drop` may use the parts of its value, but it may not hand over or store a part that
+can still be changed. Other code can have that part too, and the source doesn't show
+when the `drop` runs. Send a copy, or keep the part under the value's own guard and
+take it out.
+
+This batcher sends a copy of the rows that are left:
+
+```pith
+struct Batcher:
+    mut rows: List[String]
+    out: Channel[List[String]]
+
+impl Batcher:
+    fn flush():
+        if not self.rows.is_empty():
+            self.out.send(self.rows.copy())
+            self.rows.clear()
+
+impl Drop for Batcher:
+    fn drop():
+        self.flush()
+
+fn main():
+    out := Channel[List[String]](1)
+    if true:
+        batcher := Batcher([], out)
+        batcher.rows.push("last row")
+    print("{out.recv().unwrap_or([])}")
+```
+
+```
+[last row]
+```
+
+A connection has to go back to its pool, so a copy doesn't help. The lease keeps it
+under a guard. The `drop` takes it out and leaves `none` there, and then only the
+`drop` has it:
+
+```pith
+struct Conn:
+    mut log: List[String]
+
+struct Pool:
+    guard mu:
+        mut idle: List[Conn]
+
+impl Pool:
+    fn put(conn: Conn):
+        locked self.mu:
+            self.idle.push(conn)
+
+struct Lease:
+    pool: Pool
+    guard mu:
+        mut conn: Conn?
+
+impl Drop for Lease:
+    fn drop():
+        mut conn: Conn? := none
+        locked self.mu:
+            conn = self.conn
+            self.conn = none
+        if let back = conn:
+            self.pool.put(back)
+
+fn main():
+    pool := Pool([])
+    if true:
+        lease := Lease(pool, Conn([]))
+    locked pool.mu:
+        print("{pool.idle.len()} idle")
+```
+
+```
+1 idle
+```
 
 ### What the standard library closes for you
 

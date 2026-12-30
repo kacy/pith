@@ -10,6 +10,9 @@ from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORIN
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
+# how often a summary can change before it keeps every fact that it had
+MAX_SUMMARY_CHANGES := 12
+
 # comes before a parameter in a source, for the closures that are in it. a closure that is read out
 # of a guard has nothing that the lock guards: that is judged where the closure is stored.
 CLOSURES_OF := "c"
@@ -310,14 +313,19 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     note_aliasing_guards(af)
     # the summaries, to a fixed point: a changed summary queues the bodies that used it. each
     # starts as one that does nothing, so the result doesn't depend on the order of the bodies.
+    # one fact can take another away, as when a refused handoff isn't one for the callers. so a
+    # summary that has changed many times keeps what it had. from then on it only grows, and it
+    # can only say a limited number of things, so this ends.
     for body, i in af.bodies:
         af.body_at.insert(body.decl, i)
         af.summaries.insert(body.decl, af.nothing)
     mut queue: List[Int] := []
     mut queued: Map[Int, Bool] := {}
+    mut changes: Map[Int, Int] := {}
     for b, i in af.bodies:
         queue.push(i)
         queued.insert(i, true)
+        changes.insert(i, 0)
     mut at := 0
     while at < queue.len():
         bi := queue[at]
@@ -333,8 +341,11 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
                 if not queued[b_idx]:
                     queued.insert(b_idx, true)
                     queue.push(b_idx)
+        if changes[bi] >= MAX_SUMMARY_CHANGES:
+            keep_facts(summary, af.summaries[body.decl])
         if af.summaries[body.decl].sig == summary.sig:
             continue
+        changes[bi] += 1
         af.summaries.insert(body.decl, summary)
         if let readers = af.readers.pop(body.decl):
             for reader in readers:
@@ -1797,8 +1808,12 @@ fn summary_of(af: AliasFlow, decl: Int) -> AliasSummary?:
 
 # whether a `drop()` changes something that its value holds, or hands it to code that can.
 fn drop_changes_parts(af: AliasFlow, method: Int) -> Bool:
+    return drop_writes_parts(af, method) or summary_of(af, method).unwrap_or(af.nothing).consumed.contains_key("s")
+
+# the same without a part that the `drop()` puts into a frozen field, where it is only read
+fn drop_writes_parts(af: AliasFlow, method: Int) -> Bool:
     s := summary_of(af, method).unwrap_or(af.nothing)
-    return s.deep.contains("s") or s.escaped.contains("s") or s.consumed.contains_key("s")
+    return s.deep.contains("s") or s.escaped.contains("s") or s.consumed.get_default("s", "E248f") != "E248f"
 
 # a local that holds a value with a destructor holds it to the end, when no parameter and no
 # global has it as well: what has been stored into it by then can change.
@@ -2537,6 +2552,35 @@ fn empty_summary() -> AliasSummary:
     s.sig = summary_sig(s)
     return s
 
+# add the facts of an earlier summary of the same function. each fact can only refuse more.
+fn keep_facts(s: AliasSummary, earlier: AliasSummary):
+    add_sources(s.direct, earlier.direct)
+    add_sources(s.content, earlier.content)
+    add_sources(s.mutated, earlier.mutated)
+    add_sources(s.deep, earlier.deep)
+    add_sources(s.escaped, earlier.escaped)
+    add_sources(s.multi_stores, earlier.multi_stores)
+    add_sources(s.kept, earlier.kept)
+    add_sources_by_key(s.stores, earlier.stores)
+    add_sources_by_key(s.param_calls, earlier.param_calls)
+    add_sources_by_key(s.puts, earlier.puts)
+    add_sources_by_key(s.cuts, earlier.cuts)
+    add_sources_by_key(s.made, earlier.made)
+    # E248f, for a frozen field, is the only code that another one can take the place of
+    for key, code in earlier.consumed:
+        if code != "E248f" or not s.consumed.contains_key(key):
+            s.consumed.insert(key, code)
+    s.returns_aliased = s.returns_aliased or earlier.returns_aliased
+    s.sig = summary_sig(s)
+
+fn add_sources(into: List[String], sources: List[String]):
+    for src in sources:
+        push_source(into, src)
+
+fn add_sources_by_key[K](into: Map[K, List[String]], sources: Map[K, List[String]]):
+    for key, found in sources:
+        add_sources(into.get_or_insert(key, []), found)
+
 # a text that is the same for two summaries that say the same.
 fn summary_sig(s: AliasSummary) -> String:
     mut keys: List[String] := []
@@ -2791,17 +2835,18 @@ fn is_changed(af: AliasFlow, st: AliasSolve, g: AliasGroups, value: Int) -> Bool
             return true
     for tid in node_typings(value):
         for method in drops_within(af, tid):
-            if drop_changes_parts(af, method):
+            if drop_writes_parts(af, method):
                 return true
     return false
 
 fn describe_cuts(af: AliasFlow, body: AliasBody, cuts: List[Cut], only_reads: Bool) -> String:
     for cut in cuts:
-        if only_reads and not drop_changes_parts(af, drop_method(cut.tid)):
+        if only_reads and not drop_writes_parts(af, drop_method(cut.tid)):
             continue
         how := if only_reads: ", whose `drop` changes it" else: ", whose `drop` uses it"
         for l in cut.locals:
-            if can_have_type(af, body, l, cut.tid):
+            # a `drop()` doesn't run again for its own `self`
+            if can_have_type(af, body, l, cut.tid) and not (l == body.decl and drop_method(cut.tid) == l):
                 return "'{local_name(l)}'{how}"
         for src in cut.sources:
             return (if src == "x": "a `{get_type_name(cut.tid)}`" else: describe_source(af, src)) + how

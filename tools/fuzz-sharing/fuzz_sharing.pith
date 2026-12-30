@@ -36,6 +36,9 @@ SANITIZED := ["PITH_STRUCT_FREELIST=0", "TSAN_OPTIONS={TSAN_OPTIONS}"]
 ## a program that is allowed to race, on a number. the sanitizer has to see it.
 CONTROL := "tests/cases/test_scalar_field_race.pith"
 
+## how many seconds the compiler has to check one program. it needs far less.
+CHECK_SECONDS := 10
+
 ## the errors of the sharing rules.
 SHARING_CODES := {"E248", "E271", "E275", "E276", "E309"}
 
@@ -55,7 +58,8 @@ struct Outcome:
     verdict: String
     problem: String
 
-## how the compiler answered: "accepted", "refused" or "invalid", and its output.
+## how the compiler answered: "accepted", "refused", "invalid" or "endless", and
+## its output.
 struct Answer:
     verdict: String
     output: String
@@ -64,6 +68,8 @@ fn answer_of(ran: process.Output) -> Answer:
     text := ran.stdout + ran.stderr
     if ran.status == 0:
         return Answer("accepted", text)
+    if ran.status == 124:
+        return Answer("endless", text)
     codes := text.split("error[").slice(1, text.split("error[").len()).map(fn(part: String) => part.substring(0, 4))
     known := codes.len() > 0 and codes.filter(fn(code: String) => not SHARING_CODES.contains(code)).is_empty()
     return Answer(if known: "refused" else: "invalid", text)
@@ -76,7 +82,7 @@ fn output_of(settings: List[String], seconds: Int, words: List[String]) -> proce
     return process.command("env").args(all).output()!
 
 fn check(path: String) -> Answer!:
-    return answer_of(output_of([], 60, [PITH, "check", path])!)
+    return answer_of(output_of([], CHECK_SECONDS, [PITH, "check", path])!)
 
 ## build a program with the thread sanitizer.
 fn build(path: String, binary: String) -> process.Output!:
@@ -129,6 +135,8 @@ fn judge(program: Program, work: String) -> Outcome!:
     answer := check(path)!
     if answer.verdict == "invalid":
         return Outcome(program.seed, "finding", "it is not a valid program, so shapes.txt has a mistake\n{answer.output}")
+    if answer.verdict == "endless":
+        return Outcome(program.seed, "finding", "the compiler checks it for more than {CHECK_SECONDS} seconds")
     for name, source in program.others:
         other_path := "{work}/seed_{program.seed}_{name}.pith"
         fs.write(other_path, source)!

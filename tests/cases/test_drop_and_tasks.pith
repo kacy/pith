@@ -31,6 +31,15 @@ impl Drop for Report:
 struct Shown:
     frozen names: List[Int]
 
+# the `drop` puts its own list into a frozen field
+struct Tally:
+    mut names: List[Int]
+
+impl Drop for Tally:
+    fn drop():
+        shown := Shown(self.names)
+        print("dropped with {show(shown)} and {show(shown_of(self.names))}")
+
 struct Page:
     frozen batch: Batch
 
@@ -54,6 +63,9 @@ fn serve(connection: Connection) -> Int:
 
 fn show(shown: Shown) -> Int:
     return total(shown.names)
+
+fn shown_of(names: List[Int]) -> Shown:
+    return Shown(names)
 
 fn read_page(page: Page) -> Int:
     return total(page.batch.names)
@@ -118,6 +130,9 @@ fn frozen_page() -> List[Task[Int]]:
     page := Page(Batch([1, 2, 3], []))
     return [spawn read_page(page), spawn read_page(page)]
 
+fn dropped_by_a_task(tally: Tally) -> Int:
+    return total(tally.names)
+
 fn sent() -> Int:
     batches := Channel[Batch](4)
     task := spawn received(batches)
@@ -138,6 +153,7 @@ fn main():
     print("read by all {await read_by_all()}")
     for task in frozen_page():
         print("frozen page {await task}")
+    print("dropped by a task {await spawn dropped_by_a_task(Tally([1, 2]))}")
     print("sent {sent()}")
     list := await spawn make_list()
     print("made by a task {list.len()}")

@@ -8,38 +8,38 @@ from generator import Generator, indented
 from rng import names_from, new_rng
 from values import Env, Value
 
-## makes the choices for these functions differ from those for the rest of the program.
+# makes the choices for these functions differ from those for the rest of the program.
 SEED_CHANGE := 0x6272616e63686573
 
-## a local that a function sets before its last expression.
+# a local that a function sets before its last expression.
 struct Step:
     name: String
     value: fn(Env) -> Value
 
-## a function while it is written.
+# a function while it is written.
 struct Body:
     lines: List[String] = []
     steps: List[Step] = []
     reach: Reach
 
 impl Body:
-    ## add an expression, after the `start` of its line.
+    # add an expression, after the `start` of its line.
     fn add(start: String, form: Form):
         self.lines.extend(form.before)
         self.lines.push(start + form.head)
         self.lines.extend(form.arms)
 
-    ## let the lines after this use a local.
+    # let the lines after this use a local.
     fn know(name: String, result: Result, value: fn(Env) -> Value):
         self.steps.push(Step(name, value))
         self.reach = self.reach.with(name, result)
 
-    ## add a local with a new pack.
+    # add a local with a new pack.
     fn add_pack(name: String, tag: String):
         self.lines.push("mut {name} := bmake(\"{tag}\", n)")
         self.know(name, Result.Pack, fn(env: Env) => pack(tag, env["n"].number()))
 
-    ## what the function returns, when `last` is the value of its last expression.
+    # what the function returns, when `last` is the value of its last expression.
     fn run(given: Env, last: fn(Env) -> Value) -> Value:
         env := given.copy()
         for step in self.steps:
@@ -47,7 +47,7 @@ impl Body:
         return last(env)
 
 impl Branches:
-    ## write the body of a function, and get the value of its last expression.
+    # write the body of a function, and get the value of its last expression.
     fn write_body(body: Body, result: Result) -> fn(Env) -> Value:
         name := result.name()
         roll := self.rng.below(8)
@@ -98,7 +98,7 @@ impl Branches:
                 body.lines.extend(["{owner} = bmake(\"next\", n)", "bjunk()", "return {value_name}"])
                 return value
 
-    ## a loop that keeps the value of its last turn.
+    # a loop that keeps the value of its last turn.
     fn write_loop(body: Body, result: Result) -> fn(Env) -> Value:
         last := self.name("last")
         turn := self.name("turn")
@@ -111,7 +111,7 @@ impl Branches:
         body.lines.extend(["    bjunk()", "    {last} = {value_name}", "return {last}"])
         return fn(env: Env) => value(with_value(env, turn, Value.Number(env["n"].number() + 2)))
 
-    ## add a local with a random value.
+    # add a local with a random value.
     fn bind(body: Body, name: String, result: Result) -> fn(Env) -> Value:
         form := self.form(result, body.reach)
         is_typed := form.says != Says.All or self.rng.chance(50)
@@ -120,8 +120,8 @@ impl Branches:
         return form.value
 
 impl Generator:
-    ## some branch functions, with the calls in main. they don't depend on the rest of
-    ## the program, and have names of their own.
+    # some branch functions, with the calls in main. they don't depend on the rest of
+    # the program, and have names of their own.
     pub fn use_branches(seed: Int):
         branches := Branches(new_rng(bits.xor(seed, SEED_CHANGE)), names_from(1))
         kept := pack("keep", 9)
@@ -143,7 +143,7 @@ impl Generator:
         self.expect("branch kept: {Result.Pack.shown(kept)} name-keep-9-on-the-heap")
         self.declare(0, [""])
 
-    ## call a branch function, and show what it returns once or twice.
+    # call a branch function, and show what it returns once or twice.
     fn print_branch(branches: Branches, index: Int, result: Result, n: Int, shown: String):
         call := "bvalue{index}(bkeep, {n})"
         show := "bshow_{result.letter()}"

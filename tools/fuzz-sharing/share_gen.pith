@@ -11,10 +11,10 @@ import std.rand as rand
 
 INDENT := "    "
 
-## how often a side repeats its change, so that both sides are at it at once.
+# how often a side repeats its change, so that both sides are at it at once.
 ROUNDS := 300
 
-## one entry of shapes.txt, which says what the parts are.
+# one entry of shapes.txt, which says what the parts are.
 pub struct Shape:
     pub kind: String
     pub name: String
@@ -30,33 +30,33 @@ impl Shape:
     fn text(key: String, otherwise: String) -> String:
         return self.texts.get(key).unwrap_or(otherwise)
 
-## what a program may be made of, and how it is written.
+# what a program may be made of, and how it is written.
 pub struct Options:
-    ## whether to use the shapes that the checker is known to be wrong about.
+    # whether to use the shapes that the checker is known to be wrong about.
     pub open: Bool
-    ## the declarations in another order.
+    # the declarations in another order.
     pub reordered: Bool = false
-    ## a change that isn't in a function of its own gets one.
+    # a change that isn't in a function of its own gets one.
     pub helpers: Bool = false
 
-## a wrapper as one program declares it.
+# a wrapper as one program declares it.
 struct Layer:
     shape: Shape
     number: String
     inner: String
     outer: String
 
-## an expression, and the wrappers around what it holds, the outer one last.
+# an expression, and the wrappers around what it holds, the outer one last.
 struct Value:
     text: String
     layers: List[Layer]
 
-## a function that is being written.
+# a function that is being written.
 struct Body:
     pub mut lines: List[String] = []
     pub mut depth: Int = 1
-    ## whether it has a lock that it keeps to its end. the function that waits
-    ## for the task may only take one after the task has started.
+    # whether it has a lock that it keeps to its end. the function that waits
+    # for the task may only take one after the task has started.
     pub mut holds: Bool = false
     pub mut may_hold: Bool = true
 
@@ -67,7 +67,7 @@ struct Writer:
     pub mut declarations: List[String] = []
     pub mut numbers: Int = 0
 
-## read the shapes from the text of shapes.txt.
+# read the shapes from the text of shapes.txt.
 pub fn read_shapes(text: String) -> List[Shape]!:
     mut shapes: List[Shape] := []
     mut block := ""
@@ -105,8 +105,8 @@ impl Writer:
         self.numbers += 1
         return self.numbers.to_string()
 
-    ## whether a program may use a shape next to those that it has. without
-    ## `open` it doesn't get what the checker is known to be wrong about.
+    # whether a program may use a shape next to those that it has. without
+    # `open` it doesn't get what the checker is known to be wrong about.
     fn allows(shape: Shape, body: Body) -> Bool:
         if shape.kind == "open" and shape.has("holds") and (body.holds or not body.may_hold):
             return false
@@ -119,14 +119,14 @@ impl Writer:
     fn type_of(layers: List[Layer]) -> String:
         return if layers.is_empty(): self.cell.text("type", "") else: layers[layers.len() - 1].outer
 
-    ## a new value of the type that the layers make.
+    # a new value of the type that the layers make.
     fn fresh(layers: List[Layer]) -> String:
         mut text := self.cell.text("new", "")
         for layer in layers:
             text = layer.shape.text("gives", "").replace("$e", text).replace("$N", layer.number)
         return text
 
-    ## the lines that change or read the value that `place` names.
+    # the lines that change or read the value that `place` names.
     fn change(place: String, changes: Bool) -> List[String]:
         number := self.number()
         filled := fn(line: String) => line.replace("$x", place).replace("$N", number)
@@ -137,8 +137,8 @@ impl Writer:
         read := filled(self.cell.text("gives", ""))
         return ["mut n{number} := 0", "for i{number} in 0..{ROUNDS}:", "{INDENT}n{number} += {read}"]
 
-    ## the lines of a shape with everything filled in. a line that asks for the
-    ## change gets the lines that make it.
+    # the lines of a shape with everything filled in. a line that asks for the
+    # change gets the lines that make it.
     fn fill(lines: List[String], names: Map[String, String], changes: Bool) -> List[String]:
         mut out: List[String] := []
         for line in lines:
@@ -153,8 +153,8 @@ impl Writer:
             out.extend(indented(self.change(place, changes), before / INDENT.len()))
         return out
 
-    ## add declarations, each by itself so that they can change places. an
-    ## `impl` stays with the line above it.
+    # add declarations, each by itself so that they can change places. an
+    # `impl` stays with the line above it.
     fn declare(lines: List[String]):
         for line in lines:
             if line.starts_with(" ") or line.starts_with("impl "):
@@ -163,7 +163,7 @@ impl Writer:
             else:
                 self.declarations.push(line)
 
-    ## put a shape into a function, and return what it gives.
+    # put a shape into a function, and return what it gives.
     fn put(body: Body, shape: Shape, value: Value, names: Map[String, String], changes: Bool) -> String:
         mut all := names.copy()
         if not all.contains_key("$N"):
@@ -184,7 +184,7 @@ impl Writer:
             body.holds = true
         return self.fill([shape.text("gives", "")], all, changes)[0]
 
-    ## give a value a name of its own.
+    # give a value a name of its own.
     fn name(body: Body, value: Value) -> Value:
         name := "v{self.number()}"
         body.lines.push(INDENT.repeat(body.depth) + "{name}: {self.type_of(value.layers)} := {value.text}")
@@ -208,7 +208,7 @@ impl Writer:
         shape := self.pick("open", layer.shape.name, body)
         return Value(self.put(body, shape, value, {"$M": layer.number, "$T": layer.inner, "$f": self.fresh(rest)}, false), rest)
 
-    ## one step: into a wrapper, out of one, or on to the same value.
+    # one step: into a wrapper, out of one, or on to the same value.
     fn step(body: Body, value: Value) -> Value:
         form := rand.int(0, 99)
         mut next := value
@@ -227,7 +227,7 @@ impl Writer:
             at = self.step(body, at)
         return at
 
-    ## take the value out of all its wrappers, and change it or read it.
+    # take the value out of all its wrappers, and change it or read it.
     fn act(body: Body, value: Value, changes: Bool):
         mut at := value
         while at.layers.len() > 0:
@@ -238,20 +238,20 @@ impl Writer:
             shape = self.shapes.filter(fn(other: Shape) => other.kind == "act" and other.name == helper)[0]
         self.put(body, shape, at, {}, changes)
 
-    ## write a function around a body, and return its name.
+    # write a function around a body, and return its name.
     fn function(parameters: String, body: Body) -> String:
         name := "task{self.number()}"
         self.declarations.push("fn {name}({parameters}) -> Int:\n{body.lines.join("\n")}\n{INDENT}return 1")
         return name
 
-## the value that both sides start from.
+# the value that both sides start from.
 struct Start:
     value: Value
-    ## whether a task can reach it without being given it.
+    # whether a task can reach it without being given it.
     is_global: Bool
-    ## whether it is only used with the lock `base_mu`.
+    # whether it is only used with the lock `base_mu`.
     is_guarded: Bool = false
-    ## the parameter that it is, for a function that `main` calls.
+    # the parameter that it is, for a function that `main` calls.
     parameter: String = ""
 
 fn gen_start(writer: Writer, body: Body) -> Start:
@@ -278,8 +278,8 @@ fn gen_start(writer: Writer, body: Body) -> Start:
         return Start(value: Value("base", made.layers), is_global: false, parameter: "base: {type_name}")
     return Start(value: writer.name(body, made), is_global: false)
 
-## write the function of a side that takes the global by itself, and return its
-## name.
+# write the function of a side that takes the global by itself, and return its
+# name.
 fn gen_side(writer: Writer, start: Start, steps: Int, changes: Bool) -> String:
     body := Body()
     mut value := start.value
@@ -292,15 +292,15 @@ fn gen_side(writer: Writer, start: Start, steps: Int, changes: Bool) -> String:
     writer.act(body, writer.walk(body, value, steps), changes)
     return writer.function("", body)
 
-## write the function of a side that gets the value as its parameter, and return
-## its name.
+# write the function of a side that gets the value as its parameter, and return
+# its name.
 fn gen_user(writer: Writer, layers: List[Layer], steps: Int, changes: Bool) -> String:
     body := Body()
     writer.act(body, writer.walk(body, Value("p", layers), steps), changes)
     return writer.function("p: {writer.type_of(layers)}", body)
 
-## start the task of the second side in `body`, and return the expression that
-## waits for it and what the first side goes on with.
+# start the task of the second side in `body`, and return the expression that
+# waits for it and what the first side goes on with.
 fn gen_task(writer: Writer, body: Body, start: Start, changes: Bool) -> (String, Value):
     if start.is_guarded or (start.is_global and rand.chance(55)):
         side := gen_side(writer, start, rand.int(0, 3), changes)
@@ -315,8 +315,8 @@ fn gen_task(writer: Writer, body: Body, start: Start, changes: Bool) -> (String,
     other := shape.text("other", "")
     return (wait, if other == "": start.value else: Value(other.replace("$N", number), sent.layers))
 
-## write a program in which only a `drop` uses the value beside the task. a
-## function starts the task and returns, so its locals go while the task runs.
+# write a program in which only a `drop` uses the value beside the task. a
+# function starts the task and returns, so its locals go while the task runs.
 fn gen_left_alone(writer: Writer, body: Body, options: Options) -> String:
     made := Value(writer.cell.text("new", ""), [])
     base := writer.name(body, if rand.chance(50): writer.wrap(body, made, writer.pick("wrap", "", body)) else: made)
@@ -333,8 +333,8 @@ fn gen_left_alone(writer: Writer, body: Body, options: Options) -> String:
     writer.declarations.push("fn begin() -> List[Task[Int]]:\n{body.lines.join("\n")}\n{INDENT}return tasks")
     return "{ordered(writer.declarations, options.reordered)}\n\nfn main():\n{INDENT}for task in begin():\n{INDENT.repeat(2)}print(\"done {{await task}}\")\n"
 
-## the source of one program. it takes its choices from std.rand, so the seed
-## says which one. another way to write it (`options`) takes the same choices.
+# the source of one program. it takes its choices from std.rand, so the seed
+# says which one. another way to write it (`options`) takes the same choices.
 pub fn gen_program(shapes: List[Shape], options: Options) -> String:
     cells := shapes.filter(fn(shape: Shape) => shape.kind == "cell")
     writer := Writer(shapes, options, cells[rand.int(0, cells.len() - 1)])
@@ -370,8 +370,8 @@ pub fn gen_program(shapes: List[Shape], options: Options) -> String:
         lines = [INDENT + "body({writer.fresh(start.value.layers)})"]
     return "{ordered(writer.declarations, options.reordered)}\n\nfn main():\n{lines.join("\n")}\n"
 
-## the declarations as one text. an interface and a global have to be ahead of
-## what names them, so only the functions and the other types can change places.
+# the declarations as one text. an interface and a global have to be ahead of
+# what names them, so only the functions and the other types can change places.
 fn ordered(declarations: List[String], reordered: Bool) -> String:
     can_move := fn(part: String) => part.starts_with("fn ") or part.starts_with("struct ") or part.starts_with("enum ")
     moved := declarations.filter(can_move)

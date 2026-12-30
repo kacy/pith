@@ -11,8 +11,8 @@ from lowering import Lowering, MOSTLY, return_type, signed, words_text
 from program import APPENDS, IrFunction
 from runtime_info import KEEPS_LISTS, LIST, RuntimeFunction, element_kind, is_list_store, read_kind
 
-## how many fields of an object the lines from `start` on store, from the first one
-## on and with nothing between them.
+# how many fields of an object the lines from `start` on store, from the first one
+# on and with nothing between them.
 fn fields_stored(code: List[Instruction], start: Int, object: String) -> Int:
     mut count := 0
     while let Instruction.StoreField(base, field, _) = code.get(start + count):
@@ -22,8 +22,8 @@ fn fields_stored(code: List[Instruction], start: Int, object: String) -> Int:
     return count
 
 impl Lowering:
-    ## a call of a function by its name: one of the program's own, one of a C library, or
-    ## one of the runtime.
+    # a call of a function by its name: one of the program's own, one of a C library, or
+    # one of the runtime.
     pub fn call(call: Call):
         name := call.callee
         if let function = self.program.functions.get(name):
@@ -73,13 +73,13 @@ impl Lowering:
             "float" => self.set_double(result, self.instruction("fpext float {self.instruction(text)} to double"))
             _ => self.set(result, self.to_word(returns, self.instruction(text)))
 
-    ## a call of the function that a register points at.
+    # a call of the function that a register points at.
     pub fn call_pointer(call: Call):
         values := self.values(call.arguments)
         callee := self.instruction("inttoptr i64 {self.value(call.callee)} to ptr")
         self.set(call.result, self.instruction("call i64 {callee}({words_text(values)})"))
 
-    ## a call of a closure, which is its function's first argument.
+    # a call of a closure, which is its function's first argument.
     pub fn call_closure(result: String, closure: String, values: List[String]):
         mut callee := ""
         if self.runtime.is_on("quarantine"):
@@ -91,7 +91,7 @@ impl Lowering:
         all.extend(values)
         self.set(result, self.instruction("call i64 {callee}({words_text(all)})"))
 
-    ## a call whose result is a flag and a value.
+    # a call whose result is a flag and a value.
     pub fn call_for_pair(flag: String, call: Call):
         name := call.callee
         if let function = self.program.functions.get(name):
@@ -108,7 +108,7 @@ impl Lowering:
         returns := "\{i64, i64}"
         self.set_pair(flag, call.result, returns, self.instruction("call {returns} {self.pair_callee(name, values)}"))
 
-    ## set two registers to the parts of a pair.
+    # set two registers to the parts of a pair.
     fn set_pair(flag: String, result: String, returns: String, pair: String):
         self.set(flag, self.instruction("extractvalue {returns} {pair}, 0"))
         value := self.instruction("extractvalue {returns} {pair}, 1")
@@ -117,7 +117,7 @@ impl Lowering:
         else:
             self.set(result, value)
 
-    ## the runtime function that a call for a pair reaches, with its arguments.
+    # the runtime function that a call for a pair reaches, with its arguments.
     fn pair_callee(name: String, values: List[String]) -> String:
         if values.len() == 2 and not self.runtime.is_on("quarantine"):
             if name == "pith_list_get_opt_pair":
@@ -127,7 +127,7 @@ impl Lowering:
         self.fail_with("rcall to unknown function {name}")
         return ""
 
-    ## a runtime function with its arguments, each as the type it takes.
+    # a runtime function with its arguments, each as the type it takes.
     fn runtime_callee(name: String, function: RuntimeFunction, values: List[String]) -> String:
         if function.params.len() != values.len():
             self.fail_with("{function.symbol} takes {function.params.len()} arguments, not {values.len()}")
@@ -157,8 +157,8 @@ impl Lowering:
         else:
             self.fail_with("call to unknown function {call.callee} in {self.function.name}")
 
-    ## the result of a runtime call written as a few instructions, or none when this
-    ## one has no such form.
+    # the result of a runtime call written as a few instructions, or none when this
+    # one has no such form.
     fn inline_call(call: Call, values: List[String]) -> String?:
         name := call.callee
         if let elements = self.covered_elements():
@@ -189,14 +189,14 @@ impl Lowering:
             return "0"
         return self.instruction(text)
 
-    ## the address of the elements that the call on this line reads or stores one
-    ## of, when a batch's test covers it.
+    # the address of the elements that the call on this line reads or stores one
+    # of, when a batch's test covers it.
     fn covered_elements() -> String?:
         if let copy = self.loop_copy:
             return copy.inside.get(self.line)
         return none
 
-    ## read or store an element that a batch's test covers.
+    # read or store an element that a batch's test covers.
     fn covered_access(elements: String, call: Call, values: List[String]) -> String:
         if element_kind(call.callee) != LIST:
             element := self.instruction("getelementptr inbounds i8, ptr {elements}, i64 {values[1]}")
@@ -210,7 +210,7 @@ impl Lowering:
             return self.as_word(self.instruction("load double, ptr {element}, align 8, !tbaa !2"))
         return self.instruction("load i64, ptr {element}, align 8, !tbaa !2")
 
-    ## read the length, the address or some of the bytes that a view gives.
+    # read the length, the address or some of the bytes that a view gives.
     fn read_view(view: String, name: String, values: List[String]) -> String?:
         match name:
             "bytes_len" | "pith_cstring_len" => return self.count_of(view)
@@ -220,7 +220,7 @@ impl Lowering:
                     return self.instruction("call i64 @{form.callee}(\{ptr, i64} {view}, {words_text(values)}{form.extra})")
                 return none
 
-    ## a retain, a release or an allocation that is simpler than the call.
+    # a retain, a release or an allocation that is simpler than the call.
     fn inline_release(call: Call, value: String) -> String?:
         match call.callee:
             "pith_cstring_retain" | "pith_cstring_release" =>
@@ -244,8 +244,8 @@ impl Lowering:
                 return if fields > 0 and value == "{fields}": self.new_struct(fields) else: none
             _ => return none
 
-    ## compare a string with a literal, whose first two bytes are known here. none
-    ## when neither is one.
+    # compare a string with a literal, whose first two bytes are known here. none
+    # when neither is one.
     fn compare_literal(call: Call, values: List[String]) -> String?:
         for literal in [1, 0]:
             if let prefix = self.literal_prefix(call.arguments[literal]):
@@ -253,7 +253,7 @@ impl Lowering:
                 return self.instruction("call i64 @pith.str_eq_lit(i64 {values[1 - literal]}, i64 {values[literal]}, {bytes})")
         return none
 
-    ## a conversion between number types.
+    # a conversion between number types.
     fn convert(name: String, value: String) -> String?:
         if let limits = conversion_limits(name):
             return self.instruction("call i64 @pith.fit(i64 {value}, {limits})")
@@ -281,7 +281,7 @@ impl Lowering:
         low := self.instruction("trunc i64 {value} to i{bits}")
         return self.instruction("{extend} i{bits} {low} to i64")
 
-    ## a load or store of raw memory.
+    # a load or store of raw memory.
     fn raw_access(name: String, values: List[String]) -> String?:
         if values.len() == 2 and name.starts_with("pith_load_u"):
             bits := name.substring(11, name.len())
@@ -305,8 +305,8 @@ impl Lowering:
         at := self.instruction("add i64 {values[0]}, {values[1]}")
         return self.instruction("inttoptr i64 {at} to ptr")
 
-    ## store a list element, in the runtime when the list holds handles or the
-    ## index is out of range.
+    # store a list element, in the runtime when the list holds handles or the
+    # index is out of range.
     fn store_element(name: String, values: List[String]) -> String:
         n := self.new_number()
         base := self.instruction("call ptr @pith.list_base(i64 {values[0]})")
@@ -325,13 +325,13 @@ impl Lowering:
         self.out.write_string_utf8(next)
         return "0"
 
-    ## the bits of a count that say which parts are integers. a join split in groups
-    ## has none: its parts no longer line up with the bits.
+    # the bits of a count that say which parts are integers. a join split in groups
+    # has none: its parts no longer line up with the bits.
     fn integer_bits(count: Int, parts: Int, most: Int) -> Int:
         shift := self.runtime.number("JOIN_INT_SHIFT")
         return if parts > most: 0 else: bit_shl(bit_shr(count, shift), shift)
 
-    ## call a runtime join, with its arguments padded to the number it takes.
+    # call a runtime join, with its arguments padded to the number it takes.
     fn call_join(name: String, first: List[String], parts: List[String], count: Int) -> String:
         mut values := first
         values.extend(parts)
@@ -339,7 +339,7 @@ impl Lowering:
             values.push("0")
         return self.instruction("call i64 @{name}({words_text(values)}){KEEPS_LISTS}")
 
-    ## join some parts to a new string.
+    # join some parts to a new string.
     pub fn concat(result: String, count: Int, registers: List[String]):
         mut parts := self.values(registers)
         most := self.runtime.number("CONCAT_MANY_MAX")
@@ -358,7 +358,7 @@ impl Lowering:
             parts = parts.slice(taken, parts.len())
         self.set(result, joined.first().unwrap_or("0"))
 
-    ## add some parts to a string, the first of them.
+    # add some parts to a string, the first of them.
     pub fn append(result: String, count: Int, registers: List[String]):
         values := self.values(registers)
         mut joined := values[0]

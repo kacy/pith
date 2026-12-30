@@ -6,25 +6,25 @@
 import std.fs as fs
 from text import lines_of
 
-## the marks for a call that can't change a list, bytes or string header, and
-## for one that can change a string's header, by freeing it, but no other.
+# the marks for a call that can't change a list, bytes or string header, and
+# for one that can change a string's header, by freeing it, but no other.
 pub KEEPS_HEADERS := ", !tbaa !21"
 pub KEEPS_LISTS := ", !tbaa !27"
 
-## what a runtime call reads or stores one element of, in the order the lowering
-## visits them.
+# what a runtime call reads or stores one element of, in the order the lowering
+# visits them.
 pub LIST := 0
 pub BYTES := 1
 pub TEXT := 2
 
-## every spelling of `xs[i] = v`.
+# every spelling of `xs[i] = v`.
 LIST_STORES := {
     "pith_list_set_value_strict", "pith_list_set_value_owned_strict", "pith_list_set_scalar_strict",
     "pith_list_set_value_checked", "pith_list_set_value_owned_checked", "pith_list_set_scalar_checked"
 }
 
-## runtime calls that are a few inline instructions, or a scan that is short next
-## to a time slice.
+# runtime calls that are a few inline instructions, or a scan that is short next
+# to a time slice.
 INLINE_CALLS := {
     "pith_list_get_value_strict", "pith_list_get_value", "pith_list_get_value_unchecked",
     "pith_list_len", "bytes_len", "pith_bytes_data_ptr", "bytes_get", "bytes_get_strict",
@@ -46,35 +46,35 @@ pub struct RuntimeFunction:
 pub struct RuntimeInfo:
     options: Map[String, Int] = {}
     layout: Map[String, Int] = {}
-    ## how many modules to write, or 0 to go by the program's size
+    # how many modules to write, or 0 to go by the program's size
     pub shards: Int = 0
-    ## the instruction that stops the program on an overflow
+    # the instruction that stops the program on an overflow
     pub trap: String = ""
-    ## calls that leave the headers a loop holds alone
+    # calls that leave the headers a loop holds alone
     pub keeps: Set[String] = {}
     pub functions: Map[String, RuntimeFunction] = {}
-    ## one declaration for each symbol
+    # one declaration for each symbol
     pub declarations: String = ""
     pub prelude: String
 
 impl RuntimeInfo:
-    ## a build option that is on or off.
+    # a build option that is on or off.
     pub fn is_on(name: String) -> Bool:
         return self.options[name] != 0
 
-    ## a build option that is a count.
+    # a build option that is a count.
     pub fn count(name: String) -> Int:
         return self.options[name]
 
-    ## a number of the runtime's layout, by the runtime's name for it.
+    # a number of the runtime's layout, by the runtime's name for it.
     pub fn number(name: String) -> Int:
         return self.layout[name]
 
-## read `runtime.txt` and `prelude.ll` in a directory.
+# read `runtime.txt` and `prelude.ll` in a directory.
 pub fn read_runtime_info(directory: String) -> RuntimeInfo!:
     return parse_runtime_info(fs.read("{directory}/runtime.txt")!, fs.read("{directory}/prelude.ll")!)!
 
-## the same, from the text of both.
+# the same, from the text of both.
 pub fn parse_runtime_info(text: String, prelude: String) -> RuntimeInfo!:
     info := RuntimeInfo(prelude: prelude)
     mut declared: Set[String] := {}
@@ -97,16 +97,16 @@ pub fn parse_runtime_info(text: String, prelude: String) -> RuntimeInfo!:
     info.declarations = declarations.join("")
     return info
 
-## whether a runtime function stores a list element.
+# whether a runtime function stores a list element.
 pub fn is_list_store(name: String) -> Bool:
     return name.starts_with("pith_list_set_") and LIST_STORES.contains(name)
 
-## whether it is a store that releases the old element, which could free a list
-## that the caller only borrows.
+# whether it is a store that releases the old element, which could free a list
+# that the caller only borrows.
 pub fn is_releasing_store(name: String) -> Bool:
     return is_list_store(name) and not name.contains("scalar")
 
-## what a runtime call reads or stores one element of.
+# what a runtime call reads or stores one element of.
 pub fn element_kind(name: String) -> Int?:
     return match name:
         "pith_list_get_value_strict" | "pith_list_get_value" | "pith_list_get_value_unchecked" | "pith_list_get_opt_pair" => LIST
@@ -114,7 +114,7 @@ pub fn element_kind(name: String) -> Int?:
         "pith_cstring_byte_at" | "pith_cstring_byte_at_strict" => TEXT
         _ => if is_list_store(name): LIST else: none
 
-## what a length call measures.
+# what a length call measures.
 pub fn length_kind(name: String) -> Int?:
     return match name:
         "pith_list_len" => LIST
@@ -122,7 +122,7 @@ pub fn length_kind(name: String) -> Int?:
         "pith_cstring_len" => TEXT
         _ => none
 
-## what a runtime call reads the elements or the length of, in its first argument.
+# what a runtime call reads the elements or the length of, in its first argument.
 pub fn read_kind(name: String) -> Int?:
     match name:
         "pith_bytes_data_ptr" | "bytes_read_word" | "bytes_mask_eq16" | "bytes_mask_lt16" | "bytes_mask_any4_16" => return BYTES
@@ -130,12 +130,12 @@ pub fn read_kind(name: String) -> Int?:
             kind := element_kind(name)
             return if kind == none: length_kind(name) else: kind
 
-## the prelude function that gives the address and count of bytes or text.
+# the prelude function that gives the address and count of bytes or text.
 pub fn view_reader(kind: Int) -> String:
     return if kind == BYTES: "bytes_view" else: "str_view"
 
-## whether a runtime call is a few instructions, or a scan that is short next to
-## a time slice.
+# whether a runtime call is a few instructions, or a scan that is short next to
+# a time slice.
 pub fn is_inline_call(name: String) -> Bool:
     if INLINE_CALLS.contains(name) or is_list_store(name) or name.starts_with("pith_wrapping_"):
         return true

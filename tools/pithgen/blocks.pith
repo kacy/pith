@@ -11,13 +11,13 @@ from std.collections import any, find_index
 from values import Expression, Value, codes, literal, number_literal, values_of
 
 impl Generator:
-    ## structs without type parameters.
+    # structs without type parameters.
     pub fn use_structs():
         for _ in 0..self.rng.range(1, 2):
             kind := plain_struct(self.rng.pick(self.declared.structs_seen_by(0)))
             self.show(self.bind_expression("s", kind, self.in_main(kind, 2)))
 
-    ## the generic struct, with one or two type arguments.
+    # the generic struct, with one or two type arguments.
     pub fn use_generic_struct():
         place := self.declared.generic_struct()
         for _ in 0..self.rng.range(1, 2):
@@ -33,30 +33,30 @@ impl Generator:
                     tag := Print("print(\"next {{nx.tag}}\")", fn(next: Value) => "next {next.parts()[1].shown()}")
                     self.match_optional("{made.name}.next", "nx", tag, "next end", value)
 
-    ## the field that is an optional of the type parameter.
+    # the field that is an optional of the type parameter.
     fn use_peer(path: String, argument: Kind, value: Value):
         match self.rng.weighted([35, 30, 35]):
             0 => self.show(self.bind("m", Kind.Optional(argument), path, value))
             1 => self.print_if_absent(path, "peer none", value)
             _ => self.match_optional(path, "pv", self.declared.print_of("peer ", "pv", argument, "peer set"), "peer empty", value)
 
-    ## print a line when an optional is `none`.
+    # print a line when an optional is `none`.
     fn print_if_absent(code: String, line: String, value: Value):
         self.write(["if {code} == none:", "    print(\"{line}\")"])
         if value.is_absent():
             self.expect(line)
 
-    ## a `match` on an optional: a `print` of what is in it, or the line `absent`.
+    # a `match` on an optional: a `print` of what is in it, or the line `absent`.
     fn match_optional(code: String, name: String, present: Print, absent: String, value: Value):
         self.write(["match {code}:", "    {name} => {present.code}", "    none => print(\"{absent}\")"])
         self.expect(if value.is_absent(): absent else: present.line(value))
 
-    ## an enum.
+    # an enum.
     pub fn use_enum():
         kind := Kind.Enum(self.rng.below(self.declared.enums.len()))
         self.inspect(self.bind_expression("e", kind, self.in_main(kind, 2)))
 
-    ## the structs with the interface.
+    # the structs with the interface.
     pub fn use_interface():
         for implementation in self.implementations:
             self.use_implementation(implementation)
@@ -80,7 +80,7 @@ impl Generator:
                 result := if bound.picks: Kind.Optional(item) else: item
                 self.inspect(self.bind("k", result, "{bound.name}({receiver.name})", if bound.picks: pick else: first))
 
-    ## the generic functions.
+    # the generic functions.
     pub fn use_generic_functions():
         for function in self.generic_functions:
             if self.rng.chance(25):
@@ -107,11 +107,11 @@ impl Generator:
         code := "{self.callee(function, 0)}{type_argument}({codes(given)})"
         self.inspect(self.bind("r", function.result.with_argument(argument), code, function.call(values_of(given, self.env))))
 
-    ## call a function without type parameters, and print the result.
+    # call a function without type parameters, and print the result.
     fn show_call(stem: String, function: Function, given: List[Expression]):
         self.show(self.bind_expression(stem, function.result, self.call_with(function, given, self.scope)))
 
-    ## an optional that has a value and one that is `none`.
+    # an optional that has a value and one that is `none`.
     pub fn use_optionals():
         inner := if self.rng.chance(55): Kind.Int else: Kind.Text
         kind := Kind.Optional(inner)
@@ -138,7 +138,7 @@ impl Generator:
                     self.expect(print.line(value))
             _ => self.match_optional(name, "w", self.declared.print_of("some ", "w", inner, "some"), "none arm", value)
 
-    ## lists and a map.
+    # lists and a map.
     pub fn use_collections():
         self.use_list()
         # an empty list as an argument
@@ -187,11 +187,11 @@ impl Generator:
         code := "{name}.get_default(\"k1\", {self.in_main(kind, 0).code})"
         self.show(self.bind("mv", kind, code, inserted.value(self.env)))
 
-    ## bind and print a number that is known here.
+    # bind and print a number that is known here.
     fn show_number(stem: String, code: String, number: Int):
         self.show(self.bind(stem, Kind.Int, code, Value.Number(number)))
 
-    ## a closure over a local, called here and by another function.
+    # a closure over a local, called here and by another function.
     pub fn use_closures():
         captured := self.rng.range(1, 20)
         local := self.bind_expression("c", Kind.Int, number_literal(captured))
@@ -218,7 +218,7 @@ impl Generator:
             third := self.rng.range(0, 5)
             self.show_number("d", "{self.apply}(fn(y: Int) => y * 2 + {local.name}, {third})", third * 2 + captured)
 
-    ## functions and enum variants of the helper modules, through the module's alias.
+    # functions and enum variants of the helper modules, through the module's alias.
     pub fn use_aliases():
         if let place = find_index(self.functions, fn(function: Function) => function.module > 0):
             function := self.functions[place]
@@ -244,7 +244,7 @@ impl Generator:
         code := if payload.is_empty(): name else: "{name}({codes(payload)})"
         self.inspect(self.bind(stem, Kind.Enum(place), code, Value.Variant(chosen, values_of(payload, self.env))))
 
-    ## a weak reference to a struct that a local still holds.
+    # a weak reference to a struct that a local still holds.
     pub fn use_weak_reference():
         kind := plain_struct(self.rng.pick(self.declared.structs_in(0)))
         strong := self.bind_expression("st", kind, self.in_main(kind, 1))
@@ -252,14 +252,14 @@ impl Generator:
         self.write(["weak {name} := {strong.name}"])
         self.match_optional(name, "alive", self.declared.print_of("live ", "alive", kind, "live"), "gone", self.env[strong.name])
 
-    ## a function that can fail, with a `catch`.
+    # a function that can fail, with a `catch`.
     pub fn use_results():
         good := self.rng.range(0, 20)
         self.show_number("rr", "{self.fallible}({good}) catch (0 - 1)", good * 2)
         bad := self.rng.range(1, 5)
         self.show_number("rr", "{self.fallible}((0 - {bad})) catch (0 - 9)", -9)
 
-    ## locals of any type.
+    # locals of any type.
     pub fn use_any_kinds():
         for _ in 0..self.rng.range(1, 3):
             kind := self.any_kind(0, 2)

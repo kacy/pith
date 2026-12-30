@@ -23,13 +23,13 @@ PF_TAR_CHECKSUM_OFFSET := 148
 PF_MAX_REDIRECTS := 5
 PF_HTTP_TIMEOUT_MS := 30000
 
-## Result of fetching or verifying a cached package tree.
+# Result of fetching or verifying a cached package tree.
 pub struct FetchedTree:
     pub dir: String
     pub hash: String
     pub rev: String
 
-## A single tag entry returned by `git ls-remote --tags`.
+# A single tag entry returned by `git ls-remote --tags`.
 pub struct GitTagEntry:
     pub tag: String
     pub rev: String
@@ -76,9 +76,9 @@ fn pf_collect_rel_files(root_dir: String, rel_dir: String, depth: Int, out: List
             out.push(rel)
     return true
 
-## Compute the deterministic normalized directory-tree hash (`sha256-<hex>`)
-## over all regular files in `root_dir`, sorted by relative path and ignoring
-## VCS/build directories (`.git`, `.pith`, `.pith-build`, `target`, `zig-out`).
+# Compute the deterministic normalized directory-tree hash (`sha256-<hex>`)
+# over all regular files in `root_dir`, sorted by relative path and ignoring
+# VCS/build directories (`.git`, `.pith`, `.pith-build`, `target`, `zig-out`).
 pub fn pf_compute_dirhash(root_dir: String) -> String!:
     mut files: List[String] := []
     pf_collect_rel_files(root_dir, "", 0, files)!
@@ -91,7 +91,7 @@ pub fn pf_compute_dirhash(root_dir: String) -> String!:
         lines.push("F\t" + rel + "\t" + data.len().to_string() + "\t" + digest)
     return "sha256-" + hash.sha256_string(lines.join("\n"))
 
-## Verify that an on-disk package tree matches `expected_hash`.
+# Verify that an on-disk package tree matches `expected_hash`.
 pub fn pf_verify_dirhash(root_dir: String, expected_hash: String, label: String) -> Bool!:
     if not pm_is_valid_sha256_hash(expected_hash):
         fail "invalid expected hash '" + expected_hash + "' for " + label
@@ -124,7 +124,7 @@ fn pf_copy_tree_depth(src_dir: String, dest_dir: String, depth: Int) -> Bool!:
             fs.copy(src_item, dst_item)!
     return true
 
-## Copy a package tree into `dest_dir`, skipping VCS and build artifacts.
+# Copy a package tree into `dest_dir`, skipping VCS and build artifacts.
 pub fn pf_copy_package_tree(src_dir: String, dest_dir: String) -> Bool!:
     return pf_copy_tree_depth(src_dir, dest_dir, 0)
 
@@ -417,9 +417,9 @@ fn pf_write_tar_entries(tar_bytes: Bytes, entries: List[TarParsedEntry], dest_di
             fs.write_bytes(out_path, tar_bytes.slice(e.content_start, e.content_start + e.size))!
     return true
 
-## Safely extract a tar archive (ustar, GNU LongName, PAX) into `dest_dir`.
-## Validates all entries, checksums, collision rules, and size/file caps before
-## writing any bytes to disk.
+# Safely extract a tar archive (ustar, GNU LongName, PAX) into `dest_dir`.
+# Validates all entries, checksums, collision rules, and size/file caps before
+# writing any bytes to disk.
 pub fn pf_extract_tar_safe(tar_bytes: Bytes, dest_dir: String, strip_single_top_dir: Bool) -> Bool!:
     entries := pf_parse_tar_entries(tar_bytes)!
     mut strip_prefix := ""
@@ -477,8 +477,8 @@ fn pf_resolve_redirect_url(base_url: String, location: String) -> String!:
     base_dir := if slash >= 0: base_path.substring(0, slash + 1) else: "/"
     return origin + base_dir + loc
 
-## Download raw bytes from an HTTPS (or allowed local HTTP) URL with strict
-## redirect-downgrade protection and size/timeout bounds.
+# Download raw bytes from an HTTPS (or allowed local HTTP) URL with strict
+# redirect-downgrade protection and size/timeout bounds.
 pub fn pf_download_url(url_text: String, allow_local_sources: Bool) -> Bytes!:
     mut current := url_text.trim()
     mut was_https := false
@@ -569,8 +569,8 @@ fn pf_commit_staged_tree(stage_root: String, tree_dir: String, expected_hash: St
         fail "could not install package into cache at " + cache_dest
     return FetchedTree(cache_dest, actual_hash, rev)
 
-## Fetch (or reuse from global cache) a tarball URL dependency, verify its
-## normalized tree hash, and return its content-addressed cache directory.
+# Fetch (or reuse from global cache) a tarball URL dependency, verify its
+# normalized tree hash, and return its content-addressed cache directory.
 pub fn pf_fetch_url_package(url_text: String, expected_hash: String, subdir: String, offline: Bool, allow_local_sources: Bool) -> FetchedTree!:
     if not pm_safe_subdir(subdir):
         fail "invalid subdir '" + subdir + "' for " + url_text
@@ -608,7 +608,7 @@ pub fn pf_fetch_url_package(url_text: String, expected_hash: String, subdir: Str
 # Hardened Bare-Repo Git Fetcher (ls-remote + git archive)
 # ---------------------------------------------------------------
 
-## Validate a git dependency URL against scheme and remote trust boundaries.
+# Validate a git dependency URL against scheme and remote trust boundaries.
 pub fn pf_validate_git_url(url: String, allow_local_sources: Bool) -> Bool!:
     trimmed := url.trim()
     if trimmed.len() == 0:
@@ -705,8 +705,8 @@ fn pf_run_git_archive_bounded(bare_dir: String, commit: String, protocols: Strin
         fail "git archive failed for " + label + " (" + commit + "): " + err_text.trim()
     return buf.take_bytes()
 
-## List all tags in a remote or local git repository (resolving annotated
-## tags via their peeled `^{}` commit SHAs).
+# List all tags in a remote or local git repository (resolving annotated
+# tags via their peeled `^{}` commit SHAs).
 pub fn pf_git_list_tags(url: String, allow_local_sources: Bool) -> List[GitTagEntry]!:
     clean_url := url.trim()
     pf_validate_git_url(clean_url, allow_local_sources)!
@@ -739,7 +739,7 @@ pub fn pf_git_list_tags(url: String, allow_local_sources: Bool) -> List[GitTagEn
         result.push(GitTagEntry(tag_name, rev_by_tag[tag_name]))
     return result
 
-## Resolve a git tag, branch, or default HEAD to its exact commit SHA.
+# Resolve a git tag, branch, or default HEAD to its exact commit SHA.
 pub fn pf_git_resolve_ref(url: String, ref_name: String, is_branch: Bool, allow_local_sources: Bool) -> String!:
     clean_url := url.trim()
     pf_validate_git_url(clean_url, allow_local_sources)!
@@ -789,9 +789,9 @@ pub fn pf_git_resolve_ref(url: String, ref_name: String, is_branch: Bool, allow_
         return direct_sha
     fail "tag '" + ref_name + "' not found in git repo " + clean_url
 
-## Fetch (or reuse from global cache) an exact git commit SHA via a bare repo
-## and `git archive` extracted through `pf_extract_tar_safe` (eliminating
-## working-tree symlinks, hooks, and smudge filters), then verify its dirhash.
+# Fetch (or reuse from global cache) an exact git commit SHA via a bare repo
+# and `git archive` extracted through `pf_extract_tar_safe` (eliminating
+# working-tree symlinks, hooks, and smudge filters), then verify its dirhash.
 pub fn pf_fetch_git_commit(url: String, rev: String, expected_hash: String, subdir: String, offline: Bool, allow_local_sources: Bool) -> FetchedTree!:
     clean_url := url.trim()
     pf_validate_git_url(clean_url, allow_local_sources)!

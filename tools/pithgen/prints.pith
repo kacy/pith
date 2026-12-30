@@ -3,15 +3,15 @@
 from kinds import Declared, EnumDef, Kind, VariantDef
 from values import Value
 
-## a `print`, and the line it prints for a value.
+# a `print`, and the line it prints for a value.
 pub struct Print:
     pub code: String
     pub line: fn(Value) -> String
 
-## what stands for a value in a `print`, and the text it gives.
+# what stands for a value in a `print`, and the text it gives.
 struct Shown:
     code: String
-    ## whether it can go inside the string, in braces
+    # whether it can go inside the string, in braces
     is_inline: Bool
     text: fn(Value) -> String
 
@@ -23,7 +23,7 @@ fn shown_or(name: String, code: String, fallback: String) -> Shown:
     return Shown("{name}.unwrap_or({code})", code == fallback, text)
 
 impl Declared:
-    ## how to print the value of `name`, or none for a type that has no short form.
+    # how to print the value of `name`, or none for a type that has no short form.
     fn shown(name: String, kind: Kind) -> Shown?:
         return match kind:
             Kind.Int | Kind.Text => shown_value(name, true)
@@ -34,21 +34,21 @@ impl Declared:
             Kind.Struct(place, arguments) => self.shown_field(name, place, arguments)
             _ => none
 
-    ## a struct is printed as its first number or string.
+    # a struct is printed as its first number or string.
     fn shown_field(name: String, place: Int, arguments: List[Kind]) -> Shown?:
         for field, i in self.fields_of(place, arguments):
             if field.kind.is_plain():
                 return Shown("{name}.{field.name}", true, fn(value: Value) => value.parts()[i].shown())
         return none
 
-    ## a `print` of `label` and the value of `name`, or of `otherwise` alone.
+    # a `print` of `label` and the value of `name`, or of `otherwise` alone.
     pub fn print_of(label: String, name: String, kind: Kind, otherwise: String) -> Print:
         if let shown = self.shown(name, kind):
             rest := if shown.is_inline: "{{{shown.code}}}\"" else: "\" + {shown.code}"
             return Print("print(\"{label}{rest})", fn(value: Value) => label + shown.text(value))
         return Print("print(\"{otherwise}\")", fn(value: Value) => otherwise)
 
-    ## a `match` on an enum that prints the variant and its first payload.
+    # a `match` on an enum that prints the variant and its first payload.
     pub fn match_on(name: String, place: Int) -> List[String]:
         definition := self.enums[place]
         mut lines := ["match {name}:"]
@@ -56,7 +56,7 @@ impl Declared:
             lines.push("    {definition.name}.{variant.pattern("x")} => {self.variant_print(variant).code}")
         return lines
 
-    ## what that `match` prints for a value.
+    # what that `match` prints for a value.
     pub fn match_line(place: Int, value: Value) -> String:
         return self.variant_print(self.enums[place].variants[value.variant()]).line(value)
 

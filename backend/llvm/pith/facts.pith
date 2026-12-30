@@ -11,13 +11,13 @@ from lowering import Lowering
 from program import is_opaque
 from runtime_info import LIST, read_kind
 
-## a list, bytes or string variable whose header a loop reads.
+# a list, bytes or string variable whose header a loop reads.
 struct HeaderRead:
     variable: String
     kind: Int
 
-## the variables that every store gives a float. assume that all are, and drop one
-## at a store of anything else until no more go.
+# the variables that every store gives a float. assume that all are, and drop one
+# at a store of anything else until no more go.
 fn find_float_variables(code: List[Instruction], variables: Set[String]) -> Set[String]:
     # the registers with a float, and the variable that others were loaded from
     mut floats: Set[String] := {}
@@ -45,8 +45,8 @@ fn find_float_variables(code: List[Instruction], variables: Set[String]) -> Set[
     return found
 
 impl Lowering:
-    ## a call to a function that only passes its arguments on is a call to what it
-    ## passes them to.
+    # a call to a function that only passes its arguments on is a call to what it
+    # passes them to.
     pub fn follow_forwards():
         for instruction, line in self.code:
             if let Instruction.CallFunction(call) = instruction:
@@ -54,7 +54,7 @@ impl Lowering:
                     self.code[line] = Instruction.CallFunction(Call(call.result, forward.name, forward.kind, call.arguments))
                     self.forwarded[line] = forward
 
-    ## give each variable a slot, and note what is known about the values it gets.
+    # give each variable a slot, and note what is known about the values it gets.
     pub fn declare_variables():
         callback := self.program.callbacks.get(self.function.name)
         self.declare_arrays()
@@ -85,7 +85,7 @@ impl Lowering:
                         if let literal = self.program.literal_ids.get(id):
                             self.literal_variables[name] = literal.prefix
 
-    ## find the loops that run in batches, and what the others gain from.
+    # find the loops that run in batches, and what the others gain from.
     pub fn find_loops():
         for instruction in self.code:
             if let Instruction.Label(name, true) = instruction:
@@ -102,7 +102,7 @@ impl Lowering:
             self.find_touches(jumps)
         self.find_views(jumps)
 
-    ## the constant in a variable that one line sets, next to the line that makes it.
+    # the constant in a variable that one line sets, next to the line that makes it.
     fn constant_in(name: String) -> Int?:
         lines := self.stores.get(name).unwrap_or([])
         if lines.len() != 1 or lines[0] < 0:
@@ -130,9 +130,9 @@ impl Lowering:
                 if calls_out(self.code[line], self.program) or self.small.contains_key(label_in(self.code[line])):
                     self.noted.get_or_insert(line, []).push(loop.header)
 
-    ## find the variables whose text or bytes a loop reads and never sets. a view of
-    ## what they hold, taken when they are set, saves the loop from looking at the
-    ## header again after every call that could have written to memory.
+    # find the variables whose text or bytes a loop reads and never sets. a view of
+    # what they hold, taken when they are set, saves the loop from looking at the
+    # header again after every call that could have written to memory.
     fn find_views(jumps: Jumps):
         mut found: Map[String, Int] := {}
         for span in jumps.loops:
@@ -147,7 +147,7 @@ impl Lowering:
     fn is_set_in(span: Span, variable: String) -> Bool:
         return any(self.stores[variable], fn(line: Int) => span.contains(line))
 
-    ## the variables whose elements or length a loop reads, with the kind of those.
+    # the variables whose elements or length a loop reads, with the kind of those.
     fn reads(span: Span) -> List[HeaderRead]:
         mut found: List[HeaderRead] := []
         loop := read_loop(span.of(self.code))
@@ -160,16 +160,16 @@ impl Lowering:
                             found.push(HeaderRead(name, kind))
         return found
 
-    ## whether an instruction can't change or free a header.
+    # whether an instruction can't change or free a header.
     fn is_steady(instruction: Instruction) -> Bool:
         if let call = instruction.named_call():
             name := call.callee
             return self.program.is_builtin(name) and self.program.keeps_lists(name) or self.program.keeps(name) != ""
         return not is_opaque(instruction)
 
-    ## find the lists whose headers are worth reading ahead of each loop: those it
-    ## can't change or free, held in a variable set once, before it. such a variable
-    ## is live when the loop starts, since the loop reads it.
+    # find the lists whose headers are worth reading ahead of each loop: those it
+    # can't change or free, held in a variable set once, before it. such a variable
+    # is live when the loop starts, since the loop reads it.
     fn find_touches(jumps: Jumps):
         mut done := 0
         for span in jumps.loops:
@@ -185,7 +185,7 @@ impl Lowering:
             done = span.end
             self.touches[span.start] = lists
 
-    ## whether a label starts a counted loop that has a copy without checks.
+    # whether a label starts a counted loop that has a copy without checks.
     fn is_copied(header: String) -> Bool:
         if let loop = self.counted.get(header):
             return loop.is_copied

@@ -10,16 +10,16 @@ pub struct Finding:
     pub class: String
     pub signature: String
     pub detail: String
-    ## the first line that differs, for a wrong output
+    # the first line that differs, for a wrong output
     pub mismatch: Mismatch? = none
 
-## a line of the output that isn't the expected one.
+# a line of the output that isn't the expected one.
 pub struct Mismatch:
     pub line: Int
     pub expected: String
     pub actual: String
 
-## lines of the compiler that say what went wrong, with the most telling first.
+# lines of the compiler that say what went wrong, with the most telling first.
 KEY_MARKERS := [
     "IR consumer verifier error",
     "IR contract error",
@@ -32,7 +32,7 @@ KEY_MARKERS := [
 
 ASAN_MARKER := "ERROR: AddressSanitizer:"
 
-## put `N` in place of each number. an error code such as E240 can stay.
+# put `N` in place of each number. an error code such as E240 can stay.
 pub fn without_numbers(line: String, keeps_codes: Bool = false) -> String:
     mut out := ""
     mut in_number := false
@@ -48,7 +48,7 @@ pub fn without_numbers(line: String, keeps_codes: Bool = false) -> String:
         in_number = is_number
     return out
 
-## the signature of a line that the compiler or the runtime printed.
+# the signature of a line that the compiler or the runtime printed.
 pub fn signature_of(line: String) -> String:
     # the rest of this one names a function of the program
     if line.contains("unknown load source"):
@@ -58,7 +58,7 @@ pub fn signature_of(line: String) -> String:
 fn first_with(all: List[String], marker: String) -> String?:
     return all.filter(fn(line: String) => line.contains(marker)).first()
 
-## the line that says most about a failure, or else the last one.
+# the line that says most about a failure, or else the last one.
 pub fn key_line(output: String) -> String:
     all := lines(output)
     for marker in KEY_MARKERS:
@@ -66,18 +66,18 @@ pub fn key_line(output: String) -> String:
             return line.trim()
     return all.map(fn(line: String) => line.trim()).filter(fn(line: String) => line != "").last().unwrap_or("")
 
-## the code of the first error that the checker reports.
+# the code of the first error that the checker reports.
 pub fn first_error_code(output: String) -> String:
     if let parts = output.split_once("error[E"):
         return "E" + parts.1.split_exact("]")[0]
     return "none"
 
-## the last lines of a text.
+# the last lines of a text.
 pub fn tail(text: String, count: Int) -> String:
     all := lines(text)
     return all.slice(max(all.len() - count, 0), all.len()).join("\n")
 
-## the first line of the output that isn't as expected.
+# the first line of the output that isn't as expected.
 pub fn compare_output(output: String, expected: List[String?]) -> Mismatch?:
     actual := lines(output)
     for i in 0..max(actual.len(), expected.len()):
@@ -89,8 +89,8 @@ pub fn compare_output(output: String, expected: List[String?]) -> Mismatch?:
 fn expected_at(expected: List[String?], place: Int) -> String:
     return if place < expected.len(): expected_line(expected[place]) else: "<end>"
 
-## a finding for an output that isn't as expected. it shows the lines around the first
-## one that differs.
+# a finding for an output that isn't as expected. it shows the lines around the first
+# one that differs.
 pub fn wrong_output(output: String, expected: List[String?]) -> Finding?:
     if let mismatch = compare_output(output, expected):
         actual := lines(output)
@@ -104,8 +104,8 @@ pub fn wrong_output(output: String, expected: List[String?]) -> Finding?:
         return Finding("wrong-output", "wrong-output at line {place}: expected '{wanted}' got '{got}'", detail, mismatch)
     return none
 
-## a finding for each function whose reference counts the build can't balance. a program
-## can have such a mistake and still print what it should.
+# a finding for each function whose reference counts the build can't balance. a program
+# can have such a mistake and still print what it should.
 pub fn count_findings(build_errors: String) -> List[Finding]:
     mut findings: List[Finding] := []
     for line in lines(build_errors):
@@ -113,16 +113,16 @@ pub fn count_findings(build_errors: String) -> List[Finding]:
             findings.push(Finding("count-check", signature_of(problem), line.trim()))
     return findings
 
-## the problem in a line such as `  unbalanced: name: problem`, without the name.
+# the problem in a line such as `  unbalanced: name: problem`, without the name.
 fn count_problem(line: String) -> String?:
     parts := line.split_exact(": ")
     if parts.len() < 3 or not ["  unbalanced", "  borrow", "  undecided fn"].contains(parts[0]):
         return none
     return "{parts[0]}: {parts.slice(2, parts.len()).join(": ")}"
 
-## a finding for each report of the address sanitizer. its signature has the innermost
-## function of the program in the access, the release and the allocation, because the
-## functions of the runtime above them say little.
+# a finding for each report of the address sanitizer. its signature has the innermost
+# function of the program in the access, the release and the allocation, because the
+# functions of the runtime above them say little.
 pub fn sanitizer_findings(errors: String) -> List[Finding]:
     mut findings: List[Finding] := []
     for report, i in errors.split_exact(ASAN_MARKER):
@@ -133,8 +133,8 @@ pub fn sanitizer_findings(errors: String) -> List[Finding]:
             findings.push(Finding("sanitizer", signature, detail.slice(0, min(detail.len(), 24)).join("\n")))
     return findings
 
-## whether this is a read just outside a static string of the runtime, where the header
-## of an allocated one would be. that read is known, and does no harm.
+# whether this is a read just outside a static string of the runtime, where the header
+# of an allocated one would be. that read is known, and does no harm.
 fn is_header_probe(report: String) -> Bool:
     near_static := report.contains("before global variable 'alloc_") or report.contains("after global variable 'alloc_")
     return near_static and report.contains("global-buffer-overflow")
@@ -153,8 +153,8 @@ fn frames_of(report: List[String]) -> String:
             frames[section] = program_frame(line).unwrap_or("-")
     return "use:{frames[0]} free:{frames[1]} alloc:{frames[2]}"
 
-## the function in a line of a stack trace, when it is one of the program's. those have
-## `pith_module` after the name, except for `main`.
+# the function in a line of a stack trace, when it is one of the program's. those have
+# `pith_module` after the name, except for `main`.
 fn program_frame(line: String) -> String?:
     if line.trim().starts_with("#"):
         if let parts = line.split_once(" in "):
@@ -162,7 +162,7 @@ fn program_frame(line: String) -> String?:
                 return if name == "main" or parts.1.contains("pith_module"): name else: none
     return none
 
-## what kind of address a crash was at, from the errors of valgrind.
+# what kind of address a crash was at, from the errors of valgrind.
 pub fn fault_kind(errors: String) -> String?:
     for line in lines(errors):
         for marker in ["at address 0x", "Address 0x"]:
@@ -172,7 +172,7 @@ pub fn fault_kind(errors: String) -> String?:
                     return if digits <= 3: "null-ish" else: if digits <= 5: "small-int-as-pointer" else: "other"
     return none
 
-## how many digits a hex number at the start of a text has, without zeros before it.
+# how many digits a hex number at the start of a text has, without zeros before it.
 fn leading_hex(text: String) -> Int?:
     mut length := 0
     mut has_digits := false

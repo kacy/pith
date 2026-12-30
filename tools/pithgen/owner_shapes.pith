@@ -5,20 +5,20 @@
 
 from maker import Made, Maker, Written, leaf, node, text_list
 
-## a call gets a node and the node's name, and gives the node another name.
+# a call gets a node and the node's name, and gives the node another name.
 fn renamed_by(maker: Maker, name: String, call: String, new_name: String) -> Written:
     old := maker.literal("o")
     return Written(["{name} := {node(old, 3)}", maker.print("{{{call}}} {{{name}.name}}")], "{old.text} {new_name}")
 
-## a function gets a field and the struct it is in, and overwrites the field.
+# a function gets a field and the struct it is in, and overwrites the field.
 pub fn field(maker: Maker, name: String) -> Written:
     return renamed_by(maker, name, "ooverwrite_field({name}, {name}.name)", "oreplaced-ownpayload-xx")
 
-## a method does the same with a field of `self`.
+# a method does the same with a field of `self`.
 pub fn method(maker: Maker, name: String) -> Written:
     return renamed_by(maker, name, "{name}.rename_and_read({name}.name)", "orenamed-ownpayload-xx")
 
-## a closure overwrites the field that is an argument next to it.
+# a closure overwrites the field that is an argument next to it.
 pub fn closure_field(maker: Maker, name: String) -> Written:
     old := maker.literal("o")
     change := maker.name()
@@ -29,21 +29,21 @@ pub fn closure_field(maker: Maker, name: String) -> Written:
         maker.print("{{orun_then_read({change}, {name}.name)}} {{{name}.name}}")
     ], "{old.text} oclosure-ownpayload-xx")
 
-## a function gets an element and its list, and clears the list.
+# a function gets an element and its list, and clears the list.
 pub fn element(maker: Maker, name: String) -> Written:
     only := maker.literal("e")
     return Written([text_list(name, [only]), maker.print("{{oclear_list({name}, {name}[0])}} {{{name}.len()}}")], "{only.text} 0")
 
-## a struct whose optional field holds a node.
+# a struct whose optional field holds a node.
 fn holder(name: String, child: Made) -> String:
     return "{name} := OHolder(child: {node(child, 4)})"
 
-## a function gets an optional field and its struct, and clears the field.
+# a function gets an optional field and its struct, and clears the field.
 pub fn optional(maker: Maker, name: String) -> Written:
     child := maker.literal("c")
     return Written([holder(name, child), maker.print("{{odrop_child({name}, {name}.child)}}")], child.text)
 
-## a local keeps an optional field, and the field is cleared.
+# a local keeps an optional field, and the field is cleared.
 pub fn optional_local(maker: Maker, name: String) -> Written:
     child := maker.literal("c")
     kept := maker.name()
@@ -55,7 +55,7 @@ pub fn optional_local(maker: Maker, name: String) -> Written:
         maker.print("{{{kept}.value().name}}")
     ], child.text)
 
-## an `if let` clears the field that it reads.
+# an `if let` clears the field that it reads.
 pub fn cleared_if_let(maker: Maker, name: String) -> Written:
     child := maker.literal("c")
     return Written([
@@ -66,7 +66,7 @@ pub fn cleared_if_let(maker: Maker, name: String) -> Written:
         "    {maker.print("{{c.name}}")}"
     ], child.text)
 
-## an arm of a `match` gives another value to the local it matches on.
+# an arm of a `match` gives another value to the local it matches on.
 pub fn rebound_match(maker: Maker, name: String) -> Written:
     held := maker.literal("m")
     return Written([
@@ -80,7 +80,7 @@ pub fn rebound_match(maker: Maker, name: String) -> Written:
         "        {maker.print("empty")}"
     ], held.text)
 
-## two nodes, each with a reference to the other. the one back is weak.
+# two nodes, each with a reference to the other. the one back is weak.
 struct Pair:
     first: Made
     second: Made
@@ -91,12 +91,12 @@ fn pair(maker: Maker) -> Pair:
     second := maker.literal("b")
     return Pair(first, second, "opair({first.code}, {second.code})")
 
-## a weak field of a temporary. what it refers to is gone after the statement.
+# a weak field of a temporary. what it refers to is gone after the statement.
 pub fn weak_of_temporary(maker: Maker, name: String) -> Written:
     nodes := pair(maker)
     return Written(["{name} := {nodes.code}.next.value().back", "ochurn()", maker.print("{{{name} == none}}")], "true")
 
-## a weak field, while something else holds what it refers to.
+# a weak field, while something else holds what it refers to.
 pub fn weak_of_live(maker: Maker, name: String) -> Written:
     nodes := pair(maker)
     owner := maker.name()
@@ -107,7 +107,7 @@ pub fn weak_of_live(maker: Maker, name: String) -> Written:
         maker.print("{{{name}.value().name}}")
     ], nodes.first.text)
 
-## an `if let` on a weak field.
+# an `if let` on a weak field.
 pub fn weak_if_let(maker: Maker, name: String) -> Written:
     nodes := pair(maker)
     return Written([
@@ -117,12 +117,12 @@ pub fn weak_if_let(maker: Maker, name: String) -> Written:
         "    {maker.print("{{z.name}}")}"
     ], nodes.first.text)
 
-## a field at the end of a chain that starts at a temporary.
+# a field at the end of a chain that starts at a temporary.
 pub fn field_of_temporary(maker: Maker, name: String) -> Written:
     nodes := pair(maker)
     return Written(["{name} := {nodes.code}.next.value().name", "ochurn()", maker.print("{{{name}}}")], nodes.second.text)
 
-## a local keeps the second node, and the first one lets go of it.
+# a local keeps the second node, and the first one lets go of it.
 pub fn cut_off(maker: Maker, name: String) -> Written:
     nodes := pair(maker)
     owner := maker.name()
@@ -134,7 +134,7 @@ pub fn cut_off(maker: Maker, name: String) -> Written:
         maker.print("{{{name}.name}} {{{name}.back.value().name}}")
     ], "{nodes.second.text} {nodes.first.text}")
 
-## a local keeps the element `held` that a list gave it, and the list lets go of it.
+# a local keeps the element `held` that a list gave it, and the list lets go of it.
 fn kept_element(maker: Maker, name: String, held: Made, list: String, other: String, read: String) -> Written:
     kept := maker.name()
     getter := maker.rng.pick(["get(0)", "first()", "last()"])
@@ -148,17 +148,17 @@ fn kept_element(maker: Maker, name: String, held: Made, list: String, other: Str
         "    {maker.print("{{{kept}{read}}}")}"
     ], held.text)
 
-## the element is a struct.
+# the element is a struct.
 pub fn kept_struct(maker: Maker, name: String) -> Written:
     held := maker.heap("g")
     return kept_element(maker, name, held, "List[OLeaf] := [{leaf(held)}]", "OLeaf(name: \"oother\")", ".value().name")
 
-## the element is a string.
+# the element is a string.
 pub fn kept_text(maker: Maker, name: String) -> Written:
     held := maker.heap("g")
     return kept_element(maker, name, held, "List[String] := [{held.code}]", "\"oother\" + \"-x\"", ".value()")
 
-## a local keeps what a map gave it, and the map lets go of it.
+# a local keeps what a map gave it, and the map lets go of it.
 pub fn kept_map_value(maker: Maker, name: String) -> Written:
     held := maker.heap("g")
     kept := maker.name()
@@ -173,8 +173,8 @@ pub fn kept_map_value(maker: Maker, name: String) -> Written:
         "    {maker.print("{{{kept}.value().name}}")}"
     ], held.text)
 
-## a weak field is read, and then its target is dropped. if the read kept the target
-## alive, the weak field isn't `none` after that.
+# a weak field is read, and then its target is dropped. if the read kept the target
+# alive, the weak field isn't `none` after that.
 fn weak_read(maker: Maker, name: String, read: fn(String) -> List[String], shown: fn(String) -> String) -> Written:
     target := maker.heap("k")
     result := maker.name()
@@ -187,22 +187,22 @@ fn weak_read(maker: Maker, name: String, read: fn(String) -> List[String], shown
     ])
     return Written(lines, "{shown(target.text)} true true")
 
-## `unwrap_or` on a weak field.
+# `unwrap_or` on a weak field.
 pub fn weak_unwrap(maker: Maker, name: String) -> Written:
     read := fn(result: String) => ["{result} := {name}.w.unwrap_or(OLeaf(name: \"ofallback\")).name"]
     return weak_read(maker, name, read, fn(text: String) => text)
 
-## a `match` on a weak field. it is in a function, because it keeps what it matches on
-## until the function ends.
+# a `match` on a weak field. it is in a function, because it keeps what it matches on
+# until the function ends.
 pub fn weak_match(maker: Maker, name: String) -> Written:
     return weak_read(maker, name, fn(result: String) => ["{result} := oweak_match({name})"], fn(text: String) => text)
 
-## a weak field is copied to another.
+# a weak field is copied to another.
 pub fn weak_copy(maker: Maker, name: String) -> Written:
     read := fn(result: String) => ["{name}.w2 = {name}.w", "{result} := {name}.w2 != none"]
     return weak_read(maker, name, read, fn(text: String) => "true")
 
-## a weak field in an interpolation.
+# a weak field in an interpolation.
 pub fn weak_in_text(maker: Maker, name: String) -> Written:
     read := fn(result: String) => ["{result} := \"{{{name}.w}}\""]
     return weak_read(maker, name, read, fn(text: String) => "OLeaf(name: {text})")

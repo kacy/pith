@@ -145,13 +145,13 @@ fn ir_emit_match_arm_return(arm: IrMatchArm, hooks: IrEmitHooks):
 # ir_emit_pattern_bindings), so it too needs each bound slot's kind resolved.
 # an optional subject's bare binding is the counted payload extraction, not
 # an alias, so it keeps the subject free.
-## true when `pat_idx` leaves a freshly owned subject safe to release after binding.
+# true when `pat_idx` leaves a freshly owned subject safe to release after binding.
 pub fn ir_match_pattern_keeps_subject_free(pat_idx: Int, subj_is_optional: Bool) -> Bool:
     return ir_pattern_keeps_subject_free(pat_idx, subj_is_optional, false)
 
-## true when a pin can hold a fresh subject for the arm and release it after.
-## a bare binding and a tuple's elements are views, which take a count where
-## they escape. that needs each element's kind, like the payloads of a variant.
+# true when a pin can hold a fresh subject for the arm and release it after.
+# a bare binding and a tuple's elements are views, which take a count where
+# they escape. that needs each element's kind, like the payloads of a variant.
 pub fn ir_match_pattern_allows_owned_pin(pat_idx: Int) -> Bool:
     pat := get_node(pat_idx)
     if pat.kind == "pat_or":
@@ -192,7 +192,7 @@ fn ir_pattern_keeps_subject_free(pat_idx: Int, subj_is_optional: Bool, counted: 
         return true
     return true
 
-## whether a pattern binds any name, at any depth.
+# whether a pattern binds any name, at any depth.
 pub fn ir_pattern_binds_names(pat_idx: Int) -> Bool:
     pat := get_node(pat_idx)
     if pat.kind == "pat_binding":
@@ -224,10 +224,10 @@ fn ir_pattern_tid(pat_idx: Int, fallback_tid: Int) -> Int:
         return tid
     return fallback_tid
 
-## the ir key of a variant pattern's name, "Enum.Variant". a pattern written
-## through a module alias ("lib.Enum.Variant") drops the alias, the way a
-## module-qualified constructor does, since an enum's variants are filed under
-## the enum's own name.
+# the ir key of a variant pattern's name, "Enum.Variant". a pattern written
+# through a module alias ("lib.Enum.Variant") drops the alias, the way a
+# module-qualified constructor does, since an enum's variants are filed under
+# the enum's own name.
 pub fn ir_variant_pattern_key(value: String) -> String:
     mut dots := 0
     mut i := value.len() - 1
@@ -267,10 +267,10 @@ fn ir_variant_pattern_key_for(pat_idx: Int, fallback_tid: Int) -> String:
             return typed
     return key
 
-## the kinds of what a variant or a struct pattern takes apart: the payloads,
-## resolved against the enum instance the pattern matches (see ir_pattern_tid),
-## or the fields. an empty list for a variant without a payload. fallback_tid
-## stands in for a pattern the checker recorded no type for.
+# the kinds of what a variant or a struct pattern takes apart: the payloads,
+# resolved against the enum instance the pattern matches (see ir_pattern_tid),
+# or the fields. an empty list for a variant without a payload. fallback_tid
+# stands in for a pattern the checker recorded no type for.
 pub fn ir_pattern_slot_kinds_for(pat_idx: Int, fallback_tid: Int) -> List[String]:
     if node_kind(pat_idx) == "pat_struct":
         return ir_struct_pattern_kinds(ir_pattern_tid(pat_idx, fallback_tid))
@@ -326,12 +326,12 @@ fn ir_match_subject_release_kind(node: Node, subj_type: String, subj_owned: Bool
         i += 1
     return kind
 
-## lower a function-tail match directly into returns. subj_owned reports
-## whether the subject expression is an owned fresh temporary whose count
-## this match must release. alias_release names the kind of an owned fresh
-## subject the arms only read through a bare binding (tracked in flight during
-## each arm via alias_track and freed on fall-through via alias_free). a pin
-## holds the subject's count instead of either.
+# lower a function-tail match directly into returns. subj_owned reports
+# whether the subject expression is an owned fresh temporary whose count
+# this match must release. alias_release names the kind of an owned fresh
+# subject the arms only read through a bare binding (tracked in flight during
+# each arm via alias_track and freed on fall-through via alias_free). a pin
+# holds the subject's count instead of either.
 pub fn ir_emit_match_return(node: Node, hooks: IrEmitHooks, subj_owned: Bool, alias_release: String, alias_track: fn(Int, String, Bool), alias_free: fn(Int, String)):
     req_pin_slot := ir_match_pin_slot
     req_pin_kind := ir_match_pin_slot_kind
@@ -413,7 +413,7 @@ fn ir_emit_plain_variant_cond(pat_idx: Int, enum_r: Int) -> Int:
     ir_emit("iconst {r} 0")
     return r
 
-## the boolean register deciding whether an arm matches.
+# the boolean register deciding whether an arm matches.
 pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
     pat := get_node(pat_idx)
     if pat.kind == "pat_wildcard":
@@ -530,7 +530,7 @@ fn ir_emit_slot_conds(pat_idx: Int, subj_r: Int, kinds: List[String]) -> Int:
         out_r = and_r
     return out_r
 
-## element kinds for a tuple-pattern subject.
+# element kinds for a tuple-pattern subject.
 pub fn ir_match_tuple_element_kinds(pat_idx: Int, count: Int) -> List[String]:
     mut out: List[String] := []
     info := get_type_info(ir_pattern_tid(pat_idx, ir_match_subject_tid))
@@ -541,7 +541,7 @@ pub fn ir_match_tuple_element_kinds(pat_idx: Int, count: Int) -> List[String]:
             out.push("unknown")
     return out
 
-## the enum a variant pattern name belongs to, or "".
+# the enum a variant pattern name belongs to, or "".
 pub fn ir_variant_enum_name(variant_key: String) -> String:
     for i in 0..variant_key.len():
         if variant_key[i] == ".":
@@ -560,8 +560,8 @@ fn ir_variant_pattern_variant_name(variant_key: String) -> String:
 # builtin kind and not a registered struct or enum. checks the enclosing
 # enum's own generic type parameters FIRST so an in-scope struct with the
 # same name (e.g. `struct V` alongside `enum Opt[V]`) never shadows `V`.
-## true when a declared variant payload kind `kind` on enum `ename` is an
-## unresolved generic type parameter that must be substituted per instance.
+# true when a declared variant payload kind `kind` on enum `ename` is an
+# unresolved generic type parameter that must be substituted per instance.
 pub fn ir_payload_kind_is_unresolved(ename: String, kind: String) -> Bool:
     if kind.len() == 0 or kind == "unknown":
         return false
@@ -605,11 +605,11 @@ fn ir_variant_kinds_from_tid(tid: Int, variant_name: String) -> List[String]:
         vi += 1
     return out
 
-## merge a variant's declared payload kinds with the concrete ones its
-## checked instance type carries: an unresolved parameter-name slot takes
-## the instance's kind, everything else keeps the declaration's; a
-## concrete declared kind (including an optional payload's "tuple") is
-## already right and must stay untouched.
+# merge a variant's declared payload kinds with the concrete ones its
+# checked instance type carries: an unresolved parameter-name slot takes
+# the instance's kind, everything else keeps the declaration's; a
+# concrete declared kind (including an optional payload's "tuple") is
+# already right and must stay untouched.
 pub fn ir_resolved_variant_kinds_for_tid(tid: Int, variant_key: String, kinds: List[String]) -> List[String]:
     ename := ir_variant_key_enum_name(variant_key)
     mut needs_instance := false
@@ -629,7 +629,7 @@ pub fn ir_resolved_variant_kinds_for_tid(tid: Int, variant_key: String, kinds: L
             out.push(k)
     return out
 
-## extend an arm condition with variant payload checks.
+# extend an arm condition with variant payload checks.
 pub fn ir_emit_variant_payload_conds(pat_idx: Int, subj_r: Int, tag_cond_r: Int) -> Int:
     pat := get_node(pat_idx)
     mut refutable := false
@@ -683,7 +683,7 @@ fn ir_bind_view(name: String, value_r: Int):
     if ir_rc_local_kind(name) != "":
         ir_bind_owned_rc_payload(name, value_r, "")
 
-## bind pattern names to the matched subject's pieces.
+# bind pattern names to the matched subject's pieces.
 pub fn ir_emit_match_bindings(pat_idx: Int, subj_r: Int, subj_type: String):
     ir_emit_pattern_bindings(pat_idx, subj_r, subj_type, false)
 
@@ -789,10 +789,10 @@ fn ir_emit_match_arm_body(arm: IrMatchArm, result_temp: String, hooks: IrEmitHoo
     ir_emit("store {result_temp} {val_r}")
     ir_last_was_ret = false
 
-## lower a match used as an expression. hooks.emit_value emits an arm's value
-## and hooks.emit_expr emits the subject and guards. value_may_view is whether
-## the value can be a view of an owned subject, which then has to stay pinned
-## until the function exits or the match runs again.
+# lower a match used as an expression. hooks.emit_value emits an arm's value
+# and hooks.emit_expr emits the subject and guards. value_may_view is whether
+# the value can be a view of an owned subject, which then has to stay pinned
+# until the function exits or the match runs again.
 pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, value_may_view: Bool, alias_release: String, alias_track: fn(Int, String, Bool), alias_free: fn(Int, String)) -> Int:
     req_pin_slot := ir_match_pin_slot
     pin_kind := ir_match_pin_slot_kind
@@ -856,7 +856,7 @@ pub fn ir_emit_match_expr(node: Node, hooks: IrEmitHooks, subj_owned: Bool, valu
         ir_emit("iconst {r} 0")
     return r
 
-## the tail match node of a function body, or -1.
+# the tail match node of a function body, or -1.
 pub fn ir_function_tail_match(body_idx: Int) -> Int:
     if ir_current_func_return_kind.len() == 0:
         return -1

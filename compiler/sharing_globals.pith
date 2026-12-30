@@ -16,8 +16,8 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 # builtin values that synchronize themselves, or hold no shared buffer
 SELF_SYNCHRONIZED := ",AtomicInt,Mutex,WaitGroup,Semaphore,Channel,Task,"
 
-## emit E309 diagnostics from precomputed `written` and `reaching` global lists
-## once `spawn_at` is already known.
+# emit E309 diagnostics from precomputed `written` and `reaching` global lists
+# once `spawn_at` is already known.
 pub fn lint_shared_globals_with_spawn(roots: List[Int], files: List[String], spawn_at: String, written: List[List[Int]], reaching: List[List[Int]]) -> List[Diagnostic]:
     mut out: List[Diagnostic] := []
     if spawn_at == "":
@@ -41,14 +41,14 @@ pub fn lint_shared_globals_with_spawn(roots: List[Int], files: List[String], spa
             out.push(Diagnostic("error", "E309", "'" + name + "' is a module global every task can reach, and its field " + field + ", in a program that spawns tasks (" + spawn_at + "); a write frees the value another task may be reading", files[i], node.line, node.col, "declare it in a `guard` block, mark it `threadlocal`, or stop reassigning the field once the value is built"))
     return out
 
-## whole-program map of global declarations written or replaced after module init,
-## computed once per program and reused across every module in `roots`.
+# whole-program map of global declarations written or replaced after module init,
+# computed once per program and reused across every module in `roots`.
 pub struct ProgramGlobalWrites:
     pub written: Map[Int, Bool]
     pub replaced: Map[Int, Bool]
 
-## scan every module in `all_roots` once to find every global declaration written
-## or replaced after module init.
+# scan every module in `all_roots` once to find every global declaration written
+# or replaced after module init.
 pub fn collect_program_global_writes(all_roots: List[Int]) -> ProgramGlobalWrites:
     defs := get_definition_of()
     mut written_decls: Map[Int, Bool] := {}
@@ -74,7 +74,7 @@ fn binding_declared_type(idx: Int) -> Int:
         return decl_tid
     return c_get_expr_type(node.children[node.children.len() - 1])
 
-## true when `root_idx` declares at least one candidate unguarded shared global.
+# true when `root_idx` declares at least one candidate unguarded shared global.
 pub fn module_has_shared_global_candidates(root_idx: Int) -> Bool:
     root := get_node(root_idx)
     for child in root.children:
@@ -89,16 +89,16 @@ pub fn module_has_shared_global_candidates(root_idx: Int) -> Bool:
                 return true
     return false
 
-## result of scanning all modules in `roots` for unguarded shared globals.
+# result of scanning all modules in `roots` for unguarded shared globals.
 pub struct SharedGlobalScan:
     pub written: List[List[Int]]
     pub reaching: List[List[Int]]
     pub skip: List[Int]
     pub any: Bool
 
-## scan every module in `roots` once for unguarded shared globals written after
-## init or reaching reassigned counted fields. skips the whole-program write
-## scan when no module declares any candidate global.
+# scan every module in `roots` once for unguarded shared globals written after
+# init or reaching reassigned counted fields. skips the whole-program write
+# scan when no module declares any candidate global.
 pub fn scan_shared_globals(roots: List[Int]) -> SharedGlobalScan:
     mut any_candidates := false
     for r in roots:
@@ -122,8 +122,8 @@ pub fn scan_shared_globals(roots: List[Int]) -> SharedGlobalScan:
         skip.extend(found)
     return SharedGlobalScan(written: written, reaching: reaching, skip: skip, any: any)
 
-## standalone E309 pass for `pith lint`. scans top-level globals first and only
-## builds ProgramFns / searches for spawns if candidate globals exist.
+# standalone E309 pass for `pith lint`. scans top-level globals first and only
+# builds ProgramFns / searches for spawns if candidate globals exist.
 pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
     mut out: List[Diagnostic] := []
     mut roots: List[Int] := [entry_root]
@@ -138,9 +138,9 @@ pub fn lint_shared_globals_standalone(entry_root: Int, entry_path: String, impor
     spawn_at := reached_spawn_with_graph(roots, files, fns)
     return lint_shared_globals_with_spawn(roots, files, spawn_at, scan.written, scan.reaching)
 
-## the module's globals (mut holding a shared buffer or counted value, or
-## non-mut holding a shared buffer) that are neither guarded nor threadlocal
-## and are written after module init according to precomputed `writes`.
+# the module's globals (mut holding a shared buffer or counted value, or
+# non-mut holding a shared buffer) that are neither guarded nor threadlocal
+# and are written after module init according to precomputed `writes`.
 pub fn written_shared_globals_with(root_idx: Int, writes: ProgramGlobalWrites) -> List[Int]:
     root := get_node(root_idx)
     mut reported: List[Int] := []
@@ -161,9 +161,9 @@ pub fn written_shared_globals_with(root_idx: Int, writes: ProgramGlobalWrites) -
                     reported.push(idx)
     return reported
 
-## the module's globals, `mut` or not, neither guarded nor threadlocal and not
-## already in `reported`, whose value reaches a counted field that some code in
-## the program reassigns.
+# the module's globals, `mut` or not, neither guarded nor threadlocal and not
+# already in `reported`, whose value reaches a counted field that some code in
+# the program reassigns.
 pub fn globals_reaching_reassigned_fields(root_idx: Int, reported: List[Int]) -> List[Int]:
     mut out: List[Int] := []
     for child in get_node(root_idx).children:

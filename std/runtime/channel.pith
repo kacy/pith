@@ -394,9 +394,9 @@ unsafe fn wait_to_receive(channel: Pointer) -> Int!:
     pith_channel_let_go(channel)
     fail ""
 
-## `Channel.send`: send a value, once there is room for it, or once somebody receives it when the
-## channel has no buffer. false when the channel is closed, and the value is still the caller's
-## then.
+# `Channel.send`: send a value, once there is room for it, or once somebody receives it when the
+# channel has no buffer. false when the channel is closed, and the value is still the caller's
+# then.
 pub fn channel_send(handle: Int, value: Int) -> Bool:
     if not is_channel(handle):
         return false
@@ -404,12 +404,12 @@ pub fn channel_send(handle: Int, value: Int) -> Bool:
         channel := Pointer(handle)
         return put(channel, value, false) or wait_to_send(channel, value)
 
-## `Channel.try_send`: the same if that needs no wait, and false otherwise.
+# `Channel.try_send`: the same if that needs no wait, and false otherwise.
 pub fn channel_try_send(handle: Int, value: Int) -> Bool:
     return unsafe is_channel(handle) and put(Pointer(handle), value, false)
 
-## `Channel.recv` for a caller that takes the optional apart: fails when the channel is closed
-## and empty.
+# `Channel.recv` for a caller that takes the optional apart: fails when the channel is closed
+# and empty.
 pub fn channel_recv_pair(handle: Int) -> Int!:
     if not is_channel(handle):
         fail ""
@@ -417,25 +417,25 @@ pub fn channel_recv_pair(handle: Int) -> Int!:
         channel := Pointer(handle)
         return take(channel) catch wait_to_receive(channel)!
 
-## `Channel.recv`: the next value, once there is one.
+# `Channel.recv`: the next value, once there is one.
 pub fn channel_recv(handle: Int) -> Int?:
     value := channel_recv_pair(handle) catch:
         return none
     return value
 
-## `Channel.try_recv` for a caller that takes the optional apart: fails when there is no value.
+# `Channel.try_recv` for a caller that takes the optional apart: fails when there is no value.
 pub fn channel_try_recv_pair(handle: Int) -> Int!:
     if not is_channel(handle):
         fail ""
     return unsafe take(Pointer(handle))!
 
-## `Channel.try_recv`: the next value, if there is one.
+# `Channel.try_recv`: the next value, if there is one.
 pub fn channel_try_recv(handle: Int) -> Int?:
     value := channel_try_recv_pair(handle) catch:
         return none
     return value
 
-## `Channel.close`: let nothing more in, and end every wait. false when it was closed before.
+# `Channel.close`: let nothing more in, and end every wait. false when it was closed before.
 pub fn channel_close(handle: Int) -> Bool:
     if not is_channel(handle):
         return false
@@ -452,7 +452,7 @@ pub fn channel_close(handle: Int) -> Bool:
         pith_word_unlock(channel.offset(LOCK))
         return is_open
 
-## `Channel.is_closed`: whether `close` was called.
+# `Channel.is_closed`: whether `close` was called.
 pub fn channel_is_closed(handle: Int) -> Bool:
     return unsafe not is_channel(handle) or is_shut(Pointer(handle))
 
@@ -470,8 +470,8 @@ unsafe fn has_sender(channel: Pointer) -> Bool:
     pith_word_unlock(channel.offset(LOCK))
     return is_found
 
-## `Channel.len`: how many values are in the channel. without a buffer, a value whose sender
-## waits is as good as there.
+# `Channel.len`: how many values are in the channel. without a buffer, a value whose sender
+# waits is as good as there.
 pub fn channel_len(handle: Int) -> Int:
     if not is_channel(handle):
         return 0
@@ -482,7 +482,7 @@ pub fn channel_len(handle: Int) -> Int:
         sent := bit_and(pith_atomic_load(channel.offset(SENT)), MOST)
         return max(sent - pith_atomic_load(channel.offset(RECEIVED)), 0)
 
-## `Channel.cap`: how many values the channel can hold.
+# `Channel.cap`: how many values the channel can hold.
 pub fn channel_cap(handle: Int) -> Int:
     return if is_channel(handle): unsafe Pointer(handle).load[Int](CAPACITY) else: 0
 
@@ -494,8 +494,8 @@ START := allocate_zeros(8)
 unsafe fn arm_at(owner: Pointer, index: Int) -> Pointer:
     return owner.offset(WAITERS + index * WAITER)
 
-## a select for up to this many arms. add the arms, call `select_wait`, and then
-## `select_received` or `select_end`.
+# a select for up to this many arms. add the arms, call `select_wait`, and then
+# `select_received` or `select_end`.
 pub fn select_new(arms: Int) -> Int:
     return allocate_zeros(WAITERS + arms * WAITER).address()
 
@@ -518,11 +518,11 @@ fn add_arm(waiting: Int, number: Int, side: Int, handle: Int, value: Int):
             arm.store[Int](side, SIDE)
             arm.store[Int](number, NUMBER)
 
-## add an arm that receives. the select takes over the caller's count of the channel.
+# add an arm that receives. the select takes over the caller's count of the channel.
 pub fn select_recv(waiting: Int, number: Int, channel: Int):
     add_arm(waiting, number, RECEIVERS, channel, 0)
 
-## add an arm that sends. the select takes over the counts of the channel and the value.
+# add an arm that sends. the select takes over the counts of the channel and the value.
 pub fn select_send(waiting: Int, number: Int, channel: Int, value: Int):
     add_arm(waiting, number, SENDERS, channel, value)
 
@@ -594,9 +594,9 @@ unsafe fn leave(arm: Pointer):
         remove(channel.offset(arm.load[Int](SIDE)), arm)
     pith_word_unlock(channel.offset(LOCK))
 
-## go on with one arm, and return its number, or -1 when none could within `most_ms`. the
-## select only looks for 0 or less, and has no limit for the largest number. it gives back the
-## counts that it took over, except the one of a value that it sent.
+# go on with one arm, and return its number, or -1 when none could within `most_ms`. the
+# select only looks for 0 or less, and has no limit for the largest number. it gives back the
+# counts that it took over, except the one of a value that it sent.
 pub fn select_wait(waiting: Int, most_ms: Int) -> Int:
     unsafe:
         owner := Pointer(waiting)
@@ -615,7 +615,7 @@ pub fn select_wait(waiting: Int, most_ms: Int) -> Int:
             pith_channel_let_go(channel)
         return number
 
-## end a select whose arm received, and return what it received.
+# end a select whose arm received, and return what it received.
 pub fn select_received(waiting: Int) -> Int?:
     unsafe:
         arm := Pointer(Pointer(waiting).load[Int](GOT))
@@ -623,6 +623,6 @@ pub fn select_received(waiting: Int) -> Int?:
         free(Pointer(waiting))
         return if arm.is_null(): none else: value
 
-## end a select that went on with any other arm.
+# end a select that went on with any other arm.
 pub fn select_end(waiting: Int):
     unsafe free(Pointer(waiting))

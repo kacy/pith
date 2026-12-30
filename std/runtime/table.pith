@@ -45,15 +45,15 @@ extern "pith":
     fn pith_retain_values(words: Pointer, count: Int, kind: Int)
     fn pith_cc_visit(value: Int, kind: Int)
 
-## the size of an entry that is a number.
+# the size of an entry that is a number.
 pub WORD := 8
-## the size of an entry that is a text.
+# the size of an entry that is a text.
 pub TEXT := 24
-## the same for the entries of a map, which have a value too.
+# the same for the entries of a map, which have a value too.
 pub WORD_PAIR := 16
 pub TEXT_PAIR := 32
 
-## the longest text that is in the words of its entry.
+# the longest text that is in the words of its entry.
 pub SHORT := 22
 LONG := -72057594037927936
 
@@ -84,7 +84,7 @@ pub struct Table:
     # slot. the next bit is `KEEPS`. then come 4 bits for the kind of the values, and the size of
     # an entry comes last. each search waits for this word, so a removal doesn't write it.
     shape: Int
-    ## how many entries it has.
+    # how many entries it has.
     pub len: Int
 
 MASK := 0xffffffffff
@@ -108,7 +108,7 @@ fn count_of(table: Table) -> Int:
 # the slots of a table without memory: 16 bytes that no entry has, half of which are `EMPTY`
 NO_SLOTS := unsafe "üüüüüüüü".pointer()
 
-## an empty table with entries of `size` bytes.
+# an empty table with entries of `size` bytes.
 pub fn new_table(size: Int) -> Table:
     return Table(NO_SLOTS, bit_shl(size, SIZE_BIT), 0)
 
@@ -179,7 +179,7 @@ fn without_first(group: Int) -> Int:
 fn tag_of(hash: Int) -> Int:
     return bit_shr(hash, 57)
 
-## the hash of a number.
+# the hash of a number.
 pub fn hash_number(key: Int) -> Int:
     mixed := bit_xor(key, KEY_0).wrapping_mul(KEY_1)
     return bit_xor(mixed, bit_shr(mixed, 32)).wrapping_mul(KEY_2)
@@ -245,7 +245,7 @@ unsafe fn new_text(entry: Pointer) -> Pointer:
 # each of these gives the slot of a key, or a negative number when the table doesn't have it.
 # with `adds` it gets an entry then, and the number is the complement of its slot.
 
-## the slot of a number.
+# the slot of a number.
 pub fn seek_number(table: Table, key: Int, adds: Bool) -> Int:
     hash := hash_number(key)
     slots := table.slots
@@ -282,13 +282,13 @@ fn seek_groups(table: Table, hash: Int, key: Int, adds: Bool) -> Int:
         at = bit_and(at.wrapping_add(step), shape)
     return -1
 
-## the slot of a text with these bytes. with `adds`, `start` has to be that of a String, which
-## the entry of a long text keeps.
+# the slot of a text with these bytes. with `adds`, `start` has to be that of a String, which
+# the entry of a long text keeps.
 pub unsafe fn seek_text(table: Table, start: Pointer, count: Int, adds: Bool) -> Int:
     return if count > SHORT: seek_long(table, start, count, adds) else: seek_short(table, start, count, adds)
 
-## the same for a text of up to 22 bytes. most searches end with the first group of slots. this
-## looks at that group without a loop, so that all it needs stays in registers.
+# the same for a text of up to 22 bytes. most searches end with the first group of slots. this
+# looks at that group without a loop, so that all it needs stays in registers.
 pub unsafe fn seek_short(table: Table, start: Pointer, count: Int, adds: Bool) -> Int:
     mut one := 0
     mut two := 0
@@ -401,7 +401,7 @@ unsafe fn seek_alike(table: Table, hash: Int, count: Int, passed: Int) -> Int:
 # with `adds` it gets an entry then, whose value is 0. the address is good until the map
 # changes. nearly all searches end here, so these know the size of an entry.
 
-## where the value of a number is.
+# where the value of a number is.
 pub fn place_of_number(map: Table, key: Int, adds: Bool) -> Pointer:
     hash := hash_number(key)
     slots := map.slots
@@ -417,7 +417,7 @@ pub fn place_of_number(map: Table, key: Int, adds: Bool) -> Pointer:
             return if adds: value_at(map, add_entry(map, hash, at.wrapping_add(empty.trailing_zeros()), key, 0, 0)) else: Pointer(0)
     return place_in(map, seek_groups(map, hash, key, adds), adds)
 
-## where the value of a text with these bytes is. with `adds`, `start` has to be that of a String.
+# where the value of a text with these bytes is. with `adds`, `start` has to be that of a String.
 pub fn place_of_text(map: Table, start: Pointer, count: Int, adds: Bool) -> Pointer:
     if count > SHORT:
         return place_in(map, unsafe seek_long(map, start, count, adds), adds)
@@ -475,11 +475,11 @@ STRUCTS := 4
 fn kind_of(map: Table) -> Int:
     return bit_and(bit_shr(map.shape, KIND_BIT), 15)
 
-## say that a map has counts of its values, which are of this kind.
+# say that a map has counts of its values, which are of this kind.
 pub fn learn_kind(mut map: Table, kind: Int):
     map.shape = bit_or(map.shape, bit_shl(kind, KIND_BIT))
 
-## take a count of a value.
+# take a count of a value.
 pub fn retain_value(value: Int, kind: Int):
     unsafe:
         if kind == STRUCTS:
@@ -489,7 +489,7 @@ pub fn retain_value(value: Int, kind: Int):
         else:
             pith_retain_value(value, kind)
 
-## give up a count of a value. this can run code of the program, which can change the map.
+# give up a count of a value. this can run code of the program, which can change the map.
 pub fn release_value(value: Int, kind: Int):
     unsafe:
         if kind == STRUCTS:
@@ -499,14 +499,14 @@ pub fn release_value(value: Int, kind: Int):
         else:
             pith_release_value(value, kind)
 
-## take the entry with the value at `place` out of a map. the value, and the map's count of it,
-## go to the caller.
+# take the entry with the value at `place` out of a map. the value, and the map's count of it,
+# go to the caller.
 pub fn take_value(map: Table, place: Pointer) -> Int:
     value := unsafe place.load[Int]()
     remove_entry(map, slot_of(map, place))
     return value
 
-## the same, but the map gives up its count of the value.
+# the same, but the map gives up its count of the value.
 pub fn drop_value(map: Table, place: Pointer):
     value := take_value(map, place)
     if bit_and(map.shape, KIND) != 0:
@@ -527,8 +527,8 @@ fn drop_values(map: Table):
         release_value(unsafe value_at(map, slot).load[Int](), kind)
         slot = next_entry(map, slot + 1)
 
-## write the numbers that are the keys of a map to `keys` on, and the words of its values to
-## `values` on.
+# write the numbers that are the keys of a map to `keys` on, and the words of its values to
+# `values` on.
 pub unsafe fn copy_number_pairs(map: Table, keys: Pointer, values: Pointer):
     slots := map.slots
     count := count_of(map)
@@ -544,8 +544,8 @@ pub unsafe fn copy_number_pairs(map: Table, keys: Pointer, values: Pointer):
             entries = without_first(entries)
         at = at.wrapping_add(8)
 
-## the same for texts, as the addresses of Strings. a loop for both kinds of key is slower for
-## numbers, because the size of an entry isn't known in it.
+# the same for texts, as the addresses of Strings. a loop for both kinds of key is slower for
+# numbers, because the size of an entry isn't known in it.
 pub unsafe fn copy_text_pairs(map: Table, keys: Pointer, values: Pointer):
     slots := map.slots
     count := count_of(map)
@@ -562,13 +562,13 @@ pub unsafe fn copy_text_pairs(map: Table, keys: Pointer, values: Pointer):
             entries = without_first(entries)
         at = at.wrapping_add(8)
 
-## the words of the values, in the order of the keys. the list has a count of each if `counted`.
+# the words of the values, in the order of the keys. the list has a count of each if `counted`.
 pub fn values_of(map: Table, counted: Bool) -> List[Int]:
     if map.len == 0:
         return []
     return list_of_values(map, words_at(map, size_of(map) - 8), counted)
 
-## a list of the words of all values, which `words` has. the memory belongs to the list then.
+# a list of the words of all values, which `words` has. the memory belongs to the list then.
 pub fn list_of_values(map: Table, words: Pointer, counted: Bool) -> List[Int]:
     kind := if counted: kind_of(map) else: 0
     if kind != 0:
@@ -586,7 +586,7 @@ fn visited_kind(kind: Int) -> Int:
         8 => 9
         _ => 0
 
-## show the values of a map to the runtime.
+# show the values of a map to the runtime.
 pub fn trace_table(map: Table):
     kind := visited_kind(kind_of(map))
     if kind == 0:
@@ -682,14 +682,14 @@ MADV_HUGEPAGE := 14
 # a multiple of each page size that linux has
 PAGE := 65536
 
-## new memory of `size` bytes. for 0 bytes it is null, so that nobody has to free it: a list
-## without elements ignores the address it is made of.
+# new memory of `size` bytes. for 0 bytes it is null, so that nobody has to free it: a list
+# without elements ignores the address it is made of.
 pub fn allocate(size: Int) -> Pointer:
     if size == 0:
         return Pointer(0)
     return checked(unsafe malloc(size))
 
-## new memory of `size` bytes that are 0. at least one is needed.
+# new memory of `size` bytes that are 0. at least one is needed.
 pub fn allocate_zeros(size: Int) -> Pointer:
     return checked(unsafe calloc(1, size))
 
@@ -758,7 +758,7 @@ unsafe fn store_entry(entry: Pointer, size: Int, one: Int, two: Int, three: Int,
         entry.store[Int](two, 8)
         entry.store[Int](three, 16)
 
-## take the entry of a slot out of the table. nothing happens for a negative number.
+# take the entry of a slot out of the table. nothing happens for a negative number.
 pub fn remove_entry(mut table: Table, slot: Int):
     if slot < 0:
         return
@@ -796,7 +796,7 @@ fn release_texts(table: Table):
         release_text(entry_at(table, slot))
         slot = next_entry(table, slot + 1)
 
-## take all entries out of the table, which keeps its memory for others.
+# take all entries out of the table, which keeps its memory for others.
 pub fn clear_table(mut table: Table):
     count := count_of(table)
     if count == 0:
@@ -829,7 +829,7 @@ fn next_entry(table: Table, start: Int) -> Int:
         at += 8
     return -1
 
-## the numbers that are the keys of a table.
+# the numbers that are the keys of a table.
 pub fn numbers_of(table: Table) -> List[Int]:
     return if table.len == 0: [] else: unsafe pith_number_list(words_at(table, 0), table.len)
 
@@ -856,7 +856,7 @@ fn words_at(table: Table, offset: Int) -> Pointer:
         at = at.wrapping_add(8)
     return words
 
-## the texts that are the keys of a table.
+# the texts that are the keys of a table.
 pub fn texts_of(table: Table) -> List[String]:
     if table.len == 0:
         return []
@@ -883,7 +883,7 @@ unsafe fn copy_texts(table: Table, target: Pointer) -> Pointer:
         at = at.wrapping_add(8)
     return next
 
-## whether two tables have the same texts as their keys.
+# whether two tables have the same texts as their keys.
 pub fn same_texts(one: Table, other: Table) -> Bool:
     if one.len != other.len:
         return false
@@ -904,7 +904,7 @@ unsafe fn has_text(table: Table, entry: Pointer) -> Bool:
         return seek_hashed(table, bit_shl(three, 8), Pointer(one), two) >= 0
     return seek_words(table, hash_words(one, two, three), one, two, three, false) >= 0
 
-## a table with the same entries.
+# a table with the same entries.
 pub fn copy_table(table: Table) -> Table:
     size := size_of(table)
     count := count_of(table)

@@ -18,52 +18,52 @@ from ir import number
 from text import byte_at, lines_of
 from std.bytes import ByteBuffer
 
-## the first metadata number used here: the prelude's stay below it. two flags and
-## a type follow it, then a scope for each function, then the places.
+# the first metadata number used here: the prelude's stay below it. two flags and
+# a type follow it, then a scope for each function, then the places.
 UNIT := 1000
 SCOPES := 1004
 
-## the metadata numbers of loops start here, above those of the places.
+# the metadata numbers of loops start here, above those of the places.
 LOOPS := 1000000000
 
-## how the runtime packs a file and a line into 32 bits.
+# how the runtime packs a file and a line into 32 bits.
 LINES := 1048576
 MAX_FILE := 4094
 
-## from here on, such a number is the one of a place. a module has far fewer than a million.
+# from here on, such a number is the one of a place. a module has far fewer than a million.
 PLACE := (MAX_FILE + 1) * LINES
 
-## what the traces say about one function.
+# what the traces say about one function.
 pub struct SourceFunction:
-    ## empty for a function that has no frame
+    # empty for a function that has no frame
     pub name: String
     pub file: Int
     pub line: Int
 
-## a line of a function. `caller` is the place it was inlined at, or 0.
+# a line of a function. `caller` is the place it was inlined at, or 0.
 struct Place:
     function: Int
     line: Int
     caller: Int
 
-## some places, each once.
+# some places, each once.
 struct Places:
     all: List[Place] = []
-    ## the index of each, by its key
+    # the index of each, by its key
     known: Map[Int, Int] = {}
 
-## the source functions and files of a program, for its traces.
+# the source functions and files of a program, for its traces.
 pub struct Sources:
     pub files: List[String] = []
     pub functions: List[SourceFunction] = []
-    ## in the order of their metadata numbers
+    # in the order of their metadata numbers
     places: Places = Places()
-    ## how many loops have a metadata number
+    # how many loops have a metadata number
     loops: Int = 0
-    ## whether these are the sources of the library
+    # whether these are the sources of the library
     pub is_library: Bool = false
 
-## sources with nothing in them yet.
+# sources with nothing in them yet.
 pub fn new_sources() -> Sources:
     return Sources()
 
@@ -73,7 +73,7 @@ fn pack_location(file: Int, line: Int) -> Int:
     return kept_file * LINES + kept_line
 
 impl Places:
-    ## the index of a place, which is added when it is new.
+    # the index of a place, which is added when it is new.
     fn index(function: Int, line: Int, caller: Int) -> Int:
         # a program has far fewer than a million functions and four million places
         key := (function * LINES + line) * 4194304 + caller
@@ -83,18 +83,18 @@ impl Places:
         self.all.push(Place(function, line, caller))
         return self.all.len() - 1
 
-## the module's descriptor, as an llvm name.
+# the module's descriptor, as an llvm name.
 pub fn descriptor(module: Int) -> String:
     return "\"pith.traces.{module}\""
 
-## the names an object format has for what the tables need.
+# the names an object format has for what the tables need.
 struct Format:
-    ## what starts a label that stays out of the object
+    # what starts a label that stays out of the object
     label: String
-    ## what the assembler has before the name of an llvm global
+    # what the assembler has before the name of an llvm global
     global_prefix: String
     hidden: String
-    ## the section for data with addresses in it, and the one for other constants
+    # the section for data with addresses in it, and the one for other constants
     addresses: String
     constants: String
 
@@ -104,8 +104,8 @@ fn elf() -> Format:
 fn mach_o() -> Format:
     return Format(label: "L", global_prefix: "_", hidden: ".private_extern", addresses: "__DATA,__const", constants: "__TEXT,__const")
 
-## the format of some assembly, which its first section shows. a module without functions can
-## have no section, and then only a mac's has the version of the system in it.
+# the format of some assembly, which its first section shows. a module without functions can
+# have no section, and then only a mac's has the version of the system in it.
 fn format_of(assembly: String) -> Format:
     for line in lines_of(assembly):
         if line.starts_with("\t.build_version"):
@@ -115,28 +115,28 @@ fn format_of(assembly: String) -> Format:
     return elf()
 
 impl Format:
-    ## the assembler's name for a module's descriptor.
+    # the assembler's name for a module's descriptor.
     fn descriptor(module: Int) -> String:
         return "\"{self.global_prefix}pith.traces.{module}\""
 
 impl Sources:
-    ## the metadata number of a function's scope.
+    # the metadata number of a function's scope.
     pub fn scope(function: Int) -> Int:
         return SCOPES + function
 
-    ## the metadata number of a line in a function, which was inlined at the place
-    ## numbered `caller` unless that is 0.
+    # the metadata number of a line in a function, which was inlined at the place
+    # numbered `caller` unless that is 0.
     pub fn place(function: Int, line: Int, caller: Int) -> Int:
         # a function that the compiler made has the line 0. llvm would leave that out after
         # another line 0, even one of another function
         return SCOPES + self.functions.len() + self.places.index(function, max(line, 1), caller)
 
-    ## a metadata number for a loop.
+    # a metadata number for a loop.
     pub fn new_loop() -> Int:
         self.loops += 1
         return LOOPS + self.loops
 
-    ## the debug info for the functions in one module.
+    # the debug info for the functions in one module.
     pub fn metadata(functions: List[Int]) -> String:
         text := bytes.buffer()
         text.write_string_utf8("!llvm.dbg.cu = !{{!{UNIT}}}\n!llvm.module.flags = !{{!{UNIT + 1}, !{UNIT + 2}}}\n")
@@ -166,9 +166,9 @@ impl Sources:
                 text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
         return text.string()
 
-    ## the assembly of a module, with trace tables in place of debug info. the tables name every
-    ## function of the module, and the linker keeps what they name: so the library has none, and
-    ## a program gets only the functions it calls.
+    # the assembly of a module, with trace tables in place of debug info. the tables name every
+    # function of the module, and the linker keeps what they name: so the library has none, and
+    # a program gets only the functions it calls.
     pub fn tables(assembly: String, module: Int, modules: Int) -> String:
         out := bytes.buffer_with_capacity(assembly.len())
         format := format_of(assembly)
@@ -207,7 +207,7 @@ impl Sources:
             tables.write(out, module, modules)
         return out.string()
 
-## the comment at the end of a line.
+# the comment at the end of a line.
 fn comment_in(code: String) -> String?:
     for sign in ["# ", "// ", "; "]:
         if let parts = code.split_once(sign):
@@ -217,16 +217,16 @@ fn comment_in(code: String) -> String?:
 fn is_digit(byte: Int) -> Bool:
     return byte >= 48 and byte <= 57
 
-## whether this is a `.loc` line, and not a `.local` one.
+# whether this is a `.loc` line, and not a `.local` one.
 fn is_location(code: String) -> Bool:
     return code.starts_with(".loc") and not code.starts_with(".local")
 
-## whether this is a `.file 3 "name"` line, which belongs to the debug info.
+# whether this is a `.file 3 "name"` line, which belongs to the debug info.
 fn is_numbered_file(code: String) -> Bool:
     return code.starts_with(".file") and leading_digits(code.substring(5, code.len()).trim()) != ""
 
-## whether a trace can name the address of this instruction: that of a call, or
-## of a trap.
+# whether a trace can name the address of this instruction: that of a call, or
+# of a trap.
 fn stops(code: String) -> Bool:
     if code.starts_with("call"):
         return true
@@ -237,14 +237,14 @@ fn stops(code: String) -> Bool:
         "bl" | "blr" | "ud2" | "udf" => true
         _ => false
 
-## the digits a text starts with, or "".
+# the digits a text starts with, or "".
 fn leading_digits(text: String) -> String:
     mut end := 0
     while end < text.len() and is_digit(byte_at(text, end)):
         end += 1
     return text.substring(0, end)
 
-## the place that a part of a comment names, such as `4:9`.
+# the place that a part of a comment names, such as `4:9`.
 fn place_in(text: String) -> Place?:
     if let parts = text.trim().split_once(":"):
         if let function = number(parts.0):
@@ -252,23 +252,23 @@ fn place_in(text: String) -> Place?:
                 return Place(function, line, 0)
     return none
 
-## one function's code.
+# one function's code.
 struct Symbol:
-    ## the number in its begin and end labels
+    # the number in its begin and end labels
     label: String
-    ## its number in `Sources.functions`, or none while no call has named it
+    # its number in `Sources.functions`, or none while no call has named it
     source: Int? = none
-    ## its part of `Tables.lines`
+    # its part of `Tables.lines`
     first_line: Int
     end_line: Int
 
-## the text all names and paths are slices of.
+# the text all names and paths are slices of.
 struct Strings:
     text: ByteBuffer = bytes.buffer()
     known: Map[String, Int] = {}
 
 impl Strings:
-    ## where a text is, and its length.
+    # where a text is, and its length.
     fn slice(text: String) -> String:
         return "{self.offset(text)},{text.len()}"
 
@@ -282,22 +282,22 @@ impl Strings:
         self.known[text] = offset
         return offset
 
-## a function as the tables have it.
+# a function as the tables have it.
 struct Named:
-    ## the slice with its name
+    # the slice with its name
     name: String = "0,0"
-    ## the file and line it starts at
+    # the file and line it starts at
     location: Int = 0
 
 struct Tables:
     sources: Sources
     format: Format
     symbols: List[Symbol] = []
-    ## the function that the code read last is in
+    # the function that the code read last is in
     current: Symbol? = none
-    ## for each entry, what the runtime reads as the place at its label
+    # for each entry, what the runtime reads as the place at its label
     lines: List[Int] = []
-    ## a place's number is its index here plus one, and so is `caller`
+    # a place's number is its index here plus one, and so is `caller`
     places: Places = Places()
     names: Map[Int, Named] = {}
     strings: Strings = Strings()
@@ -314,9 +314,9 @@ impl Tables:
             symbol.end_line = self.lines.len()
         self.current = none
 
-    ## record that the code from here on is at the place a comment describes, and
-    ## return the label to put there. none when it still is, or when there is no
-    ## place in the comment.
+    # record that the code from here on is at the place a comment describes, and
+    # return the label to put there. none when it still is, or when there is no
+    # place in the comment.
     fn mark(comment: String) -> String?:
         if let symbol = self.current:
             mut chain: List[Place] := []
@@ -395,7 +395,7 @@ fn write_byte_lines(out: ByteBuffer, text: Bytes):
         out.write_string_utf8("\t.byte\t{values.join(",")}\n")
         start += 32
 
-## the `.long` lines after a label, without the directive.
+# the `.long` lines after a label, without the directive.
 fn words_at(assembly: String, label: String) -> List[String]:
     mut found: List[String] := []
     mut is_after := false

@@ -4,13 +4,13 @@
 # type on the way in, and a narrower result is widened to a word. a `callback` line does
 # the same for a function of the program that C calls, the other way around.
 
-## a machine type of the ir, as llvm spells it.
+# a machine type of the ir, as llvm spells it.
 pub struct MachineType:
     pub name: String
-    ## how a call fills the bits above a narrow argument, and a callback those above its
-    ## result
+    # how a call fills the bits above a narrow argument, and a callback those above its
+    # result
     pub attribute: String = ""
-    ## the instruction that widens a result to a word, or "" for one that is a word
+    # the instruction that widens a result to a word, or "" for one that is a word
     pub widen: String = ""
 
 MACHINE_TYPES := {
@@ -32,16 +32,16 @@ fn result_address(size: String) -> MachineType:
     return MachineType("ptr", " sret([{size} x i8]) align 8")
 
 pub struct ExternFunction:
-    ## what the linker calls it
+    # what the linker calls it
     pub symbol: String
     pub result: MachineType
-    ## the types of a struct that comes back in several parts, or none for any other result
+    # the types of a struct that comes back in several parts, or none for any other result
     pub parts: List[String] = []
     pub params: List[MachineType]
-    ## how many parameters come before `...`, or none for a function without it
+    # how many parameters come before `...`, or none for a function without it
     fixed: Int? = none
 
-## read the words of an `extern` line.
+# read the words of an `extern` line.
 pub fn read_extern(words: List[String]) -> ExternFunction!:
     mut types: List[MachineType] := []
     mut parts: List[String] := []
@@ -69,8 +69,8 @@ pub fn read_extern(words: List[String]) -> ExternFunction!:
     return ExternFunction(symbol: symbol, result: types[0], parts: parts, params: types.slice(1, types.len()), fixed: fixed)
 
 impl ExternFunction:
-    ## what a function that C calls gives back. one with nothing to give returns a word,
-    ## as the rest of the program's do, and C doesn't look at it.
+    # what a function that C calls gives back. one with nothing to give returns a word,
+    # as the rest of the program's do, and C doesn't look at it.
     pub fn returns() -> MachineType:
         return if self.result.name == "void": MACHINE_TYPES["i64"] else: self.result
 
@@ -81,12 +81,12 @@ impl ExternFunction:
             params.push("...")
         return "({params.join(", ")})"
 
-    ## `nobuiltin` keeps every call that the program makes. llvm knows functions such as
-    ## `memset` and `free` by name, and would drop a wipe of memory that is freed next.
+    # `nobuiltin` keeps every call that the program makes. llvm knows functions such as
+    # `memset` and `free` by name, and would drop a wipe of memory that is freed next.
     pub fn declaration() -> String:
         return "declare {self.result.name} @{self.symbol}{self.declared_params()} nobuiltin nounwind nomerge\n"
 
-    ## how a call starts. llvm wants to see the types of a function that takes `...`.
+    # how a call starts. llvm wants to see the types of a function that takes `...`.
     pub fn call_start() -> String:
         types := if self.fixed != none: self.declared_params() + " " else: ""
         return "call {self.result.name} {types}@{self.callee()}"

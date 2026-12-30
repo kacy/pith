@@ -8,15 +8,15 @@ import std.bits as bits
 import std.bytes as bytes
 from std.bytes import ByteBuffer
 
-## reader state over the deflate stream: byte position and bit offset.
+# reader state over the deflate stream: byte position and bit offset.
 struct BitReader:
     data: Bytes
     pos: Int
     bit: Int
 
-## a canonical huffman decoder: per-length symbol counts, symbols ordered by
-## (length, symbol), and a 9-bit lsb-first fast lookup table packing
-## `(sym << 5) | bit_len` (0 = slow path for 10..15-bit codes or invalid).
+# a canonical huffman decoder: per-length symbol counts, symbols ordered by
+# (length, symbol), and a 9-bit lsb-first fast lookup table packing
+# `(sym << 5) | bit_len` (0 = slow path for 10..15-bit codes or invalid).
 struct Huffman:
     counts: List[Int]
     symbols: List[Int]
@@ -585,42 +585,42 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
             out_len += length
     return true
 
-## an inflate result that also reports where the stream ended, so a
-## caller reading concatenated members knows where the next begins.
+# an inflate result that also reports where the stream ended, so a
+# caller reading concatenated members knows where the next begins.
 pub struct InflateResult:
     pub payload: Bytes
     pub next_pos: Int
 
-## a default ceiling on inflate output. a deflate back-reference emits up to
-## 258 bytes per symbol, so a tiny stream can expand without bound — without a
-## cap a ~400 kb "bomb" exhausts memory and kills the process. callers that
-## legitimately decompress larger data pass an explicit limit via the
-## `*_bounded` variants.
+# a default ceiling on inflate output. a deflate back-reference emits up to
+# 258 bytes per symbol, so a tiny stream can expand without bound — without a
+# cap a ~400 kb "bomb" exhausts memory and kills the process. callers that
+# legitimately decompress larger data pass an explicit limit via the
+# `*_bounded` variants.
 pub DEFAULT_MAX_OUTPUT := 268435456
 
-## decompress a raw deflate stream starting at `start`; bad streams
-## fail with a message naming what was malformed. output is capped at
-## `DEFAULT_MAX_OUTPUT` — use `inflate_bounded` for a different limit.
+# decompress a raw deflate stream starting at `start`; bad streams
+# fail with a message naming what was malformed. output is capped at
+# `DEFAULT_MAX_OUTPUT` — use `inflate_bounded` for a different limit.
 pub fn inflate(data: Bytes, start: Int) -> Bytes!:
     return inflate_with_end(data, start)!.payload
 
-## inflate with an explicit output ceiling; fails once the decoded size
-## would exceed `max_output`.
+# inflate with an explicit output ceiling; fails once the decoded size
+# would exceed `max_output`.
 pub fn inflate_bounded(data: Bytes, start: Int, max_output: Int) -> Bytes!:
     return inflate_with_end_bounded(data, start, max_output)!.payload
 
-## inflate, also reporting the byte position just past the stream —
-## a partly consumed final byte counts as consumed.
+# inflate, also reporting the byte position just past the stream —
+# a partly consumed final byte counts as consumed.
 pub fn inflate_with_end(data: Bytes, start: Int) -> InflateResult!:
     return inflate_with_end_bounded(data, start, DEFAULT_MAX_OUTPUT)!
 
-## inflate_with_end with an explicit output ceiling. output accumulates in a
-## byte buffer (one byte per position, not a boxed list element), so peak
-## memory tracks the decoded size rather than a multiple of it.
+# inflate_with_end with an explicit output ceiling. output accumulates in a
+# byte buffer (one byte per position, not a boxed list element), so peak
+# memory tracks the decoded size rather than a multiple of it.
 pub fn inflate_with_end_bounded(data: Bytes, start: Int, max_output: Int) -> InflateResult!:
     return inflate_with_end_bounded_hint(data, start, max_output, 0)!
 
-## inflate_with_end_bounded with an initial output buffer capacity hint.
+# inflate_with_end_bounded with an initial output buffer capacity hint.
 pub fn inflate_with_end_bounded_hint(data: Bytes, start: Int, max_output: Int, size_hint: Int) -> InflateResult!:
     r := BitReader(data, start, 0)
     mut cap_hint := if size_hint > 0: size_hint else: (data.len() - start) * 4

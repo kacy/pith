@@ -1,62 +1,62 @@
-## std.shutdown - stop accepting, finish what is in flight, then exit.
-##
-## a rolling deploy sends SIGTERM, waits a grace period, and then sends SIGKILL.
-## everything still running when the second signal lands is lost: half-written
-## responses, severed streams, a telemetry batch that never left the process.
-## draining is what turns that into a clean handover.
-##
-##     import std.shutdown as shutdown
-##     import std.web as web
-##
-##     fn main():
-##         shutdown.on_signals() catch 0
-##         app := web.new().get("/", home)
-##         app.listen("0.0.0.0", 8080) catch 0
-##
-## `on_signals()` arms SIGTERM/SIGINT/SIGHUP and requests a drain when one
-## arrives. `listen` then returns instead of blocking forever, and returns only
-## after the in-flight requests have finished or the grace period has expired.
-##
-## ## the three moving parts
-##
-## - **listeners.** a server registers its listening fd here. `request()` calls
-##   `shutdown(2)` on each, which both stops new connections and wakes the
-##   waiting accept loop immediately — no polling for the flag. the loop still
-##   closes its own listener, so the close stays with the loop that owns it.
-## - **in-flight work.** a server calls `enter()` on its accept loop, the moment
-##   a connection is accepted, and the task it hands that connection to calls
-##   `leave()` when it is done — so `drain()` knows when the last one is out.
-## - **flushes.** a subsystem with its own shutdown work — the telemetry
-##   exporter is the one in std — calls `expect_flush()` up front and
-##   `flush_done()` when it has finished. `drain()` waits for those too, which
-##   is what keeps a clean shutdown from losing spans.
-##
-## every count is a count, not a flag, so nested servers and several subsystems
-## compose without coordinating with each other.
-##
-## ## streams that never end
-##
-## a drain waits for work to finish, and a stream that never finishes would
-## outlast any grace period. `stream_deadline()` splits the period in half: the
-## first half is the handler's, the second is the framework's, and both halves
-## read the same timestamp so they cannot drift apart. see docs/signals.md.
+# std.shutdown - stop accepting, finish what is in flight, then exit.
+#
+# a rolling deploy sends SIGTERM, waits a grace period, and then sends SIGKILL.
+# everything still running when the second signal lands is lost: half-written
+# responses, severed streams, a telemetry batch that never left the process.
+# draining is what turns that into a clean handover.
+#
+#     import std.shutdown as shutdown
+#     import std.web as web
+#
+#     fn main():
+#         shutdown.on_signals() catch 0
+#         app := web.new().get("/", home)
+#         app.listen("0.0.0.0", 8080) catch 0
+#
+# `on_signals()` arms SIGTERM/SIGINT/SIGHUP and requests a drain when one
+# arrives. `listen` then returns instead of blocking forever, and returns only
+# after the in-flight requests have finished or the grace period has expired.
+#
+# ## the three moving parts
+#
+# - **listeners.** a server registers its listening fd here. `request()` calls
+#   `shutdown(2)` on each, which both stops new connections and wakes the
+#   waiting accept loop immediately — no polling for the flag. the loop still
+#   closes its own listener, so the close stays with the loop that owns it.
+# - **in-flight work.** a server calls `enter()` on its accept loop, the moment
+#   a connection is accepted, and the task it hands that connection to calls
+#   `leave()` when it is done — so `drain()` knows when the last one is out.
+# - **flushes.** a subsystem with its own shutdown work — the telemetry
+#   exporter is the one in std — calls `expect_flush()` up front and
+#   `flush_done()` when it has finished. `drain()` waits for those too, which
+#   is what keeps a clean shutdown from losing spans.
+#
+# every count is a count, not a flag, so nested servers and several subsystems
+# compose without coordinating with each other.
+#
+# ## streams that never end
+#
+# a drain waits for work to finish, and a stream that never finishes would
+# outlast any grace period. `stream_deadline()` splits the period in half: the
+# first half is the handler's, the second is the framework's, and both halves
+# read the same timestamp so they cannot drift apart. see docs/signals.md.
 
 import std.signal as signal
 import std.time as time
 
-## how often a drain re-checks whether the last request has finished. small,
-## because it only runs during shutdown and only until the count reaches zero.
+# how often a drain re-checks whether the last request has finished. small,
+# because it only runs during shutdown and only until the count reaches zero.
 pub POLL_INTERVAL_MS := 5
 
-## the longest a subsystem waiting on `wait_requested` sleeps before re-checking
-## the flag. this is the latency between a signal arriving and a background
-## subsystem noticing, and it is deliberately coarse: the cost is a handful of
-## short parks per second on an otherwise idle task.
+# the longest a subsystem waiting on `wait_requested` sleeps before re-checking
+# the flag. this is the latency between a signal arriving and a background
+# subsystem noticing, and it is deliberately coarse: the cost is a handful of
+# short parks per second on an otherwise idle task.
 pub WAKE_SLICE_MS := 100
 
-## the default grace period for a drain, in milliseconds. kubernetes defaults to
-## a 30 second grace period before SIGKILL, so finishing well inside that leaves
-## room for the final telemetry flush.
+# the default grace period for a drain, in milliseconds. kubernetes defaults to
+# a 30 second grace period before SIGKILL, so finishing well inside that leaves
+# room for the final telemetry flush.
 pub DEFAULT_DRAIN_MS := 15000
 
 # one lock over all of the state below. every access goes through it, so a
@@ -77,28 +77,28 @@ guard mu:
     mut inflight_count := 0
     mut pending_flushes := 0
 
-## whether a graceful shutdown has been requested. an accept loop tests this to
-## tell "the accept failed because we are shutting down" from "the accept failed
-## because something broke" — the first ends the loop, the second backs off and
-## retries. a long-lived handler polls it to finish its own work early.
+# whether a graceful shutdown has been requested. an accept loop tests this to
+# tell "the accept failed because we are shutting down" from "the accept failed
+# because something broke" — the first ends the loop, the second backs off and
+# retries. a long-lived handler polls it to finish its own work early.
 pub fn requested() -> Bool:
     locked mu:
         r := requested_flag
         return r
 
-## request a graceful shutdown: set the flag and shut down every registered
-## listener, so no new connection is accepted.
-##
-## `shutdown(2)` rather than `close(2)`, for two reasons. it wakes an accept loop
-## whichever way that loop is waiting — a green task parked on the epoll reactor
-## sees a hangup, and a plain thread blocked inside `accept` (which is what
-## `listen()` called straight from `main` is) gets an error back. a close from
-## here would wake it too, but the fd stays valid this way, so the accept loop
-## that owns the listener still closes it itself, exactly once, on its own way
-## out, and this registry stays the one place that decides who closes.
-##
-## idempotent: the flag re-sets and a second shutdown of the same socket is a
-## harmless no-op.
+# request a graceful shutdown: set the flag and shut down every registered
+# listener, so no new connection is accepted.
+#
+# `shutdown(2)` rather than `close(2)`, for two reasons. it wakes an accept loop
+# whichever way that loop is waiting — a green task parked on the epoll reactor
+# sees a hangup, and a plain thread blocked inside `accept` (which is what
+# `listen()` called straight from `main` is) gets an error back. a close from
+# here would wake it too, but the fd stays valid this way, so the accept loop
+# that owns the listener still closes it itself, exactly once, on its own way
+# out, and this registry stays the one place that decides who closes.
+#
+# idempotent: the flag re-sets and a second shutdown of the same socket is a
+# harmless no-op.
 pub fn request():
     now := time.mono_millis()
     # snapshot under the lock, act outside it: a syscall while holding a lock a
@@ -117,9 +117,9 @@ pub fn request():
     for fd in stopping:
         tcp_shutdown(fd)
 
-## register a listening fd so `request()` can stop it accepting. returns the fd,
-## so it reads naturally at a bind site. the accept loop still owns the close —
-## do it through `close_listener`, which unregisters at the same time.
+# register a listening fd so `request()` can stop it accepting. returns the fd,
+# so it reads naturally at a bind site. the accept loop still owns the close —
+# do it through `close_listener`, which unregisters at the same time.
 pub fn register_listener(fd: Int) -> Int:
     locked mu:
         listener_fds.push(fd)
@@ -141,61 +141,61 @@ fn take_listener(fd: Int) -> Bool:
         listener_fds = rest
         return found
 
-## close a registered listener, exactly once, and unregister it. a second call
-## is a no-op: the registration says which of a drain and a normal teardown owns
-## the close, so the two never disagree about whether the listener is gone.
+# close a registered listener, exactly once, and unregister it. a second call
+# is a no-op: the registration says which of a drain and a normal teardown owns
+# the close, so the two never disagree about whether the listener is gone.
 pub fn close_listener(fd: Int):
     if take_listener(fd):
         tcp_close(fd)
 
-## how many listeners are currently registered.
+# how many listeners are currently registered.
 pub fn listeners() -> Int:
     locked mu:
         n := listener_fds.len()
         return n
 
-## mark one unit of in-flight work started; `drain()` will not report a clean
-## shutdown until it leaves.
-##
-## call it *before* handing the work to a task, not as the task's first act.
-## between a `spawn` and the spawned task's first instruction the work is
-## invisible: it has not entered, a drain landing in that window sees nothing
-## outstanding and returns, and the connection it was about to serve is cut with
-## no response and no trace. counting from the accept can only ever count too
-## much — work that never starts — and that costs at most the grace period and
-## is reported by `drain()`, where counting too little loses a client silently.
+# mark one unit of in-flight work started; `drain()` will not report a clean
+# shutdown until it leaves.
+#
+# call it *before* handing the work to a task, not as the task's first act.
+# between a `spawn` and the spawned task's first instruction the work is
+# invisible: it has not entered, a drain landing in that window sees nothing
+# outstanding and returns, and the connection it was about to serve is cut with
+# no response and no trace. counting from the accept can only ever count too
+# much — work that never starts — and that costs at most the grace period and
+# is reported by `drain()`, where counting too little loses a client silently.
 pub fn enter():
     locked mu:
         inflight_count += 1
 
-## mark one unit of in-flight work finished. pair it with `enter()` through
-## `defer`, so a handler that fails still releases its count.
+# mark one unit of in-flight work finished. pair it with `enter()` through
+# `defer`, so a handler that fails still releases its count.
 pub fn leave():
     locked mu:
         if inflight_count > 0:
             inflight_count -= 1
 
-## how many units of work are in flight right now.
+# how many units of work are in flight right now.
 pub fn inflight() -> Int:
     locked mu:
         n := inflight_count
         return n
 
-## announce that this subsystem has shutdown work of its own to finish, so
-## `drain()` waits for it. std.obs calls this when its exporter starts.
+# announce that this subsystem has shutdown work of its own to finish, so
+# `drain()` waits for it. std.obs calls this when its exporter starts.
 pub fn expect_flush():
     locked mu:
         pending_flushes += 1
 
-## report that this subsystem's shutdown work is done. pair with
-## `expect_flush()`; a subsystem that never calls this holds the drain open for
-## the whole grace period.
+# report that this subsystem's shutdown work is done. pair with
+# `expect_flush()`; a subsystem that never calls this holds the drain open for
+# the whole grace period.
 pub fn flush_done():
     locked mu:
         if pending_flushes > 0:
             pending_flushes -= 1
 
-## how many subsystems have shutdown work still outstanding.
+# how many subsystems have shutdown work still outstanding.
 pub fn flushes_pending() -> Int:
     locked mu:
         n := pending_flushes
@@ -208,12 +208,12 @@ fn outstanding() -> Int:
         n := inflight_count + pending_flushes
         return n
 
-## block until a shutdown is requested or `timeout_ms` elapses; returns whether
-## one was requested. a background subsystem waits here instead of sleeping its
-## full interval blind, so a SIGTERM is noticed within WAKE_SLICE_MS rather than
-## up to a minute later.
-##
-## a zero or negative timeout is a bare poll of the flag.
+# block until a shutdown is requested or `timeout_ms` elapses; returns whether
+# one was requested. a background subsystem waits here instead of sleeping its
+# full interval blind, so a SIGTERM is noticed within WAKE_SLICE_MS rather than
+# up to a minute later.
+#
+# a zero or negative timeout is a bare poll of the flag.
 pub fn wait_requested(timeout_ms: Int) -> Bool:
     if requested():
         return true
@@ -230,12 +230,12 @@ pub fn wait_requested(timeout_ms: Int) -> Bool:
         time.delay(slice)
     return true
 
-## wait for subsystem flushes alone to finish, up to `deadline_ms`, ignoring
-## in-flight connections. returns how many are still outstanding — 0 means every
-## subsystem finished its shutdown work.
-##
-## this is the half a subsystem wants when it is shutting *itself* down while
-## the servers keep running; `drain()` is the whole-process version.
+# wait for subsystem flushes alone to finish, up to `deadline_ms`, ignoring
+# in-flight connections. returns how many are still outstanding — 0 means every
+# subsystem finished its shutdown work.
+#
+# this is the half a subsystem wants when it is shutting *itself* down while
+# the servers keep running; `drain()` is the whole-process version.
 pub fn wait_flushes(deadline_ms: Int) -> Int:
     deadline := time.mono_millis() + deadline_ms
     while flushes_pending() > 0:
@@ -244,10 +244,10 @@ pub fn wait_flushes(deadline_ms: Int) -> Int:
         time.delay(POLL_INTERVAL_MS)
     return 0
 
-## wait for in-flight work and subsystem flushes to finish, up to
-## `deadline_ms`. returns the amount of work still outstanding when it gave up —
-## 0 means everything finished cleanly, and anything else is what a rolling
-## deploy is about to cut off, which is worth logging.
+# wait for in-flight work and subsystem flushes to finish, up to
+# `deadline_ms`. returns the amount of work still outstanding when it gave up —
+# 0 means everything finished cleanly, and anything else is what a rolling
+# deploy is about to cut off, which is worth logging.
 pub fn drain(deadline_ms: Int) -> Int:
     deadline := time.mono_millis() + deadline_ms
     while outstanding() > 0:
@@ -256,42 +256,42 @@ pub fn drain(deadline_ms: Int) -> Int:
         time.delay(POLL_INTERVAL_MS)
     return 0
 
-## the grace period every std server gives its in-flight requests, in
-## milliseconds. one knob rather than an argument on each of the nine listen
-## entry points, because the right value is a property of the deployment — it
-## has to fit inside the orchestrator's own grace period — not of one listener.
+# the grace period every std server gives its in-flight requests, in
+# milliseconds. one knob rather than an argument on each of the nine listen
+# entry points, because the right value is a property of the deployment — it
+# has to fit inside the orchestrator's own grace period — not of one listener.
 pub fn drain_deadline() -> Int:
     locked mu:
         ms := drain_deadline_ms
         return ms
 
-## set the grace period every std server uses. call it once at startup, before
-## the servers begin. a non-positive value is ignored: draining with no grace at
-## all is indistinguishable from not draining, and is more likely a bug than an
-## intent.
+# set the grace period every std server uses. call it once at startup, before
+# the servers begin. a non-positive value is ignored: draining with no grace at
+# all is indistinguishable from not draining, and is more likely a bug than an
+# intent.
 pub fn set_drain_deadline(ms: Int):
     if ms <= 0:
         return
     locked mu:
         drain_deadline_ms = ms
 
-## drain using the configured grace period. this is what the std servers call
-## when their accept loop ends.
+# drain using the configured grace period. this is what the std servers call
+# when their accept loop ends.
 pub fn drain_default() -> Int:
     return drain(drain_deadline())
 
-## the moment a long-lived stream has to be closed by, as a `time.mono_millis()`
-## timestamp; 0 when no drain has begun.
-##
-## it is the midpoint of the grace period, and the whole reason it is a single
-## process-wide number rather than a per-stream one: the handler-facing side (a
-## streaming send that force-closes its rpc) and the transport side (a connection
-## that cancels its streams and stops waiting on the peer) both read it, so they
-## agree on the instant without coordinating, and neither can drift past the
-## other. the first half of the period is for handlers to finish on their own,
-## the second is for the framework to close what they did not, send a clean
-## status, and tear the connections down — all inside the deadline the
-## orchestrator gave.
+# the moment a long-lived stream has to be closed by, as a `time.mono_millis()`
+# timestamp; 0 when no drain has begun.
+#
+# it is the midpoint of the grace period, and the whole reason it is a single
+# process-wide number rather than a per-stream one: the handler-facing side (a
+# streaming send that force-closes its rpc) and the transport side (a connection
+# that cancels its streams and stops waiting on the peer) both read it, so they
+# agree on the instant without coordinating, and neither can drift past the
+# other. the first half of the period is for handlers to finish on their own,
+# the second is for the framework to close what they did not, send a clean
+# status, and tear the connections down — all inside the deadline the
+# orchestrator gave.
 pub fn stream_deadline() -> Int:
     mut requested := false
     mut at := 0
@@ -304,24 +304,24 @@ pub fn stream_deadline() -> Int:
         return 0
     return at + ms / 2
 
-## whether the moment above has arrived. false whenever no drain has begun, so a
-## handler can poll it on every message without first asking `requested()`.
-##
-## it re-reads the flag rather than testing `stream_deadline()` against 0,
-## because the monotonic clock starts at 0 and a drain requested in the process's
-## first millisecond would otherwise never look overdue.
+# whether the moment above has arrived. false whenever no drain has begun, so a
+# handler can poll it on every message without first asking `requested()`.
+#
+# it re-reads the flag rather than testing `stream_deadline()` against 0,
+# because the monotonic clock starts at 0 and a drain requested in the process's
+# first millisecond would otherwise never look overdue.
 pub fn stream_deadline_passed() -> Bool:
     if not requested():
         return false
     return time.mono_millis() >= stream_deadline()
 
-## arm the shutdown signals (SIGTERM, SIGINT, SIGHUP) and request a graceful
-## shutdown when one arrives. returns immediately, having spawned a task that
-## parks on the signal queue; returns how many signals were armed.
-##
-## this is the one call a server needs. arming a signal replaces its default
-## disposition, so pairing the two here is what keeps a process from arming
-## SIGTERM and then ignoring it — see std.signal's header.
+# arm the shutdown signals (SIGTERM, SIGINT, SIGHUP) and request a graceful
+# shutdown when one arrives. returns immediately, having spawned a task that
+# parks on the signal queue; returns how many signals were armed.
+#
+# this is the one call a server needs. arming a signal replaces its default
+# disposition, so pairing the two here is what keeps a process from arming
+# SIGTERM and then ignoring it — see std.signal's header.
 pub fn on_signals() -> Int!:
     armed := signal.notify_shutdown()!
     # a bare, unqualified call so `spawn` accepts it. the task parks on the
@@ -341,12 +341,12 @@ fn await_signal() -> Int:
             return sig
     return -1
 
-## clear all shutdown state: the flag, the listener registry, the in-flight
-## count, and the pending flushes. for tests and for a process that restarts its
-## servers in-place; a normal program never needs it.
-##
-## registered listener fds are dropped without being closed, because a caller
-## resetting state has not necessarily finished with them.
+# clear all shutdown state: the flag, the listener registry, the in-flight
+# count, and the pending flushes. for tests and for a process that restarts its
+# servers in-place; a normal program never needs it.
+#
+# registered listener fds are dropped without being closed, because a caller
+# resetting state has not necessarily finished with them.
 pub fn reset():
     locked mu:
         requested_flag = false

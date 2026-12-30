@@ -144,7 +144,7 @@ fn ticker_worker(ch: Channel[Int], stop_ch: Channel[Bool], ms: Int):
             _ := stop_ch.recv() => return
             timeout ms => ch.try_send(time.now())
 
-## return a root context that is never cancelled on its own.
+# return a root context that is never cancelled on its own.
 pub fn background() -> Context:
     return Context(Channel[Bool](), AtomicInt(0), -1)
 
@@ -173,18 +173,18 @@ pub fn ticker(ms: Int) -> Ticker:
     spawn ticker_worker(tick_ch, stop_ch, ms)
     return Ticker(tick_ch, stop_ch)
 
-## start a group whose context is cancelled by the first failure.
-##
-## the returned group carries a child of `parent`, so cancelling the parent also
-## stops the group, and a failure inside the group does not reach back up to it.
+# start a group whose context is cancelled by the first failure.
+#
+# the returned group carries a child of `parent`, so cancelling the parent also
+# stops the group, and a failure inside the group does not reach back up to it.
 pub fn group(parent: Context) -> Group:
     return group_limited(parent, GROUP_UNLIMITED)
 
-## start a group that runs at most `limit` units of work at once.
-##
-## use this when the fan-out is wider than the resource behind it — a hundred
-## rooms sharing ten connections. submitting never blocks; work waits for a
-## permit inside its own task.
+# start a group that runs at most `limit` units of work at once.
+#
+# use this when the fan-out is wider than the resource behind it — a hundred
+# rooms sharing ten connections. submitting never blocks; work waits for a
+# permit inside its own task.
 pub fn group_limited(parent: Context, limit: Int) -> Group:
     stop := Channel[Bool]()
     pair := make_child_context(parent, -1, stop)
@@ -235,18 +235,18 @@ fn received[T](value: T?) -> RecvResult[T]:
         return RecvResult.Value(v)
     return RecvResult.Closed
 
-## ask the experimental cycle collector for a collection right now and wait
-## for the attempt to finish. returns true when a collection ran, false when
-## the collector is disabled or some thread kept the world from stopping in
-## time. the collector only exists when the process was started with
-## PITH_CYCLE_GC=1; without it this returns false immediately and reference
-## cycles keep their documented behavior — they leak (see docs/ownership.md).
+# ask the experimental cycle collector for a collection right now and wait
+# for the attempt to finish. returns true when a collection ran, false when
+# the collector is disabled or some thread kept the world from stopping in
+# time. the collector only exists when the process was started with
+# PITH_CYCLE_GC=1; without it this returns false immediately and reference
+# cycles keep their documented behavior — they leak (see docs/ownership.md).
 pub fn gc_collect() -> Bool:
     return pith_cycle_gc_collect_now() != 0
 
-## print the cycle collector's counters to stderr: suspects buffered, cycles
-## reclaimed, collections run. useful when deciding whether a long-running
-## process is accumulating unmarked reference cycles.
+# print the cycle collector's counters to stderr: suspects buffered, cycles
+# reclaimed, collections run. useful when deciding whether a long-running
+# process is accumulating unmarked reference cycles.
 pub fn gc_stats():
     pith_cycle_gc_stats()
 
@@ -262,7 +262,7 @@ pub fn blocking_deadline_exceeded() -> BlockingError:
 pub fn blocking_failed(message: String) -> BlockingError:
     return BlockingError(3, message)
 
-## what a call returned, with a message for an error as a `BlockingError`.
+# what a call returned, with a message for an error as a `BlockingError`.
 pub fn as_blocking[T](returned: T!) -> T!BlockingError:
     return returned catch message:
         fail blocking_failed(message)
@@ -304,14 +304,14 @@ impl Context:
             return none
         return self.deadline_ms
 
-    ## fail once the context is over, with the reason.
+    # fail once the context is over, with the reason.
     fn check() -> Bool!WaitError:
         if self.is_cancelled():
             fail context_wait_error(self)
         return true
 
-    ## wait until `is_ready` returns true, or fail once the context is over. `is_ready` gets a
-    ## number of milliseconds, and can take at most that long.
+    # wait until `is_ready` returns true, or fail once the context is over. `is_ready` gets a
+    # number of milliseconds, and can take at most that long.
     fn wait_until(is_ready: fn(Int) -> Bool) -> Bool!WaitError:
         while true:
             self.check()!
@@ -339,12 +339,12 @@ impl GroupFailure:
         return none
 
 impl Group:
-    ## add one unit of work to the group. returns immediately; the work runs on
-    ## its own task.
-    ##
-    ## `work` should consult `group.ctx` if it is long-running, so a sibling's
-    ## failure can stop it. work that never looks at the context still runs to
-    ## completion — cancelling a context asks a task to stop, it does not kill it.
+    # add one unit of work to the group. returns immediately; the work runs on
+    # its own task.
+    #
+    # `work` should consult `group.ctx` if it is long-running, so a sibling's
+    # failure can stop it. work that never looks at the context still runs to
+    # completion — cancelling a context asks a task to stop, it does not kill it.
     fn go(work: fn() -> Int!):
         # the fields are read into locals first: a spawn argument cannot load
         # from `self` (the ir consumer rejects it), so the method hands the
@@ -354,13 +354,13 @@ impl Group:
         failure := self.failure
         self.tasks.push(spawn run_group_task(work, token, slots, failure))
 
-    ## wait for every unit of work, then report the first failure.
-    ##
-    ## every task is awaited even after one has failed, so when this returns
-    ## nothing from the group is still running — which is what makes it safe to
-    ## release whatever the work borrowed. the failure reported is the one that
-    ## happened first, whatever order the units were added in; later ones are
-    ## discarded, as they are usually the cancellation that the first one caused.
+    # wait for every unit of work, then report the first failure.
+    #
+    # every task is awaited even after one has failed, so when this returns
+    # nothing from the group is still running — which is what makes it safe to
+    # release whatever the work borrowed. the failure reported is the one that
+    # happened first, whatever order the units were added in; later ones are
+    # discarded, as they are usually the cancellation that the first one caused.
     fn wait() -> Int!:
         for task in self.tasks:
             await task
@@ -371,8 +371,8 @@ impl Group:
             fail message
         return 0
 
-    ## cancel the group's context without waiting. the caller still has to
-    ## `wait()` to be sure the work has stopped.
+    # cancel the group's context without waiting. the caller still has to
+    # `wait()` to be sure the work has stopped.
     fn cancel():
         self.token.cancel()
 

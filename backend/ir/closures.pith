@@ -184,7 +184,7 @@ impl Closures:
     fn with_direct_calls(function: FunctionText, code: List[Instruction]) -> List[Instruction]:
         if any(code, is_closure_call):
             if let flow = find_flow(code):
-                targets := Targets(closures: self, code: code, flow: flow, locals: stored_names(function.params, code))
+                targets := Targets(closures: self, code: code, flow: flow)
                 targets.find_made(function.params.len())
                 if not targets.made.is_empty():
                     return Changes(replaced: targets.direct_calls()).applied_to(code)
@@ -284,12 +284,8 @@ impl ClosureView:
                     return false
                 if sets_capture(call):
                     return self.slot(arguments[1]) != none
-                return reads_capture(call) or call.callee == self.made.target and not self.is_shadowed(call.callee)
+                return reads_capture(call) or call.callee == self.made.target
             _ => return false
-
-    ## whether a name stands for something else than a function here.
-    fn is_shadowed(name: String) -> Bool:
-        return self.function.params.contains(name) or self.names.stores.contains_key(name) or self.closures.scope.is_global(name) or self.closures.scope.structs.contains(name)
 
     fn is_release(instruction: Instruction) -> Bool:
         if let Instruction.CallFunction(call) = instruction:
@@ -428,7 +424,6 @@ struct Targets:
     flow: Flow
     ## registers that only ever hold one closure
     made: Map[String, String] = {}
-    locals: Set[String]
     ## the variables at the end of each block, once it is known
     after: Map[Int, Map[String, String]] = {}
 
@@ -485,7 +480,7 @@ impl Targets:
 
     ## whether a closure call can call `target` by name.
     fn can_call(target: String, call: Call) -> Bool:
-        if call.kind == "void" or self.locals.contains(target) or self.closures.scope.hides(target):
+        if call.kind == "void":
             return false
         if let function = self.closures.scope.functions.get(target):
             return has_one_result(function.retkind) and function.params.len() == call.arguments.len() + 1

@@ -82,10 +82,9 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     /// Closures whose handle test has passed since the last IR label, keyed by
     /// immutable Cranelift SSA `Value`.
     pub(super) tested_closures: HashMap<Value, Value>,
-    /// Single-def registers and single-source locals whose closure target
-    /// function name is statically known (`closure_stack` / `closure_ref`).
+    /// Single-def registers whose closure target function name is statically
+    /// known (`closure_stack` / `closure_ref`).
     pub(super) known_closure_regs: HashMap<usize, &'ir str>,
-    pub(super) known_closure_vars: HashMap<&'ir str, &'ir str>,
     /// Provable signed integer `[lo, hi]` bounds for Cranelift SSA values.
     pub(super) value_ranges: HashMap<Value, IntRange>,
     pub(super) terminated: bool,
@@ -229,10 +228,10 @@ pub(super) fn compile_ir_function_with_loc(
     }
 
     let (labels, loop_exits) = create_label_blocks(&mut builder, &tokenized, func_name)?;
-    let (known_closure_regs, known_closure_vars) = if mctx.fast_paths {
+    let known_closure_regs = if mctx.fast_paths {
         scan_known_closures(&tokenized, param_names, mctx.global_data)
     } else {
-        (HashMap::new(), HashMap::new())
+        HashMap::new()
     };
 
     let local_ranges = var_ranges(
@@ -265,7 +264,6 @@ pub(super) fn compile_ir_function_with_loc(
         loop_exits,
         tested_closures: HashMap::new(),
         known_closure_regs,
-        known_closure_vars,
         value_ranges: HashMap::new(),
         terminated: false,
     };
@@ -353,13 +351,10 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 "urem" if parts.len() >= 4 => operands_range.0.urem(operands_range.1),
                 "call" if parts.len() >= 4 => {
                     let fname = parts[2];
-                    let shadowed = self.mctx.declared_funcs.contains_key(fname)
-                        || self.named_vars.contains_key(fname)
-                        || self.mctx.global_data.contains_key(fname);
-                    if !shadowed {
-                        IntRange::call_result(fname).unwrap_or(IntRange::ANY)
-                    } else {
+                    if self.mctx.declared_funcs.contains_key(fname) {
                         IntRange::ANY
+                    } else {
+                        IntRange::call_result(fname).unwrap_or(IntRange::ANY)
                     }
                 }
                 _ => IntRange::ANY,

@@ -1,0 +1,106 @@
+# generic functions that wrap a result in a result, or an optional in an optional, and branches
+# with a `none` beside an optional: each box goes once, with what is in it.
+import leakprobe as probe
+
+type Pair = (String, Item)
+
+struct Item:
+    mut label: String
+
+struct Box[T]:
+    mut v: T
+    mut kept: T!
+
+impl Box[T]:
+    fn get(ok: Bool) -> T!:
+        if ok:
+            return self.v
+        fail "no value"
+
+    fn again() -> T!:
+        self.kept = self.v
+        return self.kept
+
+fn load(i: Int) -> Pair!:
+    if i % 3 == 0:
+        fail "bad {i}"
+    return ("a{i}", Item("b{i}"))
+
+fn maybe(i: Int) -> Pair?:
+    return if i % 3 == 0: none else: ("a{i}", Item("b{i}"))
+
+fn wrap[T](x: T) -> T!:
+    return x
+
+fn hand_on[T](x: T, ok: Bool) -> T!:
+    if ok:
+        return wrap(x)
+    fail "not ok"
+
+fn caught[T](x: T, y: T, ok: Bool) -> T!:
+    z: T! := hand_on(x, ok) catch y
+    return z
+
+fn task[T](x: T) -> T!:
+    t := spawn hand_on(x, true)
+    return await t
+
+fn closure[T](x: T, ok: Bool) -> T!:
+    f := fn(y: T) -> T! => if ok: y else: Box(y, wrap(y)).v
+    return f(x)
+
+fn when[T](x: T, c: Bool) -> T?:
+    return if c: x else: none
+
+fn found[T](x: T, i: Int) -> T?:
+    xs: Map[String, T?] := {"a": x, "b": none}
+    return xs[if i % 2 == 0: "a" else: "b"]
+
+fn or_none[T](x: T, c: Bool) -> T?:
+    return match c:
+        true => (x, 1).0
+        false => none
+
+fn fallback(x: Pair?, ok: Bool) -> (Pair?)?:
+    return hand_on(x, ok) catch none
+
+fn size(x: Pair!) -> Int:
+    return if x.is_ok: x.ok.0.len() + x.ok.1.label.len() else: x.err.len()
+
+fn size2(x: (Pair!)!) -> Int:
+    return if x.is_ok: size(x.ok) else: x.err.len()
+
+fn size3(x: ((Pair!)!)!) -> Int:
+    return if x.is_ok: size2(x.ok) else: x.err.len()
+
+fn some_size(x: (Pair?)?) -> Int:
+    if let y = x:
+        return if let z = y: z.0.len() + z.1.label.len() else: 1
+    return 0
+
+fn work(i: Int) -> Int:
+    x := load(i)
+    y := load(i + 1)
+    even := i % 2 == 0
+    box := Box(x, wrap(y))
+    a := box.get(even)
+    b := box.again()
+    c := caught(x, y, even)
+    d := wrap(wrap(x))
+    first := size2(a) + size2(b) + size2(c) + size3(d) + size2(task(x)) + size2(closure(y, even))
+    m := maybe(i)
+    n := when(m, even)
+    second := some_size(n) + some_size(found(m, i)) + some_size(or_none(m, even)) + some_size(fallback(m, even))
+    return first + second + size(x) + size(y)
+
+fn main():
+    n := probe.rounds()
+    mut i := 0
+    mut checksum := 0
+    while i < n:
+        checksum = checksum + work(i)
+        i = i + 1
+    if checksum == 0 - 999:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

@@ -1,8 +1,8 @@
 //! Inline Cranelift fast paths for lists, bytes, cstrings, closures, narrow
 //! integer casts, and struct write/weak-field barriers.
 //!
-//! All fast paths step aside when a user function/local/global shadows the
-//! runtime key or when quarantine/sanitizers are active (`disabled == true`),
+//! All fast paths step aside when a user function has the name of the runtime
+//! key or when quarantine/sanitizers are active (`disabled == true`),
 //! preserving byte-identical runtime semantics on every failure path.
 
 mod bytes;

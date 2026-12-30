@@ -1,0 +1,281 @@
+# in a function `-> T!` or `-> T?`, a returned value of type T is wrapped, also when T is a
+# result or an optional itself. a value that already has the type `T!` or `T?` is handed on.
+
+struct Item:
+    pub label: String
+
+struct Box[T]:
+    pub mut v: T
+
+struct Slot[T]:
+    pub mut kept: T!
+    pub mut maybe: T?
+
+enum Choice[T]:
+    Kept(T!)
+    Maybe(T?)
+
+impl Box[T]:
+    fn get(ok: Bool) -> T!:
+        if not ok:
+            fail "no value"
+        return self.v
+
+    fn find(there: Bool) -> T?:
+        if not there:
+            return none
+        return self.v
+
+    fn again() -> T!:
+        return self.get(true)
+
+    fn with[U](other: U, there: Bool) -> U!:
+        x := self.v
+        if there:
+            return other
+        fail "no other"
+
+fn wrap[T](x: T) -> T!:
+    return x
+
+fn some[T](x: T) -> T?:
+    return x
+
+fn hand_on[T](x: T, ok: Bool) -> T!:
+    if ok:
+        return wrap(x)
+    fail "not ok"
+
+fn branch[T](x: T, y: T, i: Int) -> T!:
+    return if i == 0: x elif i == 1: y else: Box(x).v
+
+fn arms[T](x: T, y: T, i: Int) -> T!:
+    return match i:
+        0 => x
+        1 => (y, i).0
+        _ => fail_with(x)
+
+fn some_arms[T](x: T, y: T, i: Int) -> T?:
+    return match i:
+        0 => x
+        1 => none
+        _ => y
+
+fn fail_with[T](x: T) -> T:
+    return x
+
+fn caught[T](x: T, y: T, ok: Bool) -> T!:
+    return hand_on(x, ok) catch y
+
+fn recaught[T](x: T, ok: Bool) -> T!:
+    z := hand_on(x, ok) catch err:
+        fail "again: " + err
+    return z
+
+fn elements[T](x: T, y: T) -> T!:
+    mut xs: List[T!] := [wrap(y), wrap(x)]
+    xs[1] = y
+    z: T! := x
+    return if xs[0].is_ok: xs[1] else: z
+
+fn some_elements[T](x: T, i: Int) -> T?:
+    mut xs: List[T?] := [none, some(x)]
+    xs[0] = x
+    xs.push(none)
+    return xs[i]
+
+fn field[T](x: T, y: T) -> T!:
+    mut slot := Slot[T](wrap(x), y)
+    slot.kept = y
+    if slot.kept.is_ok:
+        return slot.kept
+    return x
+
+fn some_field[T](x: T) -> T?:
+    return Slot[T](wrap(x), some(x)).maybe
+
+fn payload[T](x: T, i: Int) -> T!:
+    choice: Choice[T] := if i == 0: Choice.Kept(x) else: Choice.Maybe(x)
+    return match choice:
+        Choice.Kept(kept) => kept
+        Choice.Maybe(maybe) => wrap(maybe.unwrap_or(x))
+
+fn parameter[T](r: T!, there: Bool) -> T!:
+    if there:
+        return r
+    return r!
+
+fn closure[T](x: T, y: T, i: Int) -> T!:
+    plain := fn(z: T) -> T! => z
+    handed := fn(z: T, ok: Bool) -> T!:
+        if i > 1:
+            return z
+        return hand_on(z, ok)
+    return if i == 0: plain(x) else: handed(y, i != 1)
+
+fn some_closure[T](x: T) -> T?:
+    f := fn() -> T? => x
+    return f()
+
+fn task[T](x: T) -> T!:
+    t := spawn hand_on(x, true)
+    return await t
+
+fn twice[T](x: T) -> (T!)!:
+    return wrap(x)
+
+fn once_more[T](x: T) -> (T!)!:
+    return wrap(wrap(x))
+
+# an associated type that is a result
+interface Source:
+    type Row
+    fn pull(i: Int) -> Row!
+    fn peek(i: Int) -> Row?
+
+struct Texts:
+    pub name: String
+
+impl Source for Texts:
+    type Row = (String, Item)!
+
+    fn pull(i: Int) -> Row!:
+        if i == 0:
+            fail "empty"
+        return load(i)
+
+    fn peek(i: Int) -> Row?:
+        row := load(i)
+        return if i == 0: none else: row
+
+fn drain[S: Source](s: S, i: Int) -> S.Row!:
+    return s.pull(i)
+
+fn first_of[S: Source](s: S, i: Int) -> S.Row!:
+    row := s.pull(i)!
+    return row
+
+fn load(i: Int) -> (String, Item)!:
+    if i % 2 == 0:
+        fail "load {i}"
+    return ("a{i}", Item("b{i}"))
+
+fn maybe(i: Int) -> String?:
+    return if i % 2 == 0: none else: "m{i}"
+
+fn deep(i: Int) -> ((String, Item)!)!:
+    if i % 3 == 0:
+        fail "deep {i}"
+    return load(i)
+
+fn text(x: (String, Item)!) -> String:
+    return if x.is_ok: x.ok.0 + x.ok.1.label else: "err " + x.err
+
+fn text2(x: ((String, Item)!)!) -> String:
+    return if x.is_ok: "ok(" + text(x.ok) + ")" else: "err " + x.err
+
+fn text3(x: (((String, Item)!)!)!) -> String:
+    return if x.is_ok: "ok(" + text2(x.ok) + ")" else: "err " + x.err
+
+fn text4(x: ((((String, Item)!)!)!)!) -> String:
+    return if x.is_ok: "ok(" + text3(x.ok) + ")" else: "err " + x.err
+
+fn some_text(x: (String?)?) -> String:
+    if let y = x:
+        return "some(" + y.unwrap_or("none") + ")"
+    return "none"
+
+fn some_result(x: ((String, Item)!)?) -> String:
+    if let y = x:
+        return "some(" + text(y) + ")"
+    return "none"
+
+fn a_result_as_a_type_argument_is_wrapped():
+    for i in 0..4:
+        x := load(i)
+        y := load(i + 1)
+        a := text(x)
+        b := text(y)
+        assert_eq(text2(wrap(x)), "ok({a})")
+        assert_eq(text2(hand_on(x, true)), "ok({a})")
+        assert_eq(text2(hand_on(x, false)), "err not ok")
+        for k in 0..3:
+            assert_eq(text2(branch(x, y, k)), if k == 1: "ok({b})" else: "ok({a})")
+            assert_eq(text2(arms(x, y, k)), if k == 1: "ok({b})" else: "ok({a})")
+            assert_eq(text2(closure(x, y, k)), ["ok({a})", "err not ok", "ok({b})"][k])
+        assert_eq(text2(caught(x, y, true)), "ok({a})")
+        assert_eq(text2(caught(x, y, false)), "ok({b})")
+        assert_eq(text2(recaught(x, true)), "ok({a})")
+        assert_eq(text2(recaught(x, false)), "err again: not ok")
+        assert_eq(text2(elements(x, y)), "ok({b})")
+        assert_eq(text2(field(x, y)), "ok({b})")
+        assert_eq(text2(parameter(wrap(x), i > 1)), "ok({a})")
+        assert_eq(text2(payload(x, i)), "ok({a})")
+        assert_eq(text2(task(x)), "ok({a})")
+        assert_eq(text(x) + text(y), a + b)
+
+fn the_methods_of_a_generic_struct():
+    for i in 0..4:
+        x := load(i)
+        a := text(x)
+        box := Box(x)
+        assert_eq(text2(box.get(true)), "ok({a})")
+        assert_eq(text2(box.get(false)), "err no value")
+        assert_eq(text2(box.again()), "ok({a})")
+        assert_eq(some_result(box.find(true)), "some({a})")
+        assert_eq(some_result(box.find(false)), "none")
+        assert_eq(text2(Box(1).with(x, true)), "ok({a})")
+        assert_eq(text2(box.with(x, false)), "err no other")
+
+fn results_two_and_three_levels_deep():
+    for i in 0..6:
+        x := load(i)
+        a := text(x)
+        y := deep(i)
+        b := text2(y)
+        assert_eq(text3(twice(x)), "ok(ok({a}))")
+        assert_eq(text3(once_more(x)), "ok(ok({a}))")
+        assert_eq(text3(wrap(y)), "ok({b})")
+        assert_eq(text3(hand_on(y, true)), "ok({b})")
+        assert_eq(text3(hand_on(y, false)), "err not ok")
+        assert_eq(text4(twice(y)), "ok(ok({b}))")
+        assert_eq(text3(caught(y, y, false)), "ok({b})")
+        assert_eq(text3(task(y)), "ok({b})")
+        assert_eq(text2(y), b)
+
+fn optionals():
+    for i in 0..3:
+        x := maybe(i)
+        a := x.unwrap_or("none")
+        assert_eq(some_text(some(x)), "some({a})")
+        assert_eq(some_text(some_closure(x)), "some({a})")
+        assert_eq(some_text(some_field(x)), "some({a})")
+        for k in 0..3:
+            assert_eq(some_text(some_elements(x, k)), if k == 2: "none" else: "some({a})")
+            assert_eq(some_text(some_arms(x, x, k)), ["some({a})", "none", "some({a})"][k])
+            r := load(i)
+            assert_eq(some_result(some_elements(r, k)), if k == 2: "none" else: "some({text(r)})")
+            assert_eq(some_result(some_arms(r, r, k)), if k == 1: "none" else: "some({text(r)})")
+
+fn an_associated_type_that_is_a_result():
+    s := Texts("s")
+    assert_eq(text2(drain(s, 0)), "err empty")
+    assert_eq(text2(first_of(s, 0)), "err empty")
+    for i in 1..4:
+        a := text(load(i))
+        assert_eq(text2(drain(s, i)), "ok({a})")
+        assert_eq(text2(first_of(s, i)), "ok({a})")
+        assert_eq(some_result(s.peek(i)), "some({a})")
+    assert_eq(some_result(s.peek(0)), "none")
+
+fn main():
+    a_result_as_a_type_argument_is_wrapped()
+    print("a value of type T is wrapped when T is a result: ok")
+    the_methods_of_a_generic_struct()
+    print("the methods of a generic struct: ok")
+    results_two_and_three_levels_deep()
+    print("results two and three levels deep: ok")
+    optionals()
+    print("optionals: ok")
+    an_associated_type_that_is_a_result()
+    print("an associated type that is a result: ok")

@@ -1827,7 +1827,7 @@ fn mark_escaped(st: AliasSolve, r: Roots, site: Int):
         mark_source_site(st.direct_esc, s, site)
 
 fn fn_summary_is_readonly(s: AliasSummary) -> Bool:
-    if s.mutated.len() > 0 or s.escaped.len() > 0 or s.stores.len() > 0 or s.consumed.len() > 0 or s.param_calls.len() > 0:
+    if not only_reads_or_returns(s):
         return false
     for src in s.direct:
         if is_param_source(src):
@@ -1915,8 +1915,14 @@ fn lambda_body_is_readonly(af: AliasFlow, idx: Int) -> Bool:
                 for child, i in node.children:
                     if i >= 1 and node_may_share(af, arg_value(child)):
                         return false
+    mut callback := -1
+    if callback_builtin(af.defs, idx) != "":
+        args := builtin_args(idx)
+        callback = args[args.len() - 1]
+        if not callback_only_reads(af, callback):
+            return false
     for child, i in node.children:
-        if i == 0 and kind == "call" and get_node(child).kind == "ident":
+        if (i == 0 and kind == "call" and get_node(child).kind == "ident") or arg_value(child) == callback:
             continue
         if not lambda_body_is_readonly(af, child):
             return false
@@ -1933,10 +1939,7 @@ fn drop_changes_what_it_gets(af: AliasFlow, idx: Int) -> Bool:
 # whether `cb` is a known function or inline lambda that provably neither
 # mutates, stores, escapes, nor returns any shared buffer from its arguments.
 fn callback_is_readonly(af: AliasFlow, cb: Int) -> Bool:
-    if callback_returns_shared(af, cb):
-        return false
-    known := known_value(af.defs, cb)
-    return closure_only_reads(af, known) or fn_is_readonly(af, function_meant(af.defs, known))
+    return not callback_returns_shared(af, cb) and callback_only_reads(af, cb)
 
 # whether `value` is a closure that provably neither changes, stores nor hands on what it gets. it
 # can return that.
@@ -1945,6 +1948,17 @@ fn closure_only_reads(af: AliasFlow, value: Int) -> Bool:
         return false
     bodies := get_node(value).children.filter(fn(child: Int) => not ",param,returns,".contains(",{node_kind(child)},"))
     return not bodies.is_empty() and lambda_body_is_readonly(af, bodies[bodies.len() - 1])
+
+# the same for the function that a builtin gets as `callback`
+fn callback_only_reads(af: AliasFlow, callback: Int) -> Bool:
+    known := known_value(af.defs, callback)
+    if let s = summary_of(af, function_meant(af.defs, known)):
+        return only_reads_or_returns(s)
+    return closure_only_reads(af, known)
+
+# whether a function neither changes, stores nor hands on what it gets, going by its summary
+fn only_reads_or_returns(s: AliasSummary) -> Bool:
+    return s.mutated.is_empty() and s.escaped.is_empty() and s.stores.is_empty() and s.consumed.is_empty() and s.param_calls.is_empty()
 
 fn record_param_call_arg(st: AliasSolve, r: Roots, cb_key: String, site: Int):
     for l in r.locals:

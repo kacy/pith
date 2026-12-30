@@ -270,11 +270,12 @@ it runs as written. `json_encode/writer` was 1.10x in the last sweep, before Blo
 - `map_churn`: Blood keeps the struct in the map's own table, and Pith keeps a
   pointer to a counted object.
 - `nbody`: Blood keeps the five bodies in a fixed-size array. Its compiler asks
-  LLVM to unroll a loop over a whole array of at most 64 elements. A Pith list has
-  its length at run time, and Pith does not ask for the unrolling. In a trial with
-  fixed-size arrays in Pith, a length known at build time made the program at most
-  8% faster, and the request took another 38% off its time. (The Rust port takes
-  113.2 ms.)
+  LLVM to unroll a loop over a whole array of at most 64 elements. The Pith program
+  uses lists, whose length is only known when it runs. With
+  [arrays](../docs/arrays.md) of five elements instead, the LLVM build took 131 ms
+  where the lists took 216 in the same run. Most of that comes from the unrolling,
+  which Pith asks for up to 16 elements. Cranelift does not unroll loops, and took
+  200 ms with arrays and 203 with lists. (The Rust port takes 113.2 ms.)
 
 #### Command-line tools
 

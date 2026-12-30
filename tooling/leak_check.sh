@@ -415,6 +415,7 @@ cases=(
   tests/leaks/leak_c_calls
   tests/leaks/leak_crypto_results
   tests/leaks/leak_whole_files
+  "tests/leaks/leak_file_errands PITH_GREEN_WORKERS=1"
   tests/leaks/leak_directories
   tests/leaks/leak_processes
   tests/leaks/leak_sockets

@@ -1,0 +1,117 @@
+# a whole operation on a file goes to another thread at once when the task's own thread has
+# other work. what it returns and how it fails is the same wherever it runs.
+
+import std.bytes as bytes
+import std.encoding as encoding
+import std.fs as fs
+import std.runtime.files as files
+import std.time as time
+
+extern "c":
+    fn mkfifo(path: String, permissions: UInt32) -> Int32
+
+TASKS := 300
+
+fn shown[T](result: T!, value: fn(T) -> String) -> String:
+    return if result.is_ok: "ok [{value(result.ok)}]" else: "error {result.err}"
+
+fn text(data: Bytes) -> String:
+    return encoding.to_hex(data)
+
+# one line for each operation, with all of a failure's text
+fn answers(dir: String, own: String) -> String:
+    yes := fn(done: Bool) => "{done}"
+    same := fn(found: String) => found
+    data := bytes.from_string_utf8("né")
+    mut lines: List[String] := []
+    for path in ["{dir}/text", "{dir}/empty", "{dir}/broken", dir, "{dir}/gone", "", "{dir}/te\0xt"]:
+        lines.push(shown(fs.read(path), same))
+        lines.push(shown(fs.read_bytes(path), text))
+        lines.push(shown(fs.read_bytes_range(path, 1, 3), text))
+    lines.push(shown(fs.read_bytes_range("{dir}/text", -1, 3), text))
+    lines.push(shown(fs.write(own, "one"), yes))
+    lines.push(shown(fs.append(own, " two"), yes))
+    lines.push(shown(fs.append_bytes(own, data), yes))
+    lines.push(shown(fs.read(own), same))
+    lines.push("{files.create_new(own, data, 384)} {files.create_new("{own}\0", data, 384)}")
+    lines.push(shown(fs.write_bytes(own, data), yes))
+    lines.push(shown(fs.read(own), same))
+    fs.remove(own)
+    lines.push("{files.create_new(own, data, 384)}")
+    fs.remove(own)
+    for path in [dir, "{dir}/no/such", "", "{dir}/te\0xt"]:
+        lines.push(shown(fs.write(path, "x"), yes))
+        lines.push(shown(fs.append_bytes(path, data), yes))
+        lines.push("{files.create_new(path, data, 384)}")
+    lines.push(shown(fs.write(own, "é"[0]), yes))
+    return lines.join("\n").replace(own, "OWN")
+
+fn same_everywhere(dir: String) -> Int!:
+    fs.write("{dir}/text", "héllo")!
+    fs.write("{dir}/empty", "")!
+    fs.write_bytes("{dir}/broken", bytes.from_string_utf8("é").slice(0, 1))!
+    # not a task, so its calls stay where they are
+    expected := answers(dir, "{dir}/main")
+    print(expected.replace(dir, "DIR").replace("\0", "NUL"))
+    mut tasks: List[Task[String]] := []
+    for number in 0..TASKS:
+        tasks.push(spawn answers(dir, "{dir}/{number}"))
+    mut same := 0
+    for task in tasks:
+        if (await task) == expected:
+            same += 1
+    return same
+
+# a file that grows meanwhile: a read ends anywhere, but has no holes
+fn read_growing(path: String, all: String, done: AtomicInt) -> Bool:
+    mut fine := true
+    while done.load() == 0:
+        found := fs.read(path) catch "failed"
+        fine = fine and all.starts_with(found)
+    return fine and (fs.read(path) catch "") == all
+
+fn growing(dir: String) -> Int!:
+    path := "{dir}/growing"
+    fs.write(path, "")!
+    done := AtomicInt(0)
+    all := "0123456789".repeat(2000)
+    mut tasks: List[Task[Bool]] := []
+    for _ in 0..40:
+        tasks.push(spawn read_growing(path, all, done))
+    for _ in 0..200:
+        fs.append(path, "0123456789".repeat(10))!
+    done.store(1)
+    mut fine := 0
+    for task in tasks:
+        if await task:
+            fine += 1
+    return fine
+
+# more reads that wait for the other end of a pipe than there were ever threads for errands
+fn pipes(dir: String) -> Int!:
+    mut readers: List[Task[String!]] := []
+    for number in 0..TASKS:
+        unsafe mkfifo("{dir}/pipe{number}", 384)
+        readers.push(spawn fs.read("{dir}/pipe{number}"))
+    time.delay(100)
+    mut writers: List[Task[Bool!]] := []
+    for number in 0..TASKS:
+        writers.push(spawn fs.write("{dir}/pipe{number}", "{number}"))
+    for writer in writers:
+        (await writer)!
+    mut sum := 0
+    for reader in readers:
+        sum += parse_int((await reader)!)!
+    return sum
+
+fn check() -> Bool!:
+    dir := fs.make_temp_dir("pith-file-errands")!
+    defer fs.remove_tree(dir)
+    print("{same_everywhere(dir)!} tasks agree")
+    print("{growing(dir)!} read a growing file")
+    print("pipes {pipes(dir)!}")
+    return true
+
+fn main():
+    result := check()
+    print(if result.is_ok: "done" else: result.err)

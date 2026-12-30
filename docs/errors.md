@@ -1143,17 +1143,24 @@ error[E262]: cannot infer the type arguments of generic enum 'Opt' from this con
 
 ### E263: duplicate method across impl blocks
 
-Two impl blocks gave the same declaration the same method name with the
-same kind of declaration, so one body would silently shadow the other and
-which one answered depended on module order. Remove or rename one of the
-two. An interface impl re-declaring a method the inherent impl also has is
-not a duplicate (that pair is the conformance idiom std/io uses). If the
-bodies of such a pair differ, every call runs the one that comes first in
-the file. An impl in another module adding new method names to a type it can
-see stays legal too.
+A type has one method of a name, wherever in the program its impl blocks
+are. Two of them can't both declare the method by itself, and two interfaces
+can't both have it. Remove or rename one of the two.
+
+A type may declare a method by itself and again for an interface, as std.io
+does, if both have the same signature: the same types of the parameters and
+of the result, the same number of parameters with a default, and no `holding`
+clause. The method of the interface is then the one that runs in every call,
+also in the calls that the language makes: `next` in a `for` loop, `show` in
+an interpolated string, and `drop`. If the signatures differ, the error is at
+the second method. Rename the one that the type declares by itself. If that one
+is in a module that you can't change, rename the method of the interface.
+
+An impl in another module that adds new method names to a type stays legal.
 
 ```
 error[E263]: duplicate method 'read' on 'FileStream': another impl block already declares it
+error[E263]: duplicate method 'next' on 'Count': the type has one by itself and one for an interface, and their signatures differ
 ```
 
 ### E264: where clause names an undeclared type parameter

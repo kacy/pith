@@ -1122,7 +1122,8 @@ fn keeps_tests_of(module_path: String) -> Bool:
 ## the modules a program loads, in the order in which they build their globals: an import
 ## before the modules that import it, and first of all the modules of std.runtime with
 ## their imports, since a global of any module may call a builtin that is written there. the
-## one with the tables that sets and maps are comes before all others and imports none.
+## one with the tables that sets and maps are comes before all others and imports none. the
+## one that runs the tests comes last of these: its own globals call such builtins.
 pub fn startup_order(import_roots: List[Int]) -> List[Int]:
     mut by_path: Map[String, Int] := {}
     mut first: List[Int] := []
@@ -1143,7 +1144,8 @@ pub fn startup_order(import_roots: List[Int]) -> List[Int]:
             if let imported = by_path.get(path):
                 first.push(imported)
     mut order := import_roots.filter(fn(root: Int) => get_resolved_module_path(root) == TABLE)
-    order.extend(import_roots.filter(fn(root: Int) => is_first.contains(root) and not order.contains(root)))
+    order.extend(import_roots.filter(fn(root: Int) => is_first.contains(root) and not order.contains(root) and get_resolved_module_path(root) != TESTING))
+    order.extend(import_roots.filter(fn(root: Int) => get_resolved_module_path(root) == TESTING))
     order.extend(import_roots.filter(fn(root: Int) => not is_first.contains(root)))
     return order
 

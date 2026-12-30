@@ -135,6 +135,11 @@ FIXTURE=tests/testrunner/no_tests.pith run_case no_tests
 # a test can call the main of its program
 FIXTURE=tests/testrunner/calls_main.pith run_case calls_main
 
+# a build for the cpu of this machine can't use the library, so the runner's own modules are
+# compiled into the program. it does the same
+FIXTURE=tests/testrunner/no_imports.pith run_case no_imports
+FIXTURE=tests/testrunner/no_imports.pith PITH_CPU=native run_case no_imports
+
 # tests in a program whose initializers start tasks
 FIXTURE=tests/testrunner/tasks.pith run_case tasks
 FIXTURE=tests/testrunner/tasks.pith run_case tasks_json --json

@@ -2946,7 +2946,9 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
                 return describe_source(af, src)
         if not frozen_only and guard != "*" and st.frozen_roots.contains_key(root):
             return describe_source(af, st.frozen_roots[root])
-        if (g.escaped.contains_key(root) and g.escaped[root] != site) or (g.param_escaped.contains_key(root) and g.param_escaped[root] != site):
+        # a group has the site of one name only
+        elsewhere := members.filter(fn(m: Int) => st.escs.get_default(m, site) != site)
+        if not elsewhere.is_empty() or (g.escaped.contains_key(root) and g.escaped[root] != site) or (g.param_escaped.contains_key(root) and g.param_escaped[root] != site):
             return name + ", which is also stored where the checker cannot follow it"
         for h, i in st.holders:
             if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)):

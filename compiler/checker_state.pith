@@ -19,7 +19,7 @@ from checker_methods import checker_methods_reset, MethodsSnapshot, take_methods
 
 # what the modules that were checked declare, and what the check found out about their code. later
 # modules, the sharing pass and the emitter read it. a field that is added here has to be in
-# copy_of_program as well.
+# copy_of_program as well, which the test at the end of this file checks.
 pub struct ProgramTables:
     # the scope of the top-level names of all modules
     pub mut current_scope: Int = -1
@@ -347,3 +347,15 @@ fn copy_of_program(p: ProgramTables) -> ProgramTables:
         variant_defaults: p.variant_defaults.copy(),
         pattern_range_const_values: p.pattern_range_const_values.copy(),
         missing_return_reported: p.missing_return_reported.copy())
+
+test "copy_of_program copies every field, each from its own":
+    source := read_file("compiler/checker_state.pith")!
+    fields := source.split("pub struct ProgramTables:")[1].split("\npub ")[0].split("\n").filter(fn(line: String) => line.starts_with("    pub "))
+    copies := source.split("return ProgramTables(")[1].split("\n\n")[0].split("\n")
+    mut wrong: List[String] := []
+    for field in fields:
+        name := field.replace("    pub ", "").replace("mut ", "").split(":")[0]
+        if copies.filter(fn(copy: String) => copy.starts_with("        " + name + ": ") and copy.contains("p." + name)).len() != 1:
+            wrong.push(name)
+    assert(fields.len() > 0)
+    assert_eq(wrong.join(" "), "")

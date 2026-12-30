@@ -31,8 +31,6 @@ for f in "$@"; do
     PITH_DUMP_IR=$tmp "$pith" build "$f" > /dev/null 2>&1 || { echo "$f: build failed"; status=1; continue; }
     for spec in $(awk '$1 == "func" && $2 ~ /^[^_].*\[/ {print $2}' "$tmp"); do
         twin="${spec%%[*}_con"
-        # a function of the entry file is `main.name`, its specializations have no prefix
-        grep -qF "func $twin " "$tmp" || twin="main.$twin"
         grep -qF "func $twin " "$tmp" || continue
         a=$(awk -v s="func $spec " 'index($0,s)==1{p=1} p{print} p&&/^endfunc/{exit}' "$tmp" | normalize)
         b=$(awk -v s="func $twin " 'index($0,s)==1{p=1} p{print} p&&/^endfunc/{exit}' "$tmp" | normalize)

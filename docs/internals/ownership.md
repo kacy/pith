@@ -255,7 +255,7 @@ Call arguments:
   releases that count instead. A `select` arm hands its counts of the channel
   and the value to `std.runtime.channel`, which releases the value if the arm did
   not send it. To these builtins a value is a plain number, so the count checker
-  has a list of the arguments that they take over (`BUILTINS_CONSUME` in
+  has a list of the arguments that they take over (`BUILTIN_FUNCTIONS` in
   `backend/shared/pith/facts.pith`).
 - A callee that may hand an argument straight back out takes no count on
   either branch, so the caller takes one on the *result* instead.

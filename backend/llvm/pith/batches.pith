@@ -1,13 +1,12 @@
 # batches.pith - the tests ahead of a counted loop's batch
 #
-# a counted loop gets more blocks: `O.a` polls and sizes a batch, `T.a` tests what
-# the batch needs, and `F.a` and `V.a` are copies of the loop without the checks
-# that the test covers. `S.a` and `R.a` read the elements ahead of `V.a`.
+# they fill the blocks that a counted loop has besides its own code. `Block` in
+# lowering.pith says what each is for.
 
 from std.collections import any, group_by, max_of
 from ir import number
 from loops import Bound, Counted
-from lowering import Lowering
+from lowering import Block, Lowering
 from metadata import MOSTLY
 from runtime_info import LIST
 from sizes import Access, Apart, BATCH, Size, scanned_elements
@@ -45,7 +44,7 @@ pub fn is_short(bound: Bound) -> Bool:
 impl Lowering:
     # poll, then size a batch: up to min(counter + BATCH, bound).
     pub fn open_batch(loop: Counted) -> Batch:
-        self.block_label("O", loop.header)
+        self.start_block(Block.Outer.of(loop.header))
         self.statement("call void @pith.safepoint()")
         counter := self.load_variable(loop.counter)
         bound := self.bound_value(loop.bound)
@@ -66,10 +65,10 @@ impl Lowering:
                 return self.instruction("add nsw i64 {length}, {more}")
 
     # the test ahead of a batch: whether every access is in bounds and every value
-    # fits. it goes to the block of the kind `next` when they do.
-    pub fn test_batch(batch: Batch, accesses: List[Access], sizes: List[Size], next: String):
+    # fits. it goes on to the block `next` when they do.
+    pub fn test_batch(batch: Batch, accesses: List[Access], sizes: List[Size], next: Block):
         header := batch.loop.header
-        self.block_label("T", header)
+        self.start_block(Block.Test.of(header))
         # every access is in bounds when the first pass is and the last is, so the
         # batch ends where the shortest list does. that is found on its own, so it
         # can move out of any loop around this one.
@@ -91,7 +90,7 @@ impl Lowering:
             whole := self.load_slot("n.{header}")
             end := self.instruction("select i1 {fits}, i64 {batch.stop}, i64 {whole}")
             self.statement("store i64 {end}, ptr %\"n.{header}\", align 8")
-        self.statement("br i1 {fits}, label %\"{next}.{header}\", label %\"L.{header}\"{MOSTLY}")
+        self.statement("br i1 {fits}, label %{next.of(header)}, label %{Block.Code.of(header)}{MOSTLY}")
 
     # read the elements' address and the count for the variable that some of a
     # batch's accesses are to. the result is how far the counter can go.
@@ -122,7 +121,7 @@ impl Lowering:
         header := batch.loop.header
         self.reserve("%\"b.{header}\"", "i1", 1)
         self.slots.write_string_utf8("  store i1 true, ptr %\"b.{header}\", align 1\n")
-        self.block_label("S", header)
+        self.start_block(Block.Scan.of(header))
         is_worth := self.instruction("load i1, ptr %\"b.{header}\", align 1")
         passes := self.instruction("sub i64 {batch.stop}, {batch.counter}")
         is_long := self.instruction("icmp sge i64 {passes}, {SCAN_PASSES}")
@@ -132,8 +131,8 @@ impl Lowering:
             stored := batch.elements[element_key(pair.stored, LIST)]
             differ := self.instruction("icmp ne ptr {read}, {stored}")
             goes_on = self.instruction("and i1 {goes_on}, {differ}")
-        self.statement("br i1 {goes_on}, label %\"R.{header}\", label %\"F.{header}\"")
-        self.block_label("R", header)
+        self.statement("br i1 {goes_on}, label %{Block.Read.of(header)}, label %{Block.Tested.of(header)}")
+        self.start_block(Block.Read.of(header))
         for element in scanned_elements(sizes):
             data := batch.elements[element_key(element.variable, LIST)]
             start := self.instruction("getelementptr i64, ptr {data}, i64 {element.offset}")
@@ -141,7 +140,7 @@ impl Lowering:
             batch.scanned[element_key(element.variable, element.offset)] = largest
         small := self.all_fit(sizes, batch)
         self.statement("store i1 {small}, ptr %\"b.{header}\", align 1")
-        self.statement("br i1 {small}, label %\"V.{header}\", label %\"F.{header}\"{MOSTLY}")
+        self.statement("br i1 {small}, label %{Block.Scanned.of(header)}, label %{Block.Tested.of(header)}{MOSTLY}")
 
     # whether no value that `sizes` bounds can pass the top of the signed range.
     fn all_fit(sizes: List[Size], batch: Batch) -> String:

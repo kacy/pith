@@ -14,11 +14,37 @@ from program import Forward, IrFunction, Program
 from runtime_info import RuntimeInfo, view_reader
 from std.bytes import ByteBuffer
 
+# the blocks that a label of the ir can have.
+pub enum Block:
+    # the code itself, with all its checks
+    Code
+    # ahead of a loop: polls, and sizes the next batch
+    Outer
+    # tests whether the batch can do with fewer checks
+    Test
+    # decides whether reading the elements ahead of the batch is worth it, and reads them
+    Scan
+    Read
+    # a copy of the loop without the checks that the test covers, and one without any
+    Tested
+    Scanned
+
+impl Block:
+    # the name of this block of a label.
+    pub fn of(label: String) -> String:
+        letter := match self:
+            Block.Code => "L"
+            Block.Outer => "O"
+            Block.Test => "T"
+            Block.Scan => "S"
+            Block.Read => "R"
+            Block.Tested => "F"
+            Block.Scanned => "V"
+        return "\"{letter}.{label}\""
+
 # what a counted loop's unchecked copy may leave out.
 pub struct LoopCopy:
-    # what its labels start with: "F" when some operations keep their checks, "V"
-    # when a scan of the elements showed that none needs one
-    pub kind: String
+    pub block: Block
     pub labels: Set[String]
     # checked operations that fit, by result register
     pub fits: Set[String]
@@ -172,9 +198,10 @@ impl Lowering:
         self.next += 1
         return self.next - 1
 
-    # start the block of a label, of one kind.
-    pub fn block_label(kind: String, label: String):
-        self.out.write_string_utf8("\"{kind}.{label}\":\n")
+    # start the block with this name.
+    pub fn start_block(name: String):
+        self.out.write_string_utf8(name)
+        self.out.write_string_utf8(":\n")
 
     # make room for a value for as long as the function runs.
     pub fn reserve(name: String, kind: String, align: Int):
@@ -247,11 +274,11 @@ impl Lowering:
         value := self.instruction("extractvalue \{i64, i1} {pair}, 0")
         return (value, self.instruction("extractvalue \{i64, i1} {pair}, 1"))
 
-    # what the labels of the code being lowered start with.
-    pub fn copy_kind() -> String:
+    # which block of a label the code being lowered goes to.
+    pub fn current_block() -> Block:
         if let copy = self.loop_copy:
-            return copy.kind
-        return "L"
+            return copy.block
+        return Block.Code
 
     # whether a label starts a small loop that polls once ahead.
     pub fn polls_ahead(header: String) -> Bool:
@@ -263,12 +290,14 @@ impl Lowering:
     pub fn block(label: String) -> String:
         if let copy = self.loop_copy:
             if copy.labels.contains(label):
-                return "\"{copy.kind}.{label}\""
+                return copy.block.of(label)
+        mut block := Block.Code
         if let loop = self.counted.get(label):
-            return if loop.is_early and not loop.lines.contains(self.line): "\"L.{label}\"" else: "\"O.{label}\""
-        if self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
-            return "\"O.{label}\""
-        return "\"L.{label}\""
+            if not loop.is_early or loop.lines.contains(self.line):
+                block = Block.Outer
+        elif self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
+            block = Block.Outer
+        return block.of(label)
 
     # whether a batch's test showed that an operation can't overflow.
     pub fn fits(result: String) -> Bool:

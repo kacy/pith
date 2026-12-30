@@ -39,8 +39,10 @@ fn run(dir: String) -> Bool!:
     late := ours.read_bytes_ctx(limit(5000), 16)
     print("read: {late.is_ok and late.ok.to_string_utf8()! == "late"}")
 
-    # the other end reads nothing, so the buffers fill up
-    stuck := io.write_all_bytes_ctx(ours, limit(50), bytes.from_string_utf8("x".repeat(8000000)))
+    # the other end reads nothing, so the buffers fill up. the data is made ahead of the
+    # deadline, since a busy machine can need longer for it than the write has.
+    data := bytes.from_string_utf8("x".repeat(8000000))
+    stuck := io.write_all_bytes_ctx(ours, limit(500), data)
     print("write past its deadline: {stuck.is_err and stuck.err.is_deadline_exceeded()}")
     print("it sent a part: {theirs.read_bytes(100)!.len()}")
 

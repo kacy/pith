@@ -9,7 +9,7 @@ import std.os as os
 import std.os.path as paths
 import std.os.process as process
 from linking import link
-from toolchain import Native, abi_of, files_in, find_ir_driver, installed, is_ir_driver, is_older, program_from, read_native, record_abi
+from toolchain import Native, abi_of, files_in, find_ir_driver, installed, is_ir_driver, is_older, is_whole_object, program_from, read_native, record_abi
 from workspace import run_step
 
 ## the hash seed that the compiler runs with, so that it builds the same source the same
@@ -172,8 +172,9 @@ fn find_library(job: Job, native: Native) -> String?!:
         return none
     return native.library(if uses_llvm(job.release, env("PITH_BACKEND"))!: "llvm" else: "cranelift")
 
-# compile the library again in a checkout where the compiler or its sources are newer.
-fn update_library(library: String, job: Job, native: Native) -> Bool!:
+# the library to link. a checkout compiles it again when it is not a whole object, or is older
+# than the compiler or its sources.
+fn current_library(library: String, job: Job, native: Native) -> String!:
     root := native.checkout().unwrap_or("")
     source := paths.join(root, LIBRARY_SOURCE)
     is_llvm := uses_llvm(job.release, env("PITH_BACKEND"))!
@@ -182,9 +183,15 @@ fn update_library(library: String, job: Job, native: Native) -> Bool!:
     inputs.push(native.path)
     if is_llvm:
         inputs.push(find_tool(LLVM_DRIVER, job, native)!)
-    if root == "" or not is_older(library, inputs):
-        return false
-    return build_part(library, "{job.work}/library", fn(work: String, output: String) => compile_library(source, work, output, is_llvm, native.path))!
+    if root == "" or (is_whole_object(library) and not is_older(library, inputs)):
+        return library
+    built := "{job.work}/library/library.o"
+    build_part(built, "{job.work}/library", fn(work: String, output: String) => compile_library(source, work, output, is_llvm, native.path))!
+    # keep it for the next build, unless this user can't write there
+    unfinished := "{library}.{paths.base(job.work)}"
+    if not ((fs.copy(built, unfinished) catch false) and fs.rename(unfinished, library)):
+        fs.remove(unfinished)
+    return built
 
 fn compile_library(source: String, work: String, output: String, is_llvm: Bool, native: String) -> Bool!:
     os.set_env("PITH_LLVM_FLAGS", LIBRARY_FLAGS)
@@ -203,8 +210,7 @@ fn compile_finished(job: Job, native: Native) -> Bool!:
     mut objects := [make_object(job, native)!]
     if not declared_in(ir, "import").is_empty():
         if let library = find_library(job, native)!:
-            update_library(library, job, native)!
-            objects.push(library)
+            objects.push(current_library(library, job, native)!)
     link(objects, declared_in(ir, "link"), job.output, native)!
     record_abi(job.output, native.abi)!
     if not job.quiet:

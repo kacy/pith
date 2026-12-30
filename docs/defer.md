@@ -153,9 +153,11 @@ One line that does something, usually a call. The compiler refuses these (E260):
 
 If your cleanup needs any of those, put it in a function and defer the call.
 
-**Note:** if a deferred call fails, the error is dropped and your function returns what it
-was going to. When you need to know, for example that a file really was written, call it
-yourself before you return and check it with `!`.
+**Note:** if a deferred line fails, the error is dropped and your function returns what it
+was going to. That goes for a call that returns an error, and in a function that returns
+`T!` also for a bad index or a `.value()` on `none`, which end the line there. When you need
+to know, for example that a file really was written, call it yourself before you return and
+check it with `!`.
 
 ## Do you need one?
 

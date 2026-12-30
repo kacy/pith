@@ -1,0 +1,61 @@
+# the text of a value uses its `show() -> String`. a method of that name with another
+# signature is an ordinary method. the show() of a generic type is the one of the instance,
+# also when only a value around it is shown.
+struct Named:
+    pub name: String
+
+impl Named:
+    fn show() -> String:
+        return "<{self.name}>"
+
+struct Shown:
+    pub n: Int
+
+impl Shown:
+    fn show(prefix: String) -> String:
+        return "{prefix}{self.n}"
+
+struct Counted:
+    pub n: Int
+
+impl Counted:
+    fn show() -> Int:
+        return self.n + 1
+
+struct Tag[T]:
+    pub v: T
+
+impl Tag[T]:
+    fn show() -> String:
+        return "tag of {self.v}"
+
+    fn plus(more: T) -> List[T]:
+        return [self.v, more]
+
+struct Holder:
+    pub tag: Tag[Named]
+    pub tags: Map[String, Tag[Int]]
+
+enum Opt[T]:
+    Some(T)
+    Nothing
+
+fn text[T](value: T) -> String:
+    return "{value} {[value]}"
+
+fn lookup(found: Bool) -> Tag[Bool]!:
+    if not found:
+        fail "missing"
+    return Tag(true)
+
+fn main():
+    print("{Named("a")} {[Named("b")]} {(Named("c"), 1)}")
+    print("{Shown(1)} {Shown(2).show("n")} {Counted(3)} {Counted(4).show()}")
+    print("{Tag(1)} {[Tag("s")]} {Tag(Tag(1.5))} {text(Tag([1]))}")
+    print("{Holder(Tag(Named("d")), {"k": Tag(2)})}")
+    print("{lookup(true)} {lookup(false)} {Tag(1).plus(2)}")
+    some: Tag[(Int, String)]? := Tag((1, "x"))
+    print("{some}")
+    # a variant without a payload takes its type from the other side
+    opt: Opt[String] := Opt.Some("a")
+    print("{opt == Opt.Nothing} {Opt.Nothing == opt} {Opt.Some("a") == opt} {Opt.Nothing != opt}")

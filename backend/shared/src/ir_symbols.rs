@@ -23,7 +23,7 @@ pub const LIBRARY_START: &str = "library.start";
 /// that a trace starts where the program calls a builtin.
 pub fn has_frame(symbol: &str, name: &str) -> bool {
     let is_thunk = ["__fnval_", "__iface_", "__callback_"].iter().any(|kind| {
-        symbol.match_indices(kind).any(|(at, _)| at == 0 || symbol[..at].ends_with('_'))
+        symbol.match_indices(kind).any(|(at, _)| at == 0 || symbol[..at].ends_with('$'))
     });
     !is_thunk && !name.starts_with("std.runtime.")
 }

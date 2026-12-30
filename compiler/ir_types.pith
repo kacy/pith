@@ -6,12 +6,13 @@
 
 from ast import get_node, Node, strip_generic_params
 from checker import c_get_expr_type, c_is_interface_value_type
-from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id
+from types import TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, TID_NONE
+from ir_common import ir_import_impl_method_name
 from ir_ast_helpers import ir_unwrap_pub_node
-from ir_common import ir_import_target_name
 from ir_metadata import ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
-from ir_state import ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs, ir_var_regs, ir_func_local_names
-from pith_builtins import TABLE, TABLE_DROP
+from ir_state import ir_has_all_layouts, ir_internal_error, ir_struct_names, ir_struct_field_lookup, ir_struct_field_index_lookup, ir_struct_decl_nodes, ir_struct_field_default_nodes, ir_struct_drop_symbols, ir_boxed_enums, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_eq_tids, ir_is_decl_tparam, ir_dtor_memo, ir_func_returns, ir_impl_method_specializations, ir_assoc_bindings, ir_var_types, ir_global_kinds, ir_local_sym, ir_used_enum_eqs, ir_var_regs, ir_func_local_names
+from pith_builtins import TABLE
+from type_names import module_of_type
 
 # ===========================================================================
 # Type alias, hint, retkind, and checked-tid translation
@@ -143,12 +144,12 @@ pub fn ir_type_from_tid(tid: Int) -> String:
     if info.kind == "enum":
         for vi in 0..info.variant_types.len():
             if info.variant_types[vi].len() > 0:
-                return info.name
+                return ir_known_type_name(info.name)
         return "int"
     if info.kind == "struct":
         if c_is_interface_value_type(tid):
             return "struct:" + info.name
-        return info.name
+        return ir_known_type_name(info.name)
     if info.kind == "channel":
         return "channel"
     if info.kind == "task":
@@ -156,6 +157,21 @@ pub fn ir_type_from_tid(tid: Int) -> String:
     if info.kind == "function":
         return "closure"
     return ""
+
+# the name of a struct or an enum. the emitter reads a type without a layout as a plain
+# word, so one that the program declares must have it.
+fn ir_known_type_name(name: String) -> String:
+    if ir_has_all_layouts:
+        base := strip_generic_params(name)
+        if not ir_struct_names.contains_key(base):
+            if let module_path = module_of_type(base):
+                ir_internal_error("no layout for `{name}`, which {if module_path == "": "the entry file" else: module_path} declares")
+    return name
+
+## the kind of the element of type `tid` in a tuple. the type of a bare `none`
+## has no name, and its value is an empty shell.
+pub fn ir_tuple_element_kind(tid: Int) -> String:
+    return if tid == TID_NONE: "tuple" else: ir_type_from_tid(tid)
 
 ## return the bytes-keyed call-selection flavor ("set_bytes"/"map_bytes") when applicable.
 pub fn ir_bytes_keyed_type(expr_idx: Int, obj_type: String) -> String:
@@ -577,7 +593,7 @@ pub fn ir_enum_eq_symbol_for_tid(tid: Int) -> String:
     if not ir_boxed_enums.contains_key(base):
         return ""
     if full.contains("["):
-        sym := ir_local_sym("__enum_eq_" + ir_sanitize_symbol(full))
+        sym := ir_local_sym("__enum_eq_" + full)
         ir_generic_enum_eq_tids.insert(sym, tid)
         return sym
     ir_used_enum_eqs.insert(base, true)
@@ -646,14 +662,17 @@ pub fn ir_struct_drop_symbol(raw_name: String) -> String:
     decl_idx := ir_struct_decl_nodes[sname]
     return ir_struct_drop_symbols.get_default(decl_idx, "")
 
+# the Drop method of the struct that a set or a map is
+TABLE_DROP := ir_import_impl_method_name(TABLE, "Table", "drop")
+
 ## whether a Drop method with this symbol can run code of the program. the one of a table frees
 ## its memory and gives up its values, like the runtime's for a list.
 pub fn ir_drop_runs_code(symbol: String) -> Bool:
-    return symbol.len() > 0 and symbol != ir_import_target_name(TABLE, TABLE_DROP)
+    return symbol.len() > 0 and symbol != TABLE_DROP
 
 ## whether a struct is the one that maps are.
 pub fn ir_struct_is_map(raw_name: String) -> Bool:
-    return ir_struct_drop_symbol(raw_name) == ir_import_target_name(TABLE, TABLE_DROP)
+    return ir_struct_drop_symbol(raw_name) == TABLE_DROP
 
 ## RC kind of a struct field, including nested dtor-bearing structs.
 pub fn ir_rc_field_kind(ftype: String) -> String:
@@ -681,22 +700,6 @@ pub fn ir_impl_method_key(type_name: String, method_name: String) -> String:
 ## tid-keyed lookup key for a method on a specific declaration: "#tid.method".
 pub fn ir_impl_tid_key(tid: Int, method_name: String) -> String:
     return "#{tid}.{method_name}"
-
-## turn a type-qualified name (e.g. MapIter[Range,Int]) into a legal IR symbol.
-pub fn ir_sanitize_symbol(name: String) -> String:
-    mut out := ""
-    mut i := 0
-    while i < name.len():
-        c := name[i]
-        if c == "[" or c == "]" or c == "," or c == ":" or c == ".":
-            out = out + "_"
-        elif c == " ":
-            i += 1
-            continue
-        else:
-            out = out + c
-        i += 1
-    return out
 
 ## drop `[T]` type arguments from a type name.
 pub fn ir_strip_type_args(name: String) -> String:
@@ -740,14 +743,10 @@ pub fn ir_lookup_specialized_method(type_name: String, method_name: String) -> S
         return ""
     return ir_impl_method_specializations[key]
 
-## register one generic-method specialization symbol under its instance key.
-pub fn ir_register_one_specialized_method_name(method_node: Node, base_impl_type: String, instance_type: String, arg_names: List[String]):
-    orig_name := method_node.value
-    mut suffix := ""
-    for an in arg_names:
-        suffix = suffix + "_" + ir_sanitize_symbol(an)
-    full_name := ir_local_sym(base_impl_type + suffix + "_" + orig_name)
-    method_key := ir_impl_method_key(instance_type, orig_name)
-    if ir_impl_method_specializations.contains_key(method_key):
-        return
-    ir_impl_method_specializations.insert(method_key, full_name)
+## register the symbol of a method that `module_path` declares for `instance_type`, an
+## instance of a generic type. a method with type parameters of its own is not one of these.
+## the first one counts.
+pub fn ir_register_instance_method(module_path: String, instance_type: String, method_name: String):
+    method_key := ir_impl_method_key(instance_type, method_name)
+    if not ir_impl_method_specializations.contains_key(method_key):
+        ir_impl_method_specializations.insert(method_key, ir_import_impl_method_name(module_path, instance_type, method_name))

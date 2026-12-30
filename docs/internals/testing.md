@@ -480,12 +480,24 @@ order that a test almost never hits, or that only ARM processors have.
   unless the model finds the error. `std/runtime/handle_table.pith` and
   `std/runtime/channel.pith` have a model.
 
+Loom takes minutes for four tasks, and an error of a channel can need that many. So
+`runtime/loom_pith/tests/channel_steps.rs` describes the channel's protocol once more, as a
+machine with one step for each access to shared memory. The test takes the steps of up to five
+tasks in every order, and fails when a task sleeps although it could go on. It also leaves out
+one rule at a time and has to find the error. The machine has no weak memory order.
+
+`make loom-check` skips two tests that take minutes. To run them, add `-- --ignored` to its last
+command:
+
+- `six_tasks` runs the machine with three senders and three receivers.
+- `channel_with_four_tasks` runs the module itself with four tasks.
+
 If you change such a module, change its model and its wrong versions with it. An edit that no
-longer applies fails the test. `runtime/loom_pith/src/lib.rs` explains how to add a model,
-and what a model can't see. The main limits: loom sees only the words that go through the
-atomic functions, it takes a `SeqCst` operation for a weaker one, so use a fence, and it can
-miss an error that needs load buffering, which ARM has. So run the code on ARM Linux and
-under the thread sanitizer too.
+longer applies fails the test. For a channel, change the steps in `channel_steps.rs` too.
+`runtime/loom_pith/src/lib.rs` explains how to add a model, and what a model can't see. The main
+limits: loom sees only the words that go through the atomic functions, it takes a `SeqCst`
+operation for a weaker one, so use a fence, and it can miss an error that needs load buffering,
+which ARM has. So run the code on ARM Linux and under the thread sanitizer too.
 
 No model needs the `Acquire` of the load in `runtime/src/fdio/state.rs`: a wait that finds its
 handle closed reads nothing that the close wrote. The models of Pith code also leave out what

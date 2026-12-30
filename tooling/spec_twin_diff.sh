@@ -6,10 +6,10 @@
 # written out) is the control the generic-body work measures itself against:
 # once a specialization is typed and tracked like a concrete body, the two
 # should lower to the same opcode sequence. this dumps a program's IR, pairs
-# every `func <name>__<kinds>` with `func <name>_con`, strips register and
+# every `func <name>[<types>]` with `func <name>_con`, strips register and
 # label numbers, and diffs the opcode sequences. a pair that differs is a
 # finding to explain, not a case to relax. a twin is written at one type, so
-# a specialization at another type (`probe__string` against an Int twin) is
+# a specialization at another type (`probe[String]` against an Int twin) is
 # expected to differ where the kinds lower differently; the same-typed pair
 # is the one that must match.
 #
@@ -29,10 +29,11 @@ normalize() {
 for f in "$@"; do
     rm -f "$tmp"
     PITH_DUMP_IR=$tmp "$pith" build "$f" > /dev/null 2>&1 || { echo "$f: build failed"; status=1; continue; }
-    for spec in $(grep -oE '^func [A-Za-z0-9_]+__[a-z][A-Za-z0-9_]*' "$tmp" | awk '{print $2}'); do
-        base=${spec%%__*}
-        twin="${base}_con"
-        grep -qE "^func $twin " "$tmp" || continue
+    for spec in $(awk '$1 == "func" && $2 ~ /^[^_].*\[/ {print $2}' "$tmp"); do
+        twin="${spec%%[*}_con"
+        # a function of the entry file is `main.name`, its specializations have no prefix
+        grep -qF "func $twin " "$tmp" || twin="main.$twin"
+        grep -qF "func $twin " "$tmp" || continue
         a=$(awk -v s="func $spec " 'index($0,s)==1{p=1} p{print} p&&/^endfunc/{exit}' "$tmp" | normalize)
         b=$(awk -v s="func $twin " 'index($0,s)==1{p=1} p{print} p&&/^endfunc/{exit}' "$tmp" | normalize)
         if [ "$a" = "$b" ]; then

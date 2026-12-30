@@ -4,8 +4,9 @@
 #
 # these are the suites the default backend runs, with PITH_BACKEND=llvm: the
 # regression corpus with the default workers and with one, the abort goldens, the
-# green-thread tests and the leak check. after them come random loops, built with
-# both backends and compared. it needs clang, opt and llc.
+# green-thread tests and the leak check. after them come programs in several llvm
+# modules, and random loops, built with both backends and compared. it needs clang,
+# opt and llc.
 #
 # before llvm 21, a stack trace leaves out the callers of inlined functions, so the
 # cases that print one may fail with an older llvm.
@@ -75,6 +76,17 @@ done
 
 echo "--- calls to and from a C library, both backends ---"
 bash tooling/c_library_check.sh cranelift llvm || bad=1
+
+echo "--- programs in four llvm modules, beside the pith library ---"
+# a function that several modules use has a symbol that the linker sees, and none of these may
+# be a symbol of the library as well
+for name in library_modules_imported own_modules_named_like_builtins table_without_map; do
+  out=$(PITH_LLVM_SHARDS=4 timeout 60 ./target/release/pith run "tests/cases/$name.pith" 2>&1) || true
+  [ "$out" = "$(cat "tests/expected/$name.txt")" ] && continue
+  echo "FAIL $name in four llvm modules"
+  echo "$out" | head -n 10
+  bad=1
+done
 
 echo "--- random loops, both backends ---"
 ./target/release/pith build tools/fuzz-loops/fuzz_loops.pith >/dev/null

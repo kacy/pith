@@ -18,10 +18,9 @@ SYNC := "std.runtime.sync"
 pub SETS := "std.runtime.sets"
 ## the same for a Map.
 pub MAPS := "std.runtime.maps"
-## the module with the struct that a set and a map are, the function that frees its memory, and the one that
-## shows its values to the runtime.
+## the module with the struct that a set and a map are, and the function that shows its values
+## to the runtime.
 pub TABLE := "std.runtime.table"
-pub TABLE_DROP := "Table_drop"
 pub TABLE_TRACE := "trace_table"
 ## the module with what a program does with a Channel, and what a `select` calls.
 pub CHANNEL := "std.runtime.channel"
@@ -178,6 +177,9 @@ fn all_builtins() -> Map[String, String]:
     for name in MAP_KEY_BUILTINS:
         for key in ["", "_ikey", "_bkey"]:
             all[for_key(name, key)] = MAPS
+    # these two show a missing key, and one without a sign has another text
+    for name in ["map_get_strict", "map_upsert_add"]:
+        all[for_key(name, "_ukey")] = MAPS
     return all
 
 PITH_BUILTINS := all_builtins()
@@ -261,9 +263,7 @@ pub fn builtins_of_set(has_numbers: Bool) -> List[String]:
 
 ## the builtins for a map whose keys are numbers, or are not.
 pub fn builtins_of_map(has_numbers: Bool) -> List[String]:
-    mut names := builtins_of(MAPS).filter(fn(name: String) => name.contains("_ikey") == has_numbers or MAP_BUILTINS.contains(name))
-    names.push(TABLE_TRACE)
-    return names
+    return builtins_of(MAPS).filter(fn(name: String) => (name.contains("_ikey") or name.contains("_ukey")) == has_numbers or MAP_BUILTINS.contains(name))
 
 ## whether a function of a module is a builtin.
 pub fn is_pith_builtin(module_path: String, name: String) -> Bool:

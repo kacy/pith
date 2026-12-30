@@ -346,7 +346,7 @@ impl Transfer:
         if is_stack_cascade(callee):
             self.release_stack_fields(callee, first)
             return PLAIN
-        if let value = self.thread_value(call):
+        if let value = self.threadlocal_value(call):
             return value
         if is_emitted_release(callee):
             self.release_with_fields(callee, first)!
@@ -365,13 +365,13 @@ impl Transfer:
             self.note_result(result, call)
         return result
 
-    # read or set a counted thread-local. returns the value of the call's result, or none
+    # read or set a counted threadlocal. returns the value of the call's result, or none
     # when the call does something else.
-    fn thread_value(call: Call) -> String?:
+    fn threadlocal_value(call: Call) -> String?:
         is_store := call.callee.starts_with("pith_tls_set")
         if not is_store and not call.callee.starts_with("pith_tls_get_or_init"):
             return none
-        if let slot = self.check.thread_slot(call):
+        if let slot = self.check.threadlocal_slot(call):
             if let held = self.state.slots.get(slot):
                 if is_store:
                     value := self.state.value(call.arguments.get(1).unwrap_or(""))
@@ -578,7 +578,7 @@ impl Transfer:
                 self.check.problems.push("returns with stack shell `{object}` still holding owned field `{field}` (leak), from `{self.check.origin(object, object)}`")
         for register, credit in state.weak_credits:
             self.check.problems.push("returns holding {credit} weak count(s) on `{register}` without storing or releasing (leak)")
-        # globals and thread-locals keep one count each
+        # globals and threadlocals keep one count each
         mut kept: Map[String, Int] := {}
         for slot, held in state.slots:
             if is_object(held) and (self.check.ir.globals.contains_key(slot) or slot.starts_with("tls:")):

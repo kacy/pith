@@ -14,12 +14,13 @@
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
 from blocks import Block, blocks_of
-from facts import EMPTY_LIST, FILL_LIST, INIT_GLOBALS, RETAINS, VALUE_READ, Facts, Ownership, ResultValue, has_no_count, is_copying
+from facts import EMPTY_LIST, FILL_LIST, RETAINS, VALUE_READ, Facts, Ownership, ResultValue, has_no_count, is_copying
 from ir import Call, Instruction
+from ir.reach import INIT_GLOBALS
 from marked_ir import Function, MarkedIr, makes_plain, operands
 from writes import FIELD, KnownFunction, LIST, MAP, Writes, find_writes
 
-# stands for the thread-local storage as a root.
+# stands for the storage of the threadlocals as a root.
 THREADLOCALS := "threadlocals"
 
 # what a register or a slot refers to. several names and blocks share one, so a change
@@ -163,7 +164,7 @@ fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
             match instruction:
                 Instruction.Store(name, _) if not is_initializer and ir.declared_globals.contains(name) => module.written_globals.add(name)
                 Instruction.CallFunction(call) if call.callee.starts_with("pith_tls_set") =>
-                    module.written_threadlocals.add(threadlocal_of(known.function, call))
+                    module.written_threadlocals.add(known.function.threadlocal_in(call).unwrap_or(""))
                 # a store that can't be read may be to any of them
                 Instruction.Unknown(words) if words.join(" ").contains("pith_tls_set") => module.written_threadlocals.add("")
                 Instruction.ReadField(field) if field.name == "__enum_tag" =>
@@ -171,11 +172,6 @@ fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
                         module.enums.add(kind)
                 _ => continue
     return module
-
-# the number of the threadlocal that a runtime call is about, or "".
-fn threadlocal_of(function: Function, call: Call) -> String:
-    slot := call.arguments.first().unwrap_or("")
-    return function.constants.get(slot).unwrap_or("")
 
 impl Module:
     # whether a threadlocal keeps its first value for as long as its task runs.
@@ -462,7 +458,7 @@ impl Walk:
     # what the result of a runtime call refers to, unless that has a count.
     fn result_of(call: Call, ownership: Ownership) -> View?:
         if call.callee.starts_with("pith_tls_get"):
-            slot := threadlocal_of(self.known.function, call)
+            slot := self.known.function.threadlocal_in(call).unwrap_or("")
             if self.module.is_settled(slot):
                 return View(roots: ["{THREADLOCALS} {slot}"])
             return View(places: FIELD, fields: if slot != "": [slot] else: [], roots: [THREADLOCALS], is_root: false)

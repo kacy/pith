@@ -298,19 +298,14 @@ fn reserve(buffer: ByteBuffer, more: Int):
     if not grow(buffer, more):
         unsafe pith_runtime_error(OUT_OF_MEMORY)
 
-# how many bytes fit after the contents
-fn room_in(buffer: ByteBuffer) -> Int:
-    return buffer.size.wrapping_sub(buffer.count)
-
-# where the bytes after the contents go
-fn end_of(buffer: ByteBuffer) -> Pointer:
-    return buffer.start.offset(buffer.count)
+# `size - count` bytes fit after the contents, and those go to `start + count`. the appends spell
+# both out, because cranelift copies a short function into its caller without what it calls.
 
 # add `count` bytes from memory that isn't the buffer's
 fn append(buffer: ByteBuffer, source: Pointer, count: Int):
-    if count > room_in(buffer):
+    if count > buffer.size.wrapping_sub(buffer.count):
         reserve(buffer, count)
-    unsafe memcpy(end_of(buffer), source, count)
+    unsafe memcpy(buffer.start.offset(buffer.count), source, count)
     buffer.count = buffer.count.wrapping_add(count)
 
 fn new_buffer(capacity: Int) -> ByteBuffer:
@@ -346,29 +341,29 @@ fn eight_digits(number: Int) -> Int:
 # add a number in base 10, and return how many bytes that took. the compiler makes a call of
 # this out of `write_string_utf8(number.to_string())`, so there is no text for the number.
 fn write_number(buffer: ByteBuffer, number: Int) -> Int:
-    if number < 0 or number >= 10000 or room_in(buffer) < 4:
+    if number < 0 or number >= 10000 or buffer.size.wrapping_sub(buffer.count) < 4:
         return write_long_number(buffer, number)
     digits := four_digits(number)
     # the bits of the zeros at the start, but not those of the last digit
     zeros := bit_and(bit_or(bit_xor(digits, 0x30303030), 0x80000000).trailing_zeros(), 24)
-    unsafe end_of(buffer).store[UInt32](bit_shr(digits, zeros).wrapping_uint32())
+    unsafe buffer.start.store[UInt32](bit_shr(digits, zeros).wrapping_uint32(), buffer.count)
     written := (4).wrapping_sub(bit_shr(zeros, 3))
     buffer.count = buffer.count.wrapping_add(written)
     return written
 
 # the same for every number and buffer
 fn write_long_number(buffer: ByteBuffer, number: Int) -> Int:
-    if number < 0 or number >= EIGHT_DIGITS or room_in(buffer) < 8:
+    if number < 0 or number >= EIGHT_DIGITS or buffer.size.wrapping_sub(buffer.count) < 8:
         return write_any_number(buffer, number)
-    written := write_first(end_of(buffer), 0, number)
+    written := write_first(buffer.start.offset(buffer.count), 0, number)
     buffer.count = buffer.count.wrapping_add(written)
     return written
 
 fn write_any_number(buffer: ByteBuffer, number: Int) -> Int:
     # a sign and three times eight digits
-    if room_in(buffer) < 25:
+    if buffer.size.wrapping_sub(buffer.count) < 25:
         reserve(buffer, 25)
-    start := end_of(buffer)
+    start := buffer.start.offset(buffer.count)
     mut written := 0
     if number < 0:
         unsafe start.store[UInt8](45)
@@ -504,10 +499,10 @@ fn write_text(buffer: ByteBuffer, text: String, lead: Int, lead_len: Int, trail:
     if lead_len < 0 or lead_len > 8 or trail_len < 0 or trail_len > 8:
         return -1
     size := text.len()
-    if room_in(buffer) < size.wrapping_add(AROUND_TEXT):
+    if buffer.size.wrapping_sub(buffer.count) < size.wrapping_add(AROUND_TEXT):
         reserve(buffer, size.wrapping_add(AROUND_TEXT))
-    unsafe end_of(buffer).store[Int](lead)
-    target := end_of(buffer).offset(lead_len)
+    unsafe buffer.start.store[Int](lead, buffer.count)
+    target := buffer.start.offset(buffer.count).offset(lead_len)
     plain := unsafe copy_plain(text.pointer(), size, target)
     if plain < size:
         return write_escaped(buffer, text, plain, lead_len, trail, trail_len)
@@ -600,13 +595,15 @@ impl ByteBuffer:
     ## buffer. it's null when there isn't that much, and any other method of the buffer
     ## can move it.
     unsafe fn room(count: Int) -> Pointer:
-        if (count < 0 or count > room_in(self)) and not grow(self, count):
+        # a buffer without storage has no address, not even for no bytes
+        is_there := count >= 0 and count <= self.size.wrapping_sub(self.count) and self.size > 0
+        if not is_there and not grow(self, count):
             return Pointer(0)
-        return end_of(self)
+        return self.start.offset(self.count)
 
     ## add the first `count` bytes that C wrote to `room`.
     unsafe fn grew(count: Int):
-        self.count += clamp(count, 0, room_in(self))
+        self.count += clamp(count, 0, self.size.wrapping_sub(self.count))
 
     # move the contents out as bytes, leaving the buffer empty.
     fn take_bytes() -> Bytes:
@@ -623,7 +620,7 @@ impl ByteBuffer:
             fail "byte_buffer_write_byte failed"
         if self.count == self.size:
             reserve(self, 1)
-        unsafe end_of(self).store[UInt8](value.wrapping_uint8())
+        unsafe self.start.store[UInt8](value.wrapping_uint8(), self.count)
         self.count = self.count.wrapping_add(1)
         return 1
 
@@ -662,7 +659,7 @@ impl ByteBuffer:
         before := self.count
         if src < 0 or len < 0 or src >= before:
             return false
-        if len > room_in(self) and not grow(self, len):
+        if len > self.size.wrapping_sub(self.count) and not grow(self, len):
             return false
         # what was copied is there to be copied again
         mut done := 0
@@ -688,9 +685,9 @@ impl ByteBuffer:
     fn write_word(word: Int, count: Int) -> Bool:
         if count < 1 or count > 8:
             return false
-        if room_in(self) < 8:
+        if self.size.wrapping_sub(self.count) < 8:
             reserve(self, 8)
-        unsafe end_of(self).store[Int](word)
+        unsafe self.start.store[Int](word, self.count)
         self.count = self.count.wrapping_add(count)
         return true
 
@@ -703,10 +700,10 @@ impl ByteBuffer:
         # most keys are literals of up to 16 bytes. of those the stores are all that is left to do
         # when the program runs.
         size := unsafe pith_known_length(text)
-        fits := lead_len >= 0 and lead_len <= 8 and trail_len >= 0 and trail_len <= 8 and room_in(self) >= AROUND_TEXT
+        fits := lead_len >= 0 and lead_len <= 8 and trail_len >= 0 and trail_len <= 8 and self.size.wrapping_sub(self.count) >= AROUND_TEXT
         if size >= 1 and size <= 16 and fits:
-            target := end_of(self).offset(lead_len)
-            unsafe end_of(self).store[Int](lead)
+            target := self.start.offset(self.count).offset(lead_len)
+            unsafe self.start.store[Int](lead, self.count)
             if unsafe copy_literal(text.pointer(), size, target) >= size:
                 unsafe target.store[Int](trail, size)
                 written := lead_len.wrapping_add(size).wrapping_add(trail_len)

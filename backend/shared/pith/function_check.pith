@@ -8,43 +8,43 @@ from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain
 
 pub enum SlotClass:
-    ## the cleanup releases it, or it is a global: it holds one count or a null
+    # the cleanup releases it, or it is a global: it holds one count or a null
     Holder
-    ## a counted slot that holds no count of its own
+    # a counted slot that holds no count of its own
     View
     Scalar
-    ## a temp of the emitter's with no mark: it carries whatever was stored
+    # a temp of the emitter's with no mark: it carries whatever was stored
     Carrier
 
 pub struct FunctionCheck:
     pub facts: Facts
     pub ir: MarkedIr
     pub function: Function
-    ## unmarked slots that only hold plain values
+    # unmarked slots that only hold plain values
     scalar_temps: Set[String] = {}
-    ## registers that a retain or a release names. the emitter counts these, even
-    ## where a generic body left their kind open.
+    # registers that a retain or a release names. the emitter counts these, even
+    # where a generic body left their kind open.
     pub counted_registers: Set[String] = {}
-    ## the slots that the function stores to
+    # the slots that the function stores to
     pub stored_slots: Set[String] = {}
-    ## objects an `rcall` made for a plain payload, which hold a count only when the
-    ## call failed
+    # objects an `rcall` made for a plain payload, which hold a count only when the
+    # call failed
     pub plain_payloads: Set[String] = {}
-    ## registers with the address that a search of a map gives
+    # registers with the address that a search of a map gives
     pub places: Set[String] = {}
-    ## the problems: counts given up that the path did not hold, and all others
+    # the problems: counts given up that the path did not hold, and all others
     pub over_releases: List[String] = []
     pub problems: List[String] = []
-    ## what two paths do not agree on, when that is why the function can't be checked
+    # what two paths do not agree on, when that is why the function can't be checked
     pub join_detail: String? = none
-    ## the instruction that made each object, for messages
+    # the instruction that made each object, for messages
     origins: Map[String, Instruction] = {}
-    ## the instruction that runs now
+    # the instruction that runs now
     pub current: Instruction = Instruction.Note
-    ## how many fields were read so far
+    # how many fields were read so far
     pub reads: Int = 0
 
-## get ready to check a function.
+# get ready to check a function.
 pub fn new_function_check(facts: Facts, ir: MarkedIr, function: Function) -> FunctionCheck:
     mut check := FunctionCheck(facts: facts, ir: ir, function: function)
     check.scalar_temps = check.find_scalar_temps()
@@ -59,8 +59,8 @@ pub fn new_function_check(facts: Facts, ir: MarkedIr, function: Function) -> Fun
     return check
 
 impl FunctionCheck:
-    ## a value stored in an unmarked slot is counted when a counted register is
-    ## loaded from the slot.
+    # a value stored in an unmarked slot is counted when a counted register is
+    # loaded from the slot.
     fn count_what_carriers_hold():
         mut slots: Set[String] := {}
         for instruction in self.function.body:
@@ -75,18 +75,18 @@ impl FunctionCheck:
     fn has_open_kind(slot: String) -> Bool:
         return self.function.kinds.get(slot).unwrap_or("unknown") == "unknown"
 
-    ## the kind of a global or a marked local, or none.
+    # the kind of a global or a marked local, or none.
     pub fn kind_of(name: String) -> String?:
         if let kind = self.ir.globals.get(name):
             return kind
         return self.function.kinds.get(name)
 
-    ## whether a kind says that a value has no count.
+    # whether a kind says that a value has no count.
     fn is_plain(kind: String) -> Bool:
         return kind != "unknown" and not has_count(kind)
 
-    ## the unmarked slots that only ever get plain values, such as the flag of a
-    ## short-circuit `and`.
+    # the unmarked slots that only ever get plain values, such as the flag of a
+    # short-circuit `and`.
     fn find_scalar_temps() -> Set[String]:
         mut plain: Set[String] := {}
         mut loads: List[(String, String)] := []
@@ -121,7 +121,7 @@ impl FunctionCheck:
                 return scalars
         return scalars
 
-    ## what a slot can hold.
+    # what a slot can hold.
     pub fn class_of(name: String) -> SlotClass:
         if let kind = self.ir.globals.get(name):
             return if has_count(kind): SlotClass.Holder else: SlotClass.Scalar
@@ -133,7 +133,7 @@ impl FunctionCheck:
             return if has_count(kind): SlotClass.View else: SlotClass.Scalar
         return if self.scalar_temps.contains(name): SlotClass.Scalar else: SlotClass.Carrier
 
-    ## the unmarked slots that the function stores to, except those with plain values.
+    # the unmarked slots that the function stores to, except those with plain values.
     pub fn temps() -> Set[String]:
         mut temps: Set[String] := {}
         for slot in self.stored_slots:
@@ -141,19 +141,19 @@ impl FunctionCheck:
                 temps.add(slot)
         return temps
 
-    ## the thread-local slot that the first argument of a call names.
+    # the thread-local slot that the first argument of a call names.
     pub fn thread_slot(call: Call) -> String?:
         if let first = call.arguments.first():
             if let number = self.function.constants.get(first):
                 return "tls:{number}"
         return none
 
-    ## the instruction that made an object, or `other` for one that was there at the
-    ## start.
+    # the instruction that made an object, or `other` for one that was there at the
+    # start.
     pub fn origin(object: String, other: String) -> String:
         return if let maker = self.origins.get(object): maker.text() else: other
 
-    ## the object that the current instruction makes in a register.
+    # the object that the current instruction makes in a register.
     pub fn new_object(state: State, register: String, count: Int) -> String:
         object := "r{register}"
         if not collections.any(state.slots.values(), fn(held: String) => held == object):
@@ -163,7 +163,7 @@ impl FunctionCheck:
         self.origins[object] = self.current
         return object
 
-    ## the register's last value is gone when its instruction runs again.
+    # the register's last value is gone when its instruction runs again.
     fn drop_old_object(state: State, object: String):
         count := state.count(object)
         if count > 0:

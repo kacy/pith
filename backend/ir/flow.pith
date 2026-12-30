@@ -5,31 +5,31 @@
 
 from ir import Instruction, number
 
-## a function with more blocks than this is left alone.
+# a function with more blocks than this is left alone.
 MAX_BLOCKS := 512
 
-## the line that writes a parameter's register: the function starts with it.
+# the line that writes a parameter's register: the function starts with it.
 BEFORE_THE_CODE := -1
 
-## whether a line is none of the program's code.
+# whether a line is none of the program's code.
 pub fn is_note(instruction: Instruction) -> Bool:
     return match instruction:
         Instruction.Note | Instruction.Location(_) => true
         _ => false
 
-## the blocks of a function. the first starts it, and each label starts one.
+# the blocks of a function. the first starts it, and each label starts one.
 pub struct Flow:
-    ## the block of each line, or -1 for a line that follows a jump, which
-    ## nothing runs
+    # the block of each line, or -1 for a line that follows a jump, which
+    # nothing runs
     pub block_of: List[Int] = []
-    ## the lines of each block, without its label
+    # the lines of each block, without its label
     pub blocks: List[List[Int]] = []
     pub before: List[List[Int]] = []
     after: List[List[Int]] = []
-    ## what `reached` found, by the block it left out
+    # what `reached` found, by the block it left out
     known: Map[Int, List[Bool]] = {}
 
-## the blocks of a function, or none when it has too many.
+# the blocks of a function, or none when it has too many.
 pub fn find_flow(code: List[Instruction]) -> Flow?:
     flow := Flow()
     flow.add_block()
@@ -62,7 +62,7 @@ pub fn find_flow(code: List[Instruction]) -> Flow?:
     return flow
 
 impl Flow:
-    ## add a block, and return its number.
+    # add a block, and return its number.
     fn add_block() -> Int:
         self.blocks.push([])
         self.before.push([])
@@ -74,8 +74,8 @@ impl Flow:
             self.after[start].push(end)
             self.before[end].push(start)
 
-    ## which blocks the function can get to without running the block `without`. -1
-    ## leaves out none.
+    # which blocks the function can get to without running the block `without`. -1
+    # leaves out none.
     fn reached(without: Int) -> List[Bool]:
         if let found = self.known.get(without):
             return found
@@ -90,16 +90,16 @@ impl Flow:
         self.known[without] = found
         return found
 
-    ## whether a block ever runs.
+    # whether a block ever runs.
     pub fn is_reached(block: Int) -> Bool:
         return self.reached(-1)[block]
 
-    ## whether a line ever runs. its label may, where the line itself comes after
-    ## a jump.
+    # whether a line ever runs. its label may, where the line itself comes after
+    # a jump.
     pub fn runs(line: Int) -> Bool:
         return self.block_of[line] >= 0 and self.is_reached(self.block_of[line])
 
-    ## whether one line runs before another on every way to the other.
+    # whether one line runs before another on every way to the other.
     pub fn is_before(first: Int, second: Int) -> Bool:
         start := self.block_of[first]
         end := self.block_of[second]
@@ -107,7 +107,7 @@ impl Flow:
             return first < second
         return not self.reached(start)[end]
 
-    ## whether the function can go from one line to another without `between`.
+    # whether the function can go from one line to another without `between`.
     pub fn can_skip(between: Int, first: Int, second: Int) -> Bool:
         start := self.block_of[first]
         end := self.block_of[second]
@@ -128,20 +128,20 @@ impl Flow:
                 work.extend(self.after[block])
         return false
 
-## where a function reads and writes each register and variable.
+# where a function reads and writes each register and variable.
 pub struct Names:
     code: List[Instruction]
-    ## the lines that write each register
+    # the lines that write each register
     pub written: Map[String, List[Int]] = {}
-    ## the lines that read each register
+    # the lines that read each register
     read: Map[String, List[Int]] = {}
-    ## the lines that store to each variable
+    # the lines that store to each variable
     pub stores: Map[String, List[Int]] = {}
-    ## the lines that load each variable
+    # the lines that load each variable
     loads: Map[String, List[Int]] = {}
 
-## read what a function with so many parameters does with its names. none when it
-## has a line that is not known.
+# read what a function with so many parameters does with its names. none when it
+# has a line that is not known.
 pub fn find_names(code: List[Instruction], parameters: Int) -> Names?:
     names := Names(code)
     for i in 0..parameters:
@@ -160,34 +160,34 @@ pub fn find_names(code: List[Instruction], parameters: Int) -> Names?:
             _ => continue
     return names
 
-## a closure and every name it goes by.
+# a closure and every name it goes by.
 pub struct Held:
     pub registers: List[String]
     pub variables: List[String] = []
 
 impl Names:
-    ## whether exactly one line writes a register. a parameter counts as written on
-    ## entry.
+    # whether exactly one line writes a register. a parameter counts as written on
+    # entry.
     pub fn is_written_once(register: String) -> Bool:
         return self.written.get(register).unwrap_or([]).len() == 1
 
-    ## the lines that read a register.
+    # the lines that read a register.
     pub fn readers(register: String) -> List[Int]:
         return self.read.get(register).unwrap_or([])
 
-    ## the lines that load a variable.
+    # the lines that load a variable.
     pub fn loads_of(variable: String) -> List[Int]:
         return self.loads.get(variable).unwrap_or([])
 
-    ## the integer that a register always holds.
+    # the integer that a register always holds.
     pub fn constant(register: String) -> Int?:
         if self.is_written_once(register):
             if let Instruction.Integer(_, value) = self.code.get(self.written[register][0]):
                 return number(value)
         return none
 
-    ## the registers and variables that a register's value can get to through
-    ## stores and loads.
+    # the registers and variables that a register's value can get to through
+    # stores and loads.
     pub fn held_with(register: String) -> Held:
         held := Held([register])
         mut at := 0
@@ -206,19 +206,19 @@ impl Names:
                 if not registers.contains(register):
                     registers.push(register)
 
-## some changes to a function's lines.
+# some changes to a function's lines.
 pub struct Changes:
-    ## dropping a line takes precedence over replacing it
+    # dropping a line takes precedence over replacing it
     pub dropped: Set[Int] = {}
     pub replaced: Map[Int, Instruction] = {}
 
 impl Changes:
-    ## drop some lines.
+    # drop some lines.
     pub fn drop(lines: List[Int]):
         for line in lines:
             self.dropped.add(line)
 
-    ## the lines with the changes made.
+    # the lines with the changes made.
     pub fn applied_to(code: List[Instruction]) -> List[Instruction]:
         if self.dropped.is_empty() and self.replaced.is_empty():
             return code

@@ -1,60 +1,60 @@
-## std.signal - receive posix signals as ordinary values.
-##
-## a server that cannot hear SIGTERM cannot be deployed. every orchestrator ends
-## a process the same way: send SIGTERM, wait a grace period, then SIGKILL. a
-## process that ignores the first one is killed by the second, mid-request, with
-## its telemetry batch still in memory.
-##
-## this module turns that signal into a value you can wait for:
-##
-##     import std.signal as signal
-##     import std.shutdown as shutdown
-##
-##     fn main():
-##         signal.notify_shutdown() catch 0
-##         spawn serve()
-##         signal.wait_forever()
-##         shutdown.request()
-##
-## the wait is a real park, not a poll: inside a green task it suspends the
-## coroutine on the epoll reactor and its worker runs other tasks meanwhile.
-##
-## ## the one sharp edge
-##
-## arming a signal replaces its default disposition. after `notify_shutdown()`
-## the process no longer dies on SIGTERM — something must wait for it and act.
-## arm signals only where you also handle them; std.shutdown's `on_signals()`
-## pairs the two so this cannot be got wrong by accident.
+# std.signal - receive posix signals as ordinary values.
+#
+# a server that cannot hear SIGTERM cannot be deployed. every orchestrator ends
+# a process the same way: send SIGTERM, wait a grace period, then SIGKILL. a
+# process that ignores the first one is killed by the second, mid-request, with
+# its telemetry batch still in memory.
+#
+# this module turns that signal into a value you can wait for:
+#
+#     import std.signal as signal
+#     import std.shutdown as shutdown
+#
+#     fn main():
+#         signal.notify_shutdown() catch 0
+#         spawn serve()
+#         signal.wait_forever()
+#         shutdown.request()
+#
+# the wait is a real park, not a poll: inside a green task it suspends the
+# coroutine on the epoll reactor and its worker runs other tasks meanwhile.
+#
+# ## the one sharp edge
+#
+# arming a signal replaces its default disposition. after `notify_shutdown()`
+# the process no longer dies on SIGTERM — something must wait for it and act.
+# arm signals only where you also handle them; std.shutdown's `on_signals()`
+# pairs the two so this cannot be got wrong by accident.
 
 import std.os as os
 import std.runtime.signals as signals
 
-## hangup — historically a lost terminal, conventionally "reload your config".
+# hangup — historically a lost terminal, conventionally "reload your config".
 pub SIGHUP := 1
-## interrupt — ctrl-c at a terminal.
+# interrupt — ctrl-c at a terminal.
 pub SIGINT := 2
-## quit — ctrl-\ at a terminal, conventionally with a core dump.
+# quit — ctrl-\ at a terminal, conventionally with a core dump.
 pub SIGQUIT := 3
-## terminate — the polite "stop now" every orchestrator sends first.
+# terminate — the polite "stop now" every orchestrator sends first.
 pub SIGTERM := 15
-## window size changed — the terminal was resized. a tui arms this and
-## re-queries the size when it fires; see docs/terminal.md.
+# window size changed — the terminal was resized. a tui arms this and
+# re-queries the size when it fires; see docs/terminal.md.
 pub SIGWINCH := 28
 
-## the signal for a child process that ended. its number is not the same on
-## every system. with it, one wait covers the end of a child and the signals
-## that ask this process to stop: see `Process.try_wait` in std.os.process.
+# the signal for a child process that ended. its number is not the same on
+# every system. with it, one wait covers the end of a child and the signals
+# that ask this process to stop: see `Process.try_wait` in std.os.process.
 pub fn child_ended() -> Int:
     return if os.platform() == "linux": 17 else: 20
 
-## the standard shutdown trio: SIGTERM from an orchestrator, SIGINT from a
-## terminal, SIGHUP from a departing session. a server should treat all three
-## as "drain and exit".
+# the standard shutdown trio: SIGTERM from an orchestrator, SIGINT from a
+# terminal, SIGHUP from a departing session. a server should treat all three
+# as "drain and exit".
 pub fn shutdown_signals() -> List[Int]:
     return [SIGTERM, SIGINT, SIGHUP]
 
-## the conventional name of a signal number, or "SIG<n>" for one this module
-## does not name. for logs, so a drain line reads SIGTERM rather than 15.
+# the conventional name of a signal number, or "SIG<n>" for one this module
+# does not name. for logs, so a drain line reads SIGTERM rather than 15.
 pub fn name(sig: Int) -> String:
     if sig == SIGHUP:
         return "SIGHUP"
@@ -68,16 +68,16 @@ pub fn name(sig: Int) -> String:
         return "SIGWINCH"
     return "SIG{sig}"
 
-## start queueing the signals in `numbers`. returns how many were armed.
-## idempotent: arming a signal twice is harmless, and a later call may add more.
-##
-## fails if the list is empty, or has a number that is no signal or that can't
-## be armed (nothing can catch SIGKILL and SIGSTOP, and faults such as SIGSEGV
-## are the runtime's). a partial arm is reported as a failure, never as a
-## success over a subset.
-##
-## remember that this replaces the signal's default disposition — see the module
-## header.
+# start queueing the signals in `numbers`. returns how many were armed.
+# idempotent: arming a signal twice is harmless, and a later call may add more.
+#
+# fails if the list is empty, or has a number that is no signal or that can't
+# be armed (nothing can catch SIGKILL and SIGSTOP, and faults such as SIGSEGV
+# are the runtime's). a partial arm is reported as a failure, never as a
+# success over a subset.
+#
+# remember that this replaces the signal's default disposition — see the module
+# header.
 pub fn notify(numbers: List[Int]) -> Int!:
     if numbers.is_empty():
         fail "signal: notify needs at least one signal"
@@ -88,36 +88,36 @@ pub fn notify(numbers: List[Int]) -> Int!:
         fail "signal: one of these signals can't be armed"
     return wanted.len()
 
-## arm the standard shutdown trio (SIGTERM, SIGINT, SIGHUP).
+# arm the standard shutdown trio (SIGTERM, SIGINT, SIGHUP).
 pub fn notify_shutdown() -> Int!:
     return notify(shutdown_signals())!
 
-## the next queued signal number, or 0 if `timeout_ms` passed with none. a
-## negative timeout waits indefinitely.
-##
-## returns -1 if no signal is armed — waiting for a signal that can never
-## arrive is a bug, and reporting it beats blocking forever.
-##
-## the wait parks: under the green runtime the calling task suspends and its
-## worker OS thread stays free for other work.
+# the next queued signal number, or 0 if `timeout_ms` passed with none. a
+# negative timeout waits indefinitely.
+#
+# returns -1 if no signal is armed — waiting for a signal that can never
+# arrive is a bug, and reporting it beats blocking forever.
+#
+# the wait parks: under the green runtime the calling task suspends and its
+# worker OS thread stays free for other work.
 pub fn wait(timeout_ms: Int) -> Int:
     return signals.next(timeout_ms)
 
-## wait indefinitely for the next queued signal. returns its number, or -1 if
-## nothing is armed.
+# wait indefinitely for the next queued signal. returns its number, or -1 if
+# nothing is armed.
 pub fn wait_forever() -> Int:
     return signals.next(-1)
 
-## send `sig` to this process, exactly as an orchestrator would (process
-## directed, not thread directed). returns false if the signal number is out of
-## range or the kernel refuses.
-##
-## a test of a signal path uses this to go through the real handler, queue and
-## wait. a program can start its own drain with it.
+# send `sig` to this process, exactly as an orchestrator would (process
+# directed, not thread directed). returns false if the signal number is out of
+# range or the kernel refuses.
+#
+# a test of a signal path uses this to go through the real handler, queue and
+# wait. a program can start its own drain with it.
 pub fn raise_self(sig: Int) -> Bool:
     return signals.send(sig)
 
-## this process's id.
+# this process's id.
 pub fn pid() -> Int:
     return signals.process_number()
 

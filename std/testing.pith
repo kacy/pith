@@ -45,10 +45,10 @@ fn reset_counts():
         silent = false
     set_test_failed(false)
 
-## stop printing a line per check and per case. the tally still counts, and a
-## failure still fails the run — this only quietens the output, for a caller
-## that runs a table many thousands of times and wants its own line at the end
-## rather than one per row.
+# stop printing a line per check and per case. the tally still counts, and a
+# failure still fails the run — this only quietens the output, for a caller
+# that runs a table many thousands of times and wants its own line at the end
+# rather than one per row.
 pub fn silence_output():
     locked counts_mu:
         silent = true
@@ -160,34 +160,34 @@ pub fn assert_eq_text(got: String, want: String):
         return
     record_fail("assert_eq_text", text_difference(got, want))
 
-## assert that a failure carried the reason it was supposed to. pass the
-## error's message — `r.err` for a String error, `r.err.message` for a struct
-## one — and the text it should mention.
-##
-##   r := jwt.verify_hs256(tampered, key, options)
-##   assert(r.is_err)
-##   assert_err_contains(r.err, "signature")
-##
-## a negative test written as `assert(r.is_err)` alone passes just as happily
-## when the call fails for a reason nobody intended — a malformed fixture, a
-## renamed field, a check that ran before the one under test. naming the reason
-## is what makes it a test of the rejection rather than of any failure at all.
+# assert that a failure carried the reason it was supposed to. pass the
+# error's message — `r.err` for a String error, `r.err.message` for a struct
+# one — and the text it should mention.
+#
+#   r := jwt.verify_hs256(tampered, key, options)
+#   assert(r.is_err)
+#   assert_err_contains(r.err, "signature")
+#
+# a negative test written as `assert(r.is_err)` alone passes just as happily
+# when the call fails for a reason nobody intended — a malformed fixture, a
+# renamed field, a check that ran before the one under test. naming the reason
+# is what makes it a test of the rejection rather than of any failure at all.
 pub fn assert_err_contains(message: String, part: String):
     if message.contains(part):
         record_pass("assert_err_contains")
         return
     record_fail("assert_err_contains", "error said " + "\"" + message + "\"" + ", expected it to mention " + "\"" + part + "\"")
 
-## where two strings first differ, with a little of each side for context.
-## reporting the two lengths — which is what this used to do — tells you
-## nothing about a mismatch four hundred characters in.
-##
-## the scan compares bytes, so two strings that differ inside the same
-## multi-byte character stop on a byte that is not a character boundary. the
-## report is cut at the boundary before that, because a String cannot be cut
-## anywhere else: `assert_eq_text("é", "ê")` — the same lead byte, different
-## second byte — used to stop the whole test process instead of reporting a
-## difference.
+# where two strings first differ, with a little of each side for context.
+# reporting the two lengths — which is what this used to do — tells you
+# nothing about a mismatch four hundred characters in.
+#
+# the scan compares bytes, so two strings that differ inside the same
+# multi-byte character stop on a byte that is not a character boundary. the
+# report is cut at the boundary before that, because a String cannot be cut
+# anywhere else: `assert_eq_text("é", "ê")` — the same lead byte, different
+# second byte — used to stop the whole test process instead of reporting a
+# difference.
 pub fn text_difference(got: String, want: String) -> String:
     mut i := 0
     mut limit := got.len()
@@ -265,15 +265,15 @@ pub fn with_temp_dir(prefix: String, run: fn(String) -> Bool) -> Bool:
 # being filtered out on its own name, and `each` sorts the rows out from there.
 CASE_SEPARATOR := " / "
 
-## one row of a table-driven test: the label that names it in the result line
-## and in `--filter`, and the value the body is run against.
+# one row of a table-driven test: the label that names it in the result line
+# and in `--filter`, and the value the body is run against.
 pub struct Case[T]:
     pub label: String
     pub value: T
 
-## build one labeled row for `each`.
-##
-##   case("trailing junk", "12x")
+# build one labeled row for `each`.
+#
+#   case("trailing junk", "12x")
 pub fn case[T](label: String, value: T) -> Case[T]:
     return Case(label: label, value: value)
 
@@ -285,31 +285,31 @@ fn case_identity(prefix: String, label: String) -> String:
         return label
     return prefix + CASE_SEPARATOR + label
 
-## run `body` once per row, reporting every row under its own name.
-##
-##   from std.testing import case, each
-##
-##   test "parse_int rejects what is not a number":
-##       each([
-##           case("empty", ""),
-##           case("letters", "abc"),
-##           case("trailing junk", "12x"),
-##       ], fn(text: String) => parse_int(text).is_err)
-##
-## a row passes when the body returns true and no check inside it recorded a
-## failure. a row that fails is named — by label and by position — and every row
-## after it still runs, which is the point: a hand-written loop stops at the
-## first failure and reports the assertion instead of the row.
-##
-## the built-in `assert`, `assert_eq` and `assert_ne` end the process where they
-## fail, so a case body that reaches for one takes its siblings down with it.
-## import this module's assertions instead — `from std.testing import assert_eq`
-## makes the recording version win for the whole file — and a failing row prints
-## both sides before `each` names it.
-##
-## a row runs under `--filter` when its identity contains the filter, so
-## `--filter "parse_int rejects what is not a number / letters"` runs one row
-## and `--filter "parse_int rejects"` runs the table.
+# run `body` once per row, reporting every row under its own name.
+#
+#   from std.testing import case, each
+#
+#   test "parse_int rejects what is not a number":
+#       each([
+#           case("empty", ""),
+#           case("letters", "abc"),
+#           case("trailing junk", "12x"),
+#       ], fn(text: String) => parse_int(text).is_err)
+#
+# a row passes when the body returns true and no check inside it recorded a
+# failure. a row that fails is named — by label and by position — and every row
+# after it still runs, which is the point: a hand-written loop stops at the
+# first failure and reports the assertion instead of the row.
+#
+# the built-in `assert`, `assert_eq` and `assert_ne` end the process where they
+# fail, so a case body that reaches for one takes its siblings down with it.
+# import this module's assertions instead — `from std.testing import assert_eq`
+# makes the recording version win for the whole file — and a failing row prints
+# both sides before `each` names it.
+#
+# a row runs under `--filter` when its identity contains the filter, so
+# `--filter "parse_int rejects what is not a number / letters"` runs one row
+# and `--filter "parse_int rejects"` runs the table.
 pub fn each[T](rows: List[Case[T]], body: fn(T) -> Bool):
     filter := env("PITH_TEST_FILTER")
     prefix := test_name()

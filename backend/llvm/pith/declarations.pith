@@ -11,52 +11,52 @@ from traces import SourceFunction, Sources, new_sources
 
 pub struct Literal:
     pub id: String
-    ## its bytes as llvm writes them, and how many there are
+    # its bytes as llvm writes them, and how many there are
     pub text: String
     pub length: Int
-    ## the symbol of the first literal with this text
+    # the symbol of the first literal with this text
     pub symbol: String
-    ## the address of its first byte
+    # the address of its first byte
     pub address: String = ""
-    ## the first byte, plus 256 times the second
+    # the first byte, plus 256 times the second
     pub prefix: Int
 
-## a function's `func_meta` line.
+# a function's `func_meta` line.
 struct Described:
-    ## the id of its file
+    # the id of its file
     file: String
     line: Int
     name: String
 
-## a global array.
+# a global array.
 pub struct GlobalArray:
     pub size: Int
-    ## "constant" when nothing ever writes to it, or "global"
+    # "constant" when nothing ever writes to it, or "global"
     pub word: String
-    ## its type and what it starts with, as llvm writes them
+    # its type and what it starts with, as llvm writes them
     pub text: String
 
-## the declarations of a program.
+# the declarations of a program.
 pub struct Declarations:
     pub literals: List[Literal] = []
-    ## file paths by id
+    # file paths by id
     files: Map[String, String] = {}
     described: Map[String, Described] = {}
     pub structs: Set[String] = {}
-    ## each global and what it starts as
+    # each global and what it starts as
     pub globals: Map[String, Int] = {}
-    ## the bytes of each global that is an array
+    # the bytes of each global that is an array
     pub arrays: Map[String, GlobalArray] = {}
-    ## a global that starts as a literal, and the literal's id
+    # a global that starts as a literal, and the literal's id
     pub literal_globals: List[(String, String)] = []
-    ## the C functions that the program calls, by the name that the ir calls them
+    # the C functions that the program calls, by the name that the ir calls them
     pub externs: Map[String, ExternFunction] = {}
-    ## the program's functions that C calls, by name
+    # the program's functions that C calls, by name
     pub callbacks: Map[String, ExternFunction] = {}
-    ## the functions that other programs call, which makes this one the library
+    # the functions that other programs call, which makes this one the library
     pub exports: Set[String] = {}
-    ## the functions of the library that this program calls: the name, how many parameters it
-    ## has, and the kind of its result
+    # the functions of the library that this program calls: the name, how many parameters it
+    # has, and the kind of its result
     pub imports: List[(String, Int, String)] = []
 
 fn is_plain(byte: Int) -> Bool:
@@ -82,14 +82,14 @@ fn read_literal(id: String, line: String) -> Literal:
 fn quoted_text(line: String) -> String:
     return bytes.to_string_utf8(literal_bytes(line)) catch ""
 
-## what a global starts as. a literal, a list, a map or a set is only made when the
-## program runs, and `read_array` reads what is in an array.
+# what a global starts as. a literal, a list, a map or a set is only made when the
+# program runs, and `read_array` reads what is in an array.
 fn initial_value(text: String) -> Int?:
     return match text:
         "list" | "map" | "set" | "set_int" => 0
         _ => if text.starts_with("str:") or text.starts_with("array:"): 0 else: integer_operand(text)
 
-## read the `global` line of an array.
+# read the `global` line of an array.
 fn read_array(words: List[String]) -> GlobalArray!:
     size := number(words[2].split(":")[1]).unwrap_or(0)
     if let first = first_elements(words[2]):
@@ -100,7 +100,7 @@ fn read_array(words: List[String]) -> GlobalArray!:
         return GlobalArray(size, if words.get(3) == "lasts": "constant" else: "global", "[{numbers.len()} x {kind}] [{numbers.join(", ")}]")
     return GlobalArray(size, "global", "[{size} x i8] zeroinitializer")
 
-## read the lines outside functions. fails when a global starts as nothing known.
+# read the lines outside functions. fails when a global starts as nothing known.
 pub fn read_declarations(lines: List[String]) -> Declarations!:
     found := Declarations()
     for line in lines:
@@ -128,16 +128,16 @@ pub fn read_declarations(lines: List[String]) -> Declarations!:
             _ => continue
     return found
 
-## whether a stack trace has a frame for a function: `name` is what the trace calls it. there
-## is none for a thunk the compiler made for a function value or an interface method, where the
-## module's own prefix can come first in the symbol. there is none for `std.runtime` either, so
-## that a trace starts where the program calls a builtin.
+# whether a stack trace has a frame for a function: `name` is what the trace calls it. there
+# is none for a thunk the compiler made for a function value or an interface method, where the
+# module's own prefix can come first in the symbol. there is none for `std.runtime` either, so
+# that a trace starts where the program calls a builtin.
 fn has_frame(symbol: String, name: String) -> Bool:
     is_thunk := any(["__fnval_", "__iface_", "__callback_"], fn(kind: String) => symbol.starts_with(kind) or symbol.contains("${kind}"))
     return not is_thunk and not name.starts_with("std.runtime.")
 
 impl Declarations:
-    ## what stack traces call each of some functions, and the files they are in.
+    # what stack traces call each of some functions, and the files they are in.
     pub fn sources_of(functions: List[String]) -> Sources:
         sources := new_sources()
         sources.is_library = not self.exports.is_empty()

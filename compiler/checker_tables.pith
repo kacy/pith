@@ -62,12 +62,12 @@ mut extern_structs: Map[Int, Int] := {}
 # reset & snapshots
 # ---------------------------------------------------------------
 
-## the expression types in use, and those of the program's plain code if these are others.
+# the expression types in use, and those of the program's plain code if these are others.
 pub struct TypeCaches:
     current: Map[Int, Int]
     of_program: Map[Int, Int]?
 
-## snapshot of shared checker lookup tables for speculative checking rollback.
+# snapshot of shared checker lookup tables for speculative checking rollback.
 pub struct CheckerTablesSnapshot:
     pub expression_type_cache: Map[Int, Int]
     pub definition_of: Map[Int, Int]
@@ -88,7 +88,7 @@ pub struct CheckerTablesSnapshot:
     pub program_externs: Map[String, String]
     pub extern_structs: Map[Int, Int]
 
-## clear every shared table in place for a fresh check run.
+# clear every shared table in place for a fresh check run.
 pub fn reset_checker_tables():
     expression_type_cache.clear()
     program_types = none
@@ -110,7 +110,7 @@ pub fn reset_checker_tables():
     program_externs.clear()
     extern_structs.clear()
 
-## capture a snapshot of all shared checker lookup tables.
+# capture a snapshot of all shared checker lookup tables.
 pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
     return CheckerTablesSnapshot(
         expression_type_cache: expression_type_cache.copy(),
@@ -132,7 +132,7 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         program_externs: program_externs.copy(),
         extern_structs: extern_structs.copy())
 
-## restore all shared checker lookup tables from a prior snapshot.
+# restore all shared checker lookup tables from a prior snapshot.
 pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     expression_type_cache = s.expression_type_cache.copy()
     definition_of = s.definition_of.copy()
@@ -157,24 +157,24 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
 # expression types & definitions
 # ---------------------------------------------------------------
 
-## record the resolved TypeId for AST node `node_idx`.
+# record the resolved TypeId for AST node `node_idx`.
 pub fn c_set_expr_type(node_idx: Int, tid: Int):
     expression_type_cache.insert(node_idx, tid)
 
-## return true when `node_idx` has a cached TypeId.
+# return true when `node_idx` has a cached TypeId.
 pub fn c_has_expr_type(node_idx: Int) -> Bool:
     return expression_type_cache.contains_key(node_idx)
 
-## look up cached expression type (returns TID_ERR if not found).
+# look up cached expression type (returns TID_ERR if not found).
 pub fn c_get_expr_type(node_idx: Int) -> Int:
     return expression_type_cache.get_default(node_idx, TID_ERR)
 
-## the type a pattern node matches against, or -1 when none was recorded.
+# the type a pattern node matches against, or -1 when none was recorded.
 pub fn c_pattern_type(pat_idx: Int) -> Int:
     return expression_type_cache.get_default(pat_idx, -1)
 
-## swap expression_type_cache for a fresh map and return the previous one
-## (used while walking a generic body specialization).
+# swap expression_type_cache for a fresh map and return the previous one
+# (used while walking a generic body specialization).
 pub fn swap_expression_type_cache_fresh() -> TypeCaches:
     saved := TypeCaches(expression_type_cache, program_types)
     if program_types == none:
@@ -182,8 +182,8 @@ pub fn swap_expression_type_cache_fresh() -> TypeCaches:
     expression_type_cache = {}
     return saved
 
-## the types of the program's plain code, for a check of some of it in the middle of a walk of a
-## generic body. returns the caches of that walk.
+# the types of the program's plain code, for a check of some of it in the middle of a walk of a
+# generic body. returns the caches of that walk.
 pub fn swap_expression_type_cache_for_program() -> TypeCaches:
     saved := TypeCaches(expression_type_cache, program_types)
     if let types = program_types:
@@ -191,29 +191,29 @@ pub fn swap_expression_type_cache_for_program() -> TypeCaches:
         program_types = none
     return saved
 
-## put back what one of these two returned.
+# put back what one of these two returned.
 pub fn restore_expression_type_cache(saved: TypeCaches):
     expression_type_cache = saved.current
     program_types = saved.of_program
 
-## the recorded use-site -> declaration-node map.
+# the recorded use-site -> declaration-node map.
 pub fn get_definition_of() -> Map[Int, Int]:
     return definition_of
 
-## return true when use-site `idx` has a recorded declaration node.
+# return true when use-site `idx` has a recorded declaration node.
 pub fn definition_of_contains(idx: Int) -> Bool:
     return definition_of.contains_key(idx)
 
-## return the recorded declaration node for use-site `idx`.
+# return the recorded declaration node for use-site `idx`.
 pub fn definition_of_get(idx: Int) -> Int:
     return definition_of[idx]
 
-## record a use-site -> declaration-node pair (-1 on either side is ignored).
+# record a use-site -> declaration-node pair (-1 on either side is ignored).
 pub fn record_definition(use_idx: Int, decl_idx: Int):
     if use_idx >= 0 and decl_idx >= 0:
         definition_of.insert(use_idx, decl_idx)
 
-## the declaration node a call or method call resolved to, or -1.
+# the declaration node a call or method call resolved to, or -1.
 pub fn called_declaration(idx: Int) -> Int:
     node := get_node(idx)
     if node.kind == "call" and node.children.len() > 0 and definition_of.contains_key(node.children[0]):
@@ -222,42 +222,42 @@ pub fn called_declaration(idx: Int) -> Int:
         return declaration_that_runs(definition_of[idx])
     return -1
 
-## note that the checker read the expression at `idx` as a type.
+# note that the checker read the expression at `idx` as a type.
 pub fn note_type_argument(idx: Int):
     type_arguments.add(idx)
 
-## whether the expression at `idx` is a type argument. nothing is known before the checker has
-## been at the index that it is in.
+# whether the expression at `idx` is a type argument. nothing is known before the checker has
+# been at the index that it is in.
 pub fn is_type_argument(idx: Int) -> Bool:
     return type_arguments.contains(idx)
 
-## note that the callee or the `shapes.Point(...)` at `idx` names a type.
+# note that the callee or the `shapes.Point(...)` at `idx` names a type.
 pub fn note_constructor_name(idx: Int):
     constructor_names.add(idx)
 
-## whether the callee or the `shapes.Point(...)` at `idx` names a type.
+# whether the callee or the `shapes.Point(...)` at `idx` names a type.
 pub fn is_constructor_name(idx: Int) -> Bool:
     return constructor_names.contains(idx)
 
-## note the machine types of a declaration of a C function: its result, and then its
-## parameters.
+# note the machine types of a declaration of a C function: its result, and then its
+# parameters.
 pub fn record_extern_signature(decl_idx: Int, signature: String):
     extern_signatures[decl_idx] = signature
 
-## the machine types that record_extern_signature noted.
+# the machine types that record_extern_signature noted.
 pub fn extern_signature(decl_idx: Int) -> String:
     return extern_signatures.get_default(decl_idx, "")
 
-## the machine types of the program's first declaration of this C function. if there is none
-## yet, this is the first.
+# the machine types of the program's first declaration of this C function. if there is none
+# yet, this is the first.
 pub fn program_extern_signature(name: String, signature: String) -> String:
     return program_externs.get_or_insert(name, signature)
 
-## note a struct that has C's layout.
+# note a struct that has C's layout.
 pub fn register_extern_struct(tid: Int, decl_idx: Int):
     extern_structs[tid] = decl_idx
 
-## the declaration of a struct that has C's layout, or -1 for any other type.
+# the declaration of a struct that has C's layout, or -1 for any other type.
 pub fn extern_struct_declaration(tid: Int) -> Int:
     return extern_structs.get_default(tid, -1)
 
@@ -265,58 +265,58 @@ pub fn extern_struct_declaration(tid: Int) -> Int:
 # instance metadata & declaration module ownership
 # ---------------------------------------------------------------
 
-## register generic struct instance `tid` with its declaration node and base name.
+# register generic struct instance `tid` with its declaration node and base name.
 pub fn register_struct_instance_meta(tid: Int, decl_idx: Int, base_name: String):
     struct_instance_decl_idx.insert(tid, decl_idx)
     table_struct_instance_tids.push(tid)
     table_struct_instance_base_name.insert(tid, base_name)
 
-## return the generic struct declaration node for instance `tid`, or -1.
+# return the generic struct declaration node for instance `tid`, or -1.
 pub fn struct_instance_decl_of(tid: Int) -> Int:
     return struct_instance_decl_idx.get_default(tid, -1)
 
-## register generic enum instance `tid` with its declaration node and base name.
+# register generic enum instance `tid` with its declaration node and base name.
 pub fn register_enum_instance_meta(tid: Int, decl_idx: Int, base_name: String):
     enum_instance_decl_idx.insert(tid, decl_idx)
     table_enum_instance_tids.push(tid)
     table_enum_instance_base_name.insert(tid, base_name)
 
-## return the generic enum declaration node for instance `tid`, or -1.
+# return the generic enum declaration node for instance `tid`, or -1.
 pub fn enum_instance_decl_of(tid: Int) -> Int:
     return enum_instance_decl_idx.get_default(tid, -1)
 
-## record the owning module path for struct `tid`.
+# record the owning module path for struct `tid`.
 pub fn register_struct_decl_module(tid: Int, module_path: String):
     struct_decl_modules.insert(tid, module_path)
 
-## record the owning module path for generic declaration `decl_idx`.
+# record the owning module path for generic declaration `decl_idx`.
 pub fn register_generic_decl_module(decl_idx: Int, module_path: String):
     generic_declaration_modules.insert(decl_idx, module_path)
 
-## return the owning module path for generic declaration `decl_idx`, or "".
+# return the owning module path for generic declaration `decl_idx`, or "".
 pub fn generic_decl_module_of(decl_idx: Int) -> String:
     return generic_declaration_modules.get_default(decl_idx, "")
 
-## return true when generic declaration `decl_idx` has an owning module recorded.
+# return true when generic declaration `decl_idx` has an owning module recorded.
 pub fn has_generic_decl_module(decl_idx: Int) -> Bool:
     return generic_declaration_modules.contains_key(decl_idx)
 
-## record the owning module path for `member_idx`, a method or an associated type of an impl.
+# record the owning module path for `member_idx`, a method or an associated type of an impl.
 pub fn register_impl_member_module(member_idx: Int, module_path: String):
     impl_member_modules.insert(member_idx, module_path)
 
-## return the owning module path for generic or impl declaration `decl_idx`, or "": the entry
-## file, or a declaration that was not recorded (has_declaration_module).
+# return the owning module path for generic or impl declaration `decl_idx`, or "": the entry
+# file, or a declaration that was not recorded (has_declaration_module).
 pub fn declaration_module(decl_idx: Int) -> String:
     if generic_declaration_modules.contains_key(decl_idx):
         return generic_declaration_modules[decl_idx]
     return impl_member_modules.get_default(decl_idx, "")
 
-## whether the module of `decl_idx` was recorded.
+# whether the module of `decl_idx` was recorded.
 pub fn has_declaration_module(decl_idx: Int) -> Bool:
     return generic_declaration_modules.contains_key(decl_idx) or impl_member_modules.contains_key(decl_idx)
 
-## the module that declared a struct, or "" for the root file or when unknown.
+# the module that declared a struct, or "" for the root file or when unknown.
 pub fn struct_declared_module(tid: Int) -> String:
     if struct_decl_modules.contains_key(tid):
         return struct_decl_modules[tid]
@@ -324,19 +324,19 @@ pub fn struct_declared_module(tid: Int) -> String:
         return declaration_module(struct_instance_decl_idx[tid])
     return ""
 
-## whether a value of this type is one of std.bytes's buffers.
+# whether a value of this type is one of std.bytes's buffers.
 pub fn is_runtime_buffer_type(tid: Int) -> Bool:
     name := get_type_info(tid).name
     return (name == "ByteBuffer" or name == "ByteArray") and struct_declared_module(tid) == "std.bytes"
 
-## whether a value of this type has memory that its methods write through a Pointer, where
-## the sharing checks can't see it: one of std.bytes's buffers, or that of std.c.
+# whether a value of this type has memory that its methods write through a Pointer, where
+# the sharing checks can't see it: one of std.bytes's buffers, or that of std.c.
 pub fn writes_through_pointer(tid: Int) -> Bool:
     return is_runtime_buffer_type(tid) or (get_type_info(tid).name == "Buffer" and struct_declared_module(tid) == "std.c")
 
-## the key a field write is recorded under: the struct's type id, or the
-## declaration for an instance of a generic struct, so a write through any
-## instance counts for all of them.
+# the key a field write is recorded under: the struct's type id, or the
+# declaration for an instance of a generic struct, so a write through any
+# instance counts for all of them.
 pub fn field_write_key(tid: Int, fname: String) -> String:
     if struct_instance_decl_idx.contains_key(tid):
         return "d{struct_instance_decl_idx[tid]}.{fname}"
@@ -346,11 +346,11 @@ pub fn field_write_key(tid: Int, fname: String) -> String:
 # interfaces & impl membership
 # ---------------------------------------------------------------
 
-## index interface `base_name` to its `interface_decl` AST node.
+# index interface `base_name` to its `interface_decl` AST node.
 pub fn register_interface_decl_node(base_name: String, node_idx: Int):
     interface_decl_index.insert(base_name, node_idx)
 
-## return the `interface_decl` AST node for `name`, or -1 if unknown.
+# return the `interface_decl` AST node for `name`, or -1 if unknown.
 pub fn interface_declaration_node(name: String) -> Int:
     mut base := strip_generic_params(name)
     if interface_decl_index.contains_key(base):
@@ -360,15 +360,15 @@ pub fn interface_declaration_node(name: String) -> Int:
         base = base.substring(dot + 1, base.len())
     return interface_decl_index.get_default(base, -1)
 
-## record an `"Type\tInterface"` impl-set entry.
+# record an `"Type\tInterface"` impl-set entry.
 pub fn register_implementation(key: String):
     implementation_set.insert(key, 1)
 
-## return true when `"Type\tInterface"` is recorded in the impl set.
+# return true when `"Type\tInterface"` is recorded in the impl set.
 pub fn has_implementation_key(key: String) -> Bool:
     return implementation_set.contains_key(key)
 
-## return true when declaration `node` carries any `generic_param` children.
+# return true when declaration `node` carries any `generic_param` children.
 pub fn declaration_has_generic_params(node: Node) -> Bool:
     for child in node.children:
         cn := get_node(child)
@@ -376,14 +376,14 @@ pub fn declaration_has_generic_params(node: Node) -> Bool:
             return true
     return false
 
-## whether a type id is an interface's zero-field marker struct.
+# whether a type id is an interface's zero-field marker struct.
 pub fn is_interface_type(tid: Int) -> Bool:
     if tid < 0:
         return false
     info := get_type_info(tid)
     return info.kind == "struct" and info.fields.len() == 0 and has_interface_declaration(info.name)
 
-## why an interface cannot be a value type, or "" when it can.
+# why an interface cannot be a value type, or "" when it can.
 pub fn interface_value_blocker(name: String) -> String:
     decl := interface_declaration_node(name)
     if decl < 0:
@@ -399,11 +399,11 @@ pub fn interface_value_blocker(name: String) -> String:
             return "its method '" + cn.value + "' has type parameters"
     return ""
 
-## whether a type id is an interface usable as a value type.
+# whether a type id is an interface usable as a value type.
 pub fn is_interface_value_type(tid: Int) -> Bool:
     return is_interface_type(tid) and interface_value_blocker(get_type_info(tid).name).len() == 0
 
-## the types with an impl of the interface named `iface_name`, by type id.
+# the types with an impl of the interface named `iface_name`, by type id.
 pub fn interface_implementer_tids(iface_name: String) -> List[Int]:
     mut tids: List[Int] := []
     base := strip_generic_params(iface_name)
@@ -437,7 +437,7 @@ pub fn interface_implementer_tids(iface_name: String) -> List[Int]:
                     tids.push(inst_tid)
     return tids
 
-## the struct types an interface value type may hold, or [] for any other type.
+# the struct types an interface value type may hold, or [] for any other type.
 pub fn interface_value_implementers(tid: Int) -> List[Int]:
     if tid < 0 or is_error_type(tid) or not is_interface_value_type(tid):
         mut none_found: List[Int] := []
@@ -448,8 +448,8 @@ pub fn interface_value_implementers(tid: Int) -> List[Int]:
 # pure integer & tid-list codecs
 # ---------------------------------------------------------------
 
-## the non-negative decimal integer a string spells, or -1 when it is empty
-## or holds anything but digits.
+# the non-negative decimal integer a string spells, or -1 when it is empty
+# or holds anything but digits.
 pub fn parse_integer_string(s: String) -> Int:
     if s.len() == 0:
         return -1
@@ -463,14 +463,14 @@ pub fn parse_integer_string(s: String) -> Int:
         result = result * 10 + digit
     return result
 
-## join a list of type ids into a comma-separated string.
+# join a list of type ids into a comma-separated string.
 pub fn encode_tid_list(tids: List[Int]) -> String:
     mut parts: List[String] := []
     for tid in tids:
         parts.push(tid.to_string())
     return parts.join(",")
 
-## split a comma-separated list of type ids back into a List[Int].
+# split a comma-separated list of type ids back into a List[Int].
 pub fn decode_tid_list(s: String) -> List[Int]:
     mut tids: List[Int] := []
     if s.len() == 0:

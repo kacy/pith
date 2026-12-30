@@ -5,16 +5,16 @@ from domain import Boundary, COUNTED_READ, EMPTIED, Held, MAYBE_NULL, NULL, OWNE
 from function_check import FunctionCheck, SlotClass
 from join import join
 
-## one state, on its way to a boundary.
+# one state, on its way to a boundary.
 struct Closing:
     check: FunctionCheck
     state: State
     out: Boundary = Boundary()
-    ## the new name of each object that something still holds. a null keeps its own.
+    # the new name of each object that something still holds. a null keeps its own.
     names: Map[String, String] = {NULL: NULL}
 
-## the state at the end of a block, or at the start of the function, which `place`
-## names for messages. reports the counts that nothing holds any longer.
+# the state at the end of a block, or at the start of the function, which `place`
+# names for messages. reports the counts that nothing holds any longer.
 pub fn boundary_of(check: FunctionCheck, state: State, place: String) -> Boundary:
     closing := Closing(check: check, state: state)
     closing.name_objects(place)
@@ -64,8 +64,8 @@ impl Closing:
                 self.out.aliases[slot] = owners[0]
         self.names[object] = "@{owners[0]}"
 
-    ## the slots that own the value they share. temps with no mark are among them when
-    ## there is a count for each.
+    # the slots that own the value they share. temps with no mark are among them when
+    # there is a count for each.
     fn owners_of(slots: List[String], count: Int) -> List[String]:
         owners := slots.filter(fn(slot: String) => self.check.class_of(slot) == SlotClass.Holder)
         carriers := slots.filter(fn(slot: String) => self.check.class_of(slot) == SlotClass.Carrier)
@@ -73,8 +73,8 @@ impl Closing:
             owners.extend(carriers)
         return owners
 
-    ## an object that only registers hold keeps its name, but one named by slots gets
-    ## a mark, since the slots may hold another object now.
+    # an object that only registers hold keeps its name, but one named by slots gets
+    # a mark, since the slots may hold another object now.
     fn name_loose(object: String, count: Int):
         is_marked := object.starts_with("@") and not object.ends_with("~")
         name := if is_marked: "{object}~" else: object
@@ -124,7 +124,7 @@ impl Closing:
         if not is_named and bit_and(bits, OWNED) != 0 and self.state.is(object, STACK_SHELL) and self.state.count(object) == 0:
             self.check.problems.push("stack shell `{object}` is dropped at {place} with unreleased owned field `{field}` (leak), from `{self.check.origin(object, object)}`")
 
-## the state that a block starts with.
+# the state that a block starts with.
 pub fn state_of(boundary: Boundary) -> State:
     state := State(
         counts: boundary.loose.copy(),
@@ -160,8 +160,8 @@ fn fill_slots(state: State, held: Held):
     for slot in held.slots:
         state.slots[slot] = held.object
 
-## join two boundaries at a block, and report the counts that the paths there do not
-## agree on.
+# join two boundaries at a block, and report the counts that the paths there do not
+# agree on.
 pub fn join_at(check: FunctionCheck, first: Boundary, second: Boundary, label: String) -> Boundary!Undecided:
     joined := join(first, second)!
     for mismatch in joined.mismatches:

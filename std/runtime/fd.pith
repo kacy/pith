@@ -26,8 +26,8 @@ extern "pith":
 # error codes, which are the same on every system
 pub EINTR := 4
 ENOMEM := 12
-## ... what a path is that has a NUL byte: C takes it to end there, so it would name another
-## file.
+# ... what a path is that has a NUL byte: C takes it to end there, so it would name another
+# file.
 pub EINVAL := 22
 ENOSPC := 28
 
@@ -36,10 +36,10 @@ ENOSPC := 28
 AGAIN_LINUX := 11
 AGAIN_MACOS := 35
 
-## what the runtime returns for a file that it waited for, once that is ready.
+# what the runtime returns for a file that it waited for, once that is ready.
 pub READY := 1
 
-## what a stream reads at once when it isn't told how much.
+# what a stream reads at once when it isn't told how much.
 pub DEFAULT_CHUNK := 4096
 # ... and the most that it reads
 LARGEST_CHUNK := 4194304
@@ -47,30 +47,30 @@ LARGEST_CHUNK := 4194304
 # the most that one call reads or writes. macos refuses 2 GiB.
 pub LARGEST_CALL := 1073741824
 
-## the place in a file where the last read stopped, for `read_into`.
+# the place in a file where the last read stopped, for `read_into`.
 pub NEXT := -1
 
-## the directory that the process is in, for the ones that take the number of an open one.
+# the directory that the process is in, for the ones that take the number of an open one.
 pub HERE := -1
 
-## what to open a file for, as the runtime numbers it: read a file that is there, ...
+# what to open a file for, as the runtime numbers it: read a file that is there, ...
 pub READ := 0
-## ... the same, without waiting for the other end of a pipe, ...
+# ... the same, without waiting for the other end of a pipe, ...
 pub READ_NOW := 1
-## ... empty the file, or create it, ...
+# ... empty the file, or create it, ...
 pub WRITE := 2
-## ... write to the end of the file, or create it, ...
+# ... write to the end of the file, or create it, ...
 pub APPEND := 3
-## ... create the file, where nothing may be yet, not even a link, ...
+# ... create the file, where nothing may be yet, not even a link, ...
 pub CREATE := 4
-## ... or read as with `READ_NOW` a file that the path itself names, and not a link to it.
+# ... or read as with `READ_NOW` a file that the path itself names, and not a link to it.
 pub READ_NO_LINK := 5
 
-## what to ask about a file: its kind and permissions, ...
+# what to ask about a file: its kind and permissions, ...
 MODE := 0
-## ... how many bytes it has, ...
+# ... how many bytes it has, ...
 pub SIZE := 1
-## ... when it last changed, in nanoseconds since the start of 1970, ...
+# ... when it last changed, in nanoseconds since the start of 1970, ...
 pub MODIFIED := 2
 # ... and which user and which group it belongs to
 OWNER := 3
@@ -82,7 +82,7 @@ KIND_DIRECTORY := 16384
 KIND_REGULAR := 32768
 KIND_SOCKET := 49152
 
-## why `open_regular` doesn't open a pipe, a socket or a device.
+# why `open_regular` doesn't open a pipe, a socket or a device.
 pub NOT_REGULAR := "not a regular file"
 
 # the bits of a mode that say who can read, write and run a file: three for its owner, three
@@ -92,50 +92,50 @@ PERMISSION_BITS := 0o777
 # a file with other content never gets them.
 SPECIAL_BITS := 0o7000
 
-## the default permissions of a new file, before the process takes its umask away.
+# the default permissions of a new file, before the process takes its umask away.
 pub ANYONE_WRITES := 0o666
-## ... and of a new directory, ...
+# ... and of a new directory, ...
 pub ANYONE_ENTERS := 0o777
-## ... the ones of a new file that is for nobody else, ...
+# ... the ones of a new file that is for nobody else, ...
 pub OWNER_WRITES := 0o600
-## ... and what the owner of a directory needs to work in it.
+# ... and what the owner of a directory needs to work in it.
 pub OWNER_ENTERS := 0o700
 
 # the owner of a file, for a call that changes only its group
 SAME_OWNER := 4294967295
 
-## a system error as text.
+# a system error as text.
 pub fn error_text(code: Int) -> String:
     return "{c.error_text(code)} (os error {code})"
 
-## whether an error code says that a file isn't ready to be read or written.
+# whether an error code says that a file isn't ready to be read or written.
 pub fn is_not_ready(code: Int) -> Bool:
     return code == AGAIN_LINUX or code == AGAIN_MACOS
 
-## how much a read asks for when it should return at most `max_bytes`, or any number for 0.
+# how much a read asks for when it should return at most `max_bytes`, or any number for 0.
 pub fn chunk_size(max_bytes: Int) -> Int:
     return if max_bytes > 0: min(max_bytes, LARGEST_CHUNK) else: DEFAULT_CHUNK
 
-## something about the file that a path leads to, or -1 when it can't be looked up.
+# something about the file that a path leads to, or -1 when it can't be looked up.
 pub fn path_info(path: String, what: Int) -> Int:
     return if c.has_nul(path): -1 else: unsafe pith_file_info(-1, path.pointer(), what)
 
 fn is_kind(mode: Int, kind: Int) -> Bool:
     return mode >= 0 and bit_and(mode, KIND_BITS) == kind
 
-## whether a path leads to a directory.
+# whether a path leads to a directory.
 pub fn is_directory(path: String) -> Bool:
     return is_kind(path_info(path, MODE), KIND_DIRECTORY)
 
-## whether a path leads to a file on a disk, and not to a pipe, a device or a directory.
+# whether a path leads to a file on a disk, and not to a pipe, a device or a directory.
 pub fn is_regular(path: String) -> Bool:
     return is_kind(path_info(path, MODE), KIND_REGULAR)
 
-## who can do what with the file that a path leads to, or 0 when it can't be looked up.
+# who can do what with the file that a path leads to, or 0 when it can't be looked up.
 pub fn path_permissions(path: String) -> Int:
     return permissions_in(max(path_info(path, MODE), 0))
 
-## the permissions in a mode, which can be -1 for one that isn't known.
+# the permissions in a mode, which can be -1 for one that isn't known.
 pub fn permissions_in(mode: Int) -> Int:
     return if mode < 0: mode else: bit_and(mode, PERMISSION_BITS)
 
@@ -145,7 +145,7 @@ fn without_group(permissions: Int) -> Int:
     both := bit_and(bit_and(permissions / 8, permissions), 7)
     return bit_and(permissions, OWNER_ENTERS) + both * 9
 
-## the directory that the process is in, or "" when that is gone or isn't UTF-8.
+# the directory that the process is in, or "" when that is gone or isn't UTF-8.
 pub fn current_directory() -> String:
     # the system makes room for the path when it's given none
     path := unsafe getcwd(Pointer(0), 0)
@@ -153,26 +153,26 @@ pub fn current_directory() -> String:
     unsafe free(path)
     return text
 
-## move the process to another directory. returns false when that can't be done.
+# move the process to another directory. returns false when that can't be done.
 pub fn change_directory(path: String) -> Bool:
     return not c.has_nul(path) and (unsafe chdir(path)) == 0
 
-## create a directory in one that is there. returns 0, or the error code.
+# create a directory in one that is there. returns 0, or the error code.
 pub fn create_directory(path: String, permissions: Int) -> Int:
     if c.has_nul(path):
         return EINVAL
     return if unsafe mkdir(path, UInt32(permissions)) == 0: 0 else: c.errno()
 
-## an open file, which closes with the last use of the value.
+# an open file, which closes with the last use of the value.
 pub struct OpenFile:
-    ## what the system calls it, for as long as the value is there
+    # what the system calls it, for as long as the value is there
     pub number: Int
 
 impl Drop for OpenFile:
     fn drop():
         close_number(self.number)
 
-## close a file that has its number from somewhere else.
+# close a file that has its number from somewhere else.
 pub fn close_number(number: Int):
     unsafe close(Int32(number))
 
@@ -188,19 +188,19 @@ fn open_number(parent: Int, path: String, purpose: Int, permissions: Int) -> Int
             return if code == 0: number else: -code
     return 0
 
-## open a file, and give a new one these permissions.
+# open a file, and give a new one these permissions.
 pub fn open_file(path: String, purpose: Int, permissions: Int) -> OpenFile!:
     return open_file_in(HERE, path, purpose, permissions)!
 
-## the same with a path that starts from an open directory, or from `HERE`.
+# the same with a path that starts from an open directory, or from `HERE`.
 pub fn open_file_in(parent: Int, path: String, purpose: Int, permissions: Int) -> OpenFile!:
     number := open_number(parent, path, purpose, permissions)
     if number < 0:
         fail error_text(-number)
     return OpenFile(number)
 
-## open a file on a disk, for reading at any place in it. `purpose` is `READ_NOW` or
-## `READ_NO_LINK`.
+# open a file on a disk, for reading at any place in it. `purpose` is `READ_NOW` or
+# `READ_NO_LINK`.
 pub fn open_regular(path: String, purpose: Int) -> OpenFile!:
     file := open_file(path, purpose, 0) catch reason:
         # a socket can't be opened at all, and the reason differs between systems
@@ -209,7 +209,7 @@ pub fn open_regular(path: String, purpose: Int) -> OpenFile!:
         fail NOT_REGULAR
     return file
 
-## take away what these permissions don't allow with a directory. returns 0, or the error code.
+# take away what these permissions don't allow with a directory. returns 0, or the error code.
 pub fn restrict_directory(path: String, permissions: Int) -> Int:
     number := open_number(HERE, path, READ_NO_LINK, 0)
     if number < 0:
@@ -218,9 +218,9 @@ pub fn restrict_directory(path: String, permissions: Int) -> Int:
     mode := directory.info(MODE)
     return if mode < 0: c.errno() else: directory.set_mode(bit_and(mode, SPECIAL_BITS + permissions))
 
-## open a file to write `count` bytes from an address, which must be readable. returns 0, or
-## the error code. with `CREATE`, nothing is left of a file that can't be written. when the
-## file is going to replace the one at `old`, it can be used by the same people afterwards.
+# open a file to write `count` bytes from an address, which must be readable. returns 0, or
+# the error code. with `CREATE`, nothing is left of a file that can't be written. when the
+# file is going to replace the one at `old`, it can be used by the same people afterwards.
 pub unsafe fn write_file(path: String, purpose: Int, permissions: Int, old: String, start: Pointer, count: Int) -> Int:
     number := open_number(HERE, path, purpose, permissions)
     if number < 0:
@@ -234,15 +234,15 @@ pub unsafe fn write_file(path: String, purpose: Int, permissions: Int, old: Stri
     return code
 
 impl OpenFile:
-    ## something about the file, or -1 when it can't be looked up.
+    # something about the file, or -1 when it can't be looked up.
     fn info(what: Int) -> Int:
         return unsafe pith_file_info(self.number, Pointer(0), what)
 
-    ## whether it's a file on a disk, and not a pipe, a device or a directory.
+    # whether it's a file on a disk, and not a pipe, a device or a directory.
     fn is_regular() -> Bool:
         return is_kind(self.info(MODE), KIND_REGULAR)
 
-    ## who can do what with the file.
+    # who can do what with the file.
     fn permissions() -> Int!:
         found := permissions_in(self.info(MODE))
         if found < 0:
@@ -277,24 +277,24 @@ impl OpenFile:
         file := Int32(self.number)
         return unsafe fchown(file, UInt32(owner), UInt32(group)) == 0 or fchown(file, UInt32(SAME_OWNER), UInt32(group)) == 0
 
-    ## add up to `count` bytes to a buffer: the ones from `offset` on, or the ones after
-    ## the last read for `NEXT`. returns how many there were, which is 0 at the end of the
-    ## file.
+    # add up to `count` bytes to a buffer: the ones from `offset` on, or the ones after
+    # the last read for `NEXT`. returns how many there were, which is 0 at the end of the
+    # file.
     fn read_into(buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int!:
         return read_from(self.number, buffer, count, offset)!
 
-    ## read up to `count` bytes that follow the last read to an address, which must have room
-    ## for them. returns how many, or the error code as a negative number.
+    # read up to `count` bytes that follow the last read to an address, which must have room
+    # for them. returns how many, or the error code as a negative number.
     unsafe fn read_some(into: Pointer, count: Int) -> Int:
         return read_to(self.number, into, count, NEXT)
 
-    ## write some of the `count` bytes at an address, which must be readable. returns how
-    ## many, or the error code as a negative number.
+    # write some of the `count` bytes at an address, which must be readable. returns how
+    # many, or the error code as a negative number.
     unsafe fn write_some(start: Pointer, count: Int) -> Int:
         return write_to(self.number, start, count)
 
-    ## write all of `count` bytes at an address, which must be readable. returns 0, or the
-    ## error code.
+    # write all of `count` bytes at an address, which must be readable. returns 0, or the
+    # error code.
     unsafe fn write_all(start: Pointer, count: Int) -> Int:
         mut written := 0
         while written < count:
@@ -322,8 +322,8 @@ unsafe fn read_to(number: Int, into: Pointer, count: Int, offset: Int) -> Int:
             return -code
     return 0
 
-## `OpenFile.read_into` for a file that has its number from somewhere else. returns the error
-## code as a negative number.
+# `OpenFile.read_into` for a file that has its number from somewhere else. returns the error
+# code as a negative number.
 pub fn try_read(number: Int, buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int:
     room := unsafe buffer.room(count)
     if room.is_null():
@@ -332,14 +332,14 @@ pub fn try_read(number: Int, buffer: bytes.ByteBuffer, count: Int, offset: Int) 
     unsafe buffer.grew(got)
     return got
 
-## the same, but with an error that says what went wrong.
+# the same, but with an error that says what went wrong.
 pub fn read_from(number: Int, buffer: bytes.ByteBuffer, count: Int, offset: Int) -> Int!:
     got := try_read(number, buffer, count, offset)
     if got < 0:
         fail error_text(-got)
     return got
 
-## `OpenFile.write_some` for a file that has its number from somewhere else.
+# `OpenFile.write_some` for a file that has its number from somewhere else.
 pub unsafe fn write_to(number: Int, start: Pointer, count: Int) -> Int:
     while count > 0:
         wrote := write(Int32(number), start, min(count, LARGEST_CALL))
@@ -348,47 +348,47 @@ pub unsafe fn write_to(number: Int, start: Pointer, count: Int) -> Int:
             return if code == 0: wrote else: -code
     return 0
 
-## an open file that tasks can share until one of them closes it.
+# an open file that tasks can share until one of them closes it.
 pub struct SharedFile:
     guard mu:
         file: OpenFile?
 
-## share an open file.
+# share an open file.
 pub fn share(file: OpenFile) -> SharedFile:
     return SharedFile(file)
 
-## open a file for a stream, or create it with these permissions.
+# open a file for a stream, or create it with these permissions.
 pub fn open_shared(path: String, purpose: Int, permissions: Int) -> SharedFile!:
     file := open_file(path, purpose, permissions) catch reason:
         fail "open failed: {path}: {reason}"
     return SharedFile(file)
 
 impl SharedFile:
-    ## the file, for one operation. it stays open for that, even when another task closes
-    ## it in the meantime.
+    # the file, for one operation. it stays open for that, even when another task closes
+    # it in the meantime.
     fn get() -> OpenFile!:
         locked self.mu:
             if let file = self.file:
                 return file
         fail "the file is closed"
 
-    ## read up to `max_bytes` that follow the last read. at the end of the file, that's
-    ## none.
+    # read up to `max_bytes` that follow the last read. at the end of the file, that's
+    # none.
     fn read(max_bytes: Int) -> Bytes!:
         data := bytes.buffer()
         self.get()!.read_into(data, chunk_size(max_bytes), NEXT)!
         return data.take_bytes()
 
-    ## write some of the `count` bytes at an address, which must be readable. returns how
-    ## many.
+    # write some of the `count` bytes at an address, which must be readable. returns how
+    # many.
     unsafe fn write(start: Pointer, count: Int) -> Int!:
         wrote := self.get()!.write_some(start, count)
         if wrote < 0:
             fail error_text(-wrote)
         return wrote
 
-    ## close the file, as soon as no task is reading or writing it. a second time does
-    ## nothing.
+    # close the file, as soon as no task is reading or writing it. a second time does
+    # nothing.
     fn close():
         mut file: OpenFile? := none
         locked self.mu:

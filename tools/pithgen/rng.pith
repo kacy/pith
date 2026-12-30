@@ -6,8 +6,8 @@
 import std.bigint as bigint
 import std.bits as bits
 
-## the constants of splitmix64: 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9 and
-## 0x94d049bb133111eb.
+# the constants of splitmix64: 0x9e3779b97f4a7c15, 0xbf58476d1ce4e5b9 and
+# 0x94d049bb133111eb.
 SPLITMIX_STEP := -7046029254386353131
 SPLITMIX_FIRST := -4658895280553007687
 SPLITMIX_SECOND := -7723592293110705685
@@ -15,7 +15,7 @@ SPLITMIX_SECOND := -7723592293110705685
 pub struct Rng:
     state: List[Int]
 
-## a generator for a seed, which is any 64 bits.
+# a generator for a seed, which is any 64 bits.
 pub fn new_rng(seed: Int) -> Rng:
     mut state: List[Int] := []
     mut sum := seed
@@ -27,7 +27,7 @@ pub fn new_rng(seed: Int) -> Rng:
     return Rng(state)
 
 impl Rng:
-    ## the next 64 bits, from xoshiro256**.
+    # the next 64 bits, from xoshiro256**.
     fn next_word() -> Int:
         state := self.state
         word := bits.rotl64(state[1].wrapping_mul(5), 7).wrapping_mul(9)
@@ -40,19 +40,19 @@ impl Rng:
         state[3] = bits.rotl64(state[3], 45)
         return word
 
-    ## a number from 0 up to `limit`, which it doesn't include.
+    # a number from 0 up to `limit`, which it doesn't include.
     pub fn below(limit: Int) -> Int:
         return (self.next_word().wrapping_uint64() % UInt64(limit)).to_int()
 
-    ## a number from `low` to `high`, which it can be.
+    # a number from `low` to `high`, which it can be.
     pub fn range(low: Int, high: Int) -> Int:
         return low + self.below(high - low + 1)
 
-    ## true this often, in percent.
+    # true this often, in percent.
     pub fn chance(percent: Int) -> Bool:
         return self.below(100) < percent
 
-    ## a place in a list of weights, each as likely as its weight.
+    # a place in a list of weights, each as likely as its weight.
     pub fn weighted(weights: List[Int]) -> Int:
         mut left := self.below(weights.reduce(0, fn(sum: Int, weight: Int) => sum + weight))
         for weight, i in weights:
@@ -61,11 +61,11 @@ impl Rng:
             left -= weight
         return weights.len() - 1
 
-    ## one of the items.
+    # one of the items.
     pub fn pick[T](items: List[T]) -> T:
         return items[self.below(items.len())]
 
-    ## put the items in a random order.
+    # put the items in a random order.
     pub fn shuffle[T](items: List[T]):
         for taken in 0..items.len() - 1:
             last := items.len() - 1 - taken
@@ -74,22 +74,22 @@ impl Rng:
             items[last] = items[other]
             items[other] = item
 
-## numbers the names of a program, so that no two are the same.
+# numbers the names of a program, so that no two are the same.
 pub struct Names:
     next: Int = 0
 
-## names that count from a number.
+# names that count from a number.
 pub fn names_from(first: Int) -> Names:
     return Names(next: first)
 
 impl Names:
-    ## a new name that starts with `stem`.
+    # a new name that starts with `stem`.
     pub fn numbered(stem: String) -> String:
         number := self.next
         self.next += 1
         return "{stem}{number}"
 
-## read a seed: a whole number below 2^64, as the same 64 bits.
+# read a seed: a whole number below 2^64, as the same 64 bits.
 pub fn parse_seed(text: String) -> Int!:
     limit := bigint.pow(bigint.from_int(2), 64)!
     value := bigint.parse(text) catch limit
@@ -99,7 +99,7 @@ pub fn parse_seed(text: String) -> Int!:
         return seed
     return bigint.to_int(bigint.sub(value, limit)).value()
 
-## a seed as the number it was read from.
+# a seed as the number it was read from.
 pub fn seed_text(seed: Int) -> String:
     return "{seed.wrapping_uint64()}"
 

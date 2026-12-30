@@ -77,8 +77,8 @@ BULLETS := ["•", "◦", "▪"]
 # the line between table columns.
 COLUMN_RULE := " │ "
 
-## a run of text in one style: the sgr parameters, "" for none. a piece with
-## `breaks` set is a hard line break and holds no text.
+# a run of text in one style: the sgr parameters, "" for none. a piece with
+# `breaks` set is a hard line break and holds no text.
 struct Piece:
     text: String
     style: String
@@ -104,7 +104,7 @@ struct Row:
     cells: List[List[Piece]]
     head: Bool
 
-## Lays a document's events out as terminal text. Get one from `renderer`.
+# Lays a document's events out as terminal text. Get one from `renderer`.
 pub struct TerminalRenderer:
     columns: Int
     color: Bool
@@ -140,25 +140,25 @@ pub struct TerminalRenderer:
     footnotes: Map[String, Int] = {}
     footnotes_written: Bool = false
 
-## A renderer for a terminal `columns` wide. it writes ansi styles unless the
-## NO_COLOR environment variable is set.
+# A renderer for a terminal `columns` wide. it writes ansi styles unless the
+# NO_COLOR environment variable is set.
 pub fn renderer(columns: Int) -> TerminalRenderer:
     return TerminalRenderer(columns: max(columns, MIN_COLUMNS), color: not term.no_color())
 
-## `source` laid out for a terminal `columns` wide with the safe default
-## options, styled unless NO_COLOR is set.
+# `source` laid out for a terminal `columns` wide with the safe default
+# options, styled unless NO_COLOR is set.
 pub fn render(source: String, columns: Int) -> String:
     return markdown.render_with(source, markdown.options(), renderer(columns))
 
 impl TerminalRenderer:
-    ## A renderer that writes ansi styles when `enabled` is true and plain
-    ## text when it is false, whatever the environment says.
+    # A renderer that writes ansi styles when `enabled` is true and plain
+    # text when it is false, whatever the environment says.
     fn colors(enabled: Bool) -> TerminalRenderer:
         self.color = enabled
         return self
 
 impl Renderer for TerminalRenderer:
-    ## Lays out one event.
+    # Lays out one event.
     fn event(event: Event):
         if self.code_open:
             if let Event.Text(content) = event:
@@ -204,7 +204,7 @@ impl Renderer for TerminalRenderer:
                     self.footnotes[label] = number
                 self.add("[{number}]", self.when_colored(STYLE_NOTE))
 
-    ## The text laid out so far, every line ended with a newline.
+    # The text laid out so far, every line ended with a newline.
     fn finish() -> String:
         self.end_implicit()
         if self.lines.len() == 0:
@@ -577,8 +577,8 @@ fn pieces_width(pieces: List[Piece]) -> Int:
         texts.push(piece.text)
     return display.of(texts.join(""))
 
-## inline content filled into lines at most `room` columns wide, broken
-## between words, and inside a word only when it is wider than a line.
+# inline content filled into lines at most `room` columns wide, broken
+# between words, and inside a word only when it is wider than a line.
 fn wrap(pieces: List[Piece], room: Int) -> List[List[Piece]]:
     mut lines: List[List[Piece]] := []
     mut line: List[Piece] := []
@@ -626,8 +626,8 @@ fn space_style(line: List[Piece], word: Word) -> String:
         return before
     return ""
 
-## a line of code broken into parts at most `room` columns wide, between
-## graphemes.
+# a line of code broken into parts at most `room` columns wide, between
+# graphemes.
 fn break_line(line: List[Piece], room: Int) -> List[List[Piece]]:
     mut parts: List[List[Piece]] := []
     mut part: List[Piece] := []
@@ -648,9 +648,9 @@ fn break_line(line: List[Piece], room: Int) -> List[List[Piece]]:
     parts.push(part)
     return parts
 
-## the lines of a code block as pieces: highlighted with std.pith.highlight
-## when `pith` is set, all in `style` otherwise. tabs become spaces and
-## control characters are made visible.
+# the lines of a code block as pieces: highlighted with std.pith.highlight
+# when `pith` is set, all in `style` otherwise. tabs become spaces and
+# control characters are made visible.
 fn code_lines(code: String, pith: Bool, style: String) -> List[List[Piece]]:
     mut lines: List[List[Piece]] := [[]]
     if pith:
@@ -671,7 +671,7 @@ fn add_code(lines: List[List[Piece]], content: String, style: String):
         if part != "":
             lines[lines.len() - 1].push(Piece(text: visible(part.replace("\t", "    ")), style: style))
 
-## the terminal style of a highlight span's kind.
+# the terminal style of a highlight span's kind.
 fn span_style(kind: String) -> String:
     if kind == "keyword":
         return "35"
@@ -689,7 +689,7 @@ fn span_style(kind: String) -> String:
         return "91"
     return ""
 
-## a cell's pieces in bold, for a header row.
+# a cell's pieces in bold, for a header row.
 fn emboldened(pieces: List[Piece]) -> List[Piece]:
     mut out: List[Piece] := []
     for piece in pieces:
@@ -699,10 +699,10 @@ fn emboldened(pieces: List[Piece]) -> List[Piece]:
         out.push(Piece(text: piece.text, style: style, breaks: piece.breaks))
     return out
 
-## the widths of table columns whose cells need `natural` columns, in `room`
-## columns in all. columns fit whole when they can; otherwise every column
-## wider than some cap is cut to it, the cap as large as fits, and what is
-## left goes to the cut columns from the left.
+# the widths of table columns whose cells need `natural` columns, in `room`
+# columns in all. columns fit whole when they can; otherwise every column
+# wider than some cap is cut to it, the cap as large as fits, and what is
+# left goes to the cut columns from the left.
 fn column_widths(natural: List[Int], room: Int) -> List[Int]:
     mut total := 0
     mut widest := 1
@@ -735,8 +735,8 @@ fn capped_total(natural: List[Int], cap: Int) -> Int:
         total += min(w, cap)
     return total
 
-## `content`, which is `cells` columns wide, padded to `room` columns the
-## way `alignment` says.
+# `content`, which is `cells` columns wide, padded to `room` columns the
+# way `alignment` says.
 fn aligned(content: String, cells: Int, room: Int, alignment: Alignment) -> String:
     gap := max(room - cells, 0)
     return match alignment:
@@ -744,14 +744,14 @@ fn aligned(content: String, cells: Int, room: Int, alignment: Alignment) -> Stri
         Alignment.Center => " ".repeat(gap / 2) + content + " ".repeat(gap - gap / 2)
         _ => content + " ".repeat(gap)
 
-## inline text made safe for a terminal: a tab or a line break is a space,
-## and other control characters are visible.
+# inline text made safe for a terminal: a tab or a line break is a space,
+# and other control characters are visible.
 fn inline_text(content: String) -> String:
     return visible(content.replace("\t", " ").replace("\n", " ").replace("\r", " "))
 
-## `content` with every c0 control character in caret notation,
-## `^[` for escape and `^?` for delete, and every c1 control as U+FFFD, so
-## no escape sequence in a document reaches the terminal.
+# `content` with every c0 control character in caret notation,
+# `^[` for escape and `^?` for delete, and every c1 control as U+FFFD, so
+# no escape sequence in a document reaches the terminal.
 fn visible(content: String) -> String:
     mut i := 0
     while i < content.len():

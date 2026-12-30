@@ -27,11 +27,11 @@ WORD := 8
 
 EQUALS := 61
 
-## whether a variable can have this name.
+# whether a variable can have this name.
 pub fn is_name(name: String) -> Bool:
     return name != "" and not name.contains("=") and not c.has_nul(name)
 
-## a variable's value, or none when it isn't set or isn't UTF-8.
+# a variable's value, or none when it isn't set or isn't UTF-8.
 pub fn env_opt(name: String) -> String?:
     if not is_name(name):
         return none
@@ -44,12 +44,12 @@ pub fn env_opt(name: String) -> String?:
     text := unsafe c.text(value)
     return if text.is_ok: text.ok else: none
 
-## a variable's value, or "" when it isn't set.
+# a variable's value, or "" when it isn't set.
 pub fn env(name: String) -> String:
     return env_opt(name).unwrap_or("")
 
-## give a variable a value, or remove it with `none`. returns whether it can have that name
-## and value.
+# give a variable a value, or remove it with `none`. returns whether it can have that name
+# and value.
 pub fn change(name: String, value: String?) -> Bool:
     if not is_name(name) or c.has_nul(value.unwrap_or("")):
         return false
@@ -57,14 +57,14 @@ pub fn change(name: String, value: String?) -> Bool:
         CHANGES.values[name] = value
     return true
 
-## the variables of a program that this one starts, as C takes them: the address of each
-## `NAME=value`, and null after the last.
+# the variables of a program that this one starts, as C takes them: the address of each
+# `NAME=value`, and null after the last.
 pub struct Variables:
     changed: List[String]
     addresses: c.Buffer
 
 impl Variables:
-    ## where the addresses start. it is valid while the value is.
+    # where the addresses start. it is valid while the value is.
     fn pointer() -> Pointer:
         return self.addresses.pointer()
 
@@ -93,7 +93,7 @@ fn unchanged(changes: Map[String, String?]) -> List[Pointer]:
             kept.push(entry)
     return kept
 
-## this program's variables, with these changed as well.
+# this program's variables, with these changed as well.
 pub fn variables(more: Map[String, String]) -> Variables!:
     mut changes: Map[String, String?] := {}
     locked CHANGES.mu:
@@ -112,9 +112,9 @@ pub fn variables(more: Map[String, String]) -> Variables!:
         unsafe addresses.pointer().store[Pointer](text.pointer(), (kept.len() + at) * WORD)
     return Variables(changed, addresses)
 
-## start this program again with one more variable, and return the number of the process. it
-## is here for std.runtime.testing, which every program with tests compiles, so that only the
-## library has this code.
+# start this program again with one more variable, and return the number of the process. it
+# is here for std.runtime.testing, which every program with tests compiles, so that only the
+# library has this code.
 pub fn start_test_process(name: String, value: String) -> Int!:
     arguments := c.text_list(args())!
     all := variables({name: value})!

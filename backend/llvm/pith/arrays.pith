@@ -7,14 +7,14 @@ import objects
 from ir import Element, Instruction
 from lowering import Lowering, MOSTLY
 
-## marks an access to an element as one that no header shares.
+# marks an access to an element as one that no header shares.
 ARRAY_MARK := ", !tbaa !33"
 
-## the mark of a struct's fields, for the arrays in it. a struct that takes the place of a
-## freed one can have a field where that one had an element.
+# the mark of a struct's fields, for the arrays in it. a struct that takes the place of a
+# freed one can have a field where that one had an element.
 FIELD_MARK := ", !tbaa !3"
 
-## llvm's type for an element in memory, and how it becomes a word.
+# llvm's type for an element in memory, and how it becomes a word.
 struct ElementType:
     name: String
     size: Int
@@ -33,7 +33,7 @@ fn type_of(kind: String) -> ElementType?:
         _ => none
 
 impl Lowering:
-    ## make room for the function's arrays, and note where those of its parameters are.
+    # make room for the function's arrays, and note where those of its parameters are.
     pub fn declare_arrays():
         for at in self.function.arrays.keys():
             self.arrays[self.function.params[at]] = "%a{at}"
@@ -42,27 +42,27 @@ impl Lowering:
                 self.arrays[name] = "%\"a.{name}\""
                 self.reserve(self.arrays[name], "[{size} x i8]", 16)
 
-    ## set a register to the address of an array with a name.
+    # set a register to the address of an array with a name.
     pub fn array_address(result: String, name: String):
         self.addresses[result] = self.arrays.get(name).unwrap_or("@\"g.{name}\"")
 
-    ## set a register to the address of an array in a struct.
+    # set a register to the address of an array in a struct.
     pub fn array_field(result: String, object: String, offset: Int):
         self.addresses[result] = self.field_address(self.value(object), offset)
         self.object_arrays.add(result)
 
-    ## how an access to an array is marked.
+    # how an access to an array is marked.
     fn mark_of(array: String) -> String:
         return if self.object_arrays.contains(array): FIELD_MARK else: ARRAY_MARK
 
-    ## the address in a register that has one.
+    # the address in a register that has one.
     fn array_in(register: String) -> String:
         if let address = self.addresses.get(register):
             return address
         self.fail_with("register {register} has no array in {self.function.name}")
         return "null"
 
-    ## the arguments of a call of the program's own, each with its type.
+    # the arguments of a call of the program's own, each with its type.
     pub fn arguments_text(registers: List[String]) -> String:
         texts := registers.map(fn(register: String) -> String:
             if let address = self.addresses.get(register):
@@ -71,7 +71,7 @@ impl Lowering:
         )
         return texts.join(", ")
 
-    ## where an element is, after the test that its index is one of the array's.
+    # where an element is, after the test that its index is one of the array's.
     fn element_at(element: Element, item: String) -> String:
         array := self.array_in(element.array)
         index := self.value(element.index)
@@ -87,13 +87,13 @@ impl Lowering:
             self.out.write_string_utf8("in{n}:\n")
         return self.instruction("getelementptr inbounds {item}, ptr {array}, i64 {index}")
 
-    ## set a register to the address of an array in an array.
+    # set a register to the address of an array in an array.
     pub fn array_at(result: String, element: Element):
         self.addresses[result] = self.element_at(element, "[{element.kind} x i8]")
         if self.object_arrays.contains(element.array):
             self.object_arrays.add(result)
 
-    ## set a register to an element.
+    # set a register to an element.
     pub fn array_load(result: String, element: Element):
         if let item = type_of(element.kind):
             value := self.instruction("load {item.name}, ptr {self.element_at(element, item.name)}, align {item.size}{self.mark_of(element.array)}")
@@ -104,7 +104,7 @@ impl Lowering:
         else:
             self.fail_with("array elements of kind {element.kind} in {self.function.name}")
 
-    ## set an element to what a register holds.
+    # set an element to what a register holds.
     pub fn array_store(register: String, element: Element):
         if let item = type_of(element.kind):
             value := match item.name:
@@ -115,7 +115,7 @@ impl Lowering:
         else:
             self.fail_with("array elements of kind {element.kind} in {self.function.name}")
 
-    ## copy a whole array. the two are the same or have no byte in common.
+    # copy a whole array. the two are the same or have no byte in common.
     pub fn array_copy(to: String, origin: String, size: Int):
         mark := if self.object_arrays.contains(to) or self.object_arrays.contains(origin): "" else: ARRAY_MARK
         self.statement("call void @llvm.memcpy.p0.p0.i64(ptr {self.array_in(to)}, ptr {self.array_in(origin)}, i64 {size}, i1 false){mark}")

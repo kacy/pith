@@ -15,27 +15,27 @@ from functions import FunctionText, functions_in, stored_names, text_of
 from ir import Call, Instruction
 from reach import Reach
 
-## rounds of copying: a copy can call another small function.
+# rounds of copying: a copy can call another small function.
 MAX_ROUNDS := 3
 
-## the number of the first copy of a lambda, past those of the other functions.
+# the number of the first copy of a lambda, past those of the other functions.
 FIRST_LAMBDA_COPY := 1000
 
-## the captures that a closure has room for itself, `PITH_CLOSURE_ENV_SLOTS` in the
-## runtime. one on the stack can't have more.
+# the captures that a closure has room for itself, `PITH_CLOSURE_ENV_SLOTS` in the
+# runtime. one on the stack can't have more.
 pub CAPTURES := 16
 
-## what the passes know about a program.
+# what the passes know about a program.
 pub struct Closures:
     scope: Scope
-    ## functions to copy into their callers
+    # functions to copy into their callers
     small: Map[String, Small] = {}
-    ## lambdas to copy where their closure is on the stack
+    # lambdas to copy where their closure is on the stack
     lambdas: Map[String, Small] = {}
-    ## lambdas that only read their closure's captures
+    # lambdas that only read their closure's captures
     readers: Set[String] = {}
 
-## whether this is a call of a function with so many arguments.
+# whether this is a call of a function with so many arguments.
 fn is_call_of(call: Call, name: String, count: Int) -> Bool:
     return call.callee == name and call.arguments.len() == count
 
@@ -45,8 +45,8 @@ fn reads_capture(call: Call) -> Bool:
 fn sets_capture(call: Call) -> Bool:
     return is_call_of(call, "pith_closure_set_env", 3)
 
-## whether a line of a lambda does nothing with its closure, which these registers
-## hold, but read a capture from it.
+# whether a line of a lambda does nothing with its closure, which these registers
+# hold, but read a capture from it.
 fn leaves_closure(instruction: Instruction, holders: Set[String]) -> Bool:
     match instruction:
         Instruction.Unknown(_) | Instruction.Store("__closure", _) => return false
@@ -54,7 +54,7 @@ fn leaves_closure(instruction: Instruction, holders: Set[String]) -> Bool:
         Instruction.CallFunction(call) if reads_capture(call) => return not holders.contains(call.arguments[1])
         _ => return not any(instruction.reads(), fn(register: String) => holders.contains(register))
 
-## whether a lambda does nothing with its closure but read captures from it.
+# whether a lambda does nothing with its closure but read captures from it.
 fn only_reads_captures(function: FunctionText) -> Bool:
     if function.params.first() != CLOSURE:
         return false
@@ -74,7 +74,7 @@ fn only_reads_captures(function: FunctionText) -> Bool:
             written.add(register)
     return true
 
-## look at every function of a program.
+# look at every function of a program.
 pub fn find_closures(order: List[FunctionText], scope: Scope) -> Closures:
     closures := Closures(scope)
     mut found: List[Small] := []
@@ -100,12 +100,12 @@ pub fn find_closures(order: List[FunctionText], scope: Scope) -> Closures:
     return closures
 
 impl Closures:
-    ## whether the passes can have something to do in a function: it works with
-    ## closures, or calls a function that is copied.
+    # whether the passes can have something to do in a function: it works with
+    # closures, or calls a function that is copied.
     pub fn can_change(name: String, reach: Reach) -> Bool:
         return reach.closure_users.contains(name) or any(reach.calls_of(name), fn(callee: String) => self.small.contains_key(callee))
 
-    ## the lines of a function after the five passes.
+    # the lines of a function after the five passes.
     pub fn optimized(function: FunctionText) -> List[Instruction]:
         mut code := function.code()
         if has_call_of(code, self.small):
@@ -116,13 +116,13 @@ impl Closures:
             code = self.with_lambdas(function, code)
         return self.without_closures(function, code)
 
-    ## pass 1: copies of small functions.
+    # pass 1: copies of small functions.
     fn with_copies(function: FunctionText, code: List[Instruction]) -> List[Instruction]:
         site := new_site(function, code, 0)
         site.copy_all(self.small, {}, self.scope, MAX_ROUNDS)
         return site.code
 
-    ## pass 4: copies of small lambdas.
+    # pass 4: copies of small lambdas.
     fn with_lambdas(function: FunctionText, code: List[Instruction]) -> List[Instruction]:
         closures := self.stack_registers(code)
         if closures.is_empty():
@@ -131,8 +131,8 @@ impl Closures:
         site.copy_all(self.lambdas, closures, self.scope, 1)
         return site.code
 
-    ## the registers that hold a stack closure: those one is made in, and those
-    ## loaded from a variable that holds nothing else.
+    # the registers that hold a stack closure: those one is made in, and those
+    # loaded from a variable that holds nothing else.
     fn stack_registers(code: List[Instruction]) -> Set[String]:
         mut registers: Set[String] := {}
         for instruction in code:
@@ -149,8 +149,8 @@ impl Closures:
                     registers.add(register)
         return registers
 
-    ## the closures that some code makes on the stack, or else those that could go
-    ## there. none for a function that is too long, or not known.
+    # the closures that some code makes on the stack, or else those that could go
+    # there. none for a function that is too long, or not known.
     fn views(function: FunctionText, code: List[Instruction], are_on_stack: Bool) -> List[ClosureView]:
         mut made: List[Made] := []
         for instruction, line in code:
@@ -164,7 +164,7 @@ impl Closures:
                     return made.map(fn(each: Made) => ClosureView(self, function, code, flow, names, each))
         return []
 
-    ## pass 2: closures on the stack.
+    # pass 2: closures on the stack.
     fn on_stack(function: FunctionText, code: List[Instruction]) -> List[Instruction]:
         changes := Changes()
         for view in self.views(function, code, false):
@@ -173,14 +173,14 @@ impl Closures:
                 changes.drop(extra)
         return changes.applied_to(code)
 
-    ## pass 5: variables in place of stack closures.
+    # pass 5: variables in place of stack closures.
     fn without_closures(function: FunctionText, code: List[Instruction]) -> List[Instruction]:
         changes := Changes()
         for view in self.views(function, code, true):
             view.replace_captures(changes)
         return changes.applied_to(code)
 
-    ## pass 3: direct calls.
+    # pass 3: direct calls.
     fn with_direct_calls(function: FunctionText, code: List[Instruction]) -> List[Instruction]:
         if any(code, is_closure_call):
             if let flow = find_flow(code):
@@ -195,13 +195,13 @@ fn is_closure_call(instruction: Instruction) -> Bool:
         Instruction.CallClosure(_) => true
         _ => false
 
-## a line that makes a closure of a function.
+# a line that makes a closure of a function.
 struct Made:
     line: Int
     register: String
     target: String
 
-## one closure and everything the function does with it.
+# one closure and everything the function does with it.
 struct ClosureView:
     closures: Closures
     function: FunctionText
@@ -210,27 +210,27 @@ struct ClosureView:
     names: Names
     made: Made
 
-## what holds a closure.
+# what holds a closure.
 struct Holder:
     registers: List[String]
-    ## none for a closure that only registers hold
+    # none for a closure that only registers hold
     variable: String? = none
-    ## the line that stores the closure in the variable
+    # the line that stores the closure in the variable
     stored: Int = -1
-    ## the lines that clear the variable, before or after
+    # the lines that clear the variable, before or after
     cleared: List[Int] = []
 
-## a call that sets a capture of a closure, or reads it.
+# a call that sets a capture of a closure, or reads it.
 struct Capture:
     line: Int
     slot: Int
-    ## the register that holds the closure there
+    # the register that holds the closure there
     closure: String
-    ## the register with the value
+    # the register with the value
     value: String
 
 struct Captures:
-    ## by slot
+    # by slot
     set: Map[Int, Capture] = {}
     read: List[Capture] = []
 
@@ -238,12 +238,12 @@ impl ClosureView:
     fn block(line: Int) -> Int:
         return self.flow.block_of[line]
 
-    ## whether a line runs after the closure is made, in the same block.
+    # whether a line runs after the closure is made, in the same block.
     fn follows(line: Int) -> Bool:
         return self.block(line) == self.block(self.made.line) and line > self.made.line
 
-    ## the registers and the one variable that hold the closure and nothing else
-    ## but zero. none when something else could be in them.
+    # the registers and the one variable that hold the closure and nothing else
+    # but zero. none when something else could be in them.
     fn holder() -> Holder?:
         held := self.names.held_with(self.made.register)
         if not self.flow.runs(self.made.line) or not all(held.registers, fn(register: String) => self.names.is_written_once(register)):
@@ -266,14 +266,14 @@ impl ClosureView:
                         return none
         return holder
 
-    ## the slot that a register names, or none for one that a stack closure
-    ## does not have.
+    # the slot that a register names, or none for one that a stack closure
+    # does not have.
     fn slot(register: String) -> Int?:
         slot := self.names.constant(register).unwrap_or(-1)
         return if slot >= 0 and slot < CAPTURES: slot else: none
 
-    ## whether a line only passes the closure along or reads it, for a closure held
-    ## in `register`.
+    # whether a line only passes the closure along or reads it, for a closure held
+    # in `register`.
     fn is_plain_use(instruction: Instruction, register: String) -> Bool:
         match instruction:
             Instruction.Store(_, _) => return true
@@ -292,8 +292,8 @@ impl ClosureView:
             return is_call_of(call, "pith_closure_release", 1) and self.names.readers(call.result).is_empty()
         return false
 
-    ## the lines that only a closure on the heap needs, or none when this one has to
-    ## be there: it can outlive the function, or the variable that holds it.
+    # the lines that only a closure on the heap needs, or none when this one has to
+    # be there: it can outlive the function, or the variable that holds it.
     fn lines_only_for_heap() -> List[Int]?:
         if let holder = self.holder():
             mut extra := holder.cleared.copy()
@@ -316,15 +316,15 @@ impl ClosureView:
             return if self.is_made_before(releases): extra else: none
         return none
 
-    ## the lines that read what a line loads, without the releases.
+    # the lines that read what a line loads, without the releases.
     fn uses_of_result(load: Int, releases: Set[Int]) -> List[Int]:
         mut found: List[Int] := []
         for register in self.code[load].writes():
             found.extend(self.names.readers(register).filter(fn(line: Int) => not releases.contains(line)))
         return found
 
-    ## whether every use of the closure's register but the releases comes after the
-    ## closure.
+    # whether every use of the closure's register but the releases comes after the
+    # closure.
     fn is_made_before(releases: Set[Int]) -> Bool:
         for line in self.names.readers(self.made.register):
             if releases.contains(line):
@@ -333,8 +333,8 @@ impl ClosureView:
                 return false
         return true
 
-    ## whether a load of the closure's variable comes after the store, and what it
-    ## loads is used before the closure could be made again.
+    # whether a load of the closure's variable comes after the store, and what it
+    # loads is used before the closure could be made again.
     fn is_loaded_in_time(load: Int, stored: Int, uses: List[Int]) -> Bool:
         if self.block(load) < 0:
             return false
@@ -342,11 +342,11 @@ impl ClosureView:
             return load >= stored
         return self.flow.is_before(stored, load) and all(uses, fn(line: Int) => self.block(line) == self.block(load) and line > load)
 
-    ## whether a load of the closure's variable can find it cleared.
+    # whether a load of the closure's variable can find it cleared.
     fn can_be_cleared(load: Int, holder: Holder) -> Bool:
         return self.flow.runs(load) and any(holder.cleared, fn(line: Int) => self.flow.runs(line) and self.flow.can_skip(holder.stored, line, load))
 
-    ## the captures of a closure that nothing but these lines uses, or none.
+    # the captures of a closure that nothing but these lines uses, or none.
     fn captures(holder: Holder) -> Captures?:
         captures := Captures()
         for register in holder.registers:
@@ -359,8 +359,8 @@ impl ClosureView:
                     _ => return none
         return captures
 
-    ## note what a call does with a capture of the closure in `register`. false when
-    ## it does something else.
+    # note what a call does with a capture of the closure in `register`. false when
+    # it does something else.
     fn add_capture(call: Call, line: Int, register: String, captures: Captures) -> Bool:
         if call.arguments.first() != register or not (sets_capture(call) or reads_capture(call)):
             return false
@@ -376,8 +376,8 @@ impl ClosureView:
                 return true
         return false
 
-    ## whether a line runs before another on every way there. what never runs only
-    ## has to be in order.
+    # whether a line runs before another on every way there. what never runs only
+    # has to be in order.
     fn comes_first(first: Int, second: Int) -> Bool:
         if self.block(second) < 0:
             return false
@@ -385,7 +385,7 @@ impl ClosureView:
             return first < second
         return self.flow.runs(first) and self.flow.is_before(first, second)
 
-    ## whether a capture is set, and the closure loaded, before a line reads it.
+    # whether a capture is set, and the closure loaded, before a line reads it.
     fn is_set_before(read: Capture, captures: Captures, holder: Holder) -> Bool:
         if let set = captures.set.get(read.slot):
             if not self.comes_first(set.line, read.line):
@@ -396,7 +396,7 @@ impl ClosureView:
             return self.comes_first(holder.stored, load) and self.comes_first(load, read.line)
         return false
 
-    ## put variables in place of the closure's captures, unless it has other uses.
+    # put variables in place of the closure's captures, unless it has other uses.
     fn replace_captures(changes: Changes):
         if let holder = self.holder():
             if not holder.cleared.is_empty():
@@ -416,15 +416,15 @@ impl ClosureView:
     fn capture_name(slot: Int) -> String:
         return "__cap_{self.made.line}_{slot}"
 
-## which function each closure in a function is for. names map to functions, and one
-## that is not there could hold any.
+# which function each closure in a function is for. names map to functions, and one
+# that is not there could hold any.
 struct Targets:
     closures: Closures
     code: List[Instruction]
     flow: Flow
-    ## registers that only ever hold one closure
+    # registers that only ever hold one closure
     made: Map[String, String] = {}
-    ## the variables at the end of each block, once it is known
+    # the variables at the end of each block, once it is known
     after: Map[Int, Map[String, String]] = {}
 
 impl Targets:
@@ -443,8 +443,8 @@ impl Targets:
             if written[register] != 1:
                 self.made.remove(register)
 
-    ## what the variables hold where a block starts, or none before any block that
-    ## leads there is known.
+    # what the variables hold where a block starts, or none before any block that
+    # leads there is known.
     fn at_start(block: Int) -> Map[String, String]?:
         if block == 0:
             return {}
@@ -454,8 +454,8 @@ impl Targets:
                 held = in_both(held.unwrap_or(ending), ending)
         return held
 
-    ## what the variables hold after a block. the calls in it that can be direct
-    ## go to `direct`.
+    # what the variables hold after a block. the calls in it that can be direct
+    # go to `direct`.
     fn run(block: Int, start: Map[String, String], direct: Map[Int, Instruction]) -> Map[String, String]:
         mut variables := start.copy()
         mut registers := self.made.copy()
@@ -478,7 +478,7 @@ impl Targets:
                         registers.remove(register)
         return variables
 
-    ## whether a closure call can call `target` by name.
+    # whether a closure call can call `target` by name.
     fn can_call(target: String, call: Call) -> Bool:
         if call.kind == "void":
             return false
@@ -486,7 +486,7 @@ impl Targets:
             return has_one_result(function.retkind) and function.params.len() == call.arguments.len() + 1
         return false
 
-    ## the closure calls that can be direct, by line.
+    # the closure calls that can be direct, by line.
     fn direct_calls() -> Map[Int, Instruction]:
         mut has_changed := true
         while has_changed:
@@ -503,25 +503,25 @@ impl Targets:
             self.run_reached(block, direct)
         return direct
 
-    ## `run` for a block that the function can get to, from what is known so far.
+    # `run` for a block that the function can get to, from what is known so far.
     fn run_reached(block: Int, direct: Map[Int, Instruction]) -> Map[String, String]?:
         if self.flow.is_reached(block):
             if let start = self.at_start(block):
                 return self.run(block, start, direct)
         return none
 
-## the entries that two maps have in common.
+# the entries that two maps have in common.
 fn in_both(first: Map[String, String], second: Map[String, String]) -> Map[String, String]:
     return filter_entries(first, fn(name: String, target: String) => second.get(name) == target)
 
-## note which function a name holds a closure of, or that this is not known.
+# note which function a name holds a closure of, or that this is not known.
 fn hold(names: Map[String, String], name: String, target: String?):
     if let known = target:
         names[name] = known
     else:
         names.remove(name)
 
-## the last of some functions after the passes.
+# the last of some functions after the passes.
 fn passes_on(texts: List[String]) -> String:
     functions := functions_in(texts)
     mut names: Map[String, FunctionText] := {}

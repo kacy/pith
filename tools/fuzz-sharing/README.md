@@ -63,7 +63,7 @@ it gets `--open`:
 - one value twice in a list, and each element sent to a task (`two_in_a_list`)
 - a value that moves from one shard of a guard to another (`two_shards`)
 - a guarded value that a `drop` or a closure uses after the lock is gone (the
-  shapes with the flag `late`, inside a `locked` block)
+  shapes with the flag `late` inside a `locked` block, and `take closure`)
 - a frozen field that has the value of a guard (`freezes` next to `guards`)
 - a `spawn` of a closure from a list, which is accepted and doesn't build
   (`list_of_closures`)

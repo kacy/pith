@@ -265,6 +265,36 @@ gives: D$N($e)
 [open dropped]
 gives: $e.v
 
+# ---------------------------------------------------------------- ways to a global with a guard
+# $e is the global, and its guard is `base_mu`. a shape without `gives` passes the value to $k,
+# a function that does the rest.
+
+[take lock holds]
+do:
+    locked base_mu:
+gives: $e
+
+[take lock_and_function holds]
+declare:
+    fn same$N(x: $T) -> $T:
+        return x
+do:
+    locked base_mu:
+        for v$N in [same$N($e)]:
+gives: v$N
+
+[take closure open]
+declare:
+    fn same$N(x: $T) -> $T:
+        return x
+    fn take$N() -> fn() -> Int:
+        locked base_mu:
+            x$N := same$N($e)
+            return fn() => $k(x$N)
+do:
+    f$N := take$N()
+    f$N()
+
 # ---------------------------------------------------------------- steps that give the same value back
 # a `copy` gives another one, for a cell that has `copy()`.
 

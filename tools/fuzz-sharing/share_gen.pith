@@ -167,6 +167,16 @@ impl Writer:
             out.extend(indented(self.change(place, changes), before / INDENT.len()))
         return out
 
+    ## add declarations, each by itself so that they can change places. an
+    ## `impl` stays with the line above it.
+    fn declare(lines: List[String]):
+        for line in lines:
+            if line.starts_with(" ") or line.starts_with("impl "):
+                last := self.declarations.len() - 1
+                self.declarations[last] = "{self.declarations[last]}\n{line}"
+            else:
+                self.declarations.push(line)
+
     ## put a shape into a function, and return what it gives.
     fn put(body: Body, shape: Shape, value: Value, names: Map[String, String], changes: Bool) -> String:
         mut all := names.copy()
@@ -178,7 +188,7 @@ impl Writer:
         all["$e"] = value.text
         if shape.has("named"):
             all["$e"] = self.name(body, value).text
-        self.declarations.push(self.fill(shape.declare, all, changes).join("\n"))
+        self.declare(self.fill(shape.declare, all, changes))
         lines := self.fill(shape.lines, all, changes)
         body.lines.extend(indented(lines, body.depth))
         if lines.len() > 0 and lines[lines.len() - 1].ends_with(":"):
@@ -255,13 +265,6 @@ struct Start:
     ## the parameter that it is, for a function that `main` calls.
     parameter: String = ""
 
-impl Start:
-    ## a new function for one side.
-    fn side() -> Body:
-        if self.is_guarded:
-            return Body(lines: [INDENT + "locked base_mu:"], depth: 2, holds: true)
-        return Body()
-
 fn gen_start(writer: Writer, body: Body) -> Start:
     mut made := Value(writer.cell.text("new", ""), [])
     for _ in 0..rand.int(0, 2):
@@ -287,19 +290,37 @@ fn gen_start(writer: Writer, body: Body) -> Start:
         return Start(value: Value("base", made.layers), is_global: false, parameter: "base: {type_name}")
     return Start(value: writer.name(body, made), is_global: false)
 
+## write the function of a side that takes the global by itself, and return its
+## name.
+fn gen_side(writer: Writer, start: Start, steps: Int, changes: Bool) -> String:
+    body := Body()
+    mut value := start.value
+    if start.is_guarded:
+        shape := writer.pick("take", "", body)
+        if shape.text("gives", "") == "":
+            writer.put(body, shape, value, {"$k": gen_user(writer, value.layers, steps, changes)}, false)
+            return writer.function("", body)
+        value = Value(writer.put(body, shape, value, {}, false), value.layers)
+    writer.act(body, writer.walk(body, value, steps), changes)
+    return writer.function("", body)
+
+## write the function of a side that gets the value as its parameter, and return
+## its name.
+fn gen_user(writer: Writer, layers: List[Layer], steps: Int, changes: Bool) -> String:
+    body := Body()
+    writer.act(body, writer.walk(body, Value("p", layers), steps), changes)
+    return writer.function("p: {writer.type_of(layers)}", body)
+
 ## start the task of the second side in `body`, and return the expression that
 ## waits for it and what the first side goes on with.
 fn gen_task(writer: Writer, body: Body, start: Start, changes: Bool) -> (String, Value):
     if start.is_guarded or (start.is_global and rand.chance(55)):
-        inside := start.side()
-        writer.act(inside, writer.walk(inside, start.value, rand.int(0, 3)), changes)
+        side := gen_side(writer, start, rand.int(0, 3), changes)
         task := "t{writer.number()}"
-        body.lines.push(INDENT.repeat(body.depth) + "{task} := spawn {writer.function("", inside)}()")
+        body.lines.push(INDENT.repeat(body.depth) + "{task} := spawn {side}()")
         return ("await {task}", start.value)
     sent := writer.walk(body, start.value, rand.int(0, 2))
-    inside := Body()
-    writer.act(inside, writer.walk(inside, Value("p", sent.layers), rand.int(0, 2)), changes)
-    name := writer.function("p: {writer.type_of(sent.layers)}", inside)
+    name := gen_user(writer, sent.layers, rand.int(0, 2), changes)
     shape := writer.pick("start", "", body)
     number := writer.number()
     wait := writer.put(body, shape, sent, {"$k": name, "$N": number}, false)
@@ -311,7 +332,7 @@ fn gen_task(writer: Writer, body: Body, start: Start, changes: Bool) -> (String,
 pub fn gen_program(shapes: List[Shape], options: Options) -> String:
     cells := shapes.filter(fn(shape: Shape) => shape.kind == "cell")
     writer := Writer(shapes, options, cells[rand.int(0, cells.len() - 1)])
-    writer.declarations.push(writer.cell.declare.join("\n"))
+    writer.declare(writer.cell.declare)
     body := Body(may_hold: false)
     start := gen_start(writer, body)
     # who changes the value: one of the two in most programs
@@ -321,9 +342,7 @@ pub fn gen_program(shapes: List[Shape], options: Options) -> String:
     steps := rand.int(0, 3)
     mut lines := body.lines
     if start.is_guarded:
-        inside := start.side()
-        writer.act(inside, writer.walk(inside, start.value, steps), first_changes)
-        first := writer.function("", inside)
+        first := gen_side(writer, start, steps, first_changes)
         (wait, _) := gen_task(writer, body, start, second_changes)
         lines.push("{INDENT}{first}()\n{INDENT}print(\"done {{{wait}}}\")")
     else:

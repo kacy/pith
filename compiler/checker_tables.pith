@@ -18,6 +18,8 @@ from types import get_type_info, lookup_type_id, is_error_type, TID_ERR
 
 # expression type cache — populated by checker, queried by guards, sharing, IR, LSP
 mut expression_type_cache: Map[Int, Int] := {}
+# the one with the types of the program's plain code, while another is in its place
+mut program_types: Map[Int, Int]? := none
 # use-site -> declaration-node map, recorded as identifiers and calls resolve
 mut definition_of: Map[Int, Int] := {}
 
@@ -59,6 +61,11 @@ mut extern_structs: Map[Int, Int] := {}
 # reset & snapshots
 # ---------------------------------------------------------------
 
+## the expression types in use, and those of the program's plain code if these are others.
+pub struct TypeCaches:
+    current: Map[Int, Int]
+    of_program: Map[Int, Int]?
+
 ## snapshot of shared checker lookup tables for speculative checking rollback.
 pub struct CheckerTablesSnapshot:
     pub expression_type_cache: Map[Int, Int]
@@ -83,6 +90,7 @@ pub struct CheckerTablesSnapshot:
 ## clear every shared table in place for a fresh check run.
 pub fn reset_checker_tables():
     expression_type_cache.clear()
+    program_types = none
     definition_of.clear()
     struct_instance_decl_idx.clear()
     enum_instance_decl_idx.clear()
@@ -166,14 +174,26 @@ pub fn c_pattern_type(pat_idx: Int) -> Int:
 
 ## swap expression_type_cache for a fresh map and return the previous one
 ## (used while walking a generic body specialization).
-pub fn swap_expression_type_cache_fresh() -> Map[Int, Int]:
-    saved := expression_type_cache
+pub fn swap_expression_type_cache_fresh() -> TypeCaches:
+    saved := TypeCaches(expression_type_cache, program_types)
+    if program_types == none:
+        program_types = expression_type_cache
     expression_type_cache = {}
     return saved
 
-## restore expression_type_cache previously saved by `swap_expression_type_cache_fresh`.
-pub fn restore_expression_type_cache(saved: Map[Int, Int]):
-    expression_type_cache = saved
+## the types of the program's plain code, for a check of some of it in the middle of a walk of a
+## generic body. returns the caches of that walk.
+pub fn swap_expression_type_cache_for_program() -> TypeCaches:
+    saved := TypeCaches(expression_type_cache, program_types)
+    if let types = program_types:
+        expression_type_cache = types
+        program_types = none
+    return saved
+
+## put back what one of these two returned.
+pub fn restore_expression_type_cache(saved: TypeCaches):
+    expression_type_cache = saved.current
+    program_types = saved.of_program
 
 ## the recorded use-site -> declaration-node map.
 pub fn get_definition_of() -> Map[Int, Int]:

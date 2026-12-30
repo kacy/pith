@@ -3,6 +3,7 @@
 from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
+from checker import c_check_deferred_body
 from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
 from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, BYTE_BUFFER_MUTATOR_BUILTINS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults
@@ -278,6 +279,8 @@ fn note_alias_globals(af: AliasFlow, root: Int, module: Int):
                 af.global_file.insert(idx, af.files[module])
 
 fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
+    # the backstop can get to a function that prune_dead_std hasn't
+    c_check_deferred_body(idx)
     node := get_node(idx)
     body := AliasBody(decl: idx, module: module, events: [], initial: {}, parents: {})
     body.initial.insert(idx, "s")

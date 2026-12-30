@@ -18,7 +18,8 @@
 # code does not follow it.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
-from type_names import is_builtin_type_name, module_of_type, type_name_in, type_parameter_names, written_name
+from type_names import is_builtin_type_name, module_of_type, rename_late_body, type_name_in, type_parameter_names, written_name
+from parser import is_deferred_body, parse_deferred_body, parser_diagnostics, parser_has_errors
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot, copy_lists
 from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, wrap_child, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, unwrap_pub, branch_ends, unwrap_arm_expr
 from errors import Diagnostic, has_errors
@@ -36,9 +37,9 @@ from checker_extern import C_FLOAT, check_c_callback, check_extern_function, che
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
-from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
+from checker_diagnostics import checker_add_diagnostics, checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
-from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
+from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, note_repeated_method, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
 from return_paths import missing_return_sites, statement_always_diverges
 
 # import alias -> module path, for `import x` and `import x as y`
@@ -93,6 +94,24 @@ mut generic_body_requests: Map[String, Int] := {}
 # instance has been walked (check_generic_drops).
 mut generic_drop_decls: Map[Int, Int] := {}
 mut generic_drop_walked: Map[String, Bool] := {}
+# how many generic destructors and struct instances there were at the last check_generic_drops
+mut drops_checked := (0, 0)
+
+# what the check of a body needs that was left for later.
+struct DeferredCheck:
+    module_path: String
+    root: Int
+    # the `impl` of a method, and its type
+    owner: Node?
+    type_name: String
+    type_tid: Int
+    # whether the `impl` is for a generic type, whose bodies are checked for each instance
+    is_generic: Bool
+    assoc: Map[String, Int]
+
+mut deferred_checks: Map[Int, DeferredCheck] := {}
+# the generic functions whose bodies were checked for some type since c_take_walked
+mut walked_generics: List[Int] := []
 mut signature_alias_tables: Map[String, Map[String, String]] := {}
 # per-module snapshots taken as each module is checked, so a generic body
 # one module declares can be walked during a later module's turn with the
@@ -365,6 +384,9 @@ pub fn initialize_checker(file_path: String):
     reset_instances()
     generic_drop_decls.clear()
     generic_drop_walked.clear()
+    drops_checked = (0, 0)
+    deferred_checks.clear()
+    walked_generics.clear()
     signature_alias_tables.clear()
     checker_module_roots.clear()
     checker_module_files.clear()
@@ -1646,6 +1668,11 @@ fn register_method_declaration(type_name: String, node_idx: Int, node: Node, fro
         # errors.
         kind_key = current_checker_module_path + ":" + key
     new_kind := if from_interface: "iface" else: "inherent"
+    # the first of such a pair is the one that both mean, for the calls and for the emitter
+    declared := get_method_declaration_index(if owner >= 0: method_tid_key(owner, method_name) else: key)
+    if method_declared_kinds.contains_key(kind_key + "#" + (if from_interface: "inherent" else: "iface")) and declaration_module(declared) == current_checker_module_path:
+        note_repeated_method(node_idx, declared)
+        return
     # an impl target that resolves to neither a tid nor a generic base is
     # exempt from the duplicate check: with no owner to key on, the check
     # could only collide unrelated same-named types.
@@ -2171,6 +2198,9 @@ fn check_declaration(node_idx: Int):
         if extern_library(node) != "":
             check_extern_declaration(node_idx, node)
             return
+        if is_deferred_body(node_idx):
+            defer_check(node_idx, none, "", -1, false)
+            return
         prev_fn := current_checked_fn_idx
         current_checked_fn_idx = node_idx
         check_function_declaration(node)
@@ -2233,31 +2263,33 @@ fn check_field_default(field: Node, declared: Int):
 fn check_function_declaration(node: Node):
     if declaration_has_generic_params(node):
         return
-    name := node.value
     # skip main — it may not be registered if it's the entry point
-    fn_tid := lookup_binding(current_scope, name)
+    fn_tid := lookup_binding(current_scope, node.value)
     if fn_tid < 0:
         return
     fn_info := get_type_info(fn_tid)
-    if fn_info.kind != "function":
-        return
+    if fn_info.kind == "function":
+        check_function_with(node, fn_info.param_types, fn_info.return_type)
+
+# check a function's body against the types of its signature.
+fn check_function_with(node: Node, param_types: List[Int], return_type: Int):
     # create function scope with return type
-    fn_scope := create_function_scope(current_scope, fn_info.return_type)
-    note_return_type(node, fn_info.return_type)
+    fn_scope := create_function_scope(current_scope, return_type)
+    note_return_type(node, return_type)
     reset_fn_weak_tracking()
-    check_parameter_defaults(node, fn_info.param_types, fn_scope)
+    check_parameter_defaults(node, param_types, fn_scope)
     # define parameters
     mut param_idx := 0
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "param":
             pname := extract_binding_name(cn.value)
-            if param_idx < fn_info.param_types.len():
-                define_binding_at(fn_scope, pname, fn_info.param_types[param_idx], cn.value.contains(" mut"), child)
+            if param_idx < param_types.len():
+                define_binding_at(fn_scope, pname, param_types[param_idx], cn.value.contains(" mut"), child)
             note_fn_binding_name(pname, child)
             param_idx += 1
-        elif cn.kind == "returns" and name == "main":
-            refuse_array(cn.children[0], fn_info.return_type, "the result of `main`")
+        elif cn.kind == "returns" and node.value == "main":
+            refuse_array(cn.children[0], return_type, "the result of `main`")
         elif cn.kind == "body":
             check_body_holding(node, child, fn_scope)
 
@@ -2402,7 +2434,9 @@ fn check_implementation_declaration(node: Node):
                 # show() without naming them, so no call site checks the lock
                 caller := if cn.value == "next": "a `for` loop" else: "an interpolated string"
                 report_error_with_fix_at(holding_clause_path(method_idx), "E272", "'" + cn.value + "' cannot declare holding, since " + caller + " calls it without checking the lock", "take the lock inside the method with a `locked` block")
-            if not is_generic_target:
+            if is_deferred_body(method_idx):
+                defer_check(method_idx, node, concrete_name, concrete_tid, is_generic_target)
+            elif not is_generic_target:
                 check_method_body(concrete_name, concrete_tid, method_idx, cn)
 
     # type-check any inherited interface defaults against this concrete type,
@@ -2599,8 +2633,10 @@ fn check_drop_escapes(root: Node):
 # declaring module. called after each module's generic worklist drains, since
 # a later module can build the first instance.
 fn check_generic_drops():
-    if generic_drop_decls.len() == 0:
+    known := (generic_drop_decls.len(), struct_instance_tids.len())
+    if generic_drop_decls.len() == 0 or known.0 == drops_checked.0 and known.1 == drops_checked.1:
         return
+    drops_checked = known
     mut ran := true
     while ran:
         ran = false
@@ -2755,6 +2791,7 @@ fn drop_escape_lend(site: Int, decl: Int, self_tid: Int, call_tids: List[Int], p
         return drop_escape_refuse(site, top, "is passed to '" + callee + "', whose body the checker cannot follow", true)
     mut body := -1
     if decl >= 0:
+        check_deferred_body(decl)
         body = drop_escape_body(get_node(decl))
     if body < 0 or pname == "":
         return drop_escape_refuse(site, top, "is passed to '" + callee + "', whose body the checker cannot follow", true)
@@ -11478,6 +11515,75 @@ pub fn c_run_module(root_idx: Int) -> List[Diagnostic]:
     return checker_get_diagnostics()
 
 # ---------------------------------------------------------------
+# bodies that are checked only when the program can run them
+# ---------------------------------------------------------------
+
+fn defer_check(fn_idx: Int, owner: Node?, type_name: String, type_tid: Int, is_generic: Bool):
+    deferred_checks[fn_idx] = DeferredCheck(current_checker_module_path, current_checked_root_idx, owner, type_name, type_tid, is_generic, active_assoc_bindings)
+
+# parse a body that was left for later, and give its types their names in this program. false when
+# it can't be checked, since it has a syntax error.
+fn read_deferred_body(fn_idx: Int) -> Bool:
+    body := parse_deferred_body(fn_idx)
+    if parser_has_errors():
+        checker_add_diagnostics(parser_diagnostics())
+        return false
+    check := deferred_checks[fn_idx]
+    rename_late_body(check.root, check.owner, fn_idx, body)
+    return true
+
+## the generic functions whose bodies were checked for some type since the last call of this.
+pub fn c_take_walked() -> List[Int]:
+    walked := walked_generics
+    walked_generics = []
+    return walked
+
+## check the body of a function that was left for later, as c_run_module would have.
+pub fn c_check_deferred_body(fn_idx: Int):
+    if is_deferred_body(fn_idx):
+        check_deferred_body(fn_idx)
+        check_generic_drops()
+
+# c_check_deferred_body apart from the destructors of the generic types that the body makes. a
+# check of a destructor can be what asks for the body.
+fn check_deferred_body(fn_idx: Int):
+    if not is_deferred_body(fn_idx) or not read_deferred_body(fn_idx):
+        return
+    check := deferred_checks[fn_idx]
+    if check.is_generic:
+        return
+    saved_types := ct.swap_expression_type_cache_for_program()
+    saved_module := enter_module_context(check.module_path)
+    saved_root := current_checked_root_idx
+    saved_fn := current_checked_fn_idx
+    saved_assoc := active_assoc_bindings
+    saved_params := active_subst_params
+    saved_args := active_subst_args
+    saved_suffix := checker_set_message_suffix("")
+    current_checked_root_idx = check.root
+    active_assoc_bindings = check.assoc
+    active_subst_params = []
+    active_subst_args = []
+    node := get_node(fn_idx)
+    if check.owner == none:
+        current_checked_fn_idx = fn_idx
+        check_function_with(node, collect_function_param_types(node), collect_function_return_type(node))
+    else:
+        current_checked_fn_idx = -1
+        check_method_body(check.type_name, check.type_tid, fn_idx, node)
+    check_missing_returns(fn_idx)
+    finish_empty_literals()
+    drain_generic_body_worklist()
+    checker_set_message_suffix(saved_suffix)
+    active_subst_args = saved_args
+    active_subst_params = saved_params
+    active_assoc_bindings = saved_assoc
+    current_checked_fn_idx = saved_fn
+    current_checked_root_idx = saved_root
+    enter_module_context(saved_module)
+    ct.restore_expression_type_cache(saved_types)
+
+# ---------------------------------------------------------------
 # generic bodies, walked per specialization
 # ---------------------------------------------------------------
 #
@@ -11703,6 +11809,9 @@ fn forget_conversion(expr_idx: Int):
 # types handed in: the shape of check_function_declaration and
 # check_method_body, minus the signature resolution they do themselves.
 fn walk_specialized_body(decl_idx: Int, decl_node: Node, self_tid: Int, param_types: List[Int], ret_type: Int):
+    if is_deferred_body(decl_idx) and not read_deferred_body(decl_idx):
+        return
+    walked_generics.push(decl_idx)
     forget_conversions(decl_node)
     fn_scope := create_function_scope(current_scope, ret_type)
     note_return_type(decl_node, ret_type)
@@ -12109,6 +12218,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     restore_instances_snapshot(s.instances)
     generic_drop_decls = s.generic_drop_decls.copy()
     generic_drop_walked = s.generic_drop_walked.copy()
+    drops_checked = (0, 0)
     signature_alias_tables = copy_nested_string_map(s.signature_alias_tables)
     checker_module_roots = s.checker_module_roots.copy()
     checker_module_files = s.checker_module_files.copy()

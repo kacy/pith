@@ -1136,9 +1136,10 @@ Two impl blocks gave the same declaration the same method name with the
 same kind of declaration, so one body would silently shadow the other and
 which one answered depended on module order. Remove or rename one of the
 two. An interface impl re-declaring a method the inherent impl also has is
-not a duplicate (that pair is the conformance idiom std/io uses), and an
-impl in another module adding new method names to a type it can see stays
-legal too.
+not a duplicate (that pair is the conformance idiom std/io uses). If the
+bodies of such a pair differ, every call runs the one that comes first in
+the file. An impl in another module adding new method names to a type it can
+see stays legal too.
 
 ```
 error[E263]: duplicate method 'read' on 'FileStream': another impl block already declares it

@@ -508,13 +508,13 @@ settled some questions this page left open and departed from it in places:
   error from `pith check`, `build`, `run` and `test`, which run it after the
   checker on a program that checked cleanly. `pith lint` still reports it.
 - **"A program that spawns".** A program spawns when a function in the entry
-  file, any loaded module's top-level initializers or field defaults, or any
-  `Drop.drop()` destructor in a loaded module holds a `spawn` or reaches a
-  function that does (by calling it or naming it as a function value). A
-  `spawn` merely present in an unreached function of an imported module does
-  not count, so the compiler, which imports std.concurrent without spawning,
-  is not flagged. Calls are resolved by module: a plain name to the module's
-  own function or a `from` import,
+  file, any loaded module's top-level initializers or field defaults, or the
+  `Drop.drop()` destructor of any type that the program reaches holds a
+  `spawn` or reaches a function that does (by calling it or naming it as a
+  function value). A `spawn` merely present in an unreached function of an
+  imported module does not count, so the compiler, which imports
+  std.concurrent without spawning, is not flagged. Calls are resolved by
+  module: a plain name to the module's own function or a `from` import,
   `alias.f` through the import, and a method through its receiver's type. A
   method on a receiver whose type does not name the declaration, such as an
   interface, counts every method of that name. The lint first matched calls

@@ -70,9 +70,9 @@ Without `tight_loop`, which LLVM replaces with a formula, Pith's LLVM build take
 build is faster than Blood on `map_update` with 100,000 string keys,
 `json_encode/writer` and `ast_eval`, and within 12% of it on 7 more of the 16 rows.
 The largest gaps are `map_churn` (2.17x with `Int` keys and 1.64x with strings),
-`nbody` (1.78x) and `binary_trees` (1.65x). The page linked above has their causes. With
-[fixed-size arrays](arrays.md), which Blood's port of `nbody` uses too, Pith takes
-as long as Blood.
+`nbody` (1.78x) and `binary_trees` (1.65x). The page linked above has their causes.
+Written with [fixed-size arrays](arrays.md), as Blood's port is, `nbody` takes as long
+as Blood with the LLVM build.
 
 With the tools, `pawk` is ahead of Blood's `bawk2` on every row, and `pjq` is 4.3 to
 6.5 times as fast as `bjq` on totals with one worker. Blood's `bgrep` is ahead on

@@ -114,6 +114,26 @@ fn closures_and_a_lambda() -> List[Task[Int]]:
     rows.push(2)
     return tasks
 
+# the result of `reduce` has tasks and none of the lists, but they are still used here.
+fn start_more(tasks: List[Task[Int]], rows: List[Int]) -> List[Task[Int]]:
+    tasks.push(spawn change(rows))
+    return tasks
+
+fn still_used_after_reduce() -> List[Task[Int]]:
+    all := [[1], [2]]
+    tasks := all.reduce([], start_more)
+    all[0].push(3)
+    return tasks
+
+fn pick(rows: List[Int], row: List[Int]) -> List[Int]:
+    return row
+
+fn part_given_by_reduce() -> Int:
+    all := [[1], [2]]
+    last := all.reduce([], pick)
+    task := spawn change(last)
+    return all[1].len() + await task
+
 # `map(xs, f)` is the same as `xs.map(f)`.
 fn by_map_with_two_arguments() -> List[Task[Int]]:
     rows := [1]
@@ -131,8 +151,8 @@ fn closures_for_map_with_two_arguments() -> List[Task[Int]]:
 fn main():
     lists := Channel[List[List[Int]]](1)
     lists.send([[1], [2]])
-    all := [still_used([]), one_list_twice(), of_a_parameter([[1]]), received(lists), closures(), closures_and_a_lambda(), by_map_with_two_arguments(), closures_for_map_with_two_arguments()]
+    all := [still_used([]), one_list_twice(), of_a_parameter([[1]]), received(lists), closures(), closures_and_a_lambda(), by_map_with_two_arguments(), closures_for_map_with_two_arguments(), still_used_after_reduce()]
     for tasks in all:
         for task in tasks:
             print("{await task}")
-    print("{with_a_parameter(start)} {under_a_lock()} {by_reduce()} {by_what_reduce_gets_back()} {still_in_the_result()} {not_a_copy()} {two_names_for_a_builtin()} {two_names_for_a_function_value(start)}")
+    print("{with_a_parameter(start)} {under_a_lock()} {by_reduce()} {by_what_reduce_gets_back()} {still_in_the_result()} {not_a_copy()} {two_names_for_a_builtin()} {two_names_for_a_function_value(start)} {part_given_by_reduce()}")

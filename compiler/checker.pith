@@ -2758,11 +2758,10 @@ fn check_if_statement(node: Node, scope_id: Int):
     # children: [condition, then, elif..., else?]
     if node.children.len() < 2:
         return
-    tid_bool := lookup_type_id("Bool")
     # check condition
     cond_type := c_check_expr(node.children[0], scope_id)
     if is_error_type(cond_type) == false:
-        if cond_type != tid_bool:
+        if cond_type != TID_BOOL:
             report_error("E200", "condition must be Bool, got " + type_text(cond_type))
     # check then branch
     then_node := get_node(node.children[1])
@@ -2787,7 +2786,7 @@ fn check_if_statement(node: Node, scope_id: Int):
             if cn.children.len() > 0:
                 econd := c_check_expr(cn.children[0], elif_scope)
                 if is_error_type(econd) == false:
-                    if econd != tid_bool:
+                    if econd != TID_BOOL:
                         report_error("E200", "condition must be Bool, got " + type_text(econd))
             if cn.children.len() > 1:
                 ebody := get_node(cn.children[1])
@@ -2814,10 +2813,9 @@ fn check_if_statement(node: Node, scope_id: Int):
 fn check_while_statement(node: Node, scope_id: Int):
     if node.children.len() < 2:
         return
-    tid_bool := lookup_type_id("Bool")
     cond_type := c_check_expr(node.children[0], scope_id)
     if is_error_type(cond_type) == false:
-        if cond_type != tid_bool:
+        if cond_type != TID_BOOL:
             report_error("E200", "condition must be Bool, got " + type_text(cond_type))
     loop_scope := create_loop_scope(scope_id)
     body_node := get_node(node.children[1])
@@ -2943,11 +2941,8 @@ fn check_for_statement(node: Node, scope_id: Int):
     # children[1]: body
     if node.children.len() < 2:
         return
-    tid_err := lookup_type_id("<error>")
-    tid_int := lookup_type_id("Int")
-    tid_string := lookup_type_id("String")
-    mut elem_type := tid_err
-    mut second_type := tid_int
+    mut elem_type := TID_ERR
+    mut second_type := TID_INT
     iter_node := get_node(node.children[0])
     if iter_node.kind == "range":
         # `for i in lo..hi`: the bounds must be Int, and i is bound to Int
@@ -2955,18 +2950,18 @@ fn check_for_statement(node: Node, scope_id: Int):
         hi_type := c_check_expr(iter_node.children[1], scope_id)
         if is_error_type(lo_type) or is_error_type(hi_type):
             return
-        if lo_type != tid_int or hi_type != tid_int:
+        if lo_type != TID_INT or hi_type != TID_INT:
             report_error("E217", "range bounds must be Int, got " + type_text(lo_type) + ".." + type_text(hi_type))
             return
-        elem_type = tid_int
+        elem_type = TID_INT
     else:
         iter_type := c_check_expr(node.children[0], scope_id)
         if is_error_type(iter_type):
             return
         # infer element type from collection
         iter_info := get_type_info(iter_type)
-        if iter_type == tid_string:
-            elem_type = tid_string
+        if iter_type == TID_STRING:
+            elem_type = TID_STRING
         elif iter_info.kind == "list" or iter_info.kind == "array":
             elem_type = iter_info.inner
         elif iter_info.kind == "map":
@@ -3113,21 +3108,17 @@ pub fn c_pattern_type(pat_idx: Int) -> Int:
 
 fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
     node := get_node(node_idx)
-    tid_int := lookup_type_id("Int")
-    tid_float := lookup_type_id("Float")
-    tid_string := lookup_type_id("String")
-    tid_bool := lookup_type_id("Bool")
     if node.kind == "int_lit":
-        tid := program.literal_targets.get_default(node_idx, tid_int)
+        tid := program.literal_targets.get_default(node_idx, TID_INT)
         check_int_literal_range(node_idx, node.value, tid)
         return tid
     if node.kind == "float_lit":
         check_float_literal_range(node_idx, node.value)
-        return tid_float
+        return TID_FLOAT
     if node.kind == "string_lit":
-        return tid_string
+        return TID_STRING
     if node.kind == "bool_lit":
-        return tid_bool
+        return TID_BOOL
     if node.kind == "none_lit":
         return TID_NONE
     if node.kind == "ident":
@@ -3162,7 +3153,7 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
                 if is_error_type(expr_tid) == false:
                     if not check_has_text(expr_tid):
                         report_error("E219", "string interpolation requires a stringifiable value, got " + type_text(expr_tid))
-        return tid_string
+        return TID_STRING
     if node.kind == "if_expr":
         return check_if_expression(node_idx, node, scope_id)
     if node.kind == "if_let_expr":
@@ -3481,8 +3472,6 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     if node.children.len() < 2:
         return TID_ERR
     op := node.value
-    tid_bool := lookup_type_id("Bool")
-    tid_string := lookup_type_id("String")
     # pipe operator: special handling
     if op == "pipe":
         return check_pipe_expression(node, scope_id)
@@ -3516,13 +3505,13 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
         left_is_none := left_node.kind == "none_lit" or is_none_type(left)
         right_is_none := right_node.kind == "none_lit" or is_none_type(right)
         if left_is_none and right_is_none:
-            return tid_bool
+            return TID_BOOL
         if left_is_none:
             if get_type_info(right).kind == "optional":
-                return tid_bool
+                return TID_BOOL
         if right_is_none:
             if get_type_info(left).kind == "optional":
-                return tid_bool
+                return TID_BOOL
 
     if is_error_type(left):
         return TID_ERR
@@ -3531,9 +3520,9 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
 
     # string concatenation
     if op == "add":
-        if left == tid_string:
-            if right == tid_string:
-                return tid_string
+        if left == TID_STRING:
+            if right == TID_STRING:
+                return TID_STRING
             report_error_with_fix("E217", "operator + joins a String with another String, got " + type_text(right), "put the value in the text, as in \"{{value}}\"")
             return TID_ERR
 
@@ -3592,68 +3581,68 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
         if not types_compare(left, right):
             report_error("E217", "operator == type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
     if op == "neq":
         if not types_compare(left, right):
             report_error("E217", "operator != type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
 
     # ordering: lt, gt, lte, gte
     if op == "lt":
         if is_numeric_type(left) == false:
-            if left != tid_string:
+            if left != TID_STRING:
                 report_error("E217", "operator < requires numeric or string type, got " + type_text(left))
                 return TID_ERR
         if left != right:
             report_error("E217", "operator < type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
     if op == "gt":
         if is_numeric_type(left) == false:
-            if left != tid_string:
+            if left != TID_STRING:
                 report_error("E217", "operator > requires numeric or string type, got " + type_text(left))
                 return TID_ERR
         if left != right:
             report_error("E217", "operator > type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
     if op == "lte":
         if is_numeric_type(left) == false:
-            if left != tid_string:
+            if left != TID_STRING:
                 report_error("E217", "operator <= requires numeric or string type, got " + type_text(left))
                 return TID_ERR
         if left != right:
             report_error("E217", "operator <= type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
     if op == "gte":
         if is_numeric_type(left) == false:
-            if left != tid_string:
+            if left != TID_STRING:
                 report_error("E217", "operator >= requires numeric or string type, got " + type_text(left))
                 return TID_ERR
         if left != right:
             report_error("E217", "operator >= type mismatch: " + type_text(left) + " vs " + type_text(right))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
 
     # logical: and, or
     if op == "and":
-        if left != tid_bool:
+        if left != TID_BOOL:
             report_error("E217", "operator 'and' requires Bool, got " + type_text(left))
             return TID_ERR
-        if right != tid_bool:
+        if right != TID_BOOL:
             report_error("E217", "operator 'and' requires Bool, got " + type_text(right))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
     if op == "or":
-        if left != tid_bool:
+        if left != TID_BOOL:
             report_error("E217", "operator 'or' requires Bool, got " + type_text(left))
             return TID_ERR
-        if right != tid_bool:
+        if right != TID_BOOL:
             report_error("E217", "operator 'or' requires Bool, got " + type_text(right))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
 
     return TID_ERR
 
@@ -3750,7 +3739,6 @@ fn check_format_spec_numbers(spec_idx: Int, spec: String):
 # ---------------------------------------------------------------
 
 fn check_unary_expression(node: Node, scope_id: Int) -> Int:
-    tid_bool := lookup_type_id("Bool")
     if node.children.len() < 1:
         return TID_ERR
     # a negated literal is checked whole, so `-9223372036854775808`, the
@@ -3771,10 +3759,10 @@ fn check_unary_expression(node: Node, scope_id: Int) -> Int:
             return TID_ERR
         return operand
     if op == "not":
-        if operand != tid_bool:
+        if operand != TID_BOOL:
             report_error("E217", "unary 'not' requires Bool, got " + type_text(operand))
             return TID_ERR
-        return tid_bool
+        return TID_BOOL
     return TID_ERR
 
 # ---------------------------------------------------------------
@@ -3823,7 +3811,7 @@ fn undecodable(tid: Int, in_json: Bool, path: String, holders: List[Int], visite
         "primitive" if ["String", "Int", "Bool"].contains(info.name) or in_json and info.name == "Float" => return ""
         "optional" if get_type_info(info.inner).kind != "optional" => return undecodable(info.inner, in_json, path, [], visited)
         "list" if in_json and get_type_info(info.inner).kind != "optional" => return undecodable(info.inner, in_json, path, [], visited)
-        "map" if in_json and info.key_type == lookup_type_id("String") and get_type_info(info.value_type).kind != "optional" => return undecodable(info.value_type, in_json, path, [], visited)
+        "map" if in_json and info.key_type == TID_STRING and get_type_info(info.value_type).kind != "optional" => return undecodable(info.value_type, in_json, path, [], visited)
         "struct" if not has_no_known_fields(tid) =>
             if holders.contains(tid):
                 return "'{path}' is in another {type_text(tid)}, and so on without an end"
@@ -4785,7 +4773,7 @@ fn check_list_filter_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
     if types_structurally_equal(fn_info.param_types[0], list_info.inner) == false:
         report_error("E219", "filter callback parameter mismatch: expected " + type_text(list_info.inner) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
-    if fn_info.return_type != lookup_type_id("Bool"):
+    if fn_info.return_type != TID_BOOL:
         if is_integer_type(fn_info.return_type) == false:
             report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + type_text(fn_info.return_type))
             return TID_ERR
@@ -4897,7 +4885,7 @@ fn check_list_filter_method(info: TypeInfo, args: List[Int], scope_id: Int) -> I
     if types_structurally_equal(fn_info.param_types[0], info.inner) == false:
         report_error("E219", "filter callback parameter mismatch: expected " + type_text(info.inner) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
-    if fn_info.return_type != lookup_type_id("Bool"):
+    if fn_info.return_type != TID_BOOL:
         if is_integer_type(fn_info.return_type) == false:
             report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + type_text(fn_info.return_type))
             return TID_ERR
@@ -5806,24 +5794,18 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             report_error("E221", method_name + " expects 0 type arguments, got " + written_type_args.len().to_string())
             return TID_ERR
 
-    tid_string := lookup_type_id("String")
-    tid_bytes := lookup_type_id("Bytes")
-    tid_int := lookup_type_id("Int")
-    tid_float := lookup_type_id("Float")
-    tid_bool := lookup_type_id("Bool")
-
     if not c_impl_adds_method(dispatch_type, method_name):
         # string methods
-        if dispatch_type == tid_string:
+        if dispatch_type == TID_STRING:
             return check_string_method_call(method_name, arg_indices, scope_id)
-        if dispatch_type == tid_bytes:
+        if dispatch_type == TID_BYTES:
             return check_bytes_method_call(method_name, arg_indices, scope_id)
         # primitive methods
         if is_integer_type(dispatch_type):
             return check_int_method_call(method_name, dispatch_type, arg_indices, scope_id)
-        if dispatch_type == tid_float:
+        if dispatch_type == TID_FLOAT:
             return check_float_method_call(method_name, arg_indices, scope_id)
-        if dispatch_type == tid_bool:
+        if dispatch_type == TID_BOOL:
             return check_bool_method_call(method_name, arg_indices, scope_id)
 
     # collection methods. each table answers -1 for "not my method";
@@ -6043,79 +6025,76 @@ fn method_table_answered(result: Int) -> Bool:
     return result >= 0 and is_error_type(result) == false
 
 fn check_string_method_call(method: String, args: List[Int], scope_id: Int) -> Int:
-    tid_int := lookup_type_id("Int")
-    tid_string := lookup_type_id("String")
-    tid_bool := lookup_type_id("Bool")
     if method == "len":
         expect_no_arguments(method, args)
-        return tid_int
+        return TID_INT
     # a string's to_string is itself. the method exists so a generic body
     # can spell `v.to_string()` for a `T` that is a string as well as a
     # number; a body checked at String used to be refused here while the
     # same body ran fine, since the emitter lowers it to the value itself.
     if method == "to_string":
         expect_no_arguments(method, args)
-        return tid_string
+        return TID_STRING
     if method == "trim":
         expect_no_arguments(method, args)
-        return tid_string
+        return TID_STRING
     if method == "to_upper":
         expect_no_arguments(method, args)
-        return tid_string
+        return TID_STRING
     if method == "to_lower":
         expect_no_arguments(method, args)
-        return tid_string
+        return TID_STRING
     if method == "is_empty":
         expect_no_arguments(method, args)
-        return tid_bool
+        return TID_BOOL
     if method == "contains":
         expect_one_string_argument(method, args, scope_id)
-        return tid_bool
+        return TID_BOOL
     if method == "starts_with":
         expect_one_string_argument(method, args, scope_id)
-        return tid_bool
+        return TID_BOOL
     if method == "ends_with":
         expect_one_string_argument(method, args, scope_id)
-        return tid_bool
+        return TID_BOOL
     if method == "index_of":
         expect_one_string_argument(method, args, scope_id)
-        return tid_int
+        return TID_INT
     if method == "last_index_of":
         expect_one_string_argument(method, args, scope_id)
-        return tid_int
+        return TID_INT
     if method == "index_of_any":
         expect_one_string_argument(method, args, scope_id)
-        return tid_int
+        return TID_INT
     if method == "split" or method == "split_exact":
         expect_one_string_argument(method, args, scope_id)
-        return intern_list_type(tid_string)
+        return intern_list_type(TID_STRING)
     if method == "substring":
         expect_two_int_arguments(method, args, scope_id)
-        return tid_string
+        return TID_STRING
     if method == "replace":
         expect_two_string_arguments(method, args, scope_id)
-        return tid_string
+        return TID_STRING
     if method == "repeat":
-        expect_one_typed_argument(method, args, tid_int, scope_id)
-        return tid_string
+        expect_one_typed_argument(method, args, TID_INT, scope_id)
+        return TID_STRING
     if method == "pad_left":
         expect_int_string_arguments(method, args, scope_id)
-        return tid_string
+        return TID_STRING
     if method == "pad_right":
         expect_int_string_arguments(method, args, scope_id)
-        return tid_string
+        return TID_STRING
     if method == "chars":
         expect_no_arguments(method, args)
-        return intern_list_type(tid_string)
+        return intern_list_type(TID_STRING)
     if method == "get":
-        expect_one_typed_argument(method, args, tid_int, scope_id)
-        return add_type_info(ti_optional(tid_string))
+        expect_one_typed_argument(method, args, TID_INT, scope_id)
+        return add_type_info(ti_optional(TID_STRING))
     if method == "strip_prefix" or method == "strip_suffix":
         expect_one_string_argument(method, args, scope_id)
-        return add_type_info(ti_optional(tid_string))
+        return add_type_info(ti_optional(TID_STRING))
     if method == "split_once":
         expect_one_string_argument(method, args, scope_id)
-        return add_type_info(ti_optional(add_type_info(ti_tuple([tid_string, tid_string]))))
+        return add_type_info(ti_optional(add_type_info(ti_tuple([TID_STRING, TID_STRING]))))
     report_error("E209", "String has no method '" + method + "'")
     return TID_ERR
 
@@ -6124,36 +6103,31 @@ fn check_string_method_call(method: String, args: List[Int], scope_id: Int) -> I
 # ---------------------------------------------------------------
 
 fn check_bytes_method_call(method: String, args: List[Int], scope_id: Int) -> Int:
-    tid_int := lookup_type_id("Int")
-    tid_string := lookup_type_id("String")
-    tid_bytes := lookup_type_id("Bytes")
-    tid_bool := lookup_type_id("Bool")
     if method == "len":
         expect_no_arguments(method, args)
-        return tid_int
+        return TID_INT
     if method == "is_empty":
         expect_no_arguments(method, args)
-        return tid_bool
+        return TID_BOOL
     if method == "slice":
         expect_two_int_arguments(method, args, scope_id)
-        return tid_bytes
+        return TID_BYTES
     if method == "concat":
-        expect_one_typed_argument(method, args, tid_bytes, scope_id)
-        return tid_bytes
+        expect_one_typed_argument(method, args, TID_BYTES, scope_id)
+        return TID_BYTES
     if method == "to_string_utf8":
         expect_no_arguments(method, args)
-        return add_type_info(ti_result(tid_string, TID_STRING))
+        return add_type_info(ti_result(TID_STRING, TID_STRING))
     report_error("E209", "Bytes has no method '" + method + "'")
     return TID_ERR
 
 fn check_result_method_call(method: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
-    tid_string := lookup_type_id("String")
     if method == "to_string":
         expect_no_arguments(method, args)
         if not check_has_text(info.inner) or not check_has_text(info.value_type):
             report_error("E219", "result.to_string requires stringifiable ok and err values")
             return TID_ERR
-        return tid_string
+        return TID_STRING
     if method == "unwrap_or":
         if args.len() != 1:
             report_error("E207", "unwrap_or expects 1 argument, got " + args.len().to_string())
@@ -6200,17 +6174,15 @@ pub fn wrapping_conversion_target(method: String) -> String:
     return ""
 
 fn check_int_method_call(method: String, recv_tid: Int, args: List[Int], scope_id: Int) -> Int:
-    tid_string := lookup_type_id("String")
-    tid_float := lookup_type_id("Float")
     if method == "to_string":
         expect_no_arguments(method, args)
-        return tid_string
+        return TID_STRING
     if method == "to_float":
         expect_no_arguments(method, args)
-        return tid_float
+        return TID_FLOAT
     if method == "to_int" or method == "trailing_zeros" or method == "leading_zeros":
         expect_no_arguments(method, args)
-        return lookup_type_id("Int")
+        return TID_INT
     # `+`, `-` and `*` stop the program when the result does not fit. these
     # wrap it into the type's range instead, for hashing and the other places
     # where wrapping is the arithmetic intended.
@@ -6281,22 +6253,19 @@ fn check_memory_access(node: Node, method: String, written_types: List[Int], arg
     return if values == 1: TID_VOID else: tid
 
 fn check_float_method_call(method: String, args: List[Int], scope_id: Int) -> Int:
-    tid_string := lookup_type_id("String")
-    tid_int := lookup_type_id("Int")
     if method == "to_string":
         expect_no_arguments(method, args)
-        return tid_string
+        return TID_STRING
     if method == "to_int":
         expect_no_arguments(method, args)
-        return tid_int
+        return TID_INT
     report_error("E209", "Float has no method '" + method + "'")
     return TID_ERR
 
 fn check_bool_method_call(method: String, args: List[Int], scope_id: Int) -> Int:
-    tid_string := lookup_type_id("String")
     if method == "to_string":
         expect_no_arguments(method, args)
-        return tid_string
+        return TID_STRING
     report_error("E209", "Bool has no method '" + method + "'")
     return TID_ERR
 
@@ -6306,49 +6275,44 @@ fn check_bool_method_call(method: String, args: List[Int], scope_id: Int) -> Int
 
 fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
     elem := info.inner
-    tid_int := lookup_type_id("Int")
-    tid_float := lookup_type_id("Float")
-    tid_string := lookup_type_id("String")
-    tid_bool := lookup_type_id("Bool")
-    tid_void := lookup_type_id("Void")
     if method == "push":
         expect_one_typed_argument(method, args, elem, scope_id)
-        return tid_void
+        return TID_VOID
     if method == "len":
         expect_no_arguments(method, args)
-        return tid_int
+        return TID_INT
     if method == "is_empty":
         expect_no_arguments(method, args)
-        return tid_bool
+        return TID_BOOL
     if method == "clear":
         expect_no_arguments(method, args)
-        return tid_void
+        return TID_VOID
     if method == "reverse":
         expect_no_arguments(method, args)
-        return tid_void
+        return TID_VOID
     if method == "remove":
-        expect_one_typed_argument(method, args, tid_int, scope_id)
-        return tid_void
+        expect_one_typed_argument(method, args, TID_INT, scope_id)
+        return TID_VOID
     if method == "insert":
         if args.len() != 2:
             report_error("E207", "insert expects 2 arguments (index, value), got " + args.len().to_string())
-            return tid_void
-        check_argument_type(args[0], tid_int, scope_id)
+            return TID_VOID
+        check_argument_type(args[0], TID_INT, scope_id)
         check_argument_type(args[1], elem, scope_id)
-        return tid_void
+        return TID_VOID
     if method == "contains":
         expect_one_typed_argument(method, args, elem, scope_id)
-        return tid_bool
+        return TID_BOOL
     if method == "join":
-        expect_one_typed_argument(method, args, tid_string, scope_id)
+        expect_one_typed_argument(method, args, TID_STRING, scope_id)
         # join formats elements into a string; only String and Int elements are
         # supported. other element types would otherwise crash at runtime.
-        if elem != tid_string and is_integer_type(elem) == false:
+        if elem != TID_STRING and is_integer_type(elem) == false:
             report_error("E219", "join requires a list of String or Int elements, got List[" + type_text(elem) + "]; map elements to String first")
-        return tid_string
+        return TID_STRING
     if method == "index_of":
         expect_one_typed_argument(method, args, elem, scope_id)
-        return add_type_info(ti_optional(tid_int))
+        return add_type_info(ti_optional(TID_INT))
     if method == "slice":
         expect_two_int_arguments(method, args, scope_id)
         return intern_list_type(elem)
@@ -6356,7 +6320,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
         expect_no_arguments(method, args)
         # the runtime compares raw values, so any other element would be put in
         # the order of its address in memory.
-        if not is_error_type(elem) and elem != tid_string and elem != tid_bool and elem != tid_float and not is_integer_type(elem):
+        if not is_error_type(elem) and elem != TID_STRING and elem != TID_BOOL and elem != TID_FLOAT and not is_integer_type(elem):
             report_error("E219", "sort requires a list of String, number or Bool elements, got List[" + type_text(elem) + "]; use sorted_by from std.collections and say how to compare two of them")
         return intern_list_type(elem)
     if method == "map":
@@ -6366,7 +6330,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
     if method == "reduce":
         return check_list_reduce_method(info, args, scope_id)
     if method == "get":
-        expect_one_typed_argument(method, args, tid_int, scope_id)
+        expect_one_typed_argument(method, args, TID_INT, scope_id)
         return add_type_info(ti_optional(elem))
     if method == "first":
         expect_no_arguments(method, args)
@@ -6379,7 +6343,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
         return add_type_info(ti_optional(elem))
     if method == "extend":
         expect_one_typed_argument(method, args, intern_list_type(elem), scope_id)
-        return tid_void
+        return TID_VOID
     if method == "copy":
         expect_no_arguments(method, args)
         return intern_list_type(elem)
@@ -6393,28 +6357,25 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
 fn check_map_method_call(method: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
     key_t := info.key_type
     val_t := info.value_type
-    tid_void := lookup_type_id("Void")
-    tid_int := lookup_type_id("Int")
-    tid_bool := lookup_type_id("Bool")
     if method == "insert":
         if args.len() != 2:
             report_error("E207", "insert expects 2 arguments, got " + args.len().to_string())
-            return tid_void
+            return TID_VOID
         check_argument_type(args[0], key_t, scope_id)
         check_argument_type(args[1], val_t, scope_id)
-        return tid_void
+        return TID_VOID
     if method == "len":
         expect_no_arguments(method, args)
-        return tid_int
+        return TID_INT
     if method == "is_empty":
         expect_no_arguments(method, args)
-        return tid_bool
+        return TID_BOOL
     if method == "clear":
         expect_no_arguments(method, args)
-        return tid_void
+        return TID_VOID
     if method == "contains_key":
         expect_one_typed_argument(method, args, key_t, scope_id)
-        return tid_bool
+        return TID_BOOL
     if method == "get":
         expect_one_typed_argument(method, args, key_t, scope_id)
         return add_type_info(ti_optional(val_t))
@@ -6427,7 +6388,7 @@ fn check_map_method_call(method: String, info: TypeInfo, args: List[Int], scope_
         return val_t
     if method == "remove":
         expect_one_typed_argument(method, args, key_t, scope_id)
-        return tid_void
+        return TID_VOID
     if method == "take":
         # remove and return the value with its count transferred: the
         # reclaim-safe way to drop a registry entry
@@ -6493,51 +6454,47 @@ fn check_set_method_call(method: String, info: TypeInfo, args: List[Int], scope_
 # ---------------------------------------------------------------
 
 fn check_sync_primitive_method_call(type_name: String, method: String, args: List[Int], scope_id: Int) -> Int:
-    tid_void := lookup_type_id("Void")
-    tid_int := lookup_type_id("Int")
-    tid_err := lookup_type_id("<error>")
     if type_name == "Mutex":
         if method == "lock":
             expect_no_arguments("Mutex.lock", args)
-            return tid_void
+            return TID_VOID
         if method == "unlock":
             expect_no_arguments("Mutex.unlock", args)
-            return tid_void
+            return TID_VOID
     if type_name == "WaitGroup":
         if method == "add":
-            expect_one_typed_argument("WaitGroup.add", args, tid_int, scope_id)
-            return tid_void
+            expect_one_typed_argument("WaitGroup.add", args, TID_INT, scope_id)
+            return TID_VOID
         if method == "done":
             expect_no_arguments("WaitGroup.done", args)
-            return tid_void
+            return TID_VOID
         if method == "wait":
             expect_no_arguments("WaitGroup.wait", args)
-            return tid_void
+            return TID_VOID
     if type_name == "Semaphore":
         if method == "acquire":
             expect_no_arguments("Semaphore.acquire", args)
-            return tid_void
+            return TID_VOID
         if method == "release":
             expect_no_arguments("Semaphore.release", args)
-            return tid_void
+            return TID_VOID
     if type_name == "AtomicInt":
-        tid_bool := lookup_type_id("Bool")
         if method == "load":
             expect_no_arguments("AtomicInt.load", args)
-            return tid_int
+            return TID_INT
         if method == "store":
-            expect_one_typed_argument("AtomicInt.store", args, tid_int, scope_id)
-            return tid_void
+            expect_one_typed_argument("AtomicInt.store", args, TID_INT, scope_id)
+            return TID_VOID
         if method == "compare_set":
-            expect_two_typed_arguments("AtomicInt.compare_set", args, tid_int, tid_int, scope_id)
-            return tid_bool
+            expect_two_typed_arguments("AtomicInt.compare_set", args, TID_INT, TID_INT, scope_id)
+            return TID_BOOL
         if method == "fetch_add":
-            expect_one_typed_argument("AtomicInt.fetch_add", args, tid_int, scope_id)
-            return tid_int
+            expect_one_typed_argument("AtomicInt.fetch_add", args, TID_INT, scope_id)
+            return TID_INT
         if method == "fetch_sub":
-            expect_one_typed_argument("AtomicInt.fetch_sub", args, tid_int, scope_id)
-            return tid_int
-    return tid_err
+            expect_one_typed_argument("AtomicInt.fetch_sub", args, TID_INT, scope_id)
+            return TID_INT
+    return TID_ERR
 
 # a sent value reaches the receiving task, so it is held to the same rule as
 # a spawn's argument (E248)
@@ -6551,16 +6508,13 @@ fn check_sent_value(args: List[Int], scope_id: Int):
     report_shared_handoff(expr_idx, "a channel send cannot hand over", scope_id)
 
 fn check_channel_method_call(method: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
-    tid_int := lookup_type_id("Int")
-    tid_bool := lookup_type_id("Bool")
-    tid_err := lookup_type_id("<error>")
     inner := info.inner
     # a send is a store into the channel's element type, so a plain value
     # widens into an optional payload there the same way a list push does.
     if method == "send":
         expect_one_typed_argument("Channel.send", args, inner, scope_id)
         check_sent_value(args, scope_id)
-        return tid_bool
+        return TID_BOOL
     if method == "recv":
         # recv() returns T? (optional of inner type)
         expect_no_arguments("Channel.recv", args)
@@ -6568,71 +6522,63 @@ fn check_channel_method_call(method: String, info: TypeInfo, args: List[Int], sc
     if method == "try_send":
         expect_one_typed_argument("Channel.try_send", args, inner, scope_id)
         check_sent_value(args, scope_id)
-        return tid_bool
+        return TID_BOOL
     if method == "try_recv":
         expect_no_arguments("Channel.try_recv", args)
         return add_type_info(ti_optional(inner))
     if method == "close":
         expect_no_arguments("Channel.close", args)
-        return tid_bool
+        return TID_BOOL
     if method == "is_closed":
         expect_no_arguments("Channel.is_closed", args)
-        return tid_bool
+        return TID_BOOL
     if method == "len":
         expect_no_arguments("Channel.len", args)
-        return tid_int
+        return TID_INT
     if method == "cap":
         expect_no_arguments("Channel.cap", args)
-        return tid_int
-    return tid_err
+        return TID_INT
+    return TID_ERR
 
 fn check_task_method_call(method: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
-    tid_bool := lookup_type_id("Bool")
-    tid_void := lookup_type_id("Void")
-    tid_err := lookup_type_id("<error>")
     if method == "is_done":
         expect_no_arguments("Task.is_done", args)
-        return tid_bool
+        return TID_BOOL
     if method == "detach":
         expect_no_arguments("Task.detach", args)
-        return tid_void
-    return tid_err
+        return TID_VOID
+    return TID_ERR
 
 fn expect_no_arguments(method: String, args: List[Int]):
     if args.len() != 0:
         report_error("E207", method + " takes no arguments, got " + args.len().to_string())
 
 fn expect_one_string_argument(method: String, args: List[Int], scope_id: Int):
-    tid_string := lookup_type_id("String")
     if args.len() != 1:
         report_error("E207", method + " expects 1 argument, got " + args.len().to_string())
         return
-    check_argument_type(args[0], tid_string, scope_id)
+    check_argument_type(args[0], TID_STRING, scope_id)
 
 fn expect_two_string_arguments(method: String, args: List[Int], scope_id: Int):
-    tid_string := lookup_type_id("String")
     if args.len() != 2:
         report_error("E207", method + " expects 2 arguments, got " + args.len().to_string())
         return
-    check_argument_type(args[0], tid_string, scope_id)
-    check_argument_type(args[1], tid_string, scope_id)
+    check_argument_type(args[0], TID_STRING, scope_id)
+    check_argument_type(args[1], TID_STRING, scope_id)
 
 fn expect_two_int_arguments(method: String, args: List[Int], scope_id: Int):
-    tid_int := lookup_type_id("Int")
     if args.len() != 2:
         report_error("E207", method + " expects 2 arguments, got " + args.len().to_string())
         return
-    check_argument_type(args[0], tid_int, scope_id)
-    check_argument_type(args[1], tid_int, scope_id)
+    check_argument_type(args[0], TID_INT, scope_id)
+    check_argument_type(args[1], TID_INT, scope_id)
 
 fn expect_int_string_arguments(method: String, args: List[Int], scope_id: Int):
-    tid_int := lookup_type_id("Int")
-    tid_string := lookup_type_id("String")
     if args.len() != 2:
         report_error("E207", method + " expects 2 arguments, got " + args.len().to_string())
         return
-    check_argument_type(args[0], tid_int, scope_id)
-    check_argument_type(args[1], tid_string, scope_id)
+    check_argument_type(args[0], TID_INT, scope_id)
+    check_argument_type(args[1], TID_STRING, scope_id)
 
 fn expect_one_typed_argument(method: String, args: List[Int], expected: Int, scope_id: Int):
     if args.len() != 1:
@@ -6782,9 +6728,8 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             return TID_ERR
         return obj_info.elements[idx]
     if obj_info.kind == "result":
-        tid_bool := lookup_type_id("Bool")
         if field_name == "is_ok" or field_name == "is_err":
-            return tid_bool
+            return TID_BOOL
         if field_name == "ok":
             return obj_info.inner
         if field_name == "err":
@@ -6848,9 +6793,6 @@ fn indexes_a_generic_method(node: Node, scope_id: Int) -> Bool:
     return true
 
 fn check_index_expression(node: Node, scope_id: Int) -> Int:
-    tid_string := lookup_type_id("String")
-    tid_bytes := lookup_type_id("Bytes")
-    tid_int := lookup_type_id("Int")
     if node.children.len() < 2:
         return TID_ERR
     # `x.describe[Int]` with no call after it is an index into `x.describe`,
@@ -6879,16 +6821,16 @@ fn check_index_expression(node: Node, scope_id: Int) -> Int:
         report_error_with_fix("E217", "cannot index result type " + type_text(obj_type) + " directly", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
     # string indexing
-    if obj_type == tid_string:
+    if obj_type == TID_STRING:
         if is_integer_type(idx_type) == false:
             report_error("E217", "string index must be integer, got " + type_text(idx_type))
             return TID_ERR
-        return tid_string
-    if obj_type == tid_bytes:
+        return TID_STRING
+    if obj_type == TID_BYTES:
         if is_integer_type(idx_type) == false:
             report_error("E217", "bytes index must be integer, got " + type_text(idx_type))
             return TID_ERR
-        return tid_int
+        return TID_INT
     if obj_info.kind == "list":
         if is_integer_type(idx_type) == false:
             report_error("E217", "list index must be integer, got " + type_text(idx_type))
@@ -8376,9 +8318,8 @@ fn read_as_list(idx: Int, parent_idx: Int, tid: Int, scope_id: Int) -> Int:
     return c_check_expr(wrap_child(parent_idx, idx, "method_call", "to_list"), scope_id)
 
 fn check_list_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
-    tid_err := lookup_type_id("<error>")
     # check all elements
-    mut elem_type := tid_err
+    mut elem_type := TID_ERR
     mut saw_none := false
     mut types: List[Int] := []
     mut others: List[Int] := []
@@ -8396,7 +8337,7 @@ fn check_list_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
             others.push(i)
     if not others.is_empty():
         # each element can go into the list that is wanted on its own, as it would with `push`
-        wanted := wrapped_type(program.literal_targets.get_default(node_idx, tid_err))
+        wanted := wrapped_type(program.literal_targets.get_default(node_idx, TID_ERR))
         info := get_type_info(wanted)
         if info.kind == "list" and first_refused(node.children, types, info.inner, Takes.ForOptional, scope_id) < 0:
             return wanted
@@ -8413,15 +8354,14 @@ fn check_list_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
         note_wrapped_values(node.children, types, with_none)
         return intern_list_type(with_none)
     if is_error_type(elem_type):
-        return tid_err
+        return TID_ERR
     for child in node.children:
         settle_empty_value(child, elem_type, scope_id)
     return intern_list_type(elem_type)
 
 fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
-    tid_err := lookup_type_id("<error>")
-    mut key_type := tid_err
-    mut val_type := tid_err
+    mut key_type := TID_ERR
+    mut val_type := TID_ERR
     mut saw_none_value := false
     mut values: List[Int] := []
     mut value_types: List[Int] := []
@@ -8439,7 +8379,7 @@ fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
                     # optional is not a key.
                     report_error_at(entry.children[0], "E223", "map key cannot be none")
                 elif reject_unhashable_component(entry.children[0], kt, "a map key type"):
-                    return tid_err
+                    return TID_ERR
                 elif is_error_type(key_type):
                     key_type = kt
                 elif is_error_type(kt) == false:
@@ -8455,14 +8395,14 @@ fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
                     others.push(entry.children[1])
     if not others.is_empty():
         # each value can go into the map that is wanted on its own, as in a list
-        wanted := wrapped_type(program.literal_targets.get_default(node_idx, tid_err))
+        wanted := wrapped_type(program.literal_targets.get_default(node_idx, TID_ERR))
         info := get_type_info(wanted)
         if info.kind == "map" and is_same_type(key_type, info.key_type) and first_refused(values, value_types, info.value_type, Takes.ForOptional, scope_id) < 0:
             return wanted
         for value_idx in others:
             report_error_at(value_idx, "E223", "map values must be the same type")
     if is_error_type(key_type):
-        return tid_err
+        return TID_ERR
     for value_idx in values:
         settle_known_parts(value_idx, val_type, scope_id)
     if saw_none_value:
@@ -8470,7 +8410,7 @@ fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
         note_wrapped_values(values, value_types, with_none)
         return intern_map_type(key_type, with_none)
     if is_error_type(val_type):
-        return tid_err
+        return TID_ERR
     for entry_idx in node.children:
         if node_child_count(entry_idx) >= 2:
             settle_empty_value(node_child(entry_idx, 1), val_type, scope_id)
@@ -8478,10 +8418,9 @@ fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
 
 fn check_set_expression(node: Node, scope_id: Int) -> Int:
     # sets look like {a, b, c} — distinguish from map by no entries
-    tid_err := lookup_type_id("<error>")
     if node.children.len() == 0:
-        return tid_err
-    mut elem_type := tid_err
+        return TID_ERR
+    mut elem_type := TID_ERR
     for child in node.children:
         t := c_check_expr(child, scope_id)
         if is_none_type(t):
@@ -8489,14 +8428,14 @@ fn check_set_expression(node: Node, scope_id: Int) -> Int:
             # optional is not a member.
             report_error_at(child, "E223", "set element cannot be none")
         elif reject_unhashable_component(child, t, "a set element type"):
-            return tid_err
+            return TID_ERR
         elif is_error_type(elem_type):
             elem_type = t
         elif is_error_type(t) == false:
             if t != elem_type and types_structurally_equal(t, elem_type) == false:
                 report_error_at(child, "E223", "set elements must be the same type")
     if is_error_type(elem_type):
-        return tid_err
+        return TID_ERR
     return intern_set_type(elem_type)
 
 # a bare `none` element carries TID_NONE, which the structural comparison

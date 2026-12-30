@@ -454,7 +454,7 @@ test "only a function that leaves headers alone is marked":
         ("replaces", "load 1 a; load 2 b; call 3 pith_list_set_value_owned_strict void 3 1 2 2; ret 1; ", ""),
         ("drops_struct", "load 1 a; call 2 pith_struct_release void 1 1; ret 1; ", ""),
         ("runs_pointer", "load 1 a; calli 2 1 int 0; ret 2; ", ""),
-        ("runs_parameter", "load 1 b; call 2 a int 1 1; ret 2; ", "")
+        ("runs_parameter", "load 1 b; load 2 a; callc 3 2 int 1 1; ret 3; ", "")
     ]
     mut ir := ""
     mut calls := ""
@@ -505,6 +505,10 @@ test "what the backend does not know is an error":
     assert(is_refused(ir.replace("load 3 n", "load 3 nowhere")))
     assert(is_refused(ir.replace("lt 4 2 3", "compare 4 2 3")))
     assert(is_refused(ir.replace("lt 4 2 3", "strref 9 nowhere; lt 4 2 3")))
+    # a call never means a variable, a global or a struct
+    call := ir.replace("lt 4 2 3", "call 9 nowhere int 0; lt 4 2 3")
+    for refused in [call, call.replace("load 3 n", "store nowhere 2; load 3 n"), "global nowhere 0; " + call, "struct nowhere x; " + call]:
+        assert(is_refused(refused))
     # so is a plain call to a function that returns a pair
     pair := "func pair 0 result_reg; iconst 1 5; ret 1; endfunc; "
     assert(is_refused(ir.replace("lt 4 2 3", "call 9 pair int 0; lt 4 2 3") + pair))
@@ -564,6 +568,12 @@ test "every call says which line it is on":
     assert(place_of(text, f, "@pith.list_len")!.1.starts_with("line: 4,"))
     assert(place_of(text, f, "sadd.with.overflow")!.1.starts_with("line: 5,"))
     assert(place_of(text, f, "asm sideeffect")!.1.starts_with("line: 5,"))
+
+test "a call names a function, whatever else has its name":
+    g := "global g 0; struct g x; struct max x; func g 1 int; param x word; loc 4; add 2 0 0; ret 2; endfunc; "
+    for own in ["store g 1; store max 1; ", ""]:
+        f := lowered(g + program("load 1 n; {own}call 2 g int 1 1; call 3 max int 2 1 2; store t 3; "))!
+        assert(f.contains("@\"p.g\"(") and f.contains("@llvm.smax.i64("))
 
 test "a call that became its runtime call keeps both lines":
     item := "func item 2 int; param xs word; param i word; loc 4; load 1 xs; load 2 i; "

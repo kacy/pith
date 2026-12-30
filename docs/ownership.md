@@ -89,6 +89,8 @@ Two things wait a little longer:
   until the function returns.
 - A name made while a `locked` block holds its mutex keeps its value until the
   function returns, after the unlock. Its `drop` may need the same lock.
+  A `drop` that uses what the lock guards would run too late, so the compiler
+  refuses it (E276).
 
 ## Break a loop with `weak`
 

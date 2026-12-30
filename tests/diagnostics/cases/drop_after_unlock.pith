@@ -1,0 +1,119 @@
+# a name made inside a `locked` block keeps its value until the function returns, after the unlock.
+# so the `drop` of that value can't use what the lock guards.
+struct Batch:
+    pub rows: List[String]
+    pub mut log: List[String] = []
+
+impl Drop for Batch:
+    fn drop():
+        finish(self)
+
+struct Quiet:
+    pub rows: List[String]
+    pub mut log: List[String]
+
+impl Drop for Quiet:
+    fn drop():
+        self.log.push("done")
+        print("{self.log.len()}")
+
+struct Outer:
+    pub batch: Batch
+
+interface Sized:
+    fn size() -> Int
+
+impl Sized for Batch:
+    fn size() -> Int:
+        return self.rows.len()
+
+struct Cache:
+    guard mu:
+        items: List[String]
+        batches: Map[Int, Batch]
+
+fn finish(batch: Batch):
+    print("{batch.rows.len()} {batch.log.len()}")
+
+fn open(rows: List[String]) -> Batch:
+    return Batch(rows)
+
+fn put(batch: Batch, rows: List[String]):
+    batch.log = rows
+
+fn named(cache: Cache) -> Int:
+    locked cache.mu:
+        batch := Batch(cache.items)
+        return batch.rows.len()
+
+fn in_an_optional(cache: Cache):
+    locked cache.mu:
+        batch: Batch? := Batch(cache.items)
+        print("{batch != none}")
+
+fn in_a_list(cache: Cache):
+    locked cache.mu:
+        batches := [Batch(cache.items)]
+        print("{batches.len()}")
+
+fn in_a_struct(cache: Cache):
+    locked cache.mu:
+        outer := Outer(Batch(cache.items))
+        print("{outer.batch.rows.len()}")
+
+fn in_an_interface(cache: Cache):
+    locked cache.mu:
+        sized: Sized := Batch(cache.items)
+        print("{sized.size()}")
+
+fn by_a_helper(cache: Cache):
+    locked cache.mu:
+        opened := open(cache.items)
+        print("{opened.rows.len()}")
+
+fn set_later(cache: Cache):
+    locked cache.mu:
+        given := Batch([])
+        put(given, cache.items)
+
+# these are fine
+
+fn without_a_name(cache: Cache) -> Int:
+    locked cache.mu:
+        return Batch(cache.items).rows.len() + open(cache.items).rows.len()
+
+fn with_a_copy(cache: Cache) -> Int:
+    locked cache.mu:
+        batch := Batch(cache.items.copy())
+        return batch.rows.len()
+
+fn while_holding(cache: Cache) -> Int holding cache.mu:
+    batch := Batch(cache.items)
+    return batch.rows.len()
+
+fn unused_by_the_drop(cache: Cache) -> Int:
+    locked cache.mu:
+        quiet := Quiet(cache.items, [])
+        return quiet.rows.len()
+
+fn of_the_guard(cache: Cache) -> Int:
+    locked cache.mu:
+        batch := cache.batches.get_or_insert(1, Batch([]))
+        batch.log.push("used")
+        return batch.rows.len()
+
+fn work(cache: Cache) -> Int:
+    in_an_optional(cache)
+    in_a_list(cache)
+    in_a_struct(cache)
+    in_an_interface(cache)
+    by_a_helper(cache)
+    set_later(cache)
+    locked cache.mu:
+        print("{while_holding(cache)}")
+    return named(cache) + without_a_name(cache) + with_a_copy(cache) + unused_by_the_drop(cache) + of_the_guard(cache)
+
+fn main():
+    cache := Cache(["a"], {})
+    task := spawn work(cache)
+    print("{work(cache)} {await task}")

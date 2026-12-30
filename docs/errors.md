@@ -1447,6 +1447,38 @@ literals (`Foo{...}`), so neither can move a guarded buffer out of its lock. A
 value that never changes after it is built belongs in a `frozen` field instead
 of a guard.
 
+Each shard of a guard such as `shard[4]` is a lock of its own. `rows[0] = rows[1]` would put
+one list under two locks, so it is refused even while both shards are held. A copy is fine, and
+so is a swap through a local when the indexes are numbers.
+
+A name made inside a `locked` block keeps its value until the function returns, after the
+unlock. If a value that is made there runs a `drop`, that `drop` can't use what the lock guards:
+
+```pith no-check
+struct Batch:
+    rows: List[String]
+
+impl Drop for Batch:
+    fn drop():
+        print("{self.rows.len()} rows")
+
+fn step(cache: Cache) -> Int:
+    locked cache.mu:
+        batch := Batch(cache.items)
+        return batch.rows.len()
+```
+
+```
+error[E276]: 'batch' keeps its value until the function returns, after the lock is released, and the `drop` of that value uses the guarded field 'items'
+  10 |         batch := Batch(cache.items)
+                        ^
+  fix: make the value in a function of its own, mark this function `holding` the lock, or give the value a copy
+```
+
+A function of its own drops the value when it returns, while the caller still has the lock. A
+value without a name, as in `Batch(cache.items).rows.len()`, is dropped inside the block. A
+`drop` that uses only other fields of the value is allowed.
+
 A value stored into a guarded collection is reached under the lock from then
 on, so nothing outside the lock may still hold it. It must be fresh or a
 moved local, as for a value handed to another task (see E248): built in the

@@ -11,7 +11,7 @@ from ir import Instruction, number
 from loops import Counted, Small
 from metadata import GLOBAL_MARK
 from program import Forward, IrFunction, Program
-from runtime_info import RuntimeInfo, view_reader
+from runtime_info import Container, RuntimeInfo
 from std.bytes import ByteBuffer
 
 # the blocks that a label of the ir can have.
@@ -53,7 +53,7 @@ pub struct LoopCopy:
 
 # the address and count of the bytes or text that a value holds.
 pub struct View:
-    pub kind: Int
+    pub kind: Container
     pub value: String
 
 # what a register holds.
@@ -120,7 +120,7 @@ pub struct Lowering:
     # the lists whose headers to read ahead of the loop that starts at each line
     pub touches: Map[Int, List[String]] = {}
     # the variables with a view of their text or bytes kept next to them
-    pub views: Map[String, Int] = {}
+    pub views: Map[String, Container] = {}
     # that view, for a value loaded from such a variable
     viewed: Map[String, View] = {}
     # the first thing that went wrong
@@ -355,15 +355,15 @@ impl Lowering:
             self.keep_view(name, kind, value)
 
     # take a view of the value that a variable was just set to.
-    pub fn keep_view(name: String, kind: Int, value: String):
+    pub fn keep_view(name: String, kind: Container, value: String):
         view := self.new_view(kind, value)
         self.statement("store \{ptr, i64} {view}, ptr %\"w.{name}\", align 8")
 
-    fn new_view(kind: Int, value: String) -> String:
-        return self.instruction("call \{ptr, i64} @pith.{view_reader(kind)}(i64 {value})")
+    fn new_view(kind: Container, value: String) -> String:
+        return self.instruction("call \{ptr, i64} @pith.{kind.name()}_view(i64 {value})")
 
     # a view of a value: the one kept with the variable it came from, or a new one.
-    pub fn view(kind: Int, value: String) -> String:
+    pub fn view(kind: Container, value: String) -> String:
         if let known = self.viewed.get(value):
             if known.kind == kind:
                 return known.value

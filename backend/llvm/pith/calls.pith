@@ -10,7 +10,7 @@ from ir import Call, Instruction
 from lowering import Lowering, return_type, signed, words_text
 from metadata import ELEMENT_MARK, KEEPS_LISTS, MOSTLY
 from program import APPENDS, IrFunction
-from runtime_info import LIST, RuntimeFunction, element_kind, is_list_store, read_kind
+from runtime_info import Container, RuntimeFunction, element_kind, is_list_store, read_kind
 
 # how many fields of an object the lines from `start` on store, from the first one
 # on and with nothing between them.
@@ -172,7 +172,7 @@ impl Lowering:
         if name == "pith_list_get_value_strict" and values.len() == 2 and call.kind == "float":
             return self.as_word(self.instruction("call double @pith.list_get_strict_float({words_text(values)})"))
         if let kind = read_kind(name):
-            if kind != LIST:
+            if kind != Container.List:
                 return self.read_view(self.view(kind, values[0]), name, values)
         if let form = inline_form(name):
             return if form.count == values.len(): self.call_form(form, values) else: none
@@ -199,7 +199,7 @@ impl Lowering:
 
     # read or store an element that a batch's test covers.
     fn covered_access(elements: String, call: Call, values: List[String]) -> String:
-        if element_kind(call.callee) != LIST:
+        if element_kind(call.callee) != Container.List:
             element := self.instruction("getelementptr inbounds i8, ptr {elements}, i64 {values[1]}")
             byte := self.instruction("load i8, ptr {element}, align 1{ELEMENT_MARK}")
             return self.instruction("zext i8 {byte} to i64")

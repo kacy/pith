@@ -34,7 +34,7 @@ from checker_diagnostics import checker_add_diagnostics, checker_set_file_path, 
 from checker_methods import has_method_declaration, get_method_declaration_index, method_tid_key, method_declaration_owner
 from return_paths import missing_return_sites, statement_always_diverges
 from checker_state import DeferredCheck, Takes, program, walk
-from checker_names import bare_name_import_sources, current_module_imports_name, from_import_source_module, get_generic_declaration_index, has_generic_declaration, hides_builtin, is_program_generic, module_member_binding, own_binding_index, process_import_aliases, refuse_foreign_generic, refuse_foreign_type, refuse_private_member, refuse_private_type, refuse_type, report_not_imported
+from checker_names import bare_name_import_sources, current_module_imports_name, from_import_source_module, get_generic_declaration_index, has_generic_declaration, hides_builtin, is_program_generic, module_member_binding, own_binding_index, process_import_aliases, refuse_foreign_generic, refuse_foreign_type, refuse_private_member, refuse_private_type, refuse_repeated_names, refuse_type, report_not_imported
 from checker_types import build_instantiated_type_name, check_type_implements_interface, check_type_parameter_bounds, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_module_scope, enter_signature_scope, generic_instance_args_of, generic_instance_base_of, generic_instance_decl_of, get_type_node_name, instantiate_checked_generic_type, instantiate_generic_enum_type, instantiate_generic_struct_type, leave_signature_scope, name_without_module, refuse_interface_name, refuse_interface_value_type, reject_unhashable_component, request_instance, resolve_assoc_binding, resolve_assoc_type_of_instance, resolve_generic_type, resolve_imported_type_name, resolve_named_type, resolve_type_implementation, resolve_type_name_module_scoped, resolve_written_type, trim_type_text, type_implements_drop
 from checker_declarations import c_register_all, fn_decl_has_holding, iface_type_arg_names, iface_type_base_name, parameter_default_argument, resolve_impl_target_base, type_node_mentions
 from checker_inference import METHOD_VALUE, argument_expression_index, checked_argument_type, generic_type_name_matches_instance, has_unknown_part, infer_generic_subst_from_type_node, infer_method_type_arguments, infer_subst_from_bounds, is_integer_literal, note_array_arguments, note_integer_literal, note_literal_target, open_binding, reject_unknown_return, reject_untyped_type_argument, untyped_collection_literal, with_known_inner, with_known_parts, wrapped_type
@@ -403,7 +403,7 @@ fn check_function_with(node: Node, param_types: List[Int], return_type: Int):
         if cn.kind == "param":
             pname := binding_name(cn.value)
             if param_idx < param_types.len():
-                define_binding_at(fn_scope, pname, param_types[param_idx], cn.value.contains(" mut"), child)
+                define_binding_at(fn_scope, pname, param_types[param_idx], binding_is_mutable(cn.value), child)
             note_fn_binding_name(pname, child)
             param_idx += 1
         elif cn.kind == "returns" and node.value == "main":
@@ -1017,7 +1017,7 @@ fn check_method_body(type_name: String, type_tid: Int, node_idx: Int, node: Node
         if cn.kind == "param":
             pname := binding_name(cn.value)
             if param_idx < param_types.len():
-                define_binding_at(method_scope, pname, param_types[param_idx], cn.value.contains("mut"), child)
+                define_binding_at(method_scope, pname, param_types[param_idx], binding_is_mutable(cn.value), child)
             note_fn_binding_name(pname, child)
             param_idx += 1
         elif cn.kind == "body":
@@ -2561,7 +2561,7 @@ fn resolve_module_const_int(expr_idx: Int, root_idx: Int) -> Int:
             mut cn := get_node(child)
             if cn.kind == "pub" and cn.children.len() > 0:
                 cn = get_node(cn.children[0])
-            if cn.kind == "binding" and not cn.value.contains("mut") and binding_name(cn.value) == e.value and cn.children.len() > 0:
+            if cn.kind == "binding" and not binding_is_mutable(cn.value) and binding_name(cn.value) == e.value and cn.children.len() > 0:
                 init := get_node(cn.children[cn.children.len() - 1])
                 if init.kind == "int_lit":
                     return parse_integer_string(init.value)
@@ -2660,7 +2660,7 @@ fn inductive_all_shards_guard_key(if_node: Node, scope_id: Int) -> String:
         cn := get_node(child)
         if cn.kind == "param":
             if binding_name(cn.value) == param_name:
-                if cn.value.contains("mut"):
+                if binding_is_mutable(cn.value):
                     return ""
                 param_pos = pi
                 param_decl_idx = child
@@ -7515,6 +7515,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     mut body_idx := -1
     # -1 when the lambda declares no return type, which is the common case
     mut declared_return := -1
+    refuse_repeated_names(node, "param")
     if node.value == METHOD_VALUE:
         type_method_value(node_idx, scope_id)
     for child in node.children:
@@ -8341,7 +8342,7 @@ fn walk_specialized_body(decl_idx: Int, decl_node: Node, self_tid: Int, param_ty
         if cn.kind == "param":
             pname := binding_name(cn.value)
             if param_idx < param_types.len():
-                define_binding_at(fn_scope, pname, param_types[param_idx], cn.value.contains("mut"), child)
+                define_binding_at(fn_scope, pname, param_types[param_idx], binding_is_mutable(cn.value), child)
             note_fn_binding_name(pname, child)
             param_idx += 1
         elif cn.kind == "body":

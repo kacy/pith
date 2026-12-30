@@ -6,12 +6,13 @@
 # and reports a name that is not imported or not public.
 
 from types import lookup_type_id, TID_ERR
-from type_names import module_of_type, type_parameter_names
+from type_names import module_of_type, type_parameter_names, written_name
 from scope import binding_module_of_decl, lookup_binding_decl_node_in_module, lookup_module_member, lookup_binding_index_preferring, binding_decl_node_at, module_declared_top_level
-from ast import get_node, node_kind, node_value, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver
+from ast import Node, binding_name, get_node, node_kind, node_value, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name
 from checker_tables import record_definition, register_generic_decl_module, declaration_module
-from checker_diagnostics import report_error_at, report_error_with_fix_at, checker_note_alias_module
+from checker_guards import guard_of_value
+from checker_diagnostics import report_error_at, report_error_with_fix_at, report_error_with_fix_at_name, checker_note_alias_module
 from checker_state import program, walk
 
 # ---------------------------------------------------------------
@@ -46,6 +47,8 @@ fn note_imported_name(use_idx: Int, name: String, module_path: String):
 # Process import declarations from AST and register aliases
 pub fn process_import_aliases(root_idx: Int):
     root := get_node(root_idx)
+    # the module that each name imported by name comes from
+    mut first_sources: Map[String, String] := {}
     for child in root.children:
         node := get_node(child)
         mut kind := node.kind
@@ -88,6 +91,14 @@ pub fn process_import_aliases(root_idx: Int):
                         for listed_name, pi in from_import_names(value):
                             imported_name := listed_name
                             if imported_name.len() > 0:
+                                is_renamed := pi < import_aliases.len() and import_aliases[pi].len() > 0
+                                if not is_renamed:
+                                    # type_names.pith can have renamed a type
+                                    written := written_name(imported_name)
+                                    first_source := first_sources.get_or_insert(written, mod_path)
+                                    if first_source != mod_path:
+                                        report_error_with_fix_at(from_import_name_node(child, pi), "E203", "duplicate import of '{written}', which module '{first_source}' gives too", "give one of them another name: `{written} as other`")
+                                        continue
                                 # a phantom import (a name the source module never
                                 # declares) otherwise sails through and dies much
                                 # later as a silent unknown call in the backend.
@@ -99,7 +110,7 @@ pub fn process_import_aliases(root_idx: Int):
                                     elif not module_declares(mod_path, imported_name):
                                         report_error_with_fix_at(from_import_name_node(child, pi), "E246", "'" + imported_name + "' is not declared by module '" + mod_path + "'", "import it from the module that defines it")
                                     note_imported_name(from_import_name_node(child, pi), imported_name, mod_path)
-                                if pi < import_aliases.len() and import_aliases[pi].len() > 0:
+                                if is_renamed:
                                     # reached through a module alias, see
                                     # from_import_alias_receiver
                                     receiver := from_import_alias_receiver(import_aliases[pi])
@@ -220,7 +231,7 @@ pub fn bare_name_import_sources(name: String) -> List[String]:
     if named.len() > 0:
         return [named]
     sources := wildcard_sources(name)
-    if sources.len() > 0 and lookup_binding_decl_node_in_module(0, name, walk.current_checker_module_path) >= 0:
+    if sources.len() > 0 and program.name_visibility.contains_key(module_generic_target_name(walk.current_checker_module_path, name)):
         return []
     return sources
 
@@ -321,6 +332,8 @@ pub fn check_declared_type_names(idx: Int, outer: List[String]):
         refuse_type(idx, node.value)
     if node.kind == "body" or node.children.is_empty():
         return
+    if node.kind == "fn_decl" or node.kind == "fn_sig":
+        refuse_repeated_names(node, "param")
     if node.kind == "generic_param":
         for bound in node.children:
             refuse_unknown_interface(bound)
@@ -357,3 +370,19 @@ pub fn refuse_foreign_type(at: Int, name: String) -> Bool:
         return false
     report_not_imported(at, name)
     return true
+
+# report each part of `decl` of one kind that has the name of a part ahead of it. a `guard`
+# block in a struct declares a field too, for its lock, and it comes after the others.
+pub fn refuse_repeated_names(decl: Node, kind: String):
+    mut parts: Map[String, Int] := {}
+    for child in decl.children:
+        part := get_node(child)
+        if part.kind != kind:
+            continue
+        name := binding_name(part.value)
+        if let first = parts.get(name):
+            guarded := decl.children.filter(fn(field: Int) => guard_of_value(node_value(field)) == name)
+            fix := if guarded.is_empty(): "" else: "take out the other `{name}`: `guard {name}:` declares the lock itself"
+            report_error_with_fix_at_name(child, "E203", "duplicate definition of '{name}', which line {get_node(first).name_line} defines too", fix)
+        else:
+            parts.insert(name, child)

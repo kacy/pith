@@ -137,6 +137,22 @@ error[E203]: duplicate definition of 'size', which line 1 defines too
          ^
 ```
 
+Importing one name from two modules is the same error, and
+`from shapes import area as shape_area` gives one of them another name. When two
+modules imported with `*` declare the same name, the first one wins. A declaration in
+the module itself wins over both, and so does an import by name.
+
+Two fields of a struct can't have the same name either, nor can two variants of an
+enum or two parameters of a function. A `guard` block declares its lock as a field,
+so the struct must not declare it again:
+
+```
+error[E203]: duplicate definition of 'mu', which line 2 defines too
+  3 |     guard mu:
+              ^
+  fix: take out the other `mu`: `guard mu:` declares the lock itself
+```
+
 Inside a function, a second binding with the same name is accepted. One in a nested
 block has a slot of its own and hides the outer one until the block ends.
 

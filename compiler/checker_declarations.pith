@@ -19,7 +19,7 @@ from checker_diagnostics import report_error_at, report_error_at_name, report_er
 from checker_interfaces import register_interface_declaration_name
 from checker_methods import register_method_signature, has_method_declaration, method_tid_key, register_method_owner, clear_method_owner, note_replaced_method
 from checker_state import program, walk
-from checker_names import check_declared_type_names, get_generic_declaration_index, has_generic_declaration, register_generic_declaration
+from checker_names import check_declared_type_names, get_generic_declaration_index, has_generic_declaration, refuse_repeated_names, register_generic_declaration
 from checker_types import build_interface_type_name, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_signature_scope, get_type_node_name, leave_signature_scope, register_module_type_name, resolve_imported_type_name, resolve_type_implementation, resolve_type_name_module_scoped, settle_waiting_alias
 
 # put the functions, structs, enums, interfaces, impls and type aliases of a module into scope, so
@@ -221,6 +221,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value
     if refuse_builtin_type_name(node_idx, "a struct name"):
         return
+    refuse_repeated_names(node, "field")
     if declaration_has_generic_params(node):
         generic_params := collect_generic_parameter_names(node)
         for child in node.children:
@@ -322,6 +323,7 @@ fn register_enum_declaration(node_idx: Int, node: Node):
     name := node.value
     if refuse_builtin_type_name(node_idx, "an enum name"):
         return
+    refuse_repeated_names(node, "variant")
     if declaration_has_generic_params(node):
         register_generic_declaration(name, node_idx)
         define_binding_at(program.current_scope, name, TID_ERR, false, node_idx)

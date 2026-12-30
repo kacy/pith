@@ -1,7 +1,7 @@
 # ir_metadata_collect.pith: phase 1/2 metadata collectors
 # for imports, type aliases, structs, enums, impls, Drop, and globals.
 
-from ast import Node, get_node, node_count
+from ast import Node, from_import_name_aliases, from_import_names, get_node, node_count
 from checker_types import collect_generic_parameter_names
 from checker_names import get_generic_declaration_index, has_generic_declaration
 from checker_tables import enum_instance_base_name, enum_instance_tids, struct_instance_base_name, struct_instance_tids
@@ -521,9 +521,9 @@ fn ir_collect_import_item(node: Node, root_idx: Int):
         ir_collect_from_import_renames(ir_expand_wildcard_import(node.value, root_idx))
 
 # a from-import's value with a `*` spelled out as the names it brings in:
-# every public declaration of the module that `root_idx` does not declare
-# itself, since a module's own declaration shadows a wildcard import, as it
-# does in the checker. any other value comes back unchanged.
+# every public declaration of the module that `root_idx` neither declares nor
+# imports by name, and that no `*` ahead of it brings in. these win, as they do
+# in the checker. any other value comes back unchanged.
 fn ir_expand_wildcard_import(value: String, root_idx: Int) -> String:
     parts := value.split(" ")
     if parts.len() != 2 or parts[1] != "*":
@@ -533,16 +533,22 @@ fn ir_expand_wildcard_import(value: String, root_idx: Int) -> String:
         return value
     mut local: Map[String, Bool] := {}
     for item_idx in ir_root_items(root_idx):
-        name := ir_top_level_decl_name(get_node(item_idx))
+        item := get_node(item_idx)
+        name := ir_top_level_decl_name(item)
         if name.len() > 0:
             local.insert(name, true)
+        elif item.kind == "from_import":
+            aliases := from_import_name_aliases(item.value)
+            for imported, i in from_import_names(item.value):
+                if aliases[i] == "":
+                    local.insert(imported, true)
     mut names: List[String] := [parts[0]]
     for child in get_node(module_root).children:
         pub_node := get_node(child)
         if pub_node.kind != "pub" or pub_node.children.len() == 0:
             continue
         name := ir_top_level_decl_name(get_node(pub_node.children[0]))
-        if name.len() > 0 and not local.contains_key(name):
+        if name.len() > 0 and not local.contains_key(name) and not ir_import_renames.contains_key(name):
             names.push(name)
     return names.join(" ")
 

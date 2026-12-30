@@ -6077,23 +6077,26 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         visible := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
         is_function := visible >= 0 and get_type_info(binding_type_at(visible)).kind == "function"
         # check if it's a struct constructor, of the type that this module means by the
-        # name. a type of that name in another module, or a builtin one, is not meant when
-        # the program has a function here: `fn Mutex(x: Int, y: Int)` hides `Mutex()`.
-        mut struct_tid := resolve_type_name_module_scoped(name)
-        if struct_tid < 0 and not (is_function and (module_of_type(name) != none or binding_decl_node_at(visible) >= 0 or binding_is_local(scope_id, name))):
+        # name. a variable hides any type. a type of that name in another module, or a builtin
+        # one, is not meant when the program has a function here: `fn Mutex(x: Int, y: Int)`
+        # hides `Mutex()`.
+        is_variable := is_function and binding_is_local(scope_id, name)
+        mut struct_tid := if is_variable: -1 else: resolve_type_name_module_scoped(name)
+        if struct_tid < 0 and not is_variable and not (is_function and (module_of_type(name) != none or binding_decl_node_at(visible) >= 0)):
             struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
             if refuse_foreign_type(callee_idx, name):
                 return TID_ERR
             info := get_type_info(struct_tid)
             if info.kind == "struct":
+                is_lock := is_builtin_type_name(info.name)
+                # an interface has no fields and no constructor, so the name is a variable's
+                if info.fields.len() == 0 and arg_indices.len() > 0 and not is_lock:
+                    return check_function_call_expression(callee_idx, arg_indices, scope_id)
                 # the name can be an alias, and the emitter needs the type (type_aliases.pith)
                 note_constructor_name(callee_idx)
-                if is_builtin_type_name(info.name):
+                if is_lock:
                     return check_lock_constructor(name, struct_tid, arg_indices, scope_id)
-                # an interface has no fields and no constructor
-                if info.fields.len() == 0 and arg_indices.len() > 0:
-                    return check_function_call_expression(callee_idx, arg_indices, scope_id)
                 return check_struct_constructor(name, struct_tid, info, arg_indices, [], scope_id)
             if info.kind == "enum":
                 # enum variant constructor (qualified as EnumName.Variant)
@@ -8074,11 +8077,12 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if ctor_tid >= 0:
                 ctor_info := get_type_info(ctor_tid)
                 if ctor_info.kind == "struct":
-                    note_constructor_name(checker_current_node_index())
-                    if is_builtin_type_name(ctor_info.name):
-                        return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
+                    is_lock := is_builtin_type_name(ctor_info.name)
                     # an interface has no fields and no constructor
-                    if ctor_info.fields.len() > 0 or arg_indices.len() == 0:
+                    if is_lock or ctor_info.fields.len() > 0 or arg_indices.len() == 0:
+                        note_constructor_name(checker_current_node_index())
+                        if is_lock:
+                            return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
                         return check_struct_constructor(ctor_type_name, ctor_tid, ctor_info, arg_indices, [], scope_id)
             # a cross-module generic struct: `m.Pair(...)`
             gen_ctor_name := module_generic_target_name(module_path, method_name)

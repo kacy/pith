@@ -1,0 +1,149 @@
+# a decoder gives a field that the document leaves out its default, so a global that decodes a
+# struct needs every global that the defaults use. LIMIT is below all of these.
+
+import std.bytes as bytes
+import std.config as config
+import std.json as json
+import std.toml as toml
+import std.web as web
+import std.yaml as yaml
+from std.iter import Iterator
+from std.json import JsonDecodeError
+
+TEXT := "\{\}"
+FROM_TEXT := json.decode_text[Page](TEXT)
+FROM_BYTES := json.decode[Page](bytes.from_string_utf8(TEXT))
+FROM_HANDLE := json.decode_object[Page](json.parse(TEXT))
+FROM_PATH := json.decode_path[Page](json.parse(TEXT), "a.b")
+FROM_TEXT_PATH := json.decode_text_path[Page](TEXT, "a.b")
+FROM_FILE := json.decode_file[Page]("page.json")
+FROM_FILE_PATH := json.decode_file_path[Page]("page.json", "a.b")
+
+TOML_HANDLE := toml.decode[Page](toml.parse(""))
+TOML_TEXT := toml.decode_text[Page]("")
+TOML_PATH := toml.decode_path[Page](toml.parse(""), "a")
+TOML_TEXT_PATH := toml.decode_text_path[Page]("", "a")
+TOML_FILE := toml.decode_file[Page]("page.toml")
+TOML_FILE_PATH := toml.decode_file_path[Page]("page.toml", "a")
+
+YAML_HANDLE := yaml.decode[Page](yaml.parse(""))
+YAML_TEXT := yaml.decode_text[Page]("")
+YAML_PATH := yaml.decode_path[Page](yaml.parse(""), "a")
+YAML_TEXT_PATH := yaml.decode_text_path[Page]("", "a")
+YAML_FILE := yaml.decode_file[Page]("page.yaml")
+YAML_FILE_PATH := yaml.decode_file_path[Page]("page.yaml", "a")
+
+CONFIG := config.decode[Page](config.empty())
+CONFIG_PREFIX := config.decode_prefix[Page](config.empty(), "a")
+CONFIG_TOML := config.from_toml_typed[Page]("")
+CONFIG_TOML_PREFIX := config.from_toml_typed_prefix[Page]("", "a")
+CONFIG_TOML_FILE := config.from_toml_file_typed[Page]("page.toml")
+CONFIG_TOML_FILE_PREFIX := config.from_toml_file_typed_prefix[Page]("page.toml", "a")
+CONFIG_JSON := config.from_json_typed[Page](TEXT)
+CONFIG_JSON_PREFIX := config.from_json_typed_prefix[Page](TEXT, "a")
+CONFIG_JSON_FILE := config.from_json_file_typed[Page]("page.json")
+CONFIG_JSON_FILE_PREFIX := config.from_json_file_typed_prefix[Page]("page.json", "a")
+
+# a struct inside the decoded one, wherever that has it
+IN_FIELD := json.decode_text[Book](TEXT)
+IN_OPTIONAL := json.decode_text[MaybeBook](TEXT)
+IN_LIST := json.decode_text[Shelf](TEXT)
+IN_MAP := json.decode_text[Index](TEXT)
+IN_DEFAULT := json.decode_text[Cover](TEXT)
+
+# through generic functions and methods, functions, closures, tasks and interfaces
+THROUGH_GENERIC := load[Page](TEXT)
+THROUGH_TWO := load_twice[Page](TEXT)
+THROUGH_WRAPPED := load_wrapped[Int](TEXT)
+THROUGH_LENGTH := length_of[Page](TEXT)
+THROUGH_WEB := handle(none)
+THROUGH_METHOD := Loader[Page](TEXT).load()
+THROUGH_ITERATION := first_name()
+THROUGH_FUNCTION := page()
+THROUGH_CLOSURE := (fn() => json.decode_text[Page](TEXT))()
+THROUGH_MAP := [TEXT].map(fn(text: String) => json.decode_text[Page](text).is_ok)
+THROUGH_TASK := await spawn json.decode_text[Page](TEXT)
+THROUGH_INTERFACE := size_of(Loader[Page](TEXT))
+THROUGH_ALIAS := json.decode_text[Leaf](TEXT)
+
+LIMIT := "abc".len()
+
+struct Page:
+    pub size: Int = LIMIT
+
+type Leaf = Page
+
+struct Book:
+    pub page: Page
+
+struct MaybeBook:
+    pub page: Page?
+
+struct Shelf:
+    pub pages: List[Page]
+
+struct Index:
+    pub pages: Map[String, List[Page]]
+
+struct Cover:
+    pub page: Page = Page()
+
+struct Wrapped[T]:
+    pub value: T
+    pub size: Int = LIMIT
+
+interface Sized:
+    fn size() -> Int
+
+struct Loader[T]:
+    text: String
+
+impl Loader[T]:
+    fn load() -> T!JsonDecodeError:
+        return json.decode_text[T](self.text)!
+
+impl Sized for Loader[T]:
+    fn size() -> Int:
+        return if json.decode_text[T](self.text).is_ok: 1 else: 0
+
+struct Lines[T]:
+    mut left: Int
+
+impl Iterator for Lines[T]:
+    type Item = T
+
+    fn next() -> T?:
+        self.left -= 1
+        if self.left < 0:
+            return none
+        found := json.decode_text[T](TEXT)
+        return if found.is_ok: found.ok else: none
+
+fn size_of(sized: Sized) -> Int:
+    return sized.size()
+
+fn load[T](text: String) -> T!JsonDecodeError:
+    return json.decode_text[T](text)!
+
+fn load_twice[T](text: String) -> T!JsonDecodeError:
+    return load[T](text)!
+
+fn load_wrapped[T](text: String) -> Bool:
+    return load[Wrapped[T]](text).is_ok
+
+fn length_of[T](text: String) -> Int:
+    return if load[T](text).is_ok: 1 else: 0
+
+fn handle(request: web.Request?) -> Bool:
+    return if let r = request: web.parse[Page](r).is_ok else: false
+
+fn first_name() -> Int:
+    for page in Lines[Page](2):
+        return page.size
+    return 0
+
+fn page() -> Page!JsonDecodeError:
+    return json.decode_text[Page](TEXT)!
+
+fn main():
+    print("{LIMIT}")

@@ -2,10 +2,14 @@
 # module to a program that is built for its tests, and to one that calls `skip_test`,
 # `test_name`, `report_test_case` or `set_test_failed`.
 #
-# each test runs in a process of its own, which the program's first process forks. a failed
-# assertion or a crash ends only that test, and no test sees what another one changed. a
-# test that fails or is skipped reports that itself, because it knows why and where. for the
-# others, the first process reports how theirs ended.
+# each test runs in a process of its own. a failed assertion or a crash ends only that test,
+# and no test sees what another one changed. a test that fails or is skipped reports that
+# itself, because it knows why and where. for the others, the first process reports how
+# theirs ended.
+#
+# the first process forks the others, so they start with the globals it has. a fork has only
+# the thread that made it. where an initializer has started more, such as those that run
+# tasks, the program is started again for each test instead, and its initializers run there.
 #
 # results are lines for people, or one JSON object on each line when PITH_TEST_JSON is set.
 # there is no document around the objects: a crash would leave it without its end.
@@ -15,6 +19,11 @@ import std.runtime.child as children
 
 extern "c":
     fn fork() -> Int32
+    fn unsetenv(name: String) -> Int32
+
+extern "pith":
+    fn pith_thread_count() -> Int
+    fn pith_signals_pass_on(process: Int)
 
 # how the process of a test ends once it has reported that itself. any other code but 0 is
 # a failure that nobody has reported yet
@@ -28,6 +37,24 @@ NO_PLACE := "null"
 
 QUOTE := 34
 NANOS_PER_MS := 1000000
+
+# has the number of the test in a process that is started for one
+NUMBER_VARIABLE := "PITH_TEST_NUMBER"
+
+# the number that this process was started for, or "" in the first one. the variable goes
+# away, since a program that a test starts can have tests too. C's `unsetenv` isn't safe
+# while another thread reads the variables, but the modules of std.runtime make their
+# globals first, so no other part of the program has started a thread yet.
+fn take_number() -> String:
+    number := env(NUMBER_VARIABLE)
+    if number != "":
+        unsafe unsetenv(NUMBER_VARIABLE)
+    return number
+
+OWN_NUMBER := take_number()
+
+# when this process started. a test's time has the initializers that ran for it alone
+STARTED := time_nanos()
 
 struct Test:
     file: String
@@ -49,6 +76,8 @@ CURRENT := Current(Test("", "", "", 0), false, none)
 # what the first process has counted
 struct Totals:
     guard mu:
+        # the tests that it has come to, which every process counts
+        tests: Int
         passed: Int
         failed: Int
         skipped: Int
@@ -56,7 +85,7 @@ struct Totals:
         # the tags of all tests
         tags: List[String]
 
-TOTALS := Totals(0, 0, 0, 0, [])
+TOTALS := Totals(0, 0, 0, 0, 0, [])
 
 # a test ends once. a task that takes this gets to say how, and keeps it
 LAST_WORD := Semaphore(1)
@@ -113,13 +142,15 @@ impl Test:
 
     # wait for the test's process, and count the test
     fn watch(child: Int):
+        unsafe pith_signals_pass_on(max(child, 0))
         status := if child < 0: children.LOST else: children.last_status(child)
+        unsafe pith_signals_pass_on(0)
         if status == 0:
             self.report("passed", "ok", none, NO_PLACE)
         elif status != SKIPPED and status != FAILED:
             mut reason := "exited with status {status}"
             if child < 0:
-                reason = "fork failed"
+                reason = "its process didn't start"
             elif status == children.LOST:
                 reason = "waitpid failed"
             elif status >= children.ENDED_BY_SIGNAL:
@@ -137,9 +168,15 @@ impl Test:
 ## `end_test`. in the first process, this returns false once the test has ended, or at once
 ## when the run isn't about it.
 pub fn start_test(file: String, name: String, tags: String) -> Bool:
-    this := Test(file, name, tags, time_nanos())
+    this := Test(file, name, tags, if OWN_NUMBER == "": time_nanos() else: STARTED)
     locked CURRENT.mu:
         CURRENT.running = this
+    mut number := 0
+    locked TOTALS.mu:
+        number = TOTALS.tests
+        TOTALS.tests += 1
+    if OWN_NUMBER != "":
+        return number.to_string() == OWN_NUMBER
     is_wanted := this.is_wanted()
     locked TOTALS.mu:
         TOTALS.tags.extend(tag_list(tags))
@@ -149,7 +186,7 @@ pub fn start_test(file: String, name: String, tags: String) -> Bool:
         if wants_json():
             this.report("filtered", "", none, NO_PLACE)
         return false
-    child := (unsafe fork()).to_int()
+    child := if (unsafe pith_thread_count()) == 1: (unsafe fork()).to_int() else: start_test_process(NUMBER_VARIABLE, number.to_string()) catch -1
     if child != 0:
         this.watch(child)
     return child == 0

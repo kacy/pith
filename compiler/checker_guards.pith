@@ -7,7 +7,7 @@
 
 from ast import Node, get_node, node_kind, unwrap_tail_match, collect_tail_match_exprs
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
-from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type
+from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type, is_type_argument
 from errors import Diagnostic
 from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
 from types import get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
@@ -1008,8 +1008,9 @@ fn alias_pattern(idx: Int, name: String, lkey: String):
         alias_pattern(child, name, lkey)
 
 ## check a single block (such as a `holding` function body or a `locked` body)
-## for guarded handles that escape out of the held lock.
-pub fn check_lock_escapes_in_block(block: Int, fn_body: Int):
+## for guarded handles that escape out of the held lock. `lock` is the key of the lock that ends
+## with the block, as guarded_lock_key writes it, or "" when it ends with the function.
+pub fn check_lock_escapes_in_block(block: Int, fn_body: Int, lock: String):
     mut inner: Map[Int, Bool] := {}
     collect_bound_decls(block, inner)
     # propagate guarded aliases through inner local bindings and reassignments
@@ -1022,7 +1023,7 @@ pub fn check_lock_escapes_in_block(block: Int, fn_body: Int):
         if guarded_aliases.len() == before:
             break
         pass += 1
-    check_escape_sites(block, inner, block)
+    check_escape_sites(block, inner, block, lock)
     if block == fn_body:
         tm := unwrap_tail_match(block)
         if tm >= 0:
@@ -1054,12 +1055,23 @@ fn collect_guarded_aliases_in_block(idx: Int, inner: Map[Int, Bool], block: Int)
     for child in node.children:
         collect_guarded_aliases_in_block(child, inner, block)
 
+# the key of the lock that a `locked` statement takes, as guarded_lock_key writes it for what the
+# lock guards. a shard has the key of its whole guard.
+fn key_of_lock(mutex: Int) -> String:
+    node := get_node(mutex)
+    if node.kind == "index" and node.children.len() > 0:
+        return key_of_lock(node.children[0])
+    if definition_of_contains(mutex):
+        return "m:#{definition_of_get(mutex)}"
+    base := if node.kind == "field_access": locked_path_key(node.children[0]) else: ""
+    return if base == "": "" else: "f:{base}.{node.value}"
+
 # walk a function body, checking each `locked` block's body for a guarded
 # handle that leaves it
 fn check_lock_escapes(idx: Int, fn_body: Int):
     node := get_node(idx)
     if node.kind == "locked_stmt" and node.children.len() == 4:
-        check_lock_escapes_in_block(node.children[3], fn_body)
+        check_lock_escapes_in_block(node.children[3], fn_body, key_of_lock(node.children[0]))
     for child in node.children:
         check_lock_escapes(child, fn_body)
 
@@ -1075,18 +1087,21 @@ fn collect_bound_decls(idx: Int, out: Map[Int, Bool]):
 fn report_escape(at: Int, name: String, how: String):
     report_error_with_fix_at(at, "E276", "'" + name + "' is guarded, and " + how + ", so the buffer is reached after the lock is released", "copy what is needed inside the block, or declare the field `frozen` outside the guard block if it is never changed")
 
-fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int):
+fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int, lock: String):
     node := get_node(idx)
     note_guarded_alias_at(idx, node, block)
     if node.kind == "assignment" and node.children.len() >= 2:
         name := escaping_guarded_read(node.children[1])
         target := get_node(node.children[0])
-        # storing a guarded value back under the same lock keeps it there
         source := guarded_segment(node.children[1])
         src_key := guarded_lock_key(node.children[1])
         dst_key := guarded_lock_key(node.children[0])
-        stays := source != "" and src_key != "" and dst_key == src_key
-        target_is_inner := target.kind == "ident" and definition_of_contains(node.children[0]) and inner.contains_key(definition_of_get(node.children[0]))
+        target_decl := if target.kind == "ident" and definition_of_contains(node.children[0]): definition_of_get(node.children[0]) else: -1
+        target_is_inner := inner.contains_key(target_decl)
+        # storing a guarded value back under the same lock keeps it there. a local of a block
+        # around this one has the value under another lock only when this one doesn't guard it.
+        outlives := guarded_aliases.contains_key(target_decl) and src_key == lock
+        stays := source != "" and src_key != "" and dst_key == src_key and not outlives
         if target_is_inner:
             if source != "" and not stays and not block_replaces(block, node.children[1]):
                 record_guarded_alias(definition_of_get(node.children[0]), source, src_key)
@@ -1109,7 +1124,7 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int):
             note_captured_guarded_reads(idx)
         return
     for child in node.children:
-        check_escape_sites(child, inner, block)
+        check_escape_sites(child, inner, block, lock)
 
 ## whether a `locked` block unconditionally takes the value read at `read_idx`
 ## out of its guard *after* the read: assigning the path a new value, or
@@ -1229,10 +1244,11 @@ fn ast_subtree_contains(idx: Int, target: Int) -> Bool:
 
 fn stmt_may_exit_early(idx: Int) -> Bool:
     node := get_node(idx)
+    # the `!` of `Channel[Int!]` is part of a type
+    if node.kind == "lambda" or is_type_argument(idx):
+        return false
     if node.kind == "return" or node.kind == "fail" or node.kind == "break" or node.kind == "continue" or node.kind == "try" or node.kind == "unwrap":
         return true
-    if node.kind == "lambda":
-        return false
     for child in node.children:
         if stmt_may_exit_early(child):
             return true

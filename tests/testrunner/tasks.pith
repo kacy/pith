@@ -1,0 +1,52 @@
+# the outcomes of tests in a program that has more threads than one before its first test.
+# a fork would have only one of them, so each test starts the program again, and the
+# initializers print their line each time. the filter and the tags are for the first process.
+# tooling/test_runner_goldens.sh compares the output with tests/testrunner/expected/.
+
+import std.concurrent as concurrent
+import std.fs as fs
+import std.signal as signal
+from background import ANSWER
+from std.testing import case, each
+
+fn triple(n: Int) -> Int:
+    return n * 3
+
+fn triple_in_a_task() -> Int:
+    return await spawn triple(ANSWER)
+
+mut total := triple_in_a_task()
+
+test "a task" [fast]:
+    total += await spawn triple(1)
+    assert_eq(total, 129)
+
+test "the globals are new, and the test prints" [fast]:
+    print("total is {total}")
+    assert_eq(total, 126)
+
+test "a file and a pause in a task":
+    pause := spawn sleep(1)
+    await pause
+    assert(fs.exists("tests/testrunner/tasks.pith"))
+
+test "the number of the test isn't in the environment":
+    assert_eq(env("PITH_TEST_NUMBER"), "")
+
+test "an assertion fails" [slow]:
+    assert_eq(await spawn triple(2), 5)
+
+test "a skipped test" [slow]:
+    skip_test("no network here")
+
+test "rows":
+    each([
+        case("one", 1),
+        case("none", 0),
+    ], fn(n: Int) => n > 0)
+
+test "a signal ends the process":
+    signal.raise_self(9)
+
+test "the process ends early":
+    exit(3)

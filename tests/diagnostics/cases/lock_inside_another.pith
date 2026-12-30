@@ -1,0 +1,43 @@
+# a guarded list can't leave the block of its own lock, also when the code around that block holds
+# another lock.
+struct Cache:
+    guard mu:
+        items: List[String]
+
+guard all:
+    mut names: List[String] := ["a"]
+
+fn field(cache: Cache) -> Int:
+    locked all:
+        mut seen: List[String] := []
+        locked cache.mu:
+            seen = cache.items
+        return seen.len()
+
+fn through_a_name(first: Cache, second: Cache) -> Int:
+    locked first.mu:
+        mut seen: List[String] := []
+        locked second.mu:
+            items := second.items
+            seen = items
+        return seen.len()
+
+fn global(cache: Cache) -> Int:
+    locked cache.mu:
+        mut seen: List[String] := []
+        locked all:
+            seen = names
+        return seen.len()
+
+# the outer lock guards these, and it is still held
+fn of_the_outer_lock(first: Cache, second: Cache) -> Int:
+    locked first.mu:
+        mut seen: List[String] := []
+        locked second.mu:
+            seen = first.items
+        return seen.len()
+
+fn main():
+    first := Cache(["b"])
+    second := Cache(["c"])
+    print("{field(first)} {through_a_name(first, second)} {global(first)} {of_the_outer_lock(first, second)}")

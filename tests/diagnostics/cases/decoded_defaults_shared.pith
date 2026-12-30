@@ -1,0 +1,221 @@
+# the default of a field can be the list or the struct of a global. a decoded struct then holds
+# that value, which other tasks reach through the global.
+
+import std.config as config
+import std.json as json
+import std.toml as toml
+import std.web as web
+import std.yaml as yaml
+from std.config import ConfigError
+from std.json import JsonDecodeError
+from std.toml import TomlDecodeError
+from std.yaml import YamlDecodeError
+
+TEXT := "\{\}"
+JSON_NAMES := ["json"]
+TOML_OWNER := Owner("toml")
+YAML_OWNER := Owner("yaml")
+CONFIG_OWNER := Owner("config")
+FIELD_NAMES := ["field"]
+LIST_NAMES := ["list"]
+MAP_NAMES := ["map"]
+OPTIONAL_NAMES := ["optional"]
+CHANNEL_NAMES := ["channel"]
+RESULT_NAMES := ["result"]
+TASK_NAMES := ["task"]
+CHANGED_NAMES := ["changed"]
+GENERIC_NAMES := ["generic"]
+WRAPPED_NAMES := ["wrapped"]
+STORED_NAMES := ["stored"]
+METHOD_NAMES := ["method"]
+WEB_NAMES := ["web"]
+FUNCTION_NAMES := ["function"]
+PART_NAMES := ["part"]
+
+struct Json:
+    pub mut names: List[String] = JSON_NAMES
+
+struct Owner:
+    pub mut name: String
+
+struct Toml:
+    pub owner: Owner = TOML_OWNER
+
+struct Yaml:
+    pub owner: Owner = YAML_OWNER
+
+struct Config:
+    pub owner: Owner = CONFIG_OWNER
+
+struct InField:
+    pub inner: FieldPart
+
+struct FieldPart:
+    pub mut names: List[String] = FIELD_NAMES
+
+struct InList:
+    pub parts: List[ListPart]
+
+struct ListPart:
+    pub mut names: List[String] = LIST_NAMES
+
+struct InMap:
+    pub parts: Map[String, MapPart]
+
+struct MapPart:
+    pub mut names: List[String] = MAP_NAMES
+
+struct InOptional:
+    pub part: OptionalPart?
+
+struct OptionalPart:
+    pub mut names: List[String] = OPTIONAL_NAMES
+
+struct Sent:
+    pub mut names: List[String] = CHANNEL_NAMES
+
+struct Returned:
+    pub mut names: List[String] = RESULT_NAMES
+
+struct Made:
+    pub mut names: List[String] = TASK_NAMES
+
+struct Changed:
+    pub mut names: List[String] = CHANGED_NAMES
+
+struct Generic:
+    pub mut names: List[String] = GENERIC_NAMES
+
+struct Wrapped[T]:
+    pub value: T
+    pub mut names: List[String] = WRAPPED_NAMES
+
+struct Stored:
+    pub mut names: List[String] = STORED_NAMES
+
+struct Held:
+    pub mut names: List[String] = METHOD_NAMES
+
+struct Posted:
+    pub mut names: List[String] = WEB_NAMES
+
+struct Called:
+    pub mut names: List[String] = function_names()
+
+struct Parted:
+    pub mut names: List[String] = PART_NAMES
+
+fn function_names() -> List[String]:
+    return FUNCTION_NAMES
+
+struct Loader[T]:
+    text: String
+
+impl Loader[T]:
+    fn load() -> T!JsonDecodeError:
+        return json.decode_text[T](self.text)!
+
+fn load[T](text: String) -> T!JsonDecodeError:
+    return json.decode_text[T](text)!
+
+fn load_into[T](text: String, out: List[T]) -> Int!JsonDecodeError:
+    out.push(load[T](text)!)
+    return out.len()
+
+fn grow(names: List[String]) -> Int:
+    names.push("more")
+    return names.len()
+
+fn grow_json(value: Json) -> Int:
+    return grow(value.names)
+
+fn grow_field(value: InField) -> Int:
+    return grow(value.inner.names)
+
+fn grow_list(value: InList) -> Int:
+    return grow(value.parts[0].names)
+
+fn grow_map(value: InMap) -> Int:
+    return grow(value.parts["a"].names)
+
+fn grow_optional(value: InOptional) -> Int:
+    return if let part = value.part: grow(part.names) else: 0
+
+fn grow_sent(sent: Channel[Sent]) -> Int:
+    return if let value = sent.recv(): grow(value.names) else: 0
+
+fn grow_generic(value: Generic) -> Int:
+    return grow(value.names)
+
+fn grow_wrapped(value: Wrapped[Int]) -> Int:
+    return grow(value.names)
+
+fn grow_held(value: Held) -> Int:
+    return grow(value.names)
+
+fn grow_posted(value: Posted) -> Int:
+    return grow(value.names)
+
+fn grow_called(value: Called) -> Int:
+    return grow(value.names)
+
+fn made() -> Int!JsonDecodeError:
+    value := json.decode_text[Made](TEXT)!
+    value.names.push("more")
+    return value.names.len()
+
+fn rename(owner: Owner) -> Int:
+    owner.name = owner.name + "!"
+    return owner.name.len()
+
+fn from_toml() -> Int!TomlDecodeError:
+    return rename(toml.decode_text[Toml]("")!.owner)
+
+fn from_yaml() -> Int!YamlDecodeError:
+    value := yaml.decode_text[Yaml]("")!
+    return rename(value.owner)
+
+fn from_config() -> Int!ConfigError:
+    value := config.from_toml_typed[Config]("")!
+    value.owner.name = "renamed"
+    return 0
+
+fn handle(request: web.Request) -> Int!JsonDecodeError:
+    value := web.parse[Posted](request)!
+    return await spawn grow_posted(value)
+
+fn main() -> Int!JsonDecodeError:
+    a := json.decode_text[Json](TEXT)!
+    task_a := spawn grow_json(a)
+    task_b := spawn from_toml()
+    c := json.decode_text[InField](TEXT)!
+    task_c := spawn grow_field(c)
+    d := json.decode_text[InList](TEXT)!
+    task_d := spawn grow_list(d)
+    e := json.decode_text[InMap](TEXT)!
+    task_e := spawn grow_map(e)
+    f := json.decode_text[InOptional](TEXT)!
+    task_f := spawn grow_optional(f)
+    sent := Channel[Sent](1)
+    sent.send(json.decode_text[Sent](TEXT)!)
+    task_g := spawn json.decode_text[Returned](TEXT)
+    h := (await task_g)!
+    h.names.push("more")
+    task_h := spawn made()
+    i := json.decode_text[Changed](TEXT)!
+    i.names.push("more")
+    j := load[Generic](TEXT)!
+    task_j := spawn grow_generic(j)
+    k := load[Wrapped[Int]](TEXT)!
+    task_k := spawn grow_wrapped(k)
+    mut stored: List[Stored] := []
+    load_into(TEXT, stored)!
+    l := Loader[Held](TEXT).load()!
+    task_l := spawn grow_held(l)
+    m := json.decode_text[Called](TEXT)!
+    task_m := spawn grow_called(m)
+    json.decode_text[Parted](TEXT)!.names.push("more")
+    print("{await task_a} {(await task_b).is_ok} {await task_c} {await task_d} {await task_e} {await task_f}")
+    print("{(await task_h)!} {await task_j} {await task_k} {await task_l} {await task_m} {grow_sent(sent)}")
+    print("{from_yaml().is_ok} {from_config().is_ok}")
+    return 0

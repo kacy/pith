@@ -6,9 +6,10 @@
 # of re-walking every module AST four times.
 
 from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
-from checker import c_generic_node_tids, c_text_method, c_user_method
+from checker import c_check_deferred_body, c_generic_node_tids, c_struct_field_default_node, c_take_walked, c_text_method, c_user_method, type_implements_drop
+from checker_instances import decoded_in_drop, decoded_types
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type, is_constructor_name
-from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
+from checker_methods import first_method_declaration, get_method_declaration_index, has_method_declaration, method_tid_key
 from driver import get_resolved_module_path
 from pith_builtins import ASSERTIONS, CHANNEL, TABLE_TRACE, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_map, builtins_of_set, pith_builtins
 from types import TID_STRING, get_type_info, get_type_name, is_error_type, is_integer_type
@@ -99,19 +100,24 @@ pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: Prog
             found := spawn_reached_from(idx, fns, files, visited)
             if found != "":
                 return found
-    # Any `Drop.drop()` destructor in any loaded module can run implicitly on
-    # value release without an explicit `.drop()` call in the AST.
+    # the `Drop.drop()` destructor of any type that the program reaches can run implicitly
+    # on value release without an explicit `.drop()` call in the AST.
     if fns.methods_by_name.contains_key("drop"):
         for drop_idx in fns.methods_by_name["drop"]:
             found := spawn_reached_from(drop_idx, fns, files, visited)
             if found != "":
+                # few programs get here without the walk that tells which destructors can run
+                if not fns.pruned:
+                    prune_dead_std(roots, fns)
+                    if fns.pruned:
+                        return reached_spawn_with_graph(roots, files, fns)
                 return found
     return ""
 
-# where a function reaches a spawn, as "file:line", or "" when it does not or
-# the search has already been through it
+# where a function reaches a spawn, as "file:line", or "" when it does not, the
+# search has already been through it or the program can't run it
 fn spawn_reached_from(idx: Int, fns: ProgramFns, files: List[String], visited: Map[Int, Bool]) -> String:
-    if visited.contains_key(idx):
+    if visited.contains_key(idx) or not is_live_fn(fns, idx):
         return ""
     visited.insert(idx, true)
     module := fns.module_of[idx]
@@ -135,11 +141,8 @@ fn collect_functions(idx: Int, module: Int, in_impl: Bool, fns: ProgramFns):
         fns.modules.push(module)
         fns.module_of.insert(idx, module)
         if node.kind == "fn_decl" and in_impl:
-            mut same: List[Int] := []
-            if fns.methods_by_name.contains_key(node.value):
-                same = fns.methods_by_name[node.value]
-            same.push(idx)
-            fns.methods_by_name.insert(node.value, same)
+            if first_method_declaration(idx) == idx:
+                fns.methods_by_name.get_or_insert(node.value, []).push(idx)
         elif node.kind == "fn_decl":
             fns.free_fns.insert(module.to_string() + "\t" + node.value, idx)
         return
@@ -206,6 +209,10 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     if fns.implicit_nodes.contains_key(idx):
         resolve_implicit_call(node, fns, out)
         return
+    if node.kind == "method_call" and node.children.len() > 0:
+        # in a generic function, one call means the method of each type that the program uses
+        for receiver_tid in c_generic_node_tids(node.children[0]):
+            push_typed_method(receiver_tid, node.value, fns, out)
     decl := called_declaration(idx)
     if decl >= 0 and fns.module_of.contains_key(decl) and not fns.iface_decl_methods.contains_key(decl):
         out.push(decl)
@@ -241,6 +248,12 @@ pub fn implicit_calls(idx: Int, fns: ProgramFns) -> List[Int]:
         push_implicit_call(receiver_idx, implicit.0, fns, calls)
     fns.implicit.insert(idx, calls)
     return calls
+
+# leave the calls in a subtree to be found again, when its values have more types than before.
+fn forget_implicit_calls(idx: Int, fns: ProgramFns):
+    fns.implicit.remove(idx)
+    for child in get_node(idx).children:
+        forget_implicit_calls(child, fns)
 
 # the method that the lowering calls at a node, and the values that it calls it on.
 fn implicit_receivers(node: Node) -> (String, List[Int]):
@@ -666,6 +679,121 @@ pub fn struct_literal_tids(idx: Int) -> List[Int]:
 pub fn is_struct_literal(idx: Int) -> Bool:
     return struct_literal_tids(idx).len() > 0
 
+## the default of the field `field` of the struct `tid`, where a value of that type is built
+## without the field.
+pub struct UsedDefault:
+    pub tid: Int
+    pub field: String
+    pub node: Int
+
+## the defaults that a call or a literal uses: those of the fields that it leaves out, and for a
+## call with a decoder behind it, those of each struct that the decoder can make. a document can
+## leave out any field, so all of them count. `targets` are the functions that the call can run,
+## and `every_instance` is as in decoded_types.
+pub fn used_defaults(idx: Int, targets: List[Int], every_instance: Bool) -> List[UsedDefault]:
+    mut defaults: List[UsedDefault] := []
+    for tid in struct_literal_tids(idx):
+        add_defaults(tid, get_node(idx), defaults)
+    for tid in structs_in(decoded_types(idx, targets, every_instance)):
+        add_defaults(tid, none, defaults)
+    return defaults
+
+## the defaults that the `drop()` of the generic type `tid` uses for what it decodes.
+pub fn defaults_in_drop(tid: Int) -> List[UsedDefault]:
+    mut defaults: List[UsedDefault] := []
+    for decoded in structs_in(decoded_in_drop(tid)):
+        add_defaults(decoded, none, defaults)
+    return defaults
+
+# the structs that a decoder of one of `tids` can make.
+fn structs_in(tids: List[Int]) -> List[Int]:
+    mut structs: List[Int] := []
+    for tid in tids:
+        add_structs(tid, structs)
+    return structs
+
+## the structs with a destructor that a call or a literal makes. the `drop()` of each runs when
+## the last name of the value goes away, without a call in the source. the parameters are those
+## of used_defaults.
+pub fn made_with_drop(idx: Int, targets: List[Int], every_instance: Bool) -> List[Int]:
+    mut made := struct_literal_tids(idx)
+    made.extend(structs_in(decoded_types(idx, targets, every_instance)))
+    return made.filter(fn(tid: Int) => drop_method(tid) >= 0)
+
+## the `drop()` of a type that implements Drop, or -1.
+pub fn drop_method(tid: Int) -> Int:
+    return if type_implements_drop(tid): c_user_method(tid, "drop") else: -1
+
+## whether a value of type `tid` can have one of type `wanted` in it, or be one.
+pub fn holds_type(tid: Int, wanted: Int) -> Bool:
+    return types_within(tid).contains(wanted)
+
+## the type `tid` and every type that a value of it can have in it, except what a closure or an
+## interface value hides.
+pub fn types_within(tid: Int) -> List[Int]:
+    if tid < 0:
+        return []
+    mut found := [tid]
+    mut seen: Set[Int] := {tid}
+    mut at := 0
+    while at < found.len():
+        for part in types_in(found[at]):
+            if part >= 0 and not seen.contains(part):
+                seen.add(part)
+                found.push(part)
+        at += 1
+    return found
+
+# the types that a value of type `tid` is made of, or -1 where it has none.
+fn types_in(tid: Int) -> List[Int]:
+    info := get_type_info(tid)
+    mut parts := [info.inner, info.key_type, info.value_type]
+    parts.extend(info.elements)
+    parts.extend(info.field_types)
+    for payload in info.variant_types:
+        parts.extend(payload)
+    return parts
+
+## whether a value of type `tid` can hold another one of the same type.
+pub fn holds_itself(tid: Int) -> Bool:
+    for part in types_in(tid):
+        if part >= 0 and holds_type(part, tid):
+            return true
+    return false
+
+# add the defaults of the fields of `tid` that `literal` doesn't give, or all of them.
+fn add_defaults(tid: Int, literal: Node?, defaults: List[UsedDefault]):
+    info := get_type_info(tid)
+    for name, i in info.fields:
+        value := c_struct_field_default_node(info.name, name)
+        mut given := false
+        if let built = literal:
+            given = gives_field(built, name, i)
+        if value >= 0 and not given:
+            defaults.push(UsedDefault(tid, name, value))
+
+# whether a literal has a value for its field `name`, by that name or by the place `at`.
+fn gives_field(literal: Node, name: String, at: Int) -> Bool:
+    first := if literal.kind == "struct_init": 0 else: 1
+    for child, i in literal.children:
+        arg := get_node(child)
+        label := if arg.kind == "arg": arg.value else: ""
+        if label == name or label == "" and i == at + first:
+            return true
+    return false
+
+# add `tid` and every struct inside it to `structs`: those that a decoder of a `tid` makes.
+fn add_structs(tid: Int, structs: List[Int]):
+    info := get_type_info(tid)
+    if info.kind == "optional" or info.kind == "list":
+        add_structs(info.inner, structs)
+    elif info.kind == "map":
+        add_structs(info.value_type, structs)
+    elif info.kind == "struct" and not structs.contains(tid):
+        structs.push(tid)
+        for field in info.field_types:
+            add_structs(field, structs)
+
 ## the parameter an argument binds: by name for a named argument, else by
 ## position, or -1.
 pub fn param_for_arg(params: List[Int], arg: Int, pos: Int) -> Int:
@@ -792,7 +920,7 @@ fn collect_iface_metadata(
                     for mc in tn.children:
                         m_idx := unwrap_pub(mc)
                         if get_node(m_idx).kind == "fn_decl":
-                            list.push(m_idx)
+                            list.push(first_method_declaration(m_idx))
                     if iface_defaults_by_name.contains_key(iface):
                         for d_idx in iface_defaults_by_name[iface]:
                             list.push(d_idx)
@@ -906,6 +1034,9 @@ fn collect_reachable_edges(
     # stopping at `spawn`.
     if node.kind == "method_call" and node.children.len() > 0:
         decl := called_declaration(idx)
+        # in a generic body, that is the method of one of the types that the receiver has
+        for receiver_tid in c_generic_node_tids(node.children[0]):
+            push_typed_method(receiver_tid, node.value, fns, out)
         mut pushed_concrete := false
         if decl >= 0 and fns.module_of.contains_key(decl) and not iface_decl_methods.contains_key(decl):
             out.push(decl)
@@ -947,8 +1078,10 @@ WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode
 ## reachable from the entry module (`roots[0]`), module global initializers,
 ## and reached types' field defaults and `impl I for S` / `Drop.drop` methods.
 ## `called` are the builtins that something calls which isn't in the source.
-pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool, called: List[String]) -> Map[Int, Bool]:
-    return reachable_from_seeds(roots, build_program_fns(roots), emit_tests, called, false)
+## this and prune_dead_std parse and check the bodies that they get to and that
+## were left for later.
+pub fn reachable_fn_nodes(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String]) -> Map[Int, Bool]:
+    return reachable_from_seeds(roots, fns, emit_tests, called, false)
 
 ## limit the sharing passes to functions the program can run. every function
 ## outside `std` stays live whether or not anything calls it, so user code is
@@ -956,7 +1089,7 @@ pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool, called: List[Strin
 ## reachability keeps it. a function that is never emitted cannot share
 ## anything. `PITH_SHARING_FULL=1` keeps every function, for checking std.
 pub fn prune_dead_std(roots: List[Int], fns: ProgramFns):
-    if env("PITH_SHARING_FULL") == "1":
+    if env("PITH_SHARING_FULL") == "1" or fns.pruned:
         return
     fns.live = reachable_from_seeds(roots, fns, false, [], true)
     fns.pruned = true
@@ -973,6 +1106,7 @@ fn is_std_module(root: Int) -> Bool:
     return path == "std" or path.starts_with("std.")
 
 fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String], seed_user_code: Bool) -> Map[Int, Bool]:
+    c_take_walked()
     mut iface_decl_methods: Map[Int, Bool] := {}
     mut iface_defaults_by_name: Map[String, List[Int]] := {}
     mut iface_impls_by_type: Map[String, List[Int]] := {}
@@ -1055,12 +1189,25 @@ fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, cal
     # 3. Iterative worklist DFS over call graph (`Drop.drop` methods are seeded
     # automatically through `iface_impls_by_type` whenever their struct/enum is reached).
     mut wi := 0
-    while wi < worklist.len():
+    mut visited: Set[Int] := {}
+    # the generic functions that got new types after the walk had been there
+    mut again: List[Int] := []
+    while wi < worklist.len() or not again.is_empty():
+        if wi == worklist.len():
+            for f_idx in again:
+                forget_implicit_calls(f_idx, fns)
+                worklist.push(f_idx)
+            again = []
         cur := worklist[wi]
         wi += 1
         if not fns.module_of.contains_key(cur):
             continue
         mod_i := fns.module_of[cur]
+        visited.add(cur)
+        c_check_deferred_body(cur)
+        for walked in c_take_walked():
+            if visited.contains(walked) and not again.contains(walked):
+                again.push(walked)
         cur_node := get_node(cur)
         # a body that the compiler writes (ir_decode_emit.pith) calls functions of its module
         # that aren't in the source

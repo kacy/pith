@@ -1,0 +1,96 @@
+# where branches have different types, a list, map or tuple literal is made for the type of the
+# others: `if c: [none] else: [n]` is a `List[Int?]`, as `[none, n]` is. the program had to write
+# the type.
+interface Named:
+    fn name() -> String
+
+struct Dog:
+    pub breed: String
+
+impl Named for Dog:
+    fn name() -> String:
+        return "dog " + self.breed
+
+struct Cat:
+    pub color: String
+
+impl Named for Cat:
+    fn name() -> String:
+        return "cat " + self.color
+
+struct Row:
+    pub names: List[String?]
+    pub counts: Map[String, Int?]
+    pub place: (String?, Int)
+    pub all: List[Named]
+
+fn row(s: String) -> Row:
+    return Row([s, none], {"n": none}, (none, 4), [Dog(s)])
+
+fn text(x: String?) -> String:
+    return x.unwrap_or("-")
+
+fn texts(xs: List[String?]) -> String:
+    return xs.map(text).join(" ")
+
+fn number(x: Int?) -> String:
+    return if let n = x: "{n}" else: "-"
+
+fn lists(c: Bool, s: String, r: Row) -> String:
+    a := if c: [none] else: [s]
+    b := if c: [s] else: [none, none]
+    d := match s.len():
+        2 => [s, none]
+        4 => r.names
+        _ => [s]
+    e := if c: r.names else: [s + "!"]
+    f := if c: (if s.len() > 3: [none] else: [s]) else: [s, s]
+    g := if c: [] elif s == "xx": [none] else: [s]
+    return "{texts(a)} | {texts(b)} | {texts(d)} | {texts(e)} | {texts(f)} | {texts(g)}"
+
+fn others(c: Bool, s: String, r: Row) -> String:
+    m := if c: {"k": none} else: {"k": s.len()}
+    n := if c: r.counts else: {"n": s.len()}
+    t := if c: (none, 1) else: (s, 2)
+    u := if c: r.place else: (s, 5)
+    deep := if c: [([none], 1)] else: [([s], 2)]
+    maybe := if c: none elif s == "xx": [none] else: [s]
+    held := match maybe:
+        none => "none"
+        xs => texts(xs)
+    return "{number(m["k"])} {number(n["n"])} | {text(t.0)} {t.1} | {text(u.0)} {u.1} | {texts(deep[0].0)} {deep[0].1} | {held}"
+
+fn values(c: Bool, s: String, r: Row) -> String:
+    animals := if c: r.all else: [Cat(s)]
+    return animals.map(fn(x: Named) => x.name()).join(", ")
+
+fn either[T](c: Bool, x: T) -> List[T?]:
+    kept := if c: [none, x] else: [x]
+    return kept
+
+fn read(s: String) -> List[String?]!:
+    if s.len() > 3:
+        fail "too long"
+    return [s, none]
+
+fn from_channel(ch: Channel[String], s: String) -> String:
+    got := select:
+        x := ch.recv() => [x]
+        default => [s]
+    return texts(got)
+
+fn main():
+    for s in ["x".repeat(2), "y".repeat(4), "z".repeat(3)]:
+        r := row(s)
+        for c in [true, false]:
+            print(lists(c, s, r))
+            print(others(c, s, r))
+            print(values(c, s, r))
+        print("{texts(read(s) catch [s])} | {texts(read(s) catch [none])}")
+    print("{texts(either(true, "a".repeat(2)))} {texts(either(false, "b"))} {either(true, 1).map(number)} {either(false, 2.5).len()}")
+    ch := Channel[String](1)
+    print(from_channel(ch, "w".repeat(2)))
+    ch.send("v".repeat(2))
+    print(from_channel(ch, "w"))
+    make := fn(c: Bool) => if c: [none] else: ["u".repeat(2)]
+    print("{texts(make(true))} {texts(make(false))}")

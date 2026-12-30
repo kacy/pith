@@ -1,0 +1,67 @@
+# a value that is built where it is used holds the same lists as one with a name. so a function,
+# a loop or a pattern that changes a list inside it changes the list of the global.
+
+ARGUMENT := ["a"]
+RECEIVER := ["b"]
+RESULT := ["c"]
+LOOP := ["d"]
+VALUES := ["e"]
+PATTERN := ["f"]
+OPTIONAL := ["g"]
+READ_ONLY := ["h"]
+
+struct Page:
+    pub mut id: Int = 0
+    pub mut names: List[String]
+
+impl Page:
+    fn grow():
+        self.names.push("x")
+
+    fn count() -> Int:
+        self.id += 1
+        return self.names.len()
+
+enum Shape:
+    Full(List[String])
+    Empty
+
+fn grow(page: Page):
+    page.names.push("x")
+
+fn names_of(page: Page) -> List[String]:
+    return page.names
+
+fn maybe(page: Page) -> Page?:
+    return page
+
+fn same(page: Page) -> Page:
+    return page
+
+# these change the page and leave its list alone
+fn number(page: Page):
+    page.id = 3
+
+fn read() -> Int:
+    return ARGUMENT.len() + RECEIVER.len() + RESULT.len() + LOOP.len() + VALUES.len() + PATTERN.len() + OPTIONAL.len() + READ_ONLY.len()
+
+fn main():
+    reader := spawn read()
+    grow(Page(1, ARGUMENT))
+    Page(1, RECEIVER).grow()
+    names := names_of(Page(1, RESULT))
+    names.push("x")
+    for list in [LOOP]:
+        list.push("x")
+    for _, list in {"e": VALUES}:
+        list.push("x")
+    match Shape.Full(PATTERN):
+        Shape.Full(list) => list.push("x")
+        _ => print("empty")
+    if let page = maybe(Page(1, OPTIONAL)):
+        page.names.push("x")
+    number(Page(1, READ_ONLY))
+    page := same(Page(1, READ_ONLY))
+    page.id = 4
+    number(page)
+    print("{Page(1, READ_ONLY).count()} {page.count()} {await reader}")

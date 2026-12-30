@@ -9,8 +9,8 @@
 # known by its name alone, in every module. an alias of an enum also stands before the
 # name of a variant, in `Shade.Red` and in a pattern, and the enum takes its place there.
 
-from ast import Node, from_import_alias_receiver, get_node, node_kind, node_value, parse_import_spec, replace_node, set_node_value, unwrap_pub
-from checker_tables import definition_of_contains, definition_of_get, is_constructor_name
+from ast import Node, add_node, from_import_alias_receiver, get_node, node_kind, node_value, parse_import_spec, replace_node, set_node_value, unwrap_pub
+from checker_tables import definition_of_contains, definition_of_get, is_constructor_name, note_constructor_name
 from type_names import is_builtin_type_name, type_parameter_names
 
 struct Alias:
@@ -79,11 +79,24 @@ fn names_alias(idx: Int, node: Node) -> Bool:
         return false
     return aliases.contains_key(node.value) and definition_of_contains(idx) and node_kind(definition_of_get(idx)) == "type_alias"
 
-# make `idx`, what a call names, the type that the alias `name` stands for. a builtin type is not
-# the function that the program can have under the same name.
+# make `idx`, an alias in an expression, the type that the alias `name` stands for, as `Box[Int]`
+# in `Box[Int](5)` and `Opt[Int]` in `Opt[Int].Some(5)`.
+fn name_type(idx: Int, name: String):
+    expand_target(aliases[name])
+    target := get_node(aliases[name].target)
+    if target.kind == "generic_type":
+        at := get_node(idx)
+        mut parts := [add_node("ident", target.value, [], at.line, at.col)]
+        parts.extend(target.children)
+        replace_node(idx, "index", "", parts)
+    else:
+        # a builtin type is not the function that the program can have under the same name
+        replace_node(idx, if is_builtin_type_name(target.value): "builtin" else: "ident", target.value, [])
+
+# the same for what a call names.
 fn name_constructor(idx: Int, name: String):
-    target := target_name(name)
-    replace_node(idx, if is_builtin_type_name(target): "builtin" else: "ident", target, [])
+    name_type(idx, name)
+    note_constructor_name(idx)
 
 fn expand(idx: Int, outer: Scope):
     node := get_node(idx)
@@ -102,7 +115,7 @@ fn expand(idx: Int, outer: Scope):
         if aliases.contains_key(name):
             set_node_value(idx, target_name(name) + node.value.substring(dot, node.value.len()))
     elif names_alias(idx, node):
-        replace_node(idx, "ident", target_name(node.value), [])
+        name_type(idx, node.value)
         return
     elif node.kind == "call" and is_constructor_name(node.children[0]) and aliases.contains_key(node_value(node.children[0])):
         name_constructor(node.children[0], node_value(node.children[0]))

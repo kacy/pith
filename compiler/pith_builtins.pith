@@ -29,6 +29,8 @@ pub CHANNEL := "std.runtime.channel"
 ## so that a build links them and doesn't compile them. std.runtime.library is its program.
 pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, FILES, STANDARD, ENVIRONMENT]
 pub LIBRARY := "std.runtime.library"
+# the other modules with functions in the library
+LIBRARY_PARTS := ["std.bytes", "std.c", "std.os.path", "std.runtime.assertions", "std.runtime.fd", "std.runtime.sync", "std.runtime.text"]
 
 # how the functions start that are methods of a builtin type: `text.trim()` is a call of
 # `string_trim`
@@ -46,6 +48,7 @@ BUILTINS_WITHOUT_MAPS := {
     "input": STANDARD,
     "env": ENVIRONMENT,
     "env_opt": ENVIRONMENT,
+    "start_test_process": ENVIRONMENT,
     "exec": "std.runtime.process",
     "exec_output": "std.runtime.process",
     "list_dir": "std.runtime.directory",
@@ -240,6 +243,18 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
     for name in untyped:
         if used_as_sets.contains(name):
             modules.add(SETS)
+    return modules
+
+## whether functions of this module are in the library.
+pub fn is_in_library(module: String) -> Bool:
+    return LIBRARY_MODULES.contains(module) or LIBRARY_PARTS.contains(module)
+
+## the modules with the builtins that some names stand for.
+pub fn builtin_modules_named(names: Set[String]) -> Set[String]:
+    mut modules: Set[String] := {}
+    for name in names:
+        if let module = MODULES_BY_NAME.get(name):
+            modules.add(module)
     return modules
 
 ## the names of a module's builtins.

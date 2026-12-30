@@ -130,6 +130,45 @@ pub extern "C" fn pith_signal_catch(signal: i64) -> i64 {
     }
 }
 
+/// The process that gets the signals which end this one, or 0.
+static HEIR: AtomicI32 = AtomicI32::new(0);
+
+/// Pass a signal on, and then let it end this process.
+extern "C" fn pass_on(signal: libc::c_int) {
+    let heir = HEIR.load(Ordering::Relaxed);
+    // SAFETY: a handler may call these three. The signal is blocked until this returns.
+    unsafe {
+        if heir > 0 {
+            libc::kill(heir, signal);
+        }
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+}
+
+/// Have the signals that ask this process to stop go to one that it waits for as well, so
+/// that this one doesn't stay behind. 0 ends that. A signal that the program catches or
+/// ignores is left alone. So is SIGINT, which a terminal sends to both.
+#[no_mangle]
+pub extern "C" fn pith_signals_pass_on(process: i64) {
+    HEIR.store(process as i32, Ordering::Relaxed);
+    let handler = pass_on as *const () as libc::sighandler_t;
+    let (from, to) = match process {
+        0 => (handler, libc::SIG_DFL),
+        _ => (libc::SIG_DFL, handler),
+    };
+    for signal in [libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: zero is valid for every field, and both actions may run at any time.
+        unsafe {
+            let mut current: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(signal, std::ptr::null(), &mut current);
+            if current.sa_sigaction == from {
+                libc::signal(signal, to);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

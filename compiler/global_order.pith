@@ -8,37 +8,40 @@
 #
 # it follows
 # - a call of a function or a method, a `next()` or a `show()` that the lowering calls, and
-#   the default of a field that a struct is built without
+#   the default of a field that a struct is built without, by a literal or by a decoder
 # - a task that is spawned, which may run at once
 # - a `threadlocal`, which is built where a task first uses it, as part of that use. a store
 #   is one, since it releases the value that was there
 # - a call of a function value: a value that is a parameter is followed to the calls of the
 #   function, and any other may be each function value of its type that has been taken by then
 # - a call through an interface: the method of each type that has had a value by then
+# - the `drop()` of a value that is made, when the global can't keep the value, by its type, and
+#   no other global that the initializer uses can
 # a function that is only stored, in a table of handlers for example, does not run.
 #
 # a literal is in the program from the start (global_values.pith), so its global is never early.
 
 from ast import Node, binding_name, extern_library, get_node, unwrap_pub
-from checker import c_struct_field_default_node, c_user_method
-from checker_tables import interface_value_implementers
+from checker import c_check_deferred_body, c_user_method
+from checker_tables import interface_value_implementers, is_interface_value_type
 from driver import startup_order
 from errors import Diagnostic
 from global_values import constant_global_text, is_built_at_startup
 from ir_common import ir_collect_bind_parts
-from program_graph import BUILTIN_RECEIVER_KINDS, ProgramFns, STORING_METHODS, arg_value, calls_function_value, fn_value_callee_tids, interface_receiver, named_functions, node_typings, param_for_arg, struct_literal_tids, typed_targets, types_fit
-from types import get_type_info
+from program_graph import BUILTIN_RECEIVER_KINDS, ProgramFns, STORING_METHODS, arg_value, calls_function_value, fn_value_callee_tids, interface_receiver, named_functions, node_typings, param_for_arg, typed_targets, types_fit, used_defaults, made_with_drop, drop_method, defaults_in_drop, types_within
+from types import get_type_info, type_text
 
 # a piece of code that runs as a whole, known by its node: a function, a closure, a global's
 # binding for its initializer, or the default of a field. `calls` has the bodies that it runs
 # and `globals` the globals that it uses, each with where. `open_calls` has the calls that
 # don't say which function they run, and `values` the closures and functions that it takes as
-# values.
+# values. `made` has the types with a `drop()` that it makes values of.
 struct Body:
     calls: List[(Int, Int)] = []
     globals: List[(Int, Int)] = []
     open_calls: List[Int] = []
     values: List[(Int, Int)] = []
+    made: List[(Int, Int)] = []
 
 struct GlobalOrder:
     fns: ProgramFns
@@ -51,6 +54,8 @@ struct GlobalOrder:
     bodies: Map[Int, Body] = {}
     # the function or closure that each parameter belongs to
     owners: Map[Int, Int] = {}
+    # the type of the value that each `drop()` met so far ends
+    dropped: Map[Int, Int] = {}
     # the bodies that the initializers so far run, and what they leave for later ones: the
     # calls of each body, the function values in the order they are taken, with their types, and
     # the types that have a value. a map or a set has another order in each run, and an error
@@ -121,6 +126,7 @@ fn check_initializer(order: GlobalOrder, binding: Int, place: Int):
     mut ran_by: Map[Int, (Int, Int)] := {binding: (-1, -1)}
     mut queue: List[Int] := [binding]
     mut open_calls: List[(Int, Int)] := []
+    mut made: List[(Int, Int, Int)] := []
     mut next := 0
     while next < queue.len():
         idx := queue[next]
@@ -134,6 +140,8 @@ fn check_initializer(order: GlobalOrder, binding: Int, place: Int):
             visit(order, call.0, idx, call.1, ran_by, queue)
         for call in body.open_calls:
             open_calls.push((call, idx))
+        for value in body.made:
+            made.push((value.0, idx, value.1))
         # each function that these run can pass on or take more function values
         mut has_grown := true
         while has_grown and next == queue.len():
@@ -144,7 +152,21 @@ fn check_initializer(order: GlobalOrder, binding: Int, place: Int):
                     if note_call(order, target, arguments):
                         has_grown = true
                     visit(order, target, call.1, call.0, ran_by, queue)
-    if open_calls.is_empty() and not order.lazy.contains(binding):
+                    for used in used_defaults(call.0, [target], false):
+                        visit(order, used.node, call.1, call.0, ran_by, queue)
+        if next == queue.len():
+            for value in made:
+                # a body that a `drop` runs is read before the next value, which it may keep
+                if next < queue.len():
+                    break
+                if not may_keep(order, binding, queue, value.0):
+                    method := drop_method(value.0)
+                    order.dropped.insert(method, value.0)
+                    visit(order, method, value.1, value.2, ran_by, queue)
+                    for used in defaults_in_drop(value.0):
+                        visit(order, used.node, method, value.2, ran_by, queue)
+    # what the global keeps, another one may not
+    if open_calls.is_empty() and made.is_empty() and not order.lazy.contains(binding):
         for idx in queue:
             order.settled.add(idx)
 
@@ -153,12 +175,35 @@ fn visit(order: GlobalOrder, target: Int, caller: Int, at: Int, ran_by: Map[Int,
         ran_by.insert(target, (caller, at))
         queue.push(target)
 
+# whether a value of type `tid` that is made while `binding` is built can last longer than that: in
+# the global itself, or in one that the bodies in `ran` use.
+fn may_keep(order: GlobalOrder, binding: Int, ran: List[Int], tid: Int) -> Bool:
+    if can_hold(binding, tid):
+        return true
+    for idx in ran:
+        for used in order.bodies[idx].globals:
+            if can_hold(used.0, tid):
+                return true
+    return false
+
+# whether a global can have a value of type `tid` in it. a closure and an interface value can hold
+# anything.
+fn can_hold(binding: Int, tid: Int) -> Bool:
+    types := node_typings(initializer(binding))
+    for whole in types:
+        for part in types_within(whole):
+            if part == tid or get_type_info(part).kind == "function" or is_interface_value_type(part):
+                return true
+    return types.is_empty()
+
 # the body at `idx`, which an initializer runs. what it leaves for later ones is noted once.
 fn meet(order: GlobalOrder, idx: Int) -> Body:
     if order.is_met.contains(idx):
         return order.bodies[idx]
     order.is_met.add(idx)
     order.met.push(idx)
+    # an unread body would look like an empty one
+    c_check_deferred_body(idx)
     body := read_body(order, idx)
     order.bodies.insert(idx, body)
     for call in body.calls:
@@ -269,15 +314,15 @@ fn read_call(order: GlobalOrder, idx: Int, node: Node, module: Int, body: Body):
         # code outside the program runs a function that it is given
         if extern_library(get_node(target)) != "" and passes_function(node):
             body.open_calls.push(idx)
-    if not targets.is_empty():
-        return
-    if runs_arguments(node):
+    if targets.is_empty() and runs_arguments(node):
         body.open_calls.push(idx)
-    for value in omitted_defaults(idx, node):
-        if get_node(value).kind == "lambda":
-            body.values.push((value, value))
+    for used in used_defaults(idx, targets, false):
+        if get_node(used.node).kind == "lambda":
+            body.values.push((used.node, used.node))
         else:
-            body.calls.push((value, idx))
+            body.calls.push((used.node, idx))
+    for tid in made_with_drop(idx, targets, false):
+        body.made.push((tid, idx))
 
 # whether a call is of a builtin that runs a function it is given, as `names.map(shorten)`
 # does. a method that stores it doesn't.
@@ -289,27 +334,6 @@ fn runs_arguments(node: Node) -> Bool:
     for tid in node_typings(node.children[0]):
         if BUILTIN_RECEIVER_KINDS.contains(",{get_type_info(tid).kind},"):
             return passes_function(node)
-    return false
-
-# the defaults of the fields that a struct is built without.
-fn omitted_defaults(idx: Int, node: Node) -> List[Int]:
-    mut defaults: List[Int] := []
-    first := if node.kind == "struct_init": 0 else: 1
-    for tid in struct_literal_tids(idx):
-        info := get_type_info(tid)
-        for name, i in info.fields:
-            value := c_struct_field_default_node(info.name, name)
-            if value >= 0 and not is_given(node, name, i + first):
-                defaults.push(value)
-    return defaults
-
-# whether a call has an argument for a field, with its name or as the child at `at`.
-fn is_given(node: Node, name: String, at: Int) -> Bool:
-    for child, i in node.children:
-        arg := get_node(child)
-        label := if arg.kind == "arg": arg.value else: ""
-        if label == name or label == "" and i == at:
-            return true
     return false
 
 # the bodies that a call may run when it doesn't say which: a function value's, or those of an
@@ -425,7 +449,7 @@ fn report(order: GlobalOrder, binding: Int, used: (Int, Int), last: Int, ran_by:
     mut steps: List[String] := []
     mut idx := last
     while ran_by[idx].0 >= 0:
-        steps.push(step_to(get_node(idx)))
+        steps.push(step_to(order, idx))
         idx = ran_by[idx].0
     steps.reverse()
     if steps.len() > 5:
@@ -448,7 +472,10 @@ fn report(order: GlobalOrder, binding: Int, used: (Int, Int), last: Int, ran_by:
 fn body_module(order: GlobalOrder, idx: Int) -> Int:
     return order.fns.module_of.get_default(idx, order.module_of.get_default(idx, 0))
 
-fn step_to(body: Node) -> String:
+fn step_to(order: GlobalOrder, idx: Int) -> String:
+    if order.dropped.contains_key(idx):
+        return "drops a {type_text(order.dropped[idx])}"
+    body := get_node(idx)
     if body.kind == "fn_decl":
         return "calls {body.value}"
     if body.kind == "lambda":

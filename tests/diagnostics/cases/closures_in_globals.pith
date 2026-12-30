@@ -1,0 +1,64 @@
+# a function in a struct that a global has can run on any task, and so can one that comes back from
+# a function value. neither can capture a list that its maker still holds.
+
+struct Hook:
+    pub mut run: fn() -> Int
+
+struct Named[T]:
+    pub name: String
+    pub mut value: T
+
+struct Closing:
+    pub run: fn() -> Int
+
+impl Drop for Closing:
+    fn drop():
+        print("closed")
+
+interface Handler:
+    fn handle() -> Int
+
+struct Counter:
+    pub count: fn() -> Int
+
+impl Handler for Counter:
+    fn handle() -> Int:
+        return (self.count)()
+
+guard mu:
+    mut hook: Hook := Hook(fn() => 1)
+    mut hooks: List[Hook] := []
+    mut named: Map[String, Named[fn() -> Int]] := {}
+    mut closing: Closing? := none
+    mut handler: Handler? := none
+
+fn add(run: fn() -> Int):
+    locked mu:
+        hooks.push(Hook(run))
+
+fn same(run: fn() -> Int) -> fn() -> Int:
+    return run
+
+fn work(run: fn() -> Int) -> Int:
+    locked mu:
+        return run() + (hook.run)()
+
+fn main():
+    set := [1]
+    added := [2]
+    boxed := [3]
+    closed := [4]
+    handled := [5]
+    passed := [6]
+    size := 7
+    locked mu:
+        hook.run = fn() => set.len()
+        named["a"] = Named("a", fn() => boxed.len())
+        closing = Closing(fn() => closed.len())
+        handler = Counter(fn() => handled.len())
+        hooks.push(Hook(fn() => size))
+    add(fn() => added.len())
+    pass := same
+    run := pass(fn() => passed.len())
+    task := spawn work(run)
+    print("{await task} {set.len() + added.len() + boxed.len() + closed.len() + handled.len() + passed.len()}")

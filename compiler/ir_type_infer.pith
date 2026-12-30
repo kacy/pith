@@ -17,6 +17,7 @@ from ir_symbols import ResolvedCallee, ir_collect_generic_param_names, ir_generi
 from pith_builtins import builtin_method, is_pith_builtin
 from ir_primitives import ir_emit_call1, ir_kind_is_struct_header, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local
+from parser import is_deferred_body
 from ir_collections_ops import ir_lookup_map_value_type_for_expr
 
 # the ir return kind of a struct's fn-value field (e.g. `make: fn() -> T!`),
@@ -1585,6 +1586,8 @@ pub fn ir_extract_param_type(param_idx: Int) -> String:
 ## find body.
 pub fn ir_find_body(fn_idx: Int) -> Int:
     node := get_node(fn_idx)
+    if is_deferred_body(fn_idx):
+        ir_internal_error("the body of '{node.value}' was never read")
     nk := node.children
     for i in 0..nk.len():
         cn := get_node(nk[i])

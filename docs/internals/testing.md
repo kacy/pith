@@ -27,7 +27,7 @@ $ pith test std/sql.pith --filter scan
 ## How the runner works
 
 `pith test` compiles the file's `test` blocks into a small binary and runs it.
-Each test runs in its own forked process. Because of that isolation, a failing
+Each test runs in its own process. Because of that isolation, a failing
 assertion, or even a hard crash like an out-of-bounds index, ends only that one
 test. The rest still run, and every result is reported. The process exits
 non-zero if any test failed, so `pith test` fits straight into a `make` target or
@@ -41,6 +41,23 @@ any other end, such as a crash, the parent prints the status or the signal.
 There is no shared state between tests. One test cannot leave a global, an open
 handle, or a spawned thread behind for the next one, because the next test starts
 from a fresh copy of the process.
+
+That copy is a fork, which has only the thread that called `fork`. An initializer
+can have started others: the workers that run tasks, a pool for blocking calls, or
+the threads of a C library. In a fork, a task would wait for ever for a worker that
+is not there, and a lock that another thread held stays locked. So `start_test`
+counts the threads of the process. With more than one, or when the system gives no
+count, it runs the program again with the test's number in `PITH_TEST_NUMBER`. The
+new process runs the initializers, passes over the tests before that one, and
+reports only its own. It takes the number out of its environment first, because a
+test can run a test program itself. The time of such a test includes the
+initializers. The first process still applies the filter and the tags, and prints
+the totals. Under `PITH_GREEN=0`, the thread of a task ends with the task, so
+the tests can be forks again.
+
+`pith` passes `SIGTERM` and `SIGHUP` on to the program that it runs, and the first
+process of a test program passes them on to the process of the test, so none of the
+three stays behind. Nothing can pass on a `SIGKILL`.
 
 ## Assertions
 
@@ -449,8 +466,10 @@ other kinds of test, all wired through the `Makefile`:
 - **The runner's own output.** `make test-runner-goldens` runs
   `tests/testrunner/fixture.pith` eleven ways and
   `tests/testrunner/no_tests.pith` once, and `tests/testrunner/messages.pith`,
-  where each test fails in another way, once. It compares every line with the
-  golden files in `tests/testrunner/expected/`. The JSON records are a contract with whatever
+  where each test fails in another way, once. `tests/testrunner/tasks.pith`, whose
+  initializers start tasks, runs three ways. The script compares every line with
+  the golden files in `tests/testrunner/expected/`. Then it stops `pith` while
+  `tests/testrunner/waiting.pith` waits, and checks that its processes end. The JSON records are a contract with whatever
   reads them, so they are pinned line for line instead of grepped: a record
   that silently drops a field still passes a grep and breaks every reader.
   Durations vary, so `"duration_ms":<n>` is rewritten to `"duration_ms":<ms>`

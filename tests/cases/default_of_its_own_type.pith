@@ -1,0 +1,38 @@
+# the default of a field can decode or build the struct that it belongs to, or another one that
+# leads back to it. a program that hands such a value to a task is checked and runs.
+import std.json as json
+
+struct Chain:
+    pub ids: List[Int] = [1]
+    pub next: Chain? = json.decode_text[Chain]("x") catch none
+
+struct Left:
+    pub ids: List[Int] = [1]
+    pub other: Right? = json.decode_text[Right]("x") catch none
+
+struct Right:
+    pub ids: List[Int] = [2, 3]
+    pub other: Left? = json.decode_text[Left]("x") catch none
+
+struct Tree:
+    pub ids: List[Int] = [1]
+    pub child: Tree? = if true: none else: Tree([2])
+
+fn count_chain(chain: Chain) -> Int:
+    return chain.ids.len()
+
+fn count_left(left: Left) -> Int:
+    if let right = left.other:
+        return left.ids.len() + right.ids.len()
+    return left.ids.len()
+
+fn count_tree(tree: Tree) -> Int:
+    return tree.ids.len()
+
+fn main():
+    chain := json.decode_text[Chain]("\{\"ids\": [2, 3]\}") catch Chain([], none)
+    print("{await spawn count_chain(chain)}")
+    left := json.decode_text[Left]("\{\"other\": \{\}\}") catch Left([], none)
+    print("{await spawn count_left(left)}")
+    tree := Tree([4, 5, 6])
+    print("{await spawn count_tree(tree)}")

@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# checks that a build leaves the bodies of the library's functions until the program needs them,
+# and that it finds all of those.
+#
+# tests/library_bodies/std/late/ has modules that are made for this. each program in
+# tests/library_bodies/ is compiled against a copy of std with these modules in it, and its output,
+# or the errors that the compiler reports, has to be the one in expected/. __STD__ in there stands
+# for the directory of the copy. a program without an error in its own code gives the same with
+# all bodies at once, which is what PITH_SHARING_FULL=1 asks for.
+#
+# LIBRARY_BODIES_UPDATE=1 writes the expected files instead; read every line of them.
+set -u
+export LC_ALL=C
+
+pith="$PWD/target/release/pith"
+cases="$PWD/tests/library_bodies"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+fail=0
+
+cp -R std "$work/std"
+cp -R "$cases/std/late" "$work/std/"
+export PITH_HOME="$work" PITH_SELF_HOST="$PWD/compiler/pith_main" PITH_IR_DRIVER="$PWD/compiler/ir_driver" \
+    PITH_RUNTIME_LIB="$PWD/target/release/libpith_runtime.a"
+unset PITH_SHARING_FULL
+
+# compare <label> <name of the expected file> <output>
+compare() {
+    got=$(printf '%s\n' "$3" | sed "s|$work/std|__STD__|g")
+    if [ "${LIBRARY_BODIES_UPDATE:-0}" = 1 ]; then
+        printf '%s\n' "$got" > "$cases/expected/$2.txt"
+    elif printf '%s\n' "$got" | diff -u "$cases/expected/$2.txt" -; then
+        echo "ok   $1"
+    else
+        echo "FAIL $1"
+        fail=1
+    fi
+}
+
+cd "$cases" || exit 1
+for name in ways types trap own_errors reached_errors escape generic_error reached_syntax open_bracket unread_errors; do
+    compare "$name" "$name" "$("$pith" run "$name.pith" 2>&1)"
+done
+for name in ways types trap reached_errors escape reached_syntax open_bracket; do
+    compare "$name with all bodies at once" "$name" "$(PITH_SHARING_FULL=1 "$pith" run "$name.pith" 2>&1)"
+done
+# each of these modules is the only one that needs some other module, for what is in its body. the
+# library has many of those, so this compiles them with the program, as quarantine asks for.
+needs=""
+for module in std/late/needs_*.pith; do
+    name=$(basename "$module" .pith)
+    printf 'import std.late.%s as late\n\nfn main():\n    print(late.text())\n' "$name" > "$work/$name.pith"
+    needs="$needs$name: $(PITH_QUARANTINE=1 "$pith" run "$work/$name.pith" 2>&1)
+"
+done
+compare "modules that only an unread body needs" needs "${needs%
+}"
+# who works on a module of the library sees all of its errors
+compare "check of a library module" check_wrong "$("$pith" check "$work/std/late/wrong.pith" 2>&1)"
+compare "check of a program that imports it" check_unread_errors "$("$pith" check unread_errors.pith 2>&1)"
+compare "tests of a library module" test_wrong "$("$pith" test "$work/std/late/wrong.pith" 2>&1)"
+
+if [ "$fail" -ne 0 ]; then
+    exit 1
+fi
+echo "all library body cases passed"

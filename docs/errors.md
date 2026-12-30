@@ -1520,7 +1520,16 @@ A block that moves the value out and gives the field a new one, `out =
 self.items` then `self.items = []`, is a take and is allowed, since the guard
 no longer reaches the old buffer. So is reading an element and removing it
 in the same block (`v = xs[k]` then `xs.remove(k)`), and `take` on a guarded
-map. Those `take` and read-plus-remove exemptions do not apply if the container
+map. Nothing that can fail may run between the read and the new value. An error
+there ends the block with the old value both in the guard and outside of it. A
+call and an index count as something that can fail. Constructors, comparisons,
+`push`, `len`, `is_empty` and `copy` don't, nor does `insert` on a map. In
+`taken := self.items`, no other code has the value until the block uses `taken`,
+so an index or arithmetic is allowed up to that point, and two elements can be
+swapped. A call is still refused there, because a `holding` function can change
+what the lock guards. The path also has to name the same place both times: with
+`rows := lists[i]`, `i` can't change before `lists[i] = []`. Those `take` and
+read-plus-remove exemptions do not apply if the container
 is mutated or reordered between the read and `remove(k)`, if the read runs
 inside a loop with replacement outside, or if the guard aliases another buffer
 or holds internal duplicates. Guarded values are also tracked through

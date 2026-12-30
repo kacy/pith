@@ -5,9 +5,9 @@
 # E271 (guarded access without lock), E275 (frozen mutations), and E276
 # (guarded handles escaping a `locked` block).
 
-from ast import Node, get_node, node_kind, unwrap_tail_match, collect_tail_match_exprs
+from ast import Node, get_node, node_kind, node_value, strip_generic_params, unwrap_tail_match, collect_tail_match_exprs
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
-from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type, is_type_argument, parse_integer_string, writes_through_pointer
+from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_constructor_name, is_runtime_buffer_type, parse_integer_string, struct_default_of, struct_instance_decl_of, writes_through_pointer
 from errors import Diagnostic
 from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
 from types import get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
@@ -16,6 +16,10 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type, sho
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
 ## the methods that write to a value for which writes_through_pointer is true.
 pub BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,room,grew,wipe,"
+
+# the kinds of nodes that always go on to what comes next, when the nodes under them do. any other
+# one can leave the block, or end the function with a runtime error.
+KINDS_THAT_GO_ON := ",ident,self,int_lit,float_lit,string_lit,bool_lit,none_lit,binding,assignment,field_access,block,body,then,else,if_stmt,if_let,if_expr,if_let_expr,elif,elif_branch,elif_let_branch,match_expr,arm,arg,list,map,entry,set,tuple,expr_stmt,"
 
 # the mutex paths held at the statement being checked: the function's
 # `holding` paths first, then the `locked` blocks around the statement,
@@ -1076,7 +1080,7 @@ fn check_tail_match_escapes(match_idx: Int):
     for val_idx in exprs:
         name := escaping_guarded_read(val_idx)
         if name != "":
-            report_escape(val_idx, name, "this returns its value out of the block")
+            report_escape(val_idx, name, "this returns its value out of the block", match_idx)
         else:
             note_guarded_escape(val_idx, "this returns its value out of the block")
 
@@ -1125,8 +1129,25 @@ fn collect_bound_decls(idx: Int, out: Map[Int, Bool]):
     for child in node.children:
         collect_bound_decls(child, out)
 
-fn report_escape(at: Int, name: String, how: String):
-    report_error_with_fix_at(at, "E276", "'" + name + "' is guarded, and " + how + ", so the buffer is reached after the lock is released", "copy what is needed inside the block, or declare the field `frozen` outside the guard block if it is never changed")
+fn report_escape(at: Int, name: String, how: String, block: Int):
+    fix := if assigns_path(block, locked_path_key(read_behind(at))): "put the new value into '{name}' right after the old one is read: what can fail, such as a call or an index, comes before or after the two" else: "copy what is needed inside the block, or declare the field `frozen` outside the guard block if it is never changed"
+    report_error_with_fix_at(at, "E276", "'" + name + "' is guarded, and " + how + ", so the buffer is reached after the lock is released", fix)
+
+# what a local was made from, or the node itself when it names no local
+fn read_behind(idx: Int) -> Int:
+    if node_kind(idx) != "ident" or not definition_of_contains(idx):
+        return idx
+    made := get_node(definition_of_get(idx))
+    is_local := made.kind == "binding" and global_guard_key_of(definition_of_get(idx)) == "" and not made.children.is_empty()
+    return if is_local: made.children[made.children.len() - 1] else: idx
+
+fn assigns_path(idx: Int, path: String) -> Bool:
+    if path == "":
+        return false
+    node := get_node(idx)
+    if node.kind == "assignment" and locked_path_key(node.children[0]) == path:
+        return true
+    return node.children.filter(fn(child: Int) => assigns_path(child, path)).len() > 0
 
 fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int, lock: String):
     node := get_node(idx)
@@ -1152,19 +1173,19 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int, lock: String)
                 record_guarded_alias(definition_of_get(node.children[0]), source, src_key)
         elif not stays and not block_replaces(block, node.children[1]):
             if name != "":
-                report_escape(node.children[1], name, "this stores its value where it outlives the block")
+                report_escape(node.children[1], name, "this stores its value where it outlives the block", block)
             else:
                 note_guarded_escape(node.children[1], "this stores its value where it outlives the block")
     elif (node.kind == "return" or node.kind == "fail") and node.children.len() >= 1:
         name := escaping_guarded_read(node.children[0])
         if name != "":
-            report_escape(node.children[0], name, "this returns its value out of the block")
+            report_escape(node.children[0], name, "this returns its value out of the block", block)
         else:
             note_guarded_escape(node.children[0], "this returns its value out of the block")
     elif node.kind == "lambda":
         captured := first_guarded_read(idx)
         if captured >= 0:
-            report_escape(captured, escaping_guarded_read(captured), "a closure made inside the block captures it")
+            report_escape(captured, escaping_guarded_read(captured), "a closure made inside the block captures it", block)
         else:
             note_captured_guarded_reads(idx)
         return
@@ -1196,39 +1217,50 @@ fn only_calls(idx: Int, decl: Int, is_later: Bool) -> Bool:
             return false
     return true
 
-## whether a `locked` block unconditionally takes the value read at `read_idx`
-## out of its guard *after* the read: assigning the path a new value, or
-## removing the element read (`v = xs[k]` then `xs.remove(k)`). an assignment
-## before the read or inside a conditional branch does not replace it.
+# a value that a `locked` block reads out of its guard, and that has to be replaced there before
+# anything can end the block
+struct Take:
+    read: Int
+    path: String
+    # the variables that the path reads
+    variables: List[String]
+    # what `xs.remove(k)` has to name to take out what `v = xs[k]` has read
+    container: String
+    key: String
+    # the locals that can hold something of the guard
+    tainted: Map[Int, Bool]
+    # the local that the read makes, as long as nothing has used it, or -1. what fails until then
+    # has left the value with the guard alone.
+    mut unused: Int
+
+## whether a `locked` block always takes the value read at `read_idx` out of its guard *after* the
+## read: it assigns the path a new value, or removes the element (`v = xs[k]` then `xs.remove(k)`).
+## until then, nothing may happen that can fail or that gives the path another meaning.
 pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
     path := locked_path_key(read_idx)
     if path == "":
         return false
-    mut remove_base := ""
-    mut remove_key := ""
-    mut remove_key_is_ident := false
     node := get_node(read_idx)
-    if node.kind == "index" and node.children.len() == 2:
-        key_node := get_node(node.children[1])
-        if key_node.kind == "ident":
-            remove_base = locked_path_key(node.children[0])
-            remove_key = locked_path_key(node.children[1])
-            remove_key_is_ident = true
-        elif key_node.kind == "int_lit" or key_node.kind == "string_lit":
-            remove_base = locked_path_key(node.children[0])
-            remove_key = key_node.kind + ":" + key_node.value
+    is_element := node.kind == "index" and node.children.len() == 2
+    take := Take(read: read_idx, path: path, variables: locked_path_variables(read_idx), container: if is_element: locked_path_key(node.children[0]) else: "", key: if is_element: element_key(node.children[1]) else: "", tainted: {}, unused: -1)
     # track every local bound or assigned from any guarded expression inside
     # `block` (ignoring `block_replaces` itself) so writing an alias back
     # (`a := items; out = items; items = a`) cannot pass as a fresh replacement.
-    mut tainted: Map[Int, Bool] := {}
     mut pass := 0
     while pass < 6:
-        before := tainted.len()
-        collect_tainted_locals(block, read_idx, tainted)
-        if tainted.len() == before:
+        before := take.tainted.len()
+        collect_tainted_locals(block, read_idx, take.tainted)
+        if take.tainted.len() == before:
             break
         pass += 1
-    return block_replaces_after_read(block, path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted)
+    return is_replaced_after_read(block, take)
+
+# what names the key of an element: a variable or a literal, or "" for any other key
+fn element_key(idx: Int) -> String:
+    node := get_node(idx)
+    if node.kind == "ident":
+        return locked_path_key(idx)
+    return if node.kind == "int_lit" or node.kind == "string_lit": "{node.kind}:{node.value}" else: ""
 
 fn collect_tainted_locals(idx: Int, read_idx: Int, tainted: Map[Int, Bool]):
     node := get_node(idx)
@@ -1332,128 +1364,118 @@ fn ast_subtree_contains(idx: Int, target: Int) -> Bool:
             return true
     return false
 
-fn stmt_may_exit_early(idx: Int) -> Bool:
-    node := get_node(idx)
-    # the `!` of `Channel[Int!]` is part of a type
-    if node.kind == "lambda" or is_type_argument(idx):
-        return false
-    if node.kind == "return" or node.kind == "fail" or node.kind == "break" or node.kind == "continue" or node.kind == "try" or node.kind == "unwrap":
+# whether the block still has the chance to replace the value of `take` after the node `idx`, which
+# `parent` has as a child
+fn keeps_take(idx: Int, parent: Int, take: Take) -> Bool:
+    if take.unused >= 0 and names_variable(idx, take.unused):
+        take.unused = -1
+    return always_goes_on(idx, take) and reassigned_part(idx, take.path, take.variables) == "" and not expr_has_other_path_take(idx, take.path, take.read, parent)
+
+fn names_variable(idx: Int, decl: Int) -> Bool:
+    if node_kind(idx) == "ident" and definition_of_contains(idx) and definition_of_get(idx) == decl:
         return true
-    for child in node.children:
-        if stmt_may_exit_early(child):
-            return true
-    return false
+    return get_node(idx).children.filter(fn(child: Int) => names_variable(child, decl)).len() > 0
 
-fn stmt_mutates_ident(idx: Int, name: String) -> Bool:
-    if name == "":
-        return false
+# whether what comes after a node always runs, as far as `take` needs it. anything that isn't known
+# to go on can leave the block, or end the function with a runtime error. what fails before the
+# read has its value takes nothing, so the read itself goes on, and so does a statement that only
+# stores it.
+fn always_goes_on(idx: Int, take: Take) -> Bool:
     node := get_node(idx)
-    if node.kind == "lambda":
+    if idx == take.read or node.kind == "lambda":
+        return true
+    if not (KINDS_THAT_GO_ON.contains(",{node.kind},") or node.kind.starts_with("pat_") or operator_goes_on(node, take) or call_goes_on(idx, node, take)):
         return false
-    if node.kind == "assignment" and node.children.len() >= 1:
-        if locked_path_key(node.children[0]) == name:
-            return true
-    for child in node.children:
-        if stmt_mutates_ident(child, name):
-            return true
-    return false
+    # the first part of a binding can be its type, and that of a call is what it calls
+    skipped := if node.kind == "binding": node.children.len() - 1 elif node.kind == "call": 1 else: 0
+    parts := node.children.slice(skipped, node.children.len())
+    if ",binding,assignment,method_call,".contains(",{node.kind},") and parts.filter(fn(part: Int) => argument_value(part) == take.read).len() > 0:
+        return true
+    return parts.filter(fn(part: Int) => not always_goes_on(part, take)).is_empty()
 
-# true when `idx` may mutate, reorder, replace, or pass to a call the container
-# at `base` (e.g. `queues.reverse()`, `queues.insert(...)`, `queues[0] = ...`,
-# `queues = ...`, `shuffle(queues)`), invalidating an index-based `remove(k)`.
-fn stmt_mutates_container(idx: Int, base: String) -> Bool:
-    if base == "":
+# whether an operator goes on: a comparison of plain values, or one of Bools. any other one, and an
+# index, can fail and does nothing else.
+fn operator_goes_on(node: Node, take: Take) -> Bool:
+    if not ",unary,binary,index,".contains(",{node.kind},"):
         return false
+    if take.unused >= 0:
+        return true
+    tid := c_get_expr_type(node.children[0])
+    return node.value == "not" or ",and,or,eq,neq,lt,gt,lte,gte,".contains(",{node.value},") and not is_error_type(tid) and get_type_info(tid).kind == "primitive"
+
+# whether a call goes on: one that makes a struct or an enum, or one of a few methods of the
+# builtin collections
+fn call_goes_on(idx: Int, node: Node, take: Take) -> Bool:
+    if node.kind != "call" and node.kind != "method_call":
+        return false
+    decl := called_declaration(idx)
+    made := c_get_expr_type(idx)
+    if makes_struct(idx, node, decl, made):
+        info := get_type_info(made)
+        return info.fields.filter(fn(field: String) => default_can_fail(struct_default_of(info.name, field), take)).is_empty()
+    tid := c_get_expr_type(node.children[0])
+    if node.kind == "call" or decl >= 0 or is_error_type(tid):
+        return false
+    return match get_type_info(tid).kind:
+        # the name of an enum has the type itself, as in `State.Busy(rows)`
+        "enum" => made == tid
+        "list" => ",push,copy,len,is_empty,".contains(",{node.value},")
+        "map" => ",insert,copy,len,is_empty,contains_key,".contains(",{node.value},")
+        "set" => ",add,copy,len,is_empty,contains,".contains(",{node.value},")
+        _ => false
+
+# whether a call names a struct, to make a value of it. `decl` is what the checker found for the
+# call, and `made` is its type. a generic struct without its types written out has no entry of its own.
+fn makes_struct(idx: Int, node: Node, decl: Int, made: Int) -> Bool:
+    if decl >= 0:
+        return node_kind(decl) == "struct_decl"
+    name := if node.kind == "call": node_value(node.children[0]) else: node.value
+    generic := struct_instance_decl_of(made)
+    return is_constructor_name(idx) or is_constructor_name(node.children[0]) or (generic >= 0 and strip_generic_params(node_value(generic)) == name)
+
+fn default_can_fail(value: Int, take: Take) -> Bool:
+    return value >= 0 and not always_goes_on(value, take)
+
+# the value of an argument, with or without a name
+fn argument_value(idx: Int) -> Int:
     node := get_node(idx)
-    if node.kind == "lambda":
-        return false
-    if node.kind == "assignment" and node.children.len() >= 1:
-        lhs_key := locked_path_key(node.children[0])
-        if lhs_key == base or lhs_key.starts_with(base + "["):
-            return true
-    if node.kind == "method_call" and node.children.len() >= 1:
-        recv_key := locked_path_key(node.children[0])
-        if recv_key == base and (COLLECTION_MUTATORS.contains("," + node.value + ",") or called_declaration(idx) >= 0):
-            return true
-    if node.kind == "call" and node.children.len() >= 1:
-        for child, i in node.children:
-            if i >= 1:
-                mut av := child
-                if get_node(av).kind == "arg" and get_node(av).children.len() > 0:
-                    av = get_node(av).children[0]
-                if locked_path_key(av) == base:
-                    return true
-    for child in node.children:
-        if stmt_mutates_container(child, base):
-            return true
-    return false
+    return if node.kind == "arg" and not node.children.is_empty(): node.children[0] else: idx
 
-fn stmt_is_remove_call(idx: Int, base: String, key: String, key_is_ident: Bool) -> Bool:
-    if base == "":
+# whether a statement is the `remove` that takes out what `take` has read
+fn removes_element(idx: Int, take: Take) -> Bool:
+    if take.container == "" or take.key == "":
         return false
-    mut cur := idx
-    if get_node(cur).kind == "expr_stmt" and get_node(cur).children.len() == 1:
-        cur = get_node(cur).children[0]
-    node := get_node(cur)
-    if node.kind == "method_call" and node.value == "remove" and node.children.len() == 2 and locked_path_key(node.children[0]) == base:
-        mut arg_idx := node.children[1]
-        if node_kind(arg_idx) == "arg":
-            arg_idx = get_node(arg_idx).children[0]
-        arg := get_node(arg_idx)
-        if key_is_ident:
-            if arg.kind == "ident" and locked_path_key(arg_idx) == key:
+    outer := get_node(idx)
+    node := if outer.kind == "expr_stmt" and outer.children.len() == 1: get_node(outer.children[0]) else: outer
+    return node.kind == "method_call" and node.value == "remove" and node.children.len() == 2 and locked_path_key(node.children[0]) == take.container and element_key(argument_value(node.children[1])) == take.key
+
+# whether a statement replaces the value of `take` on every way through it
+fn always_replaces(idx: Int, take: Take) -> Bool:
+    node := get_node(idx)
+    if node.kind == "assignment" and node.children.len() >= 2 and node.children[1] != take.read:
+        value := node.children[1]
+        if locked_path_key(node.children[0]) == take.path and locked_path_key(value) != take.path:
+            if always_goes_on(value, take) and not expr_mentions_guarded_or_tainted(value, take.read, take.tainted):
                 return true
-        elif (arg.kind == "int_lit" or arg.kind == "string_lit") and (arg.kind + ":" + arg.value) == key:
-            return true
-    return false
-
-fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool, tainted: Map[Int, Bool]) -> Bool:
-    node := get_node(idx)
-    if node.kind == "assignment" and node.children.len() >= 2 and node.children[1] != read_idx:
-        if locked_path_key(node.children[0]) == path and locked_path_key(node.children[1]) != path:
-            if not stmt_may_exit_early(node.children[1]) and not expr_mentions_guarded_or_tainted(node.children[1], read_idx, tainted):
-                return true
-    if stmt_is_remove_call(idx, remove_base, remove_key, remove_key_is_ident):
+    if removes_element(idx, take):
         return true
     if node.kind == "block" or node.kind == "body" or node.kind == "then" or node.kind == "else":
-        mut cur_base := remove_base
         for child in node.children:
-            if stmt_replaces_unconditionally(child, path, read_idx, cur_base, remove_key, remove_key_is_ident, tainted):
+            if always_replaces(child, take):
                 return true
-            if expr_has_other_path_take(child, path, read_idx, idx):
+            if not keeps_take(child, idx, take):
                 return false
-            if stmt_may_exit_early(child):
-                return false
-            if cur_base != "" and ((remove_key_is_ident and stmt_mutates_ident(child, remove_key)) or stmt_mutates_container(child, cur_base)):
-                cur_base = ""
         return false
-    if node.kind == "if_stmt" and node.children.len() >= 3:
-        if stmt_may_exit_early(node.children[0]) or expr_has_other_path_take(node.children[0], path, read_idx, idx):
-            return false
-        mut branch_base := remove_base
-        if branch_base != "" and ((remove_key_is_ident and stmt_mutates_ident(node.children[0], remove_key)) or stmt_mutates_container(node.children[0], branch_base)):
-            branch_base = ""
-        last_child := get_node(node.children[node.children.len() - 1])
-        if last_child.kind != "else":
-            return false
-        mut ci := 1
-        while ci < node.children.len():
-            branch := get_node(node.children[ci])
-            if branch.kind == "then" or branch.kind == "else":
-                if not stmt_replaces_unconditionally(node.children[ci], path, read_idx, branch_base, remove_key, remove_key_is_ident, tainted):
-                    return false
-            elif branch.kind == "elif" and branch.children.len() >= 2:
-                if stmt_may_exit_early(branch.children[0]) or expr_has_other_path_take(branch.children[0], path, read_idx, node.children[ci]):
-                    return false
-                if branch_base != "" and ((remove_key_is_ident and stmt_mutates_ident(branch.children[0], remove_key)) or stmt_mutates_container(branch.children[0], branch_base)):
-                    branch_base = ""
-                if not stmt_replaces_unconditionally(branch.children[1], path, read_idx, branch_base, remove_key, remove_key_is_ident, tainted):
-                    return false
-            else:
+    if node.kind != "if_stmt" or node_kind(node.children[node.children.len() - 1]) != "else" or not keeps_take(node.children[0], idx, take):
+        return false
+    for child, i in node.children:
+        branch := get_node(child)
+        if branch.kind == "elif":
+            if not keeps_take(branch.children[0], child, take) or not always_replaces(branch.children[1], take):
                 return false
-            ci += 1
-        return true
-    return false
+        elif i > 0 and not always_replaces(child, take):
+            return false
+    return true
 
 fn subtree_has_loop_containing(idx: Int, target: Int) -> Bool:
     if not ast_subtree_contains(idx, target):
@@ -1466,54 +1488,45 @@ fn subtree_has_loop_containing(idx: Int, target: Int) -> Bool:
             return true
     return false
 
-fn block_replaces_after_read(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool, tainted: Map[Int, Bool]) -> Bool:
+fn is_replaced_after_read(idx: Int, take: Take) -> Bool:
     node := get_node(idx)
     if node.kind == "block" or node.kind == "body":
         mut found := -1
         for child, i in node.children:
-            if ast_subtree_contains(child, read_idx):
+            if ast_subtree_contains(child, take.read):
                 found = i
                 break
         if found < 0:
             return false
-        if block_replaces_after_read(node.children[found], path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted):
+        if is_replaced_after_read(node.children[found], take):
             return true
-        if subtree_has_loop_containing(node.children[found], read_idx):
+        first := get_node(node.children[found])
+        if first.kind == "binding" and first.children[first.children.len() - 1] == take.read:
+            take.unused = node.children[found]
+        # the statement with the read may not read the path twice either
+        if subtree_has_loop_containing(node.children[found], take.read) or not keeps_take(node.children[found], idx, take):
             return false
-        if stmt_may_exit_early(node.children[found]):
-            return false
-        # refuse a second take of the same path in the same statement or in
-        # an earlier statement not separated by a replacement (`a = items; b = items; items = []`).
-        if expr_has_other_path_take(node.children[found], path, read_idx, idx):
-            return false
+        # refuse a second take of the same path in an earlier statement not
+        # separated by a replacement (`a = items; b = items; items = []`).
         mut prev := found - 1
         while prev >= 0:
             p_stmt := node.children[prev]
-            if stmt_replaces_unconditionally(p_stmt, path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted):
+            if always_replaces(p_stmt, take):
                 break
-            if expr_has_other_path_take(p_stmt, path, read_idx, idx):
+            if expr_has_other_path_take(p_stmt, take.path, take.read, idx):
                 return false
             prev -= 1
-        mut cur_base := remove_base
-        if cur_base != "" and ((remove_key_is_ident and stmt_mutates_ident(node.children[found], remove_key)) or stmt_mutates_container(node.children[found], cur_base)):
-            cur_base = ""
-        mut j := found + 1
-        while j < node.children.len():
-            stmt := node.children[j]
-            if stmt_replaces_unconditionally(stmt, path, read_idx, cur_base, remove_key, remove_key_is_ident, tainted):
-                return true
-            if expr_has_other_path_take(stmt, path, read_idx, idx):
-                return false
-            if stmt_may_exit_early(stmt):
-                return false
-            if cur_base != "" and ((remove_key_is_ident and stmt_mutates_ident(stmt, remove_key)) or stmt_mutates_container(stmt, cur_base)):
-                cur_base = ""
-            j += 1
+        for stmt, i in node.children:
+            if i > found:
+                if always_replaces(stmt, take):
+                    return true
+                if not keeps_take(stmt, idx, take):
+                    return false
         return false
     if node.kind == "if_stmt" or node.kind == "then" or node.kind == "elif" or node.kind == "else" or node.kind == "if_let" or node.kind == "if_expr" or node.kind == "if_let_expr" or node.kind == "elif_branch" or node.kind == "elif_let_branch" or node.kind == "while_stmt" or node.kind == "while_let" or node.kind == "for_stmt" or node.kind == "locked_stmt" or node.kind == "match_expr" or node.kind == "arm":
         for child in node.children:
-            if ast_subtree_contains(child, read_idx):
-                return block_replaces_after_read(child, path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted)
+            if ast_subtree_contains(child, take.read):
+                return is_replaced_after_read(child, take)
     return false
 
 # a guarded read leaving its block whose value holds no collection may still

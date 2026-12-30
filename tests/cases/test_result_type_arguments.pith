@@ -1,6 +1,5 @@
 # the `!` of `Channel[String!]` is part of a type. in the arguments of a `spawn` and in a
-# `defer` it was taken for an early exit, and refused. so it was between taking a list out of its
-# lock and putting another in its place.
+# `defer` it was taken for an early exit, and refused.
 import result_type_arguments_lib as lib
 
 guard mu:
@@ -49,11 +48,22 @@ fn take(n: Int) -> List[Int]:
     mut size := 0
     locked mu:
         out = items
+        items = [n]
         size = Channel[Int!](n).len() + Channel[(Int!, List[Int?])](n).len()
         size += make[Int!](n).len() + lib.channel_of[Int?](n).len()
-        items = [n]
     out.push(size)
     return out
+
+# nothing here can fail, so it may be between taking a list out of its lock and putting another in
+# its place
+fn swap(n: Int) -> Int:
+    locked mu:
+        old := items
+        waiting := Channel[Int!](n)
+        failed: List[Int!] := []
+        items = [n, n]
+        waiting.close()
+        return old.len() + failed.len()
 
 fn main():
     first := spawn sent(Channel[Int!](1), 3)
@@ -67,4 +77,4 @@ fn main():
     print("{sent(await sixth, 6)}")
     print("{deferred(1)}")
     print("{failing(-1).is_err}")
-    print("{take(7)} {take(8)}")
+    print("{take(7)} {take(8)} {swap(9)} {swap(9)}")

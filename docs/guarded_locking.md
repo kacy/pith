@@ -173,6 +173,16 @@ fn main():
 0 left
 ```
 
+Put the new value in right after you read the old one. Anything that can fail, such as a call,
+goes before or after those two lines:
+
+```pith no-check
+unread := load_unread()
+locked inbox_mu:
+    taken := inbox
+    inbox = unread
+```
+
 To take one entry out of a guarded map, use `m.take(key)`, or read `m[key]` and
 then call `m.remove(key)` in the same block. That stops working if you change the
 container between the two, or read inside a loop and replace outside it.

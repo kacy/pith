@@ -3,8 +3,8 @@ tests/diagnostics/cases/handed_on_by_a_callback.pith:105:22: error[E248]: a clos
                              ^
   fix: build the value inside the closure, hand the task a copy, or keep it in a `guard` block
 
-tests/diagnostics/cases/handed_on_by_a_callback.pith:146:22: error[E248]: a closure that reaches another task cannot capture 'rows' (a list), which the scope that made the closure still holds; the closure reaches the task through parameter 'job' of 'run', then a spawn at tests/diagnostics/cases/handed_on_by_a_callback.pith:101
-  146 |     jobs := [fn() => rows.len()]
+tests/diagnostics/cases/handed_on_by_a_callback.pith:150:22: error[E248]: a closure that reaches another task cannot capture 'rows' (a list), which the scope that made the closure still holds; the closure reaches the task through parameter 'job' of 'run', then a spawn at tests/diagnostics/cases/handed_on_by_a_callback.pith:101
+  150 |     jobs := [fn() => rows.len()]
                              ^
   fix: build the value inside the closure, hand the task a copy, or keep it in a `guard` block
 
@@ -83,7 +83,12 @@ tests/diagnostics/cases/handed_on_by_a_callback.pith:134:26: error[E248]: a spaw
                                  ^
   fix: hand over a value nothing else holds: build it in the call, or move a local the scope does not use again
 
-tests/diagnostics/cases/handed_on_by_a_callback.pith:140:18: error[E248]: 'start' hands it to another task, so it must hold no buffer anything else reaches, and this argument shares one with 'rows', which this scope uses again
-  140 |     tasks := map([rows], start)
+tests/diagnostics/cases/handed_on_by_a_callback.pith:139:63: error[E248]: a spawned task cannot take this value: it shares a buffer with 'rows', a closure's argument, which its caller still holds, and both tasks would reach it
+  139 |     return [[1], [2]].map(fn(rows: List[Int]) => spawn change(rows))
+                                                                      ^
+  fix: hand over a copy, or do this in a function with a name, as in `parts.map(start)`: each call of one is checked by what it gets
+
+tests/diagnostics/cases/handed_on_by_a_callback.pith:144:18: error[E248]: 'start' hands it to another task, so it must hold no buffer anything else reaches, and this argument shares one with 'rows', which this scope uses again
+  144 |     tasks := map([rows], start)
                          ^
   fix: pass a value nothing else holds, or a copy

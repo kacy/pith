@@ -3012,7 +3012,8 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
                     return name + ", which '" + local_name(h) + "' also holds"
         if used_again(af, body, members, value):
             if not frozen_only:
-                return name + ", which this scope uses again"
+                used := members.filter(fn(m: Int) => used_again(af, body, [m], value))
+                return "{if used.is_empty(): name else: "'{local_name(used[0])}'"}, which this scope uses again"
             if g.mutated.contains_key(root):
                 return name + ", which this scope still changes in place"
         if not frozen_only or g.mutated.contains_key(root):
@@ -3544,6 +3545,12 @@ fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
 fn fix_for(what: String, usual: String) -> String:
     return if what.contains(", whose `drop` "): "use a copy, or the whole value that this is a part of" else: usual
 
+# how to fix a handover that is refused because of `what`
+fn hand_over_fix(what: String) -> String:
+    if what.ends_with("a closure's argument, which its caller still holds"):
+        return "hand over a copy, or do this in a function with a name, as in `parts.map(start)`: each call of one is checked by what it gets"
+    return "hand over a value nothing else holds: build it in the call, or move a local the scope does not use again"
+
 # judge each value the body hands to another task, stores into a guarded
 # collection, or passes to a parameter its callee keeps that way, reporting
 # the shared ones when `report` is set. the result maps each parameter of
@@ -3566,7 +3573,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                     refused.insert(ev.b, true)
                     if report:
                         node := get_node(ev.b)
-                        af.out.push(Diagnostic("error", "E248", ev.what + " this value: it shares a buffer with " + what + ", and both tasks would reach it", file, node.line, node.col, fix_for(what, "hand over a value nothing else holds: build it in the call, or move a local the scope does not use again")))
+                        af.out.push(Diagnostic("error", "E248", ev.what + " this value: it shares a buffer with " + what + ", and both tasks would reach it", file, node.line, node.col, fix_for(what, hand_over_fix(what))))
         elif ev.kind == "task_read" and not refused.contains_key(ev.a) and node_may_share(af, ev.b):
             # what the task reads must be moved, or be a value nothing
             # changes, which both tasks may read at once

@@ -105,7 +105,7 @@ run_one() {
     elif {
       grep -E '^  (unbalanced|borrow|undecided fn|join): ' "$work/report.out" || true
       awk '$1=="func"{name=$2; marked=0} $1=="mark"{marked=1}
-        $1=="endfunc" && !marked && name !~ /(^|\$)__(cc|dtor|opt|tuple|result|kinded_release|enum_eq)_/{print "  without marks: " name}' "$work/withmarks.ir"
+        $1=="endfunc" && !marked && name !~ /(^|\$)__(cc|dtor|opt|tuple|result|enum_eq)_/{print "  without marks: " name}' "$work/withmarks.ir"
     } > "$work/counts.out" && [ -s "$work/counts.out" ]; then
       {
         printf 'COUNT CHECK: %s\n' "$f"

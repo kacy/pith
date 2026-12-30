@@ -483,14 +483,15 @@ mark payload REG KIND...    the kind of the value in the optional in register
                             `unknown`.
 mark element REG KIND       the kind of an element of the list or the channel in
                             register REG, when that has a count or is `unknown`.
-mark mixed NAME             NAME holds different kinds on different paths; a
-                            side slot records which, and the cleanup reads it.
+mark result REG             the new block in register REG is a result box. it has
+                            no destructor: whoever gets it releases the value or
+                            the error in it.
 mark untracked NAME         NAME is never released by the cleanup.
 ```
 
-A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
+A function's `kind`, `owns` and `untracked` marks come just before its
 `endfunc`. A loop's marks come where the loop sets up its slots. A `sets`, `holds`,
-`payload` or `element` mark, or the `kind` of a register, comes next to the instruction it
+`payload`, `element` or `result` mark, or the `kind` of a register, comes next to the instruction it
 describes.
 A slot with no mark is one the emitter made for a scalar, such as the flag a
 short-circuit `and` keeps.
@@ -606,7 +607,7 @@ only when the flag is clear. It reads a result box's `ok` or `err` slot as a
 payload the box hands over when it is freed, an optional's `optval` as a
 field read, and the flag of a channel receive or a getter as a null test that
 follows the value into locals. A box passed to the emitted unshare keeps its payload,
-and so does one released through an emitted release helper; a destructor
+which must have a count by then, and so does one released through an emitted release helper; a destructor
 set to null leaves the box a shell. An `await` of a task returning `T!` is
 typed `tuple`, so the box it hands back is counted like a call's.
 
@@ -783,26 +784,26 @@ any calling convention other than System V or Apple aarch64.
 **Runtime tag spaces (do not confuse them).** Two integer tag spaces cross the
 IR/runtime boundary for different purposes:
 
-| Code | `ListTypeTag` (`collections/list/mod.rs`, documented in `abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs` / `ir_kinded_code`): `pith_cc_visit` & kinded-local release |
+| Code | `ListTypeTag` (`collections/list/mod.rs`, documented in `abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs`): `pith_cc_visit` & closure environments |
 |------|-------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
 | `0` | `Primitive` (scalar / uncounted) | unused / plain |
-| `1` | `String` | `STRING` (kinded-local release only; leaf to CC) |
+| `1` | `String` | `STRING` (closure environments; leaf to CC) |
 | `2` | `List` | `LIST` |
 | `3` | `Map` | `MAP` |
 | `4` | `Struct` | `SET` |
-| `5` | `Bytes` | `BYTES` (kinded-local release only; leaf to CC) |
+| `5` | `Bytes` | `BYTES` (closure environments; leaf to CC) |
 | `6` | `Closure` | `STRUCT` (struct, boxed enum, tuple) |
 | `7` | `Set` | `CLOSURE` |
 | `8` | `Channel` | `WEAK` (reported by tracers for `pith_share`; skipped by CC) |
-| `9` | `Sync` | `CHANNEL` (cycle collector `CYCLE_KIND_CHANNEL`, closure environments, and kinded-local release) |
-| `10` | - | `SYNC` (closure environments and kinded-local release) |
+| `9` | `Sync` | `CHANNEL` (cycle collector `CYCLE_KIND_CHANNEL` and closure environments) |
+| `10` | - | `SYNC` (closure environments) |
 
 **Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
 between the self-hosted emitter, the back ends, and the count checker
 are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 `__cc_register_tracers`, `__init_globals`, `__init_globals_`,
 `__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
-`__kinded_release_m`, `__result_unshare_`, `__jf_`, `__loopvar_`,
+`__result_unshare_`, `__jf_`, `__loopvar_`,
 `__for_idx_`).
 
 A function that a program declares never has such a symbol. If its name starts

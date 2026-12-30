@@ -276,6 +276,35 @@ include a pair handed over
 without call 6 pith_struct_set_dtor void 2 4 5
 > both: a return takes shell `r4`, which has no destructor for owned field `r4:0` (leak), from `call 4 pith_struct_alloc struct:tuple 1 2`
 
+# a result box has three words and no destructor. whoever gets it releases the value or the error
+define three words
+func __triple_dtor_0s_l0 1 void; param p; iconst 1 0; ret 1; endfunc
+func three 1 tuple; param n; load 1 n; call 2 int_to_string string 1 1; iconst 3 3; call 4 pith_struct_alloc struct:tuple 1 3; iconst 5 1; sstore 4 0 5
+iconst 6 0; sstore 4 1 2; sstore 4 2 6; funcref 7 __triple_dtor_0s_l0; call 8 pith_struct_set_dtor void 2 4 7; mark result 4; ret 4; mark kind n int; endfunc
+
+== a result box needs no destructor
+include three words
+without call 8 pith_struct_set_dtor void 2 4 7
+
+== a tuple of three needs one
+include three words
+without mark result 4
+without call 8 pith_struct_set_dtor void 2 4 7
+> three: a return takes shell `r4`, which has no destructor for owned field `r4:1` (leak), from `call 4 pith_struct_alloc struct:tuple 1 3`
+
+# a box with the value of another box goes through the unshare helper
+define a result made of a borrowed one
+func again 1 tuple; param b; load 1 b; field 2 1 8 string ok; call 3 pith_cstring_retain void 1 2; iconst 4 1; iconst 5 0; iconst 6 3
+call 7 pith_struct_alloc struct:tuple 1 6; sstore 7 0 4; sstore 7 1 2; sstore 7 2 5; mark result 7; call 8 __result_unshare_ss_m1 tuple 1 7; ret 8; mark kind b tuple; endfunc
+
+== the box takes a count of the value
+include a result made of a borrowed one
+
+== the unshare helper hands on a value that has no count
+include a result made of a borrowed one
+without call 3 pith_cstring_retain void 1 2
+> again: __result_unshare_ss_m1 takes shell `r7` holding borrowed field `r7:1`, from `call 7 pith_struct_alloc struct:tuple 1 6`
+
 # --- a struct before it has its destructor
 
 # a decoder fills the struct field by field. where a field can't be read, it gives up the

@@ -312,7 +312,7 @@ impl Transfer:
         is_shell := is_tuple(kind)
         object := self.new_object(target, 1)
         if is_shell:
-            state.note(object, if self.is_result_box(values): SHELL + RESULT_SHELL else: SHELL)
+            state.note(object, if self.check.function.result_boxes.contains(target): SHELL + RESULT_SHELL else: SHELL)
         for register, index in values:
             if state.spend_weak_credit(register):
                 continue
@@ -326,13 +326,6 @@ impl Transfer:
                 state.note_field(field, OWNED)
         self.set(target, object)
         return 0
-
-    ## whether a shell holds a flag, a value and an error, with the value or the error
-    ## empty.
-    fn is_result_box(values: List[String]) -> Bool:
-        if values.len() != 3 or not ["0", "1"].contains(self.constant(values[0]).unwrap_or("")):
-            return false
-        return collections.any([self.state.value(values[1]), self.state.value(values[2])], fn(value: String) => value == NULL or value == PLAIN)
 
     ## what a runtime function does with counts, also when it is one of the builtins in Pith. none
     ## for any other function of the program, whatever its name is.
@@ -359,6 +352,9 @@ impl Transfer:
             self.release_with_fields(callee, first)!
             return PLAIN
         if is_emitted_unshare(callee):
+            # the box that comes back has a count of what is in it
+            if let object = self.state.object_in(first):
+                self.hand_over(object, callee)
             self.take(first, callee)!
             return self.new_object(call.result, 1)
         if RETAINS.contains(callee):
@@ -521,8 +517,7 @@ impl Transfer:
     fn note_result(object: String, call: Call):
         state := self.state
         if call.callee == "pith_struct_alloc":
-            is_result := is_tuple(call.kind) and self.constant(call.arguments.first().unwrap_or("")) == "3"
-            state.note(object, if is_result: SHELL + RESULT_SHELL else: SHELL)
+            state.note(object, if self.check.function.result_boxes.contains(call.result): SHELL + RESULT_SHELL else: SHELL)
         elif OPTIONAL_RESULTS.contains(call.callee):
             state.note(object, SHELL + NONE_IS_NULL)
 

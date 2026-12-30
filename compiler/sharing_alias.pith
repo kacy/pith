@@ -7,7 +7,7 @@ from checker import c_check_deferred_body
 from checker_guards import is_one_lock_in, COLLECTION_MUTATORS, BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import interface_value_implementers, is_interface_type, c_get_expr_type, field_write_key, writes_through_pointer, parse_integer_string
 from taken_values import is_taken_twice
-from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, HIGHER_ORDER_METHODS, callback_builtin, builtin_args, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_in, types_within
+from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, HIGHER_ORDER_METHODS, callback_builtin, called_method, builtin_args, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_in, types_within
 
 # how often a summary can change before it keeps every fact that it had
 MAX_SUMMARY_CHANGES := 12
@@ -555,8 +555,8 @@ fn guard_has_multiple_buffer_slots(af: AliasFlow, expr: Int) -> Bool:
                         return count > 1
             cur = node.children[0]
             continue
-        if (node.kind == "index" or node.kind == "method_call") and node.children.len() > 0:
-            cur = node.children[0]
+        if (node.kind == "index" or called_method(af.defs, cur) != "") and node.children.len() > 0:
+            cur = builtin_args(cur)[0]
             continue
         break
     tkey := guarded_type_key(expr)
@@ -941,6 +941,9 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
             af.fv_targets.insert(idx, [])
             push_alias_event_loop(body, "fv_call", idx, -1, idx, block, "", loop_node)
         return
+    if callback_builtin(af.defs, idx) != "":
+        record_higher_order_builtin_events(af, body, idx, block)
+        return
     if node.kind == "method_call":
         receiver := node.children[0]
         rkind := receiver_kind(receiver)
@@ -970,16 +973,12 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
                             push_alias_event_loop(body, "store", receiver, arg_value(child), idx, block, "", loop_node)
             elif COLLECTION_MUTATORS.contains("," + node.value + ","):
                 push_alias_event(body, "mutate", receiver, -1, idx, block, "")
-            elif HIGHER_ORDER_METHODS.contains("," + node.value + ","):
-                record_higher_order_builtin_events(af, body, idx, receiver, node, block, not content_safe(af, receiver))
             return
         if receiver_writes_through_pointer(receiver):
             if BUFFER_MUTATORS.contains("," + node.value + ","):
                 push_alias_event(body, "mutate", receiver, -1, idx, block, "")
             return
         if rkind != "" and BUILTIN_RECEIVER_KINDS.contains("," + rkind + ","):
-            if HIGHER_ORDER_METHODS.contains("," + node.value + ","):
-                record_higher_order_builtin_events(af, body, idx, receiver, node, block, node_may_share(af, receiver))
             return
     if node.kind == "call" and get_node(node.children[0]).kind == "ident":
         bname := get_node(node.children[0]).value
@@ -994,10 +993,6 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
                 note_callback(af, arg_value(child))
         push_alias_event_loop(body, "call", idx, -1, idx, block, "", loop_node)
         push_made_events(body, idx, af.targets[idx], block)
-        return
-    if node.kind == "call" and callback_builtin(af.defs, idx) != "":
-        receiver := arg_value(node.children[1])
-        record_higher_order_builtin_events(af, body, idx, receiver, node, block, not content_safe(af, receiver))
         return
     # a struct literal keeps nothing, but a guarded or frozen field it sets
     # must respect its guard/freeze boundary
@@ -1017,12 +1012,13 @@ fn note_callback(af: AliasFlow, value: Int):
     if get_node(value).kind == "ident" and decl >= 0 and get_node(decl).kind == "fn_decl":
         af.called.insert(decl, true)
 
-fn record_higher_order_builtin_events(af: AliasFlow, body: AliasBody, idx: Int, receiver: Int, node: Node, block: Int, elem_may_share: Bool):
-    for child, i in node.children:
-        if i < 1:
-            continue
-        av := arg_value(child)
-        if not is_callback_expr(av):
+fn record_higher_order_builtin_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int):
+    args := builtin_args(idx)
+    receiver := args[0]
+    is_collection := ",list,map,set,".contains(",{receiver_kind(receiver)},")
+    elem_may_share := if is_collection: not content_safe(af, receiver) else: node_may_share(af, receiver)
+    for av, i in args:
+        if i < 1 or not is_callback_expr(av):
             continue
         note_callback(af, av)
         if elem_may_share:
@@ -1655,15 +1651,17 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
                     add_call_cut(af, idx, t, cut, r)
         default_roots(af, idx, r)
         return
-    if node.kind == "method_call" and not is_struct_literal(idx) and node.children.len() > 0:
-        rkind := receiver_kind(node.children[0])
-        if rkind == "channel" and (node.value == "recv" or node.value == "try_recv"):
+    method := called_method(af.defs, idx)
+    if method != "" and not is_struct_literal(idx) and node.children.len() > 0:
+        receiver := builtin_args(idx)[0]
+        rkind := receiver_kind(receiver)
+        if rkind == "channel" and (method == "recv" or method == "try_recv"):
             return
-        if PART_ACCESSORS.contains("," + node.value + ","):
+        if PART_ACCESSORS.contains(",{method},"):
             # a value taken out of a guarded collection is no longer in it,
             # and was fresh when it was stored, so nothing else holds it
-            tkey := guarded_type_key(node.children[0])
-            if REMOVING_METHODS.contains("," + node.value + ",") and tkey != "" and not af.aliasing_guards.contains_key(tkey) and not af.body_guard_peeks.contains_key(tkey):
+            tkey := guarded_type_key(receiver)
+            if REMOVING_METHODS.contains(",{method},") and tkey != "" and not af.aliasing_guards.contains_key(tkey) and not af.body_guard_peeks.contains_key(tkey):
                 return
             accessor_roots(af, idx, r)
             return
@@ -1673,11 +1671,6 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
         if content_safe(af, idx):
             return
     builtin := callback_builtin(af.defs, idx)
-    if builtin != "" and content_safe(af, idx):
-        return
-    if builtin == "reduce":
-        accessor_roots(af, idx, r)
-        return
     # a struct literal, an enum variant, or a new container a builtin made:
     # it holds its arguments' buffers. a frozen field holding a module
     # global's or another frozen field's buffer shares it safely: no name may
@@ -1963,7 +1956,7 @@ fn lambda_body_is_readonly(af: AliasFlow, idx: Int) -> Bool:
                         return false
                     if rkind == "channel" and (node.value == "send" or node.value == "try_send"):
                         return false
-            else:
+            elif callback_builtin(af.defs, idx) == "":
                 if node.children.len() > 0 and get_node(node.children[0]).kind == "ident":
                     bname := get_node(node.children[0]).value
                     if LIST_MUTATOR_BUILTINS.contains("," + bname + ","):
@@ -2200,9 +2193,10 @@ fn taker_of(af: AliasFlow, body: AliasBody, st: AliasSolve, name: Int, use: Int)
 fn only_uses(af: AliasFlow, call: Int, part: Int) -> Bool:
     if not af.targets.contains_key(call):
         # a builtin method keeps its arguments, and a closure can keep an element of the receiver
-        if node_kind(call) != "method_call" or get_node(call).children[0] != part or receiver_kind(part) == "":
+        method := called_method(af.defs, call)
+        if method == "" or builtin_args(call)[0] != part or receiver_kind(part) == "":
             return false
-        gives_elements := HIGHER_ORDER_METHODS.contains(",{get_node(call).value},") and not content_safe(af, part)
+        gives_elements := HIGHER_ORDER_METHODS.contains(",{method},") and not content_safe(af, part)
         return BUILTIN_RECEIVER_KINDS.contains(",{receiver_kind(part)},") and not gives_elements
     for t in af.targets[call]:
         s := summary_of(af, t).unwrap_or(af.nothing)
@@ -4348,8 +4342,8 @@ fn add_owners(af: AliasFlow, idx: Int, named: Int, owners: List[Int]):
 # whether a builtin makes a new collection that has closures and nothing that a closure can be put
 # into, as `hooks.copy()` does
 fn is_new_list_of_closures(af: AliasFlow, idx: Int) -> Bool:
-    node := get_node(idx)
-    if node.kind != "method_call" or af.targets.contains_key(idx) or PART_ACCESSORS.contains(",{node.value},"):
+    method := called_method(af.defs, idx)
+    if method == "" or af.targets.contains_key(idx) or PART_ACCESSORS.contains(",{method},"):
         return false
     for tid in node_typings(idx):
         info := get_type_info(tid)

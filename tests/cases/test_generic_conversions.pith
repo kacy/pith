@@ -1,0 +1,65 @@
+# a body of a generic function converts a value of type T in one instance and not in another:
+# an Int is wrapped where an `Int?` is wanted, and an `Int?` is that already.
+
+interface Named:
+    fn name() -> String
+
+struct Cat:
+    pub label: String
+
+impl Named for Cat:
+    fn name() -> String:
+        return self.label
+
+fn returned[T](x: T) -> Int?:
+    return x
+
+fn bound[T](x: T) -> Int:
+    y: Int? := x
+    return y.unwrap_or(-1)
+
+fn elements[T](x: T) -> Int:
+    xs: List[Int?] := [x, x]
+    return xs[1].unwrap_or(-1)
+
+fn passed[T](x: T) -> Int:
+    return or_less(x)
+
+fn or_less(x: Int?) -> Int:
+    return x.unwrap_or(-1)
+
+fn tried[T](x: T) -> Int!:
+    return x
+
+fn tried_bound[T](x: T) -> Int:
+    y: Int! := x
+    return y catch -1
+
+fn named[T](x: T) -> String:
+    y: Named := x
+    return y.name()
+
+fn maybe_named[T](x: T) -> String:
+    y: Named? := x
+    return if let z = y: z.name() else: "nobody"
+
+test "a plain value and an optional":
+    some: Int? := 4
+    empty: Int? := none
+    for i in 0..2:
+        assert_eq("{returned(i)} {returned(some)} {returned(empty)} {returned(i)}", "{i} 4 none {i}")
+        assert_eq("{bound(i)} {bound(some)} {bound(empty)} {bound(i)}", "{i} 4 -1 {i}")
+        assert_eq("{elements(some)} {elements(i)} {elements(empty)}", "4 {i} -1")
+        assert_eq("{passed(empty)} {passed(i)} {passed(some)}", "-1 {i} 4")
+
+test "a plain value and a result":
+    ok: Int! := 9
+    assert_eq("{tried(3)} {tried(ok)} {tried(6)}", "3 9 6")
+    assert_eq("{tried_bound(3)} {tried_bound(ok)} {tried_bound(6)}", "3 9 6")
+
+test "a struct and an interface value":
+    cat := Cat("tom")
+    value: Named := cat
+    maybe: Named? := cat
+    assert_eq("{named(cat)} {named(value)} {named(cat)}", "tom tom tom")
+    assert_eq("{maybe_named(value)} {maybe_named(cat)} {maybe_named(maybe)}", "tom tom tom")

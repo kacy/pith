@@ -11160,10 +11160,20 @@ fn queue_dispatched_method(method_idx: Int, receiver_tid: Int):
         return
     queue_method_specialization(method_idx, receiver_tid)
 
+# drop the conversions that an earlier walk of this body recorded for another instance: a `T`
+# that becomes an `Int?` is wrapped where T is Int, and not where T is `Int?`
+fn forget_conversions(node: Node):
+    for child in node.children:
+        optional_widened_arguments.remove(child)
+        result_widened_arguments.remove(child)
+        interface_coercions.remove(child)
+        forget_conversions(get_node(child))
+
 # walk one body with `self` (when given) and the parameters bound to the
 # types handed in: the shape of check_function_declaration and
 # check_method_body, minus the signature resolution they do themselves.
 fn walk_specialized_body(decl_idx: Int, decl_node: Node, self_tid: Int, param_types: List[Int], ret_type: Int):
+    forget_conversions(decl_node)
     fn_scope := create_function_scope(current_scope, ret_type)
     reset_fn_weak_tracking()
     check_parameter_defaults(decl_node, param_types, fn_scope)
@@ -11309,6 +11319,7 @@ pub fn c_check_method_body_for(method_idx: Int, self_tid: Int, report: Bool):
     if report == false:
         prev_reporting = checker_set_reporting(false)
     prev_module := enter_module_context(declaration_module(method_idx))
+    forget_conversions(method_node)
     check_method_body(get_type_name(self_tid), self_tid, method_idx, method_node)
     finish_empty_literals()
     enter_module_context(prev_module)

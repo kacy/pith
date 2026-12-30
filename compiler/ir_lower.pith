@@ -3705,11 +3705,12 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     # pushes does not loop forever. a converted iterable is a fresh list only
     # the loop can reach, so it needs neither.
     may_drop := conversion_call.len() == 0 and item_kind != "char" and not ir_subtree_keeps_storage(node.children[1], none)
+    item_type := ir_substitute_type_name(ir_list_element_kind(node.children[0]))
     mut value_kind := ""
     if item_kind == "char":
         value_kind = "string"
     elif may_drop:
-        value_kind = ir_rc_kind(ir_substitute_type_name(ir_list_element_kind(node.children[0])))
+        value_kind = ir_rc_kind(item_type)
     owns_value := value_kind.len() > 0 and names.value_name.len() > 0
     value_slot := ir_loop_var_slot_name(fid, names.value_name)
     if ir_count_marks:
@@ -3742,7 +3743,7 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     ir_emit_label(body_l)
     prev_value_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
     prev_index_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
-    ir_emit_for_loop_value_binding(names.value_name, names.index_name, item_kind, ft, fi)
+    ir_emit_for_loop_value_binding(names.value_name, names.index_name, item_kind, item_type, ft, fi)
     if owns_value and item_kind != "char":
         # char_at already handed back a fresh char, but a list element is
         # only borrowed, so this is where the variable takes its count

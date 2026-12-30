@@ -3,7 +3,7 @@
 
 import std.collections as collections
 from domain import BORROWED, MAYBE_NULL, OWNED, RESULT_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State
-from facts import RELEASES, RETAINS, Facts, has_count
+from facts import RELEASES, RETAINS, Facts, has_count, has_no_count
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain
 
@@ -81,10 +81,6 @@ impl FunctionCheck:
             return kind
         return self.function.kinds.get(name)
 
-    # whether a kind says that a value has no count.
-    fn is_plain(kind: String) -> Bool:
-        return kind != "unknown" and not has_count(kind)
-
     # the unmarked slots that only ever get plain values, such as the flag of a
     # short-circuit `and`.
     fn find_scalar_temps() -> Set[String]:
@@ -95,14 +91,14 @@ impl FunctionCheck:
             match instruction:
                 Instruction.Load(register, slot) =>
                     if let kind = self.kind_of(slot):
-                        if self.is_plain(kind):
+                        if has_no_count(kind):
                             plain.add(register)
                     else:
                         loads.push((register, slot))
                 Instruction.Store(slot, register) if self.kind_of(slot) == none =>
                     stores.get_or_insert(slot, []).push(register)
-                Instruction.CallFunction(call) | Instruction.CallPointer(call) | Instruction.CallClosure(call) if self.is_plain(call.kind) => plain.add(call.result)
-                Instruction.ReadField(field) if self.is_plain(field.kind) => plain.add(field.result)
+                Instruction.CallFunction(call) | Instruction.CallPointer(call) | Instruction.CallClosure(call) if has_no_count(call.kind) => plain.add(call.result)
+                Instruction.ReadField(field) if has_no_count(field.kind) => plain.add(field.result)
                 Instruction.Literal(_, _) => continue
                 _ if makes_plain(instruction) =>
                     for register in instruction.writes():

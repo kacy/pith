@@ -2,7 +2,7 @@
 
 import std.collections as collections
 from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import RETAINS, VALUE_READ, WORD_STORE, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
+from facts import RETAINS, VALUE_READ, WORD_STORE, Ownership, ResultValue, has_count, has_no_count, is_emitted_release, is_emitted_unshare, is_stack_cascade, never_returns
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
 
@@ -468,7 +468,7 @@ impl Transfer:
 
     fn owned_result(call: Call) -> String:
         if call.kind == "unknown" and not self.check.counted_registers.contains(call.result):
-            return if is_scalar(self.check.function.kinds.get(call.result).unwrap_or("")): PLAIN else: UNKNOWN
+            return if has_no_count(self.check.function.kinds.get(call.result).unwrap_or("")): PLAIN else: UNKNOWN
         is_counted := call.kind == "unknown" or has_count(call.kind)
         return if is_counted: self.new_object(call.result, 1) else: PLAIN
 
@@ -505,7 +505,7 @@ impl Transfer:
             return self.state.value(call.arguments[0])
         if self.check.facts.is_map_search(call.callee):
             self.check.places.add(call.result)
-        elif is_scalar(call.kind):
+        elif has_no_count(call.kind):
             return PLAIN
         match result:
             ResultValue.Owned | ResultValue.Shell(_) => return if call.kind == "unknown": self.owned_result(call) else: self.new_object(call.result, 1)
@@ -535,7 +535,7 @@ impl Transfer:
             self.consume(call, ownership)!
             is_borrowed = ownership.is_borrowed()
         self.set(flag, PLAIN)
-        has_plain_error := is_scalar(self.payload_kind(call.result, "unknown", "err"))
+        has_plain_error := has_no_count(self.payload_kind(call.result, "unknown", "err"))
         if not is_counted and (is_borrowed or is_receive or has_plain_error):
             self.set(call.result, PLAIN)
             return 0

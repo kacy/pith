@@ -77,7 +77,7 @@ pub C_FUNCTION := "c."
 # the runtime function that std gives a closure to, which it calls.
 pub RUNS_CLOSURE := "c.pith_run_errand"
 
-# the kinds that never have a count: numbers, and the handle of a task.
+# the kinds of values without a count: numbers, and the handle of a task.
 SCALAR_KINDS := {
     "int", "bool", "float", "void", "Void", "uint", "byte", "char", "i32", "u8", "task", "UInt",
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Pointer"
@@ -149,13 +149,15 @@ pub struct Facts:
     # what `is_helper` said of each name
     helpers: Map[String, Bool] = {}
 
-# whether a value of this kind has a count.
+# whether a value of this kind has a count. nothing says so for the kind `unknown`, which
+# neither has a count nor is without one.
 pub fn has_count(kind: String) -> Bool:
-    return kind != "unknown" and not SCALAR_KINDS.contains(kind) and not kind.starts_with("result_reg")
+    return kind != "unknown" and not has_no_count(kind)
 
-# whether this is one of the kinds that never have a count.
-pub fn is_scalar(kind: String) -> Bool:
-    return SCALAR_KINDS.contains(kind)
+# whether a value of this kind has no count. a result in two registers is no counted value
+# itself.
+pub fn has_no_count(kind: String) -> Bool:
+    return SCALAR_KINDS.contains(kind) or kind.starts_with("result_reg")
 
 # whether this is a release helper that the emitter writes into a module. each gives
 # up its first argument's count.

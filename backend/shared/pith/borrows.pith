@@ -14,7 +14,7 @@
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
 from blocks import Block, blocks_of
-from facts import EMPTY_LIST, FILL_LIST, INIT_GLOBALS, RETAINS, VALUE_READ, Facts, Ownership, ResultValue, is_copying, is_scalar
+from facts import EMPTY_LIST, FILL_LIST, INIT_GLOBALS, RETAINS, VALUE_READ, Facts, Ownership, ResultValue, has_no_count, is_copying
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain, operands
 from writes import FIELD, KnownFunction, LIST, MAP, Writes, find_writes
@@ -185,7 +185,7 @@ impl Module:
     # whether a slot or a global never has a value with a count.
     fn holds_number(function: Function, slot: String) -> Bool:
         kind := if let own = function.kinds.get(slot): own else: self.ir.globals.get(slot).unwrap_or("")
-        return is_scalar(kind)
+        return has_no_count(kind)
 
     # whether the result of an instruction is a number or a literal. an address in a map is
     # no use without the map.
@@ -193,10 +193,10 @@ impl Module:
         return match instruction:
             Instruction.Load(_, slot) => self.holds_number(function, slot)
             Instruction.CallFunction(call) if self.facts.is_map_search(call.callee) => false
-            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => is_scalar(call.kind)
-            Instruction.CallPointer(call) | Instruction.CallClosure(call) => is_scalar(call.kind)
-            Instruction.ValueOf(_, _, kind) => is_scalar(kind)
-            Instruction.ReadField(field) => is_scalar(field.kind)
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => has_no_count(call.kind)
+            Instruction.CallPointer(call) | Instruction.CallClosure(call) => has_no_count(call.kind)
+            Instruction.ValueOf(_, _, kind) => has_no_count(kind)
+            Instruction.ReadField(field) => has_no_count(field.kind)
             _ => makes_plain(instruction)
 
 # the registers that an instruction reads, with the function that it calls.

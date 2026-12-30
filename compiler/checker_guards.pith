@@ -1242,6 +1242,7 @@ fn only_calls(idx: Int, decl: Int, is_later: Bool) -> Bool:
 # a value that a `locked` block reads out of its guard, and that has to be replaced there before
 # anything can end the block
 struct Take:
+    block: Int
     read: Int
     path: String
     # the variables that the path reads
@@ -1251,8 +1252,6 @@ struct Take:
     key: String
     # the locals that can hold something of the guard
     tainted: Map[Int, Bool]
-    # these and the ones that got a part of it from a call, as `rows` does in `rows.push(held)`
-    reaching: Map[Int, Bool]
     # whether the path is a guarded name or field, and goes no further
     is_whole: Bool
     # a global has the index of the path, so a function can change it
@@ -1272,7 +1271,7 @@ pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
     is_element := node.kind == "index" and node.children.len() == 2
     # the locals keep an alias that is written back (`a := items; out = items; items = a`) from
     # passing as a fresh replacement
-    take := Take(read: read_idx, path: path, variables: locked_path_variables(read_idx), container: if is_element: locked_path_key(node.children[0]) else: "", key: if is_element: element_key(node.children[1]) else: "", tainted: locals_that_hold(block, read_idx, false), reaching: locals_that_hold(block, read_idx, true), is_whole: is_whole_guarded(read_idx), has_global_index: has_global_index(read_idx), unused: -1)
+    take := Take(block: block, read: read_idx, path: path, variables: locked_path_variables(read_idx), container: if is_element: locked_path_key(node.children[0]) else: "", key: if is_element: element_key(node.children[1]) else: "", tainted: locals_that_hold(block, read_idx, false), is_whole: is_whole_guarded(read_idx), has_global_index: has_global_index(read_idx), unused: -1)
     return is_replaced_after_read(block, take)
 
 # what names the key of an element: a variable or a literal, or "" for any other key
@@ -1494,7 +1493,12 @@ fn text_goes_on(node: Node, take: Take) -> Bool:
 fn can_run_with(values: List[Int], take: Take) -> Bool:
     if take.unused < 0 or take.has_global_index:
         return false
-    return take.is_whole or values.filter(fn(value: Int) => not is_plain(value) and expr_mentions_guarded_or_tainted(value, take.read, take.reaching)).is_empty()
+    given := values.filter(fn(value: Int) => not is_plain(value))
+    if take.is_whole or given.is_empty():
+        return true
+    # a local can also have got something of the guard from a call, as `rows` does in `rows.push(held)`
+    reaching := locals_that_hold(take.block, take.read, true)
+    return given.filter(fn(value: Int) => expr_mentions_guarded_or_tainted(value, take.read, reaching)).is_empty()
 
 # whether a call goes on: one that makes a struct or an enum, one of a few methods of the builtin
 # collections, or one that can only fail

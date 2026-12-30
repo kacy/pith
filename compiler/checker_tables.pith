@@ -33,7 +33,7 @@ mut table_enum_instance_base_name: Map[Int, String] := {}
 # owning module paths for declarations (used for visibility, runtime buffers, generic drains)
 mut struct_decl_modules: Map[Int, String] := {}
 mut generic_declaration_modules: Map[Int, String] := {}
-mut impl_method_modules: Map[Int, String] := {}
+mut impl_member_modules: Map[Int, String] := {}
 
 # impl set ("Type\tInterface" -> 1) and interface base name -> interface_decl node
 mut implementation_set: Map[String, Int] := {}
@@ -64,7 +64,7 @@ pub struct CheckerTablesSnapshot:
     pub enum_instance_base_name: Map[Int, String]
     pub struct_decl_modules: Map[Int, String]
     pub generic_declaration_modules: Map[Int, String]
-    pub impl_method_modules: Map[Int, String]
+    pub impl_member_modules: Map[Int, String]
     pub implementation_set: Map[String, Int]
     pub interface_decl_index: Map[String, Int]
     pub extern_signatures: Map[Int, String]
@@ -83,7 +83,7 @@ pub fn reset_checker_tables():
     table_enum_instance_base_name.clear()
     struct_decl_modules.clear()
     generic_declaration_modules.clear()
-    impl_method_modules.clear()
+    impl_member_modules.clear()
     implementation_set.clear()
     interface_decl_index.clear()
     extern_signatures.clear()
@@ -103,7 +103,7 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         enum_instance_base_name: table_enum_instance_base_name.copy(),
         struct_decl_modules: struct_decl_modules.copy(),
         generic_declaration_modules: generic_declaration_modules.copy(),
-        impl_method_modules: impl_method_modules.copy(),
+        impl_member_modules: impl_member_modules.copy(),
         implementation_set: implementation_set.copy(),
         interface_decl_index: interface_decl_index.copy(),
         extern_signatures: extern_signatures.copy(),
@@ -122,7 +122,7 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     table_enum_instance_base_name = s.enum_instance_base_name.copy()
     struct_decl_modules = s.struct_decl_modules.copy()
     generic_declaration_modules = s.generic_declaration_modules.copy()
-    impl_method_modules = s.impl_method_modules.copy()
+    impl_member_modules = s.impl_member_modules.copy()
     implementation_set = s.implementation_set.copy()
     interface_decl_index = s.interface_decl_index.copy()
     extern_signatures = s.extern_signatures.copy()
@@ -248,15 +248,20 @@ pub fn generic_decl_module_of(decl_idx: Int) -> String:
 pub fn has_generic_decl_module(decl_idx: Int) -> Bool:
     return generic_declaration_modules.contains_key(decl_idx)
 
-## record the owning module path for impl method `method_idx`.
-pub fn register_impl_method_module(method_idx: Int, module_path: String):
-    impl_method_modules.insert(method_idx, module_path)
+## record the owning module path for `member_idx`, a method or an associated type of an impl.
+pub fn register_impl_member_module(member_idx: Int, module_path: String):
+    impl_member_modules.insert(member_idx, module_path)
 
-## return the owning module path for generic or impl declaration `decl_idx`, or "".
+## return the owning module path for generic or impl declaration `decl_idx`, or "": the entry
+## file, or a declaration that was not recorded (has_declaration_module).
 pub fn declaration_module(decl_idx: Int) -> String:
     if generic_declaration_modules.contains_key(decl_idx):
         return generic_declaration_modules[decl_idx]
-    return impl_method_modules.get_default(decl_idx, "")
+    return impl_member_modules.get_default(decl_idx, "")
+
+## whether the module of `decl_idx` was recorded.
+pub fn has_declaration_module(decl_idx: Int) -> Bool:
+    return generic_declaration_modules.contains_key(decl_idx) or impl_member_modules.contains_key(decl_idx)
 
 ## the module that declared a struct, or "" for the root file or when unknown.
 pub fn struct_declared_module(tid: Int) -> String:

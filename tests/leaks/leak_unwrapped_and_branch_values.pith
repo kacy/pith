@@ -1,0 +1,56 @@
+# `?` hands over a tuple with a count of its own, and so does an `if` or a `match` that picks
+# between a named result and one that a call returned. a comparison, a call, a text or a
+# binding that took it from there never released it.
+import leakprobe as probe
+
+struct Box[T]:
+    value: T
+
+fn maybe(i: Int) -> (String, Int)?:
+    return ("k{i % 5}", 1)
+
+fn load(i: Int) -> String!:
+    if i % 7 == 0:
+        fail "no value {i % 5}"
+    return "k{i % 5}"
+
+fn size(p: (String, Int)) -> Int:
+    return p.0.len() + p.1
+
+fn length(r: String!) -> Int:
+    return r.unwrap_or("none").len()
+
+fn unwrapped(i: Int, other: (String, Int)) -> Int!:
+    mut n := size(maybe(i)?) + "{maybe(i)?}".len()
+    if maybe(i)? == other or other != maybe(i + 1)?:
+        n += 1
+    return n
+
+fn picked(i: Int) -> String!:
+    first := load(i)
+    return if i % 2 == 0: first else: load(i + 1)
+
+fn branches(i: Int) -> Int:
+    first := load(i)
+    mut n := length(if i % 2 == 0: first else: load(i + 1))
+    if (if i % 2 == 0: first else: load(i)) == first:
+        n += 1
+    bound := match i % 3:
+        0 => first
+        _ => load(i + 2)
+    box := Box(if i % 2 == 0: first else: load(i + 3))
+    all := [if i % 2 == 0: bound else: load(i + 4), first]
+    n += length(bound) + length(box.value) + length(all[0]) + length(picked(i))
+    return n + (if i % 2 == 0: first else: load(i)).unwrap_or("").len() + length(first)
+
+fn main():
+    rounds := probe.rounds()
+    other := ("k1", 1)
+    mut total := 0
+    for i in 0..rounds:
+        total += unwrapped(i, other) catch 0
+        total += branches(i)
+    if total == 0:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

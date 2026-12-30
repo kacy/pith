@@ -1,0 +1,41 @@
+# a tuple that a call returned was left behind by a comparison, a search and a compare with
+# an optional, while a tuple literal in the same place was released.
+import leakprobe as probe
+
+fn pair(i: Int) -> (String, Int):
+    return ("k{i % 5}", 1)
+
+fn maybe(i: Int) -> (String, Int)?:
+    return if i % 2 == 0: pair(i) else: none
+
+fn compare(pairs: List[(String, Int)], i: Int) -> Int:
+    mut n := 0
+    if pairs[0] == pair(i):
+        n += 1
+    if pair(i) != ("k{i % 7}", 1):
+        n += 2
+    if pair(i) == pair(i + 5):
+        n += 4
+    if maybe(i) == pair(i):
+        n += 8
+    if pairs.first() != pair(i):
+        n += 16
+    if pairs.contains(pair(i)) or pairs.index_of(pair(i)) != none:
+        n += 32
+    if (pair(i), i) == (pair(i), i):
+        n += 64
+    mut k := 0
+    while pair(k) != pair(2):
+        k += 1
+    return n + k
+
+fn main():
+    rounds := probe.rounds()
+    pairs := [pair(0)]
+    mut total := 0
+    for i in 0..rounds:
+        total += compare(pairs, i)
+    if total == 0:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

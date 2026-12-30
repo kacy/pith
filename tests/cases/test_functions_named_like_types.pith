@@ -1,0 +1,43 @@
+# a function has the name of a type that another module declares: a call of it doesn't make a
+# value of the type, and the fields of the type keep their types.
+import named_functions as functions
+import named_types as types
+from named_functions import tree
+from named_types import Kind, made
+
+fn width(n: Int) -> String:
+    return "width {n}"
+
+struct made_up:
+    v: types.width
+
+fn sized(kind: Kind) -> String:
+    return match kind:
+        Kind.Plain => "plain"
+        Kind.Sized(shape) => "{shape} {shape.n}"
+
+# a variable hides the function of its name
+fn hidden(xs: List[Int]) -> Int?:
+    (first, width) := (1, 2)
+    print("{first + width}")
+    if let width = xs.get(0):
+        return width
+    return none
+
+fn received() -> Int:
+    ch := Channel[Int](1)
+    ch.send(3)
+    return select:
+        width := ch.recv() => width.unwrap_or(0)
+
+fn main():
+    print("{functions.shape("a")} {made(1)} {types.shape(2).n + 1}")
+    t := types.tree(1, [types.tree(2, []), types.tree(3, [])])
+    print("{t.count()} {t.kids[1]} {tree(4)} {functions.tree[String]("b")}")
+    print("{functions.Kind(5)} {sized(Kind.Plain)} {sized(Kind.Sized(types.shape(6)))}")
+    print("{width(7)} {types.width(8)} {made_up(types.width(9))} {types.main("m")}")
+    widths := [1, 2].map(width)
+    print("{widths} {widths.map(fn(width: String) => width.len())}")
+    print("{hidden([5])} {received()}")
+    for shape in [functions.shape("c")]:
+        print(shape)

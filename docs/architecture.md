@@ -96,7 +96,7 @@ lower layer needs to invoke expression lowering:
 - **Layer 3 (Inference, static analyses & RC lifecycle)**: `ir_type_infer.pith`, `ir_alpha_rename.pith` (reversible lexical alpha-renaming of colliding local slots), `ir_analysis.pith` (captures, borrow/keeper/cascade proofs, counter/index overflow proofs, fused map updates), `ir_rc_lifecycle.pith`
 - **Layer 4 (Synthesized helpers)**: `ir_count_marks.pith`, `ir_display_emit.pith`, `ir_dtors_tracers.pith` (destructors, cycle tracers, share barriers, startup init calls), `ir_test_emit.pith` (assertions, and the `main` of a test build), `ir_synth_helpers.pith`
 - **Layer 5 (Core lowering)**: `ir_lower_data.pith`, `ir_lower_calls.pith`, `ir_lower.pith`
-- **Layer 6 (Module orchestration & CLI)**: `ir_metadata_collect.pith` (string prepass and module metadata collection), `ir_module_emit.pith`, `ir_emitter.pith`, `ir_driver.pith` (combines pre-prefixed module line streams, deduplicates repeated bodies, and runs `--validate` contract checks)
+- **Layer 6 (Module orchestration & CLI)**: `ir_metadata_collect.pith` (string prepass and module metadata collection), `ir_module_emit.pith`, `ir_emitter.pith`, `ir_driver.pith` (combines pre-prefixed module line streams and runs `--validate` contract checks)
 
 ### 3. Backends & CLI (`backend/shared/`, `backend/cranelift/`, `backend/llvm/`, `cli/`)
 

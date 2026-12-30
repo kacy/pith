@@ -63,7 +63,8 @@ global NAME INIT_KIND [lasts]  a module-level global and how to initialize it.
                              `lasts` says that only its initializer stores to
                              it, so its first value stays alive.
 file ID "path"               registers a 1-based normalized source file path
-                             for stack trace metadata.
+                             for stack trace metadata. a module's files come
+                             after its functions, as its strings do.
 extern NAME RESULT TYPE...   declares a C function that the program calls, with
                              the machine types of its result and parameters:
                              `i8`, `u8`, `i16`, `u16`, `i32`, `u32`, `i64`,
@@ -286,7 +287,7 @@ by spelling: non-colliding locals, parameters, and pattern bindings reach the
 IR under their written name, colliding nested/sibling/rebound local bindings
 are alpha-renamed to `__sh_<decl_idx>_<name>` by
 `compiler/ir_alpha_rename.pith`, and globals are declared and reached under
-`__g_<name>` (or `<mod>___g_<name>` for imported modules). Nothing written in
+`__g_<name>` (or `<mod>$__g_<name>` for imported modules). Nothing written in
 a source file produces those spellings, so globals and locals never collide,
 and `ir_current_global_symbol` / `ir_global_storage_symbol` are the single
 places the global mapping is applied.
@@ -294,9 +295,9 @@ places the global mapping is applied.
 Every imported module emits its own module-prefixed function, global,
 destructor, tracer, lambda, and initializer symbols directly during lowering
 (`ir_local_sym` in `compiler/ir_state.pith`). As modules emit, startup global
-initializers (`<mod>___init_globals_<N>`) are recorded into
+initializers (`<mod>$__init_globals_<N>`) are recorded into
 `ir_startup_init_funcs` and tracer registrars
-(`<mod>___cc_register_tracers_m<N>`) are split into
+(`<mod>$__cc_register_tracers_m<N>`) are split into
 `ir_startup_tracer_funcs`. At the head of the entry module's `main` (and
 `pith test` main), `ir_emit_startup_calls` invokes every module's
 `__cc_register_tracers_m*` strictly before any `__init_globals*` so
@@ -304,15 +305,26 @@ initializers (`<mod>___init_globals_<N>`) are recorded into
 tracers. The initializers run in the order that `startup_order` in
 `compiler/driver.pith` gives: the modules of `std.runtime` and their imports,
 the other imported modules with each after its own imports, and the entry
-module last. `ir_driver` simply concatenates module line streams, deduplicates
-repeated function bodies, and validates the combined IR without post-hoc
-textual rewriting.
+module last. `ir_driver` concatenates the module line streams and validates the
+combined IR. It doesn't rewrite any text.
 
 A function of the entry module has the prefix `main.`, as in `main.parse`. A program
 can then declare a function with the name of a builtin or a runtime function, and the
 runtime and `std` still call theirs. `main` keeps its name, and so does a generic
-function, whose specializations have their types in the symbol. A module's prefix has
+function, whose instances have their types in the symbol. A module's prefix has
 no dot in it, so the two can't meet.
+
+Each instance of a generic function or method is a function of its own. Its symbol has
+the type arguments in brackets, after the name that they belong to: `lib$find[Int]`,
+`lib$Box[Point].get`, `lib$Box[Int].with[String]`. No name has a bracket or a comma in it,
+and no two types of a program have the same name: `compiler/type_names.pith` renames a
+type that shares its name with another type, with a function of another module, or with a
+word that the IR uses for a kind of value. So two instances never have the same symbol. A
+program has one function for each symbol, and the emitter stops when it is about to write a
+second one.
+
+The module part of a symbol is the path of the file in its package, or below the entry
+file, however an import spells it. Two files that import `config` can mean two modules.
 
 **Function values**
 
@@ -723,7 +735,11 @@ are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 
 **Struct construction.** Struct literals are lowered by the self-hosted emitter
 to `__struct_alloc(NFIELDS)` + `sstore` (and `pith_struct_set_dtor` when the
-type needs a destructor). The consumer, validator, and count checker also
+type needs a destructor). An omitted field gets its default. A literal without
+names is written at the construction. Any other default has a function without
+parameters in the module that declares the struct,
+`<mod>$__default_<Struct>.<field>`, and the construction calls it and takes over
+the count of the value. The consumer, validator, and count checker also
 support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
 `call REG StructName NFIELDS f0 ...` construction forms.
 
@@ -775,9 +791,11 @@ The builtins for sets, maps and channels are in `std/runtime/table.pith`, `sets.
 `maps.pith` and `channel.pith`. A build would spend more time on these modules than on a
 small program, so they are compiled once, into the object `pith_library.cranelift.o` or
 `pith_library.llvm.o`. It is beside `libpith_runtime.a` in a release. In a checkout it is
-in `target/release/`, and `pith` makes it when a program first needs it, and again when the
-compiler or one of the modules changes. A release without the object for a backend compiles
-the modules with each program that needs them.
+in `target/release/`. `pith` makes it there when a program first needs it, and again when the
+compiler or one of the modules changes or part of the file is missing. If `pith` can't write
+to that directory, each build that needs a new object makes one in its own work directory. A
+release without a whole object for a backend compiles the modules with each program that needs
+them.
 
 `ir_driver --library std/runtime/library.pith` writes the IR of the library, which has an
 `export` line for each builtin. Its `main` has the name `library.start`. That function sets
@@ -793,7 +811,9 @@ and call `pith_runtime_error`.
 `ir_driver --with-library` leaves these modules out of a program. Dead code removal then
 writes an `import` line for each function of the library that live code calls. `main` calls
 `library.start` ahead of the program's own globals. If the program needs nothing else from
-the library, the call is removed and the object is not linked.
+the library, the call is removed and the object is not linked. A program that imports one
+of the three modules compiles them all and doesn't use the library, so it never has two
+copies of one function.
 
 The library is compiled with the usual settings. These builds compile the modules from
 source, because they need other code or the whole IR: `PITH_QUARANTINE`, `PITH_SANITIZE`,

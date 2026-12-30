@@ -1,0 +1,59 @@
+# a new local can have the name of a mutex that a `locked` or a `holding` body is under, or
+# of a part of its path. the block still unlocks the mutex it took.
+guard mu:
+    mut items: List[Int] := [1, 2]
+
+struct Box:
+    mu: Mutex
+    guard mu:
+        mut val: Int
+
+fn holder(box: Box, others: List[Box]) holding box.mu:
+    box.val += 1
+    for box in others:
+        locked box.mu:
+            box.val += 10
+    box.val += 1
+
+fn main():
+    locked mu:
+        items.push(1)
+        if items.len() > 2:
+            mu := 5
+            print((mu + items.len()).to_string())
+        mu := Mutex()
+        locked mu:
+            items.push(2)
+        mu.lock()
+        mu.unlock()
+        print(items.len().to_string())
+    locked mu:
+        print("again {items.len()}")
+    a := Box(Mutex(), 1)
+    b := Box(Mutex(), 2)
+    maybe: Box? := b
+    locked a.mu:
+        if let a = maybe:
+            locked a.mu:
+                a.val = 20
+        else:
+            a.val = 3
+        a.val += 1
+        mut a := 9
+        a = 10
+        a += 1
+        print(a.to_string())
+    locked a.mu:
+        holder(a, [b])
+    locked a.mu:
+        print("{a.val}")
+    locked b.mu:
+        print("{b.val}")
+    locks := [Mutex(), Mutex()]
+    i := 0
+    locked locks[i]:
+        for i in 0..2:
+            locked locks[1]:
+                print("lock {i}")
+        i := 1
+        print("{i}")

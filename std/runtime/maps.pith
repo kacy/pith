@@ -12,6 +12,7 @@ extern "pith":
     fn pith_number_list(words: Pointer, count: Int) -> List[Int]
     fn pith_text_list(words: Pointer, count: Int) -> List[String]
     fn pith_map_has_no_number(key: Int)
+    fn pith_map_has_no_unsigned(key: Int)
     fn pith_map_has_no_text(key: Pointer)
     fn pith_map_has_no_bytes(start: Pointer, count: Int)
     fn pith_runtime_error(code: Int) -> Int
@@ -113,6 +114,13 @@ pub fn map_get_ikey_strict(map: Table, key: Int) -> Int:
     place := map_find_ikey(map, key)
     if place.is_null():
         unsafe pith_map_has_no_number(key)
+    return unsafe place.load[Int]()
+
+## `map[number]` for keys without a sign, which the message for a missing one shows as they are.
+pub fn map_get_ukey_strict(map: Table, key: Int) -> Int:
+    place := map_find_ikey(map, key)
+    if place.is_null():
+        unsafe pith_map_has_no_unsigned(key)
     return unsafe place.load[Int]()
 
 ## `map.get(text)`.
@@ -255,6 +263,13 @@ pub fn map_upsert_add_ikey(map: Table, key: Int, more: Int) -> Int:
     place := map_find_ikey(map, key)
     if place.is_null():
         unsafe pith_map_has_no_number(key)
+    return add_at(place, more)
+
+## `map[number] += more` for keys without a sign.
+pub fn map_upsert_add_ukey(map: Table, key: Int, more: Int) -> Int:
+    place := map_find_ikey(map, key)
+    if place.is_null():
+        unsafe pith_map_has_no_unsigned(key)
     return add_at(place, more)
 
 ## `map[text] += more`, or false if the map doesn't have the key.

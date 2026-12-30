@@ -44,51 +44,6 @@ fn usage():
     print("       ir_driver (--live | --optimize) [--output <out.ir>] <file.ir>")
     print("  --live leaves out what the program can't run, and --optimize takes closures apart as well")
 
-fn next_space(text: String, start: Int) -> Int:
-    mut i := start
-    while i < text.len():
-        if text[i] == " ":
-            return i
-        i += 1
-    return text.len()
-
-# one body per function name in the combined file. two module sections can
-# both emit the same body: std/io's conformance idiom declares a method in
-# the inherent impl and again in the interface impl, and a generic
-# specialization requested by two modules is drained by each. the consumer
-# compiles the first definition it meets and skips the rest, so keeping the
-# first and dropping later copies changes nothing that runs and removes the
-# dead text (#1043). a copy that differs from the first would be a fault the
-# checker should have reported (E263); here it is simply the loser, as it
-# was in the consumer.
-fn drop_repeated_function_bodies(lines: List[String]) -> List[String]:
-    mut out: List[String] := []
-    mut seen: Map[String, Bool] := {}
-    mut seen_meta: Map[String, Bool] := {}
-    mut skipping := false
-    for line in lines:
-        if skipping:
-            if line.trim() == "endfunc":
-                skipping = false
-            continue
-        if line.starts_with("func_meta "):
-            name_start := 10
-            name_end := next_space(line, name_start)
-            name := line.substring(name_start, name_end)
-            if seen_meta.contains_key(name):
-                continue
-            seen_meta.insert(name, true)
-        if line.starts_with("func "):
-            name_start := 5
-            name_end := next_space(line, name_start)
-            name := line.substring(name_start, name_end)
-            if seen.contains_key(name):
-                skipping = true
-                continue
-            seen.insert(name, true)
-        out.push(line)
-    return out
-
 fn is_sync_opaque_name(name: String) -> Bool:
     return name == "Mutex" or name == "WaitGroup" or name == "Semaphore" or name == "AtomicInt"
 
@@ -112,10 +67,8 @@ fn validate_declared_func_retkind(line_no: Int, parts: List[String], struct_name
     retkind := parts[3]
     if is_bare_declared_retkind(retkind, struct_names):
         ir_contract_error(line_no, "bare or unknown function retkind '" + retkind + "'")
-    # one definition per name. the consumer compiles the first body it meets
-    # and skips the rest, so a second definition is dead text at best and a
-    # silently ignored body at worst; the combine step drops repeats before
-    # the file gets here, and a repeat that reaches this check is a fault.
+    # the consumer compiles the first body that it meets and skips the rest, so a second
+    # definition would be ignored
     if func_kinds.contains_key(parts[1]):
         ir_contract_error(line_no, "function '" + parts[1] + "' is defined more than once")
     func_kinds.insert(parts[1], retkind)
@@ -279,7 +232,15 @@ fn parse_args() -> CliArgs:
 
     return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures, has_library, is_library, output)
 
-fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> ParsedModule!:
+# whether a program can have the library beside it. one that imports a module of the library
+# itself compiles them all, or it would have two copies of their functions.
+fn fits_library(import_roots: List[Int]) -> Bool:
+    for root in import_roots:
+        if LIBRARY_MODULES.contains(get_resolved_module_path(root)):
+            return false
+    return true
+
+fn parse_and_check(path: String, emit_tests: Bool, has_library: Bool) -> ParsedModule!:
     source := read_file(path) catch:
         print_err(unreadable_source_message(path))
         exit(1)
@@ -294,6 +255,7 @@ fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> Pars
     init_driver(path)
     t_imp0 := time.mono_millis()
     import_roots := resolve_imports(root, path)!
+    linked := if has_library and fits_library(import_roots): LIBRARY_MODULES else: []
     import_roots.extend(resolve_builtin_modules(path, emit_tests, linked)!)
     t_imp1 := time.mono_millis()
     if driver_has_parse_errors():
@@ -457,7 +419,7 @@ fn emit_module_ir_lines(root: Int, import_roots: List[Int], module_path: String,
     return emit_ir_lines(root)
 
 fn emit_single_file(path: String, emit_tests: Bool) -> String!:
-    parsed := parse_and_check(path, emit_tests, [])!
+    parsed := parse_and_check(path, emit_tests, false)!
     reset_startup_init_funcs()
     set_test_source_file(if emit_tests: path else: "")
     configure_all_module_roots(parsed.import_roots)
@@ -501,7 +463,8 @@ fn emit_combined_file(args: CliArgs) -> String!:
     emit_tests := args.emit_tests
     show_timings := env("PITH_TIMINGS") == "1"
     t0 := time.mono_millis()
-    parsed := parse_and_check(path, emit_tests, if args.has_library: LIBRARY_MODULES else: [])!
+    parsed := parse_and_check(path, emit_tests, args.has_library)!
+    has_library := args.has_library and fits_library(parsed.import_roots)
     t1 := time.mono_millis()
     set_test_source_file(if emit_tests: path else: "")
     root := parsed.root
@@ -518,7 +481,7 @@ fn emit_combined_file(args: CliArgs) -> String!:
     # startup initializers into ir_startup_init_funcs; the entry module's main
     # calls them in the driver's startup_order.
     reset_startup_init_funcs()
-    if args.has_library:
+    if has_library:
         add_startup_call(LIBRARY, LIBRARY_START)
     begin_combined_strings()
     mut all_roots: List[Int] := [root]
@@ -546,15 +509,15 @@ fn emit_combined_file(args: CliArgs) -> String!:
     clear_reachable_nodes()
     end_combined_strings()
 
-    combined_lines := drop_repeated_function_bodies(if args.is_library: as_library(all_lines) else: all_lines)
+    combined_lines := if args.is_library: as_library(all_lines) else: all_lines
     if args.validate_combined:
         check_text(combined_lines)!
         validate_combined_ir_contract(combined_lines)
     t4 := time.mono_millis()
-    lines := if args.is_finished: finished(combined_lines, args.has_direct_closures, if args.has_library: library_functions() else: []) else: combined_lines
+    lines := if args.is_finished: finished(combined_lines, args.has_direct_closures, if has_library: library_functions() else: []) else: combined_lines
     t5 := time.mono_millis()
     if show_timings:
-        print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) dedup={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={combined_lines.len()}")
+        print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) validate={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={all_lines.len()}")
     write_ir(args, lines)!
     return ""
 

@@ -1,0 +1,84 @@
+# generic types and functions of an import, with types of this file and of a third module.
+# the methods read, print, compare and release the value as the type it has here.
+from generic_holder import Box, Labelled, Shelf, Tree, boxed_text, text
+import generic_holder as holder
+import generic_holder_shapes as shapes
+
+struct Point:
+    pub name: String
+    pub at: (Int, Int)
+
+enum Kind:
+    Named(String)
+    Plain
+
+struct Tool:
+    pub name: String
+    pub counts: List[Int]
+
+impl Labelled for Tool:
+    fn label() -> String:
+        return "tool {self.name}"
+
+impl Drop for Tool:
+    fn drop():
+        print("dropped {self.name}")
+
+fn printed():
+    p := Point("p{1}", (1, 2))
+    q := shapes.Point(3, "q{1}")
+    print("{text(p)} {Box(p).text()} {boxed_text(p)}")
+    print("{text(q)} {Box(q).text()} {boxed_text(q)}")
+    print(Box(p).around())
+    print(Box(q).again().around())
+
+fn compared():
+    k := Kind.Named("k{1}")
+    m := shapes.Mark.Named("m{1}")
+    print("{Box(k).is(Kind.Named("k1"))} {Box(k).is(Kind.Plain)} {Box(k).among([Kind.Plain, Kind.Named("k1")])}")
+    print("{Box(m).is(shapes.Mark.Named("m1"))} {Box(m).is(shapes.Mark.Plain)} {Box(m).among([shapes.Mark.Plain])}")
+    print("{Box(Kind.Plain).is(Kind.Plain)} {Box(Kind.Plain).is(k)}")
+
+fn nested():
+    p := Point("inner {1}", (3, 4))
+    print(Box([p]).text())
+    print(Box({"key": p}).text())
+    print(Box((p, 2)).text())
+    print(Box(Box(p)).text())
+    some: Point? := p
+    print(Box(some).text())
+    print("{Tree.Node([Tree.Leaf(p), Tree.Node([Tree.Leaf(Point("other", (5, 6)))])]).leaves()}")
+
+fn shown():
+    p := Point("shown {1}", (7, 8))
+    print("{holder.Shown(p)} {[holder.Shown(1)]} {(holder.Shown(holder.Shown("s")), 2)}")
+    print("{Box(p).beside(p)} {Box(1).beside(p)} {Box(p).beside("x")}")
+    # the text of a type has the name that its module gives it
+    print("{holder.int("a")} {holder.List_int("b")} {shapes.List_int("c")}")
+
+fn dropped():
+    shelf: Shelf[Tool] := Shelf([])
+    shelf.add(Tool("saw", [1]))
+    shelf.add(Tool("axe", [1, 2]))
+    print(shelf.labels())
+    if let tool = shelf.first():
+        print("{tool.name} {tool.counts}")
+
+# a count too few on the value shows in a loop
+fn repeated():
+    mut total := 0
+    for i in 0..500:
+        box := Box(Point("point {i}", (i, i)))
+        copies := box.copies(3)
+        total += box.text().len() + copies[2].name.len()
+        if box.is(copies[0]):
+            total += 1
+    print("{total}")
+
+fn main():
+    printed()
+    compared()
+    nested()
+    shown()
+    dropped()
+    repeated()

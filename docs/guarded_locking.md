@@ -204,8 +204,8 @@ error[E276]: 'add' stores it under a lock, so it must hold no buffer anything el
   fix: pass a value nothing else holds, or a copy
 ```
 
-The checks that follow a value through other functions and containers, like this
-one, only run in a program that spawns tasks. The basic ones run everywhere.
+This check only runs in a program that spawns tasks. See
+[what it doesn't catch](#what-it-doesnt-catch).
 
 ## Which globals need a guard
 
@@ -324,6 +324,59 @@ out channel `send`, which can also wait. E311 treats every value of a struct as 
 same lock, so it says nothing about a transfer that locks two accounts.
 
 There's no reader-writer lock. Readers wait for each other.
+
+### Without a spawn
+
+In a program that spawns no tasks, the compiler reports a guarded value only where
+it is returned, stored outside the block, or captured in a closure directly. These
+functions compile without an error, and each one lets the list out of the block:
+
+```pith
+guard items_mu:
+    mut items: List[Int] := [1]
+
+struct Page:
+    rows: List[Int]
+
+fn in_a_tuple() -> (List[Int], Int):
+    locked items_mu:
+        return (items, 1)
+
+fn in_a_list() -> List[List[Int]]:
+    locked items_mu:
+        return [items]
+
+fn in_a_struct() -> Page:
+    locked items_mu:
+        return Page(items)
+
+fn from_a_branch(all: Bool) -> List[Int]:
+    locked items_mu:
+        return if all: items else: []
+
+fn from_a_match() -> List[Int]:
+    mut out: List[Int] := []
+    locked items_mu:
+        match items:
+            same => out = same
+    return out
+
+fn from_a_closure() -> List[Int]:
+    locked items_mu:
+        same := fn(xs: List[Int]) => xs
+        return same(items)
+
+fn into_a_list(pages: List[List[Int]]):
+    locked items_mu:
+        pages.push(items)
+```
+
+A map literal, an enum variant and a method that keeps its argument do the same.
+
+There is no race, because the program has only one task. If the program can reach a
+`spawn`, each of these functions is E276. A library that you check by itself can
+therefore pass, and then fail in a program that spawns tasks. Include a `spawn` in
+its tests.
 
 ## What it costs
 

@@ -317,7 +317,7 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
         if kind == "for_stmt" and node.children.len() >= 3:
             add_flow(flow, "n{node.children[2]}", call)
     for child, i in node.children:
-        if i == 0 and kind == "call" and get_node(child).kind == "ident":
+        if i == 0 and (kind == "call" or kind == "index") and get_node(child).kind == "ident":
             continue
         flow_walk(flow, child, module, ret_slot)
 
@@ -445,6 +445,8 @@ fn slot_reason(flow: TaskFlow, slot: String, why: String) -> String:
             step = "parameter '" + binding_name(get_node(idx).value) + "' of " + flow.param_owner[idx]
     elif slot.starts_with("f"):
         step = "field '" + slot_field_name(slot) + "'"
+    elif slot == "ru":
+        step = "the result of a function value"
     elif slot.starts_with("r"):
         name := get_node(parse_slot_index(slot)).value
         if name != "":

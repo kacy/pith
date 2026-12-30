@@ -197,6 +197,12 @@ pub extern "C" fn pith_map_has_no_number(key: i64) {
     strict_miss(key.to_string())
 }
 
+/// The same for a number without a sign.
+#[no_mangle]
+pub extern "C" fn pith_map_has_no_unsigned(key: i64) {
+    strict_miss((key as u64).to_string())
+}
+
 /// The same for a text.
 ///
 /// # Safety

@@ -240,10 +240,11 @@ Call arguments:
   constructor.
 - `m[k] = m[k] + d` and `m.insert(k, m[k] + d)` lower to one call that
   reads, adds and writes the slot in a single probe
-  (`map_upsert_add` and its `_ikey` and `_bkey` twins, chosen by
-  `ir_map_upsert_add_call_name`). It is not an exception to any of the
-  above: the emitter only reaches for it when the map's values are
-  integers, which is a map that owns no counts at all.
+  (`map_upsert_add` and its `_ikey`, `_ukey` and `_bkey` twins, chosen by
+  `ir_map_upsert_add_call_name`). The `_ukey` twin reports a missing key as
+  an unsigned number. The call is not an exception to any of the above: the
+  emitter only reaches for it when the map's values are integers, which is
+  a map that owns no counts at all.
 - A channel send is a store into a counted container, so a borrowed value
   sent takes a count there (`ir_channel_send_needs_retain`), and an owned
   value transfers. `channel_send` and `channel_try_send` consume that
@@ -667,6 +668,20 @@ gaps are all bounded leaks rather than dangling pointers:
   payload. The caller takes over the payload's count and frees the shell,
   so a destructor left in place would release the payload while the
   caller still uses it.
+  A local's cleanup releases the payload with the box only when this frame
+  alone holds the box (`ir_builds_its_own_box`). A function, a closure or a
+  task leaves its caller a box that nothing else holds. This is decided by the
+  type of the returned value (`ir_emit_return_value`), also when the function
+  is declared as `-> T` or a closure names no type: a box that can be shared
+  leaves as a copy, and a box that was built there leaves as it is. A branch,
+  `catch`, `unwrap_or` and `reduce` copy a box that they borrow, so their
+  result is an own box unless one of their values is an owned read of a shared
+  one. A result that is read out of a tuple, a struct or a container can still
+  have its first holder, even when the value it was read from is a temporary:
+  `pair(p).0` is the box of `p`. Such a local gives the box the destructor and
+  drops its count on the box alone.
+  A result that a parameter of type `(T!)?` wraps on the way into a call
+  belongs to the wrapper, and the caller releases only the wrapper.
   Tuple-typed registers the emitter cannot tie back to a literal still
   strand their box.
 - **A collection literal the checker cannot type builds an untagged

@@ -6,6 +6,13 @@ guard mu:
 struct Box:
     pub mut run: fn() -> Int
 
+struct View:
+    pub rows: List[String]
+
+impl View:
+    fn sizer() -> fn() -> Int:
+        return fn() => self.rows.len()
+
 fn grow(xs: List[String]) -> Int:
     xs.push("t")
     return xs.len()
@@ -35,14 +42,46 @@ fn is_in_a_field() -> Int:
         box.run = fn() => grow(xs)
     return (box.run)()
 
-fn is_called_later():
-    locked mu:
-        xs := same_by_name(held)
-        f := fn() => grow(xs)
-        defer print("{f()}")
+# these closures are made by a function that gets the list
 
-# the lock is held for each of these calls, and the last closure has a copy
-fn accepted() -> fn() -> Int:
+fn is_made_by_a_function() -> fn() -> Int:
+    locked mu:
+        return sizer(held)
+
+fn is_made_by_two_functions() -> fn() -> Int:
+    locked mu:
+        f := wrapped(sizer(held))
+        return f
+
+fn is_made_by_a_method() -> fn() -> Int:
+    locked mu:
+        return View(same(held)).sizer()
+
+fn is_put_in_a_field() -> Int:
+    box := Box(fn() => 0)
+    locked mu:
+        put(box, held)
+    return (box.run)()
+
+fn is_put_in_a_list() -> Int:
+    mut all: List[fn() -> Int] := []
+    locked mu:
+        all.push(sizer(held))
+    return all.len()
+
+fn is_made_by_map() -> List[fn() -> Int]:
+    locked mu:
+        return [same(held)].map(fn(rows: List[String]) => fn() => rows.len())
+
+fn is_made_from_its_result() -> fn() -> Int:
+    locked mu:
+        get := getter(held)
+        rows := get()
+        return fn() => rows.len()
+
+# the lock is held for each of these calls, also for a `defer`. the closures that leave have a copy
+# or a number.
+fn accepted() -> List[fn() -> Int]:
     mut n := 0
     locked mu:
         xs := same(held)
@@ -51,10 +90,32 @@ fn accepted() -> fn() -> Int:
         g := fn(k: Int) => grow(ys) + k
         for i in 0..2:
             n += f() + g(i)
+        defer print("{f()}")
+        size := sizer(held)
+        n += size() + call(sizer(held)) + sizer(held)()
     print("{n}")
     locked mu:
         copied := copy_of(held)
-        return fn() => grow(copied)
+        return [fn() => grow(copied), sizer(held.copy()), counter(held)]
+
+fn sizer(rows: List[String]) -> fn() -> Int:
+    return fn() => rows.len()
+
+fn counter(rows: List[String]) -> fn() -> Int:
+    n := rows.len()
+    return fn() => n
+
+fn getter(rows: List[String]) -> fn() -> List[String]:
+    return fn() => rows
+
+fn wrapped(f: fn() -> Int) -> fn() -> Int:
+    return fn() => f() + 1
+
+fn put(box: Box, rows: List[String]):
+    box.run = sizer(rows)
+
+fn call(f: fn() -> Int) -> Int:
+    return f()
 
 fn same(xs: List[String]) -> List[String]:
     return xs
@@ -77,5 +138,6 @@ fn main():
     task := spawn count()
     f := is_returned()
     g := is_returned_with_a_name()
-    is_called_later()
-    print("{f()} {g()} {is_assigned()} {is_in_a_field()} {(accepted())()} {await task}")
+    print("{f()} {g()} {is_assigned()} {is_in_a_field()} {accepted().len()} {await task}")
+    made := [is_made_by_a_function(), is_made_by_two_functions(), is_made_by_a_method(), is_made_from_its_result()]
+    print("{made.len()} {is_put_in_a_field()} {is_put_in_a_list()} {is_made_by_map().len()}")

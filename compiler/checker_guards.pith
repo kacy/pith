@@ -1171,9 +1171,9 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int, lock: String)
     for child in node.children:
         check_escape_sites(child, inner, block, lock)
 
-## whether `binding` names a closure that `block` only calls, so what it captures doesn't leave the
-## block with it. a closure that returns something which can have a buffer in it doesn't count.
-pub fn is_only_called_in(binding: Int, block: Int) -> Bool:
+# whether `binding` names a closure that `block` only calls, so what it captures doesn't leave the
+# block with it. a closure that returns something which can have a buffer in it doesn't count.
+fn is_only_called_in(binding: Int, block: Int) -> Bool:
     node := get_node(binding)
     if node.kind != "binding" or node.children.is_empty() or node_kind(node.children[node.children.len() - 1]) != "lambda":
         return false
@@ -1183,13 +1183,13 @@ pub fn is_only_called_in(binding: Int, block: Int) -> Bool:
     result := get_type_info(get_type_info(tid).return_type).kind
     return (result == "primitive" or result == "void") and only_calls(block, binding, false)
 
-# whether each use of the local `decl` under a node calls it at once. in a closure, a task or a
-# `defer`, a call can run after the block.
+# whether each use of the local `decl` under a node calls it at once. in a closure or a task, a call
+# can run after the block.
 fn only_calls(idx: Int, decl: Int, is_later: Bool) -> Bool:
     node := get_node(idx)
     if node.kind == "ident":
         return not definition_of_contains(idx) or definition_of_get(idx) != decl
-    later := is_later or ",lambda,spawn,defer,errdefer,".contains(",{node.kind},")
+    later := is_later or ",lambda,spawn,".contains(",{node.kind},")
     for child, i in node.children:
         is_callee := i == 0 and node.kind == "call" and node_kind(child) == "ident"
         if not (is_callee and not later) and not only_calls(child, decl, later):

@@ -164,7 +164,25 @@ group the index, `(t.items[MAX])(y)`, or bind the element first.
 ## A generic that never stops
 
 A generic that calls itself at a larger type (`grow(x)` calling `grow([x])`)
-asks for `T`, then `List[T]`, then `List[List[T]]`. The queue refuses a
-declaration after 64 distinct type sets and reports E267 once. Recursive
-generic struct or enum type instantiation also stops at nesting depth 32 with
-E267.
+asks for `T`, then `List[T]`, then `List[List[T]]`. A struct or an enum can do
+the same through a field. Neither the size of a type nor the number of types
+tells such a program from one that ends, which can have a list nested 40 deep or
+a type name of 13,000 characters.
+
+The checker records each request for an instance together with the
+instance whose check made it (`compiler/checker_instances.pith`). The chain of
+requests that leads to an instance shows the growth. Each time a generic comes
+back in the chain at a longer type name than before, it is one level deeper. At
+100 levels it is reported with E267 and gets no more instances. The other
+generics in that part of the chain get none either, because they ask for each
+other and a ring that branches would go on. The queue hands out the newest body
+first, so an endless generic reaches the limit before the queue grows large.
+
+A generic that ends can grow too, for example while it goes down a list of types
+that the program wrote out. The 100 levels leave room for that. No valid program
+in the repository has a generic that grows even once.
+
+The limits on the total (50,000 instances and 8,000,000 characters of type names)
+stop generics that branch into millions of instances, and types that double. The
+largest program in the repository has 99 instances and 1,222 characters. The error
+comes within about a second and 250 MB.

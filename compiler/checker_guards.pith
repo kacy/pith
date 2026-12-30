@@ -5,7 +5,7 @@
 # E271 (guarded access without lock), E275 (frozen mutations), and E276
 # (guarded handles escaping a `locked` block).
 
-from ast import Node, get_node, binding_name, unwrap_tail_match, collect_tail_match_exprs
+from ast import Node, get_node, node_kind, unwrap_tail_match, collect_tail_match_exprs
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
 from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type
 from errors import Diagnostic
@@ -300,36 +300,40 @@ pub fn locked_path_names(idx: Int) -> List[String]:
             names.push(key.value)
     return names
 
-# the first part of a mutex path that the body assigns or rebinds, or "".
-# an assignment counts when its target is the path or a prefix of it, or one
-# of the variables the path reads; a binding counts when it shadows one of
-# those variables. a closure body runs later, so it is not searched.
-pub fn locked_body_reassigns(idx: Int, path: String, names: List[String]) -> String:
+# the canonical identity of each variable a mutex path reads.
+fn locked_path_variables(idx: Int) -> List[String]:
+    node := get_node(idx)
+    if node.kind == "ident":
+        return [locked_path_key(idx)]
+    mut variables: List[String] := []
+    for child in node.children:
+        variables.extend(locked_path_variables(child))
+    return variables
+
+## the first part of the mutex path at `path_idx` that the body assigns, unlocks or changes
+## in place, or "". an assignment counts when its target is the path or a prefix of it, or
+## one of the variables the path reads. call this once the body is checked: a target is
+## known by its declaration, so a new local that shares its name is another variable. a
+## closure body runs later, so it is not searched.
+pub fn locked_body_reassigns(body_idx: Int, path_idx: Int) -> String:
+    return reassigned_part(body_idx, locked_path_key(path_idx), locked_path_variables(path_idx))
+
+fn reassigned_part(idx: Int, path: String, variables: List[String]) -> String:
     node := get_node(idx)
     if node.kind == "lambda":
         return ""
-    if node.kind == "locked_stmt" and node.children.len() >= 4:
-        return locked_body_reassigns(node.children[3], path, names)
-    if node.kind == "assignment" and node.children.len() >= 1:
-        target := locked_path_text(node.children[0])
-        if target != "":
-            if names.contains(target) or target == path or path.starts_with(target + ".") or path.starts_with(target + "["):
-                return target
-    if node.kind == "method_call" and node.children.len() >= 1:
-        target := locked_path_text(node.children[0])
-        if node.value == "unlock" and target != "" and (target == path or names.contains(target)):
-            return target
-        if COLLECTION_MUTATORS.contains("," + node.value + ",") and target != "" and path.starts_with(target + "["):
-            return target
-    if node.kind == "binding":
-        bound := binding_name(node.value)
-        if names.contains(bound):
-            return bound
-    if node.kind == "pat_binding" or node.kind == "loop_var" or node.kind == "loop_index" or node.kind == "select_recv_arm":
-        if node.value != "" and names.contains(node.value):
-            return node.value
-    for child in node.children:
-        found := locked_body_reassigns(child, path, names)
+    if (node.kind == "assignment" or node.kind == "method_call") and node.children.len() >= 1:
+        target := locked_path_key(node.children[0])
+        is_variable := variables.contains(target)
+        is_change := match node.kind:
+            "assignment" => is_variable or target == path or path.starts_with(target + ".") or path.starts_with(target + "[")
+            _ => (node.value == "unlock" and (is_variable or target == path)) or (COLLECTION_MUTATORS.contains("," + node.value + ",") and path.starts_with(target + "["))
+        if target != "" and is_change:
+            return locked_path_text(node.children[0])
+    # the calls that a nested block makes on its own mutex are not in the source
+    children := if node.kind == "locked_stmt": [node.children[3]] else: node.children
+    for child in children:
+        found := reassigned_part(child, path, variables)
         if found != "":
             return found
     return ""
@@ -1110,7 +1114,7 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int):
 ## removing the element read (`v = xs[k]` then `xs.remove(k)`). an assignment
 ## before the read or inside a conditional branch does not replace it.
 pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
-    path := locked_path_text(read_idx)
+    path := locked_path_key(read_idx)
     if path == "":
         return false
     mut remove_base := ""
@@ -1120,11 +1124,11 @@ pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
     if node.kind == "index" and node.children.len() == 2:
         key_node := get_node(node.children[1])
         if key_node.kind == "ident":
-            remove_base = locked_path_text(node.children[0])
-            remove_key = key_node.value
+            remove_base = locked_path_key(node.children[0])
+            remove_key = locked_path_key(node.children[1])
             remove_key_is_ident = true
         elif key_node.kind == "int_lit" or key_node.kind == "string_lit":
-            remove_base = locked_path_text(node.children[0])
+            remove_base = locked_path_key(node.children[0])
             remove_key = key_node.kind + ":" + key_node.value
     # track every local bound or assigned from any guarded expression inside
     # `block` (ignoring `block_replaces` itself) so writing an alias back
@@ -1154,7 +1158,7 @@ fn collect_tainted_locals(idx: Int, path: String, tainted: Map[Int, Bool]):
         collect_tainted_locals(child, path, tainted)
 
 fn expr_mentions_guarded_or_tainted(idx: Int, path: String, tainted: Map[Int, Bool]) -> Bool:
-    if locked_path_text(idx) == path or guarded_segment(idx) != "":
+    if locked_path_key(idx) == path or guarded_segment(idx) != "":
         return true
     node := get_node(idx)
     if node.kind == "ident" and definition_of_contains(idx) and tainted.contains_key(definition_of_get(idx)):
@@ -1195,7 +1199,7 @@ fn type_is_immutable_scalar(tid: Int) -> Bool:
 fn expr_has_other_path_take(idx: Int, path: String, read_idx: Int, parent_idx: Int) -> Bool:
     if idx == read_idx:
         return false
-    if locked_path_text(idx) == path:
+    if locked_path_key(idx) == path:
         if parent_idx >= 0:
             parent := get_node(parent_idx)
             if parent.kind == "assignment" and parent.children.len() >= 1 and parent.children[0] == idx:
@@ -1239,8 +1243,7 @@ fn stmt_mutates_ident(idx: Int, name: String) -> Bool:
     if node.kind == "lambda":
         return false
     if node.kind == "assignment" and node.children.len() >= 1:
-        lhs := get_node(node.children[0])
-        if lhs.kind == "ident" and lhs.value == name:
+        if locked_path_key(node.children[0]) == name:
             return true
     for child in node.children:
         if stmt_mutates_ident(child, name):
@@ -1257,12 +1260,12 @@ fn stmt_mutates_container(idx: Int, base: String) -> Bool:
     if node.kind == "lambda":
         return false
     if node.kind == "assignment" and node.children.len() >= 1:
-        lhs_text := locked_path_text(node.children[0])
-        if lhs_text == base or lhs_text.starts_with(base + "["):
+        lhs_key := locked_path_key(node.children[0])
+        if lhs_key == base or lhs_key.starts_with(base + "["):
             return true
     if node.kind == "method_call" and node.children.len() >= 1:
-        recv_text := locked_path_text(node.children[0])
-        if recv_text == base and (COLLECTION_MUTATORS.contains("," + node.value + ",") or called_declaration(idx) >= 0):
+        recv_key := locked_path_key(node.children[0])
+        if recv_key == base and (COLLECTION_MUTATORS.contains("," + node.value + ",") or called_declaration(idx) >= 0):
             return true
     if node.kind == "call" and node.children.len() >= 1:
         for child, i in node.children:
@@ -1270,7 +1273,7 @@ fn stmt_mutates_container(idx: Int, base: String) -> Bool:
                 mut av := child
                 if get_node(av).kind == "arg" and get_node(av).children.len() > 0:
                     av = get_node(av).children[0]
-                if locked_path_text(av) == base:
+                if locked_path_key(av) == base:
                     return true
     for child in node.children:
         if stmt_mutates_container(child, base):
@@ -1284,13 +1287,13 @@ fn stmt_is_remove_call(idx: Int, base: String, key: String, key_is_ident: Bool) 
     if get_node(cur).kind == "expr_stmt" and get_node(cur).children.len() == 1:
         cur = get_node(cur).children[0]
     node := get_node(cur)
-    if node.kind == "method_call" and node.value == "remove" and node.children.len() == 2 and locked_path_text(node.children[0]) == base:
-        arg_idx := node.children[1]
-        mut arg := get_node(arg_idx)
-        if arg.kind == "arg" and arg.children.len() > 0:
-            arg = get_node(arg.children[0])
+    if node.kind == "method_call" and node.value == "remove" and node.children.len() == 2 and locked_path_key(node.children[0]) == base:
+        mut arg_idx := node.children[1]
+        if node_kind(arg_idx) == "arg":
+            arg_idx = get_node(arg_idx).children[0]
+        arg := get_node(arg_idx)
         if key_is_ident:
-            if arg.kind == "ident" and arg.value == key:
+            if arg.kind == "ident" and locked_path_key(arg_idx) == key:
                 return true
         elif (arg.kind == "int_lit" or arg.kind == "string_lit") and (arg.kind + ":" + arg.value) == key:
             return true
@@ -1299,7 +1302,7 @@ fn stmt_is_remove_call(idx: Int, base: String, key: String, key_is_ident: Bool) 
 fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_base: String, remove_key: String, remove_key_is_ident: Bool, tainted: Map[Int, Bool]) -> Bool:
     node := get_node(idx)
     if node.kind == "assignment" and node.children.len() >= 2 and node.children[1] != read_idx:
-        if locked_path_text(node.children[0]) == path and locked_path_text(node.children[1]) != path:
+        if locked_path_key(node.children[0]) == path and locked_path_key(node.children[1]) != path:
             if not stmt_may_exit_early(node.children[1]) and not expr_mentions_guarded_or_tainted(node.children[1], path, tainted):
                 return true
     if stmt_is_remove_call(idx, remove_base, remove_key, remove_key_is_ident):

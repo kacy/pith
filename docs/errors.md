@@ -84,6 +84,19 @@ error[E201]: undefined variable 'foo'
 The name of a struct or an enum is not a value, so using it as one is this error
 too. Make a value with `Point(1, 2)`, or name a variant with `Color.Red`.
 
+A type of another module needs an import too, even when some other file of the program
+imports that module:
+
+```
+error[E201]: 'Open' belongs to another module and is not imported here
+  5 |     pub x: Open?
+                 ^
+  fix: import it where it is defined
+```
+
+Write `from shapes import Open`, or `import shapes` and `shapes.Open`. A pattern can name
+the type of the value it matches without an import.
+
 `mod.name(...)` reaches only what `mod` itself declares. Every module's
 top-level names live in one shared table, and without this check the lookup
 falls through to a function some unrelated module declared, then emits a call
@@ -109,6 +122,10 @@ error[E202]: unknown type: Foob
   1 | fn bar(x: Foob) -> Int:
                 ^
 ```
+
+A module gives access only to the types that it declares. `front.Point(1, 2)` is this error if
+the module `front` imports `Point` from another module. Import the type from the module that
+declares it.
 
 ### E203: duplicate definition
 
@@ -605,15 +622,19 @@ error[E236]: name 'subtract' not found in the imported module
 
 ### E237: imported name is not public
 
-A `from ... import` refers to a name that exists but isn't marked `pub`.
+A `from ... import` names something that the module declares without `pub`. The rule is the
+same for functions, globals, structs, enums, interfaces and type aliases.
 
 ```
-error[E237]: 'secret' is not public in the imported module
-  1 | from math import secret
-                       ^^^^^^
+error[E237]: 'hidden_fn' is not public in module 'shapes'
+  3 | from shapes import hidden_fn
+                         ^
+  fix: declare it with 'pub' in that module
 ```
 
-**Not currently emitted**, and there is no check behind it: `from mod import name` currently succeeds whether or not `name` is `pub`. Module-qualified access (`mod.name` / `mod.name(...)`), private struct fields outside their declaring module, and internal `byte_buffer_*` builtins are checked under `E251`.
+`from shapes import *` brings in the public names only. A private name used after such an
+import is reported here, at the place that uses it. `shapes.hidden_fn` is
+[E251](#e251-private-item-or-internal-builtin).
 
 ### E238: invalid unwrap context
 
@@ -713,7 +734,11 @@ A `from` import must name something its source module actually declares
 at the top level. Without this check, a wrong module name in an import
 compiles clean and dies much later as a silent unknown call in the backend.
 
-The caret points at the undeclared name, wherever it sits in the list.
+The caret points at the undeclared name, wherever it sits in the list. A type that the
+module only uses, and another module declares, counts as undeclared: import it from the
+module that declares it. `alias.Name` finds only what the module behind the alias declares
+(E202 for a type or an interface), and an import in the same file has to introduce the
+alias.
 
 ```
 error[E246]: 'imaginary_helper' is not declared by module 'helper'
@@ -939,16 +964,13 @@ error[E250]: 'Channel' is a builtin type name and cannot be used as a struct nam
 
 ### E251: private item or internal builtin
 
-A module function declared with a bare `fn` belongs to the module that declared
-it; only a `pub fn` can be reached through an import (`mod.name` or
-`mod.name(...)`). The two live in one shared name table, so before this check
-the lookup for `mod.helper` would fall through to a bare-name match and return
-something the caller had no business holding.
+A name that a module declares without `pub` belongs to that module. `mod.name` reaches only
+its public functions, globals, structs, enums, interfaces and type aliases. The same is
+true of an import with an alias (`import shapes as s`). A `from` import of a private name
+is [E237](#e237-imported-name-is-not-public).
 
-The same code refuses three other encapsulation violations:
+The same code refuses two other encapsulation violations:
 
-- Assigning a global declared without `pub` outside its module, as `mod.count = 1` or by
-  its imported name.
 - Reading, assigning, or constructing a struct field declared without `pub`
   outside the module that declared the struct (`ByteArray(handle: 7)` or
   `a.handle`), so code cannot copy or forge a private resource handle.
@@ -957,7 +979,7 @@ The same code refuses three other encapsulation violations:
   against the trusted toolchain's `std/bytes.pith`, never a local untrusted
   repo's `std/bytes.pith`.
 
-Mark the function or field `pub` if it is meant to be part of the module's
+Mark the declaration or field `pub` if it is meant to be part of the module's
 surface, or call the public entry point that wraps it.
 
 ```
@@ -1100,26 +1122,38 @@ same name. A local now has its name in its own block only, so both can be used.
 The linter mentions such a local as
 [E308](#e308-binding-shadows-a-module-global-warning).
 
-### E267: generic instantiation limit exceeded
+### E267: a generic that never stops
 
-A generic body is checked once per distinct set of concrete types the program
-asks for (see docs/generics.md). A generic that calls itself at a larger type
-(`fn grow[T](x: T)` calling `grow([x])`) asks for `T`, then `List[T]`, then
-`List[List[T]]`, without end. The checker stops queueing the declaration after
-64 sets and reports it once.
+The compiler checks and compiles a generic once for each set of types that the program uses
+it with, and the number of sets is not limited. A generic that asks for itself at a larger
+type each time would need an endless number of them: if `fn grow[T](x: T)` calls
+`grow([x])`, it asks for `T`, then `List[T]`, then `List[List[T]]`. A struct or an enum does
+the same with a field such as `next: Boom[List[T]]?`.
 
-Recursive generic struct or enum type instantiation (for example a generic
-struct whose field expands into an ever-deeper instantiation of itself) is
-also capped at nesting depth 32 with `E267`.
+The compiler records which instance asked for which. When one generic has asked for itself
+in this way 100 times, each time at a larger type than before, the compiler stops and
+reports it once:
 
 ```
-error[E267]: 'grow' is instantiated at more than 64 distinct type sets; a generic that calls itself at a larger type never stops
+error[E267]: 'grow' asks for itself at ever larger types, 100 levels deep; the compiler stops there
+  1 | fn grow[T](x: T, n: Int) -> Int:
+         ^
 ```
 
-The 64-set generic body limit is not reported when the check is switched off
-(`PITH_CHECK_GENERIC_BODIES=off` or `silent`); the declaration is then left
-unchecked past the cap, as every generic body was before the check existed.
-The depth-32 recursive generic type instantiation cap is always enforced.
+A large type is allowed: a program can use a list that nests 200 deep, or put 200 adapters
+around each other.
+
+A whole program can have 50,000 instances, and 8,000,000 characters in the names of their
+types. This limit applies to generics that branch: if each of 20 functions uses the next one
+at two new types, the last one gets a million types. It also applies to a type that doubles
+each time, such as `Boom[(T, T)]`, long before it is 100 levels deep:
+
+```
+error[E267]: the program uses its generics at 50001 combinations of types, with 7386125 characters of type names; the compiler stops there, at 'f13'
+```
+
+`PITH_CHECK_GENERIC_BODIES=off` and `silent` leave out the report for functions and methods.
+Structs and enums always report.
 
 ### E268: invalid Drop implementation
 
@@ -1230,8 +1264,10 @@ mutable module global (`locked g.mu:`), indexing through a mutable container
 prefix (`locked boxes[0].mu:`), or traversing an intermediate struct field
 reassigned anywhere in the program (`locked h.b.mu:`). Inside a `locked` block
 (or a function with a `holding` clause), the body may not assign the path, a
-part of it, or an index variable in it, rebind one of those names, or mutate a
-`List[Mutex]` in place. `E272` is also reported for a `locked` block outside a
+part of it, or an index variable in it, or mutate a `List[Mutex]` in place. A
+new local may share a name with the path. It is another variable, so the block
+still unlocks the mutex it took, and the lock does not cover what the local
+names (E271). `E272` is also reported for a `locked` block outside a
 function, a `holding` clause whose path is not a `Mutex` or `List[Mutex]`, and
 a `holding` clause declared on an interface method or interface impl. A method
 named `next` or `show` cannot declare `holding` either, since a `for` loop calls
@@ -1781,7 +1817,7 @@ error[E318]: `self` escapes drop: it is passed to 'remember', where it is passed
   fix: use self only to read and write its fields and to call methods that do the same; copy out the field values that must outlive it
 ```
 
-### E319: an integer literal outside its type's range
+### E319: a number literal outside its type's range
 
 An integer literal has to name a value of its type, in any base and with any
 `_` grouping. In an expression that type is `Int`. In a `match` arm it is the
@@ -1808,6 +1844,15 @@ error[E319]: the integer literal 18446744073709551616 is outside the range of In
   fix: a whole number past 64 bits needs std.bigint
 ```
 
+A float literal has to fit in a `Float`, so `1e400` is an error, as it is for `parse_float`.
+A literal too close to zero to hold, such as `1e-400`, is zero.
+
+```
+error[E319]: the float literal 1e400 is outside the range of Float, -1.7976931348623157e308 to 1.7976931348623157e308
+  3 | HUGE := 1e400
+              ^
+```
+
 ### E320: an explicit call of a destructor
 
 The `drop` method of a struct that implements `Drop` runs once, from the
@@ -1832,24 +1877,11 @@ error[E320]: Res.drop() runs automatically when the last reference is released; 
   fix: let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop
 ```
 
-### E321: a default that calls another module's function
+### E321: retired
 
-A field's default is evaluated where the struct is built. If the default calls
-a function, that name belongs to the module that declares the struct, and code
-in another module can't rely on it: the name may be missing there, or may be a
-different function. So a struct built outside its module has to be given that
-field. A decoder such as `json.decode` builds the default the way its own module
-does, and needs nothing.
-
-Defaults that call no function are not affected. Literals, `none`, enum
-variants, struct values and builtins mean the same thing in every module.
-
-```
-error[E321]: the default of 'size' in Options calls a function, which only module 'lib' can do
-  4 |     options := lib.Options(name: "a")
-                               ^
-  fix: give 'size' a value here, or add a function to 'lib' that builds the struct
-```
+E321 refused to build a struct in another module when the default of an omitted field calls a
+function. A default is now evaluated in the module that declares the struct, so it can call
+that module's functions, private ones too.
 
 ### E322: a sorted copy that nothing uses
 

@@ -241,6 +241,7 @@ cases=(
   tests/leaks/leak_imported_global_store
   tests/leaks/leak_module_global_store
   tests/leaks/leak_shadowed_names
+  tests/leaks/leak_result_box_reads
   tests/leaks/leak_temporary_container_reads
   tests/leaks/leak_interpolated_collection
   tests/leaks/leak_interp_early_exit
@@ -279,6 +280,10 @@ cases=(
   "tests/leaks/leak_decode_path_walk SHAPE=missing"
   tests/leaks/leak_iflet_return
   tests/leaks/leak_enum_compare_temp
+  tests/leaks/leak_compare_fresh_struct
+  tests/leaks/leak_compare_fresh_tuple
+  tests/leaks/leak_unwrapped_tuple_operand
+  tests/leaks/leak_unwrapped_and_branch_values
   "tests/leaks/leak_crosskind_binding SHAPE=1"
   "tests/leaks/leak_crosskind_binding SHAPE=2"
   "tests/leaks/leak_crosskind_binding SHAPE=3"
@@ -394,6 +399,7 @@ cases=(
   "tests/leaks/leak_sockets PITH_GREEN=0"
   tests/leaks/leak_text_methods
   tests/leaks/leak_element_of_temporary
+  tests/leaks/leak_early_exits
   tests/leaks/leak_sets
   "tests/leaks/leak_set_cycle PITH_CYCLE_GC=1"
 )

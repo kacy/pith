@@ -11,7 +11,7 @@
 //! that runs pith code installs once (`enter_thread`). it checks the fault
 //! address against the guard of the green task running on the thread, then
 //! against the thread's own guard. a hit writes one line to stderr and exits
-//! with `STACK_OVERFLOW_EXIT`. an access of the first page is a runtime error
+//! with `STACK_OVERFLOW_EXIT`. an access near address 0 is a runtime error
 //! too, with status 1. anything else is a real crash: the handler puts
 //! back the disposition it replaced and returns, the faulting instruction runs
 //! again, and the process dies by the original signal (with its core dump) or
@@ -442,9 +442,9 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     // si_addr is an address.
     let (code, addr) = unsafe { ((*info).si_code, (*info).si_addr() as usize) };
     let page = PAGE_SIZE.load(Ordering::Acquire);
-    // nothing in the first page can ever be read, so an access there from pith code is of a value
-    // that was never made. an address the cpu can't form also arrives as 0, with another code.
-    if is_failed_access(code, context) && addr < page && raised_by_pith(context, page) {
+    // an access near address 0 from pith code is of a value that was never made. an address the
+    // cpu can't form also arrives as 0, with another code.
+    if is_failed_access(code, context) && is_near_null(addr, page) && raised_by_pith(context, page) {
         report(
             &[b"read of a value that does not exist: a global that has no value yet, or a null Pointer"],
             capture_fault_trace(context, current_thread_stack_bounds(false)).as_ref(),
@@ -534,6 +534,13 @@ fn is_failed_access(code: libc::c_int, context: *const libc::c_void) -> bool {
         let _ = context;
         code == SEGV_MAPERR
     }
+}
+
+/// whether `addr` is in the first page or, for the header in front of an object, in the last one
+/// of the address space. a program can't have anything mapped at either.
+#[cfg(not(any(pith_asan, pith_tsan)))]
+fn is_near_null(addr: usize, page: usize) -> bool {
+    addr < page || addr > usize::MAX - page
 }
 
 /// whether a fault comes from the program and not from a c library's code. a call of a null

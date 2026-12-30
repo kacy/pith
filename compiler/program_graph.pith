@@ -20,9 +20,6 @@ pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,t
 # the methods that store an argument into the collection they are called on
 pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,get_or_insert,"
 
-# the runtime builtins that mutate a ByteBuffer handle passed as argument 0
-pub BYTE_BUFFER_MUTATOR_BUILTINS := ",byte_buffer_write,byte_buffer_clear,byte_buffer_take_bytes,byte_buffer_write_byte,byte_buffer_write_string_utf8,byte_buffer_copy_within,byte_buffer_write_range,byte_buffer_write_word,byte_buffer_write_json_text,byte_buffer_set,byte_buffer_free,"
-
 # the runtime builtins that mutate a List argument in place
 pub LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,bytes_scan_json_structural,"
 
@@ -109,6 +106,11 @@ pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: Prog
         for drop_idx in fns.methods_by_name["drop"]:
             found := spawn_reached_from(drop_idx, fns, files, visited)
             if found != "":
+                # few programs get here without the walk that tells which destructors can run
+                if not fns.pruned:
+                    prune_dead_std(roots, fns)
+                    if fns.pruned:
+                        return reached_spawn_with_graph(roots, files, fns)
                 return found
     return ""
 
@@ -1064,8 +1066,9 @@ fn collect_reachable_edges(
         collect_reachable_edges(child, module, fns, iface_decl_methods, iface_impls_by_type, type_decls_by_name, type_decl_modules, reached_types, visited_tids, out)
 
 # the functions of std.json, std.toml, std.yaml and std.config whose bodies the compiler
-# writes, and how the names of the functions that they call start.
-WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode": "read_", "put_struct": "put_"}
+# writes, and how the names of the functions that they call start. a call of the last one, the
+# method of ByteBuffer, is one of `write_number` when the text is that of a number.
+WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode": "read_", "put_struct": "put_", "write_string_utf8": "write_number"}
 
 ## compute the set of AST declaration node indices (fn_decl / test_decl)
 ## reachable from the entry module (`roots[0]`), module global initializers,

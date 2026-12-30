@@ -538,6 +538,41 @@ define internal i64 @pith.mask_eq16(i64 %p, i64 %b) alwaysinline nounwind {
   %z = zext i16 %m to i64
   ret i64 %z
 }
+; which of the 16 bytes of two words json escapes: a control byte, a quote or a backslash.
+define internal i64 @pith.json_mask16(i64 %low, i64 %high) alwaysinline nounwind {
+  %w0 = insertelement <2 x i64> undef, i64 %low, i64 0
+  %w1 = insertelement <2 x i64> %w0, i64 %high, i64 1
+  %v = bitcast <2 x i64> %w1 to <16 x i8>
+  %control = icmp ult <16 x i8> %v, splat (i8 32)
+  %quote = icmp eq <16 x i8> %v, splat (i8 34)
+  %backslash = icmp eq <16 x i8> %v, splat (i8 92)
+  %a0 = or <16 x i1> %control, %quote
+  %a1 = or <16 x i1> %a0, %backslash
+  %m = bitcast <16 x i1> %a1 to i16
+  %z = zext i16 %m to i64
+  ret i64 %z
+}
+; how long a text is if llvm knows it, or -1. it knows a short literal once the functions that
+; pass it on are inlined. `llvm.objectsize` is -1 for a text that is only known when the program
+; runs.
+define internal i64 @pith.known_length(i64 %s) alwaysinline nounwind {
+  %t = inttoptr i64 %s to ptr
+  %size = call i64 @llvm.objectsize.i64.p0(ptr %t, i1 false, i1 true, i1 false)
+  %known = icmp ule i64 %size, 24
+  br i1 %known, label %k, label %n
+k:
+  %mp = getelementptr i8, ptr %t, i64 -16
+  %m = load i32, ptr %mp, align 4, !tbaa !26
+  %mok = icmp eq i32 %m, {CSTRING_STATIC_MAGIC}
+  %np = getelementptr i8, ptr %t, i64 -8
+  %len = load i64, ptr %np, align 8, !tbaa !26
+  %within = icmp ult i64 %len, %size
+  %ok = and i1 %mok, %within
+  %r = select i1 %ok, i64 %len, i64 -1
+  ret i64 %r
+n:
+  ret i64 -1
+}
 define internal i64 @pith.bytes_mask_lt16({ptr, i64} %w, i64 %h, i64 %o, i64 %b) alwaysinline nounwind {
   %b1 = sub i64 %b, 1
   %bok = icmp ult i64 %b1, 255
@@ -584,238 +619,6 @@ s:
   ret i64 %r
 }
 
-define internal i1 @pith.is_buffer(i64 %h) alwaysinline nounwind {
-  %ok = call i1 @pith.addressable(i64 %h, i64 {BUF_HANDLE_ALIGN})
-  br i1 %ok, label %c, label %n, !prof !9
-c:
-  %p = inttoptr i64 %h to ptr
-  %mp = getelementptr i8, ptr %p, i64 {BUF_MAGIC_OFFSET}
-  %m = load i32, ptr %mp, align 4, !tbaa !18
-  %q = icmp eq i32 %m, {BUF_MAGIC}
-  ret i1 %q
-n:
-  ret i1 false
-}
-define internal i64 @pith.buffer_len(i64 %h) alwaysinline nounwind {
-  %ok = call i1 @pith.is_buffer(i64 %h)
-  br i1 %ok, label %f, label %s, !prof !9
-f:
-  %p = inttoptr i64 %h to ptr
-  %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
-  %n = load i64, ptr %lp, align 8, !tbaa !18
-  ret i64 %n
-s:
-  %r = call preserve_allcc i64 @cold.pith_byte_buffer_len(i64 %h) cold, !tbaa !21
-  ret i64 %r
-}
-define internal i64 @pith.buffer_write_byte(i64 %h, i64 %v) alwaysinline nounwind {
-  %ok0 = call i1 @pith.is_buffer(i64 %h)
-  %vok = icmp ule i64 %v, 255
-  %ok = and i1 %ok0, %vok
-  br i1 %ok, label %f, label %s, !prof !9
-f:
-  %p = inttoptr i64 %h to ptr
-  %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
-  %n = load i64, ptr %lp, align 8, !tbaa !18
-  %cp = getelementptr i8, ptr %p, i64 {BUF_CAP}
-  %c = load i64, ptr %cp, align 8, !tbaa !18
-  %room = icmp ult i64 %n, %c
-  br i1 %room, label %w, label %s, !prof !9
-w:
-  %dp = getelementptr i8, ptr %p, i64 {BUF_PTR}
-  %d = load ptr, ptr %dp, align 8, !tbaa !18
-  %e = getelementptr inbounds i8, ptr %d, i64 %n
-  %b = trunc i64 %v to i8
-  store i8 %b, ptr %e, align 1, !tbaa !2
-  %n1 = add i64 %n, 1
-  store i64 %n1, ptr %lp, align 8, !tbaa !18
-  ret i64 1
-s:
-  %r = call preserve_allcc i64 @cold.pith_byte_buffer_write_byte(i64 %h, i64 %v) cold, !tbaa !21
-  ret i64 %r
-}
-
-; the store always writes 8 bytes, so it needs room for 8 whatever the count.
-define internal i64 @pith.buffer_write_word(i64 %h, i64 %v, i64 %count) alwaysinline nounwind {
-  %ok0 = call i1 @pith.is_buffer(i64 %h)
-  %c0 = sub i64 %count, 1
-  %cok = icmp ult i64 %c0, 8
-  %ok = and i1 %ok0, %cok
-  br i1 %ok, label %f, label %s, !prof !9
-f:
-  %p = inttoptr i64 %h to ptr
-  %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
-  %n = load i64, ptr %lp, align 8, !tbaa !18
-  %cp = getelementptr i8, ptr %p, i64 {BUF_CAP}
-  %c = load i64, ptr %cp, align 8, !tbaa !18
-  %spare = sub i64 %c, %n
-  %room = icmp uge i64 %spare, 8
-  br i1 %room, label %w, label %s, !prof !9
-w:
-  %dp = getelementptr i8, ptr %p, i64 {BUF_PTR}
-  %d = load ptr, ptr %dp, align 8, !tbaa !18
-  %e = getelementptr inbounds i8, ptr %d, i64 %n
-  store i64 %v, ptr %e, align 1, !tbaa !2
-  %n1 = add i64 %n, %count
-  store i64 %n1, ptr %lp, align 8, !tbaa !18
-  ret i64 1
-s:
-  %r = call preserve_allcc i64 @cold.pith_byte_buffer_write_word(i64 %h, i64 %v, i64 %count) cold, !tbaa !21
-  ret i64 %r
-}
-
-; append a number of up to four digits and give back a flag and its length. the runtime
-; writes any other number. see `four_digits` in the runtime.
-define internal {i64, i64} @pith.buffer_write_int(i64 %h, i64 %v) alwaysinline nounwind {
-  %ok0 = call i1 @pith.is_buffer(i64 %h)
-  %small = icmp ult i64 %v, 10000
-  %ok = and i1 %ok0, %small
-  br i1 %ok, label %f, label %s
-f:
-  %p = inttoptr i64 %h to ptr
-  %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
-  %n = load i64, ptr %lp, align 8, !tbaa !18
-  %cp = getelementptr i8, ptr %p, i64 {BUF_CAP}
-  %c = load i64, ptr %cp, align 8, !tbaa !18
-  %spare = sub i64 %c, %n
-  %room = icmp uge i64 %spare, 4
-  br i1 %room, label %w, label %s, !prof !9
-w:
-  %v0 = trunc i64 %v to i32
-  %h0 = mul i32 %v0, 5243
-  %hundreds = lshr i32 %h0, 19
-  %h1 = mul i32 %hundreds, 100
-  %ones = sub i32 %v0, %h1
-  %ones1 = shl i32 %ones, 16
-  %pairs = or i32 %hundreds, %ones1
-  %t0 = mul i32 %pairs, 103
-  %t1 = lshr i32 %t0, 10
-  %tens = and i32 %t1, 983055
-  %t2 = mul i32 %tens, 10
-  %units = sub i32 %pairs, %t2
-  %units1 = shl i32 %units, 8
-  %digits = or i32 %tens, %units1
-  ; the bytes of the leading zeros go, but for the last digit
-  %last = or i32 %digits, -2147483648
-  %z = call i32 @llvm.cttz.i32(i32 %last, i1 true)
-  %zb = and i32 %z, 24
-  %ascii = add i32 %digits, 808464432
-  %text = lshr i32 %ascii, %zb
-  %dp = getelementptr i8, ptr %p, i64 {BUF_PTR}
-  %d = load ptr, ptr %dp, align 8, !tbaa !18
-  %e = getelementptr inbounds i8, ptr %d, i64 %n
-  store i32 %text, ptr %e, align 1, !tbaa !2
-  %gone = lshr i32 %z, 3
-  %count = sub i32 4, %gone
-  %written = zext i32 %count to i64
-  %n1 = add i64 %n, %written
-  store i64 %n1, ptr %lp, align 8, !tbaa !18
-  %r1 = insertvalue {i64, i64} {i64 1, i64 undef}, i64 %written, 1
-  ret {i64, i64} %r1
-s:
-  %r = call {i64, i64} @pith_byte_buffer_write_int(i64 %h, i64 %v), !tbaa !21
-  ret {i64, i64} %r
-}
-declare i32 @llvm.cttz.i32(i32, i1 immarg)
-
-; the top bit of the first byte in a word that json escapes, and maybe of bytes after it.
-; see `json_escapes` in the runtime.
-define internal i64 @pith.json_escapes(i64 %w) alwaysinline nounwind {
-  %control = sub i64 %w, 2314885530818453536
-  %q0 = xor i64 %w, 2459565876494606882
-  %quote = sub i64 %q0, 72340172838076673
-  %b0 = xor i64 %w, 6655295901103053916
-  %backslash = sub i64 %b0, 72340172838076673
-  %a0 = or i64 %control, %quote
-  %a1 = or i64 %a0, %backslash
-  %ascii = xor i64 %w, -1
-  %a2 = and i64 %a1, %ascii
-  %r = and i64 %a2, -9187201950435737472
-  ret i64 %r
-}
-; append a text the way json writes it. most keys are literals of 1 to 16 bytes, and once
-; the functions that pass one on are inlined, llvm works out all of this but the stores.
-; `llvm.objectsize` tells such a literal from a text that is only known when the program
-; runs: its size is -1 for that, and the runtime writes it.
-define internal i64 @pith.buffer_write_json_text(i64 %h, i64 %s, i64 %lead, i64 %lead_n, i64 %trail, i64 %trail_n) alwaysinline nounwind {
-  %t = inttoptr i64 %s to ptr
-  %size = call i64 @llvm.objectsize.i64.p0(ptr %t, i1 false, i1 true, i1 false)
-  %known = icmp ule i64 %size, 24
-  br i1 %known, label %k, label %s0
-k:
-  %mp = getelementptr i8, ptr %t, i64 -16
-  %m = load i32, ptr %mp, align 4, !tbaa !26
-  %mok = icmp eq i32 %m, {CSTRING_STATIC_MAGIC}
-  %np = getelementptr i8, ptr %t, i64 -8
-  %n = load i64, ptr %np, align 8, !tbaa !26
-  %short = icmp ule i64 %n, 16
-  %some = icmp ne i64 %n, 0
-  %within = icmp ult i64 %n, %size
-  %n_ok0 = and i1 %short, %some
-  %n_ok = and i1 %n_ok0, %within
-  %head_ok = and i1 %mok, %n_ok
-  br i1 %head_ok, label %t0, label %s0
-t0:
-  ; the last 8 bytes of the text. a shorter one is read with the end of its header, which
-  ; is then shifted out.
-  %past = sub i64 %n, 8
-  %is_word = icmp uge i64 %n, 8
-  %last = getelementptr i8, ptr %t, i64 %past
-  %w1 = load i64, ptr %last, align 1, !tbaa !26
-  %bits = shl i64 %n, 3
-  %pad0 = sub i64 64, %bits
-  %pad = select i1 %is_word, i64 0, i64 %pad0
-  %tail = lshr i64 %w1, %pad
-  %first = select i1 %is_word, ptr %t, ptr %last
-  %w0 = load i64, ptr %first, align 1, !tbaa !26
-  %head = lshr i64 %w0, %pad
-  ; what fills up a short word is not escaped
-  %fill0 = shl i64 -1, %bits
-  %fill = select i1 %is_word, i64 0, i64 %fill0
-  %head1 = or i64 %head, %fill
-  %tail1 = or i64 %tail, %fill
-  %x0 = call i64 @pith.json_escapes(i64 %head1)
-  %x1 = call i64 @pith.json_escapes(i64 %tail1)
-  %x = or i64 %x0, %x1
-  %plain = icmp eq i64 %x, 0
-  %lead_ok = icmp ule i64 %lead_n, 8
-  %trail_ok = icmp ule i64 %trail_n, 8
-  %k1 = and i1 %plain, %lead_ok
-  %k2 = and i1 %k1, %trail_ok
-  br i1 %k2, label %a, label %s0
-a:
-  %ok = call i1 @pith.is_buffer(i64 %h)
-  br i1 %ok, label %f, label %s0, !prof !9
-f:
-  %p = inttoptr i64 %h to ptr
-  %lp = getelementptr i8, ptr %p, i64 {BUF_LEN}
-  %from = load i64, ptr %lp, align 8, !tbaa !18
-  %cp = getelementptr i8, ptr %p, i64 {BUF_CAP}
-  %c = load i64, ptr %cp, align 8, !tbaa !18
-  %spare = sub i64 %c, %from
-  %room = icmp uge i64 %spare, 32
-  br i1 %room, label %w, label %s0, !prof !9
-w:
-  %dp = getelementptr i8, ptr %p, i64 {BUF_PTR}
-  %d = load ptr, ptr %dp, align 8, !tbaa !18
-  %e = getelementptr inbounds i8, ptr %d, i64 %from
-  store i64 %lead, ptr %e, align 1, !tbaa !2
-  %to = getelementptr inbounds i8, ptr %e, i64 %lead_n
-  store i64 %head, ptr %to, align 1, !tbaa !2
-  %tail_at = select i1 %is_word, i64 %past, i64 0
-  %to2 = getelementptr inbounds i8, ptr %to, i64 %tail_at
-  store i64 %tail, ptr %to2, align 1, !tbaa !2
-  %to3 = getelementptr inbounds i8, ptr %to, i64 %n
-  store i64 %trail, ptr %to3, align 1, !tbaa !2
-  %end = add i64 %n, %trail_n
-  %written = add i64 %lead_n, %end
-  %len = add i64 %from, %written
-  store i64 %len, ptr %lp, align 8, !tbaa !18
-  ret i64 %written
-s0:
-  %r = call i64 @pith_byte_buffer_write_json_text(i64 %h, i64 %s, i64 %lead, i64 %lead_n, i64 %trail, i64 %trail_n), !tbaa !21
-  ret i64 %r
-}
 declare i64 @llvm.objectsize.i64.p0(ptr, i1 immarg, i1 immarg, i1 immarg)
 
 ; the same for a string, which grows in place only while its variable is being
@@ -1258,18 +1061,6 @@ s:
 ; safepoint's, so a loop pays for one only when it takes it.
 define internal preserve_allcc i64 @cold.pith_abs(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
   %r = call i64 @pith_abs(i64 %a0)
-  ret i64 %r
-}
-define internal preserve_allcc range(i64 0, 9223372036854775807) i64 @cold.pith_byte_buffer_len(i64 %a0) noinline cold nounwind nomerge "frame-pointer"="all" {
-  %r = call i64 @pith_byte_buffer_len(i64 %a0)
-  ret i64 %r
-}
-define internal preserve_allcc i64 @cold.pith_byte_buffer_write_word(i64 %a0, i64 %a1, i64 %a2) noinline cold nounwind nomerge "frame-pointer"="all" {
-  %r = call i64 @pith_byte_buffer_write_word(i64 %a0, i64 %a1, i64 %a2)
-  ret i64 %r
-}
-define internal preserve_allcc i64 @cold.pith_byte_buffer_write_byte(i64 %a0, i64 %a1) noinline cold nounwind nomerge "frame-pointer"="all" {
-  %r = call i64 @pith_byte_buffer_write_byte(i64 %a0, i64 %a1)
   ret i64 %r
 }
 define internal preserve_allcc range(i64 0, 256) i64 @cold.pith_bytes_get_strict(i64 %a0, i64 %a1) noinline cold nounwind nomerge "frame-pointer"="all" {

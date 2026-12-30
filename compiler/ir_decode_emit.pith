@@ -28,6 +28,10 @@ from ir_json_read_emit import ir_branch, ir_emit_decode_body, ir_emit_read_array
 
 DECODER_MODULES := ["json", "toml", "yaml", "config"]
 
+# what a constant and a String are appended to a ByteBuffer with
+WRITE_WORD := "std$bytes$ByteBuffer.write_word"
+WRITE_TEXT := "std$bytes$ByteBuffer.write_json_text"
+
 # which of the modules a body belongs to, or "". one that runs its own tests is the entry
 # module, which has no path.
 fn decoder_module() -> String:
@@ -222,8 +226,6 @@ fn ir_emit_put_struct_body(tid: Int):
     out := ir_load_var("out")
     source := ir_load_var("value")
     inside := ir_op_word("add", depth, 1)
-    handle := ir_reg()
-    ir_emit("field {handle} {out} 0 int handle")
     texts := texts_around(info)
     mut text := texts[0]
     for name, i in info.fields:
@@ -236,9 +238,9 @@ fn ir_emit_put_struct_body(tid: Int):
         ir_emit("field {value} {source} {i * 8} {kind} {name}{if lasts: " lasts" else: ""}")
         after := texts[i + 1]
         if kind == "string":
-            text = ir_emit_put_text(handle, value, text, after)
+            text = ir_emit_put_text(out, value, text, after)
             continue
-        ir_emit_put_constant(handle, text)
+        ir_emit_put_constant(out, text)
         counted := if lasts: "" else: ir_rc_kind(kind)
         ir_rc_retain_reg(value, counted)
         put := ir_emit_put(value_tid, Arguments().with(out).with(value).with(inside))
@@ -248,7 +250,7 @@ fn ir_emit_put_struct_body(tid: Int):
             ir_branch(put, next_l, deep_l)
             ir_emit_label(next_l)
         text = after
-    ir_emit_put_constant(handle, text)
+    ir_emit_put_constant(out, text)
     ir_emit("ret {ir_word(1)}")
     ir_emit_cold_label(deep_l)
     ir_emit("ret {ir_word(0)}")
@@ -256,20 +258,20 @@ fn ir_emit_put_struct_body(tid: Int):
 
 # write a string with up to eight bytes of the constants on both sides in the same call.
 # the rest of the one after it is what this returns.
-fn ir_emit_put_text(handle: Int, value: Int, before: String, after: String) -> String:
+fn ir_emit_put_text(out: Int, value: Int, before: String, after: String) -> String:
     lead_at := max(before.len() - 8, 0)
-    ir_emit_put_constant(handle, before.substring(0, lead_at))
+    ir_emit_put_constant(out, before.substring(0, lead_at))
     trail_len := min(after.len(), 8)
     lead := ir_word(text_word(before, lead_at, before.len() - lead_at))
     lead_len := ir_word(before.len() - lead_at)
     trail := ir_word(text_word(after, 0, trail_len))
-    ir_emit_call_text(ir_reg(), "byte_buffer_write_json_text", "int", 6, " {handle} {value} {lead} {lead_len} {trail} {ir_word(trail_len)}")
+    ir_emit_call_text(ir_reg(), WRITE_TEXT, "int", 6, " {out} {value} {lead} {lead_len} {trail} {ir_word(trail_len)}")
     return after.substring(trail_len, after.len())
 
-fn ir_emit_put_constant(handle: Int, text: String):
+fn ir_emit_put_constant(out: Int, text: String):
     mut at := 0
     while at < text.len():
         size := min(text.len() - at, 8)
         word := ir_word(text_word(text, at, size))
-        ir_emit_call3(ir_reg(), "byte_buffer_write_word", "bool", handle, word, ir_word(size))
+        ir_emit_call3(ir_reg(), WRITE_WORD, "bool", out, word, ir_word(size))
         at += size

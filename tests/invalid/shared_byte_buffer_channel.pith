@@ -1,0 +1,21 @@
+# a ByteBuffer that was sent belongs to the task that receives it. two tasks that
+# write to one would free its storage under each other.
+import std.bytes as bytes
+from std.bytes import ByteBuffer
+
+fn fill(out: ByteBuffer) -> Int:
+    out.write_word(65, 1)
+    return out.len()
+
+fn fill_next(buffers: Channel[ByteBuffer]) -> Int:
+    if let out = buffers.recv():
+        return fill(out)
+    return 0
+
+fn main():
+    buffers := Channel[ByteBuffer](1)
+    task := spawn fill_next(buffers)
+    out := bytes.buffer()
+    buffers.send(out)
+    fill(out)
+    print("{await task}")

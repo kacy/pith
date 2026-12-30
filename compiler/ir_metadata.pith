@@ -1,10 +1,10 @@
 # ir_metadata.pith: static IR lowering metadata
 
 FLOAT_RETURNING_FUNCS := "pow,sqrt,floor,ceil,round,to_float,get_float,float_from_bits"
-BOOL_RETURNING_FUNCS := "file_exists,dir_exists,get_bool,object_has,object_has_value,has,has_value,crypto_constant_time_eq,byte_buffer_set"
-INT_RETURNING_FUNCS := "abs,min,max,clamp,len,ord,exec,byte_buffer_len,byte_buffer_get,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,bytes_scan_json_structural,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_int_trailing_zeros,pith_int_leading_zeros,os_errno,tcp_shutdown,UInt,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Pointer,float_to_bits"
-STRING_RETURNING_FUNCS := "sha256,byte_buffer_string,pith_json_format_float,chr,read_file,env,scheme,host,query,fragment,decode,exec_output,type_of,get_string,backtrace_last_error,backtrace_current"
-BYTES_RETURNING_FUNCS := "bytes_from_string_utf8,read_file_bytes,read_file_bytes_range,tcp_read_bytes,byte_buffer_bytes,bytes_slice,bytes_concat,secure_random_bytes"
+BOOL_RETURNING_FUNCS := "file_exists,dir_exists,get_bool,object_has,object_has_value,has,has_value,crypto_constant_time_eq"
+INT_RETURNING_FUNCS := "abs,min,max,clamp,len,ord,exec,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,bytes_scan_json_structural,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_int_trailing_zeros,pith_int_leading_zeros,os_errno,tcp_shutdown,UInt,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Pointer,float_to_bits"
+STRING_RETURNING_FUNCS := "sha256,pith_json_format_float,chr,read_file,env,scheme,host,query,fragment,decode,exec_output,type_of,get_string,backtrace_last_error,backtrace_current"
+BYTES_RETURNING_FUNCS := "bytes_from_string_utf8,read_file_bytes,read_file_bytes_range,tcp_read_bytes,bytes_slice,bytes_concat,secure_random_bytes"
 LIST_RETURNING_FUNCS := "args,range,repeat_val,zeros,sort,sort_desc,reversed,take,drop,slice,unique,without,intersection,difference,flatten,chunks"
 LIST_STRING_RETURNING_FUNCS := "sort_strings,zip,enumerate,toml_keys"
 BOOL_RETURNING_METHODS := "contains,starts_with,ends_with,is_empty,string_contains,string_is_empty,contains_key,map_contains_key,map_contains_ikey,map_contains_bkey,map_is_empty,set_contains,set_contains_int,set_contains_bytes,set_is_empty,send,try_send,close,is_closed,is_done"
@@ -12,9 +12,8 @@ VOID_METHODS := "reverse,clear,push,remove,insert,add,list_remove,list_clear,lis
 STRING_RETURNING_METHODS := "trim,substring,to_upper,to_lower,replace,repeat,pad_left,pad_right,char_at,join,list_join,list_join_int,list_join_uint,read_file,env,chr"
 
 # fallible builtins, grouped by how the ir carries their result (see the result
-# encoding in docs/ir-contract.md). these two hold the ones that report a
+# encoding in docs/ir-contract.md). this one holds those that report a
 # failure as a zero, so all their error can say is "<name> failed".
-RESULT_INT_FUNCS := "byte_buffer_write_byte"
 RESULT_STRING_FUNCS := "bytes_to_string_utf8,bytes_substring_utf8"
 
 # the fallible builtins that return the (is_ok, payload) pair in two registers,
@@ -24,7 +23,7 @@ RESULT_STRING_FUNCS := "bytes_to_string_utf8,bytes_substring_utf8"
 # whose failure depends on the outside world belongs here: which file, which
 # address, and what the system said about it. so does one that can succeed with
 # a zero, such as an empty write (#1153, #1162).
-PAIR_INT_FUNCS := "parse_int,byte_buffer_write,byte_buffer_write_string_utf8,pith_byte_buffer_write_int,tcp_connect,tcp_listen,tcp_accept,tcp_write,tcp_write_bytes,unix_connect,unix_listen,unix_accept"
+PAIR_INT_FUNCS := "parse_int,tcp_connect,tcp_listen,tcp_accept,tcp_write,tcp_write_bytes,unix_connect,unix_listen,unix_accept,start_test_process"
 PAIR_BOOL_FUNCS := "write_file,append_file,write_file_bytes,append_file_bytes"
 PAIR_STRING_FUNCS := "read_file,exec_output,dns_resolve,tcp_read"
 PAIR_BYTES_FUNCS := "read_file_bytes,read_file_bytes_range,tcp_read_bytes"
@@ -47,7 +46,6 @@ mut list_string_returning_funcs: Set[String] := {}
 mut bool_returning_methods: Set[String] := {}
 mut void_methods: Set[String] := {}
 mut string_returning_methods: Set[String] := {}
-mut result_int_funcs: Set[String] := {}
 mut pair_builtin_ok_kinds: Map[String, String] := {}
 mut opt_pair_builtin_funcs: Set[String] := {}
 mut result_string_funcs: Set[String] := {}
@@ -76,7 +74,6 @@ fn ir_build_metadata_sets():
     bool_returning_methods = ir_csv_set(BOOL_RETURNING_METHODS)
     void_methods = ir_csv_set(VOID_METHODS)
     string_returning_methods = ir_csv_set(STRING_RETURNING_METHODS)
-    result_int_funcs = ir_csv_set(RESULT_INT_FUNCS)
     ir_add_pair_ok_kinds("float", "parse_float")
     ir_add_pair_ok_kinds("int", PAIR_INT_FUNCS)
     ir_add_pair_ok_kinds("bool", PAIR_BOOL_FUNCS)
@@ -94,7 +91,7 @@ pub fn ir_is_float_returning_func(fname: String) -> Bool:
     return float_returning_funcs.contains(fname)
 
 # the builtins the emitter types as returning a bool. several are
-# did-it-work calls (byte_buffer_set): they report failure as a
+# did-it-work calls (dir_exists): they report failure as a
 # plain false and are absent from PAIR_BOOL_FUNCS, so nothing
 # here goes through the result abi.
 pub fn ir_is_bool_returning_func(fname: String) -> Bool:
@@ -155,8 +152,6 @@ pub fn ir_builtin_result_retkind(name: String) -> String:
     ir_build_metadata_sets()
     if pair_builtin_ok_kinds.contains_key(name):
         return "tuple"
-    if result_int_funcs.contains(name):
-        return "result_int"
     if result_string_funcs.contains(name):
         return "string"
     return ""
@@ -187,14 +182,11 @@ pub fn ir_opt_getter_pair_name(name: String) -> String:
         "channel_try_recv" => "channel_try_recv_pair"
         _ => ""
 
-# the ok-value kind for a builtin whose result is carried as result_int, or as
-# the box a register pair is folded into.
+# the ok-value kind for a builtin whose result is the box a register pair is folded into.
 pub fn ir_builtin_result_ok_kind(name: String) -> String:
     ir_build_metadata_sets()
     if let ok_kind = pair_builtin_ok_kinds.get(name):
         return ok_kind
-    if result_int_funcs.contains(name):
-        return "int"
     return ""
 
 # whether a method call yields a bool. type inference answers "bool" for

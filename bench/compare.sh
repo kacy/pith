@@ -20,6 +20,8 @@
 # whichever arm goes first the host's fresher state. every run gets a fresh copy
 # of its program, because where a file happens to sit in memory moves some rows by
 # up to 30%, and a copy that is used once turns that into noise between rounds.
+# the copies go to TMPDIR, which should be in memory: on a disk, a fresh copy can
+# add up to 9 ms to a run.
 #
 # settings, all from the environment:
 #   PITH      pith compiler (default: ./target/release/pith)
@@ -32,6 +34,7 @@
 #   BLOOD     a blood compiler. adds an arm for each source that has a port in
 #             bench/blood/<name>.blood (default: none)
 #   CC, CXX   c and c++ compilers (default: cc and c++)
+#   TMPDIR    directory in memory for the copies (default: /tmp)
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)

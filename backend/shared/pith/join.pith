@@ -5,7 +5,7 @@
 # count it holds there is a leak. most other differences can't be settled.
 
 import std.collections as collections
-from domain import Boundary, COUNTED_READ, EMPTIED, Held, NULL, ON_BOTH_PATHS, ON_EITHER_PATH, ReadFrom, Undecided, in_order, is_same, new_held, renamed_field
+from domain import Boundary, COUNTED_READ, EMPTIED, Held, NULL, ON_BOTH_PATHS, ON_EITHER_PATH, ReadFrom, Undecided, in_order, is_same, new_held, object_of, renamed_field
 
 ## an object that the same slots hold on both paths, with a different count.
 pub struct Mismatch:
@@ -147,6 +147,49 @@ fn without_slots(boundary: Boundary, names: Map[String, String]) -> Boundary:
         if let held = boundary.held.get(object):
             out.held.remove(object)
             out.loose[name] = held.count
+    return out
+
+## the objects that `other` has in the slots of `held`, when those are all of its slots and the
+## counts add up.
+fn parts_of(held: Held, other: Boundary) -> List[Held]:
+    mut parts := other.held.values().filter(fn(part: Held) => has_shared_slot(part, held))
+    mut slots := 0
+    mut count := 0
+    for part in parts:
+        if not collections.all(part.slots, fn(slot: String) => held.slots.contains(slot)):
+            return []
+        slots += part.slots.len()
+        count += part.count
+    return if parts.len() > 1 and slots == held.slots.len() and count == held.count: parts else: []
+
+## the same boundary, where an object with several counts becomes the objects that `other` has
+## in the same slots. in `[x, f() catch x]`, the slots of `x` and of the fallback hold one object
+## with two counts on one path, and two objects with a count each on the other. each slot then
+## gives up its own count after the join, which is right on both paths. an object is left as it
+## is when more than its counts is known about it.
+fn with_split_counts(boundary: Boundary, other: Boundary) -> Boundary:
+    mut out := boundary
+    for object, held in boundary.held:
+        if held.count < 2 or other.held.contains_key(object):
+            continue
+        has_fields := collections.any(boundary.fields.keys(), fn(field: String) => object_of(field) == object)
+        is_read := collections.any(boundary.reads.values(), fn(read: ReadFrom) => object_of(read.field) == object)
+        if has_fields or is_read or boundary.objects.contains_key(object) or boundary.unique_tests.values().contains(object):
+            continue
+        parts := parts_of(held, other)
+        if parts.is_empty():
+            continue
+        out = renamed(out, {})
+        out.held.remove(object)
+        for part in parts:
+            out.held[part.object] = Held(object: part.object, slots: part.slots, count: part.count, maybe_null: held.maybe_null)
+        for register, in_register in boundary.registers:
+            if in_register == object:
+                name := other.registers.get(register).unwrap_or(NULL)
+                if collections.any(parts, fn(part: Held) => part.object == name):
+                    out.registers[register] = name
+                else:
+                    out.registers.remove(register)
     return out
 
 ## the slots that hold one borrowed object on the first path and another on the second,
@@ -433,8 +476,10 @@ impl Join:
 pub fn join(first: Boundary, second: Boundary) -> Joined!Undecided:
     if is_same(first, second):
         return Joined(boundary: first)
-    a_named := without_slots(first, names_in_registers(first, second))
-    b_named := without_slots(second, names_in_registers(second, first))
+    a_split := with_split_counts(first, second)
+    b_split := with_split_counts(second, first)
+    a_named := without_slots(a_split, names_in_registers(a_split, b_split))
+    b_named := without_slots(b_split, names_in_registers(b_split, a_split))
     shared := shared_borrows(a_named, b_named)
     a := with_split_borrows(a_named, shared, 0)!
     b := with_split_borrows(b_named, shared, 1)!

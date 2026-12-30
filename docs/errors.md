@@ -1005,18 +1005,19 @@ docs/ownership.md.
 
 ### E250: builtin type name
 
-A struct or enum cannot reuse the name of a builtin type (`Channel`, `Task`,
-`List`, `Map`, `Mutex`, `WaitGroup`, `Semaphore`, `AtomicInt`, or a primitive
-like `Int`). The declaration would shadow the builtin and silently miscompile
-anything that uses it. A `struct Channel`, for instance, corrupts every
-`Channel[T]` in scope, so an imported module's own channels stop working with
-no error. Rename the type.
+A struct, an enum, an interface or a type alias cannot have the name of a builtin type
+(`Channel`, `Task`, `List`, `Map`, `Mutex`, `WaitGroup`, `Semaphore`, `AtomicInt`, or a
+primitive like `Int`). Every module looks these types up by name, so an imported module that
+uses its own `Channel[T]` or `Mutex()` would get the program's type. Rename the type.
 
 ```
 error[E250]: 'Channel' is a builtin type name and cannot be used as a struct name
-  2 |     n: Int
-                ^
+  1 | struct Channel:
+             ^
 ```
+
+A function may have such a name. It then hides the builtin in its own module and where it is
+imported.
 
 ### E251: private item or internal builtin
 

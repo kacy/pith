@@ -1004,11 +1004,11 @@ fn predeclare_types(root: Node):
         if node_kind(idx) == "pub":
             idx = node_child(idx, 0)
         node := get_node(idx)
+        if is_builtin_type_name(node.value):
+            continue
         if node.kind == "type_alias":
             waiting_aliases.insert(node.value, idx)
         if node.kind != "struct_decl" and node.kind != "enum_decl":
-            continue
-        if is_builtin_type_name(node.value):
             continue
         if declaration_has_generic_params(node):
             register_generic_declaration(node.value, idx)
@@ -1063,7 +1063,8 @@ fn register_declaration(node_idx: Int):
     elif node.kind == "impl_decl":
         register_implementation_declaration(node_idx, node)
     elif node.kind == "type_alias":
-        settle_waiting_alias(node.value)
+        if not refuse_builtin_type_name(node_idx, "a type alias"):
+            settle_waiting_alias(node.value)
     elif node.kind == "test_decl":
         # no names to register
         return
@@ -1248,10 +1249,18 @@ fn register_module_type_name(name: String, tid: Int):
     register_type_name(name, tid)
     register_qualified_type_name(current_checker_module_path, name, tid)
 
+# report a type of the program that has the name of a builtin one. every module looks builtin
+# types up by name, so they would all get the program's type.
+fn refuse_builtin_type_name(node_idx: Int, use: String) -> Bool:
+    name := get_node(node_idx).value
+    if not is_builtin_type_name(name):
+        return false
+    report_error_at_name(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as " + use)
+    return true
+
 fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value
-    if is_builtin_type_name(name):
-        report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as a struct name")
+    if refuse_builtin_type_name(node_idx, "a struct name"):
         return
     if declaration_has_generic_params(node):
         generic_params := collect_generic_parameter_names(node)
@@ -1317,8 +1326,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
 
 fn register_enum_declaration(node_idx: Int, node: Node):
     name := node.value
-    if is_builtin_type_name(name):
-        report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as an enum name")
+    if refuse_builtin_type_name(node_idx, "an enum name"):
         return
     if declaration_has_generic_params(node):
         register_generic_declaration(name, node_idx)
@@ -1346,6 +1354,8 @@ fn register_enum_declaration(node_idx: Int, node: Node):
 # ---------------------------------------------------------------
 
 fn register_interface_declaration(node_idx: Int, node: Node):
+    if refuse_builtin_type_name(node_idx, "an interface name"):
+        return
     base_name := node.value
     mut name := base_name
     mut generic_names: List[String] := []

@@ -44,6 +44,7 @@ func act 1 int; param c word; load 1 c; brif 1 L1 L2
 label L1; load 2 c; call 3 note unknown 1 2; store __match_1_3 3; jmp L3
 label L2; jmp L3
 label L3; load 4 __match_1_3; ret 1; mark kind c int; endfunc
+> undecided act: a call of a function that nothing defines, at `call 3 note unknown 1 2`
 
 == a call that returns nothing has no value for a match to hold
 include an arm without a value
@@ -250,8 +251,9 @@ without call 13 pith_list_of list 10 10 11 1 9 12 12 12 12 12 12
 
 # --- a function that can't be part of a program
 
-== nothing is said of a function that calls one which nothing defines
+== a function that calls one which nothing defines can't be settled
 func next 1 int; param self word; load 1 self; call 2 Box_T_missing string 1 1; ret 1; mark kind self Box; endfunc
+> undecided next: a call of a function that nothing defines, at `call 2 Box_T_missing string 1 1`
 
 # --- a tuple that goes to a new holder
 
@@ -272,3 +274,105 @@ without call 6 pith_struct_set_dtor void 2 4 5
 include a pair handed over
 without call 6 pith_struct_set_dtor void 2 4 5
 > both: a return takes shell `r4`, which has no destructor for owned field `r4:0` (leak), from `call 4 pith_struct_alloc struct:tuple 1 2`
+
+# a result box has three words and no destructor. whoever gets it releases the value or the error
+define three words
+func __triple_dtor_0s_l0 1 void; param p; iconst 1 0; ret 1; endfunc
+func three 1 tuple; param n; load 1 n; call 2 int_to_string string 1 1; iconst 3 3; call 4 pith_struct_alloc struct:tuple 1 3; iconst 5 1; sstore 4 0 5
+iconst 6 0; sstore 4 1 2; sstore 4 2 6; funcref 7 __triple_dtor_0s_l0; call 8 pith_struct_set_dtor void 2 4 7; mark result 4; ret 4; mark kind n int; endfunc
+
+== a result box needs no destructor
+include three words
+without call 8 pith_struct_set_dtor void 2 4 7
+
+== a tuple of three needs one
+include three words
+without mark result 4
+without call 8 pith_struct_set_dtor void 2 4 7
+> three: a return takes shell `r4`, which has no destructor for owned field `r4:1` (leak), from `call 4 pith_struct_alloc struct:tuple 1 3`
+
+# a box with the value of another box goes through the unshare helper
+define a result made of a borrowed one
+func again 1 tuple; param b; load 1 b; field 2 1 8 string ok; call 3 pith_cstring_retain void 1 2; iconst 4 1; iconst 5 0; iconst 6 3
+call 7 pith_struct_alloc struct:tuple 1 6; sstore 7 0 4; sstore 7 1 2; sstore 7 2 5; mark result 7; call 8 __result_unshare_ss_m1 tuple 1 7; ret 8; mark kind b tuple; endfunc
+
+== the box takes a count of the value
+include a result made of a borrowed one
+
+== the unshare helper hands on a value that has no count
+include a result made of a borrowed one
+without call 3 pith_cstring_retain void 1 2
+> again: __result_unshare_ss_m1 takes shell `r7` holding borrowed field `r7:1`, from `call 7 pith_struct_alloc struct:tuple 1 6`
+
+# --- a struct before it has its destructor
+
+# a decoder fills the struct field by field. where a field can't be read, it gives up the
+# fields before it, and then the struct alone
+define a struct filled from a text
+func __dtor_T 1 void; param p; iconst 1 0; ret 1; endfunc
+func read 1 T; param text string; load 1 text; iconst 2 2; call 3 pith_struct_alloc struct 1 2; concat 4 1 1; sstore 3 0 4; brif 1 L1 L2
+label L1; concat 5 1 1; sstore 3 1 5; funcref 6 __dtor_T; call 7 pith_struct_set_dtor void 2 3 6; ret 3
+label L2; field 8 3 0 string a; call 9 pith_cstring_release void 1 8; call 10 pith_struct_release void 1 3; iconst 11 0; ret 11; mark kind text string; endfunc
+
+== a struct without its destructor gives up its fields one by one
+include a struct filled from a text
+
+== a field that is read but not given up before the struct goes
+include a struct filled from a text
+without call 9 pith_cstring_release void 1 8
+> read: returns holding 1 count(s) it never gave up (leak), from `field 8 3 0 string a`
+
+== a field that is not read before the struct goes
+include a struct filled from a text
+without field 8 3 0 string a
+without call 9 pith_cstring_release void 1 8
+> read: pith_struct_release frees shell `r3` without releasing owned field `r3:0` (leak)
+
+== a struct that is returned without its destructor
+include a struct filled from a text
+without call 7 pith_struct_set_dtor void 2 3 6
+> read: a return takes shell `r3`, which has no destructor for owned field `r3:0` (leak), from `call 3 pith_struct_alloc struct 1 2`
+> read: a return takes shell `r3`, which has no destructor for owned field `r3:1` (leak), from `call 3 pith_struct_alloc struct 1 2`
+
+# --- the first value of a global
+
+define a global with a first value
+global __g_name string
+mark global __g_name string
+func m$__init_globals_0 0 void; strref 1 m0s0; concat 2 1 1; store __g_name 2; iconst 99 0; ret 99; mark kind _ int; endfunc
+
+== a global is empty before its initializer runs
+include a global with a first value
+
+== a second value has to release the first one
+include a global with a first value
+func sets 0 void; strref 1 m0s0; concat 2 1 1; store __g_name 2; iconst 99 0; ret 99; mark kind _ int; endfunc
+> sets: returns holding 1 count(s) it never gave up (leak), from `@__g_name`
+
+# --- calls of C functions
+
+define a value that goes after a C call
+func f 1 void; param n; mark kind n int; load 1 n; concat 2 1 1; call 3 c.free unknown 1 1; call 4 pith_cstring_release void 1 2; iconst 5 0; ret 5; endfunc
+
+== a function that calls C gives up what it took
+include a value that goes after a C call
+
+== a function that calls C and keeps a count
+include a value that goes after a C call
+without call 4 pith_cstring_release void 1 2
+> f: returns holding 1 count(s) it never gave up (leak), from `concat 2 1 1`
+
+== C doesn't take over the text that it gets
+func f 1 void; param n; mark kind n int; load 1 n; concat 2 1 1; call 3 c.puts int 1 2; call 4 pith_cstring_release void 1 2; iconst 5 0; ret 5; endfunc
+
+== a list that a C function made is the caller's
+func f 1 void; param n; mark kind n int; load 1 n; call 2 c.pith_value_list list 1 1; iconst 3 0; ret 3; endfunc
+> f: returns holding 1 count(s) it never gave up (leak), from `call 2 c.pith_value_list list 1 1`
+
+== the address of room on the stack goes to a blocking C call
+func f 0 void; tuple_stack 1 2; tuple_stack 2 1; iconst 3 0; call 4 pith_store_u64 void 3 2 3 1; funcref 5 __blocking_c.ldiv; call 6 pith_call_blocking void 2 5 2; iconst 7 0; ret 7; mark kind _ int; endfunc
+
+== a tuple on the stack can't go into a list
+func f 1 void; param xs; mark kind xs list; tuple_stack 1 2; load 2 xs; call 3 pith_list_push_value_owned void 2 2 1; iconst 4 0; ret 4; endfunc
+> f: gives up 1 count(s) more than it took, on `tuple_stack 1 2`
+> f: pith_list_push_value_owned gives up a count it doesn't hold (register 1)

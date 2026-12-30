@@ -265,13 +265,13 @@ fn ir_emit_part(part: CPart, word_r: Int) -> Int:
     return word_r
 
 # what a C function that the program calls takes and returns, a word for each: "f64" for
-# a float, and "i64" for anything else. the result comes first.
+# a float, "void" for no result, and "i64" for anything else. the result comes first.
 fn ir_extern_words(callee: String) -> List[String]:
     mut words := called_functions[callee.strip_prefix("c.").unwrap_or(callee)].split(" ").filter(fn(kind: String) => kind != "...")
     # a struct that comes back in parts goes to an address, which is one more argument
     if words[0].contains("+"):
         words.insert(1, "i64")
-    return words.map(fn(kind: String) => if kind == "f32" or kind == "f64": "f64" else: "i64")
+    return words.map(fn(kind: String) => if kind == "f32" or kind == "f64": "f64" elif kind == "void": kind else: "i64")
 
 # make the function that calls a blocking C function, given the address of its words. a
 # stack trace shows it as the C function.
@@ -287,7 +287,7 @@ fn ir_emit_blocking_caller(name: String, callee: String, shown: String, kind: St
         given.push(ir_emit_load_as(words[i], address_r, ir_emit_const((i - 1) * 8)))
     r := ir_reg()
     ir_emit_call_text(r, callee, kind, given.len(), ir_join_arg_regs(given))
-    if kind != "void":
+    if words[0] != "void":
         ir_emit_store_as(words[0], address_r, ir_emit_zero(), r)
     ir_emit("ret {ir_emit_zero()}")
     ir_emit_count_marks()
@@ -313,7 +313,7 @@ fn ir_emit_extern(decl_idx: Int, argument_tids: List[Int], kind: String, given: 
     caller_r := ir_reg()
     ir_emit("funcref {caller_r} {name}")
     ir_emit_call2(ir_reg(), "pith_call_blocking", "void", caller_r, address_r)
-    return if kind == "void": ir_emit_zero() else: ir_emit_load_as(words[0], address_r, ir_emit_zero())
+    return if words[0] == "void": ir_emit_zero() else: ir_emit_load_as(words[0], address_r, ir_emit_zero())
 
 # a call that passes or returns a struct. `kinds` are the C types of the result and then
 # the arguments, and `given_words` are the arguments, with a struct as it is here.

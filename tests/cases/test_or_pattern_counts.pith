@@ -1,0 +1,82 @@
+# an or-pattern can take a name out of a payload, with a count, in one alternative, and out
+# of a tuple, as a view, in another. the name has one release at the exit, so both take a
+# count. each function hands the value out, keeps it or drops what it came from.
+struct Item:
+    pub name: String
+    pub parts: List[String]
+
+enum Part:
+    Word(String)
+    Many(List[String])
+    Whole(Item)
+    Gap(Int)
+
+struct Box:
+    pub mut pair: (Part, String)
+    pub mut last: String
+
+fn text_of(pair: (Part, String)) -> String:
+    return match pair:
+        (Part.Word(x), "") | (Part.Gap(_), x) => x
+        (_, other) => other
+
+fn list_of(pair: (Part, List[String])) -> List[String]:
+    return match pair:
+        (Part.Many(xs), _) | (Part.Gap(_), xs) => xs
+        _ => ["none"]
+
+fn item_of(pair: (Part, Item)) -> Item:
+    return match pair:
+        (Part.Whole(it), _) | (Part.Gap(_), it) => it
+        (_, other) => other
+# the arm replaces what the view was read from
+fn replaced(box: Box) -> String:
+    match box.pair:
+        (Part.Word(x), "") | (Part.Gap(_), x) =>
+            box.pair = (Part.Gap(0), "new")
+            box.last = x + "?"
+            return x
+        _ =>
+            return "other"
+
+fn in_a_loop(pairs: List[(Part, String)]) -> String:
+    mut joined := ""
+    for pair in pairs:
+        match pair:
+            (Part.Word(x), "") | (Part.Gap(_), x) =>
+                if x == "skip":
+                    continue
+                joined += x
+            _ => joined += "-"
+    return joined
+
+fn later(pair: (Part, String)) -> fn() -> String:
+    return match pair:
+        (Part.Word(x), "") | (Part.Gap(_), x) => fn() => x + "."
+        _ => fn() => "none"
+
+# a second match binds the name again, over what the first one left in it
+fn twice(pairs: List[(Part, String)]) -> List[String]:
+    mut kept: List[String] := []
+    for pair in pairs:
+        match pair:
+            (Part.Gap(_), x) | (Part.Word(x), _) => kept.push(x)
+            _ => kept.push("none")
+    return kept
+
+fn main():
+    for i in 0..4:
+        even := i % 2 == 0
+        word := if even: Part.Word("word-{i}") else: Part.Gap(i)
+        text := if even: "" else: "text-{i}"
+        empty: List[String] := []
+        many := if even: Part.Many(["many-{i}"]) else: Part.Gap(i)
+        items := list_of((many, if even: empty else: ["list-{i}"]))
+        whole := if even: Part.Whole(Item("item-{i}", ["a-{i}"])) else: Part.Gap(i)
+        item := item_of((whole, Item("own-{i}", ["c-{i}"])))
+        box := Box((word, text), "")
+        first := replaced(box)
+        call := later((word, text))
+        pairs := [(word, text), (Part.Gap(1), "skip"), (Part.Gap(1), "z-{i}"), (Part.Word("w-{i}"), "")]
+        print("{text_of((word, text))} {items} {item.name} {item.parts}")
+        print("{first} {box.last} {box.pair.1} {call()} {in_a_loop(pairs)} {twice(pairs)}")

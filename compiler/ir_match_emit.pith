@@ -11,10 +11,10 @@ from checker import c_get_expr_type, c_pattern_range_const, c_pattern_type, opti
 from types import get_type_info, get_type_name, is_array_type, stored_bytes
 from ir_storage_emit import ir_array_address, ir_copy_array, ir_declare_array, ir_struct_array
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
-from ir_state import IrEmitHooks, ir_var_regs, ir_var_types, ir_current_func_return_kind, ir_untracked_rc_binds, ir_borrowed_pat_binds, ir_kinded_rc_binds, ir_last_was_ret, ir_boxed_enums, ir_enum_payload_kinds, ir_is_decl_tparam, ir_struct_field_index_lookup, ir_struct_names, ir_match_subject_tid, ir_match_pin_slot, ir_match_pin_slot_kind, ir_match_enter, ir_match_leave, ir_match_hoisted_tag_subj, ir_match_hoisted_tag_reg
+from ir_state import IrEmitHooks, ir_var_regs, ir_var_types, ir_current_func_return_kind, ir_untracked_rc_binds, ir_borrowed_pat_binds, ir_last_was_ret, ir_boxed_enums, ir_enum_payload_kinds, ir_is_decl_tparam, ir_struct_field_index_lookup, ir_struct_names, ir_match_subject_tid, ir_match_pin_slot, ir_match_pin_slot_kind, ir_match_enter, ir_match_leave, ir_match_hoisted_tag_subj, ir_match_hoisted_tag_reg, ir_rc_local_kind
 from ir_count_marks import ir_emit_holds_mark
 from ir_types import ir_rc_kind, ir_struct_base_name, ir_sync_type_hint, ir_tuple_element_kind, ir_checked_type, ir_type_from_tid
-from ir_primitives import ir_emit_call2, ir_emit_label, ir_emit_bool_literal, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_string_literal, ir_optional_flag_field, ir_optional_value_field, ir_rc_retain_reg, ir_rc_release_reg, ir_kinded_code, ir_kinded_rebind
+from ir_primitives import ir_emit_call2, ir_emit_label, ir_emit_bool_literal, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_string_literal, ir_optional_flag_field, ir_optional_value_field, ir_rc_retain_reg, ir_rc_release_reg
 
 # parsed child indices of one match arm: pattern, optional guard (-1 if none), and body.
 struct IrMatchArm:
@@ -666,14 +666,9 @@ pub fn ir_emit_variant_payload_conds(pat_idx: Int, subj_r: Int, tag_cond_r: Int)
 fn ir_bind_owned_rc_payload(name: String, value_r: Int, kind: String):
     if ir_borrowed_pat_binds.contains(name):
         return
-    rc_kind := ir_rc_kind(kind)
-    if ir_kinded_rc_binds.contains(name):
-        if ir_kinded_code(rc_kind) == 0:
-            ir_kinded_rebind(name, "")
-            return
-        ir_rc_retain_reg(value_r, rc_kind)
-        ir_kinded_rebind(name, rc_kind)
-        return
+    # the cleanup releases a tracked name whichever pattern bound it
+    tracked_kind := ir_rc_local_kind(name)
+    rc_kind := if tracked_kind != "": tracked_kind else: ir_rc_kind(kind)
     if rc_kind.len() == 0:
         return
     ir_rc_retain_reg(value_r, rc_kind)
@@ -682,12 +677,11 @@ fn ir_bind_owned_rc_payload(name: String, value_r: Int, kind: String):
         ir_emit("load {old_r} {name}")
         ir_rc_release_reg(old_r, rc_kind)
 
-## a binding that takes no count of its own (a tuple element, the whole
-## subject). a kinded name still drops what it owned before, and records that
-## it now owns nothing, so the exit cleanup leaves the view alone.
-pub fn ir_bind_uncounted_view(name: String):
-    if ir_kinded_rc_binds.contains(name):
-        ir_kinded_rebind(name, "")
+# a binding to a tuple element or to the whole subject is a view, which takes no count. in
+# `(Word(x), "") | (_, x)` the first alternative takes one, so the second has to as well.
+fn ir_bind_view(name: String, value_r: Int):
+    if ir_rc_local_kind(name) != "":
+        ir_bind_owned_rc_payload(name, value_r, "")
 
 ## bind pattern names to the matched subject's pieces.
 pub fn ir_emit_match_bindings(pat_idx: Int, subj_r: Int, subj_type: String):
@@ -726,7 +720,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
                 if counted:
                     ir_bind_owned_rc_payload(sub.value, elem_r, elems[i])
                 else:
-                    ir_bind_uncounted_view(sub.value)
+                    ir_bind_view(sub.value, elem_r)
                 ir_var_regs.insert(sub.value, elem_r)
                 if elems[i] != "unknown":
                     ir_var_types.insert(sub.value, elems[i])
@@ -752,7 +746,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
         ir_var_regs.insert(pat.value, subj_r)
         if subj_type.len() > 0:
             ir_var_types.insert(pat.value, subj_type)
-        ir_bind_uncounted_view(pat.value)
+        ir_bind_view(pat.value, subj_r)
         ir_emit("store {pat.value} {subj_r}")
     if (pat.kind == "pat_variant" or pat.kind == "pat_struct") and pat.children.len() > 0:
         mut value_r := subj_r

@@ -68,10 +68,9 @@ Variables:
   or a list in one match arm and bytes in the next) is alpha-renamed to its own
   monomorphic IR slot (`__sh_<decl_idx>_<name>`) by
   `compiler/ir_alpha_rename.pith` before IR analysis and lowering (#1548).
-  Where a single slot still observes multiple kinds (fallback path
-  `ir_kinded_rc_binds`), it gets a side slot recording the kind of the count
-  its current value holds, releases outgoing values under the recorded kind,
-  and retains returned values instead of transferring the slot's count (#1137).
+  Only the alternatives of an or-pattern share a slot. When one of them takes a
+  count of the value, as a payload does, the others take one too, so a single
+  release at the exit fits them all (`ir_bind_view`).
 - A return hands its count to the caller: a returned variable is
   excluded from the function's exit cleanup, and a returned borrow is
   retained.

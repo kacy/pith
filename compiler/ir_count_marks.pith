@@ -1,12 +1,12 @@
 # ir_count_marks.pith: `PITH_CHECK_COUNTS` count-checker mark directives
 #
-# emits `mark kind`, `mark owns`, `mark mixed`, and `mark untracked` lines at
-# function exit and loop setup, and `mark holds`, `mark payload`, `mark element` and some
+# emits `mark kind`, `mark owns` and `mark untracked` lines at function exit and
+# loop setup, and `mark holds`, `mark payload`, `mark element` and some
 # `mark kind` lines next to the instructions they describe, so that the checker in
 # `backend/shared/` can verify reference-count balance without affecting generated machine code.
 
 from ir_builder import ir_emit
-from ir_state import ir_count_marks, ir_count_marks_seeded, ir_kinded_rc_binds, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
+from ir_state import ir_count_marks, ir_count_marks_seeded, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
 from ir_types import ir_dropped_kinds, ir_held_kinds, ir_rc_kind, ir_type_from_tid, ir_unboxed_enum_hint
 from ir_storage_emit import ir_name_is_func_local
 from types import TID_NONE, get_type_info
@@ -107,10 +107,7 @@ pub fn ir_emit_count_marks():
     for name, i in ir_rc_locals:
         ir_emit("mark owns " + ir_count_mark_name(name) + " " + ir_count_mark_kind(ir_rc_local_kinds[i]))
     for name in ir_untracked_rc_binds:
-        if ir_kinded_rc_binds.contains(name):
-            ir_emit("mark mixed " + ir_count_mark_name(name))
-        else:
-            ir_emit("mark untracked " + ir_count_mark_name(name))
+        ir_emit("mark untracked " + ir_count_mark_name(name))
     # a function without a local still has values of its own to give up, and the
     # checker leaves out one that has no mark
     if names.is_empty() and ir_rc_locals.is_empty() and ir_untracked_rc_binds.is_empty():

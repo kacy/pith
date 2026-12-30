@@ -1307,30 +1307,25 @@ pub fn ir_tuple_uses_all_safe(idx: Int, name: String, is_result: Bool) -> Bool:
                 return false
     return true
 
-# true when a result/optional type holds an rc payload worth cascading: either
-# slot (ok/value or err) carries a heap value. all-scalar tuples cascade nothing,
-# so they stay on the cheaper shell-only path.
+# true when a result type holds an rc payload worth cascading: either slot (ok
+# or err) carries a heap value. a result of plain values cascades nothing, so it
+# stays on the cheaper shell-only path.
 pub fn ir_tuple_local_has_rc_payload(tid: Int) -> Bool:
     info := get_type_info(tid)
     if info.kind == "result":
         if ir_rc_kind(ir_result_field_kind(tid, "ok")).len() > 0:
             return true
         return ir_rc_kind(ir_result_field_kind(tid, "err")).len() > 0
-    if info.kind == "optional" and info.inner >= 0:
-        return ir_rc_kind(ir_type_from_tid(info.inner)).len() > 0
     return false
 
-# the ok/value payload kind (slot 8) and error payload kind (slot 16) a tuple
-# local's cascade must release, packed as two ir_tuple_elem_code chars. an
-# optional has no error slot, so its second code is always "0".
+# the ok payload kind (slot 8) and error payload kind (slot 16) that a result
+# local's cascade must release, packed as two ir_tuple_elem_code chars.
 pub fn ir_tuple_cascade_signature(tid: Int) -> String:
     info := get_type_info(tid)
     if info.kind == "result":
         ok_code := ir_tuple_elem_code(ir_rc_kind(ir_result_field_kind(tid, "ok")))
         err_code := ir_tuple_elem_code(ir_rc_kind(ir_result_field_kind(tid, "err")))
         return ok_code + err_code
-    if info.kind == "optional" and info.inner >= 0:
-        return ir_tuple_elem_code(ir_rc_kind(ir_type_from_tid(info.inner))) + "0"
     return "00"
 
 # module-suffixed so each module carries its own copy, exactly like the tuple

@@ -13,16 +13,16 @@ from types import TID_NONE, get_type_info
 from ir_common import IrForBindingNames
 from ir_metadata import ir_builtin_result_ok_kind
 from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg, TEST_ERROR_VALUE
-from ir_state import ir_closure_return_kinds, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_copied_params, ir_emitted_functions, ir_internal_error
+from ir_state import ir_closure_return_kinds, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_copied_params, ir_emitted_functions, ir_internal_error, ir_rc_local_kind
 from ir_types import ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_ident_callee, ir_resolve_type_node
-from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
+from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_emit_ok_result_tuple, ir_emit_err_result_tuple
 from ir_storage_emit import ir_boxed_array, ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc, ir_unbox_array
 from ir_collections_ops import ir_for_loop_item_call_name, ir_for_loop_item_return_kind
 from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
 from ir_type_infer import ir_binary_op_is_comparison, ir_call_returns_pair, ir_extract_param_type, ir_infer_type, ir_int_op, ir_is_pair_builtin, ir_kind_is_owned_optional_payload, ir_legacy_call_result_wraps, ir_lookup_impl_method_name, ir_param_count, ir_plain_compare_operand_ok, ir_substitute_type_name, ir_temp_name, ir_tuple_elem_kind
 from ir_analysis import ir_ident_is_function_value, ir_optional_tuple_payload_kind
-from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_emit_result_box_release, ir_expr_is_borrowed, ir_let_unwraps_payload, ir_name_is_weak_read, ir_rc_local_kind, ir_release_fresh_operand, ir_release_owned_operand, ir_release_owned_optional_operand
+from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_emit_result_box_release, ir_expr_is_borrowed, ir_let_unwraps_payload, ir_name_is_weak_read, ir_release_fresh_operand, ir_release_owned_operand, ir_release_owned_optional_operand
 from ir_count_marks import ir_count_mark_family, ir_count_mark_kind, ir_emit_count_marks, ir_emit_payload_mark, ir_emit_value_mark
 
 # build a Some that owns its payload. the payload arrives owned either way: a
@@ -410,27 +410,6 @@ pub fn ir_emit_tuple_literal_stores(tuple_r: Int, elem_regs: List[Int], elem_nod
                 ir_rc_retain_reg(elem_reg, tuple_kind)
             ir_attach_result_box_dtor(elem_reg, elem_nodes[i])
         ir_emit("sstore {tuple_r} {i} {elem_reg}")
-
-fn ir_emit_result_tuple(is_ok_r: Int, ok_r: Int, err_r: Int) -> Int:
-    count_r := ir_reg()
-    ir_emit("iconst {count_r} 3")
-    result_r := ir_reg()
-    ir_emit_call1(result_r, "__struct_alloc", "struct:tuple", count_r)
-    ir_emit("sstore {result_r} 0 {is_ok_r}")
-    ir_emit("sstore {result_r} 1 {ok_r}")
-    ir_emit("sstore {result_r} 2 {err_r}")
-    return result_r
-
-## emit ok result tuple.
-pub fn ir_emit_ok_result_tuple(ok_r: Int) -> Int:
-    one := ir_reg()
-    ir_emit("iconst {one} 1")
-    return ir_emit_result_tuple(one, ok_r, ir_zero_reg())
-
-## emit err result tuple.
-pub fn ir_emit_err_result_tuple(err_r: Int) -> Int:
-    zero := ir_zero_reg()
-    return ir_emit_result_tuple(zero, zero, err_r)
 
 ## emit result reg call.
 pub fn ir_emit_result_reg_call(r: Int, fname: String, arg_count: Int, arg_text: String) -> Int:
@@ -918,7 +897,6 @@ pub fn ir_emit_let_bindings(pat_idx: Int, subj_r: Int, subj_idx: Int):
         subj_tid := c_get_expr_type(subj_idx)
         val_r := ir_optional_value_field(subj_r, subj_tid)
         ir_var_regs.insert(pat.value, val_r)
-        mut kinded_bound := false
         if subj_tid >= 0:
             info := get_type_info(subj_tid)
             if info.kind == "optional" and info.inner >= 0:
@@ -940,26 +918,15 @@ pub fn ir_emit_let_bindings(pat_idx: Int, subj_r: Int, subj_idx: Int):
                 # tracks nothing) read it and emitted a load of a name the
                 # lambda has no slot for.
                 # a tuple payload (an inner optional shell) is skipped on
-                # the same terms the prepass poisons it: its count belongs to
+                # the same terms the prepass leaves it out: its count belongs to
                 # its owner and the binding is an uncounted view.
                 rc_kind := ir_rc_kind(inner_kind)
-                if ir_kinded_rc_binds.contains(pat.value):
-                    # a kinded name counts the payload under its kind unless
-                    # it is the uncounted tuple view, and records which.
-                    mut taken := ""
-                    if rc_kind != "tuple" and ir_kinded_code(rc_kind) > 0:
-                        ir_count_opt_payload(subj_r, val_r, rc_kind)
-                        taken = rc_kind
-                    ir_kinded_rebind(pat.value, taken)
-                    kinded_bound = true
-                elif rc_kind.len() > 0 and rc_kind != "tuple":
+                if rc_kind.len() > 0 and rc_kind != "tuple":
                     ir_count_opt_payload(subj_r, val_r, rc_kind)
                     if ir_rc_local_kind(pat.value).len() > 0:
                         old_r := ir_reg()
                         ir_emit("load {old_r} {pat.value}")
                         ir_rc_release_reg(old_r, rc_kind)
-        if not kinded_bound and ir_kinded_rc_binds.contains(pat.value):
-            ir_kinded_rebind(pat.value, "")
         ir_emit("store {pat.value} {val_r}")
         return
     ir_emit_match_bindings(pat_idx, subj_r, "")

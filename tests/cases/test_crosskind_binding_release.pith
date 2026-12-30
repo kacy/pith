@@ -1,11 +1,9 @@
-# a name bound under different kinds at different sites is a kinded local:
-# every binding site records the kind of the count it took, a rebind releases
-# the outgoing value under that kind, and the exit cleanup releases what the
-# last binding on the path taken left in the slot. each function below hands
-# something out of such a binding, or borrows through one, and everything is
-# printed only after the function has returned, so a release under the wrong
-# kind or a release too many shows up here as wrong output (and under
-# valgrind as an invalid read) rather than passing quietly.
+# a name bound under different kinds at different sites. each site has a slot of
+# its own, whose value the exit cleanup releases under its own kind. each function
+# below hands something out of such a binding, or borrows through one, and
+# everything is printed only after the function has returned, so a release under
+# the wrong kind or a release too many shows up here as wrong output (and under
+# valgrind as an invalid read).
 import std.bytes as bytes
 
 struct Pair:
@@ -25,7 +23,7 @@ fn text_or_len(i: Int) -> String:
     v := i + 1
     return "int-{v}"
 
-# a borrowed element under the kinded name: returned, and the list keeps its
+# a borrowed element under such a name: returned, and the list keeps its
 # own count on it.
 fn borrowed_or_int(items: List[String], i: Int) -> String:
     if i % 2 == 0:
@@ -47,7 +45,7 @@ fn list_or_bytes(i: Int) -> List[String]:
         out_names.push("bytes len {out.len()}")
     return out_names
 
-# a struct stored into a caller's list from under the kinded name.
+# a struct stored into a caller's list from under such a name.
 fn keep_struct(keep: List[Pair], i: Int) -> Int:
     if i % 2 == 0:
         v := Pair(left: "left-{i}", right: i)
@@ -90,7 +88,7 @@ fn generic_pick[T](x: T, i: Int) -> String:
     v := x
     return "{v}"
 
-# a name bound from a kinded source: the copy takes the kind the checker
+# a name bound from such a name: the copy takes the kind the checker
 # gives this read, not the source's first binding's.
 fn chained(i: Int) -> String:
     if i % 2 == 0:

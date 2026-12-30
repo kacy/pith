@@ -209,6 +209,10 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     if fns.implicit_nodes.contains_key(idx):
         resolve_implicit_call(node, fns, out)
         return
+    if node.kind == "method_call" and node.children.len() > 0:
+        # in a generic function, one call means the method of each type that the program uses
+        for receiver_tid in c_generic_node_tids(node.children[0]):
+            push_typed_method(receiver_tid, node.value, fns, out)
     decl := called_declaration(idx)
     if decl >= 0 and fns.module_of.contains_key(decl) and not fns.iface_decl_methods.contains_key(decl):
         out.push(decl)

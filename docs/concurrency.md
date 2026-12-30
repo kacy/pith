@@ -329,7 +329,8 @@ refused. If anything changes the global after startup, it needs a `guard` block
 - An interface value you still hold is refused if *any* type implementing the interface
   has an unguarded list, map or set, whatever this one is.
 - `ByteBuffer` and `ByteArray` from `std.bytes` follow the rules for lists. If several
-  tasks need to write to one buffer, use `io.memory_writer()`.
+  tasks need to write to one buffer, use `io.memory_writer()`. A `Buffer` from `std.c`
+  follows them too.
 
 [E248](errors.md#e248-a-value-shared-with-another-task) in the error reference has
 the exact rules.

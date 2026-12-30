@@ -7,15 +7,15 @@
 
 from ast import Node, get_node, node_kind, unwrap_tail_match, collect_tail_match_exprs
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
-from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type, is_type_argument, parse_integer_string
+from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type, is_type_argument, parse_integer_string, writes_through_pointer
 from errors import Diagnostic
 from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
 from types import get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
 
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
-## methods that mutate a std.bytes ByteBuffer or ByteArray in place.
-pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,room,grew,"
+## the methods that write to a value for which writes_through_pointer is true.
+pub BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,room,grew,wipe,"
 
 # the mutex paths held at the statement being checked: the function's
 # `holding` paths first, then the `locked` blocks around the statement,
@@ -384,7 +384,7 @@ pub fn buffer_path(tid: Int, seen: Map[Int, Bool]) -> String:
             if inner != "":
                 return join_buffer_path(i.to_string(), inner)
         return ""
-    if info.kind == "struct" and is_runtime_buffer_type(tid):
+    if info.kind == "struct" and writes_through_pointer(tid):
         return "."
     if (info.kind != "struct" and info.kind != "enum") or seen.contains_key(tid):
         return ""
@@ -715,9 +715,9 @@ pub fn shared_field_errors() -> List[Diagnostic]:
 fn is_frozen_mutator_call(node: Node) -> Bool:
     if COLLECTION_MUTATORS.contains("," + node.value + ","):
         return true
-    if BYTE_BUFFER_MUTATORS.contains("," + node.value + ","):
+    if BUFFER_MUTATORS.contains("," + node.value + ","):
         recv_tid := c_get_expr_type(node.children[0])
-        if not is_error_type(recv_tid) and is_runtime_buffer_type(recv_tid):
+        if not is_error_type(recv_tid) and writes_through_pointer(recv_tid):
             return true
     return false
 

@@ -874,12 +874,11 @@ one is refused when any implementing type reaches a collection outside a
 message names the type and field (`Bag.items`). A conversion written in the
 call (`spawn work(Sq(s: 2))`) is fresh and allowed.
 
-`std.bytes.ByteBuffer` and `ByteArray` count as collections under this rule,
-even though their handle is an `Int`. Neither can be converted to an interface
-value (such as `io.BytesWriter`), because that would hide the buffer from these
-checks (`E248`). Use `io.memory_writer()` when an in-memory `BytesWriter` needs
-to cross tasks or become an interface value, since its buffer sits behind a
-lock.
+`std.bytes.ByteBuffer`, `ByteArray` and `std.c.Buffer` count as collections under
+this rule. The buffers of `std.bytes` can't be converted to an interface value
+(such as `io.BytesWriter`), because that would hide the buffer from these checks
+(`E248`). Use `io.memory_writer()` when an in-memory `BytesWriter` needs to cross
+tasks or become an interface value, since its buffer sits behind a lock.
 
 These rules apply in a program that spawns, as E309 defines it. That includes
 a program whose only spawn is in a function it reaches through a function

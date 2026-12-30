@@ -1,0 +1,23 @@
+# a std.c Buffer is memory that its methods write to. two tasks that have the same one, by itself
+# or in a struct, could wipe it and read it at once (E248)
+import std.c as c
+
+struct Secret:
+    room: c.Buffer
+
+fn wipe(room: c.Buffer) -> Int:
+    room.wipe()
+    return room.size
+
+fn wipe_in(secret: Secret) -> Int:
+    secret.room.wipe()
+    return secret.room.size
+
+fn main():
+    room := c.buffer(64) catch:
+        return
+    task := spawn wipe(room)
+    print("{room.bytes(16).len()} {await task}")
+    secret := Secret(room)
+    other := spawn wipe_in(secret)
+    print("{secret.room.bytes(16).len()} {await other}")

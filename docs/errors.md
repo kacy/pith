@@ -886,7 +886,8 @@ A value may cross only when nothing else holds what it holds:
   `threadlocal`, in a `frozen` field or in another part of the value. Other code can
   have that part too, and the source doesn't show when the `drop` runs. A copy, a new
   value, a `String` and a part that is already `frozen` can go. So can a part that the
-  `drop` takes out of the value's own guard. [Hand something over in a
+  `drop` takes out of the value's own guard. A closure is checked where it captures
+  something, so the `drop` can hand it over. [Hand something over in a
   `drop`](ownership.md#hand-something-over-in-a-drop) has two examples.
 - The name of a `for` loop, or one of several names in a pattern, can be moved
   if the value it comes from can't hold one buffer twice. `twice(job)`, which

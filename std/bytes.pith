@@ -236,12 +236,10 @@ fn can_follow(first: Int, second: Int) -> Bool:
 # the top bit of each byte in a word, which only text that isn't ascii has
 TOP_BITS := -9187201950435737472
 
-# how many bytes the character has that the lowest bytes of a word start with, or 0 if they
-# aren't utf-8. like `can_follow`, it refuses what is too long, half of a surrogate pair, or
-# beyond the last character.
+# how many bytes the character has that a word starts with, from its lowest byte on, or 0 if
+# it isn't utf-8. the character isn't ascii. like `can_follow`, this refuses one that is too
+# long, half of a surrogate pair, or beyond the last character.
 fn character_size(word: Int) -> Int:
-    if bit_and(word, 0x80) == 0:
-        return 1
     if bit_and(word, 0xC0E0) == 0x80C0:
         return if bit_and(word, 0x1E) == 0: 0 else: 2
     if bit_and(word, 0xC0C0F0) == 0x8080E0:
@@ -256,7 +254,7 @@ fn character_size(word: Int) -> Int:
 pub unsafe fn are_utf8(start: Pointer, count: Int) -> Bool:
     mut at := 0
     while at < count:
-        # ascii goes four words at a time, and anything else by the character
+        # as long as it is ascii, four words at a time
         if at + 32 <= count:
             left := bit_or(start.load[Int](at), start.load[Int](at + 8))
             right := bit_or(start.load[Int](at + 16), start.load[Int](at + 24))
@@ -266,12 +264,16 @@ pub unsafe fn are_utf8(start: Pointer, count: Int) -> Bool:
         stop := min(at + 32, count)
         while at < stop:
             mut word := 0
-            if at + 4 <= count:
-                word = start.load[UInt32](at).to_int()
+            if at + 8 <= count:
+                word = start.load[Int](at)
             else:
                 # zeros in the place of what is missing, which no character goes on with
                 for later in at..count:
                     word = bit_or(word, bit_shl(start.load[UInt8](later).to_int(), (later - at) * 8))
+            if bit_and(word, 0x80) == 0:
+                # on to the next character that isn't ascii, or past the word
+                at += bit_shr(bit_and(word, TOP_BITS).trailing_zeros(), 3)
+                continue
             size := character_size(word)
             if size == 0:
                 return false
@@ -818,7 +820,7 @@ test "utf-8 in memory is what decodes":
     # each two bytes that a character can start with, with what completes one, and with less.
     # some come right before the end, and some where the check takes four words at a time.
     for before in [0, 30, 63]:
-        for ending in [[], [128], [65, 128], [191, 128], [128, 128, 65], [128, 200]]:
+        for ending in [[], [128], [65, 128], [191, 128], [128, 128, 65], [128, 200], [191, 128, 120, 120, 120, 120, 120, 120, 120]]:
             for first in 120..256:
                 for second in 0..256:
                     data := array_filled(before, 120)!

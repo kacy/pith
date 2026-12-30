@@ -3809,7 +3809,7 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
     # Map[String, String]? field built a map that owned none of its strings,
     # and for a Set[String]? field it built a map.
     if expected_info.kind == "optional" and expected_info.inner >= 0:
-        if node.kind == "list" or node.kind == "map" or node.kind == "set":
+        if is_collection_literal(node.kind):
             propagate_expected_collection_type(literal_idx, expected_info.inner)
         return
     if node.kind == "list" and expected_info.kind == "list":
@@ -3826,6 +3826,10 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
             entry := get_node(entry_idx)
             if entry.kind == "entry" and entry.children.len() >= 2:
                 propagate_expected_collection_type(entry.children[1], expected_info.value_type)
+    elif node.kind == "tuple" and expected_info.kind == "tuple" and node.children.len() == expected_info.elements.len():
+        c_set_expr_type(literal_idx, expected_tid)
+        for child, i in node.children:
+            propagate_expected_collection_type(child, expected_info.elements[i])
     elif node.kind == "map" and expected_info.kind == "set" and node.children.len() == 0:
         # `{}` is the only spelling of an empty set and parses as a map, so
         # a set target has to cross the kinds. the emitter reads the
@@ -3861,6 +3865,9 @@ fn checked_element_type(value_idx: Int, scope_id: Int) -> Int:
     known := c_get_expr_type(value_idx)
     return if known < 0 or is_error_type(known): c_check_expr(value_idx, scope_id) else: known
 
+fn is_collection_literal(kind: String) -> Bool:
+    return kind == "list" or kind == "map" or kind == "set" or kind == "tuple"
+
 # true when a single value can build an element of the expected type:
 # a nested collection literal recurses, an optional target accepts none
 # or the bare inner value, everything else must be type-compatible, so
@@ -3869,7 +3876,7 @@ fn literal_element_coerces(value_idx: Int, expected_tid: Int, scope_id: Int) -> 
     if expected_tid < 0:
         return false
     node := get_node(value_idx)
-    if node.kind == "list" or node.kind == "set" or node.kind == "map":
+    if is_collection_literal(node.kind):
         return collection_literal_coerces(value_idx, expected_tid, scope_id)
     expected_info := get_type_info(expected_tid)
     if expected_info.kind == "optional":
@@ -3907,7 +3914,7 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
     # to widen its elements and its container at once, reported too.
     if target_info.kind == "optional" and target_info.inner >= 0:
         inner_info := get_type_info(target_info.inner)
-        if inner_info.kind != "list" and inner_info.kind != "map" and inner_info.kind != "set":
+        if not ["list", "map", "set", "tuple"].contains(inner_info.kind):
             return false
         if collection_literal_coerces(value_idx, target_info.inner, scope_id) == false:
             return false
@@ -3938,6 +3945,12 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
                     return false
                 if literal_element_coerces(entry.children[1], target_info.value_type, scope_id) == false:
                     return false
+        propagate_expected_collection_type(value_idx, target_tid)
+        return true
+    if node.kind == "tuple" and target_info.kind == "tuple" and node.children.len() == target_info.elements.len():
+        for child, i in node.children:
+            if not literal_element_coerces(child, target_info.elements[i], scope_id):
+                return false
         propagate_expected_collection_type(value_idx, target_tid)
         return true
     return false
@@ -9432,7 +9445,8 @@ fn settle_catch(node_idx: Int, node: Node, ok_type: Int, fallback_type: Int, sco
     reject_untyped_collection(node.children[1], fallback_type, ok_type, scope_id, "E200", "")
     if is_error_type(fallback_type):
         return TID_ERR
-    if types_compatible(fallback_type, ok_type) == false and not interface_value_accepts(node.children[1], fallback_type, ok_type):
+    is_accepted := types_compatible(fallback_type, ok_type) or interface_value_accepts(node.children[1], fallback_type, ok_type)
+    if not is_accepted and not literal_fits(node.children[1], ok_type, scope_id):
         report_error("E219", "catch fallback type mismatch: expected " + type_text(ok_type) + ", got " + type_text(fallback_type))
         return TID_ERR
     settle_known_parts(node.children[1], ok_type, scope_id)
@@ -9656,7 +9670,8 @@ fn declared_type(node_idx: Int) -> Int:
 # `if c: x else: none` is `x`, or the `none` that `return none` is. branches of one type are
 # left to the place where it takes that type, since it converts the whole as it would each.
 #
-# where no type is declared, the branches settle on one among themselves.
+# where no type is declared, the branches settle on one among themselves. a literal is made for
+# the type of the others: `if c: [none] else: [n]` is a `List[Int?]`, as `[none, n]` is.
 fn settle_branches(node_idx: Int, what: String, scope_id: Int) -> Int:
     if statement_always_diverges(node_idx):
         return TID_VOID
@@ -9667,6 +9682,10 @@ fn settle_branches(node_idx: Int, what: String, scope_id: Int) -> Int:
         # a literal beside an array is an array too
         if let array = types.filter(is_array_type).first():
             hold_ends_to(node_idx, ends, array, Takes.ForOptional, scope_id)
+            return settle_branches(node_idx, what, scope_id)
+        wanted := if common_type(types) < 0: type_for_literals(ends, types, scope_id) else: -1
+        if wanted >= 0:
+            hold_ends_to(node_idx, ends, wanted, Takes.ForOptional, scope_id)
             return settle_branches(node_idx, what, scope_id)
     takes := place_takes.get_default(node_idx, Takes.ForOptional)
     if declared < 0 or (have_one_type(types) and would_fit(node_idx, common_type(types), declared, takes, scope_id)):
@@ -9682,6 +9701,67 @@ fn settle_branches(node_idx: Int, what: String, scope_id: Int) -> Int:
         return TID_ERR
     # the place refuses the type that the branches have together, and reports that
     return merge_branches(ends, types, what, scope_id)
+
+# the type that branches of different types can have when their literals are made for it, or -1.
+# that is one with an optional wherever one of the branches has it, or the type of a branch.
+fn type_for_literals(ends: List[Int], types: List[Int], scope_id: Int) -> Int:
+    mut sources: List[Int] := []
+    for end in ends:
+        if end >= 0:
+            collect_value_sources(end, sources)
+    known := types.filter(fn(t: Int) => t != TID_DIVERGE and t != TID_VOID and not is_error_type(t))
+    mut joined := known[0]
+    for t in known:
+        joined = with_optionals_of(joined, t)
+    mut candidates := [joined]
+    candidates.extend(known)
+    for wanted in candidates:
+        if wanted >= 0 and not has_unknown_part(wanted):
+            fits := sources.filter(fn(source: Int) => not literal_fits(source, wanted, scope_id)).is_empty()
+            for source in sources:
+                forget_conversion(source)
+            if fits:
+                return wanted
+    return -1
+
+# whether a branch has the type `wanted`, goes into it as `none` or as what the optional holds,
+# or is a literal that can be made for it. a branch without a type of its own takes any.
+fn literal_fits(value_idx: Int, wanted: Int, scope_id: Int) -> Bool:
+    actual := branch_type(value_idx)
+    info := get_type_info(wanted)
+    is_held := info.kind == "optional" and (is_none_type(actual) or is_same_type(actual, info.inner))
+    if actual == TID_DIVERGE or is_error_type(actual) or is_held or is_same_type(actual, wanted):
+        return true
+    return is_collection_literal(node_kind(value_idx)) and collection_literal_matches_target(value_idx, wanted, scope_id)
+
+# the type `tid`, with an optional wherever `other` has one or a `none`, or -1 when the two
+# differ in more than that
+fn with_optionals_of(tid: Int, other: Int) -> Int:
+    common := if tid < 0 or other < 0: -1 else: common_type([tid, other])
+    if common >= 0 or tid < 0 or other < 0:
+        return common
+    info := get_type_info(tid)
+    other_info := get_type_info(other)
+    if info.kind == "optional" or other_info.kind == "optional":
+        inner := with_optionals_of(if info.kind == "optional": info.inner else: tid, if other_info.kind == "optional": other_info.inner else: other)
+        return if inner < 0: -1 else: optional_over(inner)
+    if info.kind != other_info.kind:
+        return -1
+    match info.kind:
+        "list" | "map" =>
+            if info.kind == "map" and not is_same_type(info.key_type, other_info.key_type):
+                return -1
+            held := with_optionals_of(held_type(tid), held_type(other))
+            return if held < 0: -1 else: container_with(tid, held)
+        "tuple" if info.elements.len() == other_info.elements.len() =>
+            mut elements: List[Int] := []
+            for element, i in info.elements:
+                held := with_optionals_of(element, other_info.elements[i])
+                if held < 0:
+                    return -1
+                elements.push(held)
+            return add_type_info(ti_tuple(elements))
+        _ => return -1
 
 # the type of a branch that was checked. a block has no value.
 fn branch_type(end: Int) -> Int:
@@ -9715,10 +9795,8 @@ fn value_fits(expr_idx: Int, actual: Int, declared: Int, takes: Takes, scope_id:
         settle_empty_value(expr_idx, declared, scope_id)
         settled := c_get_expr_type(expr_idx)
         return is_error_type(settled) or value_fits(expr_idx, settled, declared, takes, scope_id)
-    kind := node_kind(expr_idx)
-    if kind == "list" or kind == "map" or kind == "set":
-        if collection_literal_matches_target(expr_idx, declared, scope_id):
-            return true
+    if is_collection_literal(node_kind(expr_idx)) and collection_literal_matches_target(expr_idx, declared, scope_id):
+        return true
     if optional_target_accepts_value(expr_idx, actual, declared):
         return true
     if takes == Takes.ForResult and result_target_accepts_value(expr_idx, actual, declared):
@@ -9787,17 +9865,10 @@ fn merge_branches(exprs: List[Int], types: List[Int], what: String, scope_id: In
     return result_type
 
 fn report_different_branches(what: String, first: Int, second: Int):
-    one := named_beside(first, second)
-    other := named_beside(second, first)
-    message := what + " have different types: " + type_text(one) + " vs " + type_text(other)
-    if one == first and other == second:
-        report_error("E225", message)
-        return
-    wanted := type_text(if one == first: other else: one)
-    report_error_with_fix("E225", message, "write the type where the value goes, as in `x: " + wanted + " := ...`; each branch is held to it then")
+    report_error("E225", what + " have different types: " + type_text(named_beside(first, second)) + " vs " + type_text(named_beside(second, first)))
 
 # `tid` for a report, where an optional of an unknown type stands beside a plain value in
-# `other`: in `if c: [none] else: [s]` with a string `s` the first branch is a `List[String?]`
+# `other`: in `if c: [none] else: names` with a `List[String]` the first branch is a `List[String?]`
 fn named_beside(tid: Int, other: Int) -> Int:
     info := get_type_info(tid)
     other_info := get_type_info(other)

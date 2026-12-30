@@ -537,14 +537,15 @@ holds an empty nickname when `clear` is true and no nickname otherwise.
 With no declared type, as in `z := if c: x else: none`, the branches settle on
 one type among themselves, and `z` is an `Int?`.
 
-A plain value inside of a list or a map isn't wrapped to match the other
-branch. Write the type, and each literal is built for it:
+A list, map or tuple literal is built for the type of the other branch:
+`if c: [none] else: [s]` with a string `s` is a `List[String?]`, and so is
+`if c: names else: [s]` when `names` is one. A value that isn't a literal keeps
+its type, since its elements are not wrapped one by one:
 
 ```
-error[E225]: if branches have different types: List[String?] vs List[String]
-  3 |     xs := if c: [none] else: [s]
-                  ^
-  fix: write the type where the value goes, as in `x: List[String?] := ...`; each branch is held to it then
+error[E225]: if expression branches have different types: List[String?] vs List[String]
+  3 |     xs := if c: [none] else: names
+                ^
 ```
 
 The arms of a `match` or `select` that is a statement of its own can have

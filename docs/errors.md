@@ -916,7 +916,7 @@ error[E248]: a spawned task cannot take this value: it shares a buffer with 'dat
 error[E248]: a spawned task evaluates the call itself, so this part of it reads a buffer it shares with 'xs', which this scope uses again, while this scope may still change it
   10 |     t := spawn total(copy_list(xs))
                                      ^
-  fix: compute the value before the spawn and hand over the result, or move a local the scope does not use again
+  fix: compute the argument before the spawn, such as `n := rows.len()` and then `spawn show(n)`, or move a local the scope does not use again
 ```
 
 A module global is refused too, and the message names it. The whole program

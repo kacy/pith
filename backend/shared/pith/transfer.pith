@@ -2,7 +2,7 @@
 
 import std.collections as collections
 from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import RETAINS, VALUE_READ, WORD_STORE, Ownership, ResultValue, has_count, has_no_count, is_emitted_release, is_emitted_unshare, is_stack_cascade, never_returns
+from facts import VALUE_READ, WORD_STORE, Ownership, ResultValue, Role, has_count, has_no_count, never_returns
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
 
@@ -118,7 +118,8 @@ impl Transfer:
             fail Undecided.Because(MEETS_UNKNOWN)
         if not is_object(object):
             return 0
-        if not self.check.facts.is_release(why):
+        role := self.check.facts.role(why)
+        if not role.is_release():
             self.hand_over(object, why)
         count := state.count(object)
         if count <= 0 and not state.is(object, COUNTED_READ):
@@ -127,9 +128,8 @@ impl Transfer:
         if count <= 0:
             self.check.over_releases.push("{why} gives up a count it doesn't hold (register {register})")
         state.counts[object] = count - 1
-        if count == 1 and state.is(object, SHELL):
-            if not is_emitted_release(why) and not is_emitted_unshare(why):
-                self.free_shell(object, why)
+        if count == 1 and state.is(object, SHELL) and not role.is_helper():
+            self.free_shell(object, why)
         return 0
 
     # a shell that goes to a new holder outlives what it borrows, and needs a destructor for
@@ -338,42 +338,43 @@ impl Transfer:
 
     # a call of a function by its name. returns the value of its result.
     fn call(call: Call) -> String!Undecided:
-        facts := self.check.facts
         callee := call.callee
         first := call.arguments.first().unwrap_or("")
-        if callee == "pith_struct_weak_upgrade" or callee == "pith_struct_weak_load_field":
-            return self.new_object(call.result, 1)
-        if is_stack_cascade(callee):
-            self.release_stack_fields(callee, first)
-            return PLAIN
-        if let value = self.threadlocal_value(call):
-            return value
-        if is_emitted_release(callee):
-            self.release_with_fields(callee, first)!
-            return PLAIN
-        if is_emitted_unshare(callee):
-            # the box that comes back has a count of what is in it
-            if let object = self.state.object_in(first):
-                self.hand_over(object, callee)
-            self.take(first, callee)!
-            return self.new_object(call.result, 1)
-        if RETAINS.contains(callee):
-            self.retain(first)!
-            return PLAIN
+        match self.check.facts.role(callee):
+            Role.Retain =>
+                self.retain(first)!
+                return PLAIN
+            Role.ReleaseBox =>
+                self.release_with_fields(callee, first)!
+                return PLAIN
+            Role.ReleaseStackTuple =>
+                self.release_stack_fields(callee, first)
+                return PLAIN
+            Role.Unshare =>
+                # the box that comes back has a count of what is in it
+                if let object = self.state.object_in(first):
+                    self.hand_over(object, callee)
+                self.take(first, callee)!
+                return self.new_object(call.result, 1)
+            Role.ReadThreadlocal | Role.SetThreadlocal =>
+                if let value = self.threadlocal_value(call):
+                    return value
+            Role.SetDestructor =>
+                if self.state.value(call.arguments.get(1).unwrap_or("")) != NULL:
+                    if let shell = self.state.object_in(first):
+                        self.attach_destructor(shell)
+            _ => ()
         result := self.other_call(call)!
         if is_object(result):
             self.note_result(result, call)
         return result
 
-    # read or set a counted threadlocal. returns the value of the call's result, or none
-    # when the call does something else.
+    # read or set a threadlocal. returns the value of the call's result, or none for a
+    # threadlocal whose value has no count.
     fn threadlocal_value(call: Call) -> String?:
-        is_store := call.callee.starts_with("pith_tls_set")
-        if not is_store and not call.callee.starts_with("pith_tls_get_or_init"):
-            return none
         if let slot = self.check.threadlocal_slot(call):
             if let held = self.state.slots.get(slot):
-                if is_store:
+                if self.check.facts.role(call.callee) == Role.SetThreadlocal:
                     value := self.state.value(call.arguments.get(1).unwrap_or(""))
                     self.state.slots[slot] = if value == PLAIN or value == NULL: self.new_object(call.result, 1) else: value
                     return PLAIN
@@ -454,9 +455,8 @@ impl Transfer:
 
     # any other call of a function by its name.
     fn other_call(call: Call) -> String!Undecided:
-        if call.callee == "pith_struct_set_dtor" and self.state.value(call.arguments.get(1).unwrap_or("")) != NULL:
-            if let shell = self.state.object_in(call.arguments.first().unwrap_or("")):
-                self.attach_destructor(shell)
+        if call.callee == "pith_struct_weak_upgrade" or call.callee == "pith_struct_weak_load_field":
+            return self.new_object(call.result, 1)
         if let ownership = self.runtime_ownership(call.callee)!:
             self.note_weak_counts(call)
             if call.callee != "pith_closure_set_env_rc" or self.capture(call.arguments):

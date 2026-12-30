@@ -14,7 +14,7 @@ import std.collections as collections
 from blocks import Block, blocks_of, live_after
 from boundaries import boundary_of, join_at, state_of
 from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SHELL, State, Tag, UNKNOWN, Undecided, is_object, is_same
-from facts import Facts, has_count
+from facts import Facts, Role, has_count
 from function_check import FunctionCheck, SlotClass, new_function_check
 from ir import Call, Instruction
 from ir.reach import INIT_GLOBALS
@@ -190,9 +190,10 @@ fn is_loaded_and_counted(check: FunctionCheck, slot: String) -> Bool:
 
 # the slot of the threadlocal that a call names, when it holds a counted value.
 fn counted_threadlocal(check: FunctionCheck, call: Call) -> String?:
-    if not call.callee.starts_with("pith_tls_"):
+    role := check.facts.role(call.callee)
+    if role != Role.ReadThreadlocal and role != Role.SetThreadlocal:
         return none
-    mut is_counted := call.callee.starts_with("pith_tls_get_or_init") and has_count(call.kind)
+    mut is_counted := role == Role.ReadThreadlocal and has_count(call.kind)
     if call.callee.ends_with("_tagged"):
         tag := check.function.constants.get(call.arguments.last().unwrap_or(""))
         is_counted = tag.unwrap_or("0") != "0"

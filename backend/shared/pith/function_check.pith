@@ -3,7 +3,7 @@
 
 import std.collections as collections
 from domain import BORROWED, MAYBE_NULL, OWNED, RESULT_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State
-from facts import RELEASES, RETAINS, Facts, has_count, has_no_count
+from facts import Facts, Role, has_count, has_no_count
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain
 
@@ -50,9 +50,11 @@ pub fn new_function_check(facts: Facts, ir: MarkedIr, function: Function) -> Fun
     check.scalar_temps = check.find_scalar_temps()
     for instruction in function.body:
         match instruction:
-            Instruction.CallFunction(call) if RETAINS.contains(call.callee) or RELEASES.contains(call.callee) =>
+            Instruction.CallFunction(call) =>
                 if let register = call.arguments.first():
-                    check.counted_registers.add(register)
+                    match facts.role(call.callee):
+                        Role.Retain | Role.Release => check.counted_registers.add(register)
+                        _ => continue
             Instruction.Store(slot, _) => check.stored_slots.add(slot)
             _ => continue
     check.count_what_carriers_hold()

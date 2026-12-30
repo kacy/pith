@@ -3853,7 +3853,7 @@ fn summarize_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGr
 # to the closure.
 fn is_out_of_reach(af: AliasFlow, ev: AliasEvent) -> Bool:
     if ev.kind == "store" or ev.kind == "put":
-        return owners_of(af, ev.a).contains(GLOBAL_OWNER)
+        return names_global(af, ev.a) or owners_of(af, ev.a).contains(GLOBAL_OWNER)
     if ev.kind == "escape":
         return ",call,method_call,spawn,".contains(",{node_kind(ev.site)},")
     return ev.kind == "guarded" or ev.kind == "param_call"
@@ -3886,6 +3886,8 @@ fn outlives_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
 
 # whether what is put into the value of a node can be reached by a name from outside of `block`
 fn is_outside(af: AliasFlow, body: AliasBody, value: Int, block: Int) -> Bool:
+    if names_global(af, value):
+        return true
     if not is_shared_holder(af, value):
         return false
     mut owners := owners_of(af, value)

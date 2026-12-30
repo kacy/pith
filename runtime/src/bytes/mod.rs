@@ -204,13 +204,21 @@ fn bytes_with_room(len: usize) -> Option<i64> {
 
 /// Build an immutable `PithBytes` copying from `slice`.
 pub(crate) fn pith_bytes_from_slice(slice: &[u8]) -> i64 {
-    let Some(handle) = bytes_with_room(slice.len()) else {
-        std::alloc::handle_alloc_error(std::alloc::Layout::for_value(slice));
+    pith_bytes_from_two(slice, &[])
+}
+
+/// Build an immutable `PithBytes` copying from `first` and then from `second`.
+#[inline(always)]
+fn pith_bytes_from_two(first: &[u8], second: &[u8]) -> i64 {
+    // two slices are shorter than `usize::MAX` together
+    let Some(handle) = bytes_with_room(first.len() + second.len()) else {
+        crate::failure::fail_static("out of memory for bytes");
     };
-    // SAFETY: `handle` is a new object with room for the slice, and nothing else has it.
+    // SAFETY: `handle` is a new object with room for both, and nothing else has it.
     unsafe {
         let room = (*(handle as *mut PithBytes)).data.as_mut_ptr();
-        std::ptr::copy_nonoverlapping(slice.as_ptr(), room, slice.len());
+        std::ptr::copy_nonoverlapping(first.as_ptr(), room, first.len());
+        std::ptr::copy_nonoverlapping(second.as_ptr(), room.add(first.len()), second.len());
     }
     handle
 }

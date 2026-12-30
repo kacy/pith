@@ -1,6 +1,6 @@
 //! Immutable `Bytes` operations, raw codegen word loads/stores, and RNG helpers.
 
-use super::{pith_bytes_from_slice, pith_bytes_from_vec, pith_bytes_retain, with_bytes, with_bytes2};
+use super::{pith_bytes_from_slice, pith_bytes_from_two, pith_bytes_from_vec, pith_bytes_retain, with_bytes, with_bytes2};
 use crate::ffi_util::with_cstr_bytes;
 use crate::strings::search::{find_any_from, find_from};
 
@@ -286,16 +286,7 @@ fn bytes_concat_impl(a_data: &[u8], b_data: &[u8]) -> ConcatOutcome {
     if b_data.is_empty() {
         return ConcatOutcome::ShareLeft;
     }
-    let Some(total) = a_data.len().checked_add(b_data.len()) else {
-        crate::failure::fail_static("bytes concat length overflow");
-    };
-    let mut out = Vec::new();
-    if out.try_reserve_exact(total).is_err() {
-        crate::failure::fail_static("bytes concat allocation failed");
-    }
-    out.extend_from_slice(a_data);
-    out.extend_from_slice(b_data);
-    ConcatOutcome::Owned(pith_bytes_from_vec(out))
+    ConcatOutcome::Owned(pith_bytes_from_two(a_data, b_data))
 }
 
 #[no_mangle]

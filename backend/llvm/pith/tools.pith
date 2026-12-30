@@ -49,10 +49,11 @@ pub fn tools_of(llvm: LLVM, runtime: RuntimeInfo) -> Tools!:
     jobs := max(count_setting("PITH_LLVM_JOBS", runtime.count("cores"))!, 1)
     level := os.get_env("PITH_LLVM_OPT").unwrap_or("-O2")
     cpu := if runtime.is_on("native"): "-march=native" else: ""
-    # for some cpus llvm turns `min` and `max` in a loop into jumps, which is much slower
-    # when the cpu can't predict them
-    moves := if runtime.is_on("x86_64"): "-mllvm -x86-cmov-converter=false" else: ""
-    return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", moves, runtime.is_on("address"))
+    # a short loop that crosses a 32-byte border can take 12% longer. and for some cpus llvm
+    # turns `min` and `max` in a loop into jumps, which is much slower when the cpu can't
+    # predict them
+    tuning := if runtime.is_on("x86_64"): "-falign-loops=32 -mllvm -x86-cmov-converter=false" else: ""
+    return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", tuning, runtime.is_on("address"))
 
 ## a module and the file with its assembly, or none for one that failed.
 struct Compiled:

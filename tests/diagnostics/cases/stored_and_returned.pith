@@ -1,0 +1,81 @@
+# a function puts a list into its argument and also returns it, so the result is a part of that argument.
+# it can't go to a task while the caller goes on with the argument (E248).
+struct Shelf:
+    mut rows: List[List[Int]]
+    mut first: List[Int] = []
+
+struct Job:
+    mut run: fn() -> Int
+
+impl Shelf:
+    fn get(at: Int) -> List[Int]:
+        if at < self.rows.len():
+            return self.rows[at]
+        made := [at]
+        self.rows.push(made)
+        return made
+
+fn change(rows: List[Int]) -> Int:
+    rows.push(1)
+    return rows.len()
+
+fn change_first(shelf: Shelf) -> Int:
+    return change(shelf.rows[0])
+
+fn assigned(shelf: Shelf) -> List[Int]:
+    made := [1]
+    shelf.first = made
+    return made
+
+fn given(shelf: Shelf, rows: List[Int]) -> List[Int]:
+    shelf.rows.push(rows)
+    return rows
+
+fn in_a_closure(job: Job) -> List[Int]:
+    made := [1]
+    job.run = fn() => change(made)
+    return made
+
+fn in_two(a: Shelf, b: Shelf):
+    made := [1]
+    a.rows.push(made)
+    b.rows.push(made)
+
+fn made_or_taken() -> Int:
+    shelf := Shelf([])
+    task := spawn change(shelf.get(0))
+    return change(shelf.rows[0]) + await task
+
+fn by_name() -> Int:
+    shelf := Shelf([])
+    rows := assigned(shelf)
+    task := spawn change(rows)
+    return change(shelf.first) + await task
+
+fn new_argument() -> Int:
+    shelf := Shelf([])
+    rows := given(shelf, [1])
+    task := spawn change(rows)
+    return change(shelf.rows[0]) + await task
+
+fn closure() -> Int:
+    job := Job(fn() => 0)
+    rows := in_a_closure(job)
+    task := spawn change(rows)
+    return (job.run)() + await task
+
+fn two_arguments() -> Int:
+    a := Shelf([])
+    b := Shelf([])
+    in_two(a, b)
+    task := spawn change_first(b)
+    return change(a.rows[0]) + await task
+
+fn sent(lists: Channel[List[Int]]) -> Int:
+    shelf := Shelf([])
+    lists.send(assigned(shelf))
+    return change(shelf.first)
+
+fn main():
+    lists := Channel[List[Int]](1)
+    print("{made_or_taken()} {by_name()} {new_argument()} {closure()} {two_arguments()} {sent(lists)}")

@@ -99,7 +99,8 @@ MOST := 9223372036854775807
 # address of the waiter that ended the wait, with TOLD added if it should try again.
 STATE := 0
 ID := 8
-# only a select has these: how many arms, and the address of the arm that received a value
+# only a select has these: how many arms, and the address of the arm that received a value. for
+# the rest, `COUNT` is 0
 COUNT := 16
 GOT := 24
 WAITERS := 32
@@ -454,6 +455,20 @@ pub fn channel_close(handle: Int) -> Bool:
 pub fn channel_is_closed(handle: Int) -> Bool:
     return unsafe not is_channel(handle) or is_shut(Pointer(handle))
 
+# whether a call of `send` waits. a select that waits to send can still take another arm
+unsafe fn has_sender(channel: Pointer) -> Bool:
+    pith_word_lock(channel.offset(LOCK))
+    first := pith_atomic_load_relaxed(channel.offset(SENDERS))
+    mut waiter := first
+    mut is_found := false
+    while waiter != 0 and not is_found:
+        is_found = Pointer(Pointer(waiter).load[Int](OWNER)).load[Int](COUNT) == 0
+        waiter = Pointer(waiter).load[Int](NEXT)
+        if waiter == first:
+            waiter = 0
+    pith_word_unlock(channel.offset(LOCK))
+    return is_found
+
 ## `Channel.len`: how many values are in the channel. without a buffer, a value whose sender
 ## waits is as good as there.
 pub fn channel_len(handle: Int) -> Int:
@@ -462,7 +477,7 @@ pub fn channel_len(handle: Int) -> Int:
     unsafe:
         channel := Pointer(handle)
         if channel.load[Int](CAPACITY) == 0:
-            return if pith_atomic_load(channel.offset(SENDERS)) == 0: 0 else: 1
+            return if has_sender(channel): 1 else: 0
         sent := bit_and(pith_atomic_load(channel.offset(SENT)), MOST)
         return max(sent - pith_atomic_load(channel.offset(RECEIVED)), 0)
 

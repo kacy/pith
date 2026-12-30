@@ -34,6 +34,9 @@ The basic channel surface is:
 - `len() -> Int`
 - `cap() -> Int`
 
+`len()` counts the values in the buffer. Without a buffer it is 1 while a call of `send`
+waits, and 0 otherwise. A `select` that waits to send does not count.
+
 A send on a closed channel returns `false`. A recv on a closed and drained channel returns `none`.
 
 `close()` does not free the channel, and it does not need to. A channel handle

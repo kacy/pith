@@ -1,0 +1,44 @@
+# a name that hides a generic function, struct or enum means the variable or the field, so what
+# is in its brackets is an index and not a type. a deferred statement can't leave the function
+# there. the compiler overflowed its stack instead of saying so.
+import std.collections as collections
+
+fn wrap[T](x: T) -> T:
+    return x
+
+struct Box[T]:
+    pub v: T
+
+struct Rows:
+    pub wrap: List[Int]
+    pub partition: List[Int]
+
+fn risky(n: Int) -> Int!:
+    if n > 5:
+        fail "bad {n}"
+    return n
+
+fn f(n: Int):
+    print("{n}")
+
+fn of_variables(n: Int, Box: List[Int]) -> Int!:
+    mut wrap := [5, 6, 0]
+    defer f(wrap[risky(n)!])
+    errdefer f(Box[risky(n)!])
+    defer wrap[risky(n)!] = 4
+    return 0
+
+fn of_fields(n: Int) -> Int!:
+    rows := Rows([1], [2])
+    collections := Rows([1], [2])
+    defer f(rows.wrap[risky(n)!])
+    defer f(collections.partition[risky(n)!])
+    return 0
+
+fn of_arguments(n: Int) -> Int!:
+    # the type argument is no exit, and the argument beside it is one
+    defer f(wrap[Int](risky(n)!))
+    return 0
+
+fn main():
+    print("{of_variables(1, [1, 2]) catch -1} {of_fields(0) catch -1} {of_arguments(1) catch -1}")

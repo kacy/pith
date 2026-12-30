@@ -25,7 +25,7 @@ from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct
+from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, note_constructor_name
 from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, reset_instances, restore_instances_snapshot, take_instances_snapshot
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
@@ -284,9 +284,6 @@ mut checking_receiver_idx := -1
 mut waiting_aliases: Map[String, Int] := {}
 mut waiting_aliases_module := ""
 mut settling_aliases: Set[String] := {}
-# the declaration of each type alias of the program. type_names.pith has
-# given each a name of its own.
-mut alias_declarations: Map[String, Int] := {}
 # the value of a lambda node that stands for a method without a call (see
 # check_method_value). its parameters have no written types: they take those of the
 # method.
@@ -325,7 +322,6 @@ pub fn initialize_checker(file_path: String):
     name_visibility.clear()
     declaring_modules.clear()
     struct_field_default_nodes.clear()
-    alias_declarations.clear()
     predeclared_type_ids.clear()
     generic_declaration_map.clear()
     interface_assoc_types.clear()
@@ -1772,7 +1768,6 @@ fn settle_waiting_alias(name: String):
     settling_aliases.remove(name)
     if waiting_aliases.contains_key(name):
         register_module_type_name(name, target)
-        alias_declarations[name] = alias_idx
         # an alias of an enum names its variants too, and the enum's name is a binding
         if get_type_info(target).kind == "enum":
             define_binding_at(current_scope, name, target, false, alias_idx)
@@ -2960,42 +2955,34 @@ fn check_defer_body(node: Node, scope_id: Int):
     if node.children.len() < 1:
         return
     inner_idx := node.children[0]
+    statement_idx := checker_current_node_index()
     # reject the shapes we can't re-emit safely before type-checking, so a
-    # forbidden statement reports one clear error instead of a cascade.
-    if defer_body_has_forbidden_node(inner_idx):
-        report_error_with_fix("E260", "a deferred statement must be a plain side-effect (no return/fail/break/continue, no `!`/`?`, no defer or binding)", "move the control flow out of the defer, or wrap the cleanup in a helper function")
-        return
-    # type-check the inner statement so its expression types are recorded for
-    # the emitter.
-    check_statement(inner_idx, scope_id)
+    # forbidden statement reports one clear error instead of a cascade. only the
+    # check can tell whether the brackets of an index hold types or values, so
+    # they are searched after it.
+    if not defer_body_has_forbidden_node(inner_idx, false):
+        # type-check the inner statement so its expression types are recorded for
+        # the emitter.
+        check_statement(inner_idx, scope_id)
+        if not defer_body_has_forbidden_node(inner_idx, true):
+            return
+    report_error_with_fix_at(statement_idx, "E260", "a deferred statement must be a plain side-effect (no return/fail/break/continue, no `!`/`?`, no defer or binding)", "move the control flow out of the defer, or wrap the cleanup in a helper function")
 
 # the expressions and statements that leave the function they are in.
 EARLY_EXITS := {"try": "!", "try_expr": "!", "unwrap": "?", "return": "return", "fail": "fail", "break": "break", "continue": "continue"}
 
-# whether the node is a name with its type arguments, as the `Channel[String!]` of
-# `Channel[String!]()`. the parser reads the `!` of such a type as an early exit.
-fn has_type_arguments(node: Node) -> Bool:
-    if node.kind != "index" or node.children.len() < 2:
-        return false
-    base := get_node(node.children[0])
-    if base.kind == "ident":
-        return base.value == "Channel" or base.value == "Array" or has_generic_declaration(base.value)
-    if base.kind != "field_access" or not names_module_alias(base.children[0]):
-        return false
-    return has_generic_declaration(module_generic_target_name(module_aliases[node_value(base.children[0])], base.value))
-
 # recursively scan a deferred statement for shapes that would make re-emitting
 # it at a scope exit unsafe. an early exit inside a defer would re-trigger the
 # very cleanup we are in the middle of, and a binding leaks no usable name.
-fn defer_body_has_forbidden_node(idx: Int) -> Bool:
+fn defer_body_has_forbidden_node(idx: Int, is_checked: Bool) -> Bool:
+    if is_type_argument(idx):
+        return false
     node := get_node(idx)
     k := node.kind
     if EARLY_EXITS.contains_key(k) or k == "defer" or k == "errdefer" or k == "binding" or k == "locked_stmt":
         return true
-    if has_type_arguments(node):
-        return false
-    for child in node.children:
-        if defer_body_has_forbidden_node(child):
+    for child, i in node.children:
+        if (is_checked or i == 0 or node.kind != "index") and defer_body_has_forbidden_node(child, is_checked):
             return true
     return false
 
@@ -5840,6 +5827,7 @@ fn check_explicit_generic_callee_name(index_node: Node) -> String:
 # expression shapes here instead, and refuse a shape that is not a type at all
 # (a literal, a call) out loud rather than handing the wildcard back silently.
 fn resolve_explicit_type_arg(type_arg_idx: Int) -> Int:
+    note_type_argument(type_arg_idx)
     type_arg := get_node(type_arg_idx)
     if type_arg.kind == "ident":
         if refuse_foreign_type(type_arg_idx, type_arg.value):
@@ -6089,23 +6077,26 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         visible := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
         is_function := visible >= 0 and get_type_info(binding_type_at(visible)).kind == "function"
         # check if it's a struct constructor, of the type that this module means by the
-        # name. a type of that name in another module, or a builtin one, is not meant when
-        # the program has a function here: `fn Mutex(x: Int, y: Int)` hides `Mutex()`.
-        mut struct_tid := resolve_type_name_module_scoped(name)
-        if struct_tid < 0 and not (is_function and (module_of_type(name) != none or binding_decl_node_at(visible) >= 0 or binding_is_local(scope_id, name))):
+        # name. a variable hides any type. a type of that name in another module, or a builtin
+        # one, is not meant when the program has a function here: `fn Mutex(x: Int, y: Int)`
+        # hides `Mutex()`.
+        is_variable := is_function and binding_is_local(scope_id, name)
+        mut struct_tid := if is_variable: -1 else: resolve_type_name_module_scoped(name)
+        if struct_tid < 0 and not is_variable and not (is_function and (module_of_type(name) != none or binding_decl_node_at(visible) >= 0)):
             struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
             if refuse_foreign_type(callee_idx, name):
                 return TID_ERR
             info := get_type_info(struct_tid)
             if info.kind == "struct":
-                # what the emitter knows an alias by (type_aliases.pith)
-                record_definition(callee_idx, alias_declarations.get_default(name, -1))
-                if is_builtin_type_name(info.name):
-                    return check_lock_constructor(name, struct_tid, arg_indices, scope_id)
-                # an interface has no fields and no constructor
-                if info.fields.len() == 0 and arg_indices.len() > 0:
+                is_lock := is_builtin_type_name(info.name)
+                # an interface has no fields and no constructor, so the name is a variable's
+                if info.fields.len() == 0 and arg_indices.len() > 0 and not is_lock:
                     return check_function_call_expression(callee_idx, arg_indices, scope_id)
+                # the name can be an alias, and the emitter needs the type (type_aliases.pith)
+                note_constructor_name(callee_idx)
+                if is_lock:
+                    return check_lock_constructor(name, struct_tid, arg_indices, scope_id)
                 return check_struct_constructor(name, struct_tid, info, arg_indices, [], scope_id)
             if info.kind == "enum":
                 # enum variant constructor (qualified as EnumName.Variant)
@@ -8086,10 +8077,12 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             if ctor_tid >= 0:
                 ctor_info := get_type_info(ctor_tid)
                 if ctor_info.kind == "struct":
-                    if is_builtin_type_name(ctor_info.name):
-                        return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
+                    is_lock := is_builtin_type_name(ctor_info.name)
                     # an interface has no fields and no constructor
-                    if ctor_info.fields.len() > 0 or arg_indices.len() == 0:
+                    if is_lock or ctor_info.fields.len() > 0 or arg_indices.len() == 0:
+                        note_constructor_name(checker_current_node_index())
+                        if is_lock:
+                            return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
                         return check_struct_constructor(ctor_type_name, ctor_tid, ctor_info, arg_indices, [], scope_id)
             # a cross-module generic struct: `m.Pair(...)`
             gen_ctor_name := module_generic_target_name(module_path, method_name)
@@ -11118,7 +11111,7 @@ fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
 # enclosing function. a lambda in it is a function of its own. true when it reported one.
 fn report_spawn_early_exit(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind == "lambda" or has_type_arguments(node):
+    if node.kind == "lambda" or is_type_argument(idx):
         return false
     if let written = EARLY_EXITS.get(node.kind):
         report_error_with_fix_at(idx, "E232", "`{written}` cannot be used in a spawn's arguments, which run on the new task", "bind the value before the spawn")
@@ -11832,7 +11825,6 @@ pub struct CheckerSnapshot:
     pub declaring_modules: Map[String, List[String]]
     pub predeclared_type_ids: Map[Int, Int]
     pub struct_field_default_nodes: Map[String, Int]
-    pub alias_declarations: Map[String, Int]
     pub generic_declaration_map: Map[String, Int]
     pub checking_test_decl: Bool
     pub interface_assoc_types: Map[String, String]
@@ -11915,7 +11907,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         declaring_modules: copy_lists(declaring_modules),
         predeclared_type_ids: predeclared_type_ids.copy(),
         struct_field_default_nodes: struct_field_default_nodes.copy(),
-        alias_declarations: alias_declarations.copy(),
         generic_declaration_map: generic_declaration_map.copy(),
         checking_test_decl: checking_test_decl,
         interface_assoc_types: interface_assoc_types.copy(),
@@ -11999,7 +11990,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     declaring_modules = copy_lists(s.declaring_modules)
     predeclared_type_ids = s.predeclared_type_ids.copy()
     struct_field_default_nodes = s.struct_field_default_nodes.copy()
-    alias_declarations = s.alias_declarations.copy()
     generic_declaration_map = s.generic_declaration_map.copy()
     checking_test_decl = s.checking_test_decl
     interface_assoc_types = s.interface_assoc_types.copy()

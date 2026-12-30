@@ -10,8 +10,7 @@
 # name of a variant, in `Shade.Red` and in a pattern, and the enum takes its place there.
 
 from ast import Node, from_import_alias_receiver, get_node, node_kind, node_value, parse_import_spec, replace_node, set_node_value, unwrap_pub
-from checker import c_ident_is_shadowed_alias
-from checker_tables import definition_of_contains, definition_of_get
+from checker_tables import definition_of_contains, definition_of_get, is_constructor_name
 from type_names import is_builtin_type_name, type_parameter_names
 
 struct Alias:
@@ -105,9 +104,9 @@ fn expand(idx: Int, outer: Scope):
     elif names_alias(idx, node):
         replace_node(idx, "ident", target_name(node.value), [])
         return
-    elif node.kind == "call" and names_alias(node.children[0], get_node(node.children[0])):
-        name_constructor(node.children[0], get_node(node.children[0]).value)
-    elif node.kind == "method_call" and aliases.contains_key(node.value) and outer.names_module(node.children[0]):
+    elif node.kind == "call" and is_constructor_name(node.children[0]) and aliases.contains_key(node_value(node.children[0])):
+        name_constructor(node.children[0], node_value(node.children[0]))
+    elif node.kind == "method_call" and is_constructor_name(idx) and aliases.contains_key(node.value):
         # `shapes.Shade(...)` makes a value, as `Shade(...)` does
         name_constructor(node.children[0], node.value)
         replace_node(idx, "call", "", node.children)
@@ -118,10 +117,6 @@ fn expand(idx: Int, outer: Scope):
         expand(child, scope)
 
 impl Scope:
-    # whether `idx`, ahead of a dot, is the name of a module, and not a variable that hides it
-    fn names_module(idx: Int) -> Bool:
-        return node_kind(idx) == "ident" and self.receivers.contains(node_value(idx)) and not c_ident_is_shadowed_alias(idx)
-
     # `name` without the module that it is written with.
     fn type_name(name: String) -> String:
         dot := name.last_index_of(".")

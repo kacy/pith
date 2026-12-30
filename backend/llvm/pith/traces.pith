@@ -392,7 +392,8 @@ test "trace tables take the place of debug info":
     for name, i in ["leaf", "mid", "main", ""]:
         sources.functions.push(SourceFunction(name: name, file: 1, line: [1, 10, 20, 0][i]))
     start := "\t.file\t\"a.ll\"\nmain:\n.Lfunc_begin0:\n"
-    note := "\t.local\t\"g.count\"\n\t.comm\t\"g.count\",8,8\n\t.section\t\".note.GNU-stack\",\"\",@progbits\n"
+    global := "\t.local\t\"g.count\"\n\t.comm\t\"g.count\",8,8"
+    note := "\t.section\t\".note.GNU-stack\",\"\",@progbits\n"
     assembly := [
         "{start}\t.file\t1 \"2\"",
         "\t.loc\t1 20 0                          # 2:20:0",
@@ -401,6 +402,7 @@ test "trace tables take the place of debug info":
         "\tmovl\t$1, %edi\n\tcallq\tone\n\tcallq\ttwo",
         "\t.loc\t2 0 0                           # 0:0 @[ 3:0 @[ 2:23 ] ]",
         "\tud2\n\tretq\n.Lfunc_end0:",
+        global,
         "\t.section\t.debug_line,\"\",@progbits\n\t.long\t99",
         note
     ].join("\n")
@@ -409,6 +411,7 @@ test "trace tables take the place of debug info":
         "{start}\tpushq\t%rbp\n\tmovl\t$1, %edi",
         ".Lpith_at0:\n\tcallq\tone\n\tcallq\ttwo",
         ".Lpith_at1:\n\tud2\n\tretq\n.Lfunc_end0:",
+        global,
         note
     ].join("\n")
     assert_eq(text.substring(0, text.index_of("\t.section\t.data.rel.ro")), code)

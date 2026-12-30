@@ -2,9 +2,14 @@
 # doesn't matter how a function hands that back, or where the function is declared.
 guard mu:
     mut held: List[String] := ["a", "b"]
+    mut job: Job := Job(fn() => 1, ["c"])
 
 struct Box:
     pub mut run: fn() -> Int
+
+struct Job:
+    pub mut run: fn() -> Int
+    pub mut names: List[String]
 
 struct View:
     pub rows: List[String]
@@ -79,6 +84,17 @@ fn is_made_from_its_result() -> fn() -> Int:
         rows := get()
         return fn() => rows.len()
 
+fn has_more_than_the_stored_closure() -> fn() -> Int:
+    locked mu:
+        return run_later(job)
+
+# a closure that is read out of a guard has nothing that the lock guards. that was judged where the
+# closure was stored.
+fn has_the_stored_closure() -> List[fn() -> Int]:
+    locked mu:
+        mine := copy_job(job)
+        return [job.run, mine.run, wrapped(job.run), copy_job(job).run]
+
 # the lock is held for each of these calls, also for a `defer`. the closures that leave have a copy
 # or a number.
 fn accepted() -> List[fn() -> Int]:
@@ -114,6 +130,12 @@ fn wrapped(f: fn() -> Int) -> fn() -> Int:
 fn put(box: Box, rows: List[String]):
     box.run = sizer(rows)
 
+fn copy_job(j: Job) -> Job:
+    return Job(j.run, j.names.copy())
+
+fn run_later(j: Job) -> fn() -> Int:
+    return fn() => (j.run)() + j.names.len()
+
 fn call(f: fn() -> Int) -> Int:
     return f()
 
@@ -139,5 +161,5 @@ fn main():
     f := is_returned()
     g := is_returned_with_a_name()
     print("{f()} {g()} {is_assigned()} {is_in_a_field()} {accepted().len()} {await task}")
-    made := [is_made_by_a_function(), is_made_by_two_functions(), is_made_by_a_method(), is_made_from_its_result()]
-    print("{made.len()} {is_put_in_a_field()} {is_put_in_a_list()} {is_made_by_map().len()}")
+    made := [is_made_by_a_function(), is_made_by_two_functions(), is_made_by_a_method(), is_made_from_its_result(), has_more_than_the_stored_closure()]
+    print("{made.len()} {has_the_stored_closure().len()} {is_put_in_a_field()} {is_put_in_a_list()} {is_made_by_map().len()}")

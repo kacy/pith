@@ -10,6 +10,10 @@ from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORIN
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
+# comes before a parameter in a source, for the closures that are in it. a closure that is read out
+# of a guard has nothing that the lock guards: that is judged where the closure is stored.
+CLOSURES_OF := "c"
+
 # ---------------------------------------------------------------
 # buffers that a call, a literal or another name shares (E248, E275, E276, E309)
 # ---------------------------------------------------------------
@@ -98,7 +102,8 @@ struct AliasSummary:
     returns_aliased: Bool
     # by the `drop()` of a value that the function makes, what that is built with
     made: Map[Int, List[String]]
-    # what the closures in the result hold
+    # what the closures in the result hold. CLOSURES_OF and a parameter stand for what the closures
+    # hold that the parameter already has.
     kept: List[String]
     # what the closures hold that the function puts into a parameter, or under "x" somewhere else
     puts: Map[String, List[String]]
@@ -3325,9 +3330,12 @@ fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Ali
             container := if key == "x": -1 else: call_arg(af, ev.a, t, key)
             if key == "x" or (container >= 0 and outlives_block(af, body, st, g, container, ev.block)):
                 for src in val:
-                    value := if is_param_source(src): call_arg(af, ev.a, t, src) else: -1
-                    if value >= 0:
-                        report_lock_leak(af, body, st, g, value, ev.block, "'" + name + "' keeps it in a closure that outlives the block", false)
+                    value := call_arg_of(af, ev.a, t, src)
+                    how := "'{name}' keeps it in a closure that outlives the block"
+                    if value >= 0 and src.starts_with(CLOSURES_OF):
+                        report_kept_by_closure(af, body, st, g, value, how)
+                    elif value >= 0:
+                        report_lock_leak(af, body, st, g, value, ev.block, how, false)
 
 # a name made inside a `locked` block keeps its value until the function returns, after the
 # unlock. the `drop` of a value that was made there can't use what the lock guards (E276).
@@ -3647,7 +3655,7 @@ fn add_kept(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, valu
         if d >= 0 and not names_global(af, value) and (kind == "self" or not NAMED_DECLS.contains(",{node_kind(d)},")):
             first := body.initial.get_default(d, "")
             if is_param_source(first) and hides_parts(af, value):
-                push_source(held.found, first)
+                push_source(held.found, CLOSURES_OF + first)
             add_kept_by_local(af, body, st, g, d, held)
     elif kind == "lambda":
         mut inside: Map[Int, Bool] := {}
@@ -3684,10 +3692,22 @@ fn add_held(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, valu
 # add the sources in a summary of `target`, seen from the call
 fn add_mapped(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, target: Int, sources: List[String], held: HeldSources):
     for src in sources:
-        if not is_param_source(src):
+        if is_guard_source(src):
             push_source(held.found, src)
-        elif call_arg(af, call, target, src) >= 0:
-            add_held(af, body, st, g, call_arg(af, call, target, src), held)
+        elif call_arg_of(af, call, target, src) >= 0:
+            add_by_source(af, body, st, g, src, call_arg_of(af, call, target, src), held)
+
+# add what the source `src` of a summary stands for, when `value` is the argument for it
+fn add_by_source(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, src: String, value: Int, held: HeldSources):
+    if src.starts_with(CLOSURES_OF):
+        add_kept(af, body, st, g, value, held)
+    else:
+        add_held(af, body, st, g, value, held)
+
+# the argument that a source of `kept` or `puts` stands for, or -1
+fn call_arg_of(af: AliasFlow, call: Int, target: Int, src: String) -> Int:
+    param := src.strip_prefix(CLOSURES_OF).unwrap_or(src)
+    return if is_param_source(param): call_arg(af, call, target, param) else: -1
 
 # add what is in the result of the function `callback`, which the builtin `call` calls with parts
 # of its other arguments
@@ -3704,7 +3724,7 @@ fn add_kept_by_callback(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alias
         else:
             for child in get_node(call).children:
                 if arg_value(child) != callback:
-                    add_held(af, body, st, g, arg_value(child), held)
+                    add_by_source(af, body, st, g, src, arg_value(child), held)
 
 # add what the closures hold that the body puts into a local
 fn add_kept_by_local(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, l: Int, held: HeldSources):

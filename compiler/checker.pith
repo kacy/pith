@@ -25,7 +25,7 @@ from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, note_constructor_name
+from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name
 from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, reset_instances, restore_instances_snapshot, take_instances_snapshot
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
@@ -5308,6 +5308,12 @@ fn note_definition(use_idx: Int, decl_idx: Int):
 fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
     if not builtin_reachable_here(node_idx, name, scope_id):
         return TID_ERR
+    # an alias of an enum, which type_aliases.pith has given the enum's name. only the alias's
+    # module has to import that.
+    if ct.definition_of_contains(node_idx):
+        decl := get_node(ct.definition_of_get(node_idx))
+        if decl.kind == "type_alias" and decl.value != name:
+            return lookup_type_id(name)
     tid := lookup_binding(scope_id, name)
     if tid >= 0:
         note_closure_capture(name, scope_id)
@@ -6079,9 +6085,13 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             return TID_ERR
         return check_function_call_expression(callee_idx, arg_indices, scope_id)
 
-    # the lock of a `guard` block, whatever `Mutex` means here
+    # the lock of a `guard` block, or an alias of a builtin type after type_aliases.pith, whatever
+    # the name means here
     if callee_node.kind == "builtin":
-        return lookup_type_id(callee_node.value)
+        tid := lookup_type_id(callee_node.value)
+        if not check_alias_constructor(callee_idx, callee_node.value, tid, arg_indices, scope_id):
+            check_lock_constructor(callee_node.value, tid, arg_indices, scope_id)
+        return tid
     if callee_node.kind == "ident":
         name := callee_node.value
         if not builtin_reachable_here(callee_idx, name, scope_id):
@@ -6121,7 +6131,12 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         if struct_tid < 0 and not hides_types and not is_own_generic and not (is_function and (module_of_type(name) != none or not is_builtin)):
             struct_tid = lookup_type_id(name)
         if struct_tid >= 0:
-            if refuse_foreign_type(callee_idx, name):
+            # the check of a generic function's instance can find the type of an alias here, which
+            # only the alias's module has to import
+            if not is_constructor_name(callee_idx) and refuse_foreign_type(callee_idx, name):
+                return TID_ERR
+            # an alias of a type that has an error of its own
+            if is_error_type(struct_tid):
                 return TID_ERR
             info := get_type_info(struct_tid)
             if info.kind == "struct":
@@ -6138,6 +6153,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 # enum variant constructor (qualified as EnumName.Variant)
                 # — this case shouldn't happen for plain ident calls
                 return check_function_call_expression(callee_idx, arg_indices, scope_id)
+            if not is_function and check_alias_constructor(callee_idx, name, struct_tid, arg_indices, scope_id):
+                return struct_tid
         # a bare call to a generic imported by name (`from std.testing import
         # assert_eq`, then `assert_eq(a, b)`). every module's top-level names
         # share one scope, so the binding arm below finds the generic's
@@ -6179,6 +6196,33 @@ fn check_lock_constructor(name: String, tid: Int, arg_indices: List[Int], scope_
         expect_no_arguments(name, arg_indices)
     return tid
 
+# the types that a call of their name makes from an `Int`
+MADE_FROM_INT := {"UInt", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Pointer"}
+
+# check a call of the alias `name` of `tid`, as in `Jobs(4)` for `type Jobs = Channel[Int]`. it
+# makes a value as a call of the type itself does. false for a type that no call makes. the
+# callee, or the whole call in `work.Jobs(4)`, is at `idx`.
+fn check_alias_constructor(idx: Int, name: String, tid: Int, arg_indices: List[Int], scope_id: Int) -> Bool:
+    info := get_type_info(tid)
+    if info.kind == "channel":
+        check_channel_capacity(name, arg_indices, scope_id)
+    elif is_array_type(tid):
+        expect_one_typed_argument(name, arg_indices, info.inner, scope_id)
+    elif tid == TID_POINTER and arg_indices.len() == 1 and names_function(call_arg_expr_index(arg_indices[0]), scope_id):
+        check_function_pointer(call_arg_expr_index(arg_indices[0]), scope_id)
+    elif MADE_FROM_INT.contains(info.name):
+        expect_one_typed_argument(name, arg_indices, TID_INT, scope_id)
+    else:
+        return false
+    note_constructor_name(idx)
+    return true
+
+fn check_channel_capacity(name: String, arg_indices: List[Int], scope_id: Int):
+    if arg_indices.len() > 1:
+        report_error("E207", name + " constructor takes 0 or 1 arguments, got " + arg_indices.len().to_string())
+    elif arg_indices.len() == 1:
+        expect_one_typed_argument(name, arg_indices, TID_INT, scope_id)
+
 # check a Channel[T]() constructor call — resolves the type argument
 # and returns the channel type id
 fn check_channel_constructor(index_node: Node, arg_indices: List[Int], scope_id: Int) -> Int:
@@ -6201,14 +6245,8 @@ fn check_channel_constructor(index_node: Node, arg_indices: List[Int], scope_id:
     inner_tid := resolve_explicit_type_arg(index_node.children[1])
     if is_error_type(inner_tid):
         return TID_ERR
-    if arg_indices.len() > 1:
-        report_error("E207", "Channel constructor takes 0 or 1 arguments, got " + arg_indices.len().to_string())
-        return TID_ERR
-    if arg_indices.len() == 1:
-        expect_one_typed_argument("Channel", arg_indices, lookup_type_id("Int"), scope_id)
-    mut type_args: List[Int] := []
-    type_args.push(inner_tid)
-    return resolve_generic_type("Channel", type_args)
+    check_channel_capacity("Channel", arg_indices, scope_id)
+    return resolve_generic_type("Channel", [inner_tid])
 
 fn check_module_binding_access(node_idx: Int, name: String, decl_idx: Int, scope_id: Int):
     if decl_idx < 0:
@@ -8107,7 +8145,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             # into the shared table last.
             mut ctor_tid := resolve_type_name_module_scoped(recv_name + "." + method_name)
             mut ctor_type_name := method_name
-            if ctor_tid < 0 and binding_decl_node_at(module_member_binding(module_path, method_name)) < 0:
+            # no module has the types of the language in it
+            if ctor_tid < 0 and not is_builtin_type_name(method_name) and binding_decl_node_at(module_member_binding(module_path, method_name)) < 0:
                 ctor_type_name = resolve_imported_type_name(recv_name + "." + method_name)
                 ctor_tid = lookup_type_id(ctor_type_name)
             if ctor_tid >= 0:
@@ -8120,6 +8159,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                         if is_lock:
                             return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
                         return check_struct_constructor(ctor_type_name, ctor_tid, ctor_info, arg_indices, [], scope_id)
+                elif check_alias_constructor(checker_current_node_index(), method_name, ctor_tid, arg_indices, scope_id):
+                    return ctor_tid
             # a cross-module generic struct: `m.Pair(...)`
             gen_ctor_name := module_generic_target_name(module_path, method_name)
             if has_generic_declaration(gen_ctor_name):

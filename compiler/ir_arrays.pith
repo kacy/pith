@@ -7,6 +7,7 @@
 
 from ast import Node, get_node, node_child, node_kind, node_value
 from checker import c_get_expr_type
+from checker_tables import is_constructor_name
 from checker_extern import machine_type
 from global_values import constant_array_text
 from ir_analysis import ir_global_array_lasts, ir_subtree_assigns_name, ir_subtree_keeps_storage
@@ -309,12 +310,13 @@ fn emit_for_each(count: Int, body: fn(Int)):
     for at in 0..count:
         body(const_reg(at))
 
-## whether an expression is `Array[T, N](value)`.
+## whether an expression is `Array[T, N](value)`, or a call of an alias of such a type.
 pub fn ir_is_array_constructor(node: Node) -> Bool:
     if node.kind != "call":
         return false
     callee := get_node(node.children[0])
-    return callee.kind == "index" and node_value(callee.children[0]) == "Array"
+    base := if callee.kind == "index": get_node(callee.children[0]) else: callee
+    return base.value == "Array" and is_constructor_name(node.children[0])
 
 ## the name of the constant array that a literal is. "" when it has few elements, or one that
 ## the program has to work out.

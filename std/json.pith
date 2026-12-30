@@ -545,10 +545,10 @@ fn push_array_element(handle: Int, value: Int):
 # 128 are refused.
 MAX_PARSE_DEPTH := 128
 
-## most nodes one parse may allocate. each node costs a few dozen bytes, so
-## a document that is nothing but tiny values (`[1,1,1,...]`) is the most
-## memory a parse can be made to spend per input byte; this bounds it. a
-## parse that would pass the cap fails like any other malformed input.
+# most nodes one parse may allocate. each node costs a few dozen bytes, so
+# a document that is nothing but tiny values (`[1,1,1,...]`) is the most
+# memory a parse can be made to spend per input byte; this bounds it. a
+# parse that would pass the cap fails like any other malformed input.
 pub MAX_NODES := 4194304
 
 # Returns true if a handle is valid and has the requested node kind.
@@ -2213,17 +2213,17 @@ fn node_map[T](node: Int, path: String, index: Int) -> Map[String, T]!JsonDecode
         fail node_error("map", path, index)
     return node_members[T](node, node_path(path, index))
 
-## decode json object bytes into a concrete struct. the compiler writes the body for a T
-## (compiler/ir_json_read_emit.pith): it calls read_object[T], and read_nodes[T] for a
-## document that read_object refuses.
+# decode json object bytes into a concrete struct. the compiler writes the body for a T
+# (compiler/ir_json_read_emit.pith): it calls read_object[T], and read_nodes[T] for a
+# document that read_object refuses.
 pub fn decode[T](input: Bytes) -> T!JsonDecodeError:
     return read_nodes[T](input)
 
-## decodes json object text into a concrete struct.
+# decodes json object text into a concrete struct.
 pub fn decode_text[T](input: String) -> T!JsonDecodeError:
     return decode[T](bytes.from_string_utf8(input))
 
-## Parse JSON bytes and fail if the input is invalid.
+# Parse JSON bytes and fail if the input is invalid.
 pub fn parse_bytes_required(input: Bytes) -> Int!JsonDecodeError:
     root := json_parse_bytes(input)
     if root < 0:
@@ -2234,11 +2234,11 @@ pub fn parse_bytes_required(input: Bytes) -> Int!JsonDecodeError:
         fail JsonDecodeError("invalid json at byte {json_pool.parser_position}{reason}")
     return root
 
-## decodes a parsed json object handle into a concrete struct.
+# decodes a parsed json object handle into a concrete struct.
 pub fn decode_object[T](handle: Int) -> T!JsonDecodeError:
     return decode_fields[T](require_object_handle(handle)!)
 
-## decodes a nested json object selected by a dotted path.
+# decodes a nested json object selected by a dotted path.
 pub fn decode_path[T](handle: Int, dotted_path: String) -> T!JsonDecodeError:
     mut current := require_object_handle(handle)!
     for part in dotted_path.split("."):
@@ -2247,7 +2247,7 @@ pub fn decode_path[T](handle: Int, dotted_path: String) -> T!JsonDecodeError:
         current = object_require_object(current, part)!
     return decode_fields[T](current)
 
-## parses json text and decodes a nested object selected by a dotted path.
+# parses json text and decodes a nested object selected by a dotted path.
 pub fn decode_text_path[T](input: String, dotted_path: String) -> T!JsonDecodeError:
     return decode_bytes_path[T](bytes.from_string_utf8(input), dotted_path)
 
@@ -2256,11 +2256,11 @@ fn decode_bytes_path[T](input: Bytes, dotted_path: String) -> T!JsonDecodeError:
     defer pool_restore(mark)
     return decode_path[T](parse_bytes_required(input)!, dotted_path)!
 
-## loads a json file and decodes it into a concrete struct.
+# loads a json file and decodes it into a concrete struct.
 pub fn decode_file[T](file_path: String) -> T!JsonDecodeError:
     return decode[T](json_file_bytes(file_path)!)
 
-## loads a json file and decodes a nested object selected by a dotted path.
+# loads a json file and decodes a nested object selected by a dotted path.
 pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!JsonDecodeError:
     return decode_bytes_path[T](json_file_bytes(file_path)!, dotted_path)
 
@@ -2446,12 +2446,12 @@ fn json_restore_to_in(pool: JsonPool, node_id_mark: Int):
     truncate_kinds(pool.node_kinds, cut)
     truncate_ints(pool.node_payloads, cut)
 
-## where the node pool is now, for pool_restore. it costs less than a scope.
+# where the node pool is now, for pool_restore. it costs less than a scope.
 pub fn pool_mark_node_id() -> Int:
     return json_pool.next_node_id
 
-## give back the nodes that are newer than the mark. a value that was read out of them
-## is a copy and stays.
+# give back the nodes that are newer than the mark. a value that was read out of them
+# is a copy and stays.
 pub fn pool_restore(node_id_mark: Int):
     json_restore_to_in(json_pool, node_id_mark)
 
@@ -2593,8 +2593,8 @@ fn json_object_get_in(pool: JsonPool, handle: Int, key: String) -> Int:
 pub fn object_has(handle: Int, key: String) -> Bool:
     return json_object_get_in(json_pool, handle, key) >= 0
 
-## whether an object has a value under the key that is not null. the typed
-## decoder treats a null as a field that is not there.
+# whether an object has a value under the key that is not null. the typed
+# decoder treats a null as a field that is not there.
 pub fn object_has_value(handle: Int, key: String) -> Bool:
     value := json_object_get_in(json_pool, handle, key)
     return value >= 0 and not handle_has_type_in(json_pool, value, JsonKind.Null)
@@ -3127,14 +3127,14 @@ fn json_encode_bytes_result(handle: Int) -> Bytes!:
     json_write_bytes(out, handle)!
     return out.take_bytes()
 
-## the json text of a struct: `json.encode_value(user)!`. it is what `decode_text[T]` reads,
-## and takes the same types: a struct whose public fields are Int, String, Bool, Float,
-## optionals of those, other structs, lists, and maps with String keys. any other type is an
-## error when the program is compiled, and so is a private or a weak field.
-##
-## the fields come in the order of their declaration, and the keys of a map are sorted. a
-## none is written as `null`, and so are NaN and the infinities. it fails when values are
-## nested more than 256 deep, as in a struct that holds itself in a cycle.
+# the json text of a struct: `json.encode_value(user)!`. it is what `decode_text[T]` reads,
+# and takes the same types: a struct whose public fields are Int, String, Bool, Float,
+# optionals of those, other structs, lists, and maps with String keys. any other type is an
+# error when the program is compiled, and so is a private or a weak field.
+#
+# the fields come in the order of their declaration, and the keys of a map are sorted. a
+# none is written as `null`, and so are NaN and the infinities. it fails when values are
+# nested more than 256 deep, as in a struct that holds itself in a cycle.
 pub fn encode_value[T](value: T) -> String!:
     out := bytes.buffer_with_capacity(1024)
     if not put_struct[T](out, value, 0):

@@ -30,12 +30,12 @@ UNROLLED := 8
 # that it is not. it is the default in IrElement
 NO_MISS := "-"
 
-## true for an expression whose value is an array.
+# true for an expression whose value is an array.
 pub fn ir_is_array(idx: Int) -> Bool:
     return program_has_arrays() and is_array_type(c_get_expr_type(idx))
 
-## the name of the storage that a variable has for its array, or "" for an expression that
-## isn't a variable.
+# the name of the storage that a variable has for its array, or "" for an expression that
+# isn't a variable.
 pub fn ir_array_storage(idx: Int) -> String:
     node := get_node(idx)
     if node.kind == "ident":
@@ -49,15 +49,15 @@ pub fn ir_array_storage(idx: Int) -> String:
 fn holder(idx: Int) -> Int:
     return if node_kind(idx) == "index": holder(node_child(idx, 0)) else: idx
 
-## the local variable whose array, or a part of it, an expression names, or "".
+# the local variable whose array, or a part of it, an expression names, or "".
 pub fn ir_array_local(idx: Int) -> String:
     variable := get_node(holder(idx))
     if variable.kind == "ident" and (ir_name_is_func_local(variable.value) or ir_loop_var_slot(variable.value).len() > 0):
         return variable.value
     return ""
 
-## true when the array that an expression names can change while the expressions or blocks
-## in `later` run.
+# true when the array that an expression names can change while the expressions or blocks
+# in `later` run.
 pub fn ir_array_can_change(idx: Int, later: List[Int]) -> Bool:
     local := ir_array_local(idx)
     if local.len() > 0:
@@ -71,14 +71,14 @@ pub fn ir_array_can_change(idx: Int, later: List[Int]) -> Bool:
     variable := get_node(holder(idx))
     return (variable.kind == "ident" or variable.kind == "field_access") and not ir_global_array_lasts(variable.value)
 
-## the array that an expression gave, or a copy when it can change while `later` runs, which
-## is what comes before its use. a call is a part of that, since it can change a global.
+# the array that an expression gave, or a copy when it can change while `later` runs, which
+# is what comes before its use. a call is a part of that, since it can change a global.
 pub fn ir_array_until_use(idx: Int, array_r: Int, later: List[Int]) -> Int:
     if not ir_array_can_change(idx, later):
         return array_r
     return ir_copied_array(array_r, stored_bytes(c_get_expr_type(idx)))
 
-## a new array with the same elements.
+# a new array with the same elements.
 pub fn ir_copied_array(array_r: Int, size: Int) -> Int:
     copy_r := ir_new_array(size)
     ir_copy_array(copy_r, array_r, size)
@@ -86,7 +86,7 @@ pub fn ir_copied_array(array_r: Int, size: Int) -> Int:
 
 # --- arrays in structs -------------------------------------------------------
 
-## a struct whose array is read or written in place, and the count that it has for that.
+# a struct whose array is read or written in place, and the count that it has for that.
 pub struct IrStructInUse:
     object_r: Int = -1
     kind: String = ""
@@ -94,18 +94,18 @@ pub struct IrStructInUse:
 # the structs in use, by the node of the field that has the array
 mut structs_in_use: Map[Int, Int] := {}
 
-## true when an array, or the array that it is a part of, is in a struct.
+# true when an array, or the array that it is a part of, is in a struct.
 pub fn ir_is_field_array(idx: Int) -> Bool:
     node := get_node(holder(idx))
     return node.kind == "field_access" and not ir_ident_names_module(node.children[0])
 
-## true while the struct that has the array is in use.
+# true while the struct that has the array is in use.
 pub fn ir_field_array_in_use(idx: Int) -> Bool:
     return structs_in_use.contains_key(holder(idx))
 
-## evaluate the struct around an array, and keep it until ir_end_struct_use. the array can be
-## used in place until then. `later` is what runs in that time, besides the indexes in
-## `idx`. it does nothing for an array that isn't in a struct.
+# evaluate the struct around an array, and keep it until ir_end_struct_use. the array can be
+# used in place until then. `later` is what runs in that time, besides the indexes in
+# `idx`. it does nothing for an array that isn't in a struct.
 pub fn ir_use_struct_of(idx: Int, later: List[Int], hooks: IrEmitHooks) -> IrStructInUse:
     if not ir_is_field_array(idx):
         return IrStructInUse()
@@ -119,7 +119,7 @@ pub fn ir_use_struct_of(idx: Int, later: List[Int], hooks: IrEmitHooks) -> IrStr
         return IrStructInUse(object_r, kind)
     return IrStructInUse(object_r, ir_pin_inflight(receiver_idx, object_r, can_release(idx, later)))
 
-## end what ir_use_struct_of began.
+# end what ir_use_struct_of began.
 pub fn ir_end_struct_use(idx: Int, in_use: IrStructInUse):
     if in_use.object_r >= 0:
         structs_in_use.remove(holder(idx))
@@ -134,7 +134,7 @@ fn can_release(idx: Int, later: List[Int]) -> Bool:
         return false
     return can_release(node_child(idx, 0), [node_child(idx, 1)])
 
-## the address of the array in the field of a struct that is in use.
+# the address of the array in the field of a struct that is in use.
 pub fn ir_field_array(field_idx: Int) -> Int:
     receiver_idx := node_child(field_idx, 0)
     at := ir_checked_struct_field_index(receiver_idx, node_value(field_idx))
@@ -142,11 +142,11 @@ pub fn ir_field_array(field_idx: Int) -> Int:
 
 # --- elements ----------------------------------------------------------------
 
-## one element of an array, and where an index outside of the array goes.
+# one element of an array, and where an index outside of the array goes.
 pub struct IrElement:
     pub array_r: Int
     pub index_r: Int
-    ## the type of the array
+    # the type of the array
     pub tid: Int
     pub miss: String = "-"
 
@@ -155,14 +155,14 @@ fn const_reg(value: Int) -> Int:
     ir_emit("iconst {r} {value}")
     return r
 
-## the element with a number that the front end knows.
+# the element with a number that the front end knows.
 pub fn ir_element_number(array_r: Int, at: Int, tid: Int) -> IrElement:
     return IrElement(array_r, const_reg(at), tid)
 
 fn operands(element: IrElement) -> String:
     return "{element.array_r} {element.index_r} {get_type_info(element.tid).length} {element.miss}"
 
-## the element that `array[index]` names, once the array and the index are evaluated.
+# the element that `array[index]` names, once the array and the index are evaluated.
 pub fn ir_element_of(index: Node, hooks: IrEmitHooks) -> IrElement:
     tid := c_get_expr_type(index.children[0])
     array_r := hooks.emit_expr(index.children[0])
@@ -184,7 +184,7 @@ fn finish_miss(element: IrElement, hooks: IrEmitHooks):
     hooks.emit_miss("index out of bounds")
     ir_emit_label(go_on)
 
-## the address of an element that is an array itself.
+# the address of an element that is an array itself.
 pub fn ir_inner_array(element: IrElement, hooks: IrEmitHooks) -> Int:
     r := inner_address(element)
     finish_miss(element, hooks)
@@ -195,7 +195,7 @@ fn inner_address(element: IrElement) -> Int:
     ir_emit("array_at {r} {stored_bytes(get_type_info(element.tid).inner)} {operands(element)}")
     return r
 
-## read an element that is a number.
+# read an element that is a number.
 pub fn ir_read_element(element: IrElement, hooks: IrEmitHooks) -> Int:
     r := loaded(element)
     finish_miss(element, hooks)
@@ -206,7 +206,7 @@ fn loaded(element: IrElement) -> Int:
     ir_emit("array_load {r} {machine_type(get_type_info(element.tid).inner)} {operands(element)}")
     return r
 
-## write an element. `value_r` is its address when it is an array itself.
+# write an element. `value_r` is its address when it is an array itself.
 pub fn ir_write_element(element: IrElement, value_r: Int, hooks: IrEmitHooks):
     inner := get_type_info(element.tid).inner
     if is_array_type(inner):
@@ -231,13 +231,13 @@ mut loop_ranges: Map[String, ValueRange] := {}
 fn range_of(least: Int, most: Int) -> ValueRange?:
     return if least < -FAR or most > FAR: none else: ValueRange(least, most)
 
-## record the values that the variable of a loop from `least` to `most` has.
+# record the values that the variable of a loop from `least` to `most` has.
 pub fn ir_note_loop_range(slot: String, first_idx: Int, last_idx: Int, is_inclusive: Bool):
     if let first = value_range(first_idx):
         if let last = value_range(last_idx):
             loop_ranges[slot] = ValueRange(first.least, if is_inclusive: last.most else: last.most - 1)
 
-## record that a variable of a loop counts the elements of an array.
+# record that a variable of a loop counts the elements of an array.
 pub fn ir_note_loop_count(slot: String, count: Int):
     loop_ranges[slot] = ValueRange(0, count - 1)
 
@@ -310,7 +310,7 @@ fn emit_for_each(count: Int, body: fn(Int)):
     for at in 0..count:
         body(const_reg(at))
 
-## whether an expression is `Array[T, N](value)`, or a call of an alias of such a type.
+# whether an expression is `Array[T, N](value)`, or a call of an alias of such a type.
 pub fn ir_is_array_constructor(node: Node) -> Bool:
     if node.kind != "call":
         return false
@@ -318,8 +318,8 @@ pub fn ir_is_array_constructor(node: Node) -> Bool:
     base := if callee.kind == "index": get_node(callee.children[0]) else: callee
     return base.value == "Array" and is_constructor_name(node.children[0])
 
-## the name of the constant array that a literal is. "" when it has few elements, or one that
-## the program has to work out.
+# the name of the constant array that a literal is. "" when it has few elements, or one that
+# the program has to work out.
 pub fn ir_constant_array(idx: Int) -> String:
     tid := c_get_expr_type(idx)
     if stored_bytes(tid) / stored_bytes(array_number_type(tid)) <= UNROLLED:
@@ -327,11 +327,11 @@ pub fn ir_constant_array(idx: Int) -> String:
     text := constant_array_text(idx)
     return if text.is_empty(): "" else: ir_table(text)
 
-## `Array[T, N](value)`: write the value to every element.
+# `Array[T, N](value)`: write the value to every element.
 pub fn ir_fill_array(to_r: Int, tid: Int, value_r: Int, hooks: IrEmitHooks):
     emit_for_each(get_type_info(tid).length, fn(at_r: Int) => ir_write_element(IrElement(to_r, at_r, tid), value_r, hooks))
 
-## a list with the elements of an array. an element that is an array becomes a list too.
+# a list with the elements of an array. an element that is an array becomes a list too.
 pub fn ir_emit_array_list(array_r: Int, tid: Int) -> Int:
     info := get_type_info(tid)
     is_nested := is_array_type(info.inner)
@@ -348,30 +348,30 @@ fn push_element(list_r: Int, element: IrElement):
     else:
         ir_emit_call2(ir_reg(), "pith_list_push_value", "void", list_r, loaded(element))
 
-## the numbers of an array as one row, with those of the arrays in it one after another.
+# the numbers of an array as one row, with those of the arrays in it one after another.
 pub struct IrRow:
     array_r: Int
     # their machine type
     kind: String
     count: Int
 
-## the array of type `tid` whose address is in `array_r`, as one row of numbers.
+# the array of type `tid` whose address is in `array_r`, as one row of numbers.
 pub fn ir_row(array_r: Int, tid: Int) -> IrRow:
     number_tid := array_number_type(tid)
     return IrRow(array_r, machine_type(number_tid), stored_bytes(tid) / stored_bytes(number_tid))
 
 impl IrRow:
-    ## the number at an index that is below the count.
+    # the number at an index that is below the count.
     pub fn read(at_r: Int) -> Int:
         r := ir_reg()
         ir_emit("array_load {r} {self.kind} {self.array_r} {at_r} {self.count} {NO_MISS}")
         return r
 
-    ## store a number at an index that is below the count.
+    # store a number at an index that is below the count.
     pub fn write(at_r: Int, value_r: Int):
         ir_emit("array_store {value_r} {self.kind} {self.array_r} {at_r} {self.count} {NO_MISS}")
 
-    ## run `body` for the index of each number.
+    # run `body` for the index of each number.
     pub fn for_each(body: fn(Int)):
         emit_for_each(self.count, body)
 
@@ -418,7 +418,7 @@ fn leave_unless(condition_r: Int, label: String):
     ir_emit("brif {condition_r} {go_on} {label}")
     ir_emit_label(go_on)
 
-## `left == right`, or `!=`: whether every element of one array equals the one in the other.
+# `left == right`, or `!=`: whether every element of one array equals the one in the other.
 pub fn ir_compare_arrays(left_r: Int, right_r: Int, tid: Int, is_equal: Bool) -> Int:
     pair := ArrayPair(ir_row(left_r, tid), ir_row(right_r, tid))
     equal_r := if pair.left.count > UNROLLED: pair.all_equal_in_loop() else: pair.all_equal()

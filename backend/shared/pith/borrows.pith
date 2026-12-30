@@ -19,31 +19,31 @@ from ir import Call, Instruction
 from marked_ir import Function, MarkedIr, makes_plain, operands
 from writes import FIELD, KnownFunction, LIST, MAP, Writes, find_writes
 
-## stands for the thread-local storage as a root.
+# stands for the thread-local storage as a root.
 THREADLOCALS := "threadlocals"
 
-## what a register or a slot refers to. several names and blocks share one, so a change
-## makes a new one.
+# what a register or a slot refers to. several names and blocks share one, so a change
+# makes a new one.
 struct View:
-    ## where something can take the value out of
+    # where something can take the value out of
     places: Int = 0
-    ## the fields it was read through
+    # the fields it was read through
     fields: List[String] = []
-    ## the slots and registers whose counts keep it alive
+    # the slots and registers whose counts keep it alive
     roots: List[String]
-    ## those that have another value now. their counts of the old one still keep it.
+    # those that have another value now. their counts of the old one still keep it.
     old_roots: List[String] = []
-    ## whether it is the value of its root, not one inside that
+    # whether it is the value of its root, not one inside that
     is_root: Bool = true
-    ## whether the name has an optional around the value. the function has a count of
-    ## that, and none of the value.
+    # whether the name has an optional around the value. the function has a count of
+    # that, and none of the value.
     is_shell: Bool = false
-    ## the counts that were taken through this name
+    # the counts that were taken through this name
     counts: Int = 0
-    ## the first instruction that can have dropped the value
+    # the first instruction that can have dropped the value
     dropped: Int? = none
 
-## what `known` has, and what `more` has and it doesn't.
+# what `known` has, and what `more` has and it doesn't.
 fn with_all(known: List[String], more: List[String]) -> List[String]:
     new := more.filter(fn(name: String) => not known.contains(name))
     if new.is_empty():
@@ -72,7 +72,7 @@ impl View:
             dropped: self.dropped
         )
 
-    ## whether only the owner's count keeps the value.
+    # whether only the owner's count keeps the value.
     fn is_borrowed() -> Bool:
         return self.counts == 0
 
@@ -88,11 +88,11 @@ impl View:
         view.dropped = at
         return view
 
-    ## whether it goes with the values of these roots.
+    # whether it goes with the values of these roots.
     fn depends_on(gone: List[String], old_gone: List[String]) -> Bool:
         return has_any(self.roots, gone) or has_any(self.old_roots, old_gone)
 
-    ## the same with what another path says, or this one if that says nothing new.
+    # the same with what another path says, or this one if that says nothing new.
     fn joined(other: View) -> View:
         if self == other:
             return self
@@ -108,14 +108,14 @@ impl View:
         is_same := view.places == self.places and view.is_root == self.is_root and view.is_shell == self.is_shell and view.counts == self.counts and view.dropped == self.dropped
         return if is_same and not has_more: self else: view
 
-## a use of a value that can be gone.
+# a use of a value that can be gone.
 struct Late:
     at: Int
-    ## the instruction that can have dropped the value
+    # the instruction that can have dropped the value
     dropper: Int
     name: String
 
-## every use of a value that can be gone, as "function: problem".
+# every use of a value that can be gone, as "function: problem".
 pub fn check_borrows(facts: Facts, ir: MarkedIr) -> List[String]:
     writes := find_writes(facts, ir)
     module := new_module(facts, writes, ir)
@@ -142,17 +142,17 @@ pub fn check_borrows(facts: Facts, ir: MarkedIr) -> List[String]:
                 problems.push("{function.name}: `{user}` uses {late.name}, which `{dropper}` can have dropped")
     return problems
 
-## what the walk through a function has to know about the module.
+# what the walk through a function has to know about the module.
 struct Module:
     facts: Facts
     writes: Writes
     ir: MarkedIr
-    ## the globals that something other than their initializer stores to
+    # the globals that something other than their initializer stores to
     written_globals: Set[String] = {}
-    ## the numbers of the threadlocals that something stores to, with "" for one that
-    ## the ir does not name
+    # the numbers of the threadlocals that something stores to, with "" for one that
+    # the ir does not name
     written_threadlocals: Set[String] = {}
-    ## the enums that have a payload
+    # the enums that have a payload
     enums: Set[String] = {}
 
 fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
@@ -172,23 +172,23 @@ fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
                 _ => continue
     return module
 
-## the number of the threadlocal that a runtime call is about, or "".
+# the number of the threadlocal that a runtime call is about, or "".
 fn threadlocal_of(function: Function, call: Call) -> String:
     slot := call.arguments.first().unwrap_or("")
     return function.constants.get(slot).unwrap_or("")
 
 impl Module:
-    ## whether a threadlocal keeps its first value for as long as its task runs.
+    # whether a threadlocal keeps its first value for as long as its task runs.
     fn is_settled(slot: String) -> Bool:
         return slot != "" and not self.written_threadlocals.contains("") and not self.written_threadlocals.contains(slot)
 
-    ## whether a slot or a global never has a value with a count.
+    # whether a slot or a global never has a value with a count.
     fn holds_number(function: Function, slot: String) -> Bool:
         kind := if let own = function.kinds.get(slot): own else: self.ir.globals.get(slot).unwrap_or("")
         return is_scalar(kind)
 
-    ## whether the result of an instruction is a number or a literal. an address in a map is
-    ## no use without the map.
+    # whether the result of an instruction is a number or a literal. an address in a map is
+    # no use without the map.
     fn is_plain(function: Function, instruction: Instruction) -> Bool:
         return match instruction:
             Instruction.Load(_, slot) => self.holds_number(function, slot)
@@ -199,7 +199,7 @@ impl Module:
             Instruction.ReadField(field) => is_scalar(field.kind)
             _ => makes_plain(instruction)
 
-## the registers that an instruction reads, with the function that it calls.
+# the registers that an instruction reads, with the function that it calls.
 fn reads(instruction: Instruction) -> List[String]:
     if let Instruction.CallPointer(call) = instruction:
         mut read := call.arguments.copy()
@@ -207,15 +207,15 @@ fn reads(instruction: Instruction) -> List[String]:
         return read
     return operands(instruction)
 
-## whether an instruction does nothing with the value in an optional. a read of that
-## value gives it a name of its own, which the rule follows from there.
+# whether an instruction does nothing with the value in an optional. a read of that
+# value gives it a name of its own, which the rule follows from there.
 fn is_done_with_shell(facts: Facts, instruction: Instruction) -> Bool:
     return match instruction:
         Instruction.HasValue(_, _) | Instruction.ValueOf(_, _, _) | Instruction.Store(_, _) => true
         Instruction.CallFunction(call) => facts.is_release(call.callee) or call.callee == "pith_struct_set_dtor"
         _ => false
 
-## the registers that the instructions of a block give a value.
+# the registers that the instructions of a block give a value.
 fn made_by(block: Block) -> Set[String]:
     mut made: Set[String] := {}
     for instruction in block.body:
@@ -223,23 +223,23 @@ fn made_by(block: Block) -> Set[String]:
             made.add(register)
     return made
 
-## one function, block by block.
+# one function, block by block.
 struct Walk:
     module: Module
     known: KnownFunction
-    ## the registers that hold a number or a literal
+    # the registers that hold a number or a literal
     plain: Set[String] = {}
-    ## the registers and slots with a copy that only this function can reach. each has
-    ## the register of the map whose counts the copy goes by, or none when the copy has
-    ## counts itself.
+    # the registers and slots with a copy that only this function can reach. each has
+    # the register of the map whose counts the copy goes by, or none when the copy has
+    # counts itself.
     private: Map[String, String?]
-    ## the last instruction that reads each register, where that is in the block that
-    ## makes it
+    # the last instruction that reads each register, where that is in the block that
+    # makes it
     last_reads: Map[String, Int] = {}
-    ## what the registers and slots hold before the instruction at `at`
+    # what the registers and slots hold before the instruction at `at`
     state: Map[String, View] = {}
     at: Int = 0
-    ## what the present block uses too late
+    # what the present block uses too late
     found: List[Late] = []
 
 fn new_walk(module: Module, known: KnownFunction) -> Walk:
@@ -252,8 +252,8 @@ fn new_walk(module: Module, known: KnownFunction) -> Walk:
     return walk
 
 impl Walk:
-    ## walk through the blocks until no path brings anything new, and return the uses that
-    ## come too late.
+    # walk through the blocks until no path brings anything new, and return the uses that
+    # come too late.
     fn run() -> List[Late]:
         blocks := blocks_of(self.known.function.body)
         made_in := blocks.map(made_by)
@@ -291,8 +291,8 @@ impl Walk:
             self.step(instruction)
         return self.found
 
-    ## fill `last_reads`, and return the registers that another block reads, or code that
-    ## never runs.
+    # fill `last_reads`, and return the registers that another block reads, or code that
+    # never runs.
     fn find_last_reads(blocks: List[Block], made_in: List[Set[String]]) -> Set[String]:
         mut crossing: Set[String] := {}
         for block, b in blocks:
@@ -315,7 +315,7 @@ impl Walk:
     fn view_of(name: String) -> View:
         return self.state.get(name).unwrap_or(View(roots: [name]))
 
-    ## a value inside that of the register `base`, in `place`.
+    # a value inside that of the register `base`, in `place`.
     fn inside(base: String, place: Int) -> View:
         known := self.view_of(base)
         mut view := if known.is_borrowed(): known.copy() else: View(roots: [base])
@@ -337,7 +337,7 @@ impl Walk:
             if self.last_reads.get(register) == self.at:
                 self.state.remove(register)
 
-    ## what an instruction does to the values in registers and slots.
+    # what an instruction does to the values in registers and slots.
     fn follow(instruction: Instruction, read: List[String]):
         match instruction:
             Instruction.Load(result, slot) => self.load(result, slot)
@@ -358,7 +358,7 @@ impl Walk:
                     self.give(value, result, FIELD)
             _ => return
 
-    ## report a name whose value can be gone, once on each path.
+    # report a name whose value can be gone, once on each path.
     fn use_name(name: String):
         if let view = self.state.get(name):
             if not view.is_borrowed():
@@ -380,8 +380,8 @@ impl Walk:
             view.places = bit_or(view.places, FIELD)
         self.state[register] = view
 
-    ## where something can take the fields of the value in a register out of. nothing
-    ## writes to a tuple or to the payload of an enum.
+    # where something can take the fields of the value in a register out of. nothing
+    # writes to a tuple or to the payload of an enum.
     fn place_of_fields(register: String) -> Int:
         kind := self.known.kinds.get(register).unwrap_or("")
         is_fixed := kind == "tuple" or self.module.enums.contains(kind) or self.private.contains_key(register)
@@ -402,7 +402,7 @@ impl Walk:
             return
         self.state[slot] = if is_counted: View(roots: [register]) else: view
 
-    ## put the value of `register` in that of `into`, with one of its counts.
+    # put the value of `register` in that of `into`, with one of its counts.
     fn give(register: String, into: String, place: Int):
         if self.plain.contains(register):
             return
@@ -415,7 +415,7 @@ impl Walk:
         else:
             self.state[register] = self.inside(into, place)
 
-    ## a call of a function in the module, or of one that isn't known.
+    # a call of a function in the module, or of one that isn't known.
     fn call_program(read: List[String]):
         places := self.module.writes.places_at(self.known, self.at)
         for register in read:
@@ -460,7 +460,7 @@ impl Walk:
                 if let view = self.result_of(call, ownership):
                     self.state[call.result] = view
 
-    ## what the result of a runtime call refers to, unless that has a count.
+    # what the result of a runtime call refers to, unless that has a count.
     fn result_of(call: Call, ownership: Ownership) -> View?:
         if call.callee.starts_with("pith_tls_get"):
             slot := threadlocal_of(self.known.function, call)
@@ -477,7 +477,7 @@ impl Walk:
                 return view
             _ => return none
 
-    ## a value that a runtime call reads out of the one in a register.
+    # a value that a runtime call reads out of the one in a register.
     fn borrowed_from(register: String, callee: String) -> View:
         is_fixed := self.private.contains_key(register) or callee == "second" or callee == "pith_closure_get_env"
         view := self.inside(register, if is_fixed: 0 elif callee.contains("list_"): LIST else: MAP)
@@ -486,7 +486,7 @@ impl Walk:
                 return view.joined(self.inside(map, MAP))
         return view
 
-    ## give up a count of the value in a register.
+    # give up a count of the value in a register.
     fn release(register: String, callee: String):
         known := self.view_of(register)
         view := if known.is_shell: View(roots: [register]) else: known
@@ -504,7 +504,7 @@ impl Walk:
         self.drop_where(fn(other: View) => other.depends_on(gone, old_gone) or was_field and not other.is_root and has_any(other.fields, view.fields))
         self.state[register] = view.dropped_at(self.at)
 
-    ## these names have another value from here on.
+    # these names have another value from here on.
     fn rename_roots(names: Set[String]):
         for name, view in self.state:
             renamed := view.roots.filter(fn(root: String) => names.contains(root))
@@ -514,7 +514,7 @@ impl Walk:
                 changed.old_roots = with_all(view.old_roots, renamed)
                 self.state[name] = changed
 
-    ## a result box leaves its payload to whoever read it.
+    # a result box leaves its payload to whoever read it.
     fn keep_payloads(gone: List[String], old_gone: List[String]):
         for name, view in self.state:
             if view.is_borrowed() and view.depends_on(gone, old_gone) and has_any(view.fields, ["ok", "err"]):
@@ -523,15 +523,15 @@ impl Walk:
                 payload.old_roots = view.old_roots.filter(fn(root: String) => not old_gone.contains(root))
                 self.state[name] = payload
 
-    ## the values that `is_gone` picks can be gone after this instruction, but for those
-    ## with a count of their own.
+    # the values that `is_gone` picks can be gone after this instruction, but for those
+    # with a count of their own.
     fn drop_where(is_gone: fn(View) -> Bool):
         for name, view in self.state:
             if view.is_borrowed() and is_gone(view):
                 self.state[name] = view.dropped_at(self.at)
 
-    ## the values in `places` can be gone after this instruction. one with a count of its
-    ## own needs it from here on.
+    # the values in `places` can be gone after this instruction. one with a count of its
+    # own needs it from here on.
     fn drop_from(places: Int):
         if places == 0:
             return
@@ -539,8 +539,8 @@ impl Walk:
             if bit_and(view.places, places) != 0:
                 self.state[name] = view.dropped_at(self.at)
 
-## bring the end of one block to the start of another, and say whether that changed
-## anything there.
+# bring the end of one block to the start of another, and say whether that changed
+# anything there.
 fn arrive(start: Map[String, View], end: Map[String, View]) -> Bool:
     mut has_changed := false
     for name, view in end:
@@ -554,8 +554,8 @@ fn arrive(start: Map[String, View], end: Map[String, View]) -> Bool:
             has_changed = true
     return has_changed
 
-## the registers and slots with a copy that was made for a loop of this function
-## and that goes nowhere else: the function reads and releases it, and that is all.
+# the registers and slots with a copy that was made for a loop of this function
+# and that goes nowhere else: the function reads and releases it, and that is all.
 fn private_copies(module: Module, function: Function) -> Map[String, String?]:
     facts := module.facts
     mut copies: Map[String, String?] := {}
@@ -598,7 +598,7 @@ fn private_copies(module: Module, function: Function) -> Map[String, String?]:
         copies.remove(name)
     return copies
 
-## add the arguments that a runtime call keeps or changes.
+# add the arguments that a runtime call keeps or changes.
 fn share_arguments(module: Module, shared: Set[String], call: Call):
     if module.writes.evicts_from(call.callee) == 0:
         if let ownership = module.facts.ownership(call.callee):

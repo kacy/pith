@@ -4,14 +4,14 @@ import std.bytes as bytes
 import std.os.process as process
 import std.time as time
 
-## how long to wait before each look at whether the program has ended.
+# how long to wait before each look at whether the program has ended.
 POLL_MILLIS := 5
 SECOND := 1000
 CHUNK := 65536
 
 SIGNAL_NAMES := {4: "SIGILL", 6: "SIGABRT", 8: "SIGFPE", 9: "SIGKILL", 11: "SIGSEGV"}
 
-## a program to run.
+# a program to run.
 pub struct Job:
     pub program: String
     pub arguments: List[String] = []
@@ -19,37 +19,37 @@ pub struct Job:
     pub environment: Map[String, String]
     pub seconds: Int
 
-## how a program ended, and what it printed.
+# how a program ended, and what it printed.
 pub struct Ended:
-    ## the exit code, or none after a signal
+    # the exit code, or none after a signal
     pub code: Int?
     pub signal: Int?
-    ## whether the time limit ended it. it has a signal then too.
+    # whether the time limit ended it. it has a signal then too.
     pub timed_out: Bool
     pub stdout: String
     pub stderr: String
 
 impl Ended:
-    ## whether the program ended by itself without an error.
+    # whether the program ended by itself without an error.
     pub fn succeeded() -> Bool:
         return self.code == 0
 
-    ## the exit code as the findings show it.
+    # the exit code as the findings show it.
     pub fn shown_code() -> String:
         return if let code = self.code: "Some({code})" else: "None"
 
-    ## everything it printed.
+    # everything it printed.
     pub fn output() -> String:
         return self.stdout + self.stderr
 
-    ## the name of the signal that ended it.
+    # the name of the signal that ended it.
     pub fn signal_name() -> String?:
         if let signal = self.signal:
             return SIGNAL_NAMES.get(signal).unwrap_or("signal")
         return none
 
 impl Job:
-    ## run the program until it ends or its time is up. its output is kept either way.
+    # run the program until it ends or its time is up. its output is kept either way.
     pub fn run() -> Ended!:
         mut command := process.command(self.program).args(self.arguments).cwd(self.directory)
         for name in self.environment.keys():
@@ -72,7 +72,7 @@ impl Job:
             child.close()
         return Ended(if signal == none: status else: none, signal, timed_out, await stdout, await stderr)
 
-## read until there is nothing more. output that isn't text counts as none.
+# read until there is nothing more. output that isn't text counts as none.
 fn gather(read: fn() -> Bytes!) -> String:
     output := bytes.buffer()
     mut chunk := read() catch bytes.empty()

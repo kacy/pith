@@ -9,55 +9,55 @@
 import std.algo as algo
 import std.collections as collections
 
-## what a slot or a register can hold besides an object: a value without a count, a
-## null handle, or a value of a kind that the checker can't settle. no object has one
-## of these for a name.
+# what a slot or a register can hold besides an object: a value without a count, a
+# null handle, or a value of a kind that the checker can't settle. no object has one
+# of these for a name.
 pub PLAIN := ""
 pub NULL := "null"
 pub UNKNOWN := "unknown"
 
-## what is known about an object, as bits.
-##
-## a null may stand in for it: on one of the paths here, its slot held a null.
-## releasing a null does nothing.
+# what is known about an object, as bits.
+#
+# a null may stand in for it: on one of the paths here, its slot held a null.
+# releasing a null does nothing.
 pub MAYBE_NULL := 1
-## a tuple or a struct that has no destructor yet. freeing it frees the shell alone, and
-## the counts that its fields held pass to whoever read them.
+# a tuple or a struct that has no destructor yet. freeing it frees the shell alone, and
+# the counts that its fields held pass to whoever read them.
 pub SHELL := 2
-## a shell with the fields `is_ok`, `ok` and `err`.
+# a shell with the fields `is_ok`, `ok` and `err`.
 pub RESULT_SHELL := 4
-## a shell on the stack, which holds no count itself. an owned field left in it is a
-## leak.
+# a shell on the stack, which holds no count itself. an owned field left in it is a
+# leak.
 pub STACK_SHELL := 8
-## a closure on the stack, which nothing releases, so a counted capture leaks.
+# a closure on the stack, which nothing releases, so a counted capture leaks.
 pub STACK_CLOSURE := 16
-## a field read that took a count of its own. one release gives that back, and a second
-## is too many. without this bit, a release of a field read is the start of a new value
-## for the field.
+# a field read that took a count of its own. one release gives that back, and a second
+# is too many. without this bit, a release of a field read is the start of a new value
+# for the field.
 pub COUNTED_READ := 32
-## an optional that is a null, and no shell, when nothing came. so a clear flag means a
-## null.
+# an optional that is a null, and no shell, when nothing came. so a clear flag means a
+# null.
 pub NONE_IS_NULL := 64
-## a shell that something else holds a count of too. releasing it does not free its
-## fields.
+# a shell that something else holds a count of too. releasing it does not free its
+# fields.
 pub SHARED_SHELL := 128
 
-## where two paths meet, the bits that stay when either path has them, and those that
-## stay only when both do.
+# where two paths meet, the bits that stay when either path has them, and those that
+# stay only when both do.
 pub ON_EITHER_PATH := SHELL + RESULT_SHELL + STACK_SHELL + STACK_CLOSURE + COUNTED_READ
 pub ON_BOTH_PATHS := NONE_IS_NULL + SHARED_SHELL
 
-## what is known about a field, as bits.
-##
-## its value was released through a read, and nothing has replaced it.
+# what is known about a field, as bits.
+#
+# its value was released through a read, and nothing has replaced it.
 pub EMPTIED := 1
-## it is in a shell, and holds a count.
+# it is in a shell, and holds a count.
 pub OWNED := 2
-## it is in a shell, and holds a counted value without a count. a destructor of the
-## shell would release that value.
+# it is in a shell, and holds a counted value without a count. a destructor of the
+# shell would release that value.
 pub BORROWED := 4
 
-## what a test of a box's first field says when it is set.
+# what a test of a box's first field says when it is set.
 pub enum Tag:
     IsOk
     IsError
@@ -70,47 +70,47 @@ pub struct TagTest:
 
 pub struct NullTest:
     pub object: String
-    ## whether a set test means that the object is there
+    # whether a set test means that the object is there
     pub is_there: Bool
 
-## the field that an object was read from, and its place among the reads.
+# the field that an object was read from, and its place among the reads.
 pub struct ReadFrom:
     pub field: String
     pub order: Int
 
-## why a function can't be checked. this has a type of its own because a plain error can
-## also come from a bad index, and a mistake in this program has to stop it.
+# why a function can't be checked. this has a type of its own because a plain error can
+# also come from a bad index, and a mistake in this program has to stop it.
 pub enum Undecided:
     Because(String)
 
-## what is known at one point of a function. an empty state holds nothing.
+# what is known at one point of a function. an empty state holds nothing.
 pub struct State:
-    ## how many counts the function holds on each object
+    # how many counts the function holds on each object
     pub counts: Map[String, Int] = {}
     pub slots: Map[String, String] = {}
     pub registers: Map[String, String] = {}
-    ## what is known about each object and field, where there is something
+    # what is known about each object and field, where there is something
     pub objects: Map[String, Int] = {}
     pub fields: Map[String, Int] = {}
     pub field_of: Map[String, ReadFrom] = {}
-    ## the weak counts taken through a register. each covers one weak store.
+    # the weak counts taken through a register. each covers one weak store.
     pub weak_credits: Map[String, Int] = {}
-    ## registers that say something about an object
+    # registers that say something about an object
     pub null_tests: Map[String, NullTest] = {}
     pub tag_tests: Map[String, TagTest] = {}
-    ## the result of a send, with the object that it took a count of. the channel
-    ## keeps the count only when the send succeeds.
+    # the result of a send, with the object that it took a count of. the channel
+    # keeps the count only when the send succeeds.
     pub conditional_takes: Map[String, String] = {}
-    ## registers with the strong count of an object, and registers that say whether that
-    ## is one
+    # registers with the strong count of an object, and registers that say whether that
+    # is one
     pub strong_count_of: Map[String, String] = {}
     pub unique_tests: Map[String, String] = {}
 
-## whether a slot or a register with this holds an object.
+# whether a slot or a register with this holds an object.
 pub fn is_object(value: String) -> Bool:
     return value != PLAIN and value != NULL and value != UNKNOWN
 
-## set bits in an entry of a map of flags.
+# set bits in an entry of a map of flags.
 pub fn add_bits(map: Map[String, Int], key: String, bits: Int):
     map[key] = bit_or(map.get(key).unwrap_or(0), bits)
 
@@ -127,50 +127,50 @@ fn has_bit(map: Map[String, Int], key: String, bit: Int) -> Bool:
     return bit_and(map.get(key).unwrap_or(0), bit) != 0
 
 impl State:
-    ## what a register holds. one that nothing set holds a plain value.
+    # what a register holds. one that nothing set holds a plain value.
     pub fn value(register: String) -> String:
         return self.registers.get(register).unwrap_or(PLAIN)
 
-    ## the object in a register, or none.
+    # the object in a register, or none.
     pub fn object_in(register: String) -> String?:
         value := self.value(register)
         return if is_object(value): value else: none
 
-    ## how many counts the function holds on an object.
+    # how many counts the function holds on an object.
     pub fn count(object: String) -> Int:
         return self.counts.get(object).unwrap_or(0)
 
-    ## take counts of an object, or give them up with a negative number.
+    # take counts of an object, or give them up with a negative number.
     pub fn add_count(object: String, change: Int):
         self.counts[object] = self.count(object) + change
 
-    ## whether an object has one of these bits, such as `SHELL`.
+    # whether an object has one of these bits, such as `SHELL`.
     pub fn is(object: String, bit: Int) -> Bool:
         return has_bit(self.objects, object, bit)
 
-    ## give an object these bits.
+    # give an object these bits.
     pub fn note(object: String, bits: Int):
         add_bits(self.objects, object, bits)
 
-    ## take these bits away from an object.
+    # take these bits away from an object.
     pub fn forget(object: String, bits: Int):
         remove_bits(self.objects, object, bits)
 
-    ## whether a field has one of these bits, such as `OWNED`.
+    # whether a field has one of these bits, such as `OWNED`.
     pub fn field_is(field: String, bit: Int) -> Bool:
         return has_bit(self.fields, field, bit)
 
-    ## give a field this bit.
+    # give a field this bit.
     pub fn note_field(field: String, bit: Int):
         add_bits(self.fields, field, bit)
 
-    ## take a bit away from a field, and say whether it had it.
+    # take a bit away from a field, and say whether it had it.
     pub fn forget_field(field: String, bit: Int) -> Bool:
         had := self.field_is(field, bit)
         remove_bits(self.fields, field, bit)
         return had
 
-    ## the fields of an object with this bit, in order.
+    # the fields of an object with this bit, in order.
     pub fn fields_with(object: String, bit: Int) -> List[String]:
         start := "{object}:"
         mut found: List[String] := []
@@ -179,20 +179,20 @@ impl State:
                 found.push(field)
         return found.sort()
 
-    ## take a bit away from every field of an object, and return the ones that had
-    ## it.
+    # take a bit away from every field of an object, and return the ones that had
+    # it.
     pub fn forget_fields(object: String, bit: Int) -> List[String]:
         found := self.fields_with(object, bit)
         for field in found:
             self.forget_field(field, bit)
         return found
 
-    ## drop what is known of the reads of every field of an object.
+    # drop what is known of the reads of every field of an object.
     pub fn forget_reads_of(object: String):
         start := "{object}:"
         self.forget_reads(fn(field: String) => field.starts_with(start))
 
-    ## the same for the reads of one field.
+    # the same for the reads of one field.
     pub fn forget_reads_from(field: String):
         self.forget_reads(fn(other: String) => other == field)
 
@@ -201,8 +201,8 @@ impl State:
             if is_gone(self.field_of[reader].field):
                 self.field_of.remove(reader)
 
-    ## the last object read from a field, of those that hold a count or of those that
-    ## hold none.
+    # the last object read from a field, of those that hold a count or of those that
+    # hold none.
     pub fn last_read(field: String, has_count: Bool) -> String?:
         mut last: String? := none
         mut order := -1
@@ -214,7 +214,7 @@ impl State:
                     order = read.order
         return last
 
-    ## use up one of a register's weak counts, and say whether it had one.
+    # use up one of a register's weak counts, and say whether it had one.
     pub fn spend_weak_credit(register: String) -> Bool:
         if let credit = self.weak_credits.get(register):
             if credit > 1:
@@ -224,7 +224,7 @@ impl State:
             return true
         return false
 
-    ## a copy, for one side of a branch.
+    # a copy, for one side of a branch.
     pub fn copy() -> State:
         return State(
             counts: self.counts.copy(),
@@ -241,65 +241,65 @@ impl State:
             unique_tests: self.unique_tests.copy()
         )
 
-## an object that slots hold at a block's start or end.
+# an object that slots hold at a block's start or end.
 pub struct Held:
-    ## its name: the slots, in order
+    # its name: the slots, in order
     pub object: String
     pub slots: List[String]
     pub count: Int
-    ## whether a null may stand in for it
+    # whether a null may stand in for it
     pub maybe_null: Bool
 
-## the object that these slots hold, which are in order.
+# the object that these slots hold, which are in order.
 pub fn new_held(slots: List[String], count: Int, maybe_null: Bool) -> Held:
     return Held(object: "@{slots.join("|")}", slots: slots, count: count, maybe_null: maybe_null)
 
-## a state at the start or the end of a block. an object that a slot holds is named
-## by its slots, so two paths that put different values in the same slots agree. an
-## object that only registers hold keeps the name of the register that made it: each
-## register is defined once in a function, so the name is the same on every path, and
-## a register used in a later block is one whose definition comes before that block
-## on every path. nothing changes one of these after it is made.
+# a state at the start or the end of a block. an object that a slot holds is named
+# by its slots, so two paths that put different values in the same slots agree. an
+# object that only registers hold keeps the name of the register that made it: each
+# register is defined once in a function, so the name is the same on every path, and
+# a register used in a later block is one whose definition comes before that block
+# on every path. nothing changes one of these after it is made.
 pub struct Boundary:
-    ## the objects that slots hold, by name
+    # the objects that slots hold, by name
     pub held: Map[String, Held] = {}
-    ## slots that hold no count of their own and share an owned slot's value, with
-    ## that slot
+    # slots that hold no count of their own and share an owned slot's value, with
+    # that slot
     pub aliases: Map[String, String] = {}
     pub nulls: Set[String] = {}
-    ## slots with a value of unknown kind
+    # slots with a value of unknown kind
     pub unknowns: Set[String] = {}
-    ## the count of each object that only registers hold. it is 0 for a borrowed
-    ## value that a later retain or release can still reach.
+    # the count of each object that only registers hold. it is 0 for a borrowed
+    # value that a later retain or release can still reach.
     pub loose: Map[String, Int] = {}
-    ## the field that each of those was read from
+    # the field that each of those was read from
     pub reads: Map[String, ReadFrom] = {}
-    ## what each register holds: an object or `NULL`
+    # what each register holds: an object or `NULL`
     pub registers: Map[String, String] = {}
     pub objects: Map[String, Int] = {}
     pub fields: Map[String, Int] = {}
     pub weak_credits: Map[String, Int] = {}
     pub unique_tests: Map[String, String] = {}
 
-## a field with its object's name changed to what `names` has for it.
+# a field with its object's name changed to what `names` has for it.
 pub fn renamed_field(names: Map[String, String], field: String) -> String:
     object := object_of(field)
     if let name = names.get(object):
         return name + field.substring(object.len(), field.len())
     return field
 
-## the object that a field is part of.
+# the object that a field is part of.
 pub fn object_of(field: String) -> String:
     return field.substring(0, field.last_index_of(":"))
 
-## objects by the names of their slots, one slot after the other.
+# objects by the names of their slots, one slot after the other.
 pub fn in_order(objects: List[Held]) -> List[Held]:
     if objects.len() < 2:
         return objects
     # a space comes before every character of a name
     return algo.sort_by_key(objects, fn(held: Held) => held.slots.join(" "))
 
-## whether two maps have the same keys, each with values that `is_same` says are the same.
+# whether two maps have the same keys, each with values that `is_same` says are the same.
 fn same_entries[V](a: Map[String, V], b: Map[String, V], is_same: fn(V, V) -> Bool) -> Bool:
     if a.len() != b.len():
         return false
@@ -319,7 +319,7 @@ fn same_held(a: Map[String, Held], b: Map[String, Held]) -> Bool:
 fn same_reads(a: Map[String, ReadFrom], b: Map[String, ReadFrom]) -> Bool:
     return same_entries(a, b, fn(one: ReadFrom, other: ReadFrom) => one.order == other.order and one.field == other.field)
 
-## whether two boundaries say the same.
+# whether two boundaries say the same.
 pub fn is_same(a: Boundary, b: Boundary) -> Bool:
     if a == b:
         return true

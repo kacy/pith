@@ -88,7 +88,7 @@ pub fn ir_match_alias_release(node: Node, subj_owned: Bool) -> String:
         return "result:{tid}"
     return kind
 
-## match alias track.
+# match alias track.
 pub fn ir_match_alias_track(r: Int, kind: String, entering: Bool):
     if entering:
         ir_inflight_push(r, kind)
@@ -737,9 +737,9 @@ pub fn ir_result_local_releases_by_count(kind: String, name: String) -> Bool:
     tid := ir_tuple_local_tid[name]
     return tid >= 0 and ir_tuple_local_has_rc_payload(tid)
 
-## give a box that a local names a destructor for its payload, unless letting go of
-## the local takes the payload along. `x := m` is a second name for the box of `m`,
-## and the payload leaked when `x` was the last to go.
+# give a box that a local names a destructor for its payload, unless letting go of
+# the local takes the payload along. `x := m` is a second name for the box of `m`,
+# and the payload leaked when `x` was the last to go.
 pub fn ir_attach_local_box_dtor(name: String, box_r: Int, val_idx: Int):
     if ir_tuple_cascade_names.contains(name) or ir_result_local_releases_by_count("tuple", name):
         return
@@ -777,13 +777,13 @@ pub fn ir_emit_clear_result_box_dtor(box_r: Int):
     ir_emit("iconst {zero_r} 0")
     ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", box_r, zero_r)
 
-## release in-flight registers pushed inside the active loop body before a break/continue jump.
+# release in-flight registers pushed inside the active loop body before a break/continue jump.
 pub fn ir_emit_inflight_for_loop_jump():
     if ir_inflight_loop_base_stack.len() == 0:
         return
     ir_emit_inflight_releases(ir_inflight_loop_base_stack[ir_inflight_loop_base_stack.len() - 1])
 
-## release the values that are in flight, without the first `base` of them.
+# release the values that are in flight, without the first `base` of them.
 pub fn ir_emit_inflight_releases(base: Int):
     mut i := ir_inflight_regs.len() - 1
     while i >= base:
@@ -1099,9 +1099,9 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
         i += 1
     return ""
 
-## whether a match owns the count of its subject, and has to release it: the
-## subject is a call's result, or a value the expression itself makes, as in
-## `match (mode, load(i)):`. a bound local's count belongs to the local's cleanup.
+# whether a match owns the count of its subject, and has to release it: the
+# subject is a call's result, or a value the expression itself makes, as in
+# `match (mode, load(i)):`. a bound local's count belongs to the local's cleanup.
 pub fn ir_match_subject_is_owned(idx: Int) -> Bool:
     node := get_node(idx)
     if ir_expr_is_borrowed(idx):
@@ -1131,15 +1131,15 @@ fn ir_match_owned_subject_needs_pin(node: Node) -> Bool:
                 binds_view = true
     return binds_view and ir_match_alias_release(node, true).len() == 0
 
-## whether the value of the match at `idx` can be a view of its subject: it has
-## a counted kind, or none that is known, and its arms take no count for it.
+# whether the value of the match at `idx` can be a view of its subject: it has
+# a counted kind, or none that is known, and its arms take no count for it.
 pub fn ir_match_value_may_view(idx: Int) -> Bool:
     if ir_branches_take_counts(idx):
         return false
     tid := c_get_expr_type(idx)
     return tid < 0 or ir_rc_kind(ir_type_from_tid(tid)).len() > 0
 
-## match pin name.
+# match pin name.
 pub fn ir_match_pin_name(match_idx: Int) -> String:
     return "__match_pin_{match_idx}"
 
@@ -1156,7 +1156,7 @@ fn ir_pattern_binds_view(pat_idx: Int) -> Bool:
                 return true
     return false
 
-## true when `part_idx` may drop or overwrite the borrowed subject `subj_idx`.
+# true when `part_idx` may drop or overwrite the borrowed subject `subj_idx`.
 pub fn ir_match_arm_part_may_drop(part_idx: Int, subj_idx: Int) -> Bool:
     subj := get_node(subj_idx)
     if subj.kind == "ident":
@@ -1164,9 +1164,9 @@ pub fn ir_match_arm_part_may_drop(part_idx: Int, subj_idx: Int) -> Bool:
             return ir_subtree_assigns_name(part_idx, subj.value) or ir_subtree_binds_name(part_idx, subj.value)
     return not ir_subtree_keeps_storage(part_idx, none)
 
-## whether the getter that the match `node` reads has to build an optional that owns its
-## payload. the arms after a guard read the payload again, and the guard may drop the
-## container, or a key did.
+# whether the getter that the match `node` reads has to build an optional that owns its
+# payload. the arms after a guard read the payload again, and the guard may drop the
+# container, or a key did.
 pub fn ir_match_guard_needs_shell(node: Node) -> Bool:
     for i in 1..node.children.len():
         for part in get_node(node.children[i]).children:
@@ -1488,8 +1488,8 @@ fn ir_collect_stack_closure_binds(idx: Int, stats: IrBodyNameStats, names: List[
     for child in node.children:
         ir_collect_stack_closure_binds(child, stats, names)
 
-## emit the owned-local RC prologue for a multi-root function body (such as
-## `__init_globals`, which lowers multiple global initializer expressions).
+# emit the owned-local RC prologue for a multi-root function body (such as
+# `__init_globals`, which lowers multiple global initializer expressions).
 pub fn ir_emit_rc_prologue_nodes(nodes: List[Int]):
     ir_begin_func_local_names_nodes(nodes)
     mut uncounted: List[String] := []
@@ -1794,7 +1794,7 @@ pub fn ir_pin_operand(expr_idx: Int, reg: Int, later_drops: Bool) -> String:
         ir_rc_retain_reg(reg, kind)
     return kind
 
-## unpin operand.
+# unpin operand.
 pub fn ir_unpin_operand(reg: Int, kind: String):
     if kind.len() > 0:
         ir_rc_release_reg(reg, kind)
@@ -1820,7 +1820,7 @@ pub fn ir_pin_inflight(expr_idx: Int, reg: Int, later_drops: Bool) -> String:
         ir_inflight_push(reg, kind)
     return kind
 
-## unpin inflight.
+# unpin inflight.
 pub fn ir_unpin_inflight(reg: Int, kind: String):
     if kind.len() > 0:
         ir_inflight_drop(reg)
@@ -1898,18 +1898,18 @@ pub fn ir_method_result_retains_over_args(emit_name: String) -> Bool:
 fn ir_method_result_transfers_count(emit_name: String) -> Bool:
     return emit_name == "map_take" or emit_name == "map_take_ikey" or emit_name == "map_take_bkey"
 
-## release what the call argument at `expr_idx` leaves behind once the call returns. the
-## register of a widened argument has a fresh shell that this caller built around the operand,
-## so the shell goes and the operand's own release is left out.
+# release what the call argument at `expr_idx` leaves behind once the call returns. the
+# register of a widened argument has a fresh shell that this caller built around the operand,
+# so the shell goes and the operand's own release is left out.
 pub fn ir_release_fresh_arg(expr_idx: Int, reg: Int):
     if ir_arg_release_is_skipped(expr_idx):
         ir_release_fresh_shell(expr_idx, reg)
     else:
         ir_release_fresh_operand(expr_idx, reg)
 
-## release the value of the operand at `expr_idx` when nothing but the operation it fed ever
-## held it: a string, a struct or a container built in place, or a tuple, an optional or a
-## result that a call returned.
+# release the value of the operand at `expr_idx` when nothing but the operation it fed ever
+# held it: a string, a struct or a container built in place, or a tuple, an optional or a
+# result that a call returned.
 pub fn ir_release_fresh_operand(expr_idx: Int, reg: Int):
     ir_release_owned_operand(expr_idx, reg, ir_infer_type(expr_idx))
     ir_release_fresh_shell(expr_idx, reg)
@@ -1918,7 +1918,7 @@ fn ir_release_fresh_shell(expr_idx: Int, reg: Int):
     ir_release_fresh_optional_arg(expr_idx, reg)
     ir_release_fresh_result_arg(expr_idx, reg)
 
-## release owned args.
+# release owned args.
 pub fn ir_release_owned_args(node: Node, start_idx: Int, arg_regs: List[Int]):
     mut reg_i := 0
     for child, i in node.children:
@@ -1947,7 +1947,7 @@ pub fn ir_release_owned_args(node: Node, start_idx: Int, arg_regs: List[Int]):
 # zeroes the slot as well, so the payload is released once either way. a
 # value widened to an optional is a fresh shell, not the box, and is left
 # alone.
-## attach the cascade destructor to a Result box register for a known Result `tid`.
+# attach the cascade destructor to a Result box register for a known Result `tid`.
 pub fn ir_attach_result_box_dtor_for_tid(box_r: Int, tid: Int):
     if tid < 0 or get_type_info(tid).kind != "result":
         return
@@ -1960,9 +1960,9 @@ pub fn ir_attach_result_box_dtor_for_tid(box_r: Int, tid: Int):
     ir_emit("funcref {fr} {ir_tuple_stack_cascade_helper_name(sig)}")
     ir_emit_call2(ir_reg(), "pith_struct_set_dtor", "void", box_r, fr)
 
-## attach the cascade destructor to a Result box register for `val_idx` when
-## it holds a non-widened Result value or a value widened into a Result box
-## (including double-widening into `Result[T?, E]`).
+# attach the cascade destructor to a Result box register for `val_idx` when
+# it holds a non-widened Result value or a value widened into a Result box
+# (including double-widening into `Result[T?, E]`).
 pub fn ir_attach_result_box_dtor(box_r: Int, val_idx: Int):
     if val_idx < 0:
         return
@@ -2084,14 +2084,14 @@ pub fn ir_inflight_field_value(r: Int, kind: String) -> Int:
     ir_inflight_push(r, kind)
     return 1
 
-## inflight pop n.
+# inflight pop n.
 pub fn ir_inflight_pop_n(n: Int):
     mut left := n
     while left > 0:
         ir_inflight_pop()
         left -= 1
 
-## release owned operand.
+# release owned operand.
 pub fn ir_release_owned_operand(expr_idx: Int, reg: Int, expr_type: String):
     if expr_type == "string" and not ir_expr_is_borrowed(expr_idx):
         ir_string_release_reg(reg)
@@ -2271,7 +2271,7 @@ pub fn ir_emit_pair_payload_release(flag_r: Int, val_r: Int, tid: Int):
     ir_emit("jmp " + done_l)
     ir_emit_label(done_l)
 
-## emit result box release.
+# emit result box release.
 pub fn ir_emit_result_box_release(reg: Int, tid: Int):
     sig := ir_tuple_cascade_signature(tid)
     if sig == "00":
@@ -2411,8 +2411,8 @@ pub fn ir_higher_order_walk_list(list_idx: Int, list_r: Int, may_drop: Bool) -> 
 fn ir_higher_order_walks_copy(list_idx: Int, may_drop: Bool) -> Bool:
     return may_drop and node_kind(list_idx) != "list"
 
-## true when `ir_higher_order_walk_list` hands back an owned list handle that
-## must be tracked in `ir_inflight` across later higher-order argument expressions.
+# true when `ir_higher_order_walk_list` hands back an owned list handle that
+# must be tracked in `ir_inflight` across later higher-order argument expressions.
 pub fn ir_higher_order_walk_list_owned(list_idx: Int, may_drop: Bool) -> Bool:
     if ir_higher_order_walks_copy(list_idx, may_drop):
         return true
@@ -2705,7 +2705,7 @@ pub fn ir_extraction_operand_class(idx: Int) -> String:
         return "borrowed"
     return "opaque"
 
-## string interp part owned.
+# string interp part owned.
 pub fn ir_string_interp_part_owned(child: Int) -> Bool:
     cn := get_node(child)
     if cn.kind == "interp_spec":
@@ -2727,7 +2727,7 @@ pub fn ir_captures_are_frame_locals(captures: List[String]) -> Bool:
             return false
     return true
 
-## captures uncounted.
+# captures uncounted.
 pub fn ir_captures_uncounted(captures: List[String]) -> Bool:
     for cap in captures:
         if ir_rc_kind(ir_lookup_name_type(cap)).len() > 0:

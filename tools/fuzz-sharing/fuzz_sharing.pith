@@ -20,48 +20,48 @@ PITH := "./target/release/pith"
 HERE := "tools/fuzz-sharing"
 FINDINGS := "{HERE}/findings"
 
-## the settings of tooling/sanitize.sh. a run also ends at its first report,
-## and without the second that the sanitizer waits at the end.
+# the settings of tooling/sanitize.sh. a run also ends at its first report,
+# and without the second that the sanitizer waits at the end.
 TSAN_OPTIONS := "halt_on_error=1:atexit_sleep_ms=0:report_signal_unsafe=0:report_thread_leaks=0:history_size=4:allocator_may_return_null=1"
 
-## in a build with this setting, a value that is freed is filled with a pattern
-## and never handed out again. a use of one stops the program.
+# in a build with this setting, a value that is freed is filled with a pattern
+# and never handed out again. a use of one stops the program.
 QUARANTINE := "PITH_QUARANTINE=1"
 
-## how a report of the sanitizer starts. what it found comes next.
+# how a report of the sanitizer starts. what it found comes next.
 REPORT := "WARNING: ThreadSanitizer: "
 
 SANITIZED := ["PITH_STRUCT_FREELIST=0", "TSAN_OPTIONS={TSAN_OPTIONS}"]
 
-## a program that is allowed to race, on a number. the sanitizer has to see it.
+# a program that is allowed to race, on a number. the sanitizer has to see it.
 CONTROL := "tests/cases/test_scalar_field_race.pith"
 
-## how many seconds the compiler has to check one program. it needs far less.
+# how many seconds the compiler has to check one program. it needs far less.
 CHECK_SECONDS := 10
 
-## the errors of the sharing rules.
+# the errors of the sharing rules.
 SHARING_CODES := {"E248", "E271", "E275", "E276", "E309"}
 
 struct Program:
     seed: Int
-    ## whether to run it, or only to compare the answers of the compiler.
+    # whether to run it, or only to compare the answers of the compiler.
     runs: Bool
     source: String
     # what the compiler has to answer, or "" when it may do either.
     expected: String
-    ## the same program written in other ways: `reordered` has its declarations
-    ## in another order, and `helpers` has each change in a function.
+    # the same program written in other ways: `reordered` has its declarations
+    # in another order, and `helpers` has each change in a function.
     others: Map[String, String]
 
-## what became of a program: "accepted", "refused", or "finding" with what is
-## wrong.
+# what became of a program: "accepted", "refused", or "finding" with what is
+# wrong.
 struct Outcome:
     seed: Int
     verdict: String
     problem: String
 
-## how the compiler answered: "accepted", "refused", "invalid" or "endless", and
-## its output.
+# how the compiler answered: "accepted", "refused", "invalid" or "endless", and
+# its output.
 struct Answer:
     verdict: String
     output: String
@@ -76,7 +76,7 @@ fn answer_of(ran: process.Output) -> Answer:
     known := codes.len() > 0 and codes.filter(fn(code: String) => not SHARING_CODES.contains(code)).is_empty()
     return Answer(if known: "refused" else: "invalid", text)
 
-## run a command with a time limit and some settings, each as `NAME=value`.
+# run a command with a time limit and some settings, each as `NAME=value`.
 fn output_of(settings: List[String], seconds: Int, words: List[String]) -> process.Output!:
     mut all := settings.copy()
     all.extend(["timeout", seconds.to_string()])
@@ -86,7 +86,7 @@ fn output_of(settings: List[String], seconds: Int, words: List[String]) -> proce
 fn check(path: String) -> Answer!:
     return answer_of(output_of([], CHECK_SECONDS, [PITH, "check", path])!)
 
-## build a program with the thread sanitizer.
+# build a program with the thread sanitizer.
 fn build(path: String, binary: String) -> process.Output!:
     sanitized := "{os.cwd()}/target/sanitize-tsan"
     settings := [
@@ -99,8 +99,8 @@ fn build(path: String, binary: String) -> process.Output!:
     ]
     return output_of(settings, 120, [PITH, "build", path, "-o", binary])!
 
-## run a program with green tasks and with a thread for each task. "" when all
-## is well, or what the first bad run did.
+# run a program with green tasks and with a thread for each task. "" when all
+# is well, or what the first bad run did.
 fn run(binary: String, settings: List[String]) -> String!:
     for green in ["PITH_GREEN=1", "PITH_GREEN=0"]:
         mut all := settings.copy()
@@ -117,7 +117,7 @@ fn run(binary: String, settings: List[String]) -> String!:
             return "it stops with status {ran.status} ({green}) {ran.stderr.trim()}"
     return ""
 
-## build an accepted program in both ways and run it. "" when all is well.
+# build an accepted program in both ways and run it. "" when all is well.
 fn problem_of(path: String, binary: String) -> String!:
     built := build(path, binary)!
     if built.status != 0:
@@ -170,8 +170,8 @@ fn option(name: String, otherwise: Int) -> Int:
             return parse_int(argv[i + 1]) catch otherwise
     return otherwise
 
-## the program of a seed. `--open` and `--forms` say what goes into it and
-## whether it runs.
+# the program of a seed. `--open` and `--forms` say what goes into it and
+# whether it runs.
 fn program_for(shapes: List[Shape], seed: Int) -> Program:
     open := args().contains("--open")
     generated := fn(options: Options) -> Generated:
@@ -184,7 +184,7 @@ fn program_for(shapes: List[Shape], seed: Int) -> Program:
     program := generated(Options(open: open))
     return Program(seed, not args().contains("--forms"), program.source, program.expected, others)
 
-## write a program and its other forms to the findings, and return its path.
+# write a program and its other forms to the findings, and return its path.
 fn save(program: Program) -> String!:
     fs.make_dirs(FINDINGS)
     for name, source in program.others:
@@ -193,8 +193,8 @@ fn save(program: Program) -> String!:
     fs.write(path, program.source)!
     return path
 
-## whether the sanitizer sees a race that is there. it misses one when both tasks happen to run on
-## the same thread, so it gets a few tries.
+# whether the sanitizer sees a race that is there. it misses one when both tasks happen to run on
+# the same thread, so it gets a few tries.
 fn sees_a_race(work: String) -> Bool!:
     binary := "{work}/control.bin"
     built := build(CONTROL, binary)!

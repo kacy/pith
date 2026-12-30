@@ -19,12 +19,12 @@ from std.collections import truncate_list
 
 TOML_FILE_CHUNK_SIZE := 4096
 
-## TOML decode failure with a human-readable message.
+# TOML decode failure with a human-readable message.
 pub struct TomlDecodeError:
     pub message: String
 
-## An open node-pool scope. Treat it as opaque and hand it straight back to
-## close_scope(); the fields are the pool positions the scope rolls back to.
+# An open node-pool scope. Treat it as opaque and hand it straight back to
+# close_scope(); the fields are the pool positions the scope rolls back to.
 pub struct TomlScope:
     pub depth: Int
     pub node_mark: Int
@@ -927,7 +927,7 @@ fn toml_parse_file_chunked(path: String, chunk_size: Int) -> Int:
         return -1
     return parse(data_result.ok)
 
-## Parse TOML and fail if the input is invalid.
+# Parse TOML and fail if the input is invalid.
 # --- flat scalar scanning ---------------------------------------------------
 #
 # most toml a program reads is a flat block of `key = value` lines, and building
@@ -943,9 +943,9 @@ fn toml_parse_file_chunked(path: String, chunk_size: Int) -> Int:
 # skipping the field and handing back a half-read document. callers that need
 # the whole grammar call parse().
 
-## the scalar fields of a flat toml document, scanned without building nodes.
-## `ok` is false when the document is not flat scalars end to end, in which
-## case the maps are empty and parse() is the tool to reach for.
+# the scalar fields of a flat toml document, scanned without building nodes.
+# `ok` is false when the document is not flat scalars end to end, in which
+# case the maps are empty and parse() is the tool to reach for.
 pub struct TomlScalars:
     pub ok: Bool
     pub strings: Map[String, String]
@@ -989,8 +989,8 @@ fn line_end(data: Bytes, start: Int) -> Int:
         i += 1
     return i
 
-## scan a flat toml document's scalar fields in one pass. see the note above for
-## what "flat" means and why anything else reports `ok: false`.
+# scan a flat toml document's scalar fields in one pass. see the note above for
+# what "flat" means and why anything else reports `ok: false`.
 pub fn scan_scalars(input: String) -> TomlScalars:
     data := bytes.from_string_utf8(input)
     mut out := empty_scalars(true)
@@ -1112,9 +1112,9 @@ fn read_int(data: Bytes, pos: Int, stop: Int) -> ScannedInt:
         value = 0 - value
     return ScannedInt(true, value)
 
-## scan a flat toml document's scalars, or fail with a typed error when it is
-## not flat. the loud form of scan_scalars, and the mirror of json's
-## decode_scalars.
+# scan a flat toml document's scalars, or fail with a typed error when it is
+# not flat. the loud form of scan_scalars, and the mirror of json's
+# decode_scalars.
 pub fn decode_scalars(input: String) -> TomlScalars!TomlDecodeError:
     out := scan_scalars(input)
     if not out.ok:
@@ -1122,57 +1122,57 @@ pub fn decode_scalars(input: String) -> TomlScalars!TomlDecodeError:
     return out
 
 impl TomlScalars:
-    ## the string at `key`, or a typed error when the document has no such
-    ## string field.
+    # the string at `key`, or a typed error when the document has no such
+    # string field.
     pub fn require_string(key: String) -> String!TomlDecodeError:
         if self.strings.contains_key(key):
             return self.strings[key]
         fail toml_decode_fail("missing string field: " + key)
 
-    ## the integer at `key`, or a typed error.
+    # the integer at `key`, or a typed error.
     pub fn require_int(key: String) -> Int!TomlDecodeError:
         if self.ints.contains_key(key):
             return self.ints[key]
         fail toml_decode_fail("missing int field: " + key)
 
-    ## the boolean at `key`, or a typed error.
+    # the boolean at `key`, or a typed error.
     pub fn require_bool(key: String) -> Bool!TomlDecodeError:
         if self.bools.contains_key(key):
             return self.bools[key]
         fail toml_decode_fail("missing bool field: " + key)
 
-    ## the string at `key`, or `fallback` when it is absent.
+    # the string at `key`, or `fallback` when it is absent.
     pub fn string_or(key: String, fallback: String) -> String:
         return self.strings.get_default(key, fallback)
 
-    ## the integer at `key`, or `fallback` when it is absent.
+    # the integer at `key`, or `fallback` when it is absent.
     pub fn int_or(key: String, fallback: Int) -> Int:
         return self.ints.get_default(key, fallback)
 
-    ## the boolean at `key`, or `fallback` when it is absent.
+    # the boolean at `key`, or `fallback` when it is absent.
     pub fn bool_or(key: String, fallback: Bool) -> Bool:
         return self.bools.get_default(key, fallback)
 
-    ## whether a string field named `key` was scanned.
+    # whether a string field named `key` was scanned.
     pub fn has_string(key: String) -> Bool:
         return self.strings.contains_key(key)
 
-    ## whether an integer field named `key` was scanned.
+    # whether an integer field named `key` was scanned.
     pub fn has_int(key: String) -> Bool:
         return self.ints.contains_key(key)
 
-    ## whether a boolean field named `key` was scanned.
+    # whether a boolean field named `key` was scanned.
     pub fn has_bool(key: String) -> Bool:
         return self.bools.contains_key(key)
 
-## parses a toml document and returns the root table handle or a typed error.
+# parses a toml document and returns the root table handle or a typed error.
 pub fn parse_required(input: String) -> Int!TomlDecodeError:
     root := parse(input)
     if root < 0 or type_of(root) != "table":
         fail toml_decode_fail("invalid toml document")
     return root
 
-## parses a toml file and returns the root table handle or a typed error.
+# parses a toml file and returns the root table handle or a typed error.
 pub fn parse_file_required(file_path: String) -> Int!TomlDecodeError:
     root := parse_file(file_path)
     if root < 0 or type_of(root) != "table":
@@ -1212,7 +1212,7 @@ fn toml_get_string(handle: Int, key: String) -> String:
         return node_strings[node_payload(node)]
     return ""
 
-## get a required string field or return a typed decode error.
+# get a required string field or return a typed decode error.
 pub fn require_string(handle: Int, key: String) -> String!TomlDecodeError:
     node := table_lookup(handle, key)
     if node < 0:
@@ -1238,7 +1238,7 @@ fn toml_get_int(handle: Int, key: String) -> Int:
         return node_payload(node)
     return 0
 
-## get a required int field or return a typed decode error.
+# get a required int field or return a typed decode error.
 pub fn require_int(handle: Int, key: String) -> Int!TomlDecodeError:
     node := table_lookup(handle, key)
     if node < 0:
@@ -1281,7 +1281,7 @@ fn toml_get_bool(handle: Int, key: String) -> Bool:
         return (node_payload(node) != 0)
     return false
 
-## get a required bool field or return a typed decode error.
+# get a required bool field or return a typed decode error.
 pub fn require_bool(handle: Int, key: String) -> Bool!TomlDecodeError:
     node := table_lookup(handle, key)
     if node < 0:
@@ -1422,18 +1422,18 @@ fn field_bool(handle: Int, key: String) -> Bool!TomlDecodeError:
 fn field_struct[T](handle: Int, key: String) -> T!TomlDecodeError:
     return decode_fields[T](require_table(handle, key)!)
 
-## decode a toml table handle into a concrete struct with public string/int/bool fields.
+# decode a toml table handle into a concrete struct with public string/int/bool fields.
 pub fn decode[T](handle: Int) -> T!TomlDecodeError:
     return decode_fields[T](handle)
 
-## parse toml text and decode it into a concrete struct.
+# parse toml text and decode it into a concrete struct.
 pub fn decode_text[T](input: String) -> T!TomlDecodeError:
     scope := open_scope()
     defer close_scope(scope)
     return decode[T](parse_required(input)!)!
 
-## the sub-table a key names, or a typed error when the key is missing or does
-## not hold a table. this is the step a dotted decode path walks with.
+# the sub-table a key names, or a typed error when the key is missing or does
+# not hold a table. this is the step a dotted decode path walks with.
 pub fn require_table(handle: Int, key: String) -> Int!TomlDecodeError:
     child := table_lookup(handle, key)
     if child < 0:
@@ -1442,7 +1442,7 @@ pub fn require_table(handle: Int, key: String) -> Int!TomlDecodeError:
         fail toml_decode_fail("expected table field: " + key)
     return child
 
-## decode a nested table selected by a dotted path.
+# decode a nested table selected by a dotted path.
 pub fn decode_path[T](handle: Int, dotted_path: String) -> T!TomlDecodeError:
     mut current := handle
     for part in dotted_path.split("."):
@@ -1451,19 +1451,19 @@ pub fn decode_path[T](handle: Int, dotted_path: String) -> T!TomlDecodeError:
         current = require_table(current, part)!
     return decode[T](current)!
 
-## parse toml text and decode a nested table selected by a dotted path.
+# parse toml text and decode a nested table selected by a dotted path.
 pub fn decode_text_path[T](input: String, dotted_path: String) -> T!TomlDecodeError:
     scope := open_scope()
     defer close_scope(scope)
     return decode_path[T](parse_required(input)!, dotted_path)!
 
-## loads a toml file and decodes it into a concrete struct.
+# loads a toml file and decodes it into a concrete struct.
 pub fn decode_file[T](file_path: String) -> T!TomlDecodeError:
     scope := open_scope()
     defer close_scope(scope)
     return decode[T](parse_file_required(file_path)!)!
 
-## loads a toml file and decodes a nested table selected by a dotted path.
+# loads a toml file and decodes a nested table selected by a dotted path.
 pub fn decode_file_path[T](file_path: String, dotted_path: String) -> T!TomlDecodeError:
     scope := open_scope()
     defer close_scope(scope)

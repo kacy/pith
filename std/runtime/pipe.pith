@@ -13,8 +13,8 @@ extern "pith":
 # how much `read_rest` asks for at once
 READ_STEP := 65536
 
-## this program's end of a pipe. tasks can share it until one of them closes it, which ends
-## the calls that are waiting too.
+# this program's end of a pipe. tasks can share it until one of them closes it, which ends
+# the calls that are waiting too.
 pub struct Pipe:
     handle: Int
 
@@ -22,7 +22,7 @@ impl Drop for Pipe:
     fn drop():
         self.close()
 
-## a new pipe: this program's end, to read from or to write to, and the other end.
+# a new pipe: this program's end, to read from or to write to, and the other end.
 pub fn open(to_read: Bool) -> (Pipe, fd.OpenFile)!:
     other := c.buffer(8)!
     number := unsafe pith_pipe_open(if to_read: 1 else: 0, other.pointer())
@@ -34,15 +34,15 @@ pub fn open(to_read: Bool) -> (Pipe, fd.OpenFile)!:
         fail fd.error_text(-handle)
     return (Pipe(handle), theirs)
 
-## something that can be read, as far as `ready` can tell, once a child has ended. there is
-## none where the system can't say when that happens.
+# something that can be read, as far as `ready` can tell, once a child has ended. there is
+# none where the system can't say when that happens.
 pub fn end_of_child(child: Int) -> Pipe?:
     handle := handles.of_new(unsafe pith_pipe_to_child(child))
     return if handle < 0: none else: Pipe(handle)
 
-## close this program's ends of the pipes to another one. what waits for any of them fails, and
-## never sees how the other program reacts to the first close, such as an end of its output
-## once its input is closed.
+# close this program's ends of the pipes to another one. what waits for any of them fails, and
+# never sees how the other program reacts to the first close, such as an end of its output
+# once its input is closed.
 pub fn close_all(ends: List[Pipe?]):
     # a held file stays open for the system until the release, so the other program notices
     # nothing before all of the handles are closed
@@ -57,24 +57,24 @@ pub fn close_all(ends: List[Pipe?]):
         handles.release(open.handle, 0)
 
 impl Pipe:
-    ## wait until a read or a write returns at once, but for at most `most_ms`, or for as long
-    ## as it takes when that is below 0. returns false when the time is up.
+    # wait until a read or a write returns at once, but for at most `most_ms`, or for as long
+    # as it takes when that is below 0. returns false when the time is up.
     fn ready(to_read: Bool, most_ms: Int) -> Bool:
         return handles.ready(self.handle, to_read, most_ms) != 0
 
-    ## read some of what there is, or none once nothing can come any more.
+    # read some of what there is, or none once nothing can come any more.
     fn read(max_bytes: Int) -> Bytes!:
         return handles.read_some(self.handle, handles.Kind.Pipe, fd.chunk_size(max_bytes))
 
-    ## read until nothing can come any more.
+    # read until nothing can come any more.
     fn read_rest() -> Bytes!:
         return handles.read_rest(self.handle, handles.Kind.Pipe, READ_STEP)
 
-    ## write some of these bytes. returns how many.
+    # write some of these bytes. returns how many.
     fn write(data: Bytes) -> Int!:
         return unsafe handles.write_some(self.handle, handles.Kind.Pipe, data.pointer(), data.len())
 
-    ## close this end. returns false when it was closed already.
+    # close this end. returns false when it was closed already.
     fn close() -> Bool:
         return handles.close(self.handle)
 

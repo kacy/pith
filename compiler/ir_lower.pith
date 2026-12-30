@@ -557,8 +557,8 @@ fn ir_emit_lambda(idx: Int) -> Int:
     ir_lambda_count += 1
     parts := ir_collect_lambda_parts(idx)
 
-    # decide which captures are weak, their types, and any Result box tids while
-    # the ENCLOSING function's frame is active.
+    # decide which captures are weak, and their types, while the ENCLOSING
+    # function's frame is active.
     mut lambda_weak_caps: List[String] := []
     mut lambda_cap_types: Map[String, String] := {}
     for cap in parts.captures:
@@ -567,9 +567,6 @@ fn ir_emit_lambda(idx: Int) -> Int:
         cap_t := ir_lookup_name_type(cap)
         if cap_t.len() > 0:
             lambda_cap_types.insert(cap, cap_t)
-    mut lambda_result_cap_tids: Map[String, Int] := {}
-    if parts.body_idx >= 0:
-        ir_collect_result_capture_tids(parts.body_idx, parts.captures, lambda_result_cap_tids)
 
     enclosing_disp := ir_current_func_display_name
     lambda_disp := if enclosing_disp.len() > 0: enclosing_disp + ".<lambda>" else: "<lambda>"
@@ -603,23 +600,12 @@ fn ir_emit_lambda(idx: Int) -> Int:
     if on_stack and lambda_weak_caps.len() == 0 and parts.captures.len() <= 16 and stack_ok:
         ir_emit("closure_stack {r} {lambda_name}")
         ir_stack_closure_regs.push(r)
-        ir_emit_lambda_capture_setup(r, parts.captures, true, {})
+        ir_emit_lambda_capture_setup(r, parts.captures, true, parts.capture_tids)
     else:
         ir_emit("closure_ref {r} {lambda_name}")
-        ir_emit_lambda_capture_setup(r, parts.captures, false, lambda_result_cap_tids)
+        ir_emit_lambda_capture_setup(r, parts.captures, false, parts.capture_tids)
     ir_last_lambda_symbol = lambda_name
     return r
-
-fn ir_collect_result_capture_tids(idx: Int, captures: List[String], out: Map[String, Int]):
-    node := get_node(idx)
-    if node.kind == "ident" and ir_list_contains(captures, node.value):
-        if not out.contains_key(node.value):
-            tid := c_get_expr_type(idx)
-            if tid >= 0 and get_type_info(tid).kind == "result":
-                out.insert(node.value, tid)
-        return
-    for child in node.children:
-        ir_collect_result_capture_tids(child, captures, out)
 
 # build the `__spawn_N` wrapper a `spawn f(args)` runs on the new task: the
 # free variables of the call become the wrapper's captures, so the call is
@@ -627,11 +613,12 @@ fn ir_collect_result_capture_tids(idx: Int, captures: List[String], out: Map[Str
 fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
     wrapper_name := ir_local_sym("__spawn_" + ir_lambda_count.to_string())
     ir_lambda_count += 1
-    captures := ir_find_free_vars(call_idx, [])
+    mut capture_tids: Map[String, Int] := {}
+    captures := ir_find_free_vars(call_idx, [], capture_tids)
     call_node := get_node(call_idx)
 
-    # decide which captures are weak, their types, and any Result box tids while
-    # the ENCLOSING frame is active.
+    # decide which captures are weak, and their types, while the ENCLOSING frame
+    # is active.
     mut spawn_weak_caps: List[String] := []
     mut spawn_cap_types: Map[String, String] := {}
     for cap in captures:
@@ -640,8 +627,6 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
         cap_t := ir_lookup_name_type(cap)
         if cap_t.len() > 0:
             spawn_cap_types.insert(cap, cap_t)
-    mut spawn_result_cap_tids: Map[String, Int] := {}
-    ir_collect_result_capture_tids(call_idx, captures, spawn_result_cap_tids)
 
     enclosing_disp := ir_current_func_display_name
     spawn_disp := if enclosing_disp.len() > 0: enclosing_disp + ".<spawn>" else: "<spawn>"
@@ -673,7 +658,7 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
 
     closure_r := ir_reg()
     ir_emit("closure_ref {closure_r} {wrapper_name}")
-    ir_emit_lambda_capture_setup(closure_r, captures, false, spawn_result_cap_tids)
+    ir_emit_lambda_capture_setup(closure_r, captures, false, capture_tids)
     return closure_r
 
 fn ir_emit_spawn_expr(node: Node) -> Int:
@@ -3714,7 +3699,8 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     owns_value := value_kind.len() > 0 and names.value_name.len() > 0
     value_slot := ir_loop_var_slot_name(fid, names.value_name)
     if ir_count_marks:
-        ir_emit_for_loop_marks(node, fid, names, item_kind, iter_type, iter_release_kind, owns_value, value_kind)
+        # a loop over the keys of a map or over a set has no list type to ask
+        ir_emit_for_loop_marks(fid, names, if item_kind == "unknown": item_type else: item_kind, iter_type, iter_release_kind, owns_value, value_kind)
     if owns_value:
         null_r := ir_reg()
         ir_emit("iconst {null_r} 0")

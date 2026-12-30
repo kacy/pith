@@ -1,11 +1,14 @@
-# untagged_stores_test.pith - borrowed values stored in containers that take no count
+# untagged_stores_test.pith - counted values stored where nothing takes a count of them
 
 from marked_ir import marked_ir_of
-from test_ir import text_of
+from test_ir import test_facts, text_of
 from untagged_stores import check_untagged_stores
 
+# the last function uses `f`. without that it is a template that nothing calls.
 fn problems_of(parts: List[String]) -> List[String]!:
-    return check_untagged_stores(marked_ir_of(text_of(parts))!)
+    mut all := parts.copy()
+    all.push("func __init_globals 0 void; funcref 1 f; endfunc")
+    return check_untagged_stores(test_facts()!, marked_ir_of(text_of(all))!)
 
 # struct Saved: lists: Map[String, String]
 # saved := Saved(lists: {}); saved.lists.insert("a", src.name)
@@ -19,8 +22,7 @@ fn field_store(store: String) -> List[String]:
 
 test "a plain store of a string in a map of a field is reported":
     problems := problems_of(field_store("map_insert void 3 88 89 91"))!
-    assert_eq(problems.len(), 1)
-    assert(problems[0].contains("map_new"))
+    assert_eq(problems, ["main: `call 92 map_insert void 3 88 89 91` stores a borrowed string into a map without its kind, which takes no count of it"])
     assert(problems_of(field_store("map_insert_kind void 4 88 89 91 59"))!.is_empty())
 
 # `b := Bag()` in a generic body, with nothing to say what it holds
@@ -76,3 +78,63 @@ test "the results of concat, rcall and closure_ref are counted":
         "iconst 99 0; ret 99; endfunc"
     ])!
     assert_eq(problems.len(), 3)
+
+# out: List[fn() -> Int] := []; for row in rows: out.push(fn() => row.len())
+fn capture(closure: String, marks: String) -> List[String]:
+    return [
+        "func f 1 void; param rows; mark kind rows list; load 1 rows; iconst 2 0; call 3 pith_list_get_value unknown 2 1 2",
+        "store row 3; {closure} 4 __lambda_0; load 5 row; {marks}; iconst 6 0; call 7 pith_closure_set_env void 3 4 6 5",
+        "iconst 99 0; ret 99; endfunc"
+    ]
+
+test "a closure on the heap that captures a counted value without a count is reported":
+    for marks in ["mark kind row list", "mark kind 5 list"]:
+        problems := problems_of(capture("closure_ref", marks))!
+        assert_eq(problems, ["f: `call 7 pith_closure_set_env void 3 4 6 5` stores a borrowed list into a closure on the heap, which takes no count of it"])
+
+test "a capture is reported when nothing says that it is a number":
+    problems := problems_of(capture("closure_ref", "mark kind row unknown"))!
+    assert_eq(problems.len(), 1)
+    assert(problems[0].contains("a value of unknown kind"))
+    assert(problems_of(capture("closure_ref", "mark kind row int"))!.is_empty())
+
+test "a closure on the stack borrows what it captures":
+    assert(problems_of(capture("closure_stack", "mark kind row list"))!.is_empty())
+
+test "a temp without a mark has the kind of what is stored in it":
+    program := fn(first: String) => [
+        "func f 1 void; param s; mark kind s string; {first}; store temp 1; closure_ref 2 g; load 3 temp; iconst 4 0",
+        "call 5 pith_closure_set_env void 3 2 4 3; iconst 6 0; store temp 6; iconst 99 0; ret 99; endfunc"
+    ]
+    assert_eq(problems_of(program("load 1 s"))!.len(), 1)
+    assert_eq(problems_of(program("call 1 g unknown 0"))!.len(), 1)
+    assert(problems_of(program("iconst 1 7"))!.is_empty())
+    # the handle of a task is a number
+    assert(problems_of(program("call 1 pith_spawn unknown 1 9"))!.is_empty())
+
+test "a list or a channel without a tag is reported when its type says that it holds counted values":
+    for built in ["call 1 pith_list_new_default list 0", "call 1 pith_list_of list 3 8 9 8", "call 1 Channel channel 2 9 8"]:
+        program := fn(kind: String) => ["func f 0 list; iconst 8 0; iconst 9 1; {built}; mark element 1 {kind}; ret 1; endfunc"]
+        for kind in ["string", "unknown"]:
+            problems := problems_of(program(kind))!
+            assert_eq(problems.len(), 1)
+            assert(problems[0].contains("without a tag"))
+    # a tag of the runtime's says how to release an element
+    assert(problems_of(["func f 0 list; iconst 9 1; call 1 pith_list_of list 3 9 9 9; mark element 1 string; ret 1; endfunc"])!.is_empty())
+
+test "a counted value in a threadlocal without a tag is reported":
+    program := fn(tag: Int) => [
+        "func f 1 void; param s; mark kind s string; load 1 s; iconst 2 0; iconst 3 {tag}",
+        "call 4 pith_tls_set_tagged void 3 2 1 3; iconst 99 0; ret 99; endfunc"
+    ]
+    assert_eq(problems_of(program(0))!.len(), 1)
+    assert(problems_of(program(1))!.is_empty())
+
+test "the first value of a threadlocal without a tag is reported when it has a count":
+    program := fn(kind: String, tag: Int) => [
+        "func f 0 int; iconst 1 0; funcref 2 g; iconst 3 {tag}; call 4 pith_tls_get_or_init_tagged {kind} 3 1 2 3; iconst 99 0; ret 99; endfunc",
+        "func g 0 int; iconst 1 0; ret 1; endfunc"
+    ]
+    assert_eq(problems_of(program("list_string", 0))!.len(), 1)
+    assert(problems_of(program("list_string", 2))!.is_empty())
+    assert(problems_of(program("int", 0))!.is_empty())

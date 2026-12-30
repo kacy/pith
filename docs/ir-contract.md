@@ -462,8 +462,9 @@ cleanup doesn't say which locals the emitter believes own a count.
 mark global NAME KIND       a global's kind, after its `global` line.
 mark kind NAME KIND         a local's or parameter's kind. seeded globals are
                             left out unless the function rebinds the name. NAME
-                            can also be a register with the value of an `await`
-                            whose `call` line gives the kind as `unknown`.
+                            can also be a register with a value that a closure
+                            captures, or one from a call whose line gives the
+                            kind as `unknown`. the type checker gives that kind.
 mark owns NAME KIND         the exit cleanup releases NAME, so the emitter
                             counts it as holding one count of KIND.
 mark sets FIELD KIND        the `sstore` that follows writes FIELD of a struct
@@ -480,14 +481,17 @@ mark payload REG KIND...    the kind of the value in the optional in register
                             can also be the second register of an `rcall`.
                             the instruction that reads one can give its kind as
                             `unknown`.
+mark element REG KIND       the kind of an element of the list or the channel in
+                            register REG, when that has a count or is `unknown`.
 mark mixed NAME             NAME holds different kinds on different paths; a
                             side slot records which, and the cleanup reads it.
 mark untracked NAME         NAME is never released by the cleanup.
 ```
 
 A function's `kind`, `owns`, `mixed` and `untracked` marks come just before its
-`endfunc`. A loop's marks come where the loop sets up its slots. A `sets`, `holds` or
-`payload` mark, or the `kind` of a register, comes next to the instruction it describes.
+`endfunc`. A loop's marks come where the loop sets up its slots. A `sets`, `holds`,
+`payload` or `element` mark, or the `kind` of a register, comes next to the instruction it
+describes.
 A slot with no mark is one the emitter made for a scalar, such as the flag a
 short-circuit `and` keeps.
 An enum with no payload variant is marked `int`, since it lowers to an integer
@@ -511,7 +515,10 @@ and how many it couldn't settle, with each unbalanced function and the instructi
 that made the count in question. It checks three rules:
 
 - Balance: on every path, each count a function takes is given up exactly
-  once, by a release, a store into a holder, or the return.
+  once, by a release, a store into a holder, or the return. A tuple or an optional that
+  goes to a holder or to the caller has a count of each value in it, and a destructor
+  that releases them. A result needs no destructor, since its receiver releases the
+  values.
 - Borrow: a function doesn't use a value that it holds no count of after something
   could have dropped the value. A value read from a field, an element or a global has
   only its owner's count. For each register and slot, the checker tracks the places
@@ -528,9 +535,15 @@ that made the count in question. It checks three rules:
   Nothing drops the value of a global that no function sets after its initializer, or
   of a threadlocal that no function sets. A threadlocal keeps its value until its task
   ends.
-- Untagged stores: a counted value is not stored into an untagged container
-  (which cannot release it on teardown), and no struct is instantiated over an
-  `<error>` placeholder type.
+- Untagged stores: a counted value isn't stored in a holder that takes no count of it. The
+  emitter has stores without a count, for numbers. It uses one when it finds no counted kind
+  for the value, also when its own table of types is wrong. So the checker reports such a
+  store when the value is counted, and when the kind of the value is unknown. It checks the
+  captures of a closure on the heap (`pith_closure_set_env`), the plain stores in a map
+  (`map_insert`), the stores in a list that was built without a tag, and a threadlocal with
+  tag 0. It also reports a list or a channel that was built without a tag and has an
+  `element` mark, and a struct built over an `<error>` placeholder type. A closure on the
+  stack borrows its captures, so those aren't checked.
 
 `PITH_CHECK_COUNTS=2` adds each undecided function with the reason and the
 instruction. When two paths disagree where they join, it also prints the

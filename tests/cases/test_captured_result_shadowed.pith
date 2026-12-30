@@ -1,0 +1,30 @@
+# a closure that captures a `T!` frees it by the type of the variable that it captures, also when
+# the first use of the name in its body is the parameter of an inner closure of another type.
+
+fn number(n: Int) -> Int!:
+    if n < 0:
+        fail "negative"
+    return n
+
+fn text(n: Int) -> String!:
+    if n < 0:
+        fail "negative"
+    return "text {n}"
+
+fn over_number(r: Int!) -> fn() -> Int:
+    return fn() -> Int:
+        size := fn(r: String!) => (r catch "none").len()
+        return size(text(1)) + (r catch 5)
+
+fn over_text(r: String!) -> fn() -> Int:
+    return fn() -> Int:
+        plus := fn(r: Int!) => (r catch 1) + 1
+        return plus(number(3)) + (r catch "none").len()
+
+fn main():
+    mut total := 0
+    for i in 0..5:
+        # a number that is no address of a string
+        total += over_number(number(140000000000000 + i * 8))()
+        total += over_text(text(i))()
+    print("{total}")

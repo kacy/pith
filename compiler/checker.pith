@@ -37,9 +37,9 @@ from checker_extern import C_FLOAT, check_c_callback, check_extern_function, che
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
-from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
+from checker_diagnostics import checker_add_diagnostics, checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
-from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
+from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, note_repeated_method, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
 from return_paths import missing_return_sites, statement_always_diverges
 
 # import alias -> module path, for `import x` and `import x as y`
@@ -1677,6 +1677,11 @@ fn register_method_declaration(type_name: String, node_idx: Int, node: Node, fro
         # errors.
         kind_key = current_checker_module_path + ":" + key
     new_kind := if from_interface: "iface" else: "inherent"
+    # the first of such a pair is the one that both mean, for the calls and for the emitter
+    declared := get_method_declaration_index(if owner >= 0: method_tid_key(owner, method_name) else: key)
+    if method_declared_kinds.contains_key(kind_key + "#" + (if from_interface: "inherent" else: "iface")) and declaration_module(declared) == current_checker_module_path:
+        note_repeated_method(node_idx, declared)
+        return
     # an impl target that resolves to neither a tid nor a generic base is
     # exempt from the duplicate check: with no owner to key on, the check
     # could only collide unrelated same-named types.

@@ -1,21 +1,16 @@
-# checker.pith — semantic analysis and type checking
+# checker.pith: the second pass of the checker, over the bodies and the values at the top of a module
 #
-# two-pass approach:
-#   pass 1 (register): walk top-level declarations, record names and
-#     type signatures in the module scope.
-#   pass 2 (check): walk function bodies and top-level bindings,
-#     creating child scopes for functions and blocks.
+# the first pass (checker_declarations.pith) records the names and the types of a module's
+# declarations. this one checks statements, expressions and patterns, with a scope for each
+# function and each block. a generic body is checked for each set of types that the program uses
+# it with.
 #
-# uses an error sentinel pattern: when a sub-expression has type
-# TID_ERR, further checks are skipped to prevent cascading noise.
+# an expression with an error has the type TID_ERR, and nothing around it is checked against that,
+# so that one mistake gives one report. a bare `none` has the type TID_NONE, which goes where an
+# optional is wanted and nowhere else (see types_structurally_equal).
 #
-# a bare `none` is deliberately NOT that sentinel. it carries TID_NONE,
-# which participates in every comparison and satisfies exactly one kind of
-# target: an optional. see types_structurally_equal.
-#
-# a few entry points (c_run_module, c_check_expr) and globals keep a c_
-# prefix from when every module shared one flat symbol namespace; newer
-# code does not follow it.
+# what the modules of the checker share is in checker_state.pith, and what the later passes read
+# as well is in checker_tables.pith. the `c_` at the start of some names has no meaning.
 
 from types import TypeInfo, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, lookup_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import is_builtin_type_name, module_of_type, rename_late_body, written_name

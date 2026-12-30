@@ -1,23 +1,21 @@
-# checker_tables.pith — shared cross-pass lookup tables for semantic analysis
+# checker_tables.pith: what the checker found out, for the passes that come after it
 #
-# holds the core tables populated during Pass 1/2 of `checker.pith` and read
-# by sibling passes (`checker_guards.pith`, `checker_equality.pith`,
-# `sharing_*.pith`, `ir_*.pith`, and LSP tooling):
-#   - expression_type_cache (AST node -> resolved TypeId)
-#   - definition_of (use-site AST node -> declaration AST node)
-#   - struct/enum instance declarations and module-ownership maps
-#   - interface declaration index and impl-set membership
+# the checker fills these tables. the modules below it (checker_guards.pith, checker_equality.pith),
+# the sharing pass, the emitter and the language server read them:
+#   - the type of each expression
+#   - the declaration that each use of a name means
+#   - the instances of generic structs and enums, and the module that each declaration is in
+#   - the interfaces, and which types implement them
 #
-# keeping these in a lower module lets `checker_guards.pith` and
-# `checker_equality.pith` live cleanly outside `checker.pith` with an acyclic
-# import graph and a single atomic snapshot (`CheckerTablesSnapshot`).
+# they are in a module of their own because the readers can't import checker.pith, which imports
+# some of them.
 
 from ast import Node, get_node, strip_generic_params
 from checker_interfaces import has_interface_declaration
 from checker_methods import declaration_that_runs
 from types import get_type_info, lookup_type_id, is_error_type, TID_ERR
 
-# expression type cache — populated by checker, queried by guards, sharing, IR, LSP
+# the type of each expression
 mut expression_type_cache: Map[Int, Int] := {}
 # the one with the types of the program's plain code, while another is in its place
 mut program_types: Map[Int, Int]? := none

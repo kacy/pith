@@ -10,7 +10,7 @@ from ast import get_node, node_count, node_kind, node_value, set_node_value, unw
 from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
 from package_manifest import pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
-from pith_builtins import TABLE, TESTING, builtin_modules_named, builtin_modules_of
+from pith_builtins import TABLE, TESTING, builtin_modules_named, builtin_modules_of, is_in_library
 import std.bytes as bytes
 import std.fs as fs
 import std.os as os
@@ -235,16 +235,17 @@ mut files_being_checked: Map[String, Bool] := {}
 # whether the walk keeps the tests of imported files, and of the standard library's
 mut keeps_tests := false
 mut keeps_std_tests := false
-# whether the functions of the standard library are parsed and checked only when something calls
-# them
-mut defers_std_bodies := false
-
-## leave the bodies of the standard library's functions for later.
-pub fn defer_std_bodies():
-    defers_std_bodies = true
-
 # stdlib root - set before resolving imports
 mut stdlib_root_directory: String := ""
+# whether the bodies of the standard library's functions are left for later
+mut defers_std_bodies := false
+
+## leave the bodies of the standard library's functions in the files read from now on for
+## parse_deferred_body, or stop doing so. that is for the library of the toolchain only: one that
+## was found beside the program is the program's own.
+pub fn set_defers_std_bodies(on: Bool):
+    defers_std_bodies = on and stdlib_root_directory == dr_trusted_stdlib_root()
+
 # the stdlib root never moves while a process lives, and finding it
 # walks up to twenty parent directories with dir_exists probes — a
 # long-lived tool re-running the pipeline per keystroke avoids repeating
@@ -1118,6 +1119,13 @@ pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool, linked: Li
         wanted.clear()
     return roots
 
+# whether the bodies of a module can wait until something needs them. those of a program can't:
+# they are checked in any case. the functions of the library that is linked change values that a
+# program has too, so the emitter has to see what they write to, also when the program doesn't
+# call them itself.
+fn has_deferrable_bodies(module_path: String, file_path: String) -> Bool:
+    return module_path.starts_with("std.") and not is_in_library(module_path) and is_std_file(file_path)
+
 fn keeps_tests_of(module_path: String) -> Bool:
     return keeps_tests and (keeps_std_tests or not module_path.starts_with("std."))
 
@@ -1203,7 +1211,7 @@ pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[I
         tokens := lex_all(if keeps_tests_of(canon_path): content else: dr_strip_imported_tests(content))
         range_start := node_count()
         parse_started := time.mono_nanos()
-        set_defers_bodies(defers_std_bodies and canon_path.starts_with("std."))
+        set_defers_bodies(defers_std_bodies and has_deferrable_bodies(canon_path, file_path))
         mod_root := parse_with_file(tokens, file_path)
         set_defers_bodies(false)
         parse_ended := time.mono_nanos()

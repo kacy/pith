@@ -1,13 +1,14 @@
 from lexer import lex_all
-from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from pith_builtins import LIBRARY, LIBRARY_MODULES, TESTING, builtins_of, library_builtins
+from parser import drop_deferred_bodies, parse_with_file, parser_diagnostics, parser_has_errors
+from pith_builtins import LIBRARY, LIBRARY_MODULES, TESTING, builtins_of, is_in_library, library_builtins
 from ast import reset_arena, get_node, unwrap_pub
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import add_startup_call, begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
-from driver import init_driver, defer_std_bodies, resolve_builtin_modules, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line, startup_order
+from driver import init_driver, is_std_file, set_defers_std_bodies, resolve_builtin_modules, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line, startup_order
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module
-from program_graph import ProgramFns, build_program_fns, check_reachable_bodies, prune_to, reachable_fn_nodes
-from sharing_lint import add_sharing_errors
+from checker_diagnostics import checker_get_diagnostics
+from program_graph import build_program_fns, prune_dead_std, reachable_fn_nodes
+from sharing_lint import add_sharing_errors_with_graph
 from type_aliases import expand_type_aliases
 from type_names import separate_entry_types, separate_import_types
 from errors import render_diagnostics, render_diagnostics_for_path, has_errors, unreadable_source_message
@@ -38,8 +39,8 @@ struct CliArgs:
 struct ParsedModule:
     root: Int
     import_roots: List[Int]
-    # the functions that the program can run, when that is known already
-    reached: Map[Int, Bool]?
+    # the functions that the program can run
+    reached: Map[Int, Bool]
 
 fn usage():
     print("usage: ir_driver [--combined] [--tests] [--validate] [--live | --optimize] [--output <out.ir>] <file.pith>")
@@ -234,11 +235,13 @@ fn parse_args() -> CliArgs:
 
     return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures, has_library, is_library, output)
 
-fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> ParsedModule!:
+# `linked` are the modules that are in the library, and `called` the builtins that something calls
+# which isn't in the source.
+fn parse_and_check(path: String, emit_tests: Bool, linked: List[String], called: List[String]) -> ParsedModule!:
     source := read_file(path) catch:
         print_err(unreadable_source_message(path))
         exit(1)
-        return ParsedModule(0, [], none)
+        return ParsedModule(0, [], {})
     tokens := lex_all(source)
     reset_arena()
     root := parse_with_file(tokens, path)
@@ -247,8 +250,9 @@ fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> Pars
         exit(1)
 
     init_driver(path)
-    if env("PITH_LAZY") != "0" and not linked.is_empty():
-        defer_std_bodies()
+    # a program needs few of the functions of the standard library. the bodies of the others aren't
+    # parsed or checked, except for who works on that library.
+    set_defers_std_bodies(not is_std_file(path) and env("PITH_SHARING_FULL") != "1")
     t_imp0 := time.mono_millis()
     import_roots := resolve_imports(root, path)!
     import_roots.extend(resolve_builtin_modules(path, emit_tests, linked)!)
@@ -267,22 +271,22 @@ fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> Pars
     set_checker_module_path("")
     set_checker_file_path(path)
     t_chk1 := time.mono_millis()
-    entry_diags := c_run_module(root)
-    mut known: ProgramFns? := none
-    mut reached: Map[Int, Bool]? := none
-    if env("PITH_LAZY") != "0" and not linked.is_empty() and not has_errors(entry_diags):
+    mut diags := c_run_module(root)
+    t_rch0 := time.mono_millis()
+    mut t_shr0 := t_rch0
+    mut reached: Map[Int, Bool] := {}
+    if not has_errors(diags):
         mut all_roots: List[Int] := [root]
         all_roots.extend(import_roots)
         fns := build_program_fns(all_roots)
-        found := check_reachable_bodies(all_roots, fns, emit_tests, if emit_tests: builtins_of(TESTING) else: [])
-        prune_to(fns, found)
-        known = fns
-        reached = found.emitted
-    t_shr0 := time.mono_millis()
-    diags := add_sharing_errors(entry_diags, root, path, import_roots, known)
+        prune_dead_std(all_roots, fns)
+        reached = reachable_fn_nodes(all_roots, fns, emit_tests, called)
+        t_shr0 = time.mono_millis()
+        diags = add_sharing_errors_with_graph(checker_get_diagnostics(), all_roots, path, fns)
+        drop_deferred_bodies()
     t_shr1 := time.mono_millis()
     if env("PITH_TIMINGS") == "1":
-        print_err("ir_driver parse_check: imports={t_imp1 - t_imp0}ms ({import_timing_line()}) check_mods={t_chk1 - t_imp1}ms check_entry={t_shr0 - t_chk1}ms sharing={t_shr1 - t_shr0}ms")
+        print_err("ir_driver parse_check: imports={t_imp1 - t_imp0}ms ({import_timing_line()}) check_mods={t_chk1 - t_imp1}ms check_entry={t_rch0 - t_chk1}ms reach={t_shr0 - t_rch0}ms sharing={t_shr1 - t_shr0}ms")
     if has_errors(diags):
         print_err(render_diagnostics_for_path(diags, path, source)!)
         exit(1)
@@ -424,7 +428,7 @@ fn emit_module_ir_lines(root: Int, import_roots: List[Int], module_path: String,
     return emit_ir_lines(root)
 
 fn emit_single_file(path: String, emit_tests: Bool) -> String!:
-    parsed := parse_and_check(path, emit_tests, [])!
+    parsed := parse_and_check(path, emit_tests, [], [])!
     reset_startup_init_funcs()
     set_test_source_file(if emit_tests: path else: "")
     configure_all_module_roots(parsed.import_roots)
@@ -450,6 +454,15 @@ fn library_functions() -> List[String]:
     names.push(LIBRARY_START)
     return names
 
+# fail for a module with functions in the library that the front end of other programs doesn't
+# know of (has_deferrable_bodies).
+fn check_library_modules(import_roots: List[Int], reached: Map[Int, Bool]) -> Bool!:
+    for root in import_roots:
+        module := get_resolved_module_path(root)
+        if has_reached_fn(root, reached) and not is_in_library(module):
+            fail "{module} has functions in the library, so it has to be in LIBRARY_PARTS (pith_builtins.pith)"
+    return true
+
 # a program as the library: others can call its builtins, and its `main` is what they call first.
 fn as_library(lines: List[String]) -> List[String]:
     mut out := library_functions().map(fn(name: String) => "export {name}")
@@ -468,7 +481,9 @@ fn emit_combined_file(args: CliArgs) -> String!:
     emit_tests := args.emit_tests
     show_timings := env("PITH_TIMINGS") == "1"
     t0 := time.mono_millis()
-    parsed := parse_and_check(path, emit_tests, if args.has_library: LIBRARY_MODULES else: [])!
+    # the `main` of the tests calls some builtins, and programs call those of the library
+    called := if emit_tests: builtins_of(TESTING) elif args.is_library: library_builtins() else: []
+    parsed := parse_and_check(path, emit_tests, if args.has_library: LIBRARY_MODULES else: [], called)!
     t1 := time.mono_millis()
     set_test_source_file(if emit_tests: path else: "")
     root := parsed.root
@@ -490,11 +505,10 @@ fn emit_combined_file(args: CliArgs) -> String!:
     begin_combined_strings()
     mut all_roots: List[Int] := [root]
     all_roots.extend(parsed.import_roots)
-    # the `main` of the tests calls some builtins, and programs call those of the library
-    called := if emit_tests: builtins_of(TESTING) elif args.is_library: library_builtins() else: []
-    reached := if let known = parsed.reached: known else: reachable_fn_nodes(all_roots, emit_tests, called)
-    set_reachable_nodes(reached)
-    import_roots := without_unused_builtins(root, parsed.import_roots, reached)
+    set_reachable_nodes(parsed.reached)
+    import_roots := without_unused_builtins(root, parsed.import_roots, parsed.reached)
+    if args.is_library:
+        check_library_modules(import_roots, parsed.reached)!
     t2 := time.mono_millis()
     mut all_lines: List[String] := []
     roots_by_path := module_root_map(import_roots)
@@ -523,7 +537,7 @@ fn emit_combined_file(args: CliArgs) -> String!:
     lines := if args.is_finished: finished(combined_lines, args.has_direct_closures, if args.has_library: library_functions() else: [])! else: combined_lines
     t5 := time.mono_millis()
     if show_timings:
-        print_err("ir_driver timings: parse_check={t1 - t0}ms reach={t2 - t1}ms emit={t3 - t2}ms (p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) validate={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={all_lines.len()}")
+        print_err("ir_driver timings: parse_check={t1 - t0}ms setup={t2 - t1}ms emit={t3 - t2}ms (p1={ir_prof_p1_us / 1000}ms p2={ir_prof_p2_us / 1000}ms body={ir_prof_body_us / 1000}ms) validate={t4 - t3}ms finish={t5 - t4}ms modules={all_roots.len()} lines={all_lines.len()}")
     write_ir(args, lines)!
     return ""
 

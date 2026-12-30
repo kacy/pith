@@ -102,8 +102,8 @@ pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: Prog
             found := spawn_reached_from(idx, fns, files, visited)
             if found != "":
                 return found
-    # Any `Drop.drop()` destructor in any loaded module can run implicitly on
-    # value release without an explicit `.drop()` call in the AST.
+    # the `Drop.drop()` destructor of any type that the program reaches can run implicitly
+    # on value release without an explicit `.drop()` call in the AST.
     if fns.methods_by_name.contains_key("drop"):
         for drop_idx in fns.methods_by_name["drop"]:
             found := spawn_reached_from(drop_idx, fns, files, visited)
@@ -111,10 +111,10 @@ pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: Prog
                 return found
     return ""
 
-# where a function reaches a spawn, as "file:line", or "" when it does not or
-# the search has already been through it
+# where a function reaches a spawn, as "file:line", or "" when it does not, the
+# search has already been through it or the program can't run it
 fn spawn_reached_from(idx: Int, fns: ProgramFns, files: List[String], visited: Map[Int, Bool]) -> String:
-    if visited.contains_key(idx):
+    if visited.contains_key(idx) or not is_live_fn(fns, idx):
         return ""
     visited.insert(idx, true)
     module := fns.module_of[idx]
@@ -241,6 +241,12 @@ pub fn implicit_calls(idx: Int, fns: ProgramFns) -> List[Int]:
         push_implicit_call(receiver_idx, implicit.0, fns, calls)
     fns.implicit.insert(idx, calls)
     return calls
+
+# leave the calls in a subtree to be found again, when its values have more types than before.
+fn forget_implicit_calls(idx: Int, fns: ProgramFns):
+    fns.implicit.remove(idx)
+    for child in get_node(idx).children:
+        forget_implicit_calls(child, fns)
 
 # the method that the lowering calls at a node, and the values that it calls it on.
 fn implicit_receivers(node: Node) -> (String, List[Int]):
@@ -949,25 +955,10 @@ WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode
 ## reachable from the entry module (`roots[0]`), module global initializers,
 ## and reached types' field defaults and `impl I for S` / `Drop.drop` methods.
 ## `called` are the builtins that something calls which isn't in the source.
-pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool, called: List[String]) -> Map[Int, Bool]:
-    return reachable_from_seeds(roots, build_program_fns(roots), emit_tests, called, false)
-
-## what a program can run.
-pub struct Reached:
-    ## what the emitter needs
-    pub emitted: Map[Int, Bool]
-    ## that, and what else the sharing passes look at
-    judged: Map[Int, Bool]
-
-## parse and check the bodies that were left for later and that the program can run, or that the
-## sharing passes look at.
-pub fn check_reachable_bodies(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String]) -> Reached:
-    judged := reachable_from_seeds(roots, fns, false, [], true)
-    return Reached(reachable_from_seeds(roots, fns, emit_tests, called, false), judged)
-
-pub fn prune_to(fns: ProgramFns, reached: Reached):
-    fns.live = reached.judged
-    fns.pruned = true
+## this and prune_dead_std parse and check the bodies that they get to and that
+## were left for later.
+pub fn reachable_fn_nodes(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String]) -> Map[Int, Bool]:
+    return reachable_from_seeds(roots, fns, emit_tests, called, false)
 
 ## limit the sharing passes to functions the program can run. every function
 ## outside `std` stays live whether or not anything calls it, so user code is
@@ -1075,12 +1066,15 @@ fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, cal
     # 3. Iterative worklist DFS over call graph (`Drop.drop` methods are seeded
     # automatically through `iface_impls_by_type` whenever their struct/enum is reached).
     mut wi := 0
-    mut again: Map[Int, Bool] := {}
     mut visited: Set[Int] := {}
+    # the generic functions that got new types after the walk had been there
+    mut again: List[Int] := []
     while wi < worklist.len() or not again.is_empty():
         if wi == worklist.len():
-            worklist.extend(again.keys().sort())
-            again.clear()
+            for f_idx in again:
+                forget_implicit_calls(f_idx, fns)
+                worklist.push(f_idx)
+            again = []
         cur := worklist[wi]
         wi += 1
         if not fns.module_of.contains_key(cur):
@@ -1088,10 +1082,9 @@ fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, cal
         mod_i := fns.module_of[cur]
         visited.add(cur)
         c_check_deferred_body(cur)
-        # a body can use a generic one for a new type, which then has more to call
         for walked in c_take_walked():
-            if visited.contains(walked):
-                again.insert(walked, true)
+            if visited.contains(walked) and not again.contains(walked):
+                again.push(walked)
         cur_node := get_node(cur)
         # a body that the compiler writes (ir_decode_emit.pith) calls functions of its module
         # that aren't in the source

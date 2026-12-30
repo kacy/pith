@@ -159,10 +159,12 @@ It can call the system through `extern "c"`, and the runtime through `extern "pi
 only std can use (see [the IR contract](ir-contract.md)). The compiler loads the module only
 for a program that names the builtin, but that program compiles the module too, so keep it
 small. The modules in `LIBRARY_MODULES` are the exception: they are
-[compiled once](ir-contract.md#the-pith-library). A system call that can take a while
-belongs in a `blocking fn`, and a function that makes many of them in a row belongs in an
-errand (`std/runtime/errand.pith`), so that other tasks keep running. Code that shares words
-of raw memory between tasks uses the `pith_atomic_` functions, and needs a model
+[compiled once](ir-contract.md#the-pith-library). If one of them calls a function of another
+`std` module, that module has to be in `LIBRARY_PARTS`; the build of the library fails until
+it is. A system call that can take a while belongs in a `blocking fn`, and a function that
+makes many of them in a row belongs in an errand (`std/runtime/errand.pith`), so that other
+tasks keep running. Code that shares words of raw memory between tasks uses the
+`pith_atomic_` functions, and needs a model
 ([testing](internals/testing.md#protocols-between-threads)).
 
 To move a builtin from the runtime to Pith, build the compiler once while the runtime

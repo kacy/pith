@@ -1,28 +1,35 @@
-# untagged_stores.pith - a borrowed value stored in a container that takes no count
-# of it
+# untagged_stores.pith - a counted value stored where nothing takes a count of it
 #
-# the balance rule can't see this. a plain store such as `map_insert` leaves the
-# caller its count, and the container takes one of its own. that holds only for a
-# container built with a tag for its elements. one built without takes nothing, so it
-# is left with a value whose only count belongs to someone else, who frees it on the
-# next overwrite. the caller's counts balance either way.
+# the balance rule can't see this. a store without the value's kind leaves the caller its
+# count, and the holder takes none of its own. so the holder is left with a value whose only
+# count belongs to someone else, who frees it. the caller's counts balance either way.
 #
-# this follows each function's untagged containers through its slots and through
-# struct fields. a store that carries the value's kind, such as `map_insert_kind`,
-# lets the container take the value over, so only the plain stores are checked.
+# the emitter picks such a store for a value without a count, so it is wrong when the value
+# has one, or when nothing says whether it has. the stores are:
 #
-# it also reports a struct built over the error type, such as `struct:Bag[<error>]`.
+# - a capture of a closure on the heap. one on the stack ends before the function does, and
+#   borrows what it captures.
+# - a plain store in a map, such as `map_insert`. `map_insert_kind` carries the value's kind.
+# - a store in a list that was built without a tag for its elements. this follows such lists
+#   through the slots of a function and through struct fields.
+# - the first value of a threadlocal whose tag is 0, and a store in one.
+#
+# a list or a channel that is built without a tag and goes to another function is wrong too
+# when the type of the expression says that it holds counted values.
+#
+# this also reports a struct built over the error type, such as `struct:Bag[<error>]`.
 # that is an instance whose type parameter was never settled, so its container
-# defaults have no tag, and other functions store in them. a generic owner's method is
-# also in the ir once as a template that nothing calls, so this looks only at `main`
-# and the functions that some instruction names.
+# defaults have no tag, and other functions store in them.
+#
+# a generic owner's method is also in the ir once as a template that nothing calls, where the
+# kinds are open. so this looks only at `main` and the functions that some instruction names.
 
 from blocks import Block, blocks_of
-from facts import TAGGED_STORES, UNTAGGED_CONSTRUCTORS, has_count
+from facts import Facts, LIST_STORES, MAP_STORES, ResultValue, has_count, is_scalar
 from ir import Call, Instruction
-from marked_ir import Function, MarkedIr
+from marked_ir import Function, MarkedIr, makes_plain
 
-## the untagged containers that may be in each register and each slot or field, with
+## the untagged lists that may be in each register and each slot or field, with
 ## the instruction that built them.
 struct Untagged:
     registers: Map[String, String] = {}
@@ -42,33 +49,38 @@ impl Untagged:
         return self.registers.len() + self.slots.len() > before
 
 struct UntaggedCheck:
+    facts: Facts
     ir: MarkedIr
     function: Function
     ## the kind of each register, from what set it
     kinds: Map[String, String] = {}
+    ## the kind of each slot without a mark, from what is stored in it
+    slot_kinds: Map[String, String] = {}
+    heap_closures: Set[String] = {}
 
-## "function: problem" for each value stored in a container that takes no count.
-pub fn check_untagged_stores(ir: MarkedIr) -> List[String]:
-    mut problems: List[String] := []
-    mut over_error: List[(String, String)] := []
+## "function: problem" for each value stored where nothing takes a count of it.
+pub fn check_untagged_stores(facts: Facts, ir: MarkedIr) -> List[String]:
+    mut problems: List[(String, String)] := []
     for function in ir.functions:
-        mut builds_untagged := false
+        check := UntaggedCheck(facts: facts, ir: ir, function: function)
+        mut has_store := false
+        mut builds_list := false
         for instruction in function.body:
-            match instruction:
-                Instruction.CallFunction(call) if UNTAGGED_CONSTRUCTORS.contains(call.callee) =>
-                    builds_untagged = true
-                _ if builds_over_error(instruction) => over_error.push((function.name, instruction.text()))
-                _ => continue
-        if builds_untagged:
-            check := UntaggedCheck(ir: ir, function: function)
-            problems.extend(check.problems().map(fn(problem: String) => "{function.name}: {problem}"))
-    if over_error.is_empty():
-        return problems
+            if builds_over_error(instruction):
+                problems.push((function.name, "`{instruction.text()}` builds a struct over an unresolved type parameter, whose container defaults take no count of what is stored into them"))
+            if let Instruction.CallFunction(call) = instruction:
+                has_store = has_store or check.takes_no_count(call)
+                builds_list = builds_list or check.builds_untagged(call)
+        if has_store or builds_list:
+            check.note_kinds()
+            mut found := check.uncounted_stores()
+            if builds_list:
+                found.extend(check.list_problems())
+            problems.extend(found.map(fn(problem: String) => (function.name, problem)))
+    if problems.is_empty():
+        return []
     named := ir.named_words()
-    for found in over_error:
-        if found.0 == "main" or named.contains(found.0):
-            problems.push("{found.0}: `{found.1}` builds a struct over an unresolved type parameter, whose container defaults take no count of what is stored into them")
-    return problems
+    return problems.filter(fn(found: (String, String)) => found.0 == "main" or named.contains(found.0)).map(fn(found: (String, String)) => "{found.0}: {found.1}")
 
 fn builds_over_error(instruction: Instruction) -> Bool:
     return match instruction:
@@ -76,27 +88,46 @@ fn builds_over_error(instruction: Instruction) -> Bool:
         Instruction.CallFunction(call) => call.callee == "pith_struct_alloc" and call.kind.contains("<error>")
         _ => false
 
+fn has_no_count(kind: String) -> Bool:
+    return kind != "unknown" and not has_count(kind)
+
+## a value of this kind, for a message.
+fn described(kind: String) -> String:
+    return if kind == "unknown": "a value of unknown kind" else: "a borrowed {kind}"
+
 impl UntaggedCheck:
-    fn problems() -> List[String]:
+    fn constant(call: Call, at: Int) -> String:
+        return self.function.constants.get(call.arguments.get(at).unwrap_or("")).unwrap_or("")
+
+    ## whether a call builds a list whose elements it takes no count of.
+    fn builds_untagged(call: Call) -> Bool:
+        return call.callee == "pith_list_new_default" or call.callee == "pith_list_of" and self.constant(call, 0) == "0"
+
+    ## whether a call is a store that takes no count, or builds a channel that takes none.
+    fn takes_no_count(call: Call) -> Bool:
+        return match call.callee:
+            "pith_closure_set_env" => true
+            "pith_tls_set_tagged" | "pith_tls_get_or_init_tagged" => self.constant(call, 2) == "0"
+            "Channel" => self.constant(call, 1) == "0"
+            name => MAP_STORES.contains_key(name)
+
+    ## the kind of the value in a register.
+    fn kind_of(register: String) -> String:
+        if let marked = self.function.kinds.get(register):
+            return marked
+        return self.kinds.get(register).unwrap_or("unknown")
+
+    fn note_kinds():
         for instruction in self.function.body:
             self.note_kind(instruction)
-        blocks := blocks_of(self.function.body)
-        starts := self.states_at_starts(blocks)
-        mut problems: List[String] := []
-        for block, at in blocks:
-            if let start = starts.get(at):
-                state := start.copy()
-                for instruction in block.body:
-                    if let Instruction.CallFunction(call) = instruction:
-                        if let problem = self.problem_with(state, call):
-                            problems.push("`{instruction.text()}` {problem}")
-                    self.run(state, instruction)
-        return problems
+        # a loop can load a slot in a line above the one that stores in it
+        for instruction in self.function.body:
+            self.note_kind(instruction)
 
     fn note_kind(instruction: Instruction):
         match instruction:
             Instruction.CallFunction(call) | Instruction.CallForPair(_, call) =>
-                self.kinds[call.result] = call.kind
+                self.kinds[call.result] = self.result_kind(call)
             Instruction.CallPointer(call) | Instruction.CallClosure(call) =>
                 self.kinds[call.result] = call.kind
             Instruction.ValueOf(result, _, kind) | Instruction.Allocate(result, kind, _) =>
@@ -104,15 +135,75 @@ impl UntaggedCheck:
             Instruction.ReadField(field) => self.kinds[field.result] = field.kind
             Instruction.Binary("concat", result, _, _) | Instruction.Concat(result, _, _) | Instruction.Append(result, _, _) =>
                 self.kinds[result] = "string"
-            Instruction.ClosureOf(result, _) => self.kinds[result] = "closure"
-            Instruction.Load(result, name) =>
-                # a local's kind comes before that of a global with its name
-                if let kind = self.function.kinds.get(name):
+            Instruction.ClosureOf(result, _) =>
+                self.kinds[result] = "closure"
+                self.heap_closures.add(result)
+            Instruction.StackClosureOf(result, _) => self.kinds[result] = "closure"
+            Instruction.StackTuple(result, _) => self.kinds[result] = "tuple"
+            Instruction.Load(result, slot) =>
+                if let kind = self.slot_kind(slot):
                     self.kinds[result] = kind
-                else:
-                    if let kind = self.ir.globals.get(name):
-                        self.kinds[result] = kind
+            Instruction.Store(slot, value) if self.marked_kind(slot) == none =>
+                if let kind = self.kinds.get(value):
+                    self.slot_kinds[slot] = joined(self.slot_kinds.get(slot).unwrap_or(kind), kind)
+            _ if makes_plain(instruction) =>
+                for register in instruction.writes():
+                    self.kinds[register] = "int"
             _ => return
+
+    ## the kind of a call's result. a function of the runtime can say that it is a number where
+    ## the call doesn't, such as the handle of a task.
+    fn result_kind(call: Call) -> String:
+        if call.kind == "unknown":
+            if let ownership = self.facts.ownership(call.callee):
+                if ownership.result == ResultValue.Plain:
+                    return "int"
+        return call.kind
+
+    ## a local's kind comes before that of a global with its name.
+    fn marked_kind(slot: String) -> String?:
+        if let kind = self.function.kinds.get(slot):
+            return kind
+        return self.ir.globals.get(slot)
+
+    fn slot_kind(slot: String) -> String?:
+        if let kind = self.marked_kind(slot):
+            return kind
+        return self.slot_kinds.get(slot)
+
+    ## the stores that take no count whatever holds the value.
+    fn uncounted_stores() -> List[String]:
+        mut problems: List[String] := []
+        for instruction in self.function.body:
+            if let Instruction.CallFunction(call) = instruction:
+                if let problem = self.problem_with(call):
+                    problems.push("`{instruction.text()}` {problem}")
+        return problems
+
+    fn problem_with(call: Call) -> String?:
+        match call.callee:
+            "pith_closure_set_env" if self.heap_closures.contains(call.arguments[0]) =>
+                return self.stored_without_count(call, 2, "a closure on the heap")
+            "pith_tls_set_tagged" if self.takes_no_count(call) =>
+                return self.stored_without_count(call, 1, "a threadlocal without a tag")
+            "pith_tls_get_or_init_tagged" if self.takes_no_count(call) =>
+                return if has_no_count(call.kind): none else: "starts a threadlocal without a tag with a value of kind {call.kind}, which it takes no count of"
+            "Channel" if self.takes_no_count(call) => return self.built_without_tag(call, "a channel")
+            name =>
+                if let at = MAP_STORES.get(name):
+                    return self.stored_without_count(call, at, "a map without its kind")
+        return none
+
+    fn stored_without_count(call: Call, at: Int, holder: String) -> String?:
+        kind := self.kind_of(call.arguments[at])
+        return if has_no_count(kind): none else: "stores {described(kind)} into {holder}, which takes no count of it"
+
+    ## what is wrong with a list or a channel that has no tag, from the kind that a mark gives
+    ## its elements. a number has no mark.
+    fn built_without_tag(call: Call, what: String) -> String?:
+        if let kind = self.function.elements.get(call.result):
+            return "builds {what} without a tag, for elements of kind {kind}"
+        return none
 
     ## a struct field, named by its struct and its index, or none when the struct is
     ## not known. an allocation has the type `struct:Name`, and a slot's mark `Name`.
@@ -124,7 +215,7 @@ impl UntaggedCheck:
             return "{name}:{index}"
         return none
 
-    ## the containers that some path can bring to the start of each block that runs.
+    ## the lists that some path can bring to the start of each block that runs.
     fn states_at_starts(blocks: List[Block]) -> Map[Int, Untagged]:
         mut starts := {0: Untagged()}
         mut work := [0]
@@ -141,13 +232,13 @@ impl UntaggedCheck:
 
     fn run(state: Untagged, instruction: Instruction):
         match instruction:
-            Instruction.CallFunction(call) if UNTAGGED_CONSTRUCTORS.contains(call.callee) =>
+            Instruction.CallFunction(call) if self.builds_untagged(call) =>
                 state.registers[call.result] = instruction.text()
             Instruction.Load(result, slot) => copy_entry(state.slots, slot, state.registers, result)
             Instruction.Store(slot, value) => copy_entry(state.registers, value, state.slots, slot)
             Instruction.ReadField(field) => copy_entry(state.slots, self.field_of(field.object, field.offset / 8).unwrap_or(""), state.registers, field.result)
             # a field is named by its struct's type, and other structs of that type may
-            # hold an untagged container still. so a store of another value clears nothing.
+            # hold an untagged list still. so a store of another value clears nothing.
             Instruction.StoreField(object, index, value) =>
                 if let built = state.registers.get(value):
                     if let field = self.field_of(object, index):
@@ -156,15 +247,35 @@ impl UntaggedCheck:
                 for register in instruction.writes():
                     state.registers.remove(register)
 
-    ## what is wrong with a call that stores a value in a container.
-    fn problem_with(state: Untagged, call: Call) -> String?:
-        if let at = TAGGED_STORES.get(call.callee):
-            if let value = call.arguments.get(at):
-                kind := self.kinds.get(value).unwrap_or("unknown")
-                if has_count(kind):
-                    if let built = state.registers.get(call.arguments[0]):
-                        return "stores a borrowed {kind} into a container built untagged by `{built}`, which takes no count of it"
+    ## what is wrong with the lists that are built without a tag.
+    fn list_problems() -> List[String]:
+        blocks := blocks_of(self.function.body)
+        starts := self.states_at_starts(blocks)
+        mut problems: List[String] := []
+        for block, at in blocks:
+            if let start = starts.get(at):
+                state := start.copy()
+                for instruction in block.body:
+                    if let Instruction.CallFunction(call) = instruction:
+                        if let problem = self.problem_with_list(state, call):
+                            problems.push("`{instruction.text()}` {problem}")
+                    self.run(state, instruction)
+        return problems
+
+    ## what is wrong with a call that puts a value in a list.
+    fn problem_with_list(state: Untagged, call: Call) -> String?:
+        if self.builds_untagged(call):
+            return self.built_without_tag(call, "a list")
+        if let at = LIST_STORES.get(call.callee):
+            if let built = state.registers.get(call.arguments[0]):
+                return self.stored_without_count(call, at, "a list built without a tag by `{built}`")
         return none
+
+## the kind of a slot that gets values of both kinds.
+fn joined(a: String, b: String) -> String:
+    if has_count(a) or has_no_count(b):
+        return a
+    return b
 
 ## give `target` in `to` what `source` has in `entries`, or nothing.
 fn copy_entry(entries: Map[String, String], source: String, to: Map[String, String], target: String):

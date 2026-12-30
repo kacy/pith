@@ -2175,14 +2175,16 @@ fn check_declaration(node_idx: Int):
         current_checked_fn_idx = node_idx
         check_function_declaration(node)
         current_checked_fn_idx = prev_fn
-    elif node.kind == "struct_decl" and declaration_has_generic_params(node):
-        check_generic_struct_non_param_fields(node)
-    elif node.kind == "struct_decl" and predeclared_type_ids.contains_key(node_idx):
-        struct_tid := predeclared_type_ids[node_idx]
-        for child, i in node.children.filter(fn(part: Int) => node_kind(part) == "field"):
-            check_field_default(get_node(child), get_type_info(struct_tid).field_types[i])
+    elif node.kind == "struct_decl":
+        is_generic := declaration_has_generic_params(node)
+        struct_tid := predeclared_type_ids.get_default(node_idx, -1)
+        if struct_tid >= 0 and not is_generic:
+            for child, i in node.children.filter(fn(part: Int) => node_kind(part) == "field"):
+                check_field_default(get_node(child), get_type_info(struct_tid).field_types[i])
         if extern_library(node) != "":
             check_extern_struct(struct_tid, node_idx)
+        elif is_generic:
+            check_generic_struct_non_param_fields(node)
     elif node.kind == "binding":
         check_binding_statement(node_idx, current_scope)
     elif node.kind == "impl_decl":

@@ -17,7 +17,7 @@
 # prefix from when every module shared one flat symbol namespace; newer
 # code does not follow it.
 
-from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
+from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, set_type_info, register_type_name, lookup_type_id, lookup_qualified_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import is_builtin_type_name, module_of_type, rename_late_body, type_parameter_names, written_name
 from parser import is_deferred_body, parse_deferred_body, parser_diagnostics, parser_has_errors
 from scope import create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope
@@ -26,21 +26,22 @@ from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, has_declaration_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string
-from checker_instances import add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, note_decoded_type, note_instance_call
+from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, enum_instance_decl_of, register_struct_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string
+from checker_instances import enter_request, enter_type_request, note_decoded_type, note_instance_call
 from checker_guards import register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_array_signature, refuse_misplaced_array
 from checker_equality import types_structurally_equal, types_compatible, is_same_type
-from checker_extern import C_FLOAT, check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
+from checker_extern import check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
-from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
+from checker_type_intern import intern_list_type, intern_set_type, intern_map_type
 from checker_builtins import is_builtin_binding
 from checker_diagnostics import checker_add_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, report_error_with_fix_at_name
 from checker_interfaces import register_interface_declaration_name, has_interface_declaration
 from checker_methods import register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, note_replaced_method
 from return_paths import missing_return_sites, statement_always_diverges
-from checker_state import DeferredCheck, Takes, active_assoc_bindings, active_subst_args, active_subst_params, assoc_type_binding_node, caught_error_type, checked_module_paths, checker_lambda_depth, checker_lambda_scope, checker_module_alias_lists, checker_module_files, checker_module_roots, checking_direct_callee_idx, checking_indexed_base_idx, checking_indexed_key_idx, checking_receiver_idx, checking_tail_match_node, checking_tail_match_return_type, checking_test_decl, closure_capture_names, closure_capture_scopes, closure_rebind_names, closure_rebind_nodes, current_checked_fn_idx, current_checked_root_idx, current_checker_module_path, current_scope, declaring_modules, deferred_checks, drop_escape_memo, drop_escape_memo_reason, drop_escape_reason, drops_checked, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, fn_bound_names, fn_weak_names, generic_body_requests, generic_body_worklist, generic_call_subst, generic_declaration_map, generic_drop_decls, generic_drop_walked, generic_inference_subst, generic_node_tids, impl_interface_args, interface_assoc_types, interface_coercions, interface_default_method_decls, lambda_inferred_return, literal_targets, local_alias_receivers, method_declared_kinds, method_type_map, missing_return_reported, module_aliases, name_visibility, open_empty_literal_bindings, optional_widened_arguments, pattern_range_const_values, pattern_rejected, place_takes, predeclared_type_ids, recording_generic_types, registering_pass_active, resolving_c_types, resolving_type_node, result_widened_arguments, settling_aliases, signature_alias_tables, struct_field_default_nodes, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, suppress_unknown_type_for, type_assoc_names, type_resolve_depth, unsettled_receivers, untyped_elements, untyped_empties, variant_defaults, waiting_aliases, waiting_aliases_module, walked_generics, written_children
-from checker_names import bare_name_import_sources, check_declared_type_names, current_module_imports_name, from_import_source_module, get_generic_declaration_index, has_generic_declaration, hides_builtin, is_program_generic, module_declares, module_member_binding, own_binding_index, process_import_aliases, refuse_foreign_generic, refuse_foreign_type, refuse_private_member, refuse_private_type, refuse_type, register_generic_declaration, report_not_imported
+from checker_state import DeferredCheck, Takes, active_assoc_bindings, active_subst_args, active_subst_params, assoc_type_binding_node, caught_error_type, checked_module_paths, checker_lambda_depth, checker_lambda_scope, checker_module_alias_lists, checker_module_files, checker_module_roots, checking_direct_callee_idx, checking_indexed_base_idx, checking_indexed_key_idx, checking_receiver_idx, checking_tail_match_node, checking_tail_match_return_type, checking_test_decl, closure_capture_names, closure_capture_scopes, closure_rebind_names, closure_rebind_nodes, current_checked_fn_idx, current_checked_root_idx, current_checker_module_path, current_scope, declaring_modules, deferred_checks, drop_escape_memo, drop_escape_memo_reason, drop_escape_reason, drops_checked, enum_instance_base_name, enum_instance_type_args, fn_bound_names, fn_weak_names, generic_body_requests, generic_body_worklist, generic_call_subst, generic_declaration_map, generic_drop_decls, generic_drop_walked, generic_inference_subst, generic_node_tids, impl_interface_args, interface_assoc_types, interface_coercions, interface_default_method_decls, lambda_inferred_return, literal_targets, local_alias_receivers, method_declared_kinds, method_type_map, missing_return_reported, module_aliases, name_visibility, open_empty_literal_bindings, optional_widened_arguments, pattern_range_const_values, pattern_rejected, place_takes, predeclared_type_ids, recording_generic_types, registering_pass_active, resolving_c_types, resolving_type_node, result_widened_arguments, signature_alias_tables, struct_field_default_nodes, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, suppress_unknown_type_for, type_assoc_names, unsettled_receivers, untyped_elements, untyped_empties, variant_defaults, waiting_aliases, waiting_aliases_module, walked_generics, written_children
+from checker_names import bare_name_import_sources, check_declared_type_names, current_module_imports_name, from_import_source_module, get_generic_declaration_index, has_generic_declaration, hides_builtin, is_program_generic, module_member_binding, own_binding_index, process_import_aliases, refuse_foreign_generic, refuse_foreign_type, refuse_private_member, refuse_private_type, refuse_type, register_generic_declaration, report_not_imported
+from checker_types import build_instantiated_type_name, build_interface_type_name, check_type_implements_interface, check_type_parameter_bounds, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_module_scope, enter_signature_scope, generic_instance_args_of, generic_instance_base_of, generic_instance_decl_of, get_type_node_name, instantiate_checked_generic_type, instantiate_generic_enum_type, instantiate_generic_struct_type, leave_signature_scope, name_without_module, register_module_type_name, reject_unhashable_component, request_instance, resolve_assoc_binding, resolve_assoc_type_of_instance, resolve_generic_type, resolve_imported_type_name, resolve_named_type, resolve_type_implementation, resolve_type_name_module_scoped, resolve_type_with_substitution_map, resolve_written_type, settle_waiting_alias, trim_type_text, type_implements_drop
 
 # private sentinel for branches of if/if-let/match/select expressions that
 # unconditionally diverge (return/fail/break/continue/exit), distinct from
@@ -82,420 +83,6 @@ pub fn set_checker_module_path(module_path: String):
 # whichever file was named last.
 pub fn set_checker_file_path(file_path: String):
     checker_set_file_path(file_path)
-
-# build an instantiation name like "Pair[Int,String]"
-fn build_instantiated_type_name(base: String, type_args: List[Int]) -> String:
-    mut result := base + "["
-    for arg, i in type_args:
-        if i > 0:
-            result = result + ","
-        result = result + instance_type_arg_name(arg)
-    result = result + "]"
-    return result
-
-# ---------------------------------------------------------------
-# type resolution — resolve AST type expression nodes to TypeIds
-# ---------------------------------------------------------------
-
-# resolve a type expression node to its type id. an active generic
-# substitution (active_subst_params) applies through resolve_named_type.
-fn resolve_type_implementation(node_idx: Int) -> Int:
-    if node_idx < 0:
-        return TID_ERR
-    type_resolve_depth += 1
-    if type_resolve_depth > 128:
-        type_resolve_depth -= 1
-        report_error("E233", "type nesting too deep")
-        return TID_ERR
-    node := get_node(node_idx)
-    mut result := TID_ERR
-    if node.kind == "generic_type" and node.value == "Array":
-        result = make_array_type(node_idx, node.children, resolve_type_implementation(node.children[0]), active_subst_params)
-    elif node.kind == "type" or node.kind == "generic_type":
-        outer_type_node := resolving_type_node
-        resolving_type_node = node_idx
-        result = if node.kind == "type": resolve_named_type(node.value) else: resolve_generic_type_from_node(node)
-        resolving_type_node = outer_type_node
-    elif node.kind == "array_length":
-        report_error_at(node_idx, "E202", "{node.value} is not a type, and only an Array has a length")
-    elif node.kind == "optional_type":
-        inner := resolve_type_implementation(node.children[0])
-        if is_error_type(inner):
-            result = TID_ERR
-        else:
-            result = add_type_info(ti_optional(inner))
-    elif node.kind == "result_type":
-        ok := resolve_type_implementation(node.children[0])
-        mut err_tid := TID_STRING
-        if node.children.len() > 1:
-            err_tid = resolve_type_implementation(node.children[1])
-        result = add_type_info(ti_result(ok, err_tid))
-    elif node.kind == "tuple_type":
-        mut elems: List[Int] := []
-        for child in node.children:
-            elems.push(resolve_type_implementation(child))
-        result = add_type_info(ti_tuple(elems))
-    elif node.kind == "fn_type":
-        mut params: List[Int] := []
-        mut ret := TID_VOID
-        for child in node.children:
-            cn := get_node(child)
-            if cn.kind == "param":
-                params.push(resolve_type_implementation(cn.children[0]))
-            elif cn.kind == "returns":
-                ret = resolve_type_implementation(cn.children[0])
-        result = add_type_info(ti_function(params, ret))
-    type_resolve_depth -= 1
-    return if refuse_misplaced_array(node_idx, result): TID_ERR else: result
-
-fn resolve_imported_type_name(name: String) -> String:
-    parts := split_qualified_name(name)
-    alias := parts.0
-    member := parts.1
-    if member == "":
-        return name
-    if module_aliases.contains_key(alias) and lookup_type_id(member) >= 0 and module_declares(module_aliases[alias], member):
-        return member
-    return name
-
-# resolve a type name to the declaration that is actually in scope, honoring
-# module boundaries. the global type table (tt_names) is a single namespace, so
-# two modules that declare a struct of the same name overwrite each other there.
-# this consults the module-qualified table first: a bare name binds to the
-# current module's own struct, and an `alias.Type` binds to the aliased module's
-# struct. returns -1 when no module-scoped entry applies, so the caller falls
-# back to the global table (builtins and single-definition types resolve there).
-fn resolve_type_name_module_scoped(name: String) -> Int:
-    parts := split_qualified_name(name)
-    alias := parts.0
-    member := parts.1
-    if member != "" and module_aliases.contains_key(alias):
-        # `alias.Type` — bind to the aliased module's own declaration, never to
-        # whatever module last registered this name into the global table.
-        return lookup_qualified_type_id(module_aliases[alias], member)
-    if member == "":
-        # a bare name — prefer the current module's (or entry file's) own
-        # declaration, then any type brought in by `from mod import Type` or
-        # `from mod import *`, so a module checked later that declares a
-        # same-named struct cannot hijack the global name table.
-        if current_checker_module_path.len() > 0:
-            own := lookup_qualified_type_id(current_checker_module_path, name)
-            if own >= 0:
-                return own
-        else:
-            own := lookup_entry_type_id(name)
-            if own >= 0:
-                return own
-        for src in bare_name_import_sources(name):
-            by_src := lookup_qualified_type_id(src, name)
-            if by_src >= 0:
-                return by_src
-    return -1
-
-fn resolve_named_type(name: String) -> Int:
-    # a generic body walked against concrete types: its type parameters
-    # resolve to those types before anything else is consulted, and a
-    # dotted `T.Item` resolves through the concrete type's own binding
-    if active_subst_params.len() > 0:
-        for sp, si in active_subst_params:
-            if sp == name:
-                return active_subst_args[si]
-        if name.contains("."):
-            sparts := name.split(".")
-            if sparts.len() == 2:
-                for sp, si in active_subst_params:
-                    if sp == sparts[0]:
-                        assoc := resolve_assoc_type_of_instance(active_subst_args[si], sparts[1])
-                        if is_error_type(assoc) == false:
-                            return assoc
-    # an associated type name resolves to the binding of the impl currently
-    # being processed (e.g. `Item` -> `Int` inside `impl Container for IntBox`)
-    if active_assoc_bindings.contains_key(name):
-        return active_assoc_bindings[name]
-    # a dotted `T.Item` where T is a suppressed generic param isn't a real type
-    # yet — dispatch substitutes T and resolves the binding later
-    if name.contains("."):
-        dparts := name.split(".")
-        if dparts.len() == 2 and suppress_unknown_type_for.contains_key(dparts[0]):
-            return TID_ERR
-    settle_waiting_alias(name)
-    # module-scoped resolution wins so same-named structs in different modules
-    # never collide; it falls through to the global table when it doesn't apply.
-    scoped := resolve_type_name_module_scoped(name)
-    if scoped >= 0:
-        return scoped
-    resolved_name := resolve_imported_type_name(name)
-    tid := lookup_type_id(resolved_name)
-    if tid < 0:
-        # methods on a generic struct can reference the struct's type params
-        # (T, U, ...) — at registration time those aren't real types yet, but
-        # dispatch will re-resolve them with substitution
-        if suppress_unknown_type_for.contains_key(resolved_name):
-            return TID_ERR
-        if name == C_FLOAT:
-            if resolving_c_types:
-                return TID_FLOAT
-            report_error_with_fix_at(resolving_type_node, "E325", "Float32 is only for C functions and for memory that a Pointer reads", "use Float, which C calls double")
-            return TID_ERR
-        report_unknown_type("unknown type: " + name)
-        return TID_ERR
-    return tid
-
-fn resolve_generic_type_from_node(node: Node) -> Int:
-    mut base := resolve_imported_type_name(node.value)
-    # `alias.Box[T]` names the aliased module's generic, which a plain type
-    # this module declares under the bare name must not shadow
-    parts := split_qualified_name(node.value)
-    if parts.1 != "" and module_aliases.contains_key(parts.0):
-        qualified := module_generic_target_name(module_aliases[parts.0], parts.1)
-        if generic_declaration_map.contains_key(qualified):
-            base = qualified
-    mut type_args: List[Int] := []
-    for child in node.children:
-        type_args.push(resolve_type_implementation(child))
-    return resolve_generic_type(base, type_args)
-
-# a set element and a map key are hashed, and the containers hash exactly
-# three flavors: int, string and bytes. an int-family element takes the int
-# flavor, a String the string flavor and Bytes the bytes flavor, which hashes
-# and compares the value's content; every other type used to fall into the
-# string flavor anyway and misbehaved silently — it read whatever the value's
-# word pointed at as a c-string, so distinct lists collapsed into one entry
-# through their allocation headers, a struct compared raw memory bytes, a
-# plain enum inserted nothing at all, and a float crashed the process. the
-# phrase names what was written so the message reads back the source ("an
-# optional", "a list", "Float"), and "" means the type is hashable — or not
-# yet concrete: a generic parameter passes here and is judged again at each
-# instantiation, where it has a concrete type.
-fn unhashable_component_phrase(tid: Int) -> String:
-    if tid < 0:
-        return ""
-    info := get_type_info(tid)
-    if info.kind == "optional":
-        return "an optional"
-    if info.kind == "list" or info.kind == "map" or info.kind == "set":
-        return "a " + info.kind
-    if info.kind == "struct":
-        return "a struct"
-    if info.kind == "enum":
-        return "an enum"
-    if info.kind == "function":
-        return "a function value"
-    if info.kind == "tuple":
-        return "a tuple"
-    if info.kind == "task":
-        return "a task"
-    if info.kind == "channel":
-        return "a channel"
-    if info.kind == "result":
-        return "a result"
-    if info.kind == "primitive":
-        if info.name == "Float":
-            return "Float"
-        if info.name == "Bool":
-            return "Bool"
-    return ""
-
-# rather than build a container that loses data, an unhashable type is
-# rejected wherever a set element or map key type is formed — annotation,
-# inferred literal, an empty literal's first typed store, and a generic
-# instantiation, which is the one path with no node to point at.
-fn reject_unhashable_component(node_idx: Int, tid: Int, position: String) -> Bool:
-    phrase := unhashable_component_phrase(tid)
-    if phrase.len() == 0:
-        return false
-    mut msg := phrase + " cannot be " + position + "; a set element and a map key hash int, string and bytes flavors only"
-    if get_type_info(tid).kind == "optional":
-        msg = "an optional cannot be " + position + "; store List[T?] or key by the payload instead"
-    if node_idx >= 0:
-        report_error_at(node_idx, "E254", msg)
-    else:
-        report_error("E254", msg)
-    return true
-
-fn instantiate_checked_generic_type(decl_idx: Int, type_args: List[Int]) -> Int:
-    if not registering_pass_active:
-        decl := get_node(decl_idx)
-        generic_params := collect_generic_parameter_names(decl)
-        if generic_params.len() == type_args.len():
-            mut subst_map: Map[String, Int] := {}
-            mut all_concrete := true
-            for gp, gi in generic_params:
-                ta := type_args[gi]
-                if is_error_type(ta):
-                    all_concrete = false
-                subst_map.insert(gp, ta)
-            if all_concrete and check_type_parameter_bounds(decl_idx, subst_map) == false:
-                return TID_ERR
-    return instantiate_generic_type(decl_idx, type_args)
-
-fn generic_instance_decl_of(tid: Int) -> Int:
-    sdecl := struct_instance_decl_of(tid)
-    if sdecl >= 0:
-        return sdecl
-    return enum_instance_decl_of(tid)
-
-fn generic_instance_base_of(tid: Int) -> String:
-    if struct_instance_base_name.contains_key(tid):
-        return struct_instance_base_name[tid]
-    if enum_instance_base_name.contains_key(tid):
-        return enum_instance_base_name[tid]
-    return ""
-
-fn generic_instance_args_of(tid: Int) -> List[Int]:
-    if struct_instance_type_args.contains_key(tid):
-        return decode_tid_list(struct_instance_type_args[tid])
-    if enum_instance_type_args.contains_key(tid):
-        return decode_tid_list(enum_instance_type_args[tid])
-    mut empty: List[Int] := []
-    return empty
-
-fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
-    # builtin generic types
-    if base == "List":
-        if type_args.len() != 1:
-            report_error("E221", "List expects 1 type argument, got " + type_args.len().to_string())
-            return TID_ERR
-        return intern_list_type(type_args[0])
-    if base == "Set":
-        if type_args.len() != 1:
-            report_error("E221", "Set expects 1 type argument, got " + type_args.len().to_string())
-            return TID_ERR
-        if reject_unhashable_component(-1, type_args[0], "a set element type"):
-            return TID_ERR
-        return intern_set_type(type_args[0])
-    if base == "Map":
-        if type_args.len() != 2:
-            report_error("E221", "Map expects 2 type arguments, got " + type_args.len().to_string())
-            return TID_ERR
-        if reject_unhashable_component(-1, type_args[0], "a map key type"):
-            return TID_ERR
-        return intern_map_type(type_args[0], type_args[1])
-    if base == "Task":
-        if type_args.len() != 1:
-            report_error("E221", "Task expects 1 type argument, got " + type_args.len().to_string())
-            return TID_ERR
-        return intern_task_type(type_args[0])
-    if base == "Channel":
-        if type_args.len() != 1:
-            report_error("E221", "Channel expects 1 type argument, got " + type_args.len().to_string())
-            return TID_ERR
-        return intern_channel_type(type_args[0])
-    # user-defined generic types (module-qualified or bare)
-    parts := split_qualified_name(base)
-    if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
-        mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
-        if generic_declaration_map.contains_key(mkey):
-            return instantiate_checked_generic_type(generic_declaration_map[mkey], type_args)
-    if has_generic_declaration(base):
-        decl_idx := get_generic_declaration_index(base)
-        return instantiate_checked_generic_type(decl_idx, type_args)
-    # a generic interface written as a type: the annotation check reports it
-    # (E316), since it cannot be a value type
-    if has_interface_declaration(base) and lookup_type_id(base) >= 0:
-        return lookup_type_id(base)
-    report_unknown_type("unknown generic type: " + base)
-    return TID_ERR
-
-# E202 at the type being resolved.
-fn report_unknown_type(message: String):
-    if resolving_type_node >= 0:
-        report_error_at(resolving_type_node, "E202", message)
-    else:
-        report_error("E202", message)
-
-# resolve the associated type `member` of a concrete or generic-instance type.
-# for a concrete impl (IntBox.Item = Int) this is just the bound type; for a
-# generic instance (MapIter[Range,Int].Item = U) the binding is resolved with
-# the instance's type args substituted in, which recurses for `I.Item` bindings.
-fn resolve_assoc_type_of_instance(inst_tid: Int, member: String) -> Int:
-    if inst_tid < 0:
-        return TID_ERR
-    base := strip_generic_params(get_type_name(inst_tid))
-    bkey := base + "." + member
-    if assoc_type_binding_node.contains_key(bkey) == false:
-        return TID_ERR
-    binding_node := assoc_type_binding_node[bkey]
-    mut params: List[String] := []
-    args := generic_instance_args_of(inst_tid)
-    if args.len() > 0:
-        if has_generic_declaration(base):
-            bdecl := get_node(get_generic_declaration_index(base))
-            params = collect_generic_parameter_names(bdecl)
-    return resolve_assoc_binding(binding_node, params, args)
-
-# the type an impl binds an associated type to, read as the impl's own module wrote it.
-fn resolve_assoc_binding(binding_node: Int, params: List[String], args: List[Int]) -> Int:
-    scope := enter_signature_scope(binding_node)
-    tid := resolve_type_with_substitution_map(binding_node, params, args)
-    leave_signature_scope(scope)
-    return tid
-
-# resolve with a substitution map for generic params
-fn resolve_type_with_substitution_map(node_idx: Int, subst_params: List[String], subst_args: List[Int]) -> Int:
-    tid := substituted_type(node_idx, subst_params, subst_args)
-    return if refuse_misplaced_array(node_idx, tid): TID_ERR else: tid
-
-fn substituted_type(node_idx: Int, subst_params: List[String], subst_args: List[Int]) -> Int:
-    if node_idx < 0:
-        return TID_ERR
-    node := get_node(node_idx)
-    if node.kind == "type":
-        # a dotted `T.Item`: substitute T to its concrete type, then resolve
-        # that type's associated-type binding through the instance (which
-        # recurses when the binding is itself another type's associated type)
-        if node.value.contains("."):
-            dparts := node.value.split(".")
-            if dparts.len() == 2:
-                for p, i in subst_params:
-                    if p == dparts[0] and i < subst_args.len():
-                        resolved := resolve_assoc_type_of_instance(subst_args[i], dparts[1])
-                        if is_error_type(resolved) == false:
-                            return resolved
-        # check if this type name is a generic param that should be substituted
-        mut i := 0
-        for p in subst_params:
-            if p == node.value:
-                if i < subst_args.len():
-                    return subst_args[i]
-                return TID_ERR
-            i += 1
-        return resolve_named_type(node.value)
-    if node.kind == "generic_type" and node.value == "Array":
-        elem := resolve_type_with_substitution_map(node.children[0], subst_params, subst_args)
-        return make_array_type(node_idx, node.children, elem, subst_params)
-    if node.kind == "generic_type":
-        mut type_args: List[Int] := []
-        for child in node.children:
-            type_args.push(resolve_type_with_substitution_map(child, subst_params, subst_args))
-        return resolve_generic_type(node.value, type_args)
-    if node.kind == "optional_type":
-        inner := resolve_type_with_substitution_map(node.children[0], subst_params, subst_args)
-        if is_error_type(inner):
-            return TID_ERR
-        return add_type_info(ti_optional(inner))
-    if node.kind == "result_type":
-        ok := resolve_type_with_substitution_map(node.children[0], subst_params, subst_args)
-        mut err_tid := TID_STRING
-        if node.children.len() > 1:
-            err_tid = resolve_type_with_substitution_map(node.children[1], subst_params, subst_args)
-        return add_type_info(ti_result(ok, err_tid))
-    if node.kind == "tuple_type":
-        mut elems: List[Int] := []
-        for child in node.children:
-            elems.push(resolve_type_with_substitution_map(child, subst_params, subst_args))
-        return add_type_info(ti_tuple(elems))
-    if node.kind == "fn_type":
-        mut params: List[Int] := []
-        mut ret := TID_VOID
-        for child in node.children:
-            cn := get_node(child)
-            if cn.kind == "param":
-                params.push(resolve_type_with_substitution_map(cn.children[0], subst_params, subst_args))
-            elif cn.kind == "returns":
-                ret = resolve_type_with_substitution_map(cn.children[0], subst_params, subst_args)
-        return add_type_info(ti_function(params, ret))
-    return TID_ERR
 
 # ---------------------------------------------------------------
 # pass 1 — declaration registration
@@ -632,11 +219,6 @@ fn register_declaration(node_idx: Int):
 # pass 1 — function declarations
 # ---------------------------------------------------------------
 
-# the type written at `type_idx` in a body.
-fn resolve_written_type(type_idx: Int) -> Int:
-    check_declared_type_names(type_idx, [])
-    return resolve_type_implementation(type_idx)
-
 fn register_function_declaration(node_idx: Int, node: Node):
     name := node.value
     if declaration_has_generic_params(node):
@@ -675,26 +257,6 @@ fn resolve_signature_types(node: Node) -> Int:
 # ---------------------------------------------------------------
 # pass 1 — struct declarations
 # ---------------------------------------------------------------
-
-# a weak field must be an optional reference to a struct — that is the only
-# thing weak can meaningfully not-own, and the only shape a cycle forms through.
-# reading one back as T? relies on the optional machinery, so the type must be
-# `SomeStruct?`.
-fn check_weak_field(fname: String, ftid: Int):
-    if is_error_type(ftid):
-        return
-    info := get_type_info(ftid)
-    if info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == "struct":
-        return
-    report_error("E249", "weak field '" + fname + "' must be an optional struct type (T?)")
-
-# register a user-declared type name both globally and under the module that
-# declared it. the qualified entry lets resolve_named_type prefer this module's
-# own struct over a same-named struct another module registered into the shared
-# global table.
-fn register_module_type_name(name: String, tid: Int):
-    register_type_name(name, tid)
-    register_qualified_type_name(current_checker_module_path, name, tid)
 
 # report a type of the program that has the name of a builtin one. every module looks builtin
 # types up by name, so they would all get the program's type.
@@ -1198,71 +760,9 @@ fn fill_impl_defaults(node: Node):
                 register_method_declaration(concrete_name, member, mn, "default")
                 release_method_type_params(default_params)
 
-fn check_type_implements_interface(type_name: String, iface_name: String) -> Bool:
-    # match on base names so a generic instance like FilterIter[Range, Int]
-    # finds the impl registered for FilterIter against Iterator
-    type_base := strip_generic_params(type_name)
-    iface_base := strip_generic_params(iface_name)
-    key := type_base + "\t" + iface_base
-    return has_implementation_key(key)
-
-# whether the type `tid` names implements Drop, so its destructor gives back
-# what it holds when the last value naming it goes away.
-pub fn type_implements_drop(tid: Int) -> Bool:
-    return tid >= 0 and check_type_implements_interface(get_type_name(tid), "Drop")
-
-fn build_interface_type_name(base: String, args: List[String]) -> String:
-    mut result := base + "["
-    mut first := true
-    for arg in args:
-        if first == false:
-            result = result + ","
-        first = false
-        result = result + arg
-    return result + "]"
-
-# ---------------------------------------------------------------
-# pass 1 — type alias
-# ---------------------------------------------------------------
-
-# register the alias `name` of the module being registered, unless a use above its
-# declaration has done so.
-fn settle_waiting_alias(name: String):
-    if not waiting_aliases.contains_key(name) or waiting_aliases_module != current_checker_module_path:
-        return
-    alias_idx := waiting_aliases[name]
-    if settling_aliases.contains(name):
-        report_error_at(alias_idx, "E233", "the type alias '" + name + "' refers to itself")
-        register_module_type_name(name, TID_ERR)
-        waiting_aliases.remove(name)
-        return
-    settling_aliases.add(name)
-    target := resolve_type_implementation(node_child(alias_idx, 0))
-    settling_aliases.remove(name)
-    if waiting_aliases.contains_key(name):
-        register_module_type_name(name, target)
-        # an alias of an enum names its variants too, and the enum's name is a binding
-        if get_type_info(target).kind == "enum":
-            define_binding_at(current_scope, name, target, false, alias_idx)
-        waiting_aliases.remove(name)
-
 # ---------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------
-
-# the type parameter names a declaration introduces, in source order —
-# ["K", "V"] for `struct Pair[K, V]`. the order is what makes this
-# useful: callers zip it against a concrete type-argument list to build
-# the substitution map, so a declaration with no generic params gives an
-# empty list rather than an error. pass the node returned by
-# get_generic_declaration_index.
-pub fn collect_generic_parameter_names(node: Node) -> List[String]:
-    mut params: List[String] := []
-    for child in node.children:
-        cn := get_node(child)
-        if cn.kind == "generic_param":
-            params.push(trim_type_text(cn.value))
-    return params
 
 fn collect_function_param_types(node: Node) -> List[Int]:
     mut params: List[Int] := []
@@ -1296,55 +796,6 @@ pub fn c_declared_return_type(decl_idx: Int) -> Int:
         if node_kind(child) == "returns":
             return c_get_expr_type(child)
     return TID_ERR
-
-fn get_type_node_name(node: Node) -> String:
-    # extract the type name from a type expression node
-    if node.kind == "type":
-        if node.value.contains("["):
-            base := strip_generic_params(node.value)
-            inner := node.value.substring(base.len() + 1, node.value.len() - 1)
-            parts := inner.split(",")
-            mut args: List[String] := []
-            for part in parts:
-                args.push(part.trim())
-            return build_interface_type_name(base, args)
-        return node.value
-    if node.kind == "generic_type":
-        mut parts: List[String] := []
-        for child in node.children:
-            child_name := get_type_node_name(get_node(child))
-            if child_name == "":
-                return ""
-            parts.push(child_name)
-        return build_interface_type_name(node.value, parts)
-    return ""
-
-fn get_type_node_name_with_substitution(node: Node, subst_map: Map[String, Int]) -> String:
-    if node.kind == "type":
-        if node.value.contains("["):
-            base := strip_generic_params(node.value)
-            inner := node.value.substring(base.len() + 1, node.value.len() - 1)
-            raw_parts := inner.split(",")
-            mut args: List[String] := []
-            for raw in raw_parts:
-                part := raw.trim()
-                if subst_map.contains_key(part):
-                    args.push(get_type_name(subst_map[part]))
-                else:
-                    args.push(part)
-            return build_interface_type_name(base, args)
-        if subst_map.contains_key(node.value):
-            return get_type_name(subst_map[node.value])
-        return node.value
-    if node.kind == "generic_type":
-        mut parts: List[String] := []
-        for child in node.children:
-            child_name := get_type_node_name_with_substitution(get_node(child), subst_map)
-            if child_name == "":
-                return ""
-            parts.push(child_name)
-        return build_interface_type_name(node.value, parts)
-    return ""
 
 fn binding_is_mutable(value: String) -> Bool:
     return value.contains(" mut")
@@ -6338,43 +5789,6 @@ fn infer_subst_from_bounds(decl_node: Node, generic_params: List[String]):
                                     generic_inference_subst.insert(ban, impl_args[k])
                             k += 1
 
-# `Codec[Int]` for `alias.Codec[Int]`. an interface is filed under its own name,
-# and the bound may come from a module whose aliases this one doesn't have.
-fn name_without_module(name: String) -> String:
-    dot := strip_generic_params(name).last_index_of(".")
-    return name.substring(dot + 1, name.len())
-
-fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) -> Bool:
-    decl_node := get_node(decl_node_idx)
-    mut ok := true
-    for child in decl_node.children:
-        cn := get_node(child)
-        if cn.kind == "generic_param":
-            param_name := cn.value
-            if subst_map.contains_key(param_name):
-                inferred_tid := subst_map[param_name]
-                if refuse_array(checker_current_node_index(), inferred_tid, "the type parameter '{param_name}'"):
-                    return false
-                type_name := get_type_name(inferred_tid)
-                # walk bound children (each is a type node for an interface)
-                for bound_idx in cn.children:
-                    bound_node := get_node(bound_idx)
-                    iface_name := name_without_module(get_type_node_name_with_substitution(bound_node, subst_map))
-                    if has_interface_declaration(iface_name) == false:
-                        report_error("E226", "unknown interface '" + iface_name + "' in bound for '" + param_name + "'")
-                        ok = false
-                    else:
-                        # an interface value satisfies its own interface:
-                        # its methods dispatch
-                        own_value := is_interface_value_type(inferred_tid) and strip_generic_params(type_name) == strip_generic_params(iface_name)
-                        if not own_value and check_type_implements_interface(type_name, iface_name) == false:
-                            # conformance is declared, never inferred from
-                            # matching method names
-                            fix := "add `impl " + strip_generic_params(iface_name) + " for " + strip_generic_params(type_name) + ":`. methods with the right names do not satisfy an interface on their own"
-                            report_error_with_fix("E226", "type '" + type_name + "' does not implement interface '" + iface_name + "'", fix)
-                            ok = false
-    return ok
-
 # ---------------------------------------------------------------
 # generic function call
 # ---------------------------------------------------------------
@@ -6389,15 +5803,6 @@ fn bind_inferred_generic_type(name: String, actual_tid: Int) -> Bool:
         return true
     generic_inference_subst.insert(name, actual_tid)
     return true
-
-fn trim_type_text(text: String) -> String:
-    mut start := 0
-    mut end := text.len()
-    while start < end and text[start] == " ":
-        start += 1
-    while end > start and text[end - 1] == " ":
-        end -= 1
-    return text.substring(start, end)
 
 fn split_top_level_type_args(text: String) -> List[String]:
     mut parts: List[String] := []
@@ -6805,28 +6210,6 @@ fn infer_method_type_arguments(method_node: Node, decl_idx: Int, method_name: St
     if check_type_parameter_bounds(decl_idx, generic_inference_subst) == false:
         return empty
     return subst_args
-
-# Variants of collect_function_param_types / collect_function_return_type that
-# substitute generic type parameters with concrete type arguments. Used to
-# resolve method signatures on a generic struct instance like `Iter[Int]`.
-fn collect_function_param_types_with_subst(node: Node, params: List[String], args: List[Int]) -> List[Int]:
-    mut out: List[Int] := []
-    for child in node.children:
-        cn := get_node(child)
-        if cn.kind == "param":
-            if cn.children.len() > 0:
-                out.push(resolve_type_with_substitution_map(cn.children[0], params, args))
-            else:
-                out.push(TID_ERR)
-    return out
-
-fn collect_function_return_type_with_subst(node: Node, params: List[String], args: List[Int]) -> Int:
-    for child in node.children:
-        cn := get_node(child)
-        if cn.kind == "returns":
-            if cn.children.len() > 0:
-                return resolve_type_with_substitution_map(cn.children[0], params, args)
-    return TID_VOID
 
 # the declaration key of a user-defined method on `dispatch_type`, or "" when
 # the type declares none by that name. the receiver's checked tid names the
@@ -10646,116 +10029,6 @@ fn check_await_expression(node: Node, scope_id: Int) -> Int:
     return TID_ERR
 
 # ---------------------------------------------------------------
-# generic instantiation
-# ---------------------------------------------------------------
-
-fn instantiate_generic_type(decl_idx: Int, type_args: List[Int]) -> Int:
-    decl := get_node(decl_idx)
-    if decl.kind == "struct_decl":
-        return instantiate_generic_struct_type(decl_idx, type_args)
-    if decl.kind == "enum_decl":
-        return instantiate_generic_enum_type(decl_idx, type_args)
-    return TID_ERR
-
-fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> Int:
-    decl := get_node(decl_idx)
-    base_name := decl.value
-    inst_name := build_instantiated_type_name(base_name, type_args)
-    existing := lookup_type_id(inst_name)
-    if existing != -1:
-        return existing
-    request := request_instance(decl_idx, inst_name)
-    if request < 0:
-        return TID_ERR
-    generic_params := collect_generic_parameter_names(decl)
-    # register the instance under an empty shell before resolving its fields,
-    # so a self-referential field (next: Node[T]?) finds this tid by name
-    # instead of re-entering this function forever. filled in below.
-    mut shell_names: List[String] := []
-    mut shell_types: List[Int] := []
-    mut shell_bools: List[Bool] := []
-    tid := add_type_info(ti_struct(inst_name, shell_names, shell_types, shell_bools, shell_bools))
-    previous_request := enter_new_type(tid, request)
-    register_type_name(inst_name, tid)
-    # remember the type-args + base name on the instance tid so dispatch can
-    # substitute the struct's type parameters in method signatures
-    struct_instance_type_args.insert(tid, encode_tid_list(type_args))
-    struct_instance_base_name.insert(tid, base_name)
-    struct_instance_tids.push(tid)
-    register_struct_instance_meta(tid, decl_idx, base_name)
-    mut field_names: List[String] := []
-    mut field_types: List[Int] := []
-    mut field_pub: List[Bool] := []
-    mut field_mut: List[Bool] := []
-    user := enter_signature_scope(decl_idx)
-    for child in decl.children:
-        cn := get_node(child)
-        if cn.kind == "field":
-            fname := binding_name(cn.value)
-            is_pub := cn.value.contains(" pub")
-            is_mut := cn.value.contains(" mut")
-            if cn.value.contains(" frozen"):
-                register_struct_field_frozen(tid, fname)
-            if cn.value.contains(" weak"):
-                register_struct_field_weak(tid, fname)
-            field_names.push(fname)
-            field_pub.push(is_pub)
-            field_mut.push(is_mut)
-            if cn.children.len() > 0:
-                ftid := resolve_type_with_substitution_map(cn.children[0], generic_params, type_args)
-                field_types.push(ftid)
-                if cn.value.contains(" weak"):
-                    check_weak_field(fname, ftid)
-                if cn.children.len() > 1:
-                    struct_field_default_nodes.insert(inst_name + "." + fname, cn.children[1])
-            else:
-                field_types.push(TID_ERR)
-    leave_signature_scope(user)
-    set_type_info(tid, ti_struct(inst_name, field_names, field_types, field_pub, field_mut))
-    enter_request(previous_request)
-    return tid
-
-fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int:
-    decl := get_node(decl_idx)
-    base_name := decl.value
-    inst_name := build_instantiated_type_name(base_name, type_args)
-    existing := lookup_type_id(inst_name)
-    if existing != -1:
-        return existing
-    request := request_instance(decl_idx, inst_name)
-    if request < 0:
-        return TID_ERR
-    generic_params := collect_generic_parameter_names(decl)
-    # same shell-first registration as the struct path: a variant payload can
-    # name its own enum (Cons(T, Chain[T]?)), and resolving it before the
-    # name exists recurses without a floor.
-    mut shell_variants: List[String] := []
-    mut shell_variant_types: List[List[Int]] := []
-    tid := add_type_info(ti_enum(inst_name, shell_variants, shell_variant_types))
-    previous_request := enter_new_type(tid, request)
-    register_type_name(inst_name, tid)
-    enum_instance_type_args.insert(tid, encode_tid_list(type_args))
-    enum_instance_base_name.insert(tid, base_name)
-    enum_instance_tids.push(tid)
-    register_enum_instance_meta(tid, decl_idx, base_name)
-    mut variant_names: List[String] := []
-    mut variant_types: List[List[Int]] := []
-    user := enter_signature_scope(decl_idx)
-    for child in decl.children:
-        cn := get_node(child)
-        if cn.kind == "variant":
-            variant_names.push(cn.value)
-            mut vtypes: List[Int] := []
-            for vc in cn.children:
-                vtypes.push(resolve_type_with_substitution_map(vc, generic_params, type_args))
-                refuse_array(vc, vtypes[vtypes.len() - 1], "the payload of a variant")
-            variant_types.push(vtypes)
-    leave_signature_scope(user)
-    set_type_info(tid, ti_enum(inst_name, variant_names, variant_types))
-    enter_request(previous_request)
-    return tid
-
-# ---------------------------------------------------------------
 # public API — run checker and return diagnostics as JSON
 # ---------------------------------------------------------------
 
@@ -10897,55 +10170,6 @@ fn enter_module_context(module_path: String) -> String:
         checker_set_file_path(checker_module_files[module_path])
     return prev
 
-# what enter_signature_scope replaced.
-struct SignatureScope:
-    module_path: String
-    aliases: Map[String, String]
-    subst_params: List[String]
-    subst_args: List[Int]
-
-# the import aliases recorded for `module_path`, parsed once. a large program
-# resolves a method signature from another module many times over.
-fn signature_module_aliases(module_path: String) -> Map[String, String]:
-    if signature_alias_tables.contains_key(module_path):
-        return signature_alias_tables[module_path]
-    mut aliases: Map[String, String] := {}
-    if checker_module_alias_lists.contains_key(module_path):
-        for entry in checker_module_alias_lists[module_path].split("\t"):
-            pair := entry.split("=")
-            if pair.len() == 2:
-                aliases.insert(pair[0], pair[1])
-    signature_alias_tables.insert(module_path, aliases)
-    return aliases
-
-# resolve type names as the module that declared `decl_idx` wrote them, until
-# leave_signature_scope. a signature's bare `Config` means its own module's
-# Config; read from the caller's module it means whichever module registered that
-# name last. the type parameters of the generic body being checked are out of scope
-# too: a declaration never means them, even where one shares a name with a type that
-# the declaration uses. this swaps only what a type lookup reads, so it is cheap enough
-# to run per call, unlike enter_module_context.
-fn enter_signature_scope(decl_idx: Int) -> SignatureScope:
-    return enter_module_scope(if has_declaration_module(decl_idx): declaration_module(decl_idx) else: current_checker_module_path)
-
-fn enter_module_scope(declared_in: String) -> SignatureScope:
-    saved := SignatureScope(current_checker_module_path, module_aliases, active_subst_params, active_subst_args)
-    if active_subst_params.len() > 0:
-        active_subst_params = []
-        active_subst_args = []
-    if declared_in != current_checker_module_path:
-        current_checker_module_path = declared_in
-        set_defining_module(declared_in)
-        module_aliases = signature_module_aliases(declared_in)
-    return saved
-
-fn leave_signature_scope(saved: SignatureScope):
-    current_checker_module_path = saved.module_path
-    set_defining_module(saved.module_path)
-    module_aliases = saved.aliases
-    active_subst_params = saved.subst_params
-    active_subst_args = saved.subst_args
-
 # " in first[Int]": the specialization a report inside a generic body was
 # found at.
 fn specialization_suffix(name: String, tids: List[Int]) -> String:
@@ -10980,22 +10204,6 @@ pub fn c_generic_call_subst(node_idx: Int) -> List[Int]:
         return decode_tid_list(generic_call_subst[node_idx])
     mut empty: List[Int] := []
     return empty
-
-# ask for the instance of the generic at `decl_idx` whose type arguments are written
-# `type_arguments`. returns the request, or -1 after E267 when it is one of a series that
-# goes on for too long.
-fn request_instance(decl_idx: Int, type_arguments: String) -> Int:
-    request := add_request(decl_idx, type_arguments)
-    if request >= 0:
-        return request
-    if let refusal = instance_refusal(decl_idx):
-        file := checker_current_file_path()
-        checker_set_file_path(checker_module_files.get_default(declaration_module(refusal.decl_idx), file))
-        suffix := checker_set_message_suffix("")
-        report_error_at_name(refusal.decl_idx, "E267", refusal.reason)
-        checker_set_message_suffix(suffix)
-        checker_set_file_path(file)
-    return request
 
 # queue a generic function's body, or a generic method's on a concrete
 # owner, for a walk against `tids`. `self_tid` is the owner for a method and

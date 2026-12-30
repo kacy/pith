@@ -389,6 +389,16 @@ fn download_file_response(response: HttpResponse, file_path: String, download_na
 fn output_file_writer(file: FileStream) -> BufferedBytesWriter:
     return file.buffered_bytes_writer_chunked(HTTP_FILE_STREAM_CHUNK_SIZE)
 
+# create the file and let `send` stream a response body into it.
+fn into_file(output_path: String, send: fn(BufferedBytesWriter) -> StreamedHttpResponse!) -> StreamedHttpResponse!:
+    file := fs.create(output_path)!
+    defer file.close()
+    writer := output_file_writer(file)
+    defer writer.free()
+    streamed := send(writer)!
+    writer.flush()!
+    return streamed
+
 fn trim_quotes(value: String) -> String:
     if value.len() >= 2 and value[0] == "\"" and value[value.len() - 1] == "\"":
         return value.substring(1, value.len() - 1)
@@ -6015,13 +6025,7 @@ impl ClientRequest:
         return send_request_wire_into(current, server_name, config, writer, false)
 
     fn send_to_file(output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_into(writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_into(writer))
 
     fn send_tls_to_file(output_path: String) -> StreamedHttpResponse!:
         config := tls.client_config()!
@@ -6029,13 +6033,7 @@ impl ClientRequest:
         return self.send_tls_to_file_with_config(self.host, config, output_path)
 
     fn send_tls_to_file_with_config(server_name: String, config: tls.Config, output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_tls_into_with_config(server_name, config, writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_tls_into_with_config(server_name, config, writer))
 
     fn send_bytes() -> Bytes!:
         return self.send()!.body_bytes()
@@ -6070,13 +6068,7 @@ impl ClientConn:
         return read_response_into_from(buffered_source(self.reader), req.method, writer)
 
     fn send_to_file(req: ClientRequest, output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_into(req, writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_into(req, writer))
 
 # the socket only: the reader's and writer's entries live in the registry of
 # the task that built them, and a drop can run on another task, where the same
@@ -6099,13 +6091,7 @@ impl TlsClientConn:
         return read_response_into_from(tls_source(self.conn), req.method, writer)
 
     fn send_to_file(req: ClientRequest, output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_into(req, writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_into(req, writer))
 
 # ===============================================================
 # Client
@@ -6640,13 +6626,7 @@ impl Client:
 
     # send `req` and write the body of the final response to a file.
     fn send_to_file(req: ClientRequest, output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_into(req, writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_into(req, writer))
 
     fn get(raw_url: String) -> HttpResponse!:
         return self.send(new_request("GET", raw_url)!)

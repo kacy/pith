@@ -2718,57 +2718,35 @@ fn inductive_all_shards_guard_key(if_node: Node, scope_id: Int) -> String:
         return ""
     return g_key
 
+fn check_condition(cond_idx: Int, scope_id: Int):
+    tid := c_check_expr(cond_idx, scope_id)
+    if not is_error_type(tid) and tid != TID_BOOL:
+        report_error("E200", "condition must be Bool, got " + type_text(tid))
+
 fn check_if_statement(node: Node, scope_id: Int):
     # children: [condition, then, elif..., else?]
     if node.children.len() < 2:
         return
-    # check condition
-    cond_type := c_check_expr(node.children[0], scope_id)
-    if is_error_type(cond_type) == false:
-        if cond_type != TID_BOOL:
-            report_error("E200", "condition must be Bool, got " + type_text(cond_type))
-    # check then branch
-    then_node := get_node(node.children[1])
-    if then_node.kind == "then":
-        then_scope := create_scope(scope_id)
-        if then_node.children.len() > 0:
-            block := get_node(then_node.children[0])
-            if block.kind == "block":
-                check_block_statement(block, then_scope)
+    check_condition(node.children[0], scope_id)
+    check_statement_branch(node.children[1], scope_id)
     inductive_guard_key := inductive_all_shards_guard_key(node, scope_id)
     if inductive_guard_key != "":
         push_locked_path(inductive_guard_key)
-    # check elif and else branches (skip first 2: condition + then)
-    mut skip_if := 2
-    for child in node.children:
-        if skip_if > 0:
-            skip_if -= 1
-            continue
-        cn := get_node(child)
-        if cn.kind == "elif":
-            elif_scope := create_scope(scope_id)
-            if cn.children.len() > 0:
-                econd := c_check_expr(cn.children[0], elif_scope)
-                if is_error_type(econd) == false:
-                    if econd != TID_BOOL:
-                        report_error("E200", "condition must be Bool, got " + type_text(econd))
-            if cn.children.len() > 1:
-                ebody := get_node(cn.children[1])
-                if ebody.kind == "block":
-                    check_block_statement(ebody, elif_scope)
-                elif ebody.kind == "then":
-                    if ebody.children.len() > 0:
-                        eblock := get_node(ebody.children[0])
-                        if eblock.kind == "block":
-                            check_block_statement(eblock, elif_scope)
-        elif cn.kind == "else":
-            else_scope := create_scope(scope_id)
-            if cn.children.len() > 0:
-                eblock := get_node(cn.children[0])
-                if eblock.kind == "block":
-                    check_block_statement(eblock, else_scope)
+    for child in node.children.slice(2, node.children.len()):
+        check_statement_branch(child, scope_id)
     if inductive_guard_key != "":
         pop_locked_path()
+
+# check a `then`, an `elif` or an `else` in a scope of its own. an `elif` has a condition before
+# its block.
+fn check_statement_branch(branch_idx: Int, scope_id: Int):
+    branch := get_node(branch_idx)
+    branch_scope := create_scope(scope_id)
+    for child, i in branch.children:
+        if branch.kind == "elif" and i == 0:
+            check_condition(child, branch_scope)
+        else:
+            check_block_statement(get_node(child), branch_scope)
 
 # ---------------------------------------------------------------
 # while statement
@@ -2777,10 +2755,7 @@ fn check_if_statement(node: Node, scope_id: Int):
 fn check_while_statement(node: Node, scope_id: Int):
     if node.children.len() < 2:
         return
-    cond_type := c_check_expr(node.children[0], scope_id)
-    if is_error_type(cond_type) == false:
-        if cond_type != TID_BOOL:
-            report_error("E200", "condition must be Bool, got " + type_text(cond_type))
+    check_condition(node.children[0], scope_id)
     loop_scope := create_loop_scope(scope_id)
     body_node := get_node(node.children[1])
     if body_node.kind == "body":
@@ -3889,27 +3864,9 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
     record_generic_call_subst(subst_args)
     note_instance_call(checker_current_node_index(), queue_function_specialization(decl_idx, -1, subst_args))
 
-    mut param_type_nodes: List[Int] := []
-    for child in decl_node.children:
-        cn := get_node(child)
-        if cn.kind == "param":
-            if cn.children.len() > 0:
-                param_type_nodes.push(cn.children[0])
-            else:
-                param_type_nodes.push(-1)
-
     signature_scope := enter_signature_scope(decl_idx)
-    mut ret_type := TID_VOID
-    for child in decl_node.children:
-        cn := get_node(child)
-        if cn.kind == "returns":
-            ret_type = resolve_type_with_substitution_map(cn.children[0], generic_params, subst_args)
-    mut concrete_params: List[Int] := []
-    for ptn in param_type_nodes:
-        if ptn >= 0:
-            concrete_params.push(resolve_type_with_substitution_map(ptn, generic_params, subst_args))
-        else:
-            concrete_params.push(TID_ERR)
+    ret_type := collect_function_return_type_with_subst(decl_node, generic_params, subst_args)
+    concrete_params := collect_function_param_types_with_subst(decl_node, generic_params, subst_args)
     leave_signature_scope(signature_scope)
 
     mut arg_types: List[Int] := []
@@ -3920,12 +3877,9 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
         arg_types.push(c_check_expr(arg_expr, scope_id))
         if i < concrete_params.len():
             propagate_empty_argument_collection_type(ai, concrete_params[i], arg_types[i], scope_id)
-    if arg_types.len() != param_type_nodes.len():
-        report_error("E207", "expected " + param_type_nodes.len().to_string() + " arguments, got " + arg_types.len().to_string())
+    if arg_types.len() != concrete_params.len():
+        report_error("E207", "expected " + concrete_params.len().to_string() + " arguments, got " + arg_types.len().to_string())
         return TID_ERR
-
-    # same widening rule as the inferred path: a plain value satisfies an
-    # optional parameter once the explicit type args make it concrete.
     for concrete, i in concrete_params:
         refuse_unfit_argument(argument_expression_index(arg_indices[i]), arg_types[i], concrete, Takes.ForOptional, checker_current_node_index(), scope_id)
     return ret_type
@@ -4544,65 +4498,44 @@ fn check_function_pointer(name_idx: Int, scope_id: Int) -> Int:
 
 fn check_higher_order_builtin(name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     return match name:
-        "map" => check_list_map_builtin(arg_indices, scope_id)
-        "filter" => check_list_filter_builtin(arg_indices, scope_id)
-        _ => check_list_reduce_builtin(arg_indices, scope_id)
+        "reduce" => check_list_reduce_builtin(arg_indices, scope_id)
+        _ => check_list_walk_builtin(name, arg_indices, scope_id)
 
-fn check_list_map_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
-    if arg_indices.len() != 2:
-        report_error("E207", "map expects 2 arguments, got " + arg_indices.len().to_string())
+# `map(xs, f)` and `filter(xs, f)`
+fn check_list_walk_builtin(name: String, args: List[Int], scope_id: Int) -> Int:
+    if args.len() != 2:
+        report_error("E207", name + " expects 2 arguments, got " + args.len().to_string())
         return TID_ERR
-    list_tid := c_check_expr(argument_expression_index(arg_indices[0]), scope_id)
-    fn_tid := c_check_expr(argument_expression_index(arg_indices[1]), scope_id)
-    if is_error_type(list_tid):
-        return TID_ERR
-    if is_error_type(fn_tid):
+    list_tid := c_check_expr(argument_expression_index(args[0]), scope_id)
+    fn_tid := c_check_expr(argument_expression_index(args[1]), scope_id)
+    if is_error_type(list_tid) or is_error_type(fn_tid):
         return TID_ERR
     list_info := get_type_info(list_tid)
     if list_info.kind != "list":
-        report_error("E219", "map expects a List as the first argument, got " + type_text(list_tid))
+        report_error("E219", name + " expects a List as the first argument, got " + type_text(list_tid))
         return TID_ERR
-    fn_info := get_type_info(fn_tid)
-    if fn_info.kind != "function":
-        report_error("E208", "map expects a function as the second argument")
-        return TID_ERR
-    if fn_info.param_types.len() != 1:
-        report_error("E207", "map callback expects 1 parameter, got " + fn_info.param_types.len().to_string())
-        return TID_ERR
-    if types_structurally_equal(fn_info.param_types[0], list_info.inner) == false:
-        report_error("E219", "map callback parameter mismatch: expected " + type_text(list_info.inner) + ", got " + type_text(fn_info.param_types[0]))
-        return TID_ERR
-    return intern_list_type(fn_info.return_type)
+    return list_walk_type(name, list_info.inner, fn_tid, "a function as the second argument")
 
-fn check_list_filter_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
-    if arg_indices.len() != 2:
-        report_error("E207", "filter expects 2 arguments, got " + arg_indices.len().to_string())
+# the type that `map` or `filter` gives for a list of `elem` and a callback of the type `fn_tid`.
+# `wanted` names the callback in a message.
+fn list_walk_type(name: String, elem: Int, fn_tid: Int, wanted: String) -> Int:
+    callback := get_type_info(fn_tid)
+    if callback.kind != "function":
+        report_error("E208", name + " expects " + wanted)
         return TID_ERR
-    list_tid := c_check_expr(argument_expression_index(arg_indices[0]), scope_id)
-    fn_tid := c_check_expr(argument_expression_index(arg_indices[1]), scope_id)
-    if is_error_type(list_tid):
+    if callback.param_types.len() != 1:
+        report_error("E207", name + " callback expects 1 parameter, got " + callback.param_types.len().to_string())
         return TID_ERR
-    if is_error_type(fn_tid):
+    if not types_structurally_equal(callback.param_types[0], elem):
+        report_error("E219", name + " callback parameter mismatch: expected " + type_text(elem) + ", got " + type_text(callback.param_types[0]))
         return TID_ERR
-    list_info := get_type_info(list_tid)
-    if list_info.kind != "list":
-        report_error("E219", "filter expects a List as the first argument, got " + type_text(list_tid))
+    returned := callback.return_type
+    if name == "map":
+        return intern_list_type(returned)
+    if returned != TID_BOOL and not is_integer_type(returned):
+        report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + type_text(returned))
         return TID_ERR
-    fn_info := get_type_info(fn_tid)
-    if fn_info.kind != "function":
-        report_error("E208", "filter expects a function as the second argument")
-        return TID_ERR
-    if fn_info.param_types.len() != 1:
-        report_error("E207", "filter callback expects 1 parameter, got " + fn_info.param_types.len().to_string())
-        return TID_ERR
-    if types_structurally_equal(fn_info.param_types[0], list_info.inner) == false:
-        report_error("E219", "filter callback parameter mismatch: expected " + type_text(list_info.inner) + ", got " + type_text(fn_info.param_types[0]))
-        return TID_ERR
-    if fn_info.return_type != TID_BOOL:
-        if is_integer_type(fn_info.return_type) == false:
-            report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + type_text(fn_info.return_type))
-            return TID_ERR
-    return list_tid
+    return intern_list_type(elem)
 
 fn check_list_reduce_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 3:
@@ -4674,47 +4607,13 @@ fn check_callback(arg_idx: Int, param_types: List[Int], scope_id: Int) -> Int:
         program.literal_targets.insert(callback_idx, add_type_info(ti_function(param_types, TID_ERR)))
     return c_check_expr(callback_idx, scope_id)
 
-fn check_list_map_method(info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
+# `xs.map(f)` and `xs.filter(f)`
+fn check_list_walk_method(name: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
     if args.len() != 1:
-        report_error("E207", "map expects 1 argument, got " + args.len().to_string())
+        report_error("E207", name + " expects 1 argument, got " + args.len().to_string())
         return TID_ERR
     fn_tid := check_callback(args[0], [info.inner], scope_id)
-    if is_error_type(fn_tid):
-        return TID_ERR
-    fn_info := get_type_info(fn_tid)
-    if fn_info.kind != "function":
-        report_error("E208", "map expects a function argument")
-        return TID_ERR
-    if fn_info.param_types.len() != 1:
-        report_error("E207", "map callback expects 1 parameter, got " + fn_info.param_types.len().to_string())
-        return TID_ERR
-    if types_structurally_equal(fn_info.param_types[0], info.inner) == false:
-        report_error("E219", "map callback parameter mismatch: expected " + type_text(info.inner) + ", got " + type_text(fn_info.param_types[0]))
-        return TID_ERR
-    return intern_list_type(fn_info.return_type)
-
-fn check_list_filter_method(info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
-    if args.len() != 1:
-        report_error("E207", "filter expects 1 argument, got " + args.len().to_string())
-        return TID_ERR
-    fn_tid := check_callback(args[0], [info.inner], scope_id)
-    if is_error_type(fn_tid):
-        return TID_ERR
-    fn_info := get_type_info(fn_tid)
-    if fn_info.kind != "function":
-        report_error("E208", "filter expects a function argument")
-        return TID_ERR
-    if fn_info.param_types.len() != 1:
-        report_error("E207", "filter callback expects 1 parameter, got " + fn_info.param_types.len().to_string())
-        return TID_ERR
-    if types_structurally_equal(fn_info.param_types[0], info.inner) == false:
-        report_error("E219", "filter callback parameter mismatch: expected " + type_text(info.inner) + ", got " + type_text(fn_info.param_types[0]))
-        return TID_ERR
-    if fn_info.return_type != TID_BOOL:
-        if is_integer_type(fn_info.return_type) == false:
-            report_error("E219", "filter callback must return Bool or Int-like truthy value, got " + type_text(fn_info.return_type))
-            return TID_ERR
-    return intern_list_type(info.inner)
+    return if is_error_type(fn_tid): TID_ERR else: list_walk_type(name, info.inner, fn_tid, "a function argument")
 
 fn check_list_reduce_method(info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
     if args.len() != 2:
@@ -4767,21 +4666,11 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
     leave_signature_scope(infer_scope)
     # verify all generic params were inferred, build subst_args list
     mut subst_args: List[Int] := []
-    mut all_inferred := true
     for gp in generic_params:
         normalized_gp := trim_type_text(gp)
         if walk.generic_inference_subst.contains_key(normalized_gp):
             subst_args.push(walk.generic_inference_subst[normalized_gp])
         else:
-            all_inferred = false
-            mut debug_args: List[String] := []
-            for arg_tid in arg_types:
-                debug_args.push(get_type_name(arg_tid))
-            mut debug_params: List[String] := []
-            for ptn in param_type_nodes:
-                if ptn >= 0:
-                    pnode := get_node(ptn)
-                    debug_params.push(pnode.kind + ":" + pnode.value)
             report_error("E222", "cannot infer type parameter " + gp)
             # Return immediately to prevent cascading errors
             return TID_ERR
@@ -4796,25 +4685,12 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
     # signature's own module, not the caller's: `MapIter[I, U]` in std.iter
     # names std.iter's MapIter even when the caller declares one too.
     signature_scope := enter_signature_scope(decl_idx)
-    mut ret_type := TID_VOID
-    for child in decl_node.children:
-        cn := get_node(child)
-        if cn.kind == "returns":
-            ret_type = resolve_type_with_substitution_map(cn.children[0], generic_params, subst_args)
+    ret_type := collect_function_return_type_with_subst(decl_node, generic_params, subst_args)
     if reject_unknown_return(generic_params, subst_args, arg_types, ret_type):
         leave_signature_scope(signature_scope)
         return TID_ERR
-    mut concrete_params: List[Int] := []
-    for ptn in param_type_nodes:
-        if ptn >= 0:
-            concrete_params.push(resolve_type_with_substitution_map(ptn, generic_params, subst_args))
-        else:
-            concrete_params.push(TID_ERR)
+    concrete_params := collect_function_param_types_with_subst(decl_node, generic_params, subst_args)
     leave_signature_scope(signature_scope)
-    # validate arg types against concrete param types. a plain value widens
-    # into an optional parameter here the same way it does on the non-generic
-    # paths — safe now that #148 made the specialization read the parameter's
-    # optional-ness off the declaration rather than the call site.
     for concrete, i in concrete_params:
         hold_argument_to(argument_expression_index(arg_indices[i]), concrete, Takes.ForOptional, checker_current_node_index(), scope_id)
     return ret_type
@@ -6017,10 +5893,8 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
         if not is_error_type(elem) and elem != TID_STRING and elem != TID_BOOL and elem != TID_FLOAT and not is_integer_type(elem):
             report_error("E219", "sort requires a list of String, number or Bool elements, got List[" + type_text(elem) + "]; use sorted_by from std.collections and say how to compare two of them")
         return intern_list_type(elem)
-    if method == "map":
-        return check_list_map_method(info, args, scope_id)
-    if method == "filter":
-        return check_list_filter_method(info, args, scope_id)
+    if method == "map" or method == "filter":
+        return check_list_walk_method(method, info, args, scope_id)
     if method == "reduce":
         return check_list_reduce_method(info, args, scope_id)
     if method == "get":
@@ -6529,6 +6403,18 @@ fn check_index_expression(node: Node, scope_id: Int) -> Int:
 # unwrap expression (value?)
 # ---------------------------------------------------------------
 
+# the type that the function around `?` or `!` returns, or -1 when that is no result, which is
+# reported. `in_closure` and `elsewhere` say how to repair it.
+fn enclosing_result(scope_id: Int, code: String, operator: String, in_closure: String, elsewhere: String) -> Int:
+    ret := get_scope_return_type(scope_id)
+    if ret == TID_LAMBDA_INFER:
+        report_error_with_fix(code, operator + " in a closure leaves the closure, not the function around it, and this closure does not return a result", in_closure)
+        return -1
+    if ret < 0 or get_type_info(ret).kind != "result":
+        report_error_with_fix(code, operator + " can only be used in functions that return a result type", elsewhere)
+        return -1
+    return ret
+
 fn check_unwrap_expression(node: Node, scope_id: Int) -> Int:
     if node.children.len() < 1:
         return TID_ERR
@@ -6539,21 +6425,12 @@ fn check_unwrap_expression(node: Node, scope_id: Int) -> Int:
     if info.kind == "optional":
         if walk.checking_test_decl:
             return info.inner
-        # ? propagates `none` as a fail in the enclosing function. That
-        # only makes sense when the enclosing function returns a result;
-        # otherwise the unwrap would either silently corrupt the program
-        # or have to abort, which violates the no-panics rule.
-        ret := get_scope_return_type(scope_id)
-        if ret == TID_LAMBDA_INFER:
-            report_error_with_fix("E238", "unwrap (?) in a closure leaves the closure, not the function around it, and this closure does not return a result", "handle `none` here with `unwrap_or` or `if let`, or loop with `for`, where `?` leaves the function")
-            return TID_ERR
+        # `?` leaves the function with an error when there is no value, so the function has to
+        # return a result
+        ret := enclosing_result(scope_id, "E238", "unwrap (?)", "handle `none` here with `unwrap_or` or `if let`, or loop with `for`, where `?` leaves the function", "wrap main or the enclosing fn return in T! and propagate, or replace ? with `match`/`unwrap_or` for an in-place default")
         if ret < 0:
-            report_error_with_fix("E238", "unwrap (?) can only be used in functions that return a result type", "wrap main or the enclosing fn return in T! and propagate, or replace ? with `match`/`unwrap_or` for an in-place default")
             return TID_ERR
         ret_info := get_type_info(ret)
-        if ret_info.kind != "result":
-            report_error_with_fix("E238", "unwrap (?) can only be used in functions that return a result type", "wrap main or the enclosing fn return in T! and propagate, or replace ? with `match`/`unwrap_or` for an in-place default")
-            return TID_ERR
         if ret_info.value_type != TID_STRING and not is_error_type(ret_info.value_type):
             report_error_with_fix("E238", "unwrap (?) produces a String error, which cannot propagate from a function returning " + type_text(ret), "match the optional and `fail` with a " + type_text(ret_info.value_type) + ", or change the return type to " + type_text(ret_info.inner) + "!")
             return TID_ERR
@@ -6578,19 +6455,10 @@ fn check_try_expression(node: Node, scope_id: Int) -> Int:
     if info.kind == "result":
         if walk.checking_test_decl:
             return info.inner
-        # verify enclosing function also returns a result
-        ret := get_scope_return_type(scope_id)
-        if ret == TID_LAMBDA_INFER:
-            report_error_with_fix("E239", "try (!) in a closure leaves the closure, not the function around it, and this closure does not return a result", "handle the failure here with `catch`, or loop with `for`, where `!` leaves the function")
-            return TID_ERR
+        ret := enclosing_result(scope_id, "E239", "try (!)", "handle the failure here with `catch`, or loop with `for`, where `!` leaves the function", "")
         if ret < 0:
-            report_error("E239", "try (!) can only be used in functions that return a result type")
             return TID_ERR
-        ret_info := get_type_info(ret)
-        if ret_info.kind != "result":
-            report_error("E239", "try (!) can only be used in functions that return a result type")
-            return TID_ERR
-        if types_compatible(info.value_type, ret_info.value_type) == false:
+        if not types_compatible(info.value_type, get_type_info(ret).value_type):
             report_error("E239", "try (!) error type mismatch: cannot propagate " + type_text(info.value_type) + " from function returning " + type_text(ret))
             return TID_ERR
         return info.inner
@@ -7115,9 +6983,7 @@ fn check_if_expr_tail(node_idx: Int, node: Node, start_idx: Int, scope_id: Int) 
         cn := get_node(child)
         if cn.kind == "elif_branch":
             if cn.children.len() >= 2:
-                econd := c_check_expr(cn.children[0], scope_id)
-                if is_error_type(econd) == false and econd != TID_BOOL:
-                    report_error("E200", "condition must be Bool, got " + type_text(econd))
+                check_condition(cn.children[0], scope_id)
                 check_branch(cn.children[1], scope_id)
         elif cn.kind == "elif_let_branch":
             if cn.children.len() >= 3:
@@ -7134,10 +7000,7 @@ fn check_if_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     # children: [condition, then_expr, elif_branches..., else_expr]
     if node.children.len() < 2:
         return TID_ERR
-    cond := c_check_expr(node.children[0], scope_id)
-    if is_error_type(cond) == false:
-        if cond != TID_BOOL:
-            report_error("E200", "condition must be Bool, got " + type_text(cond))
+    check_condition(node.children[0], scope_id)
     check_branch(node.children[1], scope_id)
     return check_if_expr_tail(node_idx, node, 2, scope_id)
 

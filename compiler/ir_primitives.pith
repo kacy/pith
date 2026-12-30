@@ -339,26 +339,26 @@ pub fn ir_rc_retain_reg(r: Int, kind: String):
     elif kind == "weak":
         ir_emit_call1(ir_reg(), "pith_struct_weak_retain", "void", r)
 
-# runtime cycle-collector child kind code for `kind`, or 0 if non-visitable.
-pub fn ir_cc_visit_code(kind: String) -> Int:
-    if kind == "string":
-        return 1
-    if kind == "list":
-        return 2
-    if ir_kind_is_struct_header(kind):
-        return 6
-    if kind == "bytes":
-        return 5
-    if kind == "closure":
-        return 7
-    if kind == "channel":
-        return 9
-    return 0
+# the code of `kind` in runtime/src/child_kind.rs: how a closure releases a captured slot, and
+# what the cycle collector visits. 0 is a plain value. ir_element_tag_code has the codes for
+# the elements of a container.
+pub fn ir_child_kind_code(kind: String) -> Int:
+    return match kind:
+        "string" => 1
+        "list" => 2
+        "bytes" => 5
+        # a tuple, an optional and a result have a struct's header, and a destructor of their own
+        "struct" | "tuple" => 6
+        "closure" => 7
+        "weak" => 8
+        "channel" => 9
+        "sync" => 10
+        _ => 0
 
 # report an RC child register to the cycle collector's visit callback.
 pub fn ir_rc_visit_reg(r: Int, kind: String):
-    code := ir_cc_visit_code(kind)
-    if code == 0:
+    code := ir_child_kind_code(kind)
+    if code == 0 or kind == "weak" or kind == "sync":
         return
     code_r := ir_reg()
     ir_emit("iconst {code_r} {code}")

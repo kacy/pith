@@ -791,7 +791,8 @@ type needs a destructor). An omitted field gets its default. A literal without
 names is written at the construction. Any other default has a function without
 parameters in the module that declares the struct,
 `<mod>$__default_<Struct>.<field>`, and the construction calls it and takes over
-the count of the value. The consumer, validator, and count checker also
+the count of the value. For an array, that function takes the address to write
+it to (see Arrays). The consumer, validator, and count checker also
 support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
 `call REG StructName NFIELDS f0 ...` construction forms.
 

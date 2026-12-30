@@ -255,6 +255,20 @@ pub fn decoded_types(node: Int, targets: List[Int], every_instance: Bool) -> Lis
     for target in targets:
         if instances.filter(fn(request: Int) => requests[request].decl_idx == target).is_empty():
             instances.extend(requests_for.get_default(target, []))
+    add_decoded(instances, decoded)
+    return decoded
+
+## the types that decoders make when the `drop()` of a value of the generic type `tid` runs. no
+## call names that instance. for a type that isn't generic, there are none: the calls in the
+## `drop()` say them.
+pub fn decoded_in_drop(tid: Int) -> List[Int]:
+    mut decoded: List[Int] := []
+    if has_decoders and type_requests.contains_key(tid):
+        add_decoded([type_requests[tid]], decoded)
+    return decoded
+
+# add the types that decoders make in `instances` and in every instance that these run.
+fn add_decoded(instances: List[Int], decoded: List[Int]):
     mut at := 0
     while at < instances.len():
         if uses_in.contains_key(instances[at]):
@@ -264,4 +278,3 @@ pub fn decoded_types(node: Int, targets: List[Int], every_instance: Bool) -> Lis
             for request in uses.instances:
                 add_new(instances, request)
         at += 1
-    return decoded

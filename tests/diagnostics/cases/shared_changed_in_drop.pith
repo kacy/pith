@@ -1,0 +1,62 @@
+# the end of a value runs its `drop()`, and that can change a list that the value was built with,
+# or was given since.
+import std.json as json
+
+BUILT := ["a"]
+GIVEN := ["b"]
+INSIDE := ["c"]
+DECODED := ["d"]
+KEPT := ["e"]
+
+struct Log:
+    pub mut lines: List[String] = DECODED
+
+impl Drop for Log:
+    fn drop():
+        self.lines.push("closed")
+
+struct Quiet:
+    pub mut lines: List[String]
+    pub mut open: Bool = true
+
+impl Drop for Quiet:
+    fn drop():
+        self.open = false
+        print("{self.lines.len()} lines")
+
+struct Box:
+    pub mut log: Log
+
+fn make() -> Log:
+    return Log([])
+
+fn build():
+    log := Log(BUILT)
+    print("{log.lines.len()}")
+
+fn give():
+    log := make()
+    log.lines = GIVEN
+
+fn give_inside():
+    boxes := {"a": Box(make())}
+    boxes["a"].log.lines = INSIDE
+
+fn decode() -> Bool:
+    json.decode_text[Log]("x") catch:
+        return false
+    return true
+
+fn last_line(log: Log) -> Int:
+    return log.lines.len()
+
+fn read() -> Int:
+    return BUILT.len() + GIVEN.len() + INSIDE.len() + DECODED.len() + KEPT.len()
+
+fn main():
+    reader := spawn read()
+    build()
+    give()
+    give_inside()
+    quiet := Quiet(KEPT)
+    print("{decode()} {quiet.lines.len()} {last_line(make())} {await reader}")

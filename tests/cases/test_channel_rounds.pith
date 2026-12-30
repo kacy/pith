@@ -1,0 +1,89 @@
+# in each round three tasks send a value and three receive one, and all of them meet before the
+# next round. nobody comes later who could cover up a lost wake, so with one the round never
+# ends. more channels than cores make the rare orders likely, as a task then stops anywhere.
+# an argument says how many rounds. it takes some 50000 to find a wake that is lost in a rare
+# order.
+
+CHANNELS := 4
+SENDERS := 3
+TASKS := SENDERS * 2
+
+# how many looks without any progress mean that somebody sleeps for ever, at 10 ms each
+PATIENCE := 1000
+
+struct Meeting:
+    pub arrived: AtomicInt
+    # who comes first waits at the gate of the round. two rounds can't share one, because who is
+    # quick could take the place of somebody who still has to wake up
+    pub even: Semaphore
+    pub odd: Semaphore
+
+fn new_gate() -> Semaphore:
+    gate := Semaphore(TASKS)
+    for _i in 0..TASKS:
+        gate.acquire()
+    return gate
+
+fn meet(meeting: Meeting, round: Int):
+    gate := if round % 2 == 0: meeting.even else: meeting.odd
+    if meeting.arrived.fetch_add(1) + 1 < round * TASKS:
+        gate.acquire()
+    else:
+        for _i in 1..TASKS:
+            gate.release()
+
+fn send_all(ch: Channel[Int], never: Channel[Int], meeting: Meeting, rounds: Int, selects: Bool):
+    for round in 1..rounds + 1:
+        if selects:
+            select:
+                ch.send(round) => ()
+                _none := never.recv() => ()
+        else:
+            ch.send(round)
+        meet(meeting, round)
+
+fn receive_all(ch: Channel[Int], never: Channel[Int], meeting: Meeting, rounds: Int, selects: Bool):
+    for round in 1..rounds + 1:
+        if selects:
+            select:
+                _value := ch.recv() => ()
+                _none := never.recv() => ()
+        else:
+            _value := ch.recv()
+        meet(meeting, round)
+
+fn start(capacity: Int, rounds: Int, selects: Bool) -> Meeting:
+    (ch, never, meeting) := (Channel[Int](capacity), Channel[Int](), Meeting(AtomicInt(0), new_gate(), new_gate()))
+    for _i in 0..SENDERS:
+        (spawn send_all(ch, never, meeting, rounds, selects)).detach()
+        (spawn receive_all(ch, never, meeting, rounds, selects)).detach()
+    return meeting
+
+fn run(what: String, capacity: Int, rounds: Int, selects: Bool):
+    mut meetings: List[Meeting] := []
+    for _i in 0..CHANNELS:
+        meetings.push(start(capacity, rounds, selects))
+    all := rounds * TASKS
+    # how far the slowest channel is
+    mut arrived := 0
+    mut waited := 0
+    while arrived < all and waited < PATIENCE:
+        sleep(10)
+        mut least := all
+        for meeting in meetings:
+            least = min(least, meeting.arrived.load())
+        waited = if least == arrived: waited + 1 else: 0
+        arrived = least
+    if arrived < all:
+        print("{what}: tasks sleep for ever, after {arrived / TASKS} rounds")
+        exit(1)
+    print("{what}: every round is over")
+
+fn main():
+    rounds := parse_int(args().get(1).unwrap_or("50000")) catch 50000
+    run("a buffer for one", 1, rounds, false)
+    few := rounds / 10
+    run("a buffer for one, with selects", 1, few, true)
+    run("a buffer for two", 2, few, false)
+    run("no buffer", 0, few, false)
+    run("no buffer, with selects", 0, few, true)

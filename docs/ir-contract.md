@@ -289,7 +289,7 @@ spelling, while `store`-only locals enter `named_vars` only when the name is
 not already in `global_data`. The emitter also keeps globals and locals apart
 by spelling: non-colliding locals, parameters, and pattern bindings reach the
 IR under their written name, colliding nested/sibling/rebound local bindings
-are alpha-renamed to `__sh_<decl_idx>_<name>` by
+are alpha-renamed to `<name>$<number>` by
 `compiler/ir_alpha_rename.pith`, and globals are declared and reached under
 `__g_<name>` (or `<mod>$__g_<name>` for imported modules). Nothing written in
 a source file produces those spellings, so globals and locals never collide,

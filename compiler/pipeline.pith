@@ -187,17 +187,21 @@ fn current_library(library: String, job: Job, native: Native) -> String!:
     if root == "" or (is_whole_object(library) and not is_older(library, inputs)):
         return library
     built := "{job.work}/library/library.o"
-    build_part(built, "{job.work}/library", fn(work: String, output: String) => compile_library(source, work, output, is_llvm, native.path))!
+    build_part(built, "{job.work}/library", fn(work: String, output: String) => compile_library(root, work, output, is_llvm, native.path))!
     # keep it for the next build, unless this user can't write there
     unfinished := "{library}.{paths.base(job.work)}"
     if not ((fs.copy(built, unfinished) catch false) and fs.rename(unfinished, library)):
         fs.remove(unfinished)
     return built
 
-fn compile_library(source: String, work: String, output: String, is_llvm: Bool, native: String) -> Bool!:
+# make the library of the checkout `root` with its own std, since `PITH_HOME` can name another one.
+fn compile_library(root: String, work: String, output: String, is_llvm: Bool, native: String) -> Bool!:
+    home := env("PITH_HOME")
+    os.set_env("PITH_HOME", root)
     os.set_env("PITH_LLVM_FLAGS", LIBRARY_FLAGS)
-    job := Job(source: source, output: output, work: work, release: is_llvm, quiet: true)
+    job := Job(source: paths.join(root, LIBRARY_SOURCE), output: output, work: work, release: is_llvm, quiet: true)
     built := write_library(job, read_native(native)!)
+    os.set_env("PITH_HOME", home)
     os.unset_env("PITH_LLVM_FLAGS")
     return built!
 

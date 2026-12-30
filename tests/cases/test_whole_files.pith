@@ -118,10 +118,14 @@ fn too_large(dir: String) -> Bool!:
 
 # the system makes up what is in some files, and says that they have no size
 fn made_up_files() -> Bool!:
-    path := "/proc/self/status"
+    mut path := "/proc/self/status"
     if file_exists(path):
         assert(read_file(path)!.contains("Pid:") and read_file_bytes_range(path, 0, 5)!.len() == 5)
         assert_eq(why(write_file("/dev/full", "x")), "No space left on device")
+    # and it says of others that they have a page, which they don't fill
+    path = "/sys/devices/system/cpu/online"
+    if file_exists(path):
+        assert(read_file(path)!.starts_with("0") and read_file(path)!.trim().len() + 1 == read_file(path)!.len())
     return true
 
 # text is read to where it stays, also when the size that a file gives isn't the size it has
@@ -176,6 +180,25 @@ fn text_that_grows(dir: String) -> Bool!:
     assert((await writer) > 0)
     return true
 
+fn cut_off(path: String, text: String, is_done: AtomicInt) -> Bool!:
+    for _i in 0..30:
+        write_file(path, text)!
+        sleep(1)
+        write_file(path, "a line\n")!
+    is_done.store(1)
+    return true
+
+# one that gets shorter meanwhile gives what was still there
+fn text_that_shrinks(dir: String) -> Bool!:
+    path := dir + "/shrinking"
+    text := "a line\n".repeat(200000)
+    write_file(path, text)!
+    is_done := AtomicInt(0)
+    writer := spawn cut_off(path, text, is_done)
+    while is_done.load() == 0:
+        assert(text.starts_with(read_file(path)!))
+    return (await writer)!
+
 fn check() -> Bool!:
     dir := fs.make_temp_dir("pith-whole-files")!
     defer fs.remove_tree(dir)
@@ -189,6 +212,7 @@ fn check() -> Bool!:
     text_of_any_size(dir)!
     text_of_a_pipe(dir)!
     text_that_grows(dir)!
+    text_that_shrinks(dir)!
     return true
 
 # tasks that share a file each see all of what one of them wrote, or nothing

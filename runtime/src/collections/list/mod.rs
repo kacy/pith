@@ -9,7 +9,7 @@ use crate::handle;
 mod ctor;
 mod lifecycle;
 mod read;
-mod sort_slice;
+mod sort;
 mod write;
 #[cfg(test)]
 mod tests;
@@ -17,7 +17,7 @@ mod tests;
 pub use ctor::*;
 pub use lifecycle::*;
 pub use read::*;
-pub use sort_slice::*;
+pub use sort::*;
 pub use write::*;
 
 /// FFI-compatible list handle
@@ -367,17 +367,6 @@ pub(crate) unsafe fn with_list_mut_handle<R>(
 ) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller.
     unsafe { handle::with_handle_mut::<ListImpl, R>(handle as *const (), f) }
-}
-
-/// Validate two list handles and borrow both immutably for the duration of `f`.
-#[inline(always)]
-pub(crate) unsafe fn with_list_ref2_handle<R>(
-    a: i64,
-    b: i64,
-    f: impl FnOnce(&ListImpl, &ListImpl) -> R,
-) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { handle::with_handle_ref2::<ListImpl, R>(a as *const (), b as *const (), f) }
 }
 
 /// Borrow the elements of a primitive list mutably for the duration of `f`.

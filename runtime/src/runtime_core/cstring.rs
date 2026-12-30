@@ -90,10 +90,6 @@ pub(super) fn cstring_alloc_size_checked(data_len: usize) -> Option<usize> {
     Some(size)
 }
 
-pub(crate) fn cstring_len_valid(data_len: usize) -> bool {
-    cstring_alloc_size_checked(data_len).is_some()
-}
-
 pub(super) fn cstring_alloc_size(data_len: usize) -> usize {
     match cstring_alloc_size_checked(data_len) {
         Some(size) => size,
@@ -194,12 +190,6 @@ pub fn report_leaked_cstrings() {
     for (n, k) in rows.iter().take(40) {
         eprintln!("  {} x {}", n, k);
     }
-}
-
-/// Allocate a heap cstring with `data_len` data bytes, refcount 1, and the
-/// trailing NUL already written. The caller fills bytes 0..data_len.
-pub(crate) unsafe fn pith_alloc_cstring(data_len: usize) -> *mut i8 {
-    alloc_cstring_raw(data_len)
 }
 
 /// Fallible heap cstring allocator: allocates a headered cstring for `data_len`

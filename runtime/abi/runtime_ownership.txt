@@ -81,8 +81,6 @@ pith_sqrt|-|-|-|
 floor|-|-|-|
 ceil|-|-|-|
 round|-|-|-|
-pith_list_eq_scalar|b,b|-|-|reads list contents only
-pith_list_eq_string|b,b|-|-|reads list contents and element strings only
 pith_list_new_default||own|-|fresh primitive list (collections/list/)
 pith_list_new_cstr||own|-|fresh String-tagged list
 pith_list_new_nested_list||own|-|fresh List-tagged list
@@ -91,7 +89,7 @@ pith_list_new_bytes||own|-|fresh Bytes-tagged list
 pith_list_new_closure||own|-|fresh Closure-tagged list
 pith_list_new_channel||own|-|fresh Channel-tagged list
 pith_list_new_sync||own|-|fresh Sync-tagged list
-pith_list_of|-,-,c,c,c,c,c,c,c,c|own|collections/list/ctor.rs:95|fresh list rc=1 holding the first `count` values; params are the tag code, the count and up to eight values. A counted element kind takes over the caller's count on each value, like pith_list_push_value_owned; a primitive list holds no counts
+pith_list_of|-,-,c,c,c,c,c,c,c,c|own|collections/list/ctor.rs:96|fresh list rc=1 holding the first `count` values; params are the tag code, the count and up to eight values. A counted element kind takes over the caller's count on each value, like pith_list_push_value_owned; a primitive list holds no counts
 pith_list_push_value|b,b|-|collections/list/write.rs:95|list retains the value with its element tag (collections/list/); primitive list retains nothing
 pith_list_push_value_owned|b,c|-|collections/list/write.rs:120|takes the caller's count only when the list is tagged; an untagged (Primitive) list takes nothing and the caller's count leaks (collections/list/); invalid handle returns without taking it (leak)
 list_push_kind|b,b,-|-|collections/list/write.rs:130|borrowed: retains with the kind in arg 2, which an empty list without a tag adopts. A list that can't own the kind doesn't release the count (leak, never a free)
@@ -102,20 +100,17 @@ list_set_kind_strict|b,-,b,-|-|collections/list/write.rs:278|borrowed: retains w
 pith_list_set_value_checked|b,-,b|-|collections/list/write.rs:306|returns 1 stored / 0 miss (int); borrowed either way
 pith_list_set_value_owned_checked|b,-,c|-|collections/list/write.rs:312|CONDITIONAL on result: returns 1 and consumes (tagged list) when in bounds; returns 0 and leaves the value with the caller on a miss or dead handle
 pith_list_set_scalar_checked|b,-,-|-|collections/list/write.rs:318|returns 1/0 (int); no counts
-list_join|b,b|own|collections/list/read.rs:86|fresh cstring (collections/list/); empty list returns the static empty literal (collections/list/, release is a no-op); invalid handle returns null
-list_join_int|b,b|own|-|fresh cstring via pith_copy_bytes_to_cstring (collections/list/); invalid handle returns null
-list_join_uint|b,b|own|-|as list_join_int, for elements that are u64
-pith_list_get_value|b,-|borrow:0|collections/list/read.rs:364|returns the stored word without retaining; 0 on miss
-pith_list_get_value_strict|b,-|borrow:0|collections/list/read.rs:337|stored word, no retain; exits on miss
-pith_list_get_value_unchecked|b,-|borrow:0|collections/list/read.rs:387|stored word, no retain; 0 on miss
-pith_list_get_opt|b,-|shell:0|collections/list/read.rs:217|fresh 2-slot optional struct (pith_struct_alloc) or 0 for None; payload field is the stored element NOT retained (borrowed from arg 0, collections/list/)
-pith_list_get_opt_pair|b,-|pair:borrow:0|collections/list/read.rs:226|(1, stored element) or (0,0); element not retained
-pith_list_first_opt|b|shell:0|collections/list/read.rs:254|fresh optional box or 0; payload not retained (borrowed from arg 0, collections/list/)
-pith_list_last_opt|b|shell:0|collections/list/read.rs:287|fresh optional box or 0; payload not retained (borrowed from arg 0, collections/list/)
-pith_list_first_opt_pair|b|pair:borrow:0|collections/list/read.rs:261|(1, stored element) or (0,0); element not retained
-pith_list_last_opt_pair|b|pair:borrow:0|collections/list/read.rs:294|(1, stored element) or (0,0); element not retained
+pith_list_get_value|b,-|borrow:0|collections/list/read.rs:204|returns the stored word without retaining; 0 on miss
+pith_list_get_value_strict|b,-|borrow:0|collections/list/read.rs:177|stored word, no retain; exits on miss
+pith_list_get_value_unchecked|b,-|borrow:0|collections/list/read.rs:227|stored word, no retain; 0 on miss
+pith_list_get_opt|b,-|shell:0|collections/list/read.rs:57|fresh 2-slot optional struct (pith_struct_alloc) or 0 for None; payload field is the stored element NOT retained (borrowed from arg 0, collections/list/)
+pith_list_get_opt_pair|b,-|pair:borrow:0|collections/list/read.rs:66|(1, stored element) or (0,0); element not retained
+pith_list_first_opt|b|shell:0|collections/list/read.rs:94|fresh optional box or 0; payload not retained (borrowed from arg 0, collections/list/)
+pith_list_last_opt|b|shell:0|collections/list/read.rs:127|fresh optional box or 0; payload not retained (borrowed from arg 0, collections/list/)
+pith_list_first_opt_pair|b|pair:borrow:0|collections/list/read.rs:101|(1, stored element) or (0,0); element not retained
+pith_list_last_opt_pair|b|pair:borrow:0|collections/list/read.rs:134|(1, stored element) or (0,0); element not retained
 pith_list_len|b|-|-|
-pith_list_pop|b|own|collections/list/read.rs:179|pops and returns the last element with the list's count transferred to the caller; 0 when empty or invalid
+pith_list_pop|b|own|collections/list/read.rs:19|pops and returns the last element with the list's count transferred to the caller; 0 when empty or invalid
 pith_cstring_eq|b,b|-|-|
 pith_cstring_is_empty|b|-|-|
 bytes_from_string_utf8|b|own|-|copies the string's bytes into a fresh Bytes; a null string gives a fresh empty Bytes
@@ -227,11 +222,6 @@ parse_float|b|pair:-|encoding.rs:40|ok payload is f64 bits; err payload is an ow
 pith_spawn|c|-|concurrency/task.rs:233|the task owns the closure's count and releases it when the body returns (os thread concurrency/task.rs; green green/run.rs); result is a task handle (slab id, not counted); closure 0 returns 0 with nothing taken
 pith_await|-|own|concurrency/task.rs:359|task handle not counted; the result carries the task body's count on whatever it returned and is handed to the first awaiter only (green: green/mod.rs); a second or stale await returns 0. Counted only if the task's T is a counted kind; a detached task's result is never released
 pith_cstring_index_of_from|b,b,-|-|-|
-list_sort_copy|b|own|collections/list/sort_slice.rs:115|fresh list with the source's tag; each element pushed with pith_list_push_value, which retains when the tag is counted. An untagged source gives an untagged copy holding uncounted aliases
-list_sort_strings_copy|b|own|collections/list/sort_slice.rs:145|as list_sort_copy, then sorted as strings
-list_sort_floats_copy|b|own|-|as list_sort_copy, then sorted as f64 bits
-list_sort_uints_copy|b|own|-|as list_sort_copy, then sorted as u64
-list_slice_copy|b,-,-|own|collections/list/sort_slice.rs:155|forwards to pith_list_slice: fresh list with the source's tag, elements pushed with retain when the tag is counted
 second|b,b|borrow:1|runtime_core/mod.rs:100|returns b unchanged with no retain; a is ignored. Counted only if the caller passes counted values
 Channel|-,-|own|-|fresh channel, refs=1 (concurrency/channel.rs); payload_tag is an element-tag code
 pith_channel_retain|b|-|concurrency/channel.rs|RETAIN: adds one count to arg 0; garbage handles ignored
@@ -249,9 +239,8 @@ pith_tls_set|-,c|-|runtime_core/tls.rs:237|stores value without retaining and do
 pith_tls_get_or_init_tagged|-,-,-|-|runtime_core/tls.rs:156|UNSURE: format gap, not a source doubt. As pith_tls_get_or_init: result borrowed from the TLS slot, no retain. The tag lets release_finished_tls drop the slot's count when the task or thread ends (runtime_core/)
 pith_tls_set_tagged|-,c,-|-|runtime_core/tls.rs:248|as pith_tls_set; with a counted tag the slot's count is released by release_finished_tls at task or thread end (runtime_core/). Old value not released
 pith_runtime_start||-|-|
-pith_list_pop_opt|b|own|collections/list/read.rs:194|pops last element and transfers list's count into a fresh optional shell (no dtor on shell), or 0 for none
+pith_list_pop_opt|b|own|collections/list/read.rs:34|pops last element and transfers list's count into a fresh optional shell (no dtor on shell), or 0 for none
 list_extend|b,b|-|collections/list/write.rs:401|appends elements of src to dst, retaining under dst's tag (adopting src's tag when empty and untagged)
-list_copy|b|own|collections/list/sort_slice.rs:98|fresh shallow copy of list with source's tag; retains each heap element
 pith_register_overflow_traps|-,-|-|-|registers static .rodata overflow-trap PC table at main entry
 pith_json_format_float|-|own|json.rs|fresh cstring holding shortest round-trip RFC 8259 JSON float (or "null" for non-finite)
 pith_register_symtab|-|-|-|registers static .data.rel.ro symbol and line table descriptor at main entry

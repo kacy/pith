@@ -149,11 +149,7 @@ mod loom_models;
 pub use concurrency::blocking;
 
 // Crate-root FFI re-exports used by codegen, tests, and fuzz targets.
-pub use collections::list::{
-    pith_list_slice, pith_list_slice_copy, pith_list_sort_copy,
-    pith_list_sort_floats_copy, pith_list_sort_strings_copy,
-    pith_list_sort_uints_copy,
-};
+pub use collections::list::pith_sort_texts;
 pub use concurrency::{
     pith_atomic_int_compare_set, pith_atomic_int_fetch_add, pith_atomic_int_fetch_sub,
     pith_atomic_int_get, pith_atomic_int_new, pith_atomic_int_set, pith_cell_limit, pith_cell_wait,

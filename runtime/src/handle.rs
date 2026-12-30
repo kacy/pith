@@ -124,19 +124,3 @@ pub(crate) unsafe fn with_handle_mut<T: MagicHandle, R>(
     Some(f(obj))
 }
 
-/// Validate two pointers and borrow both as `&T` for the duration of `f`.
-#[inline(always)]
-pub(crate) unsafe fn with_handle_ref2<T: MagicHandle, R>(
-    a: *const (),
-    b: *const (),
-    f: impl FnOnce(&T, &T) -> R,
-) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    if !unsafe { magic_ok::<T>(a) } || !unsafe { magic_ok::<T>(b) } {
-        return None;
-    }
-    // SAFETY: Both pointers passed validation; shared borrows allow aliasing `a == b`.
-    let a_ref = unsafe { &*(a as *const T) };
-    let b_ref = unsafe { &*(b as *const T) };
-    Some(f(a_ref, b_ref))
-}

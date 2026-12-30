@@ -126,23 +126,16 @@ fuzz_target!(|data| {
             2 => {
                 let text = input.chunk();
                 let delim = input.chunk();
-                let a = input.int();
-                let b = input.int();
                 let s = PStr::new(text, kind);
                 let d = PStr::new(delim, kind >> 2);
                 let want = model_split(&s.content(), &d.content());
                 let list = pith_runtime::pith_string_split_to_list(s.ptr(), d.ptr());
                 let handle = list.ptr as i64;
                 assert_eq!(list_strings(handle), want);
-                // a slice clamps both ends into the list
-                let n = want.len() as i64;
-                let (lo, hi) = (a.max(0).min(n) as usize, b.max(0).min(n) as usize);
-                let slice = take_list(pith_runtime::pith_list_slice(handle, a, b));
-                assert_eq!(slice, if lo < hi { want[lo..hi].to_vec() } else { Vec::new() });
-                let mut sorted = want.clone();
+                let mut sorted = want;
                 sorted.sort();
-                assert_eq!(take_list(pith_runtime::pith_list_sort_strings_copy(handle)), sorted);
-                assert_eq!(take_list(handle), want);
+                pith_runtime::pith_sort_texts(list);
+                assert_eq!(take_list(handle), sorted);
             }
             3 => {
                 let s = PStr::new(input.chunk(), kind);

@@ -501,7 +501,7 @@ fn list_clear_empties_storage_before_releasing_elements() {
 }
 
 #[test]
-fn list_pop_extend_and_copy_handle_ownership_and_aliasing() {
+fn list_pop_and_extend_handle_ownership_and_aliasing() {
     unsafe {
         // pop_opt on int list distinguishes Some(0) from empty None
         let nums = new_list(ListTypeTag::Primitive);
@@ -536,24 +536,6 @@ fn list_pop_extend_and_copy_handle_ownership_and_aliasing() {
         pith_list_extend(bogus_list(), src);
         pith_list_extend(dst, bogus_list());
 
-        // copy clones independently and retains heap elements
-        let copied = PithList {
-            ptr: pith_list_copy(dst.ptr as i64) as *mut (),
-        };
-        assert_eq!(pith_list_len(copied), 4);
-        pith_list_clear_value(dst);
-        assert_eq!(pith_list_len(dst), 0);
-        assert_eq!(pith_list_len(copied), 4);
-        assert_eq!(pith_list_get_value(copied, 0), s1 as i64);
-
-        // invalid copy returns an empty valid list
-        let bad_copy = PithList {
-            ptr: pith_list_copy(12345) as *mut (),
-        };
-        assert_eq!(pith_list_len(bad_copy), 0);
-
-        pith_list_release(bad_copy);
-        pith_list_release(copied);
         pith_list_release(dst);
         pith_list_release(src);
         pith_list_release(nums);
@@ -622,23 +604,5 @@ fn cyclic_shared_list_writes_and_extend_maintain_counts() {
         pith_list_clear_value(xs);
         pith_list_release(other);
         pith_list_release(xs);
-    }
-}
-
-#[test]
-fn a_copy_and_a_slice_keep_the_kind_of_the_elements() {
-    // every code that `element_tag_from_code` knows
-    for code in [0, 1, 2, 4, 5, 6, 8, 9] {
-        // SAFETY: the lists are empty, and each is released once.
-        unsafe {
-            let list = new_list(element_tag_from_code(code));
-            let copy = pith_list_copy(list.ptr as i64);
-            let slice = pith_list_slice_copy(list.ptr as i64, 0, 1);
-            for handle in [list.ptr as i64, copy, slice] {
-                let tag = (*(handle as *const ListImpl)).type_tag;
-                assert_eq!(tag as i32, code);
-                pith_list_release_handle(handle);
-            }
-        }
     }
 }

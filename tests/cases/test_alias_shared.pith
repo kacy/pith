@@ -1,0 +1,78 @@
+# a value made by an alias of its type is as fresh as one made by the type. the sharing checks
+# took the alias for a variable that holds a function, and refused to hand the value to a task.
+import alias_constructors_lib as lib
+from alias_constructors_lib import Settings, IntBox
+
+struct Item:
+    pub name: String
+    pub mut parts: List[Int]
+    pub count: Int = 3
+
+struct Holder[T]:
+    pub value: T
+
+struct Kept:
+    guard mu:
+        pub mut parts: List[Int]
+    pub count: Int = 1
+
+type Part = Item
+type Piece = Part
+type Numbers = Holder[List[Int]]
+type Safe = Kept
+type Counter = AtomicInt
+
+guard held_lock:
+    mut held: List[Item] := []
+
+fn size(item: Item) -> Int:
+    return item.parts.len() + item.count
+
+fn sizes(items: List[Item]) -> Int:
+    mut all := 0
+    for item in items:
+        all += size(item)
+    return all
+
+fn fresh(n: Int) -> Item:
+    return Part("fresh", [n], n)
+
+fn total(numbers: Holder[List[Int]]) -> Int:
+    return numbers.value.len()
+
+fn tags(options: lib.Options) -> Int:
+    return options.tags.len() + options.size
+
+fn kept(k: Kept) -> Int:
+    locked k.mu:
+        k.parts.push(5)
+        return k.parts.len()
+
+fn bump(counter: AtomicInt) -> Int:
+    return counter.fetch_add(1)
+
+fn hold(n: Int) -> Int:
+    locked held_lock:
+        held.push(Piece("held", [n]))
+        return held.len()
+
+fn main():
+    direct := spawn size(Part("a", [1]))
+    nested := spawn size(Piece(name: "b", parts: [1, 2], count: 0))
+    listed := spawn sizes([Part("c", [1]), Piece("d", [])])
+    item := Part("e", [1, 2, 3])
+    held_item := spawn size(item)
+    returned := spawn size(fresh(6))
+    print("own: {await direct} {await nested} {await listed} {await held_item} {await returned}")
+    generic := spawn total(Numbers([4, 5]))
+    imported := spawn tags(Settings("f"))
+    of_module := spawn tags(lib.Settings(name: "g", tags: ["x"]))
+    print("others: {await generic} {await imported} {await of_module}")
+    sent := Channel[Item](1)
+    sent.send(Part("h", [1]))
+    guarded := spawn kept(Safe([1, 2]))
+    counter := Counter(7)
+    counted := spawn bump(counter)
+    print("shared: {sent.recv().unwrap_or(fresh(0)).name} {await guarded} {await counted} {counter.load()}")
+    first := spawn hold(1)
+    print("guarded list: {await first} {hold(2)}")

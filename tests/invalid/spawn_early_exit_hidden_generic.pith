@@ -1,0 +1,52 @@
+# a name that hides a generic function, struct or enum means the variable or the field, so what
+# is in its brackets is an index and not a type. an early exit there can't run on the new task.
+import std.collections as collections
+
+fn wrap[T](x: T) -> T:
+    return x
+
+struct Box[T]:
+    pub v: T
+
+enum Opt[T]:
+    Some(T)
+    Nothing
+
+struct Rows:
+    pub wrap: List[Int]
+    pub partition: List[Int]
+
+fn risky(n: Int) -> Int!:
+    if n > 5:
+        fail "bad {n}"
+    return n
+
+fn f(n: Int) -> Int:
+    return n + 100
+
+fn of_variables(n: Int, Box: List[Int]) -> Int!:
+    wrap := [5, 6, 0]
+    Channel := [1, 2]
+    a := spawn f(wrap[risky(n)!])
+    b := spawn f(Box[risky(n)!])
+    c := spawn f(Channel[risky(n)!])
+    for Opt in [[1], [2]]:
+        d := spawn f(Opt[risky(n)!])
+        await d
+    return await a + await b + await c
+
+fn of_fields(n: Int) -> Int!:
+    rows := Rows([1], [2])
+    collections := Rows([1], [2])
+    a := spawn f(rows.wrap[risky(n)!])
+    b := spawn f(collections.partition[risky(n)!])
+    return await a + await b
+
+fn of_arguments(n: Int) -> Int!:
+    # the type argument is no exit, and the argument beside it is one
+    a := spawn f(wrap[Int](risky(n)!))
+    b := spawn f(Box[Int](risky(n)!).v)
+    return await a + await b
+
+fn main():
+    print("{of_variables(1, [1, 2]) catch -1} {of_fields(0) catch -1} {of_arguments(1) catch -1}")

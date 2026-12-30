@@ -124,6 +124,9 @@ use registry::{
     PENDING, READY, SEQ_SHIFT, STATE_MASK, TIMED_OUT,
 };
 
+/// whether a task that waits for a socket gives its worker to others.
+pub(crate) const HAS_REACTOR: bool = true;
+
 /// one worker's poller: its OS reactor state (`epoll`+`eventfd` on Linux,
 /// `kqueue`+`EVFILT_USER` on macOS/BSD), park condvar, and waiter registry.
 struct Poller {

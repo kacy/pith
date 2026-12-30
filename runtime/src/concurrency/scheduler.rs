@@ -10,6 +10,7 @@
 //! so the default is os threads. `PITH_GREEN` overrides the choice on any platform.
 
 use super::{green, task};
+use crate::netpoll;
 use std::sync::OnceLock;
 
 /// Which task backend spawn/await use. Chosen once from the environment and
@@ -22,21 +23,8 @@ pub(crate) enum Backend {
     Green,
 }
 
-/// The backend used when `PITH_GREEN` says nothing: green where there is a reactor.
-const fn platform_default() -> Backend {
-    if cfg!(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "freebsd",
-        target_os = "dragonfly",
-        target_os = "openbsd",
-        target_os = "netbsd",
-    )) {
-        Backend::Green
-    } else {
-        Backend::OsThread
-    }
-}
+/// The backend used when `PITH_GREEN` says nothing.
+const PLATFORM_DEFAULT: Backend = if netpoll::HAS_REACTOR { Backend::Green } else { Backend::OsThread };
 
 /// Map a `PITH_GREEN` value to a backend. `None` is the variable being unset (or
 /// unreadable), which means the caller expressed no preference.
@@ -48,7 +36,7 @@ fn backend_from_env(value: Option<&str>) -> Backend {
     match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
         Some("1") | Some("on") | Some("true") | Some("yes") | Some("y") => Backend::Green,
         Some("0") | Some("off") | Some("false") | Some("no") | Some("n") => Backend::OsThread,
-        _ => platform_default(),
+        _ => PLATFORM_DEFAULT,
     }
 }
 
@@ -181,23 +169,7 @@ mod tests {
 
     #[test]
     fn unset_falls_to_the_platform_default() {
-        assert_eq!(backend_from_env(None), platform_default());
-    }
-
-    #[test]
-    fn platform_default_is_green_on_reactor_platforms() {
-        if cfg!(any(
-            target_os = "linux",
-            target_os = "macos",
-            target_os = "freebsd",
-            target_os = "dragonfly",
-            target_os = "openbsd",
-            target_os = "netbsd",
-        )) {
-            assert_eq!(platform_default(), Backend::Green);
-        } else {
-            assert_eq!(platform_default(), Backend::OsThread);
-        }
+        assert_eq!(backend_from_env(None), PLATFORM_DEFAULT);
     }
 
     #[test]
@@ -217,7 +189,7 @@ mod tests {
     #[test]
     fn unrecognized_values_behave_like_unset() {
         for value in ["", "maybe", "2", "green", "osthread"] {
-            assert_eq!(backend_from_env(Some(value)), platform_default(), "{value:?}");
+            assert_eq!(backend_from_env(Some(value)), PLATFORM_DEFAULT, "{value:?}");
         }
     }
 

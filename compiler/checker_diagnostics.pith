@@ -129,17 +129,13 @@ pub fn checker_end_dedup():
 pub fn checker_add_diagnostics(found: List[Diagnostic]):
     checker_diagnostics.extend(found)
 
-# everything reported since the last checker_reset_diagnostics, in the
-# order it was reported, each once. nothing is filtered, and
-# warnings share the list with errors — the `severity` field is the
-# only thing telling them apart. nothing resets between modules, so
-# each c_run_module result also carries the earlier modules' entries.
+# everything reported since the last checker_reset_diagnostics, each once and in order, for all
+# modules of the run. warnings are among the errors, and `severity` tells them apart.
 pub fn checker_get_diagnostics() -> List[Diagnostic]:
     return checker_diagnostics
 
-# true when an error is already recorded at the current node's
-# position — used to avoid stacking a generic fallback error on a
-# specific one.
+# whether an error is recorded at the position of the current node, so that a general one doesn't
+# go on top of a specific one
 pub fn checker_reported_at_current() -> Bool:
     pos := checker_node_position(checker_current_node)
     if pos.0 == 0:
@@ -226,11 +222,8 @@ fn checker_record_at(node_idx: Int, pos: (Int, Int), severity: String, code: Str
 fn diagnostic_key(d: Diagnostic) -> String:
     return "{d.line}:{d.col}:{d.code}:{d.message}:{d.file}"
 
-# report an error against a specific AST node, for a site that holds
-# the offending node but is not the node currently being checked — an
-# argument, or a child of the expression under check. a negative
-# node_idx reports at line 0, and the text renderer then prints the
-# file and message with no line number and no source snippet.
+# report an error at a node that is not the current one, such as an argument. at a negative index
+# the message has no line and no source.
 pub fn report_error_at(node_idx: Int, code: String, message: String):
     checker_record(node_idx, "error", code, message, "")
 

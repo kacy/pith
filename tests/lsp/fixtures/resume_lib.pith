@@ -1,0 +1,86 @@
+# declarations of each kind, which resume_main.pith uses. the language server checks this file
+# once, and takes what it found from a snapshot at each edit of resume_main.pith.
+import resume_names as names
+from resume_names import label
+from resume_names import *
+
+pub struct Options:
+    pub width: Int = 80
+    pub title: String = "untitled"
+
+pub interface Source:
+    type Item
+    fn next() -> Item?
+    fn name() -> String:
+        return "a source"
+
+pub interface Holds[T]:
+    fn held() -> T
+
+pub struct Box[T]:
+    pub value: T
+
+pub struct Pair:
+    pub left: Int = 1
+    pub right: Int = 2
+
+pub struct Once[T]:
+    pub value: T
+    pub mut taken: Bool = false
+
+pub struct Counter:
+    pub mut at: Int = 0
+
+pub struct Guard[T]:
+    pub value: T
+
+impl Holds[T] for Box[T]:
+    pub fn held() -> T:
+        return self.value
+
+impl Source for Counter:
+    type Item = Int
+    pub fn next() -> Item?:
+        self.at += 1
+        return if self.at < 4: self.at else: none
+
+impl Source for Once[T]:
+    type Item = T
+    pub fn next() -> Item?:
+        if self.taken:
+            return none
+        self.taken = true
+        return self.value
+
+impl Drop for Guard[T]:
+    fn drop():
+        print("dropped")
+
+# T follows from what the holder says it holds
+pub fn open[H: Holds[T], T](holder: H) -> T:
+    return holder.held()
+
+pub fn first[S: Source](source: S) -> S.Item?:
+    return source.next()
+
+# the body needs this file's aliases and imports
+pub fn labels[T](xs: List[T]) -> List[String]:
+    mark := names.Mark()
+    mut out := [mark.text]
+    for _, i in xs:
+        out.push(label(i))
+        out.extend(doubled(label(i)))
+    return out
+
+pub fn sum(xs: List[Int], start: Int = 0) -> Int:
+    mut total := start
+    for x in xs:
+        total += x
+    return total
+
+# not for each T
+pub fn added[T](a: T, b: T) -> T:
+    return a + b
+
+fn hidden() -> Int:
+    return 7

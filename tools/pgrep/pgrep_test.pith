@@ -257,6 +257,115 @@ test "pgrep prints the lines of a large file in file order":
             assert_eq(found.status, 0)
             assert(found.stdout == expected.join(""))
 
+# a text of `size` bytes, with other texts at some places of it. its lines have 61 bytes, so
+# that no block or part ends with a line by itself
+fn text_with(size: Int, places: List[(Int, String)]) -> Bytes!:
+    filler := bytes.from_string_utf8((".".repeat(60) + "\n").repeat(size / 61 + 1))
+    data := bytes.array_from(bytes.slice(filler, 0, size))!
+    for place in places:
+        text := bytes.from_string_utf8(place.1)
+        for i in 0..text.len():
+            data.set(place.0 + i, text[i])
+    return data.bytes()
+
+# the lines with "needle", as a plain loop over all lines finds them
+fn lines_with_needle(data: Bytes) -> List[String]!:
+    mut found: List[String] := []
+    for line in data.to_string_utf8()!.split("\n"):
+        if line.contains("needle"):
+            found.push(line + "\n")
+    return found
+
+fn check_with_workers(file: String, data: Bytes) -> Bool!:
+    fs.write_bytes(file, data)!
+    found := lines_with_needle(data)!
+    count := if found.len() == 0: "" else: "{found.len()}\n"
+    for workers in ["1", "3", "16"]:
+        for pattern in ["needle", "ne+dle"]:
+            lines := pgrep.run_grep(pgrep.parse_args(["pgrep", "-w", workers, pattern, file])!)!
+            assert_eq(lines.matches, found.len())
+            assert(lines.output == found.join(""))
+            assert_eq(pgrep.run_grep(pgrep.parse_args(["pgrep", "-c", "-w", workers, pattern, file])!)!.output, count)
+            listed := pgrep.run_grep(pgrep.parse_args(["pgrep", "-l", "-w", workers, pattern, file])!)!
+            assert_eq(listed.output, if found.len() == 0: "" else: file + "\n")
+    return true
+
+test "pgrep finds the same with any number of workers, also where blocks and parts end":
+    root := fs.make_temp_dir("pith-pgrep-edges-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "log.txt")
+    block := 262144
+    part := 4194304
+    size := 3 * part
+    # a match across the end of a block or a part, and a line that ends or starts there
+    for shift in [-6, -3, -1, 0, 1]:
+        check_with_workers(file, text_with(size, [(block + shift, "needle"), (part + shift, "needle"), (2 * part + shift, "needle")])!)!
+        check_with_workers(file, text_with(size, [(part + shift, "\nneedle\n"), (2 * part + shift, "needle\n")])!)!
+    # lines that are longer than a block, one across the end of a part
+    long := "x".repeat(block + 5000)
+    check_with_workers(file, text_with(size, [(100, long + "needle"), (part - 1000, long + "needle"), (2 * part - 9, "needle" + long)])!)!
+    # the last line has no newline, or is only a part of a block
+    check_with_workers(file, text_with(size + 6, [(size, "needle")])!)!
+    check_with_workers(file, text_with(size + 1, [(size - 7, "needle\nx")])!)!
+    # nothing to find, and files that are too small for more than one worker
+    check_with_workers(file, text_with(size, [])!)!
+    for small in ["", "\n", "needle", "needle\n", "a\nneedle\n\nb needle"]:
+        check_with_workers(file, bytes.from_string_utf8(small))!
+
+test "pgrep finds what is far into a line that is longer than it reads at once":
+    root := fs.make_temp_dir("pith-pgrep-long-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "log.txt")
+    fs.write_bytes(file, text_with(26000000, [(50, "x".repeat(22000000)), (20000000, "needle"), (22000100, "needle")])!)!
+    for workers in ["1", "3", "16"]:
+        assert_eq(pgrep.run_grep(pgrep.parse_args(["pgrep", "-c", "-w", workers, "needle", file])!)!.output, "2\n")
+
+test "pgrep skips a large file with a zero byte at its start, but not with one further on":
+    root := fs.make_temp_dir("pith-pgrep-binary-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "log.bin")
+    for zero_at, expected in {100: "", 5000000: "1\n"}:
+        fs.write_bytes(file, text_with(9000000, [(zero_at, "\0"), (6000000, "needle")])!)!
+        for workers in ["1", "3", "16"]:
+            assert_eq(pgrep.run_grep(pgrep.parse_args(["pgrep", "-c", "-w", workers, "needle", file])!)!.output, expected)
+            assert_eq(pgrep.run_grep(pgrep.parse_args(["pgrep", "-a", "-c", "-w", workers, "needle", file])!)!.output, "1\n")
+
+test "pgrep numbers lines and prints context across blocks":
+    root := fs.make_temp_dir("pith-pgrep-numbers-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "log.txt")
+    fs.write_bytes(file, text_with(9000000, [(70000 * 61, "needle")])!)!
+    filler := ".".repeat(60)
+    hit := "needle" + ".".repeat(54)
+    for workers in ["1", "3", "16"]:
+        numbered := pgrep.run_grep(pgrep.parse_args(["pgrep", "-n", "-w", workers, "needle", file])!)!
+        assert_eq(numbered.output, "70001:{hit}\n")
+        around := pgrep.run_grep(pgrep.parse_args(["pgrep", "-n", "-B", "1", "-A", "2", "-w", workers, "needle", file])!)!
+        assert_eq(around.output, "70000-{filler}\n70001:{hit}\n70002-{filler}\n70003-{filler}\n")
+
+fn change_size(file: String, sizes: List[Bytes], is_done: AtomicInt) -> Int:
+    mut writes := 0
+    while is_done.load() == 0:
+        fs.write_bytes(file, sizes[writes % sizes.len()]) catch false
+        writes += 1
+    return writes
+
+test "pgrep gets through a file that shrinks and grows meanwhile":
+    root := fs.make_temp_dir("pith-pgrep-change-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "log.txt")
+    whole := text_with(9000000, [(1000, "needle"), (5000000, "needle"), (8000000, "needle")])!
+    fs.write_bytes(file, whole)!
+    is_done := AtomicInt(0)
+    writer := spawn change_size(file, [bytes.slice(whole, 0, 4300000), whole, bytes.empty(), whole], is_done)
+    for run in 0..40:
+        workers := if run % 2 == 0: "1" else: "8"
+        found := pgrep.run_grep(pgrep.parse_args(["pgrep", "-w", workers, "needle", file])!)!
+        assert(found.matches <= 3)
+        assert_eq(lines_with_needle(bytes.from_string_utf8(found.output))!.len(), found.matches)
+    is_done.store(1)
+    assert((await writer) > 0)
+
 test "pgrep loads ancestor .gitignore up to repo root when searching a subdirectory":
     root := fs.make_temp_dir("pith-pgrep-anc-")!
     defer fs.remove_tree(root)

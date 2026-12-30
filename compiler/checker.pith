@@ -474,6 +474,8 @@ fn note_imported_name(use_idx: Int, name: String, module_path: String):
 # Process import declarations from AST and register aliases
 pub fn process_import_aliases(root_idx: Int):
     root := get_node(root_idx)
+    # the module that each name imported by name comes from
+    mut first_sources: Map[String, String] := {}
     for child in root.children:
         node := get_node(child)
         mut kind := node.kind
@@ -517,6 +519,14 @@ pub fn process_import_aliases(root_idx: Int):
                         for listed_name, pi in from_import_names(value):
                             imported_name := listed_name
                             if imported_name.len() > 0:
+                                is_renamed := pi < import_aliases.len() and import_aliases[pi].len() > 0
+                                if not is_renamed:
+                                    # type_names.pith can have renamed a type
+                                    written := written_name(imported_name)
+                                    first_source := first_sources.get_or_insert(written, mod_path)
+                                    if first_source != mod_path:
+                                        report_error_with_fix_at(from_import_name_node(child, pi), "E203", "duplicate import of '{written}', which module '{first_source}' gives too", "give one of them another name: `{written} as other`")
+                                        continue
                                 # a phantom import (a name the source module never
                                 # declares) otherwise sails through and dies much
                                 # later as a silent unknown call in the backend.
@@ -528,7 +538,7 @@ pub fn process_import_aliases(root_idx: Int):
                                     elif not module_declares(mod_path, imported_name):
                                         report_error_with_fix_at(from_import_name_node(child, pi), "E246", "'" + imported_name + "' is not declared by module '" + mod_path + "'", "import it from the module that defines it")
                                     note_imported_name(from_import_name_node(child, pi), imported_name, mod_path)
-                                if pi < import_aliases.len() and import_aliases[pi].len() > 0:
+                                if is_renamed:
                                     # reached through a module alias, see
                                     # from_import_alias_receiver
                                     receiver := from_import_alias_receiver(import_aliases[pi])
@@ -5337,7 +5347,7 @@ fn bare_name_import_sources(name: String) -> List[String]:
     if named.len() > 0:
         return [named]
     sources := wildcard_sources(name)
-    if sources.len() > 0 and lookup_binding_decl_node_in_module(0, name, current_checker_module_path) >= 0:
+    if sources.len() > 0 and name_visibility.contains_key(module_generic_target_name(current_checker_module_path, name)):
         return []
     return sources
 

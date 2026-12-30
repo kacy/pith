@@ -80,7 +80,7 @@ bash tooling/c_library_check.sh cranelift llvm || bad=1
 echo "--- programs in four llvm modules, beside the pith library ---"
 # a function that several modules use has a symbol that the linker sees, and none of these may
 # be a symbol of the library as well
-for name in library_modules_imported own_modules_named_like_builtins table_without_map; do
+for name in library_modules_imported own_modules_named_like_builtins table_without_map test_library_state; do
   out=$(PITH_LLVM_SHARDS=4 timeout 60 ./target/release/pith run "tests/cases/$name.pith" 2>&1) || true
   [ "$out" = "$(cat "tests/expected/$name.txt")" ] && continue
   echo "FAIL $name in four llvm modules"

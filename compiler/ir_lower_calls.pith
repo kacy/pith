@@ -182,6 +182,9 @@ fn ir_try_emit_opt_pair_call(idx: Int, recv_idx: Int, call_name: String, pair_na
             return -1
     elif not ir_expr_is_borrowed(recv_idx):
         return -1
+    return ir_emit_opt_pair_call(pair_name, pay_kind, own_kind, arg_count, arg_text)
+
+fn ir_emit_opt_pair_call(pair_name: String, pay_kind: String, own_kind: String, arg_count: Int, arg_text: String) -> Int:
     virt_r := ir_reg()
     flag_r := ir_reg()
     val_r := ir_reg()
@@ -195,11 +198,16 @@ fn ir_try_emit_opt_pair_call(idx: Int, recv_idx: Int, call_name: String, pair_na
 struct IrFusedMapKey:
     # the search of std.runtime.maps for such a key, or ""
     search: String
-    arg0: Int
-    arg1: Int
-    arg2: Int
-    # whether `arg0` is a ByteBuffer, whose contents are the key
+    # the expressions that say where the key is
+    parts: List[Int]
+    # whether the only part is a ByteBuffer, whose contents are the key
     is_buffer: Bool = false
+
+# the arguments of the search in the map `map_r`, from the registers of the key's parts.
+fn ir_fused_search_args(key: IrFusedMapKey, map_r: Int, part_regs: List[Int]) -> List[Int]:
+    if key.is_buffer:
+        return [map_r, ir_emit_buffer_field(part_regs[0], "start"), ir_emit_buffer_field(part_regs[0], "count")]
+    return ir_method_call_arg_regs(map_r, part_regs)
 
 # recognize a temporary slice/substring/buffer key expression that can be passed
 # directly into a zero-copy search of the map.
@@ -209,88 +217,67 @@ fn ir_match_fused_map_key(key_idx: Int, is_bytes_map: Bool) -> IrFusedMapKey:
     if is_bytes_map:
         if kn.kind == "method_call":
             if kn.children.len() == 4 and ir_resolve_module_alias_method_call_name(cur) == "std$bytes$slice":
-                return IrFusedMapKey("map_find_slice", ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), ir_method_call_arg_expr(kn, 2))
+                return IrFusedMapKey("map_find_slice", [ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), ir_method_call_arg_expr(kn, 2)])
             if kn.children.len() == 3 and ir_plain_method_name(kn.value) == "slice":
                 recv_type := ir_method_receiver_type(kn)
                 if recv_type == "bytes" and ir_lookup_impl_method_for(kn.children[0], recv_type, "slice").len() == 0:
-                    return IrFusedMapKey("map_find_slice", kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1))
+                    return IrFusedMapKey("map_find_slice", [kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1)])
         elif kn.kind == "call" and kn.children.len() == 4:
             callee := ir_resolve_static_callee(kn.children[0])
             is_std := callee.imported and callee.name == "std$bytes$slice"
             is_raw := not callee.imported and (callee.name == "bytes_slice" or callee.name == "pith_bytes_slice") and not ir_callee_runs_user_code(kn.children[0])
             if is_std or is_raw:
-                return IrFusedMapKey("map_find_slice", ir_call_arg_expr_index(kn.children[1]), ir_call_arg_expr_index(kn.children[2]), ir_call_arg_expr_index(kn.children[3]))
-        return IrFusedMapKey("", -1, -1, -1)
+                return IrFusedMapKey("map_find_slice", [ir_call_arg_expr_index(kn.children[1]), ir_call_arg_expr_index(kn.children[2]), ir_call_arg_expr_index(kn.children[3])])
+        return IrFusedMapKey("", [])
     if kn.kind == "method_call":
         mname := ir_plain_method_name(kn.value)
         if mname == "substring" and kn.children.len() == 3:
             recv_type := ir_method_receiver_type(kn)
             if recv_type == "string" and ir_lookup_impl_method_for(kn.children[0], recv_type, "substring").len() == 0:
-                return IrFusedMapKey("map_find_substring", kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1))
+                return IrFusedMapKey("map_find_substring", [kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1)])
         if mname == "string" and kn.children.len() == 1:
             recv_type := ir_method_receiver_type(kn)
             impl_name := ir_lookup_impl_method_for(kn.children[0], recv_type, "string")
             if ir_is_std_byte_buffer_impl_name(impl_name, "string"):
-                return IrFusedMapKey("map_find_span", kn.children[0], -1, -1, true)
-    return IrFusedMapKey("", -1, -1, -1)
+                return IrFusedMapKey("map_find_span", [kn.children[0]], true)
+    return IrFusedMapKey("", [])
 
 # fuse `m.get/contains_key/remove` with a temporary `s.substring`, `buf.string`,
 # or `bytes.slice` key directly into the zero-copy search.
 fn ir_try_emit_fused_map_method(idx: Int, node: Node, emit_name: String, obj_type: String, hooks: IrEmitHooks) -> Int:
-    if node.children.len() != 2:
+    mname := ir_plain_method_name(node.value)
+    if (obj_type != "map" and obj_type != "map_bytes") or (mname != "get" and mname != "contains_key" and mname != "remove"):
         return -1
-    is_str_op := emit_name == "map_get_opt" or emit_name == "map_contains_key" or emit_name == "map_remove"
-    is_bytes_op := emit_name == "map_get_bkey_opt" or emit_name == "map_contains_bkey" or emit_name == "map_remove_bkey"
-    if not is_str_op and not is_bytes_op:
+    key := ir_match_fused_map_key(ir_method_call_arg_expr(node, 0), obj_type == "map_bytes")
+    if key.search == "":
         return -1
-    key_idx := ir_method_call_arg_expr(node, 0)
-    if key_idx < 0:
-        return -1
-    fk := ir_match_fused_map_key(key_idx, is_bytes_op)
-    if fk.search == "":
-        return -1
-    mut exprs: List[Int] := [node.children[0], fk.arg0]
-    if fk.arg1 >= 0:
-        exprs.push(fk.arg1)
-    if fk.arg2 >= 0:
-        exprs.push(fk.arg2)
+    recv_idx := node.children[0]
+    mut exprs := [recv_idx]
+    exprs.extend(key.parts)
     own_kind := ir_owned_receiver_getter_payload_kind(idx, emit_name)
     mut pins: List[String] := []
     regs := ir_emit_expr_list_pinned(exprs, pins, hooks)
     map_r := regs[0]
-    mut call_args: List[Int] := [map_r]
-    if fk.is_buffer:
-        call_args.push(ir_emit_buffer_field(regs[1], "start"))
-        call_args.push(ir_emit_buffer_field(regs[1], "count"))
-    else:
-        mut ci := 1
-        while ci < regs.len():
-            call_args.push(regs[ci])
-            ci += 1
-    arg_text := ir_join_arg_regs(call_args)
-    is_get := emit_name == "map_get_opt" or emit_name == "map_get_bkey_opt"
-    is_void := emit_name == "map_remove" or emit_name == "map_remove_bkey"
-    mut r := -1
-    if is_get:
-        r = ir_try_emit_opt_pair_call(idx, node.children[0], emit_name, fk.search, obj_type, own_kind, call_args.len(), arg_text)
-        if r < 0:
+    args := ir_fused_search_args(key, map_r, regs.slice(1, regs.len()))
+    arg_text := ir_join_arg_regs(args)
+    mut r := map_r
+    match mname:
+        "get" =>
+            r = ir_try_emit_opt_pair_call(idx, recv_idx, emit_name, key.search, obj_type, own_kind, args.len(), arg_text)
+            if r < 0:
+                r = ir_reg()
+                ir_emit_call1(r, "map_value_opt", "tuple", ir_emit_map_find(key.search, args.len(), arg_text))
+                ir_attach_method_result_opt_dtor(idx, emit_name, obj_type, own_kind, r)
+        "contains_key" =>
+            place_r := ir_emit_map_find(key.search, args.len(), arg_text)
             r = ir_reg()
-            ir_emit_call1(r, "map_value_opt", "tuple", ir_emit_map_find(fk.search, call_args.len(), arg_text))
-            ir_attach_method_result_opt_dtor(idx, emit_name, obj_type, own_kind, r)
-    elif is_void:
-        r = ir_reg()
-        ir_emit_call2(r, "map_drop", "void", map_r, ir_emit_map_find(fk.search, call_args.len(), arg_text))
-    else:
-        place_r := ir_emit_map_find(fk.search, call_args.len(), arg_text)
-        r = ir_reg()
-        ir_emit("neq {r} {place_r} {ir_zero_reg()}")
+            ir_emit("neq {r} {place_r} {ir_zero_reg()}")
+        _ => ir_emit_call2(ir_reg(), "map_drop", "void", map_r, ir_emit_map_find(key.search, args.len(), arg_text))
     ir_release_expr_list_from(exprs, regs, 1)
     ir_unpin_args(regs, pins)
-    recv_kind := ir_rc_kind(ir_infer_type(node.children[0]))
-    if not is_void and recv_kind.len() > 0 and not ir_expr_is_borrowed(node.children[0]):
-        ir_rc_release_reg(map_r, recv_kind)
-    if is_void:
-        return map_r
+    # `remove` hands the map back
+    if mname != "remove" and not ir_expr_is_borrowed(recv_idx):
+        ir_rc_release_reg(map_r, ir_rc_kind(ir_infer_type(recv_idx)))
     return r
 
 # fuse fallible `m[s.substring(a, b)]` / `m[buf.string()]` / `m[bytes.slice(b, a, e)]`
@@ -298,33 +285,16 @@ fn ir_try_emit_fused_map_method(idx: Int, node: Node, emit_name: String, obj_typ
 pub fn ir_try_emit_fused_map_index_propagate(node: Node, obj_r: Int, keyed_type: String, pay_kind: String, hooks: IrEmitHooks) -> Int:
     if pay_kind.len() == 0 or (keyed_type != "map" and keyed_type != "map_bytes"):
         return -1
-    fk := ir_match_fused_map_key(node.children[1], keyed_type == "map_bytes")
-    if fk.search == "":
+    key := ir_match_fused_map_key(node.children[1], keyed_type == "map_bytes")
+    if key.search == "":
         return -1
-    mut exprs: List[Int] := [fk.arg0]
-    if fk.arg1 >= 0:
-        exprs.push(fk.arg1)
-    if fk.arg2 >= 0:
-        exprs.push(fk.arg2)
     mut pins: List[String] := []
-    regs := ir_emit_expr_list_pinned(exprs, pins, hooks)
-    mut call_args: List[Int] := [obj_r]
-    if fk.is_buffer:
-        call_args.push(ir_emit_buffer_field(regs[0], "start"))
-        call_args.push(ir_emit_buffer_field(regs[0], "count"))
-    else:
-        for reg in regs:
-            call_args.push(reg)
-    virt_r := ir_reg()
-    flag_r := ir_reg()
-    val_r := ir_reg()
-    ir_emit_getter_pair(flag_r, val_r, fk.search, pay_kind, call_args.len(), ir_join_arg_regs(call_args))
-    ir_release_expr_list_from(exprs, regs, 0)
+    regs := ir_emit_expr_list_pinned(key.parts, pins, hooks)
+    args := ir_fused_search_args(key, obj_r, regs)
+    pair_r := ir_emit_opt_pair_call(key.search, pay_kind, "", args.len(), ir_join_arg_regs(args))
+    ir_release_expr_list_from(key.parts, regs, 0)
     ir_unpin_args(regs, pins)
-    ir_opt_pair_flag_regs.insert(virt_r, flag_r)
-    ir_opt_pair_val_regs.insert(virt_r, val_r)
-    ir_opt_pair_kinds.insert(virt_r, "")
-    return virt_r
+    return pair_r
 
 # `buf.write_string_utf8(n.to_string())` for a number is a call of `write_number` in std.bytes,
 # which makes no text and never fails. `impl_name` is the symbol of the method.

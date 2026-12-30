@@ -101,9 +101,12 @@ fn elf() -> Format:
 fn mach_o() -> Format:
     return Format(label: "L", global_prefix: "_", hidden: ".private_extern", addresses: "__DATA,__const", constants: "__TEXT,__const")
 
-## the format of some assembly, which its first section shows.
+## the format of some assembly, which its first section shows. a module without functions can
+## have no section, and then only a mac's has the version of the system in it.
 fn format_of(assembly: String) -> Format:
     for line in lines_of(assembly):
+        if line.starts_with("\t.build_version"):
+            return mach_o()
         if line.starts_with("\t.section") or line.starts_with("\t.text"):
             return if line.contains("__TEXT,"): mach_o() else: elf()
     return elf()
@@ -450,6 +453,14 @@ test "trace tables for a mac use its object format":
         "\t.byte\t109,97,105,110,97,112,112,46,112,105,116,104\n"
     ].join("\n")
     assert_eq(text, expected)
+
+test "a module without functions has the format of its system":
+    mac := new_sources().tables("\t.build_version macos, 13, 0\n.subsections_via_symbols\n", 1, 2)
+    assert(mac.contains("\t.section\t__DATA,__const\n"))
+    assert(mac.contains("\t.private_extern\t\"_pith.traces.1\"\n"))
+    linux := new_sources().tables("\t.file\t\"one.ll\"\n\t.section\t\".note.GNU-stack\",\"\",@progbits\n", 1, 2)
+    assert(linux.contains("\t.section\t.data.rel.ro,\"aw\",@progbits\n"))
+    assert(linux.contains("\t.hidden\t\"pith.traces.1\"\n"))
 
 test "the library has no trace tables":
     sources := new_sources()

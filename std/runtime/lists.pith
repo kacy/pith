@@ -42,9 +42,10 @@ pub fn list_join(texts: Pointer, separator: Pointer) -> String:
 
 unsafe fn joined(texts: Pointer, count: Int, separator: Pointer) -> String:
     gap := pith_cstring_len(separator)
-    mut size := gap.wrapping_mul(count.wrapping_sub(1))
+    # a list can have the same long text many times, so the sum can be too large for an Int
+    mut size := gap * (count - 1)
     for at in 0..count:
-        size = size.wrapping_add(pith_cstring_len(texts.load[Pointer](at.wrapping_mul(8))))
+        size += pith_cstring_len(texts.load[Pointer](at.wrapping_mul(8)))
     text := pith_string_new(size)
     mut target := put(text.pointer(), texts.load[Pointer]())
     for at in 1..count:

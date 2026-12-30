@@ -731,7 +731,8 @@ function that can fail returns 0 for failure and its real (nonnegative) value
 plus one otherwise.
 
 The sentinel only works for a builtin whose success can never be a raw 0, and
-its error can say no more than `<name> failed`. Every other fallible builtin
+its error can say no more than `<name> failed`. The emitter and both back ends
+know these two kinds, but no builtin returns one now. Every other fallible builtin
 returns the `(is_ok, payload)` pair in two registers instead, reached by
 `rcall`, so the error carries the runtime's own message. That covers the
 parsers (#1140), the byte-count writes, where an empty write is a success of 0
@@ -740,9 +741,9 @@ listening and resolving a host name. The `PAIR_*_FUNCS` tables in
 `ir_metadata.pith` list them by the kind of their ok value. An error about
 something the caller named
 reads `<name> failed: <path or address>: <reason>`
-(`ffi_util::named_result`). The self-hosted emitter fuses
-`ByteBuffer.write_string_utf8(n.to_string())` directly into
-`pith_byte_buffer_write_int` without backend wrapper scanning. The payload is the ok value
+(`ffi_util::named_result`). The self-hosted emitter turns
+`ByteBuffer.write_string_utf8(n.to_string())` into a call of `write_number` in
+`std/bytes.pith`, which makes no string. The payload is the ok value
 (a float as its bits) when `is_ok` is 1, and an owned error string when it is
 0; the caller releases that string on its error arm. `ir_builtin_result_retkind`
 names them `tuple` because that is the kind of the box a call site folds the
@@ -897,9 +898,11 @@ Some code-generation choices belong in the back end. The LLVM back end makes its
 block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) and calls
 `pith_struct_alloc_unset` only when the list is empty. The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
-`bytes_mask_any4_16`, `bytes_mask_lt16`), `byte_buffer_{len,write_byte,write_word}`,
-`pith_bytes_data_ptr`, raw load/store helpers (`pith_load_u*`, `pith_store_u*`),
+`bytes_mask_any4_16`, `bytes_mask_lt16`), `pith_bytes_data_ptr`, raw load/store
+helpers (`pith_load_u*`, `pith_store_u*`),
 `pith_mask_eq16` (which of 16 bytes at an address have a given value),
+`pith_json_mask16` (which of the 16 bytes in two words JSON escapes),
+`pith_known_length` (always -1),
 `pith_cstring_byte_at`, `pith_cstring_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
 `pith_list_get_value_strict`, `pith_list_set_value*`,
 `rcall ... pith_list_get_opt_pair`, struct/weak/closure handle helpers
@@ -913,6 +916,14 @@ parallel Cranelift function compilation, and post-lowering CLIF passes (includin
 `loop_bce`, `loop_overflow`, and `loop_poll`) are the back end's job; language-level
 type dispatch, stdlib fusion, and optional-pair selection live in the self-hosted
 front end. The closure passes run between the two.
+
+`pith_known_length` returns how long a text is when the back end knows it, or -1. The LLVM
+back end knows a literal of up to 23 bytes once the functions that pass it on are inlined.
+`write_json_text` in `std/bytes.pith` then becomes a few stores of constants. The back end
+always inlines the short appends of `ByteBuffer` for this (`APPENDS` in
+`backend/llvm/pith/program.pith`), and gives them addresses that LLVM can read a literal
+from. The emitter marks the way to their long cases as cold (`LONG_WAYS` in
+`compiler/ir_lower.pith`), and Cranelift copies them as well.
 
 The two strict getters, what `bytes[i]` and `xs[i]` lower to, keep their abort
 semantics through the fallback. The inline path performs the runtime's own

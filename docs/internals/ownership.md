@@ -873,9 +873,15 @@ free.
 
 `std.bytes.ByteBuffer` needs no such record. `free()` and `take_bytes()`
 empty the buffer and leave it usable, and only its destructor frees the
-storage. A `ByteArray` frees its storage on drop as well. Both keep their
-handle in a private field, and the `byte_buffer_*` builtins are callable only
-from `std.bytes`, so no copy or made-up number can reach the memory (E251).
+storage. A `ByteArray` holds a `ByteBuffer`, which does the same. The address
+of the storage, its size and the number of bytes in use are private fields, so
+no copy or made-up number can reach the memory (E251).
+
+The storage comes from `malloc`. `take_bytes()` gives it to the new `Bytes`,
+which then frees it (`pith_bytes_adopt`). When a buffer dies, storage of up to
+4096 bytes goes to a pool of the thread (`pith_storage_keep`), with its size in
+the first word, and the next buffer that grows takes it from there
+(`pith_storage_take`). A quarantine build leaves the pool out.
 
 The io readers, writers and buffers, files, processes, byte buffers and
 byte arrays, ECDH key pairs, TLS configs, connections and listeners, HTTP,

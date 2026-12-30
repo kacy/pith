@@ -17,11 +17,11 @@
 //!   32-byte header outlives the value and a buffer entry never dangles; a
 //!   struct that dies while buffered is identified by bit 0 of its header
 //!   flag word.
-//! - a buffered closure, list, or map that dies runs its normal death path
-//!   (children released, magic scrubbed, registry entry dropped) except the
-//!   final free of the impl shell, which is deferred to the graveyard for the
-//!   collector to reclaim. Everything inside the shell was already destructed,
-//!   so the deferred drop frees only the shell's own storage.
+//! - a buffered closure or list that dies runs its normal death path
+//!   (children released, magic scrubbed) except the final free of the impl
+//!   shell, which is deferred to the graveyard for the collector to reclaim.
+//!   Everything inside the shell was already destructed, so the deferred drop
+//!   frees only the shell's own storage. A set or map is a struct.
 //! - on buffer overflow the object is un-marked and (for a struct) the
 //!   buffer's weak count is dropped: the failure mode is a leak, never a
 //!   dangle.

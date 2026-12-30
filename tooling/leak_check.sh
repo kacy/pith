@@ -234,6 +234,7 @@ cases=(
   tests/leaks/leak_getter_outlives_container
   tests/leaks/leak_weak_capture_cycle
   tests/leaks/leak_closure_captured_optional
+  tests/leaks/leak_loop_variable_capture
   tests/leaks/leak_optional_plain_compare
   tests/leaks/leak_optional_match_payload
   tests/leaks/leak_argument_literal
@@ -424,6 +425,7 @@ cases=(
   tests/leaks/leak_element_of_temporary
   tests/leaks/leak_early_exits
   tests/leaks/leak_lists
+  tests/leaks/leak_empty_collections
   tests/leaks/leak_sets
   tests/leaks/leak_maps
   tests/leaks/leak_start_values

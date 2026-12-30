@@ -1,0 +1,74 @@
+# each shard of a guard is a lock of its own, so a list can't be in two of them. two indexes that
+# aren't both numbers can name different shards.
+guard shard[3]:
+    mut rows: List[List[String]] := [["a"], ["b"], ["c"]]
+
+guard first:
+    mut one: List[String] := ["d"]
+
+guard second:
+    mut two: List[String] := ["e"]
+
+fn store():
+    locked shard[0]:
+        locked shard[1]:
+            rows[0] = rows[1]
+
+fn store_a_name(source: Int, target: Int):
+    locked shard[source]:
+        locked shard[target]:
+            row := rows[source]
+            rows[target] = row
+
+fn into_two():
+    locked first:
+        locked second:
+            one = two
+            two = one
+
+# these leave each list under one lock
+
+fn same(k: Int):
+    locked shard[k]:
+        rows[k] = rows[k]
+
+fn copied():
+    locked shard[0]:
+        locked shard[1]:
+            rows[0] = rows[1].copy()
+
+fn swapped():
+    locked shard[0]:
+        locked shard[1]:
+            row := rows[0]
+            rows[0] = rows[1]
+            rows[1] = row
+
+fn swapped_globals():
+    locked first:
+        locked second:
+            list := one
+            one = two
+            two = list
+
+# the outer lock guards what `seen` has
+fn read_inside() -> Int:
+    locked shard[0]:
+        mut seen: List[String] := []
+        locked shard[1]:
+            seen = rows[0]
+        return seen.len()
+
+fn work() -> Int:
+    store()
+    store_a_name(0, 1)
+    into_two()
+    same(2)
+    copied()
+    swapped()
+    swapped_globals()
+    return read_inside()
+
+fn main():
+    task := spawn work()
+    print("{work()} {await task}")

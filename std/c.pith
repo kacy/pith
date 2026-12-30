@@ -47,6 +47,9 @@ pub unsafe fn text(start: Pointer) -> String!:
 ## memory for C to read and write, which is freed with the last use of the value.
 pub struct Buffer:
     memory: Pointer
+    # how large the memory is. a program can change `size`, so nothing here relies on that
+    room: Int
+    ## how many bytes it was made with
     pub size: Int
 
 ## a buffer of `size` zero bytes.
@@ -56,7 +59,7 @@ pub fn buffer(size: Int) -> Buffer!:
     memory := unsafe calloc(max(size, 1), 1)
     if memory.is_null():
         fail "no memory for a buffer of {size} bytes"
-    return Buffer(memory, size)
+    return Buffer(memory, size, size)
 
 impl Buffer:
     ## where the memory starts. it is valid while the buffer is.
@@ -65,16 +68,16 @@ impl Buffer:
 
     ## a copy of the first `count` bytes, or of all of them if there are fewer.
     fn bytes(count: Int) -> Bytes:
-        return unsafe copy_bytes(self.memory, clamp(count, 0, self.size))
+        return unsafe copy_bytes(self.memory, clamp(count, 0, self.room))
 
     ## a copy of the text at the start, up to its NUL byte or the end. fails when it
     ## isn't UTF-8.
     fn text() -> String!:
-        return bytes.to_string_utf8(self.bytes(unsafe strnlen(self.memory, self.size)))!
+        return bytes.to_string_utf8(self.bytes(unsafe strnlen(self.memory, self.room)))!
 
     ## overwrites the memory with zeros, for a buffer that held a secret.
     fn wipe():
-        unsafe memset(self.memory, 0, self.size)
+        unsafe memset(self.memory, 0, self.room)
 
 impl Drop for Buffer:
     fn drop():
@@ -125,6 +128,15 @@ test "a buffer holds what C writes":
     assert_eq(room.text()!, "hi")
     assert_eq(room.bytes(9)[8], 7)
     assert(buffer(-1).is_err)
+
+test "a buffer stays inside its memory when a program changes its size":
+    room := buffer(8)!
+    unsafe room.pointer().store[Int](7)
+    room.size = 1000000
+    assert_eq(room.bytes(1000000).len(), 8)
+    assert_eq(room.text()!.len(), 1)
+    room.wipe()
+    assert_eq(room.bytes(1)[0], 0)
 
 test "text is copied up to its end":
     word := "seventeen letters"

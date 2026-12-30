@@ -1,6 +1,6 @@
 # facts_test.pith - what the checker knows about the runtime's functions
 
-from facts import BUILTIN_FUNCTIONS, COPYING, EVICTING, NEVER_RETURN, RELEASES, RETAINS, TAGGED_STORES, UNTAGGED_CONSTRUCTORS, Facts, Ownership, ResultValue
+from facts import BUILTIN_FUNCTIONS, COPYING, EVICTING, LIST_STORES, MAP_STORES, NEVER_RETURN, RELEASES, RETAINS, Facts, Ownership, ResultValue
 import std.fs as fs
 from std.collections import any
 from test_ir import test_facts
@@ -8,13 +8,14 @@ from test_ir import test_facts
 test "every function in a list is one that the runtime, the maps, the channels or the lists have":
     facts := test_facts()!
     mut unknown: List[String] := []
-    for list in [RETAINS, RELEASES, UNTAGGED_CONSTRUCTORS, NEVER_RETURN]:
+    for list in [RETAINS, RELEASES, NEVER_RETURN]:
         for name in list:
             if facts.ownership(name) == none:
                 unknown.push(name)
-    for name, _ in TAGGED_STORES:
-        if facts.ownership(name) == none:
-            unknown.push(name)
+    for stores in [LIST_STORES, MAP_STORES]:
+        for name, _ in stores:
+            if facts.ownership(name) == none:
+                unknown.push(name)
     assert_eq(unknown.join(" "), "")
 
 test "every function of std.runtime.maps, .channel and .lists is in the table":

@@ -252,3 +252,23 @@ without call 13 pith_list_of list 10 10 11 1 9 12 12 12 12 12 12
 
 == nothing is said of a function that calls one which nothing defines
 func next 1 int; param self word; load 1 self; call 2 Box_T_missing string 1 1; ret 1; mark kind self Box; endfunc
+
+# --- a tuple that goes to a new holder
+
+define a pair handed over
+func both 2 tuple; param names word; param n int; load 1 names; load 2 n; call 3 pith_list_retain_handle void 1 1; call 4 pith_struct_alloc struct:tuple 1 2; sstore 4 0 1; sstore 4 1 2
+funcref 5 __pair_dtor_l0; call 6 pith_struct_set_dtor void 2 4 5; ret 4; mark kind names list; mark kind n int; endfunc
+
+== a tuple that is returned has a count of its list
+include a pair handed over
+
+== a tuple that is returned without a count of its list
+include a pair handed over
+without call 3 pith_list_retain_handle void 1 1
+without call 6 pith_struct_set_dtor void 2 4 5
+> both: a return takes shell `r4` holding borrowed field `r4:0`, from `call 4 pith_struct_alloc struct:tuple 1 2`
+
+== a tuple that is returned without a destructor for its list
+include a pair handed over
+without call 6 pith_struct_set_dtor void 2 4 5
+> both: a return takes shell `r4`, which has no destructor for owned field `r4:0` (leak), from `call 4 pith_struct_alloc struct:tuple 1 2`

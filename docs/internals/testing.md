@@ -452,6 +452,13 @@ other kinds of test, all wired through the `Makefile`:
   that reproduces it, the report and the program; a signature that already
   has an open issue gets a comment instead. The findings are also kept as a
   workflow artifact for 30 days.
+- **Sharing rules.** `tools/fuzz-sharing` writes random programs in which two
+  tasks reach the same value. It builds the ones that the compiler accepts with
+  ThreadSanitizer, and a race in one of them is a hole in the rules. It also
+  writes each program in two other forms, which have to get the same answer. The
+  nightly `sanitizers` workflow runs a fixed set of seeds
+  (`make fuzz-sharing-check`), `make fuzz-check` compares the forms on every push,
+  and `make fuzz-sharing` searches for `FUZZ_MINUTES`.
 - **Runtime fuzzing.** `fuzz/runtime` holds libFuzzer targets for the
   runtime's encoding, string and bytes functions, built with
   AddressSanitizer. `fuzz/runtime/run.sh 60` runs each one for 60 seconds and

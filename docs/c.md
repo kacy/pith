@@ -157,6 +157,9 @@ seconds are at the start of it. To read more than the first field, declare the s
 `T` is an integer type, `Float`, `Float32`, `Bool`, `Pointer`, or a struct from an
 `extern` block. You can leave out an offset of 0.
 
+Two tasks can't have the same `Buffer`, just like a list. Give each task its own, or put
+one in a [`guard`](concurrency.md#share-a-value-with-a-lock) block.
+
 ## Give C a list of texts
 
 Some C functions take a list of strings that ends with a null pointer. `c.text_list(texts)`

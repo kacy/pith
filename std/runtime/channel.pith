@@ -48,8 +48,9 @@
 # `runtime/loom_pith/tests/channel_steps.rs` has the same steps as a machine, for up to six
 # tasks. change both with the code.
 
+from std.runtime.table import allocate_zeros
+
 extern "c":
-    fn calloc(count: Int, size: Int) -> Pointer
     fn free(memory: Pointer)
     fn memcpy(target: Pointer, source: Pointer, size: Int) -> Pointer
 
@@ -488,7 +489,7 @@ pub fn channel_cap(handle: Int) -> Int:
 # select
 
 # where the next select starts to look, so that arms that are ready take turns
-START := unsafe calloc(1, 8)
+START := allocate_zeros(8)
 
 unsafe fn arm_at(owner: Pointer, index: Int) -> Pointer:
     return owner.offset(WAITERS + index * WAITER)
@@ -496,7 +497,7 @@ unsafe fn arm_at(owner: Pointer, index: Int) -> Pointer:
 ## a select for up to this many arms. add the arms, call `select_wait`, and then
 ## `select_received` or `select_end`.
 pub fn select_new(arms: Int) -> Int:
-    return (unsafe calloc(1, WAITERS + arms * WAITER)).address()
+    return allocate_zeros(WAITERS + arms * WAITER).address()
 
 # add an arm. a handle that is no channel never goes on, so it needs none
 fn add_arm(waiting: Int, number: Int, side: Int, handle: Int, value: Int):

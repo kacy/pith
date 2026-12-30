@@ -39,6 +39,9 @@ pub struct Function:
     ## the kind of the value in the optional in a register, or of both values of a
     ## result, from `mark payload`
     pub payloads: Map[String, List[String]] = {}
+    ## the kind of an element of the list or the channel in a register, from `mark element`,
+    ## when that has a count or isn't known
+    pub elements: Map[String, String] = {}
     ## whether it has a mark that says something about its locals
     pub is_marked: Bool = false
     ## the number in each register that an `iconst` sets
@@ -127,7 +130,7 @@ impl Function:
         name := words[2]
         # a mark on one value says nothing about the locals, so the balance rule still can't
         # check a function that has no other marks
-        is_on_value := words[1] == "sets" or count > 3 and ["holds", "payload"].contains(words[1])
+        is_on_value := words[1] == "sets" or count > 3 and ["holds", "payload", "element"].contains(words[1])
         self.is_marked = self.is_marked or not is_on_value
         match words[1]:
             "sets" =>
@@ -136,6 +139,7 @@ impl Function:
                     self.plain_sets.add(self.body.len())
             "holds" if count > 3 => self.holds[name] = words.slice(3, count)
             "payload" if count > 3 => self.payloads[name] = words.slice(3, count)
+            "element" if count > 3 => self.elements[name] = words[3]
             "mixed" => self.mixed.add(name)
             "kind" if count > 3 =>
                 self.kinds[name] = words[3]

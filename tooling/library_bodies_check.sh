@@ -23,6 +23,8 @@ cp -R "$cases/std/late" "$work/std/"
 export PITH_HOME="$work" PITH_SELF_HOST="$PWD/compiler/pith_main" PITH_IR_DRIVER="$PWD/compiler/ir_driver" \
     PITH_RUNTIME_LIB="$PWD/target/release/libpith_runtime.a"
 unset PITH_SHARING_FULL
+# the first program needs a new library, which comes from the std of this checkout all the same
+touch -c -t 200001010000 target/release/pith_library.*.o
 
 # compare <label> <name of the expected file> <output>
 compare() {
@@ -38,7 +40,7 @@ compare() {
 }
 
 cd "$cases" || exit 1
-for name in ways types trap own_errors reached_errors escape generic_error reached_syntax open_bracket unread_errors; do
+for name in ways types trap own_errors reached_errors escape generic_error reached_syntax open_bracket unread_errors unused_spawn used_spawn; do
     compare "$name" "$name" "$("$pith" run "$name.pith" 2>&1)"
 done
 for name in ways types trap reached_errors escape reached_syntax open_bracket; do
@@ -58,6 +60,7 @@ compare "modules that only an unread body needs" needs "${needs%
 # who works on a module of the library sees all of its errors
 compare "check of a library module" check_wrong "$("$pith" check "$work/std/late/wrong.pith" 2>&1)"
 compare "check of a program that imports it" check_unread_errors "$("$pith" check unread_errors.pith 2>&1)"
+compare "check of a program without tasks" check_unused_spawn "$("$pith" check unused_spawn.pith 2>&1)"
 compare "tests of a library module" test_wrong "$("$pith" test "$work/std/late/wrong.pith" 2>&1)"
 
 if [ "$fail" -ne 0 ]; then

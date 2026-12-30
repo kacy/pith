@@ -1,0 +1,154 @@
+# a list can have one value in it twice. a loop that sends each element then gives the value to two
+# tasks, although no name in the loop is used again. the same goes for the parts of a pattern.
+from std.iter import Iterator
+
+struct Job:
+    pub mut name: String
+    pub mut parts: List[String]
+
+struct Batch:
+    jobs: List[Job]
+
+enum Work:
+    Two(Job, Job)
+    One(Job)
+
+struct Repeat:
+    job: Job
+    mut left: Int
+
+guard mu:
+    mut kept: List[Job] := []
+
+guard shard[2]:
+    mut stored: List[List[Job]] := [[], []]
+
+guard side[2]:
+    mut sides: List[List[Job]] := [[], []]
+
+struct Store:
+    guard mu:
+        jobs: List[Job]
+
+impl Iterator for Repeat:
+    type Item = Job
+    fn next() -> Job?:
+        self.left -= 1
+        return if self.left < 0: none else: self.job
+
+fn twice(job: Job) -> List[Job]:
+    return [job, job]
+
+fn sharing_parts() -> Batch:
+    parts := ["x"]
+    return Batch([Job("a", parts), Job("b", parts)])
+
+fn two() -> Work:
+    job := Job("a", ["x"])
+    return Work.Two(job, job)
+
+fn made(names: List[String]) -> List[Job]:
+    mut jobs: List[Job] := []
+    for name in names:
+        jobs.push(Job(name, [name]))
+    return jobs
+
+fn from_a_function(out: Channel[Job]):
+    for job in twice(Job("a", ["x"])):
+        out.send(job)
+
+fn from_a_field(out: Channel[Job]):
+    for job in sharing_parts().jobs:
+        out.send(job)
+
+fn from_a_filter(out: Channel[Job]):
+    for job in twice(Job("a", ["x"])).filter(fn(j: Job) => j.name != ""):
+        out.send(job)
+
+fn from_an_iterator(out: Channel[Job]):
+    for job in Repeat(Job("a", ["x"]), 2):
+        out.send(job)
+
+fn from_a_pattern(out: Channel[Job]):
+    match two():
+        Work.Two(first, second) =>
+            out.send(first)
+            second.parts.push("y")
+        Work.One(only) => out.send(only)
+
+fn to_a_task():
+    mut tasks: List[Task[Int]] := []
+    for job in twice(Job("a", ["x"])):
+        tasks.push(spawn size(job))
+    for task in tasks:
+        print("{await task}")
+
+# each pass has another lock
+fn to_a_new_guard():
+    mut tasks: List[Task[Int]] := []
+    for job in twice(Job("a", ["x"])):
+        store := Store([])
+        locked store.mu:
+            store.jobs.push(job)
+        tasks.push(spawn grow(store))
+    for task in tasks:
+        print("{await task}")
+
+fn to_two_shards():
+    for job, k in twice(Job("a", ["x"])):
+        locked shard[k]:
+            stored[k].push(job)
+
+# each of these has a value once, or gives it to one owner
+fn accepted(out: Channel[Job]):
+    for job in made(["a", "b"]):
+        out.send(job)
+    for job in [Job("a", ["x"]), Job("b", ["y"])]:
+        out.send(job)
+    for job in ["a", "b"].map(fn(name: String) => Job(name, ["x"])):
+        out.send(job)
+    for job in twice(Job("a", ["x"])):
+        locked mu:
+            kept.push(job)
+    store := Store([])
+    for job in twice(Job("a", ["x"])):
+        locked store.mu:
+            store.jobs.push(job)
+
+# a pass takes another list each time out of a place that it fills again
+fn swapped():
+    for i in 0..3:
+        locked side[0]:
+            locked side[1]:
+                jobs := sides[0]
+                sides[0] = sides[1]
+                sides[1] = jobs
+
+fn moved():
+    for i in 0..3:
+        locked side[0]:
+            locked side[1]:
+                sides[0] = sides[1]
+                sides[1] = []
+
+fn size(job: Job) -> Int:
+    return job.parts.len()
+
+fn grow(store: Store) -> Int:
+    locked store.mu:
+        store.jobs[0].parts.push("y")
+        return store.jobs.len()
+
+fn main():
+    out := Channel[Job](16)
+    accepted(out)
+    from_a_function(out)
+    from_a_field(out)
+    from_a_filter(out)
+    from_an_iterator(out)
+    from_a_pattern(out)
+    to_a_task()
+    to_a_new_guard()
+    to_two_shards()
+    swapped()
+    moved()

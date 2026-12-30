@@ -1,0 +1,74 @@
+# a lock allows a change of what it guards. a list that it doesn't guard can be behind the same
+# name: a frozen list of a guarded struct, or a list that a local took elsewhere.
+
+NAMES := ["a"]
+EXTRA := ["b"]
+
+struct Page:
+    pub frozen titles: List[String]
+    pub frozen lines: List[String]
+    pub mut notes: List[String]
+
+guard mu:
+    mut page: Page := Page(["c"], ["d"], ["e"])
+    mut words: List[String] := []
+
+struct Cache:
+    guard mu:
+        items: List[String]
+
+impl Cache:
+    fn add(item: String):
+        locked self.mu:
+            items := self.items
+            items.push(item)
+            self.items.push(item)
+
+fn grow(names: List[String]):
+    names.push("f")
+
+fn frozen_by_name():
+    locked mu:
+        titles := page.titles
+        titles.push("g")
+
+fn frozen_by_call():
+    locked mu:
+        grow(page.lines)
+
+fn global_by_name(own: Bool):
+    locked mu:
+        mut list := words
+        if own:
+            list = NAMES
+        list.push("h")
+
+fn global_by_index(own: Bool):
+    locked mu:
+        mut list := EXTRA
+        if own:
+            list = words
+        list[0] = "i"
+
+fn guarded():
+    locked mu:
+        list := words
+        list.push("j")
+        grow(words)
+        notes := page.notes
+        notes.push("k")
+        grow(page.notes)
+
+fn work() -> Int:
+    guarded()
+    frozen_by_name()
+    frozen_by_call()
+    global_by_name(false)
+    global_by_index(true)
+    return NAMES.len() + EXTRA.len()
+
+fn main():
+    cache := Cache([])
+    task := spawn work()
+    cache.add("l")
+    print("{await task} {work()}")

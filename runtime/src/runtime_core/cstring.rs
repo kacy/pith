@@ -12,7 +12,7 @@ pub(crate) fn pith_strdup_string(text: &str) -> *mut i8 {
     // routing through pith_strdup would probe 16 bytes in front of the rust
     // string's buffer looking for a header no rust allocation has: a read of
     // memory this process does not own whenever the buffer starts its heap
-    // block. pith_alloc_cstring writes the nul terminator itself.
+    // block. alloc_cstring_raw writes the nul terminator itself.
     pith_copy_bytes_to_cstring(text.as_bytes())
 }
 
@@ -296,7 +296,7 @@ fn alloc_cstring<const HOOKED: bool>(data_len: usize) -> *mut i8 {
 }
 
 /// Find the header of a heap cstring, or None for null pointers, static
-/// literals, and anything else that never came from pith_alloc_cstring.
+/// literals, and anything else that never came from alloc_cstring.
 /// Heap cstring data is always 8-aligned, which rejects most literals
 /// before the header word is ever read; an aligned literal gets one read
 /// of the 16 bytes in front of it (mapped binary data) and fails the magic

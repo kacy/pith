@@ -19,7 +19,7 @@ from checker import get_definition_of, c_get_expr_type, c_is_exported
 from checker_methods import all_method_keys
 from checker_tables import struct_declared_module
 from scope import all_binding_names, all_binding_types, all_binding_decl_nodes
-from driver import file_for_node, node_range_for_file, dr_read_source, imported_file, walk_module_files
+from driver import can_import, file_for_node, node_range_for_file, dr_read_source, imported_file, walk_module_files
 from types import get_type_name, get_type_info, TID_ERR
 from ast import Node, get_node, node_count, binding_name, parse_import_spec, strip_generic_params
 from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line, is_ident_byte, word_at
@@ -690,8 +690,9 @@ fn identifier_entries(path: String) -> List[String]:
         mut rank := RANK_BUILTIN
         if i < decls.len() and decls[i] >= 0:
             rank = RANK_THIS_FILE
-            if file_for_node(decls[i]) != path:
-                if not c_is_exported(decls[i], name):
+            file := file_for_node(decls[i])
+            if file != path:
+                if not can_import(path, file) or not c_is_exported(decls[i], name):
                     continue
                 rank = RANK_OTHER_FILE
         entries.push(item_entry(rank, name, kind))

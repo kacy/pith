@@ -1669,7 +1669,7 @@ fn min_max_clamp_and_abs_emit_inline_fast_paths() {
 }
 
 #[test]
-fn inline_list_get_opt_uses_header_flags_and_omits_elem_size_load() {
+fn inline_list_get_opt_uses_header_flags() {
     let body = [
         "load 1 xs",
         "load 2 idx",

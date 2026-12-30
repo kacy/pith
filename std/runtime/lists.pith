@@ -2,7 +2,7 @@
 # uses one links it.
 
 import std.bytes as bytes
-from std.runtime.table import release_value
+from std.runtime.table import allocate, allocate_zeros, release_value
 
 # where a list has the kind of its elements and the address of the first one, which are words
 # like each element (ListImpl in runtime/src/collections/list/mod.rs)
@@ -16,6 +16,7 @@ FLOATS := 2
 
 extern "pith":
     fn pith_list_len(list: Pointer) -> Int
+    fn pith_list_kind(list: Pointer) -> Int
     fn pith_list_pop(list: Pointer) -> Int
     fn pith_value_list(words: Pointer, count: Int, kind: Int) -> List[Int]
     fn pith_retain_values(words: Pointer, count: Int, kind: Int)
@@ -27,7 +28,6 @@ extern "pith":
     fn pith_sort_texts(texts: List[Int])
 
 extern "c":
-    fn malloc(size: Int) -> Pointer
     fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
     fn memmove(to: Pointer, source: Pointer, count: Int) -> Pointer
 
@@ -135,17 +135,18 @@ pub fn list_copy(values: Pointer) -> List[Int]:
     return part_of(values, 0, unsafe pith_list_len(values))
 
 fn part_of(values: Pointer, first: Int, count: Int) -> List[Int]:
-    if count == 0:
-        return if values.is_null(): [] else: unsafe pith_value_list(values, 0, values.load[Int](KIND))
-    kind := unsafe values.load[Int](KIND)
-    source := unsafe values.load[Pointer](START).offset(first.wrapping_mul(8))
+    # an address that is no list has a length of 0 too, and nothing there may be read
+    kind := unsafe if count > 0: values.load[Int](KIND) else: pith_list_kind(values)
+    # this many bytes are in memory already, so the product fits
     size := count.wrapping_mul(8)
-    # the processor waits when it reads words that were copied just before, so the counts are
-    # taken first
-    if kind != 0:
-        unsafe pith_retain_values(source, count, kind)
-    words := unsafe malloc(size)
-    unsafe memcpy(words, source, size)
+    words := allocate(size)
+    if count > 0:
+        source := unsafe values.load[Pointer](START).offset(first.wrapping_mul(8))
+        # the processor waits when it reads words that were copied just before, so the counts
+        # are taken first
+        if kind != 0:
+            unsafe pith_retain_values(source, count, kind)
+        unsafe memcpy(words, source, size)
     return unsafe pith_value_list(words, count, kind)
 
 ## `numbers.sort()` for a list of Int.
@@ -204,3 +205,13 @@ pub fn list_remove(values: Pointer, index: Int):
         kind := values.load[Int](KIND)
         if kind != 0:
             release_value(value, kind)
+
+test "an address that is no list is like an empty one":
+    # null, and memory of the right size without the mark of a list
+    for address in [Pointer(0), allocate_zeros(64)]:
+        assert_eq(list_join(address, ", ".pointer()), "")
+        assert_eq(list_copy(address).len(), 0)
+        assert_eq(list_slice_copy(address, 0, 5).len(), 0)
+        assert_eq(list_sort_copy(address).len(), 0)
+        list_move_last(address, 0)
+        list_remove(address, 0)

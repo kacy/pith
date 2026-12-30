@@ -1,0 +1,59 @@
+# a call in a generic function that leaves out arguments gets the defaults of the method of each
+# instance's own type, and not those of the type that came first.
+
+enum Style:
+    Plain
+    Bold
+
+struct Short:
+    n: Int
+
+impl Short:
+    fn scaled(by: Int = 2) -> Int:
+        return self.n * by
+
+    fn text(words: String = "short") -> String:
+        return words
+
+    # one parameter only
+    fn sum(a: Int) -> Int:
+        return a
+
+struct Long:
+    n: Int
+
+impl Long:
+    fn scaled(by: Int = 5) -> Int:
+        return self.n * by
+
+    fn text(words: String? = none, style: Style = Style.Bold) -> String:
+        name := match style:
+            Style.Plain => "plain"
+            Style.Bold => "bold"
+        return "{words.unwrap_or("nothing")} {name}"
+
+    fn sum(a: Int, b: Int = 7, c: Int = 20) -> Int:
+        return a + b + c
+
+fn scaled[T](value: T) -> Int:
+    return value.scaled()
+
+fn text[T](value: T) -> String:
+    return "<{value.text()}>"
+
+# one call is an argument of the other
+fn sum[T](value: T) -> Int:
+    return value.sum(value.sum(1))
+
+struct Held[T]:
+    item: T
+
+impl Held[T]:
+    fn all() -> String:
+        return "{self.item.scaled()} {self.item.text()} {self.item.sum(1)}"
+
+fn main():
+    print("{scaled(Short(1))} {scaled(Long(1))} {Short(1).scaled()} {Long(1).scaled()}")
+    print("{text(Long(1))} {text(Short(1))} {text(Long(2))}")
+    print("{sum(Long(1))} {sum(Short(1))}")
+    print("{Held(Short(3)).all()} | {Held(Long(3)).all()}")

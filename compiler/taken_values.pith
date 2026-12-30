@@ -1,0 +1,124 @@
+# taken_values.pith: whether one value of a name can be taken twice
+#
+# `out.push(part)` takes the value that `part` has now, and `part = []` gives the name a new one.
+# a loop that does both, in this order, puts another list into `out` each time.
+#
+# the walk goes over the statements of a function in the order they run. it doesn't know which way
+# a condition goes, so a value counts as taken when any path to a place takes it.
+
+from ast import get_node, node_kind
+
+# whether the value that the name has can have been taken at a place that no path reaches, that
+# only paths without a taker reach, and that some path with a taker reaches
+NO_PATH := 0
+NEW := 1
+TAKEN := 2
+
+struct TakeWalk:
+    # how many uses take the value, by the node that does it
+    takes: Map[Int, Int]
+    # the bindings and assignments that give the name a new value
+    renews: List[Int]
+    mut is_twice: Bool = false
+    # the state at each `break` and `continue` of the innermost loop
+    mut at_break: Int = NO_PATH
+    mut at_continue: Int = NO_PATH
+
+## whether something under the node `body` can take a value of a name that has been taken
+pub fn is_taken_twice(body: Int, takes: Map[Int, Int], renews: List[Int]) -> Bool:
+    walk := TakeWalk(takes, renews)
+    walk.after(body, NEW)
+    return walk.is_twice
+
+impl TakeWalk:
+    # the state after the node `idx`, when `state` is the one before it
+    fn after(idx: Int, state: Int) -> Int:
+        node := get_node(idx)
+        kind := node.kind
+        if state == NO_PATH or kind == "lambda":
+            return state
+        if ",if_stmt,if_expr,if_let,if_let_expr,".contains(",{kind},"):
+            return self.taken_at(idx, self.after_branches(node.children, if kind.starts_with("if_let"): 2 else: 1, state))
+        if kind == "match_expr":
+            return self.taken_at(idx, self.after_arms(node.children, state))
+        if ",for_stmt,while_stmt,while_let,".contains(",{kind},"):
+            return self.after_loop(idx, state)
+        # any other node can leave out a part of what is in it, unless it is one of these
+        is_whole := ",body,block,then,else,locked_stmt,binding,assignment,return,fail,".contains(",{kind},")
+        mut now := state
+        for child in node.children:
+            next := self.after(child, now)
+            now = if is_whole: next else: max(now, next)
+        now = self.taken_at(idx, now)
+        if self.renews.contains(idx):
+            return NEW
+        if kind == "break":
+            self.at_break = max(self.at_break, now)
+        if kind == "continue":
+            self.at_continue = max(self.at_continue, now)
+        return if ",return,fail,break,continue,".contains(",{kind},"): NO_PATH else: now
+
+    # the state after the node `idx` itself takes the value, if it does
+    fn taken_at(idx: Int, state: Int) -> Int:
+        count := self.takes.get_default(idx, 0)
+        if count == 0:
+            return state
+        self.is_twice = self.is_twice or count > 1 or state != NEW
+        return TAKEN
+
+    # after an `if`, whose first `first` children run before a branch does
+    fn after_branches(children: List[Int], first: Int, state: Int) -> Int:
+        mut before := state
+        mut end := NO_PATH
+        mut has_else := false
+        for child, i in children:
+            kind := node_kind(child)
+            has_else = false
+            if i < first:
+                before = self.after(child, before)
+            elif kind.starts_with("elif"):
+                parts := get_node(child).children
+                for part in parts.slice(0, parts.len() - 1):
+                    before = self.after(part, before)
+                end = max(end, self.taken_at(child, self.after(parts[parts.len() - 1], before)))
+            else:
+                end = max(end, self.after(child, before))
+                has_else = i > first
+        return if has_else: end else: max(end, before)
+
+    # after a `match`, which always runs one of its arms. the guard of an arm can run before the
+    # next arm does.
+    fn after_arms(children: List[Int], state: Int) -> Int:
+        mut before := self.after(children[0], state)
+        mut end := NO_PATH
+        for arm in children.slice(1, children.len()):
+            parts := get_node(arm).children
+            for part in parts.slice(0, parts.len() - 1):
+                before = max(before, self.after(part, before))
+            end = max(end, self.taken_at(arm, self.after(parts[parts.len() - 1], before)))
+        return end
+
+    fn after_loop(idx: Int, state: Int) -> Int:
+        children := get_node(idx).children
+        is_for := node_kind(idx) == "for_stmt"
+        body := if node_kind(idx) == "while_let": 2 else: 1
+        outer_break := self.at_break
+        outer_continue := self.at_continue
+        self.at_break = NO_PATH
+        self.at_continue = NO_PATH
+        # a `for` evaluates what it goes over once, and a `while` its condition on each pass
+        mut head := if is_for: self.taken_at(idx, self.after(children[0], state)) else: state
+        mut end := head
+        # what a pass leaves behind changes the next one, and there are only three states
+        for pass_no in 0..3:
+            mut now := head
+            if not is_for:
+                for part in children.slice(0, body):
+                    now = self.after(part, now)
+                now = self.taken_at(idx, now)
+            end = max(end, now)
+            head = max(head, max(self.after(children[body], now), self.at_continue))
+        end = max(end, self.at_break)
+        self.at_break = outer_break
+        self.at_continue = outer_continue
+        return end

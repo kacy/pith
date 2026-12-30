@@ -20,7 +20,8 @@
 # code alone, which no sanitizer sees; the golden pins the report. a case
 # whose name starts with `osthread_` runs on the os-thread backend
 # (PITH_GREEN=0), and one starting with `small_stack_` gives green tasks
-# 64 KiB stacks (PITH_GREEN_STACK_KB=64).
+# 64 KiB stacks (PITH_GREEN_STACK_KB=64). one starting with `small_memory_` runs
+# in 750 MB of address space, where the system can limit that (macOS can't).
 #
 # regenerate with PITH_ABORT_GOLDEN_UPDATE=1 and read the diff before
 # committing: a golden that changes is a behaviour change.
@@ -93,10 +94,29 @@ case_bt_env() {
   esac
 }
 
+# build a case that isn't run by `pith run`
+build_case() {
+  local name=$1; shift
+  env "$(case_env "$name")" timeout 60 "$PITH" "$@" > "$tmpdir/build.log" 2>&1 && return
+  echo "FAIL $name ($1)"
+  sed -e 's/^/  /' "$tmpdir/build.log" | head -n 20
+  fail=$((fail + 1))
+  return 1
+}
+
 for f in "$CASES"/*.pith; do
   [ -e "$f" ] || continue
   name=$(basename "$f" .pith)
-  output=$(env "$(case_env "$name")" "$(case_bt_env "$name")" timeout 60 "$PITH" run "$f" 2>&1)
+  run=("$PITH" run "$f")
+  case "$name" in small_memory_*)
+    if ! (ulimit -v 750000) 2> /dev/null; then
+      echo "skip $name (no limit for the address space here)"
+      continue
+    fi
+    build_case "$name" build "$f" -o "$tmpdir/$name" || continue
+    run=(bash -c 'ulimit -v 750000; exec "$0"' "$tmpdir/$name") ;;
+  esac
+  output=$(env "$(case_env "$name")" "$(case_bt_env "$name")" timeout 60 "${run[@]}" 2>&1)
   status=$?
   compare "$name" "$(printf '%s\nexit: %d' "$output" "$status")"
 done
@@ -105,12 +125,7 @@ for f in "$CASES"/*.ir; do
   [ -e "$f" ] || continue
   name=$(basename "$f" .ir)
   exe="$tmpdir/$name"
-  if ! env "$(case_env "$name")" timeout 60 "$PITH" build-ir "$f" "$exe" > "$tmpdir/build.log" 2>&1; then
-    echo "FAIL $name (build-ir)"
-    sed -e 's/^/  /' "$tmpdir/build.log" | head -n 20
-    fail=$((fail + 1))
-    continue
-  fi
+  build_case "$name" build-ir "$f" "$exe" || continue
   output=$(env "$(case_env "$name")" "$(case_bt_env "$name")" timeout 15 "$exe" 2>&1)
   status=$?
   output=$(printf '%s\n' "$output" | grep -v '^timeout: the monitored command dumped core$')

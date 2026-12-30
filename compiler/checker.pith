@@ -5403,332 +5403,276 @@ fn type_method_value(lambda_idx: Int, scope_id: Int):
             c_set_expr_type(parts[i], tid)
 
 fn check_method_call(node: Node, scope_id: Int) -> Int:
-    # node.value = method name
-    # children[0] = receiver
-    # children[1..] = arguments
+    # the name of the method is in the node, the receiver is the first child, and the arguments
+    # are the others
     if node.children.len() < 1:
         return TID_ERR
     method_name := normalized_method_name(node.value)
-    recv_node := get_node(node.children[0])
+    recv_idx := node.children[0]
+    args := node.children.slice(1, node.children.len())
+    call_idx := checker_current_node_index()
+    if names_module_alias(recv_idx):
+        return check_module_call(call_idx, node_value(recv_idx), method_name, args, scope_id)
+    if let constructed = check_generic_variant_call(call_idx, recv_idx, method_name, args, scope_id):
+        return constructed
 
-    mut arg_indices: List[Int] := []
-    mut skip_recv := 1
-    for child in node.children:
-        if skip_recv > 0:
-            skip_recv -= 1
-            continue
-        arg_indices.push(child)
-
-    if recv_node.kind == "ident":
-        recv_name := recv_node.value
-        if names_module_alias(node.children[0]):
-            module_path := walk.module_aliases[recv_name]
-            if refuse_private_member(checker_current_node_index(), recv_name, method_name):
-                return TID_ERR
-            # cross-module struct construction: `m.S(...)` where S is a struct
-            # type the aliased module declares. resolve the type the same way the
-            # same-module ident path does and build it, instead of falling through
-            # to the function-binding lookup (which reports "not callable").
-            # resolve the aliased module's own declaration first: two modules
-            # can each declare a struct with this name, and the bare-name
-            # lookup below answers with whichever module registered the name
-            # into the shared table last.
-            mut ctor_tid := resolve_type_name_module_scoped(recv_name + "." + method_name)
-            mut ctor_type_name := method_name
-            # no module has the types of the language in it
-            if ctor_tid < 0 and not is_builtin_type_name(method_name) and binding_decl_node_at(module_member_binding(module_path, method_name)) < 0:
-                ctor_type_name = resolve_imported_type_name(recv_name + "." + method_name)
-                ctor_tid = lookup_type_id(ctor_type_name)
-            if ctor_tid >= 0:
-                ctor_info := get_type_info(ctor_tid)
-                if ctor_info.kind == "struct":
-                    is_lock := is_builtin_type_name(ctor_info.name)
-                    # an interface has no fields and no constructor
-                    if is_lock or ctor_info.fields.len() > 0 or arg_indices.len() == 0:
-                        note_constructor_name(checker_current_node_index())
-                        if is_lock:
-                            return check_lock_constructor(ctor_type_name, ctor_tid, arg_indices, scope_id)
-                        return check_struct_constructor(ctor_type_name, ctor_tid, ctor_info, arg_indices, [], scope_id)
-                elif check_alias_constructor(checker_current_node_index(), method_name, ctor_tid, arg_indices, scope_id):
-                    return ctor_tid
-            # a cross-module generic struct: `m.Pair(...)`
-            gen_ctor_name := module_generic_target_name(module_path, method_name)
-            if has_generic_declaration(gen_ctor_name):
-                if get_node(get_generic_declaration_index(gen_ctor_name)).kind == "struct_decl":
-                    return check_generic_struct_constructor(gen_ctor_name, arg_indices, scope_id)
-            callee_idx := module_member_binding(module_path, method_name)
-            callee_type := binding_type_at(callee_idx)
-            if callee_type < 0:
-                generic_name := module_generic_target_name(module_path, method_name)
-                if has_generic_declaration(generic_name):
-                    return check_generic_function_call(generic_name, arg_indices, scope_id)
-            if callee_type < 0:
-                report_undefined_module_function(recv_name, method_name, arg_indices, scope_id)
-                return TID_ERR
-            note_definition(checker_current_node_index(), binding_decl_node_at(callee_idx))
-            return check_callable_type_with_args(callee_type, arg_indices, scope_id)
-
-    # `Opt.Some(5)` and `m.Opt.Some(5)`: the name of a generic enum has no type of its own, so the
-    # payload says which instance this is
-    generic_enum := bare_generic_enum(node.children[0])
-    if generic_enum >= 0:
-        if enum_decl_has_variant(get_node(generic_enum), method_name):
-            return check_generic_enum_variant_construction(checker_current_node_index(), generic_enum, method_name, arg_indices, scope_id)
-        if not has_method_declaration(recv_node.value + "." + method_name):
-            report_error_at_name(checker_current_node_index(), "E212", recv_node.value + " has no variant or method '" + method_name + "'")
-            return TID_ERR
-    # explicit type-argument generic enum constructor: `Chain[Int].Link(1, ...)`
-    # or `m.Chain[Int].Link(...)`. instantiate the enum with the written type
-    # arguments and check the variant payload arguments against that instance.
-    explicit_enum_idx := explicit_generic_enum_decl_index(node.children[0])
-    if explicit_enum_idx >= 0:
-        inst_tid := instantiate_explicit_generic_enum(node.children[0], explicit_enum_idx)
-        if is_error_type(inst_tid):
-            return TID_ERR
-        if enum_decl_has_variant(get_node(explicit_enum_idx), method_name):
-            record_definition(checker_current_node_index(), explicit_enum_idx)
-            return check_concrete_enum_variant_args(inst_tid, get_type_info(inst_tid), method_name, arg_indices, scope_id)
-        if has_method_declaration(get_node(explicit_enum_idx).value + "." + method_name) == false:
-            report_error_at_name(checker_current_node_index(), "E212", type_text(inst_tid) + " has no variant or method '" + method_name + "'")
-            return TID_ERR
-
-    mut receiver_type := check_receiver(node.children[0], scope_id)
-    if is_error_type(receiver_type) and recv_node.kind == "ident":
-        receiver_type = type_open_receiver(node.children[0], method_name, arg_indices, scope_id)
-        if walk.unsettled_receivers.contains_key(node.children[0]):
-            expect_no_arguments(method_name, arg_indices)
+    mut receiver_type := check_receiver(recv_idx, scope_id)
+    if is_error_type(receiver_type) and node_kind(recv_idx) == "ident":
+        receiver_type = type_open_receiver(recv_idx, method_name, args, scope_id)
+        if walk.unsettled_receivers.contains_key(recv_idx):
+            expect_no_arguments(method_name, args)
             if method_name == "len":
                 return TID_INT
             return if method_name == "is_empty": TID_BOOL else: TID_VOID
     if is_error_type(receiver_type):
-        refuse_member_of_type(node.children[0], method_name)
+        refuse_member_of_type(recv_idx, method_name)
         return TID_ERR
     if ["list", "map"].contains(get_type_info(receiver_type).kind) and has_unknown_part(receiver_type):
-        stored := container_from_store(get_type_info(receiver_type).kind, method_name, arg_indices, scope_id)
+        stored := container_from_store(get_type_info(receiver_type).kind, method_name, args, scope_id)
         if not is_error_type(stored):
-            receiver_type = settle_held_type(node.children[0], held_type(stored), scope_id)
-    mut recv_info := get_type_info(receiver_type)
-    mut dispatch_type := receiver_type
+            receiver_type = settle_held_type(recv_idx, held_type(stored), scope_id)
+    recv_info := get_type_info(receiver_type)
     if recv_info.kind == "optional":
-        # `.value` extracts the inner T from a T?; callers are responsible for
-        # checking `!= none` first. used by iterator adapters where the source's
-        # next() result is already known to be Some.
-        if method_name == "value":
-            expect_no_arguments(method_name, arg_indices)
-            return recv_info.inner
-        if method_name == "unwrap_or":
-            # T?.unwrap_or(default: T) -> T
-            if arg_indices.len() != 1:
-                report_error("E207", "unwrap_or expects 1 argument, got " + arg_indices.len().to_string())
-                return recv_info.inner
-            check_argument_type(arg_indices[0], recv_info.inner, scope_id)
-            if has_unknown_part(recv_info.inner):
-                known := common_type([recv_info.inner, c_get_expr_type(argument_expression_index(arg_indices[0]))])
-                return if known < 0: recv_info.inner else: known
-            return recv_info.inner
-        report_error_with_fix("E209", type_text(receiver_type) + " has no method '" + method_name + "'", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
-        return TID_ERR
-    elif recv_info.kind == "result":
-        if method_name == "to_string" or method_name == "unwrap_or" or method_name == "or_else":
-            return check_result_method_call(method_name, recv_info, arg_indices, scope_id)
-        report_error_with_fix("E209", type_text(receiver_type) + " has no method '" + method_name + "'", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
-        return TID_ERR
+        return check_optional_method_call(method_name, receiver_type, recv_info.inner, args, scope_id)
+    if recv_info.kind == "result":
+        return check_result_method_call(method_name, receiver_type, recv_info, args, scope_id)
 
     # E320: the destructor of a Drop type runs once, when the last reference
     # goes away. an explicit call would run it a second time on a value that
     # is still named, so `x.drop()`, `self.drop()` and `T.drop()` are refused.
     # a generic body is checked per specialization, so this covers a type
     # parameter bound to a Drop type too.
-    if method_name == "drop" and type_implements_drop(dispatch_type):
-        report_error_with_fix("E320", type_text(dispatch_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
+    if method_name == "drop" and type_implements_drop(receiver_type):
+        report_error_with_fix("E320", type_text(receiver_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
         return TID_ERR
-    if recv_info.kind != "enum" and refuse_member_of_type(node.children[0], method_name):
+    if recv_info.kind != "enum" and refuse_member_of_type(recv_idx, method_name):
         return TID_ERR
 
-    if dispatch_type == TID_POINTER:
-        return check_pointer_method_call(node, method_name, arg_indices, scope_id)
-    if method_name == "pointer" and (dispatch_type == TID_STRING or dispatch_type == TID_BYTES):
-        expect_no_arguments(method_name, arg_indices)
-        if not is_kept_value(node.children[0]):
-            report_error_with_fix("E326", "the " + type_text(dispatch_type) + " is freed before anything can use a pointer to it", "keep it in a variable first")
+    if receiver_type == TID_POINTER:
+        return check_pointer_method_call(node, method_name, args, scope_id)
+    if method_name == "pointer" and (receiver_type == TID_STRING or receiver_type == TID_BYTES):
+        expect_no_arguments(method_name, args)
+        if not is_kept_value(recv_idx):
+            report_error_with_fix("E326", "the " + type_text(receiver_type) + " is freed before anything can use a pointer to it", "keep it in a variable first")
         return TID_POINTER
 
-    # type arguments written at the call (`x.describe[Int](v)`) belong to a
-    # user-declared method with type parameters of its own, and the method
-    # tables below know nothing of them. refuse every other target here, so a
-    # written list is never silently dropped on the floor by a table that
-    # happens to answer the name.
-    written_type_args := method_call_type_arguments(node)
-    if written_type_args.len() > 0:
-        generic_key := user_method_declaration_key(dispatch_type, method_name)
-        if generic_key.len() == 0:
-            # a field of closures indexed by a type-shaped expression (a
-            # constant, an enum variant) and called is the one shape the
-            # parser's rule reads as type arguments; name the way out.
-            if recv_info.fields.contains(method_name):
-                report_error("E209", "'" + method_name + "' is a field of " + type_text(receiver_type) + ", not a method; to index it and call the element, bind the element first or write (" + method_name + "[...])(...)")
-                return TID_ERR
-            report_error("E209", type_text(receiver_type) + " has no method '" + method_name + "' that takes type arguments")
-            return TID_ERR
-        if declaration_has_generic_params(get_node(get_method_declaration_index(generic_key))) == false:
-            report_error("E221", method_name + " expects 0 type arguments, got " + written_type_args.len().to_string())
-            return TID_ERR
-
-    if not c_impl_adds_method(dispatch_type, method_name):
-        # string methods
-        if dispatch_type == TID_STRING:
-            return check_string_method_call(method_name, arg_indices, scope_id)
-        if dispatch_type == TID_BYTES:
-            return check_bytes_method_call(method_name, arg_indices, scope_id)
-        # primitive methods
-        if is_integer_type(dispatch_type):
-            return check_int_method_call(method_name, dispatch_type, arg_indices, scope_id)
-        if dispatch_type == TID_FLOAT:
-            return check_float_method_call(method_name, arg_indices, scope_id)
-        if dispatch_type == TID_BOOL:
-            return check_bool_method_call(method_name, arg_indices, scope_id)
-
-    # collection methods. each table answers -1 for "not my method";
-    # any real type id — TID_ERR included — means it handled the call.
-    if recv_info.kind == "list":
-        result := check_list_method_call(method_name, recv_info, arg_indices, scope_id)
-        if method_table_answered(result):
-            return result
-    if recv_info.kind == "map":
-        result := check_map_method_call(method_name, recv_info, arg_indices, scope_id)
-        if method_table_answered(result):
-            return result
-    if recv_info.kind == "set":
-        result := check_set_method_call(method_name, recv_info, arg_indices, scope_id)
-        if method_table_answered(result):
-            return result
-
-    if recv_info.kind == "array":
-        if method_name == "len" or method_name == "to_list":
-            expect_no_arguments(method_name, arg_indices)
-            return if method_name == "len": TID_INT else: array_as_list_type(receiver_type)
-        report_error_with_fix("E209", type_text(receiver_type) + " has no method '" + method_name + "'", "call it on `to_list()`, which copies the elements into a list")
+    written := method_call_type_arguments(node)
+    if written.len() > 0 and refuse_written_type_arguments(receiver_type, method_name, written):
         return TID_ERR
-
-    # channel methods
-    if recv_info.kind == "channel":
-        ch_result := check_channel_method_call(method_name, recv_info, arg_indices, scope_id)
-        if method_table_answered(ch_result):
-            return ch_result
-
-    if recv_info.kind == "task":
-        task_result := check_task_method_call(method_name, recv_info, arg_indices, scope_id)
-        if method_table_answered(task_result):
-            return task_result
-
-    # sync primitive methods
+    if not c_impl_adds_method(receiver_type, method_name) and has_scalar_methods(receiver_type):
+        return check_scalar_method_call(receiver_type, method_name, args, scope_id)
+    found := check_container_method_call(receiver_type, recv_info, method_name, args, scope_id)
+    if method_table_answered(found):
+        return found
+    # `Shape.Circle(2.5)`: the receiver is the enum itself, and the payload has the arguments
+    if recv_info.variants.contains(method_name) and recv_info.kind == "enum":
+        return check_concrete_enum_variant_args(receiver_type, recv_info, method_name, args, scope_id)
+    if is_interface_value_type(receiver_type):
+        return check_interface_method_call(receiver_type, method_name, args, scope_id)
+    method_key := user_method_declaration_key(receiver_type, method_name)
+    if method_key != "":
+        if refuse_member_of_type(recv_idx, method_name):
+            return TID_ERR
+        return check_user_method_call(call_idx, receiver_type, method_name, get_method_declaration_index(method_key), written, args, scope_id)
+    # `h.shut(x)` where `shut: fn(C)` is a field
     if recv_info.kind == "struct":
-        sync_result := check_sync_primitive_method_call(recv_info.name, method_name, arg_indices, scope_id)
-        if method_table_answered(sync_result):
-            return sync_result
-
-    # enum variant constructors: Shape.Circle(2.5). the receiver is the enum
-    # type itself and the variant's payload types are the parameters; the
-    # expression produces a value of the enum type.
-    if recv_info.kind == "enum":
-        for vi in 0..recv_info.variants.len():
-            if recv_info.variants[vi] == method_name:
-                return check_concrete_enum_variant_args(receiver_type, recv_info, method_name, arg_indices, scope_id)
-
-    # a method called on an interface value dispatches at run time; the
-    # interface's own declaration gives the signature
-    if is_interface_value_type(dispatch_type):
-        return check_interface_method_call(dispatch_type, method_name, arg_indices, scope_id)
-
-    # user-defined methods
-    type_name := get_type_name(dispatch_type)
-    key := user_method_declaration_key(dispatch_type, method_name)
-    if key.len() > 0:
-        if refuse_member_of_type(node.children[0], method_name):
-            return TID_ERR
-        note_definition(checker_current_node_index(), get_method_declaration_index(key))
-        fill_default_arguments(checker_current_node_index(), get_method_declaration_index(key), arg_indices)
-        method_node := get_node(get_method_declaration_index(key))
-        note_instance_call(checker_current_node_index(), queue_dispatched_method(get_method_declaration_index(key), dispatch_type))
-        receiver_types := receiver_type_arguments(dispatch_type)
-        struct_params := receiver_types.names
-        struct_args := receiver_types.tids
-        # a method's own type parameters (`fn run[T](v: T) -> T`) are fixed by
-        # this call's arguments, so those have to be checked before the
-        # signature resolves. the types land in the expression cache and the
-        # validation loop below reads them back rather than checking a second
-        # time, which would report anything wrong inside an argument twice.
-        # a call that writes its type arguments (`x.run[Int](v)`) skips the
-        # inference: the written list is resolved and checked against the
-        # declaration instead, and the arguments are checked once, below.
-        mut method_args_prechecked := false
-        if declaration_has_generic_params(method_node):
-            method_params := collect_generic_parameter_names(method_node)
-            mut method_type_args: List[Int] := []
-            if written_type_args.len() > 0:
-                method_type_args = resolve_written_method_type_args(method_name, get_method_declaration_index(key), method_params, written_type_args)
-            else:
-                mut type_params := receiver_types.names.slice(0, struct_params.len())
-                type_params.extend(method_params)
-                note_array_arguments(get_method_declaration_index(key), type_params, arg_indices)
-                mut method_arg_types: List[Int] := []
-                for ai in arg_indices:
-                    method_arg_types.push(c_check_expr(argument_expression_index(ai), scope_id))
-                method_args_prechecked = true
-                method_type_args = infer_method_type_arguments(method_node, get_method_declaration_index(key), method_name, method_params, method_arg_types)
-                if method_type_args.len() > 0 and reject_untyped_type_argument(method_params, method_type_args, arg_indices, method_arg_types, scope_id):
-                    return TID_ERR
-            if method_type_args.len() == 0:
-                return TID_ERR
-            struct_params.extend(method_params)
-            struct_args.extend(method_type_args)
-            # the record the emitter reads is the whole specialization key:
-            # on a generic owner the receiver's instance arguments come first,
-            # then the method's own, so `Box[Int].map[String]` and
-            # `Box[String].map[String]` are two bodies.
-            record_generic_call_subst(owner_and_method_type_args(dispatch_type, method_type_args))
-            note_instance_call(checker_current_node_index(), queue_function_specialization(get_method_declaration_index(key), dispatch_type, method_type_args))
-        # the types come from the signature's own module, not the caller's
-        signature_scope := enter_signature_scope(get_method_declaration_index(key))
-        param_types := collect_function_param_types_with_subst(method_node, struct_params, struct_args)
-        ret_type := collect_function_return_type_with_subst(method_node, struct_params, struct_args)
-        leave_signature_scope(signature_scope)
-        if method_args_prechecked and reject_unknown_return(struct_params, struct_args, arg_indices.map(checked_argument_type), ret_type):
-            return TID_ERR
-        # check arg count
-        if arg_indices.len() != param_types.len():
-            report_error("E207", method_name + " expects " + param_types.len().to_string() + " arguments, got " + arg_indices.len().to_string())
-            return TID_ERR
-        call_idx := checker_current_node_index()
-        for ai, i in arg_indices:
-            arg_expr := argument_expression_index(ai)
-            if method_args_prechecked:
-                hold_argument_to(arg_expr, param_types[i], Takes.ForOptional, call_idx, scope_id)
-            else:
-                check_argument_against(arg_expr, param_types[i], Takes.ForOptional, call_idx, scope_id)
-        return ret_type
-    # a fn-value field invoked like a method: `h.shut(x)` where `shut: fn(C)` is
-    # a field, not a method. resolve it as a call on the field's function type.
-    if recv_info.kind == "struct":
-        for ffi in 0..recv_info.fields.len():
-            if recv_info.fields[ffi] == method_name:
-                if ffi < recv_info.field_types.len() and get_type_info(recv_info.field_types[ffi]).kind == "function":
-                    check_field_visible(checker_current_node_index(), receiver_type, recv_info, ffi)
-                    field_guard := struct_field_guard_of(receiver_type, method_name)
-                    if field_guard != "":
-                        check_guarded_field(checker_current_node_index(), node.children[0], method_name, field_guard, scope_id)
-                    return check_callable_type_with_args(recv_info.field_types[ffi], arg_indices, scope_id)
-    # a table that recognized the method may have reported already;
-    # don't stack the generic "no method" on top of its specific error. a
-    # receiver typed by an interface that cannot be a value was refused at its
-    # annotation (E316).
-    if checker_reported_at_current() == false and not is_interface_type(receiver_type):
+        if let field_idx = recv_info.fields.index_of(method_name):
+            field_type := recv_info.field_types[field_idx]
+            if get_type_info(field_type).kind == "function":
+                check_field_visible(call_idx, receiver_type, recv_info, field_idx)
+                field_guard := struct_field_guard_of(receiver_type, method_name)
+                if field_guard != "":
+                    check_guarded_field(call_idx, recv_idx, method_name, field_guard, scope_id)
+                return check_callable_type_with_args(field_type, args, scope_id)
+    # the table of a container may have reported something about this method already, and an
+    # interface that cannot be a value was refused where the receiver's type is written (E316)
+    if not checker_reported_at_current() and not is_interface_type(receiver_type):
         if recv_info.kind == "enum":
             # `Local.Nope(1)` reads as a variant constructor, so name both
-            report_error_at_name(checker_current_node_index(), "E212", type_text(receiver_type) + " has no variant or method '" + method_name + "'")
+            report_error_at_name(call_idx, "E212", type_text(receiver_type) + " has no variant or method '" + method_name + "'")
         else:
             report_error("E209", type_text(receiver_type) + " has no method '" + method_name + "'")
     return TID_ERR
+
+# `m.name(...)` where `m` is an imported module: a constructor of a type that the module
+# declares, or one of its functions
+fn check_module_call(call_idx: Int, alias: String, name: String, args: List[Int], scope_id: Int) -> Int:
+    if refuse_private_member(call_idx, alias, name):
+        return TID_ERR
+    module_path := walk.module_aliases[alias]
+    callee_idx := module_member_binding(module_path, name)
+    # the module's own declaration comes first, since another module can have a type of the same
+    # name. no module has the types of the language in it.
+    mut type_name := name
+    mut tid := resolve_type_name_module_scoped(alias + "." + name)
+    if tid < 0 and not is_builtin_type_name(name) and binding_decl_node_at(callee_idx) < 0:
+        type_name = resolve_imported_type_name(alias + "." + name)
+        tid = lookup_type_id(type_name)
+    if tid >= 0:
+        info := get_type_info(tid)
+        is_lock := is_builtin_type_name(info.name)
+        if info.kind != "struct":
+            if check_alias_constructor(call_idx, name, tid, args, scope_id):
+                return tid
+        # an interface has no fields and no constructor
+        elif is_lock or info.fields.len() > 0 or args.len() == 0:
+            note_constructor_name(call_idx)
+            if is_lock:
+                return check_lock_constructor(type_name, tid, args, scope_id)
+            return check_struct_constructor(type_name, tid, info, args, [], scope_id)
+    generic_name := module_generic_target_name(module_path, name)
+    is_generic := has_generic_declaration(generic_name)
+    if is_generic and node_kind(get_generic_declaration_index(generic_name)) == "struct_decl":
+        return check_generic_struct_constructor(generic_name, args, scope_id)
+    callee_type := binding_type_at(callee_idx)
+    if callee_type >= 0:
+        note_definition(call_idx, binding_decl_node_at(callee_idx))
+        return check_callable_type_with_args(callee_type, args, scope_id)
+    if is_generic:
+        return check_generic_function_call(generic_name, args, scope_id)
+    report_undefined_module_function(alias, name, args, scope_id)
+    return TID_ERR
+
+# the type of `Opt.Some(5)`, `m.Opt.Some(5)` or `Opt[Int].Some(5)`, a variant of a generic enum,
+# and `none` for any other call. without written type arguments the name of the enum has no type,
+# and the payload says which instance this is.
+fn check_generic_variant_call(call_idx: Int, recv_idx: Int, name: String, args: List[Int], scope_id: Int) -> Int?:
+    mut enum_idx := bare_generic_enum(recv_idx)
+    if enum_idx >= 0 and enum_decl_has_variant(get_node(enum_idx), name):
+        return check_generic_enum_variant_construction(call_idx, enum_idx, name, args, scope_id)
+    mut enum_text := node_value(recv_idx)
+    if enum_idx < 0:
+        enum_idx = explicit_generic_enum_decl_index(recv_idx)
+        if enum_idx < 0:
+            return none
+        instance := instantiate_explicit_generic_enum(recv_idx, enum_idx)
+        if is_error_type(instance):
+            return TID_ERR
+        if enum_decl_has_variant(get_node(enum_idx), name):
+            record_definition(call_idx, enum_idx)
+            return check_concrete_enum_variant_args(instance, get_type_info(instance), name, args, scope_id)
+        enum_text = type_text(instance)
+    if has_method_declaration(node_value(enum_idx) + "." + name):
+        return none
+    report_error_at_name(call_idx, "E212", enum_text + " has no variant or method '" + name + "'")
+    return TID_ERR
+
+fn check_optional_method_call(method: String, tid: Int, inner: Int, args: List[Int], scope_id: Int) -> Int:
+    # `value` takes the value out without a test, for a caller that has made sure there is one.
+    # the iterator adapters use it on the result of `next`.
+    if method == "value":
+        expect_no_arguments(method, args)
+        return inner
+    if method == "unwrap_or":
+        if args.len() != 1:
+            report_error("E207", "unwrap_or expects 1 argument, got " + args.len().to_string())
+            return inner
+        check_argument_type(args[0], inner, scope_id)
+        known := if has_unknown_part(inner): common_type([inner, checked_argument_type(args[0])]) else: inner
+        return if known < 0: inner else: known
+    report_error_with_fix("E209", type_text(tid) + " has no method '" + method + "'", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
+    return TID_ERR
+
+# refuse type arguments at a call (`x.describe[Int](v)`) of a method that has no type parameters
+# of its own
+fn refuse_written_type_arguments(receiver_tid: Int, method_name: String, written: List[Int]) -> Bool:
+    method_key := user_method_declaration_key(receiver_tid, method_name)
+    if method_key == "":
+        # a field of closures that is indexed by something that reads as a type, such as a
+        # constant or a variant, and then called parses as this
+        if get_type_info(receiver_tid).fields.contains(method_name):
+            report_error("E209", "'" + method_name + "' is a field of " + type_text(receiver_tid) + ", not a method; to index it and call the element, bind the element first or write (" + method_name + "[...])(...)")
+        else:
+            report_error("E209", type_text(receiver_tid) + " has no method '" + method_name + "' that takes type arguments")
+        return true
+    if declaration_has_generic_params(get_node(get_method_declaration_index(method_key))):
+        return false
+    report_error("E221", method_name + " expects 0 type arguments, got " + written.len().to_string())
+    return true
+
+fn has_scalar_methods(tid: Int) -> Bool:
+    return tid == TID_STRING or tid == TID_BYTES or tid == TID_FLOAT or tid == TID_BOOL or is_integer_type(tid)
+
+fn check_scalar_method_call(tid: Int, method: String, args: List[Int], scope_id: Int) -> Int:
+    if tid == TID_STRING:
+        return check_string_method_call(method, args, scope_id)
+    if tid == TID_BYTES:
+        return check_bytes_method_call(method, args, scope_id)
+    if tid == TID_FLOAT:
+        return check_float_method_call(method, args, scope_id)
+    if tid == TID_BOOL:
+        return check_bool_method_call(method, args, scope_id)
+    return check_int_method_call(method, tid, args, scope_id)
+
+# a method that the language gives to a container, a task, a channel or a lock. the answer is -1
+# or the error type where it has none of this name (see method_table_answered).
+fn check_container_method_call(tid: Int, info: TypeInfo, method: String, args: List[Int], scope_id: Int) -> Int:
+    match info.kind:
+        "list" => return check_list_method_call(method, info, args, scope_id)
+        "map" => return check_map_method_call(method, info, args, scope_id)
+        "set" => return check_set_method_call(method, info, args, scope_id)
+        "channel" => return check_channel_method_call(method, info, args, scope_id)
+        "task" => return check_task_method_call(method, info, args, scope_id)
+        "struct" => return check_sync_primitive_method_call(info.name, method, args, scope_id)
+        "array" =>
+            if method == "len" or method == "to_list":
+                expect_no_arguments(method, args)
+                return if method == "len": TID_INT else: array_as_list_type(tid)
+            report_error_with_fix("E209", type_text(tid) + " has no method '" + method + "'", "call it on `to_list()`, which copies the elements into a list")
+            return TID_ERR
+        _ => return -1
+
+# a method that the program declares for the receiver's type
+fn check_user_method_call(call_idx: Int, receiver_tid: Int, method_name: String, decl_idx: Int, written: List[Int], args: List[Int], scope_id: Int) -> Int:
+    note_definition(call_idx, decl_idx)
+    fill_default_arguments(call_idx, decl_idx, args)
+    decl_node := get_node(decl_idx)
+    note_instance_call(call_idx, queue_dispatched_method(decl_idx, receiver_tid))
+    receiver_types := receiver_type_arguments(receiver_tid)
+    params := receiver_types.names
+    param_args := receiver_types.tids
+    # the arguments fix the method's own type parameters (`fn run[T](v: T) -> T`), so they are
+    # checked before the signature has its types. a second check of them would report what is
+    # wrong in them twice. a call that writes its type arguments needs no such check.
+    is_generic := declaration_has_generic_params(decl_node)
+    infers := is_generic and written.len() == 0
+    if is_generic:
+        method_params := collect_generic_parameter_names(decl_node)
+        mut method_args: List[Int] := []
+        if not infers:
+            method_args = resolve_written_method_type_args(method_name, decl_idx, method_params, written)
+        else:
+            mut known_params := params.copy()
+            known_params.extend(method_params)
+            note_array_arguments(decl_idx, known_params, args)
+            arg_types := args.map(fn(arg: Int) => c_check_expr(argument_expression_index(arg), scope_id))
+            method_args = infer_method_type_arguments(decl_node, decl_idx, method_name, method_params, arg_types)
+            if method_args.len() > 0 and reject_untyped_type_argument(method_params, method_args, args, arg_types, scope_id):
+                return TID_ERR
+        if method_args.len() == 0:
+            return TID_ERR
+        params.extend(method_params)
+        param_args.extend(method_args)
+        # the emitter needs the whole key of the specialization: `Box[Int].map[String]` and
+        # `Box[String].map[String]` are two bodies
+        record_generic_call_subst(owner_and_method_type_args(receiver_tid, method_args))
+        note_instance_call(call_idx, queue_function_specialization(decl_idx, receiver_tid, method_args))
+    signature_scope := enter_signature_scope(decl_idx)
+    param_types := collect_function_param_types_with_subst(decl_node, params, param_args)
+    ret_type := collect_function_return_type_with_subst(decl_node, params, param_args)
+    leave_signature_scope(signature_scope)
+    if infers and reject_unknown_return(params, param_args, args.map(checked_argument_type), ret_type):
+        return TID_ERR
+    if args.len() != param_types.len():
+        report_error("E207", method_name + " expects " + param_types.len().to_string() + " arguments, got " + args.len().to_string())
+        return TID_ERR
+    for arg, i in args:
+        expr_idx := argument_expression_index(arg)
+        if infers:
+            hold_argument_to(expr_idx, param_types[i], Takes.ForOptional, call_idx, scope_id)
+        else:
+            check_argument_against(expr_idx, param_types[i], Takes.ForOptional, call_idx, scope_id)
+    return ret_type
 
 # the method `method_name` an interface declares, as its fn_decl index, or -1.
 fn interface_method_declaration(iface_tid: Int, method_name: String) -> Int:
@@ -5870,7 +5814,7 @@ fn check_bytes_method_call(method: String, args: List[Int], scope_id: Int) -> In
     report_error("E209", "Bytes has no method '" + method + "'")
     return TID_ERR
 
-fn check_result_method_call(method: String, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
+fn check_result_method_call(method: String, tid: Int, info: TypeInfo, args: List[Int], scope_id: Int) -> Int:
     if method == "to_string":
         expect_no_arguments(method, args)
         if not check_has_text(info.inner) or not check_has_text(info.value_type):
@@ -5908,6 +5852,7 @@ fn check_result_method_call(method: String, info: TypeInfo, args: List[Int], sco
             report_error("E219", "or_else handler must return " + type_text(info.inner) + " on success, got " + type_text(ret_info.inner))
             return TID_ERR
         return handler_info.return_type
+    report_error_with_fix("E209", type_text(tid) + " has no method '" + method + "'", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
     return TID_ERR
 
 # ---------------------------------------------------------------

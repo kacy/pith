@@ -20,7 +20,7 @@
 from types import TypeInfo, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, ti_list, ti_map, ti_task, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_numeric_type, is_integer_type, is_error_type, is_none_type, initialize_type_table, TypeTableSnapshot, take_type_table_snapshot, restore_type_table_snapshot, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import is_builtin_type_name, module_of_type, type_name_in, type_parameter_names, written_name
 from scope import reset_scope_arena, create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_module_member, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, module_declared_top_level, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope, ScopeSnapshot, take_scope_snapshot, restore_scope_snapshot, copy_lists
-from ast import Node, add_node, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, unwrap_pub
+from ast import Node, add_node, branch_ends, get_node, set_node_value, node_kind, node_value, node_child_count, node_child, append_node_child, rewrite_node, replace_node, discard_arm_values, unwrap_arm_expr, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver, unwrap_tail_match, binding_name, extern_library, is_variadic, strip_generic_params, unwrap_pub
 from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
@@ -33,7 +33,7 @@ from driver import dr_is_trusted_std_bytes_file
 from checker_equality import is_same_type, reset_equality_state, types_structurally_equal, types_compatible
 from checker_extern import C_FLOAT, check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
-from checker_type_intern import intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
+from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
 from checker_diagnostics import checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_set_severity_override, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
@@ -57,11 +57,6 @@ mut all_wildcard_import_sources: Map[String, List[String]] := {}
 mut current_checker_module_path: String := ""
 mut checked_module_paths: Map[String, Bool] := {}
 mut generic_inference_subst: Map[String, Int] := {}
-# the value expression the arm helper just typed, or -1 for a block arm or
-# an empty body. the match and select expression checkers read it straight
-# after each arm, so a branch can be recorded as widening into the optional
-# the arms settle on (see settle_branches).
-mut last_branch_value_expr := -1
 # set when a pattern binding is refused for naming a variant, so the match
 # that holds it does not also call the arms after it unreachable.
 mut pattern_rejected := false
@@ -217,6 +212,16 @@ pub mut interface_coercions: Map[Int, Int] := {}
 # interface value has no common element type of its own, so it takes the
 # target's.
 mut literal_targets: Map[Int, Int] := {}
+# what the place that a value goes to takes beside a value of the type it declares: nothing
+# (an argument of most built-in methods), a `T` for a `T?` (an argument, a field, an element),
+# or a `T` for a `T!` as well (a binding, an assignment, a return, the payload of a variant).
+enum Takes:
+    ItsType
+    ForOptional
+    ForResult
+
+# the same for the place of each expression with branches that has a type in literal_targets
+mut place_takes: Map[Int, Takes] := {}
 # bindings declared from an empty collection literal with no annotation
 # (`mut tasks := []`), keyed by binding arena index, valued with the
 # literal's node index. such a name is open: it has no element type until the
@@ -341,6 +346,7 @@ pub fn initialize_checker(file_path: String):
     result_widened_arguments.clear()
     interface_coercions.clear()
     literal_targets.clear()
+    place_takes.clear()
     open_empty_literal_bindings.clear()
     untyped_empties.clear()
     unsettled_receivers.clear()
@@ -352,7 +358,6 @@ pub fn initialize_checker(file_path: String):
     current_checker_module_path = ""
     checked_module_paths.clear()
     generic_inference_subst.clear()
-    last_branch_value_expr = -1
     pattern_rejected = false
     active_subst_params.clear()
     active_subst_args.clear()
@@ -518,46 +523,6 @@ pub fn process_import_aliases(root_idx: Int):
                                     continue
                                 generic_named_import_entries.push(current_checker_module_path + "\t" + imported_name + "\t" + mod_path)
                                 index_all_named_import_source(current_checker_module_path + "\t" + imported_name, mod_path)
-
-# one type argument, spelled so the spelling names the type. get_type_name
-# answers with the bare kind for every unnamed composite — "List" for every
-# list, "Map" for every map, "optional" for every optional — so an instance
-# named from it keyed Holder[List[Int]] and Holder[List[String]] alike, and
-# whichever was built first handed the other its field types. spelling the
-# element out separates them.
-#
-# a named leaf (a struct, an enum, a primitive) already names itself. the symbols of
-# the emitter have these names too: no two types of a program share one, and there is
-# no space in it.
-pub fn instance_type_arg_name(tid: Int) -> String:
-    if tid < 0:
-        return get_type_name(tid)
-    info := get_type_info(tid)
-    if info.kind == "list":
-        return "List[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "set":
-        return "Set[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "task":
-        return "Task[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "channel":
-        return "Channel[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "map":
-        return "Map[" + instance_type_arg_name(info.key_type) + "," + instance_type_arg_name(info.value_type) + "]"
-    if info.kind == "optional":
-        return "optional[" + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "result":
-        return "result[" + instance_type_arg_name(info.value_type) + "," + instance_type_arg_name(info.inner) + "]"
-    if info.kind == "tuple":
-        mut elems: List[String] := []
-        for e in info.elements:
-            elems.push(instance_type_arg_name(e))
-        return "tuple[" + elems.join(",") + "]"
-    if info.kind == "function":
-        mut params: List[String] := []
-        for pt in info.param_types:
-            params.push(instance_type_arg_name(pt))
-        return "fn[" + params.join(",") + "][" + instance_type_arg_name(info.return_type) + "]"
-    return get_type_name(tid)
 
 # build an instantiation name like "Pair[Int,String]"
 fn build_instantiated_type_name(base: String, type_args: List[Int]) -> String:
@@ -3536,6 +3501,10 @@ pub fn c_argument_widens_to_optional(expr_idx: Int) -> Bool:
 pub fn c_argument_widens_to_result(expr_idx: Int) -> Bool:
     return result_widened_arguments.contains_key(expr_idx)
 
+## does the emitter have to build a box around this expression for its target, of either kind?
+pub fn c_argument_widens(expr_idx: Int) -> Bool:
+    return c_argument_widens_to_optional(expr_idx) or c_argument_widens_to_result(expr_idx)
+
 # the Result target type id for an expression widened to Ok(v), or -1.
 pub fn c_result_widening_target(expr_idx: Int) -> Int:
     return result_widened_arguments.get_default(expr_idx, -1)
@@ -3689,7 +3658,14 @@ fn settle_empty_value(value_idx: Int, target_tid: Int, scope_id: Int):
             empties.push(source)
     for source in empties:
         note_literal_target(source, target_tid)
-        c_set_expr_type(value_idx, c_check_expr(source, scope_id))
+        set_branches_type(value_idx, c_check_expr(source, scope_id))
+
+# type an expression and those among its branches that have branches themselves
+fn set_branches_type(value_idx: Int, tid: Int):
+    c_set_expr_type(value_idx, tid)
+    for end in branch_ends(value_idx):
+        if end >= 0 and not branch_ends(end).is_empty():
+            set_branches_type(end, tid)
 
 # run once a module, or one instance of a generic body, has been walked. an
 # empty literal that nothing typed would build a container that takes no count
@@ -4036,7 +4012,7 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
         if is_error_type(annotated) == false:
             c_set_expr_type(node_idx, annotated)
         val_node := get_node(node.children[1])
-        note_literal_target(node.children[1], annotated)
+        note_literal_target(node.children[1], annotated, Takes.ForResult)
         mut val_type := c_check_expr(node.children[1], scope_id)
         if is_error_type(annotated) == false:
             if is_error_type(val_type):
@@ -4225,7 +4201,7 @@ fn check_assignment(node_idx: Int, scope_id: Int):
         value_idx = add_node("binary", "add", [read_of_variable(target_idx), value_idx], node.line, node.col)
         rewrite_node(node_idx, op, [target_idx, value_idx])
     if op == "=" or is_integer_literal(get_node(value_idx)):
-        note_literal_target(value_idx, target_type)
+        note_literal_target(value_idx, target_type, Takes.ForResult)
     val_type := c_check_expr(value_idx, scope_id)
     if op == "=" and is_error_type(target_type):
         target_type = type_open_target(target_idx, value_idx, val_type, scope_id)
@@ -4342,7 +4318,7 @@ fn check_return_statement(node: Node, scope_id: Int):
         if expected != TID_VOID:
             report_error("E200", "return type mismatch: expected " + type_text(expected) + ", got Void")
         return
-    note_literal_target(node.children[0], expected)
+    note_literal_target(node.children[0], expected, Takes.ForResult)
     actual := c_check_expr(node.children[0], scope_id)
     check_return_value_against(node.children[0], actual, expected, scope_id)
 
@@ -5033,13 +5009,13 @@ fn check_expression_implementation(node_idx: Int, scope_id: Int) -> Int:
             target := check_interface_collection_literal(node_idx, literal_targets[node_idx], scope_id)
             if target >= 0:
                 return target
-        return check_list_expression(node, scope_id)
+        return check_list_expression(node_idx, node, scope_id)
     if node.kind == "map":
         if literal_targets.contains_key(node_idx):
             target := check_interface_collection_literal(node_idx, literal_targets[node_idx], scope_id)
             if target >= 0:
                 return target
-        return check_map_expression(node, scope_id)
+        return check_map_expression(node_idx, node, scope_id)
     if node.kind == "set":
         return check_set_expression(node, scope_id)
     if node.kind == "tuple":
@@ -5941,10 +5917,8 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
         if ptn >= 0 and vidx < arg_types.len():
             concrete := concrete_params[vidx]
             if is_error_type(concrete) == false and is_error_type(arg_types[vidx]) == false:
-                if arg_types[vidx] != concrete:
-                    if argument_widens_to_optional(argument_expression_index(arg_indices[vidx]), arg_types[vidx], concrete) == false:
-                        if types_structurally_equal(arg_types[vidx], concrete) == false:
-                            report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
+                if not value_fits(argument_expression_index(arg_indices[vidx]), arg_types[vidx], concrete, Takes.ForOptional, scope_id):
+                    report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
         vidx += 1
     return ret_type
 
@@ -6250,7 +6224,7 @@ fn check_constructor_argument(expr: Int, info: TypeInfo, idx: Int, known: List[I
     if idx < info.field_types.len():
         expected := info.field_types[idx]
         if idx < known.len() and fits_without_target(known[idx], expected):
-            return known[idx]
+            return hold_branches_to(expr, known[idx], expected, Takes.ForOptional, scope_id)
         note_literal_target(expr, expected)
     return c_check_expr(expr, scope_id)
 
@@ -7228,12 +7202,11 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
                     # an empty literal, or one with an empty literal inside,
                     # checks as the error type; it takes the parameter's type
                     # here, as it does for a plain function's argument
-                    propagate_empty_argument_collection_type(arg_indices[vidx], concrete, arg_types[vidx], scope_id)
-                    if is_error_type(arg_types[vidx]) == false:
-                        if arg_types[vidx] != concrete:
-                            if argument_widens_to_optional(argument_expression_index(arg_indices[vidx]), arg_types[vidx], concrete) == false:
-                                if types_structurally_equal(arg_types[vidx], concrete) == false:
-                                    report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
+                    arg_expr := argument_expression_index(arg_indices[vidx])
+                    propagate_empty_argument_collection_type(arg_expr, concrete, arg_types[vidx], scope_id)
+                    arg_types[vidx] = hold_branches_to(arg_expr, arg_types[vidx], concrete, Takes.ForOptional, scope_id)
+                    if is_error_type(arg_types[vidx]) == false and not value_fits(arg_expr, arg_types[vidx], concrete, Takes.ForOptional, scope_id):
+                        report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
         vidx += 1
     return ret_type
 
@@ -7650,17 +7623,13 @@ fn check_concrete_enum_variant_args(tid: Int, info: TypeInfo, variant_name: Stri
             for pai in arg_indices:
                 pa_expr := argument_expression_index(pai)
                 if pi < payload_types.len():
-                    note_literal_target(pa_expr, payload_types[pi])
+                    note_literal_target(pa_expr, payload_types[pi], Takes.ForResult)
                 pa_type := c_check_expr(pa_expr, scope_id)
                 if pi < payload_types.len():
                     propagate_empty_argument_collection_type(pa_expr, payload_types[pi], pa_type, scope_id)
                 if is_error_type(pa_type) == false and pi < payload_types.len():
-                    if pa_type != payload_types[pi]:
-                        if types_structurally_equal(pa_type, payload_types[pi]) == false:
-                            if optional_target_accepts_value(pa_expr, pa_type, payload_types[pi]) == false:
-                                if result_target_accepts_value(pa_expr, pa_type, payload_types[pi]) == false:
-                                    if collection_literal_matches_target(pa_expr, payload_types[pi], scope_id) == false:
-                                        report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(pa_type))
+                    if not value_fits(pa_expr, pa_type, payload_types[pi], Takes.ForResult, scope_id):
+                        report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(pa_type))
                 pi += 1
             return tid
     return TID_ERR
@@ -7671,26 +7640,20 @@ fn check_concrete_enum_variant_args(tid: Int, info: TypeInfo, variant_name: Stri
 fn generic_enum_target(call_idx: Int, decl_idx: Int) -> Int:
     if not literal_targets.contains_key(call_idx):
         return -1
-    mut target := literal_targets[call_idx]
-    if target >= 0 and get_type_info(target).kind == "result":
-        target = get_type_info(target).inner
-    if target >= 0 and get_type_info(target).kind == "optional":
-        target = get_type_info(target).inner
+    target := wrapped_type(literal_targets[call_idx])
     if target < 0 or not enum_instance_base_name.contains_key(target):
         return -1
     if enum_instance_base_name[target] != node_value(decl_idx):
         return -1
     return target
 
-# whether values of the types `types` can be the payloads of a variant, as they are or wrapped
-# in an optional or a result
-fn payloads_accept(payloads: List[Int], types: List[Int]) -> Bool:
+# whether the arguments of a variant can be the payloads that are wanted, as they are or
+# converted
+fn payloads_accept(payloads: List[Int], values: List[Int], types: List[Int], scope_id: Int) -> Bool:
     for payload, i in payloads:
-        if i >= types.len():
-            return false
-        info := get_type_info(payload)
-        wraps := info.kind == "optional" or info.kind == "result"
-        if not types_structurally_equal(types[i], payload) and not (wraps and types_structurally_equal(types[i], info.inner)):
+        if is_error_type(types[i]) or not value_fits(values[i], types[i], payload, Takes.ForResult, scope_id):
+            for value_idx in values:
+                forget_conversion(value_idx)
             return false
     return not payloads.is_empty()
 
@@ -7737,7 +7700,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
         a_expr := argument_expression_index(ai)
         arg_exprs.push(a_expr)
         if i < target_payloads.len():
-            note_literal_target(a_expr, target_payloads[i])
+            note_literal_target(a_expr, target_payloads[i], Takes.ForResult)
         arg_types.push(c_check_expr(a_expr, scope_id))
     # infer type parameters from payload arguments: support both compound
     # payload shapes (`Branch(List[T])`, `Hold(Chain[T])`) and direct/optional
@@ -7770,7 +7733,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
     # an `x: Int?` for a payload `T?` can be the payload where T is Int, or be wrapped where
     # T is `Int?`. the type that is wanted decides.
     mut tid := target
-    if inferred and not payloads_accept(target_payloads, arg_types):
+    if inferred and not payloads_accept(target_payloads, arg_exprs, arg_types, scope_id):
         tid = instantiate_checked_generic_type(decl_idx, type_args)
     if tid < 0 or is_error_type(tid):
         untyped_empties.push(call_idx)
@@ -7783,8 +7746,9 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
             if vi < info.variant_types.len():
                 payload_types := info.variant_types[vi]
                 mut pi := 0
-                for at in arg_types:
+                for found in arg_types:
                     if pi < payload_types.len():
+                        at := hold_branches_to(arg_exprs[pi], found, payload_types[pi], Takes.ForResult, scope_id)
                         if is_error_type(at):
                             # an unannotated recursive constructor like
                             # `Chain.Link(1, Chain.Empty)` checked `Chain.Empty`
@@ -7797,14 +7761,8 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
                                     c_set_expr_type(arg_exprs[pi], payload_types[pi])
                             else:
                                 propagate_empty_argument_collection_type(arg_exprs[pi], payload_types[pi], at, scope_id)
-                        elif at != payload_types[pi]:
-                            # a plain value satisfies an optional payload by
-                            # widening, the same rule a binding applies — a
-                            # recursive variant's tail (Chain[T]?) is handed
-                            # a plain Chain[Int] all over the tree.
-                            if optional_target_accepts_value(arg_exprs[pi], at, payload_types[pi]) == false:
-                                if types_structurally_equal(at, payload_types[pi]) == false and not result_target_accepts_value(arg_exprs[pi], at, payload_types[pi]):
-                                    report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(at))
+                        elif not value_fits(arg_exprs[pi], at, payload_types[pi], Takes.ForResult, scope_id):
+                            report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(at))
                     pi += 1
         vi += 1
     return tid
@@ -7867,7 +7825,7 @@ fn check_method_value(node_idx: Int, receiver_tid: Int, name: String, scope_id: 
         arm := add_node("arm", "", [add_node("pat_binding", METHOD_RECEIVER, [], node.line, node.col), body], node.line, node.col)
         replace_node(node_idx, "match_expr", "", [receiver_idx, arm])
     if literal_targets.contains_key(node_idx):
-        note_literal_target(node_idx, literal_targets[node_idx])
+        note_literal_target(node_idx, literal_targets[node_idx], place_takes.get_default(node_idx, Takes.ItsType))
     return c_check_expr(node_idx, scope_id)
 
 struct MethodParameters:
@@ -8223,6 +8181,8 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             mut atype := TID_ERR
             if method_args_prechecked:
                 atype = c_get_expr_type(arg_expr)
+                if aidx < param_types.len():
+                    atype = hold_branches_to(arg_expr, atype, param_types[aidx], Takes.ForOptional, scope_id)
             else:
                 if aidx < param_types.len():
                     note_literal_target(arg_expr, param_types[aidx])
@@ -8929,7 +8889,7 @@ fn expect_two_typed_arguments(method: String, args: List[Int], first: Int, secon
 
 fn check_argument_type(arg_idx: Int, expected: Int, scope_id: Int):
     expr_idx := argument_expression_index(arg_idx)
-    note_literal_target(expr_idx, expected)
+    note_literal_target(expr_idx, expected, Takes.ItsType)
     actual := c_check_expr(expr_idx, scope_id)
     propagate_empty_argument_collection_type(arg_idx, expected, actual, scope_id)
     if is_error_type(actual) == false:
@@ -9302,22 +9262,34 @@ fn check_catch_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     if result_info.kind != "result":
         report_error("E224", "catch requires a result type, got " + type_text(result_type))
         return TID_ERR
-    fallback_kind := node_kind(node.children[1])
-    has_branches := fallback_kind == "catch_expr" or not branch_values(node.children[1]).is_empty()
-    # a `none` as the fallback, or in a branch of it, is the one of a deeper optional that is
-    # wanted here, as in branches_in_target
-    deeper := deeper_optional_target(node_idx, result_info.inner)
-    note_literal_target(node.children[1], if deeper >= 0 and has_branches: deeper else: result_info.inner)
-    fallback_type := c_check_expr(node.children[1], scope_id)
-    if deeper >= 0 and (is_none_type(fallback_type) or (has_branches and types_structurally_equal(fallback_type, deeper))):
-        return deeper
-    reject_untyped_collection(node.children[1], fallback_type, result_info.inner, scope_id, "E200", "")
+    declared := declared_type(node_idx)
+    takes := place_takes.get_default(node_idx, Takes.ForOptional)
+    holds_ok := declared >= 0 and ok_value_fits(node.children[0], result_info.inner, declared, takes)
+    note_literal_target(node.children[1], if holds_ok: declared else: result_info.inner, takes)
+    return settle_catch(node_idx, node, result_info.inner, c_check_expr(node.children[1], scope_id), scope_id)
+
+# the type of a `catch`. the ok value and the fallback are its branches: where a type is
+# declared for the whole, each is held to it alone, as in settle_branches.
+fn settle_catch(node_idx: Int, node: Node, ok_type: Int, fallback_type: Int, scope_id: Int) -> Int:
+    declared := declared_type(node_idx)
+    takes := place_takes.get_default(node_idx, Takes.ForOptional)
+    if declared >= 0 and not is_same_type(ok_type, fallback_type) and ok_value_fits(node.children[0], ok_type, declared, takes):
+        if value_fits(node.children[1], fallback_type, declared, takes, scope_id):
+            return declared
+        report_error("E219", "catch fallback type mismatch: expected " + type_text(declared) + ", got " + type_text(fallback_type))
+        return TID_ERR
+    reject_untyped_collection(node.children[1], fallback_type, ok_type, scope_id, "E200", "")
     if is_error_type(fallback_type):
         return TID_ERR
-    if types_compatible(fallback_type, result_info.inner) == false and not interface_value_accepts(node.children[1], fallback_type, result_info.inner):
-        report_error("E219", "catch fallback type mismatch: expected " + type_text(result_info.inner) + ", got " + type_text(fallback_type))
+    if types_compatible(fallback_type, ok_type) == false and not interface_value_accepts(node.children[1], fallback_type, ok_type):
+        report_error("E219", "catch fallback type mismatch: expected " + type_text(ok_type) + ", got " + type_text(fallback_type))
         return TID_ERR
-    return result_info.inner
+    return ok_type
+
+# whether the ok value of the result at `result_idx` goes where `declared` is wanted. it has no
+# node of its own to record a conversion for, so the emitter takes the conversion from the types.
+fn ok_value_fits(result_idx: Int, ok_type: Int, declared: Int, takes: Takes) -> Bool:
+    return not is_error_type(ok_type) and would_fit(result_idx, ok_type, declared, takes, -1)
 
 # `expr catch:` with an indented block. the block runs on the error path and
 # produces no value, so it has to leave — return, fail, continue or break —
@@ -9355,17 +9327,11 @@ fn check_select_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     if node.children.len() == 0:
         report_error("E232", "select requires at least one arm")
         return TID_ERR
-    mut result_type := TID_ERR
     mut saw_default := false
     mut saw_timeout := false
-    mut branch_exprs: List[Int] := []
-    mut branch_types: List[Int] := []
     for child in node.children:
         arm_node := get_node(child)
-        last_branch_value_expr = -1
-        arm_type := check_select_arm(child, arm_node, scope_id)
-        branch_exprs.push(last_branch_value_expr)
-        branch_types.push(arm_type)
+        check_select_arm(child, arm_node, scope_id)
         if arm_node.kind == "select_default_arm":
             if saw_default:
                 report_error("E232", "select can only have one default arm")
@@ -9374,21 +9340,7 @@ fn check_select_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
             if saw_timeout:
                 report_error("E232", "select can only have one timeout arm")
             saw_timeout = true
-        if arm_type != TID_DIVERGE:
-            if is_error_type(result_type) or result_type == TID_DIVERGE:
-                result_type = arm_type
-            elif is_error_type(arm_type) == false:
-                if arm_type != result_type:
-                    unified := unify_branch_types(result_type, arm_type)
-                    if unified < 0:
-                        report_error("E225", "select arms have different types: " + type_text(result_type) + " vs " + type_text(arm_type))
-                    else:
-                        result_type = unified
-    if result_type == TID_DIVERGE:
-        result_type = TID_VOID
-    result_type = branches_in_target(node_idx, branch_types, result_type)
-    settle_branches(branch_exprs, branch_types, result_type, scope_id)
-    return result_type
+    return settle_branches(node_idx, "select arms", scope_id)
 
 # the type two branches of one expression settle on, or -1 when they cannot.
 # equal or same-shape types keep the first — composite types (tuples,
@@ -9453,49 +9405,150 @@ fn optional_over(tid: Int) -> Int:
         return tid
     return add_type_info(ti_optional(tid))
 
-# the type `T?` that is wanted at `node_idx`, for a value of the type `tid` that is its T and
-# an optional too, or -1
-fn deeper_optional_target(node_idx: Int, tid: Int) -> Int:
-    mut target := literal_targets.get_default(node_idx, -1)
-    if target >= 0 and get_type_info(target).kind == "result":
-        target = get_type_info(target).inner
-    if target < 0 or get_type_info(target).kind != "optional":
+# the type that is declared for the expression with branches at `node_idx`, or -1
+fn declared_type(node_idx: Int) -> Int:
+    if not place_takes.contains_key(node_idx):
         return -1
-    inner := get_type_info(target).inner
-    if inner < 0 or get_type_info(inner).kind != "optional" or not types_structurally_equal(tid, inner):
-        return -1
-    return target
+    declared := literal_targets.get_default(node_idx, -1)
+    return if is_error_type(declared) or is_none_type(declared): -1 else: declared
 
-# the type of the expression at `node_idx` whose branches settled on `result_type`. a `none`
-# in a branch means what `return none` means in its place: where an `Int??` is wanted, a `none`
-# beside an `x: Int?` is the empty `Int??`, and not an `x` without a value.
-fn branches_in_target(node_idx: Int, types: List[Int], result_type: Int) -> Int:
-    target := deeper_optional_target(node_idx, result_type)
-    if target < 0 or types.filter(is_none_type).is_empty():
-        return result_type
-    inner := get_type_info(target).inner
-    for t in types:
-        if t != TID_DIVERGE and not types_structurally_equal(t, inner):
-            return result_type
-    return target
+# the type of the expression at `node_idx`, whose branches have been checked. `what` names the
+# branches in a report.
+#
+# where a type is declared for the whole, each branch is held to it alone, and means there
+# what it would mean without the others. in a function that returns an `(Int?)?`,
+# `if c: x else: none` is `x`, or the `none` that `return none` is. branches of one type are
+# left to the place where it takes that type, since it converts the whole as it would each.
+#
+# where no type is declared, the branches settle on one among themselves.
+fn settle_branches(node_idx: Int, what: String, scope_id: Int) -> Int:
+    if statement_always_diverges(node_idx):
+        return TID_VOID
+    ends := branch_ends(node_idx)
+    types := ends.map(branch_type)
+    declared := declared_type(node_idx)
+    takes := place_takes.get_default(node_idx, Takes.ItsType)
+    if declared < 0 or (have_one_type(types) and would_fit(node_idx, common_type(types), declared, takes, scope_id)):
+        return merge_branches(ends, types, what, scope_id)
+    refused := first_refused(ends, types, declared, takes, scope_id)
+    if refused < 0:
+        return declared
+    for end in ends:
+        forget_conversion(end)
+    common := common_type(types)
+    if common < 0 or (not is_error_type(common) and would_fit(node_idx, common, declared, takes, scope_id)):
+        report_error_at(ends[refused], "E225", "branch type mismatch: expected " + type_text(declared) + ", got " + type_text(types[refused]))
+        return TID_ERR
+    # the place refuses the type that the branches have together, and reports that
+    return merge_branches(ends, types, what, scope_id)
 
-# once the branches of one expression settle on an optional, each branch that
-# produced a plain value is recorded as widening into it — the same record a
-# call argument uses (optional_widened_arguments) — so the emitter builds the
-# Some the readers of the whole expect rather than storing the bare value in
-# a slot read as a shell. a `none` branch and an already-optional branch need
-# nothing.
+# the type of a branch that was checked. a block has no value.
+fn branch_type(end: Int) -> Int:
+    tid := if end < 0 or node_kind(end) == "block": TID_VOID else: c_get_expr_type(end)
+    if tid == TID_VOID and end >= 0 and statement_always_diverges(end):
+        return TID_DIVERGE
+    return if tid < 0: TID_ERR else: tid
+
+# the first of the values that does not go where `declared` is wanted, or -1
+fn first_refused(values: List[Int], types: List[Int], declared: Int, takes: Takes, scope_id: Int) -> Int:
+    for value_idx, i in values:
+        if not value_fits(value_idx, types[i], declared, takes, scope_id):
+            return i
+    return -1
+
+fn have_one_type(types: List[Int]) -> Bool:
+    known := types.filter(fn(t: Int) => t != TID_DIVERGE)
+    return known.filter(fn(t: Int) => is_error_type(t) or not is_same_type(t, known[0])).is_empty()
+
+# whether a value goes where `declared` is wanted. what the emitter has to build for it is
+# recorded.
+fn value_fits(expr_idx: Int, actual: Int, declared: Int, takes: Takes, scope_id: Int) -> Bool:
+    if actual == TID_DIVERGE or is_same_type(actual, declared):
+        return true
+    if expr_idx < 0 or actual == TID_VOID:
+        return false
+    if is_error_type(actual):
+        # an error that has been reported, or a value without a type of its own
+        if reject_untyped_collection(expr_idx, actual, declared, scope_id, "E225", "branch "):
+            return true
+        settle_empty_value(expr_idx, declared, scope_id)
+        settled := c_get_expr_type(expr_idx)
+        return is_error_type(settled) or value_fits(expr_idx, settled, declared, takes, scope_id)
+    kind := node_kind(expr_idx)
+    if takes != Takes.ItsType and (kind == "list" or kind == "map" or kind == "set"):
+        if collection_literal_matches_target(expr_idx, declared, scope_id):
+            return true
+    if takes != Takes.ItsType and optional_target_accepts_value(expr_idx, actual, declared):
+        return true
+    if takes == Takes.ForResult and result_target_accepts_value(expr_idx, actual, declared):
+        return true
+    return types_structurally_equal(actual, declared)
+
+# whether a value would go there, for a place that asks again when it takes the value: a
+# conversion that is recorded twice, on an expression and on the one around it, is made twice
+fn would_fit(expr_idx: Int, actual: Int, declared: Int, takes: Takes, scope_id: Int) -> Bool:
+    fits := value_fits(expr_idx, actual, declared, takes, scope_id)
+    forget_conversion(expr_idx)
+    return fits
+
+# hold the branches of an argument to the type of its parameter, for an argument that was
+# checked before that type was known: `kept: T?` in `Pair(first: a, kept: if c: b else: none)`
+# has its `T` from `a`. the answer is the type of the argument then.
+fn hold_branches_to(expr_idx: Int, actual: Int, declared: Int, takes: Takes, scope_id: Int) -> Int:
+    is_catch := node_kind(expr_idx) == "catch_expr"
+    ends := if is_catch: [node_child(expr_idx, 1)] else: branch_ends(expr_idx)
+    if ends.is_empty() or is_error_type(actual) or is_error_type(declared) or is_same_type(actual, declared) or statement_always_diverges(expr_idx):
+        return actual
+    literal_targets.insert(expr_idx, declared)
+    place_takes.insert(expr_idx, takes)
+    for end in ends:
+        if end >= 0:
+            forget_conversion(end)
+            hold_branches_to(end, c_get_expr_type(end), declared, takes, scope_id)
+    mut held := TID_ERR
+    if is_catch:
+        node := get_node(expr_idx)
+        held = settle_catch(expr_idx, node, get_type_info(c_get_expr_type(node.children[0])).inner, c_get_expr_type(ends[0]), scope_id)
+    else:
+        held = settle_branches(expr_idx, "branches", scope_id)
+    c_set_expr_type(expr_idx, held)
+    return held
+
+# the type that branches settle on when no other is declared. each branch that produced a plain
+# value where the others have an optional is recorded as widening into it, the same record a
+# call argument uses (optional_widened_arguments), so the emitter builds the Some the readers of
+# the whole expect rather than storing the bare value in a slot read as a shell. a `none` branch
+# and an already-optional branch need nothing.
 #
 # a branch that is an empty literal takes its type from the others.
-fn settle_branches(exprs: List[Int], types: List[Int], result_type: Int, scope_id: Int):
-    if result_type < 0 or is_error_type(result_type):
-        return
+fn merge_branches(exprs: List[Int], types: List[Int], what: String, scope_id: Int) -> Int:
+    mut result_type := TID_ERR
+    for t in types:
+        unified := common_type([result_type, t])
+        if unified < 0:
+            report_error("E225", what + " have different types: " + type_text(result_type) + " vs " + type_text(t))
+        else:
+            result_type = unified
+    if is_error_type(result_type):
+        return result_type
     for e, i in exprs:
         if e >= 0 and is_error_type(types[i]):
             if not reject_untyped_collection(e, types[i], result_type, scope_id, "E225", "branch "):
                 settle_empty_value(e, result_type, scope_id)
                 types[i] = c_get_expr_type(e)
     note_wrapped_values(exprs, types, result_type)
+    return result_type
+
+# the type that branches of these types have together, -1 when there is none and TID_ERR when
+# no branch has a type of its own
+fn common_type(types: List[Int]) -> Int:
+    mut common := TID_ERR
+    for t in types:
+        if t != TID_DIVERGE and not is_error_type(t):
+            common = if is_error_type(common): t else: unify_branch_types(common, t)
+            if common < 0:
+                return common
+    return common
 
 # record the values that have to be wrapped to have the type `result_type`, which can be an
 # optional
@@ -9509,117 +9562,70 @@ fn note_wrapped_values(exprs: List[Int], types: List[Int], result_type: Int):
             if not types_structurally_equal(t, result_type):
                 optional_widened_arguments.insert(e, true)
 
-fn check_select_arm(arm_idx: Int, arm: Node, scope_id: Int) -> Int:
-    if arm.kind == "select_recv_arm":
-        return check_select_recv_arm(arm_idx, arm, scope_id)
-    if arm.kind == "select_send_arm":
-        return check_select_send_arm(arm, scope_id)
-    if arm.kind == "select_timeout_arm":
-        return check_select_timeout_arm(arm, scope_id)
-    if arm.kind == "select_default_arm":
-        return check_select_arm_body(arm, 0, scope_id)
-    report_error("E232", "invalid select arm")
-    return TID_ERR
+fn check_select_arm(arm_idx: Int, arm: Node, scope_id: Int):
+    match arm.kind:
+        "select_recv_arm" => check_select_recv_arm(arm_idx, arm, scope_id)
+        "select_send_arm" => check_select_send_arm(arm, scope_id)
+        "select_timeout_arm" => check_select_timeout_arm(arm, scope_id)
+        "select_default_arm" if arm.children.len() > 0 => check_branch(arm.children[0], scope_id)
+        _ => report_error("E232", "invalid select arm")
 
-fn check_select_recv_arm(arm_idx: Int, arm: Node, scope_id: Int) -> Int:
+fn check_select_recv_arm(arm_idx: Int, arm: Node, scope_id: Int):
     if arm.children.len() < 2:
         report_error("E232", "select recv arm requires a recv expression and body")
-        return TID_ERR
+        return
     recv_node := get_node(arm.children[0])
     if recv_node.kind != "method_call" or recv_node.value != "recv":
         report_error("E232", "select recv arms must use name := channel.recv()")
-        return TID_ERR
+        return
     recv_type := c_check_expr(arm.children[0], scope_id)
     if is_error_type(recv_type):
-        return TID_ERR
+        return
     arm_scope := create_scope(scope_id)
     if arm.value != "":
         note_nested_binding_name(arm.value, arm_idx, arm_scope)
         define_binding_at(arm_scope, arm.value, recv_type, false, arm_idx)
-    return check_select_arm_body(arm, 1, arm_scope)
+    check_branch(arm.children[1], arm_scope)
 
-fn check_select_send_arm(arm: Node, scope_id: Int) -> Int:
+fn check_select_send_arm(arm: Node, scope_id: Int):
     if arm.children.len() < 2:
         report_error("E232", "select send arm requires a send expression and body")
-        return TID_ERR
+        return
     send_node := get_node(arm.children[0])
     if send_node.kind != "method_call" or send_node.value != "send":
         report_error("E232", "select send arms must use channel.send(value)")
-        return TID_ERR
+        return
     send_type := c_check_expr(arm.children[0], scope_id)
     if is_error_type(send_type):
-        return TID_ERR
+        return
     if send_type != TID_BOOL:
         report_error("E232", "select send arms must use a channel send expression")
-        return TID_ERR
-    return check_select_arm_body(arm, 1, scope_id)
+        return
+    check_branch(arm.children[1], scope_id)
 
-fn check_select_timeout_arm(arm: Node, scope_id: Int) -> Int:
+fn check_select_timeout_arm(arm: Node, scope_id: Int):
     if arm.children.len() < 2:
         report_error("E232", "select timeout arm requires a duration and body")
-        return TID_ERR
+        return
     timeout_type := c_check_expr(arm.children[0], scope_id)
     if is_error_type(timeout_type) == false:
         if timeout_type != TID_INT:
             report_error("E219", "select timeout expects Int milliseconds, got " + type_text(timeout_type))
-    return check_select_arm_body(arm, 1, scope_id)
+    check_branch(arm.children[1], scope_id)
 
-fn check_select_arm_body(arm: Node, body_idx: Int, scope_id: Int) -> Int:
-    if body_idx >= arm.children.len():
-        return TID_VOID
-    body_node := get_node(arm.children[body_idx])
-    if body_node.kind == "body":
-        if body_node.children.len() == 0:
-            last_branch_value_expr = -1
-            return TID_VOID
-        last_branch_value_expr = body_node.children[0]
-        t := c_check_expr(body_node.children[0], scope_id)
-        if t == TID_VOID and statement_always_diverges(body_node.children[0]):
-            return TID_DIVERGE
-        return t
-    if body_node.kind == "block":
-        check_block_statement(body_node, scope_id)
-        last_branch_value_expr = -1
-        if statement_always_diverges(arm.children[body_idx]):
-            return TID_DIVERGE
-        return TID_VOID
-    last_branch_value_expr = arm.children[body_idx]
-    t := c_check_expr(arm.children[body_idx], scope_id)
-    if t == TID_VOID and statement_always_diverges(arm.children[body_idx]):
-        return TID_DIVERGE
-    return t
+# check one branch, which is a block or a value
+fn check_branch(branch_idx: Int, scope_id: Int):
+    end := unwrap_arm_expr(branch_idx)
+    match node_kind(end):
+        "block" => check_block_statement(get_node(end), scope_id)
+        "body" => return
+        _ => c_check_expr(end, scope_id)
 
 # ---------------------------------------------------------------
 # if expression
 # ---------------------------------------------------------------
 
-fn check_if_expr_branch(branch_idx: Int, scope_id: Int) -> Int:
-    bnode := get_node(branch_idx)
-    if bnode.kind == "block":
-        check_block_statement(bnode, scope_id)
-        if statement_always_diverges(branch_idx):
-            return TID_DIVERGE
-        return TID_VOID
-    t := c_check_expr(branch_idx, scope_id)
-    if t == TID_VOID and statement_always_diverges(branch_idx):
-        return TID_DIVERGE
-    return t
-
-fn merge_if_expr_branch_type(result_type: Int, etype: Int) -> Int:
-    if etype == TID_DIVERGE:
-        return result_type
-    if is_error_type(result_type) or result_type == TID_DIVERGE:
-        return etype
-    if is_error_type(etype) or etype == result_type:
-        return result_type
-    unified := unify_branch_types(result_type, etype)
-    if unified < 0:
-        report_error("E225", "if expression branches have different types: " + type_text(result_type) + " vs " + type_text(etype))
-        return result_type
-    return unified
-
-fn check_if_expr_tail(node_idx: Int, node: Node, start_idx: Int, init_result: Int, branch_exprs: List[Int], branch_types: List[Int], scope_id: Int) -> Int:
-    mut result_type := init_result
+fn check_if_expr_tail(node_idx: Int, node: Node, start_idx: Int, scope_id: Int) -> Int:
     mut i := start_idx
     while i < node.children.len():
         child := node.children[i]
@@ -9629,33 +9635,17 @@ fn check_if_expr_tail(node_idx: Int, node: Node, start_idx: Int, init_result: In
                 econd := c_check_expr(cn.children[0], scope_id)
                 if is_error_type(econd) == false and econd != TID_BOOL:
                     report_error("E200", "condition must be Bool, got " + type_text(econd))
-                etype := check_if_expr_branch(cn.children[1], scope_id)
-                if node_kind(cn.children[1]) != "block":
-                    branch_exprs.push(cn.children[1])
-                    branch_types.push(etype)
-                result_type = merge_if_expr_branch_type(result_type, etype)
+                check_branch(cn.children[1], scope_id)
         elif cn.kind == "elif_let_branch":
             if cn.children.len() >= 3:
                 elif_scope := create_scope(scope_id)
                 check_let_pattern(cn.children[0], cn.children[1], elif_scope, scope_id, "if let")
-                etype := check_if_expr_branch(cn.children[2], elif_scope)
-                if node_kind(cn.children[2]) != "block":
-                    branch_exprs.push(cn.children[2])
-                    branch_types.push(etype)
-                result_type = merge_if_expr_branch_type(result_type, etype)
+                check_branch(cn.children[2], elif_scope)
         else:
             # else branch
-            etype := check_if_expr_branch(child, scope_id)
-            if node_kind(child) != "block":
-                branch_exprs.push(child)
-                branch_types.push(etype)
-            result_type = merge_if_expr_branch_type(result_type, etype)
+            check_branch(child, scope_id)
         i += 1
-    if result_type == TID_DIVERGE:
-        result_type = TID_VOID
-    result_type = branches_in_target(node_idx, branch_types, result_type)
-    settle_branches(branch_exprs, branch_types, result_type, scope_id)
-    return result_type
+    return settle_branches(node_idx, "if expression branches", scope_id)
 
 fn check_if_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     # children: [condition, then_expr, elif_branches..., else_expr]
@@ -9665,13 +9655,8 @@ fn check_if_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     if is_error_type(cond) == false:
         if cond != TID_BOOL:
             report_error("E200", "condition must be Bool, got " + type_text(cond))
-    then_type := check_if_expr_branch(node.children[1], scope_id)
-    mut branch_exprs: List[Int] := []
-    mut branch_types: List[Int] := []
-    if node_kind(node.children[1]) != "block":
-        branch_exprs.push(node.children[1])
-        branch_types.push(then_type)
-    return check_if_expr_tail(node_idx, node, 2, then_type, branch_exprs, branch_types, scope_id)
+    check_branch(node.children[1], scope_id)
+    return check_if_expr_tail(node_idx, node, 2, scope_id)
 
 fn check_if_let_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     # children: [pattern, subject, then_expr, (elif_branch | elif_let_branch)..., else_expr]
@@ -9679,13 +9664,8 @@ fn check_if_let_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
         return TID_ERR
     then_scope := create_scope(scope_id)
     check_let_pattern(node.children[0], node.children[1], then_scope, scope_id, "if let")
-    then_type := check_if_expr_branch(node.children[2], then_scope)
-    mut branch_exprs: List[Int] := []
-    mut branch_types: List[Int] := []
-    if node_kind(node.children[2]) != "block":
-        branch_exprs.push(node.children[2])
-        branch_types.push(then_type)
-    return check_if_expr_tail(node_idx, node, 3, then_type, branch_exprs, branch_types, scope_id)
+    check_branch(node.children[2], then_scope)
+    return check_if_expr_tail(node_idx, node, 3, scope_id)
 
 # ---------------------------------------------------------------
 # match expression
@@ -9708,12 +9688,9 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
         checking_tail_match_node = saved_tail_node
         checking_tail_match_return_type = saved_tail_ret
         return TID_ERR
-    mut result_type := TID_ERR
     mut arm_values: List[String] := []
     # the pattern of every unguarded arm, for the nested exhaustiveness check
     mut arm_patterns: List[Int] := []
-    mut branch_exprs: List[Int] := []
-    mut branch_types: List[Int] := []
     subject_is_optional := get_type_info(subject_type).kind == "optional"
     mut catch_all_seen := false
     mut skip_subj := 1
@@ -9725,10 +9702,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
         if arm_node.kind == "arm":
             if catch_all_seen:
                 report_error_with_fix_at(child, "E205", "unreachable match arm: an earlier arm without a guard matches every value", "remove this arm, or move it above the catch-all arm")
-            pattern_rejected = false
-            arm_type := check_match_arm(arm_node, subject_type, scope_id, tail_expected)
-            branch_exprs.push(last_branch_value_expr)
-            branch_types.push(arm_type)
+            is_rejected := check_match_arm(arm_node, subject_type, scope_id, tail_expected)
             # collect pattern values for exhaustiveness; an or-pattern covers
             # each of its alternatives. a guarded arm covers nothing, since
             # its guard can be false.
@@ -9745,27 +9719,11 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
                     # a binding named like a variant, or a struct pattern that is
                     # wrong about the fields, is already an error of its own;
                     # calling the arms after it unreachable too only repeats it.
-                    if pv == "_" and not pattern_rejected:
+                    if pv == "_" and not is_rejected:
                         catch_all_seen = true
                     if pv.len() > 0:
                         arm_values.push(pv)
-            if not is_tail_return and arm_type != TID_DIVERGE:
-                if is_error_type(result_type) or result_type == TID_DIVERGE:
-                    result_type = arm_type
-                elif is_error_type(arm_type) == false:
-                    if arm_type != result_type:
-                        unified := unify_branch_types(result_type, arm_type)
-                        if unified < 0:
-                            report_error("E225", "match arms have different types: " + type_text(result_type) + " vs " + type_text(arm_type))
-                        else:
-                            result_type = unified
-    if is_tail_return:
-        result_type = tail_expected
-    else:
-        if result_type == TID_DIVERGE:
-            result_type = TID_VOID
-        result_type = branches_in_target(node_idx, branch_types, result_type)
-        settle_branches(branch_exprs, branch_types, result_type, scope_id)
+    result_type := if is_tail_return: tail_expected else: settle_branches(node_idx, "match arms", scope_id)
     # exhaustiveness checking
     check_match_exhaustiveness(subject_type, arm_values, arm_patterns)
     checking_tail_match_node = saved_tail_node
@@ -9777,14 +9735,19 @@ fn match_arm_has_guard(arm: Node) -> Bool:
         return false
     return get_node(arm.children[1]).kind == "guard"
 
-fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: Int) -> Int:
+# check one arm. the result is whether its pattern was refused, which says nothing about the
+# arms after it.
+fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: Int) -> Bool:
     # children: [pattern, guard?, body]
     if arm.children.len() < 2:
-        return TID_ERR
+        return false
     arm_scope := create_scope(scope_id)
     # check pattern
     bindings := pattern_bindings(arm.children[0])
+    pattern_rejected = false
     check_pattern_match(arm.children[0], subject_type, arm_scope)
+    # a match in the guard or the body sets it again
+    is_rejected := pattern_rejected
     bind_refused_names(bindings, arm_scope)
     # find body (may have guard between pattern and body)
     mut body_idx := 1
@@ -9797,39 +9760,17 @@ fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: I
                     if guard_type != TID_BOOL:
                         report_error("E218", "match guard must be Bool, got " + type_text(guard_type))
             body_idx = 2
-    last_branch_value_expr = -1
     if body_idx >= arm.children.len():
-        return TID_VOID
-    body_node := get_node(arm.children[body_idx])
-    # an inline `=> expr` arm is wrapped in a "body" node; its type is the
-    # expression's type so the match can be used as a value. when this match is
-    # the tail return of a function, every inline arm must satisfy the
-    # function's return type under the same coercions as `return expr`.
-    if body_node.kind == "body":
-        if body_node.children.len() > 0:
-            expr_idx := body_node.children[0]
-            last_branch_value_expr = expr_idx
-            if tail_expected >= 0:
-                note_literal_target(expr_idx, tail_expected)
-                arm_tid := c_check_expr(expr_idx, arm_scope)
-                check_return_value_against(expr_idx, arm_tid, tail_expected, arm_scope)
-                return tail_expected
-            t := c_check_expr(expr_idx, arm_scope)
-            if t == TID_VOID and statement_always_diverges(expr_idx):
-                return TID_DIVERGE
-            return t
-        return TID_VOID
-    if body_node.kind == "block":
-        check_block_statement(body_node, arm_scope)
-        if statement_always_diverges(arm.children[body_idx]):
-            return TID_DIVERGE
-        return TID_VOID
-    # expression arm
-    last_branch_value_expr = arm.children[body_idx]
-    t := c_check_expr(arm.children[body_idx], arm_scope)
-    if t == TID_VOID and statement_always_diverges(arm.children[body_idx]):
-        return TID_DIVERGE
-    return t
+        return is_rejected
+    # when this match is the tail return of a function, every inline arm must satisfy
+    # the function's return type under the same coercions as `return expr`.
+    end := unwrap_arm_expr(arm.children[body_idx])
+    if tail_expected >= 0 and node_kind(end) != "block" and node_kind(end) != "body":
+        note_literal_target(end, tail_expected, Takes.ForResult)
+        check_return_value_against(end, c_check_expr(end, arm_scope), tail_expected, arm_scope)
+    else:
+        check_branch(end, arm_scope)
+    return is_rejected
 
 # ---------------------------------------------------------------
 # pattern checking
@@ -10372,7 +10313,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
             # short-form lambda: body wraps a single expression
             if body_node.children.len() > 0:
                 value_idx := body_node.children[0]
-                note_literal_target(value_idx, declared_return)
+                note_literal_target(value_idx, declared_return, Takes.ForResult)
                 saved_tail_node := checking_tail_match_node
                 saved_tail_ret := checking_tail_match_return_type
                 if declared_return >= 0 and declared_return != TID_VOID and node_kind(value_idx) == "match_expr":
@@ -10480,8 +10421,9 @@ fn note_integer_literal(idx: Int, target_tid: Int):
         literal_targets.remove(idx)
 
 # note the type a value is about to be stored into, when the value is a
-# literal or a call that may construct a generic struct (see literal_targets).
-fn note_literal_target(value_idx: Int, target_tid: Int):
+# literal or a call that may construct a generic struct (see literal_targets), or has
+# branches, for which `takes` says what the place takes (see place_takes).
+fn note_literal_target(value_idx: Int, target_tid: Int, takes: Takes = Takes.ForOptional):
     if value_idx < 0 or target_tid < 0:
         return
     if is_integer_literal(get_node(value_idx)):
@@ -10491,13 +10433,12 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
     if kind == "call" or kind == "method_call" or kind == "field_access":
         literal_targets.insert(value_idx, target_tid)
         return
-    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "body" or kind == "arm" or kind == "elif_branch" or kind == "elif_let_branch":
+    ends := branch_ends(value_idx)
+    if kind == "catch_expr" or not ends.is_empty():
         literal_targets.insert(value_idx, target_tid)
-        for branch in branch_values(value_idx):
-            note_literal_target(branch, target_tid)
-        return
-    if kind == "catch_expr" or kind == "select_expr":
-        literal_targets.insert(value_idx, target_tid)
+        place_takes.insert(value_idx, takes)
+        for end in ends:
+            note_literal_target(end, target_tid, takes)
         return
     if kind == "ident":
         if open_empty_literal_bindings.len() > 0:
@@ -10513,14 +10454,10 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
         parts := get_node(value_idx).children
         returns := parts.filter(fn(part: Int) => node_kind(part) == "returns")
         if target.kind == "function" and returns.is_empty() and parts.len() > 0:
-            note_literal_target(parts[parts.len() - 1], target.return_type)
+            note_literal_target(unwrap_arm_expr(parts[parts.len() - 1]), target.return_type, Takes.ForResult)
         return
     # a literal's elements are stored into the target's element positions
-    mut info := get_type_info(target_tid)
-    if info.kind == "result" and info.inner >= 0 and (kind == "list" or kind == "map" or kind == "set" or kind == "tuple"):
-        info = get_type_info(info.inner)
-    if info.kind == "optional" and info.inner >= 0 and (kind == "list" or kind == "map" or kind == "set" or kind == "tuple"):
-        info = get_type_info(info.inner)
+    info := get_type_info(wrapped_type(target_tid))
     if kind == "list" or kind == "map" or kind == "tuple":
         literal_targets.insert(value_idx, target_tid)
     node := get_node(value_idx)
@@ -10537,7 +10474,17 @@ fn note_literal_target(value_idx: Int, target_tid: Int):
             if i < info.elements.len():
                 note_literal_target(child, info.elements[i])
 
-# the expressions a value comes from: the branches of an `if` or a `match`,
+# the type inside of a result and of an optional, for a literal or a constructor call that is
+# stored into one
+fn wrapped_type(tid: Int) -> Int:
+    mut inner := tid
+    if inner >= 0 and get_type_info(inner).kind == "result":
+        inner = get_type_info(inner).inner
+    if inner >= 0 and get_type_info(inner).kind == "optional":
+        inner = get_type_info(inner).inner
+    return inner
+
+# the expressions a value comes from: the branches of an `if`, a `match` or a `select`,
 # however deep, or the value itself.
 fn value_sources(value_idx: Int) -> List[Int]:
     mut sources: List[Int] := []
@@ -10545,36 +10492,19 @@ fn value_sources(value_idx: Int) -> List[Int]:
     return sources
 
 fn collect_value_sources(value_idx: Int, sources: List[Int]):
-    branches := branch_values(value_idx)
-    if branches.is_empty():
+    ends := branch_ends(value_idx)
+    if ends.is_empty():
         sources.push(value_idx)
-    for branch in branches:
-        collect_value_sources(branch, sources)
-
-# the values of the branches of an `if` or a `match`, or none for another expression
-fn branch_values(value_idx: Int) -> List[Int]:
-    node := get_node(value_idx)
-    kind := node.kind
-    if kind == "if_expr" or kind == "if_let_expr":
-        return node.children.slice(if kind == "if_let_expr": 2 else: 1, node.children.len())
-    if kind == "match_expr":
-        return node.children.filter(fn(child: Int) => node_kind(child) == "arm")
-    # an arm and an elif end in their value, and an inline arm wraps it in a
-    # body
-    if node.children.len() > 0 and (kind == "arm" or kind == "elif_branch" or kind == "elif_let_branch" or kind == "body"):
-        return [node.children[node.children.len() - 1]]
-    return []
+    for end in ends:
+        if end >= 0:
+            collect_value_sources(end, sources)
 
 # the instance of generic struct `decl_idx` a constructor call is stored
 # into, through a result or optional, or -1 when its target is not one
 fn generic_struct_target(call_idx: Int, decl_idx: Int) -> Int:
     if not literal_targets.contains_key(call_idx):
         return -1
-    mut target := literal_targets[call_idx]
-    if target >= 0 and get_type_info(target).kind == "result":
-        target = get_type_info(target).inner
-    if target >= 0 and get_type_info(target).kind == "optional":
-        target = get_type_info(target).inner
+    target := wrapped_type(literal_targets[call_idx])
     if target < 0 or struct_instance_decl_of(target) != decl_idx:
         return -1
     return target
@@ -10614,13 +10544,14 @@ fn check_interface_element(value_idx: Int, iface_tid: Int, scope_id: Int):
         return
     report_error_at(value_idx, "E219", "element type mismatch: expected " + type_text(iface_tid) + ", got " + type_text(actual))
 
-fn check_list_expression(node: Node, scope_id: Int) -> Int:
+fn check_list_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")
     # check all elements
     mut elem_type := tid_err
     mut saw_none := false
     mut types: List[Int] := []
-    for child in node.children:
+    mut others: List[Int] := []
+    for child, i in node.children:
         t := c_check_expr(child, scope_id)
         types.push(t)
         if is_none_type(t):
@@ -10630,7 +10561,15 @@ fn check_list_expression(node: Node, scope_id: Int) -> Int:
             elem_type = t
         elif is_error_type(t) == false:
             if t != elem_type and types_structurally_equal(t, elem_type) == false:
-                report_error_at(child, "E223", "list elements must be the same type: expected " + type_text(elem_type) + ", got " + type_text(t))
+                others.push(i)
+    if not others.is_empty():
+        # each element can go into the list that is wanted on its own, as it would with `push`
+        wanted := wrapped_type(literal_targets.get_default(node_idx, tid_err))
+        info := get_type_info(wanted)
+        if info.kind == "list" and first_refused(node.children, types, info.inner, Takes.ForOptional, scope_id) < 0:
+            return wanted
+        for i in others:
+            report_error_at(node.children[i], "E223", "list elements must be the same type: expected " + type_text(elem_type) + ", got " + type_text(types[i]))
     if saw_none:
         # even an all-`none` literal has a shape: a list of optionals whose
         # inner is not yet known. that is enough for a `List[T?]` annotation to
@@ -10645,13 +10584,14 @@ fn check_list_expression(node: Node, scope_id: Int) -> Int:
         settle_empty_value(child, elem_type, scope_id)
     return intern_list_type(elem_type)
 
-fn check_map_expression(node: Node, scope_id: Int) -> Int:
+fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     tid_err := lookup_type_id("<error>")
     mut key_type := tid_err
     mut val_type := tid_err
     mut saw_none_value := false
     mut values: List[Int] := []
     mut value_types: List[Int] := []
+    mut others: List[Int] := []
     for child in node.children:
         entry := get_node(child)
         if entry.kind == "entry":
@@ -10677,7 +10617,15 @@ fn check_map_expression(node: Node, scope_id: Int) -> Int:
                     val_type = vt
                 elif is_error_type(vt) == false:
                     if vt != val_type and types_structurally_equal(vt, val_type) == false:
-                        report_error_at(entry.children[1], "E223", "map values must be the same type")
+                        others.push(entry.children[1])
+    if not others.is_empty():
+        # each value can go into the map that is wanted on its own, as in a list
+        wanted := wrapped_type(literal_targets.get_default(node_idx, tid_err))
+        info := get_type_info(wanted)
+        if info.kind == "map" and is_same_type(key_type, info.key_type) and first_refused(values, value_types, info.value_type, Takes.ForOptional, scope_id) < 0:
+            return wanted
+        for value_idx in others:
+            report_error_at(value_idx, "E223", "map values must be the same type")
     if is_error_type(key_type):
         return tid_err
     if saw_none_value:
@@ -10719,6 +10667,7 @@ fn check_set_expression(node: Node, scope_id: Int) -> Int:
 # the type a tuple literal's element takes in the slot `target` it is stored
 # into. an empty literal takes the slot's container type, so `({}, 1)` stored
 # into a (Map[String, String], Int) builds a map that owns its strings. a
+# value stored into the slot of an interface becomes one of its values. a
 # plain value or a literal stored into an optional slot is recorded as
 # widened, so the emitter wraps it in its Some as it does for an optional
 # parameter; the literal is built from the optional's inner type. without
@@ -10728,12 +10677,12 @@ fn tuple_element_into_target(child: Int, elem: Int, target: Int, scope_id: Int) 
     kind := node_kind(child)
     optional := get_type_info(target).kind == "optional"
     if kind == "list" or kind == "map" or kind == "set":
-        if (is_error_type(elem) or optional) and collection_literal_coerces(child, target, scope_id):
+        if not is_same_type(elem, target) and collection_literal_coerces(child, target, scope_id):
             if optional:
                 return target
             return c_get_expr_type(child)
         return elem
-    if optional and argument_widens_to_optional(child, elem, target):
+    if argument_widens_to_optional(child, elem, target):
         return target
     return elem
 
@@ -10741,11 +10690,7 @@ fn check_tuple_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     # the tuple type the value is stored into, when one was noted
     mut target_elems: List[Int] := []
     if literal_targets.contains_key(node_idx):
-        mut info := get_type_info(literal_targets[node_idx])
-        if info.kind == "result" and info.inner >= 0:
-            info = get_type_info(info.inner)
-        if info.kind == "optional" and info.inner >= 0:
-            info = get_type_info(info.inner)
+        info := get_type_info(wrapped_type(literal_targets[node_idx]))
         if info.kind == "tuple":
             target_elems = info.elements
     mut elems: List[Int] := []
@@ -11259,10 +11204,14 @@ fn queue_dispatched_method(method_idx: Int, receiver_tid: Int):
 # that becomes an `Int?` is wrapped where T is Int, and not where T is `Int?`
 fn forget_conversions(node: Node):
     for child in node.children:
-        optional_widened_arguments.remove(child)
-        result_widened_arguments.remove(child)
-        interface_coercions.remove(child)
+        forget_conversion(child)
+        place_takes.remove(child)
         forget_conversions(get_node(child))
+
+fn forget_conversion(expr_idx: Int):
+    optional_widened_arguments.remove(expr_idx)
+    result_widened_arguments.remove(expr_idx)
+    interface_coercions.remove(expr_idx)
 
 # walk one body with `self` (when given) and the parameters bound to the
 # types handed in: the shape of check_function_declaration and
@@ -11507,7 +11456,6 @@ pub struct CheckerSnapshot:
     pub current_checker_module_path: String
     pub checked_module_paths: Map[String, Bool]
     pub generic_inference_subst: Map[String, Int]
-    pub last_branch_value_expr: Int
     pub pattern_rejected: Bool
     pub active_subst_params: List[String]
     pub active_subst_args: List[Int]
@@ -11552,6 +11500,7 @@ pub struct CheckerSnapshot:
     pub result_widened_arguments: Map[Int, Int]
     pub interface_coercions: Map[Int, Int]
     pub literal_targets: Map[Int, Int]
+    pub place_takes: Map[Int, Takes]
     pub open_empty_literal_bindings: Map[Int, Int]
     pub caught_error_type: Int
     pub type_resolve_depth: Int
@@ -11590,7 +11539,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         current_checker_module_path: current_checker_module_path,
         checked_module_paths: checked_module_paths.copy(),
         generic_inference_subst: generic_inference_subst.copy(),
-        last_branch_value_expr: last_branch_value_expr,
         pattern_rejected: pattern_rejected,
         active_subst_params: active_subst_params.copy(),
         active_subst_args: active_subst_args.copy(),
@@ -11635,6 +11583,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         result_widened_arguments: result_widened_arguments.copy(),
         interface_coercions: interface_coercions.copy(),
         literal_targets: literal_targets.copy(),
+        place_takes: place_takes.copy(),
         open_empty_literal_bindings: open_empty_literal_bindings.copy(),
         caught_error_type: caught_error_type,
         type_resolve_depth: type_resolve_depth,
@@ -11674,7 +11623,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     current_checker_module_path = s.current_checker_module_path
     checked_module_paths = s.checked_module_paths.copy()
     generic_inference_subst = s.generic_inference_subst.copy()
-    last_branch_value_expr = s.last_branch_value_expr
     pattern_rejected = s.pattern_rejected
     active_subst_params = s.active_subst_params.copy()
     active_subst_args = s.active_subst_args.copy()
@@ -11720,6 +11668,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     result_widened_arguments = s.result_widened_arguments.copy()
     interface_coercions = s.interface_coercions.copy()
     literal_targets = s.literal_targets.copy()
+    place_takes = s.place_takes.copy()
     open_empty_literal_bindings = s.open_empty_literal_bindings.copy()
     caught_error_type = s.caught_error_type
     type_resolve_depth = s.type_resolve_depth

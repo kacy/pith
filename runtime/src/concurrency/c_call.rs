@@ -12,7 +12,7 @@ use crate::stack_guard;
 
 /// A C call can wait for something that another one has to do first, so there is room
 /// for many. Most of them answer at once.
-static POOL: Pool = Pool::sharded("pith-c", 16, 64).brief();
+static POOL: Pool = Pool::sharded("pith-c", 16, 64).brief().timed();
 
 /// Make a C call that may take a while, without holding up the other tasks. Its errno
 /// becomes the one of the calling thread, and is 0 if C left it alone.

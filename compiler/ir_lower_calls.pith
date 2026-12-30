@@ -5,7 +5,7 @@
 # from ir_lower to keep the module graph a strict DAG.
 
 from ast import Node, extern_library, get_node, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
+from checker import c_argument_widens, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
 from checker_tables import c_has_expr_type, called_declaration
 from types import TID_BYTES, TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, is_integer_type, lookup_type_id
 from ir_common import ir_import_target_name, ir_method_symbol, ir_unpack_field_index
@@ -581,7 +581,7 @@ fn ir_emit_list_reduce_lowering(idx: Int, list_idx: Int, init_idx: Int, reducer_
     mut acc_rc := ir_rc_kind(result_kind)
     if acc_rc == "weak":
         acc_rc = ""
-    init_widened := c_argument_widens_to_optional(init_idx) or c_argument_widens_to_result(init_idx)
+    init_widened := c_argument_widens(init_idx)
     if acc_rc.len() > 0 and not init_widened and ir_expr_is_borrowed(init_idx):
         ir_rc_retain_reg(init_r, acc_rc)
         if acc_is_result:
@@ -1476,7 +1476,7 @@ fn ir_resolve_container_store_call(node: Node, emit_name: String, impl_dispatch:
             if ir_is_channel_send_name(emit_name):
                 if store_kind.len() > 0:
                     fail_release_kind = store_kind
-                if c_argument_widens_to_optional(value_expr) or c_argument_widens_to_result(value_expr):
+                if c_argument_widens(value_expr):
                     ir_emit_share_reg(arg_regs[store_value_pos], "tuple")
                 else:
                     ir_emit_share_expr(arg_regs[store_value_pos], value_expr)

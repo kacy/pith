@@ -23,6 +23,8 @@ cp -R "$cases/std/late" "$work/std/"
 export PITH_HOME="$work" PITH_SELF_HOST="$PWD/compiler/pith_main" PITH_IR_DRIVER="$PWD/compiler/ir_driver" \
     PITH_RUNTIME_LIB="$PWD/target/release/libpith_runtime.a"
 unset PITH_SHARING_FULL
+# the first program needs a new library, which comes from the std of this checkout all the same
+touch -c -t 200001010000 target/release/pith_library.*.o
 
 # compare <label> <name of the expected file> <output>
 compare() {

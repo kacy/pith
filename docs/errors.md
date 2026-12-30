@@ -876,16 +876,18 @@ A value may cross only when nothing else holds what it holds:
   that something else has, as in `part = out[0]`, isn't new.
 
 A spawn evaluates its arguments on the new task, so an argument that reads a
-local, such as `spawn total(copy_list(xs))`, reads `xs` there while this
-scope may change it. It is refused unless the local is moved, or this scope
-neither changes it nor gives it away: returning it, sending it or storing it
-under a lock lets somebody change it while the task still reads (in-place builtins such as `sha256_blocks` and `sha512_blocks` count
-as mutations of their first `List[Int]` argument); make the copy before the
-spawn and hand over the copy. A closure that an argument calls or passes on, as
-in `spawn show(f())`, runs on the new task as well, so it can only capture what
-a spawned closure can. Call it before the spawn and hand over the result.
-A field path or an element (`acct.inbox`,
-`xs[0]`) is judged by its type, since the value that holds it still does.
+local, such as `spawn total(copy_list(xs))`, reads `xs` there. That is refused
+if this scope changes `xs` as well, or gives it to somebody who can: it returns
+`xs`, sends it or stores it under a lock. In-place builtins such as
+`sha256_blocks` and `sha512_blocks` change their first `List[Int]` argument.
+Make the copy before the spawn and hand over the copy, or move `xs`.
+
+A closure that an argument calls or passes on, as in `spawn show(f())`, runs on
+the new task as well, so it can only capture what a spawned closure can. Call it
+before the spawn and hand over the result.
+
+A field path or an element (`acct.inbox`, `xs[0]`) is judged by its type, since
+the value that holds it still does.
 
 An interface value can hold any type that implements its interface, so a held
 one is refused when any implementing type reaches a collection outside a

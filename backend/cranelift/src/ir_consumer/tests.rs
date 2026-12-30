@@ -371,7 +371,7 @@ fn rcall_reaches_a_runtime_pair_function() {
     let ir = "string 0 \"12\"\n\
               func main 0 int\n\
               strref 1 0\n\
-              rcall 2 3 pith_list_first_opt_pair int 1 1\n\
+              rcall 2 3 pith_list_get_opt_pair int 2 1 1\n\
               rcall 4 5 parse_float float 1 1\n\
               ret 3\n\
               endfunc\n";
@@ -1115,7 +1115,7 @@ endfunc
 fn rcall_opt_pair_validates_arity_and_shadowing() {
     let bad_arity_opt = "\
 func main 0 int
-rcall 1 2 pith_list_first_opt_pair int 0
+rcall 1 2 pith_list_get_opt_pair int 0
 ret 1
 endfunc
 ";
@@ -1123,7 +1123,7 @@ endfunc
         .expect_err("wrong arity on opt-pair rcall must return CompileError")
         .to_string();
     assert!(
-        err.contains("passes 0 args, expected 1"),
+        err.contains("passes 0 args, expected 2"),
         "expected arity error on opt-pair rcall, got: {err}"
     );
 }

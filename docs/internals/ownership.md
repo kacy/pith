@@ -220,8 +220,9 @@ Call arguments:
   value goes through the variant of the store that keeps the caller's
   count instead of taking a second one, namely
   `pith_list_push_value_owned`, `pith_list_set_value_owned_strict` and its
-  `_checked` twin, `pith_list_insert_value_owned`, `map_insert_owned_kind` and its
-  `_ikey` and `_bkey` twins. The emitter picks the variant from the
+  `_checked` twin, `map_insert_owned_kind` and its `_ikey` and `_bkey` twins.
+  An insert into a list is a push, after which `list_move_last` moves the element
+  to its place. The emitter picks the variant from the
   value's ownership alone (`ir_owned_container_store_name` and
   `ir_map_kind_store_name`). Whether there is a count to take is the list's
   own business, since only it knows if it was built tagged. An untagged list
@@ -229,8 +230,8 @@ Call arguments:
   rather than an element nothing keeps alive.
 - A *borrowed* heap value stored into a container carries its kind with
   it, and the container takes the one count it needs. The list stores
-  are `pith_list_push_value_kind`, `pith_list_insert_value_kind` and
-  `pith_list_set_value_kind`, and the map stores are `map_insert_kind`,
+  are `pith_list_push_value_kind` and `pith_list_set_value_kind_strict`, and
+  the map stores are `map_insert_kind`,
   `map_insert_ikey_kind`, `map_insert_bkey_kind` and their `_owned_`
   twins. They are chosen by `ir_list_kind_store_name` and
   `ir_map_kind_store_name` and gated on `ir_store_carries_kind`. The
@@ -375,8 +376,7 @@ have one type, so every store gives the same kind. A map without a
 recorded kind holds plain words and releases nothing.
 
 A list store carries the element's kind too (`pith_list_push_value_kind`,
-`pith_list_insert_value_kind`, `pith_list_set_value_kind`, and
-`ListImpl::adopt_element_tag`), but it fixes the opposite error. A list
+`pith_list_set_value_kind_strict`, and `ListImpl::adopt_element_tag`), but it fixes the opposite error. A list
 was tagged correctly nearly always, so the runtime store already
 retained what it was handed, and the emitter, with nothing at the store
 to tell a tagged list from an untagged one, retained a second time. Only

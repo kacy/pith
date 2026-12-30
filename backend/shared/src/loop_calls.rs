@@ -56,8 +56,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "max",
     "clamp",
     "pith_list_get_opt_pair",
-    "pith_list_first_opt_pair",
-    "pith_list_last_opt_pair",
 ];
 
 /// Non-mutating runtime constructors that return a freshly allocated, live

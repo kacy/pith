@@ -132,49 +132,6 @@ pub unsafe extern "C" fn pith_list_push_value_kind(list: PithList, value: i64, k
     unsafe { push(list, value, |list| kind_barrier(list, kind)) };
 }
 
-#[inline(always)]
-unsafe fn insert(
-    list: PithList,
-    index: i64,
-    value: i64,
-    barrier: impl FnOnce(&mut ListImpl) -> StoreBarrier,
-) {
-    let commit = |list: &mut ListImpl| {
-        crate::perf_stats!(PERF_LIST_INSERTS += 1);
-        list.insert_value_at(index.max(0) as usize, value);
-        None
-    };
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { store(list, value, barrier, commit) };
-}
-
-/// Insert an element at an index, shifting the tail right. A negative
-/// index clamps to the front, past-the-end clamps to a push. The list
-/// takes an owner's count for tagged element kinds, like push.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_insert_value(list: PithList, index: i64, value: i64) {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { insert(list, index, value, |list| StoreBarrier::of(list, false)) };
-}
-
-/// Insert a value the caller owns, which the list takes over like
-/// [`pith_list_push_value_owned`].
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_insert_value_owned(list: PithList, index: i64, value: i64) {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { insert(list, index, value, |list| StoreBarrier::of(list, true)) };
-}
-
-/// Insert a borrowed value of a named heap kind at an index.
-///
-/// # Safety
-/// * `list` must be a valid list handle.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_insert_value_kind(list: PithList, index: i64, value: i64, kind: i64) {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { insert(list, index, value, |list| kind_barrier(list, kind)) };
-}
-
 /// Set the element at an index inside the list.
 #[inline(always)]
 unsafe fn set(
@@ -318,39 +275,6 @@ pub unsafe extern "C" fn pith_list_set_value_owned_checked(list: PithList, index
 pub unsafe extern "C" fn pith_list_set_scalar_checked(list: PithList, index: i64, value: i64) -> i64 {
     // SAFETY: Preconditions forwarded from caller.
     unsafe { set_in_bounds(list, index, || set_scalar(list, index, value)) }
-}
-
-#[inline(always)]
-unsafe fn list_remove_value_impl(
-    impl_ref: &mut ListImpl,
-    index: i64,
-) -> (i64, Option<(ListTypeTag, i64)>) {
-    crate::perf_stats!(PERF_LIST_REMOVES += 1);
-
-    if index < 0 || index >= impl_ref.len() as i64 {
-        return (0, None);
-    }
-
-    let displaced = displaced_element(impl_ref, index as usize);
-    impl_ref.remove(index as usize);
-    (1, displaced.map(|raw| (impl_ref.type_tag, raw)))
-}
-
-/// Remove the element at `index`, with the list handle passed by value
-/// rather than through a pointer to it. Returns 1 when an element was
-/// removed and 0 otherwise.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_remove_value(list: PithList, index: i64) -> i64 {
-    // SAFETY: `with_list_mut` validates `list`; release displaced element after borrow ends.
-    let res = unsafe { with_list_mut(list, |impl_ref| list_remove_value_impl(impl_ref, index)) };
-    let Some((ok, displaced)) = res else {
-        return 0;
-    };
-    if let Some((tag, raw)) = displaced {
-        // SAFETY: `raw` was owned by `list` under `tag`.
-        unsafe { release_element(tag, raw) };
-    }
-    ok
 }
 
 /// The longest buffer that a list of strings keeps when it is cleared, in elements. It is

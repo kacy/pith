@@ -143,11 +143,6 @@ impl ListImpl {
         self.cycle_flags.load(std::sync::atomic::Ordering::Relaxed) & 1 != 0
     }
 
-    pub(super) fn insert_value_at(&mut self, index: usize, value: i64) {
-        let idx = index.min(self.len());
-        self.values.with_vec(|v| v.insert(idx, value));
-    }
-
     #[inline(always)]
     pub(super) fn push_value(&mut self, value: i64) {
         if !self.values.push_in_place(value) {
@@ -191,9 +186,6 @@ impl ListImpl {
         }
     }
 
-    pub(super) fn remove(&mut self, index: usize) -> Option<i64> {
-        (index < self.len()).then(|| self.values.with_vec(|v| v.remove(index)))
-    }
 }
 
 /// Decode the wire form of an element tag. The codes are part of the ir

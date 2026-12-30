@@ -14,15 +14,11 @@ fn bogus_list() -> PithList {
 #[test]
 fn a_push_onto_an_emptied_list_updates_what_compiled_code_reads() {
     unsafe {
-        let emptied: [(&str, unsafe fn(PithList)); 3] = [
+        let emptied: [(&str, unsafe fn(PithList)); 2] = [
             ("clear", |l| pith_list_clear_value(l)),
             ("pop", |l| {
                 pith_list_pop(l);
                 pith_list_pop(l);
-            }),
-            ("remove", |l| {
-                pith_list_remove_value(l, 0);
-                pith_list_remove_value(l, 0);
             }),
         ];
         for (how, empty) in emptied {
@@ -295,11 +291,11 @@ fn a_kind_store_that_cannot_adopt_leaks_rather_than_frees() {
 }
 
 #[test]
-fn a_kind_insert_and_overwrite_own_one_count_each() {
+fn a_kind_push_and_overwrite_own_one_count_each() {
     unsafe {
         let list = new_list(ListTypeTag::String);
         let first = crate::pith_copy_bytes_to_cstring(b"first");
-        pith_list_insert_value_kind(list, 0, first as i64, 1);
+        pith_list_push_value_kind(list, first as i64, 1);
         assert_eq!(crate::cstring_refcount_for_tests(first), Some(2));
         crate::pith_cstring_release(first);
 
@@ -328,17 +324,6 @@ unsafe fn list_owning_one_element(text: &[u8]) -> (PithList, *mut i8) {
     };
     assert_eq!(rc, Some(1));
     (list, s)
-}
-
-#[test]
-fn removing_an_element_drops_the_lists_count_on_it() {
-    unsafe {
-        let (list, s) = list_owning_one_element(b"evicted");
-        pith_list_remove_value(list, 0);
-        assert_eq!(crate::cstring_refcount_for_tests(s), None);
-        assert_eq!(pith_list_len(list), 0);
-        pith_list_release(list);
-    }
 }
 
 #[test]
@@ -416,7 +401,7 @@ fn a_second_owner_survives_the_lists_eviction() {
         // the caller keeps its own count, as a binding of `l[0]` would
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(2));
 
-        pith_list_remove_value(list, 0);
+        pith_list_clear_value(list);
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(1));
 
         pith_list_release(list);
@@ -433,7 +418,6 @@ fn primitive_lists_never_touch_their_elements() {
         pith_list_push_value(list, 7);
         pith_list_set_value_strict(list, 0, 8);
         assert_eq!(pith_list_get_value(list, 0), 8);
-        pith_list_remove_value(list, 0);
         pith_list_clear_value(list);
         pith_list_release(list);
     }
@@ -577,10 +561,10 @@ fn cyclic_shared_list_writes_and_extend_maintain_counts() {
         let xs = new_list(ListTypeTag::List);
         crate::share::share_value(xs.ptr as i64, ListTypeTag::List);
 
-        // Self-push, self-insert, self-set, and self-extend on a shared list
+        // Self-push, self-set, and self-extend on a shared list
         // must all run retain/share barriers strictly outside `&mut ListImpl`.
         pith_list_push_value(xs, xs.ptr as i64);
-        pith_list_insert_value(xs, 0, xs.ptr as i64);
+        pith_list_push_value(xs, xs.ptr as i64);
         pith_list_set_value_strict(xs, 0, xs.ptr as i64);
         pith_list_extend(xs, xs);
         assert_eq!(pith_list_len(xs), 4);

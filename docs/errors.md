@@ -1427,7 +1427,8 @@ but call it, and it returns a number, a `Bool`, a `String` or nothing.
 A closure that a function makes is judged the same way when it leaves the block. With
 `fn sizer(rows: List[String]) -> fn() -> Int`, `return sizer(self.items)` is refused if the
 closure uses `rows`. It is accepted if the closure uses only `n := rows.len()`, and so is
-`return sizer(self.items.copy())`.
+`return sizer(self.items.copy())`. A closure that is stored in a guarded value may leave the
+block, alone or in a copy of the struct around it. What it captures is judged where it is stored.
 
 It also may not be stored into a container that outlives the block. That is
 a list, map, set or struct reached through a local declared outside the

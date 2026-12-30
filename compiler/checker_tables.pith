@@ -14,6 +14,7 @@
 
 from ast import Node, get_node, strip_generic_params
 from checker_interfaces import has_interface_declaration
+from checker_methods import declaration_that_runs
 from types import get_type_info, lookup_type_id, is_error_type, TID_ERR
 
 # expression type cache — populated by checker, queried by guards, sharing, IR, LSP
@@ -216,9 +217,9 @@ pub fn record_definition(use_idx: Int, decl_idx: Int):
 pub fn called_declaration(idx: Int) -> Int:
     node := get_node(idx)
     if node.kind == "call" and node.children.len() > 0 and definition_of.contains_key(node.children[0]):
-        return definition_of[node.children[0]]
+        return declaration_that_runs(definition_of[node.children[0]])
     if (node.kind == "call" or node.kind == "method_call") and definition_of.contains_key(idx):
-        return definition_of[idx]
+        return declaration_that_runs(definition_of[idx])
     return -1
 
 ## note that the checker read the expression at `idx` as a type.
@@ -323,10 +324,15 @@ pub fn struct_declared_module(tid: Int) -> String:
         return declaration_module(struct_instance_decl_idx[tid])
     return ""
 
-## std.bytes's buffers keep runtime memory behind a private Int handle.
+## whether a value of this type is one of std.bytes's buffers.
 pub fn is_runtime_buffer_type(tid: Int) -> Bool:
     name := get_type_info(tid).name
     return (name == "ByteBuffer" or name == "ByteArray") and struct_declared_module(tid) == "std.bytes"
+
+## whether a value of this type has memory that its methods write through a Pointer, where
+## the sharing checks can't see it: one of std.bytes's buffers, or that of std.c.
+pub fn writes_through_pointer(tid: Int) -> Bool:
+    return is_runtime_buffer_type(tid) or (get_type_info(tid).name == "Buffer" and struct_declared_module(tid) == "std.c")
 
 ## the key a field write is recorded under: the struct's type id, or the
 ## declaration for an instance of a generic struct, so a write through any

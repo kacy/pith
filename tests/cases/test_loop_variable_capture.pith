@@ -1,0 +1,111 @@
+# a closure or a task that captures the variable of a `for` over a list keeps the element alive
+# after the list is gone. the variable only borrows the element, so the capture needs a count of
+# its own.
+import std.bytes as bytes
+
+struct Row:
+    pub cells: List[String]
+
+interface Sized:
+    fn size() -> Int
+
+impl Sized for Row:
+    fn size() -> Int:
+        return self.cells.len()
+
+enum Shape:
+    Full(List[String])
+    Empty
+
+fn texts(n: Int) -> List[String]:
+    mut out: List[String] := []
+    for i in 0..n:
+        out.push("text {i} of {n}")
+    return out
+
+fn numbers(n: Int) -> List[Int]:
+    mut out: List[Int] := []
+    for i in 0..n:
+        out.push(i)
+    return out
+
+fn maybe(n: Int) -> List[String]?:
+    return if n > 0: texts(n) else: none
+
+fn counter(n: Int) -> fn() -> Int:
+    held := texts(n)
+    return fn() => held.len()
+
+fn shape_size(s: Shape) -> Int:
+    return match s:
+        Shape.Full(cells) => cells.len()
+        Shape.Empty => 0
+
+fn size_of(cells: List[String]) -> Int:
+    return cells.len()
+
+# each of these returns closures whose list is freed before they run
+fn over_lists() -> List[fn() -> Int]:
+    mut out: List[fn() -> Int] := []
+    for cells in [texts(2), texts(3)]:
+        out.push(fn() => cells.len())
+    for row, i in [numbers(4), numbers(5)]:
+        out.push(fn() => row.len() + i)
+    return out
+
+fn over_values() -> List[fn() -> Int]:
+    mut out: List[fn() -> Int] := []
+    for row in [Row(texts(2)), Row(texts(3))]:
+        out.push(fn() => row.cells.len())
+    sized: List[Sized] := [Row(texts(4)), Row(texts(5))]
+    for s in sized:
+        out.push(fn() => s.size())
+    for shape in [Shape.Full(texts(6)), Shape.Empty]:
+        out.push(fn() => shape_size(shape))
+    for pair in [(texts(7), 1), (texts(8), 2)]:
+        out.push(fn() => pair.0.len() + pair.1)
+    options: List[List[String]?] := [maybe(9), maybe(0)]
+    for o in options:
+        out.push(fn() => o.unwrap_or([]).len())
+    for m in [{"k": texts(2)}, {"k": texts(3)}]:
+        out.push(fn() => m["k"].len())
+    for data in [bytes.from_string_utf8("four"), bytes.from_string_utf8("seven")]:
+        out.push(fn() => data.len())
+    for f in [counter(4), counter(5)]:
+        out.push(fn() => f())
+    return out
+
+fn over_any[T](items: List[T], size: fn(T) -> Int) -> List[fn() -> Int]:
+    mut out: List[fn() -> Int] := []
+    for item in items:
+        out.push(fn() => size(item))
+    return out
+
+fn over_map() -> List[fn() -> Int]:
+    mut out: List[fn() -> Int] := []
+    held := {1: texts(3)}
+    for cells in held.values():
+        out.push(fn() => cells.len())
+    return out
+
+fn tasks() -> List[Task[Int]]:
+    mut out: List[Task[Int]] := []
+    for cells in [texts(2), texts(3), texts(4)]:
+        out.push(spawn size_of(cells))
+    return out
+
+fn show(name: String, runs: List[fn() -> Int]):
+    # what the freed lists would leave behind is written over first
+    other := texts(50).map(fn(s: String) => s + "!")
+    sizes := runs.map(fn(run: fn() -> Int) => "{run()}")
+    print("{name}: {sizes.join(" ")} ({other.len()})")
+
+fn main():
+    show("lists", over_lists())
+    show("values", over_values())
+    show("generic", over_any([texts(2), texts(3)], size_of))
+    show("map values", over_map())
+    mut total := 0
+    for t in tasks():
+        total += await t
+    print("tasks: {total}")

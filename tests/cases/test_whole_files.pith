@@ -3,15 +3,12 @@
 import std.bytes as bytes
 import std.fs as fs
 import std.net.unix as unix
-import std.runtime.fd as fd
-import std.runtime.files as files
 
 extern "c":
     fn symlink(target: String, path: String) -> Int32
     fn truncate(path: String, size: Int) -> Int32
     fn mkfifo(path: String, permissions: UInt32) -> Int32
 
-EEXIST := 17
 LARGEST_INT := 9223372036854775807
 
 # the reason of a failure, without the path and the number that depend on the system
@@ -28,15 +25,12 @@ fn new_things(dir: String) -> Bool!:
     fs.write(kept, "keep")!
     unsafe symlink(kept, link)
     evil := bytes.from_string_utf8("evil")
-    assert_eq(files.create_new(link, evil, 384), EEXIST)
-    assert_eq(files.create_new(kept, evil, 384), EEXIST)
-    assert_eq(fd.create_directory(link, 448), EEXIST)
+    assert_eq(why(fs.write_new(kept, evil)), "File exists")
+    assert_eq(why(fs.write_new(link, evil)), "File exists")
     assert_eq(fs.read(kept)!, "keep")
-    # it can be read by its owner alone, so the owner can take that away again
-    fresh := dir + "/fresh"
-    assert_eq(files.create_new(fresh, evil, 384), 0)
-    assert_eq(fs.read(fresh)!, "evil")
-    assert_eq(files.create_new(dir + "/no/such", evil, 384), 2)
+    assert(fs.write_new(dir + "/fresh", evil)!)
+    assert_eq(fs.read(dir + "/fresh")!, "evil")
+    assert_eq(why(fs.write_new(dir + "/no/such", evil)), "No such file or directory")
     print("new: {fs.write_new(dir + "/new", evil)!}, {why(fs.write_new(dir + "/new", evil))}, {why(fs.write_new(link, evil))}")
     return true
 

@@ -16,6 +16,7 @@ from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_z
 from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_kinded_rc_binds, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_return_move_candidates, ir_return_moved_names, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types
 from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_of, ir_join_arg_regs, ir_kinded_rebind, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg
+from ir_count_marks import ir_emit_holds_mark
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_add_name, ir_set_new_name
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
 from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store, ir_new_array
@@ -516,6 +517,7 @@ fn ir_emit_inline_default(sname: String, tid: Int, field_name: String, default_i
         if vn.kind == "list" and info.kind == "list" and info.inner >= 0:
             r := ir_reg()
             ir_emit_call0(r, ir_list_ctor_for_elem_kind(ir_rc_kind(ir_type_from_tid(info.inner))), "list")
+            ir_emit_holds_mark(r, field_tid)
             return r
         if vn.kind == "map" and info.kind == "map" and info.value_type >= 0:
             mut target := ir_type_from_tid(field_tid)

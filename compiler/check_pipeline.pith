@@ -8,7 +8,7 @@
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import reset_arena, get_node, node_count, truncate_arena, take_nodes_from, append_relocated_nodes
-from driver import init_driver, begin_driver, resolve_imports, resolve_import_list, respell_imports, find_imports, import_positions, record_entry_node_range, dr_read_source, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, set_source_overlay, clear_source_overlays, file_for_node, import_timing_line, import_module_timings, walk_module_files, walk_is_unchanged, DriverSnapshot, take_driver_snapshot, restore_driver_snapshot
+from driver import init_driver, begin_driver, resolve_imports, resolve_import_list, respell_imports, find_imports, import_positions, record_entry_node_range, dr_read_source, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, set_source_overlay, clear_source_overlays, file_for_node, import_timing_line, import_module_timings, walk_module_files, walk_is_unchanged, DriverSnapshot, take_driver_snapshot, restore_driver_snapshot, dr_find_stdlib_root
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module, get_definition_of, CheckerSnapshot, take_checker_snapshot, restore_checker_snapshot
 from errors import Diagnostic, has_errors
 from sharing_lint import add_sharing_errors
@@ -355,8 +355,10 @@ test "pipeline reports checker diagnostics from an overlay":
     clear_source_overlays()
 
 test "a type of the library keeps its name when another module declares the name first":
-    set_source_overlay("__overlay_tables.pith", "import std.data.table as data\nimport std.runtime.table as table\n\nfn main():\n    print(\"hi\")\n")
-    outcome := run_check_pipeline("__overlay_tables.pith")!
+    # only a file of std can import both
+    path := dr_find_stdlib_root("") + "/std/__overlay_tables.pith"
+    set_source_overlay(path, "import std.data.table as data\nimport std.runtime.table as table\n\nfn main():\n    print(\"hi\")\n")
+    outcome := run_check_pipeline(path)!
     assert_eq(outcome.diags.len(), 0)
     assert_eq(type_name_in("std.runtime.table", "Table"), "Table")
     assert_eq(type_name_in("std.data.table", "Table"), "Table__in_std_data_table")

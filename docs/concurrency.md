@@ -328,8 +328,11 @@ refused. If anything changes the global after startup, it needs a `guard` block
   that returns its own argument hands back the caller's list.
 - An interface value you still hold is refused if *any* type implementing the interface
   has an unguarded list, map or set, whatever this one is.
+- A list in a struct can't go to a task by itself if the struct's `drop` uses the list.
+  The `drop` could run while the task reads. Hand over the struct, or a copy of the list.
 - `ByteBuffer` and `ByteArray` from `std.bytes` follow the rules for lists. If several
-  tasks need to write to one buffer, use `io.memory_writer()`.
+  tasks need to write to one buffer, use `io.memory_writer()`. A `Buffer` from `std.c`
+  follows them too.
 
 [E248](errors.md#e248-a-value-shared-with-another-task) in the error reference has
 the exact rules.

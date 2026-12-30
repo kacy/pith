@@ -118,6 +118,8 @@ impl Transfer:
             fail Undecided.Because(MEETS_UNKNOWN)
         if not is_object(object):
             return 0
+        if not self.check.facts.is_release(why):
+            self.hand_over(object, why)
         count := state.count(object)
         if count <= 0 and not state.is(object, COUNTED_READ):
             if self.empty_field(object):
@@ -129,6 +131,18 @@ impl Transfer:
             if not is_emitted_release(why) and not is_emitted_unshare(why):
                 self.free_shell(object, why)
         return 0
+
+    ## a shell that goes to a new holder outlives what it borrows, and needs a destructor for
+    ## what it owns. whoever gets a result releases what is in it.
+    fn hand_over(object: String, why: String):
+        if not self.state.is(object, SHELL):
+            return
+        for field in self.state.fields_with(object, BORROWED):
+            self.check.over_releases.push("{why} takes shell `{object}` holding borrowed field `{field}`, from `{self.check.origin(object, object)}`")
+        if self.state.is(object, RESULT_SHELL):
+            return
+        for field in self.state.fields_with(object, OWNED):
+            self.check.problems.push("{why} takes shell `{object}`, which has no destructor for owned field `{field}` (leak), from `{self.check.origin(object, object)}`")
 
     ## a release of a borrowed read can be the start of a new value for its field.
     ## say whether it is.
@@ -542,6 +556,7 @@ impl Transfer:
         kind := self.check.function.result_kind
         if kind == "unknown" or has_count(kind):
             if let object = self.state.object_in(register):
+                self.hand_over(object, "a return")
                 self.state.add_count(object, -1)
         self.check_return()
 
@@ -550,6 +565,7 @@ impl Transfer:
             is_ok := self.constant(flag).unwrap_or("0") != "0"
             # a plain payload that came from another call has no count to give up
             if not is_ok or self.state.count(object) != 0 or not self.check.plain_payloads.contains(object):
+                self.hand_over(object, "a return")
                 self.state.add_count(object, -1)
         self.check_return()
 

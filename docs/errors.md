@@ -852,6 +852,28 @@ A value may cross only when nothing else holds what it holds:
   use in a closure, a `defer` or an `errdefer` does, wherever it is written.
 - A parameter can be moved the same way. The function then keeps what it is
   handed, and each call to it is judged as a handoff of its argument.
+- A part of a value can't cross by itself if the value's `drop` uses it. That
+  `drop` runs when the last reference goes away, which can be while the other
+  task uses the part. If the `drop` of `Batch` clears `lines`, then `lines :=
+  batch.lines` followed by `spawn count(lines)` is refused. Hand over `batch`,
+  or a copy of the list. A field that the `drop` doesn't use can cross, and so
+  can a part of a value that is gone by then, as in `lines :=
+  make_batch().lines`. A task can't return such a part of an argument that the
+  scope still has. For a `frozen` field, a `drop` that only reads the part
+  doesn't count, unless something else changes the part.
+- The name of a `for` loop, or one of several names in a pattern, can be moved
+  if the value it comes from can't hold one buffer twice. `twice(job)`, which
+  returns `[job, job]`, can, so a loop over it can't send each element. A
+  list of jobs that share one `parts` list can too. The checker reads this from
+  the function that builds the value. It assumes that a function which copies
+  elements of its argument into a new list can add one twice, and that a
+  `next()` which returns something out of its iterator can return it again.
+  This includes a field that it then replaces and an element that it takes out
+  with `pop()`.
+- A name that is stored more than once adds another value each time if it gets
+  a new one in between, as in `out.push(part)` and then `part = []`. This has to
+  happen on every path from one store to the next, in a loop as well. A value
+  that something else has, as in `part = out[0]`, isn't new.
 
 A spawn evaluates its arguments on the new task, so an argument that reads a
 local, such as `spawn total(copy_list(xs))`, reads `xs` there while this
@@ -867,12 +889,11 @@ one is refused when any implementing type reaches a collection outside a
 message names the type and field (`Bag.items`). A conversion written in the
 call (`spawn work(Sq(s: 2))`) is fresh and allowed.
 
-`std.bytes.ByteBuffer` and `ByteArray` count as collections under this rule,
-even though their handle is an `Int`. Neither can be converted to an interface
-value (such as `io.BytesWriter`), because that would hide the buffer from these
-checks (`E248`). Use `io.memory_writer()` when an in-memory `BytesWriter` needs
-to cross tasks or become an interface value, since its buffer sits behind a
-lock.
+`std.bytes.ByteBuffer`, `ByteArray` and `std.c.Buffer` count as collections under
+this rule. The buffers of `std.bytes` can't be converted to an interface value
+(such as `io.BytesWriter`), because that would hide the buffer from these checks
+(`E248`). Use `io.memory_writer()` when an in-memory `BytesWriter` needs to cross
+tasks or become an interface value, since its buffer sits behind a lock.
 
 These rules apply in a program that spawns, as E309 defines it. That includes
 a program whose only spawn is in a function it reaches through a function
@@ -886,7 +907,7 @@ error[E248]: a spawned task cannot take this value: it shares a buffer with 'dat
 ```
 
 ```
-error[E248]: a spawned task evaluates its arguments itself, so this one reads a buffer it shares with 'xs', which this scope uses again, while this scope may still change it
+error[E248]: a spawned task evaluates the call itself, so this part of it reads a buffer it shares with 'xs', which this scope uses again, while this scope may still change it
   10 |     t := spawn total(copy_list(xs))
                                      ^
   fix: compute the value before the spawn and hand over the result, or move a local the scope does not use again
@@ -975,6 +996,15 @@ in a generic function is judged by the types its captures take in each
 specialization the program uses. A closure that stays on the task that made
 it, such as one passed to `map`, may capture anything. The message names the
 capture and the path to the task.
+
+When a value of a struct type reaches a task, the closures in the fields of
+that type count as reaching it too. A struct literal is left out if its value
+stays with the function that makes it. The check follows the value through
+locals, list, map, set and tuple literals, other struct literals, parameters,
+and the callers of a function that returns it. A program can have a global
+`Hook` and a local `Hook(fn() => tags)`. Any other use of the value, such as
+in a closure, in a `match` or as the argument of a function value, counts as a
+way to a task. So does a closure that is assigned to a field later.
 
 ```
 error[E248]: a closure that reaches another task cannot capture 'seen' (a list), which the scope that made the closure still holds; the closure reaches the task through parameter 'handler' of 'get', then parameter 'handler' of 'handle', then ... a spawn at std/web.pith:758
@@ -1127,17 +1157,24 @@ error[E262]: cannot infer the type arguments of generic enum 'Opt' from this con
 
 ### E263: duplicate method across impl blocks
 
-Two impl blocks gave the same declaration the same method name with the
-same kind of declaration, so one body would silently shadow the other and
-which one answered depended on module order. Remove or rename one of the
-two. An interface impl re-declaring a method the inherent impl also has is
-not a duplicate (that pair is the conformance idiom std/io uses). If the
-bodies of such a pair differ, every call runs the one that comes first in
-the file. An impl in another module adding new method names to a type it can
-see stays legal too.
+A type has one method of a name, wherever in the program its impl blocks
+are. Two of them can't both declare the method by itself, and two interfaces
+can't both have it. Remove or rename one of the two.
+
+A type may declare a method by itself and again for an interface, as std.io
+does, if both have the same signature: the same types of the parameters and
+of the result, the same number of parameters with a default, and no `holding`
+clause. The method of the interface is then the one that runs in every call,
+also in the calls that the language makes: `next` in a `for` loop, `show` in
+an interpolated string, and `drop`. If the signatures differ, the error is at
+the second method. Rename the one that the type declares by itself. If that one
+is in a module that you can't change, rename the method of the interface.
+
+An impl in another module that adds new method names to a type stays legal.
 
 ```
 error[E263]: duplicate method 'read' on 'FileStream': another impl block already declares it
+error[E263]: duplicate method 'next' on 'Count': the type has one by itself and one for an interface, and their signatures differ
 ```
 
 ### E264: where clause names an undeclared type parameter
@@ -1398,7 +1435,15 @@ A guarded field or global holding a collection, or a struct that reaches one
 outside a guard block, is reached safely only while its mutex is held. Inside
 `locked`, its value may not be stored in a variable declared outside the
 block, returned from the block, or captured by a closure made in the block.
-Each of these keeps a handle to the buffer after the lock is released.
+Each of these keeps a handle to the buffer after the lock is released. A
+closure with a name may capture one if the block does nothing with the closure
+but call it, and it returns a number, a `Bool`, a `String` or nothing.
+
+A closure that a function makes is judged the same way when it leaves the block. With
+`fn sizer(rows: List[String]) -> fn() -> Int`, `return sizer(self.items)` is refused if the
+closure uses `rows`. It is accepted if the closure uses only `n := rows.len()`, and so is
+`return sizer(self.items.copy())`. A closure that is stored in a guarded value may leave the
+block, alone or in a copy of the struct around it. What it captures is judged where it is stored.
 
 It also may not be stored into a container that outlives the block. That is
 a list, map, set or struct reached through a local declared outside the
@@ -1421,6 +1466,9 @@ error[E276]: this value holds the guarded global 'items', and 'keep' stores it i
                          ^
   fix: copy what is needed inside the block
 ```
+
+A value stored under the lock can't be a part of something whose `drop` uses it
+either, since that `drop` runs without the lock. Store a copy.
 
 A name bound inside the block to a guarded value is guarded too, for the rest
 of the block: a local bound to it (`list := self.idle[key]`), a loop variable
@@ -1446,6 +1494,42 @@ higher-order builtins (`map`, `or_else`, and the like) and brace-syntax struct
 literals (`Foo{...}`), so neither can move a guarded buffer out of its lock. A
 value that never changes after it is built belongs in a `frozen` field instead
 of a guard.
+
+Each shard of a guard such as `shard[4]` is a lock of its own. `rows[0] = rows[1]` would put
+one list under two locks, so it is refused even while both shards are held. A copy is fine, and
+so is a swap through a local when the indexes are numbers. A loop that stores one value under
+`shard[k]`, with another `k` on each pass, is refused as well.
+
+A name made inside a `locked` block keeps its value until the function returns, after the
+unlock. If a value that is made there runs a `drop`, that `drop` can't use what the lock guards:
+
+```pith no-check
+struct Batch:
+    rows: List[String]
+
+impl Drop for Batch:
+    fn drop():
+        print("{self.rows.len()} rows")
+
+fn step(cache: Cache) -> Int:
+    locked cache.mu:
+        batch := Batch(cache.items)
+        return batch.rows.len()
+```
+
+```
+error[E276]: 'batch' keeps its value until the function returns, after the lock is released, and the `drop` of that value uses the guarded field 'items'
+  10 |         batch := Batch(cache.items)
+                        ^
+  fix: make the value in a function of its own, mark this function `holding` the lock, or give the value a copy
+```
+
+A function of its own drops the value when it returns, while the caller still has the lock. A
+value without a name, as in `Batch(cache.items).rows.len()`, is dropped inside the block. A
+`drop` that uses only other fields of the value is allowed. The types of an interface value and
+of a closure don't tell what is inside, so the checker looks at the functions that made the
+value: `size := sizer(Batch(cache.items))` is refused when the closure that `sizer` returns
+keeps the batch.
 
 A value stored into a guarded collection is reached under the lock from then
 on, so nothing outside the lock may still hold it. It must be fresh or a
@@ -2115,15 +2199,17 @@ that type that an initializer has used so far. A call through an interface count
 each type that an initializer has used so far. This can refuse a program that would have worked,
 and the same change of order fixes it.
 
-The compiler doesn't follow a `drop` method that runs when an initializer is done with a value,
-or a function that a C library calls back. If one of these reads a struct, an enum, a tuple, a
-set, a function or an interface value too early, the program stops with a runtime error:
+The compiler follows the `drop` of a value that is made while an initializer runs. It skips a
+value whose type the global can keep, because it can't tell that value from the one that the
+global gets. It doesn't follow a function that a C library calls back either. If one of these
+reads a struct, an enum, a tuple, a map, a set, a function or an interface value too early, the
+program stops with a runtime error:
 
 ```
 pith runtime error: read of a value that does not exist: a global that has no value yet, or a null Pointer
 ```
 
-A number reads as 0 there, and a string, a list, a map or an optional as empty.
+A number reads as 0 there, and a string, a list or an optional as empty.
 
 ### E330: a function of Pith's runtime outside the standard library
 
@@ -2198,3 +2284,19 @@ error[E332]: index 3 is outside Array[Int, 3], whose last index is 2
 ```
 
 An index that is only known when the program runs is looked at then, as for a list.
+
+### E333: a module of Pith's runtime outside the standard library
+
+The modules of `std.runtime` hold the builtins that are written in Pith. Their functions trust
+their arguments, and many take a number for the address of a value. Only the files of the
+standard library can import them, and any version of Pith can change or remove them.
+
+```
+error[E333]: only the standard library can import 'std.runtime.table', which is a part of Pith's runtime
+  1 | from std.runtime.table import release_value
+                                    ^
+  fix: use a builtin or another module of std that has what you need
+```
+
+The compiler looks at where the imported file is, so a link to it, or a package that contains
+it, gives the same error.

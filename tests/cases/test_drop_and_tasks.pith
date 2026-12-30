@@ -1,0 +1,159 @@
+# a value with a `drop` that uses its parts, and tasks. it can go to a task as a whole. a part of it
+# can go alone when it is a copy, when the `drop` doesn't use it, or when the value is gone by then.
+struct Batch:
+    mut names: List[Int]
+    mut notes: List[Int]
+
+impl Drop for Batch:
+    fn drop():
+        self.names.clear()
+
+impl Batch:
+    fn list() -> List[Int]:
+        return self.names
+
+    fn copy_list() -> List[Int]:
+        return self.names.copy()
+
+struct Connection:
+    mut batch: Batch
+    mut waiting: List[Int]
+
+# a `drop` that only reads the list
+struct Report:
+    mut names: List[Int]
+
+impl Drop for Report:
+    fn drop():
+        if self.names.is_empty():
+            print("an empty report")
+
+struct Shown:
+    frozen names: List[Int]
+
+# the `drop` puts its own list into a frozen field
+struct Tally:
+    mut names: List[Int]
+
+impl Drop for Tally:
+    fn drop():
+        shown := Shown(self.names)
+        print("dropped with {show(shown)} and {show(shown_of(self.names))}")
+
+struct Page:
+    frozen batch: Batch
+
+fn total(names: List[Int]) -> Int:
+    mut sum := 0
+    for name in names:
+        sum += name
+    return sum
+
+fn total_of(batch: Batch) -> Int:
+    return total(batch.names)
+
+fn total_of_all(batches: List[Batch]) -> Int:
+    mut sum := 0
+    for batch in batches:
+        sum += total(batch.names)
+    return sum
+
+fn serve(connection: Connection) -> Int:
+    return total(connection.batch.names) * 100 + total(connection.waiting)
+
+fn show(shown: Shown) -> Int:
+    return total(shown.names)
+
+fn shown_of(names: List[Int]) -> Shown:
+    return Shown(names)
+
+fn read_page(page: Page) -> Int:
+    return total(page.batch.names)
+
+fn make_list() -> List[Int]:
+    batch := Batch([1, 2, 3], [])
+    return batch.names
+
+fn received(batches: Channel[Batch]) -> Int:
+    mut sum := 0
+    while let batch = batches.recv():
+        sum += total(batch.names)
+    return sum
+
+fn whole() -> Task[Int]:
+    batch := Batch([1, 2, 3], [])
+    names := batch.names
+    print("a look at {names.len()} names")
+    return spawn total_of(batch)
+
+fn whole_in_a_list() -> Task[Int]:
+    mut batches: List[Batch] := []
+    for i in 0..3:
+        batch := Batch([i, i], [])
+        batches.push(batch)
+    return spawn total_of_all(batches)
+
+fn whole_in_a_struct() -> Task[Int]:
+    batch := Batch([1, 2, 3], [])
+    waiting := [4, 5]
+    connection := Connection(batch, waiting)
+    return spawn serve(connection)
+
+fn another_part() -> Task[Int]:
+    batch := Batch([1, 2, 3], [4, 5])
+    notes := batch.notes
+    return spawn total(notes)
+
+fn a_copy() -> Task[Int]:
+    batch := Batch([1, 2, 3], [])
+    names := batch.copy_list()
+    return spawn total(names)
+
+fn a_filtered_copy() -> Task[Int]:
+    batch := Batch([1, 2, 3], [])
+    names := batch.names.filter(fn(name: Int) => name > 1)
+    return spawn total(names)
+
+# the value is gone after the call that uses it, so the `drop` has run before the task starts
+fn of_a_temporary() -> Task[Int]:
+    names := Batch([1, 2, 3], []).list()
+    return spawn total(names)
+
+# everyone only reads the list, the `drop` as well
+fn read_by_all() -> Task[Int]:
+    report := Report([1, 2, 3])
+    names := report.names
+    return spawn show(Shown(names))
+
+# the last of the two tasks drops the batch
+fn frozen_page() -> List[Task[Int]]:
+    page := Page(Batch([1, 2, 3], []))
+    return [spawn read_page(page), spawn read_page(page)]
+
+fn dropped_by_a_task(tally: Tally) -> Int:
+    return total(tally.names)
+
+fn sent() -> Int:
+    batches := Channel[Batch](4)
+    task := spawn received(batches)
+    for i in 0..4:
+        batch := Batch([i, 1], [])
+        batches.send(batch)
+    batches.close()
+    return await task
+
+fn main():
+    print("whole {await whole()}")
+    print("in a list {await whole_in_a_list()}")
+    print("in a struct {await whole_in_a_struct()}")
+    print("another part {await another_part()}")
+    print("a copy {await a_copy()}")
+    print("a filtered copy {await a_filtered_copy()}")
+    print("of a temporary {await of_a_temporary()}")
+    print("read by all {await read_by_all()}")
+    for task in frozen_page():
+        print("frozen page {await task}")
+    print("dropped by a task {await spawn dropped_by_a_task(Tally([1, 2]))}")
+    print("sent {sent()}")
+    list := await spawn make_list()
+    print("made by a task {list.len()}")

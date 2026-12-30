@@ -1,0 +1,81 @@
+# tasks and the buffers of std.c: a task can make its own, get one that nothing else has, take
+# one out of a channel, share one under a lock, or read one in a frozen field.
+import std.c as c
+
+guard kept_mu:
+    mut kept: c.Buffer? := none
+
+struct Key:
+    frozen room: c.Buffer
+
+fn filled(count: Int, byte: Int) -> c.Buffer!:
+    room := c.buffer(count)!
+    for at in 0..count:
+        unsafe room.pointer().store[UInt8](UInt8(byte), at)
+    return room
+
+fn total(room: c.Buffer) -> Int:
+    mut sum := 0
+    data := room.bytes(room.size)
+    for at in 0..data.len():
+        sum += data[at]
+    return sum
+
+fn own(count: Int) -> Int!:
+    room := filled(count, 2)!
+    sum := total(room)
+    room.wipe()
+    return sum + total(room)
+
+fn given(room: c.Buffer) -> Int:
+    sum := total(room)
+    room.wipe()
+    return sum + total(room)
+
+fn received(rooms: Channel[c.Buffer]) -> Int:
+    mut sum := 0
+    while let room = rooms.recv():
+        sum += given(room)
+    return sum
+
+fn wipe_kept() -> Int:
+    locked kept_mu:
+        if let room = kept:
+            sum := total(room)
+            room.wipe()
+            return sum
+    return 0
+
+fn read_key(key: Key) -> Int:
+    return total(key.room)
+
+fn run() -> Int!:
+    one := spawn own(10)
+    two := spawn own(20)
+    print("own {(await one)!} {(await two)!}")
+
+    room := filled(8, 3)!
+    print("given {await spawn given(room)}")
+
+    rooms := Channel[c.Buffer](2)
+    task := spawn received(rooms)
+    for byte in 1..4:
+        rooms.send(filled(4, byte)!)
+    rooms.close()
+    print("received {await task}")
+
+    locked kept_mu:
+        kept = filled(5, 4)!
+    first := spawn wipe_kept()
+    second := spawn wipe_kept()
+    print("locked {await first + await second}")
+
+    key := Key(filled(6, 5)!)
+    reader := spawn read_key(key)
+    print("frozen {read_key(key)} {await reader}")
+    return 0
+
+fn main():
+    run() catch why:
+        print("failed: {why}")
+        return

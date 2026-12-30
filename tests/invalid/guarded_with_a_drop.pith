@@ -1,0 +1,25 @@
+# the `drop` of a value uses its parts without the lock that one of them has been stored under (E276)
+struct Batch:
+    mut names: List[Int]
+
+impl Drop for Batch:
+    fn drop():
+        self.names.clear()
+
+guard mu:
+    mut kept: List[Int] := []
+
+fn keep():
+    batch := Batch([1, 2])
+    names := batch.names
+    locked mu:
+        kept = names
+
+fn count() -> Int:
+    locked mu:
+        return kept.len()
+
+fn main():
+    task := spawn count()
+    keep()
+    print("{await task}")

@@ -2763,10 +2763,35 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
                 for src in all_sources(st, g, value.uses):
                     if is_param_source(src) or is_guard_source(src):
                         push_source(s.made.get_or_insert(value.method, []), src)
-    summarize_closures(af, body, st, g, s)
+    summarize_shared(af, body, st, summarize_closures(af, body, st, g, s), s)
     summarize_cuts(af, body, st, g, s)
     s.sig = summary_sig(s)
     return s
+
+# a value that the function puts into a parameter and also returns is a part of that parameter for the
+# caller. one that it puts into two parameters makes the first one hold the second. `by_closures` has
+# what the closures in a parameter hold.
+fn summarize_shared(af: AliasFlow, body: AliasBody, st: AliasSolve, by_closures: Map[Int, List[Int]], s: AliasSummary):
+    if st.holders.is_empty() and by_closures.is_empty():
+        return
+    holders := st.holders.map(fn(h: Int) => uf_find(st, h))
+    params := body.initial.keys().filter(fn(d: Int) => is_param_source(body.initial[d]) and (by_closures.contains_key(d) or holders.contains(uf_find(st, d))))
+    if params.is_empty():
+        return
+    mut in_result: List[Int] := []
+    for ev in body.events:
+        if ev.kind == "return":
+            in_result.extend(reachable_groups(st, alias_roots(af, st, ev.b)))
+    mut earlier: Map[Int, String] := {}
+    for decl in params.sort():
+        source := body.initial[decl]
+        for root in reachable_groups(st, Roots([decl], [], by_closures.get_default(decl, []), [], false)):
+            if in_result.contains(root):
+                push_source(s.direct, source)
+            if let first = earlier.get(root):
+                push_source(s.stores.get_or_insert(first, []), source)
+            else:
+                earlier.insert(root, source)
 
 fn local_name(d: Int) -> String:
     node := get_node(d)
@@ -3799,6 +3824,8 @@ struct HeldSources:
     # the nodes that have been looked at
     seen: Map[Int, Bool]
     found: List[String]
+    # the locals with what a closure holds
+    locals: List[Int] = []
 
 fn add_kept(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, held: HeldSources):
     if held.seen.contains_key(value) or guarded_segment(value) != "" or not (hides_parts(af, value) or node_may_share(af, value)):
@@ -3840,6 +3867,8 @@ fn add_kept(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, valu
 fn add_held(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, held: HeldSources):
     r := alias_roots(af, st, value)
     add_given(af, body, st, g, r)
+    held.locals.extend(r.locals)
+    held.locals.extend(r.held_locals)
     for src in all_sources(st, g, r):
         if is_param_source(src) or is_guard_source(src):
             push_source(held.found, src)
@@ -3963,12 +3992,16 @@ fn is_new_list_of_closures(af: AliasFlow, idx: Int) -> Bool:
             return false
     return node_typings(idx).len() > 0
 
-# add to a summary what the closures hold that the function returns or puts somewhere
-fn summarize_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, s: AliasSummary):
+# add to a summary what the closures hold that the function returns or puts somewhere. returns the
+# locals with what the closures in each parameter hold.
+fn summarize_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, s: AliasSummary) -> Map[Int, List[Int]]:
+    mut in_params: Map[Int, List[Int]] := {}
     for l, first in body.initial:
         if is_param_source(first):
             held := HeldSources({}, [])
             add_kept_by_local(af, body, st, g, l, held)
+            if not held.locals.is_empty():
+                in_params.insert(l, held.locals)
             for src in held.found:
                 push_source(s.puts.get_or_insert(first, []), src)
     for ev in body.events:
@@ -3987,6 +4020,7 @@ fn summarize_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGr
             found = kept_by_closures(af, body, st, g, ev.b)
         for src in found:
             push_source(s.puts.get_or_insert("x", []), src)
+    return in_params
 
 # whether an event puts a value where the function can't follow it. what a closure returns belongs
 # to the closure.

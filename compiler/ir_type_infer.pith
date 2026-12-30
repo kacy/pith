@@ -6,7 +6,7 @@
 from ast import Node, get_node, node_count, node_kind, node_value
 from checker import c_argument_widens_to_optional, c_declared_return_type, c_generic_call_subst, c_get_expr_type, c_ident_is_shadowed_alias, c_impl_adds_method, c_interface_coercion, c_is_interface_value_type, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_tables import c_has_expr_type
-from types import TID_ERR, TID_NONE, TypeInfo, get_type_info, get_type_name, lookup_type_id
+from types import TID_ERR, TID_NONE, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_pair_builtin_name, ir_method_emit_name, ir_obj_type_is_primitive
@@ -509,6 +509,9 @@ fn ir_call_expr_type(idx: Int, node: Node) -> String:
     callee := ir_resolve_static_callee(node.children[0])
     if callee.name.len() == 0:
         return ""
+    # a call without a value is not the construction of a struct with the function's name
+    if c_get_expr_type(idx) == TID_VOID:
+        return ir_declared_callable_return_type(callee.name)
     return ir_known_callable_return_type(callee.name)
 
 fn ir_method_expr_type(idx: Int, node: Node) -> String:

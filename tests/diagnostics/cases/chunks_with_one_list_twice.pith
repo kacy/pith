@@ -1,0 +1,158 @@
+# each of these functions can put one list into its result twice. the loop over the result then
+# gives that list to two tasks.
+
+struct Page:
+    pub mut lines: List[Int]
+
+fn without_a_new_list(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        part.push(x)
+        out.push(part)
+    return out
+
+fn new_on_one_branch(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        part.push(x)
+        out.push(part)
+        if x % 2 == 1:
+            part = []
+    return out
+
+fn new_is_a_list_that_is_kept(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    keep := [9]
+    for x in xs:
+        part.push(x)
+        out.push(part)
+        part = keep
+    return out
+
+fn new_is_an_element(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        part.push(x)
+        out.push(part)
+        part = out[0]
+    return out
+
+fn old_has_another_name(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    mut also: List[Int] := []
+    for x in xs:
+        part.push(x)
+        if x == 2:
+            also = part
+        out.push(part)
+        part = []
+    out.push(also)
+    return out
+
+fn skips_the_new_list(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        out.push(part)
+        if x == 2:
+            continue
+        part = []
+    return out
+
+fn stores_after_the_loop(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        out.push(part)
+        if x == 2:
+            break
+        part = []
+    out.push(part)
+    return out
+
+fn stores_two_in_a_helper(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        part.push(x)
+        put(out, part, part)
+        part = []
+    return out
+
+fn stores_in_a_closure(xs: List[Int]) -> List[List[Int]]:
+    mut out: List[List[Int]] := []
+    mut part: List[Int] := []
+    for x in xs:
+        out.push(part)
+        run(fn() => out.push(part))
+        part = []
+    return out
+
+fn new_page_with_old_lines(xs: List[Int]) -> List[Page]:
+    mut out: List[Page] := []
+    mut page := Page([])
+    for x in xs:
+        page.lines.push(x)
+        out.push(page)
+        page = Page(page.lines)
+    return out
+
+fn new_list_with_an_old_row(xs: List[Int]) -> List[List[List[Int]]]:
+    mut out: List[List[List[Int]]] := []
+    mut rows: List[List[Int]] := []
+    row := [7]
+    for x in xs:
+        rows.push(row)
+        out.push(rows)
+        rows = []
+    return out
+
+fn put(out: List[List[Int]], first: List[Int], second: List[Int]):
+    out.push(first)
+    out.push(second)
+
+fn run(f: fn()):
+    f()
+
+fn grow(xs: List[Int]) -> Int:
+    xs.push(0)
+    return xs.len()
+
+fn grow_page(page: Page) -> Int:
+    return grow(page.lines)
+
+fn grow_rows(rows: List[List[Int]]) -> Int:
+    return grow(rows[0])
+
+fn main():
+    xs := [1, 2, 3, 4]
+    mut tasks: List[Task[Int]] := []
+    for part in without_a_new_list(xs):
+        tasks.push(spawn grow(part))
+    for part in new_on_one_branch(xs):
+        tasks.push(spawn grow(part))
+    for part in new_is_a_list_that_is_kept(xs):
+        tasks.push(spawn grow(part))
+    for part in new_is_an_element(xs):
+        tasks.push(spawn grow(part))
+    for part in old_has_another_name(xs):
+        tasks.push(spawn grow(part))
+    for part in skips_the_new_list(xs):
+        tasks.push(spawn grow(part))
+    for part in stores_after_the_loop(xs):
+        tasks.push(spawn grow(part))
+    for part in stores_two_in_a_helper(xs):
+        tasks.push(spawn grow(part))
+    for part in stores_in_a_closure(xs):
+        tasks.push(spawn grow(part))
+    for page in new_page_with_old_lines(xs):
+        tasks.push(spawn grow_page(page))
+    for rows in new_list_with_an_old_row(xs):
+        tasks.push(spawn grow_rows(rows))
+    for task in tasks:
+        print("{await task}")

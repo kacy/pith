@@ -6,6 +6,7 @@ from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_check_deferred_body
 from checker_guards import is_one_lock_in, COLLECTION_MUTATORS, BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import interface_value_implementers, c_get_expr_type, field_write_key, writes_through_pointer, parse_integer_string
+from taken_values import is_taken_twice
 from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_in, types_within
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
@@ -248,6 +249,8 @@ struct AliasSolve:
     frozen_roots: Map[Int, String]
     # whether there can be a cut in a value of the body
     has_cuts: Bool = false
+    # whether each value of the names in a group is taken once at most, by the root of the group
+    taken_once: Map[Int, Bool] = {}
 
 # the builtin methods that take their result out of the receiver
 REMOVING_METHODS := ",remove,take,pop,pop_front,remove_at,"
@@ -2009,7 +2012,8 @@ fn loop_nodes_of(af: AliasFlow, loop_node: Int) -> Map[Int, Bool]:
         af.block_nodes.insert(loop_node, nodes)
     return af.block_nodes[loop_node]
 
-fn value_escapes_loop_scope(af: AliasFlow, st: AliasSolve, groups: AliasGroups, rv: Roots, loop_node: Int) -> Bool:
+# whether each pass of a loop can store the same buffer, when it stores a value with the roots `rv`
+fn value_escapes_loop_scope(af: AliasFlow, body: AliasBody, st: AliasSolve, groups: AliasGroups, rv: Roots, loop_node: Int) -> Bool:
     if rv.sources.len() > 0 or rv.held_sources.len() > 0:
         return true
     in_loop := loop_nodes_of(af, loop_node)
@@ -2018,9 +2022,99 @@ fn value_escapes_loop_scope(af: AliasFlow, st: AliasSolve, groups: AliasGroups, 
             return true
         if groups.members.contains_key(rg):
             for member in groups.members[rg]:
-                if not in_loop.contains_key(member):
+                if not in_loop.contains_key(member) and not is_taken_once(af, body, st, groups, rg):
                     return true
     return false
+
+# whether each value of the names in the group `root` goes to one place at most. that is known when
+# one name has them all, and gets a new value between any two of its uses that take one.
+fn is_taken_once(af: AliasFlow, body: AliasBody, st: AliasSolve, groups: AliasGroups, root: Int) -> Bool:
+    if not st.taken_once.contains_key(root):
+        names := groups.members.get_default(root, []).filter(fn(l: Int) => node_may_share(af, l))
+        st.taken_once.insert(root, names.len() == 1 and node_kind(names[0]) == "binding" and has_new_value_each_time(af, body, st, names[0]))
+    return st.taken_once[root]
+
+fn has_new_value_each_time(af: AliasFlow, body: AliasBody, st: AliasSolve, name: Int) -> Bool:
+    value := get_node(name).children
+    if value.is_empty() or not is_new_value(af, st, value[value.len() - 1]):
+        return false
+    mut takes: Map[Int, Int] := {}
+    mut renews := [name]
+    for use in uses_of(af, body.decl, name):
+        parent := parent_of(body, use)
+        if is_run_elsewhere(body, use):
+            return false
+        if node_kind(parent) == "assignment" and get_node(parent).children[0] == use:
+            if get_node(parent).value != "=" or not is_new_value(af, st, get_node(parent).children[1]):
+                return false
+            renews.push(parent)
+        else:
+            taker := taker_of(af, body, st, name, use)
+            if taker >= 0:
+                takes.insert(taker, takes.get_default(taker, 0) + 1)
+    return not is_taken_twice(body.decl, takes, renews)
+
+# whether nothing else can have a buffer that the value of a node has
+fn is_new_value(af: AliasFlow, st: AliasSolve, value: Int) -> Bool:
+    r := alias_roots(af, st, value)
+    return r.locals.is_empty() and r.sources.is_empty() and r.held_locals.is_empty() and r.held_sources.is_empty() and r.cuts.is_empty() and not expr_has_internal_alias(af, st, value)
+
+# whether a node is in something that doesn't run where it stands
+fn is_run_elsewhere(body: AliasBody, idx: Int) -> Bool:
+    mut at := idx
+    while at != body.decl:
+        at = parent_of(body, at)
+        if ",lambda,defer,errdefer,blocking,".contains(",{node_kind(at)},"):
+            return true
+    return false
+
+# the node that gives the value of `name`, or a part of it, to something else at the use `use`, or
+# -1. what only reads or changes the value in place doesn't.
+fn taker_of(af: AliasFlow, body: AliasBody, st: AliasSolve, name: Int, use: Int) -> Int:
+    mut at := use
+    mut parent := parent_of(body, at)
+    while (node_kind(parent) == "field_access" or node_kind(parent) == "index") and get_node(parent).children[0] == at:
+        at = parent
+        parent = parent_of(body, at)
+    kind := node_kind(parent)
+    if not node_may_share(af, at) or (kind == "assignment" and get_node(parent).children[0] == at):
+        return -1
+    if kind == "binary" and not node_may_share(af, parent):
+        return -1
+    # a loop over a builtin collection gets its elements, and a text only shows the value
+    if (kind == "for_stmt" and content_safe(af, at)) or kind == "string_interp":
+        if implicit_calls(parent, af.fns).is_empty():
+            return -1
+    if kind == "arg":
+        parent = parent_of(body, parent)
+    is_task := node_kind(parent_of(body, parent)) == "spawn"
+    if ",call,method_call,".contains(",{node_kind(parent)},") and not is_task and only_uses(af, parent, at):
+        r := alias_roots(af, st, parent)
+        if not r.locals.contains(name) and not r.held_locals.contains(name):
+            return -1
+    return parent
+
+# whether a call lets go of its receiver or argument `part` before it returns
+fn only_uses(af: AliasFlow, call: Int, part: Int) -> Bool:
+    if not af.targets.contains_key(call):
+        # a builtin method keeps its arguments, and a closure can keep an element of the receiver
+        if node_kind(call) != "method_call" or get_node(call).children[0] != part or receiver_kind(part) == "":
+            return false
+        gives_elements := HIGHER_ORDER_METHODS.contains(",{get_node(call).value},") and not content_safe(af, part)
+        return BUILTIN_RECEIVER_KINDS.contains(",{receiver_kind(part)},") and not gives_elements
+    for t in af.targets[call]:
+        s := summary_of(af, t).unwrap_or(af.nothing)
+        mut keys: List[String] := ["s"]
+        for p, k in params_of_fn(af, t):
+            keys.push("p{k}")
+        for key in keys.filter(fn(k: String) => call_arg(af, call, t, k) == part):
+            if s.escaped.contains(key) or s.consumed.contains_key(key) or s.kept.contains(key):
+                return false
+            for kept_with in [s.stores, s.param_calls, s.puts]:
+                for to, sources in kept_with:
+                    if to != key and sources.contains(key):
+                        return false
+    return true
 
 # whether `idx` may evaluate to a container/struct with duplicate internal
 # aliases to the same shared buffer (such as `[v, v]`, `dup_list()`,
@@ -2232,7 +2326,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     # A store inside a loop whose value originates outside the loop can place
     # the exact same buffer into the container on multiple iterations.
     for ev in st.loop_stores:
-        if value_escapes_loop_scope(af, st, groups, alias_roots(af, st, ev.b), ev.loop_node):
+        if value_escapes_loop_scope(af, body, st, groups, alias_roots(af, st, ev.b), ev.loop_node):
             for h in alias_roots(af, st, ev.a).locals:
                 st.multi_stored.insert(uf_find(st, h), true)
     # Detect duplicate stores of the same alias group into a container (or
@@ -2243,7 +2337,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
         hr := uf_find(st, h)
         dr := uf_find(st, st.held[i])
         edge_key := "{hr}:{dr}"
-        if hr == dr or seen_edges.contains_key(edge_key):
+        if hr == dr or (seen_edges.contains_key(edge_key) and not is_taken_once(af, body, st, groups, dr)):
             st.multi_stored.insert(hr, true)
         else:
             seen_edges.insert(edge_key, true)
@@ -2275,7 +2369,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
         rv := alias_roots(af, st, ev.b)
         # each pass takes another value out of a place that the block fills again
         taken := local_take_kind(ev.b, ev.block) == "take" and not take_is_blocked(af, ev.b)
-        loop_alias := ev.loop_node >= 0 and not taken and value_escapes_loop_scope(af, st, groups, rv, ev.loop_node)
+        loop_alias := ev.loop_node >= 0 and not taken and value_escapes_loop_scope(af, body, st, groups, rv, ev.loop_node)
         mut aliases := loop_alias or expr_has_internal_alias(af, st, ev.b)
         mut cross_aliases := loop_alias and guard_has_multiple_buffer_slots(af, ev.a)
         if not seen_store_groups.contains_key(tkey):
@@ -2283,9 +2377,9 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
             seen_store_groups.insert(tkey, empty_sg)
         for rg in reachable_groups(st, rv):
             if seen_store_groups[tkey].contains_key(rg):
-                aliases = true
-                if seen_store_groups[tkey][rg] != slot:
-                    cross_aliases = true
+                if not is_taken_once(af, body, st, groups, rg):
+                    aliases = true
+                    cross_aliases = cross_aliases or seen_store_groups[tkey][rg] != slot
             else:
                 seen_store_groups[tkey].insert(rg, slot)
             if st.multi_stored.contains_key(rg):

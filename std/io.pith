@@ -1,13 +1,11 @@
 # std.io - io interfaces and generic helpers
 #
-# this is the first pass at a shared io foundation for the stdlib.
-# the public surface still offers both string and bytes helpers, but
-# the transport-facing string layer now rides on top of bytes where it can.
-#
-# the key idea is simple:
 # - transports implement a small interface surface
 # - generic helpers like read_all and copy do the repetitive work once
 # - higher-level stdlib modules build on the same contracts
+#
+# there are helpers for strings and for bytes. the string helpers use the bytes
+# helpers where they can.
 #
 # handle-backed in-memory adapters are included so the helpers are easy to test.
 
@@ -23,17 +21,17 @@ DEFAULT_CHUNK_SIZE := 4096
 
 # the stream registries below are threadlocal, which under the green backend
 # means per task: a buffered reader or writer is created and used inside one
-# task, so its entries are never shared and need no lock. a process-wide mutex
-# used to wrap every buffer access anyway; at 32 workers an http server spent
-# most of its time queued on it.
+# task, so its entries are never shared and need no lock. one lock around every
+# buffer access would have the workers of a busy server queue on it.
 #
 # the handles that key them come from one process-wide counter, so a handle
 # names an entry in exactly one task's maps. a value can still die on another
 # task than the one that built it (it was handed through a channel, or a
 # spawned task held the last count), and its destructor then looks the handle
-# up in that task's maps. with a counter per task, the same number named that
-# task's own reader and the destructor closed it. with one counter it finds
-# nothing there and does nothing, which is what a close on that task does too.
+# up in that task's maps. with a counter per task, the same number could name
+# that task's own reader, and the destructor would close it. with one counter it
+# finds nothing there and does nothing, which is what a close on that task does
+# too.
 IO_HANDLES := AtomicInt(1)
 
 # the next registry handle. never reissued, and never 0.
@@ -1631,8 +1629,7 @@ fn continues_a_character(code: Int) -> Bool:
 #
 # a source read stops at a byte count, so the last character in a chunk can be
 # missing its tail. decoding the chunk as it stands would call that a decode
-# error and lose the whole read, which is what a buffered reader over a utf-8
-# file used to do whenever an accented character straddled a 4 KiB boundary.
+# error and lose the whole read.
 fn buffered_text_decode(state: BufferedReaderState, arrived: Bytes) -> String!:
     held := state.partial
     mut data := arrived

@@ -12,7 +12,7 @@ from ast import get_node, node_kind, node_value, from_import_names, from_import_
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name
 from checker_tables import record_definition, register_generic_decl_module, declaration_module
 from checker_diagnostics import report_error_at, report_error_with_fix_at, checker_note_alias_module
-from checker_state import active_assoc_bindings, active_subst_params, all_named_import_first_source, all_wildcard_import_sources, checked_module_paths, current_checker_module_path, declaring_modules, generic_declaration_map, generic_named_import_entries, generic_wildcard_import_entries, index_all_named_import_source, index_all_wildcard_import_source, module_aliases, name_visibility, suppress_unknown_type_for
+from checker_state import program, walk
 
 # ---------------------------------------------------------------
 # imports
@@ -20,7 +20,7 @@ from checker_state import active_assoc_bindings, active_subst_params, all_named_
 
 # Register an import alias for module namespace resolution
 fn register_import_alias(alias: String, module_path: String):
-    module_aliases.insert(alias, module_path)
+    walk.module_aliases.insert(alias, module_path)
 
 # the node of the `pi`th name a from-import lists, for a diagnostic about
 # that name. `import_idx` is the import or the `pub` wrapping it; an import
@@ -37,7 +37,7 @@ fn from_import_name_node(import_idx: Int, pi: Int) -> Int:
 fn note_imported_name(use_idx: Int, name: String, module_path: String):
     mut decl_idx := lookup_binding_decl_node_in_module(0, name, module_path)
     if decl_idx < 0:
-        decl_idx = generic_declaration_map.get_default(module_generic_target_name(module_path, name), -1)
+        decl_idx = program.generic_declaration_map.get_default(module_generic_target_name(module_path, name), -1)
     if decl_idx >= 0 and node_kind(use_idx) == "import_name":
         kind := node_kind(decl_idx)
         if kind == "fn_decl" or kind == "binding":
@@ -82,8 +82,7 @@ pub fn process_import_aliases(root_idx: Int):
                 mod_path := parts[0]
                 if parts.len() > 1:
                     if parts[1] == "*":
-                        generic_wildcard_import_entries.push(current_checker_module_path + "\t" + mod_path)
-                        index_all_wildcard_import_source(current_checker_module_path, mod_path)
+                        program.all_wildcard_import_sources.get_or_insert(walk.current_checker_module_path, []).push(mod_path)
                     else:
                         import_aliases := from_import_name_aliases(value)
                         for listed_name, pi in from_import_names(value):
@@ -94,7 +93,7 @@ pub fn process_import_aliases(root_idx: Int):
                                 # later as a silent unknown call in the backend.
                                 # only enforced for modules this run has actually
                                 # registered, so single-file checks stay quiet.
-                                if checked_module_paths.contains_key(mod_path):
+                                if program.checked_module_paths.contains_key(mod_path):
                                     if not module_name_is_visible(mod_path, imported_name):
                                         report_private_import(from_import_name_node(child, pi), imported_name, mod_path)
                                     elif not module_declares(mod_path, imported_name):
@@ -107,8 +106,7 @@ pub fn process_import_aliases(root_idx: Int):
                                     register_import_alias(receiver, mod_path)
                                     checker_note_alias_module(receiver, mod_path)
                                     continue
-                                generic_named_import_entries.push(current_checker_module_path + "\t" + imported_name + "\t" + mod_path)
-                                index_all_named_import_source(current_checker_module_path + "\t" + imported_name, mod_path)
+                                program.all_named_import_first_source.get_or_insert(walk.current_checker_module_path + "\t" + imported_name, mod_path)
 
 # ---------------------------------------------------------------
 # what a module declares, and for whom
@@ -119,18 +117,18 @@ pub fn process_import_aliases(root_idx: Int):
 # and the functions of some std modules are builtins. only a name it positively knows
 # is private is refused.
 fn module_name_is_visible(module_path: String, name: String) -> Bool:
-    return module_path == current_checker_module_path or name_visibility.get_default(module_generic_target_name(module_path, name), true)
+    return module_path == walk.current_checker_module_path or program.name_visibility.get_default(module_generic_target_name(module_path, name), true)
 
 # whether `module_path` declares `name`, or could: a type that no module declares is a
 # builtin, which any module can stand for, and single-file mode registers no other module.
 pub fn module_declares(module_path: String, name: String) -> Bool:
-    if name_visibility.contains_key(module_generic_target_name(module_path, name)) or module_declared_top_level(name, module_path):
+    if program.name_visibility.contains_key(module_generic_target_name(module_path, name)) or module_declared_top_level(name, module_path):
         return true
-    return not checked_module_paths.contains_key(module_path) or (lookup_type_id(name) >= 0 and module_of_type(name) == none)
+    return not program.checked_module_paths.contains_key(module_path) or (lookup_type_id(name) >= 0 and module_of_type(name) == none)
 
 # whether `module_path` declares `name` with `pub`.
 fn module_exports(module_path: String, name: String) -> Bool:
-    return name_visibility.get_default(module_generic_target_name(module_path, name), false)
+    return program.name_visibility.get_default(module_generic_target_name(module_path, name), false)
 
 # whether the name that `decl_idx` declares can be imported from its module.
 pub fn c_is_exported(decl_idx: Int, name: String) -> Bool:
@@ -139,7 +137,7 @@ pub fn c_is_exported(decl_idx: Int, name: String) -> Bool:
 # E251 for `alias.name` when the module keeps `name` to itself. an import that gives such
 # a name another one has reported it already.
 pub fn refuse_private_member(at: Int, alias: String, name: String) -> Bool:
-    if module_name_is_visible(module_aliases[alias], name):
+    if module_name_is_visible(walk.module_aliases[alias], name):
         return false
     if from_import_alias_of(alias) == none:
         report_error_at(at, "E251", "'{name}' is not public in module '{alias}'")
@@ -148,8 +146,8 @@ pub fn refuse_private_member(at: Int, alias: String, name: String) -> Bool:
 # a module that the current one imports with `*` and that keeps `name` to itself, or "".
 # a declaration of the current module and an import that brings the name win.
 fn private_wildcard_source(name: String) -> String:
-    sources := all_wildcard_import_sources.get_default(current_checker_module_path, [])
-    if sources.is_empty() or current_module_imports_name(name) or name_visibility.contains_key(module_generic_target_name(current_checker_module_path, name)):
+    sources := program.all_wildcard_import_sources.get_default(walk.current_checker_module_path, [])
+    if sources.is_empty() or current_module_imports_name(name) or program.name_visibility.contains_key(module_generic_target_name(walk.current_checker_module_path, name)):
         return ""
     for source in sources:
         if not module_name_is_visible(source, name):
@@ -200,20 +198,20 @@ pub fn current_module_imports_name(name: String) -> Bool:
 # `name`, or "". first matching entry wins; an aliased or wildcard import
 # leaves the name unresolved here and the caller keeps the global answer.
 pub fn from_import_source_module(name: String) -> String:
-    key := current_checker_module_path + "\t" + name
-    return all_named_import_first_source.get_default(key, "")
+    key := walk.current_checker_module_path + "\t" + name
+    return program.all_named_import_first_source.get_default(key, "")
 
 # the modules that the current one imports with `*` and that export `name`.
 fn wildcard_sources(name: String) -> List[String]:
-    sources := declaring_sources(all_wildcard_import_sources, name)
+    sources := declaring_sources(program.all_wildcard_import_sources, name)
     return if sources.is_empty(): sources else: sources.filter(fn(source: String) => module_exports(source, name))
 
 # the modules that `imports` lists for the current one and that declare `name`.
 fn declaring_sources(imports: Map[String, List[String]], name: String) -> List[String]:
-    if not imports.contains_key(current_checker_module_path) or not declaring_modules.contains_key(name):
+    if not imports.contains_key(walk.current_checker_module_path) or not program.declaring_modules.contains_key(name):
         return []
-    declared_in := declaring_modules[name]
-    return imports[current_checker_module_path].filter(fn(source: String) => declared_in.contains(source))
+    declared_in := program.declaring_modules[name]
+    return imports[walk.current_checker_module_path].filter(fn(source: String) => declared_in.contains(source))
 
 # the modules a bare `name` in the current module may come from by import:
 # the source of a from-import naming it, or else every module the current one
@@ -224,21 +222,21 @@ pub fn bare_name_import_sources(name: String) -> List[String]:
     if named.len() > 0:
         return [named]
     sources := wildcard_sources(name)
-    if sources.len() > 0 and lookup_binding_decl_node_in_module(0, name, current_checker_module_path) >= 0:
+    if sources.len() > 0 and lookup_binding_decl_node_in_module(0, name, walk.current_checker_module_path) >= 0:
         return []
     return sources
 
 # whether `name` means something the program declares: a local, a function of
 # this module or an imported one. such a name wins over a builtin.
 fn is_program_name(name: String, scope_id: Int) -> Bool:
-    idx := lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
+    idx := lookup_binding_index_preferring(scope_id, name, walk.current_checker_module_path, bare_name_import_sources(name))
     return idx >= 0 and binding_decl_node_at(idx) >= 0
 
 # the binding a bare name means in the module being checked, or -1. the scope of the
 # top-level names is shared by every module, so the last binding of the name can be
 # another module's.
 pub fn own_binding_index(scope_id: Int, name: String) -> Int:
-    return lookup_binding_index_preferring(scope_id, name, current_checker_module_path, bare_name_import_sources(name))
+    return lookup_binding_index_preferring(scope_id, name, walk.current_checker_module_path, bare_name_import_sources(name))
 
 # ---------------------------------------------------------------
 # generic declarations
@@ -247,11 +245,11 @@ pub fn own_binding_index(scope_id: Int, name: String) -> Int:
 # file a generic function or type under its name in the current module, for
 # resolve_generic_declaration_key.
 pub fn register_generic_declaration(name: String, node_idx: Int):
-    key := module_generic_target_name(current_checker_module_path, name)
-    generic_declaration_map.insert(key, node_idx)
-    register_generic_decl_module(node_idx, current_checker_module_path)
-    if current_checker_module_path.len() > 0 and generic_declaration_map.contains_key(name) == false:
-        generic_declaration_map.insert(name, node_idx)
+    key := module_generic_target_name(walk.current_checker_module_path, name)
+    program.generic_declaration_map.insert(key, node_idx)
+    register_generic_decl_module(node_idx, walk.current_checker_module_path)
+    if walk.current_checker_module_path.len() > 0 and program.generic_declaration_map.contains_key(name) == false:
+        program.generic_declaration_map.insert(name, node_idx)
 
 # the key generic_declaration_map holds `name` under as seen from the module being
 # checked, or "" when the program has no such declaration. the module's own declaration
@@ -259,14 +257,14 @@ pub fn register_generic_declaration(name: String, node_idx: Int):
 # declares the name, which is the right one for a type, whose name is unique, and for a name
 # that is a key already.
 fn resolve_generic_declaration_key(name: String) -> String:
-    own_key := module_generic_target_name(current_checker_module_path, name)
-    if generic_declaration_map.contains_key(own_key) and declaration_module(generic_declaration_map[own_key]) == current_checker_module_path:
+    own_key := module_generic_target_name(walk.current_checker_module_path, name)
+    if program.generic_declaration_map.contains_key(own_key) and declaration_module(program.generic_declaration_map[own_key]) == walk.current_checker_module_path:
         return own_key
     for source in bare_name_import_sources(name):
         imported_key := module_generic_target_name(source, name)
-        if generic_declaration_map.contains_key(imported_key):
+        if program.generic_declaration_map.contains_key(imported_key):
             return imported_key
-    return if generic_declaration_map.contains_key(name): name else: ""
+    return if program.generic_declaration_map.contains_key(name): name else: ""
 
 # whether `name` names a generic function or struct visible from the
 # module being checked. pass a base name with no type arguments: run it
@@ -282,7 +280,7 @@ pub fn has_generic_declaration(name: String) -> Bool:
 pub fn get_generic_declaration_index(name: String) -> Int:
     key := resolve_generic_declaration_key(name)
     if key.len() > 0:
-        return generic_declaration_map[key]
+        return program.generic_declaration_map[key]
     return -1
 
 # the same for a generic function or type, which has no binding. the table of those has
@@ -290,7 +288,7 @@ pub fn get_generic_declaration_index(name: String) -> Int:
 pub fn is_program_generic(name: String) -> Bool:
     if not has_generic_declaration(name):
         return false
-    return current_module_imports_name(name) or declaration_module(get_generic_declaration_index(name)) == current_checker_module_path
+    return current_module_imports_name(name) or declaration_module(get_generic_declaration_index(name)) == walk.current_checker_module_path
 
 # whether a call of `name` means something of the program, and not the builtin that has the name
 # as well.
@@ -310,7 +308,7 @@ pub fn refuse_foreign_generic(at: Int, name: String) -> Bool:
 
 # whether `name` is a type parameter or an associated type of what is being checked.
 fn is_type_parameter(name: String) -> Bool:
-    return active_subst_params.contains(name) or active_assoc_bindings.contains_key(name) or suppress_unknown_type_for.contains_key(name)
+    return walk.active_subst_params.contains(name) or walk.active_assoc_bindings.contains_key(name) or walk.suppress_unknown_type_for.contains_key(name)
 
 # report each type in a declaration of the module that the module cannot name: one that its
 # own module keeps to itself, and one of another module that is not imported. `outer` holds
@@ -345,19 +343,19 @@ pub fn refuse_type(at: Int, name: String) -> Bool:
 # E251 for `alias.Type`.
 pub fn refuse_private_type(at: Int, written: String) -> Bool:
     parts := split_qualified_name(written)
-    return parts.1 != "" and module_aliases.contains_key(parts.0) and refuse_private_member(at, parts.0, parts.1)
+    return parts.1 != "" and walk.module_aliases.contains_key(parts.0) and refuse_private_member(at, parts.0, parts.1)
 
 # E202 for the interface `alias.Name` when no import has that alias, or when its module does not
 # declare the name. nothing resolves an interface the way a type is resolved.
 fn refuse_unknown_interface(at: Int):
     parts := split_qualified_name(node_value(at))
-    if parts.1 != "" and not (module_aliases.contains_key(parts.0) and module_declares(module_aliases[parts.0], parts.1)):
+    if parts.1 != "" and not (walk.module_aliases.contains_key(parts.0) and module_declares(walk.module_aliases[parts.0], parts.1)):
         report_error_at(at, "E202", "unknown interface: {node_value(at)}")
 
 # E201 or E237 for the bare name of another module's type that no import brings here.
 pub fn refuse_foreign_type(at: Int, name: String) -> Bool:
-    home := module_of_type(name).unwrap_or(current_checker_module_path)
-    if home == current_checker_module_path or is_type_parameter(name) or current_module_imports_name(name):
+    home := module_of_type(name).unwrap_or(walk.current_checker_module_path)
+    if home == walk.current_checker_module_path or is_type_parameter(name) or current_module_imports_name(name):
         return false
     report_not_imported(at, name)
     return true

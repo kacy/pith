@@ -17,7 +17,7 @@ from checker_extern import C_FLOAT
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_diagnostics import checker_set_file_path, checker_current_node_index, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_message_suffix
 from checker_interfaces import has_interface_declaration
-from checker_state import active_assoc_bindings, active_subst_args, active_subst_params, assoc_type_binding_node, checker_module_alias_lists, checker_module_files, current_checker_module_path, current_scope, generic_declaration_map, module_aliases, registering_pass_active, resolving_c_types, resolving_type_node, settling_aliases, signature_alias_tables, struct_field_default_nodes, suppress_unknown_type_for, type_resolve_depth, waiting_aliases, waiting_aliases_module
+from checker_state import program, walk
 from checker_names import bare_name_import_sources, check_declared_type_names, get_generic_declaration_index, has_generic_declaration, module_declares
 
 # ---------------------------------------------------------------
@@ -34,20 +34,20 @@ pub fn resolve_written_type(type_idx: Int) -> Int:
 pub fn resolve_type_implementation(node_idx: Int) -> Int:
     if node_idx < 0:
         return TID_ERR
-    type_resolve_depth += 1
-    if type_resolve_depth > 128:
-        type_resolve_depth -= 1
+    walk.type_resolve_depth += 1
+    if walk.type_resolve_depth > 128:
+        walk.type_resolve_depth -= 1
         report_error("E233", "type nesting too deep")
         return TID_ERR
     node := get_node(node_idx)
     mut result := TID_ERR
     if node.kind == "generic_type" and node.value == "Array":
-        result = make_array_type(node_idx, node.children, resolve_type_implementation(node.children[0]), active_subst_params)
+        result = make_array_type(node_idx, node.children, resolve_type_implementation(node.children[0]), walk.active_subst_params)
     elif node.kind == "type" or node.kind == "generic_type":
-        outer_type_node := resolving_type_node
-        resolving_type_node = node_idx
+        outer_type_node := walk.resolving_type_node
+        walk.resolving_type_node = node_idx
         result = if node.kind == "type": resolve_named_type(node.value) else: resolve_generic_type_from_node(node)
-        resolving_type_node = outer_type_node
+        walk.resolving_type_node = outer_type_node
     elif node.kind == "array_length":
         report_error_at(node_idx, "E202", "{node.value} is not a type, and only an Array has a length")
     elif node.kind == "optional_type":
@@ -77,7 +77,7 @@ pub fn resolve_type_implementation(node_idx: Int) -> Int:
             elif cn.kind == "returns":
                 ret = resolve_type_implementation(cn.children[0])
         result = add_type_info(ti_function(params, ret))
-    type_resolve_depth -= 1
+    walk.type_resolve_depth -= 1
     return if refuse_misplaced_array(node_idx, result): TID_ERR else: result
 
 # the type of a name without type arguments: a type parameter or an associated type of what is
@@ -86,27 +86,27 @@ pub fn resolve_named_type(name: String) -> Int:
     # a generic body walked against concrete types: its type parameters
     # resolve to those types before anything else is consulted, and a
     # dotted `T.Item` resolves through the concrete type's own binding
-    if active_subst_params.len() > 0:
-        for sp, si in active_subst_params:
+    if walk.active_subst_params.len() > 0:
+        for sp, si in walk.active_subst_params:
             if sp == name:
-                return active_subst_args[si]
+                return walk.active_subst_args[si]
         if name.contains("."):
             sparts := name.split(".")
             if sparts.len() == 2:
-                for sp, si in active_subst_params:
+                for sp, si in walk.active_subst_params:
                     if sp == sparts[0]:
-                        assoc := resolve_assoc_type_of_instance(active_subst_args[si], sparts[1])
+                        assoc := resolve_assoc_type_of_instance(walk.active_subst_args[si], sparts[1])
                         if is_error_type(assoc) == false:
                             return assoc
     # an associated type name resolves to the binding of the impl currently
     # being processed (e.g. `Item` -> `Int` inside `impl Container for IntBox`)
-    if active_assoc_bindings.contains_key(name):
-        return active_assoc_bindings[name]
+    if walk.active_assoc_bindings.contains_key(name):
+        return walk.active_assoc_bindings[name]
     # a dotted `T.Item` where T is a suppressed generic param isn't a real type
     # yet — dispatch substitutes T and resolves the binding later
     if name.contains("."):
         dparts := name.split(".")
-        if dparts.len() == 2 and suppress_unknown_type_for.contains_key(dparts[0]):
+        if dparts.len() == 2 and walk.suppress_unknown_type_for.contains_key(dparts[0]):
             return TID_ERR
     settle_waiting_alias(name)
     # module-scoped resolution wins so same-named structs in different modules
@@ -120,12 +120,12 @@ pub fn resolve_named_type(name: String) -> Int:
         # methods on a generic struct can reference the struct's type params
         # (T, U, ...) — at registration time those aren't real types yet, but
         # dispatch will re-resolve them with substitution
-        if suppress_unknown_type_for.contains_key(resolved_name):
+        if walk.suppress_unknown_type_for.contains_key(resolved_name):
             return TID_ERR
         if name == C_FLOAT:
-            if resolving_c_types:
+            if walk.resolving_c_types:
                 return TID_FLOAT
-            report_error_with_fix_at(resolving_type_node, "E325", "Float32 is only for C functions and for memory that a Pointer reads", "use Float, which C calls double")
+            report_error_with_fix_at(walk.resolving_type_node, "E325", "Float32 is only for C functions and for memory that a Pointer reads", "use Float, which C calls double")
             return TID_ERR
         report_unknown_type("unknown type: " + name)
         return TID_ERR
@@ -142,17 +142,17 @@ pub fn resolve_type_name_module_scoped(name: String) -> Int:
     parts := split_qualified_name(name)
     alias := parts.0
     member := parts.1
-    if member != "" and module_aliases.contains_key(alias):
+    if member != "" and walk.module_aliases.contains_key(alias):
         # `alias.Type` — bind to the aliased module's own declaration, never to
         # whatever module last registered this name into the global table.
-        return lookup_qualified_type_id(module_aliases[alias], member)
+        return lookup_qualified_type_id(walk.module_aliases[alias], member)
     if member == "":
         # a bare name — prefer the current module's (or entry file's) own
         # declaration, then any type brought in by `from mod import Type` or
         # `from mod import *`, so a module checked later that declares a
         # same-named struct cannot hijack the global name table.
-        if current_checker_module_path.len() > 0:
-            own := lookup_qualified_type_id(current_checker_module_path, name)
+        if walk.current_checker_module_path.len() > 0:
+            own := lookup_qualified_type_id(walk.current_checker_module_path, name)
             if own >= 0:
                 return own
         else:
@@ -172,30 +172,30 @@ pub fn resolve_imported_type_name(name: String) -> String:
     member := parts.1
     if member == "":
         return name
-    if module_aliases.contains_key(alias) and lookup_type_id(member) >= 0 and module_declares(module_aliases[alias], member):
+    if walk.module_aliases.contains_key(alias) and lookup_type_id(member) >= 0 and module_declares(walk.module_aliases[alias], member):
         return member
     return name
 
 # register the alias `name` of the module being registered, unless a use above its
 # declaration has done so.
 pub fn settle_waiting_alias(name: String):
-    if not waiting_aliases.contains_key(name) or waiting_aliases_module != current_checker_module_path:
+    if not walk.waiting_aliases.contains_key(name) or walk.waiting_aliases_module != walk.current_checker_module_path:
         return
-    alias_idx := waiting_aliases[name]
-    if settling_aliases.contains(name):
+    alias_idx := walk.waiting_aliases[name]
+    if walk.settling_aliases.contains(name):
         report_error_at(alias_idx, "E233", "the type alias '" + name + "' refers to itself")
         register_module_type_name(name, TID_ERR)
-        waiting_aliases.remove(name)
+        walk.waiting_aliases.remove(name)
         return
-    settling_aliases.add(name)
+    walk.settling_aliases.add(name)
     target := resolve_type_implementation(node_child(alias_idx, 0))
-    settling_aliases.remove(name)
-    if waiting_aliases.contains_key(name):
+    walk.settling_aliases.remove(name)
+    if walk.waiting_aliases.contains_key(name):
         register_module_type_name(name, target)
         # an alias of an enum names its variants too, and the enum's name is a binding
         if get_type_info(target).kind == "enum":
-            define_binding_at(current_scope, name, target, false, alias_idx)
-        waiting_aliases.remove(name)
+            define_binding_at(program.current_scope, name, target, false, alias_idx)
+        walk.waiting_aliases.remove(name)
 
 # register a user-declared type name both globally and under the module that
 # declared it. the qualified entry lets resolve_named_type prefer this module's
@@ -203,16 +203,16 @@ pub fn settle_waiting_alias(name: String):
 # global table.
 pub fn register_module_type_name(name: String, tid: Int):
     register_type_name(name, tid)
-    register_qualified_type_name(current_checker_module_path, name, tid)
+    register_qualified_type_name(walk.current_checker_module_path, name, tid)
 
 fn resolve_generic_type_from_node(node: Node) -> Int:
     mut base := resolve_imported_type_name(node.value)
     # `alias.Box[T]` names the aliased module's generic, which a plain type
     # this module declares under the bare name must not shadow
     parts := split_qualified_name(node.value)
-    if parts.1 != "" and module_aliases.contains_key(parts.0):
-        qualified := module_generic_target_name(module_aliases[parts.0], parts.1)
-        if generic_declaration_map.contains_key(qualified):
+    if parts.1 != "" and walk.module_aliases.contains_key(parts.0):
+        qualified := module_generic_target_name(walk.module_aliases[parts.0], parts.1)
+        if program.generic_declaration_map.contains_key(qualified):
             base = qualified
     mut type_args: List[Int] := []
     for child in node.children:
@@ -253,10 +253,10 @@ pub fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
         return intern_channel_type(type_args[0])
     # user-defined generic types (module-qualified or bare)
     parts := split_qualified_name(base)
-    if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
-        mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
-        if generic_declaration_map.contains_key(mkey):
-            return instantiate_checked_generic_type(generic_declaration_map[mkey], type_args)
+    if parts.0.len() > 0 and walk.module_aliases.contains_key(parts.0):
+        mkey := module_generic_target_name(walk.module_aliases[parts.0], parts.1)
+        if program.generic_declaration_map.contains_key(mkey):
+            return instantiate_checked_generic_type(program.generic_declaration_map[mkey], type_args)
     if has_generic_declaration(base):
         decl_idx := get_generic_declaration_index(base)
         return instantiate_checked_generic_type(decl_idx, type_args)
@@ -269,8 +269,8 @@ pub fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
 
 # E202 at the type being resolved.
 fn report_unknown_type(message: String):
-    if resolving_type_node >= 0:
-        report_error_at(resolving_type_node, "E202", message)
+    if walk.resolving_type_node >= 0:
+        report_error_at(walk.resolving_type_node, "E202", message)
     else:
         report_error("E202", message)
 
@@ -376,9 +376,9 @@ pub fn resolve_assoc_type_of_instance(inst_tid: Int, member: String) -> Int:
         return TID_ERR
     base := strip_generic_params(get_type_name(inst_tid))
     bkey := base + "." + member
-    if assoc_type_binding_node.contains_key(bkey) == false:
+    if program.assoc_type_binding_node.contains_key(bkey) == false:
         return TID_ERR
-    binding_node := assoc_type_binding_node[bkey]
+    binding_node := program.assoc_type_binding_node[bkey]
     mut params: List[String] := []
     args := generic_instance_args_of(inst_tid)
     if args.len() > 0:
@@ -498,7 +498,7 @@ pub fn build_instantiated_type_name(base: String, type_args: List[Int]) -> Strin
 # meet the bounds. while declarations are registered the bounds are not checked: an `impl` further
 # down can still meet them.
 pub fn instantiate_checked_generic_type(decl_idx: Int, type_args: List[Int]) -> Int:
-    if not registering_pass_active:
+    if not walk.registering_pass_active:
         decl := get_node(decl_idx)
         generic_params := collect_generic_parameter_names(decl)
         if generic_params.len() == type_args.len():
@@ -567,7 +567,7 @@ pub fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> I
                 if cn.value.contains(" weak"):
                     check_weak_field(fname, ftid)
                 if cn.children.len() > 1:
-                    struct_field_default_nodes.insert(inst_name + "." + fname, cn.children[1])
+                    program.struct_field_default_nodes.insert(inst_name + "." + fname, cn.children[1])
             else:
                 field_types.push(TID_ERR)
     leave_signature_scope(user)
@@ -634,7 +634,7 @@ pub fn request_instance(decl_idx: Int, type_arguments: String) -> Int:
         return request
     if let refusal = instance_refusal(decl_idx):
         file := checker_current_file_path()
-        checker_set_file_path(checker_module_files.get_default(declaration_module(refusal.decl_idx), file))
+        checker_set_file_path(program.checker_module_files.get_default(declaration_module(refusal.decl_idx), file))
         suffix := checker_set_message_suffix("")
         report_error_at_name(refusal.decl_idx, "E267", refusal.reason)
         checker_set_message_suffix(suffix)
@@ -797,15 +797,15 @@ struct SignatureScope:
 # the import aliases recorded for `module_path`, parsed once. a large program
 # resolves a method signature from another module many times over.
 fn signature_module_aliases(module_path: String) -> Map[String, String]:
-    if signature_alias_tables.contains_key(module_path):
-        return signature_alias_tables[module_path]
+    if program.signature_alias_tables.contains_key(module_path):
+        return program.signature_alias_tables[module_path]
     mut aliases: Map[String, String] := {}
-    if checker_module_alias_lists.contains_key(module_path):
-        for entry in checker_module_alias_lists[module_path].split("\t"):
+    if program.checker_module_alias_lists.contains_key(module_path):
+        for entry in program.checker_module_alias_lists[module_path].split("\t"):
             pair := entry.split("=")
             if pair.len() == 2:
                 aliases.insert(pair[0], pair[1])
-    signature_alias_tables.insert(module_path, aliases)
+    program.signature_alias_tables.insert(module_path, aliases)
     return aliases
 
 # resolve type names as the module that declared `decl_idx` wrote them, until
@@ -816,24 +816,24 @@ fn signature_module_aliases(module_path: String) -> Map[String, String]:
 # the declaration uses. this swaps only what a type lookup reads, so it is cheap enough
 # to run per call, unlike enter_module_context.
 pub fn enter_signature_scope(decl_idx: Int) -> SignatureScope:
-    return enter_module_scope(if has_declaration_module(decl_idx): declaration_module(decl_idx) else: current_checker_module_path)
+    return enter_module_scope(if has_declaration_module(decl_idx): declaration_module(decl_idx) else: walk.current_checker_module_path)
 
 # the same for the module `declared_in`.
 pub fn enter_module_scope(declared_in: String) -> SignatureScope:
-    saved := SignatureScope(current_checker_module_path, module_aliases, active_subst_params, active_subst_args)
-    if active_subst_params.len() > 0:
-        active_subst_params = []
-        active_subst_args = []
-    if declared_in != current_checker_module_path:
-        current_checker_module_path = declared_in
+    saved := SignatureScope(walk.current_checker_module_path, walk.module_aliases, walk.active_subst_params, walk.active_subst_args)
+    if walk.active_subst_params.len() > 0:
+        walk.active_subst_params = []
+        walk.active_subst_args = []
+    if declared_in != walk.current_checker_module_path:
+        walk.current_checker_module_path = declared_in
         set_defining_module(declared_in)
-        module_aliases = signature_module_aliases(declared_in)
+        walk.module_aliases = signature_module_aliases(declared_in)
     return saved
 
 # put back what enter_signature_scope replaced.
 pub fn leave_signature_scope(saved: SignatureScope):
-    current_checker_module_path = saved.module_path
+    walk.current_checker_module_path = saved.module_path
     set_defining_module(saved.module_path)
-    module_aliases = saved.aliases
-    active_subst_params = saved.subst_params
-    active_subst_args = saved.subst_args
+    walk.module_aliases = saved.aliases
+    walk.active_subst_params = saved.subst_params
+    walk.active_subst_args = saved.subst_args

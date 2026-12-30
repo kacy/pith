@@ -18,7 +18,7 @@ from checker_equality import types_structurally_equal
 from checker_diagnostics import report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix_at_name
 from checker_interfaces import register_interface_declaration_name
 from checker_methods import register_method_signature, has_method_declaration, method_tid_key, register_method_owner, clear_method_owner, note_replaced_method
-from checker_state import active_assoc_bindings, assoc_type_binding_node, current_checker_module_path, current_scope, declaring_modules, generic_declaration_map, impl_interface_args, interface_assoc_types, interface_default_method_decls, method_declared_kinds, method_type_map, module_aliases, name_visibility, predeclared_type_ids, registering_pass_active, resolving_c_types, struct_field_default_nodes, suppress_unknown_type_for, type_assoc_names, waiting_aliases, waiting_aliases_module
+from checker_state import program, walk
 from checker_names import check_declared_type_names, get_generic_declaration_index, has_generic_declaration, register_generic_declaration
 from checker_types import build_interface_type_name, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_signature_scope, get_type_node_name, leave_signature_scope, register_module_type_name, resolve_imported_type_name, resolve_type_implementation, resolve_type_name_module_scoped, settle_waiting_alias
 
@@ -29,8 +29,8 @@ from checker_types import build_interface_type_name, check_weak_field, collect_f
 # run this before c_check_all; checking a body first would report the
 # names below it as unknown.
 pub fn c_register_all(root_idx: Int):
-    prev_reg := registering_pass_active
-    registering_pass_active = true
+    prev_reg := walk.registering_pass_active
+    walk.registering_pass_active = true
     root := get_node(root_idx)
     register_names(root)
     for child in root.children:
@@ -44,7 +44,7 @@ pub fn c_register_all(root_idx: Int):
     # interface default methods they did not override
     for child in root.children:
         fill_interface_defaults_for(child)
-    registering_pass_active = prev_reg
+    walk.registering_pass_active = prev_reg
 
 # the declarations at the top of a module that give something a name.
 NAMING_KINDS := {"fn_decl", "struct_decl", "enum_decl", "interface_decl", "type_alias", "binding"}
@@ -68,8 +68,8 @@ fn register_names(root: Node):
             report_error_at_name(idx, "E203", "duplicate definition of '{words[0]}', which line {line} defines too")
         else:
             lines.insert(words[0], node.name_line)
-            name_visibility.insert(module_generic_target_name(current_checker_module_path, words[0]), node_kind(child) == "pub")
-            declaring_modules.get_or_insert(words[0], []).push(current_checker_module_path)
+            program.name_visibility.insert(module_generic_target_name(walk.current_checker_module_path, words[0]), node_kind(child) == "pub")
+            program.declaring_modules.get_or_insert(words[0], []).push(walk.current_checker_module_path)
 
 # give every plain struct and enum of the module its type id, with no fields
 # or variants yet, before any of them is registered. a field or a payload can
@@ -77,8 +77,8 @@ fn register_names(root: Node):
 # (`Folder(List[Entry])`); registration fills each one in. a generic type is
 # registered whole, and an alias waits for its first use.
 fn predeclare_types(root: Node):
-    waiting_aliases = {}
-    waiting_aliases_module = current_checker_module_path
+    walk.waiting_aliases = {}
+    walk.waiting_aliases_module = walk.current_checker_module_path
     for child in root.children:
         mut idx := child
         if node_kind(idx) == "pub":
@@ -87,7 +87,7 @@ fn predeclare_types(root: Node):
         if is_builtin_type_name(node.value):
             continue
         if node.kind == "type_alias":
-            waiting_aliases.insert(node.value, idx)
+            walk.waiting_aliases.insert(node.value, idx)
         if node.kind != "struct_decl" and node.kind != "enum_decl":
             continue
         if declaration_has_generic_params(node):
@@ -103,12 +103,12 @@ fn predeclare_types(root: Node):
         else:
             tid = add_type_info(ti_enum(node.value, empty_names, empty_payloads))
         register_module_type_name(node.value, tid)
-        predeclared_type_ids.insert(idx, tid)
+        program.predeclared_type_ids.insert(idx, tid)
 
 # the type id predeclare_types gave a declaration, or a new one from `info`.
 fn declared_type_id(node_idx: Int, info: TypeInfo) -> Int:
-    if predeclared_type_ids.contains_key(node_idx):
-        tid := predeclared_type_ids[node_idx]
+    if program.predeclared_type_ids.contains_key(node_idx):
+        tid := program.predeclared_type_ids[node_idx]
         set_type_info(tid, info)
         return tid
     return add_type_info(info)
@@ -170,15 +170,15 @@ fn register_function_declaration(node_idx: Int, node: Node):
     # resolve function signature
     fn_tid := resolve_function_signature(node)
     if fn_tid >= 0:
-        define_binding_at(current_scope, name, fn_tid, false, node_idx)
-        if current_checker_module_path.len() > 0:
-            define_binding_at(current_scope, module_generic_target_name(current_checker_module_path, name), fn_tid, false, node_idx)
+        define_binding_at(program.current_scope, name, fn_tid, false, node_idx)
+        if walk.current_checker_module_path.len() > 0:
+            define_binding_at(program.current_scope, module_generic_target_name(walk.current_checker_module_path, name), fn_tid, false, node_idx)
 
 fn resolve_function_signature(node: Node) -> Int:
-    before := resolving_c_types
-    resolving_c_types = extern_library(node) != ""
+    before := walk.resolving_c_types
+    walk.resolving_c_types = extern_library(node) != ""
     signature := resolve_signature_types(node)
-    resolving_c_types = before
+    walk.resolving_c_types = before
     return signature
 
 fn resolve_signature_types(node: Node) -> Int:
@@ -231,7 +231,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                 report_error_at(node_idx, "E274", "a guard block is not allowed in a generic struct")
             check_generic_field_default(child, generic_params)
         register_generic_declaration(name, node_idx)
-        define_binding_at(current_scope, name, TID_ERR, false, node_idx)
+        define_binding_at(program.current_scope, name, TID_ERR, false, node_idx)
         return
     base_name := name
     # register the name first, with a placeholder, so a field can reference the
@@ -242,8 +242,8 @@ fn register_struct_declaration(node_idx: Int, node: Node):
     mut empty_bools: List[Bool] := []
     tid := declared_type_id(node_idx, ti_struct(base_name, empty_names, empty_ints, empty_bools, empty_bools))
     register_module_type_name(base_name, tid)
-    register_struct_decl_module(tid, current_checker_module_path)
-    define_binding_at(current_scope, base_name, tid, false, node_idx)
+    register_struct_decl_module(tid, walk.current_checker_module_path)
+    define_binding_at(program.current_scope, base_name, tid, false, node_idx)
     # non-generic: resolve field types immediately
     mut field_names: List[String] := []
     mut field_types: List[Int] := []
@@ -266,16 +266,16 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                 register_struct_field_frozen(tid, fname)
             field_names.push(fname)
             if cn.children.len() > 0:
-                before := resolving_c_types
-                resolving_c_types = extern_library(node) != ""
+                before := walk.resolving_c_types
+                walk.resolving_c_types = extern_library(node) != ""
                 ftid := resolve_type_implementation(cn.children[0])
-                resolving_c_types = before
+                walk.resolving_c_types = before
                 field_types.push(ftid)
                 if cn.value.contains(" weak"):
                     check_weak_field(fname, ftid)
                     register_struct_field_weak(tid, fname)
                 if cn.children.len() > 1:
-                    struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
+                    program.struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
             else:
                 field_types.push(TID_ERR)
             field_pub.push(is_pub)
@@ -327,7 +327,7 @@ fn register_enum_declaration(node_idx: Int, node: Node):
         return
     if declaration_has_generic_params(node):
         register_generic_declaration(name, node_idx)
-        define_binding_at(current_scope, name, TID_ERR, false, node_idx)
+        define_binding_at(program.current_scope, name, TID_ERR, false, node_idx)
         return
     base_name := name
     # non-generic: resolve variant types immediately
@@ -344,7 +344,7 @@ fn register_enum_declaration(node_idx: Int, node: Node):
             variant_types.push(vtypes)
     tid := declared_type_id(node_idx, ti_enum(base_name, variant_names, variant_types))
     register_module_type_name(base_name, tid)
-    define_binding_at(current_scope, base_name, tid, false, node_idx)
+    define_binding_at(program.current_scope, base_name, tid, false, node_idx)
 
 # ---------------------------------------------------------------
 # interfaces and impls
@@ -364,7 +364,7 @@ fn register_interface_declaration(node_idx: Int, node: Node):
         elif cn.kind == "assoc_type":
             assoc_names.push(cn.value)
     if assoc_names.len() > 0:
-        interface_assoc_types.insert(base_name, assoc_names.join(","))
+        program.interface_assoc_types.insert(base_name, assoc_names.join(","))
     if generic_names.len() > 0:
         name = build_interface_type_name(name, generic_names)
     # register as a zero-field struct in type table (so it's resolvable)
@@ -382,10 +382,10 @@ fn register_interface_declaration(node_idx: Int, node: Node):
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "fn_decl" or cn.kind == "fn_sig":
-            register_impl_member_module(child, current_checker_module_path)
+            register_impl_member_module(child, walk.current_checker_module_path)
             refuse_array_signature(child)
             if cn.kind == "fn_decl":
-                interface_default_method_decls.insert(child, true)
+                program.interface_default_method_decls.insert(child, true)
             if fn_decl_has_holding(child):
                 report_error_at(child, "E272", "interface method '" + cn.value + "' cannot declare holding — callers through the interface cannot enforce the lock")
 
@@ -398,11 +398,11 @@ pub fn resolve_impl_target_base(type_node: Node, validate: Bool) -> String:
         mut decl_idx := -1
         mut bare := raw
         parts := split_qualified_name(raw)
-        if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
+        if parts.0.len() > 0 and walk.module_aliases.contains_key(parts.0):
             bare = parts.1
-            mkey := module_generic_target_name(module_aliases[parts.0], bare)
-            if generic_declaration_map.contains_key(mkey):
-                decl_idx = generic_declaration_map[mkey]
+            mkey := module_generic_target_name(walk.module_aliases[parts.0], bare)
+            if program.generic_declaration_map.contains_key(mkey):
+                decl_idx = program.generic_declaration_map[mkey]
         if decl_idx < 0 and has_generic_declaration(bare):
             decl_idx = get_generic_declaration_index(bare)
         if decl_idx >= 0:
@@ -422,9 +422,9 @@ pub fn resolve_impl_target_base(type_node: Node, validate: Bool) -> String:
         return get_type_node_name(type_node)
     if type_node.kind == "type":
         parts := split_qualified_name(type_node.value)
-        if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
-            mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
-            if generic_declaration_map.contains_key(mkey) or lookup_qualified_type_id(module_aliases[parts.0], parts.1) >= 0:
+        if parts.0.len() > 0 and walk.module_aliases.contains_key(parts.0):
+            mkey := module_generic_target_name(walk.module_aliases[parts.0], parts.1)
+            if program.generic_declaration_map.contains_key(mkey) or lookup_qualified_type_id(walk.module_aliases[parts.0], parts.1) >= 0:
                 return parts.1
     return get_type_node_name(type_node)
 
@@ -492,7 +492,7 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
         # also record the impl's interface-arg encoding (per-arg "tid:N" or
         # "param:N" — see encode_impl_iface_args) so bound-based inference
         # can recover the args and substitute the receiver's instance args
-        impl_interface_args.insert(key, encode_impl_iface_args(concrete_name, first_type_node))
+        program.impl_interface_args.insert(key, encode_impl_iface_args(concrete_name, first_type_node))
         # when the impl named an imported interface through an alias
         # (`impl shapes.Shape for Box[T]:`), also file under the bare interface
         # name so callers importing that interface under a different alias find it.
@@ -501,7 +501,7 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
             bare_iface := iface_base.substring(iface_dot + 1, iface_base.len())
             bare_key := concrete_name + "\t" + bare_iface
             register_implementation(bare_key)
-            impl_interface_args.insert(bare_key, impl_interface_args[key])
+            program.impl_interface_args.insert(bare_key, program.impl_interface_args[key])
 
     # if this impl is for a generic struct, suppress `unknown type` errors for
     # the struct's type parameters while registering its methods so signatures
@@ -511,23 +511,23 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
         gdecl := get_node(get_generic_declaration_index(concrete_name))
         suppressed_params = collect_generic_parameter_names(gdecl)
         for sp in suppressed_params:
-            suppress_unknown_type_for.insert(sp, 1)
+            walk.suppress_unknown_type_for.insert(sp, 1)
 
     # collect associated-type bindings first, so the interface's method
     # signatures (`-> Item`) resolve to the bound type as methods register
-    active_assoc_bindings = {}
+    walk.active_assoc_bindings = {}
     mut assoc_names_for_type: List[String] := []
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "assoc_type_bind":
             bound_tid := resolve_type_implementation(cn.children[0])
             refuse_array(cn.children[0], bound_tid, "an associated type")
-            active_assoc_bindings.insert(cn.value, bound_tid)
-            assoc_type_binding_node.insert(concrete_name + "." + cn.value, cn.children[0])
-            register_impl_member_module(cn.children[0], current_checker_module_path)
+            walk.active_assoc_bindings.insert(cn.value, bound_tid)
+            program.assoc_type_binding_node.insert(concrete_name + "." + cn.value, cn.children[0])
+            register_impl_member_module(cn.children[0], walk.current_checker_module_path)
             assoc_names_for_type.push(cn.value)
     if assoc_names_for_type.len() > 0:
-        type_assoc_names.insert(concrete_name, assoc_names_for_type.join(","))
+        program.type_assoc_names.insert(concrete_name, assoc_names_for_type.join(","))
         expand_associated_types(node)
 
     # register each method (skip first method_start children)
@@ -545,12 +545,12 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
             method_params := suppress_method_type_params(concrete_name, cn)
             register_method_declaration(concrete_name, method_node_idx, cn, if interface_name != "": "interface" else: "plain")
             release_method_type_params(method_params)
-            register_impl_member_module(method_node_idx, current_checker_module_path)
-    active_assoc_bindings = {}
+            register_impl_member_module(method_node_idx, walk.current_checker_module_path)
+    walk.active_assoc_bindings = {}
 
     # clear the suppression for the next impl block
     for sp in suppressed_params:
-        suppress_unknown_type_for.remove(sp)
+        walk.suppress_unknown_type_for.remove(sp)
 
 # Extract the base name of a type/generic_type node, ignoring its arg list.
 # For `Iterator[Int]` returns "Iterator"; for `Counter` returns "Counter".
@@ -657,21 +657,21 @@ fn register_method_declaration(type_name: String, node_idx: Int, node: Node, kin
     if owner_key != "-1":
         seen_key := "{owner_key}.{method_name}#"
         as_interface := kind != "plain"
-        if method_declared_kinds.contains_key(seen_key + as_interface.to_string()):
+        if program.method_declared_kinds.contains_key(seen_key + as_interface.to_string()):
             report_error_at_name(node_idx, "E263", "duplicate method '" + method_name + "' on '" + type_name + "': another impl block already declares it")
         # a type's own method takes the place of a default, which is for other types too
-        method_declared_kinds.insert(seen_key + as_interface.to_string(), if kind == "default": -1 else: node_idx)
-        other := method_declared_kinds.get_default(seen_key + (not as_interface).to_string(), -1)
+        program.method_declared_kinds.insert(seen_key + as_interface.to_string(), if kind == "default": -1 else: node_idx)
+        other := program.method_declared_kinds.get_default(seen_key + (not as_interface).to_string(), -1)
         if other >= 0 and kind != "default":
             if not have_same_signature(type_name, other, node_idx):
                 other_module := declaration_module(other)
-                place := if other_module == current_checker_module_path: "" else: "; the other is in module '{other_module}'"
+                place := if other_module == walk.current_checker_module_path: "" else: "; the other is in module '{other_module}'"
                 report_error_with_fix_at_name(node_idx, "E263", "duplicate method '{method_name}' on '{type_name}': the type has one by itself and one for an interface, and their signatures differ{place}", "rename the one in `impl {type_name}`, or the method of the interface")
             if kind == "plain":
                 note_replaced_method(node_idx, other)
                 return
             note_replaced_method(other, node_idx)
-    method_type_map.insert(key, fn_tid)
+    program.method_type_map.insert(key, fn_tid)
     register_method_signature(key, node_idx)
     # two modules can each declare a struct with this name, so the bare-name
     # key cannot say whose method this is. register a tid-keyed entry for the
@@ -707,8 +707,8 @@ fn suppress_method_type_params(owner_name: String, method_node: Node) -> List[St
     for name in collect_generic_parameter_names(method_node):
         if owner_params.contains(name):
             report_error_at(first_generic_param_index(method_node), "E265", "generic method '" + method_node.value + "' on generic type '" + owner_name + "' reuses its owner's type parameter name '" + name + "'; a method's own type parameters need names of their own")
-        if suppress_unknown_type_for.contains_key(name) == false:
-            suppress_unknown_type_for.insert(name, 1)
+        if walk.suppress_unknown_type_for.contains_key(name) == false:
+            walk.suppress_unknown_type_for.insert(name, 1)
             added.push(name)
     return added
 
@@ -724,7 +724,7 @@ fn first_generic_param_index(node: Node) -> Int:
 # lift the suppression suppress_method_type_params put in place.
 fn release_method_type_params(names: List[String]):
     for name in names:
-        suppress_unknown_type_for.remove(name)
+        walk.suppress_unknown_type_for.remove(name)
 
 # the concrete declaration an impl target names, resolved in the registering
 # module's own scope. a generic base ("Iter") has no single tid, and a target
@@ -819,7 +819,7 @@ fn fill_impl_defaults(node: Node):
             # another module can neither suppress this type's default nor
             # stand in for a method it never declared.
             owner := method_owner_type_id(concrete_name)
-            mut provides_own := method_type_map.contains_key(key)
+            mut provides_own := program.method_type_map.contains_key(key)
             if owner >= 0:
                 provides_own = has_method_declaration(method_tid_key(owner, mn.value))
             if provides_own == false:

@@ -350,12 +350,15 @@ the entry's nodes go back at the end with their child indices shifted
 imports' end and parses the new entry text there, so every node index
 the checker's tables hold for an import is the index it was. Second,
 the driver's post-walk state is copied out (`DriverSnapshot`). Third,
-the checker's whole state after the imports were checked is copied out
-(`CheckerSnapshot`): the type table, the scope arena, the diagnostics,
-the method and interface registries, and every one of the checker
-module's own tables, transients included. `initialize_checker` also
-clears six associated-type tables between runs, since those hold node
-indices from the previous arena.
+the checker's state after the imports were checked is copied out
+(`CheckerSnapshot` in `compiler/checker_state.pith`): the type table, the
+scope arena, the diagnostics, the method and interface registries, and
+`program`, the struct with what the checked modules declare and what the
+check found out about them. The struct `walk` has what is in force while
+one module is checked, so a hit starts with a new one. A field added to
+`program` has to be copied in `copy_of_program` as well;
+`tests/lsp/cases/resumed_check.jsonl` has a case for the declarations that
+an edited file takes from its imports.
 
 The cache keys on the entry path, the entry's import list in order, and
 the walk itself. Before a hit the driver resolves every recorded import

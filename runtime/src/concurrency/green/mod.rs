@@ -86,7 +86,7 @@ use task::*;
 use wake::*;
 use worker::*;
 
-pub(crate) use hold::{hold_worker, is_last_worker, note_last_call, HeldWorker, QUICK_CALL};
+pub(crate) use hold::{can_hold_worker, hold_worker, is_last_worker, note_last_call, HeldWorker, QUICK_CALL};
 pub use preempt::{pith_green_maybe_yield, PITH_PREEMPT_REQUESTED};
 pub(crate) use preempt::{clear_gc_preempt, set_gc_preempt};
 pub use probe::{encode_probe, pith_green_cross_thread_probe};

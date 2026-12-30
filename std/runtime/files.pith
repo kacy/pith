@@ -1,5 +1,9 @@
 # std.runtime.files: the builtins that work on whole files and on paths. the compiler adds
 # this module to a program that calls one of them.
+#
+# reading or writing a file takes a few system calls. when they would go to another thread,
+# they go there together, as one errand (see `std.runtime.errand`). the closure for it is
+# made where it is handed over, so that the compiler's passes know what runs.
 
 import std.bytes as bytes
 import std.c as c
@@ -12,6 +16,10 @@ extern "c":
     fn rmdir(path: String) -> Int32
     fn unlink(path: String) -> Int32
     blocking fn realpath(path: String, into: Pointer) -> Pointer
+
+extern "pith":
+    fn pith_run_errand(work: fn())
+    fn pith_calls_go_to_pool() -> Int
 
 # error codes, which are the same on every system
 ENOENT := 2
@@ -54,6 +62,11 @@ fn is_utf8(text: String) -> Bool:
         seen = bit_or(seen, ord(text[at]))
     return bit_and(seen, TOP_BITS) == 0 or bytes.decode_utf8(bytes.from_string_utf8(text)).is_ok
 
+# whether the next `blocking` call of this task would go to another thread. otherwise the
+# task makes the calls itself, which is quicker than an errand.
+fn is_errand_due() -> Bool:
+    return unsafe pith_calls_go_to_pool() != 0
+
 # ---------------------------------------------------------------
 # reading
 # ---------------------------------------------------------------
@@ -76,12 +89,11 @@ fn read_up_to(data: bytes.ByteBuffer, file: fd.OpenFile, offset: Int, count: Int
             break
     return data.len()
 
-fn read_all(path: String) -> Bytes!:
+# add everything in a file to a buffer. returns how many bytes there were.
+fn add_all(data: bytes.ByteBuffer, path: String) -> Int!:
     file := fd.open_file(path, fd.READ, 0)!
-    data := bytes.buffer()
     # a pipe or a device has a size of 0, and a directory can't be read
-    read_up_to(data, file, fd.NEXT, LARGEST_INT, file.info(fd.SIZE))!
-    return data.take_bytes()
+    return read_up_to(data, file, fd.NEXT, LARGEST_INT, file.info(fd.SIZE))!
 
 ## put up to `max_len` bytes from `offset` on in a buffer, in the place of what it had.
 ## `size` is what the file had when it was opened. returns how many bytes there were.
@@ -95,15 +107,60 @@ pub fn read_part(data: bytes.ByteBuffer, file: fd.OpenFile, size: Int, offset: I
     # there can still be something: a file can grow, and one in /proc has no size
     return read_up_to(data, file, offset, count, 0)
 
-fn read_range(path: String, offset: Int, max_len: Int) -> Bytes!:
+# the same for a part of a file
+fn add_range(data: bytes.ByteBuffer, path: String, offset: Int, max_len: Int) -> Int!:
     file := fd.open_regular(path, fd.READ_NOW)!
+    return read_part(data, file, file.info(fd.SIZE), offset, max_len)!
+
+fn text_in(path: String) -> String!:
     data := bytes.buffer()
-    read_part(data, file, file.info(fd.SIZE), offset, max_len)!
+    add_all(data, path)!
+    return bytes.to_string_utf8(data.take_bytes()) catch:
+        fail "stream did not contain valid UTF-8"
+
+# an errand puts what it found in a buffer or a list that the task made. if it handed over a
+# result, the task's thread would free it, and could keep up to 1 MiB of such blocks.
+fn note_failure(result: Int!, reasons: List[String]):
+    if not result.is_ok:
+        reasons.push(result.err)
+
+fn read_all(path: String) -> Bytes!:
+    data := bytes.buffer()
+    if not is_errand_due():
+        add_all(data, path)!
+        return data.take_bytes()
+    reasons: List[String] := []
+    unsafe pith_run_errand(fn() => note_failure(add_all(data, path), reasons))
+    if reasons.len() > 0:
+        fail reasons[0]
+    return data.take_bytes()
+
+fn read_range(path: String, offset: Int, max_len: Int) -> Bytes!:
+    data := bytes.buffer()
+    if not is_errand_due():
+        add_range(data, path, offset, max_len)!
+        return data.take_bytes()
+    reasons: List[String] := []
+    unsafe pith_run_errand(fn() => note_failure(add_range(data, path, offset, max_len), reasons))
+    if reasons.len() > 0:
+        fail reasons[0]
     return data.take_bytes()
 
 fn read_text(path: String) -> String!:
-    return bytes.to_string_utf8(read_all(path)!) catch:
-        fail "stream did not contain valid UTF-8"
+    if not is_errand_due():
+        return text_in(path)!
+    texts: List[String] := []
+    reasons: List[String] := []
+    unsafe pith_run_errand(fn():
+        found := text_in(path)
+        if found.is_ok:
+            texts.push(found.ok)
+        else:
+            reasons.push(found.err)
+    )
+    if reasons.len() > 0:
+        fail reasons[0]
+    return texts[0]
 
 ## the builtin `read_file`: the text of a file.
 pub fn read_file(path: String) -> String!:
@@ -125,10 +182,16 @@ pub fn read_file_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
 # writing
 # ---------------------------------------------------------------
 
+# returns 0, or the error code
+unsafe fn put(path: String, purpose: Int, permissions: Int, start: Pointer, count: Int) -> Int:
+    if not is_errand_due():
+        return fd.write_file(path, purpose, permissions, start, count)
+    codes: List[Int] := []
+    pith_run_errand(fn() => codes.push(unsafe fd.write_file(path, purpose, permissions, start, count)))
+    return codes[0]
+
 unsafe fn write_all(builtin: String, path: String, purpose: Int, start: Pointer, count: Int) -> Bool!:
-    file := fd.open_file(path, purpose, fd.ANYONE_WRITES) catch reason:
-        fail failure(builtin, path, reason)
-    code := file.write_all(start, count)
+    code := put(path, purpose, fd.ANYONE_WRITES, start, count)
     if code != 0:
         fail failure(builtin, path, fd.error_text(code))
     return true
@@ -159,7 +222,7 @@ pub fn append_file_bytes(path: String, data: Bytes) -> Bool!:
 
 ## create a file that isn't there yet. returns 0, or the error code.
 pub fn create_new(path: String, data: Bytes, permissions: Int) -> Int:
-    return unsafe fd.create_file(path, permissions, data.pointer(), data.len())
+    return unsafe put(path, fd.CREATE, permissions, data.pointer(), data.len())
 
 # ---------------------------------------------------------------
 # paths

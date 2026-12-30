@@ -12,7 +12,14 @@ use crate::stack_guard;
 
 /// A C call can wait for something that another one has to do first, so there is room
 /// for many. Most of them answer at once.
-static POOL: Pool = Pool::sharded("pith-c", 16, 64).brief().timed();
+static POOL: Pool = Pool::sharded("pith-c", 16, 64).brief().quick();
+
+/// Would the next call of this task go to a pool thread? Then a few calls in a row are
+/// better made there together, as an errand.
+#[no_mangle]
+pub extern "C" fn pith_calls_go_to_pool() -> i64 {
+    POOL.takes_next() as i64
+}
 
 /// Make a C call that may take a while, without holding up the other tasks. Its errno
 /// becomes the one of the calling thread, and is 0 if C left it alone.

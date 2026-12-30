@@ -20,7 +20,7 @@ pub use atomic_int::{
     pith_atomic_int_get, pith_atomic_int_new, pith_atomic_int_set, pith_cell_limit, pith_cell_wait,
     pith_cell_wake, pith_semaphore_new, pith_waitgroup_new,
 };
-pub use c_call::pith_call_blocking;
+pub use c_call::{pith_call_blocking, pith_calls_go_to_pool};
 pub use callback::{pith_callback_enter, pith_callback_leave};
 pub use channel::{
     pith_channel_cap, pith_channel_close, pith_channel_is_closed, pith_channel_len,

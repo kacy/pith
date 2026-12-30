@@ -1,0 +1,74 @@
+# arrays whose numbers are all written out, in globals and in functions
+import array_constants_helper as helper
+from array_constants_helper import PRIMES
+
+WHOLE: Array[Int, 10] := [0, -1, 2, 9223372036854775807, -9223372036854775808, 0x10, 1_000, 7, 8, 9]
+SMALL: Array[Int8, 3] := [-128, 127, 0]
+BYTES: Array[UInt8, 9] := [255, 254, 1, 2, 3, 4, 5, 6, 7]
+WIDE: Array[UInt64, 2] := [18446744073709551615, 1]
+NARROW: Array[Int32, 3] := [-2147483648, 2147483647, -5]
+PARTS: Array[Float, 9] := [0.5, -0.25, -0.0, 1e20, 3.0, 0.1, 6.02e23, -1.0, 1e-9]
+FLAGS: Array[Bool, 3] := [true, false, true]
+GRID: Array[Array[Int16, 3], 4] := [[1, 2, 3], [-4, 5, 6], [7, 8, 9], [10, 11, 12]]
+mut state: Array[Int, 9] := [1, 2, 3, 4, 5, 6, 7, 8, 9]
+BASE := 40
+# one of these numbers has to be worked out
+MIXED: Array[Int, 9] := [1, 2, 3, 4, 5, 6, 7, 8, BASE + 2]
+
+struct Row:
+    cells: Array[Int, 9]
+
+struct Preset:
+    cells: Array[Int, 9] = [9, 8, 7, 6, 5, 4, 3, 2, 1]
+
+fn total(numbers: Array[Int, 9]) -> Int:
+    mut sum := 0
+    for n in numbers:
+        sum += n
+    return sum
+
+fn doubled(mut numbers: Array[Int, 9]) -> Array[Int, 9]:
+    for i in 0..numbers.len():
+        numbers[i] *= 2
+    return numbers
+
+fn powers() -> Array[Int, 10]:
+    return [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+
+# the name can change, and the numbers in the program can't
+fn changed(at: Int) -> Int:
+    mut numbers: Array[Int, 9] := [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    numbers[at] = 100
+    return total(numbers)
+
+fn pick(at: Int, other: Bool) -> Int:
+    numbers: Array[Int, 9] := if other: [9, 8, 7, 6, 5, 4, 3, 2, 1] else: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+    return numbers[at]
+
+fn half_known(n: Int) -> Array[Array[Int, 9], 2]:
+    return [[1, 2, 3, 4, 5, 6, 7, 8, 9], [n, 2, 3, 4, 5, 6, 7, 8, 9]]
+
+fn main():
+    print("{WHOLE}")
+    print("{SMALL} {BYTES} {WIDE} {NARROW}")
+    print("{PARTS} {1.0 / PARTS[2]}")
+    print("{FLAGS} {GRID} {MIXED}")
+    print("{PRIMES} {helper.prime(11)}")
+    state[0] = 50
+    helper.count_up()
+    helper.counts[0] = -1
+    print("{state} {helper.counts}")
+    for at in 0..2:
+        print("{changed(at)} {pick(at, true)} {pick(at, false)}")
+    print("{total([1, 2, 3, 4, 5, 6, 7, 8, 9])} {doubled([1, 2, 3, 4, 5, 6, 7, 8, 9])} {powers()}")
+    mut row := Row([1, 2, 3, 4, 5, 6, 7, 8, 9])
+    row.cells[3] = 0
+    print("{row.cells} {Row([1, 2, 3, 4, 5, 6, 7, 8, 9]).cells == row.cells}")
+    row.cells = [9, 8, 7, 6, 5, 4, 3, 2, 1]
+    print("{row.cells} {half_known(0)}")
+    preset := Preset()
+    preset.cells[0] = 0
+    print("{preset.cells} {Preset().cells}")
+    tasks := [2, 5].map(fn(at: Int) => spawn changed(at))
+    for task in tasks:
+        print("{await task}")

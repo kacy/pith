@@ -55,6 +55,20 @@ fn main():
 An element takes the bytes that its type needs. `Array[UInt8, 64]` has 64 bytes, where a
 `List[UInt8]` uses 8 for each element.
 
+When every number in the literal of a global array is written out, the array is a part of
+the program's data, and no code has to build it. That suits tables:
+
+```pith
+DAYS: Array[UInt8, 12] := [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+fn main():
+    print("{DAYS[1]}")
+```
+
+```
+28
+```
+
 ## An array is copied
 
 Assigning a list, or passing it to a function, [shares it](ownership.md#assigning-shares-it-doesnt-copy).

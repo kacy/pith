@@ -24,7 +24,7 @@ from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_sha
 from ir_synth_helpers import ir_binary_is_optional_compare, ir_emit_err_result_tuple, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_for_map_kv_marks, ir_emit_for_map_values_marks, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_ok_result_tuple, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_try_emit_none_to_none_compare
 from ir_test_emit import ir_test_fail_return, ir_test_result_error_return
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_holder_value_with, ir_emit_interface_value, ir_emit_list_literal, ir_emit_map_literal, ir_emit_owned_branch_value_with, ir_emit_owned_field_default, ir_emit_select_expr, ir_emit_set_literal, ir_emit_string_add_expr, ir_emit_string_interp, ir_emit_struct_init, ir_emit_tuple_literal, ir_emit_value_for_target_inner_with, ir_emit_value_for_target_with, ir_emit_weak_payload_with, ir_try_emit_string_self_append
-from ir_arrays import IrElement, ir_array_local, ir_array_storage, ir_array_until_use, ir_compare_arrays, ir_element_number, ir_element_of, ir_end_struct_use, ir_field_array, ir_field_array_in_use, ir_fill_array, ir_inner_array, ir_is_array, ir_is_field_array, ir_note_loop_count, ir_note_loop_range, ir_read_element, ir_use_struct_of, ir_write_element
+from ir_arrays import IrElement, ir_array_local, ir_array_storage, ir_array_until_use, ir_compare_arrays, ir_constant_array, ir_element_number, ir_element_of, ir_end_struct_use, ir_field_array, ir_field_array_in_use, ir_fill_array, ir_inner_array, ir_is_array, ir_is_field_array, ir_note_loop_count, ir_note_loop_range, ir_read_element, ir_use_struct_of, ir_write_element
 from ir_lower_calls import ir_emit_method_call, ir_emit_static_call, ir_opt_pair_payload_kind, ir_try_emit_fused_map_index_propagate
 from ir_metadata_collect import EmittedModule, ir_enter_body_module, ir_leave_body_module, ir_lookup_const_global
 
@@ -1324,6 +1324,9 @@ fn ir_emit_array(idx: Int, node: Node) -> Int:
             return ir_inner_array(ir_element_of(node, ir_lower_hooks()), ir_lower_hooks())
         if node.kind == "field_access":
             return ir_field_array(idx)
+    constant := ir_constant_array(idx)
+    if constant.len() > 0:
+        return ir_array_address(constant)
     to_r := ir_new_array(stored_bytes(c_get_expr_type(idx)))
     ir_emit_array_into(idx, to_r)
     return to_r
@@ -1333,7 +1336,7 @@ fn ir_emit_array(idx: Int, node: Node) -> Int:
 pub fn ir_emit_array_into(idx: Int, to_r: Int):
     node := get_node(idx)
     tid := c_get_expr_type(idx)
-    if node.kind == "list":
+    if node.kind == "list" and not ir_names_array(idx):
         for child, at in node.children:
             if ir_is_array(child):
                 ir_emit_array_into(child, ir_inner_array(ir_element_number(to_r, at, tid), ir_lower_hooks()))
@@ -1361,9 +1364,9 @@ pub fn ir_emit_array_into(idx: Int, to_r: Int):
     ir_array_target = saved_target
     ir_array_call_idx = saved_call
 
-# whether an expression names an array, or a part of one, that is stored already
+# whether an expression is an array, or a part of one, that is stored already
 fn ir_names_array(idx: Int) -> Bool:
-    return node_kind(idx) == "index" or ir_array_storage(idx).len() > 0 or ir_is_field_array(idx)
+    return node_kind(idx) == "index" or ir_array_storage(idx).len() > 0 or ir_is_field_array(idx) or ir_constant_array(idx).len() > 0
 
 # whether a call is `Array[T, N](value)`
 fn ir_is_array_constructor(call: Node) -> Bool:

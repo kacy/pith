@@ -7,8 +7,10 @@
 
 from ast import Node, get_node, node_child, node_kind, node_value
 from checker import c_get_expr_type
+from checker_extern import machine_type
+from global_values import constant_array_text
 from ir_analysis import ir_global_array_lasts, ir_subtree_assigns_name, ir_subtree_keeps_storage
-from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
+from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_table
 from ir_metadata_collect import ir_lookup_const_global
 from ir_primitives import ir_emit_call0, ir_emit_call2, ir_emit_label
 from ir_rc_lifecycle import ir_field_receiver_is_owned_temp, ir_ident_names_module, ir_pin_inflight, ir_unpin_inflight
@@ -18,7 +20,7 @@ from ir_symbols import ir_import_global_name
 from ir_type_infer import ir_checked_struct_field_index, ir_infer_type, ir_list_ctor_for_elem_kind
 from ir_types import ir_rc_kind
 from lexer import int_literal_value
-from types import TID_BOOL, TID_FLOAT, TID_INT, TID_UINT16, TID_UINT32, TID_UINT8, get_type_info, is_array_type, program_has_arrays, stored_bytes
+from types import TID_FLOAT, TID_INT, array_number_type, get_type_info, is_array_type, program_has_arrays, stored_bytes
 
 # the most elements that code without a loop writes or compares
 UNROLLED := 8
@@ -155,15 +157,6 @@ fn const_reg(value: Int) -> Int:
 ## the element with a number that the front end knows.
 pub fn ir_element_number(array_r: Int, at: Int, tid: Int) -> IrElement:
     return IrElement(array_r, const_reg(at), tid)
-
-# the element type of an array of numbers, as the instructions name it
-fn machine_type(tid: Int) -> String:
-    if tid == TID_FLOAT:
-        return "f64"
-    if tid == TID_BOOL:
-        return "bool"
-    is_unsigned := tid == TID_UINT8 or tid == TID_UINT16 or tid == TID_UINT32
-    return "{if is_unsigned: "u" else: "i"}{stored_bytes(tid) * 8}"
 
 fn operands(element: IrElement) -> String:
     return "{element.array_r} {element.index_r} {get_type_info(element.tid).length} {element.miss}"
@@ -316,6 +309,15 @@ fn emit_for_each(count: Int, body: fn(Int)):
     for at in 0..count:
         body(const_reg(at))
 
+## the name of the constant array that a literal is. "" when it has few elements, or one that
+## the program has to work out.
+pub fn ir_constant_array(idx: Int) -> String:
+    tid := c_get_expr_type(idx)
+    if stored_bytes(tid) / stored_bytes(array_number_type(tid)) <= UNROLLED:
+        return ""
+    text := constant_array_text(idx)
+    return if text.is_empty(): "" else: ir_table(text)
+
 ## `Array[T, N](value)`: write the value to every element.
 pub fn ir_fill_array(to_r: Int, tid: Int, value_r: Int, hooks: IrEmitHooks):
     emit_for_each(get_type_info(tid).length, fn(at_r: Int) => ir_write_element(IrElement(to_r, at_r, tid), value_r, hooks))
@@ -387,9 +389,7 @@ fn leave_unless(condition_r: Int, label: String):
 
 ## `left == right`, or `!=`: whether every element of one array equals the one in the other.
 pub fn ir_compare_arrays(left_r: Int, right_r: Int, tid: Int, is_equal: Bool) -> Int:
-    mut number_tid := tid
-    while is_array_type(number_tid):
-        number_tid = get_type_info(number_tid).inner
+    number_tid := array_number_type(tid)
     pair := ArrayPair(left_r, right_r, number_tid, stored_bytes(tid) / stored_bytes(number_tid))
     equal_r := if pair.count > UNROLLED: pair.all_equal_in_loop() else: pair.all_equal()
     if is_equal:

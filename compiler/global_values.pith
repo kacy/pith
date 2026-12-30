@@ -2,10 +2,12 @@
 # the program's data from the start, and code that runs before `main` builds any other
 # value. the emitter and the check of the order (init_order.pith) both ask here.
 
-from ast import Node, get_node
-from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_interface_coercion
+from ast import Node, get_node, node_kind, node_value
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion
+from checker_extern import machine_type
 from ir_common import ir_collect_bind_parts
 from lexer import int_literal_value
+from types import TID_FLOAT, array_number_type, is_array_type, stored_bytes
 
 # the types whose values a use can hold in place of the global
 WORD_TYPES := {"Int", "Int8", "Int16", "Int32", "Int64", "UInt", "UInt8", "UInt16", "UInt32", "UInt64", "Bool"}
@@ -19,6 +21,53 @@ DATA_LITERALS := {"int_lit", "bool_lit", "true", "false", "string_lit", "string"
 pub fn is_converted_value(val_idx: Int) -> Bool:
     return c_argument_widens_to_optional(val_idx) or c_argument_widens_to_result(val_idx) or c_interface_coercion(val_idx) >= 0
 
+# the decimal text of an integer or a Bool that is written out, or "".
+fn constant_word(idx: Int) -> String:
+    node := get_node(idx)
+    match node.kind:
+        "int_lit" => return int_literal_value(node.value).to_string()
+        "bool_lit" => return if node.value == "true": "1" else: "0"
+        "true" => return "1"
+        "false" => return "0"
+        "unary" if node.value == "negate" and node_kind(node.children[0]) == "int_lit" =>
+            return int_literal_value("-" + node_value(node.children[0])).to_string()
+        _ => return ""
+
+# the text of a Float that is written out, or "".
+fn constant_float(idx: Int) -> String:
+    node := get_node(idx)
+    if node.kind == "float_lit":
+        return node.value
+    if node.kind != "unary" or node.value != "negate" or node_kind(node.children[0]) != "float_lit":
+        return ""
+    text := node_value(node.children[0])
+    # `-x` is `0.0 - x`, which has no sign for 0.0
+    return if (parse_float(text) catch 0.0) == 0.0: text else: "-" + text
+
+# add the numbers of an array literal to `found`. false when one of them isn't written out.
+fn add_numbers(idx: Int, is_float: Bool, found: List[String]) -> Bool:
+    if node_kind(idx) == "list":
+        for child in get_node(idx).children:
+            if not add_numbers(child, is_float, found):
+                return false
+        return true
+    text := if is_float: constant_float(idx) else: constant_word(idx)
+    found.push(text)
+    return text != ""
+
+## the kind and the elements of an array literal, as the declaration of a global has them:
+## `array:24:i64:1,2,3`. "" for another expression, and when an element isn't a number or a
+## Bool that is written out.
+pub fn constant_array_text(idx: Int) -> String:
+    tid := c_get_expr_type(idx)
+    if node_kind(idx) != "list" or not is_array_type(tid):
+        return ""
+    number_tid := array_number_type(tid)
+    mut found: List[String] := []
+    if not add_numbers(idx, number_tid == TID_FLOAT, found):
+        return ""
+    return "array:{stored_bytes(tid)}:{machine_type(number_tid)}:{found.join(",")}"
+
 ## the decimal text of a global that is a constant, which each use holds in place of a
 ## load: one of a number or a Bool that isn't `mut`. "" for any other global.
 pub fn constant_global_text(binding: Node) -> String:
@@ -31,29 +80,15 @@ pub fn constant_global_text(binding: Node) -> String:
         tn := get_node(parts.type_idx)
         if tn.kind != "type" or not WORD_TYPES.contains(tn.value):
             return ""
-    if is_converted_value(parts.val_idx):
-        return ""
-    val := get_node(parts.val_idx)
-    if val.kind == "int_lit":
-        return int_literal_value(val.value).to_string()
-    if val.kind == "bool_lit":
-        return if val.value == "true": "1" else: "0"
-    if val.kind == "true":
-        return "1"
-    if val.kind == "false":
-        return "0"
-    if val.kind == "unary" and val.value == "negate" and val.children.len() == 1:
-        inner := get_node(val.children[0])
-        if inner.kind == "int_lit":
-            return int_literal_value("-" + inner.value).to_string()
-    return ""
+    return if is_converted_value(parts.val_idx): "" else: constant_word(parts.val_idx)
 
 ## whether code has to run at startup to build a global's value. a call, an operator, a
-## list and a string with parts in it are such values, and so are a float and a negative
+## list and a string with parts in it are such values, but no array of plain numbers, and so are a float and a negative
 ## number, which the declaration of a global can't hold. so is a literal that the target
 ## converts: `limit: Int? := 5` holds a Some(5).
 pub fn is_built_at_startup(binding: Node) -> Bool:
     val_idx := ir_collect_bind_parts(binding).val_idx
     if val_idx < 0:
         return false
-    return is_converted_value(val_idx) or not DATA_LITERALS.contains(get_node(val_idx).kind)
+    is_data := DATA_LITERALS.contains(node_kind(val_idx)) or constant_array_text(val_idx) != ""
+    return is_converted_value(val_idx) or not is_data

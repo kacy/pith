@@ -9,7 +9,7 @@ from types import ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tu
 from scope import define_binding_at, set_defining_module
 from ast import Node, get_node, node_child, binding_name, strip_generic_params
 from checker_modules import module_generic_target_name, split_qualified_name
-from checker_tables import register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, has_declaration_module, declaration_module, has_implementation_key, is_interface_value_type, encode_tid_list, decode_tid_list
+from checker_tables import register_struct_instance, struct_instance_decl_of, register_enum_instance, enum_instance_decl_of, has_declaration_module, declaration_module, has_implementation_key, is_interface_value_type, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
 from checker_instances import add_request, enter_new_type, enter_request, instance_refusal
 from checker_guards import register_struct_field_frozen, register_struct_field_weak
 from checker_arrays import make_array_type, refuse_array, refuse_misplaced_array
@@ -17,7 +17,7 @@ from checker_extern import C_FLOAT
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_diagnostics import checker_set_file_path, checker_current_node_index, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_message_suffix
 from checker_interfaces import has_interface_declaration
-from checker_state import active_assoc_bindings, active_subst_args, active_subst_params, assoc_type_binding_node, checker_module_alias_lists, checker_module_files, current_checker_module_path, current_scope, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, generic_declaration_map, module_aliases, registering_pass_active, resolving_c_types, resolving_type_node, settling_aliases, signature_alias_tables, struct_field_default_nodes, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, suppress_unknown_type_for, type_resolve_depth, waiting_aliases, waiting_aliases_module
+from checker_state import active_assoc_bindings, active_subst_args, active_subst_params, assoc_type_binding_node, checker_module_alias_lists, checker_module_files, current_checker_module_path, current_scope, generic_declaration_map, module_aliases, registering_pass_active, resolving_c_types, resolving_type_node, settling_aliases, signature_alias_tables, struct_field_default_nodes, suppress_unknown_type_for, type_resolve_depth, waiting_aliases, waiting_aliases_module
 from checker_names import bare_name_import_sources, check_declared_type_names, get_generic_declaration_index, has_generic_declaration, module_declares
 
 # ---------------------------------------------------------------
@@ -542,12 +542,7 @@ pub fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> I
     tid := add_type_info(ti_struct(inst_name, shell_names, shell_types, shell_bools, shell_bools))
     previous_request := enter_new_type(tid, request)
     register_type_name(inst_name, tid)
-    # remember the type-args + base name on the instance tid so dispatch can
-    # substitute the struct's type parameters in method signatures
-    struct_instance_type_args.insert(tid, encode_tid_list(type_args))
-    struct_instance_base_name.insert(tid, base_name)
-    struct_instance_tids.push(tid)
-    register_struct_instance_meta(tid, decl_idx, base_name)
+    register_struct_instance(tid, decl_idx, type_args)
     mut field_names: List[String] := []
     mut field_types: List[Int] := []
     mut field_pub: List[Bool] := []
@@ -600,10 +595,7 @@ pub fn instantiate_generic_enum_type(decl_idx: Int, type_args: List[Int]) -> Int
     tid := add_type_info(ti_enum(inst_name, shell_variants, shell_variant_types))
     previous_request := enter_new_type(tid, request)
     register_type_name(inst_name, tid)
-    enum_instance_type_args.insert(tid, encode_tid_list(type_args))
-    enum_instance_base_name.insert(tid, base_name)
-    enum_instance_tids.push(tid)
-    register_enum_instance_meta(tid, decl_idx, base_name)
+    register_enum_instance(tid, decl_idx, type_args)
     mut variant_names: List[String] := []
     mut variant_types: List[List[Int]] := []
     user := enter_signature_scope(decl_idx)

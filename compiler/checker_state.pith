@@ -140,18 +140,6 @@ pub mut active_assoc_bindings: Map[String, Int] := {}
 # impl interface args: "Type\tIfaceBase" -> "tid1,tid2,..." (tid list as csv)
 # (Pith Maps can't hold List values reliably; encode the tid list as a string.)
 pub mut impl_interface_args: Map[String, String] := {}
-# generic struct instance info, keyed by the instance's tid, for dispatch-time
-# substitution: type_args is a csv of arg tids, base_name is the original
-# (un-instantiated) struct name from which the instance was built.
-pub mut struct_instance_type_args: Map[Int, String] := {}
-pub mut struct_instance_base_name: Map[Int, String] := {}
-pub mut enum_instance_type_args: Map[Int, String] := {}
-pub mut enum_instance_base_name: Map[Int, String] := {}
-# Pith's cross-module Map read is unreliable for iterating, so we also
-# maintain parallel lists of instance tids that callers can use to walk
-# every generic struct or enum instantiation the program has registered.
-pub mut struct_instance_tids: List[Int] := []
-pub mut enum_instance_tids: List[Int] := []
 # true while Pass 1 (c_register_all) is running so forward `impl` blocks are
 # visible before E226 bounds checks run on generic type annotations in Pass 2.
 pub mut registering_pass_active := false
@@ -306,12 +294,6 @@ pub fn initialize_checker(file_path: String):
     type_assoc_names.clear()
     active_assoc_bindings.clear()
     impl_interface_args.clear()
-    struct_instance_type_args.clear()
-    struct_instance_base_name.clear()
-    enum_instance_type_args.clear()
-    enum_instance_base_name.clear()
-    struct_instance_tids.clear()
-    enum_instance_tids.clear()
     registering_pass_active = false
     suppress_unknown_type_for.clear()
     local_alias_receivers.clear()
@@ -487,12 +469,6 @@ pub struct CheckerSnapshot:
     pub type_assoc_names: Map[String, String]
     pub active_assoc_bindings: Map[String, Int]
     pub impl_interface_args: Map[String, String]
-    pub struct_instance_type_args: Map[Int, String]
-    pub struct_instance_base_name: Map[Int, String]
-    pub enum_instance_type_args: Map[Int, String]
-    pub enum_instance_base_name: Map[Int, String]
-    pub struct_instance_tids: List[Int]
-    pub enum_instance_tids: List[Int]
     pub suppress_unknown_type_for: Map[String, Int]
     pub local_alias_receivers: Map[Int, Bool]
     pub variant_defaults: Map[Int, String]
@@ -569,12 +545,6 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         type_assoc_names: type_assoc_names.copy(),
         active_assoc_bindings: active_assoc_bindings.copy(),
         impl_interface_args: impl_interface_args.copy(),
-        struct_instance_type_args: struct_instance_type_args.copy(),
-        struct_instance_base_name: struct_instance_base_name.copy(),
-        enum_instance_type_args: enum_instance_type_args.copy(),
-        enum_instance_base_name: enum_instance_base_name.copy(),
-        struct_instance_tids: struct_instance_tids.copy(),
-        enum_instance_tids: enum_instance_tids.copy(),
         suppress_unknown_type_for: suppress_unknown_type_for.copy(),
         local_alias_receivers: local_alias_receivers.copy(),
         variant_defaults: variant_defaults.copy(),
@@ -653,12 +623,6 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     type_assoc_names = s.type_assoc_names.copy()
     active_assoc_bindings = s.active_assoc_bindings.copy()
     impl_interface_args = s.impl_interface_args.copy()
-    struct_instance_type_args = s.struct_instance_type_args.copy()
-    struct_instance_base_name = s.struct_instance_base_name.copy()
-    enum_instance_type_args = s.enum_instance_type_args.copy()
-    enum_instance_base_name = s.enum_instance_base_name.copy()
-    struct_instance_tids = s.struct_instance_tids.copy()
-    enum_instance_tids = s.enum_instance_tids.copy()
     registering_pass_active = false
     suppress_unknown_type_for = s.suppress_unknown_type_for.copy()
     local_alias_receivers = s.local_alias_receivers.copy()

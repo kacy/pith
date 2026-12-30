@@ -46,8 +46,9 @@ pub unsafe extern "C" fn pith_file_open(
 }
 
 /// Look up one thing about an open file, or about the one that `path` leads to when it
-/// isn't null: 0 for its mode, 1 for its size, and 2 for when it last changed, in
-/// nanoseconds since the start of 1970. Returns -1 with the reason in errno.
+/// isn't null: 0 for its mode, 1 for its size, 2 for when it last changed, in nanoseconds
+/// since the start of 1970, 3 for its owner, and 4 for its group. Returns -1 with the reason
+/// in errno.
 ///
 /// # Safety
 /// `path` must be null or a valid null-terminated C string.
@@ -72,6 +73,8 @@ pub unsafe extern "C" fn pith_file_info(file: i64, path: *const c_char, what: i6
         // macos gives a pipe the size of what is in it at the moment
         1 if found.st_mode & libc::S_IFMT == libc::S_IFIFO => 0,
         1 => found.st_size,
+        3 => found.st_uid.into(),
+        4 => found.st_gid.into(),
         _ => (found.st_mtime as i64)
             .saturating_mul(1_000_000_000)
             .saturating_add(found.st_mtime_nsec as i64)

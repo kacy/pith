@@ -77,6 +77,15 @@ pub fn program_has_spawn(roots: List[Int]) -> Bool:
 ## module's (roots[0]) functions, or from any module's top level, whose
 ## globals are built when the program starts. reuses a prebuilt ProgramFns.
 pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: ProgramFns) -> String:
+    found := find_reached_spawn(roots, files, fns)
+    if found == "" or fns.pruned:
+        return found
+    # few programs get here without the walk that tells which destructors and defaults of
+    # fields in std can run
+    prune_dead_std(roots, fns)
+    return if fns.pruned: find_reached_spawn(roots, files, fns) else: found
+
+fn find_reached_spawn(roots: List[Int], files: List[String], fns: ProgramFns) -> String:
     # a depth-first search. a function's calls are resolved only when the
     # search reaches it, and the search ends at the first spawn, so a
     # function visited without one cannot reach one.
@@ -106,11 +115,6 @@ pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: Prog
         for drop_idx in fns.methods_by_name["drop"]:
             found := spawn_reached_from(drop_idx, fns, files, visited)
             if found != "":
-                # few programs get here without the walk that tells which destructors can run
-                if not fns.pruned:
-                    prune_dead_std(roots, fns)
-                    if fns.pruned:
-                        return reached_spawn_with_graph(roots, files, fns)
                 return found
     return ""
 

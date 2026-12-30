@@ -54,7 +54,7 @@ The other rows of the suite that compile to different code stay within 4%, apart
 ### 2026-12-27 LLVM backend, file calls and borrowed fields
 
 The base is `main` at `3ea2fd44`, and both builds ran in turns on the same day.
-The full tables are in [bench/README.md](../../bench/README.md#the-full-suite-2026-12-27).
+The full tables are in [bench/history.md](../../bench/history.md#the-full-suite-2026-12-27).
 
 - **LLVM backend.** An optional second backend writes LLVM modules as text and
   runs `opt`, `llc` and `clang` on them. It exists in Rust and in Pith, and the

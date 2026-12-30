@@ -14,7 +14,7 @@ import std.collections as collections
 from blocks import Block, blocks_of, live_after
 from boundaries import boundary_of, join_at, state_of
 from domain import BORROWED, Boundary, MAYBE_NULL, NULL, OWNED, PLAIN, SHARED_SHELL, State, Tag, UNKNOWN, Undecided, is_object, is_same
-from facts import Facts, has_count
+from facts import Facts, INIT_GLOBALS, has_count
 from function_check import FunctionCheck, SlotClass, new_function_check
 from ir import Call, Instruction
 from marked_ir import Function, MarkedIr
@@ -170,10 +170,15 @@ fn first_state(check: FunctionCheck) -> State:
                     if not state.slots.contains_key(slot):
                         hold(state, slot, slot, 1)
             _ => continue
+    is_startup := check.function.name.contains(INIT_GLOBALS)
     for name in named:
         if let kind = check.ir.globals.get(name):
             if has_count(kind):
-                hold(state, name, "global:{name}", 1)
+                # this function gives a global its first value
+                if is_startup and check.stored_slots.contains(name):
+                    state.slots[name] = NULL
+                else:
+                    hold(state, name, "global:{name}", 1)
     return state
 
 fn hold(state: State, slot: String, object: String, count: Int):

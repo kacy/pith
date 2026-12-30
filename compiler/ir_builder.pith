@@ -16,6 +16,8 @@ mut ir_next_label := 0
 mut ir_last_emitted_line := -1
 mut ir_strings: List[String] := []
 mut ir_constant_arrays: Map[String, Int] := {}
+# their declarations, in the order of their numbers
+mut ir_array_lines: List[String] := []
 mut ir_string_indices: Map[String, Int] := {}
 mut ir_string_module_count := 0
 mut ir_combined_strings_active := false
@@ -64,6 +66,7 @@ pub fn ir_builder_reset():
     ir_strings = []
     ir_string_indices = {}
     ir_constant_arrays = {}
+    ir_array_lines = []
     ir_new_files = []
     if not ir_combined_strings_active:
         ir_file_ids = {}
@@ -199,7 +202,10 @@ pub fn ir_str(s: String) -> String:
 ## of a global has them.
 pub fn ir_table(text: String) -> String:
     at := ir_constant_arrays.get_or_insert(text, ir_constant_arrays.len())
-    return "m{ir_string_module_count}$a{at}"
+    name := "m{ir_string_module_count}$a{at}"
+    if at == ir_array_lines.len():
+        ir_array_lines.push("global {name} {text} lasts")
+    return name
 
 ## write the tables of the files, the constant arrays and the strings that the module is the
 ## first to name. they come after the bodies, which add to them as they refer to something.
@@ -207,8 +213,8 @@ pub fn ir_emit_tables():
     for path in ir_new_files:
         ir_emit("file {ir_file_ids[path]} \"{ir_escape_meta_string(path)}\"")
     ir_new_files = []
-    for text in ir_constant_arrays.keys():
-        ir_emit("global {ir_table(text)} {text} lasts")
+    for line in ir_array_lines:
+        ir_emit(line)
     for value, i in ir_strings:
         sym := ir_string_symbol_name(i)
         if ir_combined_strings_active:

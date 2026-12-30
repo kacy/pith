@@ -101,6 +101,19 @@ checker recorded at the call that first asked for the specialization
 specialization record when it queues the body, since the call's own entry is
 overwritten by later checks of the same node.
 
+The walk also records the declared return type, with every type parameter
+replaced, on the `returns` node of the declaration (`c_declared_return_type`).
+The emitter reads it once, when it enters a body (`ir_enter_return_type`), and
+compares the type of each returned value with it. In a function `-> T!`, an
+`x: T` is therefore wrapped even when T is a result, and the result of a call
+that has the type `T!` already is handed on.
+
+The checker marks each value that has to be wrapped in an optional or a
+result, or made an interface value. A mark belongs to one specialization:
+where an `Int?` is wanted, an `x: T` is wrapped if T is `Int`, and is used
+unchanged if T is `Int?`. The checker removes the marks of a body
+(`forget_conversions`) before it walks the body for another specialization.
+
 A specialization is keyed by those recorded type arguments, and its symbol has
 their names in brackets: `first[Int]`, `nothing[CounterMsg]`, `walk[List[Int]]`,
 `first[optional[String]]`. Optional and tuple types are not interned, so

@@ -501,6 +501,11 @@ a mismatch: the branches settle on the value's optional, so
 `match v: none => none; x => x` is a `T?`, and a value beside its own optional
 settles on the optional the same way.
 
+A `none` in a branch takes the type that is declared for the whole expression,
+as the `none` in `return none` does. In a function that returns an `(Int?)?`,
+`return if c: x else: none` with `x: Int?` returns the outer `none` when `c` is
+false. With no declared type, as in `z := if c: x else: none`, `z` is an `Int?`.
+
 The arms of a `match` or `select` that is a statement of its own can have
 different types, because nothing uses their values.
 

@@ -8,16 +8,16 @@ from ir import Call, FieldRead, Instruction
 
 MEETS_UNKNOWN := "a value of unknown kind meets a count"
 
-## calls that keep the count of an argument only when they succeed, which their
-## result says.
+# calls that keep the count of an argument only when they succeed, which their
+# result says.
 CONDITIONAL_TAKES := {"channel_send", "channel_try_send", "pith_list_set_value_owned_checked"}
 
-## calls that hand back an optional without a shell when nothing came.
+# calls that hand back an optional without a shell when nothing came.
 OPTIONAL_RESULTS := {
     "channel_recv", "channel_try_recv", "select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt"
 }
 
-## the instructions of one block, as they change its state.
+# the instructions of one block, as they change its state.
 pub struct Transfer:
     pub check: FunctionCheck
     pub state: State
@@ -32,12 +32,12 @@ fn inverted(tag: Tag) -> Tag:
 fn is_tuple(kind: String) -> Bool:
     return kind == "struct:tuple" or kind == "tuple"
 
-## the reason for a line that is not a whole instruction.
+# the reason for a line that is not a whole instruction.
 pub fn not_known(line: Instruction) -> String:
     return "instruction {line.text().split(" ")[0]}"
 
 impl Transfer:
-    ## run one instruction, and say whether the function returned.
+    # run one instruction, and say whether the function returned.
     pub fn run(instruction: Instruction) -> Bool!Undecided:
         self.check.current = instruction
         match instruction:
@@ -100,19 +100,19 @@ impl Transfer:
     fn is_on_stack(register: String) -> Bool:
         return if let object = self.state.object_in(register): self.state.is(object, STACK_SHELL) else: false
 
-    ## what a register is called in the name of a field, so that a read and a store
-    ## through two loads of the same struct name the same field.
+    # what a register is called in the name of a field, so that a read and a store
+    # through two loads of the same struct name the same field.
     fn base_of(register: String) -> String:
         return self.state.object_in(register).unwrap_or("reg{register}")
 
     fn constant(register: String) -> String?:
         return self.check.function.constants.get(register)
 
-    ## the count of the object in a register, or 0 when it holds none.
+    # the count of the object in a register, or 0 when it holds none.
     fn count_in(register: String) -> Int:
         return if let object = self.state.object_in(register): self.state.count(object) else: 0
 
-    ## give up one count through a register. `why` names what does it.
+    # give up one count through a register. `why` names what does it.
     fn take(register: String, why: String) -> Int!Undecided:
         state := self.state
         object := state.value(register)
@@ -134,8 +134,8 @@ impl Transfer:
                 self.free_shell(object, why)
         return 0
 
-    ## a shell that goes to a new holder outlives what it borrows, and needs a destructor for
-    ## what it owns. whoever gets a result releases what is in it.
+    # a shell that goes to a new holder outlives what it borrows, and needs a destructor for
+    # what it owns. whoever gets a result releases what is in it.
     fn hand_over(object: String, why: String):
         if not self.state.is(object, SHELL):
             return
@@ -146,8 +146,8 @@ impl Transfer:
         for field in self.state.fields_with(object, OWNED):
             self.check.problems.push("{why} takes shell `{object}`, which has no destructor for owned field `{field}` (leak), from `{self.check.origin(object, object)}`")
 
-    ## a release of a borrowed read can be the start of a new value for its field.
-    ## say whether it is.
+    # a release of a borrowed read can be the start of a new value for its field.
+    # say whether it is.
     fn empty_field(object: String) -> Bool:
         state := self.state
         if let read = state.field_of.get(object):
@@ -161,7 +161,7 @@ impl Transfer:
                 return true
         return false
 
-    ## the counts in a shell's fields go to the last read of each when it is freed.
+    # the counts in a shell's fields go to the last read of each when it is freed.
     fn free_shell(shell: String, why: String):
         state := self.state
         if state.is(shell, SHARED_SHELL):
@@ -204,7 +204,7 @@ impl Transfer:
         is_found := not is_equal and self.check.places.contains(left)
         self.set(target, if is_found: self.state.value(left) else: PLAIN)
 
-    ## what a test says about a register when the other side is a null, a 0 or a 1.
+    # what a test says about a register when the other side is a null, a 0 or a 1.
     fn compare_with(target: String, is_equal: Bool, register: String, other: String):
         state := self.state
         if state.value(other) == NULL:
@@ -228,8 +228,8 @@ impl Transfer:
             self.state.tag_tests[target] = TagTest(object: object, tag: Tag.IsSome)
         self.set(target, PLAIN)
 
-    ## what a read of a field of this kind gives: a new object without a count, or the
-    ## value that stands for a plain or an unknown one.
+    # what a read of a field of this kind gives: a new object without a count, or the
+    # value that stands for a plain or an unknown one.
     fn new_read(target: String, kind: String) -> String:
         is_counted := self.check.counted_registers.contains(target)
         if not is_counted and kind == "unknown":
@@ -255,16 +255,16 @@ impl Transfer:
             self.note_read(value, key)
         self.set(field.result, value)
 
-    ## the kind of a value read out of an optional or a result, from the mark on the
-    ## container when the instruction leaves it out.
+    # the kind of a value read out of an optional or a result, from the mark on the
+    # container when the instruction leaves it out.
     fn payload_kind(container: String, kind: String, field: String) -> String:
         if kind == "unknown":
             if let payloads = self.check.function.payloads.get(container):
                 return payloads.get(if field == "err": 1 else: 0).unwrap_or(kind)
         return kind
 
-    ## whether a slot marked with a kind other than a tuple holds this object, so that
-    ## it is a struct of the program's own.
+    # whether a slot marked with a kind other than a tuple holds this object, so that
+    # it is a struct of the program's own.
     fn is_in_struct_slot(object: String) -> Bool:
         for slot, held in self.state.slots:
             if held == object and self.check.function.kinds.get(slot).unwrap_or("tuple") != "tuple":
@@ -329,8 +329,8 @@ impl Transfer:
         self.set(target, object)
         return 0
 
-    ## what a runtime function does with counts, also when it is one of the builtins in Pith. none
-    ## for any other function of the program, whatever its name is.
+    # what a runtime function does with counts, also when it is one of the builtins in Pith. none
+    # for any other function of the program, whatever its name is.
     fn runtime_ownership(callee: String) -> Ownership?!Undecided:
         if self.check.ir.function_names.contains(callee) and not self.check.facts.is_builtin(callee):
             return none
@@ -338,7 +338,7 @@ impl Transfer:
             return ownership
         fail Undecided.Because("a call of a function that nothing defines")
 
-    ## a call of a function by its name. returns the value of its result.
+    # a call of a function by its name. returns the value of its result.
     fn call(call: Call) -> String!Undecided:
         facts := self.check.facts
         callee := call.callee
@@ -367,8 +367,8 @@ impl Transfer:
             self.note_result(result, call)
         return result
 
-    ## read or set a counted thread-local. returns the value of the call's result, or none
-    ## when the call does something else.
+    # read or set a counted thread-local. returns the value of the call's result, or none
+    # when the call does something else.
     fn thread_value(call: Call) -> String?:
         is_store := call.callee.starts_with("pith_tls_set")
         if not is_store and not call.callee.starts_with("pith_tls_get_or_init"):
@@ -393,8 +393,8 @@ impl Transfer:
             self.state.add_count(value, 1)
         return 0
 
-    ## a cascade over a tuple on the stack releases its fields. the tuple itself has
-    ## no count.
+    # a cascade over a tuple on the stack releases its fields. the tuple itself has
+    # no count.
     fn release_stack_fields(callee: String, register: String):
         if let shell = self.state.object_in(register):
             for field in self.state.forget_fields(shell, BORROWED):
@@ -402,8 +402,8 @@ impl Transfer:
             self.state.forget_fields(shell, OWNED)
             self.state.forget_reads_of(shell)
 
-    ## one of the emitter's helpers gives up a shell's count, and releases its fields
-    ## when that was the last.
+    # one of the emitter's helpers gives up a shell's count, and releases its fields
+    # when that was the last.
     fn release_with_fields(callee: String, register: String) -> Int!Undecided:
         shell := self.state.object_in(register)
         self.take(register, callee)!
@@ -415,7 +415,7 @@ impl Transfer:
                 self.state.forget_reads_of(object)
         return 0
 
-    ## a shell with a destructor owns what its fields hold.
+    # a shell with a destructor owns what its fields hold.
     fn attach_destructor(shell: String):
         state := self.state
         payload := "{shell}:1"
@@ -435,13 +435,13 @@ impl Transfer:
         for field in state.forget_fields(shell, BORROWED):
             self.check.over_releases.push("pith_struct_set_dtor attaches a destructor to shell `{shell}` holding borrowed field `{field}`")
 
-    ## a weak store or capture uses up a weak count.
+    # a weak store or capture uses up a weak count.
     fn spend_weak(register: String, what: String):
         if not self.state.spend_weak_credit(register) and is_object(self.state.value(register)):
             self.check.over_releases.push("{what} a weak value `{register}` without a preceding pith_struct_weak_retain")
 
-    ## `pith_closure_set_env_rc CLOSURE INDEX VALUE TAG`. say whether it takes over a
-    ## count of the value.
+    # `pith_closure_set_env_rc CLOSURE INDEX VALUE TAG`. say whether it takes over a
+    # count of the value.
     fn capture(arguments: List[String]) -> Bool:
         tag := self.constant(arguments.get(3).unwrap_or(""))
         is_weak := tag == self.check.facts.weak_tag
@@ -454,7 +454,7 @@ impl Transfer:
                 self.check.problems.push("pith_closure_set_env_rc stores a counted capture into a stack closure that is never released (leak)")
         return not is_weak
 
-    ## any other call of a function by its name.
+    # any other call of a function by its name.
     fn other_call(call: Call) -> String!Undecided:
         if call.callee == "pith_struct_set_dtor" and self.state.value(call.arguments.get(1).unwrap_or("")) != NULL:
             if let shell = self.state.object_in(call.arguments.first().unwrap_or("")):
@@ -474,7 +474,7 @@ impl Transfer:
         is_counted := call.kind == "unknown" or has_count(call.kind)
         return if is_counted: self.new_object(call.result, 1) else: PLAIN
 
-    ## what a runtime call does with weak counts, and with a test for the only strong one.
+    # what a runtime call does with weak counts, and with a test for the only strong one.
     fn note_weak_counts(call: Call):
         state := self.state
         if let first = call.arguments.first():
@@ -488,7 +488,7 @@ impl Transfer:
                 "pith_struct_weak_store_field" if call.arguments.len() > 2 => self.spend_weak(call.arguments[2], "pith_struct_weak_store_field stores")
                 _ => return
 
-    ## give up the counts of the arguments that a runtime call takes over.
+    # give up the counts of the arguments that a runtime call takes over.
     fn consume(call: Call, ownership: Ownership) -> Int!Undecided:
         for index in ownership.consumed:
             if let argument = call.arguments.get(index):
@@ -518,7 +518,7 @@ impl Transfer:
                 self.state.note(object, SHARED_SHELL)
                 return object
 
-    ## what is known of a call's result besides its count.
+    # what is known of a call's result besides its count.
     fn note_result(object: String, call: Call):
         state := self.state
         if call.callee == "pith_struct_alloc":
@@ -526,7 +526,7 @@ impl Transfer:
         elif OPTIONAL_RESULTS.contains(call.callee):
             state.note(object, SHELL + NONE_IS_NULL)
 
-    ## a call that returns a flag and a payload in two registers.
+    # a call that returns a flag and a payload in two registers.
     fn call_for_pair(flag: String, call: Call) -> Int!Undecided:
         if call.kind == "unknown":
             fail Undecided.Because(MEETS_UNKNOWN)
@@ -569,7 +569,7 @@ impl Transfer:
                 self.state.add_count(object, -1)
         self.check_return()
 
-    ## report the counts that are left over or missing at a return.
+    # report the counts that are left over or missing at a return.
     fn check_return():
         state := self.state
         for field, bits in state.fields:

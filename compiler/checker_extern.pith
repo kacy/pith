@@ -36,19 +36,19 @@ MACHINE_TYPES := {
     TID_VOID: "void"
 }
 
-## the name of C's `float`. it is a Float that takes 32 bits in memory and in calls.
+# the name of C's `float`. it is a Float that takes 32 bits in memory and in calls.
 pub C_FLOAT := "Float32"
 
-## whether a type, as the program writes it, is C's `float`.
+# whether a type, as the program writes it, is C's `float`.
 pub fn is_c_float(type_idx: Int) -> Bool:
     return get_node(type_idx).value == C_FLOAT
 
-## the machine type of a value, or "" when C can't have one of this type.
+# the machine type of a value, or "" when C can't have one of this type.
 pub fn machine_type(tid: Int) -> String:
     return MACHINE_TYPES.get_default(tid, "")
 
-## the machine type of an argument in the place of `...`, where C makes a narrow integer
-## an `int`, or "" when C can't have one of this type.
+# the machine type of an argument in the place of `...`, where C makes a narrow integer
+# an `int`, or "" when C can't have one of this type.
 pub fn extra_machine_type(tid: Int) -> String:
     return match machine_type(tid):
         "bool" | "i8" | "u8" | "i16" | "u16" => "i32"
@@ -58,9 +58,9 @@ pub fn extra_machine_type(tid: Int) -> String:
 # the structs whose fields are being looked at, to stop at one that contains itself
 mut open_structs: Set[Int] := {}
 
-## the C type of a parameter, a result or a field, from its type and how it is written: a
-## machine type, or the fields of a struct as c_layout.pith has them. "" when C can't have
-## one of this type.
+# the C type of a parameter, a result or a field, from its type and how it is written: a
+# machine type, or the fields of a struct as c_layout.pith has them. "" when C can't have
+# one of this type.
 pub fn c_type(tid: Int, type_idx: Int) -> String:
     if tid == TID_FLOAT and is_c_float(type_idx):
         return "f32"
@@ -108,7 +108,7 @@ fn may_be_declared(decl_idx: Int) -> Bool:
     report_error_at_name(decl_idx, "E330", "only the standard library can use an `extern` block for \"pith\", which is Pith's runtime")
     return false
 
-## check a struct of an `extern` block.
+# check a struct of an `extern` block.
 pub fn check_extern_struct(tid: Int, decl_idx: Int):
     if not may_be_declared(decl_idx):
         return
@@ -143,16 +143,16 @@ fn report_c_type(type_idx: Int, tid: Int, problem: String):
     else:
         report_error_at(type_idx, "E325", message)
 
-## whether a Pointer can read and write values of this type.
+# whether a Pointer can read and write values of this type.
 pub fn is_memory_type(tid: Int) -> Bool:
     return is_number_or_pointer(tid) or extern_struct_declaration(tid) >= 0
 
 fn is_number_or_pointer(tid: Int) -> Bool:
     return tid != TID_STRING and tid != TID_BYTES and tid != TID_VOID and machine_type(tid) != ""
 
-## check a function of an `extern` block, whose parameters and result have these
-## types, and note its machine types for the emitter. a declaration in std isn't compared
-## with those of the program, whose author can't change it.
+# check a function of an `extern` block, whose parameters and result have these
+# types, and note its machine types for the emitter. a declaration in std isn't compared
+# with those of the program, whose author can't change it.
 pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type: Int, in_std: Bool):
     if not may_be_declared(decl_idx):
         return
@@ -207,8 +207,8 @@ pub fn check_extern_function(decl_idx: Int, param_types: List[Int], return_type:
 CALLBACK_WORDS := 6
 CALLBACK_FLOATS := 8
 
-## check the function whose address C gets from `Pointer(f)`, by its declaration and its
-## type. a C function has an address of its own.
+# check the function whose address C gets from `Pointer(f)`, by its declaration and its
+# type. a C function has an address of its own.
 pub fn check_c_callback(use_idx: Int, decl_idx: Int, signature: TypeInfo):
     if decl_idx < 0 or get_node(decl_idx).kind != "fn_decl":
         report_error_with_fix_at(use_idx, "E325", "C can only call a function by its name, and this is a closure", "declare a function, and have C pass it a Pointer to what it needs")
@@ -232,8 +232,8 @@ pub fn check_c_callback(use_idx: Int, decl_idx: Int, signature: TypeInfo):
     if floats > CALLBACK_FLOATS or signature.param_types.len() - floats > CALLBACK_WORDS:
         report_error_at(use_idx, "E325", "C can call a function with at most {CALLBACK_WORDS} integers and pointers and {CALLBACK_FLOATS} floats")
 
-## report a use of an unsafe function that isn't a call, or a call of one outside
-## `unsafe`.
+# report a use of an unsafe function that isn't a call, or a call of one outside
+# `unsafe`.
 pub fn check_unsafe_use(use_idx: Int, decl_idx: Int, is_call: Bool):
     decl := get_node(decl_idx)
     if not decl.is_unsafe or decl.kind != "fn_decl":

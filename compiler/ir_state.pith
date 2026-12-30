@@ -21,9 +21,9 @@ from type_names import written_names
 # Shared lowering callback hooks
 # ===========================================================================
 
-## callbacks handed to Layer 3-4 lowering satellites so they can emit nested
-## expressions, values, blocks, returns, or default returns without creating
-## an import cycle back into ir_lower.
+# callbacks handed to Layer 3-4 lowering satellites so they can emit nested
+# expressions, values, blocks, returns, or default returns without creating
+# an import cycle back into ir_lower.
 pub struct IrEmitHooks:
     pub emit_expr: fn(Int) -> Int
     pub emit_value: fn(Int) -> Int
@@ -33,181 +33,181 @@ pub struct IrEmitHooks:
     # the way out of a function that can fail, for an error with this message
     pub emit_miss: fn(String)
 
-## a deferred line can't leave the function: a failure in it ends the line, at `end_label`.
-## the other two are how many values were in flight and how many loops were open before it.
+# a deferred line can't leave the function: a failure in it ends the line, at `end_label`.
+# the other two are how many values were in flight and how many loops were open before it.
 pub struct DeferredLine:
     pub end_label: String
     pub inflight: Int
     pub open_loops: Int
 
-## a generic function or method that something calls with certain type arguments.
+# a generic function or method that something calls with certain type arguments.
 pub struct GenericInstance:
-    ## the symbol of its declaration
+    # the symbol of its declaration
     pub declaration: String
     pub type_arguments: List[Int]
-    ## the functions that its closure parameters are, as ir_fn_arg_bindings writes them
+    # the functions that its closure parameters are, as ir_fn_arg_bindings writes them
     pub bindings: String
 
 # ===========================================================================
 # Tier 1 — Build-level config & cross-module persistent registries
 # ===========================================================================
 
-## direct import AST roots for the module about to be emitted (consumed by emit_ir).
+# direct import AST roots for the module about to be emitted (consumed by emit_ir).
 pub mut ir_preloaded_import_roots: List[Int] := []
-## resolved module paths parallel to ir_preloaded_import_roots.
+# resolved module paths parallel to ir_preloaded_import_roots.
 pub mut ir_preloaded_import_paths: List[String] := []
-## every module AST root in the build (persists across emit_ir calls).
+# every module AST root in the build (persists across emit_ir calls).
 pub mut ir_all_module_roots: List[Int] := []
-## resolved module paths parallel to ir_all_module_roots.
+# resolved module paths parallel to ir_all_module_roots.
 pub mut ir_all_module_paths: List[String] := []
-## entry file AST root index, or -1.
+# entry file AST root index, or -1.
 pub mut ir_entry_root := -1
-## resolved module path of the module currently being emitted ("" for entry).
+# resolved module path of the module currently being emitted ("" for entry).
 pub mut ir_current_module_path := ""
-## normalized source file path of the module currently being emitted.
+# normalized source file path of the module currently being emitted.
 pub mut ir_current_source_file := ""
-## normalized source file path of the code currently being emitted. a body can come from
-## another module than the one it is emitted in.
+# normalized source file path of the code currently being emitted. a body can come from
+# another module than the one it is emitted in.
 pub mut ir_body_source_file := ""
-## resolved module path -> normalized source file path for all modules in the build.
+# resolved module path -> normalized source file path for all modules in the build.
 pub mut ir_module_source_files: Map[String, String] := {}
-## human-readable display name of the function currently being emitted.
+# human-readable display name of the function currently being emitted.
 pub mut ir_current_func_display_name := ""
-## true when emitting a `pith test` module build.
+# true when emitting a `pith test` module build.
 pub mut ir_emit_tests := false
-## source file path reported in test output and assertion failures.
+# source file path reported in test output and assertion failures.
 pub mut ir_test_source_file := ""
-## when true, emit `mark` directives for the static count checker.
+# when true, emit `mark` directives for the static count checker.
 pub mut ir_count_marks := false
-## monotonic counter bumped after each emit_ir call for module-unique symbols.
+# monotonic counter bumped after each emit_ir call for module-unique symbols.
 pub mut ir_module_count := 0
 
-## arena high-water mark of ir_scan_new_nodes.
+# arena high-water mark of ir_scan_new_nodes.
 pub mut ir_nodes_scanned := 0
-## the names of the fields that some assignment in the program sets.
+# the names of the fields that some assignment in the program sets.
 pub mut ir_assigned_field_names: Set[String] := {}
-## the bare names that some assignment in the program sets.
+# the bare names that some assignment in the program sets.
 pub mut ir_assigned_names: Set[String] := {}
-## the names of the variables that some assignment in the program sets an element of.
+# the names of the variables that some assignment in the program sets an element of.
 pub mut ir_changed_elements: Set[String] := {}
 # receivers of the field reads whose value lasts the whole call, by node: `h` in
 # `counts := h.counts` (ir_field_lasts_the_call).
 pub mut ir_lasting_field_receivers: Set[Int] := {}
-## index offset node -> indexed container node for unchecked offset arithmetic.
+# index offset node -> indexed container node for unchecked offset arithmetic.
 pub mut ir_index_offset_targets: Map[Int, Int] := {}
 
-## cached PITH_RESULT_REG flag (-1 uninitialized, 0 disabled, 1 enabled).
+# cached PITH_RESULT_REG flag (-1 uninitialized, 0 disabled, 1 enabled).
 pub mut ir_result_reg_flag := -1
-## monotonic counter for generated lambda, spawn, and fn-value wrapper symbols.
+# monotonic counter for generated lambda, spawn, and fn-value wrapper symbols.
 pub mut ir_lambda_count := 0
-## monotonic counter for unique `for` loop slot prefixes across modules.
+# monotonic counter for unique `for` loop slot prefixes across modules.
 pub mut ir_for_count := 0
 
-## process-unique threadlocal slot ids keyed by qualified global name.
+# process-unique threadlocal slot ids keyed by qualified global name.
 pub mut ir_threadlocal_slots: Map[String, Int] := {}
-## IR retkind for each threadlocal global.
+# IR retkind for each threadlocal global.
 pub mut ir_threadlocal_kinds: Map[String, String] := {}
-## next threadlocal slot id to assign across the build.
+# next threadlocal slot id to assign across the build.
 pub mut ir_next_tls_slot := 0
 
-## exported borrow-param proofs ("<sym>/<pos>" -> "result"|"optional").
+# exported borrow-param proofs ("<sym>/<pos>" -> "result"|"optional").
 pub mut ir_borrow_param_exported: Map[String, String] := {}
-## exported storage-keeper proofs (qualified symbol -> true).
+# exported storage-keeper proofs (qualified symbol -> true).
 pub mut ir_storage_keepers_exported: Map[String, Bool] := {}
-## exported CAS-return keeper proofs (qualified symbol -> true).
+# exported CAS-return keeper proofs (qualified symbol -> true).
 pub mut ir_cas_return_fns_exported: Map[String, Bool] := {}
-## concrete type name -> interface runtime type id (persistent across modules).
+# concrete type name -> interface runtime type id (persistent across modules).
 pub mut ir_interface_type_ids: Map[String, Int] := {}
-## "InstanceType.method" -> specialized method IR symbol, for the whole program.
+# "InstanceType.method" -> specialized method IR symbol, for the whole program.
 pub mut ir_impl_method_specializations: Map[String, String] := {}
-## the symbols of the functions that the program has so far, over all its modules.
+# the symbols of the functions that the program has so far, over all its modules.
 pub mut ir_emitted_functions: Set[String] := {}
-## the function that builds each imported module's globals (`__init_globals_*`), by module
-## path. the entry module's `main` calls them after all tracers, in ir_startup_order.
+# the function that builds each imported module's globals (`__init_globals_*`), by module
+# path. the entry module's `main` calls them after all tracers, in ir_startup_order.
 pub mut ir_startup_init_funcs: Map[String, String] := {}
-## the paths of the imported modules in the order in which they build their globals.
+# the paths of the imported modules in the order in which they build their globals.
 mut ir_startup_order: List[String] := []
-## imported module tracer registration functions (`__cc_register_tracers_m*`)
-## collected in emission order so every tracer is registered before any global init.
+# imported module tracer registration functions (`__cc_register_tracers_m*`)
+# collected in emission order so every tracer is registered before any global init.
 pub mut ir_startup_tracer_funcs: List[String] := []
-## when true, skip emitting top-level functions and impl methods absent from
-## `ir_reachable_nodes` (populated by `ir_driver --combined` from ProgramFns).
+# when true, skip emitting top-level functions and impl methods absent from
+# `ir_reachable_nodes` (populated by `ir_driver --combined` from ProgramFns).
 pub mut ir_reachable_filter_enabled := false
-## reachable AST declaration node indices (fn_decl / test_decl) for combined builds.
+# reachable AST declaration node indices (fn_decl / test_decl) for combined builds.
 pub mut ir_reachable_nodes: Map[Int, Bool] := {}
 
 # --- public driver configuration setters ---
 
-## enable reachability-filtered IR emission for the current combined build.
+# enable reachability-filtered IR emission for the current combined build.
 pub fn set_reachable_nodes(nodes: Map[Int, Bool]):
     ir_reachable_filter_enabled = true
     ir_reachable_nodes = nodes
 
-## disable reachability-filtered IR emission after a combined build.
+# disable reachability-filtered IR emission after a combined build.
 pub fn clear_reachable_nodes():
     ir_reachable_filter_enabled = false
     ir_reachable_nodes = {}
 
-## true when `idx` must be emitted (either filtering is off or `idx` is reachable).
+# true when `idx` must be emitted (either filtering is off or `idx` is reachable).
 pub fn ir_is_node_reachable(idx: Int) -> Bool:
     if not ir_reachable_filter_enabled:
         return true
     return ir_reachable_nodes.contains_key(idx)
 
-## clear the cross-module startup initializer and tracer lists before a new combined build.
+# clear the cross-module startup initializer and tracer lists before a new combined build.
 pub fn reset_startup_init_funcs():
     ir_emitted_functions = {}
     ir_impl_method_specializations = {}
     ir_startup_init_funcs = {}
     ir_startup_tracer_funcs = []
 
-## have `main` call a function of the library at the place of a module's globals.
+# have `main` call a function of the library at the place of a module's globals.
 pub fn add_startup_call(module_path: String, function: String):
     ir_startup_init_funcs.insert(module_path, function)
 
-## set the order in which the imported modules build their globals.
+# set the order in which the imported modules build their globals.
 pub fn set_startup_order(paths: List[String]):
     ir_startup_order = paths
 
-## the functions that build the imported modules' globals, in the order of the calls.
+# the functions that build the imported modules' globals, in the order of the calls.
 pub fn startup_init_calls() -> List[String]:
     return ir_startup_order.filter(fn(path: String) => ir_startup_init_funcs.contains_key(path)).map(fn(path: String) => ir_startup_init_funcs[path])
 
-## declare the direct import roots and paths for the next emit_ir call.
+# declare the direct import roots and paths for the next emit_ir call.
 pub fn set_import_roots(roots: List[Int], paths: List[String]):
     ir_preloaded_import_roots = roots
     ir_preloaded_import_paths = paths
 
-## declare every module root and path in the build for cross-module impl collection.
+# declare every module root and path in the build for cross-module impl collection.
 pub fn set_all_module_roots(roots: List[Int], paths: List[String]):
     ir_all_module_roots = roots
     ir_all_module_paths = paths
 
-## declare the entry file's AST root for cross-module generic impl dispatch.
+# declare the entry file's AST root for cross-module generic impl dispatch.
 pub fn set_entry_root(root: Int):
     ir_entry_root = root
 
-## set the resolved module path of the module about to be emitted ("" for entry).
+# set the resolved module path of the module about to be emitted ("" for entry).
 pub fn set_current_module_path(path: String):
     ir_current_module_path = path
 
-## enable or disable test-mode lowering for the next emit_ir call.
+# enable or disable test-mode lowering for the next emit_ir call.
 pub fn set_test_mode(enabled: Bool):
     ir_emit_tests = enabled
 
-## enable or disable count-checker `mark` lines for subsequent emissions.
+# enable or disable count-checker `mark` lines for subsequent emissions.
 pub fn set_count_marks(enabled: Bool):
     ir_count_marks = enabled
 
-## set the file whose tests the program is built for, or "" when it isn't built for them.
+# set the file whose tests the program is built for, or "" when it isn't built for them.
 pub fn set_test_source_file(path: String):
     ir_test_source_file = path
 
-## set the normalized source file path of the module about to be emitted.
+# set the normalized source file path of the module about to be emitted.
 pub fn set_current_source_file(path: String):
     ir_current_source_file = path
 
-## record normalized source file paths keyed by resolved module path for the build.
+# record normalized source file paths keyed by resolved module path for the build.
 pub fn set_all_module_files(paths: List[String], files: List[String]):
     ir_module_source_files = {}
     mut i := 0
@@ -219,40 +219,40 @@ pub fn set_all_module_files(paths: List[String], files: List[String]):
 # Tier 2 — Per-module registries (reset at emit_ir entry)
 # ===========================================================================
 
-## module global name -> emission kind ("int", "string", "list", ...); O(1) lookup.
+# module global name -> emission kind ("int", "string", "list", ...); O(1) lookup.
 pub mut ir_global_kinds: Map[String, String] := {}
-## module global map name -> recorded value-type emission kind.
+# module global map name -> recorded value-type emission kind.
 pub mut ir_global_map_value_types: Map[String, String] := {}
-## every module-level global this module declares (regardless of type).
+# every module-level global this module declares (regardless of type).
 pub mut ir_global_slot_names: List[String] := []
-## module globals declared `mut` in the current module.
+# module globals declared `mut` in the current module.
 pub mut ir_mutable_global_names: Map[String, Bool] := {}
-## true when the current module emitted a runtime `__init_globals` function.
+# true when the current module emitted a runtime `__init_globals` function.
 pub mut ir_current_module_has_global_inits := false
-## bare top-level function name declared by the current module -> prefixed IR symbol.
+# bare top-level function name declared by the current module -> prefixed IR symbol.
 pub mut ir_local_func_names: Map[String, String] := {}
 
-## bare imported identifier -> module-qualified IR symbol.
+# bare imported identifier -> module-qualified IR symbol.
 pub mut ir_import_renames: Map[String, String] := {}
-## module alias name -> resolved dotted module path.
+# module alias name -> resolved dotted module path.
 pub mut ir_module_aliases: Map[String, String] := {}
-## the two tables of the module that is being emitted. a body of another module replaces
-## the two above.
+# the two tables of the module that is being emitted. a body of another module replaces
+# the two above.
 pub mut ir_own_import_renames: Map[String, String] := {}
 pub mut ir_own_module_aliases: Map[String, String] := {}
-## "module.fn" -> true for every function declared by preloaded imports.
+# "module.fn" -> true for every function declared by preloaded imports.
 pub mut ir_import_declared_functions: Map[String, Bool] := {}
-## "module.global" -> its declaration, for every global declared by preloaded imports.
+# "module.global" -> its declaration, for every global declared by preloaded imports.
 pub mut ir_import_declared_globals: Map[String, Int] := {}
-## qualified storage symbols of imported `mut` globals.
+# qualified storage symbols of imported `mut` globals.
 pub mut ir_import_mutable_global_symbols: Map[String, Bool] := {}
 
-## boxed enum names (enums with at least one payload variant).
+# boxed enum names (enums with at least one payload variant).
 pub mut ir_boxed_enums: Map[String, Bool] := {}
 pub mut ir_generic_decl_tparams: Map[String, String] := {}
 
-## true when `kind` (bare or `struct:<Name>`) names one of `owner`'s own
-## declared generic type parameters rather than a concrete struct in scope.
+# true when `kind` (bare or `struct:<Name>`) names one of `owner`'s own
+# declared generic type parameters rather than a concrete struct in scope.
 pub fn ir_is_decl_tparam(owner: String, kind: String) -> Bool:
     if kind.len() == 0 or owner.len() == 0:
         return false
@@ -261,335 +261,335 @@ pub fn ir_is_decl_tparam(owner: String, kind: String) -> Bool:
         if ir_generic_decl_tparams[owner].contains("," + raw + ","):
             return true
     return false
-## "Enum.Variant" -> comma-joined payload kinds.
+# "Enum.Variant" -> comma-joined payload kinds.
 pub mut ir_enum_payload_kinds: Map[String, String] := {}
-## "Enum" -> comma-joined variant names in declaration order.
+# "Enum" -> comma-joined variant names in declaration order.
 pub mut ir_enum_variant_lists: Map[String, String] := {}
-## registered struct/enum name -> field or variant count.
+# registered struct/enum name -> field or variant count.
 pub mut ir_struct_names: Map[String, Int] := {}
-## names in ir_struct_names registered only for their layout, from a module
-## in the build that the module being emitted does not import. the module
-## never builds such a value, so it emits no destructor or tracer for it.
+# names in ir_struct_names registered only for their layout, from a module
+# in the build that the module being emitted does not import. the module
+# never builds such a value, so it emits no destructor or tracer for it.
 pub mut ir_layout_only_structs: Map[String, Bool] := {}
-## whether ir_struct_names has every struct and enum of the program.
+# whether ir_struct_names has every struct and enum of the program.
 pub mut ir_has_all_layouts := false
-## "Struct.field" -> emission kind string.
+# "Struct.field" -> emission kind string.
 pub mut ir_struct_field_lookup: Map[String, String] := {}
-## "Struct.field" -> decimal field index string.
+# "Struct.field" -> decimal field index string.
 pub mut ir_struct_field_index_lookup: Map[String, String] := {}
-## struct name -> declaration AST node index.
+# struct name -> declaration AST node index.
 pub mut ir_struct_decl_nodes: Map[String, Int] := {}
-## "Struct.field" -> default expression AST node index.
+# "Struct.field" -> default expression AST node index.
 pub mut ir_struct_field_default_nodes: Map[String, Int] := {}
-## struct declaration node index -> Drop method flat IR symbol.
+# struct declaration node index -> Drop method flat IR symbol.
 pub mut ir_struct_drop_symbols: Map[Int, String] := {}
-## structs declared by the current module.
+# structs declared by the current module.
 pub mut ir_local_struct_names: List[String] := []
-## memo for ir_struct_needs_dtor (1 = needs dtor, 2 = no/visiting).
+# memo for ir_struct_needs_dtor (1 = needs dtor, 2 = no/visiting).
 pub mut ir_dtor_memo: Map[String, Int] := {}
-## memo for ir_struct_needs_tracer (1 = needs tracer, 2 = no/visiting).
+# memo for ir_struct_needs_tracer (1 = needs tracer, 2 = no/visiting).
 pub mut ir_tracer_memo: Map[String, Int] := {}
 
-## declared callable name -> recorded return-type hint.
+# declared callable name -> recorded return-type hint.
 pub mut ir_func_returns: Map[String, String] := {}
-## "Type.method" or "#tid.method" -> emitted method IR symbol.
+# "Type.method" or "#tid.method" -> emitted method IR symbol.
 pub mut ir_impl_methods: Map[String, String] := {}
-## "Type.method" -> owning declaration checked tid.
+# "Type.method" -> owning declaration checked tid.
 pub mut ir_impl_method_owner: Map[String, Int] := {}
-## interface base name -> interface_decl AST node index.
+# interface base name -> interface_decl AST node index.
 pub mut ir_interface_decl_index: Map[String, Int] := {}
-## "ConcreteType.Assoc" -> bound concrete type name.
+# "ConcreteType.Assoc" -> bound concrete type name.
 pub mut ir_assoc_bindings: Map[String, String] := {}
-## "ConcreteType" -> comma-joined associated type names.
+# "ConcreteType" -> comma-joined associated type names.
 pub mut ir_type_assoc_names: Map[String, String] := {}
 
-## generic declaration symbol -> declaration AST node index.
+# generic declaration symbol -> declaration AST node index.
 pub mut ir_generic_decl_indices: Map[String, Int] := {}
-## generic declaration symbol -> declaring module path.
+# generic declaration symbol -> declaring module path.
 pub mut ir_generic_decl_module_paths: Map[String, String] := {}
-## the instances that the module being emitted needs, by symbol, and their symbols in the
-## order of the first request.
+# the instances that the module being emitted needs, by symbol, and their symbols in the
+# order of the first request.
 pub mut ir_generic_instances: Map[String, GenericInstance] := {}
 pub mut ir_generic_instance_queue: List[String] := []
-## generic method symbol -> owning impl type name.
+# generic method symbol -> owning impl type name.
 pub mut ir_generic_method_owners: Map[String, String] := {}
-## generic method symbol -> number of owner type parameters.
+# generic method symbol -> number of owner type parameters.
 pub mut ir_generic_method_owner_param_counts: Map[String, Int] := {}
 
-## active generic parameter names during specialization emission.
+# active generic parameter names during specialization emission.
 pub mut ir_active_generic_params: List[String] := []
-## active concrete emission kinds parallel to ir_active_generic_params.
+# active concrete emission kinds parallel to ir_active_generic_params.
 pub mut ir_active_generic_concrete_types: List[String] := []
-## declaring module path of the generic body currently being specialized.
+# declaring module path of the generic body currently being specialized.
 pub mut ir_active_generic_module_path := ""
 
-## function/method symbols using the two-register result ABI (ret2/rcall).
+# function/method symbols using the two-register result ABI (ret2/rcall).
 pub mut ir_result_reg_funcs: Map[String, Bool] := {}
-## result-returning symbol -> ok payload kind.
+# result-returning symbol -> ok payload kind.
 pub mut ir_func_result_ok_kinds: Map[String, String] := {}
-## method symbols excluded from the register-pair result ABI.
+# method symbols excluded from the register-pair result ABI.
 pub mut ir_result_reg_blocked: Map[String, Bool] := {}
-## AST nodes whose interface coercion is currently being emitted.
+# AST nodes whose interface coercion is currently being emitted.
 pub mut ir_interface_coercion_bypass: Map[Int, Bool] := {}
-## register-pair method symbols requiring boxing interface adapters -> param count.
+# register-pair method symbols requiring boxing interface adapters -> param count.
 pub mut ir_interface_adapters: Map[String, Int] := {}
 
-## RC tuple destructor signatures registered during this module.
+# RC tuple destructor signatures registered during this module.
 pub mut ir_tuple_dtor_sigs: List[String] := []
-## (ok,err) signatures needing a heap tuple cascade release helper.
+# (ok,err) signatures needing a heap tuple cascade release helper.
 pub mut ir_tuple_cascade_sigs: List[String] := []
-## (ok,err) signatures needing a stack tuple cascade release helper.
+# (ok,err) signatures needing a stack tuple cascade release helper.
 pub mut ir_tuple_stack_cascade_sigs: List[String] := []
-## (ok,err) signatures needing a result-argument release helper.
+# (ok,err) signatures needing a result-argument release helper.
 pub mut ir_result_arg_release_sigs: List[String] := []
-## (ok,err) signatures needing a result-box unshare helper.
+# (ok,err) signatures needing a result-box unshare helper.
 pub mut ir_result_unshare_sigs: List[String] := []
-## true when any optional in this module wraps a genuine tuple.
+# true when any optional in this module wraps a genuine tuple.
 pub mut ir_optional_tuple_dtor_needed := false
-## optional RC payload kinds whose `__opt_dtor_<kind>` was referenced in this module.
+# optional RC payload kinds whose `__opt_dtor_<kind>` was referenced in this module.
 pub mut ir_used_opt_dtors: Map[String, Bool] := {}
-## non-generic struct/enum base names whose `__dtor_<name>` was referenced in this module.
+# non-generic struct/enum base names whose `__dtor_<name>` was referenced in this module.
 pub mut ir_used_struct_dtors: Map[String, Bool] := {}
-## non-generic boxed enum names whose `__enum_eq_<name>` was referenced in this module.
+# non-generic boxed enum names whose `__enum_eq_<name>` was referenced in this module.
 pub mut ir_used_enum_eqs: Map[String, Bool] := {}
-## named function symbol -> generated `__fnval_N` closure wrapper symbol.
+# named function symbol -> generated `__fnval_N` closure wrapper symbol.
 pub mut ir_named_fn_value_wrappers: Map[String, String] := {}
-## deferred lambda/spawn/fn-value wrapper IR lines appended after module bodies.
+# deferred lambda/spawn/fn-value wrapper IR lines appended after module bodies.
 pub mut ir_lambda_bodies: List[String] := []
 
-## generic enum instance dtor symbol -> base enum name.
+# generic enum instance dtor symbol -> base enum name.
 pub mut ir_generic_enum_dtor_base: Map[String, String] := {}
-## generic enum instance dtor symbol -> packed variant payload kinds.
+# generic enum instance dtor symbol -> packed variant payload kinds.
 pub mut ir_generic_enum_dtor_kinds: Map[String, String] := {}
-## generic enum instance equality helper symbol -> instance tid.
+# generic enum instance equality helper symbol -> instance tid.
 pub mut ir_generic_enum_eq_tids: Map[String, Int] := {}
-## generic struct instance dtor symbol -> base struct name.
+# generic struct instance dtor symbol -> base struct name.
 pub mut ir_generic_struct_dtor_base: Map[String, String] := {}
-## generic struct instance dtor symbol -> packed field release kinds.
+# generic struct instance dtor symbol -> packed field release kinds.
 pub mut ir_generic_struct_dtor_kinds: Map[String, String] := {}
-## generic struct instance dtor symbol -> specialized Drop method symbol.
+# generic struct instance dtor symbol -> specialized Drop method symbol.
 pub mut ir_generic_struct_dtor_drop: Map[String, String] := {}
 
-## module root currently being lowered (for same-module cascade/borrow walks).
+# module root currently being lowered (for same-module cascade/borrow walks).
 pub mut ir_tuple_walk_root := -1
-## cycle guard for recursive borrow-parameter walks.
+# cycle guard for recursive borrow-parameter walks.
 pub mut ir_tuple_borrow_walk_active: List[String] := []
-## true while borrow walk inspects a register-pair returning callee.
+# true while borrow walk inspects a register-pair returning callee.
 pub mut ir_tuple_walk_pair_callee := false
-## return expression nodes collected for a register-pair borrow walk.
+# return expression nodes collected for a register-pair borrow walk.
 pub mut ir_tuple_walk_pair_returns: List[Int] := []
-## local module borrow-param proofs ("<sym>/<pos>" -> "result"|"optional").
+# local module borrow-param proofs ("<sym>/<pos>" -> "result"|"optional").
 pub mut ir_borrow_param_local: Map[String, String] := {}
-## local module storage-keeper proofs.
+# local module storage-keeper proofs.
 pub mut ir_storage_keepers_local: Map[String, Bool] := {}
-## local module CAS-return keeper proofs.
+# local module CAS-return keeper proofs.
 pub mut ir_cas_return_fns_local: Map[String, Bool] := {}
-## flag set while ir_record_storage_keepers detects a CAS-return body.
+# flag set while ir_record_storage_keepers detects a CAS-return body.
 pub mut ir_keeper_pass_cas := false
 
-## enclosing match subject tids during the RC prepass walk.
+# enclosing match subject tids during the RC prepass walk.
 pub mut ir_prepass_subject_tids: List[Int] := []
-## true while collecting entry-file impls during another module's emission.
+# true while collecting entry-file impls during another module's emission.
 pub mut ir_collecting_entry_impls := false
-## true while emitting a `test` block body.
+# true while emitting a `test` block body.
 pub mut ir_emitting_test_func := false
-## impl block target type currently being emitted, or "".
+# impl block target type currently being emitted, or "".
 pub mut ir_current_impl_type := ""
-## generic struct parameter names during specialized impl method emission.
+# generic struct parameter names during specialized impl method emission.
 pub mut ir_current_impl_subst_params: List[String] := []
-## concrete type names parallel to ir_current_impl_subst_params.
+# concrete type names parallel to ir_current_impl_subst_params.
 pub mut ir_current_impl_subst_args: List[String] := []
 
 # ===========================================================================
 # Tier 3 — Per-function & transient expression state
 # ===========================================================================
 
-## current function variable name -> last emitted IR register.
+# current function variable name -> last emitted IR register.
 pub mut ir_var_regs: Map[String, Int] := {}
-## current function variable name -> emission kind string.
+# current function variable name -> emission kind string.
 pub mut ir_var_types: Map[String, String] := {}
-## current function's emitted return kind.
+# current function's emitted return kind.
 pub mut ir_current_func_return_kind := ""
-## inner kind of the current function's `T?` return type, or "".
+# inner kind of the current function's `T?` return type, or "".
 pub mut ir_current_func_optional_inner_kind := ""
-## true when the current function returns a Result (`T!` or `T!E`).
+# true when the current function returns a Result (`T!` or `T!E`).
 pub mut ir_current_func_returns_result := false
-## nesting depth of Result layers on the current function's return type (0 for non-Result, 1 for `T!`, 2 for `Result[Result[...], ...]`).
+# nesting depth of Result layers on the current function's return type (0 for non-Result, 1 for `T!`, 2 for `Result[Result[...], ...]`).
 pub mut ir_current_func_result_depth := 0
-## true when index/key/.value() misses propagate as String errors.
+# true when index/key/.value() misses propagate as String errors.
 pub mut ir_current_func_miss_fails := false
-## true when the current function uses the two-register result ABI (ret2).
+# true when the current function uses the two-register result ABI (ret2).
 pub mut ir_result_abi_pair_return := false
-## true when the last emitted instruction terminated the current block with ret.
+# true when the last emitted instruction terminated the current block with ret.
 pub mut ir_last_was_ret := false
-## true while emitting the user `main` function body.
+# true while emitting the user `main` function body.
 pub mut ir_emitting_main_body := false
-## true when the module being emitted uses its own `main` as a function. a call of the program's
-## entry would start the program again, so `main` is emitted a second time, as a function like
-## any other.
+# true when the module being emitted uses its own `main` as a function. a call of the program's
+# entry would start the program again, so `main` is emitted a second time, as a function like
+# any other.
 pub mut ir_main_is_called := false
-## name of the function currently being emitted (for ARC diagnostics/tracing).
+# name of the function currently being emitted (for ARC diagnostics/tracing).
 pub mut ir_current_arc_func := ""
 
-## current function map variable name -> value emission kind.
+# current function map variable name -> value emission kind.
 pub mut ir_map_value_types: Map[String, String] := {}
-## current function closure parameter name -> declared return kind.
+# current function closure parameter name -> declared return kind.
 pub mut ir_closure_return_kinds: Map[String, String] := {}
-## non-mut locals bound once to a lambda -> lambda symbol (devirtualization).
+# non-mut locals bound once to a lambda -> lambda symbol (devirtualization).
 pub mut ir_local_lambda_targets: Map[String, String] := {}
-## symbol of the most recently emitted lambda literal.
+# symbol of the most recently emitted lambda literal.
 pub mut ir_last_lambda_symbol := ""
 
-## RC-tracked locals owned by the current function, in prologue order.
+# RC-tracked locals owned by the current function, in prologue order.
 pub mut ir_rc_locals: List[String] := []
-## RC kinds parallel to ir_rc_locals.
+# RC kinds parallel to ir_rc_locals.
 pub mut ir_rc_local_kinds: List[String] := []
-## for each name bound so far, whether the release of its value can run a `drop`.
+# for each name bound so far, whether the release of its value can run a `drop`.
 pub mut ir_locals_may_drop: Map[String, Bool] := {}
-## names that hold views, which the cleanup does not release.
+# names that hold views, which the cleanup does not release.
 pub mut ir_untracked_rc_binds: List[String] := []
-## pat_variant bindings proven borrowed from an unmodified boxed-enum parameter.
+# pat_variant bindings proven borrowed from an unmodified boxed-enum parameter.
 pub mut ir_borrowed_pat_binds: List[String] := []
-## transient return-constructor move candidates and moved local names.
+# transient return-constructor move candidates and moved local names.
 pub mut ir_return_move_candidates: Set[String] := {}
 pub mut ir_return_moved_names: Set[String] := {}
-## lazy shared cold error-return epilogue labels for the current function.
+# lazy shared cold error-return epilogue labels for the current function.
 pub mut ir_shared_err_label := ""
 pub mut ir_shared_oob_label := ""
-## the arrays that have their storage in the frame, with their sizes.
+# the arrays that have their storage in the frame, with their sizes.
 pub mut ir_frame_arrays: Map[String, Int] := {}
-## locals that own a spawned task handle detached on rebind/exit.
+# locals that own a spawned task handle detached on rebind/exit.
 pub mut ir_task_owner_locals: List[String] := []
-## lambda capture names while the lambda's RC prologue runs.
+# lambda capture names while the lambda's RC prologue runs.
 pub mut ir_rc_prologue_captures: List[String] := []
-## closure locals eligible for stack allocation.
+# closure locals eligible for stack allocation.
 pub mut ir_stack_closure_names: List[String] := []
-## transient request from bind/call to allocate the next lambda on the stack.
+# transient request from bind/call to allocate the next lambda on the stack.
 pub mut ir_lambda_on_stack := false
-## transient companion to ir_lambda_on_stack when captures are borrowed across a call.
+# transient companion to ir_lambda_on_stack when captures are borrowed across a call.
 pub mut ir_lambda_borrows_captures := false
-## closure parameter bindings active in the current generic specialization.
+# closure parameter bindings active in the current generic specialization.
 pub mut ir_active_fn_bindings: Map[String, String] := {}
-## lambda argument register -> lambda symbol for generic specialization binding.
+# lambda argument register -> lambda symbol for generic specialization binding.
 pub mut ir_fn_arg_lambda_symbols: Map[Int, String] := {}
-## registers holding stack-allocated closures (must not be released).
+# registers holding stack-allocated closures (must not be released).
 pub mut ir_stack_closure_regs: List[Int] := []
 
-## tuple/result local name -> producing expression tid.
+# tuple/result local name -> producing expression tid.
 pub mut ir_tuple_local_tid: Map[String, Int] := {}
-## tuple/result locals safe to cascade-release at scope exit.
+# tuple/result locals safe to cascade-release at scope exit.
 pub mut ir_tuple_cascade_names: List[String] := []
-## cascade-eligible result locals allocated in stack slots.
+# cascade-eligible result locals allocated in stack slots.
 pub mut ir_stack_tuple_names: List[String] := []
-## call node index whose pair result should materialize into a stack box.
+# call node index whose pair result should materialize into a stack box.
 pub mut ir_stack_box_call_idx := -1
-## set true when the stack-box call actually built a stack box.
+# set true when the stack-box call actually built a stack box.
 pub mut ir_stack_box_built := false
-## every local name bound inside the current function body.
+# every local name bound inside the current function body.
 pub mut ir_func_local_names: Set[String] := {}
-## captured weak binding names inside the current lambda body.
+# captured weak binding names inside the current lambda body.
 pub mut ir_weak_capture_names: List[String] := []
-## getter call node whose consumer is done with the payload before other code runs.
+# getter call node whose consumer is done with the payload before other code runs.
 pub mut ir_getter_consumed_idx := -1
-## optional call node whose consumer unpacks it in place via register-pair rcall.
+# optional call node whose consumer unpacks it in place via register-pair rcall.
 pub mut ir_opt_pair_consumed_idx := -1
-## virtual optional register -> flag register from register-pair rcall.
+# virtual optional register -> flag register from register-pair rcall.
 pub mut ir_opt_pair_flag_regs: Map[Int, Int] := {}
-## virtual optional register -> value register from register-pair rcall.
+# virtual optional register -> value register from register-pair rcall.
 pub mut ir_opt_pair_val_regs: Map[Int, Int] := {}
-## virtual optional register -> owned payload RC kind to release (or "" for borrows).
+# virtual optional register -> owned payload RC kind to release (or "" for borrows).
 pub mut ir_opt_pair_kinds: Map[Int, String] := {}
 
-## in-flight owned registers held across sub-expressions (released on early exit).
+# in-flight owned registers held across sub-expressions (released on early exit).
 pub mut ir_inflight_regs: List[Int] := []
-## RC kinds (or "result:TID") parallel to ir_inflight_regs.
+# RC kinds (or "result:TID") parallel to ir_inflight_regs.
 pub mut ir_inflight_kinds: List[String] := []
 
-## enclosing loop break target labels, innermost last.
+# enclosing loop break target labels, innermost last.
 pub mut ir_break_stack: List[String] := []
-## enclosing loop continue target labels, innermost last.
+# enclosing loop continue target labels, innermost last.
 pub mut ir_continue_stack: List[String] := []
-## active `for` loop variable name -> private loop slot name (or "").
+# active `for` loop variable name -> private loop slot name (or "").
 pub mut ir_loop_var_slots: Map[String, String] := {}
-## active `for` loop owned iterable variable names.
+# active `for` loop owned iterable variable names.
 pub mut ir_loop_iter_vars: List[String] := []
-## RC kinds parallel to ir_loop_iter_vars.
+# RC kinds parallel to ir_loop_iter_vars.
 pub mut ir_loop_iter_kinds: List[String] := []
 
-## flat stack of deferred statement AST node indices in scope.
+# flat stack of deferred statement AST node indices in scope.
 pub mut ir_defer_nodes: List[Int] := []
-## parallel stack marking each defer as errdefer (1) or plain defer (0).
+# parallel stack marking each defer as errdefer (1) or plain defer (0).
 pub mut ir_defer_is_err: List[Int] := []
-## loop-variable slot snapshot in force where each defer was registered.
+# loop-variable slot snapshot in force where each defer was registered.
 pub mut ir_defer_loop_slots: List[Map[String, String]] := []
-## the slot an entry without a statement works on: the hidden mutex a `locked` block
-## unlocks, or the name a block releases. "" for AST defers.
+# the slot an entry without a statement works on: the hidden mutex a `locked` block
+# unlocks, or the name a block releases. "" for AST defers.
 pub mut ir_defer_unlock_slots: List[String] := []
-## block-scope start offsets into ir_defer_nodes.
+# block-scope start offsets into ir_defer_nodes.
 pub mut ir_defer_scope_starts: List[Int] := []
-## loop-entry base offsets into ir_defer_nodes.
+# loop-entry base offsets into ir_defer_nodes.
 pub mut ir_defer_loop_base_stack: List[Int] := []
-## loop-entry base offsets into ir_inflight_regs so break/continue release loop-body shells.
+# loop-entry base offsets into ir_inflight_regs so break/continue release loop-body shells.
 pub mut ir_inflight_loop_base_stack: List[Int] := []
-## the deferred line that is being emitted, or none.
+# the deferred line that is being emitted, or none.
 pub mut ir_deferred_line: DeferredLine? := none
 
-## loop counter step nodes proven not to overflow.
+# loop counter step nodes proven not to overflow.
 pub mut ir_counter_steps: Map[Int, Bool] := {}
-## true while emitting unchecked integer arithmetic.
+# true while emitting unchecked integer arithmetic.
 pub mut ir_plain_int_arith := false
-## true while emitting exact non-wrapping counter arithmetic (`addnsw`).
+# true while emitting exact non-wrapping counter arithmetic (`addnsw`).
 pub mut ir_exact_int_arith := false
-## register holding the caught error inside a `catch err:` block.
+# register holding the caught error inside a `catch err:` block.
 pub mut ir_caught_error_reg := 0
-## true when the active `select` expression lands owned arm values.
+# true when the active `select` expression lands owned arm values.
 pub mut ir_select_takes_counts := false
 
-## the storage that a branch, or the call below, writes its array to.
+# the storage that a branch, or the call below, writes its array to.
 pub mut ir_array_target := -1
-## the call that writes its array to ir_array_target, or -1.
+# the call that writes its array to ir_array_target, or -1.
 pub mut ir_array_call_idx := -1
-## the `mut` parameters whose array the prologue copies.
+# the `mut` parameters whose array the prologue copies.
 pub mut ir_copied_params: List[String] := []
 
-## register-pair rcall handshake state.
+# register-pair rcall handshake state.
 pub mut ir_rcall_defer_idx := -1
-## current call node index in rcall evaluation.
+# current call node index in rcall evaluation.
 pub mut ir_rcall_current_idx := -1
-## true when the deferred rcall delivered a live (flag, val) pair.
+# true when the deferred rcall delivered a live (flag, val) pair.
 pub mut ir_rcall_pair_ready := false
-## flag register from the deferred rcall.
+# flag register from the deferred rcall.
 pub mut ir_rcall_flag_reg := 0
-## value register from the deferred rcall.
+# value register from the deferred rcall.
 pub mut ir_rcall_val_reg := 0
 
-## checked tid of the active match subject (-1 outside match).
+# checked tid of the active match subject (-1 outside match).
 pub mut ir_match_subject_tid := -1
-## pending match subject pin slot name (consumed when match starts).
+# pending match subject pin slot name (consumed when match starts).
 pub mut ir_match_pin_slot := ""
-## RC kind parallel to ir_match_pin_slot.
+# RC kind parallel to ir_match_pin_slot.
 pub mut ir_match_pin_slot_kind := ""
-## how many loop conditions are being emitted. a loop's own stacks open with its
-## body, and its condition is inside the loop all the same: it runs again after a
-## pass, when that pass's locals hold values.
+# how many loop conditions are being emitted. a loop's own stacks open with its
+# body, and its condition is inside the loop all the same: it runs again after a
+# pass, when that pass's locals hold values.
 pub mut ir_loop_head_depth := 0
-## the register of the match subject whose enum tag was read once for every arm, and
-## the register holding that tag, or -1. both name registers of the function being
-## emitted, so a closure in an arm starts with neither.
+# the register of the match subject whose enum tag was read once for every arm, and
+# the register holding that tag, or -1. both name registers of the function being
+# emitted, so a closure in an arm starts with neither.
 pub mut ir_match_hoisted_tag_subj := -1
 pub mut ir_match_hoisted_tag_reg := -1
-## AST node index of the current function's implicit tail match, or -1.
+# AST node index of the current function's implicit tail match, or -1.
 pub mut ir_tail_match_node := -1
 
-## global kinds seeded at function entry, used to filter `mark kind` lines.
+# global kinds seeded at function entry, used to filter `mark kind` lines.
 pub mut ir_count_marks_seeded: Map[String, String] := {}
 
 # ===========================================================================
 # Atomic nested-function frame snapshot (lambdas, spawn wrappers, fn-values)
 # ===========================================================================
 
-## complete snapshot of every per-function and transient expression variable,
-## captured by ir_enter_nested_func and restored by ir_leave_nested_func.
+# complete snapshot of every per-function and transient expression variable,
+# captured by ir_enter_nested_func and restored by ir_leave_nested_func.
 pub struct IrFuncFrame:
     pub builder: IrBuilderSnapshot
     pub var_regs: Map[String, Int]
@@ -668,8 +668,8 @@ pub struct IrFuncFrame:
     pub count_marks_seeded: Map[String, String]
     pub current_func_display_name: String
 
-## reset the per-function body globals shared by ir_enter_nested_func and
-## ir_reset_func_frame.
+# reset the per-function body globals shared by ir_enter_nested_func and
+# ir_reset_func_frame.
 fn ir_reset_func_body_globals():
     ir_var_regs = {}
     ir_var_types = {}
@@ -744,8 +744,8 @@ fn ir_reset_func_body_globals():
     ir_match_hoisted_tag_reg = -1
     ir_tail_match_node = -1
 
-## save the entire active function frame and initialize a clean nested frame
-## (for a lambda body, spawn wrapper, or named function-value wrapper).
+# save the entire active function frame and initialize a clean nested frame
+# (for a lambda body, spawn wrapper, or named function-value wrapper).
 pub fn ir_enter_nested_func() -> IrFuncFrame:
     saved := IrFuncFrame(
         ir_builder_snapshot(),
@@ -833,8 +833,8 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
     ir_current_func_display_name = ""
     return saved
 
-## flush the nested function's emitted lines into ir_lambda_bodies and restore
-## the enclosing function's complete IrFuncFrame.
+# flush the nested function's emitted lines into ir_lambda_bodies and restore
+# the enclosing function's complete IrFuncFrame.
 pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_append_deferred_lambda_body()
     ir_builder_restore(saved.builder)
@@ -918,61 +918,61 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
 # Module & function lifecycle helpers
 # ===========================================================================
 
-## append the current builder buffer into ir_lambda_bodies.
+# append the current builder buffer into ir_lambda_bodies.
 pub fn ir_append_deferred_lambda_body():
     lines := ir_builder_lines()
     mut bodies: List[String] := ir_lambda_bodies
     bodies.extend(lines)
     ir_lambda_bodies = bodies
 
-## file a global under its name regardless of type so assignments recognize it.
+# file a global under its name regardless of type so assignments recognize it.
 pub fn ir_record_global_slot(name: String):
     ir_global_slot_names = ir_push_string(ir_global_slot_names, name)
 
-## file a global under its emission kind for per-function type seeding and O(1) lookup.
+# file a global under its emission kind for per-function type seeding and O(1) lookup.
 pub fn ir_record_global_type(name: String, global_type: String):
     if global_type == "int" or global_type == "string" or global_type == "list_string" or global_type == "list" or global_type == "map_int" or global_type == "map" or global_type == "set" or global_type == "set_int" or global_type == "bool":
         ir_global_kinds.insert(name, global_type)
 
-## seed the current function's variable and map-value type maps from module globals.
+# seed the current function's variable and map-value type maps from module globals.
 pub fn ir_seed_global_types():
     for name, val in ir_global_kinds:
         ir_var_types.insert(name, val)
     for name, val in ir_global_map_value_types:
         ir_map_value_types.insert(name, val)
 
-## clear cached ir_struct_needs_dtor answers when the struct registry resets.
+# clear cached ir_struct_needs_dtor answers when the struct registry resets.
 pub fn ir_reset_dtor_memo():
     ir_dtor_memo = {}
 
-## declare whether the current function returns the two-register result pair.
+# declare whether the current function returns the two-register result pair.
 pub fn ir_set_pair_return(active: Bool):
     ir_result_abi_pair_return = active
 
-## stop the build: the emitter lacks something that every checked program gives it. code
-## emitted from a guess would read memory as the wrong type.
+# stop the build: the emitter lacks something that every checked program gives it. code
+# emitted from a guess would read memory as the wrong type.
 pub fn ir_internal_error(message: String):
     print_err("internal compiler error in {written_names(ir_current_func_display_name)}: {written_names(message)}")
     exit(1)
 
-## qualify a module-local function or synthesized symbol with the current
-## module's prefix (identity when emitting the entry module).
+# qualify a module-local function or synthesized symbol with the current
+# module's prefix (identity when emitting the entry module).
 pub fn ir_local_sym(name: String) -> String:
     if ir_current_module_path.len() == 0:
         return name
     return ir_import_target_name(ir_current_module_path, name)
 
-## the key a module's threadlocal has its slot and its kind under. two modules that declare
-## the same name get a slot each.
+# the key a module's threadlocal has its slot and its kind under. two modules that declare
+# the same name get a slot each.
 pub fn ir_tls_key_in(module_path: String, name: String) -> String:
     return module_path + "::" + name
 
-## storage symbol for a global declared in the current module (`<mod>$__g_<name>`
-## for imported modules, `__g_<name>` for the entry module).
+# storage symbol for a global declared in the current module (`<mod>$__g_<name>`
+# for imported modules, `__g_<name>` for the entry module).
 pub fn ir_current_global_symbol(name: String) -> String:
     return ir_local_sym(ir_global_storage_symbol(name))
 
-## reset all per-module state at emit_ir entry, preserving Tier 1 build config.
+# reset all per-module state at emit_ir entry, preserving Tier 1 build config.
 pub fn ir_reset_module_state():
     ir_builder_reset()
     ir_builder_set_string_module_count(ir_module_count)
@@ -1049,9 +1049,9 @@ pub fn ir_reset_module_state():
     ir_current_impl_subst_args = []
     ir_reset_func_frame("")
 
-## reset per-function state at the start of emitting a top-level function or method.
-## note: ir_active_fn_bindings is specialization context set before ir_reset_func_frame
-## in ir_emit_generic_specialization and restored when specialization exits.
+# reset per-function state at the start of emitting a top-level function or method.
+# note: ir_active_fn_bindings is specialization context set before ir_reset_func_frame
+# in ir_emit_generic_specialization and restored when specialization exits.
 pub fn ir_reset_func_frame(ret_type: String):
     ir_builder_reset_registers()
     ir_reset_func_body_globals()
@@ -1064,14 +1064,14 @@ pub fn ir_reset_func_frame(ret_type: String):
     if ir_count_marks:
         ir_count_marks_seeded = ir_var_types.copy()
 
-## reset import metadata maps before collecting preloaded roots.
+# reset import metadata maps before collecting preloaded roots.
 pub fn ir_reset_import_metadata():
     ir_import_renames = {}
     ir_import_declared_functions = {}
     ir_import_declared_globals = {}
     ir_import_mutable_global_symbols = {}
 
-## reset phase-one callable, alias, and generic declaration registries.
+# reset phase-one callable, alias, and generic declaration registries.
 pub fn ir_reset_phase_one_metadata():
     ir_func_returns = {}
     ir_local_func_names = {}
@@ -1080,7 +1080,7 @@ pub fn ir_reset_phase_one_metadata():
     ir_generic_method_owners = {}
     ir_generic_method_owner_param_counts = {}
 
-## reset phase-two struct, impl, interface, and drop registries.
+# reset phase-two struct, impl, interface, and drop registries.
 pub fn ir_reset_phase_two_metadata():
     ir_local_struct_names = []
     ir_reset_dtor_memo()
@@ -1097,7 +1097,7 @@ pub fn ir_reset_phase_two_metadata():
     ir_assoc_bindings = {}
     ir_type_assoc_names = {}
 
-## reset per-module generic instance destructor maps before emitting bodies.
+# reset per-module generic instance destructor maps before emitting bodies.
 pub fn ir_reset_generic_dtor_maps():
     ir_generic_enum_dtor_base = {}
     ir_generic_enum_dtor_kinds = {}
@@ -1109,7 +1109,7 @@ pub fn ir_reset_generic_dtor_maps():
     ir_used_struct_dtors = {}
     ir_used_enum_eqs = {}
 
-## advance module ordinal and consume per-module driver flags at emit_ir exit.
+# advance module ordinal and consume per-module driver flags at emit_ir exit.
 pub fn ir_finish_module_emit():
     ir_module_count += 1
     ir_preloaded_import_roots = []
@@ -1121,12 +1121,12 @@ pub fn ir_finish_module_emit():
 # Small scoped-state helpers (in-flight pins, loop slots, defers, decode, match)
 # ===========================================================================
 
-## push an owned in-flight register onto the early-exit release stack.
+# push an owned in-flight register onto the early-exit release stack.
 pub fn ir_inflight_push(r: Int, kind: String):
     ir_inflight_regs.push(r)
     ir_inflight_kinds.push(kind)
 
-## remove register `r` from the in-flight release stack.
+# remove register `r` from the in-flight release stack.
 pub fn ir_inflight_drop(r: Int):
     mut i := ir_inflight_regs.len() - 1
     while i >= 0:
@@ -1136,22 +1136,22 @@ pub fn ir_inflight_drop(r: Int):
             return
         i -= 1
 
-## pop the top entry from the in-flight release stack.
+# pop the top entry from the in-flight release stack.
 pub fn ir_inflight_pop():
     ir_inflight_regs.pop()
     ir_inflight_kinds.pop()
 
-## the kind that the cleanup releases the local `name` under, or "" when it doesn't.
+# the kind that the cleanup releases the local `name` under, or "" when it doesn't.
 pub fn ir_rc_local_kind(name: String) -> String:
     if let at = ir_rc_locals.index_of(name):
         return ir_rc_local_kinds[at]
     return ""
 
-## return the private `for`-loop slot for `name`, or "" if not shadowed by a loop.
+# return the private `for`-loop slot for `name`, or "" if not shadowed by a loop.
 pub fn ir_loop_var_slot(name: String) -> String:
     return ir_loop_var_slots.get_default(name, "")
 
-## bind `name` to a loop variable slot and return the previous slot and type mapping.
+# bind `name` to a loop variable slot and return the previous slot and type mapping.
 pub fn ir_loop_var_push(name: String, slot: String) -> String:
     if name.len() == 0:
         return ""
@@ -1161,7 +1161,7 @@ pub fn ir_loop_var_push(name: String, slot: String) -> String:
     ir_loop_var_slots.insert(name, slot)
     return "s:" + previous + "\t" + had_type + "\t" + "t:" + prev_type
 
-## restore `name`'s previous loop variable slot and type mapping.
+# restore `name`'s previous loop variable slot and type mapping.
 pub fn ir_loop_var_pop(name: String, previous: String):
     if name.len() == 0:
         return
@@ -1175,77 +1175,77 @@ pub fn ir_loop_var_pop(name: String, previous: String):
     else:
         ir_loop_var_slots.insert(name, previous)
 
-## the local name a return/fail expression transfers ownership from, or "".
+# the local name a return/fail expression transfers ownership from, or "".
 pub fn ir_returned_local_name(node: Node) -> String:
     if node.kind != "ident" or ir_loop_var_slot(node.value).len() > 0:
         return ""
     return node.value
 
-## the private slot name allocated for one `for` loop variable.
+# the private slot name allocated for one `for` loop variable.
 pub fn ir_loop_var_slot_name(fid: Int, name: String) -> String:
     return "__loopvar_{fid}_{name}"
 
-## record a block-scope start on the defer stack.
+# record a block-scope start on the defer stack.
 pub fn ir_defer_push_scope():
     ir_defer_scope_starts.push(ir_defer_nodes.len())
 
-## register one `defer` (is_err=0) or `errdefer` (is_err=1) statement on the active scope stack.
+# register one `defer` (is_err=0) or `errdefer` (is_err=1) statement on the active scope stack.
 pub fn ir_defer_register(stmt_idx: Int, is_err: Int):
     ir_defer_nodes.push(stmt_idx)
     ir_defer_is_err.push(is_err)
     ir_defer_loop_slots.push(ir_loop_var_slots.copy())
     ir_defer_unlock_slots.push("")
 
-## register a `locked` block unlock-and-release defer for hidden mutex temp `slot`.
+# register a `locked` block unlock-and-release defer for hidden mutex temp `slot`.
 pub fn ir_defer_register_unlock(slot: String):
     ir_defer_nodes.push(-1)
     ir_defer_is_err.push(0)
     ir_defer_loop_slots.push({})
     ir_defer_unlock_slots.push(slot)
 
-## register a `locked` block unlock-only defer for a borrowed mutex temp `slot`.
+# register a `locked` block unlock-only defer for a borrowed mutex temp `slot`.
 pub fn ir_defer_register_unlock_borrowed(slot: String):
     ir_defer_nodes.push(-2)
     ir_defer_is_err.push(0)
     ir_defer_loop_slots.push({})
     ir_defer_unlock_slots.push(slot)
 
-## the entry of a name whose value is released when the block that binds it ends.
+# the entry of a name whose value is released when the block that binds it ends.
 pub IR_DEFER_RELEASE := -3
 
-## release the value of `name` when the innermost block ends. a function's exit
-## leaves that to its cleanup, which knows what the return hands over.
+# release the value of `name` when the innermost block ends. a function's exit
+# leaves that to its cleanup, which knows what the return hands over.
 pub fn ir_defer_register_release(name: String):
     ir_defer_nodes.push(IR_DEFER_RELEASE)
     ir_defer_is_err.push(0)
     ir_defer_loop_slots.push({})
     ir_defer_unlock_slots.push(name)
 
-## whether a `locked` block around this point holds its mutex.
+# whether a `locked` block around this point holds its mutex.
 pub fn ir_defer_holds_lock() -> Bool:
     return ir_defer_nodes.contains(-1) or ir_defer_nodes.contains(-2)
 
-## record loop-entry defer and in-flight depths so break/continue clean up loop-local scopes.
+# record loop-entry defer and in-flight depths so break/continue clean up loop-local scopes.
 pub fn ir_defer_loop_enter():
     ir_defer_loop_base_stack.push(ir_defer_nodes.len())
     ir_inflight_loop_base_stack.push(ir_inflight_regs.len())
 
-## pop the loop-entry defer and in-flight depth marks at loop exit.
+# pop the loop-entry defer and in-flight depth marks at loop exit.
 pub fn ir_defer_loop_exit():
     ir_defer_loop_base_stack.pop()
     ir_inflight_loop_base_stack.pop()
 
-## ask the next match expression to pin its subject in `slot` under RC `kind`.
+# ask the next match expression to pin its subject in `slot` under RC `kind`.
 pub fn ir_set_match_pin(slot: String, kind: String):
     ir_match_pin_slot = slot
     ir_match_pin_slot_kind = kind
 
-## enter a nested match scope with `subject_tid`, returning the saved outer tid.
+# enter a nested match scope with `subject_tid`, returning the saved outer tid.
 pub fn ir_match_enter(subject_tid: Int) -> Int:
     saved := ir_match_subject_tid
     ir_match_subject_tid = subject_tid
     return saved
 
-## restore the outer match subject tid when leaving a match expression/return.
+# restore the outer match subject tid when leaving a match expression/return.
 pub fn ir_match_leave(saved_tid: Int):
     ir_match_subject_tid = saved_tid

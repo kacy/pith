@@ -66,8 +66,8 @@ mut nodes: List[Node] := []
 # whether the parser is inside `unsafe`
 mut in_unsafe := false
 
-## mark the nodes added from now on as unsafe, or stop doing so. returns what
-## the setting was, for the caller to put back.
+# mark the nodes added from now on as unsafe, or stop doing so. returns what
+# the setting was, for the caller to put back.
 pub fn swap_unsafe(is_unsafe: Bool) -> Bool:
     before := in_unsafe
     in_unsafe = is_unsafe
@@ -100,8 +100,8 @@ pub fn set_node_value(idx: Int, value: String):
     n := nodes[idx]
     nodes[idx] = Node(n.kind, value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
-## make the arms of a `match` or `select` run as statements. an arm on one line ends
-## in a `body` that gives the whole its value, and a `block` gives none.
+# make the arms of a `match` or `select` run as statements. an arm on one line ends
+# in a `body` that gives the whole its value, and a `block` gives none.
 pub fn discard_arm_values(idx: Int):
     for child in nodes[idx].children:
         arm := nodes[child]
@@ -116,12 +116,12 @@ pub fn discard_arm_values(idx: Int):
 pub fn rewrite_node(idx: Int, value: String, children: List[Int]):
     replace_node(idx, nodes[idx].kind, value, children)
 
-## put another node in the place of one, at the same position in the file.
+# put another node in the place of one, at the same position in the file.
 pub fn replace_node(idx: Int, kind: String, value: String, children: List[Int]):
     n := nodes[idx]
     nodes[idx] = Node(kind, value, children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
-## put a new node between a node and its child, and return the index of the new one.
+# put a new node between a node and its child, and return the index of the new one.
 pub fn wrap_child(idx: Int, child: Int, kind: String, value: String) -> Int:
     n := nodes[idx]
     wrapped := add_node(kind, value, [child], nodes[child].line, nodes[child].col)
@@ -230,7 +230,7 @@ pub fn append_relocated_nodes(taken: List[Node], old_start: Int) -> Int:
 # space separated: "std.math sqrt degrees as to_degrees". a name imported
 # under another name is followed by `as` and that name. `*` stands alone.
 
-## the names a from-import value lists, in order, without the module path.
+# the names a from-import value lists, in order, without the module path.
 pub fn from_import_names(value: String) -> List[String]:
     parts := value.split(" ")
     mut names: List[String] := []
@@ -244,8 +244,8 @@ pub fn from_import_names(value: String) -> List[String]:
             i += 1
     return names
 
-## the name each of from_import_names is bound under in the importing
-## module: the `as` name, or "" for a name imported under its own name.
+# the name each of from_import_names is bound under in the importing
+# module: the `as` name, or "" for a name imported under its own name.
 pub fn from_import_name_aliases(value: String) -> List[String]:
     parts := value.split(" ")
     mut aliases: List[String] := []
@@ -265,11 +265,11 @@ pub fn from_import_name_aliases(value: String) -> List[String]:
 # `<receiver>.f`, so the checker and the emitter resolve it like any other
 # module member, and g's own name never collides with an f declared here.
 
-## the module alias an imported name bound under `alias` is reached through.
+# the module alias an imported name bound under `alias` is reached through.
 pub fn from_import_alias_receiver(alias: String) -> String:
     return "__as_" + alias
 
-## the alias that `receiver` is for, or none when it is not such a receiver.
+# the alias that `receiver` is for, or none when it is not such a receiver.
 pub fn from_import_alias_of(receiver: String) -> String?:
     return receiver.strip_prefix("__as_")
 
@@ -277,28 +277,28 @@ pub fn from_import_alias_of(receiver: String) -> String?:
 # shared AST conventions (pub unwrapping, names, imports)
 # ---------------------------------------------------------------
 
-## unwrap a `pub` wrapper node to its single inner declaration, or return
-## `idx` unchanged when the node is not a `pub` wrapper.
+# unwrap a `pub` wrapper node to its single inner declaration, or return
+# `idx` unchanged when the node is not a `pub` wrapper.
 pub fn unwrap_pub(idx: Int) -> Int:
     node := get_node(idx)
     if node.kind == "pub" and node.children.len() > 0:
         return node.children[0]
     return idx
 
-## the library that a function of an `extern` block comes from, or "" for any
-## other declaration.
+# the library that a function of an `extern` block comes from, or "" for any
+# other declaration.
 pub fn extern_library(decl: Node) -> String:
     if decl.children.len() == 0:
         return ""
     last := get_node(decl.children[decl.children.len() - 1])
     return if last.kind == "extern": last.value else: ""
 
-## whether a declaration is of a C function that ends its parameters with `...`.
+# whether a declaration is of a C function that ends its parameters with `...`.
 pub fn is_variadic(decl: Node) -> Bool:
     return has_child_of_kind(decl, "variadic")
 
-## whether a declaration is of a C function that another thread calls, while the
-## task waits.
+# whether a declaration is of a C function that another thread calls, while the
+# task waits.
 pub fn is_blocking(decl: Node) -> Bool:
     return has_child_of_kind(decl, "blocking")
 
@@ -308,25 +308,25 @@ fn has_child_of_kind(node: Node, kind: String) -> Bool:
             return true
     return false
 
-## extract the identifier name from a binding, param, or field node's `value`,
-## stripping any trailing space-separated modifiers (" mut", " weak", " pub",
-## " frozen", " guard:...").
+# extract the identifier name from a binding, param, or field node's `value`,
+# stripping any trailing space-separated modifiers (" mut", " weak", " pub",
+# " frozen", " guard:...").
 pub fn binding_name(value: String) -> String:
     space := value.index_of(" ")
     if space >= 0:
         return value.substring(0, space)
     return value
 
-## strip generic parameter brackets from a declaration or type name:
-## "Pair[A, B]" -> "Pair".
+# strip generic parameter brackets from a declaration or type name:
+# "Pair[A, B]" -> "Pair".
 pub fn strip_generic_params(name: String) -> String:
     bracket := name.index_of("[")
     if bracket >= 0:
         return name.substring(0, bracket)
     return name
 
-## parsed view of an `import` or `from_import` AST node (unwrapping `pub`).
-## `kind` is "import", "from_import", or "" for any other node.
+# parsed view of an `import` or `from_import` AST node (unwrapping `pub`).
+# `kind` is "import", "from_import", or "" for any other node.
 pub struct ImportSpec:
     pub kind: String
     pub module_path: String
@@ -335,7 +335,7 @@ pub struct ImportSpec:
     pub names: List[String]
     pub name_aliases: List[String]
 
-## parse an `import` or `from_import` node (or a `pub` node wrapping one).
+# parse an `import` or `from_import` node (or a `pub` node wrapping one).
 pub fn parse_import_spec(idx: Int) -> ImportSpec:
     inner := get_node(unwrap_pub(idx))
     mut empty_names: List[String] := []
@@ -364,7 +364,7 @@ pub fn parse_import_spec(idx: Int) -> ImportSpec:
         return ImportSpec("from_import", mod_path, "", false, from_import_names(inner.value), from_import_name_aliases(inner.value))
     return ImportSpec("", "", "", false, empty_names, empty_aliases)
 
-## unwrap a body/block/then/else chain to its trailing `match_expr` node, or -1.
+# unwrap a body/block/then/else chain to its trailing `match_expr` node, or -1.
 pub fn unwrap_tail_match(idx: Int) -> Int:
     node := get_node(idx)
     if node.kind == "match_expr":
@@ -375,17 +375,17 @@ pub fn unwrap_tail_match(idx: Int) -> Int:
         return unwrap_tail_match(node.children[node.children.len() - 1])
     return -1
 
-## unwrap an inline match arm's single-child `body` wrapper to its expression,
-## or return `body_idx` unchanged.
+# unwrap an inline match arm's single-child `body` wrapper to its expression,
+# or return `body_idx` unchanged.
 pub fn unwrap_arm_expr(body_idx: Int) -> Int:
     node := get_node(body_idx)
     if node.kind == "body" and node.children.len() > 0:
         return node.children[0]
     return body_idx
 
-## the end of each branch of an `if`, a `match` or a `select` that is used as a value: the
-## expression that is its value, or a block. it is -1 for a branch that is missing, and there
-## are no ends for any other expression.
+# the end of each branch of an `if`, a `match` or a `select` that is used as a value: the
+# expression that is its value, or a block. it is -1 for a branch that is missing, and there
+# are no ends for any other expression.
 pub fn branch_ends(idx: Int) -> List[Int]:
     node := get_node(idx)
     mut ends: List[Int] := []
@@ -410,8 +410,8 @@ fn branch_end(idx: Int) -> Int:
         _ => return idx
     return if node.children.len() > first: branch_end(node.children[node.children.len() - 1]) else: -1
 
-## collect every leaf expression returned by a tail `match_expr` (recursing into
-## nested tail matches inside block arms).
+# collect every leaf expression returned by a tail `match_expr` (recursing into
+# nested tail matches inside block arms).
 pub fn collect_tail_match_exprs(match_idx: Int, out: List[Int]):
     node := get_node(match_idx)
     mut i := 1

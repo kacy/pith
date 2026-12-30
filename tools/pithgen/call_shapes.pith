@@ -5,7 +5,7 @@
 
 from maker import Made, Maker, Written, leaf, node, text_list
 
-## a closure in a field gets another field of its struct, and overwrites it.
+# a closure in a field gets another field of its struct, and overwrites it.
 pub fn field_closure(maker: Maker, name: String) -> Written:
     old := maker.heap("f")
     return Written([
@@ -19,7 +19,7 @@ pub fn field_closure(maker: Maker, name: String) -> Written:
         "{name}.f = oplain"
     ], "{old.text} oreplaced-ownpayload-x")
 
-## a closure in a field replaces itself.
+# a closure in a field replaces itself.
 pub fn replaced_closure(maker: Maker, name: String) -> Written:
     tag := maker.heap("f")
     return Written([
@@ -28,7 +28,7 @@ pub fn replaced_closure(maker: Maker, name: String) -> Written:
         maker.print("{{{name}.f(\"x\")}} {{{name}.f(\"y\")}}")
     ], "{tag.text}x y")
 
-## a closure in a list is called, and changes the list.
+# a closure in a list is called, and changes the list.
 fn listed_closure(maker: Maker, name: String, make: String, then: String, last: String) -> Written:
     tag := maker.heap("f")
     return Written([
@@ -37,15 +37,15 @@ fn listed_closure(maker: Maker, name: String, make: String, then: String, last: 
         maker.print("{{{name}.fs[0](1)}} {{{name}.fs{then}}}")
     ], "{tag.text} {last}")
 
-## the closure empties the list.
+# the closure empties the list.
 pub fn clearing_closure(maker: Maker, name: String) -> Written:
     return listed_closure(maker, name, "oclearing", ".len()", "0")
 
-## the closure puts another one in its place.
+# the closure puts another one in its place.
 pub fn replacing_closure(maker: Maker, name: String) -> Written:
     return listed_closure(maker, name, "oreplacing", "[0](2)", "oplain")
 
-## an `OView`, with the texts that its parts hold.
+# an `OView`, with the texts that its parts hold.
 struct View:
     code: String
     field: Made
@@ -61,38 +61,38 @@ fn view(maker: Maker) -> View:
     code := "OView(c: {leaf(field)}, s: {text.code}, cs: [{leaf(element)}], slot: OSlot.Holds({node(payload, 1)}))"
     return View(code, field, text, element, payload)
 
-## a `match` on a part of a view. the last arm names the part, drops it from the view
-## and then reads it. `first_arm` comes before that arm.
+# a `match` on a part of a view. the last arm names the part, drops it from the view
+# and then reads it. `first_arm` comes before that arm.
 fn dropping_match(maker: Maker, name: String, made: View, part: String, first_arm: List[String], change: String, read: String) -> List[String]:
     mut lines := ["{name} := {made.code}", "match {name}.{part}:"]
     lines.extend(first_arm)
     lines.extend(["    x =>", "        {name}.{change}", "        oscrub()", "        {maker.print("{{{read}}}")}"])
     return lines
 
-## the part is a struct.
+# the part is a struct.
 pub fn match_field(maker: Maker, name: String) -> Written:
     made := view(maker)
     return Written(dropping_match(maker, name, made, "c", [], "c = OLeaf(name: \"oother\")", "x.name"), made.field.text)
 
-## the part is a string.
+# the part is a string.
 pub fn match_text(maker: Maker, name: String) -> Written:
     made := view(maker)
     first_arm := ["    \"onope\" =>", "        {maker.print("nope")}"]
     return Written(dropping_match(maker, name, made, "s", first_arm, "s = \"oother\" + \"-x\"", "x"), made.text.text)
 
-## the part is an enum.
+# the part is an enum.
 pub fn match_enum(maker: Maker, name: String) -> Written:
     made := view(maker)
     first_arm := ["    OSlot.Empty =>", "        {maker.print("empty")}"]
     return Written(dropping_match(maker, name, made, "slot", first_arm, "slot = OSlot.Empty", "oslot_name(x)"), made.payload.text)
 
-## the part is an element of a list.
+# the part is an element of a list.
 pub fn match_element(maker: Maker, name: String) -> Written:
     made := view(maker)
     return Written(dropping_match(maker, name, made, "cs[0]", [], "cs.clear()", "x.name"), made.element.text)
 
-## a `match` on a tuple in a field. the tuple is in a struct of its own, so that a leak
-## of one counts for this shape only.
+# a `match` on a tuple in a field. the tuple is in a struct of its own, so that a leak
+# of one counts for this shape only.
 pub fn match_tuple(maker: Maker, name: String) -> Written:
     first := maker.heap("a")
     second := maker.heap("b")
@@ -105,12 +105,12 @@ pub fn match_tuple(maker: Maker, name: String) -> Written:
         "        {maker.print("{{a}} {{b.name}}")}"
     ], "{first.text} {second.text}")
 
-## a `match` at the end of a function, where each arm returns.
+# a `match` at the end of a function, where each arm returns.
 pub fn returning_match(maker: Maker, name: String) -> Written:
     made := view(maker)
     return Written(["{name} := {made.code}", maker.print("{{otake_view({name})}}")], made.field.text)
 
-## a `match` in a loop, with arms that end in `continue` and `break`.
+# a `match` in a loop, with arms that end in `continue` and `break`.
 pub fn looped_match(maker: Maker, name: String) -> Written:
     made := view(maker)
     seen := maker.name()
@@ -134,7 +134,7 @@ pub fn looped_match(maker: Maker, name: String) -> Written:
         maker.print("{{{seen}.join(\" \")}}")
     ], "oloop-0 oloop-1")
 
-## two strings are joined, and the call for the second drops the first.
+# two strings are joined, and the call for the second drops the first.
 pub fn joined(maker: Maker, name: String) -> Written:
     held := maker.heap("s")
     shown := "{held.text}!"
@@ -142,12 +142,12 @@ pub fn joined(maker: Maker, name: String) -> Written:
         return Written([text_list(name, [held]), maker.print("{{{name}[0] + oevict({name})}}")], shown)
     return Written(["{name} := {node(held, 1)}", maker.print("{{{name}.name + orename({name})}}")], shown)
 
-## the same in one string.
+# the same in one string.
 pub fn interpolated(maker: Maker, name: String) -> Written:
     held := maker.heap("s")
     return Written(["{name} := {node(held, 1)}", maker.print("{{{name}.name}}{{orename({name})}}")], "{held.text}!")
 
-## the same in the parts of a tuple.
+# the same in the parts of a tuple.
 pub fn tuple_parts(maker: Maker, name: String) -> Written:
     held := maker.heap("s")
     made := maker.name()
@@ -157,7 +157,7 @@ pub fn tuple_parts(maker: Maker, name: String) -> Written:
         maker.print("{{{made}.0}} {{{made}.1}}")
     ], "{held.text} !")
 
-## the same in the key and the value of a map.
+# the same in the key and the value of a map.
 pub fn map_key(maker: Maker, name: String) -> Written:
     held := maker.heap("s")
     map := maker.name()
@@ -169,13 +169,13 @@ pub fn map_key(maker: Maker, name: String) -> Written:
     lines.push(maker.print("{{{map}.keys()[0]}}"))
     return Written(lines, held.text)
 
-## the same in two arguments.
+# the same in two arguments.
 pub fn two_arguments(maker: Maker, name: String) -> Written:
     held := maker.heap("s")
     return Written(["{name} := {node(held, 1)}", maker.print("{{otwo({name}.name, orename({name}))}}")], "{held.text}!")
 
-## an assignment whose value is a call that writes to the same place, or replaces what
-## the place is in.
+# an assignment whose value is a call that writes to the same place, or replaces what
+# the place is in.
 pub fn assigned(maker: Maker, name: String) -> Written:
     match maker.rng.below(if maker.has_tasks: 2 else: 3):
         0 =>
@@ -191,7 +191,7 @@ pub fn assigned(maker: Maker, name: String) -> Written:
             ], "oswapped")
         _ => return Written(["og_name = oset_global()", maker.print("{{og_name}}")], "oouter-global")
 
-## an index that is a call, which replaces the list.
+# an index that is a call, which replaces the list.
 pub fn indexed(maker: Maker, name: String) -> Written:
     held := maker.heap("s")
     made := "{name} := OItems(items: [{held.code}], f: oplain)"
@@ -205,17 +205,17 @@ pub fn indexed(maker: Maker, name: String) -> Written:
     read := maker.name()
     return Written([made, "{read} := {name}.items[oswap_items({name})]", maker.print("{{{read}}}")], held.text)
 
-## an optional struct in an interpolation.
+# an optional struct in an interpolation.
 pub fn shown_struct(maker: Maker, name: String) -> Written:
     held := maker.heap("p")
     return Written(["{name} := [{leaf(held)}]", maker.print("{{{name}.get(0)}} {{{name}.get(3)}}")], "OLeaf(name: {held.text}) none")
 
-## an optional list in an interpolation.
+# an optional list in an interpolation.
 pub fn shown_list(maker: Maker, name: String) -> Written:
     held := maker.heap("p")
     return Written(["{name} := [[{held.code}, \"oy\"]]", maker.print("{{{name}.get(0)}}")], "[{held.text}, oy]")
 
-## an optional map in an interpolation.
+# an optional map in an interpolation.
 pub fn shown_map(maker: Maker, name: String) -> Written:
     held := maker.heap("p")
     return Written([

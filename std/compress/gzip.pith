@@ -12,6 +12,7 @@ import std.bits as bits
 import std.checksum as checksum
 import std.fs as fs
 import std.os.path as path
+import std.runtime.files as files
 from std.bytes import ByteBuffer
 
 GZIP_FLAG_HEADER_CRC := 2
@@ -87,17 +88,17 @@ fn gzip_compress_result(data: Bytes) -> Bytes!:
 pub fn compress(data: Bytes) -> Bytes:
     return gzip_compress_result(data) catch bytes.empty()
 
-## decompress a gzip stream: stored, fixed-huffman, and
-## dynamic-huffman blocks all read, with each member's crc32 and
-## length trailer verified. concatenated members (cat a.gz b.gz)
-## decompress to their concatenated payloads, as gunzip does.
+# decompress a gzip stream: stored, fixed-huffman, and
+# dynamic-huffman blocks all read, with each member's crc32 and
+# length trailer verified. concatenated members (cat a.gz b.gz)
+# decompress to their concatenated payloads, as gunzip does.
 pub fn decompress(data: Bytes) -> Bytes!:
     return decompress_bounded(data, inflate.DEFAULT_MAX_OUTPUT)!
 
-## decompress with an explicit ceiling on the total decoded size across all
-## members; fails once the output would exceed `max_output`. use this on
-## untrusted input (an upload, a `Content-Encoding: gzip` body) to bound the
-## damage a decompression bomb can do.
+# decompress with an explicit ceiling on the total decoded size across all
+# members; fails once the output would exceed `max_output`. use this on
+# untrusted input (an upload, a `Content-Encoding: gzip` body) to bound the
+# damage a decompression bomb can do.
 pub fn decompress_bounded(data: Bytes, max_output: Int) -> Bytes!:
     n := data.len()
     if n < 18:
@@ -153,15 +154,17 @@ pub fn compress_string(text: String) -> Bytes:
 pub fn decompress_string(data: Bytes) -> String!:
     return decompress(data)!.to_string_utf8()!
 
-# read one file, gzip it, and write the output file.
+# read one file, gzip it, and write the output file. a new file gets the
+# permissions of the one that was read, as with fs.copy.
 pub fn compress_file(from_path: String, to_path: String) -> Bool!:
-    source := fs.read_bytes(from_path)!
-    return fs.write_bytes(to_path, compress(source))
+    source := files.read_with_permissions(from_path)!
+    return files.write_with_permissions(to_path, compress(source.0), source.1)
 
-# read one gzip file, decompress it, and write the output file.
+# read one gzip file, decompress it, and write the output file, as
+# compress_file does.
 pub fn decompress_file(from_path: String, to_path: String) -> Bool!:
-    archive := fs.read_bytes(from_path)!
-    return fs.write_bytes(to_path, decompress(archive)!)
+    archive := files.read_with_permissions(from_path)!
+    return files.write_with_permissions(to_path, decompress(archive.0)!, archive.1)
 
 test "gzip round trips bytes and strings":
     data := bytes.from_string_utf8("pith gzip data")

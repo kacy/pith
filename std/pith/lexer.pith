@@ -64,25 +64,25 @@ pub struct Token:
 LBRACE := chr(123)
 RBRACE := chr(125)
 
-## the tokens of `src`, up to and including the trailing eof token. this is
-## the stream the compiler parses. a comment that shares its line with code
-## comes back as a "comment" token, and a line holding only a comment is
-## skipped like a blank line.
+# the tokens of `src`, up to and including the trailing eof token. this is
+# the stream the compiler parses. a comment that shares its line with code
+# comes back as a "comment" token, and a line holding only a comment is
+# skipped like a blank line.
 pub fn lex(src: String) -> List[Token]:
     return lex_source(src, false, false)
 
-## the tokens of `src` with every comment in them: like `lex`, except that a
-## comment alone on its line also comes back, as a "comment" token. the line
-## still counts as blank, so the layout tokens are the ones `lex` produces.
-## this is the stream for tools that show source rather than run it.
+# the tokens of `src` with every comment in them: like `lex`, except that a
+# comment alone on its line also comes back, as a "comment" token. the line
+# still counts as blank, so the layout tokens are the ones `lex` produces.
+# this is the stream for tools that show source rather than run it.
 pub fn lex_with_comments(src: String) -> List[Token]:
     return lex_source(src, true, false)
 
-## the tokens of an interpolation's expression, the raw text between a `{` and
-## its `}` once unescape_interp_expr has undone its escapes. the text is read
-## the way the inside of a bracket is, so the spaces around `{ a + b }` are not
-## indentation and no layout token comes back. `keep_comments` is as for
-## `lex_with_comments`.
+# the tokens of an interpolation's expression, the raw text between a `{` and
+# its `}` once unescape_interp_expr has undone its escapes. the text is read
+# the way the inside of a bracket is, so the spaces around `{ a + b }` are not
+# indentation and no layout token comes back. `keep_comments` is as for
+# `lex_with_comments`.
 pub fn lex_interpolation(src: String, keep_comments: Bool) -> List[Token]:
     return lex_source(src, keep_comments, true)
 
@@ -1167,18 +1167,18 @@ INTERP_PLAIN := 0
 INTERP_ESCAPE_COLLAPSED := 1
 INTERP_ESCAPE_KEPT := 2
 
-## the raw text between {} keeps the backslash-escapes it needed to sit
-## inside the surrounding string literal: `\"` for a string argument's
-## quotes and `\\` for a literal backslash. undo those so the expression
-## re-lexes as real code. without this, `f(\"x\", 1)` re-lexes as a
-## single string argument and the call looks like it has one argument.
-##
-## a string argument may also be written with bare quotes, `{m["key"]}`.
-## inside one of those the escapes belong to the nested literal and stay as
-## written: `{s.index_of("\"")}` searches for a quote. collapsing them
-## there closed the literal early and left an empty string.
-##
-## interp_raw_offsets maps each character of the result back to `text`.
+# the raw text between {} keeps the backslash-escapes it needed to sit
+# inside the surrounding string literal: `\"` for a string argument's
+# quotes and `\\` for a literal backslash. undo those so the expression
+# re-lexes as real code. without this, `f(\"x\", 1)` re-lexes as a
+# single string argument and the call looks like it has one argument.
+#
+# a string argument may also be written with bare quotes, `{m["key"]}`.
+# inside one of those the escapes belong to the nested literal and stay as
+# written: `{s.index_of("\"")}` searches for a quote. collapsing them
+# there closed the literal early and left an empty string.
+#
+# interp_raw_offsets maps each character of the result back to `text`.
 pub fn unescape_interp_expr(text: String) -> String:
     # copy the runs between collapsed escapes and join once at the end, so
     # the work stays linear in the text
@@ -1204,11 +1204,11 @@ pub fn unescape_interp_expr(text: String) -> String:
     parts.push(text.substring(copied, text.len()))
     return parts.join("")
 
-## what the character at `i` of an interpolation's raw text is to the
-## unescaper: a plain character, a `\"` or `\\` that collapses to its second
-## character, or an escape inside a bare-quoted literal that is kept whole.
-## `in_literal` is true between a bare quote and the one that closes it; the
-## caller flips it on every plain quote.
+# what the character at `i` of an interpolation's raw text is to the
+# unescaper: a plain character, a `\"` or `\\` that collapses to its second
+# character, or an escape inside a bare-quoted literal that is kept whole.
+# `in_literal` is true between a bare quote and the one that closes it; the
+# caller flips it on every plain quote.
 fn interp_escape_kind(text: String, i: Int, in_literal: Bool) -> Int:
     if ord(text[i]) != 92 or i + 1 >= text.len():
         return INTERP_PLAIN
@@ -1219,13 +1219,13 @@ fn interp_escape_kind(text: String, i: Int, in_literal: Bool) -> Int:
         return INTERP_ESCAPE_COLLAPSED
     return INTERP_PLAIN
 
-## where each character of `unescape_interp_expr(raw)` came from in `raw`:
-## element `k` is the byte offset in `raw` of the result's byte `k`, and one
-## more element at the end holds `raw.len()`. unescaping collapses `\"` and
-## `\\` to one character each outside a bare-quoted literal, so every offset
-## past one of those is short by one in the result; this walks the raw text
-## the way the unescaper does and gives the source offset back. the walk is
-## one pass, so mapping every token of a fragment stays linear.
+# where each character of `unescape_interp_expr(raw)` came from in `raw`:
+# element `k` is the byte offset in `raw` of the result's byte `k`, and one
+# more element at the end holds `raw.len()`. unescaping collapses `\"` and
+# `\\` to one character each outside a bare-quoted literal, so every offset
+# past one of those is short by one in the result; this walks the raw text
+# the way the unescaper does and gives the source offset back. the walk is
+# one pass, so mapping every token of a fragment stays linear.
 pub fn interp_raw_offsets(raw: String) -> List[Int]:
     mut offsets: List[Int] := []
     mut i := 0
@@ -1247,12 +1247,12 @@ pub fn interp_raw_offsets(raw: String) -> List[Int]:
     offsets.push(raw.len())
     return offsets
 
-## split an interpolation's text "expr:spec" at a top-level colon when the
-## suffix reads as a format spec: optional alignment (< > ^), optional zero
-## flag, width digits, optional .precision. colons inside strings or brackets
-## never split, and a suffix that isn't a spec leaves the text untouched: the
-## result is then the whole text and "". the spec comes back without its
-## colon or the spaces around it.
+# split an interpolation's text "expr:spec" at a top-level colon when the
+# suffix reads as a format spec: optional alignment (< > ^), optional zero
+# flag, width digits, optional .precision. colons inside strings or brackets
+# never split, and a suffix that isn't a spec leaves the text untouched: the
+# result is then the whole text and "". the spec comes back without its
+# colon or the spaces around it.
 pub fn split_format_spec(text: String) -> (String, String):
     mut depth := 0
     mut in_str := false

@@ -36,9 +36,9 @@ MAX_WORKSPACE_SYMBOLS := 200
 # code action can apply mechanically.
 MUT_FIX_PREFIX := "declare with 'mut': mut "
 
-## how long the server lets the typing settle before running the full
-## analysis. the syntax fast lane exists to answer inside this window,
-## so the window is also the budget it has to stay under.
+# how long the server lets the typing settle before running the full
+# analysis. the syntax fast lane exists to answer inside this window,
+# so the window is also the budget it has to stay under.
 pub DEBOUNCE_MS := 300
 
 # what parsing each document on its own last cost, in milliseconds.
@@ -111,9 +111,9 @@ fn sort_diagnostics(diags: List[Diagnostic]) -> List[Diagnostic]:
             sorted.push(d)
     return sorted
 
-## the byte length of the token starting at 1-based col on this line,
-## or 0 when no token starts there. the line is lexed alone, so token
-## columns are columns within the line.
+# the byte length of the token starting at 1-based col on this line,
+# or 0 when no token starts there. the line is lexed alone, so token
+# columns are columns within the line.
 pub fn token_length_at(line_text: String, col: Int) -> Int:
     toks := lex_all(line_text)
     for tok in toks:
@@ -202,10 +202,10 @@ fn render_interface(idx: Int, out: List[String]):
         render_interface(c, out)
     out.push("/")
 
-## the part of a module a dependent's check can see, rendered as one
-## string: every top-level declaration except tests, with the bodies of
-## non-generic functions and methods left out. two renderings compare
-## equal exactly when no dependent could report anything different.
+# the part of a module a dependent's check can see, rendered as one
+# string: every top-level declaration except tests, with the bodies of
+# non-generic functions and methods left out. two renderings compare
+# equal exactly when no dependent could report anything different.
 pub fn module_interface_digest(root_idx: Int) -> String:
     mut out: List[String] := []
     root := get_node(root_idx)
@@ -228,17 +228,17 @@ fn dependents_of(uri: String, path: String) -> List[String]:
             found.push(open_uri)
     return found
 
-## run the front end for one document and build the publishDiagnostics
-## notifications that fall out: always one for the analyzed document,
-## and one per other open document that has findings now or had some at
-## its last publish. bodies are encoded strings, so they stay valid
-## after the caller closes its json scope.
-##
-## when the edit changed the document's interface, every open document
-## whose closure holds it is analyzed after it and its bodies follow,
-## so a dependent's diagnostics change with the signature they depend
-## on. the compiler state then describes the last dependent run; a
-## query on the edited document re-runs it through ensure_analyzed.
+# run the front end for one document and build the publishDiagnostics
+# notifications that fall out: always one for the analyzed document,
+# and one per other open document that has findings now or had some at
+# its last publish. bodies are encoded strings, so they stay valid
+# after the caller closes its json scope.
+#
+# when the edit changed the document's interface, every open document
+# whose closure holds it is analyzed after it and its bodies follow,
+# so a dependent's diagnostics change with the signature they depend
+# on. the compiler state then describes the last dependent run; a
+# query on the edited document re-runs it through ensure_analyzed.
 pub fn run_analysis(uri: String) -> List[String]:
     mut bodies := analyze_one(uri)
     path := uri_to_path(uri)
@@ -295,19 +295,19 @@ fn analyze_one(uri: String) -> List[String]:
     log_analysis_timing(path, time.mono_millis() - pipeline_done)
     return bodies
 
-## the fast lane: lex and parse just this document and build the
-## publishDiagnostics bodies for what the parser found, leaving the
-## import closure alone. it costs what one file costs to parse, so a
-## syntax error surfaces while the full analysis is still ahead of it.
-##
-## a document that parses cleanly produces no bodies at all. publishing
-## an empty list for it would wipe the last analysis's findings off the
-## screen and put them back when the closure check lands, which reads
-## as a flicker; a parse error is different, because it makes those
-## findings stale by definition, so it publishes and replaces them.
-##
-## nothing here touches the analyzed-document state: the full run still
-## has to happen, and this neither satisfies nor cancels it.
+# the fast lane: lex and parse just this document and build the
+# publishDiagnostics bodies for what the parser found, leaving the
+# import closure alone. it costs what one file costs to parse, so a
+# syntax error surfaces while the full analysis is still ahead of it.
+#
+# a document that parses cleanly produces no bodies at all. publishing
+# an empty list for it would wipe the last analysis's findings off the
+# screen and put them back when the closure check lands, which reads
+# as a flicker; a parse error is different, because it makes those
+# findings stale by definition, so it publishes and replaces them.
+#
+# nothing here touches the analyzed-document state: the full run still
+# has to happen, and this neither satisfies nor cancels it.
 pub fn syntax_diagnostics(uri: String) -> List[String]:
     path := uri_to_path(uri)
     mut bodies: List[String] := []
@@ -329,20 +329,20 @@ pub fn syntax_diagnostics(uri: String) -> List[String]:
     last_published_counts.insert(path, diags.len())
     return bodies
 
-## forget what the fast lane learned about a document, so a later
-## didOpen measures it again instead of trusting a figure taken before
-## the file was edited elsewhere.
+# forget what the fast lane learned about a document, so a later
+# didOpen measures it again instead of trusting a figure taken before
+# the file was edited elsewhere.
 pub fn forget_syntax_cost(uri: String):
     parse_only_cost_ms.remove(uri_to_path(uri))
 
-## whether the last analysis ran the checker to completion, so the
-## type cache and definition map describe the current node arena.
+# whether the last analysis ran the checker to completion, so the
+# type cache and definition map describe the current node arena.
 pub fn analysis_is_checked() -> Bool:
     return analyzed_checked
 
-## make the compiler state describe this document, re-running analysis
-## when the last run was for another document or the text changed since.
-## returns any publishDiagnostics bodies a re-run produced.
+# make the compiler state describe this document, re-running analysis
+# when the last run was for another document or the text changed since.
+# returns any publishDiagnostics bodies a re-run produced.
 pub fn ensure_analyzed(uri: String) -> List[String]:
     if analyzed_uri == uri and not dirty_is(uri):
         mut none_needed: List[String] := []
@@ -353,9 +353,9 @@ pub fn ensure_analyzed(uri: String) -> List[String]:
 # hover
 # ---------------------------------------------------------------
 
-## the hover result for a position as a json handle, or -1 for null.
-## finds the typed expression node starting closest before the position
-## on its line and reports the checker's type for it.
+# the hover result for a position as a json handle, or -1 for null.
+# finds the typed expression node starting closest before the position
+# on its line and reports the checker's type for it.
 # the type and declaration node of the named binding declared on `line` of
 # `path`, preferring an exact declaration-line match so hovering an outer
 # binding does not return an inner shadowing binding's type. (-1, -1) if none.
@@ -449,14 +449,14 @@ fn hover_body(value: String) -> Int:
     json.object_set(result, "contents", contents)
     return result
 
-## the json handle for a textDocument/hover result, or -1 when there is
-## nothing to show — response_body encodes a negative handle as a null
-## result, which is what the protocol wants for "no hover". line0 and
-## character arrive 0-based in the client's negotiated position
-## encoding. the hover text is "word: Type", plus the declaration's doc
-## comment when the cursor resolves to one. requires an analysis that
-## ran the checker to completion, so call ensure_analyzed first; -1 comes
-## straight back otherwise.
+# the json handle for a textDocument/hover result, or -1 when there is
+# nothing to show — response_body encodes a negative handle as a null
+# result, which is what the protocol wants for "no hover". line0 and
+# character arrive 0-based in the client's negotiated position
+# encoding. the hover text is "word: Type", plus the declaration's doc
+# comment when the cursor resolves to one. requires an analysis that
+# ran the checker to completion, so call ensure_analyzed first; -1 comes
+# straight back otherwise.
 pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
     if not analyzed_checked:
         return -1
@@ -546,7 +546,7 @@ fn symbol_kind_number(node_kind: String) -> Int:
         return 11
     return 0
 
-## a declaration name without any generic parameter brackets.
+# a declaration name without any generic parameter brackets.
 pub fn bare_symbol_name(value: String) -> String:
     return written_name(strip_generic_params(value))
 
@@ -575,9 +575,9 @@ fn name_ends_at(line: String, end: Int) -> Bool:
         return false
     return true
 
-## true when the identifier starting exactly at 1-based byte col is
-## name — the byte before is not part of an identifier and the byte
-## after the name is not either.
+# true when the identifier starting exactly at 1-based byte col is
+# name — the byte before is not part of an identifier and the byte
+# after the name is not either.
 pub fn word_starts_at(line_text: String, col: Int, name: String) -> Bool:
     idx := col - 1
     if idx < 0 or name.len() == 0 or idx + name.len() > line_text.len():
@@ -588,8 +588,8 @@ pub fn word_starts_at(line_text: String, col: Int, name: String) -> Bool:
         return false
     return name_ends_at(line_text, idx + name.len())
 
-## the first 1-based byte column where name occurs in a line as a
-## whole identifier, or 0 when it never does.
+# the first 1-based byte column where name occurs in a line as a
+# whole identifier, or 0 when it never does.
 pub fn word_col_in_line(line_text: String, name: String) -> Int:
     mut col := 1
     while col + name.len() - 1 <= line_text.len():
@@ -598,10 +598,10 @@ pub fn word_col_in_line(line_text: String, name: String) -> Int:
         col += 1
     return 0
 
-## where a top-level declaration's name sits in the source: ast nodes
-## carry the position of their last token, so the name is found by
-## scanning lines for the declaring keyword instead. returns the name's
-## 1-based line and byte column, or line 0 when no line matches.
+# where a top-level declaration's name sits in the source: ast nodes
+# carry the position of their last token, so the name is found by
+# scanning lines for the declaring keyword instead. returns the name's
+# 1-based line and byte column, or line 0 when no line matches.
 pub fn find_decl_position(text: String, node_kind: String, name: String) -> PithPos:
     keyword := decl_keyword(node_kind)
     plain := keyword + " " + name
@@ -665,9 +665,9 @@ fn symbol_information_json(uri: String, text: String, node_kind: String, kind_nu
     json.object_set(entry, "location", location)
     return entry
 
-## the flat symbol list for a document as a json array handle: one
-## SymbolInformation entry per top-level fn, struct, enum, and
-## interface declaration.
+# the flat symbol list for a document as a json array handle: one
+# SymbolInformation entry per top-level fn, struct, enum, and
+# interface declaration.
 pub fn document_symbols(uri: String) -> Int:
     path := uri_to_path(uri)
     text := document_text(uri)
@@ -688,11 +688,11 @@ pub fn document_symbols(uri: String) -> Int:
         json.array_push(arr, entry)
     return arr
 
-## SymbolInformation entries for the top-level fn, struct, enum, and
-## interface declarations across every file the last analysis walked —
-## the analyzed document and each module it imported, transitively.
-## the query filters names by case-insensitive (ascii) substring; ""
-## matches everything. capped at 200 entries.
+# SymbolInformation entries for the top-level fn, struct, enum, and
+# interface declarations across every file the last analysis walked —
+# the analyzed document and each module it imported, transitively.
+# the query filters names by case-insensitive (ascii) substring; ""
+# matches everything. capped at 200 entries.
 pub fn workspace_symbols(query: String) -> Int:
     arr := json.make_array()
     if analyzed_root < 0:
@@ -821,11 +821,11 @@ fn mut_quickfix_action(uri: String, text: String, mode: String, fix: String, d: 
     json.object_set(action, "edit", workspace_edit)
     return action
 
-## quickfix actions for the diagnostics a codeAction request carries,
-## as a json array handle. only mechanically applicable fixes become
-## actions — today that is E216's "declare with 'mut'". every other
-## fix the compiler attaches is advice in prose, which stays in the
-## diagnostic message instead of becoming an action with no edit.
+# quickfix actions for the diagnostics a codeAction request carries,
+# as a json array handle. only mechanically applicable fixes become
+# actions — today that is E216's "declare with 'mut'". every other
+# fix the compiler attaches is advice in prose, which stays in the
+# diagnostic message instead of becoming an action with no edit.
 pub fn code_actions(uri: String, params: Int) -> Int:
     arr := json.make_array()
     path := uri_to_path(uri)
@@ -855,8 +855,8 @@ pub fn code_actions(uri: String, params: Int) -> Int:
 # formatting
 # ---------------------------------------------------------------
 
-## the edits that format a document: an empty array when the text is
-## already formatted, otherwise one edit replacing the whole document.
+# the edits that format a document: an empty array when the text is
+# already formatted, otherwise one edit replacing the whole document.
 pub fn formatting_edits(uri: String) -> Int:
     text := document_text(uri)
     arr := json.make_array()

@@ -24,22 +24,22 @@ SIZES := {
     "f64": 8
 }
 
-## a field and where it starts, in bytes.
+# a field and where it starts, in bytes.
 pub struct CField:
     pub kind: String
     pub offset: Int
 
-## whether a C type is a struct.
+# whether a C type is a struct.
 pub fn is_c_struct(kind: String) -> Bool:
     return kind.starts_with("(")
 
-## a number, or the numbers of an array in a struct.
+# a number, or the numbers of an array in a struct.
 pub struct CRow:
     pub count: Int
-    ## the machine type of each
+    # the machine type of each
     pub kind: String
 
-## the numbers in a C type that isn't a struct.
+# the numbers in a C type that isn't a struct.
 pub fn row_of(kind: String) -> CRow:
     if not kind.starts_with("["):
         return CRow(1, kind)
@@ -72,7 +72,7 @@ fn align_of(kind: String) -> Int:
         largest = max(largest, align_of(member))
     return largest
 
-## the fields of a struct. one that is a struct counts as one.
+# the fields of a struct. one that is a struct counts as one.
 pub fn fields_of(kind: String) -> List[CField]:
     mut fields: List[CField] := []
     mut end := 0
@@ -82,7 +82,7 @@ pub fn fields_of(kind: String) -> List[CField]:
         end = start + size_of(member)
     return fields
 
-## how many bytes a C type takes.
+# how many bytes a C type takes.
 pub fn size_of(kind: String) -> Int:
     if not is_c_struct(kind):
         row := row_of(kind)
@@ -107,7 +107,7 @@ fn scalars_of(kind: String) -> List[CField]:
 fn is_float(kind: String) -> Bool:
     return kind == "f32" or kind == "f64"
 
-## the rules for calls: x86-64 as every Unix has them, AArch64, and AArch64 as Apple has it.
+# the rules for calls: x86-64 as every Unix has them, AArch64, and AArch64 as Apple has it.
 pub enum CallRules:
     X86
     Arm
@@ -117,7 +117,7 @@ impl CallRules:
     fn integer_registers() -> Int:
         return if self == CallRules.X86: 6 else: 8
 
-## the rules of the machine that this runs on.
+# the rules of the machine that this runs on.
 pub fn host_rules() -> CallRules:
     if os.arch() != "aarch64":
         return CallRules.X86
@@ -128,19 +128,19 @@ FLOAT_REGISTERS := 8
 # the largest struct that travels in integer registers
 LARGEST_IN_REGISTERS := 16
 
-## something that a call passes: an argument, or a part of one that is a struct.
+# something that a call passes: an argument, or a part of one that is a struct.
 pub struct CPart:
-    ## which argument it's from
+    # which argument it's from
     pub argument: Int
-    ## the type that it travels as
+    # the type that it travels as
     pub kind: String
-    ## where the part starts in the struct, or none for a whole argument. for a struct
-    ## that is the address of a copy.
+    # where the part starts in the struct, or none for a whole argument. for a struct
+    # that is the address of a copy.
     pub offset: Int? = none
-    ## how many bytes of the struct it is
+    # how many bytes of the struct it is
     pub size: Int = 8
 
-## the parts of a struct when it travels in registers. empty for one that is too large.
+# the parts of a struct when it travels in registers. empty for one that is too large.
 fn parts_of(argument: Int, kind: String, rules: CallRules) -> List[CPart]:
     scalars := scalars_of(kind)
     first := scalars[0].kind
@@ -157,27 +157,27 @@ fn parts_of(argument: Int, kind: String, rules: CallRules) -> List[CPart]:
         parts.push(CPart(argument, if floats_only: "f64" else: "i64", word * 8))
     return parts
 
-## an argument that goes on the stack.
+# an argument that goes on the stack.
 pub struct CSpill:
     pub argument: Int
-    ## "i64" for the address of a struct's copy, and for an integer that has a whole word
+    # "i64" for the address of a struct's copy, and for an integer that has a whole word
     pub kind: String
     pub offset: Int
 
-## how to pass the arguments of a call, in the order that the backends get them:
-## integers, padding, floats, and the words of the stack.
+# how to pass the arguments of a call, in the order that the backends get them:
+# integers, padding, floats, and the words of the stack.
 pub struct CallPlan:
     pub integers: List[CPart] = []
     pub floats: List[CPart] = []
     pub spilled: List[CSpill] = []
-    ## how many bytes the spilled arguments take
+    # how many bytes the spilled arguments take
     pub mut stack_size: Int = 0
-    ## the parts that a struct comes back in. empty when C writes it to memory.
+    # the parts that a struct comes back in. empty when C writes it to memory.
     pub results: List[CPart] = []
     rules: CallRules
     returns: String
 
-## plan a call of a function with these types.
+# plan a call of a function with these types.
 pub fn plan_call(arguments: List[String], returns: String, rules: CallRules) -> CallPlan:
     results := if is_c_struct(returns): parts_of(0, returns, rules) else: []
     plan := CallPlan(rules: rules, returns: returns, results: results)
@@ -214,15 +214,15 @@ fn repeated(kind: String, count: Int) -> List[String]:
     return "{kind} ".repeat(count).split(" ")
 
 impl CallPlan:
-    ## whether C writes the result to memory that the call gives it.
+    # whether C writes the result to memory that the call gives it.
     pub fn has_result_address() -> Bool:
         return is_c_struct(self.returns) and self.results.is_empty()
 
-    ## how many words the arguments on the stack take.
+    # how many words the arguments on the stack take.
     pub fn stack_words() -> Int:
         return round_up(self.stack_size, 8) / 8
 
-    ## how many integer registers to fill so that the words after them go on the stack.
+    # how many integer registers to fill so that the words after them go on the stack.
     pub fn padding() -> Int:
         if self.spilled.is_empty():
             return 0
@@ -239,7 +239,7 @@ impl CallPlan:
         self.spilled.push(CSpill(argument, if fills_word: "i64" else: kind, start))
         self.stack_size = start + (if packs: size_of(kind) else: round_up(size_of(kind), 8))
 
-    ## the types of the call, as the ir's `extern` line has them.
+    # the types of the call, as the ir's `extern` line has them.
     pub fn signature() -> String:
         mut words := [self.returns]
         if self.has_result_address():

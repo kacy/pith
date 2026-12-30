@@ -142,13 +142,13 @@ fn ir_emit_env_store(closure_r: Int, slot_r: Int, value_r: Int, kind: String):
     ir_emit("iconst {tag_r} {ir_closure_capture_tag(kind)}")
     ir_emit_call_text(ir_reg(), "pith_closure_set_env_rc", "void", 4, " {closure_r} {slot_r} {value_r} {tag_r}")
 
-## emit lambda hidden param.
+# emit lambda hidden param.
 pub fn ir_emit_lambda_hidden_param():
     closure_r := ir_reg()
     ir_var_regs.insert("__closure", closure_r)
     ir_emit("param __closure word")
 
-## emit lambda capture loads.
+# emit lambda capture loads.
 pub fn ir_emit_lambda_capture_loads(captures: List[String]):
     closure_r := ir_var_regs["__closure"]
     for capture_name, i in captures:
@@ -205,7 +205,7 @@ pub fn ir_try_emit_none_to_none_compare(node: Node) -> Int:
         ir_emit("iconst {r} 0")
     return r
 
-## true when `node` is an `==` / `!=` handled by `ir_emit_optional_binary_compare`.
+# true when `node` is an `==` / `!=` handled by `ir_emit_optional_binary_compare`.
 pub fn ir_binary_is_optional_compare(node: Node) -> Bool:
     op := node.value
     if (op != "eq" and op != "neq") or node.children.len() < 2:
@@ -288,7 +288,7 @@ pub fn ir_emit_optional_binary_compare(node: Node, r: Int, left_r: Int, right_r:
             return r
     return -1
 
-## emit value binary.
+# emit value binary.
 pub fn ir_emit_value_binary(node: Node, r: Int, left_r: Int, right_r: Int) -> Int:
     op := node.value
     int_op := ir_int_op(c_get_expr_type(node.children[0]), op)
@@ -397,7 +397,7 @@ pub fn ir_emit_devirtualized_call(r: Int, lambda_symbol: String, ret_type: Strin
     ir_emit_name_load(handle_r, handle_name)
     ir_emit_call_text(r, lambda_symbol, ret_type, arg_regs.len() + 1, " {handle_r}{ir_join_arg_regs(arg_regs)}")
 
-## emit tuple literal stores.
+# emit tuple literal stores.
 pub fn ir_emit_tuple_literal_stores(tuple_r: Int, elem_regs: List[Int], elem_nodes: List[Int]):
     for elem_reg, i in elem_regs:
         if i < elem_nodes.len():
@@ -411,7 +411,7 @@ pub fn ir_emit_tuple_literal_stores(tuple_r: Int, elem_regs: List[Int], elem_nod
             ir_attach_result_box_dtor(elem_reg, elem_nodes[i])
         ir_emit("sstore {tuple_r} {i} {elem_reg}")
 
-## emit result reg call.
+# emit result reg call.
 pub fn ir_emit_result_reg_call(r: Int, fname: String, arg_count: Int, arg_text: String) -> Int:
     flag_r := ir_reg()
     val_r := ir_reg()
@@ -426,8 +426,8 @@ pub fn ir_emit_result_reg_call(r: Int, fname: String, arg_count: Int, arg_text: 
     ir_emit(line)
     return ir_take_result_pair(r, flag_r, val_r)
 
-## the result of a call that left a flag and a value in two registers: `r` when the call that
-## is being lowered can take the pair as it is, and a box otherwise.
+# the result of a call that left a flag and a value in two registers: `r` when the call that
+# is being lowered can take the pair as it is, and a box otherwise.
 pub fn ir_take_result_pair(r: Int, flag_r: Int, val_r: Int) -> Int:
     if ir_rcall_current_idx >= 0:
         ir_emit_payload_mark(val_r, c_get_expr_type(ir_rcall_current_idx))
@@ -587,7 +587,7 @@ fn ir_emit_wrapped_legacy_stack_box(raw_r: Int, callee_name: String) -> Int:
     ir_emit_label(merge_l)
     return box_r
 
-## emit result field access.
+# emit result field access.
 pub fn ir_emit_result_field_access(idx: Int, obj_r: Int, fname: String) -> Int:
     obj_tid := c_get_expr_type(node_child(idx, 0))
     if obj_tid >= 0:
@@ -601,14 +601,14 @@ pub fn ir_emit_result_field_access(idx: Int, obj_r: Int, fname: String) -> Int:
                 return ir_emit_result_flag_field(obj_r, fname)
     return -1
 
-## the arms of a `select`: those with a channel, `timeout` and `default`. an arm that
-## is not there is -1.
+# the arms of a `select`: those with a channel, `timeout` and `default`. an arm that
+# is not there is -1.
 pub struct IrSelectParts:
     pub channel_arms: List[Int] = []
     pub timeout_idx: Int = -1
     pub default_idx: Int = -1
 
-## collect select parts.
+# collect select parts.
 pub fn ir_collect_select_parts(node: Node) -> IrSelectParts:
     parts := IrSelectParts()
     for arm_idx in node.children:
@@ -631,14 +631,14 @@ pub fn ir_interface_methods(iface_name: String) -> List[Int]:
             methods.push(child)
     return methods
 
-## interface method names.
+# interface method names.
 pub fn ir_interface_method_names(iface_name: String) -> List[String]:
     mut names: List[String] := []
     for method_idx in ir_interface_methods(iface_name):
         names.push(get_node(method_idx).value)
     return names
 
-## interface type id.
+# interface type id.
 pub fn ir_interface_type_id(concrete: String) -> Int:
     if not ir_interface_type_ids.contains_key(concrete):
         ir_interface_type_ids.insert(concrete, ir_interface_type_ids.len() + 1)
@@ -688,7 +688,7 @@ pub fn ir_emit_interface_adapters():
         ir_emit_count_marks()
         ir_emit("endfunc")
 
-## emit lambda params.
+# emit lambda params.
 pub fn ir_emit_lambda_params(params: List[String], param_types: List[String]):
     for param, i in params:
         lr := ir_reg()
@@ -701,7 +701,7 @@ pub fn ir_emit_lambda_params(params: List[String], param_types: List[String]):
             ir_var_types.insert(bare, ptype)
         ir_emit("param " + bare + ir_param_kind_suffix(ptype))
 
-## emit lambda default return.
+# emit lambda default return.
 pub fn ir_emit_lambda_default_return():
     zero_r := ir_reg()
     ir_emit("iconst {zero_r} 0")
@@ -763,7 +763,7 @@ pub fn ir_named_function_value_wrapper(idx: Int, target_name: String) -> String:
     ir_named_fn_value_wrappers.insert(target_name, wrapper_name)
     return wrapper_name
 
-## emit ident load.
+# emit ident load.
 pub fn ir_emit_ident_load(idx: Int, name: String) -> Int:
     r := ir_reg()
     if ir_ident_is_function_value(idx, name):
@@ -815,7 +815,7 @@ pub fn ir_emit_main_box_error_exit(box_r: Int, box_tid: Int):
     ir_rc_release_reg(err_r, err_kind)
     ir_emit_main_zero_ret()
 
-## emit main zero ret.
+# emit main zero ret.
 pub fn ir_emit_main_zero_ret():
     zero_r := ir_reg()
     ir_emit("iconst {zero_r} 0")
@@ -832,7 +832,7 @@ pub fn ir_emit_ret_err_value(err_r: Int):
     else:
         ir_emit("ret {ir_emit_err_result_tuple(err_r)}")
 
-## emit for loop value binding.
+# emit for loop value binding.
 pub fn ir_emit_for_loop_value_binding(value_name: String, index_name: String, item_kind: String, item_type: String, iter_name: String, index_name_internal: String):
     it_r := ir_reg()
     ir_emit("load {it_r} {iter_name}")
@@ -884,7 +884,7 @@ pub fn ir_emit_let_cond(pat_idx: Int, subj_r: Int, subj_idx: Int) -> Int:
         return r
     return ir_emit_match_cond(pat_idx, subj_r)
 
-## emit let bindings.
+# emit let bindings.
 pub fn ir_emit_let_bindings(pat_idx: Int, subj_r: Int, subj_idx: Int):
     pat := get_node(pat_idx)
     if ir_let_unwraps_payload(pat_idx, subj_idx):
@@ -955,7 +955,7 @@ pub fn ir_emit_for_loop_marks(fid: Int, names: IrForBindingNames, item_type: Str
     else:
         ir_emit("mark kind " + value_slot + " " + ir_count_mark_family(item_type))
 
-## emit count-checker slot marks for a `for k, v in map:` loop.
+# emit count-checker slot marks for a `for k, v in map:` loop.
 pub fn ir_emit_for_map_kv_marks(fid: Int, names: IrForBindingNames, key_type: String, val_type: String):
     ir_emit("mark kind __for_idx_{fid} int")
     ir_emit("mark kind __for_len_{fid} int")
@@ -968,7 +968,7 @@ pub fn ir_emit_for_map_kv_marks(fid: Int, names: IrForBindingNames, key_type: St
     if names.index_name.len() > 0:
         ir_emit("mark kind " + ir_loop_var_slot_name(fid, names.index_name) + " " + ir_count_mark_family(val_type))
 
-## emit count-checker marks for a values-only map loop (`for _, v in m:`).
+# emit count-checker marks for a values-only map loop (`for _, v in m:`).
 pub fn ir_emit_for_map_values_marks(fid: Int, val_name: String, val_type: String):
     ir_emit("mark kind __for_idx_{fid} int")
     ir_emit("mark kind __for_len_{fid} int")
@@ -993,7 +993,7 @@ fn ir_record_closure_param_return(param_idx: Int):
     if ret_kind.len() > 0:
         ir_closure_return_kinds.insert(node.value, ret_kind)
 
-## emit named param.
+# emit named param.
 pub fn ir_emit_named_param(name: String, param_type: String):
     r := ir_reg()
     # a `mut` parameter's node value carries the flag (`p mut`), which the
@@ -1030,7 +1030,7 @@ fn ir_param_kind_suffix(param_type: String) -> String:
         return " word"
     return ""
 
-## emit fn params.
+# emit fn params.
 pub fn ir_emit_fn_params(fn_idx: Int):
     node := get_node(fn_idx)
     nk := node.children
@@ -1046,7 +1046,7 @@ pub fn ir_emit_fn_params(fn_idx: Int):
             ir_emit_named_param(cn.value, ptype)
             ir_record_closure_param_return(child)
 
-## emit fn params with types.
+# emit fn params with types.
 pub fn ir_emit_fn_params_with_types(fn_idx: Int, param_types: List[String]):
     node := get_node(fn_idx)
     mut param_idx := 0
@@ -1060,11 +1060,11 @@ pub fn ir_emit_fn_params_with_types(fn_idx: Int, param_types: List[String]):
             ir_record_closure_param_return(child)
             param_idx += 1
 
-## reset per-function IR emission frame state for a function returning `ret_type`.
+# reset per-function IR emission frame state for a function returning `ret_type`.
 pub fn ir_prepare_func_emission(ret_type: String):
     ir_reset_func_frame(ret_type)
 
-## append all buffered lambda function bodies into the module IR stream.
+# append all buffered lambda function bodies into the module IR stream.
 pub fn ir_append_lambda_bodies():
     bodies: List[String] := ir_lambda_bodies
     ir_builder_append_lines(bodies)

@@ -6,70 +6,70 @@ import std.collections as collections
 import std.text as unicode
 from ir import Instruction, read_instruction
 
-## the lines whose words say nothing about what is used.
+# the lines whose words say nothing about what is used.
 NAMES_NOTHING := {"func", "mark", "file", "func_meta", "loc"}
 
-## every kind of white space but plain spaces and line ends.
+# every kind of white space but plain spaces and line ends.
 OTHER_SPACES := [
     9, 11, 12, 13, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202, 8232, 8233, 8239,
     8287, 12288
 ]
 
-## one `func ... endfunc` block.
+# one `func ... endfunc` block.
 pub struct Function:
     pub name: String
     pub result_kind: String
     pub params: List[String] = []
-    ## the kind of each marked local
+    # the kind of each marked local
     pub kinds: Map[String, String] = {}
-    ## the same, as the ir spells it, but for the locals that only have an `owns`
+    # the same, as the ir spells it, but for the locals that only have an `owns`
     pub raw_kinds: Map[String, String] = {}
-    ## the locals that the exit cleanup releases, and those of them that are weak
+    # the locals that the exit cleanup releases, and those of them that are weak
     pub owns: Set[String] = {}
     pub weak_owns: Set[String] = {}
-    ## the field each `mark sets FIELD` names, by the place in `body` of the store
-    ## that follows it
+    # the field each `mark sets FIELD` names, by the place in `body` of the store
+    # that follows it
     pub sets: Map[Int, String] = {}
-    ## those of the stores above whose field holds a number or a bool
+    # those of the stores above whose field holds a number or a bool
     pub plain_sets: Set[Int] = {}
-    ## the kinds of the values in the container in a register, from `mark holds`
+    # the kinds of the values in the container in a register, from `mark holds`
     pub holds: Map[String, List[String]] = {}
-    ## the kind of the value in the optional in a register, or of both values of a
-    ## result, from `mark payload`
+    # the kind of the value in the optional in a register, or of both values of a
+    # result, from `mark payload`
     pub payloads: Map[String, List[String]] = {}
-    ## the kind of an element of the list or the channel in a register, from `mark element`,
-    ## when that has a count or isn't known
+    # the kind of an element of the list or the channel in a register, from `mark element`,
+    # when that has a count or isn't known
     pub elements: Map[String, String] = {}
-    ## the registers with a new result box.
+    # the registers with a new result box.
     pub result_boxes: Set[String] = {}
-    ## whether it has a mark that says something about its locals
+    # whether it has a mark that says something about its locals
     pub is_marked: Bool = false
-    ## the number in each register that an `iconst` sets
+    # the number in each register that an `iconst` sets
     pub constants: Map[String, String] = {}
-    ## its instructions, without the marks and the lines of the source
+    # its instructions, without the marks and the lines of the source
     pub body: List[Instruction] = []
 
 pub struct MarkedIr:
     text: String
     pub functions: List[Function] = []
     pub function_names: Set[String] = {}
-    ## those that return a constant or nothing. the ir gives no kind for the result of a
-    ## function that is declared without one.
+    # those that return a constant or nothing. the ir gives no kind for the result of a
+    # function that is declared without one.
     pub constant_functions: Set[String] = {}
-    ## the kinds that the `mark global` lines give
+    # the kinds that the `mark global` lines give
     pub globals: Map[String, String] = {}
-    ## the globals and the structs that the ir declares. a kind that is not declared
-    ## here is an interface, and its name does not say which destructor a release runs.
+    # the globals and the structs that the ir declares. a kind that is not declared
+    # here is an interface, and its name does not say which destructor a release runs.
     pub declared_globals: Set[String] = {}
-    ## the globals that only their initializer may store to
+    # the globals that only their initializer may store to
     pub lasting_globals: Set[String] = {}
     pub declared_structs: Set[String] = {}
-    ## the functions that C calls
+    # the functions that C calls
     pub callbacks: List[String] = []
 
 impl MarkedIr:
-    ## every word of the code after an instruction's name. a function that is not
-    ## here is a template that nothing calls.
+    # every word of the code after an instruction's name. a function that is not
+    # here is a template that nothing calls.
     pub fn named_words() -> Set[String]:
         mut named: Set[String] := {}
         for line in self.text.split("\n"):
@@ -163,14 +163,14 @@ impl Function:
                 _ => true
         )
 
-    ## the first line that is not a whole instruction. no rule can tell what it does.
+    # the first line that is not a whole instruction. no rule can tell what it does.
     pub fn unread() -> Instruction?:
         for instruction in self.body:
             if let Instruction.Unknown(_) = instruction:
                 return instruction
         return none
 
-## read the ir with its marks.
+# read the ir with its marks.
 pub fn read_marked_ir(ir_text: String) -> MarkedIr!:
     ir := MarkedIr(text: with_plain_spaces(ir_text)!)
     mut open: Function? := none
@@ -183,7 +183,7 @@ pub fn read_marked_ir(ir_text: String) -> MarkedIr!:
             ir.constant_functions.add(function.name)
     return ir
 
-## the registers that an instruction reads, but for those that can only have a number.
+# the registers that an instruction reads, but for those that can only have a number.
 pub fn operands(instruction: Instruction) -> List[String]:
     return match instruction:
         Instruction.Binary("concat" | "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "add" | "sub" | "mul" | "div", _, a, b) => [a, b]
@@ -193,7 +193,7 @@ pub fn operands(instruction: Instruction) -> List[String]:
         Instruction.CallPointer(call) => call.arguments
         _ => instruction.reads()
 
-## whether the result of an instruction is a number or a literal, which has no count.
+# whether the result of an instruction is a number or a literal, which has no count.
 pub fn makes_plain(instruction: Instruction) -> Bool:
     return match instruction:
         Instruction.Integer(_, _) | Instruction.Float(_, _) | Instruction.Literal(_, _) => true
@@ -203,6 +203,6 @@ pub fn makes_plain(instruction: Instruction) -> Bool:
         Instruction.Binary(op, _, _, _) => op != "concat"
         _ => false
 
-## the ir with its line ends written as `;`, for tests.
+# the ir with its line ends written as `;`, for tests.
 pub fn marked_ir_of(text: String) -> MarkedIr!:
     return read_marked_ir(text.replace(";", "\n"))!

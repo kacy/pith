@@ -50,16 +50,16 @@ threadlocal mut string_reader_offsets: Map[Int, Int] := {}
 threadlocal mut bytes_reader_data: Map[Int, Bytes] := {}
 threadlocal mut bytes_reader_offsets: Map[Int, Int] := {}
 
-## a source of text. `string_reader` makes one over a string, and `std_in` is one too.
+# a source of text. `string_reader` makes one over a string, and `std_in` is one too.
 pub interface Reader:
     fn read(max_bytes: Int) -> String!
 
-## a target for text: a `StringBuffer`, or the streams from `std_out` and `std_err`.
+# a target for text: a `StringBuffer`, or the streams from `std_out` and `std_err`.
 pub interface Writer:
     fn write(data: String) -> Int!
 
-## a source of bytes, such as a connection or a file. `read_all_bytes`, `copy_bytes` and
-## `buffered_reader` take any type that implements it.
+# a source of bytes, such as a connection or a file. `read_all_bytes`, `copy_bytes` and
+# `buffered_reader` take any type that implements it.
 pub interface BytesReader:
     # some bytes: at most `max_bytes`, and none at the end.
     fn read_bytes(max_bytes: Int) -> Bytes!
@@ -70,8 +70,8 @@ pub interface BytesReader:
         check_blocking(ctx)!
         return as_blocking(self.read_bytes(max_bytes))!
 
-## a target for bytes, such as a connection, a file or a `MemoryWriter`. `write_all_bytes`,
-## `copy_bytes` and `buffered_writer` take any type that implements it.
+# a target for bytes, such as a connection, a file or a `MemoryWriter`. `write_all_bytes`,
+# `copy_bytes` and `buffered_writer` take any type that implements it.
 pub interface BytesWriter:
     # write some of these bytes, and return how many.
     fn write_bytes(data: Bytes) -> Int!
@@ -81,11 +81,11 @@ pub interface BytesWriter:
         check_blocking(ctx)!
         return as_blocking(self.write_bytes(data))!
 
-## something that holds a resource, such as a connection or a file, until `close` gives it back.
+# something that holds a resource, such as a connection or a file, until `close` gives it back.
 pub interface Closer:
     fn close()
 
-## a writer that keeps bytes back. `flush` passes them on and returns how many.
+# a writer that keeps bytes back. `flush` passes them on and returns how many.
 pub interface Flusher:
     fn flush() -> Int!
 
@@ -148,7 +148,7 @@ threadlocal mut buffered_readers: Map[Int, BufferedReaderState] := {}
 
 threadlocal mut buffered_writers: Map[Int, BufferedWriterState] := {}
 
-## reads a string from start to end, a part at a time. `string_reader` makes one.
+# reads a string from start to end, a part at a time. `string_reader` makes one.
 pub struct StringReader:
     pub handle: Int
 
@@ -162,17 +162,17 @@ pub struct StringBuffer:
     buf: ByteBuffer
     mut closed: Bool
 
-## reads a `Bytes` value from start to end, a part at a time. `bytes_reader` makes one.
+# reads a `Bytes` value from start to end, a part at a time. `bytes_reader` makes one.
 pub struct BytesCursor:
     pub handle: Int
 
-## reads from a `BytesReader` in large chunks and hands the bytes out in small pieces, or up
-## to a delimiter. `buffered_bytes_reader` makes one, for use in the task that made it.
+# reads from a `BytesReader` in large chunks and hands the bytes out in small pieces, or up
+# to a delimiter. `buffered_bytes_reader` makes one, for use in the task that made it.
 pub struct BufferedBytesReader:
     pub handle: Int
 
-## gathers small writes into chunks for a `BytesWriter`. `buffered_bytes_writer` makes one, for
-## use in the task that made it. call `flush` at the end.
+# gathers small writes into chunks for a `BytesWriter`. `buffered_bytes_writer` makes one, for
+# use in the task that made it. call `flush` at the end.
 pub struct BufferedBytesWriter:
     pub handle: Int
 
@@ -190,8 +190,8 @@ pub struct BufferedWriter:
 pub struct TcpStream:
     pub fd: Int
 
-## reads and writes an open file as a stream of bytes. the `open`, `create` and `open_append`
-## of std.fs make one.
+# reads and writes an open file as a stream of bytes. the `open`, `create` and `open_append`
+# of std.fs make one.
 pub struct FileStream:
     file: fd.SharedFile
 
@@ -699,7 +699,7 @@ pub fn file_stream(file: fd.SharedFile) -> FileStream:
     return FileStream(file)
 
 fn open_file_stream(path: String, purpose: Int) -> FileStream!:
-    return FileStream(fd.open_shared(path, purpose)!)
+    return FileStream(fd.open_shared(path, purpose, fd.ANYONE_WRITES)!)
 
 fn file_stream_read(stream: FileStream, max_bytes: Int) -> String!:
     return decode_utf8(file_stream_read_bytes(stream, max_bytes)!)
@@ -754,11 +754,11 @@ pub fn copy(reader: StringReader, writer: StringBuffer) -> Int!:
 pub fn copy_chunked(reader: StringReader, writer: StringBuffer, chunk_size: Int) -> Int!:
     return copy_string_chunked(reader, writer, chunk_size)
 
-## read the rest of a stream.
+# read the rest of a stream.
 pub fn read_all_bytes[R: BytesReader](reader: R) -> Bytes!:
     return read_all_bytes_chunked(reader, DEFAULT_CHUNK_SIZE)
 
-## read the rest of a stream, up to `chunk_size` bytes at a time.
+# read the rest of a stream, up to `chunk_size` bytes at a time.
 pub fn read_all_bytes_chunked[R: BytesReader](reader: R, chunk_size: Int) -> Bytes!:
     size := normalized_chunk_size(chunk_size)
     # the buffer has no destructor, so it is taken on success and freed on a failed read
@@ -770,7 +770,7 @@ pub fn read_all_bytes_chunked[R: BytesReader](reader: R, chunk_size: Int) -> Byt
         chunk = reader.read_bytes(size)!
     return buf.take_bytes()
 
-## read exactly `count` bytes. fails when the stream ends first.
+# read exactly `count` bytes. fails when the stream ends first.
 pub fn read_exact_bytes[R: BytesReader](reader: R, count: Int) -> Bytes!:
     if count <= 0:
         return bytes.empty()
@@ -783,7 +783,7 @@ pub fn read_exact_bytes[R: BytesReader](reader: R, count: Int) -> Bytes!:
         buf.write(chunk)!
     return buf.take_bytes()
 
-## write all of these bytes, in as many writes as that takes. returns how many there were.
+# write all of these bytes, in as many writes as that takes. returns how many there were.
 pub fn write_all_bytes[W: BytesWriter](writer: W, data: Bytes) -> Int!:
     mut sent := 0
     while sent < data.len():
@@ -793,11 +793,11 @@ pub fn write_all_bytes[W: BytesWriter](writer: W, data: Bytes) -> Int!:
         sent += wrote
     return data.len()
 
-## copy the rest of a stream to another one. returns how many bytes there were.
+# copy the rest of a stream to another one. returns how many bytes there were.
 pub fn copy_bytes[R: BytesReader, W: BytesWriter](reader: R, writer: W) -> Int!:
     return copy_bytes_chunked(reader, writer, DEFAULT_CHUNK_SIZE)
 
-## copy the rest of a stream to another one, up to `chunk_size` bytes at a time.
+# copy the rest of a stream to another one, up to `chunk_size` bytes at a time.
 pub fn copy_bytes_chunked[R: BytesReader, W: BytesWriter](reader: R, writer: W, chunk_size: Int) -> Int!:
     size := normalized_chunk_size(chunk_size)
     mut total := 0
@@ -810,7 +810,7 @@ pub fn copy_bytes_chunked[R: BytesReader, W: BytesWriter](reader: R, writer: W, 
 # the versions with a context, which fail once it is cancelled or its deadline has passed. a
 # stream waits before it reads or writes, so nothing that arrives afterwards is lost.
 
-## `read_all_bytes_chunked` with a context.
+# `read_all_bytes_chunked` with a context.
 pub fn read_all_bytes_ctx[R: BytesReader](reader: R, ctx: Context, chunk_size: Int) -> Bytes!BlockingError:
     size := normalized_chunk_size(chunk_size)
     buf := bytes.buffer_with_capacity(size)
@@ -821,7 +821,7 @@ pub fn read_all_bytes_ctx[R: BytesReader](reader: R, ctx: Context, chunk_size: I
         chunk = reader.read_bytes_ctx(ctx, size)!
     return buf.take_bytes()
 
-## `read_exact_bytes` with a context.
+# `read_exact_bytes` with a context.
 pub fn read_exact_bytes_ctx[R: BytesReader](reader: R, ctx: Context, count: Int) -> Bytes!BlockingError:
     if count <= 0:
         return bytes.empty()
@@ -834,7 +834,7 @@ pub fn read_exact_bytes_ctx[R: BytesReader](reader: R, ctx: Context, count: Int)
         as_blocking(buf.write(chunk))!
     return buf.take_bytes()
 
-## `write_all_bytes` with a context.
+# `write_all_bytes` with a context.
 pub fn write_all_bytes_ctx[W: BytesWriter](writer: W, ctx: Context, data: Bytes) -> Int!BlockingError:
     mut sent := 0
     while sent < data.len():
@@ -851,7 +851,7 @@ fn unsent_piece(data: Bytes, sent: Int) -> Bytes:
         return data
     return data.slice(sent, min(data.len(), sent + 262144))
 
-## what a read with a context returned, as text.
+# what a read with a context returned, as text.
 pub fn text_ctx(data: Bytes) -> String!BlockingError:
     return data.to_string_utf8() catch reason:
         fail blocking_failed(reason)
@@ -949,8 +949,8 @@ fn check_blocking(ctx: Context) -> Bool!BlockingError:
     return ctx.check() catch over:
         fail over.to_blocking()
 
-## wait until `is_ready` returns true, or fail once the context is over: see
-## `Context.wait_until`.
+# wait until `is_ready` returns true, or fail once the context is over: see
+# `Context.wait_until`.
 pub fn wait_blocking(ctx: Context, is_ready: fn(Int) -> Bool) -> Bool!BlockingError:
     return ctx.wait_until(is_ready) catch over:
         fail over.to_blocking()
@@ -967,14 +967,14 @@ fn allocate_bytes_reader_handle(data: Bytes) -> Int:
     bytes_reader_offsets.insert(handle, 0)
     return handle
 
-## drop a buffered reader's registry entries. a long-running process
-## must free readers when the stream is done, or every request's
-## buffers stay reachable forever.
+# drop a buffered reader's registry entries. a long-running process
+# must free readers when the stream is done, or every request's
+# buffers stay reachable forever.
 pub fn free_buffered_bytes_reader(reader: BufferedBytesReader):
     release_tcp_bytes_reader(reader)
 
-## drop a buffered writer's registry entries; the counterpart of
-## free_buffered_bytes_reader for the write side.
+# drop a buffered writer's registry entries; the counterpart of
+# free_buffered_bytes_reader for the write side.
 pub fn free_buffered_bytes_writer(writer: BufferedBytesWriter):
     if writer.handle <= 0:
         return
@@ -1283,8 +1283,8 @@ fn buffered_bytes_reader_read_until_including_internal(reader: BufferedBytesRead
 # and lets any other failure — a dropped socket, a deadline — through.
 READ_UNTIL_LIMIT_PREFIX := "read_until exceeded "
 
-## true when `message` is the failure a bounded read_until reports once
-## the accumulated bytes pass its cap without the separator arriving.
+# true when `message` is the failure a bounded read_until reports once
+# the accumulated bytes pass its cap without the separator arriving.
 pub fn is_read_until_limit_error(message: String) -> Bool:
     return message.starts_with(READ_UNTIL_LIMIT_PREFIX)
 
@@ -1347,11 +1347,11 @@ fn buffered_bytes_reader_read_until_with_sep_internal(reader: BufferedBytesReade
         return buf.take_bytes()
     return bytes.empty()
 
-## the offset just past the empty line that ends an http-style head in
-## `data`, or -1 when it holds no complete head yet. a line ends in LF or in
-## CRLF, so the head ends at the first LF that another LF or a CRLF follows.
-## the scan starts at `start`, which lets a caller skip bytes it has already
-## searched.
+# the offset just past the empty line that ends an http-style head in
+# `data`, or -1 when it holds no complete head yet. a line ends in LF or in
+# CRLF, so the head ends at the first LF that another LF or a CRLF follows.
+# the scan starts at `start`, which lets a caller skip bytes it has already
+# searched.
 pub fn head_end(data: Bytes, start: Int) -> Int:
     n := data.len()
     mut i := if start < 0: 0 else: start
@@ -2244,11 +2244,11 @@ impl Drop for FileStream:
     fn drop():
         self.close()
 
-## Read a line from standard input
+# Read a line from standard input
 pub fn prompt() -> String:
     return input()
 
-## Print a message then read a line from standard input
+# Print a message then read a line from standard input
 pub fn prompt_with(msg: String) -> String:
     print(msg)
     return input()

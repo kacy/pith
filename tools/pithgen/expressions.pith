@@ -8,17 +8,17 @@ from generator import Function, Generator, Scope
 from kinds import Kind, can_see
 from values import Env, Expression, Value, codes, literal, number_literal, values_of
 
-## a field of a local.
+# a field of a local.
 struct Path:
     owner: String
     field: String
     place: Int
 
-## the value of a local.
+# the value of a local.
 pub fn local(name: String) -> Expression:
     return Expression(name, fn(env: Env) => env[name])
 
-## a missing optional.
+# a missing optional.
 pub fn none_literal() -> Expression:
     return literal("none", Value.Absent)
 
@@ -53,7 +53,7 @@ fn count_different(keys: List[Value]) -> Int:
     return seen.len()
 
 impl Function:
-    ## the types of its parameters.
+    # the types of its parameters.
     pub fn kinds() -> List[Kind]:
         mut kinds: List[Kind] := []
         for param in self.params:
@@ -61,14 +61,14 @@ impl Function:
         return kinds
 
 impl Generator:
-    ## a random type for the type parameter.
+    # a random type for the type parameter.
     pub fn argument_kind() -> Kind:
         return match self.rng.weighted([45, 35, 20]):
             0 => Kind.Int
             1 => Kind.Text
             _ => Kind.Struct(self.rng.pick(self.declared.structs_seen_by(0)), [])
 
-    ## a random type that a module can use. at depth 0 it has no other type in it.
+    # a random type that a module can use. at depth 0 it has no other type in it.
     pub fn any_kind(module: Int, depth: Int) -> Kind:
         structs := self.declared.structs_seen_by(module)
         enums := self.declared.enums_seen_by(module)
@@ -88,7 +88,7 @@ impl Generator:
             6 => return Kind.Struct(self.rng.pick(structs), [])
             _ => return Kind.Enum(self.rng.pick(enums))
 
-    ## an expression of a type. `depth` is how many more levels it may have.
+    # an expression of a type. `depth` is how many more levels it may have.
     pub fn expression(kind: Kind, depth: Int, scope: Scope) -> Expression:
         if let known = self.known_value(kind, depth, scope):
             return known
@@ -106,18 +106,18 @@ impl Generator:
             # only a local can have the type of the type parameter
             Kind.Parameter => local(scope.names_of(kind)[0])
 
-    ## an expression in main.
+    # an expression in main.
     pub fn in_main(kind: Kind, depth: Int) -> Expression:
         return self.expression(kind, depth, self.scope)
 
-    ## some expressions of the same type.
+    # some expressions of the same type.
     fn several(count: Int, kind: Kind, depth: Int, scope: Scope) -> List[Expression]:
         mut made: List[Expression] := []
         for _ in 0..count:
             made.push(self.expression(kind, depth, scope))
         return made
 
-    ## a local, a field of one, or a call, when there is one of this type.
+    # a local, a field of one, or a call, when there is one of this type.
     fn known_value(kind: Kind, depth: Int, scope: Scope) -> Expression?:
         locals := scope.names_of(kind)
         if not locals.is_empty() and self.rng.chance(40):
@@ -142,14 +142,14 @@ impl Generator:
                         paths.push(Path(known.name, field.name, i))
         return paths
 
-    ## a call of a function with random arguments.
+    # a call of a function with random arguments.
     pub fn call_of(function: Function, depth: Int, scope: Scope) -> Expression:
         mut arguments: List[Expression] := []
         for kind in function.kinds():
             arguments.push(self.expression(kind, depth, scope))
         return self.call_with(function, arguments, scope)
 
-    ## a call of a function with these arguments.
+    # a call of a function with these arguments.
     pub fn call_with(function: Function, arguments: List[Expression], scope: Scope) -> Expression:
         code := "{self.callee(function, scope.module)}({codes(arguments)})"
         return Expression(code, fn(env: Env) => function.call(values_of(arguments, env)))
@@ -250,7 +250,7 @@ impl Generator:
             payload.push(if kind.is_optional(): self.optional_payload(kind, scope) else: self.expression(kind, depth, scope))
         return Expression("{name}({codes(payload)})", fn(env: Env) => Value.Variant(chosen, values_of(payload, env)))
 
-    ## an optional in a payload is `none` or a local that is an optional already.
+    # an optional in a payload is `none` or a local that is an optional already.
     fn optional_payload(kind: Kind, scope: Scope) -> Expression:
         locals := scope.names_of(kind)
         if not locals.is_empty() and self.rng.chance(50):

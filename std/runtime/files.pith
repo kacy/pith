@@ -9,6 +9,7 @@ import std.bytes as bytes
 import std.c as c
 import std.os.path as paths
 import std.runtime.fd as fd
+import std.runtime.utf8 as utf8
 
 extern "c":
     fn access(path: String, mode: Int32) -> Int32
@@ -20,12 +21,11 @@ extern "c":
 extern "pith":
     fn pith_run_errand(work: fn())
     fn pith_calls_go_to_pool() -> Int
+    fn pith_string_room(text: Pointer, length: Int) -> Pointer
+    fn pith_string_in_room(text: Pointer, length: Int) -> String
 
 # error codes, which are the same on every system
 ENOENT := 2
-
-# the permissions that a new directory starts with, before the umask
-ANYONE_ENTERS := 511
 
 # how much to read at once of a file that doesn't say how large it is
 READ_STEP := 65536
@@ -38,29 +38,13 @@ LARGEST_INT := 9223372036854775807
 # the longest path that the system knows, with room to spare on macos
 LONGEST_PATH := 4096
 
-# the top bit of each byte in a word, which only text that isn't ascii has
-TOP_BITS := -9187201950435737472
-
 # the error of a builtin that works on a path
 fn failure(builtin: String, path: String, reason: String) -> String:
     return "{builtin} failed: {if path == "": "\"\"" else: path}: {reason}"
 
 # whether text is utf-8. a part that was cut out of a longer text might not be.
 fn is_utf8(text: String) -> Bool:
-    start := text.pointer()
-    count := text.len()
-    # four words at a time, in two halves that the processor can work on side by side
-    mut left := 0
-    mut right := 0
-    for block in 0..count / 32:
-        at := start.offset(block * 32)
-        unsafe:
-            left = bit_or(left, bit_or(at.load[Int](), at.load[Int](8)))
-            right = bit_or(right, bit_or(at.load[Int](16), at.load[Int](24)))
-    mut seen := bit_or(left, right)
-    for at in count - count % 32..count:
-        seen = bit_or(seen, ord(text[at]))
-    return bit_and(seen, TOP_BITS) == 0 or bytes.decode_utf8(bytes.from_string_utf8(text)).is_ok
+    return unsafe utf8.are_utf8(text.pointer(), text.len())
 
 # whether the next `blocking` call of this task would go to another thread. otherwise the
 # task makes the calls itself, which is quicker than an errand.
@@ -91,12 +75,20 @@ fn read_up_to(data: bytes.ByteBuffer, file: fd.OpenFile, offset: Int, count: Int
 
 # add everything in a file to a buffer. returns how many bytes there were.
 fn add_all(data: bytes.ByteBuffer, path: String) -> Int!:
+    return add_rest(data, fd.open_file(path, fd.READ, 0)!)!
+
+# the same, with the permissions of the file
+fn add_all_and_permissions(data: bytes.ByteBuffer, permissions: List[Int], path: String) -> Int!:
     file := fd.open_file(path, fd.READ, 0)!
+    permissions.push(file.permissions()!)
+    return add_rest(data, file)!
+
+fn add_rest(data: bytes.ByteBuffer, file: fd.OpenFile) -> Int!:
     # a pipe or a device has a size of 0, and a directory can't be read
     return read_up_to(data, file, fd.NEXT, LARGEST_INT, file.info(fd.SIZE))!
 
-## put up to `max_len` bytes from `offset` on in a buffer, in the place of what it had.
-## `size` is what the file had when it was opened. returns how many bytes there were.
+# put up to `max_len` bytes from `offset` on in a buffer, in the place of what it had.
+# `size` is what the file had when it was opened. returns how many bytes there were.
 pub fn read_part(data: bytes.ByteBuffer, file: fd.OpenFile, size: Int, offset: Int, max_len: Int) -> Int!:
     data.clear()
     if offset < 0 or max_len < 0:
@@ -112,11 +104,37 @@ fn add_range(data: bytes.ByteBuffer, path: String, offset: Int, max_len: Int) ->
     file := fd.open_regular(path, fd.READ_NOW)!
     return read_part(data, file, file.info(fd.SIZE), offset, max_len)!
 
+# everything in a file as a string, whether it is utf-8 or not. it is read to where it stays,
+# so a large file takes its memory once.
+unsafe fn read_string(file: fd.OpenFile, size: Int) -> String!:
+    mut length := if size > 0: size else: READ_STEP
+    mut room := pith_string_room(Pointer(0), length)
+    mut count := 0
+    while not room.is_null():
+        # one byte more than there should be, where the zero after the text goes: when it
+        # doesn't come, that's the end
+        got := file.read_some(room.offset(count), min(length + 1 - count, fd.LARGEST_CALL))
+        if got < 0:
+            _nothing := pith_string_in_room(room, 0)
+            fail fd.error_text(-got)
+        count += got
+        if got == 0 or count == size:
+            return pith_string_in_room(room, count)
+        if count > length:
+            length *= 2
+            longer := pith_string_room(room, length)
+            if longer.is_null():
+                _nothing := pith_string_in_room(room, 0)
+            room = longer
+    fail "out of memory"
+
 fn text_in(path: String) -> String!:
-    data := bytes.buffer()
-    add_all(data, path)!
-    return bytes.to_string_utf8(data.take_bytes()) catch:
+    file := fd.open_file(path, fd.READ, 0)!
+    # a pipe or a device has a size of 0, and a directory can't be read
+    text := (unsafe read_string(file, file.info(fd.SIZE)))!
+    if not is_utf8(text):
         fail "stream did not contain valid UTF-8"
+    return text
 
 # an errand puts what it found in a buffer or a list that the task made. if it handed over a
 # result, the task's thread would free it, and could keep up to 1 MiB of such blocks.
@@ -162,18 +180,31 @@ fn read_text(path: String) -> String!:
         fail reasons[0]
     return texts[0]
 
-## the builtin `read_file`: the text of a file.
+# the builtin `read_file`: the text of a file.
 pub fn read_file(path: String) -> String!:
     return read_text(path) catch reason:
         fail failure("read_file", path, reason)
 
-## the builtin `read_file_bytes`: everything in a file.
+# the builtin `read_file_bytes`: everything in a file.
 pub fn read_file_bytes(path: String) -> Bytes!:
     return read_all(path) catch reason:
         fail failure("read_file_bytes", path, reason)
 
-## the builtin `read_file_bytes_range`: up to `max_len` bytes from `offset` on, of a file
-## on a disk.
+# everything in a file, and who can do what with it.
+pub fn read_with_permissions(path: String) -> (Bytes, Int)!:
+    data := bytes.buffer()
+    permissions: List[Int] := []
+    reasons: List[String] := []
+    if is_errand_due():
+        unsafe pith_run_errand(fn() => note_failure(add_all_and_permissions(data, permissions, path), reasons))
+    else:
+        note_failure(add_all_and_permissions(data, permissions, path), reasons)
+    if reasons.len() > 0:
+        fail failure("read_file_bytes", path, reasons[0])
+    return (data.take_bytes(), permissions[0])
+
+# the builtin `read_file_bytes_range`: up to `max_len` bytes from `offset` on, of a file
+# on a disk.
 pub fn read_file_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
     return read_range(path, offset, max_len) catch reason:
         fail failure("read_file_bytes_range", path, reason)
@@ -182,16 +213,16 @@ pub fn read_file_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
 # writing
 # ---------------------------------------------------------------
 
-# returns 0, or the error code
-unsafe fn put(path: String, purpose: Int, permissions: Int, start: Pointer, count: Int) -> Int:
+# see `fd.write_file`. returns 0, or the error code
+unsafe fn put(path: String, purpose: Int, permissions: Int, old: String, start: Pointer, count: Int) -> Int:
     if not is_errand_due():
-        return fd.write_file(path, purpose, permissions, start, count)
+        return fd.write_file(path, purpose, permissions, old, start, count)
     codes: List[Int] := []
-    pith_run_errand(fn() => codes.push(unsafe fd.write_file(path, purpose, permissions, start, count)))
+    pith_run_errand(fn() => codes.push(unsafe fd.write_file(path, purpose, permissions, old, start, count)))
     return codes[0]
 
-unsafe fn write_all(builtin: String, path: String, purpose: Int, start: Pointer, count: Int) -> Bool!:
-    code := put(path, purpose, fd.ANYONE_WRITES, start, count)
+unsafe fn write_all(builtin: String, path: String, purpose: Int, permissions: Int, start: Pointer, count: Int) -> Bool!:
+    code := put(path, purpose, permissions, "", start, count)
     if code != 0:
         fail failure(builtin, path, fd.error_text(code))
     return true
@@ -199,75 +230,116 @@ unsafe fn write_all(builtin: String, path: String, purpose: Int, start: Pointer,
 fn write_text(builtin: String, path: String, purpose: Int, text: String) -> Bool!:
     if not is_utf8(text):
         fail failure(builtin, path, "the text to write is not valid UTF-8")
-    return unsafe write_all(builtin, path, purpose, text.pointer(), text.len())
+    return unsafe write_all(builtin, path, purpose, fd.ANYONE_WRITES, text.pointer(), text.len())
 
-fn write_data(builtin: String, path: String, purpose: Int, data: Bytes) -> Bool!:
-    return unsafe write_all(builtin, path, purpose, data.pointer(), data.len())
+fn write_data(builtin: String, path: String, purpose: Int, permissions: Int, data: Bytes) -> Bool!:
+    return unsafe write_all(builtin, path, purpose, permissions, data.pointer(), data.len())
 
-## the builtin `write_file`: put text in a file, in the place of what it had.
+# the builtin `write_file`: put text in a file, in the place of what it had.
 pub fn write_file(path: String, text: String) -> Bool!:
     return write_text("write_file", path, fd.WRITE, text)
 
-## the builtin `append_file`: add text to the end of a file.
+# the builtin `append_file`: add text to the end of a file.
 pub fn append_file(path: String, text: String) -> Bool!:
     return write_text("append_file", path, fd.APPEND, text)
 
-## the builtin `write_file_bytes`: put bytes in a file, in the place of what it had.
+# the builtin `write_file_bytes`: put bytes in a file, in the place of what it had.
 pub fn write_file_bytes(path: String, data: Bytes) -> Bool!:
-    return write_data("write_file_bytes", path, fd.WRITE, data)
+    return write_with_permissions(path, data, fd.ANYONE_WRITES)
 
-## the builtin `append_file_bytes`: add bytes to the end of a file.
+# the same for content that comes from another file: a new file gets the permissions of that
+# one, without what the umask takes away. a file that is there keeps its own.
+pub fn write_with_permissions(path: String, data: Bytes, permissions: Int) -> Bool!:
+    return write_data("write_file_bytes", path, fd.WRITE, permissions, data)
+
+# the builtin `append_file_bytes`: add bytes to the end of a file.
 pub fn append_file_bytes(path: String, data: Bytes) -> Bool!:
-    return write_data("append_file_bytes", path, fd.APPEND, data)
+    return write_data("append_file_bytes", path, fd.APPEND, fd.ANYONE_WRITES, data)
 
-## create a file that isn't there yet. returns 0, or the error code.
+# create a file that isn't there yet. returns 0, or the error code.
 pub fn create_new(path: String, data: Bytes, permissions: Int) -> Int:
-    return unsafe put(path, fd.CREATE, permissions, data.pointer(), data.len())
+    return unsafe put(path, fd.CREATE, permissions, "", data.pointer(), data.len())
+
+# the same for a file that is going to replace the one at `old`. it gets the permissions and
+# the group of that one, and its owner if this is root. until then only its owner can open
+# it, so nobody can read it who can't read the old one. when it can't have the group, the
+# group can only do what all others can. the default permissions are for a file that replaces
+# nothing.
+pub fn create_replacement(path: String, data: Bytes, old: String) -> Int:
+    if fd.path_info(old, fd.SIZE) < 0 and c.errno() == ENOENT:
+        return create_new(path, data, fd.ANYONE_WRITES)
+    return unsafe put(path, fd.CREATE, fd.OWNER_WRITES, old, data.pointer(), data.len())
 
 # ---------------------------------------------------------------
 # paths
 # ---------------------------------------------------------------
 
-## the builtin `file_exists`: whether a path leads to anything.
+# the builtin `file_exists`: whether a path leads to anything.
 pub fn file_exists(path: String) -> Bool:
     return not c.has_nul(path) and (unsafe access(path, 0)) == 0
 
-## the builtin `dir_exists`: whether a path leads to a directory.
+# the builtin `dir_exists`: whether a path leads to a directory.
 pub fn dir_exists(path: String) -> Bool:
     return fd.is_directory(path)
 
-## how many bytes a file has, or -1 when it can't be looked up.
+# how many bytes a file has, or -1 when it can't be looked up.
 pub fn file_size(path: String) -> Int:
     return fd.path_info(path, fd.SIZE)
 
-## when a file last changed, in nanoseconds since the start of 1970, or -1 when it can't
-## be looked up.
+# when a file last changed, in nanoseconds since the start of 1970, or -1 when it can't
+# be looked up.
 pub fn file_modified(path: String) -> Int:
     return fd.path_info(path, fd.MODIFIED)
 
-## the builtin `remove_file`.
+# the builtin `remove_file`.
 pub fn remove_file(path: String) -> Bool:
     return not c.has_nul(path) and (unsafe unlink(path)) == 0
 
-## the builtin `rename_file`, which replaces a file at the new path.
+# the builtin `rename_file`, which replaces a file at the new path.
 pub fn rename_file(path: String, new_path: String) -> Bool:
     return not c.has_nul(path) and not c.has_nul(new_path) and (unsafe rename(path, new_path)) == 0
 
-## the builtin `mkdir`: create a directory, with the ones around it that aren't there.
+# the builtin `mkdir`: create a directory, with the ones around it that aren't there.
 pub fn mkdir(path: String) -> Bool:
     if path == "":
         return true
-    mut code := fd.create_directory(path, ANYONE_ENTERS)
+    mut code := fd.create_directory(path, fd.ANYONE_ENTERS)
     around := paths.dir(path)
     if code == ENOENT and around != path and mkdir(around):
-        code = fd.create_directory(path, ANYONE_ENTERS)
+        code = fd.create_directory(path, fd.ANYONE_ENTERS)
     return code == 0 or dir_exists(path)
 
-## remove a directory with nothing in it.
+# create a directory for the content of another one, with the ones around it that aren't
+# there. it gets the permissions of that one, without what the umask takes away. its owner
+# can use it in any case, to put the content there. returns false when it was there already.
+pub fn create_directory_with(path: String, permissions: Int) -> Bool!:
+    around := paths.dir(path)
+    if dir_exists(path):
+        return false
+    if around != path and not mkdir(around):
+        fail "cannot create {around}"
+    code := fd.create_directory(path, bit_or(permissions, fd.OWNER_ENTERS))
+    if code != 0 and not dir_exists(path):
+        fail fd.error_text(code)
+    return code == 0
+
+# take the permissions away that `create_directory_with` left to the owner of each new
+# directory, now that everything is in it. the ones inside another one come after that.
+pub fn finish_directories(made: List[(String, Int)]) -> Bool!:
+    for done in 0..made.len():
+        directory := made[made.len() - 1 - done]
+        if bit_and(directory.1, fd.OWNER_ENTERS) == fd.OWNER_ENTERS:
+            continue
+        code := fd.restrict_directory(directory.0, directory.1)
+        if code != 0:
+            fail "could not set the permissions of {directory.0}: {fd.error_text(code)}"
+    return true
+
+# remove a directory with nothing in it.
 pub fn remove_directory(path: String) -> Bool:
     return not c.has_nul(path) and (unsafe rmdir(path)) == 0
 
-## the path without links, `.` and `..` that a path leads to.
+# the path without links, `.` and `..` that a path leads to.
 pub fn real_path(path: String) -> String!:
     if c.has_nul(path):
         fail failure("fs_real_path", path, fd.error_text(fd.EINVAL))

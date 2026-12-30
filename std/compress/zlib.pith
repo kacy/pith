@@ -12,6 +12,7 @@ import std.bits as bits
 import std.checksum as checksum
 import std.fs as fs
 import std.os.path as path
+import std.runtime.files as files
 from std.bytes import ByteBuffer
 
 ZLIB_COMPRESSION_METHOD_DEFLATE := 8
@@ -85,42 +86,44 @@ fn zlib_compress_result(data: Bytes) -> Bytes!:
     zlib_write_u32_be(out, checksum.adler32(data))!
     return out.bytes()
 
-## compress bytes into a zlib stream (deflate + adler32).
+# compress bytes into a zlib stream (deflate + adler32).
 pub fn compress(data: Bytes) -> Bytes:
     return zlib_compress_result(data) catch bytes.empty()
 
-## decompress a zlib stream; the adler32 trailer is verified.
+# decompress a zlib stream; the adler32 trailer is verified.
 pub fn decompress(data: Bytes) -> Bytes!:
     return zlib_decompress_bounded(data, inflate.DEFAULT_MAX_OUTPUT)
 
-## decompress with an explicit ceiling on the decoded size; fails once the
-## output would exceed `max_output`. use this on untrusted input to bound a
-## decompression bomb.
+# decompress with an explicit ceiling on the decoded size; fails once the
+# output would exceed `max_output`. use this on untrusted input to bound a
+# decompression bomb.
 pub fn decompress_bounded(data: Bytes, max_output: Int) -> Bytes!:
     return zlib_decompress_bounded(data, max_output)
 
-## true when the data is a zlib stream this module can read.
+# true when the data is a zlib stream this module can read.
 pub fn is_valid(data: Bytes) -> Bool:
     result := decompress(data)
     return result.is_ok
 
-## compress utf-8 text into zlib bytes.
+# compress utf-8 text into zlib bytes.
 pub fn compress_string(text: String) -> Bytes:
     return compress(bytes.from_string_utf8(text))
 
-## decompress zlib bytes and decode as utf-8 text.
+# decompress zlib bytes and decode as utf-8 text.
 pub fn decompress_string(data: Bytes) -> String!:
     return decompress(data)!.to_string_utf8()!
 
-# read one file, zlib it, and write the output file.
+# read one file, zlib it, and write the output file. a new file gets the
+# permissions of the one that was read, as with fs.copy.
 pub fn compress_file(from_path: String, to_path: String) -> Bool!:
-    source := fs.read_bytes(from_path)!
-    return fs.write_bytes(to_path, compress(source))
+    source := files.read_with_permissions(from_path)!
+    return files.write_with_permissions(to_path, compress(source.0), source.1)
 
-# read one zlib file, decompress it, and write the output file.
+# read one zlib file, decompress it, and write the output file, as
+# compress_file does.
 pub fn decompress_file(from_path: String, to_path: String) -> Bool!:
-    archive := fs.read_bytes(from_path)!
-    return fs.write_bytes(to_path, decompress(archive)!)
+    archive := files.read_with_permissions(from_path)!
+    return files.write_with_permissions(to_path, decompress(archive.0)!, archive.1)
 
 test "zlib round trips bytes and strings":
     data := bytes.from_string_utf8("pith zlib data")

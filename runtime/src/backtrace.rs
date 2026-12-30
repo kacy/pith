@@ -29,6 +29,8 @@ pub const LOC_LINE_MASK: u32 = (1 << LOC_LINE_BITS) - 1;
 /// Maximum 1-based file ID representable without colliding with Cranelift's
 /// `SourceLoc::default()` (`u32::MAX`).
 pub const LOC_MAX_FILE_ID: u32 = 4094;
+/// A location word from here on holds the 1-based index of a [`PlaceEntry`] instead.
+pub const LOC_PLACE: u32 = (LOC_MAX_FILE_ID + 1) << LOC_LINE_BITS;
 
 /// Pack a `(file_id, line)` pair into a 32-bit location word shared between
 /// Cranelift `SourceLoc`, [`SymEntry::def_loc`], and [`LineEntry::packed_loc`].
@@ -76,19 +78,17 @@ impl SymEntry {
     }
 }
 
-/// One PC-offset to packed `(file_id, line)` entry in `__pith_linetab` (8 bytes).
-/// When the descriptor has a place table, `packed_loc` is a 1-based index into
-/// it instead.
+/// Where the code of a line starts in its function, in `__pith_linetab` (8 bytes).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct LineEntry {
     pub pc_offset: u32,
+    /// a line of the function itself, or a place from [`LOC_PLACE`] on
     pub packed_loc: u32,
 }
 
-/// One source location that inlined code can report (16 bytes). A backend that
-/// inlines whole call chains writes these, so that each source function still
-/// gets its own frame.
+/// One source location that inlined code can report (16 bytes), so that each
+/// source function still gets its own frame.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct PlaceEntry {
@@ -121,7 +121,7 @@ pub struct SymtabDesc {
     pub files_len: usize,
     pub strs: *const u8,
     pub strs_len: usize,
-    /// what the line entries index, or null when they hold locations
+    /// the places of inlined code
     pub places: *const PlaceEntry,
     pub places_len: usize,
     /// the next descriptor, for a program compiled as several modules
@@ -630,7 +630,7 @@ fn find_sym_entry(
 #[derive(Clone, Copy)]
 pub(crate) struct Frames<'a> {
     desc: &'a SymtabDesc,
-    /// the frame of a table without places
+    /// the frame of code that was not inlined
     single: Option<ResolvedFrame<'a>>,
     /// 1-based index of the next place, or 0
     place: u32,
@@ -671,21 +671,13 @@ pub(crate) fn resolve_pc_in(
         .checked_sub(1)
         .and_then(|i| lines.get(i))
         .map_or(0, |l| l.packed_loc);
-    if desc.place(hit).is_some() {
-        return Some(Frames { desc, single: None, place: hit });
+    let place = hit.saturating_sub(LOC_PLACE);
+    if desc.place(place).is_some() {
+        return Some(Frames { desc, single: None, place });
     }
 
     let name = desc.str_slice(entry.name_off, entry.name_len)?;
-    let (mut file_id, mut line) = unpack_loc(entry.def_loc);
-    if desc.places.is_null() {
-        let (hit_file, hit_line) = unpack_loc(hit);
-        if hit_file != 0 {
-            file_id = hit_file;
-        }
-        if hit_line != 0 {
-            line = hit_line;
-        }
-    }
+    let (file_id, line) = unpack_loc(if hit == 0 { entry.def_loc } else { hit });
     let file = desc.file_path(file_id);
     let single = Some(ResolvedFrame { name, file, line });
     Some(Frames { desc, single, place: 0 })
@@ -1107,8 +1099,8 @@ mod tests {
             place(7, 4, 5, 5),
         ];
         let lines = [
-            LineEntry { pc_offset: 0x10, packed_loc: 3 },
-            LineEntry { pc_offset: 0x20, packed_loc: 6 },
+            LineEntry { pc_offset: 0x10, packed_loc: LOC_PLACE + 3 },
+            LineEntry { pc_offset: 0x20, packed_loc: LOC_PLACE + 6 },
         ];
         let syms = [SymEntry {
             func_addr: 0x1000,

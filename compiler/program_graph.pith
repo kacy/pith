@@ -18,7 +18,7 @@ from types import TID_STRING, TypeInfo, get_type_info, get_type_name, is_error_t
 # program can add methods to a primitive type
 pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
 
-## the builtin methods that call the function they get. `builtin_calls` says what they do with it.
+# the builtin methods that call the function they get. `builtin_calls` says what they do with it.
 pub HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,"
 
 # the methods that store an argument into the collection they are called on
@@ -71,7 +71,7 @@ pub struct BuiltinCalls:
     pub given: List[Int]
     pub held: List[Int]
 
-## build the whole-program function, method, and import index once for `roots`.
+# build the whole-program function, method, and import index once for `roots`.
 pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
     fns := ProgramFns(nodes: [], modules: [], free_fns: {}, methods_by_name: {}, aliases: {}, from_names: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {}, live: {}, pruned: false, in_runtime: roots.map(is_runtime_module), builtins: {}, builtin_calls: {}, made_at: {})
     for r, i in roots:
@@ -79,19 +79,19 @@ pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
     record_imports(roots, fns)
     return fns
 
-## whether any module in `roots` contains a `spawn` expression (ignoring
-## colocated `test` blocks of imported modules, which are never compiled or run
-## when building the entry module). the tasks of std.runtime are the runtime's own:
-## they touch nothing that the program can change, so they don't make it share anything.
+# whether any module in `roots` contains a `spawn` expression (ignoring
+# colocated `test` blocks of imported modules, which are never compiled or run
+# when building the entry module). the tasks of std.runtime are the runtime's own:
+# they touch nothing that the program can change, so they don't make it share anything.
 pub fn program_has_spawn(roots: List[Int]) -> Bool:
     for r, i in roots:
         if not is_runtime_module(r) and first_spawn(r, i != 0) >= 0:
             return true
     return false
 
-## where the program reaches a spawn, as "file:line", or "": from the entry
-## module's (roots[0]) functions, or from any module's top level, whose
-## globals are built when the program starts. reuses a prebuilt ProgramFns.
+# where the program reaches a spawn, as "file:line", or "": from the entry
+# module's (roots[0]) functions, or from any module's top level, whose
+# globals are built when the program starts. reuses a prebuilt ProgramFns.
 pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: ProgramFns) -> String:
     found := find_reached_spawn(roots, files, fns)
     if found == "" or fns.pruned:
@@ -206,9 +206,9 @@ fn record_imports(roots: List[Int], fns: ProgramFns):
                     else:
                         fns.from_names.insert(i.to_string() + "\t" + name, target)
 
-## the functions a subtree in `module` calls, appended to `out`, and the first
-## spawn in it, or -1. the walk stops at a spawn, since then the calls no longer
-## matter.
+# the functions a subtree in `module` calls, appended to `out`, and the first
+# spawn in it, or -1. the walk stops at a spawn, since then the calls no longer
+# matter.
 pub fn collect_call_targets(idx: Int, module: Int, fns: ProgramFns, out: List[Int]) -> Int:
     node := get_node(idx)
     if node.kind == "spawn" and not fns.in_runtime[module]:
@@ -223,7 +223,7 @@ pub fn collect_call_targets(idx: Int, module: Int, fns: ProgramFns, out: List[In
             return found
     return -1
 
-## the functions a call or a method call in `module` may run, appended to `out`.
+# the functions a call or a method call in `module` may run, appended to `out`.
 pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     node := get_node(idx)
     if fns.implicit_nodes.contains_key(idx):
@@ -252,13 +252,13 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
                     if get_type_info(t).kind == "result":
                         push_show_for_type(t, true, fns, seen, out)
 
-## the calls the lowering makes at `idx` that the source does not spell: the
-## `next()` a `for` loop over an iterator runs on each pass, and the `show()`
-## an interpolated string runs for a part and for the values inside it. each is
-## built once, as a `method_call` node over the real receiver, so the passes
-## resolve and judge it like a written call.
-## the nodes sit after every module's node range, and nothing walks into them
-## from a module root. a call that resolves to no function gets no node.
+# the calls the lowering makes at `idx` that the source does not spell: the
+# `next()` a `for` loop over an iterator runs on each pass, and the `show()`
+# an interpolated string runs for a part and for the values inside it. each is
+# built once, as a `method_call` node over the real receiver, so the passes
+# resolve and judge it like a written call.
+# the nodes sit after every module's node range, and nothing walks into them
+# from a module root. a call that resolves to no function gets no node.
 pub fn implicit_calls(idx: Int, fns: ProgramFns) -> List[Int]:
     if fns.implicit.contains_key(idx):
         return fns.implicit[idx]
@@ -289,10 +289,10 @@ fn implicit_receivers(node: Node) -> (String, List[Int]):
                 shown.push(part)
     return ("show", shown)
 
-## the functions that run at a node, as far as the types say: the one that a call or a
-## method call names, and those that the lowering calls there without the source spelling it.
-## where the types don't say whose method it is, resolve_call adds every one of that name,
-## and this adds none. nor does it for a call through a function value or an interface.
+# the functions that run at a node, as far as the types say: the one that a call or a
+# method call names, and those that the lowering calls there without the source spelling it.
+# where the types don't say whose method it is, resolve_call adds every one of that name,
+# and this adds none. nor does it for a call through a function value or an interface.
 pub fn typed_targets(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
     node := get_node(idx)
     mut out: List[Int] := []
@@ -326,7 +326,7 @@ pub fn typed_targets(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
             push_show_for_type(tid, false, fns, shown, out)
     return out
 
-## the interface type of a receiver that is an interface value, or -1.
+# the interface type of a receiver that is an interface value, or -1.
 pub fn interface_receiver(receiver_idx: Int) -> Int:
     for tid in node_typings(receiver_idx):
         if is_interface_value_type(tid):
@@ -404,8 +404,8 @@ fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Map[Int, B
     for field in info.field_types:
         push_show_for_type(field, by_name, fns, seen, out)
 
-## every type the checker gave a node: its own, or one per generic
-## specialization of the body it sits in
+# every type the checker gave a node: its own, or one per generic
+# specialization of the body it sits in
 pub fn node_typings(idx: Int) -> List[Int]:
     tid := c_get_expr_type(idx)
     if not is_error_type(tid):
@@ -432,14 +432,14 @@ fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int])
             if is_fn_val:
                 push_method(node.children[0], node.value, fns, out)
 
-## the named functions a subtree in `module` takes as values rather than calls
-## by name: a plain name, an imported module's member, or a method of a typed
-## receiver. each one maps to the types the check gave it where it was taken.
+# the named functions a subtree in `module` takes as values rather than calls
+# by name: a plain name, an imported module's member, or a method of a typed
+# receiver. each one maps to the types the check gave it where it was taken.
 pub fn collect_function_values(idx: Int, module: Int, fns: ProgramFns, out: Map[Int, List[Int]]):
     collect_function_values_walk(idx, module, fns, out, true)
 
-## collect named functions taken as values inside a single function declaration
-## (e.g. one recovered by the sharing backstop after std pruning).
+# collect named functions taken as values inside a single function declaration
+# (e.g. one recovered by the sharing backstop after std pruning).
 pub fn collect_fn_function_values(idx: Int, module: Int, fns: ProgramFns, out: Map[Int, List[Int]]):
     collect_function_values_walk(idx, module, fns, out, false)
 
@@ -463,8 +463,8 @@ fn collect_function_values_walk(idx: Int, module: Int, fns: ProgramFns, out: Map
             continue
         collect_function_values_walk(child, module, fns, out, skip_pruned)
 
-## the functions that a plain name, an imported module's member or a method of a typed
-## receiver stands for as a value.
+# the functions that a plain name, an imported module's member or a method of a typed
+# receiver stands for as a value.
 pub fn named_functions(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
     node := get_node(idx)
     mut decls: List[Int] := []
@@ -557,15 +557,15 @@ fn first_spawn(idx: Int, skip_tests: Bool) -> Int:
             return found
     return -1
 
-## the expression an argument node carries.
+# the expression an argument node carries.
 pub fn arg_value(idx: Int) -> Int:
     node := get_node(idx)
     if node.kind == "arg" and node.children.len() > 0:
         return node.children[0]
     return idx
 
-## whether a call goes through a function value: a closure or a function held
-## in a local, a parameter, a field or an element, rather than a named function.
+# whether a call goes through a function value: a closure or a function held
+# in a local, a parameter, a field or an element, rather than a named function.
 pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
     node := get_node(idx)
     if node.children.len() == 0:
@@ -611,8 +611,8 @@ pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
             return true
     return false
 
-## the function types a call through a function value calls: its callee's, or
-## for `h.run(x)` the type of the field `run`
+# the function types a call through a function value calls: its callee's, or
+# for `h.run(x)` the type of the field `run`
 pub fn fn_value_callee_tids(idx: Int) -> List[Int]:
     node := get_node(idx)
     if node.kind == "call":
@@ -626,8 +626,8 @@ pub fn fn_value_callee_tids(idx: Int) -> List[Int]:
                     out.push(info.field_types[fi])
     return out
 
-## whether two types may be the same type. an unknown kind, such as a type
-## parameter, fits anything.
+# whether two types may be the same type. an unknown kind, such as a type
+# parameter, fits anything.
 pub fn types_fit(a: Int, b: Int) -> Bool:
     if a == b or is_error_type(a) or is_error_type(b):
         return true
@@ -666,25 +666,25 @@ fn declared_method(tid: Int, name: String) -> Int:
         return -1
     return c_user_method(tid, name)
 
-## the types of the receiver for which a method call runs a builtin method, and not one that the
-## program declares
+# the types of the receiver for which a method call runs a builtin method, and not one that the
+# program declares
 pub fn builtin_method_types(call: Node) -> List[Int]:
     if call.kind != "method_call":
         return []
     return node_typings(call.children[0]).filter(fn(tid: Int) => BUILTIN_RECEIVER_KINDS.contains(",{get_type_info(tid).kind},") and declared_method(tid, call.value) < 0)
 
-## whether a method call only runs a builtin method. `x.push(row)` in a generic function can run one
-## for a list and a method of the program for a struct.
+# whether a method call only runs a builtin method. `x.push(row)` in a generic function can run one
+# for a list and a method of the program for a struct.
 pub fn is_builtin_method(call: Node) -> Bool:
     found := builtin_method_types(call).len()
     return found > 0 and found == node_typings(call.children[0]).len()
 
-## whether a call can run a builtin, given the functions of the program that each call can run
+# whether a call can run a builtin, given the functions of the program that each call can run
 pub fn may_run_builtin(targets: Map[Int, List[Int]], call: Int) -> Bool:
     return not targets.contains_key(call) or targets[call].is_empty() or not builtin_method_types(get_node(call)).is_empty()
 
-## the name of the builtin that `call` can run and that calls the function it gets, or "". it is the
-## same for `xs.map(f)` and for `map(xs, f)`.
+# the name of the builtin that `call` can run and that calls the function it gets, or "". it is the
+# same for `xs.map(f)` and for `map(xs, f)`.
 pub fn callback_builtin(defs: Map[Int, Int], call: Int) -> String:
     node := get_node(call)
     if node.kind == "method_call":
@@ -694,19 +694,19 @@ pub fn callback_builtin(defs: Map[Int, Int], call: Int) -> String:
     name := node_value(node.children[0])
     return if ",map,filter,reduce,".contains(",{name},"): name else: ""
 
-## the method that `call` runs, or "" for the call of a function. `map(xs, f)` runs a method as well.
+# the method that `call` runs, or "" for the call of a function. `map(xs, f)` runs a method as well.
 pub fn called_method(defs: Map[Int, Int], call: Int) -> String:
     node := get_node(call)
     return if node.kind == "method_call": node.value else: callback_builtin(defs, call)
 
-## the receiver and the arguments of the call of a method or of a builtin
+# the receiver and the arguments of the call of a method or of a builtin
 pub fn builtin_args(call: Int) -> List[Int]:
     args := get_node(call).children.map(arg_value)
     return if node_kind(call) == "call": args.slice(1, args.len()) else: args
 
-## the calls that the builtin at `idx` makes of its function, and where the results go: `xs.map(f)`
-## makes a list with `f(xs[_])` in it, and `xs.reduce(start, f)` gives `start`, or what `f` returns
-## for it, which its next call gets. a third call would get nothing that the second one doesn't.
+# the calls that the builtin at `idx` makes of its function, and where the results go: `xs.map(f)`
+# makes a list with `f(xs[_])` in it, and `xs.reduce(start, f)` gives `start`, or what `f` returns
+# for it, which its next call gets. a third call would get nothing that the second one doesn't.
 pub fn builtin_calls(idx: Int, fns: ProgramFns) -> BuiltinCalls:
     if not fns.builtin_calls.contains_key(idx):
         fns.builtin_calls.insert(idx, make_builtin_calls(idx, fns))
@@ -742,7 +742,7 @@ fn made_call(idx: Int, callback: Int, args: List[Int], fns: ProgramFns) -> Int:
     c_set_node_types(call, node_typings(callback).map(get_type_info).filter(fn(info: TypeInfo) => info.kind == "function").map(fn(info: TypeInfo) => info.return_type))
     return call
 
-## the expressions that a closure can return
+# the expressions that a closure can return
 pub fn lambda_results(closure: Int) -> List[Int]:
     mut results: List[Int] := []
     for child in get_node(closure).children:
@@ -766,22 +766,22 @@ fn collect_lambda_returns(idx: Int, out: List[Int]):
     for child in node.children:
         collect_lambda_returns(child, out)
 
-## the expression that gives a name its value, when that can't change: the closure for `step` after
-## `step := fn(n: Int) => n + 1`. any other expression is its own.
+# the expression that gives a name its value, when that can't change: the closure for `step` after
+# `step := fn(n: Int) => n + 1`. any other expression is its own.
 pub fn known_value(defs: Map[Int, Int], value: Int) -> Int:
     decl := get_node(if node_kind(value) == "ident": defs.get_default(value, value) else: value)
     if decl.kind != "binding" or decl.value.ends_with(" mut") or decl.children.is_empty():
         return value
     return known_value(defs, decl.children[decl.children.len() - 1])
 
-## the function that a name or an imported module's member stands for, or -1
+# the function that a name or an imported module's member stands for, or -1
 pub fn function_meant(defs: Map[Int, Int], value: Int) -> Int:
     decl := defs.get_default(value, value)
     return if ",ident,field_access,".contains(",{node_kind(value)},") and node_kind(decl) == "fn_decl": decl else: -1
 
-## struct type ids constructed by `idx` (via `Foo(...)`, `mod.Foo(...)`, or
-## `Foo{...}`), consulting generic specialization types when `idx` sits inside
-## a generic body.
+# struct type ids constructed by `idx` (via `Foo(...)`, `mod.Foo(...)`, or
+# `Foo{...}`), consulting generic specialization types when `idx` sits inside
+# a generic body.
 pub fn struct_literal_tids(idx: Int) -> List[Int]:
     mut out: List[Int] := []
     node := get_node(idx)
@@ -819,21 +819,21 @@ pub fn struct_literal_tids(idx: Int) -> List[Int]:
                         out.push(t)
     return out
 
-## whether a call or brace-init expression builds a struct.
+# whether a call or brace-init expression builds a struct.
 pub fn is_struct_literal(idx: Int) -> Bool:
     return struct_literal_tids(idx).len() > 0
 
-## the default of the field `field` of the struct `tid`, where a value of that type is built
-## without the field.
+# the default of the field `field` of the struct `tid`, where a value of that type is built
+# without the field.
 pub struct UsedDefault:
     pub tid: Int
     pub field: String
     pub node: Int
 
-## the defaults that a call or a literal uses: those of the fields that it leaves out, and for a
-## call with a decoder behind it, those of each struct that the decoder can make. a document can
-## leave out any field, so all of them count. `targets` are the functions that the call can run,
-## and `every_instance` is as in decoded_types.
+# the defaults that a call or a literal uses: those of the fields that it leaves out, and for a
+# call with a decoder behind it, those of each struct that the decoder can make. a document can
+# leave out any field, so all of them count. `targets` are the functions that the call can run,
+# and `every_instance` is as in decoded_types.
 pub fn used_defaults(idx: Int, targets: List[Int], every_instance: Bool) -> List[UsedDefault]:
     mut defaults: List[UsedDefault] := []
     for tid in struct_literal_tids(idx):
@@ -842,7 +842,7 @@ pub fn used_defaults(idx: Int, targets: List[Int], every_instance: Bool) -> List
         add_defaults(tid, none, defaults)
     return defaults
 
-## the defaults that the `drop()` of the generic type `tid` uses for what it decodes.
+# the defaults that the `drop()` of the generic type `tid` uses for what it decodes.
 pub fn defaults_in_drop(tid: Int) -> List[UsedDefault]:
     mut defaults: List[UsedDefault] := []
     for decoded in structs_in(decoded_in_drop(tid)):
@@ -856,24 +856,24 @@ fn structs_in(tids: List[Int]) -> List[Int]:
         add_structs(tid, structs)
     return structs
 
-## the structs with a destructor that a call or a literal makes. the `drop()` of each runs when
-## the last name of the value goes away, without a call in the source. the parameters are those
-## of used_defaults.
+# the structs with a destructor that a call or a literal makes. the `drop()` of each runs when
+# the last name of the value goes away, without a call in the source. the parameters are those
+# of used_defaults.
 pub fn made_with_drop(idx: Int, targets: List[Int], every_instance: Bool) -> List[Int]:
     mut made := struct_literal_tids(idx)
     made.extend(structs_in(decoded_types(idx, targets, every_instance)))
     return made.filter(fn(tid: Int) => drop_method(tid) >= 0)
 
-## the `drop()` of a type that implements Drop, or -1.
+# the `drop()` of a type that implements Drop, or -1.
 pub fn drop_method(tid: Int) -> Int:
     return if type_implements_drop(tid): c_user_method(tid, "drop") else: -1
 
-## whether a value of type `tid` can have one of type `wanted` in it, or be one.
+# whether a value of type `tid` can have one of type `wanted` in it, or be one.
 pub fn holds_type(tid: Int, wanted: Int) -> Bool:
     return types_within(tid).contains(wanted)
 
-## the type `tid` and every type that a value of it can have in it, except what a closure or an
-## interface value hides.
+# the type `tid` and every type that a value of it can have in it, except what a closure or an
+# interface value hides.
 pub fn types_within(tid: Int) -> List[Int]:
     if tid < 0:
         return []
@@ -888,7 +888,7 @@ pub fn types_within(tid: Int) -> List[Int]:
         at += 1
     return found
 
-## the types that a value of type `tid` is made of, or -1 where it has none.
+# the types that a value of type `tid` is made of, or -1 where it has none.
 pub fn types_in(tid: Int) -> List[Int]:
     info := get_type_info(tid)
     mut parts := [info.inner, info.key_type, info.value_type]
@@ -898,7 +898,7 @@ pub fn types_in(tid: Int) -> List[Int]:
         parts.extend(payload)
     return parts
 
-## whether a value of type `tid` can hold another one of the same type.
+# whether a value of type `tid` can hold another one of the same type.
 pub fn holds_itself(tid: Int) -> Bool:
     for part in types_in(tid):
         if part >= 0 and holds_type(part, tid):
@@ -938,8 +938,8 @@ fn add_structs(tid: Int, structs: List[Int]):
         for field in info.field_types:
             add_structs(field, structs)
 
-## the parameter an argument binds: by name for a named argument, else by
-## position, or -1.
+# the parameter an argument binds: by name for a named argument, else by
+# position, or -1.
 pub fn param_for_arg(params: List[Int], arg: Int, pos: Int) -> Int:
     an := get_node(arg)
     if an.kind == "arg" and an.value != "":
@@ -951,13 +951,13 @@ pub fn param_for_arg(params: List[Int], arg: Int, pos: Int) -> Int:
         return params[pos]
     return -1
 
-## insert `idx` and every descendant node index into `out`.
+# insert `idx` and every descendant node index into `out`.
 pub fn collect_subtree(idx: Int, out: Map[Int, Bool]):
     out.insert(idx, true)
     for child in get_node(idx).children:
         collect_subtree(child, out)
 
-## the field a "f<key>" slot names.
+# the field a "f<key>" slot names.
 pub fn slot_field_name(slot: String) -> String:
     parts := slot.split(".")
     return parts[parts.len() - 1]
@@ -1220,27 +1220,27 @@ fn collect_reachable_edges(
 # method of ByteBuffer, is one of `write_number` when the text is that of a number.
 WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode": "read_", "put_struct": "put_", "write_string_utf8": "write_number"}
 
-## compute the set of AST declaration node indices (fn_decl / test_decl)
-## reachable from the entry module (`roots[0]`), module global initializers,
-## and reached types' field defaults and `impl I for S` / `Drop.drop` methods.
-## `called` are the builtins that something calls which isn't in the source.
-## this and prune_dead_std parse and check the bodies that they get to and that
-## were left for later.
+# compute the set of AST declaration node indices (fn_decl / test_decl)
+# reachable from the entry module (`roots[0]`), module global initializers,
+# and reached types' field defaults and `impl I for S` / `Drop.drop` methods.
+# `called` are the builtins that something calls which isn't in the source.
+# this and prune_dead_std parse and check the bodies that they get to and that
+# were left for later.
 pub fn reachable_fn_nodes(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String]) -> Map[Int, Bool]:
     return reachable_from_seeds(roots, fns, emit_tests, called, false)
 
-## limit the sharing passes to functions the program can run. every function
-## outside `std` stays live whether or not anything calls it, so user code is
-## judged in full; a `std` function stays live only when the emitter's own
-## reachability keeps it. a function that is never emitted cannot share
-## anything. `PITH_SHARING_FULL=1` keeps every function, for checking std.
+# limit the sharing passes to functions the program can run. every function
+# outside `std` stays live whether or not anything calls it, so user code is
+# judged in full; a `std` function stays live only when the emitter's own
+# reachability keeps it. a function that is never emitted cannot share
+# anything. `PITH_SHARING_FULL=1` keeps every function, for checking std.
 pub fn prune_dead_std(roots: List[Int], fns: ProgramFns):
     if env("PITH_SHARING_FULL") == "1" or fns.pruned:
         return
     fns.live = reachable_from_seeds(roots, fns, false, [], true)
     fns.pruned = true
 
-## whether the sharing passes judge function `idx`.
+# whether the sharing passes judge function `idx`.
 pub fn is_live_fn(fns: ProgramFns, idx: Int) -> Bool:
     return not fns.pruned or fns.live.contains_key(idx)
 

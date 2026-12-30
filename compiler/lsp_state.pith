@@ -39,11 +39,11 @@ fn mark_dirty(uri: String):
 # "utf-8" during initialize.
 mut position_encoding := "utf-16"
 
-## record the encoding negotiated during initialize.
+# record the encoding negotiated during initialize.
 pub fn set_position_encoding(mode: String):
     position_encoding = mode
 
-## the negotiated position encoding, "utf-16" or "utf-8".
+# the negotiated position encoding, "utf-16" or "utf-8".
 pub fn get_position_encoding() -> String:
     return position_encoding
 
@@ -61,8 +61,8 @@ fn hex_digit_value(c: Int) -> Int:
         return c - 55
     return -1
 
-## decode %XX escapes byte by byte in linear time; %00 (NUL) is never decoded
-## into a filesystem path and invalid UTF-8 falls back to the original URI text.
+# decode %XX escapes byte by byte in linear time; %00 (NUL) is never decoded
+# into a filesystem path and invalid UTF-8 falls back to the original URI text.
 pub fn percent_decode(s: String) -> String:
     if s.index_of("%") < 0:
         return s
@@ -86,14 +86,14 @@ pub fn percent_decode(s: String) -> String:
             i += 1
     return buf.take_bytes().to_string_utf8() catch s
 
-## the filesystem path behind a file:// uri: scheme stripped, percent
-## escapes decoded. a uri with another scheme comes back decoded but
-## otherwise untouched.
+# the filesystem path behind a file:// uri: scheme stripped, percent
+# escapes decoded. a uri with another scheme comes back decoded but
+# otherwise untouched.
 pub fn uri_to_path(uri: String) -> String:
     return percent_decode(uri.strip_prefix("file://").unwrap_or(uri))
 
-## the uri a path was opened under, or a plain file:// uri when the
-## path never came from the client.
+# the uri a path was opened under, or a plain file:// uri when the
+# path never came from the client.
 pub fn path_to_uri(path: String) -> String:
     if uri_by_path.contains_key(path):
         return uri_by_path[path]
@@ -103,7 +103,7 @@ pub fn path_to_uri(path: String) -> String:
 # open documents
 # ---------------------------------------------------------------
 
-## track a newly opened document and overlay its text for the compiler.
+# track a newly opened document and overlay its text for the compiler.
 pub fn lsp_open_document(uri: String, text: String, version: Int):
     open_docs.insert(uri, text)
     doc_versions.insert(uri, version)
@@ -111,21 +111,21 @@ pub fn lsp_open_document(uri: String, text: String, version: Int):
     set_source_overlay(uri_to_path(uri), text)
     mark_dirty(uri)
 
-## replace a document's text after a change.
+# replace a document's text after a change.
 pub fn lsp_change_document(uri: String, text: String, version: Int):
     open_docs.insert(uri, text)
     doc_versions.insert(uri, version)
     set_source_overlay(uri_to_path(uri), text)
     mark_dirty(uri)
 
-## note a save; when the client included text, adopt it.
+# note a save; when the client included text, adopt it.
 pub fn lsp_save_document(uri: String, text: String, has_text: Bool):
     if has_text:
         open_docs.insert(uri, text)
         set_source_overlay(uri_to_path(uri), text)
     mark_dirty(uri)
 
-## forget a closed document and drop its overlay.
+# forget a closed document and drop its overlay.
 pub fn lsp_close_document(uri: String):
     open_docs.remove(uri)
     doc_versions.remove(uri)
@@ -133,21 +133,21 @@ pub fn lsp_close_document(uri: String):
     clear_source_overlay(uri_to_path(uri))
     clear_dirty_if(uri)
 
-## whether the client currently holds this uri open.
+# whether the client currently holds this uri open.
 pub fn document_is_open(uri: String) -> Bool:
     return open_docs.contains_key(uri)
 
-## the current text of an open document, or "" for an unknown uri.
+# the current text of an open document, or "" for an unknown uri.
 pub fn document_text(uri: String) -> String:
     return open_docs.get_default(uri, "")
 
-## every uri the client holds open, sorted. map key order follows the
-## hash of the absolute uris, so publishing in that order would make the
-## sequence of messages depend on where the project is checked out.
+# every uri the client holds open, sorted. map key order follows the
+# hash of the absolute uris, so publishing in that order would make the
+# sequence of messages depend on where the project is checked out.
 pub fn open_document_uris() -> List[String]:
     return open_docs.keys().sort()
 
-## the next uri waiting for analysis, removed from the queue; "" when clean.
+# the next uri waiting for analysis, removed from the queue; "" when clean.
 pub fn take_dirty() -> String:
     if dirty_uris.len() == 0:
         return ""
@@ -155,16 +155,16 @@ pub fn take_dirty() -> String:
     dirty_uris.remove(0)
     return uri
 
-## whether any document changed since the last analysis.
+# whether any document changed since the last analysis.
 pub fn has_dirty() -> Bool:
     return dirty_uris.len() > 0
 
-## whether this particular document is waiting for analysis.
+# whether this particular document is waiting for analysis.
 pub fn dirty_is(uri: String) -> Bool:
     return dirty_uris.contains(uri)
 
-## clear the dirty marker for this document, leaving other pending
-## documents intact.
+# clear the dirty marker for this document, leaving other pending
+# documents intact.
 pub fn clear_dirty_if(uri: String):
     mut i := 0
     while i < dirty_uris.len():
@@ -177,17 +177,17 @@ pub fn clear_dirty_if(uri: String):
 # position conversion
 # ---------------------------------------------------------------
 
-## a compiler position: 1-based line, 1-based byte column.
+# a compiler position: 1-based line, 1-based byte column.
 pub struct PithPos:
     pub line: Int
     pub col: Int
 
-## a protocol position: 0-based line, character in negotiated units.
+# a protocol position: 0-based line, character in negotiated units.
 pub struct LspPos:
     pub line: Int
     pub character: Int
 
-## how many lines the text has; an empty text still has one.
+# how many lines the text has; an empty text still has one.
 pub fn text_line_count(text: String) -> Int:
     mut n := 1
     for i in 0..text.len():
@@ -195,9 +195,9 @@ pub fn text_line_count(text: String) -> Int:
             n += 1
     return n
 
-## the text of the 0-based line, without its newline. a trailing \r from
-## crlf endings is kept — columns here are byte offsets, and the lexer
-## sees the same byte.
+# the text of the 0-based line, without its newline. a trailing \r from
+# crlf endings is kept — columns here are byte offsets, and the lexer
+# sees the same byte.
 pub fn text_line(text: String, line0: Int) -> String:
     mut current := 0
     mut start := 0
@@ -255,9 +255,9 @@ fn byte_to_character(line_text: String, byte_off: Int, mode: String) -> Int:
         return b
     return utf16.from_byte_offset(line_text, b) catch 0
 
-## an lsp position to the compiler's 1-based line and byte column,
-## clamped into the document. the column always sits on a character
-## boundary within the line's content.
+# an lsp position to the compiler's 1-based line and byte column,
+# clamped into the document. the column always sits on a character
+# boundary within the line's content.
 pub fn lsp_pos_to_line_col(text: String, line0: Int, character: Int, mode: String) -> PithPos:
     mut l := line0
     if l < 0:
@@ -268,7 +268,7 @@ pub fn lsp_pos_to_line_col(text: String, line0: Int, character: Int, mode: Strin
     lt := text_line(text, l)
     return PithPos(l + 1, character_to_byte(lt, character, mode) + 1)
 
-## a compiler position to an lsp position, clamped into the document.
+# a compiler position to an lsp position, clamped into the document.
 pub fn line_col_to_lsp_pos(text: String, line1: Int, col1: Int, mode: String) -> LspPos:
     mut l := line1 - 1
     if l < 0:
@@ -292,15 +292,15 @@ fn line_start_offset(text: String, line0: Int) -> Int:
                 return i + 1
     return text.len()
 
-## an lsp position to a byte offset into the whole text, clamped into
-## the document and onto a character boundary.
+# an lsp position to a byte offset into the whole text, clamped into
+# the document and onto a character boundary.
 pub fn lsp_pos_to_offset(text: String, line0: Int, character: Int, mode: String) -> Int:
     at := lsp_pos_to_line_col(text, line0, character, mode)
     return line_start_offset(text, at.line - 1) + at.col - 1
 
-## the text after one ranged contentChanges entry: new_text replaces
-## the span between the two lsp positions. an end before the start is
-## treated as an insertion at the start.
+# the text after one ranged contentChanges entry: new_text replaces
+# the span between the two lsp positions. an end before the start is
+# treated as an insertion at the start.
 pub fn apply_ranged_change(text: String, start_line0: Int, start_character: Int, end_line0: Int, end_character: Int, new_text: String, mode: String) -> String:
     start := lsp_pos_to_offset(text, start_line0, start_character, mode)
     mut finish := lsp_pos_to_offset(text, end_line0, end_character, mode)
@@ -308,10 +308,10 @@ pub fn apply_ranged_change(text: String, start_line0: Int, start_character: Int,
         finish = start
     return text.substring(0, start) + new_text + text.substring(finish, text.len())
 
-## whether word occurs in line_text starting at byte offset at. the
-## comparison runs byte by byte and never cuts the line, so a scan may
-## try every byte offset, including ones inside a multi-byte character,
-## where a substring would abort.
+# whether word occurs in line_text starting at byte offset at. the
+# comparison runs byte by byte and never cuts the line, so a scan may
+# try every byte offset, including ones inside a multi-byte character,
+# where a substring would abort.
 pub fn text_has_at(line_text: String, at: Int, word: String) -> Bool:
     if at < 0 or at + word.len() > line_text.len():
         return false
@@ -320,7 +320,7 @@ pub fn text_has_at(line_text: String, at: Int, word: String) -> Bool:
             return false
     return true
 
-## true for ASCII bytes that may appear inside a Pith identifier.
+# true for ASCII bytes that may appear inside a Pith identifier.
 pub fn is_ident_byte(b: Int) -> Bool:
     if b >= 97 and b <= 122:
         return true
@@ -330,8 +330,8 @@ pub fn is_ident_byte(b: Int) -> Bool:
         return true
     return b == 95
 
-## the identifier the cursor sits on, or "" when it sits on anything
-## else. pos_col is the 1-based byte column within the line.
+# the identifier the cursor sits on, or "" when it sits on anything
+# else. pos_col is the 1-based byte column within the line.
 pub fn word_at(line_text: String, pos_col: Int) -> String:
     idx := pos_col - 1
     if idx < 0 or idx >= line_text.len():

@@ -5,47 +5,47 @@ from lowering import Held, Lowering, RARELY
 from runtime_info import KEEPS_HEADERS
 from text import integer_operand
 
-## the operations that are one llvm instruction.
+# the operations that are one llvm instruction.
 PLAIN := {
     "add": "add", "sub": "sub", "mul": "mul", "addnsw": "add nsw", "band": "and", "and": "and", "bor": "or", "or": "or",
     "bxor": "xor"
 }
 
-## the operations that stop the program when they overflow.
+# the operations that stop the program when they overflow.
 CHECKED := {"addc": "sadd", "subc": "ssub", "mulc": "smul", "uaddc": "uadd", "usubc": "usub", "umulc": "umul"}
 
-## llvm's names for the compares of integers.
+# llvm's names for the compares of integers.
 COMPARES := {
     "eq": "eq", "neq": "ne", "lt": "slt", "gt": "sgt", "lte": "sle", "gte": "sge", "ult": "ult", "ugt": "ugt",
     "ulte": "ule", "ugte": "uge"
 }
 
-## llvm's names for the compares of doubles.
+# llvm's names for the compares of doubles.
 FLOAT_COMPARES := {"feq": "oeq", "fneq": "une", "flt": "olt", "fgt": "ogt", "flte": "ole", "fgte": "oge"}
 
 impl Lowering:
-    ## set a register to a constant integer.
+    # set a register to a constant integer.
     pub fn integer(result: String, text: String):
         if let value = integer_operand(text):
             self.set(result, "{value}")
         else:
             self.fail_with("bad integer constant {text} in {self.function.name}")
 
-    ## set a register to a constant float.
+    # set a register to a constant float.
     pub fn float(result: String, text: String):
         value := parse_float(text) catch:
             self.fail_with("bad float {text} in {self.function.name}")
             return
         self.set(result, "{float_to_bits(value)}")
 
-    ## set a register to the address of a literal.
+    # set a register to the address of a literal.
     pub fn literal(result: String, id: String):
         if let literal = self.program.literal_ids.get(id):
             self.hold(result, Held(value: literal.address, prefix: literal.prefix))
         else:
             self.fail_with("no string {id} for {self.function.name}")
 
-    ## lower an operation of two values.
+    # lower an operation of two values.
     pub fn binary(op: String, result: String, left: String, right: String):
         if op.starts_with("f"):
             self.float_binary(op, result, self.double(left), self.double(right))
@@ -78,7 +78,7 @@ impl Lowering:
         else:
             self.set_double(result, self.instruction("{op} double {a}, {b}"))
 
-    ## an operation that stops the program when it overflows.
+    # an operation that stops the program when it overflows.
     fn checked(operation: String, result: String, a: String, b: String) -> String:
         if self.fits(result):
             # a scan reads the elements a moment before the loop does, so its promise
@@ -96,7 +96,7 @@ impl Lowering:
         amount := self.instruction("call i64 @pith.fit(i64 {b}, i64 0, i64 63)")
         return self.instruction("{operation} i64 {a}, {amount}")
 
-    ## turn the low 32 bits of a word.
+    # turn the low 32 bits of a word.
     fn rotate_half(operation: String, a: String, b: String) -> String:
         low := self.instruction("trunc i64 {a} to i32")
         amount := self.instruction("trunc i64 {b} to i32")

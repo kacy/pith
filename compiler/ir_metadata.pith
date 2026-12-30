@@ -1,5 +1,7 @@
 # ir_metadata.pith: static IR lowering metadata
 
+from pith_builtins import for_key
+
 FLOAT_RETURNING_FUNCS := "pow,sqrt,floor,ceil,round,to_float,get_float,float_from_bits"
 BOOL_RETURNING_FUNCS := "file_exists,dir_exists,get_bool,object_has,object_has_value,has,has_value,crypto_constant_time_eq"
 INT_RETURNING_FUNCS := "abs,min,max,clamp,len,ord,exec,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,bytes_scan_json_structural,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_int_trailing_zeros,pith_int_leading_zeros,os_errno,tcp_shutdown,UInt,Int8,Int16,Int32,Int64,UInt8,UInt16,UInt32,UInt64,Pointer,float_to_bits"
@@ -8,7 +10,7 @@ BYTES_RETURNING_FUNCS := "bytes_from_string_utf8,read_file_bytes,read_file_bytes
 LIST_RETURNING_FUNCS := "args,range,repeat_val,zeros,sort,sort_desc,reversed,take,drop,slice,unique,without,intersection,difference,flatten,chunks"
 LIST_STRING_RETURNING_FUNCS := "sort_strings,zip,enumerate,toml_keys"
 BOOL_RETURNING_METHODS := "contains,starts_with,ends_with,is_empty,string_contains,string_is_empty,contains_key,map_contains_key,map_contains_ikey,map_contains_bkey,map_is_empty,set_contains,set_contains_int,set_contains_bytes,set_is_empty,send,try_send,close,is_closed,is_done"
-VOID_METHODS := "reverse,clear,push,remove,insert,add,list_remove,list_clear,list_reverse,list_extend,map_insert,map_insert_ikey,map_insert_bkey,map_remove,map_remove_ikey,map_remove_bkey,map_clear,set_add,set_add_int,set_add_bytes,set_remove,set_remove_int,set_remove_bytes,set_clear,detach,lock,unlock,done,wait,acquire,release,store"
+VOID_METHODS := "reverse,clear,pith_list_push_value,remove,insert,add,list_remove,list_clear,list_reverse,list_extend,map_insert,map_insert_ikey,map_insert_bkey,map_remove,map_remove_ikey,map_remove_bkey,map_clear,set_add,set_add_int,set_add_bytes,set_remove,set_remove_int,set_remove_bytes,set_clear,detach,lock,unlock,done,wait,acquire,release,store"
 STRING_RETURNING_METHODS := "trim,substring,to_upper,to_lower,replace,repeat,pad_left,pad_right,char_at,join,list_join,list_join_int,list_join_uint,read_file,env,chr"
 
 # fallible builtins, grouped by how the ir carries their result (see the result
@@ -22,7 +24,7 @@ RESULT_STRING_FUNCS := "bytes_to_string_utf8,bytes_substring_utf8"
 # result as a box. the error carries the runtime's own reason, so a builtin
 # whose failure depends on the outside world belongs here: which file, which
 # address, and what the system said about it. so does one that can succeed with
-# a zero, such as an empty write (#1153, #1162).
+# a zero, such as an empty write.
 PAIR_INT_FUNCS := "parse_int,tcp_connect,tcp_listen,tcp_accept,tcp_write,tcp_write_bytes,unix_connect,unix_listen,unix_accept,start_test_process"
 PAIR_BOOL_FUNCS := "write_file,append_file,write_file_bytes,append_file_bytes"
 PAIR_STRING_FUNCS := "read_file,exec_output,dns_resolve,tcp_read"
@@ -221,18 +223,13 @@ pub fn ir_is_string_returning_method(meth: String) -> Bool:
 # general call path applies this only after the declared-function table
 # misses, so a program that declares its own `trim` gets its own body; the
 # `_raw` emit helpers apply it unconditionally, because they are already
-# emitting a builtin. the `__`-prefixed keys are the emitter's synthesized
-# calls (collection construction, retain/release, string equality) and
-# cannot be written in source.
+# emitting a builtin.
 pub fn ir_runtime_call_name(name: String) -> String:
     return match name:
         "print" => "pith_print_cstr"
         "Pointer" => "Int64"
         "spawn" => "pith_spawn"
         "await" => "pith_await"
-        "int_to_string" => "int_to_string"
-        "float_to_string" => "float_to_string"
-        "bool_to_string" => "bool_to_string"
         "substring" => "pith_cstring_substring"
         "split" => "pith_string_split_to_list"
         "split_exact" => "pith_string_split_exact_to_list"
@@ -243,28 +240,49 @@ pub fn ir_runtime_call_name(name: String) -> String:
         "is_empty" | "string_is_empty" => "pith_cstring_is_empty"
         "join" => "list_join"
         "slice" => "list_slice_copy"
-        "push" => "pith_list_push_value"
-        "pop" => "pith_list_pop"
-        "set" => "pith_list_set_value"
-        "__list_get" | "__index" => "pith_list_get_value"
-        "__list_get_strict" => "pith_list_get_value_strict"
-        "__list_get_unchecked" => "pith_list_get_value_unchecked"
-        "__list_new" => "pith_list_new_default"
-        "__list_new_str" => "pith_list_new_cstr"
-        "__list_new_list" => "pith_list_new_nested_list"
-        "__list_new_struct" => "pith_list_new_struct"
-        "__list_new_bytes" => "pith_list_new_bytes"
-        "__list_new_closure" => "pith_list_new_closure"
-        "__list_new_channel" => "pith_list_new_channel"
-        "__list_new_sync" => "pith_list_new_sync"
-        "__list_push" => "pith_list_push_value"
-        "__cstring_retain" => "pith_cstring_retain"
-        "__cstring_release" => "pith_cstring_release"
-        "__struct_alloc" => "pith_struct_alloc"
-        "__closure_set_env" => "pith_closure_set_env"
-        "__closure_get_env" => "pith_closure_get_env"
-        "__str_eq" => "pith_cstring_eq"
         _ => name
+
+# whether `type_name` is an emitter type name of a list
+pub fn ir_is_list_type(type_name: String) -> Bool:
+    return type_name == "list" or type_name == "list_string"
+
+# whether `type_name` is one of a map. an expression is tracked as "map" or "map_int". the
+# other two only pick a function of the runtime: ir_bytes_keyed_type gives "map_bytes", and
+# ir_strict_keyed_type gives "map_uint" for unsigned keys.
+pub fn ir_is_map_type(type_name: String) -> Bool:
+    return match type_name:
+        "map" | "map_int" | "map_uint" | "map_bytes" => true
+        _ => false
+
+# whether `type_name` is one of a set, where "set_bytes" only picks a function too
+pub fn ir_is_set_type(type_name: String) -> Bool:
+    return type_name == "set" or type_name == "set_int" or type_name == "set_bytes"
+
+# the function of std.runtime.maps that does `name` for a map of the type `map_type`. `name`
+# is the one for String keys, and the other kinds of keys have functions of their own.
+# "map_uint" picks a function too: one that reports a missing key as an unsigned number. only
+# `map_get_strict` and `map_upsert_add` have it (ir_strict_keyed_type).
+pub fn ir_map_call(name: String, map_type: String) -> String:
+    return match map_type:
+        "map_int" => for_key(name, "_ikey")
+        "map_uint" => for_key(name, "_ukey")
+        "map_bytes" => for_key(name, "_bkey")
+        _ => name
+
+# the same for std.runtime.sets, whose plain names are for String elements
+pub fn ir_set_call(name: String, set_type: String) -> String:
+    return match set_type:
+        "set_int" => name + "_int"
+        "set_bytes" => name + "_bytes"
+        _ => name
+
+# every function that does one of `names` for a map, whatever its keys are
+pub fn ir_map_calls(names: List[String]) -> Set[String]:
+    mut calls: Set[String] := {}
+    for name in names:
+        for map_type in ["map", "map_int", "map_bytes"]:
+            calls.add(ir_map_call(name, map_type))
+    return calls
 
 # whether an emitter receiver type names a primitive, whose methods are all
 # builtins the runtime provides.
@@ -307,6 +325,7 @@ fn ir_method_bytes_emit_name(mname: String) -> String:
 fn ir_method_list_emit_name(mname: String, obj_type: String) -> String:
     return match mname:
         "len" => "pith_list_len"
+        "push" => "pith_list_push_value"
         "insert" => "list_insert"
         "slice" => "list_slice_copy"
         "sort" => if obj_type == "list_string": "list_sort_strings_copy" else: "list_sort_copy"
@@ -320,54 +339,18 @@ fn ir_method_list_emit_name(mname: String, obj_type: String) -> String:
         "copy" => "list_copy"
         _ => mname
 
-# the key-flavor suffix a map method's runtime name carries: the int and
-# bytes flavors have their own entry points ("_ikey", "_bkey"), the string
-# flavor is the unsuffixed default. obj_type is "map_int", "map_bytes" or
-# "map"; the bytes flavor is a call-selection detail the caller reads off
-# the checked type (ir_bytes_keyed_type), never a tracked kind.
-fn ir_map_key_suffix(obj_type: String) -> String:
-    return match obj_type:
-        "map_int" => "_ikey"
-        "map_bytes" => "_bkey"
-        _ => ""
-
 fn ir_method_map_emit_name(mname: String, obj_type: String) -> String:
-    suffix := ir_map_key_suffix(obj_type)
     return match mname:
-        "len" => "map_len"
-        "is_empty" => "map_is_empty"
-        "clear" => "map_clear"
-        "keys" => "map_keys{suffix}"
-        "values" => "map_values"
-        "contains_key" => if suffix.len() > 0: "map_contains{suffix}" else: "map_contains_key"
-        "insert" => "map_insert{suffix}"
-        "remove" => "map_remove{suffix}"
-        "take" => "map_take{suffix}"
-        "get_default" => "map_get_default{suffix}"
-        "get" => "map_get{suffix}_opt"
-        "pop" => "map_pop{suffix}_opt"
-        "get_or_insert" => "map_get_or_insert{suffix}"
-        "copy" => "map_copy"
+        "len" | "is_empty" | "clear" | "values" | "copy" => "map_{mname}"
+        "keys" | "contains_key" | "insert" | "remove" | "take" | "get_default" | "get_or_insert" => ir_map_call("map_{mname}", obj_type)
+        "get" => ir_map_call("map_get_opt", obj_type)
+        "pop" => ir_map_call("map_pop_opt", obj_type)
         _ => mname
 
-# the element-flavor suffix of a set method's runtime name, on the same
-# terms as ir_map_key_suffix.
-fn ir_set_elem_suffix(obj_type: String) -> String:
-    return match obj_type:
-        "set_int" => "_int"
-        "set_bytes" => "_bytes"
-        _ => ""
-
 fn ir_method_set_emit_name(mname: String, obj_type: String) -> String:
-    suffix := ir_set_elem_suffix(obj_type)
     return match mname:
-        "len" => "set_len"
-        "add" => "set_add{suffix}"
-        "contains" => "set_contains{suffix}"
-        "is_empty" => "set_is_empty"
-        "clear" => "set_clear"
-        "remove" => "set_remove{suffix}"
-        "copy" => "set_copy"
+        "len" | "is_empty" | "clear" | "copy" => "set_{mname}"
+        "add" | "contains" | "remove" => ir_set_call("set_{mname}", obj_type)
         _ => mname
 
 # the name a method call is emitted under, picked from the source method
@@ -395,11 +378,11 @@ pub fn ir_method_emit_name(mname: String, obj_type: String) -> String:
         return ir_method_string_emit_name(mname)
     if obj_type == "bytes":
         return ir_method_bytes_emit_name(mname)
-    if obj_type == "list" or obj_type == "list_string" or obj_type.starts_with("list:"):
+    if ir_is_list_type(obj_type):
         return ir_method_list_emit_name(mname, obj_type)
-    if obj_type == "map" or obj_type == "map_int" or obj_type == "map_bytes":
+    if ir_is_map_type(obj_type):
         return ir_method_map_emit_name(mname, obj_type)
-    if obj_type == "set" or obj_type == "set_int" or obj_type == "set_bytes":
+    if ir_is_set_type(obj_type):
         return ir_method_set_emit_name(mname, obj_type)
     if obj_type == "channel" or obj_type.starts_with("channel:"):
         return match mname:

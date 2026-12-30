@@ -415,7 +415,7 @@ pub(super) fn enqueue_woken(owner: usize, id: TaskId) {
     // its data cache-hot with zero locks and zero atomics. a second same-worker
     // wake while `runnext` is occupied displaces the previous task to the back
     // of the shared `pinned` FIFO. because the calling thread IS worker `owner`
-    // and is actively running, `wake_worker(owner)` is unnecessary — the worker
+    // and is actively running, `wake_worker(owner)` is unnecessary: the worker
     // will drain `runnext` before it can ever park.
     if let Some(displaced) = with_worker_cache(owner, |cache| cache.push_runnext(id)) {
         if let Some(prev) = displaced {

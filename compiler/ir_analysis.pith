@@ -3,7 +3,8 @@
 
 from ast import Node, extern_library, get_node, node_child, node_child_count, node_count, node_kind, node_value, unwrap_tail_match
 from lexer import int_literal_value
-from checker import c_argument_widens_to_optional, c_get_expr_type, c_is_interface_value_type, get_definition_of, has_generic_declaration
+from checker import c_argument_widens_to_optional, c_get_expr_type, c_is_interface_value_type, get_definition_of
+from checker_names import has_generic_declaration
 from checker_builtins import is_builtin_function
 from checker_tables import c_has_expr_type, called_declaration, is_runtime_buffer_type
 from types import get_type_info, get_type_name, is_error_type, lookup_type_id
@@ -18,7 +19,7 @@ from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local, ir_resolve_storage_name
 from ir_type_infer import ir_extract_param_type, ir_extract_return_type, ir_fused_add_declines, ir_impl_type_name, ir_impl_interface_base, ir_infer_type, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_node_contains_lambda_or_spawn, ir_result_reg_enabled, ir_result_reg_ok_kind_fits, ir_tuple_elem_code, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 
-# --- lambda capture analysis (merged from ir_capture) ---
+# --- lambda capture analysis ---
 
 fn ir_copy_names(names: List[String]) -> List[String]:
     return names.copy()
@@ -52,11 +53,8 @@ fn ir_find_free_vars_walk(idx: Int, bound: List[String], free: List[String], blo
             tids.insert(name, c_get_expr_type(idx))
             return updated
         return free
-    # the receiver of an impl method is its own node kind rather than an ident,
-    # so it used to fall through to the generic child walk and never be
-    # captured. a spawn or lambda body that read it then emitted a bare
-    # `load self` into a thunk that has no such local, and the ir consumer
-    # rejected it with "unknown load source 'self'".
+    # the receiver of an impl method is its own node kind rather than an ident.
+    # a spawn or lambda body that reads it has to capture it like any other name.
     if node.kind == "self":
         if ir_should_capture_name("self", bound, free, blocked_names, locals):
             mut updated := ir_copy_names(free)
@@ -232,8 +230,7 @@ pub fn ir_find_free_vars(idx: Int, bound: List[String], tids: Map[String, Int]) 
 
 # whether two binds of one name produce the same payload shape. result and
 # optional types are not interned, so `resp := c.get(a)` in two branches gives
-# two type ids for the same `Response!`; comparing ids alone marked the name
-# conflicting, and its plain shell release leaked the payload of every call.
+# two type ids for the same `Response!`, and comparing the ids is not enough.
 pub fn ir_tuple_tids_same_shape(a: Int, b: Int) -> Bool:
     if a == b:
         return true
@@ -257,20 +254,12 @@ pub fn ir_tuple_tids_same_shape(a: Int, b: Int) -> Bool:
 # nothing on this list releases the shell, so a local whose every use is one of
 # them is unambiguously the payload's sole owner at cleanup.
 #
-# `.ok` was excluded when the cascade first landed because whitelisting it made
-# tests/cases/test_http2_tls_roundtrip fail valgrind. that turned out to be a
-# separate ownership bug the leak had been hiding (a channel `try_send` handed
-# its value to another task without taking a count) and is fixed.
-#
 # for a RESULT local the extraction forms qualify too. `name.unwrap_or(d)`,
 # `name catch d`, and `name!` all classify a named operand as borrowed and
 # leave the shell holding the count it was built with: the ok arm hands the
 # consumer a freshly retained count (or, for a string payload, a borrow the
 # escape site retains), and the err arm keeps the error in the shell. so the
 # cleanup path is still the payload's sole owner, exactly like a `.ok` read.
-# without these entries an extraction disqualified the local from the cascade
-# and the count the shell holds was never released: one heap payload leaked
-# per extraction.
 #
 # the extraction entries are open for an OPTIONAL local too, for both
 # spellings: `name.unwrap_or(d)` and `name.value()` each retain the payload
@@ -282,9 +271,8 @@ pub fn ir_tuple_tids_same_shape(a: Int, b: Int) -> Bool:
 # site. without it a local that only ever extracts falls off the cascade and
 # onto the shell-only path, where the extraction transfers the shell's single
 # count instead of taking its own, and a second extraction of the same local
-# then hands the same count out twice. `std.trace` reads four fields off one
-# parsed `SpanContext?` that way, and the first consumer's release freed what
-# the other three read.
+# then hands the same count out twice, as when `std.trace` reads four fields
+# off one parsed `SpanContext?`.
 #
 # one whitelisted position lives in the walk instead of here: an argument of a
 # call whose callee provably only reads the parameter (ir_tuple_call_uses_safe
@@ -403,8 +391,8 @@ fn ir_tuple_call_uses_safe(node: Node, name: String, is_result: Bool) -> Bool:
 # a named argument to an imported callee (the record is by position), a
 # struct or enum construction (stores every argument), a builtin
 # or closure-typed callee (no declaration to read), a `mut` parameter,
-# and a recursive chain already being walked. erring that way keeps the leak
-# the cascade has always tolerated and can never free a live payload.
+# and a recursive chain already being walked. erring that way can leak the
+# payload and can never free a live one.
 #
 # the callee's own extractions are safe on a borrowed parameter: `!`,
 # `catch` and `unwrap_or` classify a named operand as borrowed and retain
@@ -415,7 +403,7 @@ fn ir_tuple_call_uses_safe(node: Node, name: String, is_result: Bool) -> Bool:
 # open for both.
 #
 # an imported body is not walked from here because it names things the way
-# its own module does, and that module was emitted before this one.
+# its own module does, and that module is emitted before this one.
 fn ir_tuple_call_arg_is_borrow(node: Node, arg_pos: Int, arg_name: String, is_result: Bool) -> Bool:
     callee := ir_resolve_static_callee(node.children[0])
     if callee.name.len() == 0:

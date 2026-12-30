@@ -2,8 +2,7 @@
 
 
 # prints a bounded account of a failed regression case: exit status, the
-# expected/actual diff, and stderr. the corpus gates used to say only
-# `FAIL <name>`, which left a ci-only failure (#1092) with nothing to go on.
+# expected/actual diff, and stderr.
 EXPLAIN_CASE_FAILURE := sh tooling/explain_case_failure.sh
 
 # GNU timeout on Linux, or Homebrew's gtimeout on macOS.
@@ -79,7 +78,7 @@ check-no-panics:
 # a regression case, live test or example must listen outside linux's
 # ephemeral port range, or a client socket some earlier program (or the ci
 # runner) dialed out from can hold its number in TIME_WAIT and turn its listen
-# into EADDRINUSE (#1092, #1149).
+# into EADDRINUSE.
 check-test-ports:
 	sh tooling/check_test_ports.sh
 

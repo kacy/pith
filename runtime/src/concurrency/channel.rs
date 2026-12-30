@@ -7,6 +7,7 @@
 //! Only a call that sleeps takes one (`pith_channel_hold`). Its caller may have borrowed the
 //! handle from something that another task owns, and that task can let go meanwhile.
 
+use super::sync_handle::dec_count;
 use crate::collections::list::{cycle_child_code, element_tag_from_code, release_element, ListTypeTag};
 use crate::handle;
 use crate::quarantine::{self, Kind, Op};
@@ -143,19 +144,7 @@ impl Channel {
         {
             self.suspect();
         }
-        match self.refs.fetch_sub(1, Ordering::Release) {
-            0 => {
-                quarantine::over_release(Kind::Channel);
-                // put the count back, or it would wrap
-                self.refs.fetch_add(1, Ordering::Relaxed);
-                false
-            }
-            1 => {
-                acquire_last_count!(self.refs);
-                true
-            }
-            _ => false,
-        }
+        dec_count(&self.refs, Kind::Channel)
     }
 
     /// Hand the channel to the cycle collector as a suspect, unless it is one.

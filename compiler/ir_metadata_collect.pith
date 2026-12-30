@@ -1,24 +1,23 @@
 # ir_metadata_collect.pith: phase 1/2 metadata collectors
 # for imports, type aliases, structs, enums, impls, Drop, and globals.
 
-from ast import Node, get_node, node_count
-from checker import collect_generic_parameter_names, enum_instance_base_name, enum_instance_tids, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids
+from ast import Node, from_import_name_aliases, from_import_names, get_node, node_count
+from checker_types import collect_generic_parameter_names
+from checker_names import get_generic_declaration_index, has_generic_declaration
+from checker_tables import enum_instance_base_name, enum_instance_tids, struct_instance_base_name, struct_instance_tids
 from global_values import constant_array_text, constant_global_text, is_converted_value
 from types import get_type_name, lookup_entry_type_id, lookup_qualified_type_id, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from checker_methods import declaration_that_runs
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_declared_function_symbol, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_method_symbol, ir_root_items
-from ir_builder import ir_emit, ir_label, ir_reg, ir_str
-from ir_state import ir_has_all_layouts, ir_active_generic_module_path, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_module_aliases, ir_module_source_files, ir_mutable_global_names, ir_next_tls_slot, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_test_source_file, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names, ir_body_source_file
+from ir_builder import ir_emit, ir_str
+from ir_state import ir_has_all_layouts, ir_active_generic_module_path, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_module_aliases, ir_module_source_files, ir_mutable_global_names, ir_next_tls_slot, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names, ir_body_source_file
 from ir_types import ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_instance_method, ir_resolve_assoc_type, ir_resolve_plain_type_node, ir_retkind
 from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_function_symbol, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node
-from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_label
-from ir_storage_emit import ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_tls_key
+from ir_storage_emit import ir_tls_key
 from ir_type_infer import ir_extract_return_type, ir_impl_defines_method, ir_impl_type_name, ir_impl_interface_base, ir_impl_target_type, ir_infer_type, ir_inherited_default_indices, ir_is_type_node_kind, ir_maybe_register_result_reg, ir_module_root_for_path, ir_owner_type_param_count, ir_result_reg_enabled, ir_struct_field_name, ir_top_level_decl_name
 from ir_analysis import ir_is_ever_assigned, ir_maybe_register_result_reg_method, ir_result_reg_method_ok_kind, ir_scan_new_nodes, ir_global_array_lasts
 from ir_count_marks import ir_count_mark_kind
-from ir_dtors_tracers import ir_emit_startup_calls
-from ir_synth_helpers import ir_prepare_func_emission
 
 # --- per-root declaration caches & immutable constant global table ---
 
@@ -407,7 +406,7 @@ fn ir_collect_generic_function_decls_from_root(root_idx: Int, module_path: Strin
 
 # point the import tables at another module's, so a generic body that module
 # declares resolves `gather(xs)` and `b.gather(xs)` the way its module does
-# rather than the way the instantiating module does (#1095).
+# rather than the way the instantiating module does.
 fn ir_use_module_names(module_path: String):
     if module_path == "" or module_path == ir_current_module_path:
         ir_import_renames = ir_own_import_renames
@@ -522,9 +521,9 @@ fn ir_collect_import_item(node: Node, root_idx: Int):
         ir_collect_from_import_renames(ir_expand_wildcard_import(node.value, root_idx))
 
 # a from-import's value with a `*` spelled out as the names it brings in:
-# every public declaration of the module that `root_idx` does not declare
-# itself, since a module's own declaration shadows a wildcard import, as it
-# does in the checker. any other value comes back unchanged.
+# every public declaration of the module that `root_idx` neither declares nor
+# imports by name, and that no `*` ahead of it brings in. these win, as they do
+# in the checker. any other value comes back unchanged.
 fn ir_expand_wildcard_import(value: String, root_idx: Int) -> String:
     parts := value.split(" ")
     if parts.len() != 2 or parts[1] != "*":
@@ -534,16 +533,22 @@ fn ir_expand_wildcard_import(value: String, root_idx: Int) -> String:
         return value
     mut local: Map[String, Bool] := {}
     for item_idx in ir_root_items(root_idx):
-        name := ir_top_level_decl_name(get_node(item_idx))
+        item := get_node(item_idx)
+        name := ir_top_level_decl_name(item)
         if name.len() > 0:
             local.insert(name, true)
+        elif item.kind == "from_import":
+            aliases := from_import_name_aliases(item.value)
+            for imported, i in from_import_names(item.value):
+                if aliases[i] == "":
+                    local.insert(imported, true)
     mut names: List[String] := [parts[0]]
     for child in get_node(module_root).children:
         pub_node := get_node(child)
         if pub_node.kind != "pub" or pub_node.children.len() == 0:
             continue
         name := ir_top_level_decl_name(get_node(pub_node.children[0]))
-        if name.len() > 0 and not local.contains_key(name):
+        if name.len() > 0 and not local.contains_key(name) and not ir_import_renames.contains_key(name):
             names.push(name)
     return names.join(" ")
 
@@ -582,11 +587,9 @@ fn ir_record_returns_clause(name: String, returns_node: Node):
         # and recording it is what keeps it out of a lambda's capture set: the
         # capture blocker is built from this table's keys, so a name missing
         # here is read as a free variable and the enclosing function emits a
-        # `load` for it. `fn pick() -> fn(Int) -> Int` used to fail that way,
-        # with "unknown load source 'pick'". merely naming it inside a lambda
-        # was enough, no call required. every kind of type belongs here for the
-        # same reason: without `tuple_type`, a user's `split` that returns a pair
-        # was not a declared name, and the call went to the runtime's split.
+        # `load` for it. every kind of type belongs here for the same reason:
+        # without `tuple_type`, a user's `split` that returns a pair is not a
+        # declared name, and the call goes to the runtime's split.
         if type_node.kind == "type" or type_node.kind == "generic_type" or type_node.kind == "result_type" or type_node.kind == "optional_type" or type_node.kind == "tuple_type" or type_node.kind == "fn_type":
             ir_func_returns.insert(name, ir_resolve_type_node(type_idx))
         if type_node.kind == "result" or type_node.kind == "result_type":

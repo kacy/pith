@@ -1,4 +1,4 @@
-# checker_type_intern.pith — shared generic type interning
+# checker_type_intern.pith: one type id for each list, map and set type
 
 from types import ti_array, ti_list, ti_map, ti_set, ti_task, ti_channel, add_type_info, get_type_count, register_type_name, lookup_type_id, get_type_name, get_type_info, TID_INT, TID_STRING, initialize_type_table, ti_function, ti_optional, ti_result, ti_struct, ti_tuple
 from checker_equality import is_same_type
@@ -47,15 +47,10 @@ fn build_collection_type_name(base: String, key_or_elem: Int, val: Int) -> Strin
         return base + "[" + spelled_type(key_or_elem, true) + "]"
     return base + "[" + spelled_type(key_or_elem, true) + "," + spelled_type(val, true) + "]"
 
-# the one type id for `List[elem]`, minted on first request and handed
-# back to everyone after. every written `List[T]` annotation and every
-# list literal resolves through here, so two modules naming the same
-# element type end up on the same id and can be compared with `==`
-# instead of a structural walk. the id is also registered as a global
-# type name built from the element's full spelling, which is why
-# lookup_type_id("List[String]") finds it — but only for primitive
-# elements; a struct or enum element is keyed by its type id
-# ("List[Field#12]") and is not reachable by the name a user writes.
+# the type id of `List[elem]`, which every annotation and every literal shares, so that `==`
+# compares two of them. it is registered under the element's name as well, so
+# lookup_type_id("List[String]") finds it. a struct or an enum element has its type id in that
+# name instead ("List[Field#" and the id), which no program can write.
 pub fn intern_list_type(elem: Int) -> Int:
     name := build_collection_type_name("List", elem, -1)
     existing := lookup_type_id(name)

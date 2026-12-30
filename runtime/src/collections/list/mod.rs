@@ -1,12 +1,13 @@
 //! List[T]: an ordered, reference-counted collection.
 //!
-//! The storage is a Rust `Vec` behind a `#[repr(C)]` header whose field
+//! The storage is a buffer of words behind a `#[repr(C)]` header whose field
 //! offsets the codegen reads directly for its inlined fast paths.
 
 use crate::runtime_core::VecParts;
 use crate::handle;
 
 mod ctor;
+mod elements;
 mod lifecycle;
 mod read;
 mod sort;
@@ -15,6 +16,7 @@ mod write;
 mod tests;
 
 pub use ctor::*;
+pub(crate) use elements::*;
 pub use lifecycle::*;
 pub use read::*;
 pub use sort::*;
@@ -30,10 +32,9 @@ pub struct PithList {
 
 /// The list behind a handle.
 ///
-/// Eight-byte elements (ints, floats, bools and every heap handle) live
-/// packed in `values`; any other element size keeps one byte vector per
-/// element in `elements`. Heap elements are stored as handles, and
-/// `type_tag` says which retain/release pair they take.
+/// Every element is one word in `values`: an int, a float, a bool, or the
+/// handle of a heap value. `type_tag` says which retain/release pair the
+/// handles take.
 #[repr(C)]
 pub struct ListImpl {
     /// Magic number to identify ListImpl pointers (0x464F5247 = "FORG")
@@ -184,127 +185,6 @@ impl ListImpl {
         if let Some(slot) = self.values.get_mut(index) {
             *slot = value;
         }
-    }
-
-}
-
-/// Decode the wire form of an element tag. The codes are part of the ir
-/// contract: the emitter writes them into `pith_list_of` and into the
-/// kind-carrying map stores, so they must not be renumbered.
-pub(crate) fn element_tag_from_code(code: i32) -> ListTypeTag {
-    match code {
-        1 => ListTypeTag::String,
-        2 => ListTypeTag::List,
-        4 => ListTypeTag::Struct,
-        5 => ListTypeTag::Bytes,
-        6 => ListTypeTag::Closure,
-        8 => ListTypeTag::Channel,
-        9 => ListTypeTag::Sync,
-        _ => ListTypeTag::Primitive,
-    }
-}
-
-/// The list owns one count per heap element. These pick the right retain
-/// and release operation for the element tag.
-pub(crate) unsafe fn retain_element(tag: ListTypeTag, raw: i64) {
-    match tag {
-        ListTypeTag::String => {
-            crate::perf_count(&crate::PERF_CSTRING_RETAINS_PUSH, 1);
-            // SAFETY: Caller guarantees `raw` is a valid cstring handle for this tag.
-            unsafe { crate::pith_cstring_retain(raw as *const i8) };
-        }
-        ListTypeTag::List => unsafe { pith_list_retain_handle(raw) },
-        ListTypeTag::Struct => unsafe { crate::runtime_core::pith_struct_retain(raw) },
-        ListTypeTag::Bytes => unsafe { crate::bytes::pith_bytes_retain(raw) },
-        ListTypeTag::Closure => unsafe { crate::runtime_core::pith_closure_retain(raw) },
-        ListTypeTag::Channel => unsafe { crate::concurrency::channel::pith_channel_retain(raw) },
-        ListTypeTag::Sync => unsafe { crate::concurrency::sync_handle::pith_sync_retain(raw) },
-        ListTypeTag::Primitive => {}
-    }
-}
-
-/// The count the list is about to give up at `index`, or `None` when it owns
-/// nothing there. Primitive lists own no counts.
-pub(super) fn displaced_element(impl_ref: &ListImpl, index: usize) -> Option<i64> {
-    if matches!(impl_ref.type_tag, ListTypeTag::Primitive) {
-        return None;
-    }
-    impl_ref.get_value(index)
-}
-
-/// Detach and clear every element the list owns, returning `(tag, raw_handles)`
-/// so the caller can drop its `&mut ListImpl` borrow (and, on final release,
-/// scrub magic and free the shell) BEFORE releasing any child handles.
-/// Primitive lists clear in place with zero allocation.
-#[must_use]
-pub(super) fn take_elements_for_release(impl_ref: &mut ListImpl) -> (ListTypeTag, Vec<i64>) {
-    let tag = impl_ref.type_tag;
-    if matches!(tag, ListTypeTag::Primitive) {
-        impl_ref.values.clear();
-        return (tag, Vec::new());
-    }
-    (tag, impl_ref.values.take())
-}
-
-/// Release the strings a list held.
-///
-/// # Safety
-/// Every handle in `elems` must hold one string count.
-unsafe fn release_strings(elems: &[i64]) {
-    crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
-    for &raw in elems {
-        // SAFETY: Precondition forwarded; the release skips a null handle.
-        unsafe { crate::pith_cstring_release(raw as *const i8) };
-    }
-}
-
-/// Release elements previously detached by `take_elements_for_release`.
-///
-/// # Safety
-/// Every handle in `elems` must hold one count of kind `tag`.
-pub(super) unsafe fn release_taken_elements(tag: ListTypeTag, elems: Vec<i64>) {
-    if matches!(tag, ListTypeTag::Primitive) {
-        crate::runtime_core::pool::list_buf_pool_return(elems);
-        return;
-    }
-    if matches!(tag, ListTypeTag::String) {
-        // SAFETY: List owned one cstring count per element.
-        unsafe { release_strings(&elems) };
-        crate::runtime_core::pool::list_buf_pool_return(elems);
-        return;
-    }
-    if matches!(tag, ListTypeTag::Struct) {
-        crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
-        let switches = crate::switches::get();
-        for &raw in &elems {
-            if raw != 0 {
-                // SAFETY: List owned one struct count per element.
-                unsafe { crate::runtime_core::release_struct_for(raw, switches) };
-            }
-        }
-        crate::runtime_core::pool::list_buf_pool_return(elems);
-        return;
-    }
-    crate::perf_count(&crate::PERF_LIST_CASCADE_RELEASES, elems.len());
-    for &raw in &elems {
-        if raw != 0 {
-            // SAFETY: List owned one count per detached heap element.
-            unsafe { release_element(tag, raw) };
-        }
-    }
-    crate::runtime_core::pool::list_buf_pool_return(elems);
-}
-
-pub(crate) unsafe fn release_element(tag: ListTypeTag, raw: i64) {
-    match tag {
-        ListTypeTag::String => unsafe { crate::pith_cstring_release(raw as *const i8) },
-        ListTypeTag::List => unsafe { release_list(raw) },
-        ListTypeTag::Struct => unsafe { crate::runtime_core::release_struct(raw) },
-        ListTypeTag::Bytes => unsafe { crate::bytes::pith_bytes_release(raw) },
-        ListTypeTag::Closure => unsafe { crate::runtime_core::release_closure(raw) },
-        ListTypeTag::Channel => unsafe { crate::concurrency::channel::release_channel(raw) },
-        ListTypeTag::Sync => unsafe { crate::concurrency::sync_handle::pith_sync_release(raw) },
-        ListTypeTag::Primitive => {}
     }
 }
 

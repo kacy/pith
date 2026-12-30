@@ -70,17 +70,9 @@ pub unsafe extern "C" fn pith_list_get_opt_pair(list: PithList, index: i64) -> R
     optional_pair(found)
 }
 
-/// Strict pointer-sized indexed access for `list[i]`. Aborts with a
-/// structured diagnostic on out-of-bounds instead of returning a silent
-/// zero. Callers that want a checked shape have `.get(i)` (returns T?).
-///
-/// # Safety
-/// * `list` must be a valid `PithList` handle or all-zero.
 // The two ways `list[i]` can fail, each behind a `#[cold]` call that never
-// returns. Formatting a diagnostic needs stack for the format arguments, and
-// leaving that inline made every successful index (the overwhelming majority,
-// hundreds of millions per compiler run) build a stack frame for a message it
-// was never going to print.
+// returns: formatting a message needs stack for its arguments, and an index
+// that succeeds should not build a frame for them.
 #[cold]
 #[inline(never)]
 pub(super) fn strict_index_bad_handle() -> ! {
@@ -107,6 +99,7 @@ fn list_get_value_strict_impl(impl_ref: &ListImpl, index: i64) -> i64 {
     unsafe { impl_ref.get_value_unchecked(index as usize) }
 }
 
+/// The element for `list[i]`. Stops the program when there is none.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_get_value_strict(list: PithList, index: i64) -> i64 {
     // SAFETY: `with_list_ref` validates `list` before reading from it.

@@ -10,8 +10,9 @@
 //! - a worker is held only when no task is waiting to run and no socket or
 //!   timer is registered with it (`hold_worker`). one that was woken to search
 //!   for work searches first, since no other is woken until it has.
-//! - the last worker is never held, so one worker is always left to run
-//!   whatever arrives during the calls.
+//! - the last worker is held only after many quick calls in a row
+//!   (`note_last_call`), so one worker is left to run whatever arrives during
+//!   slower ones. a worker that is the only one is never held.
 //! - a task woken onto a held worker is offered to the other workers, which
 //!   take it as they take any task behind a busy peer (`steal_pinned`). a
 //!   worker that stops searching for work checks for one (`any_behind_call`).
@@ -26,15 +27,47 @@
 //! such calls hold every worker, the monitor starts another one (`start_spare_worker`).
 
 use super::*;
+use std::time::Instant;
 
 /// a worker making a system call. the hold ends when this is dropped.
 pub(crate) struct HeldWorker {
     calls: &'static AtomicU64,
+    /// when the call started, on the last worker.
+    started: Option<Instant>,
 }
 
 impl Drop for HeldWorker {
     fn drop(&mut self) {
         step(self.calls);
+        if let Some(started) = self.started {
+            note_last_call(started.elapsed());
+        }
+    }
+}
+
+/// a call that takes no longer than this is quick. a task waits on its worker for about as
+/// long when a pool thread makes the call (`blocking::SPIN_BEFORE_PARK`), so the worker is
+/// no less free when it makes the call itself.
+pub(crate) const QUICK_CALL: Duration = Duration::from_micros(5);
+
+/// how many calls in a row have to be quick before the last worker makes one itself. files
+/// on a slow disk don't get there: opening one is quick, but reading it isn't.
+const QUICK_IN_A_ROW: u64 = 16;
+
+/// the quick calls in a row that tasks on the last worker made.
+static QUICK_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// is the calling thread the last worker, or one that was started on top?
+pub(crate) fn is_last_worker() -> bool {
+    cache_owner().is_some_and(|index| index + 1 >= scheduler().size)
+}
+
+/// a call that a task on the last worker made has taken this long.
+pub(crate) fn note_last_call(took: Duration) {
+    if took <= QUICK_CALL {
+        QUICK_CALLS.fetch_add(1, AtomicOrdering::Relaxed);
+    } else {
+        QUICK_CALLS.store(0, AtomicOrdering::Relaxed);
     }
 }
 
@@ -68,15 +101,19 @@ fn step(calls: &AtomicU64) {
 }
 
 /// hold the calling worker for one system call, or return `None` when the call
-/// belongs on a pool thread (see the module comment).
+/// belongs on a pool thread (see the module comment). `is_timed` says that
+/// `note_last_call` hears of every call of this kind that the last worker makes.
 ///
 /// the hold is published before the check for waiting tasks, and a wake queues
 /// its task before it reads the hold (`enqueue_woken`), so at least one side
 /// sees the other.
-pub(crate) fn hold_worker() -> Option<HeldWorker> {
+pub(crate) fn hold_worker(is_timed: bool) -> Option<HeldWorker> {
     let index = cache_owner()?;
     let sched = scheduler();
-    if index + 1 >= sched.size
+    let is_last = index + 1 >= sched.size;
+    let had_quick_calls =
+        || is_timed && index > 0 && QUICK_CALLS.load(AtomicOrdering::Relaxed) >= QUICK_IN_A_ROW;
+    if (is_last && !had_quick_calls())
         || PREEMPT_EPOCH.load(AtomicOrdering::Relaxed) < NO_HOLD_BEFORE.load(AtomicOrdering::Relaxed)
         || crate::netpoll::has_waiters(index)
         || sched.workers[index].search_token.load(AtomicOrdering::Relaxed)
@@ -85,8 +122,12 @@ pub(crate) fn hold_worker() -> Option<HeldWorker> {
     }
     let calls = &sched.workers[index].calls;
     step(calls);
-    let held = HeldWorker { calls };
-    (!has_any_work(index)).then_some(held)
+    let mut held = HeldWorker { calls, started: None };
+    if has_any_work(index) {
+        return None;
+    }
+    held.started = is_last.then(Instant::now);
+    Some(held)
 }
 
 /// take the calling thread out of the pool while C runs a function on it: its worker is
@@ -173,7 +214,7 @@ mod tests {
     #[test]
     fn a_worker_with_nothing_else_to_do_is_held_for_the_call() {
         as_worker_1(|worker| {
-            let held = hold_worker();
+            let held = hold_worker(true);
             assert!(held.is_some());
             assert!(is_held(worker));
             drop(held);
@@ -184,7 +225,7 @@ mod tests {
     #[test]
     fn a_task_behind_a_call_is_something_to_search_for() {
         as_worker_1(|worker| {
-            let held = hold_worker();
+            let held = hold_worker(true);
             assert!(!any_behind_call(), "the held worker has nothing waiting");
             worker.pinned_total.store(1, AtomicOrdering::SeqCst);
             scheduler().behind_call.store(true, AtomicOrdering::SeqCst);
@@ -200,7 +241,7 @@ mod tests {
     fn a_worker_with_a_task_waiting_is_not_held() {
         as_worker_1(|worker| {
             worker.pinned_total.store(1, AtomicOrdering::SeqCst);
-            assert!(hold_worker().is_none());
+            assert!(hold_worker(true).is_none());
             assert!(!is_held(worker), "a refused hold must not stay published");
             worker.pinned_total.store(0, AtomicOrdering::SeqCst);
         });
@@ -210,19 +251,37 @@ mod tests {
     fn a_worker_that_owes_a_search_is_not_held() {
         as_worker_1(|worker| {
             worker.search_token.store(true, AtomicOrdering::SeqCst);
-            assert!(hold_worker().is_none());
+            assert!(hold_worker(true).is_none());
             worker.search_token.store(false, AtomicOrdering::SeqCst);
-            assert!(hold_worker().is_some());
+            assert!(hold_worker(true).is_some());
         });
     }
 
     #[test]
-    fn the_last_worker_and_other_threads_are_never_held() {
+    fn the_last_worker_is_held_after_quick_calls_only() {
         as_worker_1(|_| {
             CACHE_OWNER.with(|c| c.set(Some(scheduler().size - 1)));
-            assert!(hold_worker().is_none());
+            assert!(is_last_worker());
+            note_last_call(QUICK_CALL * 2);
+            for _ in 0..QUICK_IN_A_ROW {
+                assert!(hold_worker(true).is_none());
+                note_last_call(QUICK_CALL);
+            }
+            assert!(hold_worker(false).is_none(), "this kind of call can take long");
+            let held = hold_worker(true);
+            assert!(held.is_some());
+            std::thread::sleep(QUICK_CALL * 2);
+            drop(held);
+            assert!(hold_worker(true).is_none(), "the last call was slow");
+        });
+    }
+
+    #[test]
+    fn other_threads_are_never_held() {
+        as_worker_1(|_| {
             CACHE_OWNER.with(|c| c.set(None));
-            assert!(hold_worker().is_none());
+            assert!(!is_last_worker());
+            assert!(hold_worker(true).is_none());
         });
     }
 
@@ -251,14 +310,14 @@ mod tests {
         as_worker_1(|worker| {
             let now = PREEMPT_EPOCH.load(AtomicOrdering::Relaxed);
             let mut seen = 0;
-            let held = hold_worker();
+            let held = hold_worker(true);
             assert!(!note_slow_call(worker, &mut seen, now), "the first tick only sees it start");
             assert!(note_slow_call(worker, &mut seen, now));
             drop(held);
             assert!(!note_slow_call(worker, &mut seen, now), "the call is over");
-            assert!(hold_worker().is_none());
+            assert!(hold_worker(true).is_none());
             NO_HOLD_BEFORE.store(0, AtomicOrdering::Relaxed);
-            assert!(hold_worker().is_some());
+            assert!(hold_worker(true).is_some());
         });
     }
 }

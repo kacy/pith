@@ -20,10 +20,8 @@ import std.runtime.child as children
 extern "c":
     fn fork() -> Int32
     fn unsetenv(name: String) -> Int32
-    fn posix_spawnp(child: Pointer, program: String, actions: Pointer, settings: Pointer, arguments: Pointer, variables: Pointer) -> Int32
 
 extern "pith":
-    fn pith_environment() -> Pointer
     fn pith_thread_count() -> Int
     fn pith_signals_pass_on(process: Int)
 
@@ -39,9 +37,6 @@ NO_PLACE := "null"
 
 QUOTE := 34
 NANOS_PER_MS := 1000000
-
-# the size of an address
-WORD := 8
 
 # has the number of the test in a process that is started for one
 NUMBER_VARIABLE := "PITH_TEST_NUMBER"
@@ -169,31 +164,6 @@ impl Test:
             else:
                 TOTALS.failed += 1
 
-# start this program again for the test with this number. returns the new process, or -1. it
-# gets the variables that this process got, and its initializers change them again. C takes
-# the arguments and the variables as the address of each, and 0 after the last.
-fn start_again(number: Int) -> Int:
-    texts := args()
-    list := bytes.buffer()
-    for text in texts:
-        list.write_word(text.pointer().address(), WORD)
-    list.write_word(0, WORD)
-    arguments := list.take_bytes()
-
-    variable := "{NUMBER_VARIABLE}={number}"
-    list.write_word(variable.pointer().address(), WORD)
-    mut entry := unsafe pith_environment()
-    while unsafe entry.load[Int]() != 0:
-        list.write_word(unsafe entry.load[Int](), WORD)
-        entry = entry.offset(WORD)
-    list.write_word(0, WORD)
-    variables := list.take_bytes()
-
-    unsafe:
-        child := list.room(WORD)
-        code := posix_spawnp(child, texts[0], Pointer(0), Pointer(0), arguments.pointer(), variables.pointer())
-        return if code == 0: child.load[Int32]().to_int() else: -1
-
 ## come to a test. returns true in a new process, which has to run the test and then call
 ## `end_test`. in the first process, this returns false once the test has ended, or at once
 ## when the run isn't about it.
@@ -216,7 +186,7 @@ pub fn start_test(file: String, name: String, tags: String) -> Bool:
         if wants_json():
             this.report("filtered", "", none, NO_PLACE)
         return false
-    child := if (unsafe pith_thread_count()) == 1: (unsafe fork()).to_int() else: start_again(number)
+    child := if (unsafe pith_thread_count()) == 1: (unsafe fork()).to_int() else: start_test_process(NUMBER_VARIABLE, number.to_string()) catch -1
     if child != 0:
         this.watch(child)
     return child == 0

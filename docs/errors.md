@@ -859,8 +859,8 @@ A value may cross only when nothing else holds what it holds:
   or a copy of the list. A field that the `drop` doesn't use can cross, and so
   can a part of a value that is gone by then, as in `lines :=
   make_batch().lines`. A task can't return such a part of an argument that the
-  scope still has. For a `frozen` field, only a `drop` that changes the part
-  counts.
+  scope still has. For a `frozen` field, a `drop` that only reads the part
+  doesn't count, unless something else changes the part.
 - The name of a `for` loop, or one of several names in a pattern, can be moved
   if the value it comes from can't hold one buffer twice. `twice(job)`, which
   returns `[job, job]`, can, so a loop over it can't send each element. A

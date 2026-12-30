@@ -19,6 +19,21 @@ struct Connection:
     mut batch: Batch
     mut waiting: List[Int]
 
+# a `drop` that only reads the list
+struct Report:
+    mut names: List[Int]
+
+impl Drop for Report:
+    fn drop():
+        if self.names.is_empty():
+            print("an empty report")
+
+struct Shown:
+    frozen names: List[Int]
+
+struct Page:
+    frozen batch: Batch
+
 fn total(names: List[Int]) -> Int:
     mut sum := 0
     for name in names:
@@ -36,6 +51,12 @@ fn total_of_all(batches: List[Batch]) -> Int:
 
 fn serve(connection: Connection) -> Int:
     return total(connection.batch.names) * 100 + total(connection.waiting)
+
+fn show(shown: Shown) -> Int:
+    return total(shown.names)
+
+fn read_page(page: Page) -> Int:
+    return total(page.batch.names)
 
 fn make_list() -> List[Int]:
     batch := Batch([1, 2, 3], [])
@@ -86,6 +107,17 @@ fn of_a_temporary() -> Task[Int]:
     names := Batch([1, 2, 3], []).list()
     return spawn total(names)
 
+# everyone only reads the list, the `drop` as well
+fn read_by_all() -> Task[Int]:
+    report := Report([1, 2, 3])
+    names := report.names
+    return spawn show(Shown(names))
+
+# the last of the two tasks drops the batch
+fn frozen_page() -> List[Task[Int]]:
+    page := Page(Batch([1, 2, 3], []))
+    return [spawn read_page(page), spawn read_page(page)]
+
 fn sent() -> Int:
     batches := Channel[Batch](4)
     task := spawn received(batches)
@@ -103,6 +135,9 @@ fn main():
     print("a copy {await a_copy()}")
     print("a filtered copy {await a_filtered_copy()}")
     print("of a temporary {await of_a_temporary()}")
+    print("read by all {await read_by_all()}")
+    for task in frozen_page():
+        print("frozen page {await task}")
     print("sent {sent()}")
     list := await spawn make_list()
     print("made by a task {list.len()}")

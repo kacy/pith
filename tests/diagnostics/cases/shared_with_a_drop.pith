@@ -30,6 +30,19 @@ impl Job:
 struct Shown:
     frozen names: List[Int]
 
+# a `drop` that only reads the list
+struct Report:
+    mut names: List[Int]
+
+impl Drop for Report:
+    fn drop():
+        if self.names.is_empty():
+            print("an empty report")
+
+# the `drop` of the batch changes what is in the frozen field, when the last task lets go of the page
+struct Page:
+    frozen batch: Batch
+
 fn total(names: List[Int]) -> Int:
     return names.reduce(0, fn(sum: Int, n: Int) => sum + n)
 
@@ -44,6 +57,12 @@ fn show(shown: Shown) -> Int:
 
 fn both(one: Both) -> Int:
     return total(one.names)
+
+fn read_page(page: Page) -> Int:
+    return total(page.batch.names)
+
+fn page_of(names: List[Int]) -> Page:
+    return Page(Batch(names, 0))
 
 fn put(batch: Batch, all: List[List[Int]]):
     all.push(batch.names)
@@ -107,6 +126,18 @@ fn frozen() -> Task[Int]:
     names := batch.names
     return spawn show(Shown(names))
 
+fn frozen_and_changed() -> Task[Int]:
+    report := Report([1, 2])
+    names := report.names
+    page := Page(Batch(names, 2))
+    return spawn read_page(page)
+
+fn frozen_by_a_function() -> Task[Int]:
+    report := Report([1, 2])
+    names := report.names
+    page := page_of(names)
+    return spawn read_page(page)
+
 fn returned_by_a_task() -> Task[List[Int]]:
     batch := Batch([1, 2], 2)
     return spawn batch.list()
@@ -116,6 +147,7 @@ fn main():
     sent(channel)
     mut tasks := [of_a_local(), of_a_parameter(Batch([1, 2], 2)), by_a_method(), of_an_element([Batch([1, 2], 2)])]
     tasks.extend([by_a_callback(), stored_by_a_function(), stored_by_a_method(), made_with_it(), two_ways(), frozen()])
+    tasks.extend([frozen_and_changed(), frozen_by_a_function()])
     tasks.push(Batch([3], 1).start())
     for task in tasks:
         print("{await task}")

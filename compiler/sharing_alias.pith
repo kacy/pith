@@ -2772,11 +2772,28 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
     return ""
 
 # what keeps a value from going to somebody else because of a `drop()`, or "". when everyone only
-# reads the value, as in a frozen field, a `drop()` that changes it does.
+# reads the value, as in a frozen field, a `drop()` that changes it does. one that only reads it does
+# too if something else changes the value.
 fn cut_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, only_reads: Bool) -> String:
     if not st.has_cuts:
         return ""
-    return describe_cuts(af, body, cuts_in(af, body, st, g, value), only_reads)
+    cuts := cuts_in(af, body, st, g, value)
+    changed := describe_cuts(af, body, cuts, only_reads)
+    if changed != "" or not only_reads or not is_changed(af, st, g, value):
+        return changed
+    used := describe_cuts(af, body, cuts, false)
+    return if used == "": "" else: used + " while something else changes it"
+
+# whether the function changes what a value has, or a `drop()` of something in the value does
+fn is_changed(af: AliasFlow, st: AliasSolve, g: AliasGroups, value: Int) -> Bool:
+    for root in reachable_groups(st, alias_roots(af, st, value)):
+        if g.mutated.contains_key(root):
+            return true
+    for tid in node_typings(value):
+        for method in drops_within(af, tid):
+            if drop_changes_parts(af, method):
+                return true
+    return false
 
 fn describe_cuts(af: AliasFlow, body: AliasBody, cuts: List[Cut], only_reads: Bool) -> String:
     for cut in cuts:

@@ -6,7 +6,6 @@
 
 from std.collections import all, any, count_where
 from ir import Instruction, number
-from ir.flow import is_note
 from jumps import Jumps, LoopCode, Span, Stored, extend, label_in, read_loop
 from program import Program, is_opaque, joins_text
 from runtime_info import LIST, is_releasing_store, length_kind
@@ -326,7 +325,7 @@ impl LoopReader:
     fn tested_last() -> LoopBranch?:
         mut ends: List[Int] := []
         for instruction, line in self.code.lines:
-            if not is_note(instruction):
+            if instruction.is_code():
                 ends.push(line)
         if ends.len() < 6:
             return none
@@ -376,8 +375,7 @@ fn number_in(instruction: Instruction) -> Int?:
     return match instruction:
         Instruction.StackTuple(_, fields) => fields
         Instruction.StoreField(_, field, _) => field
-        # the short form of the line, with no kind, has the number of the field
-        Instruction.ReadField(field) => if field.kind == "": field.offset / 8 else: field.offset
+        Instruction.ReadField(field) => field.offset
         Instruction.Concat(_, count, _) | Instruction.Append(_, count, _) => count
         Instruction.Allocate(_, _, fields) => fields.len()
         Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => call.arguments.len()

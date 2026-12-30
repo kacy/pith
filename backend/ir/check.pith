@@ -1,7 +1,7 @@
 # check.pith - whether the text of a program has the form that its readers rely on
 
 from std.collections import all
-from ir import number
+from ir import BINARY, number
 
 # the types of a C function's result and parameters.
 MACHINE_TYPES := {"void", "bool", "f32", "f64", "i8", "u8", "i16", "u16", "i32", "u32", "i64"}
@@ -9,20 +9,14 @@ MACHINE_TYPES := {"void", "bool", "f32", "f64", "i8", "u8", "i16", "u16", "i32",
 # how many operands an instruction needs. none for a line that is not one of these.
 fn needed_operands(op: String) -> Int?:
     return match op:
-        "ret" | "jmp" | "label" | "loc" | "struct" | "link" | "export" => 1
+        "ret" | "jmp" | "label" | "loc" | "struct" | "link" | "export" | "param" => 1
         "iconst" | "fconst" | "strref" | "bnot" | "optflag" | "store" | "load" | "funcref" | "closure_ref" | "closure_stack" => 2
         "tuple_stack" | "array" | "array_addr" | "ret2" | "struct_alias" | "global" | "string" | "extern" | "callback" => 2
-        "add" | "sub" | "mul" | "div" | "mod" | "udiv" | "urem" | "addnsw" | "addc" | "subc" | "mulc" | "uaddc" | "usubc" | "umulc" => 3
-        "band" | "bor" | "bxor" | "and" | "or" | "shl" | "shr" | "rotl32" | "rotr32" | "rotl64" | "rotr64" => 3
-        "eq" | "neq" | "lt" | "gt" | "lte" | "gte" | "ult" | "ugt" | "ulte" | "ugte" => 3
-        "fadd" | "fsub" | "fmul" | "fdiv" | "feq" | "fneq" | "flt" | "fgt" | "flte" | "fgte" => 3
-        "array_copy" | "concat" | "sstore" | "brif" | "field" | "salloc" | "optval" | "func" | "import" => 3
-        "concatn" | "appendn" | "call" | "callc" | "calli" | "func_meta" => 4
-        "rcall" => 5
-        "array_field" => 4
+        "array_copy" | "sstore" | "brif" | "salloc" | "optval" | "func" | "import" => 3
+        "concatn" | "appendn" | "call" | "callc" | "calli" | "func_meta" | "array_field" => 4
+        "field" | "rcall" => 5
         "array_at" | "array_load" | "array_store" => 6
-        "param" => 1
-        _ => none
+        _ => if BINARY.contains(op): 3 else: none
 
 # where an instruction has the count of its arguments, and where they start.
 fn arguments_at(op: String) -> (Int, Int)?:
@@ -116,7 +110,7 @@ pub fn check_text(lines: List[String]) -> Bool!:
 
 test "a line has the operands that its form needs":
     for line in [
-        "load 1 x", "jmp L1", "label L1 cold", "field 1 2 8", "field 2 1 0 Point name", "call 1 f int 0", "call 1 greet string 1 0",
+        "load 1 x", "jmp L1", "label L1 cold", "field 2 1 0 Point name", "field 2 1 8 int age lasts", "call 1 f int 0", "call 1 greet string 1 0",
         "rcall 1 2 f int 1 3", "salloc 1 Point 2 3 4", "concatn 9 258 3 4", "appendn 76 1 75 73", "tuple_stack 1 2",
         "string 0 \"load\"", "loc 7", "", "link sqlite3", "link stdc++", "extern f i32 u8 f64", "extern g void", "extern h.f64 i32 i64 ... f64", "extern s i64+f64 i64", "extern t void sret:24 i64", "callback f void i32", "mark own 3"
     ]:
@@ -130,7 +124,8 @@ test "a line has the operands that its form needs":
         "rcall 1 2 f int": "rcall needs 5 operands and has 4",
         "calli 1 2 int x": "calli has the argument count 'x'",
         "concatn 9 3 4 5": "concatn counts 3 arguments and has 2",
-        "field 2 1 Point name": "field instructions must include an explicit offset",
+        "field 2 1 0": "field needs 5 operands and has 3",
+        "field 2 1 name Point name": "field instructions must include an explicit offset",
         "sstore 1 x 2": "sstore has the field index 'x'",
         "loc -1": "loc has the line number '-1'",
         "salloc 1 2 3 4": "salloc instructions must include an explicit type",

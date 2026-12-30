@@ -38,19 +38,21 @@ struct Join:
     # the second, by the names of both
     borrowed: Map[String, String] = {}
 
-# a set as rust prints one, in order.
+# two sets of names in words, for a message.
+fn both_sets(a: Set[String], b: Set[String]) -> String:
+    return "{set_text(a)} on one path and {set_text(b)} on the other"
+
 fn set_text(set: Set[String]) -> String:
     mut names: List[String] := []
     for name in set:
         names.push(name)
-    quoted := names.sort().map(fn(name: String) => "\"{name.replace("\\", "\\\\").replace("\"", "\\\"")}\"")
-    return "\{{quoted.join(", ")}\}"
+    return if names.is_empty(): "none" else: names.sort().join(", ")
 
-# a count as rust prints one, with whether a null may stand in for the object.
+# what a path has for an object, in words.
 fn held_text(held: Held?) -> String:
     if let found = held:
-        return "Some(({found.count}, {found.maybe_null}))"
-    return "None"
+        return "{found.count} count(s){if found.maybe_null: " or a null" else: ""}"
+    return "nothing"
 
 fn emptied_fields(boundary: Boundary) -> Set[String]:
     mut emptied: Set[String] := {}
@@ -344,7 +346,7 @@ impl Join:
     fn join_nulls() -> Int!Undecided:
         for _, held in self.out.held:
             if self.has_null(held):
-                fail Undecided.Because("nulls differ: {set_text(self.a_nulls)} vs {set_text(self.b_nulls)}")
+                fail Undecided.Because("slots with a null: {both_sets(self.a_nulls, self.b_nulls)}")
         self.out.nulls = collections.set_intersection(self.a_nulls, self.b_nulls)
         return 0
 
@@ -484,9 +486,9 @@ pub fn join(first: Boundary, second: Boundary) -> Joined!Undecided:
     a := with_split_borrows(a_named, shared, 0)!
     b := with_split_borrows(b_named, shared, 1)!
     if not collections.sets_equal(a.unknowns, b.unknowns):
-        fail Undecided.Because("slots of unknown kind differ: {set_text(a.unknowns)} vs {set_text(b.unknowns)}")
+        fail Undecided.Because("slots of unknown kind: {both_sets(a.unknowns, b.unknowns)}")
     if not collections.sets_equal(emptied_fields(a), emptied_fields(b)):
-        fail Undecided.Because("emptied fields differ: {set_text(emptied_fields(a))} vs {set_text(emptied_fields(b))}")
+        fail Undecided.Because("emptied fields: {both_sets(emptied_fields(a), emptied_fields(b))}")
     out := Boundary(
         aliases: agreed(a.aliases, b.aliases),
         unknowns: a.unknowns,

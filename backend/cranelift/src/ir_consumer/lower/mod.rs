@@ -4,7 +4,7 @@
 //! `create_label_blocks`, `scan_known_closures`, and `var_ranges`, and then
 //! lowered linearly into Cranelift SSA blocks.
 
-mod arrays;
+pub(super) mod arrays;
 mod calls;
 mod memory;
 

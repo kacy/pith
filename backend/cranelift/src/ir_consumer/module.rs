@@ -7,6 +7,7 @@ use super::fast_paths::string_lit_addr;
 pub(super) use super::inliner::is_inline_candidate;
 use super::inliner::{define_with_inlining, BuiltFunc};
 use super::instrumentation::{cached_data_gv, declare_sanitize_hooks};
+use super::lower::arrays::define_global_array;
 use super::lower::{compile_ir_function_with_loc, Global, ModuleCtx};
 use super::post_passes::loop_hoist::{HoistCallSets, LASTING_FLAGS};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
@@ -171,14 +172,17 @@ pub fn compile_from_ir_with_options(
                     } else {
                         gname.clone()
                     };
+                    let array = init_kind.strip_prefix("array:");
+                    let lasts = parts.get(3) == Some(&"lasts");
+                    // An array that starts with elements and lasts is never written.
+                    let writable = !lasts || !array.is_some_and(|text| text.contains(':'));
                     let data_id = codegen
                         .module
-                        .declare_data(&data_name, Linkage::Local, true, false)
+                        .declare_data(&data_name, Linkage::Local, writable, false)
                         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
                     let mut desc = DataDescription::new();
                     desc.set_align(8);
-                    let array_size = init_kind.strip_prefix("array:").and_then(|size| size.parse().ok());
-                    let init_val: i64 = if array_size.is_some()
+                    let init_val: i64 = if array.is_some()
                         || init_kind == "list"
                         || init_kind == "map"
                         || init_kind == "set"
@@ -190,21 +194,16 @@ pub fn compile_from_ir_with_options(
                     } else {
                         parse_i64_operand(init_kind, "global initializer", line, &gname)?
                     };
-                    match array_size {
-                        Some(size) => {
-                            desc.set_align(16);
-                            desc.define_zeroinit(size);
-                        }
+                    match array {
+                        Some(text) => define_global_array(&mut desc, text)
+                            .ok_or_else(|| CompileError::ModuleError(format!("IR consumer: a bad array: {line}")))?,
                         None => desc.define(init_val.to_le_bytes().to_vec().into_boxed_slice()),
                     }
                     codegen
                         .module
                         .define_data(data_id, &desc)
                         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-                    let flags = match parts.get(3) {
-                        Some(&"lasts") => LASTING_FLAGS,
-                        _ => MemFlags::new(),
-                    };
+                    let flags = if lasts { LASTING_FLAGS } else { MemFlags::new() };
                     global_data.insert(gname.clone(), Global { data: data_id, flags });
                     if init_kind.starts_with("str:") {
                         let str_id = &init_kind[4..]; // e.g., "m0s0"

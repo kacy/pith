@@ -65,7 +65,9 @@ global NAME INIT_KIND [lasts]  a module-level global and how to initialize it.
                              `lasts` says that only its initializer stores to
                              it, so its first value stays alive. a global of
                              kind `array:BYTES` is storage of that size, which
-                             starts as zeros (see Arrays).
+                             starts as zeros (see Arrays). one of kind
+                             `array:BYTES:KIND:N,N,...` starts with these
+                             elements, and nothing writes to it if it `lasts`.
 file ID "path"               registers a 1-based normalized source file path
                              for stack trace metadata. a module's files come
                              after its functions, as its strings do.

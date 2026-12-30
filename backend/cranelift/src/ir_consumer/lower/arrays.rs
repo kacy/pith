@@ -12,7 +12,7 @@ use crate::ir_consumer::ir_values::{get_label, get_reg};
 use crate::CompileError;
 use cranelift::codegen::ir::{StackSlot, TrapCode};
 use cranelift::prelude::*;
-use cranelift_module::Module;
+use cranelift_module::{DataDescription, Module};
 use pith_backend_shared::ir::{parse_i64_operand, parse_reg};
 
 /// Where an array that a function can name is.
@@ -42,6 +42,29 @@ fn element_type(kind: &str) -> Option<(Type, bool)> {
         "u8" | "bool" => (types::I8, false),
         _ => return None,
     })
+}
+
+/// Give a global array its first bytes: zeros for `24`, and the elements for
+/// `24:i64:1,2,3`. None when the text is malformed.
+pub(in crate::ir_consumer) fn define_global_array(data: &mut DataDescription, text: &str) -> Option<()> {
+    data.set_align(16);
+    let mut parts = text.splitn(3, ':');
+    let size: usize = parts.next()?.parse().ok()?;
+    let (Some(kind), Some(numbers)) = (parts.next(), parts.next()) else {
+        data.define_zeroinit(size);
+        return Some(());
+    };
+    let width = element_type(kind)?.0.bytes() as usize;
+    let mut bytes = Vec::with_capacity(size);
+    for number in numbers.split(',') {
+        let word = match kind {
+            "f64" => number.parse::<f64>().ok()?.to_le_bytes(),
+            _ => number.parse::<i64>().ok()?.to_le_bytes(),
+        };
+        bytes.extend_from_slice(&word[..width]);
+    }
+    data.define(bytes.into_boxed_slice());
+    Some(())
 }
 
 impl FuncLowerer<'_, '_, '_, '_, '_> {

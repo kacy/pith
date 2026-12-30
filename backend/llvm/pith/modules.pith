@@ -34,6 +34,10 @@ COPY_DEPTH := 2
 ## llvm knows what is in it. `buffer_write_json_text` in `prelude.ll` needs that.
 COPIED_BYTES := 16
 
+## a constant array of up to this many bytes is copied too, so that an element with a known
+## index becomes a number.
+COPIED_ARRAY_BYTES := 2048
+
 ## no tail calls: runaway recursion has to run out of stack, not loop, and a stack
 ## trace names every caller.
 ATTRIBUTES := "attributes #0 = \{ nounwind nomerge null_pointer_is_valid \"frame-pointer\"=\"all\" \"probe-stack\"=\"inline-asm\" \"disable-tail-calls\"=\"true\" }\n"
@@ -225,8 +229,8 @@ impl ModuleWriter:
         for literal in self.program.literals:
             self.write_literal(out, literal, linkage)
         for name in self.program.globals.keys().sort():
-            if let size = self.program.arrays.get(name):
-                out.write_string_utf8("@\"g.{name}\" = {linkage} global [{size} x i8] zeroinitializer, align 16\n")
+            if let array = self.program.arrays.get(name):
+                out.write_string_utf8("@\"g.{name}\" = {linkage} {array.word} {array.text}, align 16\n")
             else:
                 out.write_string_utf8("@\"g.{name}\" = {linkage} global i64 {self.program.globals[name]}, align 8\n")
 
@@ -247,8 +251,12 @@ impl ModuleWriter:
                 continue
             out.write_string_utf8("{literal.symbol} = external hidden constant \{ i32, i32, i64, [{literal.length + 1} x i8] }, align {align}\n")
         for name in sorted_names(globals):
-            kind := if let size = self.program.arrays.get(name): "[{size} x i8], align 16" else: "i64, align 8"
-            out.write_string_utf8("@\"g.{name}\" = external hidden global {kind}\n")
+            mut kind := "external hidden global i64, align 8"
+            if let array = self.program.arrays.get(name):
+                kind = "external hidden {array.word} [{array.size} x i8], align 16"
+                if array.word == "constant" and array.size <= COPIED_ARRAY_BYTES:
+                    kind = "available_externally hidden constant {array.text}, align 16"
+            out.write_string_utf8("@\"g.{name}\" = {kind}\n")
 
     ## declare the functions of other modules that these call.
     fn declare_functions(out: ByteBuffer, functions: List[Int], at: Int):

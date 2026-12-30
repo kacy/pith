@@ -33,11 +33,22 @@ pub struct SharedArrays:
     ## the array that each parameter of a function takes, by the number of the parameter
     parameters: Map[String, Map[Int, Storage]] = {}
 
+## the elements that the declaration of a global array gives.
+pub struct FirstElements:
+    ## their machine type
+    pub kind: String
+    pub numbers: List[String]
+
+## what a global array starts with: `array:24:i64:1,2,3`. none for zeros.
+pub fn first_elements(kind: String) -> FirstElements?:
+    parts := kind.split(":")
+    return if parts.len() == 4: FirstElements(parts[2], parts[3].split(",")) else: none
+
 ## the storage that a declaration says: `array:40`, or `result:40` for a parameter that the
 ## function writes its result to.
 fn storage_in(name: String, kind: String, writable: String) -> Storage?:
     parts := kind.split(":")
-    if parts.len() == 2 and (parts[0] == "array" or parts[0] == "result"):
+    if parts.len() > 1 and (parts[0] == "array" or parts[0] == "result"):
         if let size = number(parts[1]):
             return Storage(size, parts[0] == writable, name)
     return none
@@ -60,6 +71,7 @@ pub fn shared_arrays(functions: List[FunctionText], declarations: List[String]) 
             if let storage = storage_in(words[1], words[2], "array"):
                 # `lasts`: only the global's initializer writes to it
                 storage.is_exposed = words.get(3) != "lasts"
+                storage.is_writable = storage.is_exposed or first_elements(words[2]) == none
                 shared.globals[words[1]] = storage
     for function in functions:
         parameters := array_parameters(function)
@@ -224,6 +236,11 @@ fn check_function(function: FunctionText, shared: SharedArrays) -> Bool!:
 ## fail unless a program keeps every array's address to the instructions for arrays.
 pub fn check_arrays(functions: List[FunctionText], declarations: List[String]) -> Bool!:
     shared := shared_arrays(functions, declarations)
+    for line in declarations.filter(fn(line: String) => line.starts_with("global ")):
+        words := line.split(" ")
+        if let first = first_elements(words[2]):
+            if first.numbers.len() * width_of(first.kind) != shared.globals[words[1]].size:
+                fail "the global {words[1]} has elements that don't fill it"
     # a function without a line for arrays can still pass a word where a function takes one
     has_parameters := not shared.parameters.is_empty()
     for function in functions:
@@ -234,7 +251,10 @@ pub fn check_arrays(functions: List[FunctionText], declarations: List[String]) -
 ## what is wrong with the functions in some text, or nothing.
 fn problem_in(texts: List[String]) -> String:
     functions := functions_in(texts)
-    result := check_arrays(functions, ["global table array:80", "global lasting array:40 lasts", "global other 0"])
+    result := check_arrays(functions, [
+        "global table array:80", "global lasting array:40 lasts", "global other 0", "global constant array:40:i64:1,2,3,4,5 lasts",
+        "global start array:40:i64:1,2,3,4,5"
+    ])
     return if result.is_err: result.err else: ""
 
 ROOM := "func f 1 int; param n word; array xs 40; array ys 40; array m 80; array_addr 1 xs; array_addr 2 ys; array_addr 3 m"
@@ -243,6 +263,7 @@ test "the array instructions may use an address":
     for line in [
         "array_load 9 f64 1 0 5 trap", "array_store 0 i64 1 0 5 L1", "array_at 4 40 3 0 2 -; array_copy 4 1 40", "array_copy 1 2 40",
         "array_addr 4 table; array_store 0 u8 4 0 80 trap", "store n 0", "store other 0", "call 5 takes int 2 0 1", "call 5 gives void 1 2", "array_addr 4 lasting; call 5 takes int 2 0 4", "array_field 4 0 16 40; array_copy 4 1 40", "call 5 changes void 2 2 1",
+        "array_addr 4 constant; call 5 takes int 2 0 4", "array_addr 4 start; array_store 0 i64 4 0 5 trap",
         "rcall 5 6 takes int 2 0 1", "array_load 9 u8 1 0 40 trap"
     ]:
         assert_eq(problem_in([
@@ -279,6 +300,9 @@ test "an address goes nowhere else":
         "array_copy 1 3 40": "a copy of 40 bytes from an array of 80 to one of 40",
         "array_copy 1 0 40": "register 0 has no array",
         "array_addr 4 table; array_at 5 40 4 0 2 -; call 9 takes int 2 0 5": "a global or a field for argument 2 of takes, which can write to it",
+        "array_addr 4 constant; array_store 0 i64 4 0 5 trap": "a store to an array that is only read",
+        "array_addr 4 constant; array_copy 4 1 40": "a copy to an array that is only read",
+        "array_addr 4 start; call 9 takes int 2 0 4": "a global or a field for argument 2 of takes, which can write to it",
         "array_field 4 0 16 40; call 9 takes int 2 0 4": "a global or a field for argument 2 of takes, which can write to it",
         "array_field 4 0 16 40; store v 4": "an address in the variable v",
         "array_field 4 1 16 40": "an address as a struct",
@@ -298,6 +322,11 @@ test "an address goes nowhere else":
         ])
         wrong := line.split("; ").last().unwrap_or("")
         assert_eq(text, "f: `{wrong}` has {problem}")
+
+test "the elements of a global fill it":
+    for kind, is_right in {"24:i64:1,2,3": true, "3:u8:1,2,3": true, "24:i64:1,2": false, "24:i32:1,2,3": false, "24:word:1,2,3": false}:
+        result := check_arrays([], ["global xs array:{kind} lasts"])
+        assert_eq(if result.is_err: result.err else: "", if is_right: "" else: "the global xs has elements that don't fill it")
 
 test "the arrays of a frame have a limit together":
     four := "func f 0 int; array a 65536; array b 65536; array c 65536; array d 65536"

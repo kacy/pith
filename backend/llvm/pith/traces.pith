@@ -124,7 +124,9 @@ impl Sources:
     ## the metadata number of a line in a function, which was inlined at the place
     ## numbered `caller` unless that is 0.
     pub fn place(function: Int, line: Int, caller: Int) -> Int:
-        return SCOPES + self.functions.len() + self.places.index(function, line, caller)
+        # a function that the compiler made has the line 0. llvm would leave that out after
+        # another line 0, even one of another function
+        return SCOPES + self.functions.len() + self.places.index(function, max(line, 1), caller)
 
     ## a metadata number for a loop.
     pub fn new_loop() -> Int:
@@ -375,10 +377,11 @@ impl Tables:
         return self.names.get(function).unwrap_or(Named())
 
     fn location(place: Place) -> Int:
+        source := self.sources.functions[place.function]
         # llvm gives code it merged from several lines the line 0
-        if place.line == 0:
+        if place.line == 0 or source.line == 0:
             return self.named(place.function).location
-        return pack_location(self.sources.functions[place.function].file, place.line)
+        return pack_location(source.file, place.line)
 
 fn write_byte_lines(out: ByteBuffer, text: Bytes):
     mut start := 0

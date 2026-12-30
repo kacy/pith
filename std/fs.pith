@@ -88,33 +88,28 @@ fn temp_path_impl(dir_path: String, prefix: String, suffix: String) -> String:
     token := encoding.to_hex(crypto_random.bytes(TEMP_NAME_RANDOM_BYTES) catch bytes.empty())
     return path.join(dir_path, prefix + token + suffix)
 
-# create a new file under a fresh temp name and write data to it, retrying
-# while the name is taken. the create never follows a symlink and never
-# opens an existing file. the file is private to its owner, or can be used by
-# the same people as the one that it is going to replace.
-fn create_temp_file(dir_path: String, prefix: String, suffix: String, data: Bytes, replaces: String) -> String!:
-    for attempt in 0..TEMP_CREATE_ATTEMPTS:
-        file_path := temp_path_impl(dir_path, prefix, suffix)
-        errno := if replaces == "": files.create_new(file_path, data, fd.OWNER_WRITES) else: files.create_replacement(file_path, data, replaces)
-        if errno == 0:
-            return file_path
-        if errno != EEXIST:
-            fail "could not create temp file: {file_path} (os error {errno})"
-    fail "could not find an unused temp file name in " + dir_path
+# create something under a fresh temp name, with another name while the one is taken.
+# `create` never follows a link and never uses what is there already. it returns 0, or the
+# error code.
+fn create_temp(kind: String, dir_path: String, prefix: String, suffix: String, create: fn(String) -> Int) -> String!:
+    for _attempt in 0..TEMP_CREATE_ATTEMPTS:
+        temp_path := temp_path_impl(dir_path, prefix, suffix)
+        code := create(temp_path)
+        if code == 0:
+            return temp_path
+        if code != EEXIST:
+            fail "could not create temp {kind}: {temp_path} (os error {code})"
+    fail "could not find an unused temp {kind} name in " + dir_path
 
-# create a new private directory under a fresh temp name, retrying while
-# the name is taken.
+# create an empty file that is private to its owner.
+fn create_temp_file(dir_path: String, prefix: String, suffix: String) -> String!:
+    return create_temp("file", dir_path, prefix, suffix, fn(temp_path: String) => files.create_new(temp_path, bytes.empty(), fd.OWNER_WRITES))
+
+# create a directory that is private to its owner.
 fn create_temp_dir(dir_path: String, prefix: String) -> String!:
     if not make_dirs(dir_path):
         fail "could not create temp dir parent: " + dir_path
-    for attempt in 0..TEMP_CREATE_ATTEMPTS:
-        temp_dir_path := temp_path_impl(dir_path, prefix, "")
-        errno := fd.create_directory(temp_dir_path, fd.OWNER_ENTERS)
-        if errno == 0:
-            return temp_dir_path
-        if errno != EEXIST:
-            fail "could not create temp dir: {temp_dir_path} (os error {errno})"
-    fail "could not find an unused temp dir name in " + dir_path
+    return create_temp("dir", dir_path, prefix, "", fn(temp_path: String) => fd.create_directory(temp_path, fd.OWNER_ENTERS))
 
 fn entry_for_path(entry_path: String) -> Entry!:
     meta := info(entry_path)!
@@ -237,7 +232,7 @@ fn make_parent(file_path: String) -> String!:
 fn write_bytes_atomic_impl(target_path: String, data: Bytes) -> Bool!:
     dir_path := make_parent(target_path)!
     prefix := "." + path.base(target_path) + "."
-    temp_path := create_temp_file(dir_path, prefix, ".tmp", data, target_path)!
+    temp_path := create_temp("file", dir_path, prefix, ".tmp", fn(temp_path: String) => files.create_replacement(temp_path, data, target_path))!
     if not rename(temp_path, target_path):
         remove(temp_path)
         fail "could not replace file atomically: " + target_path
@@ -575,11 +570,11 @@ pub fn make_temp_dir_in(dir_path: String, prefix: String) -> String!:
 # create a new empty temporary file, readable only by its owner, and return
 # its path.
 pub fn make_temp_file(prefix: String, suffix: String) -> String!:
-    return create_temp_file(os.temp_dir(), prefix, suffix, bytes.empty(), "")
+    return create_temp_file(os.temp_dir(), prefix, suffix)
 
 # create a new empty temporary file inside a specific directory.
 pub fn make_temp_file_in(dir_path: String, prefix: String, suffix: String) -> String!:
-    return create_temp_file(dir_path, prefix, suffix, bytes.empty(), "")
+    return create_temp_file(dir_path, prefix, suffix)
 
 # walk a file tree in preorder starting at root_path.
 # a link is listed as the file or directory it leads to, and a link to a directory

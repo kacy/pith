@@ -177,7 +177,10 @@ impl Sources:
                     is_debug = code.contains(".debug_") or code.contains("__DWARF,")
                 elif code == ".text" or code == ".data" or code == ".bss":
                     is_debug = false
-            if is_debug or code.starts_with(".cfi_") or is_numbered_file(code):
+            # this is about the whole object, wherever it is. without it, apple's linker takes all
+            # the functions for one
+            is_setting := code == ".subsections_via_symbols"
+            if (is_debug and not is_setting) or code.starts_with(".cfi_") or is_numbered_file(code):
                 continue
             if code.starts_with(".loc"):
                 pending = comment_in(code)
@@ -433,10 +436,10 @@ test "trace tables for a mac use its object format":
     sources.files.push("app.pith")
     sources.functions.push(SourceFunction(name: "main", file: 1, line: 1))
     code := "\t.build_version macos, 13, 0\n\t.section\t__TEXT,__text,regular,pure_instructions\n_main:                                  ; @main\nLfunc_begin0:\n"
-    debug := "Lfunc_end0:\n\t.section\t__DWARF,__debug_line,regular,debug\n\t.long\t99\n"
+    debug := "Lfunc_end0:\n\t.section\t__DWARF,__debug_info,regular,debug\n\t.long\t99\n.subsections_via_symbols\n\t.section\t__DWARF,__debug_line,regular,debug\n\t.long\t99\n"
     text := sources.tables("{code}\t.loc\t1 7 0 prologue_end              ; 0:7\n\tbl\t_one\n{debug}", 0, 1)
     expected := [
-        "{code}Lpith_at0:\n\tbl\t_one\nLfunc_end0:",
+        "{code}Lpith_at0:\n\tbl\t_one\nLfunc_end0:\n.subsections_via_symbols",
         "\t.section\t__DATA,__const\n\t.p2align\t3\nLpith_symbols:",
         "\t.quad\tLfunc_begin0\n\t.long\tLfunc_end0-Lfunc_begin0,0,4,{pack_location(1, 1)},0,1",
         "\t.globl\t\"_pith.traces.0\"\n\t.private_extern\t\"_pith.traces.0\"\n\"_pith.traces.0\":",

@@ -532,11 +532,11 @@ fn is_whole_guarded_take(af: AliasFlow, expr: Int) -> Bool:
         return not is_error_type(tid) and struct_field_guard_of(tid, node.value) != ""
     return false
 
+# whether what a block takes out of a guard can still be somewhere else in it. nothing is known
+# about a path without a key.
 fn take_is_blocked(af: AliasFlow, expr: Int) -> Bool:
-    tkey := guarded_type_key(expr)
-    if tkey == "":
-        return false
-    if af.cross_aliasing_guards.contains_key(tkey):
+    tkey := guarded_type_key(expr, true)
+    if tkey == "" or af.cross_aliasing_guards.contains_key(tkey):
         return true
     if is_whole_guarded_take(af, expr):
         return false
@@ -565,8 +565,6 @@ fn guard_has_multiple_buffer_slots(af: AliasFlow, expr: Int) -> Bool:
             continue
         break
     tkey := guarded_type_key(expr)
-    if tkey == "":
-        return false
     return af.guard_buffer_slots.get_default(tkey, 2) > 1
 
 fn note_aliasing_guards(af: AliasFlow):

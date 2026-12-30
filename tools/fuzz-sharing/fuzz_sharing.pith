@@ -1,0 +1,219 @@
+# fuzz_sharing.pith: random programs that share a value between two tasks, to
+# test the rules that refuse a data race.
+#
+# a program that the compiler takes is built with the thread sanitizer and run:
+# a report is a race that the rules missed. a program written another way has to
+# get the same answer. see README.md.
+#
+# a seed always gives the same program. `make fuzz-sharing-check` runs a fixed
+# slice, and `make fuzz-sharing` runs for some minutes.
+
+import std.fs as fs
+import std.os as os
+import std.os.process as process
+import std.rand as rand
+import std.time as time
+from share_gen import Options, Shape, gen_program, read_shapes
+
+PITH := "./target/release/pith"
+HERE := "tools/fuzz-sharing"
+FINDINGS := "{HERE}/findings"
+
+## the settings of tooling/sanitize.sh. a run also ends at its first report,
+## and without the second that the sanitizer waits at the end.
+TSAN_OPTIONS := "halt_on_error=1:atexit_sleep_ms=0:report_signal_unsafe=0:report_thread_leaks=0:history_size=4:allocator_may_return_null=1"
+
+## how a report of the sanitizer starts. what it found comes next.
+REPORT := "WARNING: ThreadSanitizer: "
+
+## a program that is allowed to race, on a number. the sanitizer has to see it.
+CONTROL := "tests/cases/test_scalar_field_race.pith"
+
+## the errors of the sharing rules.
+SHARING_CODES := {"E248", "E271", "E275", "E276", "E309"}
+
+struct Program:
+    seed: Int
+    ## whether to run it, or only to compare the answers of the compiler.
+    runs: Bool
+    source: String
+    ## the same program written in other ways: `reordered` has its declarations
+    ## in another order, and `helpers` has each change in a function.
+    others: Map[String, String]
+
+## what became of a program: "accepted", "refused", or "finding" with what is
+## wrong.
+struct Outcome:
+    seed: Int
+    verdict: String
+    problem: String
+
+## how the compiler answered: "accepted", "refused" or "invalid", and its output.
+struct Answer:
+    verdict: String
+    output: String
+
+fn answer_of(ran: process.Output) -> Answer:
+    text := ran.stdout + ran.stderr
+    if ran.status == 0:
+        return Answer("accepted", text)
+    codes := text.split("error[").slice(1, text.split("error[").len()).map(fn(part: String) => part.substring(0, 4))
+    known := codes.len() > 0 and codes.filter(fn(code: String) => not SHARING_CODES.contains(code)).is_empty()
+    return Answer(if known: "refused" else: "invalid", text)
+
+## run a command with a time limit and some settings, each as `NAME=value`.
+fn output_of(settings: List[String], seconds: Int, words: List[String]) -> process.Output!:
+    mut all := settings.copy()
+    all.extend(["timeout", seconds.to_string()])
+    all.extend(words)
+    return process.command("env").args(all).output()!
+
+fn check(path: String) -> Answer!:
+    return answer_of(output_of([], 60, [PITH, "check", path])!)
+
+## build a program with the thread sanitizer.
+fn build(path: String, binary: String) -> process.Output!:
+    sanitized := "{os.cwd()}/target/sanitize-tsan"
+    settings := [
+        "PITH_BACKEND=cranelift",
+        "PITH_SANITIZE=thread",
+        "PITH_KEEP_SYMBOLS=1",
+        "PITH_STRUCT_FREELIST=0",
+        "PITH_RUNTIME_LIB={sanitized}/x86_64-unknown-linux-gnu/release/libpith_runtime.a",
+        "CC={sanitized}/cc",
+    ]
+    return output_of(settings, 120, [PITH, "build", path, "-o", binary])!
+
+## run a program with green tasks and with a thread for each task. "" when all
+## is well, or what the first bad run did.
+fn run(binary: String) -> String!:
+    for green in ["PITH_GREEN=1", "PITH_GREEN=0"]:
+        ran := output_of([green, "PITH_STRUCT_FREELIST=0", "TSAN_OPTIONS={TSAN_OPTIONS}"], 60, [binary])!
+        at := ran.stderr.index_of(REPORT)
+        if at >= 0:
+            # the line ends in the number of the process
+            line := ran.stderr.substring(at + REPORT.len(), ran.stderr.len()).split(" (pid=")[0]
+            return "{line} ({green})"
+        if ran.status == 124:
+            return "it does not end ({green})"
+        if ran.status != 0:
+            return "it stops with status {ran.status} ({green})"
+    return ""
+
+fn judge(program: Program, work: String) -> Outcome!:
+    path := "{work}/seed_{program.seed}.pith"
+    fs.write(path, program.source)!
+    answer := check(path)!
+    if answer.verdict == "invalid":
+        return Outcome(program.seed, "finding", "it is not a valid program, so shapes.txt has a mistake\n{answer.output}")
+    for name, source in program.others:
+        other_path := "{work}/seed_{program.seed}_{name}.pith"
+        fs.write(other_path, source)!
+        other := check(other_path)!
+        fs.remove(other_path)
+        if other.verdict != answer.verdict:
+            return Outcome(program.seed, "finding", "it is {answer.verdict}, and {other.verdict} when it is written as `{name}`")
+    mut problem := ""
+    if answer.verdict == "accepted" and program.runs:
+        binary := "{work}/seed_{program.seed}.bin"
+        built := build(path, binary)!
+        problem = if built.status != 0: "it is accepted and does not build" else: run(binary)!
+        fs.remove(binary)
+    fs.remove(path)
+    if problem != "":
+        return Outcome(program.seed, "finding", problem)
+    return Outcome(program.seed, answer.verdict, "")
+
+fn worker(programs: Channel[Program], outcomes: Channel[Outcome], work: String):
+    while let program = programs.recv():
+        judged := judge(program, work)
+        outcomes.send(if judged.is_ok: judged.ok else: Outcome(program.seed, "finding", "the search failed: {judged.err}"))
+
+fn option(name: String, otherwise: Int) -> Int:
+    argv := args()
+    for value, i in argv:
+        if value == name and i + 1 < argv.len():
+            return parse_int(argv[i + 1]) catch otherwise
+    return otherwise
+
+## the program of a seed. `--open` and `--forms` say what goes into it and
+## whether it runs.
+fn program_for(shapes: List[Shape], seed: Int) -> Program:
+    open := args().contains("--open")
+    source := fn(options: Options) -> String:
+        rand.seed(seed)
+        return gen_program(shapes, options)
+    others := {
+        "reordered": source(Options(open: open, reordered: true)),
+        "helpers": source(Options(open: open, helpers: true)),
+    }
+    return Program(seed, not args().contains("--forms"), source(Options(open: open)), others)
+
+## write a program and its other forms to the findings, and return its path.
+fn save(program: Program) -> String!:
+    fs.make_dirs(FINDINGS)
+    for name, source in program.others:
+        fs.write("{FINDINGS}/seed_{program.seed}_{name}.pith", source)!
+    path := "{FINDINGS}/seed_{program.seed}.pith"
+    fs.write(path, program.source)!
+    return path
+
+## whether the sanitizer sees a race that is there.
+fn sees_a_race(work: String) -> Bool!:
+    binary := "{work}/control.bin"
+    built := build(CONTROL, binary)!
+    if built.status != 0:
+        fail "the control does not build:\n{built.stdout}{built.stderr}"
+    return run(binary)!.starts_with("data race")
+
+fn main() -> Int!:
+    first := option("--seed", 1)
+    count := option("--count", 200)
+    minutes := option("--minutes", 0)
+    jobs := option("--jobs", 4)
+    runs := not args().contains("--forms")
+    shapes := read_shapes(fs.read("{HERE}/shapes.txt")!)!
+    if option("--show", 0) > 0:
+        print(program_for(shapes, option("--show", 0)).source)
+        return 0
+    if runs and not fs.exists("target/sanitize-tsan/cc"):
+        fail "there is no runtime with the thread sanitizer: run `bash tooling/sanitize.sh tsan setup`"
+
+    # named after the seed, so that runs from different seeds can go side by side
+    work := ".pith-build/fuzz-sharing-{first}"
+    fs.make_dirs(work)
+    if runs and not sees_a_race(work)!:
+        fail "the sanitizer does not see the race in {CONTROL}, so a clean run says nothing"
+    programs := Channel[Program](jobs)
+    outcomes := Channel[Outcome](jobs)
+    for _ in 0..jobs:
+        spawn worker(programs, outcomes, work)
+
+    deadline := time.mono_millis() + minutes * 60000
+    mut seen: Map[String, Int] := {}
+    mut sent := 0
+    mut done := 0
+    while true:
+        more := if minutes > 0: time.mono_millis() < deadline else: sent < count
+        if more:
+            programs.send(program_for(shapes, first + sent))
+            sent += 1
+        if done == sent:
+            break
+        if more and sent - done < jobs * 2:
+            continue
+        outcome := outcomes.recv().unwrap_or(Outcome(0, "", ""))
+        done += 1
+        seen[outcome.verdict] = seen.get_default(outcome.verdict, 0) + 1
+        if outcome.verdict == "finding":
+            print("FINDING seed {outcome.seed}: {outcome.problem}\n  saved to {save(program_for(shapes, outcome.seed))!}")
+    programs.close()
+    fs.remove_all(work)
+    findings := seen.get_default("finding", 0)
+    accepted := seen.get_default("accepted", 0)
+    print("fuzz-sharing: {done} programs, {accepted} accepted, {seen.get_default("refused", 0)} refused, {findings} findings (seeds from {first})")
+    if findings > 0:
+        fail "there are findings"
+    if accepted == 0:
+        fail "the compiler took no program, so nothing was tested"
+    return 0

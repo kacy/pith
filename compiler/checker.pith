@@ -1138,6 +1138,8 @@ fn check_declared_type_names(idx: Int, outer: List[String]):
         refuse_type(idx, node.value)
     if node.kind == "body" or node.children.is_empty():
         return
+    if node.kind == "fn_decl" or node.kind == "fn_sig":
+        refuse_repeated_names(node, "param")
     if node.kind == "generic_param":
         for bound in node.children:
             refuse_unknown_interface(bound)
@@ -1367,6 +1369,7 @@ fn register_enum_declaration(node_idx: Int, node: Node):
     name := node.value
     if refuse_builtin_type_name(node_idx, "an enum name"):
         return
+    refuse_repeated_names(node, "variant")
     if declaration_has_generic_params(node):
         register_generic_declaration(name, node_idx)
         define_binding_at(current_scope, name, TID_ERR, false, node_idx)
@@ -10740,6 +10743,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     mut body_idx := -1
     # -1 when the lambda declares no return type, which is the common case
     mut declared_return := -1
+    refuse_repeated_names(node, "param")
     if node.value == METHOD_VALUE:
         type_method_value(node_idx, scope_id)
     for child in node.children:

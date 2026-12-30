@@ -137,8 +137,9 @@ error[E203]: duplicate definition of 'size', which line 1 defines too
          ^
 ```
 
-Two fields of a struct can't have the same name either. A `guard` block declares
-its lock as a field, so the struct must not declare it again:
+Two fields of a struct can't have the same name either, nor can two variants of an
+enum or two parameters of a function. A `guard` block declares its lock as a field,
+so the struct must not declare it again:
 
 ```
 error[E203]: duplicate definition of 'mu', which line 2 defines too

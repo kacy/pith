@@ -123,8 +123,7 @@ A loop over `0..a.len()`, or over a range whose numbers are inside of the array,
 test at all.
 
 In a [release build](performance.md#release-builds), a loop over a whole array of up to 16
-elements that has another loop inside is written out, one pass after another. BLAKE2b,
-written as loops over its rounds and over a table, takes 28% less time that way.
+elements that has another loop inside is written out, one pass after another.
 
 ## Lists
 
@@ -155,8 +154,8 @@ A loop turns a list into an array, as in `first_four`.
 A variable, a parameter, a return value, a field, a global and another array can hold an
 array. Nothing else can, and you get E331 for the rest:
 
-- An element of a list, a map, a tuple or a channel, and the value of an optional, a
-  result or an enum variant.
+- An element of a list, a set, a tuple or a channel, a key or a value of a map, and the
+  value of an optional, a result or an enum variant.
 - A variable that a closure captures. The arguments of a `spawn` are fine, and the task
   gets copies.
 - A type parameter, so `first[T](x: T)` doesn't take one.

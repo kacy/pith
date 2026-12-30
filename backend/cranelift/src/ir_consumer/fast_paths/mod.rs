@@ -564,19 +564,11 @@ pub(super) fn inline_runtime_call(
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "pith_cstring_len")?;
             inline_cstring_len(codegen, builder, data_gv_cache, sentinel, args[0], fallback)
         }
-        ("pith_list_get_value" | "pith_list_get_value_unchecked", 2) => {
+        ("pith_list_get_value", 2) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
-            inline_list_get_value(
-                codegen,
-                builder,
-                data_gv_cache,
-                sentinel,
-                args[0],
-                args[1],
-                fname == "pith_list_get_value",
-            )
+            inline_list_get_value(codegen, builder, data_gv_cache, sentinel, args[0], args[1])
         }
         _ => return Ok(None),
     };

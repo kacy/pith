@@ -925,7 +925,7 @@ helpers (`pith_load_u*`, `pith_store_u*`),
 `pith_mask_eq16` (which of 16 bytes at an address have a given value),
 `pith_json_mask16` (which of the 16 bytes in two words JSON escapes),
 `pith_known_length` (always -1),
-`pith_cstring_byte_at`, `pith_cstring_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
+`pith_cstring_byte_at`, `pith_cstring_len`, `pith_list_len`, `pith_list_get_value`,
 `pith_list_get_value_strict`, `pith_list_set_{value,scalar}_{strict,checked}`,
 `rcall ... pith_list_get_opt_pair`, struct/weak/closure handle helpers
 (`pith_struct_{retain,release,set_dtor}`, weak field ops, `pith_share_into`,

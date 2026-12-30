@@ -428,7 +428,6 @@ fn invalid_list_handles_return_safe_defaults() {
     unsafe {
         assert_eq!(pith_list_len(bogus_list()), 0);
         assert_eq!(pith_list_get_value(bogus_list(), 0), 0);
-        assert_eq!(pith_list_get_value_unchecked(bogus_list(), 0), 0);
         assert_eq!(pith_list_set_value_checked(bogus_list(), 0, 7), 0);
         pith_list_reverse_value(bogus_list());
         pith_list_release(bogus_list());

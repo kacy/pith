@@ -363,6 +363,13 @@ fn push_alias_event_loop(body: AliasBody, kind: String, a: Int, b: Int, site: In
 
 fn push_guarded_store(body: AliasBody, target: Int, value: Int, site: Int, block: Int, loop_node: Int):
     push_alias_event_loop(body, "guarded", target, value, site, block, "", loop_node)
+    # the lock allows a change of what it guards. the value can also be one that it doesn't guard:
+    # a frozen list in a guarded struct, or what a local took elsewhere.
+    node := get_node(target)
+    if node.kind == "ident" or node.kind == "self" or get_node(site).kind != "assignment":
+        push_alias_event(body, "mutate", target, -1, site, block, "")
+    elif is_guarded_write(body, node.children[0]):
+        push_alias_event(body, "mutate", node.children[0], -1, site, block, "")
 
 # a value stored into a guarded collection may be one read under the same
 # guard, which stays there. that may leave the guard holding one buffer twice,
@@ -837,8 +844,7 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
         if rkind == "list" or rkind == "map" or rkind == "set":
             guarded := is_guarded_write(body, receiver)
             if node.value == "extend":
-                if not guarded:
-                    push_alias_event(body, "mutate", receiver, -1, idx, block, "")
+                push_alias_event(body, "mutate", receiver, -1, idx, block, "")
                 for child, i in node.children:
                     if i >= 1 and not content_safe(af, arg_value(child)):
                         if guarded:
@@ -852,13 +858,13 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
                             push_guarded_store(body, receiver, arg_value(child), idx, block, loop_node)
                         else:
                             push_alias_event_loop(body, "store", receiver, arg_value(child), idx, block, "", loop_node)
-            elif COLLECTION_MUTATORS.contains("," + node.value + ",") and not guarded:
+            elif COLLECTION_MUTATORS.contains("," + node.value + ","):
                 push_alias_event(body, "mutate", receiver, -1, idx, block, "")
             elif HIGHER_ORDER_METHODS.contains("," + node.value + ","):
                 record_higher_order_builtin_events(af, body, idx, receiver, node, block, not content_safe(af, receiver))
             return
         if receiver_is_runtime_buffer(receiver):
-            if BYTE_BUFFER_MUTATORS.contains("," + node.value + ",") and not is_guarded_write(body, receiver):
+            if BYTE_BUFFER_MUTATORS.contains("," + node.value + ","):
                 push_alias_event(body, "mutate", receiver, -1, idx, block, "")
             return
         if rkind != "" and BUILTIN_RECEIVER_KINDS.contains("," + rkind + ","):
@@ -871,16 +877,12 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
             handle_arg := arg_value(node.children[1])
             hn := get_node(handle_arg)
             if hn.kind == "field_access" and hn.children.len() >= 1:
-                recv := hn.children[0]
-                if not is_guarded_write(body, recv):
-                    push_alias_event(body, "mutate", recv, -1, idx, block, "")
+                push_alias_event(body, "mutate", hn.children[0], -1, idx, block, "")
             return
         if LIST_MUTATOR_BUILTINS.contains("," + bname + ",") and not af.defs.contains_key(node.children[0]):
             mut_child := if bname == "bytes_scan_json_structural": 4 else: 1
             if node.children.len() > mut_child:
-                target := arg_value(node.children[mut_child])
-                if not is_guarded_write(body, target):
-                    push_alias_event(body, "mutate", target, -1, idx, block, "")
+                push_alias_event(body, "mutate", arg_value(node.children[mut_child]), -1, idx, block, "")
             return
     if note_call_targets(af, body, idx):
         for child, i in node.children:
@@ -1179,7 +1181,9 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
                     push_source(r.sources, "z" + t.to_string() + "." + node.value)
                     return
                 if is_guarded_field(t, node.value):
+                    # the guard has this value, and not the local that has the guard
                     push_source(r.sources, "q" + guarded_lock_key(idx) + "\t" + node.value)
+                    return
         part_roots(af, base, r)
         return
     if kind == "index" and node.children.len() >= 1:
@@ -1701,7 +1705,7 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
         s := summary_of(af, t).unwrap_or(af.nothing)
         for key in s.mutated:
             arg := call_arg(af, call, t, key)
-            if arg >= 0 and not is_guarded_write(body, arg):
+            if arg >= 0:
                 mut r := alias_roots(af, st, arg)
                 if s.deep.contains(key):
                     whole := r

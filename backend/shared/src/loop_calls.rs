@@ -1,7 +1,8 @@
 //! What the runtime functions a loop calls do to the handles in it, for the
 //! passes that move header reads and checks out of loops.
 
-/// Runtime functions a loop may call and still have its list header reads hoisted.
+/// Runtime functions a loop may call and still have its list header reads hoisted. The
+/// retains in the `LOOP_RETAIN_` lists are here too.
 pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_green_maybe_yield",
     "pith_list_get_value_strict",
@@ -159,7 +160,34 @@ pub const KEEPING_CALLS: &[&[&str]] = &[
     LOOP_ALLOC_LIST_CALLS,
     LOOP_ALLOC_BYTES_CALLS,
     LOOP_ALLOC_CSTRING_CALLS,
-    LOOP_RETAIN_LIST_CALLS,
-    LOOP_RETAIN_BYTES_CALLS,
-    LOOP_RETAIN_CSTRING_CALLS,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_table::runtime_decl;
+
+    /// Nothing else would notice a name that no function has. The loops would only be slower.
+    #[test]
+    fn every_name_is_one_of_a_function() {
+        let lists = include_str!("../../../std/runtime/lists.pith");
+        let bytes = include_str!("../../../std/bytes.pith");
+        let is_known = |name: &str| match name.strip_prefix("c.") {
+            Some(symbol) => bytes.contains(&format!(" fn {symbol}(")),
+            None => runtime_decl(name).is_some() || lists.contains(&format!("pub fn {name}(")),
+        };
+        let others = [
+            LOOP_RETAIN_LIST_CALLS,
+            LOOP_RETAIN_BYTES_CALLS,
+            LOOP_RETAIN_CSTRING_CALLS,
+            LOOP_RELEASE_LIST_CALLS,
+            LOOP_RELEASE_BYTES_CALLS,
+            LOOP_RELEASE_CSTRING_CALLS,
+            LOOP_RELEASE_OTHER_CALLS,
+            LOOP_PRESERVE_LIVE_CALLS,
+        ];
+        let names = KEEPING_CALLS.iter().chain(&others).copied().flatten().copied();
+        let unknown: Vec<&str> = names.filter(|name| !is_known(name)).collect();
+        assert!(unknown.is_empty(), "{unknown:?}");
+    }
+}

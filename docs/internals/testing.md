@@ -55,6 +55,10 @@ initializers. The first process still applies the filter and the tags, and print
 the totals. Under `PITH_GREEN=0`, the thread of a task ends with the task, so
 the tests can be forks again.
 
+`pith` passes `SIGTERM` and `SIGHUP` on to the program that it runs, and the first
+process of a test program passes them on to the process of the test, so none of the
+three stays behind. Nothing can pass on a `SIGKILL`.
+
 ## Assertions
 
 The built-in assertions are `assert`, `assert_eq` and `assert_ne`:
@@ -464,7 +468,8 @@ other kinds of test, all wired through the `Makefile`:
   `tests/testrunner/no_tests.pith` once, and `tests/testrunner/messages.pith`,
   where each test fails in another way, once. `tests/testrunner/tasks.pith`, whose
   initializers start tasks, runs three ways. The script compares every line with
-  the golden files in `tests/testrunner/expected/`. The JSON records are a contract with whatever
+  the golden files in `tests/testrunner/expected/`. Then it stops `pith` while
+  `tests/testrunner/waiting.pith` waits, and checks that its processes end. The JSON records are a contract with whatever
   reads them, so they are pinned line for line instead of grepped: a record
   that silently drops a field still passes a grep and breaks every reader.
   Durations vary, so `"duration_ms":<n>` is rewritten to `"duration_ms":<ms>`

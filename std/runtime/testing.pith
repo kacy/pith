@@ -25,6 +25,7 @@ extern "c":
 
 extern "pith":
     fn pith_thread_count() -> Int
+    fn pith_signals_pass_on(process: Int)
 
 # how the process of a test ends once it has reported that itself. any other code but 0 is
 # a failure that nobody has reported yet
@@ -140,7 +141,9 @@ impl Test:
 
     # wait for the test's process, and count the test
     fn watch(child: Int):
+        unsafe pith_signals_pass_on(max(child, 0))
         status := if child < 0: children.LOST else: children.last_status(child)
+        unsafe pith_signals_pass_on(0)
         if status == 0:
             self.report("passed", "ok", none, NO_PLACE)
         elif status != SKIPPED and status != FAILED:

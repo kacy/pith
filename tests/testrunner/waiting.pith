@@ -1,0 +1,28 @@
+# a program that waits, for the checks of what a signal to `pith` ends. it writes the number
+# of the process that waits to the file in PID_FILE. TASK has an initializer start a task, and
+# DRAIN has the program end in its own way.
+# tooling/test_runner_goldens.sh sends the signals.
+
+import std.fs as fs
+import std.signal as signal
+
+fn one() -> Int:
+    return 1
+
+STARTED := if env("TASK") == "": 0 else: await spawn one()
+
+fn say_and_wait():
+    fs.write_atomic(env("PID_FILE"), signal.pid().to_string()) catch false
+    sleep(60000)
+
+test "a test that waits":
+    say_and_wait()
+
+fn main():
+    if env("DRAIN") == "":
+        say_and_wait()
+        return
+    signal.notify_shutdown() catch 0
+    spawn say_and_wait()
+    print("draining after {signal.name(signal.wait_forever())}")
+    exit(5)

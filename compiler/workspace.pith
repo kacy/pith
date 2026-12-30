@@ -28,8 +28,7 @@ pub fn open_workspace() -> String!:
         print_err("llvm: keeping {workspace}")
     if os.get_env("PITH_KEEP_RUN_ARTIFACTS") != none:
         keeps_workspace = true
-    if not keeps_workspace:
-        watch_signals()!
+    watch_signals()!
     return workspace
 
 ## remove the directory, unless a setting keeps it. false when that fails.
@@ -57,24 +56,32 @@ pub fn run_step(command: process.Command, name: String) -> Bool!:
     return true
 
 ## run a command on this process's own streams, and return its status. a signal that
-## ends this process meanwhile removes the directory first. `takes_ctrl_c` leaves ctrl-c
-## to the command.
-pub fn run_to_end(command: process.Command, name: String, takes_ctrl_c: Bool) -> Int!:
+## ends this process meanwhile removes the directory first. `is_program` says that the
+## command is the user's program: a signal is for that, and this process waits for what the
+## program makes of it.
+pub fn run_to_end(command: process.Command, name: String, is_program: Bool) -> Int!:
     child := command.start_attached()!
+    mut passed_on := 0
     while child.try_wait() == none:
         caught := signals.wait_forever()
         if caught < 0:
             # the signals aren't watched
             child.wait()
-        elif signals.shutdown_signals().contains(caught) and not (takes_ctrl_c and caught == signals.SIGINT):
-            if not takes_ctrl_c:
+        elif signals.shutdown_signals().contains(caught):
+            if not is_program:
                 child.kill()
-            end_with(caught)
+                end_with(caught)
+            # a terminal sends ctrl-c to the program as well
+            elif caught != signals.SIGINT:
+                passed_on = caught
+                child.child.send(caught)
     # a child that a signal ended has no exit code of its own, so say what happened.
     # the status is the one that a shell reports.
     if let number = child.signal():
+        if number == passed_on:
+            end_with(number)
         # a step that was told to stop has nothing to report
-        if takes_ctrl_c or not signals.shutdown_signals().contains(number):
+        if is_program or not signals.shutdown_signals().contains(number):
             print_err("pith: {name} {crash_text(number)}")
     return child.wait()
 

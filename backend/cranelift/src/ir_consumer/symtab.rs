@@ -1,19 +1,47 @@
 //! Backtrace symbol/line/file tables and overflow trap table `.rodata` emission.
 //!
-//! Layout matches `pith_runtime::backtrace::{SymEntry, LineEntry, FileEntry, SymtabDesc}`.
+//! Layout matches `pith_runtime::backtrace::{SymEntry, LineEntry, PlaceEntry, FileEntry, SymtabDesc}`.
 
 use crate::{CodeGen, CompileError};
+use cranelift::codegen::ir::SourceLoc;
 use cranelift::codegen::CompiledCode;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use pith_backend_shared::ir_symbols::has_frame;
+use pith_runtime::backtrace::{LOC_LINE_BITS, LOC_LINE_MASK, LOC_MAX_FILE_ID};
 use std::collections::HashMap;
 
 pub(super) struct CompiledSym {
-    pub(super) func_id: FuncId,
-    pub(super) display_name: String,
-    pub(super) code_len: u32,
-    pub(super) def_loc: u32,
-    pub(super) lines: Vec<(u32, u32)>,
+    func_id: FuncId,
+    /// What a trace calls the function. Empty when it has no frame.
+    display_name: String,
+    code_len: u32,
+    def_loc: u32,
+    /// Where the code of each source location starts.
+    lines: Vec<(u32, u32)>,
+    inlined: Vec<InlinedLine>,
+}
+
+/// A line of a function that was copied into its caller. Lines are packed, and 0 when unknown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) struct InlinedLine {
+    pub(super) callee: FuncId,
+    pub(super) line: u32,
+    pub(super) call_line: u32,
+}
+
+impl InlinedLine {
+    /// Marks a source location that is an index into the caller's `InlinedLine`s. A packed
+    /// line has a lower file number.
+    const MARK: u32 = (LOC_MAX_FILE_ID + 1) << LOC_LINE_BITS;
+
+    pub(super) fn location(index: usize) -> Option<SourceLoc> {
+        // the highest one would be cranelift's "no location"
+        (index < LOC_LINE_MASK as usize).then(|| SourceLoc::new(Self::MARK | index as u32))
+    }
+
+    pub(super) fn index(location: u32) -> Option<usize> {
+        (location >= Self::MARK).then_some((location & LOC_LINE_MASK) as usize)
+    }
 }
 
 /// Remap only file IDs referenced by live functions into a dense 1-based table.
@@ -43,28 +71,37 @@ pub(super) fn build_dense_file_table(
     (live_files, ir_to_dense_file)
 }
 
-/// Extract per-function deduplicated `(pc_offset, packed_loc)` entries for
-/// functions that have a frame in a stack trace.
+/// Extract per-function deduplicated `(pc_offset, location)` entries for functions that have
+/// a frame in a stack trace, or contain the code of others.
 pub(super) fn collect_compiled_sym(
     func_id: FuncId,
     func_name: &str,
-    display_name: String,
+    mut display_name: String,
     def_loc: u32,
+    inlined: Option<Vec<InlinedLine>>,
     code: &CompiledCode,
 ) -> Option<CompiledSym> {
+    let inlined = inlined.unwrap_or_default();
     if !has_frame(func_name, &display_name) {
-        return None;
+        if inlined.is_empty() {
+            return None;
+        }
+        display_name.clear();
     }
     let code_len = code.buffer.total_size();
     let mut lines: Vec<(u32, u32)> = Vec::new();
     for sl in code.buffer.get_srclocs_sorted() {
-        if sl.loc.is_default() {
-            continue;
-        }
-        let packed = sl.loc.bits();
-        if packed == 0 {
-            continue;
-        }
+        let packed = if sl.loc.is_default() {
+            // code without a location has the line of the code before it. a function that
+            // was copied there ends with its last located instruction
+            let before = lines.last().and_then(|&(_, location)| InlinedLine::index(location));
+            let Some(index) = before else {
+                continue;
+            };
+            inlined[index].call_line
+        } else {
+            sl.loc.bits()
+        };
         if lines.last().is_some_and(|&(_, prev)| prev == packed) {
             continue;
         }
@@ -82,6 +119,7 @@ pub(super) fn collect_compiled_sym(
         code_len,
         def_loc,
         lines,
+        inlined,
     })
 }
 
@@ -149,8 +187,30 @@ fn intern_str<'a>(
     }
 }
 
-/// Emit `__pith_strtab`, `__pith_filetab`, `__pith_linetab`, `__pith_symtab`,
-/// and the root `__pith_symtab_desc` descriptor.
+/// The table of places in source functions, each once.
+#[derive(Default)]
+struct Places {
+    /// PlaceEntry { name_off: u32, name_len: u32, packed_loc: u32, caller: u32 }
+    bytes: Vec<u8>,
+    known: HashMap<((u32, u32), u32, u32), u32>,
+}
+
+impl Places {
+    /// The number of a place, counted from 1. `caller` is the number of the call it was
+    /// inlined at, or 0.
+    fn number(&mut self, name: (u32, u32), line: u32, caller: u32) -> u32 {
+        let next = self.known.len() as u32 + 1;
+        *self.known.entry((name, line, caller)).or_insert_with(|| {
+            for word in [name.0, name.1, line, caller] {
+                self.bytes.extend_from_slice(&word.to_le_bytes());
+            }
+            next
+        })
+    }
+}
+
+/// Emit `__pith_strtab`, `__pith_filetab`, `__pith_linetab`, `__pith_placetab`,
+/// `__pith_symtab`, and the root `__pith_symtab_desc` descriptor.
 pub(super) fn emit_symtab_data(
     codegen: &mut CodeGen,
     desc_id: DataId,
@@ -168,21 +228,40 @@ pub(super) fn emit_symtab_data(
         file_buf.extend_from_slice(&len.to_le_bytes());
     }
 
-    // SymEntry (32 bytes) + LineEntry (8 bytes)
+    // the name and the first line of each function that has a frame
+    let mut functions: HashMap<FuncId, ((u32, u32), u32)> = HashMap::with_capacity(syms.len());
+    for sym in syms {
+        let name = intern_str(&mut strtab, &mut str_dedup, &sym.display_name);
+        functions.insert(sym.func_id, (name, sym.def_loc));
+    }
+
+    // SymEntry (32 bytes) + LineEntry (8 bytes), which holds the number of a place
+    let mut places = Places::default();
+    let mut place = |func_id: FuncId, line: u32, caller: u32| {
+        let (name, def_loc) = functions.get(&func_id).copied().unwrap_or_default();
+        places.number(name, if line == 0 { def_loc } else { line }, caller)
+    };
     let mut line_buf: Vec<u8> = Vec::new();
     let mut line_total: usize = 0;
     let mut sym_buf: Vec<u8> = vec![0u8; syms.len() * 32];
     for (i, sym) in syms.iter().enumerate() {
-        let (name_off, name_len) =
-            intern_str(&mut strtab, &mut str_dedup, sym.display_name.as_str());
+        let ((name_off, name_len), _) = functions[&sym.func_id];
         let (line_start, line_count) = if sym.lines.is_empty() {
             (0u32, 0u32)
         } else if let (Ok(start32), Ok(count32)) =
             (u32::try_from(line_total), u32::try_from(sym.lines.len()))
         {
-            for &(pc_off, packed_loc) in &sym.lines {
+            for &(pc_off, location) in &sym.lines {
+                let number = match InlinedLine::index(location) {
+                    Some(index) => {
+                        let InlinedLine { callee, line, call_line } = sym.inlined[index];
+                        let call = place(sym.func_id, call_line, 0);
+                        place(callee, line, call)
+                    }
+                    None => place(sym.func_id, location, 0),
+                };
                 line_buf.extend_from_slice(&pc_off.to_le_bytes());
-                line_buf.extend_from_slice(&packed_loc.to_le_bytes());
+                line_buf.extend_from_slice(&number.to_le_bytes());
             }
             line_total += sym.lines.len();
             (start32, count32)
@@ -220,17 +299,19 @@ pub(super) fn emit_symtab_data(
     };
 
     let lines_data_id = define_ro_table(codegen, "__pith_linetab", 4, line_buf)?;
+    let places_len = places.known.len();
+    let places_data_id = define_ro_table(codegen, "__pith_placetab", 4, places.bytes)?;
     let files_data_id = define_ro_table(codegen, "__pith_filetab", 4, file_buf)?;
     let strs_len = strtab.len();
     let strs_data_id = define_ro_table(codegen, "__pith_strtab", 1, strtab)?;
 
-    // SymtabDesc (11 words, align 8). the last three stay zero: no place table,
-    // because an inlined call keeps its caller's line, and no next descriptor
+    // SymtabDesc (11 words, align 8). the last one stays zero: no next descriptor
     let mut desc_buf = vec![0u8; 88];
     desc_buf[8..16].copy_from_slice(&(syms.len() as u64).to_le_bytes());
     desc_buf[24..32].copy_from_slice(&(line_total as u64).to_le_bytes());
     desc_buf[40..48].copy_from_slice(&(files.len() as u64).to_le_bytes());
     desc_buf[56..64].copy_from_slice(&(strs_len as u64).to_le_bytes());
+    desc_buf[72..80].copy_from_slice(&(places_len as u64).to_le_bytes());
     let mut desc_dd = DataDescription::new();
     desc_dd.set_align(8);
     desc_dd.define(desc_buf.into_boxed_slice());
@@ -239,6 +320,7 @@ pub(super) fn emit_symtab_data(
         (16, lines_data_id),
         (32, files_data_id),
         (48, strs_data_id),
+        (64, places_data_id),
     ] {
         if let Some(id) = maybe_id {
             let gv = codegen.module.declare_data_in_data(id, &mut desc_dd);

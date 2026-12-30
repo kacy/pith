@@ -166,6 +166,27 @@ fn given_to_a_function() -> Int:
     rows := ["a"]
     return await begin(toucher(rows), rows)
 
+# a list without a closure can still have what a closure returned.
+fn getter(rows: List[String]) -> fn() -> List[String]:
+    return fn() => rows
+
+fn returned_by_the_closure() -> Int:
+    rows := ["a"]
+    get := getter(rows)
+    mut all: List[List[String]] := []
+    all.push(get())
+    task := spawn touch(rows)
+    return all[0].len() + await task
+
+fn returned_into_a_part() -> Int:
+    rows := ["a"]
+    get := getter(rows)
+    mut all: List[List[String]] := []
+    made := (all, fn() => 1)
+    made.0.push(get())
+    task := spawn touch(rows)
+    return all[0].len() + (made.1)() + await task
+
 fn sent() -> Int:
     rows := ["a"]
     run := toucher(rows)
@@ -199,4 +220,4 @@ fn main():
     print("{result_and_closure_in_a_list()} {result_is_sent()}")
     print("{await owner_goes_with_the_scope()} {await drop_calls_it()}")
     print("{kept_by_map()} {kept_by_filter()} {kept_by_a_closure_in_filter()} {kept_by_reduce()}")
-    print("{kept_by_map_with_two_arguments()}")
+    print("{kept_by_map_with_two_arguments()} {returned_by_the_closure()} {returned_into_a_part()}")

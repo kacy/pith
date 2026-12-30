@@ -5,10 +5,9 @@ from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_check_deferred_body
 from checker_guards import is_one_lock_in, COLLECTION_MUTATORS, BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
-from checker_tables import interface_value_implementers, c_get_expr_type, field_write_key, writes_through_pointer, parse_integer_string
+from checker_tables import interface_value_implementers, is_interface_type, c_get_expr_type, field_write_key, writes_through_pointer, parse_integer_string
 from taken_values import is_taken_twice
 from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, HIGHER_ORDER_METHODS, callback_builtin, builtin_args, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_in, types_within
-
 
 # how often a summary can change before it keeps every fact that it had
 MAX_SUMMARY_CHANGES := 12
@@ -1170,6 +1169,29 @@ fn type_hides_parts(af: AliasFlow, tid: Int) -> Bool:
     if not af.hides.contains_key(tid):
         af.hides.insert(tid, parts_of_type(tid).filter(fn(part: Int) => is_error_type(part) or get_type_info(part).kind == "function").len() > 0)
     return af.hides[tid]
+
+# the kinds of types whose values have only what the types in them say
+PLAIN_KINDS := ",primitive,list,set,map,array,tuple,optional,result,struct,task,channel,"
+
+fn is_plain_type(tid: Int) -> Bool:
+    return not is_error_type(tid) and not is_interface_type(tid) and PLAIN_KINDS.contains(",{get_type_info(tid).kind},")
+
+# whether the values of two nodes can have a buffer in common, by their types. an enum or an interface
+# value can have any buffer, and so can a closure in `idx`. what only a closure in `other` has doesn't
+# count.
+fn can_share_with(af: AliasFlow, idx: Int, other: Int) -> Bool:
+    mut parts: List[Int] := []
+    for tid in node_typings(idx):
+        parts.extend(parts_of_type(tid))
+    if parts.is_empty() or node_typings(other).is_empty() or not parts.filter(fn(part: Int) => not is_plain_type(part)).is_empty():
+        return true
+    for tid in node_typings(other):
+        for part in parts_of_type(tid):
+            if get_type_info(part).kind == "function":
+                continue
+            if not is_plain_type(part) or type_shares(af, part) and not parts.filter(fn(mine: Int) => types_fit(mine, part)).is_empty():
+                return true
+    return false
 
 # resolve the functions a call may run; false when it runs none the program declares
 fn note_call_targets(af: AliasFlow, body: AliasBody, idx: Int) -> Bool:
@@ -4288,7 +4310,7 @@ fn ways_into(af: AliasFlow, body: AliasBody, l: Int) -> ClosureWays:
 
 fn note_value_of(af: AliasFlow, body: AliasBody, l: Int, value: Int):
     body.ways.get_or_insert(l, ClosureWays()).values.push(value)
-    for owner in owners_of(af, value):
+    for owner in owners_of(af, value, l):
         push_local(body.ways.get_or_insert(owner, ClosureWays()).parts, l)
 
 # whether a closure can be put into the value of a node later, so that each name of it has that
@@ -4296,22 +4318,25 @@ fn is_shared_holder(af: AliasFlow, idx: Int) -> Bool:
     return hides_parts(af, idx) and receiver_kind(idx) != "function"
 
 # the locals that the value of a node can be a part of, or that can be a part of it, so that a
-# closure put into the value gets into them. GLOBAL_OWNER is there for a module global.
-fn owners_of(af: AliasFlow, idx: Int) -> List[Int]:
+# closure put into the value gets into them. GLOBAL_OWNER is there for a module global. `named` is a
+# local that the value gets, and a local whose type has nothing in common with it is no owner.
+fn owners_of(af: AliasFlow, idx: Int, named: Int = -1) -> List[Int]:
     mut owners: List[Int] := []
-    add_owners(af, idx, owners)
+    add_owners(af, idx, named, owners)
     return owners
 
-fn add_owners(af: AliasFlow, idx: Int, owners: List[Int]):
+fn add_owners(af: AliasFlow, idx: Int, named: Int, owners: List[Int]):
     if idx < 0 or not (is_shared_holder(af, idx) or node_may_share(af, idx)):
         return
     kind := node_kind(idx)
     if kind == "self" or kind == "ident":
-        if af.defs.contains_key(idx):
-            push_local(owners, if names_global(af, idx): GLOBAL_OWNER else: af.defs[idx])
+        if names_global(af, idx):
+            push_local(owners, GLOBAL_OWNER)
+        elif af.defs.contains_key(idx) and (named < 0 or can_share_with(af, idx, named)):
+            push_local(owners, af.defs[idx])
     elif kind != "lambda" and not is_new_list_of_closures(af, idx):
         for child in get_node(idx).children:
-            add_owners(af, arg_value(child), owners)
+            add_owners(af, arg_value(child), named, owners)
 
 # whether a builtin makes a new collection that has closures and nothing that a closure can be put
 # into, as `hooks.copy()` does
@@ -4437,7 +4462,7 @@ fn is_outside(af: AliasFlow, body: AliasBody, value: Int, block: Int) -> Bool:
         if l == GLOBAL_OWNER or not inside_block(af, block, l):
             return true
         for whole in ways_into(af, body, l).values:
-            add_owners(af, whole, owners)
+            add_owners(af, whole, -1, owners)
     return false
 
 # the first guarded buffer a value holds, as a source, or "". `held` has the keys of locks that

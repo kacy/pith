@@ -143,6 +143,43 @@ fn owner_is_gone_before() -> Task[Int]:
         print("{run()}")
     return spawn touch(rows)
 
+fn start(rows: List[String]) -> Task[Int]:
+    return spawn touch(rows)
+
+fn hook_for(parts: List[List[String]]) -> Hook:
+    return Hook(fn() => parts.len(), parts.len())
+
+fn hooks_for(parts: List[List[String]]) -> List[fn() -> Int]:
+    return [fn() => parts.len()]
+
+fn number_of(parts: List[List[String]]) -> Int:
+    hook := hook_for(parts)
+    return (hook.run)()
+
+fn number_again(parts: List[List[String]]) -> Int:
+    hooks := hooks_for(parts)
+    return hooks[0]()
+
+# a list of lists can't have the closure that a helper makes over it
+fn used_by_a_helper() -> Int:
+    parts := [["a"], ["b"]]
+    n := number_of(parts) + number_again(parts)
+    tasks := parts.map(start)
+    return n + await tasks[0] + await tasks[1]
+
+fn touching(rows: List[String]) -> Hook:
+    return Hook(fn() => touch(rows), 1)
+
+fn hook_of_a_copy() -> Int:
+    rows := ["a"]
+    first := touching(rows)
+    n := (first.run)()
+    mine := rows.copy()
+    second := touching(mine)
+    third := touching(rows.copy())
+    task := spawn touch(rows)
+    return n + (second.run)() + (third.run)() + await task
+
 fn everyone_reads() -> Int:
     rows := ["a", "b"]
     run := size_of(rows)
@@ -157,3 +194,4 @@ fn main():
     print("{await owner_is_gone_before()}")
     print("{everyone_reads()} {copy_of_the_result()}")
     print("{builtin_keeps_a_copy()} {builtin_keeps_another_list()}")
+    print("{used_by_a_helper()} {hook_of_a_copy()}")

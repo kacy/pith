@@ -1,0 +1,545 @@
+# checker_inference.pith: types that the program does not write
+#
+# the type parameters of a call follow from the types of its arguments and from the bounds of
+# the declaration. a literal takes its type from the place that its value goes to, which
+# literal_targets holds. a name bound to an empty literal or to `none` stays open until its
+# uses say what it holds. checker.pith decides when to ask, since it checks the expressions.
+
+from types import ti_function, ti_optional, ti_tuple, add_type_info, get_type_info, get_type_name, is_array_type, is_integer_type, is_error_type, is_none_type, TID_ERR, type_text
+from scope import lookup_binding_index
+from ast import Node, get_node, node_kind, node_value, strip_generic_params, branch_ends, unwrap_arm_expr
+from checker_modules import module_generic_target_name, split_qualified_name
+from checker_tables import c_get_expr_type, struct_instance_decl_of, enum_instance_decl_of, decode_tid_list
+from checker_equality import types_structurally_equal
+from checker_type_intern import intern_list_type, intern_map_type
+from checker_diagnostics import report_error_at, report_error, report_error_with_fix
+from checker_state import Takes, enum_instance_base_name, enum_instance_type_args, generic_declaration_map, generic_inference_subst, impl_interface_args, literal_targets, module_aliases, open_empty_literal_bindings, place_takes, struct_instance_base_name, struct_instance_type_args
+from checker_names import get_generic_declaration_index, has_generic_declaration
+from checker_types import check_type_parameter_bounds, enter_signature_scope, leave_signature_scope, name_without_module, resolve_type_implementation, resolve_type_name_module_scoped, trim_type_text
+from checker_declarations import decode_impl_iface_args, iface_type_arg_names, iface_type_base_name, type_node_mentions
+
+# the value of a lambda node that stands for a method without a call (see
+# check_method_value). its parameters have no written types: they take those of the
+# method.
+pub METHOD_VALUE := "method"
+
+# ---------------------------------------------------------------
+# the type parameters of a call
+# ---------------------------------------------------------------
+
+# fix a generic method's own type parameters from the argument types at one
+# call site, in declaration order. this is check_generic_function_call's
+# inference step applied to a method: unify each written parameter type against
+# the checked argument type, fill anything still free from the interface bounds
+# on the declaration, then verify those bounds hold. answers [] when a
+# parameter stays unbound or a bound fails, having reported; a method with type
+# parameters always has at least one, so an empty answer is unambiguous.
+pub fn infer_method_type_arguments(method_node: Node, decl_idx: Int, method_name: String, method_params: List[String], arg_types: List[Int]) -> List[Int]:
+    mut empty: List[Int] := []
+    mut param_type_nodes: List[Int] := []
+    for child in method_node.children:
+        cn := get_node(child)
+        if cn.kind == "param":
+            if cn.children.len() > 0:
+                param_type_nodes.push(cn.children[0])
+            else:
+                param_type_nodes.push(-1)
+    if arg_types.len() != param_type_nodes.len():
+        report_error("E207", method_name + " expects " + param_type_nodes.len().to_string() + " arguments, got " + arg_types.len().to_string())
+        return empty
+    generic_inference_subst = {}
+    infer_scope := enter_signature_scope(decl_idx)
+    mut pidx := 0
+    for ptn in param_type_nodes:
+        if ptn >= 0 and pidx < arg_types.len():
+            if infer_generic_subst_from_type_node(ptn, arg_types[pidx], method_params) == false:
+                leave_signature_scope(infer_scope)
+                return empty
+        pidx += 1
+    infer_subst_from_bounds(method_node, method_params)
+    leave_signature_scope(infer_scope)
+    mut subst_args: List[Int] := []
+    for gp in method_params:
+        if generic_inference_subst.contains_key(gp):
+            subst_args.push(generic_inference_subst[gp])
+        else:
+            report_error("E222", "cannot infer type parameter " + gp)
+            return empty
+    if check_type_parameter_bounds(decl_idx, generic_inference_subst) == false:
+        return empty
+    return subst_args
+
+# match a written type with the type of an argument, and note in generic_inference_subst what
+# that says about the type parameters. false when it contradicts an earlier argument.
+pub fn infer_generic_subst_from_type_node(type_idx: Int, actual_tid: Int, generic_params: List[String]) -> Bool:
+    if type_idx < 0 or actual_tid < 0:
+        return true
+    node := get_node(type_idx)
+    if node.kind == "type":
+        return infer_generic_subst_from_type_text(node.value, actual_tid, generic_params)
+
+    actual_info := get_type_info(actual_tid)
+
+    if node.kind == "generic_type":
+        for gp in generic_params:
+            normalized_gp := trim_type_text(gp)
+            if normalized_gp == trim_type_text(node.value):
+                return bind_inferred_generic_type(normalized_gp, actual_tid)
+        if node.value == "List":
+            if actual_info.kind == "list" and node.children.len() > 0:
+                return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
+            return true
+        if node.value == "Array":
+            return actual_info.kind != "array" or infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
+        if node.value == "Set":
+            if actual_info.kind == "set" and node.children.len() > 0:
+                return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
+            return true
+        if node.value == "Task":
+            if actual_info.kind == "task" and node.children.len() > 0:
+                return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
+            return true
+        if node.value == "Channel":
+            if actual_info.kind == "channel" and node.children.len() > 0:
+                return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
+            return true
+        if node.value == "Map":
+            if actual_info.kind == "map" and node.children.len() > 1:
+                if infer_generic_subst_from_type_node(node.children[0], actual_info.key_type, generic_params) == false:
+                    return false
+                return infer_generic_subst_from_type_node(node.children[1], actual_info.value_type, generic_params)
+            return true
+        if struct_instance_base_name.contains_key(actual_tid) and struct_instance_type_args.contains_key(actual_tid):
+            if generic_type_name_matches_instance(node.value, actual_tid, false):
+                inst_args := decode_tid_list(struct_instance_type_args[actual_tid])
+                for child, ci in node.children:
+                    if ci < inst_args.len():
+                        if infer_generic_subst_from_type_node(child, inst_args[ci], generic_params) == false:
+                            return false
+                return true
+        if enum_instance_base_name.contains_key(actual_tid) and enum_instance_type_args.contains_key(actual_tid):
+            if generic_type_name_matches_instance(node.value, actual_tid, true):
+                inst_args := decode_tid_list(enum_instance_type_args[actual_tid])
+                for child, ci in node.children:
+                    if ci < inst_args.len():
+                        if infer_generic_subst_from_type_node(child, inst_args[ci], generic_params) == false:
+                            return false
+                return true
+        return true
+
+    if node.kind == "optional_type":
+        if actual_info.kind == "optional" and node.children.len() > 0:
+            return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
+        return true
+
+    if node.kind == "result_type":
+        if actual_info.kind == "result" and node.children.len() > 0:
+            if infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params) == false:
+                return false
+            if node.children.len() > 1 and actual_info.value_type >= 0:
+                return infer_generic_subst_from_type_node(node.children[1], actual_info.value_type, generic_params)
+        return true
+
+    if node.kind == "tuple_type":
+        if actual_info.kind == "tuple":
+            for child, i in node.children:
+                if i < actual_info.elements.len():
+                    if infer_generic_subst_from_type_node(child, actual_info.elements[i], generic_params) == false:
+                        return false
+        return true
+
+    if node.kind == "fn_type":
+        if actual_info.kind == "function":
+            for child, i in node.children:
+                cn := get_node(child)
+                if cn.kind == "param":
+                    if i < actual_info.param_types.len():
+                        if infer_generic_subst_from_type_node(cn.children[0], actual_info.param_types[i], generic_params) == false:
+                            return false
+                    continue
+                if cn.kind == "returns":
+                    if cn.children.len() > 0:
+                        return infer_generic_subst_from_type_node(cn.children[0], actual_info.return_type, generic_params)
+        return true
+
+    return true
+
+fn infer_generic_subst_from_type_text(type_name: String, actual_tid: Int, generic_params: List[String]) -> Bool:
+    if actual_tid < 0:
+        return true
+    trimmed := trim_type_text(type_name)
+    for gp in generic_params:
+        normalized_gp := trim_type_text(gp)
+        if normalized_gp == trimmed:
+            return bind_inferred_generic_type(normalized_gp, actual_tid)
+
+    actual_info := get_type_info(actual_tid)
+
+    if let body = trimmed.strip_suffix("]"):
+        if let inner_text = body.strip_prefix("List["):
+            if actual_info.kind != "list":
+                return true
+            return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
+
+        if let inner_text = body.strip_prefix("Set["):
+            if actual_info.kind != "set":
+                return true
+            return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
+
+        if let inner_text = body.strip_prefix("Task["):
+            if actual_info.kind != "task":
+                return true
+            return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
+
+        if let inner_text = body.strip_prefix("Channel["):
+            if actual_info.kind != "channel":
+                return true
+            return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
+
+        if let map_args_text = body.strip_prefix("Map["):
+            if actual_info.kind != "map":
+                return true
+            args := split_top_level_type_args(map_args_text)
+            if args.len() > 0:
+                if not infer_generic_subst_from_type_text(args[0], actual_info.key_type, generic_params):
+                    return false
+            if args.len() > 1:
+                return infer_generic_subst_from_type_text(args[1], actual_info.value_type, generic_params)
+            return true
+
+    bracket := trimmed.index_of("[")
+    if bracket > 0 and trimmed.ends_with("]"):
+        expected_base := trimmed.substring(0, bracket)
+        args := split_top_level_type_args(trimmed.substring(bracket + 1, trimmed.len() - 1))
+        if struct_instance_base_name.contains_key(actual_tid) and struct_instance_type_args.contains_key(actual_tid):
+            if generic_type_name_matches_instance(expected_base, actual_tid, false):
+                inst_args := decode_tid_list(struct_instance_type_args[actual_tid])
+                for arg_text, ai in args:
+                    if ai < inst_args.len():
+                        if infer_generic_subst_from_type_text(arg_text, inst_args[ai], generic_params) == false:
+                            return false
+                return true
+        if enum_instance_base_name.contains_key(actual_tid) and enum_instance_type_args.contains_key(actual_tid):
+            if generic_type_name_matches_instance(expected_base, actual_tid, true):
+                inst_args := decode_tid_list(enum_instance_type_args[actual_tid])
+                for arg_text, ai in args:
+                    if ai < inst_args.len():
+                        if infer_generic_subst_from_type_text(arg_text, inst_args[ai], generic_params) == false:
+                            return false
+                return true
+
+    return true
+
+fn split_top_level_type_args(text: String) -> List[String]:
+    mut parts: List[String] := []
+    mut start := 0
+    mut depth := 0
+    for i in 0..text.len():
+        ch := text[i]
+        if ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.push(trim_type_text(text.substring(start, i)))
+            start = i + 1
+    parts.push(trim_type_text(text.substring(start, text.len())))
+    return parts
+
+# true when a written generic base name (bare `Chain` or module-qualified
+# `m.Chain`) refers to the same generic struct or enum declaration that
+# produced `actual_tid`. comparing declaration indices handles both qualified
+# parameter types (`m.Chain[T]`) and ambiguous same-named generics across
+# modules (`mod_a__Chain[Int]`).
+pub fn generic_type_name_matches_instance(written_base: String, actual_tid: Int, is_enum: Bool) -> Bool:
+    clean_written := strip_generic_params(written_base)
+    inst_base := if is_enum: enum_instance_base_name[actual_tid] else: struct_instance_base_name[actual_tid]
+    if strip_generic_params(inst_base) == clean_written:
+        return true
+    mut decl_idx := -1
+    parts := split_qualified_name(clean_written)
+    if parts.0.len() > 0 and module_aliases.contains_key(parts.0):
+        mkey := module_generic_target_name(module_aliases[parts.0], parts.1)
+        if generic_declaration_map.contains_key(mkey):
+            decl_idx = generic_declaration_map[mkey]
+        elif has_generic_declaration(parts.1):
+            decl_idx = get_generic_declaration_index(parts.1)
+    elif has_generic_declaration(clean_written):
+        decl_idx = get_generic_declaration_index(clean_written)
+    if decl_idx < 0:
+        return false
+    actual_decl := if is_enum: enum_instance_decl_of(actual_tid) else: struct_instance_decl_of(actual_tid)
+    return actual_decl >= 0 and actual_decl == decl_idx
+
+fn bind_inferred_generic_type(name: String, actual_tid: Int) -> Bool:
+    if generic_inference_subst.contains_key(name):
+        existing := generic_inference_subst[name]
+        if types_structurally_equal(existing, actual_tid) == false:
+            report_error("E219", "type parameter inference mismatch for " + name + ": " + type_text(existing) + " vs " + type_text(actual_tid))
+            return false
+        generic_inference_subst.insert(name, with_known_parts(existing, actual_tid))
+        return true
+    generic_inference_subst.insert(name, actual_tid)
+    return true
+
+# After arg-based inference has bound some type params to concrete types, walk
+# the function's interface bounds: if a bound param `T` is already concrete `C`
+# and `C` implements `Iface[A, B, ...]`, unify each unbound bound arg with the
+# corresponding `A`, `B`, ... from the impl record. Kept small/separate so the
+# module-global Map reads compile reliably (see codegen-map-read-sensitivity).
+pub fn infer_subst_from_bounds(decl_node: Node, generic_params: List[String]):
+    for child in decl_node.children:
+        cn := get_node(child)
+        if cn.kind == "generic_param":
+            param_name := cn.value
+            if generic_inference_subst.contains_key(param_name):
+                concrete_tid := generic_inference_subst[param_name]
+                # normalize to the base name so generic instances (Iter[Int])
+                # look up against the impl registered under their base (Iter)
+                concrete_name := strip_generic_params(get_type_name(concrete_tid))
+                for bound_idx in cn.children:
+                    bound_node := get_node(bound_idx)
+                    iface_base := name_without_module(iface_type_base_name(bound_node))
+                    bound_arg_names := iface_type_arg_names(bound_node)
+                    impl_key := concrete_name + "\t" + iface_base
+                    if impl_interface_args.contains_key(impl_key):
+                        # decode_impl_iface_args substitutes any "param:N"
+                        # markers using concrete_tid's instance type args, so
+                        # `impl Iterator[U] for MapIter[I, T, U]` resolves U
+                        # to the receiver's actual third type argument
+                        impl_args := decode_impl_iface_args(impl_interface_args[impl_key], concrete_tid)
+                        mut k := 0
+                        while k < bound_arg_names.len() and k < impl_args.len():
+                            ban := bound_arg_names[k]
+                            mut is_gp := false
+                            for gp in generic_params:
+                                if gp == ban:
+                                    is_gp = true
+                            if is_gp and generic_inference_subst.contains_key(ban) == false:
+                                if impl_args[k] >= 0:
+                                    generic_inference_subst.insert(ban, impl_args[k])
+                            k += 1
+
+# report a type parameter that only an empty collection literal bound, and
+# return whether it did. the literal checks as the error type, so the
+# parameter binds to that, and a body specialized on it hands the literal on
+# as whatever the caller expects (`p: P := id([])`).
+pub fn reject_untyped_type_argument(params: List[String], subst_args: List[Int], arg_indices: List[Int], arg_types: List[Int], scope_id: Int) -> Bool:
+    for gp, i in params:
+        if is_error_type(subst_args[i]):
+            for ai, j in arg_indices:
+                arg_expr := argument_expression_index(ai)
+                if j < arg_types.len() and is_error_type(arg_types[j]) and untyped_collection_literal(arg_expr, scope_id) >= 0:
+                    report_error_at(arg_expr, "E222", "cannot infer type parameter " + gp + " from an empty collection literal; annotate the value")
+                    return true
+    return false
+
+# report a call that returns a value of a type that nothing gives, and return whether it did:
+# `first(xs[0])` for `first[A](x: A?) -> A?` where `xs` is `[none]`
+pub fn reject_unknown_return(params: List[String], subst_args: List[Int], arg_types: List[Int], ret_type: Int) -> Bool:
+    # an argument without a type of its own is reported itself
+    if not has_unknown_part(ret_type) or not arg_types.filter(is_error_type).is_empty():
+        return false
+    for param, i in params:
+        if is_error_type(subst_args[i]):
+            report_error_with_fix("E222", "cannot infer type parameter " + param, "write the type where the argument comes from, as in `names: List[String?] := [none]`")
+            return true
+    return false
+
+# ---------------------------------------------------------------
+# arguments
+# ---------------------------------------------------------------
+
+# call arguments arrive wrapped in an `arg` node; the expression is inside.
+pub fn argument_expression_index(arg_idx: Int) -> Int:
+    arg_node := get_node(arg_idx)
+    if arg_node.kind == "arg" and arg_node.children.len() > 0:
+        return arg_node.children[0]
+    return arg_idx
+
+# the type of an argument that was checked
+pub fn checked_argument_type(arg_idx: Int) -> Int:
+    return c_get_expr_type(argument_expression_index(arg_idx))
+
+# give a literal the type of its parameter when that is an array, before the arguments fix
+# the type parameters in `names`. the elements of an array can't have the type of one.
+pub fn note_array_arguments(decl_idx: Int, names: List[String], arg_indices: List[Int]):
+    signature_scope := enter_signature_scope(decl_idx)
+    params := get_node(decl_idx).children.filter(fn(child: Int) => node_kind(child) == "param")
+    for param, i in params:
+        types := get_node(param).children
+        if i >= arg_indices.len() or types.len() == 0 or type_node_mentions(types[0], names):
+            continue
+        written := get_node(types[0])
+        mut tid := TID_ERR
+        if written.kind == "generic_type" and written.value == "Array":
+            tid = resolve_type_implementation(types[0])
+        elif written.kind == "type":
+            # an alias. the lookup leaves an unknown name to the check of the signature
+            tid = resolve_type_name_module_scoped(written.value)
+        if is_array_type(tid):
+            note_literal_target(argument_expression_index(arg_indices[i]), tid)
+    leave_signature_scope(signature_scope)
+
+# ---------------------------------------------------------------
+# the type that a literal takes from its place
+# ---------------------------------------------------------------
+
+# whether the expression is an integer literal, which can have a minus sign.
+pub fn is_integer_literal(node: Node) -> Bool:
+    return node.kind == "int_lit" or (node.kind == "unary" and node.value == "negate" and node_kind(node.children[0]) == "int_lit")
+
+# give an integer literal the integer type it is stored into or used with, which
+# can be the payload of an optional or a result. it is an Int anywhere else.
+pub fn note_integer_literal(idx: Int, target_tid: Int):
+    info := get_type_info(target_tid)
+    if (info.kind == "optional" or info.kind == "result") and info.inner >= 0:
+        note_integer_literal(idx, info.inner)
+    elif is_integer_type(target_tid):
+        literal_targets.insert(idx, target_tid)
+    else:
+        literal_targets.remove(idx)
+
+# note the type a value is about to be stored into, when the value is a
+# literal or a call that may construct a generic struct (see literal_targets), or has
+# branches, for which `takes` says what the place takes (see place_takes).
+pub fn note_literal_target(value_idx: Int, target_tid: Int, takes: Takes = Takes.ForOptional):
+    if value_idx < 0 or target_tid < 0:
+        return
+    if is_integer_literal(get_node(value_idx)):
+        note_integer_literal(value_idx, target_tid)
+        return
+    kind := node_kind(value_idx)
+    if kind == "call" or kind == "method_call" or kind == "field_access":
+        literal_targets.insert(value_idx, target_tid)
+        return
+    ends := branch_ends(value_idx)
+    if kind == "catch_expr" or not ends.is_empty():
+        literal_targets.insert(value_idx, target_tid)
+        place_takes.insert(value_idx, takes)
+        for end in ends:
+            note_literal_target(end, target_tid, takes)
+        return
+    if kind == "ident":
+        if open_empty_literal_bindings.len() > 0:
+            literal_targets.insert(value_idx, target_tid)
+        return
+    # a lambda that declares no return type takes it from the function type
+    # it is stored into
+    if kind == "lambda":
+        target := get_type_info(target_tid)
+        if node_value(value_idx) == METHOD_VALUE:
+            literal_targets.insert(value_idx, target_tid)
+            return
+        parts := get_node(value_idx).children
+        returns := parts.filter(fn(part: Int) => node_kind(part) == "returns")
+        if target.kind == "function" and returns.is_empty() and parts.len() > 0:
+            note_literal_target(unwrap_arm_expr(parts[parts.len() - 1]), target.return_type, Takes.ForResult)
+        return
+    # a literal's elements are stored into the target's element positions
+    info := get_type_info(wrapped_type(target_tid))
+    if kind == "list" or kind == "map" or kind == "tuple":
+        literal_targets.insert(value_idx, target_tid)
+    node := get_node(value_idx)
+    if (kind == "list" or kind == "set") and (info.kind == "list" or info.kind == "array" or info.kind == "set"):
+        for child in node.children:
+            note_literal_target(child, info.inner)
+    elif kind == "map" and info.kind == "map":
+        for entry_idx in node.children:
+            entry := get_node(entry_idx)
+            if entry.kind == "entry" and entry.children.len() >= 2:
+                note_literal_target(entry.children[1], info.value_type)
+    elif kind == "tuple" and info.kind == "tuple":
+        for child, i in node.children:
+            if i < info.elements.len():
+                note_literal_target(child, info.elements[i])
+
+# the type inside of a result and of an optional, for a literal or a constructor call that is
+# stored into one
+pub fn wrapped_type(tid: Int) -> Int:
+    mut inner := tid
+    if inner >= 0 and get_type_info(inner).kind == "result":
+        inner = get_type_info(inner).inner
+    if inner >= 0 and get_type_info(inner).kind == "optional":
+        inner = get_type_info(inner).inner
+    return inner
+
+# ---------------------------------------------------------------
+# types with unknown parts
+# ---------------------------------------------------------------
+
+# the binding of an open name, one bound to an empty literal with no type yet
+# (`e := []`) or to a value whose type has unknown parts (`e := [none]`), or -1.
+pub fn open_binding(value_idx: Int, scope_id: Int) -> Int:
+    if open_empty_literal_bindings.is_empty() or scope_id < 0:
+        return -1
+    node := get_node(value_idx)
+    if node.kind != "ident":
+        return -1
+    binding_index := lookup_binding_index(scope_id, node.value)
+    if binding_index >= 0 and open_empty_literal_bindings.contains_key(binding_index):
+        return binding_index
+    return -1
+
+# the collection literal behind a value that has no type yet, or -1. an empty
+# literal written in place counts, and so does an open name.
+pub fn untyped_collection_literal(value_idx: Int, scope_id: Int) -> Int:
+    node := get_node(value_idx)
+    if node.kind == "list" or node.kind == "map" or node.kind == "set":
+        return value_idx
+    binding_index := open_binding(value_idx, scope_id)
+    if binding_index >= 0:
+        return open_empty_literal_bindings[binding_index]
+    return -1
+
+# whether a part of the type is not known. a bare `none` does not say what its optional holds:
+# `(none, 1)` has no optional at all in its type, and `[none]` is a list of optionals of an
+# unknown type.
+pub fn has_unknown_part(tid: Int) -> Bool:
+    if is_error_type(tid) or is_none_type(tid):
+        return true
+    info := get_type_info(tid)
+    return match info.kind:
+        "list" | "optional" => has_unknown_part(info.inner)
+        "map" => has_unknown_part(info.value_type)
+        "tuple" => not info.elements.filter(has_unknown_part).is_empty()
+        "function" => has_unknown_part(info.return_type)
+        _ => false
+
+# `tid`, with the parts of `other` where `tid` does not know its own. the two have the same
+# shape. code that uses the value has to know the parts: it counts a string and not an int, and
+# compares each in its way.
+pub fn with_known_parts(tid: Int, other: Int) -> Int:
+    if tid == other or is_none_type(other) or is_error_type(other):
+        return tid
+    if is_none_type(tid) or is_error_type(tid):
+        return other
+    info := get_type_info(tid)
+    other_info := get_type_info(other)
+    match info.kind:
+        "tuple" =>
+            mut elements: List[Int] := []
+            mut changed := false
+            for element, i in info.elements:
+                known := with_known_parts(element, other_info.elements[i])
+                changed = changed or known != element
+                elements.push(known)
+            return if changed: add_type_info(ti_tuple(elements)) else: tid
+        "list" =>
+            element := with_known_parts(info.inner, other_info.inner)
+            return if element == info.inner: tid else: intern_list_type(element)
+        "map" =>
+            value := with_known_parts(info.value_type, other_info.value_type)
+            return if value == info.value_type: tid else: intern_map_type(info.key_type, value)
+        "optional" =>
+            return with_known_inner(tid, other_info.inner)
+        "function" =>
+            returns := with_known_parts(info.return_type, other_info.return_type)
+            return if returns == info.return_type: tid else: add_type_info(ti_function(info.param_types, returns))
+        _ => return tid
+
+# the optional `tid`, with the parts of `inner` where it does not know its own
+pub fn with_known_inner(tid: Int, inner: Int) -> Int:
+    old := get_type_info(tid).inner
+    known := with_known_parts(old, inner)
+    return if known == old: tid else: add_type_info(ti_optional(known))

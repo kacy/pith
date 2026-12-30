@@ -124,11 +124,16 @@ struct AliasFlow:
     skip_globals: Map[Int, Bool]
     bodies: List[AliasBody]
     summaries: Map[Int, AliasSummary]
+    # the summary of a function that does nothing
+    nothing: AliasSummary
     targets: Map[Int, List[Int]]
     fn_values: Map[Int, List[Int]]
     fv_targets: Map[Int, List[Int]]
     params_of: Map[Int, List[Int]]
-    callers: Map[Int, List[Int]]
+    # the functions that the bodies call or pass on
+    called: Map[Int, Bool]
+    # the bodies whose summaries used the summary of a function, by that function
+    readers: Map[Int, List[Int]]
     shares: Map[Int, Bool]
     block_nodes: Map[Int, Map[Int, Bool]]
     reported: Map[String, Bool]
@@ -136,7 +141,8 @@ struct AliasFlow:
     cross_aliasing_guards: Map[String, Bool]
     guard_buffer_slots: Map[String, Int]
     body_guard_peeks: Map[String, Bool]
-    current_body_decl: Int
+    # the body being solved, as an index into `bodies`
+    current: Int
     # whether the errors are being reported, and not the summaries made. a call that a generic
     # body decodes a type with isn't in the summary, since the caller knows the type.
     reporting: Bool
@@ -176,7 +182,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     mut skip_globals: Map[Int, Bool] := {}
     for g in skip:
         skip_globals.insert(g, true)
-    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], summaries: {}, targets: {}, fn_values: {}, fv_targets: {}, params_of: {}, callers: {}, shares: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, cross_aliasing_guards: {}, guard_buffer_slots: {}, body_guard_peeks: {}, current_body_decl: -1, reporting: false, out: [])
+    af := AliasFlow(fns: fns, files: files, defs: fns.defs, globals: {}, global_file: {}, opaque: {}, skip_globals: skip_globals, bodies: [], summaries: {}, nothing: empty_summary(), targets: {}, fn_values: {}, fv_targets: {}, params_of: {}, called: {}, readers: {}, shares: {}, block_nodes: {}, reported: {}, aliasing_guards: {}, cross_aliasing_guards: {}, guard_buffer_slots: {}, body_guard_peeks: {}, current: -1, reporting: false, out: [])
     for r, i in roots:
         note_alias_globals(af, r, i)
     for r, i in roots:
@@ -195,7 +201,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     mut recovered_any := false
     while missing:
         missing = false
-        for t in af.callers.keys():
+        for t in af.called.keys():
             if not has_body.contains_key(t) and af.fns.module_of.contains_key(t):
                 has_body.insert(t, true)
                 mod_i := af.fns.module_of[t]
@@ -207,7 +213,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
             # newly recovered functions may take named functions as values;
             # refresh fv_targets so fv_call sites see them and queue any
             # newly reachable target bodies in the same backstop loop.
-            for b, bi in af.bodies:
+            for b in af.bodies:
                 for ev in b.events:
                     if ev.kind == "fv_call":
                         prev := af.fv_targets[ev.a]
@@ -216,14 +222,15 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
                             af.fv_targets.insert(ev.a, refreshed)
                             for target in refreshed:
                                 params_of_fn(af, target)
-                                callers := af.callers.get_or_insert(target, [])
-                                if not callers.contains(bi):
-                                    callers.push(bi)
+                                af.called.insert(target, true)
                                 if not has_body.contains_key(target) and af.fns.module_of.contains_key(target):
                                     missing = true
             recovered_any = false
     note_aliasing_guards(af)
-    # the summaries, to a fixed point: a changed summary queues its callers
+    # the summaries, to a fixed point: a changed summary queues the bodies that used it. each
+    # starts as one that does nothing, so the result doesn't depend on the order of the bodies.
+    for body in af.bodies:
+        af.summaries.insert(body.decl, af.nothing)
     mut queue: List[Int] := []
     mut queued: Map[Int, Bool] := {}
     for b, i in af.bodies:
@@ -237,22 +244,24 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
         body := af.bodies[bi]
         prev_ag := af.aliasing_guards.len()
         prev_cag := af.cross_aliasing_guards.len()
+        af.current = bi
         summary := alias_solve(af, body, false)
         if af.aliasing_guards.len() > prev_ag or af.cross_aliasing_guards.len() > prev_cag:
             for b_idx in 0..af.bodies.len():
                 if not queued[b_idx]:
                     queued.insert(b_idx, true)
                     queue.push(b_idx)
-        if af.summaries.contains_key(body.decl) and af.summaries[body.decl].sig == summary.sig:
+        if af.summaries[body.decl].sig == summary.sig:
             continue
         af.summaries.insert(body.decl, summary)
-        if af.callers.contains_key(body.decl):
-            for c in af.callers[body.decl]:
-                if not queued[c]:
-                    queued.insert(c, true)
-                    queue.push(c)
+        if let readers = af.readers.pop(body.decl):
+            for reader in readers:
+                if not queued[reader]:
+                    queued.insert(reader, true)
+                    queue.push(reader)
     af.reporting = true
-    for body in af.bodies:
+    for body, i in af.bodies:
+        af.current = i
         alias_solve(af, body, true)
     return af.out
 
@@ -851,15 +860,9 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
                     push_alias_event(body, "mutate", target, -1, idx, block, "")
             return
     if note_call_targets(af, body, idx):
-        # if a named function is passed as a callback argument, re-solve this
-        # caller if that callback's summary changes in the fixed-point loop.
         for child, i in node.children:
             if i >= 1:
-                av := arg_value(child)
-                if get_node(av).kind == "ident" and af.defs.contains_key(av):
-                    fdef := af.defs[av]
-                    if get_node(fdef).kind == "fn_decl":
-                        af.callers.get_or_insert(fdef, []).push(af.bodies.len())
+                note_callback(af, arg_value(child))
         push_alias_event_loop(body, "call", idx, -1, idx, block, "", loop_node)
         push_default_events(body, idx, af.targets[idx], block)
         return
@@ -875,6 +878,12 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
         for child in node.children:
             push_alias_event(body, "escape", -1, arg_value(child), idx, block, "")
 
+# note a function that a call passes on by its name.
+fn note_callback(af: AliasFlow, value: Int):
+    decl := af.defs.get_default(value, -1)
+    if get_node(value).kind == "ident" and decl >= 0 and get_node(decl).kind == "fn_decl":
+        af.called.insert(decl, true)
+
 fn record_higher_order_builtin_events(af: AliasFlow, body: AliasBody, idx: Int, receiver: Int, node: Node, block: Int, elem_may_share: Bool):
     for child, i in node.children:
         if i < 1:
@@ -882,10 +891,7 @@ fn record_higher_order_builtin_events(af: AliasFlow, body: AliasBody, idx: Int, 
         av := arg_value(child)
         if not is_callback_expr(av):
             continue
-        if get_node(av).kind == "ident" and af.defs.contains_key(av):
-            fdef := af.defs[av]
-            if get_node(fdef).kind == "fn_decl":
-                af.callers.get_or_insert(fdef, []).push(af.bodies.len())
+        note_callback(af, av)
         if elem_may_share:
             push_alias_event(body, "ho_call", receiver, av, idx, block, "")
 
@@ -917,8 +923,7 @@ fn push_default_events(body: AliasBody, idx: Int, targets: List[Int], block: Int
         elif is_frozen_field(used.tid, used.field):
             push_alias_event(body, "frozen_init", used.tid, used.node, idx, block, used.field)
 
-# resolve the functions a call may run, recording the body being collected as
-# their caller; false when it runs none the program declares
+# resolve the functions a call may run; false when it runs none the program declares
 fn note_call_targets(af: AliasFlow, body: AliasBody, idx: Int) -> Bool:
     mut targets: List[Int] := []
     resolve_call(idx, body.module, af.fns, targets)
@@ -930,7 +935,7 @@ fn note_targets(af: AliasFlow, into: Map[Int, List[Int]], body: AliasBody, idx: 
     into.insert(idx, targets)
     for t in targets:
         params_of_fn(af, t)
-        af.callers.get_or_insert(t, []).push(af.bodies.len())
+        af.called.insert(t, true)
     return true
 
 fn params_of_fn(af: AliasFlow, t: Int) -> List[Int]:
@@ -1225,8 +1230,7 @@ fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots, held: Bool):
         return
     if node.kind == "ident" and af.defs.contains_key(cb) and get_node(af.defs[cb]).kind == "fn_decl":
         fdef := af.defs[cb]
-        if af.summaries.contains_key(fdef):
-            s := af.summaries[fdef]
+        if let s = summary_of(af, fdef):
             for src in s.direct:
                 if not is_param_source(src):
                     if held:
@@ -1253,8 +1257,7 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
     if af.targets.contains_key(idx):
         content_kept := not content_safe(af, idx)
         for t in af.targets[idx]:
-            if af.summaries.contains_key(t):
-                s := af.summaries[t]
+            if let s = summary_of(af, t):
                 for src in s.direct:
                     map_summary_source(af, idx, t, src, r, false)
                 if content_kept:
@@ -1491,6 +1494,16 @@ fn fn_summary_is_readonly(s: AliasSummary) -> Bool:
             return false
     return true
 
+# what is known by now about what a function does, or none for one without a body. the body being
+# solved depends on it, so it is solved again when that changes.
+fn summary_of(af: AliasFlow, decl: Int) -> AliasSummary?:
+    if not af.summaries.contains_key(decl):
+        return none
+    readers := af.readers.get_or_insert(decl, [])
+    if readers.is_empty() or readers[readers.len() - 1] != af.current:
+        readers.push(af.current)
+    return af.summaries[decl]
+
 fn callback_returns_shared(af: AliasFlow, cb: Int) -> Bool:
     tids := node_typings(cb)
     if tids.len() == 0:
@@ -1499,6 +1512,11 @@ fn callback_returns_shared(af: AliasFlow, cb: Int) -> Bool:
         info := get_type_info(t)
         if info.kind != "function" or type_shares(af, info.return_type):
             return true
+    return false
+
+fn fn_is_readonly(af: AliasFlow, decl: Int) -> Bool:
+    if let s = summary_of(af, decl):
+        return fn_summary_is_readonly(s)
     return false
 
 fn lambda_body_is_readonly(af: AliasFlow, idx: Int) -> Bool:
@@ -1511,7 +1529,7 @@ fn lambda_body_is_readonly(af: AliasFlow, idx: Int) -> Bool:
             return false
         if af.targets.contains_key(idx):
             for t in af.targets[idx]:
-                if not af.summaries.contains_key(t) or not fn_summary_is_readonly(af.summaries[t]):
+                if not fn_is_readonly(af, t):
                     return false
         elif not is_struct_literal(idx):
             if kind == "method_call":
@@ -1552,10 +1570,7 @@ fn callback_is_readonly(af: AliasFlow, cb: Int) -> Bool:
     if node.kind == "ident":
         if not af.defs.contains_key(cb):
             return false
-        fdef := af.defs[cb]
-        if get_node(fdef).kind != "fn_decl" or not af.summaries.contains_key(fdef):
-            return false
-        return fn_summary_is_readonly(af.summaries[fdef])
+        return fn_is_readonly(af, af.defs[cb])
     if node.kind == "lambda":
         mut body_idx := -1
         for child in node.children:
@@ -1575,11 +1590,9 @@ fn ho_callback_is_non_mutating(af: AliasFlow, cb: Int) -> Bool:
     if node.kind == "ident":
         if not af.defs.contains_key(cb):
             return false
-        fdef := af.defs[cb]
-        if get_node(fdef).kind != "fn_decl" or not af.summaries.contains_key(fdef):
-            return false
-        s := af.summaries[fdef]
-        return s.mutated.len() == 0 and s.escaped.len() == 0 and s.stores.len() == 0 and s.consumed.len() == 0 and s.param_calls.len() == 0
+        if let s = summary_of(af, af.defs[cb]):
+            return s.mutated.len() == 0 and s.escaped.len() == 0 and s.stores.len() == 0 and s.consumed.len() == 0 and s.param_calls.len() == 0
+        return false
     if node.kind == "lambda":
         mut body_idx := -1
         for child in node.children:
@@ -1607,9 +1620,7 @@ fn record_param_call_arg(st: AliasSolve, r: Roots, cb_key: String, site: Int):
 fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, reassigned_params: Map[Int, Bool]):
     call := ev.a
     for t in af.targets[call]:
-        if not af.summaries.contains_key(t):
-            continue
-        s := af.summaries[t]
+        s := summary_of(af, t).unwrap_or(af.nothing)
         for key in s.mutated:
             arg := call_arg(af, call, t, key)
             if arg >= 0 and not is_guarded_write(body, arg):
@@ -1723,8 +1734,7 @@ fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
             return true
         if af.targets.contains_key(idx):
             for t in af.targets[idx]:
-                if af.summaries.contains_key(t):
-                    s := af.summaries[t]
+                if let s = summary_of(af, t):
                     if s.returns_aliased:
                         return true
                     # if the callee passes through two distinct params that
@@ -1774,7 +1784,6 @@ fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
     return false
 
 fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
-    af.current_body_decl = body.decl
     st := AliasSolve(parent: {}, roots: {}, srcs: {}, held_srcs: {}, holders: [], held: [], muts: {}, deep_muts: {}, escs: {}, direct_mut: {}, direct_esc: {}, param_calls: [], guarded_stores: [], loop_stores: [], multi_stored: {}, frozen_roots: {})
     mut reassigned_params: Map[Int, Bool] := {}
     for ev in body.events:
@@ -1828,10 +1837,10 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
             # a global's or a frozen field's buffer a task returns reaches
             # the task that awaits it, which may change it
             for t in af.targets[ev.a]:
-                if af.summaries.contains_key(t):
-                    for src in af.summaries[t].direct:
+                if let s = summary_of(af, t):
+                    for src in s.direct:
                         mark_source_site(st.direct_esc, src, ev.site)
-                    for src in af.summaries[t].content:
+                    for src in s.content:
                         mark_source_site(st.direct_esc, src, ev.site)
             r := empty_roots()
             default_roots(af, ev.a, r)
@@ -1967,8 +1976,8 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                     st.frozen_roots.insert(rg, zsrc)
         elif ev.kind == "call" or ev.kind == "fv_call":
             for t in event_targets(af, ev):
-                if af.summaries.contains_key(t):
-                    kept := af.summaries[t].consumed
+                if let s = summary_of(af, t):
+                    kept := s.consumed
                     for key in kept.keys():
                         if kept[key] == "E248f":
                             arg := call_arg(af, ev.a, t, key)
@@ -2008,8 +2017,8 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                     frozen_tainted = true
         elif ev.kind == "call" or ev.kind == "fv_call":
             for t in event_targets(af, ev):
-                if af.summaries.contains_key(t):
-                    kept := af.summaries[t].consumed
+                if let s = summary_of(af, t):
+                    kept := s.consumed
                     for key in kept.keys():
                         if kept[key] == "E248f":
                             arg := call_arg(af, ev.a, t, key)
@@ -2154,8 +2163,26 @@ fn list_of(table: Map[Int, List[String]], key: Int) -> List[String]:
 fn is_param_source(src: String) -> Bool:
     return src == "s" or src.starts_with("p")
 
+fn empty_summary() -> AliasSummary:
+    s := AliasSummary(direct: [], content: [], mutated: [], escaped: [], stores: {}, multi_stores: [], param_calls: {}, consumed: {}, returns_aliased: false, sig: "")
+    s.sig = summary_sig(s)
+    return s
+
+# a text that is the same for two summaries that say the same.
+fn summary_sig(s: AliasSummary) -> String:
+    mut keys: List[String] := []
+    for k in s.stores.keys():
+        keys.push(k + "=" + s.stores[k].sort().join(","))
+    for k in s.param_calls.keys():
+        keys.push(k + "(" + s.param_calls[k].sort().join(",") + ")")
+    for k, val in s.consumed:
+        keys.push(k + ":" + val)
+    ra_tag := if s.returns_aliased: "1" else: "0"
+    return s.direct.sort().join(",") + ";" + s.content.sort().join(",") + ";" + s.mutated.sort().join(",") + ";" + s.escaped.sort().join(",") + ";" + s.multi_stores.sort().join(",") + ";" + ra_tag + ";" + keys.sort().join(" ")
+
 fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, consumed: Map[String, String]) -> AliasSummary:
-    s := AliasSummary(direct: [], content: [], mutated: [], escaped: [], stores: {}, multi_stores: [], param_calls: {}, consumed: consumed, returns_aliased: false, sig: "")
+    s := empty_summary()
+    s.consumed = consumed
     for root in g.members.keys():
         for src in list_of(g.own, root):
             if is_param_source(src):
@@ -2212,15 +2239,7 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
                     push_source(s.content, src)
                 if g.escaped.contains_key(root):
                     push_source(s.content, "x")
-    mut keys: List[String] := []
-    for k in s.stores.keys():
-        keys.push(k + "=" + s.stores[k].sort().join(","))
-    for k in s.param_calls.keys():
-        keys.push(k + "(" + s.param_calls[k].sort().join(",") + ")")
-    for k, val in consumed:
-        keys.push(k + ":" + val)
-    ra_tag := if s.returns_aliased: "1" else: "0"
-    s.sig = s.direct.sort().join(",") + ";" + s.content.sort().join(",") + ";" + s.mutated.sort().join(",") + ";" + s.escaped.sort().join(",") + ";" + s.multi_stores.sort().join(",") + ";" + ra_tag + ";" + keys.sort().join(" ")
+    s.sig = summary_sig(s)
     return s
 
 fn local_name(d: Int) -> String:
@@ -2546,8 +2565,8 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                 af.out.push(Diagnostic("error", "E248", "'" + ev.what + "' is frozen, and the value this builds it with shares a buffer with " + what + ", so this scope could still change what a task reads", file, node.line, node.col, "build the value in the call, move a local the scope does not use again, or pass a copy"))
         elif ev.kind == "call" or ev.kind == "fv_call":
             for t in event_targets(af, ev):
-                if af.summaries.contains_key(t):
-                    kept := af.summaries[t].consumed
+                if let s = summary_of(af, t):
+                    kept := s.consumed
                     for key in kept.keys():
                         arg := call_arg(af, ev.a, t, key)
                         if arg >= 0 and node_may_share(af, arg):
@@ -2619,9 +2638,7 @@ fn report_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
 # a guarded value passed to a callee that keeps it past the call
 fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent):
     for t in af.targets[ev.a]:
-        if not af.summaries.contains_key(t):
-            continue
-        s := af.summaries[t]
+        s := summary_of(af, t).unwrap_or(af.nothing)
         name := get_node(t).value
         for key in s.escaped:
             arg := call_arg(af, ev.a, t, key)

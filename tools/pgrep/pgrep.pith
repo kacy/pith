@@ -13,10 +13,17 @@ BINARY_PROBE_LIMIT := 8192
 FILE_BATCH_SIZE := 32
 STREAM_FLUSH_BYTES := 65536
 pub LARGE_FILE_CHUNK_THRESHOLD := 4194304
-STREAM_READ_BYTES := 524288
-MIN_CHUNK_BYTES := 1048576
-MAX_CHUNK_BYTES := 134217728
-CHUNK_TAIL_OVERLAP := 65536
+# a large file is read in blocks of this size: one fits into a core's cache, and its memory
+# serves for the next one, where new memory would cost a page fault for each 4 KiB
+BLOCK_BYTES := 262144
+# how much of a file a worker that counts claims at a time
+PART_BYTES := 4194304
+# the most that a worker that prints lines gets, because its output is in memory until then
+MAX_LINES_PART_BYTES := 134217728
+# more of a file than this takes one more worker
+BYTES_PER_WORKER := 16777216
+# what is read beyond the end of a part, for the end of its last line
+LINE_TAIL_BYTES := 4096
 MAX_LONG_LINE_TAIL := 16777216
 MAX_SINGLE_READ_BYTES := 268435456
 MAX_GITIGNORE_BYTES := 1048576
@@ -1241,89 +1248,109 @@ fn read_gitignore_bounded(file_path: String) -> String:
         return ""
     return raw.to_string_utf8() catch ""
 
-fn search_large_file_sequential(file_path: String, rf: fs.ReadFile, fsize: Int, chunk_bytes: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
-    step := if chunk_bytes > 0: chunk_bytes else: STREAM_READ_BYTES
-    first_req := if fsize < step: fsize else: step
-    mut cur := rf.pread(0, first_req) catch bytes.empty()
-    if cur.len() == 0:
-        return 0
-    if not cfg.search_binary and looks_binary(cur):
-        return 0
-    chunk_cfg := clone_config(cfg)
-    is_count_per_file := match cfg.mode:
-        OutputMode.CountPerFile => true
-        _ => false
+# Search the lines that start in [`start`, `end`) of a file, block by block. A line that is
+# longer than a block is read up to MAX_LONG_LINE_TAIL bytes, and what follows counts as
+# another line. The output goes into `buf`, and the result is the number of matching lines.
+fn search_part(file_path: String, rf: fs.ReadFile, start: Int, end: Int, block_bytes: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
+    fsize := rf.size
     is_lines := match cfg.mode:
         OutputMode.Lines => true
         _ => false
-    if is_count_per_file:
-        chunk_cfg.mode = OutputMode.SummaryTotal
+    is_files := match cfg.mode:
+        OutputMode.FilesWithMatches => true
+        _ => false
     has_ctx := is_lines and (cfg.before_context > 0 or cfg.after_context > 0)
     ctx_state := ContextState(0, false, 0, [], [])
-    mut ctx_opt: ContextState? := none
-    if has_ctx:
-        ctx_opt = ctx_state
+    ctx: ContextState? := if has_ctx: ctx_state else: none
     mut total := 0
-    mut offset := 0
     mut base_line_no := 1
-    while offset < fsize:
-        if cur.len() == 0:
+    # the line that the byte before the part belongs to is the part before's
+    mut is_before := start > 0
+    mut offset := if is_before: start - 1 else: 0
+    mut is_line_start := true
+    while offset < fsize and (offset < end or not is_line_start):
+        rest := fsize - offset
+        mut data := rf.pread(offset, min(rest, min(block_bytes, max(end - offset, 0) + LINE_TAIL_BYTES))) catch bytes.empty()
+        if data.len() == 0:
             break
-        mut usable := cur.len()
-        if offset + usable < fsize:
-            # Align chunk end to the last newline so lines never split across chunks.
+        if is_before:
+            newline := bytes.index_of_byte_from(data, 10, 0)
+            offset += if newline < 0: data.len() else: newline + 1
+            is_before = newline < 0
+            continue
+        # a line that starts before the end is searched whole, also when the block has less
+        mut usable := data.len()
+        if usable < rest:
             mut cut := usable - 1
-            while cut >= 0 and cur[cut] != 10:
+            while cut >= 0 and data[cut] != 10:
                 cut -= 1
             if cut >= 0:
                 usable = cut + 1
             else:
-                # Rare very long line (> step): extend up to MAX_LONG_LINE_TAIL.
-                mut ext_req := fsize - offset
-                if ext_req > MAX_LONG_LINE_TAIL:
-                    ext_req = MAX_LONG_LINE_TAIL
-                if ext_req > cur.len():
-                    cur = bytes.empty()
-                    cur = rf.pread(offset, ext_req) catch bytes.empty()
-                    if cur.len() == 0:
-                        break
-                    ext_nl := bytes.index_of_byte_from(cur, 10, usable)
-                    if ext_nl >= 0:
-                        usable = ext_nl + 1
-                    else:
-                        usable = cur.len()
-        m := if plan.use_regex: search_bytes_regex_range_at(file_path, cur, 0, usable, plan, chunk_cfg, show_filename, true, base_line_no, buf, ctx_opt) else: search_bytes_literal_range_at(file_path, cur, 0, usable, plan, chunk_cfg, show_filename, true, base_line_no, buf, ctx_opt)
-        if m == 0 and has_ctx:
-            flush_chunk_context_no_match(file_path, cur, 0, usable, base_line_no, chunk_cfg, show_filename, buf, ctx_state)
-        total += m
-        if m > 0:
-            match cfg.mode:
-                OutputMode.FilesWithMatches =>
-                    flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
-                    return 1
-                _ =>
-                    _unused := 0
+                data = read_long_line(rf, offset, data)
+                newline := bytes.index_of_byte_from(data, 10, usable)
+                usable = if newline < 0: data.len() else: newline + 1
+        # the lines that start at the end or after it are the next part's
+        if offset + usable > end:
+            newline := bytes.index_of_byte_from(data, 10, max(end - offset - 1, 0))
+            if newline >= 0 and newline < usable:
+                usable = newline + 1
+        found := if plan.use_regex: search_bytes_regex_range_at(file_path, data, 0, usable, plan, cfg, show_filename, true, base_line_no, buf, ctx) else: search_bytes_literal_range_at(file_path, data, 0, usable, plan, cfg, show_filename, true, base_line_no, buf, ctx)
+        if found == 0 and has_ctx:
+            flush_chunk_context_no_match(file_path, data, 0, usable, base_line_no, cfg, show_filename, buf, ctx_state)
+        total += found
         flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
+        if found > 0 and is_files:
+            return 1
         if cfg.line_numbers or has_ctx:
-            base_line_no += count_newlines_between(cur, 0, usable)
+            base_line_no += count_newlines_between(data, 0, usable)
+        is_line_start = data[usable - 1] == 10
         offset += usable
-        if offset >= fsize:
-            break
-        rem := fsize - offset
-        mut req := step
-        if rem < req:
-            req = rem
-        cur = bytes.empty()
-        cur = rf.pread(offset, req) catch:
-            break
-    if is_count_per_file and total > 0:
-        if show_filename:
-            _w1 := buf.write_string_utf8(file_path) catch 0
-            _w2 := buf.write_byte(58) catch 0
-        _w3 := buf.write_string_utf8(total.to_string()) catch 0
-        _w4 := buf.write_byte(10) catch 0
-        flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
     return total
+
+# The line at `offset`, of which `data` has only the first bytes, with what follows it.
+fn read_long_line(rf: fs.ReadFile, offset: Int, data: Bytes) -> Bytes:
+    mut line := data
+    most := min(MAX_LONG_LINE_TAIL, rf.size - offset)
+    while line.len() < most:
+        had := line.len()
+        more := rf.pread(offset, min(had * 4, most)) catch bytes.empty()
+        if more.len() <= had:
+            break
+        line = more
+        if bytes.index_of_byte_from(line, 10, had) >= 0:
+            break
+    return line
+
+fn with_mode(cfg: GrepConfig, mode: OutputMode) -> GrepConfig:
+    changed := clone_config(cfg)
+    changed.mode = mode
+    return changed
+
+fn search_large_file_sequential(file_path: String, rf: fs.ReadFile, block_bytes: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
+    if not cfg.search_binary and starts_binary(rf):
+        return 0
+    match cfg.mode:
+        OutputMode.CountPerFile =>
+            total := search_part(file_path, rf, 0, rf.size, block_bytes, plan, with_mode(cfg, OutputMode.SummaryTotal), show_filename, buf, out_mu)
+            write_file_count(file_path, total, show_filename, buf)
+            flush_buf_if_needed(buf, cfg.stream_stdout, out_mu, false)
+            return total
+        _ =>
+            return search_part(file_path, rf, 0, rf.size, block_bytes, plan, cfg, show_filename, buf, out_mu)
+
+fn starts_binary(rf: fs.ReadFile) -> Bool:
+    return looks_binary(rf.pread(0, BINARY_PROBE_LIMIT) catch bytes.empty())
+
+# The line of `-c` for a file with matches.
+fn write_file_count(file_path: String, total: Int, show_filename: Bool, buf: ByteBuffer):
+    if total == 0:
+        return
+    if show_filename:
+        _w1 := buf.write_string_utf8(file_path) catch 0
+        _w2 := buf.write_byte(58) catch 0
+    _w3 := buf.write_string_utf8(total.to_string()) catch 0
+    _w4 := buf.write_byte(10) catch 0
 
 # Stream a single file sequentially with an explicit chunk size (for chunk-boundary testing).
 pub fn search_file_chunked(file_path: String, cfg: GrepConfig, show_filename: Bool, chunk_bytes: Int) -> GrepResult!:
@@ -1333,7 +1360,7 @@ pub fn search_file_chunked(file_path: String, cfg: GrepConfig, show_filename: Bo
     out := bytes.buffer_with_capacity(4096)
     defer out.free()
     out_mu := Mutex()
-    m := search_large_file_sequential(file_path, rf, rf.size, chunk_bytes, plan, cfg, show_filename, out, out_mu)
+    m := search_large_file_sequential(file_path, rf, chunk_bytes, plan, cfg, show_filename, out, out_mu)
     files_matched := if m > 0: 1 else: 0
     return GrepResult(m, files_matched, out.string())
 
@@ -1342,9 +1369,9 @@ fn search_file_open_into(file_path: String, rf: fs.ReadFile, plan: SearchPlan, c
     if fsize <= 0:
         return 0
     has_ctx := cfg.before_context > 0 or cfg.after_context > 0
-    read_limit := if has_ctx: MAX_SINGLE_READ_BYTES else: STREAM_READ_BYTES
+    read_limit := if has_ctx: MAX_SINGLE_READ_BYTES else: BLOCK_BYTES
     if fsize > read_limit:
-        return search_large_file_sequential(file_path, rf, fsize, STREAM_READ_BYTES, plan, cfg, show_filename, buf, out_mu)
+        return search_large_file_sequential(file_path, rf, BLOCK_BYTES, plan, cfg, show_filename, buf, out_mu)
     data := rf.pread(0, fsize) catch:
         return 0
     m := search_bytes_plan(file_path, data, plan, cfg, show_filename, false, buf)
@@ -1354,7 +1381,7 @@ fn search_file_open_into(file_path: String, rf: fs.ReadFile, plan: SearchPlan, c
 fn search_file_into(file_path: String, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, out_mu: Mutex) -> Int:
     # Use open_read (O_NONBLOCK + regular-file fstat) so direct FIFO/device
     # arguments cannot hang or OOM. Without context lines, stream large files
-    # in STREAM_READ_BYTES chunks over one open fd with 1-buffer recycling.
+    # in BLOCK_BYTES blocks over one open fd with 1-buffer recycling.
     rf := fs.open_read(file_path) catch:
         return 0
     defer rf.close()
@@ -1574,175 +1601,88 @@ fn file_batch_worker(jobs: Channel[List[String]], cfg: GrepConfig, show_filename
         return GrepResult(total, files_matched[0], "")
     return GrepResult(total, files_matched[0], buf.string())
 
-# Search one byte range `[chunk_start, chunk_end)` of a large regular file using
-# safe pread(2) range reads on `rf` (no mmap, immune to concurrent-truncation SIGBUS).
-# Each chunk owns every line whose first byte lies in `[chunk_start, chunk_end)`.
-# The output goes into `buf` and the result is the number of matching lines.
-fn search_chunk(file_path: String, rf: fs.ReadFile, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
-    mut read_start := chunk_start
-    if chunk_idx > 0:
-        read_start = chunk_start - 1
-    mut read_len := (chunk_end - read_start) + CHUNK_TAIL_OVERLAP
-    if read_start + read_len > file_size:
-        read_len = file_size - read_start
-    chunk_data := rf.pread(read_start, read_len) catch:
-        return 0
-    dlen := chunk_data.len()
-    if dlen == 0:
-        return 0
-
-    mut scan_start := 0
-    if chunk_idx > 0:
-        first_nl := bytes.index_of_byte_from(chunk_data, 10, 0)
-        if first_nl < 0:
-            return 0
-        scan_start = first_nl + 1
-
-    owned_limit := chunk_end - read_start
-    if scan_start >= owned_limit or scan_start >= dlen:
-        return 0
-
-    mut slice_end := dlen
-    if chunk_end < file_size:
-        if owned_limit <= dlen and chunk_data[owned_limit - 1] == 10:
-            slice_end = owned_limit
-        else:
-            tail_nl := bytes.index_of_byte_from(chunk_data, 10, owned_limit)
-            if tail_nl >= 0:
-                slice_end = tail_nl + 1
-            else:
-                # Rare very long line (> 64 KiB) crossing chunk boundary: extend
-                # read up to MAX_LONG_LINE_TAIL beyond owned_limit to bound RAM.
-                mut max_ext := owned_limit + MAX_LONG_LINE_TAIL
-                if read_start + max_ext > file_size:
-                    max_ext = file_size - read_start
-                extra := rf.pread(read_start, max_ext) catch chunk_data
-                extra_nl := bytes.index_of_byte_from(extra, 10, owned_limit)
-                mut ext_end := extra.len()
-                if extra_nl >= 0:
-                    ext_end = extra_nl + 1
-                return search_chunk_lines(file_path, extra, scan_start, ext_end, plan, cfg, show_filename, buf)
-
-    return search_chunk_lines(file_path, chunk_data, scan_start, slice_end, plan, cfg, show_filename, buf)
-
-fn search_chunk_lines(file_path: String, data: Bytes, start: Int, end: Int, plan: SearchPlan, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer) -> Int:
-    if plan.use_regex:
-        return search_bytes_regex_range_at(file_path, data, start, end, plan, cfg, show_filename, true, 1, buf, none)
-    return search_bytes_literal_range(file_path, data, start, end, plan, cfg, show_filename, true, buf)
-
-# the matching lines of one chunk, in file order.
-struct ChunkLines:
+# the matching lines of one part of a file, in file order.
+struct PartLines:
     matches: Int
     output: Bytes
 
-fn chunk_lines_worker(file_path: String, chunk_idx: Int, chunk_start: Int, chunk_end: Int, file_size: Int, cfg: GrepConfig, show_filename: Bool) -> ChunkLines:
+fn lines_of_part(file_path: String, rf: fs.ReadFile, part: Int, part_bytes: Int, cfg: GrepConfig, show_filename: Bool) -> PartLines:
     plan := build_search_plan(cfg) catch:
-        return ChunkLines(0, bytes.empty())
-    rf := fs.open_read(file_path) catch:
-        return ChunkLines(0, bytes.empty())
-    defer rf.close()
+        return PartLines(0, bytes.empty())
     buf := bytes.buffer_with_capacity(4096)
-    defer buf.free()
-    m := search_chunk(file_path, rf, chunk_idx, chunk_start, chunk_end, file_size, plan, cfg, show_filename, buf)
-    return ChunkLines(m, buf.bytes())
+    m := search_part(file_path, rf, part * part_bytes, (part + 1) * part_bytes, BLOCK_BYTES, plan, cfg, show_filename, buf, Mutex())
+    return PartLines(m, buf.take_bytes())
 
-fn chunk_count_worker(file_path: String, chunk_size: Int, total_chunks: Int, file_size: Int, cfg: GrepConfig, next_chunk: AtomicInt) -> Int:
+# Count the matching lines of the parts that this worker claims.
+fn count_parts(file_path: String, rf: fs.ReadFile, cfg: GrepConfig, next_part: AtomicInt) -> Int:
     plan := build_search_plan(cfg) catch:
         return 0
-    rf := fs.open_read(file_path) catch:
-        return 0
-    defer rf.close()
-    buf := bytes.buffer_with_capacity(4096)
-    defer buf.free()
+    buf := bytes.buffer()
     mut total := 0
-    while true:
-        k := next_chunk.fetch_add(1)
-        if k >= total_chunks:
-            break
-        total += search_chunk(file_path, rf, k, k * chunk_size, chunk_end_at(k, chunk_size, file_size), file_size, plan, cfg, false, buf)
+    mut start := next_part.fetch_add(1) * PART_BYTES
+    while start < rf.size:
+        total += search_part(file_path, rf, start, start + PART_BYTES, BLOCK_BYTES, plan, cfg, false, buf, Mutex())
+        start = next_part.fetch_add(1) * PART_BYTES
     return total
 
-fn chunk_end_at(chunk_idx: Int, chunk_size: Int, file_size: Int) -> Int:
-    start := chunk_idx * chunk_size
-    if file_size - start <= chunk_size:
-        return file_size
-    return start + chunk_size
-
-fn search_large_file_parallel(file_path: String, file_size: Int, cfg: GrepConfig, show_filename: Bool, out_mu: Mutex, out: ByteBuffer) -> Int:
-    if not cfg.search_binary:
-        probe := fs.read_bytes_range(file_path, 0, BINARY_PROBE_LIMIT) catch:
-            return 0
-        if looks_binary(probe):
-            return 0
-
-    mut nchunks := cfg.workers
-    max_by_size := file_size / MIN_CHUNK_BYTES
-    if max_by_size < nchunks:
-        nchunks = max_by_size
-    if nchunks < 2:
-        plan := build_search_plan(cfg) catch:
-            return 0
-        return search_file_into(file_path, plan, cfg, show_filename, out, out_mu)
-
-    mut chunk_size := file_size / nchunks + (if file_size % nchunks > 0: 1 else: 0)
-    if chunk_size > MAX_CHUNK_BYTES:
-        chunk_size = MAX_CHUNK_BYTES
-    total_chunks := file_size / chunk_size + (if file_size % chunk_size > 0: 1 else: 0)
-    # For CountPerFile / FilesWithMatches, chunks compute counts only and the
-    # caller emits the single combined summary line for the file.
-    mut aggregate_only := false
-    match cfg.mode:
-        OutputMode.CountPerFile => aggregate_only = true
-        OutputMode.FilesWithMatches => aggregate_only = true
-        OutputMode.SummaryTotal => aggregate_only = true
-        _ => aggregate_only = false
-
+# Search a file with several workers, of which this task is one. The file is read with
+# pread(2), because a mapped file that another program cuts short ends the process.
+fn search_large_file_parallel(file_path: String, cfg: GrepConfig, show_filename: Bool, out_mu: Mutex, out: ByteBuffer) -> Int:
+    rf := fs.open_read(file_path) catch:
+        return 0
+    defer rf.close()
+    if not cfg.search_binary and starts_binary(rf):
+        return 0
+    # reading takes most of the time, and the memory has a limit to what it gives, so more
+    # workers than this only cost their start
+    workers := min(cfg.workers, 2 + rf.size / BYTES_PER_WORKER)
     mut total := 0
-    if aggregate_only:
-        # A count needs no order, so each worker claims the next chunk via one
-        # atomic counter (O(1) memory) and builds its SearchPlan once.
-        nworkers := if cfg.workers < total_chunks: cfg.workers else: total_chunks
-        next_chunk := AtomicInt(0)
-        mut handles: List[Task[Int]] := []
-        for _w in 0..nworkers:
-            mut wcfg := clone_config(cfg)
-            wcfg.mode = OutputMode.SummaryTotal
-            handles.push(spawn chunk_count_worker(file_path, chunk_size, total_chunks, file_size, wcfg, next_chunk))
-        for h in handles:
-            total += await h
-    else:
-        # Lines are written in file order: the chunks run at the same time, and
-        # the output of each waits for the ones before it.
-        mut k := 0
-        while k < total_chunks:
-            mut handles: List[Task[ChunkLines]] := []
-            while handles.len() < cfg.workers and k < total_chunks:
-                wcfg := clone_config(cfg)
-                handles.push(spawn chunk_lines_worker(file_path, k, k * chunk_size, chunk_end_at(k, chunk_size, file_size), file_size, wcfg, show_filename))
-                k += 1
-            for h in handles:
-                r := await h
-                total += r.matches
-                _w := out.write(r.output) catch 0
+    match cfg.mode:
+        OutputMode.Lines =>
+            # the lines are written in file order, so the output of a part waits for the
+            # parts before it
+            part_bytes := min(rf.size / workers + 1, MAX_LINES_PART_BYTES)
+            parts := (rf.size + part_bytes - 1) / part_bytes
+            part_cfg := clone_config(cfg)
+            part_cfg.stream_stdout = false
+            mut part := 0
+            while part < parts:
+                mut others: List[Task[PartLines]] := []
+                for other in part + 1..min(part + workers, parts):
+                    other_cfg := clone_config(part_cfg)
+                    others.push(spawn lines_of_part(file_path, rf, other, part_bytes, other_cfg, show_filename))
+                mut lines := lines_of_part(file_path, rf, part, part_bytes, part_cfg, show_filename)
+                part += 1 + others.len()
+                total += lines.matches
+                _w1 := out.write(lines.output) catch 0
                 flush_buf_if_needed(out, cfg.stream_stdout, out_mu, false)
-
-    if total > 0:
-        match cfg.mode:
-            OutputMode.FilesWithMatches =>
-                _w1 := out.write_string_utf8(file_path) catch 0
-                _w2 := out.write_byte(10) catch 0
-                flush_buf_if_needed(out, cfg.stream_stdout, out_mu, true)
-                return 1
-            OutputMode.CountPerFile =>
-                if show_filename:
-                    _w1 := out.write_string_utf8(file_path) catch 0
-                    _w2 := out.write_byte(58) catch 0
-                _w3 := out.write_string_utf8(total.to_string()) catch 0
+                for other in others:
+                    lines = await other
+                    total += lines.matches
+                    _w2 := out.write(lines.output) catch 0
+                    flush_buf_if_needed(out, cfg.stream_stdout, out_mu, false)
+            return total
+        _ =>
+            # a count needs no order, so each worker claims the next part
+            next_part := AtomicInt(0)
+            mut others: List[Task[Int]] := []
+            for _w in 1..workers:
+                other_cfg := with_mode(cfg, OutputMode.SummaryTotal)
+                others.push(spawn count_parts(file_path, rf, other_cfg, next_part))
+            total = count_parts(file_path, rf, with_mode(cfg, OutputMode.SummaryTotal), next_part)
+            for other in others:
+                total += await other
+    match cfg.mode:
+        OutputMode.CountPerFile =>
+            write_file_count(file_path, total, show_filename, out)
+        OutputMode.FilesWithMatches =>
+            if total > 0:
+                _w3 := out.write_string_utf8(file_path) catch 0
                 _w4 := out.write_byte(10) catch 0
-                flush_buf_if_needed(out, cfg.stream_stdout, out_mu, true)
-                return total
-            _ =>
-                _unused := 0
+                total = 1
+        _ =>
+            _unused := 0
+    flush_buf_if_needed(out, cfg.stream_stdout, out_mu, true)
     return total
 
 # Walk configured paths and search files in parallel for configured patterns.
@@ -1778,7 +1718,7 @@ pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
         f := direct_files[0]
         fsize := fs.size(f) catch -1
         if fsize >= LARGE_FILE_CHUNK_THRESHOLD:
-            m := search_large_file_parallel(f, fsize, cfg, show_filename, out_mu, out)
+            m := search_large_file_parallel(f, cfg, show_filename, out_mu, out)
             if m > 0:
                 total_matches += m
                 total_files += 1

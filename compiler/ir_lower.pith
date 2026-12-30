@@ -33,8 +33,8 @@ from ir_metadata_collect import ir_lookup_const_global
 fn ir_lower_hooks() -> IrEmitHooks:
     return ir_value_hooks(ir_expr, ir_expr)
 
-# the hooks for a match, whose subject and whose values are emitted by functions of
-# their own
+# the hooks for a match or a select, whose operands and whose values are emitted by
+# functions of their own
 fn ir_value_hooks(emit_expr: fn(Int) -> Int, emit_value: fn(Int) -> Int) -> IrEmitHooks:
     return IrEmitHooks(emit_expr, emit_value, ir_pattern_block, ir_emit_return_value, ir_emit_miss_return)
 
@@ -1362,7 +1362,7 @@ pub fn ir_emit_array_into(idx: Int, to_r: Int):
         ir_copy_array(to_r, ir_expr(idx), stored_bytes(tid))
         ir_end_struct_use(idx, in_use)
         return
-    # a call, an `if` or a `match`. those write to the target that is set here
+    # a call, an `if`, a `match` or a `select`. those write to the target that is set here
     saved_target := ir_array_target
     saved_call := ir_array_call_idx
     ir_array_target = to_r
@@ -2025,7 +2025,7 @@ fn ir_expr_complex(idx: Int, node: Node) -> Int:
         return ir_caught_error_reg
 
     if kind == "select_expr":
-        return ir_emit_select_expr(idx, ir_lower_hooks())
+        return ir_emit_select_expr(idx, ir_value_hooks(ir_expr, ir_emit_branch_value))
 
     if kind == "fail":
         return ir_emit_fail_expr(node)

@@ -7912,6 +7912,8 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
         untyped_empties.push(call_idx)
         return TID_ERR
     record_definition(call_idx, decl_idx)
+    # the sharing checks can't follow a call when its receiver has no type
+    c_set_expr_type(node_child(call_idx, 0), tid)
     info := get_type_info(tid)
     mut vi := 0
     for v in info.variants:
@@ -11150,7 +11152,7 @@ fn report_shared_handoff(expr_idx: Int, refused: String, scope_id: Int):
     # a local or a parameter handed over whole may be moved: nothing else holds
     # it and the scope does not use it again. the sharing pass judges that
     # (alias_sharing_errors in sharing_lint.pith), with the whole program.
-    if (node.kind == "ident" and not binding_is_module_level(scope_id, node.value)) or node.kind == "self":
+    if (node.kind == "ident" and not binding_is_module_level(scope_id, node.value)) or node.kind == "self" or is_bare_variant(expr_idx):
         return
     if not spawn_arg_shares_collection(expr_idx):
         kind := get_node(expr_idx).kind
@@ -11176,6 +11178,16 @@ fn report_shared_handoff(expr_idx: Int, refused: String, scope_id: Int):
         report_error_with_fix_at(expr_idx, "E248", refused + " this " + type_text(tid) + ", which holds a collection this scope still holds; both threads would mutate the same buffer", "hand over a copy built in the call")
         return
     report_error_with_fix_at(expr_idx, "E248", refused + " this " + type_text(tid) + ": its field '" + path + "' is a collection outside a `guard` block, and both threads would reach the same buffer", "move the field into a `guard` block, or hand over a copy built in the call")
+
+# whether `idx` is a variant without a payload, as in `Color.Red`. the value of an enum has no
+# fields, so what is ahead of the dot is the name of the enum. a generic one has no type there.
+fn is_bare_variant(idx: Int) -> Bool:
+    node := get_node(idx)
+    tid := c_get_expr_type(idx)
+    if node.kind != "field_access" or not get_type_info(tid).variants.contains(node.value):
+        return false
+    owner := c_get_expr_type(node.children[0])
+    return owner == tid or is_error_type(owner)
 
 # true when the argument names a collection some other scope keeps a
 # handle to: a variable, a struct field, or a container element. fresh

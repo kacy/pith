@@ -148,9 +148,9 @@ impl Transfer:
     # say whether it is.
     fn empty_field(object: String) -> Bool:
         state := self.state
-        if let read = state.field_of.get(object):
+        if let read = state.reads.get(object):
             if state.forget_field(read.field, OWNED):
-                state.field_of.remove(object)
+                state.reads.remove(object)
                 # the shell still has the value, without a count for it
                 state.note_field(read.field, BORROWED)
                 return true
@@ -236,7 +236,7 @@ impl Transfer:
 
     fn note_read(object: String, field: String):
         self.check.reads += 1
-        self.state.field_of[object] = ReadFrom(field: field, order: self.check.reads)
+        self.state.reads[object] = ReadFrom(field: field, order: self.check.reads)
 
     fn read_field(field: FieldRead):
         if field.offset == 0 and (field.name == "is_ok" or field.name == "is_some"):
@@ -387,7 +387,7 @@ impl Transfer:
         if value == UNKNOWN:
             fail Undecided.Because(MEETS_UNKNOWN)
         if is_object(value):
-            if self.state.field_of.contains_key(value):
+            if self.state.reads.contains_key(value):
                 self.state.note(value, COUNTED_READ)
             self.state.add_count(value, 1)
         return 0

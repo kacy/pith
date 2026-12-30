@@ -92,7 +92,8 @@ pub struct State:
     # what is known about each object and field, where there is something
     pub objects: Map[String, Int] = {}
     pub fields: Map[String, Int] = {}
-    pub field_of: Map[String, ReadFrom] = {}
+    # the field that each object was read from
+    pub reads: Map[String, ReadFrom] = {}
     # the weak counts taken through a register. each covers one weak store.
     pub weak_credits: Map[String, Int] = {}
     # registers that say something about an object
@@ -197,16 +198,16 @@ impl State:
         self.forget_reads(fn(other: String) => other == field)
 
     fn forget_reads(is_gone: fn(String) -> Bool):
-        for reader in self.field_of.keys():
-            if is_gone(self.field_of[reader].field):
-                self.field_of.remove(reader)
+        for reader in self.reads.keys():
+            if is_gone(self.reads[reader].field):
+                self.reads.remove(reader)
 
     # the last object read from a field, of those that hold a count or of those that
     # hold none.
     pub fn last_read(field: String, has_count: Bool) -> String?:
         mut last: String? := none
         mut order := -1
-        for reader, read in self.field_of:
+        for reader, read in self.reads:
             if read.order > order and read.field == field:
                 count := self.count(reader)
                 if count == 0 and not has_count or count > 0 and has_count:
@@ -232,7 +233,7 @@ impl State:
             registers: self.registers.copy(),
             objects: self.objects.copy(),
             fields: self.fields.copy(),
-            field_of: self.field_of.copy(),
+            reads: self.reads.copy(),
             weak_credits: self.weak_credits.copy(),
             null_tests: self.null_tests.copy(),
             tag_tests: self.tag_tests.copy(),

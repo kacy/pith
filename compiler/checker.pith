@@ -4142,7 +4142,7 @@ fn check_constructor_field(expr: Int, info: TypeInfo, idx: Int, known: List[Int]
     actual := check_constructor_argument(expr, info, idx, known, scope_id)
     expected := info.field_types[idx]
     field := "field '" + info.fields[idx] + "' "
-    if reject_untyped_collection(expr, actual, expected, scope_id, "E219", field) or is_error_type(actual):
+    if reject_untyped_collection(expr, actual, expected, scope_id, "E219", field) or is_error_type(actual) or is_error_type(expected):
         return
     if not value_fits(expr, actual, expected, Takes.ForOptional, scope_id):
         report_error_at(expr, "E219", field + "type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
@@ -6101,8 +6101,9 @@ fn hold_argument_to(expr_idx: Int, expected: Int, takes: Takes, report_idx: Int,
     refuse_unfit_argument(expr_idx, actual, expected, takes, report_idx, scope_id)
 
 fn refuse_unfit_argument(expr_idx: Int, actual: Int, expected: Int, takes: Takes, report_idx: Int, scope_id: Int):
-    # an interface that cannot be a value was refused where the parameter names it (E316)
-    if is_error_type(actual) or (is_interface_type(expected) and not is_interface_value_type(expected)):
+    # an unknown type was refused where the parameter names it, and so was an interface that cannot
+    # be a value (E316)
+    if is_error_type(actual) or is_error_type(expected) or (is_interface_type(expected) and not is_interface_value_type(expected)):
         return
     if not value_fits(expr_idx, actual, expected, takes, scope_id):
         report_error_at(report_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))

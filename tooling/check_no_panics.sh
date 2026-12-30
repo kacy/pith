@@ -33,12 +33,8 @@
 # cli and the build script are programs, and a program exiting non-zero after
 # printing a diagnostic is their normal behaviour, not a crash.
 #
-# --- why awk ---
-#
-# this used to shell out to `rg`, which is not on the github runner image, with
-# a `|| true` after it. the guard therefore passed unconditionally in ci for as
-# long as it had been wired up. awk is in posix and is on every image this runs
-# on, and nothing below hides a non-zero exit from the search.
+# the search uses awk, which is on every machine that this runs on, and nothing
+# below hides a non-zero exit from it: a guard that can't search must not pass.
 set -euo pipefail
 
 if ! command -v awk >/dev/null 2>&1; then
@@ -139,9 +135,7 @@ skip_brace != "" {
 # the line a #[cfg(test)] attribute applies to. an item with a body is skipped
 # to its closing brace; an item without one (`#[cfg(test)] mod x;`, a `use`, a
 # `const`) has nothing to skip past, so the attribute covers that line alone.
-# treating those as unclosed bodies used to swallow the rest of the file, and
-# reporting them as a failure kept a module declaration from being written that
-# way at all.
+# taking those for unclosed bodies would skip the rest of the file.
 cfg_test_pending {
   cfg_test_pending = 0
   if ($0 !~ /\{/ && $0 ~ /;[ \t]*$/) {

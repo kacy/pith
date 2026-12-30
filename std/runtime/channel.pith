@@ -23,21 +23,7 @@
 # first. it tells a receiver, which finds that the first value isn't there yet, and waits again.
 # so the one who takes the first value has to tell the next receiver of the second.
 #
-# a wake is told to one waiter only, who then owes it to the others: whoever is told of a value
-# or a free slot either changes the buffer, and calls `tell_next` as after any change, or calls
-# `tell_next` without one. these are the ways to go on after a wake:
-#
-#   uses it           a send or a receive with the buffer, which tells the next
-#   hands its value   `put` leaves the slot free, so it tells the next if its caller was told.
-#   to a receiver     nobody else has to: their send is over, and they owe nothing
-#   takes a value     only happens when the buffer is empty. so the value it was told of is gone,
-#   from a sender     and who took that told the next
-#   finds nothing     somebody else was faster, and tells the next. a call goes back on the list,
-#                     and looks at the buffer there
-#   another arm, or   `wait_for_arm` tells the next, as nobody took what it was told of
-#   its time is up
-#   the channel is    `close` has told all of them, and nobody goes on a list after that
-#   closed
+# a wake is told to one waiter only, who then owes it to the others (see `tell_next`).
 #
 # while the buffer is empty, a value goes past it: whoever comes second finds the first on the
 # list, and hands the value over under the lock. on a channel without a buffer that is the only
@@ -245,7 +231,21 @@ unsafe fn has_waiters(channel: Pointer) -> Bool:
     pith_atomic_fence()
     return pith_atomic_load_relaxed(channel.offset(RECEIVERS)) != 0 or pith_atomic_load_relaxed(channel.offset(SENDERS)) != 0
 
-# tell the one on each side who has waited longest for what is there now
+# tell the one on each side who has waited longest for what is there now. whoever changes the
+# buffer calls this, and so does whoever is told of a value or a free slot and leaves it there.
+# these are the ways to go on after a wake:
+#
+#   uses it           a send or a receive with the buffer, which tells the next
+#   hands its value   `put` leaves the slot free, so it tells the next if its caller was told.
+#   to a receiver     nobody else has to: their send is over, and they owe nothing
+#   takes a value     only happens when the buffer is empty. so the value it was told of is gone,
+#   from a sender     and who took that told the next
+#   finds nothing     somebody else was faster, and tells the next. a call goes back on the list,
+#                     and looks at the buffer there
+#   another arm, or   `wait_for_arm` tells the next, as nobody took what it was told of
+#   its time is up
+#   the channel is    `close` has told all of them, and nobody goes on a list after that
+#   closed
 unsafe fn tell_next(channel: Pointer):
     pith_word_lock(channel.offset(LOCK))
     if has_some_for(channel, RECEIVERS):
@@ -377,6 +377,7 @@ unsafe fn wait_to_send(channel: Pointer, value: Int) -> Bool:
 
 unsafe fn wait_to_receive(channel: Pointer) -> Int!:
     pith_channel_hold(channel)
+    defer pith_channel_let_go(channel)
     owner := pith_sleeper()
     mut has_ended := false
     while not has_ended:
@@ -384,14 +385,10 @@ unsafe fn wait_to_receive(channel: Pointer) -> Int!:
         has_ended = is_shut(channel)
         must_wait := not has_ended and not is_soon(channel, RECEIVERS, owner)
         if must_wait and wait(channel, RECEIVERS, 0, owner):
-            value := owner.load[Int](WAITERS + VALUE)
-            pith_channel_let_go(channel)
-            return value
+            return owner.load[Int](WAITERS + VALUE)
         value := take(channel) catch:
             continue
-        pith_channel_let_go(channel)
         return value
-    pith_channel_let_go(channel)
     fail ""
 
 # `Channel.send`: send a value, once there is room for it, or once somebody receives it when the

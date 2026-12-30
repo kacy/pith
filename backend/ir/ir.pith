@@ -19,7 +19,7 @@ pub struct FieldRead:
     pub object: String
     # in bytes
     pub offset: Int
-    # the field's kind and name, or "" for each in the short form
+    # the field's kind and name
     pub kind: String
     pub name: String
     # whether the value stays alive until the function returns
@@ -110,7 +110,7 @@ pub enum Instruction:
     Unknown(List[String])
 
 # the operations of two values.
-BINARY := {
+pub BINARY := {
     "add", "sub", "mul", "div", "mod", "addc", "subc", "mulc", "uaddc", "usubc", "umulc", "addnsw", "udiv", "urem",
     "band", "bor", "bxor", "and", "or", "shl", "shr", "rotl32", "rotr32", "rotl64", "rotr64", "eq", "neq", "lt", "gt",
     "lte", "gte", "ult", "ugt", "ulte", "ugte", "fadd", "fsub", "fmul", "fdiv", "feq", "fneq", "flt", "fgt", "flte",
@@ -135,14 +135,12 @@ fn call_in(words: List[String], result: Int) -> Call?:
 
 fn read_field(words: List[String]) -> Instruction?:
     if let offset = number(words[3]):
-        # the short form has the number of the field in place of its offset
-        is_short := words.len() < 6
         return Instruction.ReadField(FieldRead(
             result: words[1],
             object: words[2],
-            offset: if is_short: offset * 8 else: offset,
-            kind: if is_short: "" else: words[4],
-            name: if is_short: "" else: words[5],
+            offset: offset,
+            kind: words[4],
+            name: words[5],
             is_lasting: words.len() > 6 and words[6] == "lasts"
         ))
     return none
@@ -175,7 +173,7 @@ fn known(words: List[String]) -> Instruction?:
         "optflag" if count > 2 => return Instruction.HasValue(words[1], words[2])
         "optval" if count > 3 => return Instruction.ValueOf(words[1], words[2], words[3])
         "bnot" if count > 2 => return Instruction.Not(words[1], words[2])
-        "field" if count > 3 => return read_field(words)
+        "field" if count > 5 => return read_field(words)
         "param" if count > 1 => return Instruction.Parameter(words[1])
         "tuple_stack" if count > 2 =>
             if let fields = number(words[2]):
@@ -264,8 +262,6 @@ impl Element:
 
 impl FieldRead:
     fn text() -> String:
-        if self.kind == "":
-            return "field {self.result} {self.object} {self.offset / 8}"
         last := if self.is_lasting: " lasts" else: ""
         return "field {self.result} {self.object} {self.offset} {self.kind} {self.name}{last}"
 
@@ -319,6 +315,12 @@ impl Instruction:
             Instruction.Branch(_, taken, other) => [taken, other]
             Instruction.ArrayAt(_, element) | Instruction.ArrayLoad(_, element) | Instruction.ArrayStore(_, element) => element.targets()
             _ => []
+
+    # whether it is a line of code, and not a note or the number of a line in the source.
+    pub fn is_code() -> Bool:
+        return match self:
+            Instruction.Note | Instruction.Location(_) => false
+            _ => true
 
     # whether the next line runs only when something jumps to it.
     pub fn is_last() -> Bool:
@@ -413,7 +415,7 @@ impl Instruction:
 
 LINES := [
     "label a", "label a cold", "jmp a", "brif 1 a b", "ret 1", "ret2 1 2", "iconst 1 0x10", "fconst 1 2.5", "strref 1 4",
-    "funcref 1 f", "closure_ref 1 f", "closure_stack 1 f", "tuple_stack 1 3", "load 1 x", "store x 1", "field 1 2 3",
+    "funcref 1 f", "closure_ref 1 f", "closure_stack 1 f", "tuple_stack 1 3", "load 1 x", "store x 1",
     "field 1 2 16 int size", "field 1 2 16 string name lasts", "sstore 1 0 2", "optflag 1 2", "optval 1 2 int value",
     "bnot 1 2", "add 1 2 3", "concat 1 2 3", "concatn 1 258 2 3", "appendn 1 2 4 5 6", "salloc 1 Point 2 4 5",
     "call 1 f int 2 3 4", "call 1 f void 0", "rcall 1 2 f string 1 3", "calli 1 2 int 1 3", "callc 1 2 int 1 3", "param x",

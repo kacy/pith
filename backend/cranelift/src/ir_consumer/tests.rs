@@ -87,7 +87,7 @@ fn compile_main(ir: &str, sanitize: bool) -> (String, HashMap<String, FuncId>) {
 #[test]
 fn sanitized_build_checks_fields_and_calls_the_runtime() {
     let ir = "func main 0 int\niconst 1 0\ncall 2 pith_struct_alloc int 1 1\n\
-              sstore 2 0 1\nfield 3 2 0\ncall 4 pith_list_len int 1 1\nret 3\nendfunc\n";
+              sstore 2 0 1\nfield 3 2 0 int value\ncall 4 pith_list_len int 1 1\nret 3\nendfunc\n";
     let plain = compile_main(ir, false).0;
     let sanitized = compile_main(ir, true).0;
     let calls = |text: &str| text.matches(" call ").count();
@@ -506,6 +506,18 @@ fn closure_get_env_only_skips_validation_for_closure_param() {
 fn malformed_store_returns_compile_error() {
     let err = compile_err_for_ir("func main 0 int\niconst 17 1\nstore  17\nendfunc\n");
     assert!(err.contains("unknown or malformed instruction"));
+}
+
+#[test]
+fn malformed_field_returns_compile_error() {
+    for (line, problem) in [
+        ("field 2 1 0", "unknown or malformed instruction"),
+        ("field 2 1 x int value", "field instruction without an offset"),
+        ("field 2 1 -8 int value", "field instruction without an offset"),
+    ] {
+        let err = compile_err_for_ir(&format!("func main 0 int\niconst 1 0\n{line}\nret 2\nendfunc\n"));
+        assert!(err.contains(problem), "{line}: {err}");
+    }
 }
 
 #[test]

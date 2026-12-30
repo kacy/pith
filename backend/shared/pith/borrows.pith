@@ -14,12 +14,13 @@
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
 from blocks import Block, blocks_of
-from facts import EMPTY_LIST, FILL_LIST, INIT_GLOBALS, RETAINS, VALUE_READ, Facts, Ownership, ResultValue, is_copying, is_scalar
+from facts import EMPTY_LIST, FILL_LIST, VALUE_READ, Facts, Ownership, ResultValue, Role, has_no_count, is_copying
 from ir import Call, Instruction
+from ir.reach import INIT_GLOBALS
 from marked_ir import Function, MarkedIr, makes_plain, operands
 from writes import FIELD, KnownFunction, LIST, MAP, Writes, find_writes
 
-# stands for the thread-local storage as a root.
+# stands for the storage of the threadlocals as a root.
 THREADLOCALS := "threadlocals"
 
 # what a register or a slot refers to. several names and blocks share one, so a change
@@ -131,7 +132,7 @@ pub fn check_borrows(facts: Facts, ir: MarkedIr) -> List[String]:
                     problems.push("{function.name}: `{instruction.text()}` sets a global that is marked as keeping its first value")
                 _ => continue
         # these take their own argument apart, which the balance rule checks
-        if facts.is_helper(function.name):
+        if facts.role(function.name).is_helper():
             continue
         for late in new_walk(module, known).run():
             user := function.body[late.at].text()
@@ -162,8 +163,8 @@ fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
         for instruction in known.function.body:
             match instruction:
                 Instruction.Store(name, _) if not is_initializer and ir.declared_globals.contains(name) => module.written_globals.add(name)
-                Instruction.CallFunction(call) if call.callee.starts_with("pith_tls_set") =>
-                    module.written_threadlocals.add(threadlocal_of(known.function, call))
+                Instruction.CallFunction(call) if facts.role(call.callee) == Role.SetThreadlocal =>
+                    module.written_threadlocals.add(known.function.threadlocal_in(call).unwrap_or(""))
                 # a store that can't be read may be to any of them
                 Instruction.Unknown(words) if words.join(" ").contains("pith_tls_set") => module.written_threadlocals.add("")
                 Instruction.ReadField(field) if field.name == "__enum_tag" =>
@@ -171,11 +172,6 @@ fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
                         module.enums.add(kind)
                 _ => continue
     return module
-
-# the number of the threadlocal that a runtime call is about, or "".
-fn threadlocal_of(function: Function, call: Call) -> String:
-    slot := call.arguments.first().unwrap_or("")
-    return function.constants.get(slot).unwrap_or("")
 
 impl Module:
     # whether a threadlocal keeps its first value for as long as its task runs.
@@ -185,7 +181,7 @@ impl Module:
     # whether a slot or a global never has a value with a count.
     fn holds_number(function: Function, slot: String) -> Bool:
         kind := if let own = function.kinds.get(slot): own else: self.ir.globals.get(slot).unwrap_or("")
-        return is_scalar(kind)
+        return has_no_count(kind)
 
     # whether the result of an instruction is a number or a literal. an address in a map is
     # no use without the map.
@@ -193,10 +189,10 @@ impl Module:
         return match instruction:
             Instruction.Load(_, slot) => self.holds_number(function, slot)
             Instruction.CallFunction(call) if self.facts.is_map_search(call.callee) => false
-            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => is_scalar(call.kind)
-            Instruction.CallPointer(call) | Instruction.CallClosure(call) => is_scalar(call.kind)
-            Instruction.ValueOf(_, _, kind) => is_scalar(kind)
-            Instruction.ReadField(field) => is_scalar(field.kind)
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => has_no_count(call.kind)
+            Instruction.CallPointer(call) | Instruction.CallClosure(call) => has_no_count(call.kind)
+            Instruction.ValueOf(_, _, kind) => has_no_count(kind)
+            Instruction.ReadField(field) => has_no_count(field.kind)
             _ => makes_plain(instruction)
 
 # the registers that an instruction reads, with the function that it calls.
@@ -212,7 +208,7 @@ fn reads(instruction: Instruction) -> List[String]:
 fn is_done_with_shell(facts: Facts, instruction: Instruction) -> Bool:
     return match instruction:
         Instruction.HasValue(_, _) | Instruction.ValueOf(_, _, _) | Instruction.Store(_, _) => true
-        Instruction.CallFunction(call) => facts.is_release(call.callee) or call.callee == "pith_struct_set_dtor"
+        Instruction.CallFunction(call) => facts.role(call.callee).is_release() or facts.role(call.callee) == Role.SetDestructor
         _ => false
 
 # the registers that the instructions of a block give a value.
@@ -342,9 +338,8 @@ impl Walk:
         match instruction:
             Instruction.Load(result, slot) => self.load(result, slot)
             Instruction.Store(slot, value) => self.store(slot, value)
-            # the caller keeps a value that lasts the call. the short form does not name the
-            # field
-            Instruction.ReadField(field) if not field.is_lasting and field.name != "" and not self.plain.contains(field.result) =>
+            # the caller keeps a value that lasts the call
+            Instruction.ReadField(field) if not field.is_lasting and not self.plain.contains(field.result) =>
                 mut view := self.inside(field.object, self.place_of_fields(field.object))
                 view.fields = with_all(view.fields, [field.name])
                 self.state[field.result] = view
@@ -428,26 +423,27 @@ impl Walk:
         facts := self.module.facts
         callee := call.callee
         arguments := call.arguments
-        is_release := facts.is_release(callee)
+        role := facts.role(callee)
+        is_release := role.is_release()
         if self.module.writes.is_defined(callee) and not is_release:
             self.call_program(arguments)
             return
         # these leave the old value to whoever read it
-        if arguments.len() > 1 and callee.starts_with("pith_tls_set"):
+        if role == Role.SetThreadlocal and arguments.len() > 1:
             self.give(arguments[1], THREADLOCALS, FIELD)
             return
         if arguments.len() > 2 and callee.starts_with("pith_closure_set_env"):
             self.give(arguments[2], arguments[0], 0)
             return
         if let first = arguments.first():
-            if is_release:
-                self.release(first, callee)
-            elif RETAINS.contains(callee) or callee == "pith_struct_weak_retain":
-                view := self.view_of(first)
-                self.state[first] = view.with_counts(view.counts + 1)
-            elif callee == "pith_struct_set_dtor" and self.view_of(first).is_shell:
+            match role:
+                Role.Retain | Role.WeakRetain =>
+                    view := self.view_of(first)
+                    self.state[first] = view.with_counts(view.counts + 1)
                 # the optional has a count of the value now
-                self.state.remove(first)
+                Role.SetDestructor if self.view_of(first).is_shell => self.state.remove(first)
+                _ if is_release => self.release(first, callee)
+                _ => ()
         # the runtime is done with its arguments before it runs a destructor
         self.drop_from(self.module.writes.places_at(self.known, self.at))
         if is_release:
@@ -462,8 +458,8 @@ impl Walk:
 
     # what the result of a runtime call refers to, unless that has a count.
     fn result_of(call: Call, ownership: Ownership) -> View?:
-        if call.callee.starts_with("pith_tls_get"):
-            slot := threadlocal_of(self.known.function, call)
+        if self.module.facts.role(call.callee) == Role.ReadThreadlocal:
+            slot := self.known.function.threadlocal_in(call).unwrap_or("")
             if self.module.is_settled(slot):
                 return View(roots: ["{THREADLOCALS} {slot}"])
             return View(places: FIELD, fields: if slot != "": [slot] else: [], roots: [THREADLOCALS], is_root: false)
@@ -570,7 +566,7 @@ fn private_copies(module: Module, function: Function) -> Map[String, String?]:
                     copies[call.result] = if call.callee.ends_with("_borrowed"): call.arguments[0] else: none
                 elif call.callee == FILL_LIST and empty_lists.contains(call.arguments[0]):
                     copies[call.arguments[0]] = none
-                if not facts.is_release(call.callee):
+                if not facts.role(call.callee).is_release():
                     share_arguments(module, shared, call)
             Instruction.Load(to, source) | Instruction.Store(to, source) if copies.contains_key(source) =>
                 copies[to] = copies[source]

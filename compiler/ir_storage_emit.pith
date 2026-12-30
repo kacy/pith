@@ -13,7 +13,7 @@ from ir_state import ir_active_generic_module_path, ir_current_global_symbol, ir
 from ir_types import ir_rc_kind, ir_retkind
 from types import MAX_FRAME_BYTES, array_field_word, get_type_info, stored_bytes
 from ir_symbols import ir_import_global_name
-from ir_primitives import ir_emit_call1, ir_kind_is_struct_header
+from ir_primitives import ir_emit_call1
 
 # --- function headers & zero-return epilogues ------------------------------
 
@@ -80,7 +80,7 @@ pub fn ir_boxed_array(name: String, kind: String) -> Int:
     words_r := ir_reg()
     ir_emit("iconst {words_r} {(size + 7) / 8}")
     box_r := ir_reg()
-    ir_emit_call1(box_r, "__struct_alloc", "struct:array", words_r)
+    ir_emit_call1(box_r, "pith_struct_alloc", "struct:array", words_r)
     ir_copy_array(boxed_address(box_r, size), ir_array_address(ir_variable_storage(name)), size)
     return box_r
 
@@ -126,21 +126,15 @@ pub fn ir_emit_zero_ret_endfunc():
 # codes `pith_list_of` / `pith_share` / `pith_tls_*` take and the
 # kind-carrying map/list stores carry; matches ListTypeTag in the runtime.
 pub fn ir_element_tag_code(kind: String) -> Int:
-    if kind == "string":
-        return 1
-    if kind == "list":
-        return 2
-    if ir_kind_is_struct_header(kind):
-        return 4
-    if kind == "bytes":
-        return 5
-    if kind == "closure":
-        return 6
-    if kind == "channel":
-        return 8
-    if kind == "sync":
-        return 9
-    return 0
+    return match kind:
+        "string" => 1
+        "list" => 2
+        "struct" | "tuple" => 4
+        "bytes" => 5
+        "closure" => 6
+        "channel" => 8
+        "sync" => 9
+        _ => 0
 
 # materialize an element-tag code into a register, for container/TLS stores.
 pub fn ir_emit_element_tag_const(kind: String) -> Int:

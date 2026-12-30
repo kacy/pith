@@ -2,7 +2,9 @@
 
 from std.collections import flat_map
 from functions import FunctionText, ProgramText, functions_in
+from ir import Instruction, read_instruction
 
+# is in the names of the functions that give the globals their first values.
 pub INIT_GLOBALS := "__init_globals"
 
 # whether the compiler made the function, with a name that starts so. the prefix of its module
@@ -29,14 +31,21 @@ struct Part:
     # what traces the type. none for one that has a `Drop` of its own to call.
     tracer: String? = none
 
+# what a line of a function says. one past its end says nothing.
+fn read_line(line: String?) -> Instruction:
+    return read_instruction(line.unwrap_or("").split(" "))
+
 # the register and the function of a line that takes a function's address.
 fn address_in(line: String?) -> (String, String)?:
-    words := line.unwrap_or("").split(" ")
-    return if words.len() == 3 and words[0] == "funcref": (words[1], words[2]) else: none
+    return match read_line(line):
+        Instruction.FunctionAddress(register, name) => (register, name)
+        _ => none
 
+# whether a line calls the function `name` with these registers.
 fn passes_on(line: String?, name: String, arguments: List[String]) -> Bool:
-    words := line.unwrap_or("").split(" ")
-    return words.len() > 4 and words[0] == "call" and words[2] == name and words.slice(5, words.len()).join(" ") == arguments.join(" ")
+    return match read_line(line):
+        Instruction.CallFunction(call) => call.callee == name and call.arguments.join(" ") == arguments.join(" ")
+        _ => false
 
 # the part that starts at a line.
 fn part_at(lines: List[String], at: Int) -> Part:
@@ -63,11 +72,10 @@ fn hash_key_globals(text: FunctionText) -> List[String]:
     mut globals: List[String] := []
     mut picks := false
     for line in text.lines:
-        words := line.split(" ")
-        match words[0]:
-            "store" => globals.push(words[1])
-            "call" if words[2] == HASH_KEY => picks = true
-            "loc" | "iconst" | "bor" | "ret" => continue
+        match read_line(line):
+            Instruction.Store(name, _) => globals.push(name)
+            Instruction.CallFunction(call) if call.callee == HASH_KEY => picks = true
+            Instruction.Location(_) | Instruction.Integer(_, _) | Instruction.Binary("bor", _, _, _) | Instruction.Return(_) => continue
             _ => return []
     return if picks: globals else: []
 
@@ -106,7 +114,9 @@ impl Reach:
             self.names.add(name)
             self.add(self.picker_of.get(name).unwrap_or(name))
 
-    # note what a line of the function `user` names.
+    # note what a line of the function `user` names. this sees every line of a program,
+    # and matches on its words because an `Instruction` for each would make the step a
+    # fifth slower.
     fn follow(user: String, line: String):
         words := line.split(" ")
         match words[0]:
@@ -195,12 +205,12 @@ impl Reach:
         kept := parts_of(lines).filter(fn(part: Part) => part.destructor == none or self.live.contains(part.destructor.unwrap_or("")))
         return flat_map(kept, fn(part: Part) => part.lines)
 
-    # whether a line is anything but a call of a startup function that isn't live.
+    # whether a line of `main` stays. the calls of what doesn't have to run at the start go.
     fn can_run(line: String) -> Bool:
-        words := line.split(" ")
-        if words[0] != "call" or words[2] == LIBRARY_START:
-            return words[0] != "call" or self.uses_library()
-        return self.live.contains(words[2]) or not self.key_pickers.contains(words[2])
+        return match read_line(line):
+            Instruction.CallFunction(call) if call.callee == LIBRARY_START => self.uses_library()
+            Instruction.CallFunction(call) => self.live.contains(call.callee) or not self.key_pickers.contains(call.callee)
+            _ => true
 
     # the live functions, in order.
     pub fn functions(program: ProgramText) -> List[FunctionText]:

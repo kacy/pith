@@ -7,16 +7,54 @@
 import std.collections as collections
 import std.fs as fs
 
-# each of these gives its argument one more count.
-pub RETAINS := {
-    "pith_cstring_retain", "pith_list_retain_handle", "pith_closure_retain", "pith_struct_retain",
-    "pith_bytes_retain", "pith_sync_retain", "pith_channel_retain"
-}
+# what a function does, where a rule has to know it from all the others. what each function of
+# the runtime does with counts is an `Ownership`.
+pub enum Role:
+    # gives its argument one more count
+    Retain
+    # gives up a count of its argument
+    Release
+    # the same two for a weak count
+    WeakRetain
+    WeakRelease
+    # gives up a count of a tuple or a result, and with the last one those of its fields.
+    # this and the next two are helpers that the emitter writes into a module.
+    ReleaseBox
+    # gives up the counts of the fields of a tuple on the stack
+    ReleaseStackTuple
+    # takes a result, and hands back a box of it that the caller owns alone
+    Unshare
+    # reads a threadlocal. the first read gives it its value.
+    ReadThreadlocal
+    SetThreadlocal
+    # gives a struct its destructor
+    SetDestructor
+    Other
 
-# each of these gives up one count of its argument.
-pub RELEASES := {
-    "pith_cstring_release", "pith_list_release_handle", "pith_closure_release", "pith_struct_release",
-    "pith_bytes_release", "pith_sync_release", "pith_channel_release"
+impl Role:
+    # whether it is one of the emitter's helpers. each takes a value apart.
+    pub fn is_helper() -> Bool:
+        return match self:
+            Role.ReleaseBox | Role.ReleaseStackTuple | Role.Unshare => true
+            _ => false
+
+    # whether a call gives up a count of its first argument.
+    pub fn is_release() -> Bool:
+        return self == Role.Release or self == Role.WeakRelease or self.is_helper()
+
+# the functions of the runtime with a role.
+pub ROLES := {
+    "pith_cstring_retain": Role.Retain, "pith_cstring_release": Role.Release,
+    "pith_list_retain_handle": Role.Retain, "pith_list_release_handle": Role.Release,
+    "pith_closure_retain": Role.Retain, "pith_closure_release": Role.Release,
+    "pith_struct_retain": Role.Retain, "pith_struct_release": Role.Release,
+    "pith_bytes_retain": Role.Retain, "pith_bytes_release": Role.Release,
+    "pith_sync_retain": Role.Retain, "pith_sync_release": Role.Release,
+    "pith_channel_retain": Role.Retain, "pith_channel_release": Role.Release,
+    "pith_struct_weak_retain": Role.WeakRetain, "pith_struct_weak_release": Role.WeakRelease,
+    "pith_tls_get_or_init": Role.ReadThreadlocal, "pith_tls_get_or_init_tagged": Role.ReadThreadlocal,
+    "pith_tls_set": Role.SetThreadlocal, "pith_tls_set_tagged": Role.SetThreadlocal,
+    "pith_struct_set_dtor": Role.SetDestructor
 }
 
 # what the functions of std.runtime.maps, .channel and .lists do with counts, in the words
@@ -77,7 +115,7 @@ pub C_FUNCTION := "c."
 # the runtime function that std gives a closure to, which it calls.
 pub RUNS_CLOSURE := "c.pith_run_errand"
 
-# the kinds that never have a count: numbers, and the handle of a task.
+# the kinds of values without a count: numbers, and the handle of a task.
 SCALAR_KINDS := {
     "int", "bool", "float", "void", "Void", "uint", "byte", "char", "i32", "u8", "task", "UInt",
     "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Pointer"
@@ -103,16 +141,18 @@ pub COPYING := ["map_entries", "map_values", "list_slice_copy"]
 pub EMPTY_LIST := "pith_list_new_default"
 pub FILL_LIST := "list_extend"
 
-# how the names of the emitter's helpers start: a tuple's cascade, the same for a
-# tuple on the stack, a fallible argument's release, and the one that hands back a result
-# box the caller owns alone.
-TUPLE_CASCADE := "__tuple_cascade_"
+# how the name of the helper for a tuple on the stack starts. the kinds of the fields follow.
 pub TUPLE_STACK_CASCADE := "__tuple_stack_cascade_"
-RESULT_ARG_RELEASE := "__result_arg_release_"
-RESULT_UNSHARE := "__result_unshare_"
 
-# is in the names of the functions that give the globals their first values.
-pub INIT_GLOBALS := "__init_globals"
+# the role of a function by its name. the name of a helper has that of its module in front.
+fn find_role(name: String) -> Role:
+    if let role = ROLES.get(name):
+        return role
+    if name.contains("__tuple_cascade_") or name.contains("__result_arg_release_"):
+        return Role.ReleaseBox
+    if name.contains(TUPLE_STACK_CASCADE):
+        return Role.ReleaseStackTuple
+    return if name.contains("__result_unshare_"): Role.Unshare else: Role.Other
 
 # what a runtime function's result is.
 pub enum ResultValue:
@@ -146,29 +186,18 @@ pub struct Facts:
     builtins: Map[String, Ownership] = {}
     # the tag of a closure's weak capture
     pub weak_tag: String = ""
-    # what `is_helper` said of each name
-    helpers: Map[String, Bool] = {}
+    # what `role` said of each name
+    roles: Map[String, Role] = {}
 
-# whether a value of this kind has a count.
+# whether a value of this kind has a count. nothing says so for the kind `unknown`, which
+# neither has a count nor is without one.
 pub fn has_count(kind: String) -> Bool:
-    return kind != "unknown" and not SCALAR_KINDS.contains(kind) and not kind.starts_with("result_reg")
+    return kind != "unknown" and not has_no_count(kind)
 
-# whether this is one of the kinds that never have a count.
-pub fn is_scalar(kind: String) -> Bool:
-    return SCALAR_KINDS.contains(kind)
-
-# whether this is a release helper that the emitter writes into a module. each gives
-# up its first argument's count.
-pub fn is_emitted_release(callee: String) -> Bool:
-    return callee.contains(TUPLE_CASCADE) or callee.contains(RESULT_ARG_RELEASE)
-
-# whether this is the helper that hands back a result box the caller owns alone.
-pub fn is_emitted_unshare(callee: String) -> Bool:
-    return callee.contains(RESULT_UNSHARE)
-
-# whether this helper releases the fields of a tuple on the stack.
-pub fn is_stack_cascade(callee: String) -> Bool:
-    return callee.contains(TUPLE_STACK_CASCADE)
+# whether a value of this kind has no count. a result in two registers is no counted value
+# itself.
+pub fn has_no_count(kind: String) -> Bool:
+    return SCALAR_KINDS.contains(kind) or kind.starts_with("result_reg")
 
 # whether a runtime call's name says that it can drop a stored value.
 pub fn is_evicting(callee: String) -> Bool:
@@ -179,13 +208,13 @@ pub fn is_copying(callee: String) -> Bool:
     return collections.any(COPYING, fn(part: String) => callee.contains(part))
 
 impl Facts:
-    # whether this is one of the emitter's helpers. each takes a value apart.
-    pub fn is_helper(callee: String) -> Bool:
-        if let known = self.helpers.get(callee):
+    # what a function of this name is to the rules.
+    pub fn role(name: String) -> Role:
+        if let known = self.roles.get(name):
             return known
-        is_one := is_emitted_release(callee) or is_emitted_unshare(callee) or is_stack_cascade(callee)
-        self.helpers[callee] = is_one
-        return is_one
+        role := find_role(name)
+        self.roles[name] = role
+        return role
 
     # what a function of the runtime, a C function, or one in `BUILTIN_FUNCTIONS`, does with
     # counts. none for any other.
@@ -213,10 +242,6 @@ impl Facts:
     # whether this is a search, whose result is an address in the map.
     pub fn is_map_search(name: String) -> Bool:
         return name.starts_with(MAP_SEARCH) and self.is_builtin(name)
-
-    # whether a call gives up a count of its first argument.
-    pub fn is_release(callee: String) -> Bool:
-        return self.is_helper(callee) or RELEASES.contains(callee) or callee == "pith_struct_weak_release"
 
 fn has_builtin_start(name: String) -> Bool:
     return collections.any(BUILTIN_STARTS, fn(start: String) => name.starts_with(start))

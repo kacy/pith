@@ -1,4 +1,4 @@
-# pipeline.pith — from a source to an executable
+# pipeline.pith: from a source to an executable
 #
 # `ir_driver` turns the source into ir. the count checker reads it when a build asks for
 # that. cranelift, in the native program, or the llvm backend turns it into an object, and
@@ -41,6 +41,8 @@ pub struct Job:
     # a directory for the files between the steps
     pub work: String = ""
     pub release: Bool = false
+    # whether that means llvm, once `PITH_BACKEND` has been read
+    is_llvm: Bool = false
     pub tests: Bool = false
     pub quiet: Bool = false
 
@@ -72,8 +74,7 @@ fn compiler_command(program: String, arguments: List[String]) -> process.Command
 
 # compile a source to an executable.
 pub fn compile(job: Job, native: Native) -> Bool!:
-    # fail now for a setting that no backend knows
-    uses_llvm(job.release, env("PITH_BACKEND"))!
+    job.is_llvm = uses_llvm(job.release, env("PITH_BACKEND"))!
     mut options := ["--combined"]
     if job.tests:
         options.push("--tests")
@@ -91,6 +92,7 @@ pub fn compile(job: Job, native: Native) -> Bool!:
 
 # compile a file of ir, which may have marks and functions that the program can't run.
 pub fn compile_ir(job: Job, native: Native) -> Bool!:
+    job.is_llvm = uses_llvm(job.release, env("PITH_BACKEND"))!
     abi := abi_of(job.source)!
     if abi != "" and abi != native.abi:
         fail "this IR was compiled against runtime ABI {abi}, and this pith was built against {native.abi}: rebuild pith from the checkout the IR came from (cargo build --release)"
@@ -156,7 +158,7 @@ fn check_counts(job: Job, raw: String, native: Native) -> Bool!:
 # compile the finished ir in the work directory to an object.
 fn make_object(job: Job, native: Native) -> String!:
     quiet := if job.quiet: ["--quiet"] else: []
-    if uses_llvm(job.release, env("PITH_BACKEND"))!:
+    if job.is_llvm:
         driver := find_tool(LLVM_DRIVER, job, native)!
         run_step(process.command(native.path).args(["runtime-facts", job.work]), "pith runtime-facts")!
         run_step(compiler_command(driver, ["build", job.work]).args(quiet), "the LLVM backend")!
@@ -171,23 +173,22 @@ fn make_object(job: Job, native: Native) -> String!:
 fn find_library(job: Job, native: Native) -> String?!:
     if not native.fits_library or checks_counts() or env("PITH_DUMP_IR") != "" or is_ir_driver(job.source):
         return none
-    return native.library(if uses_llvm(job.release, env("PITH_BACKEND"))!: "llvm" else: "cranelift")
+    return native.library(if job.is_llvm: "llvm" else: "cranelift")
 
 # the library to link. a checkout compiles it again when it is not a whole object, or is older
 # than the compiler or its sources.
 fn current_library(library: String, job: Job, native: Native) -> String!:
     root := native.checkout().unwrap_or("")
     source := paths.join(root, LIBRARY_SOURCE)
-    is_llvm := uses_llvm(job.release, env("PITH_BACKEND"))!
     mut inputs := LIBRARY_INPUTS.map(fn(input: String) => paths.join(root, input))
     inputs.extend(files_in(paths.dir(source), ".pith"))
     inputs.push(native.path)
-    if is_llvm:
+    if job.is_llvm:
         inputs.push(find_tool(LLVM_DRIVER, job, native)!)
     if root == "" or (is_whole_object(library) and not is_older(library, inputs)):
         return library
     built := "{job.work}/library/library.o"
-    build_part(built, "{job.work}/library", fn(work: String, output: String) => compile_library(root, work, output, is_llvm, native.path))!
+    build_part(built, "{job.work}/library", fn(work: String, output: String) => compile_library(root, work, output, job.is_llvm, native.path))!
     # keep it for the next build, unless this user can't write there
     unfinished := "{library}.{paths.base(job.work)}"
     if not ((fs.copy(built, unfinished) catch false) and fs.rename(unfinished, library)):
@@ -195,19 +196,14 @@ fn current_library(library: String, job: Job, native: Native) -> String!:
     return built
 
 # make the library of the checkout `root` with its own std, since `PITH_HOME` can name another one.
-fn compile_library(root: String, work: String, output: String, is_llvm: Bool, native: String) -> Bool!:
-    home := env("PITH_HOME")
-    os.set_env("PITH_HOME", root)
-    os.set_env("PITH_LLVM_FLAGS", LIBRARY_FLAGS)
-    job := Job(source: paths.join(root, LIBRARY_SOURCE), output: output, work: work, release: is_llvm, quiet: true)
-    built := write_library(job, read_native(native)!)
-    os.set_env("PITH_HOME", home)
-    os.unset_env("PITH_LLVM_FLAGS")
-    return built!
-
-fn write_library(job: Job, native: Native) -> Bool!:
-    emit(job.source, ["--combined", "--library", native.finish], "{job.work}/program.ir", native)!
-    return fs.copy(make_object(job, native)!, job.output)!
+fn compile_library(root: String, work: String, output: String, is_llvm: Bool, native_path: String) -> Bool!:
+    settings := {"PITH_HOME": root, "PITH_LLVM_FLAGS": LIBRARY_FLAGS}
+    before := change_settings(settings.keys(), settings)
+    defer change_settings(settings.keys(), before)
+    native := read_native(native_path)!
+    job := Job(source: paths.join(root, LIBRARY_SOURCE), output: output, work: work, is_llvm: is_llvm, quiet: true)
+    emit(job.source, ["--combined", "--library", native.finish], "{work}/program.ir", native)!
+    return fs.copy(make_object(job, native)!, output)!
 
 # compile the finished ir in the work directory, and link it.
 fn compile_finished(job: Job, native: Native) -> Bool!:
@@ -258,21 +254,28 @@ fn find_tool(tool: Tool, job: Job, native: Native) -> String!:
 fn build_part(program: String, work: String, make: fn(String, String) -> Bool!) -> Bool!:
     if not fs.make_dirs(work):
         fail "cannot create {work}"
-    mut saved: Map[String, String] := {}
-    for name in BUILD_SETTINGS:
-        if let value = os.get_env(name):
-            saved[name] = value
-            os.unset_env(name)
+    before := change_settings(BUILD_SETTINGS, {})
+    defer change_settings(BUILD_SETTINGS, before)
     # it has another name until it is done, so that builds that run at once never start
     # half of one
     unfinished := "{program}.{paths.base(paths.dir(work))}"
-    built := make(work, unfinished)
-    for name, value in saved:
-        os.set_env(name, value)
-    built!
+    make(work, unfinished)!
     if not fs.rename(unfinished, program):
         fail "cannot replace {program}"
     return true
+
+# give settings of this process new values, and unset the ones that get none. returns the
+# values that they had.
+fn change_settings(names: List[String], values: Map[String, String]) -> Map[String, String]:
+    mut before: Map[String, String] := {}
+    for name in names:
+        if let value = os.get_env(name):
+            before[name] = value
+        if let value = values.get(name):
+            os.set_env(name, value)
+        else:
+            os.unset_env(name)
+    return before
 
 # the native program answers for the settings of this moment.
 fn compile_tool(job: Job, native: String) -> Bool!:
@@ -290,3 +293,12 @@ test "the libraries come from the declarations":
     ir := "string 1 \"link no\"\nlink m\nextern f i32\nlink sqlite3\nfunc main 0 int\nlink late\nendfunc\n"
     assert_eq(declared_in(ir, "link"), ["m", "sqlite3"])
     assert(declared_in("func main 0 int\nendfunc", "link").is_empty())
+
+test "settings are changed for a while":
+    names := ["PITH_TEST_KEPT", "PITH_TEST_NEW"]
+    os.set_env("PITH_TEST_KEPT", "1")
+    before := change_settings(names, {"PITH_TEST_NEW": "2"})
+    assert_eq(before.keys(), ["PITH_TEST_KEPT"])
+    assert_eq("{os.get_env("PITH_TEST_KEPT")} {os.get_env("PITH_TEST_NEW")}", "none 2")
+    change_settings(names, before)
+    assert_eq("{os.get_env("PITH_TEST_KEPT")} {os.get_env("PITH_TEST_NEW")}", "1 none")

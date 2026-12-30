@@ -589,7 +589,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             "load" if parts.len() >= 3 => self.lower_load(line, parts)?,
             "optflag" if parts.len() == 3 => self.lower_optflag(line, parts)?,
             "optval" if parts.len() == 5 => self.lower_optval(line, parts)?,
-            "field" if parts.len() >= 4 => self.lower_field(line, parts)?,
+            "field" if parts.len() >= 6 => self.lower_field(line, parts)?,
             "funcref" if parts.len() >= 3 => self.lower_funcref(line, parts)?,
             "closure_ref" if parts.len() >= 3 => self.lower_closure_ref(line, parts)?,
             "closure_stack" if parts.len() >= 3 => self.lower_closure_stack(line, parts)?,

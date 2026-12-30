@@ -2,7 +2,7 @@
 # task-owner/stack-closure/cascade analysis, operand pinning, and exit cleanup.
 
 from ast import Node, get_node, node_child, node_child_count, node_kind, node_value
-from checker import c_argument_widens_to_optional, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target
+from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target, called_declaration
 from types import get_type_info
 from return_paths import statement_always_diverges
 from ir_ast_helpers import ir_is_binding_kind
@@ -579,19 +579,10 @@ pub fn ir_loop_iter_emit_releases(base: Int = 0):
 # tuple of a different type (tid) can't pick one payload shape, so it is marked
 # conflicting (-1) and never becomes cascade-eligible, a safe under-fix.
 #
-# a BORROWED producer is marked the same way. `v := xs[0]`, `v := s.field` and
-# `v := other` hand over a shell somebody else still owns: the bind retains the
-# shell and nothing at all takes a count on the payload behind it, so cascading
-# that payload frees a value the container or the struct is still holding. that
-# was a use-after-free wherever the container outlived the borrow (a callee
-# that binds `xs[0]` and returns left its caller's list pointing at a freed
-# string), and it becomes a double free the moment the shell owns its payload
-# through a destructor. only a producer that transfers (a call, an await, a
-# match) leaves this local the payload's sole owner, and a borrowing runtime
-# getter (`v := m.get(k)`, `v := xs.first()`) does not, even though the shell
-# it hands back is fresh enough that nothing else about the bind looks
-# borrowed. cascading one of those releases the container's own count on an
-# element it is still holding.
+# a producer that does not build a box of its own (ir_builds_its_own_box) is marked the
+# same way. `v := xs[0]`, `v := s.field` and `v := pair(other).0` name a shell somebody
+# else holds or held first: the bind has a count on the shell, and none on the payload
+# behind it, so cascading that payload frees a value the other holder still reads.
 #
 # an optional is always marked that way. a function may return a shell something
 # else holds, `return self.next` in a getter, and the caller cannot tell it from
@@ -607,7 +598,7 @@ fn ir_tuple_record_tid(name: String, val_idx: Int):
     mut recorded := tid
     if get_type_info(tid).kind == "optional" or c_argument_widens_to_optional(val_idx):
         recorded = -1
-    elif not widened_res and (ir_expr_is_borrowed(val_idx) or not ir_shell_producer_transfers(val_idx)):
+    elif not widened_res and not ir_builds_its_own_box(val_idx):
         recorded = -1
     if ir_tuple_local_tid.contains_key(name):
         if not ir_tuple_tids_same_shape(ir_tuple_local_tid[name], recorded):
@@ -695,52 +686,39 @@ pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_typ
         return ""
     return ""
 
-# true when the expression that produced a result/optional shell handed its
-# own count on the payload over with it. a user-declared callable does: its
-# return path transfers a fresh value and retains a borrowed one, so the
-# shell arrives holding the only count. so do `await`, `catch` and a match,
-# which normalize to a transfer the same way.
-#
-# two producers do not. a borrowing runtime getter (above) leaves the count
-# with the container. and an extraction out of a doubly-wrapped optional
-# (`inner := outer.value()`, `inner := outer.unwrap_or(none)`, where the
-# payload is itself a `T?`) hands back a RETAINED count on a shell its owner
-# still holds. that shell keeps its own count on what it wraps, and releases
-# it through the `__opt_dtor_<kind>` it carries. so the local is one owner of
-# the shell and never the last owner of what is inside it.
-fn ir_shell_producer_transfers(idx: Int) -> Bool:
+# whether the result box that `idx` leaves is one that this frame alone holds: a function or
+# a task builds one for its caller, and `catch`, `reduce` and a branch make one of a box that
+# they were lent (ir_emit_result_box_unshare). any other read, of a field, an element or a tuple's
+# part, can end in a box that a holder has as well, also when the holder was a temporary:
+# `pair(p).0` is `p`.
+pub fn ir_builds_its_own_box(idx: Int) -> Bool:
     node := get_node(idx)
-    if node.kind == "catch_expr" or node.kind == "catch_block":
-        out_tid := c_get_expr_type(idx)
-        if out_tid >= 0 and get_type_info(out_tid).kind == "optional":
-            return false
-        return true
-    if node.kind != "method_call" or node.children.len() == 0:
-        return true
-    mname := ir_plain_method_name(node.value)
-    if mname == "value" or mname == "unwrap_or":
-        extract_recv_tid := c_get_expr_type(node.children[0])
-        if extract_recv_tid >= 0 and get_type_info(extract_recv_tid).kind == "optional":
-            return false
-        if extract_recv_tid >= 0 and get_type_info(extract_recv_tid).kind == "result":
-            out_tid := c_get_expr_type(idx)
-            if out_tid >= 0 and get_type_info(out_tid).kind == "optional":
-                return false
-    if mname == "reduce":
-        out_tid := c_get_expr_type(idx)
-        if out_tid >= 0 and get_type_info(out_tid).kind == "optional":
-            return false
-    if ir_resolve_module_alias_method_call_name(idx).len() > 0:
-        return true
-    recv_type := ir_method_receiver_type(node)
-    if ir_lookup_impl_method_for(node.children[0], recv_type, mname).len() > 0:
-        return true
-    emit_name := ir_method_emit_name(mname, recv_type)
-    if ir_method_result_retains_over_args(emit_name):
+    if ir_expr_is_borrowed(idx):
         return false
-    if ir_owned_receiver_getter_payload_kind(idx, emit_name).len() > 0:
-        return true
-    return not ir_runtime_getter_borrows_payload(emit_name)
+    if ir_is_branching_expr_kind(node.kind):
+        return ir_branch_value_nodes(idx).filter(ir_shares_its_box).is_empty()
+    return match node.kind:
+        "call" if node.children.len() == 4 and node_value(node.children[0]) == "reduce" and called_declaration(idx) < 0 => not ir_shares_its_box(ir_call_arg_expr_index(node.children[2]))
+        "call" | "await" | "catch_block" => true
+        "catch_expr" => not ir_shares_its_box(node.children[1])
+        "method_call" => ir_method_builds_its_own_box(idx, node)
+        _ => false
+
+# whether a branch, a fallback or a starting value hands on a box as it is that others can
+# hold. a borrowed one is unshared.
+fn ir_shares_its_box(idx: Int) -> Bool:
+    return not ir_expr_is_borrowed(idx) and not ir_builds_its_own_box(idx)
+
+# a built-in method can hand out what its receiver holds, `boxes.take(key)`
+fn ir_method_builds_its_own_box(idx: Int, node: Node) -> Bool:
+    recv_tid := c_get_expr_type(node.children[0])
+    recv_kind := if recv_tid >= 0: get_type_info(recv_tid).kind else: ""
+    return match recv_kind:
+        "list" if ir_plain_method_name(node.value) == "reduce" => not ir_shares_its_box(ir_method_call_arg_expr(node, 0))
+        "list" | "map" | "set" | "optional" | "channel" | "task" | "tuple" => false
+        "result" => ir_plain_method_name(node.value) != "unwrap_or" or not ir_shares_its_box(ir_method_call_arg_expr(node, 0))
+        "" => ir_resolve_module_alias_method_call_name(idx).len() > 0
+        _ => true
 
 # after prologue tracking is finalized, decide which tuple locals may cascade:
 # a known result/optional type with an rc payload to release, and every use in
@@ -2710,6 +2688,9 @@ pub fn ir_expr_is_fresh_optional_shell(expr_idx: Int) -> Bool:
 # a field or an element of an owned temporary, `show(load().name)`, takes one as the
 # temporary goes.
 fn ir_read_hands_over_a(expr_idx: Int, kind: String) -> Bool:
+    # a value that is wrapped on its way belongs to the wrapper, and the frame has that
+    if c_argument_widens_to_optional(expr_idx) or c_argument_widens_to_result(expr_idx):
+        return false
     en := get_node(expr_idx)
     tid := c_get_expr_type(expr_idx)
     if tid < 0 or get_type_info(tid).kind != kind:

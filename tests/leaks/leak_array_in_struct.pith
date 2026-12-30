@@ -1,5 +1,5 @@
-# structs that hold an array: made, used once, replaced while in use, listed as text and
-# given to a task
+# structs that hold an array: made, used once, replaced while in use, listed as text, given to
+# a task, and handed on in a result or an optional
 
 import leakprobe as probe
 
@@ -10,6 +10,16 @@ struct Row:
 
 struct Holder:
     row: Row
+
+struct Box[T]:
+    v: T
+    cells: Array[Int, 40] = numbered(1)
+    label: String = "box"
+
+fn numbered(start: Int) -> Array[Int, 40]:
+    mut cells := Array[Int, 40](start)
+    cells[39] += 1
+    return cells
 
 fn made(n: Int) -> Row:
     return Row("row {n}", Array[Int, 40](n))
@@ -31,6 +41,31 @@ fn store(holder: Holder, n: Int) -> Int!:
     made(n).cells[may_fail(n / 4)!] = n
     return made(n).cells[n]
 
+fn load(n: Int) -> Row!:
+    if n % 3 == 0:
+        fail "bad {n}"
+    return made(n)
+
+fn of_field[T](x: T) -> T:
+    return Box(x).v
+
+fn of_tuple[T](x: T) -> T:
+    z := (x, 1).0
+    return z
+
+fn wrap[T](x: T) -> T?:
+    return x
+
+fn handed_on(n: Int) -> Int!:
+    kept := load(n)
+    closure := fn(x: Row!) => Box(x).v
+    again := closure(kept)
+    row := of_field(load(n))!
+    mut total := of_tuple(kept)!.cells[1] + again!.cells[2] + of_tuple(load(n))!.grid[1][2].to_int()
+    total += wrap(row).unwrap_or(made(1)).cells[3] + of_field(wrap(made(n))).unwrap_or(row).cells[4]
+    cells := closure(load(n))!.cells
+    return total + cells[5] + Box(row).cells[39] + (await spawn of_field(kept))!.cells[6]
+
 fn work(holder: Holder, n: Int) -> Int:
     mut total := made(n).cells[3] + first(made(n).cells) + holder.row.cells[replace(holder, n)]
     holder.row.cells[replace(holder, n)] += replace(holder, n + 1)
@@ -45,7 +80,7 @@ fn work(holder: Holder, n: Int) -> Int:
     total += await (spawn first(alone))
     if row.cells == alone and alone != holder.row.cells:
         total += 1
-    return total
+    return total + handed_on(n).unwrap_or(1)
 
 fn main():
     holder := Holder(made(0))

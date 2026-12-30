@@ -1291,37 +1291,8 @@ fn register_module_type_name(name: String, tid: Int):
     register_type_name(name, tid)
     register_qualified_type_name(current_checker_module_path, name, tid)
 
-# the emitter builds the default of a field inside each function that leaves the field out. a
-# default that binds a name becomes a call of a closure, which keeps the name apart from the
-# locals of those functions.
-fn give_default_a_function(field_idx: Int):
-    field := get_node(field_idx)
-    if field.kind != "field" or field.children.len() < 2 or not binds_a_name(field.children[1]):
-        return
-    type_idx := field.children[0]
-    value := field.children[1]
-    at := get_node(value)
-    returns := add_node("returns", "", [type_idx], at.line, at.col)
-    body := add_node("body", "", [value], at.line, at.col)
-    closure := add_node("lambda", "", [returns, body], at.line, at.col)
-    call := add_node("call", "", [closure], at.line, at.col)
-    rewrite_node(field_idx, field.value, [type_idx, call])
-
-fn binds_a_name(idx: Int) -> Bool:
-    node := get_node(idx)
-    if node.kind == "lambda":
-        return false
-    if node.kind == "binding" or node.kind == "pat_binding" or node.kind == "select_recv_arm":
-        return true
-    for child in node.children:
-        if binds_a_name(child):
-            return true
-    return false
-
 fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value
-    for child in node.children:
-        give_default_a_function(child)
     if is_builtin_type_name(name):
         report_error_at(node_idx, "E250", "'" + name + "' is a builtin type name and cannot be used as a struct name")
         return
@@ -1697,7 +1668,10 @@ fn method_owner_type_id(type_name: String) -> Int:
 # register one impl method.
 fn register_method_declaration(type_name: String, node_idx: Int, node: Node, from_interface: Bool):
     mut method_name := node.value
+    # an interface's default method names types as the interface's module does
+    signature_scope := enter_signature_scope(node_idx)
     fn_tid := resolve_function_signature(node)
+    leave_signature_scope(signature_scope)
     key := type_name + "." + method_name
     owner := method_owner_type_id(type_name)
     # a second impl block giving the same declaration the same method used to
@@ -3625,34 +3599,6 @@ fn struct_field_has_default(struct_name: String, field_name: String) -> Bool:
 ## return the AST node index for a struct field's default expression, or -1.
 pub fn c_struct_field_default_node(struct_name: String, field_name: String) -> Int:
     return struct_field_default_nodes.get_default(struct_name + "." + field_name, -1)
-
-# whether evaluating `idx` calls a function by name. building a struct or an enum
-# value does not count, nor does a method on a value: those mean the same in every
-# module.
-fn default_calls_function(idx: Int) -> Bool:
-    node := get_node(idx)
-    decl_idx := called_declaration(idx)
-    if decl_idx >= 0 and not declares_type(decl_idx) and (node.kind == "call" or names_module_alias(node.children[0])):
-        return true
-    for child in node.children:
-        if default_calls_function(child):
-            return true
-    return false
-
-# a field left out takes its default, which is built where the struct is. in
-# another module the function a default calls is out of reach, or worse, is a
-# different function with the same name, so the field has to be given there.
-fn check_omitted_field_default(name: String, struct_tid: Int, field: String) -> Bool:
-    owner := struct_declared_module(struct_tid)
-    if owner.len() == 0 or owner == current_checker_module_path:
-        return true
-    user := enter_module_scope(owner)
-    calls := default_calls_function(c_struct_field_default_node(name, field))
-    leave_signature_scope(user)
-    if not calls:
-        return true
-    report_error_with_fix("E321", "the default of '" + field + "' in " + name + " calls a function, which only module '" + owner + "' can do", "give '" + field + "' a value here, or add a function to '" + owner + "' that builds the struct")
-    return false
 
 fn struct_min_required_fields(struct_name: String, info: TypeInfo) -> Int:
     mut min_required := info.fields.len()
@@ -6316,8 +6262,6 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
             if struct_field_has_default(name, fld) == false:
                 report_error("E242", name + ": missing field '" + fld + "'")
                 ok = false
-            elif not check_omitted_field_default(name, struct_tid, fld):
-                ok = false
     if ok == false:
         return TID_ERR
     # type-check each supplied field against its declared type.
@@ -6369,9 +6313,6 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
     if arg_indices.len() < min_required:
         report_error("E207", name + " expects at least " + min_required.to_string() + " fields, got " + arg_indices.len().to_string())
         return TID_ERR
-    for omitted in arg_indices.len()..info.fields.len():
-        if not check_omitted_field_default(name, struct_tid, info.fields[omitted]):
-            return TID_ERR
     # check provided field types
     mut idx := 0
     for ai in arg_indices:

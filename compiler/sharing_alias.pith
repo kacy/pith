@@ -97,7 +97,8 @@ struct AliasSummary:
 #   returned; "task_result": `a` is a spawned call whose result the awaiting
 #   task takes
 # - "handoff": `b` crosses to another task, `what` starting the message;
-#   "task_read": a spawn's argument `a` reads the local `b` on the new task
+#   "task_read": the part `a` of a spawned call reads the local `b` on the new
+#   task
 # - "guarded": `b` is stored into the guarded `a` inside the `locked` block
 #   `block`; "guarded_init": `b` sets the guarded field or global `what` when
 #   it is built
@@ -615,7 +616,7 @@ fn reads_guard(af: AliasFlow, idx: Int, guard_key: String, assigned: Map[Int, Li
 fn push_handoff(body: AliasBody, value: Int, block: Int, what: String):
     push_alias_event(body, "handoff", -1, value, value, block, what)
 
-# each local a spawn's argument reads, outside a closure (which the closure
+# each local a part of a spawned call reads, outside a closure (which the closure
 # rule judges), except direct lambda arguments to synchronous higher-order
 # builtins (such as `[0].map(fn(x) => xs.len())`), which run during argument
 # evaluation on the spawned task.
@@ -720,12 +721,12 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
     if kind == "spawn" and node.children.len() >= 1:
         call := get_node(node.children[0])
         for child, i in call.children:
-            if i == 0 and call.kind == "call":
-                continue
             value := arg_value(child)
-            push_handoff(body, value, block, "a spawned task cannot take")
-            # the task evaluates its arguments itself, so whatever they read
-            # it reads on the new task
+            # what a task calls isn't a value that it gets
+            if i > 0 or call.kind != "call":
+                push_handoff(body, value, block, "a spawned task cannot take")
+            # the task evaluates the call itself, so whatever a part of it
+            # reads, it reads on the new task
             if get_node(value).kind != "ident" and get_node(value).kind != "self":
                 push_task_reads(af, body, value, value, block)
         # the task's result reaches the task that awaits it, and the spawned
@@ -2652,7 +2653,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             elif report and not read_only_local(st, g, alias_roots(af, st, ev.b), body):
                 refused.insert(ev.a, true)
                 node := get_node(ev.b)
-                af.out.push(Diagnostic("error", "E248", "a spawned task evaluates its arguments itself, so this one reads a buffer it shares with " + what + ", while this scope may still change it", file, node.line, node.col, "compute the value before the spawn and hand over the result, or move a local the scope does not use again"))
+                af.out.push(Diagnostic("error", "E248", "a spawned task evaluates the call itself, so this part of it reads a buffer it shares with " + what + ", while this scope may still change it", file, node.line, node.col, "compute the value before the spawn and hand over the result, or move a local the scope does not use again"))
         elif (ev.kind == "guarded_init" or ev.kind == "guarded_global_init") and node_may_share(af, ev.b):
             mut moved: List[String] := []
             what := shared_refusal(af, body, st, g, ev.b, moved, "")

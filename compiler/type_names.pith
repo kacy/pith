@@ -196,6 +196,9 @@ struct TypeScope:
     bare: Map[String, String]
     aliases: Map[String, String]
 
+# the scope of each module that rename_late_body has been in
+mut late_scopes: Map[Int, TypeScope] := {}
+
 fn bring_into_scope(scope: TypeScope, module_path: String, name: String):
     key := type_key(module_path, name)
     if current_names.contains_key(key) and not scope.bare.contains_key(name):
@@ -362,6 +365,21 @@ fn rename_module(root: Int, module_path: String):
         else:
             rename_uses(child, scope)
 
+## rename_module for the body of a function that was parsed late. `owner` is the `impl` that a
+## method is in.
+pub fn rename_late_body(root: Int, module_path: String, owner: Node?, fn_idx: Int, body_idx: Int):
+    if renamed_types.is_empty():
+        return
+    mut scope := late_scopes.get(root).unwrap_or(TypeScope({}, {}))
+    if not late_scopes.contains_key(root):
+        scope = scope_of(root, module_path)
+        late_scopes[root] = scope
+    if not reaches_renamed_type(scope):
+        return
+    if let node = owner:
+        scope = scope_inside(node, scope)
+    rename_uses(body_idx, scope_inside(get_node(fn_idx), scope))
+
 # the modules of the library come first: it is compiled with the names that they give their
 # types, whatever a program imports beside them. the rest of std follows.
 fn naming_turn(module_path: String) -> Int:
@@ -408,5 +426,6 @@ pub fn separate_entry_types(root: Int):
     function_keys = imports_function_keys.copy()
     name_declarations(root, "", true)
     name_declarations(root, "", false)
+    late_scopes.clear()
     if renamed_types.len() > 0:
         rename_module(root, "")

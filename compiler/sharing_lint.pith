@@ -15,14 +15,14 @@ from checker_guards import shared_field_errors
 from driver import get_resolved_module_file
 from errors import Diagnostic, has_errors
 from global_order import global_order_errors
-from program_graph import build_program_fns, program_has_spawn, reached_spawn_with_graph, prune_dead_std
+from program_graph import ProgramFns, build_program_fns, program_has_spawn, reached_spawn_with_graph, prune_dead_std
 from sharing_alias import alias_sharing_errors_with_graph
 from sharing_closures import closure_sharing_errors_with_graph
 from sharing_globals import scan_shared_globals, lint_shared_globals_with_spawn, lint_shared_globals_standalone
 
 ## the program's diagnostics with the errors that need the whole program added. reads the types the checker recorded, so it runs only on a program
 ## that checked cleanly. builds ProgramFns and checks spawn reachability once.
-pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
+pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: String, import_roots: List[Int], known: ProgramFns?) -> List[Diagnostic]:
     if has_errors(diags):
         return diags
     diags.extend(shared_field_errors())
@@ -31,7 +31,7 @@ pub fn add_sharing_errors(diags: List[Diagnostic], entry_root: Int, entry_path: 
     for r in import_roots:
         roots.push(r)
         files.push(get_resolved_module_file(r))
-    fns := build_program_fns(roots)
+    fns := if let have = known: have else: build_program_fns(roots)
     diags.extend(global_order_errors(roots, files, fns))
     # a program with no spawn expression anywhere runs on one task, so none of
     # the task-crossing closure, alias, or global-sharing rules can fire.

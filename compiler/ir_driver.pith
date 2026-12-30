@@ -4,9 +4,9 @@ from pith_builtins import LIBRARY, LIBRARY_MODULES, TESTING, builtins_of, librar
 from ast import reset_arena, get_node, unwrap_pub
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
 from ir_emitter import add_startup_call, begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
-from driver import init_driver, resolve_builtin_modules, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line, startup_order
+from driver import init_driver, defer_std_bodies, resolve_builtin_modules, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line, startup_order
 from checker import initialize_checker, set_checker_module_path, set_checker_file_path, c_run_module
-from program_graph import reachable_fn_nodes
+from program_graph import ProgramFns, build_program_fns, check_reachable_bodies, prune_to, reachable_fn_nodes
 from sharing_lint import add_sharing_errors
 from type_aliases import expand_type_aliases
 from type_names import separate_entry_types, separate_import_types
@@ -38,6 +38,8 @@ struct CliArgs:
 struct ParsedModule:
     root: Int
     import_roots: List[Int]
+    # the functions that the program can run, when that is known already
+    reached: Map[Int, Bool]?
 
 fn usage():
     print("usage: ir_driver [--combined] [--tests] [--validate] [--live | --optimize] [--output <out.ir>] <file.pith>")
@@ -236,7 +238,7 @@ fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> Pars
     source := read_file(path) catch:
         print_err(unreadable_source_message(path))
         exit(1)
-        return ParsedModule(0, [])
+        return ParsedModule(0, [], none)
     tokens := lex_all(source)
     reset_arena()
     root := parse_with_file(tokens, path)
@@ -245,6 +247,8 @@ fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> Pars
         exit(1)
 
     init_driver(path)
+    if env("PITH_LAZY") != "0" and not linked.is_empty():
+        defer_std_bodies()
     t_imp0 := time.mono_millis()
     import_roots := resolve_imports(root, path)!
     import_roots.extend(resolve_builtin_modules(path, emit_tests, linked)!)
@@ -264,8 +268,18 @@ fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> Pars
     set_checker_file_path(path)
     t_chk1 := time.mono_millis()
     entry_diags := c_run_module(root)
+    mut known: ProgramFns? := none
+    mut reached: Map[Int, Bool]? := none
+    if env("PITH_LAZY") != "0" and not linked.is_empty() and not has_errors(entry_diags):
+        mut all_roots: List[Int] := [root]
+        all_roots.extend(import_roots)
+        fns := build_program_fns(all_roots)
+        found := check_reachable_bodies(all_roots, fns, emit_tests, if emit_tests: builtins_of(TESTING) else: [])
+        prune_to(fns, found)
+        known = fns
+        reached = found.emitted
     t_shr0 := time.mono_millis()
-    diags := add_sharing_errors(entry_diags, root, path, import_roots)
+    diags := add_sharing_errors(entry_diags, root, path, import_roots, known)
     t_shr1 := time.mono_millis()
     if env("PITH_TIMINGS") == "1":
         print_err("ir_driver parse_check: imports={t_imp1 - t_imp0}ms ({import_timing_line()}) check_mods={t_chk1 - t_imp1}ms check_entry={t_shr0 - t_chk1}ms sharing={t_shr1 - t_shr0}ms")
@@ -276,7 +290,7 @@ fn parse_and_check(path: String, emit_tests: Bool, linked: List[String]) -> Pars
     mut roots := import_roots.copy()
     roots.push(root)
     expand_type_aliases(roots)
-    return ParsedModule(root, import_roots)
+    return ParsedModule(root, import_roots, reached)
 
 fn configure_emitter(import_roots: List[Int], emit_tests: Bool):
     mut import_paths: List[String] := []
@@ -478,7 +492,7 @@ fn emit_combined_file(args: CliArgs) -> String!:
     all_roots.extend(parsed.import_roots)
     # the `main` of the tests calls some builtins, and programs call those of the library
     called := if emit_tests: builtins_of(TESTING) elif args.is_library: library_builtins() else: []
-    reached := reachable_fn_nodes(all_roots, emit_tests, called)
+    reached := if let known = parsed.reached: known else: reachable_fn_nodes(all_roots, emit_tests, called)
     set_reachable_nodes(reached)
     import_roots := without_unused_builtins(root, parsed.import_roots, reached)
     t2 := time.mono_millis()

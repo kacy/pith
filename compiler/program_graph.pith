@@ -6,7 +6,7 @@
 # of re-walking every module AST four times.
 
 from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
-from checker import c_generic_node_tids, c_text_method, c_user_method
+from checker import c_check_deferred_body, c_generic_node_tids, c_take_walked, c_text_method, c_user_method
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
@@ -952,13 +952,30 @@ WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode
 pub fn reachable_fn_nodes(roots: List[Int], emit_tests: Bool, called: List[String]) -> Map[Int, Bool]:
     return reachable_from_seeds(roots, build_program_fns(roots), emit_tests, called, false)
 
+## what a program can run.
+pub struct Reached:
+    ## what the emitter needs
+    pub emitted: Map[Int, Bool]
+    ## that, and what else the sharing passes look at
+    judged: Map[Int, Bool]
+
+## parse and check the bodies that were left for later and that the program can run, or that the
+## sharing passes look at.
+pub fn check_reachable_bodies(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String]) -> Reached:
+    judged := reachable_from_seeds(roots, fns, false, [], true)
+    return Reached(reachable_from_seeds(roots, fns, emit_tests, called, false), judged)
+
+pub fn prune_to(fns: ProgramFns, reached: Reached):
+    fns.live = reached.judged
+    fns.pruned = true
+
 ## limit the sharing passes to functions the program can run. every function
 ## outside `std` stays live whether or not anything calls it, so user code is
 ## judged in full; a `std` function stays live only when the emitter's own
 ## reachability keeps it. a function that is never emitted cannot share
 ## anything. `PITH_SHARING_FULL=1` keeps every function, for checking std.
 pub fn prune_dead_std(roots: List[Int], fns: ProgramFns):
-    if env("PITH_SHARING_FULL") == "1":
+    if env("PITH_SHARING_FULL") == "1" or fns.pruned:
         return
     fns.live = reachable_from_seeds(roots, fns, false, [], true)
     fns.pruned = true
@@ -975,6 +992,7 @@ fn is_std_module(root: Int) -> Bool:
     return path == "std" or path.starts_with("std.")
 
 fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String], seed_user_code: Bool) -> Map[Int, Bool]:
+    c_take_walked()
     mut iface_decl_methods: Map[Int, Bool] := {}
     mut iface_defaults_by_name: Map[String, List[Int]] := {}
     mut iface_impls_by_type: Map[String, List[Int]] := {}
@@ -1057,12 +1075,23 @@ fn reachable_from_seeds(roots: List[Int], fns: ProgramFns, emit_tests: Bool, cal
     # 3. Iterative worklist DFS over call graph (`Drop.drop` methods are seeded
     # automatically through `iface_impls_by_type` whenever their struct/enum is reached).
     mut wi := 0
-    while wi < worklist.len():
+    mut again: Map[Int, Bool] := {}
+    mut visited: Set[Int] := {}
+    while wi < worklist.len() or not again.is_empty():
+        if wi == worklist.len():
+            worklist.extend(again.keys().sort())
+            again.clear()
         cur := worklist[wi]
         wi += 1
         if not fns.module_of.contains_key(cur):
             continue
         mod_i := fns.module_of[cur]
+        visited.add(cur)
+        c_check_deferred_body(cur)
+        # a body can use a generic one for a new type, which then has more to call
+        for walked in c_take_walked():
+            if visited.contains(walked):
+                again.insert(walked, true)
         cur_node := get_node(cur)
         # a body that the compiler writes (ir_decode_emit.pith) calls functions of its module
         # that aren't in the source

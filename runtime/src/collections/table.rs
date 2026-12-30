@@ -64,7 +64,7 @@ pub extern "C" fn pith_prefetch(address: *const u8) {
 ///
 /// # Safety
 /// `words` must be initialized memory of `count` words from `malloc`, which belongs to the list
-/// then. For no words it can be any address.
+/// then. For no words it is ignored, and nothing is freed.
 #[no_mangle]
 pub unsafe extern "C" fn pith_number_list(words: *mut i64, count: i64) -> PithList {
     // SAFETY: forwarded from the caller.

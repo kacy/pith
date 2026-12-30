@@ -18,6 +18,7 @@
 
 extern "c":
     fn malloc(size: Int) -> Pointer
+    fn calloc(count: Int, size: Int) -> Pointer
     fn free(memory: Pointer)
     fn madvise(memory: Pointer, size: Int, advice: Int32) -> Int32
     fn memcmp(one: Pointer, other: Pointer, count: Int) -> Int32
@@ -681,9 +682,18 @@ MADV_HUGEPAGE := 14
 # a multiple of each page size that linux has
 PAGE := 65536
 
-## new memory of `size` bytes.
+## new memory of `size` bytes. for 0 bytes it is null, so that nobody has to free it: a list
+## without elements ignores the address it is made of.
 pub fn allocate(size: Int) -> Pointer:
-    memory := unsafe malloc(size)
+    if size == 0:
+        return Pointer(0)
+    return checked(unsafe malloc(size))
+
+## new memory of `size` bytes that are 0. at least one is needed.
+pub fn allocate_zeros(size: Int) -> Pointer:
+    return checked(unsafe calloc(1, size))
+
+fn checked(memory: Pointer) -> Pointer:
     if memory.is_null():
         unsafe pith_runtime_error(ALLOCATION_FAILED)
     return memory

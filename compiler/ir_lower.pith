@@ -13,7 +13,7 @@ from ir_builder import ir_emit, ir_emit_func_meta, ir_emit_loc, ir_label, ir_new
 from ir_state import IR_DEFER_RELEASE, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_holds_lock, ir_defer_push_scope, ir_defer_register, ir_defer_register_release, ir_defer_register_unlock, ir_defer_register_unlock_borrowed, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot, ir_loop_var_slot_name, ir_loop_var_slots, ir_locals_may_drop, ir_map_value_types, ir_module_aliases, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_locals, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_return_move_candidates, ir_return_moved_names, ir_returned_local_name, ir_set_match_pin, ir_shared_err_label, ir_shared_oob_label, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names, ir_loop_head_depth, ir_array_call_idx, ir_array_target, ir_body_source_file, DeferredLine, ir_deferred_line, ir_internal_error
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_type, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_import_global_name, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
-from ir_primitives import ir_compound_assignment_ir_op, ir_decode_result_value, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_opt_shell_release, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_string_retain_reg, ir_uses_result_abi, ir_call_arg_expr_index, ir_emit_cold_label, ir_emit_getter_pair
+from ir_primitives import ir_compound_assignment_ir_op, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_opt_shell_release, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_kinded_rebind, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_string_retain_reg, ir_call_arg_expr_index, ir_emit_cold_label, ir_emit_getter_pair
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name, ARRAY_RESULT, ir_array_address, ir_copy_array, ir_declare_array, ir_new_array
@@ -779,10 +779,7 @@ fn ir_emit_try_expr(node: Node) -> Int:
             ir_emit_label(merge_l)
             return decoded_r
         mut cond_r := val_r
-        mut decoded_r := val_r
-        if ir_uses_result_abi(result_kind):
-            decoded_r = ir_decode_result_value(val_r, result_kind)
-        elif result_kind.len() > 0:
+        if result_kind.len() > 0:
             zero_cmp := ir_reg()
             if result_kind == "float":
                 ir_emit("fconst {zero_cmp} 0.0")
@@ -816,7 +813,7 @@ fn ir_emit_try_expr(node: Node) -> Int:
             ir_emit("iconst {zero} 0")
             ir_emit("ret {zero}")
         ir_emit_label(merge_l)
-        return decoded_r
+        return val_r
     r := ir_reg()
     ir_emit("iconst {r} 0")
     return r
@@ -2903,21 +2900,44 @@ fn ir_emit_cond_branch(cond_idx: Int, true_label: String, false_label: String):
     cr := ir_expr(cond_idx)
     ir_emit("brif {cr} {true_label} {false_label}")
 
+# what an append to a ByteBuffer seldom needs: more room, more than four digits, and escapes.
+# cranelift never goes to `write_literal`, and llvm knows whether it does before it uses the label.
+LONG_WAYS := {
+    "std$bytes$reserve", "std$bytes$write_long_number", "std$bytes$write_any_number", "std$bytes$write_escaped",
+    "std$bytes$write_literal"
+}
+
 # emit a label and clear the return-tracking flag: a label starts a
 # fresh block, so whatever terminator came before it belongs to a
 # different path
+#
+# the way to a function in LONG_WAYS is cold. both backends then keep it out of the functions
+# that they copy an append into.
 fn ir_emit_if_branch(branch: IrIfBranch, then_label: String, next_label: String, end_label: String):
     if branch.cond_idx >= 0:
         ir_emit_cond_branch(branch.cond_idx, then_label, next_label)
         if branch.body_idx >= 0:
             ir_mark_guarded_steps(branch.cond_idx, branch.body_idx)
-    ir_emit_label(then_label)
-    ir_last_was_ret = false
+    if branch.body_idx >= 0 and LONG_WAYS.contains(ir_first_call_name(branch.body_idx)):
+        ir_emit_cold_label(then_label)
+    else:
+        ir_emit_label(then_label)
     if branch.body_idx >= 0:
         ir_block(branch.body_idx)
     if not ir_last_was_ret:
         ir_emit("jmp " + end_label)
     ir_emit_label(next_label)
+
+# the function that the first statement of a block calls, or ""
+fn ir_first_call_name(body_idx: Int) -> String:
+    mut first := get_node(body_idx)
+    while (first.kind == "then" or first.kind == "block") and not first.children.is_empty():
+        first = get_node(first.children[0])
+    if first.kind == "return" and not first.children.is_empty():
+        first = get_node(first.children[0])
+    if first.kind != "call" or first.children.is_empty():
+        return ""
+    return ir_resolve_static_callee(first.children[0]).name
 
 fn ir_try_emit_discarded_list_pop(idx: Int, node: Node) -> Bool:
     if node.children.len() != 1:

@@ -16,7 +16,7 @@ from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_new_temp_n
 from ir_state import ir_closure_return_kinds, ir_current_func_return_kind, ir_current_impl_type, ir_emit_tests, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_kinded_rc_binds, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_test_source_file, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_copied_params, ir_emitted_functions, ir_internal_error
 from ir_types import ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_iterable_element_kind, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_ident_callee, ir_resolve_type_node
-from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_count_opt_payload, ir_decode_result_value, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
+from ir_primitives import ir_binary_simple_ir_op, ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_kinded_code, ir_kinded_rebind, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind
 from ir_storage_emit import ir_boxed_array, ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_emit_zero_ret_endfunc, ir_unbox_array
 from ir_collections_ops import ir_for_loop_item_call_name, ir_for_loop_item_return_kind
 from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
@@ -443,6 +443,11 @@ pub fn ir_emit_result_reg_call(r: Int, fname: String, arg_count: Int, arg_text: 
     if arg_text.len() > 0:
         line = line + arg_text
     ir_emit(line)
+    return ir_take_result_pair(r, flag_r, val_r)
+
+## the result of a call that left a flag and a value in two registers: `r` when the call that
+## is being lowered can take the pair as it is, and a box otherwise.
+pub fn ir_take_result_pair(r: Int, flag_r: Int, val_r: Int) -> Int:
     if ir_rcall_current_idx >= 0:
         ir_emit_payload_mark(val_r, c_get_expr_type(ir_rcall_current_idx))
     if ir_rcall_current_idx >= 0 and ir_rcall_current_idx == ir_rcall_defer_idx:
@@ -507,7 +512,7 @@ pub fn ir_wrap_legacy_call_result(r: Int, ret_type: String, callee_name: String,
     if not ir_legacy_call_result_wraps(idx, uses_result_abi, ret_type):
         return r
     if ret_type != "float" and idx == ir_rcall_defer_idx:
-        return ir_emit_wrapped_legacy_pair(r, ret_type, callee_name)
+        return ir_emit_wrapped_legacy_pair(r, callee_name)
     return ir_emit_wrapped_legacy_result(r, ret_type, callee_name, idx)
 
 # hand a legacy single-register result straight to the pair handshake:
@@ -515,7 +520,7 @@ pub fn ir_wrap_legacy_call_result(r: Int, ret_type: String, callee_name: String,
 # arm. the err payload is the same static message string the box path
 # stores, so the consumer's release path sees nothing new. float stays on
 # the box path; its payload cannot travel an int-typed temp.
-fn ir_emit_wrapped_legacy_pair(raw_r: Int, legacy_kind: String, callee_name: String) -> Int:
+fn ir_emit_wrapped_legacy_pair(raw_r: Int, callee_name: String) -> Int:
     flag_temp := ir_new_temp_name("lp_flag")
     val_temp := ir_new_temp_name("lp_val")
     zero_r := ir_reg()
@@ -527,13 +532,10 @@ fn ir_emit_wrapped_legacy_pair(raw_r: Int, legacy_kind: String, callee_name: Str
     merge_l := ir_label()
     ir_emit("brif {cond_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
-    mut ok_r := raw_r
-    if legacy_kind == "result_int" or legacy_kind == "result_bool":
-        ok_r = ir_decode_result_value(raw_r, legacy_kind)
     one_r := ir_reg()
     ir_emit("iconst {one_r} 1")
     ir_emit("store {flag_temp} {one_r}")
-    ir_emit("store {val_temp} {ok_r}")
+    ir_emit("store {val_temp} {raw_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
     zf_r := ir_reg()
@@ -554,7 +556,7 @@ fn ir_emit_wrapped_legacy_pair(raw_r: Int, legacy_kind: String, callee_name: Str
 # box on the stack (ir_stack_tuple_binds) marks that call.
 pub fn ir_emit_wrapped_legacy_result(raw_r: Int, legacy_kind: String, callee_name: String, call_idx: Int) -> Int:
     if call_idx >= 0 and call_idx == ir_stack_box_call_idx and legacy_kind != "float":
-        return ir_emit_wrapped_legacy_stack_box(raw_r, legacy_kind, callee_name)
+        return ir_emit_wrapped_legacy_stack_box(raw_r, callee_name)
     temp_name := ir_new_temp_name("legacy_result")
     ir_var_types.insert(temp_name, "tuple")
     zero_r := ir_reg()
@@ -569,10 +571,7 @@ pub fn ir_emit_wrapped_legacy_result(raw_r: Int, legacy_kind: String, callee_nam
     merge_l := ir_label()
     ir_emit("brif {cond_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
-    mut ok_r := raw_r
-    if legacy_kind == "result_int" or legacy_kind == "result_bool":
-        ok_r = ir_decode_result_value(raw_r, legacy_kind)
-    ok_tuple := ir_emit_ok_result_tuple(ok_r)
+    ok_tuple := ir_emit_ok_result_tuple(raw_r)
     ir_emit("store {temp_name} {ok_tuple}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)
@@ -585,7 +584,7 @@ pub fn ir_emit_wrapped_legacy_result(raw_r: Int, legacy_kind: String, callee_nam
 
 # the legacy sentinel decoded into a stack box: zero is the error, carrying
 # the same static message the heap box gets
-fn ir_emit_wrapped_legacy_stack_box(raw_r: Int, legacy_kind: String, callee_name: String) -> Int:
+fn ir_emit_wrapped_legacy_stack_box(raw_r: Int, callee_name: String) -> Int:
     ir_stack_box_built = true
     zero_r := ir_zero_reg()
     flag_r := ir_reg()
@@ -598,10 +597,7 @@ fn ir_emit_wrapped_legacy_stack_box(raw_r: Int, legacy_kind: String, callee_name
     merge_l := ir_label()
     ir_emit("brif {flag_r} {ok_l} {err_l}")
     ir_emit_label(ok_l)
-    mut ok_r := raw_r
-    if legacy_kind == "result_int" or legacy_kind == "result_bool":
-        ok_r = ir_decode_result_value(raw_r, legacy_kind)
-    ir_emit("sstore {box_r} 1 {ok_r}")
+    ir_emit("sstore {box_r} 1 {raw_r}")
     ir_emit("sstore {box_r} 2 {zero_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(err_l)

@@ -9,7 +9,7 @@ from std.collections import any
 from declarations import Literal
 from lower import lower_function
 from lowering import parameter_types, return_type
-from program import COPIED_LINES, IrFunction, Program
+from program import APPENDS, COPIED_LINES, IrFunction, Program
 from text import sorted_names
 from traces import descriptor
 from std.bytes import ByteBuffer
@@ -205,21 +205,26 @@ impl ModuleWriter:
                     edge.push(callee)
         return false
 
-    ## the short functions of other modules that a module calls.
+    ## the short functions of other modules that a module calls. what an append calls counts
+    ## as called by the function that the append is a part of.
     fn copies_for(module: Module, at: Int) -> List[Int]:
         mut known: Set[Int] := {}
         mut copies: List[Int] := []
-        mut edge := module.members
+        mut edge := module.members.copy()
         for _ in 0..COPY_DEPTH:
             mut next: List[Int] := []
-            for number in edge:
+            while let number = edge.pop():
                 for callee in self.bodies[number].functions:
                     body := self.bodies[callee]
-                    is_short := body.function.code.len() <= COPIED_LINES and not is_main(body)
+                    is_append := APPENDS.contains(body.function.name)
+                    is_short := is_append or body.function.code.len() <= COPIED_LINES and not is_main(body)
                     if is_short and body.home != at and not known.contains(callee):
                         known.add(callee)
-                        next.push(callee)
-            copies.extend(next)
+                        copies.push(callee)
+                        if is_append:
+                            edge.push(callee)
+                        else:
+                            next.push(callee)
             edge = next
         return copies.sort()
 

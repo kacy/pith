@@ -306,7 +306,7 @@ error[E216]: cannot assign to immutable variable 'port' of module 'config'
   fix: declare it with 'mut' in that module
 ```
 
-A global declared with `mut` and without `pub` reports [E251](#e251-private-item-or-internal-builtin).
+A global declared with `mut` and without `pub` reports [E251](#e251-private-item).
 
 ### E217: invalid operand types
 
@@ -689,7 +689,7 @@ error[E237]: 'hidden_fn' is not public in module 'shapes'
 
 `from shapes import *` brings in the public names only. A private name used after such an
 import is reported here, at the place that uses it. `shapes.hidden_fn` is
-[E251](#e251-private-item-or-internal-builtin).
+[E251](#e251-private-item).
 
 ### E238: invalid unwrap context
 
@@ -1017,22 +1017,17 @@ error[E250]: 'Channel' is a builtin type name and cannot be used as a struct nam
                 ^
 ```
 
-### E251: private item or internal builtin
+### E251: private item
 
 A name that a module declares without `pub` belongs to that module. `mod.name` reaches only
 its public functions, globals, structs, enums, interfaces and type aliases. The same is
 true of an import with an alias (`import shapes as s`). A `from` import of a private name
 is [E237](#e237-imported-name-is-not-public).
 
-The same code refuses two other encapsulation violations:
-
-- Reading, assigning, or constructing a struct field declared without `pub`
-  outside the module that declared the struct (`ByteArray(handle: 7)` or
-  `a.handle`), so code cannot copy or forge a private resource handle.
-- Calling the raw-handle `byte_buffer_*` runtime builtins outside `std.bytes`,
-  which owns `ByteBuffer` and `ByteArray`. The exemption checks strictly
-  against the trusted toolchain's `std/bytes.pith`, never a local untrusted
-  repo's `std/bytes.pith`.
+The same code refuses to read, assign or construct a struct field declared
+without `pub` outside the module that declared the struct. A program cannot
+read the address in `buffer.start` of a `ByteBuffer`, or make a buffer from an
+address of its own.
 
 Mark the declaration or field `pub` if it is meant to be part of the module's
 surface, or call the public entry point that wraps it.

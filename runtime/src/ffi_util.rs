@@ -118,17 +118,6 @@ pub fn result_err(message: &[u8]) -> ResultPair {
     }
 }
 
-/// The result of a byte-count write: the count on success, and
-/// `"<builtin> failed: <reason>"` on failure. The prefix is the message the
-/// compiler synthesized for these builtins before they reported their own
-/// reason, so a caller matching on it still matches.
-pub fn write_result(builtin: &str, outcome: Result<usize, String>) -> ResultPair {
-    match outcome {
-        Ok(count) => result_ok(count as i64),
-        Err(reason) => result_err(format!("{builtin} failed: {reason}").as_bytes()),
-    }
-}
-
 /// Read a result back for a test: the ok payload, or the error text. The
 /// error string is released here, as the compiled caller releases it.
 ///

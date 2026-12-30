@@ -1,12 +1,10 @@
-//! Immutable refcounted `Bytes` and mutable single-owner `ByteBuffer`.
+//! Immutable refcounted `Bytes`, and the storage of a `ByteBuffer`, which is in `std/bytes.pith`.
 
-mod buffer;
 mod json_scan;
 mod ops;
 #[cfg(test)]
 mod tests;
 
-pub use buffer::*;
 pub use json_scan::*;
 pub use ops::*;
 
@@ -206,13 +204,21 @@ fn bytes_with_room(len: usize) -> Option<i64> {
 
 /// Build an immutable `PithBytes` copying from `slice`.
 pub(crate) fn pith_bytes_from_slice(slice: &[u8]) -> i64 {
-    let Some(handle) = bytes_with_room(slice.len()) else {
-        std::alloc::handle_alloc_error(std::alloc::Layout::for_value(slice));
+    pith_bytes_from_two(slice, &[])
+}
+
+/// Build an immutable `PithBytes` copying from `first` and then from `second`.
+#[inline(always)]
+fn pith_bytes_from_two(first: &[u8], second: &[u8]) -> i64 {
+    // two slices are shorter than `usize::MAX` together
+    let Some(handle) = bytes_with_room(first.len() + second.len()) else {
+        crate::failure::fail_static("out of memory for bytes");
     };
-    // SAFETY: `handle` is a new object with room for the slice, and nothing else has it.
+    // SAFETY: `handle` is a new object with room for both, and nothing else has it.
     unsafe {
         let room = (*(handle as *mut PithBytes)).data.as_mut_ptr();
-        std::ptr::copy_nonoverlapping(slice.as_ptr(), room, slice.len());
+        std::ptr::copy_nonoverlapping(first.as_ptr(), room, first.len());
+        std::ptr::copy_nonoverlapping(second.as_ptr(), room.add(first.len()), second.len());
     }
     handle
 }
@@ -224,6 +230,44 @@ pub extern "C" fn pith_bytes_new(length: i64) -> i64 {
         .ok()
         .and_then(bytes_with_room)
         .unwrap_or_else(|| crate::failure::fail_static("out of memory for bytes"))
+}
+
+/// The largest storage that is kept for a later `ByteBuffer`.
+const STORAGE_POOL_MAX: i64 = 4096;
+
+/// Storage that an earlier `ByteBuffer` of this thread left, whose first word is its size,
+/// or null.
+#[no_mangle]
+pub extern "C" fn pith_storage_take() -> *mut u8 {
+    crate::runtime_core::pool::storage_pool_take()
+}
+
+/// Keep the storage of a `ByteBuffer` for a later one, or free it.
+///
+/// # Safety
+/// `start` must be the start of `size` bytes from `malloc`, 8 at least, that nothing uses.
+#[no_mangle]
+pub unsafe extern "C" fn pith_storage_keep(start: *mut u8, size: i64) {
+    // SAFETY: Caller hands over the storage, which has room for a word.
+    unsafe {
+        if size <= STORAGE_POOL_MAX && !crate::quarantine::on() {
+            start.cast::<i64>().write_unaligned(size);
+            if crate::runtime_core::pool::storage_pool_return(start) {
+                return;
+            }
+        }
+        libc::free(start.cast());
+    }
+}
+
+/// Bytes that own the storage of a `ByteBuffer`: `size` bytes, of which `count` are written.
+///
+/// # Safety
+/// As for `pith_storage_keep`, with `count` bytes that are written.
+#[no_mangle]
+pub unsafe extern "C" fn pith_bytes_adopt(start: *mut u8, count: i64, size: i64) -> i64 {
+    // SAFETY: `Vec` frees its memory with the system allocator, which is `malloc`'s.
+    pith_bytes_from_vec(unsafe { Vec::from_raw_parts(start, count as usize, size as usize) })
 }
 
 #[inline(always)]

@@ -26,7 +26,7 @@ from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, has_declaration_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name
+from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, has_declaration_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string
 from checker_instances import add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, note_decoded_type, note_instance_call
 from checker_guards import register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_array_signature, refuse_misplaced_array
@@ -506,7 +506,7 @@ fn report_unknown_type(message: String):
 fn resolve_assoc_type_of_instance(inst_tid: Int, member: String) -> Int:
     if inst_tid < 0:
         return TID_ERR
-    base := extract_base_type_name(get_type_name(inst_tid))
+    base := strip_generic_params(get_type_name(inst_tid))
     bkey := base + "." + member
     if assoc_type_binding_node.contains_key(bkey) == false:
         return TID_ERR
@@ -1408,8 +1408,8 @@ fn fill_impl_defaults(node: Node):
 fn check_type_implements_interface(type_name: String, iface_name: String) -> Bool:
     # match on base names so a generic instance like FilterIter[Range, Int]
     # finds the impl registered for FilterIter against Iterator
-    type_base := extract_base_type_name(type_name)
-    iface_base := extract_base_type_name(iface_name)
+    type_base := strip_generic_params(type_name)
+    iface_base := strip_generic_params(iface_name)
     key := type_base + "\t" + iface_base
     return has_implementation_key(key)
 
@@ -1457,13 +1457,6 @@ fn settle_waiting_alias(name: String):
 # helpers
 # ---------------------------------------------------------------
 
-# the name with any type-argument list cut off, so an instantiated type
-# can be looked up against the generic declaration it came from. a name
-# with no `[` comes back unchanged, which makes this safe to call on any
-# type name without testing first.
-pub fn extract_base_type_name(name: String) -> String:
-    return strip_generic_params(name)
-
 # the type parameter names a declaration introduces, in source order —
 # ["K", "V"] for `struct Pair[K, V]`. the order is what makes this
 # useful: callers zip it against a concrete type-argument list to build
@@ -1502,7 +1495,7 @@ fn resolve_generic_declaration_key(name: String) -> String:
 
 # whether `name` names a generic function or struct visible from the
 # module being checked. pass a base name with no type arguments: run it
-# through extract_base_type_name first.
+# through strip_generic_params first.
 pub fn has_generic_declaration(name: String) -> Bool:
     return resolve_generic_declaration_key(name).len() > 0
 
@@ -1554,7 +1547,7 @@ fn get_type_node_name(node: Node) -> String:
     # extract the type name from a type expression node
     if node.kind == "type":
         if node.value.contains("["):
-            base := extract_base_type_name(node.value)
+            base := strip_generic_params(node.value)
             inner := node.value.substring(base.len() + 1, node.value.len() - 1)
             parts := inner.split(",")
             mut args: List[String] := []
@@ -1575,7 +1568,7 @@ fn get_type_node_name(node: Node) -> String:
 fn get_type_node_name_with_substitution(node: Node, subst_map: Map[String, Int]) -> String:
     if node.kind == "type":
         if node.value.contains("["):
-            base := extract_base_type_name(node.value)
+            base := strip_generic_params(node.value)
             inner := node.value.substring(base.len() + 1, node.value.len() - 1)
             raw_parts := inner.split(",")
             mut args: List[String] := []
@@ -1598,12 +1591,6 @@ fn get_type_node_name_with_substitution(node: Node, subst_map: Map[String, Int])
             parts.push(child_name)
         return build_interface_type_name(node.value, parts)
     return ""
-
-# the name a binding or parameter node declares. the parser stores the name
-# first, followed by any modifiers and a guard marker: "x", "x mut",
-# "cached guard:mu mut"
-pub fn extract_binding_name(value: String) -> String:
-    return binding_name(value)
 
 fn binding_is_mutable(value: String) -> Bool:
     return value.contains(" mut")
@@ -1913,7 +1900,7 @@ fn check_function_with(node: Node, param_types: List[Int], return_type: Int):
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "param":
-            pname := extract_binding_name(cn.value)
+            pname := binding_name(cn.value)
             if param_idx < param_types.len():
                 define_binding_at(fn_scope, pname, param_types[param_idx], cn.value.contains(" mut"), child)
             note_fn_binding_name(pname, child)
@@ -2353,7 +2340,7 @@ fn drop_escape_walk(idx: Int, aliases: List[String], closure: Bool, top: Bool) -
             return drop_escape_walk(node.children[1], aliases, closure, top)
     if closure == false and node.kind == "binding" and node.children.len() > 0:
         if drop_escape_is_alias(get_node(node.children[node.children.len() - 1]), aliases):
-            aliases.push(extract_binding_name(node.value))
+            aliases.push(binding_name(node.value))
             return true
     if closure == false and (node.kind == "call" or node.kind == "method_call") and node.children.len() > 0:
         if not drop_escape_walk(node.children[0], aliases, closure, top):
@@ -2407,7 +2394,7 @@ fn drop_escape_param_name(decl: Int, pos: Int) -> String:
         cn := get_node(c)
         if cn.kind == "param":
             if k == pos:
-                return extract_binding_name(cn.value)
+                return binding_name(cn.value)
             k += 1
     return ""
 
@@ -2523,7 +2510,7 @@ fn check_method_body(type_name: String, type_tid: Int, node_idx: Int, node: Node
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "param":
-            pname := extract_binding_name(cn.value)
+            pname := binding_name(cn.value)
             if param_idx < param_types.len():
                 define_binding_at(method_scope, pname, param_types[param_idx], cn.value.contains("mut"), child)
             note_fn_binding_name(pname, child)
@@ -2782,7 +2769,7 @@ fn declared_param_names(decl: Node) -> List[String]:
     mut params: List[String] := []
     for child in decl.children:
         if node_kind(child) == "param":
-            params.push(extract_binding_name(node_value(child)))
+            params.push(binding_name(node_value(child)))
     return params
 
 # the "arg" node holding the default a parameter declares, or -1.
@@ -2838,7 +2825,7 @@ fn check_parameter_defaults(decl_node: Node, param_types: List[Int], scope_id: I
         if node_kind(child) != "param":
             continue
         default_arg := parameter_default_argument(child)
-        pname := extract_binding_name(node_value(child))
+        pname := binding_name(node_value(child))
         if default_arg < 0:
             if default_seen:
                 report_error_with_fix_at(child, "E317", "parameter '" + pname + "' has no default but follows a parameter that has one", "give it a default, or move it before the parameters with defaults")
@@ -3707,7 +3694,7 @@ fn finish_closure_captures(outer_closure: Int, outer_names: List[String], outer_
 
 fn check_binding_statement(node_idx: Int, scope_id: Int):
     node := get_node(node_idx)
-    name := extract_binding_name(node.value)
+    name := binding_name(node.value)
     is_mut := binding_is_mutable(node.value)
     if node.value.contains(" weak"):
         if fn_bound_names.contains(name):
@@ -3750,7 +3737,7 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
                 gbase := generic_enum_construction_base(val_node)
                 if gbase != "":
                     ainfo := get_type_info(annotated)
-                    if ainfo.kind == "enum" and extract_base_type_name(ainfo.name) == gbase:
+                    if ainfo.kind == "enum" and strip_generic_params(ainfo.name) == gbase:
                         c_set_expr_type(node.children[1], annotated)
                         val_type = annotated
             if optional_target_accepts_value(node.children[1], val_type, annotated):
@@ -3801,7 +3788,7 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
 # the names are left without a type.
 fn check_tuple_binding(node_idx: Int, scope_id: Int):
     node := get_node(node_idx)
-    name := extract_binding_name(node.value)
+    name := binding_name(node.value)
     count := node.value.substring(name.len() + 4, node.value.len())
     mut val_type := c_check_expr(node.children[0], scope_id)
     if is_error_type(val_type) == false:
@@ -4175,7 +4162,7 @@ fn resolve_module_const_int(expr_idx: Int, root_idx: Int) -> Int:
             mut cn := get_node(child)
             if cn.kind == "pub" and cn.children.len() > 0:
                 cn = get_node(cn.children[0])
-            if cn.kind == "binding" and not cn.value.contains("mut") and extract_binding_name(cn.value) == e.value and cn.children.len() > 0:
+            if cn.kind == "binding" and not cn.value.contains("mut") and binding_name(cn.value) == e.value and cn.children.len() > 0:
                 init := get_node(cn.children[cn.children.len() - 1])
                 if init.kind == "int_lit":
                     return parse_integer_string(init.value)
@@ -4275,7 +4262,7 @@ fn inductive_all_shards_guard_key(if_node: Node, scope_id: Int) -> String:
     for child in fn_node.children:
         cn := get_node(child)
         if cn.kind == "param":
-            if extract_binding_name(cn.value) == param_name:
+            if binding_name(cn.value) == param_name:
                 if cn.value.contains("mut"):
                     return ""
                 param_pos = pi
@@ -4469,7 +4456,7 @@ fn iterator_element_type(iter_type: Int) -> Int:
     if has_method_declaration(next_key) == false:
         next_key = type_name + ".next"
         if has_method_declaration(next_key) == false:
-            base := extract_base_type_name(type_name)
+            base := strip_generic_params(type_name)
             if base != type_name:
                 next_key = base + ".next"
         next_owner := method_declaration_owner(next_key)
@@ -4489,7 +4476,7 @@ fn iterator_element_type(iter_type: Int) -> Int:
     # resolve the iterator's associated types (e.g. `Item` -> Int for Range,
     # or -> the source's element for a MapIter/FilterIter instance) so next()'s
     # `-> Item?` return resolves to the concrete element type
-    assoc_base := extract_base_type_name(type_name)
+    assoc_base := strip_generic_params(type_name)
     if type_assoc_names.contains_key(assoc_base):
         for an in type_assoc_names[assoc_base].split(","):
             resolved := resolve_assoc_type_of_instance(iter_type, an)
@@ -6563,7 +6550,7 @@ pub fn iface_type_base_name(node: Node) -> String:
         return node.value
     if node.kind == "type":
         if node.value.contains("["):
-            return extract_base_type_name(node.value)
+            return strip_generic_params(node.value)
         return node.value
     return ""
 
@@ -6577,7 +6564,7 @@ pub fn iface_type_arg_names(node: Node) -> List[String]:
             names.push(get_type_node_name(cn))
     elif node.kind == "type":
         if node.value.contains("["):
-            base := extract_base_type_name(node.value)
+            base := strip_generic_params(node.value)
             inner := node.value.substring(base.len() + 1, node.value.len() - 1)
             parts := inner.split(",")
             for part in parts:
@@ -6635,10 +6622,6 @@ pub fn decode_impl_iface_args(encoded: String, instance_tid: Int) -> List[Int]:
             tids.push(-1)
     return tids
 
-# Encode a tid list as a comma-separated string, so we can store it in a
-pub fn decode_tid_list(s: String) -> List[Int]:
-    return ct.decode_tid_list(s)
-
 # After arg-based inference has bound some type params to concrete types, walk
 # the function's interface bounds: if a bound param `T` is already concrete `C`
 # and `C` implements `Iface[A, B, ...]`, unify each unbound bound arg with the
@@ -6653,7 +6636,7 @@ fn infer_subst_from_bounds(decl_node: Node, generic_params: List[String]):
                 concrete_tid := generic_inference_subst[param_name]
                 # normalize to the base name so generic instances (Iter[Int])
                 # look up against the impl registered under their base (Iter)
-                concrete_name := extract_base_type_name(get_type_name(concrete_tid))
+                concrete_name := strip_generic_params(get_type_name(concrete_tid))
                 for bound_idx in cn.children:
                     bound_node := get_node(bound_idx)
                     iface_base := name_without_module(iface_type_base_name(bound_node))
@@ -6680,7 +6663,7 @@ fn infer_subst_from_bounds(decl_node: Node, generic_params: List[String]):
 # `Codec[Int]` for `alias.Codec[Int]`. an interface is filed under its own name,
 # and the bound may come from a module whose aliases this one doesn't have.
 fn name_without_module(name: String) -> String:
-    dot := extract_base_type_name(name).last_index_of(".")
+    dot := strip_generic_params(name).last_index_of(".")
     return name.substring(dot + 1, name.len())
 
 fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) -> Bool:
@@ -6705,11 +6688,11 @@ fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, Int]) 
                     else:
                         # an interface value satisfies its own interface:
                         # its methods dispatch
-                        own_value := is_interface_value_type(inferred_tid) and extract_base_type_name(type_name) == extract_base_type_name(iface_name)
+                        own_value := is_interface_value_type(inferred_tid) and strip_generic_params(type_name) == strip_generic_params(iface_name)
                         if not own_value and check_type_implements_interface(type_name, iface_name) == false:
                             # conformance is declared, never inferred from
                             # matching method names
-                            fix := "add `impl " + extract_base_type_name(iface_name) + " for " + extract_base_type_name(type_name) + ":`. methods with the right names do not satisfy an interface on their own"
+                            fix := "add `impl " + strip_generic_params(iface_name) + " for " + strip_generic_params(type_name) + ":`. methods with the right names do not satisfy an interface on their own"
                             report_error_with_fix("E226", "type '" + type_name + "' does not implement interface '" + iface_name + "'", fix)
                             ok = false
     return ok
@@ -6826,9 +6809,9 @@ fn infer_generic_subst_from_type_text(type_name: String, actual_tid: Int, generi
 # parameter types (`m.Chain[T]`) and ambiguous same-named generics across
 # modules (`mod_a__Chain[Int]`).
 fn generic_type_name_matches_instance(written_base: String, actual_tid: Int, is_enum: Bool) -> Bool:
-    clean_written := extract_base_type_name(written_base)
+    clean_written := strip_generic_params(written_base)
     inst_base := if is_enum: enum_instance_base_name[actual_tid] else: struct_instance_base_name[actual_tid]
-    if extract_base_type_name(inst_base) == clean_written:
+    if strip_generic_params(inst_base) == clean_written:
         return true
     mut decl_idx := -1
     parts := split_qualified_name(clean_written)
@@ -7182,7 +7165,7 @@ fn user_method_declaration_key(dispatch_type: Int, method_name: String) -> Strin
     if has_method_declaration(key) == false:
         key = type_name + "." + method_name
         if has_method_declaration(key) == false:
-            base_name := extract_base_type_name(type_name)
+            base_name := strip_generic_params(type_name)
             if base_name != type_name:
                 key = base_name + "." + method_name
         owner := method_declaration_owner(key)
@@ -7645,7 +7628,7 @@ fn check_generic_enum_variant_construction(call_idx: Int, decl_idx: Int, variant
                             # type now so the emitter attaches the right dtor.
                             arg_gbase := generic_enum_construction_base(get_node(arg_exprs[pi]))
                             if arg_gbase.len() > 0:
-                                expected_base := extract_base_type_name(get_type_name(payload_types[pi]))
+                                expected_base := strip_generic_params(get_type_name(payload_types[pi]))
                                 if arg_gbase == expected_base:
                                     c_set_expr_type(arg_exprs[pi], payload_types[pi])
                             else:
@@ -7670,7 +7653,7 @@ fn receiver_type_arguments(receiver_tid: Int) -> TypeArguments:
         base := generic_instance_base_of(receiver_tid)
         if base.len() > 0 and has_generic_declaration(base):
             names = collect_generic_parameter_names(get_node(get_generic_declaration_index(base)))
-    owner := extract_base_type_name(get_type_name(receiver_tid))
+    owner := strip_generic_params(get_type_name(receiver_tid))
     if type_assoc_names.contains_key(owner):
         for assoc in type_assoc_names[owner].split(","):
             names.push(assoc)
@@ -8953,10 +8936,6 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         return TID_ERR
     return check_method_value(node_idx, obj_type, field_name, scope_id)
 
-# parse a non-negative decimal integer string, returning -1 on invalid input.
-pub fn parse_integer_string(s: String) -> Int:
-    return ct.parse_integer_string(s)
-
 # ---------------------------------------------------------------
 # index expression
 # ---------------------------------------------------------------
@@ -10033,7 +10012,7 @@ fn reject_variant_named_binding(pat_idx: Int, name: String, subject_type: Int):
     info := get_type_info(tid)
     if info.kind != "enum" or not info.variants.contains(name):
         return
-    enum_name := extract_base_type_name(info.name)
+    enum_name := strip_generic_params(info.name)
     pattern_rejected = true
     report_error_with_fix_at(pat_idx, "E228", "'" + name + "' is a variant of " + enum_name + ", but a bare name in a pattern is a binding that matches every value", "write " + enum_name + "." + name + " to match the variant")
 
@@ -10149,7 +10128,7 @@ fn pattern_subject_type(pat_kind: String, tid: Int) -> Int:
 fn pattern_type_name(written: String, target_type: Int) -> String:
     if target_type < 0 or written.contains(".") or resolve_type_name_module_scoped(written) >= 0:
         return written
-    subject_name := extract_base_type_name(get_type_info(target_type).name)
+    subject_name := strip_generic_params(get_type_info(target_type).name)
     return if written_name(subject_name) == written: subject_name else: written
 
 # the type that a pattern names, or -1.
@@ -10163,7 +10142,7 @@ fn pattern_named_type(type_name: String, target_type: Int) -> Int:
     # check of its caller.
     if target_type >= 0:
         info := get_type_info(target_type)
-        if (info.kind == "enum" or info.kind == "struct") and pattern_names_generic(type_name, extract_base_type_name(info.name)):
+        if (info.kind == "enum" or info.kind == "struct") and pattern_names_generic(type_name, strip_generic_params(info.name)):
             return target_type
     tid := resolve_type_name_module_scoped(type_name)
     return if tid >= 0 or type_name.contains("."): tid else: lookup_type_id(type_name)
@@ -10335,7 +10314,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
             elif cn.children.len() > 0:
                 ptid := resolve_written_type(cn.children[0])
                 params.push(ptid)
-                pname := extract_binding_name(cn.value)
+                pname := binding_name(cn.value)
                 is_mut := cn.value.contains(" mut")
                 define_binding_at(lambda_scope, pname, ptid, is_mut, child)
             else:
@@ -11434,7 +11413,7 @@ fn walk_specialized_body(decl_idx: Int, decl_node: Node, self_tid: Int, param_ty
     for child in decl_node.children:
         cn := get_node(child)
         if cn.kind == "param":
-            pname := extract_binding_name(cn.value)
+            pname := binding_name(cn.value)
             if param_idx < param_types.len():
                 define_binding_at(fn_scope, pname, param_types[param_idx], cn.value.contains("mut"), child)
             note_fn_binding_name(pname, child)

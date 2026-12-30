@@ -3926,14 +3926,8 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
 
     # same widening rule as the inferred path: a plain value satisfies an
     # optional parameter once the explicit type args make it concrete.
-    mut vidx := 0
-    for ptn in param_type_nodes:
-        if ptn >= 0 and vidx < arg_types.len():
-            concrete := concrete_params[vidx]
-            if is_error_type(concrete) == false and is_error_type(arg_types[vidx]) == false:
-                if not value_fits(argument_expression_index(arg_indices[vidx]), arg_types[vidx], concrete, Takes.ForOptional, scope_id):
-                    report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
-        vidx += 1
+    for concrete, i in concrete_params:
+        refuse_unfit_argument(argument_expression_index(arg_indices[i]), arg_types[i], concrete, Takes.ForOptional, checker_current_node_index(), scope_id)
     return ret_type
 
 fn check_function_call(node: Node, scope_id: Int) -> Int:
@@ -4177,28 +4171,14 @@ fn check_callable_type_with_args(callee_type: Int, arg_indices: List[Int], scope
         expected := if takes_more: "at least " else: ""
         report_error("E207", "expected " + expected + fn_info.param_types.len().to_string() + " arguments, got " + arg_indices.len().to_string())
         return TID_ERR
-    # check arg types
-    mut idx := 0
-    for ai in arg_indices:
-        arg_expr_idx := argument_expression_index(ai)
+    for ai, idx in arg_indices:
         if idx < fn_info.param_types.len():
-            note_literal_target(arg_expr_idx, fn_info.param_types[idx])
-        arg_type := c_check_expr(arg_expr_idx, scope_id)
-        if idx < fn_info.param_types.len():
-            propagate_empty_argument_collection_type(arg_expr_idx, fn_info.param_types[idx], arg_type, scope_id)
-        if is_error_type(arg_type) == false:
-            if idx >= fn_info.param_types.len() and extra_machine_type(arg_type) == "":
-                report_error_at(arg_expr_idx, "E325", "C can't take a value of type " + type_text(arg_type))
-            if idx < fn_info.param_types.len():
-                expected := fn_info.param_types[idx]
-                if arg_type != expected:
-                    if argument_widens_to_optional(arg_expr_idx, arg_type, expected) == false:
-                        if collection_literal_matches_target(arg_expr_idx, expected, scope_id) == false:
-                            # a parameter typed by an interface that cannot be
-                            # a value was refused at its annotation (E316)
-                            if types_structurally_equal(arg_type, expected) == false and not (is_interface_type(expected) and not is_interface_value_type(expected)):
-                                report_error_at(arg_expr_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(arg_type))
-        idx += 1
+            check_argument_type(ai, fn_info.param_types[idx], scope_id)
+            continue
+        extra := argument_expression_index(ai)
+        extra_type := c_check_expr(extra, scope_id)
+        if not is_error_type(extra_type) and extra_machine_type(extra_type) == "":
+            report_error_at(extra, "E325", "C can't take a value of type " + type_text(extra_type))
     return fn_info.return_type
 
 # Does this constructor call use named fields (e.g. `Point(x: 3)`)? True if any
@@ -4263,23 +4243,20 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
                 ok = false
     if ok == false:
         return TID_ERR
-    # type-check each supplied field against its declared type.
-    mut idx := 0
-    for fld in info.fields:
-        if provided.contains_key(fld):
-            expr := provided[fld]
-            arg_type := check_constructor_argument(expr, info, idx, known, scope_id)
-            if reject_untyped_collection(expr, arg_type, info.field_types[idx], scope_id, "E219", "field '" + fld + "' "):
-                idx += 1
-                continue
-            if is_error_type(arg_type) == false:
-                expected := info.field_types[idx]
-                if optional_target_accepts_value(expr, arg_type, expected) == false:
-                    if collection_literal_matches_target(expr, expected, scope_id) == false:
-                        if types_compatible(arg_type, expected) == false:
-                            report_error_at(expr, "E219", "field '" + fld + "' type mismatch: expected " + type_text(expected) + ", got " + type_text(arg_type))
-        idx += 1
+    for fld, idx in info.fields:
+        if let expr = provided.get(fld):
+            check_constructor_field(expr, info, idx, known, scope_id)
     return struct_tid
+
+# check the value that a constructor call gives to the field at `idx`
+fn check_constructor_field(expr: Int, info: TypeInfo, idx: Int, known: List[Int], scope_id: Int):
+    actual := check_constructor_argument(expr, info, idx, known, scope_id)
+    expected := info.field_types[idx]
+    field := "field '" + info.fields[idx] + "' "
+    if reject_untyped_collection(expr, actual, expected, scope_id, "E219", field) or is_error_type(actual):
+        return
+    if not value_fits(expr, actual, expected, Takes.ForOptional, scope_id):
+        report_error_at(expr, "E219", field + "type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
 
 # the type of the constructor argument `expr` for the field at `idx`. a generic
 # constructor has checked its arguments before, for its type parameters, and `known` has
@@ -4287,11 +4264,10 @@ fn check_named_struct_constructor(name: String, struct_tid: Int, info: TypeInfo,
 # is not checked again: with twice the work at each level, `Next(Next(Next(...)))` took 10
 # seconds at 22 levels.
 fn check_constructor_argument(expr: Int, info: TypeInfo, idx: Int, known: List[Int], scope_id: Int) -> Int:
-    if idx < info.field_types.len():
-        expected := info.field_types[idx]
-        if idx < known.len() and fits_without_target(known[idx], expected):
-            return hold_branches_to(expr, known[idx], expected, Takes.ForOptional, scope_id)
-        note_literal_target(expr, expected)
+    expected := info.field_types[idx]
+    if idx < known.len() and fits_without_target(known[idx], expected):
+        return hold_branches_to(expr, known[idx], expected, Takes.ForOptional, scope_id)
+    note_literal_target(expr, expected)
     return c_check_expr(expr, scope_id)
 
 # whether a value of the type `actual` goes where `expected` does as it is, or inside a Some
@@ -4312,24 +4288,9 @@ fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_i
     if arg_indices.len() < min_required:
         report_error("E207", name + " expects at least " + min_required.to_string() + " fields, got " + arg_indices.len().to_string())
         return TID_ERR
-    # check provided field types
-    mut idx := 0
-    for ai in arg_indices:
+    for ai, idx in arg_indices:
         check_field_visible(ai, struct_tid, info, idx)
-        arg_expr_idx := argument_expression_index(ai)
-        arg_type := check_constructor_argument(arg_expr_idx, info, idx, known, scope_id)
-        if idx < info.field_types.len():
-            if reject_untyped_collection(arg_expr_idx, arg_type, info.field_types[idx], scope_id, "E219", "field '" + info.fields[idx] + "' "):
-                idx += 1
-                continue
-        if is_error_type(arg_type) == false:
-            if idx < info.field_types.len():
-                expected := info.field_types[idx]
-                if optional_target_accepts_value(arg_expr_idx, arg_type, expected) == false:
-                    if collection_literal_matches_target(arg_expr_idx, expected, scope_id) == false:
-                        if types_compatible(arg_type, expected) == false:
-                            report_error_at(arg_expr_idx, "E219", "field '" + info.fields[idx] + "' type mismatch: expected " + type_text(expected) + ", got " + type_text(arg_type))
-        idx += 1
+        check_constructor_field(argument_expression_index(ai), info, idx, known, scope_id)
     return struct_tid
 
 # Walk a field's declared type node and its corresponding argument's concrete
@@ -4854,21 +4815,8 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
     # into an optional parameter here the same way it does on the non-generic
     # paths — safe now that #148 made the specialization read the parameter's
     # optional-ness off the declaration rather than the call site.
-    mut vidx := 0
-    for ptn in param_type_nodes:
-        if ptn >= 0:
-            if vidx < arg_types.len():
-                concrete := concrete_params[vidx]
-                if is_error_type(concrete) == false:
-                    # an empty literal, or one with an empty literal inside,
-                    # checks as the error type; it takes the parameter's type
-                    # here, as it does for a plain function's argument
-                    arg_expr := argument_expression_index(arg_indices[vidx])
-                    propagate_empty_argument_collection_type(arg_expr, concrete, arg_types[vidx], scope_id)
-                    arg_types[vidx] = hold_branches_to(arg_expr, arg_types[vidx], concrete, Takes.ForOptional, scope_id)
-                    if is_error_type(arg_types[vidx]) == false and not value_fits(arg_expr, arg_types[vidx], concrete, Takes.ForOptional, scope_id):
-                        report_error("E219", "argument type mismatch: expected " + type_text(concrete) + ", got " + type_text(arg_types[vidx]))
-        vidx += 1
+    for concrete, i in concrete_params:
+        hold_argument_to(argument_expression_index(arg_indices[i]), concrete, Takes.ForOptional, checker_current_node_index(), scope_id)
     return ret_type
 
 # ---------------------------------------------------------------
@@ -5203,24 +5151,14 @@ fn instantiate_explicit_generic_enum(recv_idx: Int, decl_idx: Int) -> Int:
 # check arguments of a concrete enum variant constructor call against `tid`'s
 # resolved payload types, propagating literal targets before checking each arg.
 fn check_concrete_enum_variant_args(tid: Int, info: TypeInfo, variant_name: String, arg_indices: List[Int], scope_id: Int) -> Int:
-    for vi in 0..info.variants.len():
-        if info.variants[vi] == variant_name:
+    for name, vi in info.variants:
+        if name == variant_name:
             payload_types := info.variant_types[vi]
             if arg_indices.len() != payload_types.len():
                 report_error("E207", variant_name + " expects " + payload_types.len().to_string() + " arguments, got " + arg_indices.len().to_string())
                 return TID_ERR
-            mut pi := 0
-            for pai in arg_indices:
-                pa_expr := argument_expression_index(pai)
-                if pi < payload_types.len():
-                    note_literal_target(pa_expr, payload_types[pi], Takes.ForResult)
-                pa_type := c_check_expr(pa_expr, scope_id)
-                if pi < payload_types.len():
-                    propagate_empty_argument_collection_type(pa_expr, payload_types[pi], pa_type, scope_id)
-                if is_error_type(pa_type) == false and pi < payload_types.len():
-                    if not value_fits(pa_expr, pa_type, payload_types[pi], Takes.ForResult, scope_id):
-                        report_error("E219", "argument type mismatch: expected " + type_text(payload_types[pi]) + ", got " + type_text(pa_type))
-                pi += 1
+            for ai, i in arg_indices:
+                check_argument_against(argument_expression_index(ai), payload_types[i], Takes.ForResult, checker_current_node_index(), scope_id)
             return tid
     return TID_ERR
 
@@ -5778,29 +5716,13 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         if arg_indices.len() != param_types.len():
             report_error("E207", method_name + " expects " + param_types.len().to_string() + " arguments, got " + arg_indices.len().to_string())
             return TID_ERR
-        # check arg types
-        mut aidx := 0
-        for ai in arg_indices:
+        call_idx := checker_current_node_index()
+        for ai, i in arg_indices:
             arg_expr := argument_expression_index(ai)
-            mut atype := TID_ERR
             if method_args_prechecked:
-                atype = c_get_expr_type(arg_expr)
-                if aidx < param_types.len():
-                    atype = hold_branches_to(arg_expr, atype, param_types[aidx], Takes.ForOptional, scope_id)
+                hold_argument_to(arg_expr, param_types[i], Takes.ForOptional, call_idx, scope_id)
             else:
-                if aidx < param_types.len():
-                    note_literal_target(arg_expr, param_types[aidx])
-                atype = c_check_expr(arg_expr, scope_id)
-            if aidx < param_types.len():
-                propagate_empty_argument_collection_type(arg_expr, param_types[aidx], atype, scope_id)
-            if is_error_type(atype) == false:
-                if aidx < param_types.len():
-                    if atype != param_types[aidx]:
-                        if argument_widens_to_optional(arg_expr, atype, param_types[aidx]) == false:
-                            if collection_literal_matches_target(arg_expr, param_types[aidx], scope_id) == false:
-                                if types_structurally_equal(atype, param_types[aidx]) == false:
-                                    report_error("E219", "argument type mismatch: expected " + type_text(param_types[aidx]) + ", got " + type_text(atype))
-            aidx += 1
+                check_argument_against(arg_expr, param_types[i], Takes.ForOptional, call_idx, scope_id)
         return ret_type
     # a fn-value field invoked like a method: `h.shut(x)` where `shut: fn(C)` is
     # a field, not a method. resolve it as a call on the field's function type.
@@ -5853,18 +5775,7 @@ fn check_interface_method_call(iface_tid: Int, method_name: String, arg_indices:
         report_error("E207", method_name + " expects " + param_types.len().to_string() + " arguments, got " + arg_indices.len().to_string())
         return TID_ERR
     for ai, i in arg_indices:
-        arg_expr := argument_expression_index(ai)
-        note_literal_target(arg_expr, param_types[i])
-        atype := c_check_expr(arg_expr, scope_id)
-        propagate_empty_argument_collection_type(arg_expr, param_types[i], atype, scope_id)
-        if is_error_type(atype) or atype == param_types[i]:
-            continue
-        if argument_widens_to_optional(arg_expr, atype, param_types[i]):
-            continue
-        if collection_literal_matches_target(arg_expr, param_types[i], scope_id):
-            continue
-        if types_structurally_equal(atype, param_types[i]) == false:
-            report_error("E219", "argument type mismatch: expected " + type_text(param_types[i]) + ", got " + type_text(atype))
+        check_argument_against(argument_expression_index(ai), param_types[i], Takes.ForOptional, checker_current_node_index(), scope_id)
     return ret_type
 
 # ---------------------------------------------------------------
@@ -6452,11 +6363,29 @@ fn expect_two_typed_arguments(method: String, args: List[Int], first: Int, secon
 # a map key and an element of a set are never optionals (E254), so nothing is wrapped there.
 fn check_argument_type(arg_idx: Int, expected: Int, scope_id: Int):
     expr_idx := argument_expression_index(arg_idx)
-    note_literal_target(expr_idx, expected)
+    check_argument_against(expr_idx, expected, Takes.ForOptional, expr_idx, scope_id)
+
+# check the argument `expr_idx`, for a parameter of the type `expected`. a mismatch is reported at
+# `report_idx`.
+fn check_argument_against(expr_idx: Int, expected: Int, takes: Takes, report_idx: Int, scope_id: Int):
+    note_literal_target(expr_idx, expected, takes)
     actual := c_check_expr(expr_idx, scope_id)
-    propagate_empty_argument_collection_type(arg_idx, expected, actual, scope_id)
-    if not is_error_type(actual) and not value_fits(expr_idx, actual, expected, Takes.ForOptional, scope_id):
-        report_error_at(expr_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
+    propagate_empty_argument_collection_type(expr_idx, expected, actual, scope_id)
+    refuse_unfit_argument(expr_idx, actual, expected, takes, report_idx, scope_id)
+
+# the same for an argument that was checked before the type of its parameter was known, because
+# that type has type parameters that the arguments fix
+fn hold_argument_to(expr_idx: Int, expected: Int, takes: Takes, report_idx: Int, scope_id: Int):
+    actual := hold_branches_to(expr_idx, c_get_expr_type(expr_idx), expected, takes, scope_id)
+    propagate_empty_argument_collection_type(expr_idx, expected, actual, scope_id)
+    refuse_unfit_argument(expr_idx, actual, expected, takes, report_idx, scope_id)
+
+fn refuse_unfit_argument(expr_idx: Int, actual: Int, expected: Int, takes: Takes, report_idx: Int, scope_id: Int):
+    # an interface that cannot be a value was refused where the parameter names it (E316)
+    if is_error_type(actual) or (is_interface_type(expected) and not is_interface_value_type(expected)):
+        return
+    if not value_fits(expr_idx, actual, expected, takes, scope_id):
+        report_error_at(report_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
 
 # ---------------------------------------------------------------
 # field access

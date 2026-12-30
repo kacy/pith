@@ -5,7 +5,7 @@
 # sharing_closures, and sharing_alias share a single ProgramFns graph instead
 # of re-walking every module AST four times.
 
-from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
+from ast import Node, add_node, get_node, node_kind, node_value, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
 from checker import c_check_deferred_body, c_generic_node_tids, c_struct_field_default_node, c_take_walked, c_text_method, c_user_method, type_implements_drop
 from checker_instances import decoded_in_drop, decoded_types
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type, is_constructor_name
@@ -16,6 +16,9 @@ from types import TID_STRING, get_type_info, get_type_name, is_error_type, is_in
 
 # the kinds of type with no pith methods of their own
 pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
+
+## the builtin methods that call the function they get
+pub HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
 # the methods that store an argument into the collection they are called on
 pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,get_or_insert,"
@@ -638,6 +641,29 @@ pub fn types_fit(a: Int, b: Int) -> Bool:
                 return false
         return true
     return get_type_name(a) == get_type_name(b)
+
+## whether a call is of a method of a builtin type
+pub fn is_builtin_method(call: Node) -> Bool:
+    if call.kind != "method_call":
+        return false
+    kinds := node_typings(call.children[0]).map(fn(tid: Int) => get_type_info(tid).kind)
+    return kinds.len() > 0 and kinds.filter(fn(kind: String) => not BUILTIN_RECEIVER_KINDS.contains(",{kind},")).is_empty()
+
+## the name of the builtin that `call` runs and that calls the function it gets, or "". it is the
+## same for `xs.map(f)` and for `map(xs, f)`.
+pub fn callback_builtin(defs: Map[Int, Int], call: Int) -> String:
+    node := get_node(call)
+    if node.kind == "method_call":
+        return if is_builtin_method(node) and HIGHER_ORDER_METHODS.contains(",{node.value},"): node.value else: ""
+    if node.kind != "call" or node.children.is_empty() or node_kind(node.children[0]) != "ident" or defs.contains_key(node.children[0]):
+        return ""
+    name := node_value(node.children[0])
+    return if ",map,filter,reduce,".contains(",{name},"): name else: ""
+
+## the receiver and the arguments of the call of a builtin
+pub fn builtin_args(call: Int) -> List[Int]:
+    args := get_node(call).children.map(arg_value)
+    return if node_kind(call) == "call": args.slice(1, args.len()) else: args
 
 ## struct type ids constructed by `idx` (via `Foo(...)`, `mod.Foo(...)`, or
 ## `Foo{...}`), consulting generic specialization types when `idx` sits inside

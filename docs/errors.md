@@ -853,10 +853,11 @@ A value may cross only when nothing else holds what it holds:
 - `map`, `filter` and `reduce` pass each element to the function they get. If
   `start` spawns a task with its parameter, `lists.map(start)` hands over every
   list in `lists`. The scope can't use `lists` after that, and no list can be in
-  it twice. The function for `filter` can't hand over an element, because the
-  result still has it. What `map` returns is fresh if its function returns a
-  fresh value. So `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)` is
-  accepted while the scope still uses `lists`.
+  it twice. `map(lists, start)` is judged like `lists.map(start)`. The function
+  for `filter` can't hand over an element, because the result still has it. What
+  `map` returns is fresh if its function returns a fresh value. So
+  `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)` is accepted while
+  the scope still uses `lists`.
 - A local is moved when the scope does not use it again and nothing else
   holds it: no other local, field or closure, and no loop or closure around
   the handoff that the local was declared outside of, since that hands the

@@ -4,6 +4,7 @@
 from ast import Node, extern_library, get_node, node_kind, node_value
 import std.time as time
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_check_method_body_for, c_check_method_specialization, c_method_is_dispatched, c_check_specialization, c_result_widening_target, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker_methods import declaration_that_runs
 from checker_tables import declaration_module, get_definition_of
 from global_values import is_built_at_startup
 from types import get_type_name, lookup_type_id, type_text
@@ -64,6 +65,10 @@ fn ir_needed_default_indices(root_idx: Int, impl_idx: Int, impl_type: String) ->
             needed.push(default_idx)
     return needed
 
+# whether the program can run the method of an impl.
+fn ir_needs_method(method_idx: Int) -> Bool:
+    return declaration_that_runs(method_idx) == method_idx and ir_is_node_reachable(method_idx)
+
 fn ir_emit_impl_methods(root_idx: Int, impl_idx: Int, impl_type: String):
     node := get_node(impl_idx)
     needed_defaults := ir_needed_default_indices(root_idx, impl_idx, impl_type)
@@ -77,7 +82,7 @@ fn ir_emit_impl_methods(root_idx: Int, impl_idx: Int, impl_type: String):
         # unwrap the method silently never emits and calls return zero
         method_idx := ir_unwrap_pub_child(child)
         child_node := get_node(method_idx)
-        if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node) and ir_is_node_reachable(method_idx):
+        if child_node.kind == "fn_decl" and not ir_has_generic_params(child_node) and ir_needs_method(method_idx):
             ir_impl_func(method_idx, impl_type)
     # emit a per-type copy of each interface default this impl didn't override.
     # the checker walked the default once per implementing type, but the
@@ -118,7 +123,7 @@ fn ir_emit_impl_method_specializations(impl_node: Node, impl_type: String, neede
             method_idx := ir_unwrap_pub_child(child)
             child_node := get_node(method_idx)
             if child_node.kind == "fn_decl" and c_method_is_dispatched(method_idx, inst_tid):
-                if ir_is_node_reachable(method_idx):
+                if ir_needs_method(method_idx):
                     ir_impl_func_specialized(method_idx, impl_type, instance_type_name, inst_tid, struct_params, arg_names)
         for default_idx in needed_defaults.filter(fn(i: Int) => c_method_is_dispatched(i, inst_tid)):
             saved_module := ir_enter_default_module(default_idx)
@@ -457,10 +462,6 @@ fn ir_impl_func(idx: Int, impl_type: String):
     full_name := ir_local_sym(ir_method_symbol(impl_type, orig_name))
     method_key := ir_impl_method_key(impl_type, orig_name)
     ir_register_impl_method_entry(impl_type, orig_name, full_name, ir_current_module_path)
-    # a type can declare a method by itself and again for an interface: the first is the
-    # one that both mean
-    if ir_emitted_functions.contains(full_name):
-        return
     body_idx := ir_find_body(idx)
     param_count := ir_param_count(idx) + 1
     # resolve an associated-type return (`-> Item`) to the impl's bound type so

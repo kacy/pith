@@ -1,5 +1,8 @@
-# a type can have a method by itself and again for an interface. the first of the two is the
-# method, in every kind of call, whichever of them the program could reach by its name alone.
+# a type can have a method by itself and again for an interface. the interface's is the one that
+# runs in every kind of call, whichever of the two comes first and wherever in the program it is.
+from std.iter import Iterator
+import method_twice_pkg.names
+import method_twice_pkg.things
 
 interface Talk:
     fn say() -> String
@@ -43,9 +46,52 @@ fn by_parameter[T: Talk](value: T) -> String:
 fn by_value(value: Talk) -> String:
     return value.say()
 
+# the methods that the language calls
+interface Shown:
+    fn show() -> String
+
+struct Count:
+    at: Int
+
+impl Count:
+    fn next() -> Int?:
+        self.at += 1
+        return if self.at > 2: none else: 100 + self.at
+
+    fn show() -> String:
+        return "own"
+
+    fn drop():
+        print("own drop")
+
+impl Iterator for Count:
+    type Item = Int
+
+    fn next() -> Item?:
+        self.at += 1
+        return if self.at > 2: none else: self.at
+
+impl Shown for Count:
+    fn show() -> String:
+        return "interface at {self.at}"
+
+impl Drop for Count:
+    fn drop():
+        print("interface drop at {self.at}")
+
+fn count():
+    counted := Count(0)
+    for n in counted:
+        print("{n}")
+    print("{counted}")
+
 fn main():
     print(OwnFirst(1).say())
     print(InterfaceFirst(1).say())
     print(Boxed("a").say())
     print("{by_parameter(OwnFirst(1))} {by_parameter(InterfaceFirst(1))} {by_parameter(Boxed("b"))}")
     print("{by_value(OwnFirst(1))} {by_value(InterfaceFirst(1))} {by_value(Boxed("c"))}")
+    count()
+    item := things.Item(1)
+    held := things.Case(2)
+    print("{things.item_name(item)}, {item.name()}, {things.case_name(held)}, {held.name()}")

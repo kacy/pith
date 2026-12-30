@@ -2147,15 +2147,17 @@ that type that an initializer has used so far. A call through an interface count
 each type that an initializer has used so far. This can refuse a program that would have worked,
 and the same change of order fixes it.
 
-The compiler doesn't follow a `drop` method that runs when an initializer is done with a value,
-or a function that a C library calls back. If one of these reads a struct, an enum, a tuple, a
-set, a function or an interface value too early, the program stops with a runtime error:
+The compiler follows the `drop` of a value that is made while an initializer runs. It skips a
+value whose type the global can keep, because it can't tell that value from the one that the
+global gets. It doesn't follow a function that a C library calls back either. If one of these
+reads a struct, an enum, a tuple, a map, a set, a function or an interface value too early, the
+program stops with a runtime error:
 
 ```
 pith runtime error: read of a value that does not exist: a global that has no value yet, or a null Pointer
 ```
 
-A number reads as 0 there, and a string, a list, a map or an optional as empty.
+A number reads as 0 there, and a string, a list or an optional as empty.
 
 ### E330: a function of Pith's runtime outside the standard library
 

@@ -94,6 +94,8 @@ run_case row_filter --filter "rows report one by one / beta"
 FIXTURE=tests/testrunner/messages.pith run_case messages --json
 # a file with no tests builds and says so, instead of failing to link
 FIXTURE=tests/testrunner/no_tests.pith run_case no_tests
+# a test can call the main of its program
+FIXTURE=tests/testrunner/calls_main.pith run_case calls_main
 
 if [ "$UPDATE" = "1" ]; then
   exit 0

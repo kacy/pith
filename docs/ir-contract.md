@@ -318,6 +318,11 @@ runtime and `std` still call theirs. `main` keeps its name, and so does a generi
 function, whose instances have their types in the symbol. A module's prefix has
 no dot in it, so the two can't meet.
 
+`main` is the entry of the process, and no function calls it. A module that uses
+its own `main` as a function gets a second copy of the body, without the startup
+calls and with the result of an ordinary function: `main.main` in the entry
+module, `<mod>$main` in an imported one.
+
 Each instance of a generic function or method is a function of its own. Its symbol has
 the type arguments in brackets, after the name that they belong to: `lib$find[Int]`,
 `lib$Box[Point].get`, `lib$Box[Int].with[String]`. No name has a bracket or a comma in it,
@@ -789,7 +794,7 @@ are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
 
 A function that a program declares never has such a symbol. If its name starts
 with two underscores, it gets the prefix `fn.` (`<mod>$fn.__lambda_0`), and in
-the entry module every function except `main` has the prefix `main.`. Code that
+the entry module every function has the prefix `main.`. Code that
 looks for a synthesized symbol compares the part after the last `$`.
 
 **Struct construction.** Struct literals are lowered by the self-hosted emitter

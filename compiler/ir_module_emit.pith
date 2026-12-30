@@ -1,19 +1,19 @@
 # ir_module_emit.pith: top-level module, function, impl-method, generic
 # specialization, global-init, and TLS-thunk emission driver (emit_ir).
 
-from ast import Node, extern_library, get_node
+from ast import Node, extern_library, get_node, node_kind, node_value
 import std.time as time
 from checker import c_argument_widens_to_optional, c_argument_widens_to_result, c_check_method_body_for, c_check_method_specialization, c_method_is_dispatched, c_check_specialization, c_result_widening_target, collect_generic_parameter_names, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, get_generic_declaration_index, has_generic_declaration, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
-from checker_tables import declaration_module
+from checker_tables import declaration_module, get_definition_of
 from global_values import is_built_at_startup
 from types import get_type_name, lookup_type_id, type_text
 from type_names import written_names
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_default_symbol, ir_method_symbol, ir_root_items
 from ir_builder import ir_builder_lines, ir_emit, ir_emit_func_meta, ir_emit_tables, ir_reg, ir_str
-from ir_state import ir_emitted_functions, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_return_kind, ir_current_global_symbol, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_is_node_reachable, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_shared_err_label, ir_shared_oob_label, ir_startup_init_funcs, ir_tail_match_node, ir_tuple_walk_root, ir_generic_instances, ir_generic_instance_queue, ir_internal_error, ir_body_source_file
+from ir_state import ir_emitted_functions, ir_active_fn_bindings, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_active_generic_params, ir_current_arc_func, ir_current_func_display_name, ir_current_func_return_kind, ir_current_global_symbol, ir_main_is_called, ir_current_impl_subst_args, ir_current_impl_subst_params, ir_current_impl_type, ir_current_module_has_global_inits, ir_current_module_path, ir_current_source_file, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_finish_module_emit, ir_func_returns, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_is_node_reachable, ir_lambda_bodies, ir_lambda_count, ir_local_sym, ir_module_aliases, ir_module_count, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_roots, ir_reset_generic_dtor_maps, ir_reset_module_state, ir_result_reg_funcs, ir_shared_err_label, ir_shared_oob_label, ir_startup_init_funcs, ir_tail_match_node, ir_tuple_walk_root, ir_generic_instances, ir_generic_instance_queue, ir_internal_error, ir_body_source_file
 from ir_types import ir_impl_method_key, ir_lookup_func_return, ir_rc_kind, ir_resolve_assoc_type, ir_type_from_tid
-from ir_symbols import ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_function_symbol, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node
+from ir_symbols import ir_is_fn_decl_kind, ir_extract_param_types_with_subst, ir_extract_return_type_with_subst, ir_function_symbol, ir_generic_owner_param_count, ir_has_generic_params, ir_resolve_type_node
 from ir_primitives import ir_rc_retain_reg
 from ir_match_emit import ir_function_tail_match
 from ir_decode_emit import ir_emit_decoder_body
@@ -405,13 +405,30 @@ fn ir_emit_test_func(idx: Int, ordinal: Int):
 # --- emit function ---
 fn ir_func(idx: Int):
     node := get_node(idx)
-    full_name := node.value
-    bare_name := ir_base_decl_name(full_name)
-    # imported modules may define their own main, but only the entry module's
-    # main belongs in the combined program.
-    if bare_name == "main" and ir_current_module_path.len() > 0:
+    if ir_base_decl_name(node.value) != "main":
+        ir_emit_func_as(ir_function_symbol(node), idx, false)
         return
-    sym := ir_function_symbol(node)
+    # imported modules may define their own main, but only the entry module's
+    # main starts the combined program. the tests have a start of their own.
+    if ir_current_module_path.len() == 0 and not ir_emit_tests:
+        ir_emit_func_as("main", idx, true)
+    if ir_main_is_called:
+        ir_emit_func_as(ir_function_symbol(node), idx, false)
+
+# whether the module at `root_idx` uses its `main` anywhere, in a call or as a value.
+fn ir_uses_own_main(root_idx: Int) -> Bool:
+    mains := ir_root_items(root_idx).filter(fn(idx: Int) => ir_is_fn_decl_kind(node_kind(idx)) and node_value(idx) == "main")
+    if not mains.is_empty():
+        for _use, decl in get_definition_of():
+            if mains.contains(decl):
+                return true
+    return false
+
+# emit the function at `idx` under the name `sym`. `starts_program` is for the `main` that the
+# process enters.
+fn ir_emit_func_as(sym: String, idx: Int, starts_program: Bool):
+    node := get_node(idx)
+    bare_name := ir_base_decl_name(node.value)
     body_idx := ir_find_body(idx)
     param_count := ir_param_count(idx)
     mut ret_type := ir_lookup_func_return(sym, bare_name)
@@ -420,7 +437,7 @@ fn ir_func(idx: Int):
     ir_prepare_func_emission(ret_type)
     ir_current_arc_func = sym
     ir_enter_return_type(idx)
-    ir_emitting_main_body = bare_name == "main" and ir_current_module_path.len() == 0
+    ir_emitting_main_body = starts_program
     header_ret_type := if ir_main_returns_exit_code(): "int" else: ret_type
     disp := ir_display_name(bare_name)
     ir_current_func_display_name = disp
@@ -560,9 +577,8 @@ fn ir_emit_top_level_items(root_idx: Int, root: Node):
         if actual_node.kind == "fn" or actual_node.kind == "fn_decl":
             if ir_has_generic_params(actual_node) or extern_library(actual_node) != "":
                 continue
-            if not (ir_emit_tests and actual_node.value == "main"):
-                if ir_is_node_reachable(item_idx):
-                    ir_func(item_idx)
+            if ir_is_node_reachable(item_idx):
+                ir_func(item_idx)
         elif actual_node.kind == "test_decl":
             if ir_emit_tests:
                 ir_emit_test_func(item_idx, test_ord)
@@ -682,6 +698,7 @@ pub fn emit_ir_lines(root_idx: Int) -> List[String]:
     ir_body_source_file = ir_current_source_file
     t1 := time.mono_nanos()
 
+    ir_main_is_called = ir_uses_own_main(root_idx)
     # collect aliases first so both type and callable metadata can resolve
     # through the same table.
     ir_collect_root_import_metadata(root_idx)

@@ -6739,8 +6739,9 @@ fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: St
     if not value_fits(init_idx, init_tid, fn_info.param_types[0], Takes.ForOptional, scope_id):
         report_error("E219", "reduce accumulator parameter mismatch: expected " + type_text(init_tid) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
-    # the start value can become an optional or an interface value on its way
-    acc_tid := if types_structurally_equal(fn_info.param_types[0], init_tid): init_tid else: fn_info.param_types[0]
+    # the start value can become an optional or an interface value on its way. a literal `none`
+    # doesn't say what its optional holds, so the function does.
+    acc_tid := if types_structurally_equal(fn_info.param_types[0], init_tid): with_known_parts(init_tid, fn_info.param_types[0]) else: fn_info.param_types[0]
     if types_structurally_equal(fn_info.param_types[1], elem) == false:
         report_error("E219", "reduce element parameter mismatch: expected " + type_text(elem) + ", got " + type_text(fn_info.param_types[1]))
         return TID_ERR

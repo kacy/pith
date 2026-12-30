@@ -424,6 +424,7 @@ cases=(
   tests/leaks/leak_early_exits
   tests/leaks/leak_sets
   tests/leaks/leak_maps
+  tests/leaks/leak_start_values
   "tests/leaks/leak_set_cycle PITH_CYCLE_GC=1"
 )
 

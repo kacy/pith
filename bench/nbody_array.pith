@@ -1,0 +1,86 @@
+# nbody_array: the five-body gravity simulation of nbody over arrays of a fixed length, one
+# for each coordinate. bench/blood/nbody.blood is written in the same way.
+#
+# usage: nbody_array <steps>
+
+import std.math as math
+
+struct Bodies:
+    mut x: Array[Float, 5]
+    mut y: Array[Float, 5]
+    mut z: Array[Float, 5]
+    mut vx: Array[Float, 5]
+    mut vy: Array[Float, 5]
+    mut vz: Array[Float, 5]
+    m: Array[Float, 5]
+
+fn energy(b: Bodies) -> Float:
+    mut e := 0.0
+    for i in 0..5:
+        e = e + 0.5 * b.m[i] * (b.vx[i] * b.vx[i] + b.vy[i] * b.vy[i] + b.vz[i] * b.vz[i])
+        for j in (i + 1)..5:
+            dx := b.x[i] - b.x[j]
+            dy := b.y[i] - b.y[j]
+            dz := b.z[i] - b.z[j]
+            e = e - b.m[i] * b.m[j] / math.sqrt(dx * dx + dy * dy + dz * dz)
+    return e
+
+fn advance(b: Bodies, steps: Int, dt: Float):
+    mut x := b.x
+    mut y := b.y
+    mut z := b.z
+    mut vx := b.vx
+    mut vy := b.vy
+    mut vz := b.vz
+    m := b.m
+    for _ in 0..steps:
+        for i in 0..5:
+            xi := x[i]
+            yi := y[i]
+            zi := z[i]
+            mi := m[i]
+            for j in (i + 1)..5:
+                dx := xi - x[j]
+                dy := yi - y[j]
+                dz := zi - z[j]
+                d2 := dx * dx + dy * dy + dz * dz
+                mag := dt / (d2 * math.sqrt(d2))
+                mj := m[j] * mag
+                mm := mi * mag
+                vx[i] = vx[i] - dx * mj
+                vy[i] = vy[i] - dy * mj
+                vz[i] = vz[i] - dz * mj
+                vx[j] = vx[j] + dx * mm
+                vy[j] = vy[j] + dy * mm
+                vz[j] = vz[j] + dz * mm
+        for i in 0..5:
+            x[i] = x[i] + dt * vx[i]
+            y[i] = y[i] + dt * vy[i]
+            z[i] = z[i] + dt * vz[i]
+    b.x = x
+    b.y = y
+    b.z = z
+    b.vx = vx
+    b.vy = vy
+    b.vz = vz
+
+fn main():
+    argv := args()
+    mut steps := 1000000
+    if argv.len() > 1:
+        p := parse_int(argv[1])
+        if p.is_ok:
+            steps = p.ok
+    b := Bodies(
+        x: [0.0, 4.84143144246472090, 8.34336671824457987, 12.8943695621391310, 15.3796971148509165],
+        y: [0.0, -1.16032004402742839, 4.12479856412430479, -15.1111514016986312, -25.9193146099879641],
+        z: [0.0, -0.103622044471123109, -0.403523417114321381, -0.223307578892655734, 0.179258772950371181],
+        vx: [0.0, 0.606326392995832, -1.0107743461787924, 1.0827910064415354, 0.9790907322432898],
+        vy: [0.0, 2.811986844916260, 1.8256623712304119, 0.8687130181696082, 0.594698998647676],
+        vz: [0.0, -0.02521836165988763, 0.008415761376584154, -0.010832637401363636, -0.034755955504078104],
+        m: [39.47841760435743, 0.03769367487038949, 0.011286326131968767, 0.0017237240570597112, 0.0020336868699246304],
+    )
+    e0 := energy(b)
+    advance(b, steps, 0.01)
+    e1 := energy(b)
+    print("checksum={(e0 * 1000000000.0).to_int()}:{(e1 * 1000000000.0).to_int()}")

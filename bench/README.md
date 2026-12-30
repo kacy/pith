@@ -269,13 +269,13 @@ it runs as written. `json_encode/writer` was 1.10x in the last sweep, before Blo
   after a 32-byte header.
 - `map_churn`: Blood keeps the struct in the map's own table, and Pith keeps a
   pointer to a counted object.
-- `nbody`: Blood keeps the five bodies in a fixed-size array. Its compiler asks
-  LLVM to unroll a loop over a whole array of at most 64 elements. The Pith program
-  uses lists, whose length is only known when it runs. With
-  [arrays](../docs/arrays.md) of five elements instead, the LLVM build took 131 ms
-  where the lists took 216 in the same run. Most of that comes from the unrolling,
-  which Pith asks for up to 16 elements. Cranelift does not unroll loops, and took
-  200 ms with arrays and 203 with lists. (The Rust port takes 113.2 ms.)
+- `nbody`: Blood's port keeps the bodies in a struct with one array of five
+  elements for each coordinate, and its compiler asks LLVM to unroll a loop over a
+  whole array of at most 64 elements. The Pith program uses lists, whose length is
+  only known when it runs. `nbody_array` is the Pith program with the same struct of
+  [arrays](../docs/arrays.md) as Blood's port. Pith asks LLVM to unroll a loop over
+  an array of up to 16 elements, and Cranelift does not unroll loops. (The Rust port
+  takes 113.2 ms.)
 
 #### Command-line tools
 

@@ -1,7 +1,8 @@
-# std.runtime.lists: the methods of a List that make a text or another list of it. the compiler
-# has them in its library, so a program that uses one links it.
+# std.runtime.lists: methods of a List. the compiler has them in its library, so a program that
+# uses one links it.
 
 import std.bytes as bytes
+from std.runtime.table import release_value
 
 # where a list has the kind of its elements and the address of the first one, which are words
 # like each element (ListImpl in runtime/src/collections/list/mod.rs)
@@ -10,6 +11,7 @@ START := 16
 
 extern "pith":
     fn pith_list_len(list: Pointer) -> Int
+    fn pith_list_pop(list: Pointer) -> Int
     fn pith_value_list(words: Pointer, count: Int, kind: Int) -> List[Int]
     fn pith_retain_values(words: Pointer, count: Int, kind: Int)
     fn pith_string_new(length: Int) -> String
@@ -22,6 +24,7 @@ extern "pith":
 extern "c":
     fn malloc(size: Int) -> Pointer
     fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
+    fn memmove(to: Pointer, source: Pointer, count: Int) -> Pointer
 
 # ---------------------------------------------------------------
 # texts
@@ -123,3 +126,36 @@ pub fn list_sort_strings_copy(texts: Pointer) -> List[Int]:
     sorted := list_copy(texts)
     unsafe pith_sort_texts(sorted)
     return sorted
+
+# ---------------------------------------------------------------
+# changes
+# ---------------------------------------------------------------
+
+## move the last element to `index`, and those from there on one place up. `values.insert(index,
+## value)` is a push and then this, so an index outside the list is one of its ends.
+pub fn list_move_last(values: Pointer, index: Int):
+    last := unsafe pith_list_len(values) - 1
+    target := max(index, 0)
+    if target >= last:
+        return
+    unsafe:
+        words := values.load[Pointer](START)
+        value := words.load[Int](last.wrapping_mul(8))
+        place := words.offset(target.wrapping_mul(8))
+        memmove(place.offset(8), place, last.wrapping_sub(target).wrapping_mul(8))
+        place.store[Int](value)
+
+## `values.remove(index)`. an index outside the list changes nothing.
+pub fn list_remove(values: Pointer, index: Int):
+    last := unsafe pith_list_len(values) - 1
+    if index < 0 or index > last:
+        return
+    unsafe:
+        place := values.load[Pointer](START).offset(index.wrapping_mul(8))
+        value := place.load[Int]()
+        memmove(place, place.offset(8), last.wrapping_sub(index).wrapping_mul(8))
+        pith_list_pop(values)
+        # this can run a `drop` of the program, for which the list is as it will be
+        kind := values.load[Int](KIND)
+        if kind != 0:
+            release_value(value, kind)

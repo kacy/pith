@@ -2906,18 +2906,32 @@ fn ir_emit_cond_branch(cond_idx: Int, true_label: String, false_label: String):
 # emit a label and clear the return-tracking flag: a label starts a
 # fresh block, so whatever terminator came before it belongs to a
 # different path
+#
+# the way that makes room in a ByteBuffer is cold. both backends then keep it out of the
+# functions that they copy an append into.
 fn ir_emit_if_branch(branch: IrIfBranch, then_label: String, next_label: String, end_label: String):
     if branch.cond_idx >= 0:
         ir_emit_cond_branch(branch.cond_idx, then_label, next_label)
         if branch.body_idx >= 0:
             ir_mark_guarded_steps(branch.cond_idx, branch.body_idx)
-    ir_emit_label(then_label)
-    ir_last_was_ret = false
+    if branch.body_idx >= 0 and ir_first_call_name(branch.body_idx) == "std$bytes$reserve":
+        ir_emit_cold_label(then_label)
+    else:
+        ir_emit_label(then_label)
     if branch.body_idx >= 0:
         ir_block(branch.body_idx)
     if not ir_last_was_ret:
         ir_emit("jmp " + end_label)
     ir_emit_label(next_label)
+
+# the function that the first statement of a block calls, or ""
+fn ir_first_call_name(body_idx: Int) -> String:
+    mut first := get_node(body_idx)
+    while (first.kind == "then" or first.kind == "block") and not first.children.is_empty():
+        first = get_node(first.children[0])
+    if first.kind != "call" or first.children.is_empty():
+        return ""
+    return ir_resolve_static_callee(first.children[0]).name
 
 fn ir_try_emit_discarded_list_pop(idx: Int, node: Node) -> Bool:
     if node.children.len() != 1:

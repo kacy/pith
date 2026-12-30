@@ -880,7 +880,10 @@ local, such as `spawn total(copy_list(xs))`, reads `xs` there while this
 scope may change it. It is refused unless the local is moved or nothing
 changes it (in-place builtins such as `sha256_blocks` and `sha512_blocks` count
 as mutations of their first `List[Int]` argument); make the copy before the
-spawn and hand over the copy. A field path or an element (`acct.inbox`,
+spawn and hand over the copy. A closure that an argument calls or passes on, as
+in `spawn show(f())`, runs on the new task as well, so it can only capture what
+a spawned closure can. Call it before the spawn and hand over the result.
+A field path or an element (`acct.inbox`,
 `xs[0]`) is judged by its type, since the value that holds it still does.
 
 An interface value can hold any type that implements its interface, so a held

@@ -26,7 +26,7 @@ from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
 from checker_tables import CheckerTablesSnapshot, c_set_expr_type, c_has_expr_type, record_definition, register_struct_instance_meta, struct_instance_decl_of, register_enum_instance_meta, enum_instance_decl_of, register_struct_decl_module, register_generic_decl_module, generic_decl_module_of, has_declaration_module, has_generic_decl_module, register_impl_member_module, declaration_module, struct_declared_module, is_runtime_buffer_type, register_interface_decl_node, interface_declaration_node, register_implementation, has_implementation_key, declaration_has_generic_params, is_interface_type, interface_value_blocker, is_interface_value_type, encode_tid_list, register_extern_struct, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name
-from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, reset_instances, restore_instances_snapshot, take_instances_snapshot
+from checker_instances import InstancesSnapshot, add_request, enter_new_type, enter_request, enter_type_request, instance_refusal, note_decoded_type, note_instance_call, reset_instances, restore_instances_snapshot, take_instances_snapshot
 import checker_guards as cg
 from checker_guards import GuardStateSnapshot, register_struct_field_guard, struct_field_guard_of, is_weak_field, register_struct_field_frozen, register_struct_field_weak, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from driver import dr_is_trusted_std_bytes_file
@@ -78,17 +78,15 @@ mut active_subst_args: List[Int] := []
 # emitter is about to emit when it reads it, since it asks for that walk
 # first.
 pub mut generic_call_subst: Map[Int, String] := {}
-# the bodies still to walk and the ones already walked. an entry is
+# the bodies still to walk, and the request (checker_instances.pith) for each one that the
+# program has asked for, so that none is walked twice. an entry is
 # "F\t<decl idx>\t<self tid>\t<tids>" for a generic function or a generic
 # method on a concrete owner (self tid -1 for a free function), or
 # "M\t<method idx>\t<instance tid>" for a plain method of a generic struct
 # against one instance it is called on. a walk can queue more, so the drain
-# loops until the queue stops growing. `queued` keeps a pending entry from being pushed
-# twice, and has the number of its request (checker_instances.pith); `checked` keeps a walked one from being walked again in a later
-# module's drain.
+# loops until the queue stops growing.
 mut generic_body_worklist: List[String] := []
-mut generic_body_queued: Map[String, Int] := {}
-mut generic_body_checked: Map[String, Bool] := {}
+mut generic_body_requests: Map[String, Int] := {}
 # the drop method of each generic struct that implements Drop, mapped to the
 # struct's declaration, and whether its escape walk has run. a generic body
 # is checked only per instance, so the calls it makes resolve only after an
@@ -363,8 +361,7 @@ pub fn initialize_checker(file_path: String):
     active_subst_args.clear()
     generic_call_subst.clear()
     generic_body_worklist.clear()
-    generic_body_queued.clear()
-    generic_body_checked.clear()
+    generic_body_requests.clear()
     reset_instances()
     generic_drop_decls.clear()
     generic_drop_walked.clear()
@@ -2613,9 +2610,10 @@ fn check_generic_drops():
                 generic_drop_walked.insert(key, true)
                 ran = true
                 entry := "M\t{m}\t{tid}"
-                already_checked := generic_body_checked.contains_key(entry)
+                already_checked := generic_body_requests.contains_key(entry)
                 if not already_checked:
-                    generic_body_checked.insert(entry, true)
+                    # the type asks for it, and no call
+                    generic_body_requests.insert(entry, -1)
                 previous_request := enter_type_request(tid)
                 c_check_method_specialization(m, tid, not already_checked)
                 enter_request(previous_request)
@@ -5780,13 +5778,15 @@ DECODER_MODULES := ["std.json", "std.toml", "std.yaml", "std.config"]
 
 # whether the generic function `decl_idx` can make a `target`, or write one, which matters if
 # it's a decoder or json.encode_value. their own modules handle parts of a document too, so
-# the calls there aren't checked.
+# the calls there aren't checked. the call of a decoder is noted, for decoded_types.
 fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
     module := declaration_module(decl_idx)
     if module == current_checker_module_path or not DECODER_MODULES.contains(module) or is_error_type(target):
         return true
     called := module.split(".")[1] + "." + strip_generic_params(get_node(decl_idx).value)
     writes := called == "json.encode_value"
+    if not writes:
+        note_decoded_type(checker_current_node_index(), target)
     if get_type_info(target).kind != "struct" or has_no_known_fields(target):
         report_error("E219", "{called} {if writes: "writes" else: "makes"} a struct, not {type_text(target)}")
         return false
@@ -5998,7 +5998,7 @@ fn check_generic_function_call_explicit(name: String, index_node: Node, arg_indi
     if check_type_parameter_bounds(decl_idx, subst_map) == false or not check_decode_target(decl_idx, subst_args[0]):
         return TID_ERR
     record_generic_call_subst(subst_args)
-    queue_function_specialization(decl_idx, -1, subst_args)
+    note_instance_call(checker_current_node_index(), queue_function_specialization(decl_idx, -1, subst_args))
 
     mut param_type_nodes: List[Int] := []
     for child in decl_node.children:
@@ -7408,7 +7408,7 @@ fn check_generic_function_call(name: String, arg_indices: List[Int], scope_id: I
     if check_type_parameter_bounds(decl_idx, generic_inference_subst) == false or not check_decode_target(decl_idx, subst_args[0]):
         return TID_ERR
     record_generic_call_subst(subst_args)
-    queue_function_specialization(decl_idx, -1, subst_args)
+    note_instance_call(checker_current_node_index(), queue_function_specialization(decl_idx, -1, subst_args))
     # resolve return type with substitution. the types come from the
     # signature's own module, not the caller's: `MapIter[I, U]` in std.iter
     # names std.iter's MapIter even when the caller declares one too.
@@ -8383,7 +8383,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         note_definition(checker_current_node_index(), get_method_declaration_index(key))
         fill_default_arguments(checker_current_node_index(), get_method_declaration_index(key), arg_indices)
         method_node := get_node(get_method_declaration_index(key))
-        queue_dispatched_method(get_method_declaration_index(key), dispatch_type)
+        note_instance_call(checker_current_node_index(), queue_dispatched_method(get_method_declaration_index(key), dispatch_type))
         receiver_types := receiver_type_arguments(dispatch_type)
         struct_params := receiver_types.names
         struct_args := receiver_types.tids
@@ -8421,7 +8421,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             # then the method's own, so `Box[Int].map[String]` and
             # `Box[String].map[String]` are two bodies.
             record_generic_call_subst(owner_and_method_type_args(dispatch_type, method_type_args))
-            queue_function_specialization(get_method_declaration_index(key), dispatch_type, method_type_args)
+            note_instance_call(checker_current_node_index(), queue_function_specialization(get_method_declaration_index(key), dispatch_type, method_type_args))
         # the types come from the signature's own module, not the caller's
         signature_scope := enter_signature_scope(get_method_declaration_index(key))
         param_types := collect_function_param_types_with_subst(method_node, struct_params, struct_args)
@@ -11633,29 +11633,29 @@ fn request_instance(decl_idx: Int, type_arguments: String) -> Int:
 # owner, for a walk against `tids`. `self_tid` is the owner for a method and
 # -1 for a free function. a type set with a member that an error has left
 # without a type is not queued: the call site reported it already, and the walk
-# would only repeat the report.
-fn queue_function_specialization(decl_idx: Int, self_tid: Int, inferred: List[Int]):
+# would only repeat the report. returns the request, or -1.
+fn queue_function_specialization(decl_idx: Int, self_tid: Int, inferred: List[Int]) -> Int:
     if decl_idx < 0:
-        return
+        return -1
     tids := inferred.map(instance_type)
     for t, i in tids:
         # an argument with an error that has been reported has no type either
         if t < 0 or (t != inferred[i] and has_errors(checker_get_diagnostics())):
-            return
+            return -1
     entry := "F\t{decl_idx}\t{self_tid}\t{encode_tid_list(tids)}"
-    if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
-        return
+    if generic_body_requests.contains_key(entry):
+        return generic_body_requests[entry]
     owner := if self_tid < 0: "" else: get_type_name(self_tid)
-    queue_body(entry, decl_idx, build_instantiated_type_name(owner, tids))
+    return queue_body(entry, decl_idx, build_instantiated_type_name(owner, tids))
 
 # queue a plain method of a generic struct for a walk against one instance.
-fn queue_method_specialization(method_idx: Int, inst_tid: Int):
+fn queue_method_specialization(method_idx: Int, inst_tid: Int) -> Int:
     if method_idx < 0 or inst_tid < 0:
-        return
+        return -1
     entry := method_entry(method_idx, inst_tid)
-    if generic_body_checked.contains_key(entry) or generic_body_queued.contains_key(entry):
-        return
-    queue_body(entry, method_idx, get_type_name(inst_tid))
+    if generic_body_requests.contains_key(entry):
+        return generic_body_requests[entry]
+    return queue_body(entry, method_idx, get_type_name(inst_tid))
 
 fn method_entry(method_idx: Int, inst_tid: Int) -> String:
     return "M\t{method_idx}\t{inst_tid}"
@@ -11663,13 +11663,14 @@ fn method_entry(method_idx: Int, inst_tid: Int) -> String:
 ## whether the program calls the method at `method_idx` on the instance `inst_tid`, so that
 ## its body was checked against that instance.
 pub fn c_method_is_dispatched(method_idx: Int, inst_tid: Int) -> Bool:
-    return generic_body_checked.contains_key(method_entry(method_idx, inst_tid))
+    return generic_body_requests.contains_key(method_entry(method_idx, inst_tid))
 
-fn queue_body(entry: String, decl_idx: Int, type_arguments: String):
+fn queue_body(entry: String, decl_idx: Int, type_arguments: String) -> Int:
     request := request_instance(decl_idx, type_arguments)
     if request >= 0:
-        generic_body_queued.insert(entry, request)
+        generic_body_requests.insert(entry, request)
         generic_body_worklist.push(entry)
+    return request
 
 # a method call whose receiver is a generic struct instance: queue the
 # method's body against that instance. the pairs walked are the ones the
@@ -11678,12 +11679,10 @@ fn queue_body(entry: String, decl_idx: Int, type_arguments: String):
 # only ever builds) is not a fault of the program, and would be reported as
 # one otherwise. a method with type parameters of its own goes through
 # queue_function_specialization from the same call.
-fn queue_dispatched_method(method_idx: Int, receiver_tid: Int):
-    if generic_instance_decl_of(receiver_tid) < 0:
-        return
-    if declaration_has_generic_params(get_node(method_idx)):
-        return
-    queue_method_specialization(method_idx, receiver_tid)
+fn queue_dispatched_method(method_idx: Int, receiver_tid: Int) -> Int:
+    if generic_instance_decl_of(receiver_tid) < 0 or declaration_has_generic_params(get_node(method_idx)):
+        return -1
+    return queue_method_specialization(method_idx, receiver_tid)
 
 # drop the conversions that an earlier walk of this body recorded for another instance: a `T`
 # that becomes an `Int?` is wrapped where T is Int, and not where T is `Int?`
@@ -11884,12 +11883,9 @@ fn drain_generic_body_worklist():
     # the last body first, so that a generic that never stops reaches its limit before the
     # others that it asked for on the way
     while let entry = generic_body_worklist.pop():
-        if generic_body_checked.contains_key(entry) == false:
-            generic_body_checked.insert(entry, true)
-            previous_request := enter_request(generic_body_queued[entry])
-            check_worklist_entry(entry)
-            enter_request(previous_request)
-    generic_body_queued = {}
+        previous_request := enter_request(generic_body_requests[entry])
+        check_worklist_entry(entry)
+        enter_request(previous_request)
     recording_generic_types = false
     checker_end_dedup()
     checker_set_reporting(prev_reporting)
@@ -11944,8 +11940,7 @@ pub struct CheckerSnapshot:
     pub active_subst_args: List[Int]
     pub generic_call_subst: Map[Int, String]
     pub generic_body_worklist: List[String]
-    pub generic_body_queued: Map[String, Int]
-    pub generic_body_checked: Map[String, Bool]
+    pub generic_body_requests: Map[String, Int]
     pub instances: InstancesSnapshot
     pub generic_drop_decls: Map[Int, Int]
     pub generic_drop_walked: Map[String, Bool]
@@ -12026,8 +12021,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         active_subst_args: active_subst_args.copy(),
         generic_call_subst: generic_call_subst.copy(),
         generic_body_worklist: generic_body_worklist.copy(),
-        generic_body_queued: generic_body_queued.copy(),
-        generic_body_checked: generic_body_checked.copy(),
+        generic_body_requests: generic_body_requests.copy(),
         instances: take_instances_snapshot(),
         generic_drop_decls: generic_drop_decls.copy(),
         generic_drop_walked: generic_drop_walked.copy(),
@@ -12109,8 +12103,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     active_subst_args = s.active_subst_args.copy()
     generic_call_subst = s.generic_call_subst.copy()
     generic_body_worklist = s.generic_body_worklist.copy()
-    generic_body_queued = s.generic_body_queued.copy()
-    generic_body_checked = s.generic_body_checked.copy()
+    generic_body_requests = s.generic_body_requests.copy()
     restore_instances_snapshot(s.instances)
     generic_drop_decls = s.generic_drop_decls.copy()
     generic_drop_walked = s.generic_drop_walked.copy()

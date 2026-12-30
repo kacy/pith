@@ -8,7 +8,7 @@
 #
 # it follows
 # - a call of a function or a method, a `next()` or a `show()` that the lowering calls, and
-#   the default of a field that a struct is built without
+#   the default of a field that a struct is built without, by a literal or by a decoder
 # - a task that is spawned, which may run at once
 # - a `threadlocal`, which is built where a task first uses it, as part of that use. a store
 #   is one, since it releases the value that was there
@@ -20,13 +20,13 @@
 # a literal is in the program from the start (global_values.pith), so its global is never early.
 
 from ast import Node, binding_name, extern_library, get_node, unwrap_pub
-from checker import c_struct_field_default_node, c_user_method
+from checker import c_user_method
 from checker_tables import interface_value_implementers
 from driver import startup_order
 from errors import Diagnostic
 from global_values import constant_global_text, is_built_at_startup
 from ir_common import ir_collect_bind_parts
-from program_graph import BUILTIN_RECEIVER_KINDS, ProgramFns, STORING_METHODS, arg_value, calls_function_value, fn_value_callee_tids, interface_receiver, named_functions, node_typings, param_for_arg, struct_literal_tids, typed_targets, types_fit
+from program_graph import BUILTIN_RECEIVER_KINDS, ProgramFns, STORING_METHODS, arg_value, calls_function_value, fn_value_callee_tids, interface_receiver, named_functions, node_typings, param_for_arg, typed_targets, types_fit, used_defaults
 from types import get_type_info
 
 # a piece of code that runs as a whole, known by its node: a function, a closure, a global's
@@ -144,6 +144,8 @@ fn check_initializer(order: GlobalOrder, binding: Int, place: Int):
                     if note_call(order, target, arguments):
                         has_grown = true
                     visit(order, target, call.1, call.0, ran_by, queue)
+                    for used in used_defaults(call.0, [target], false):
+                        visit(order, used.node, call.1, call.0, ran_by, queue)
     if open_calls.is_empty() and not order.lazy.contains(binding):
         for idx in queue:
             order.settled.add(idx)
@@ -269,15 +271,13 @@ fn read_call(order: GlobalOrder, idx: Int, node: Node, module: Int, body: Body):
         # code outside the program runs a function that it is given
         if extern_library(get_node(target)) != "" and passes_function(node):
             body.open_calls.push(idx)
-    if not targets.is_empty():
-        return
-    if runs_arguments(node):
+    if targets.is_empty() and runs_arguments(node):
         body.open_calls.push(idx)
-    for value in omitted_defaults(idx, node):
-        if get_node(value).kind == "lambda":
-            body.values.push((value, value))
+    for used in used_defaults(idx, targets, false):
+        if get_node(used.node).kind == "lambda":
+            body.values.push((used.node, used.node))
         else:
-            body.calls.push((value, idx))
+            body.calls.push((used.node, idx))
 
 # whether a call is of a builtin that runs a function it is given, as `names.map(shorten)`
 # does. a method that stores it doesn't.
@@ -289,27 +289,6 @@ fn runs_arguments(node: Node) -> Bool:
     for tid in node_typings(node.children[0]):
         if BUILTIN_RECEIVER_KINDS.contains(",{get_type_info(tid).kind},"):
             return passes_function(node)
-    return false
-
-# the defaults of the fields that a struct is built without.
-fn omitted_defaults(idx: Int, node: Node) -> List[Int]:
-    mut defaults: List[Int] := []
-    first := if node.kind == "struct_init": 0 else: 1
-    for tid in struct_literal_tids(idx):
-        info := get_type_info(tid)
-        for name, i in info.fields:
-            value := c_struct_field_default_node(info.name, name)
-            if value >= 0 and not is_given(node, name, i + first):
-                defaults.push(value)
-    return defaults
-
-# whether a call has an argument for a field, with its name or as the child at `at`.
-fn is_given(node: Node, name: String, at: Int) -> Bool:
-    for child, i in node.children:
-        arg := get_node(child)
-        label := if arg.kind == "arg": arg.value else: ""
-        if label == name or label == "" and i == at:
-            return true
     return false
 
 # the bodies that a call may run when it doesn't say which: a function value's, or those of an

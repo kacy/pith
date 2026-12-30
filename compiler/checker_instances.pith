@@ -9,6 +9,10 @@
 #
 # a program can also end after far too many instances, for example when each of 30 functions
 # calls the next one at two new types. the limits on the total stop those.
+#
+# the module also notes which instances each call runs, and where a call has a decoder of
+# std.json, std.toml, std.yaml or std.config make a type. `load[Page](text)` makes a Page
+# when the body of `load[T]` decodes a T. decoded_types follows these notes.
 
 from ast import node_value
 
@@ -39,6 +43,21 @@ mut total_characters := 0
 mut refused: Map[Int, InstanceRefusal] := {}
 # set once the program is over a limit on the total
 mut over_total: InstanceRefusal? := none
+# the requests for each generic, by its declaration
+mut requests_for: Map[Int, List[Int]] := {}
+# the calls that run an instance or decode a type, by their node, and the same for all calls
+# in the body of an instance, by its request
+mut uses_at: Map[Int, Uses] := {}
+mut uses_in: Map[Int, Uses] := {}
+# whether any call decodes a type
+mut has_decoders := false
+
+# the instances that a call runs, as their requests, and the types that it decodes. a call in
+# a generic body has those of every instance of that body.
+struct Uses:
+    instances: List[Int] = []
+    decoded: List[Int] = []
+    mut in_generic: Bool = false
 
 ## why a generic gets no further instances: the declaration to name in the error, and its text.
 pub struct InstanceRefusal:
@@ -53,6 +72,10 @@ pub struct InstancesSnapshot:
     total_characters: Int
     refused: Map[Int, InstanceRefusal]
     over_total: InstanceRefusal?
+    requests_for: Map[Int, List[Int]]
+    uses_at: Map[Int, Uses]
+    uses_in: Map[Int, Uses]
+    has_decoders: Bool
 
 ## forget every request.
 pub fn reset_instances():
@@ -62,6 +85,10 @@ pub fn reset_instances():
     total_characters = 0
     refused.clear()
     over_total = none
+    requests_for.clear()
+    uses_at.clear()
+    uses_in.clear()
+    has_decoders = false
 
 ## copy the module's state out.
 pub fn take_instances_snapshot() -> InstancesSnapshot:
@@ -71,7 +98,11 @@ pub fn take_instances_snapshot() -> InstancesSnapshot:
         type_requests: type_requests.copy(),
         total_characters: total_characters,
         refused: refused.copy(),
-        over_total: over_total)
+        over_total: over_total,
+        requests_for: copy_lists(requests_for),
+        uses_at: copy_uses(uses_at),
+        uses_in: copy_uses(uses_in),
+        has_decoders: has_decoders)
 
 ## put a copy taken by take_instances_snapshot back.
 pub fn restore_instances_snapshot(s: InstancesSnapshot):
@@ -81,6 +112,22 @@ pub fn restore_instances_snapshot(s: InstancesSnapshot):
     total_characters = s.total_characters
     refused = s.refused.copy()
     over_total = s.over_total
+    requests_for = copy_lists(s.requests_for)
+    uses_at = copy_uses(s.uses_at)
+    uses_in = copy_uses(s.uses_in)
+    has_decoders = s.has_decoders
+
+fn copy_lists(lists: Map[Int, List[Int]]) -> Map[Int, List[Int]]:
+    mut out: Map[Int, List[Int]] := {}
+    for key, list in lists:
+        out.insert(key, list.copy())
+    return out
+
+fn copy_uses(uses: Map[Int, Uses]) -> Map[Int, Uses]:
+    mut out: Map[Int, Uses] := {}
+    for key, use in uses:
+        out.insert(key, Uses(use.instances.copy(), use.decoded.copy(), use.in_generic))
+    return out
 
 ## file a request, made by the current one, for the instance of the generic at `decl_idx` whose
 ## type arguments are written `type_arguments`. returns its number for enter_request, or -1
@@ -96,6 +143,7 @@ pub fn add_request(decl_idx: Int, type_arguments: String) -> Int:
         grew := length > requests[before].longest
         longest = max(length, requests[before].longest)
         level = requests[before].level + (if grew: 1 else: 0)
+    requests_for.get_or_insert(decl_idx, []).push(requests.len())
     requests.push(InstanceRequest(decl_idx, current_request, longest, level))
     total_characters += length
     if level >= LEVEL_LIMIT:
@@ -161,3 +209,59 @@ pub fn enter_type_request(tid: Int) -> Int:
 pub fn enter_new_type(tid: Int, request: Int) -> Int:
     type_requests.insert(tid, request)
     return enter_request(request)
+
+## note that the call at `node` runs the instance that `request` made. -1 is no request.
+pub fn note_instance_call(node: Int, request: Int):
+    if request >= 0:
+        for uses in uses_of_call(node):
+            add_new(uses.instances, request)
+
+## note that the call at `node` has a decoder make a `tid`.
+pub fn note_decoded_type(node: Int, tid: Int):
+    has_decoders = true
+    for uses in uses_of_call(node):
+        add_new(uses.decoded, tid)
+
+# the notes that a call belongs to: its own, and those of the instance it is checked in.
+fn uses_of_call(node: Int) -> List[Uses]:
+    at := uses_at.get_or_insert(node, Uses())
+    if current_request < 0:
+        return [at]
+    at.in_generic = true
+    return [at, uses_in.get_or_insert(current_request, Uses())]
+
+fn add_new(list: List[Int], value: Int):
+    if not list.contains(value):
+        list.push(value)
+
+## the types that decoders make when the call at `node` runs one of `targets`, in the call
+## itself or in the generic functions behind it. a call that names no instance, such as one
+## through an interface, can run every instance of its targets.
+##
+## a call in a generic body can make another type in each instance. it counts for all of them
+## with `every_instance`. without it, such a call makes nothing, and the types are found at
+## the call that chose the instance.
+pub fn decoded_types(node: Int, targets: List[Int], every_instance: Bool) -> List[Int]:
+    mut decoded: List[Int] := []
+    if not has_decoders:
+        return decoded
+    mut instances: List[Int] := []
+    if uses_at.contains_key(node):
+        uses := uses_at[node]
+        if uses.in_generic and not every_instance:
+            return decoded
+        decoded.extend(uses.decoded)
+        instances.extend(uses.instances)
+    for target in targets:
+        if instances.filter(fn(request: Int) => requests[request].decl_idx == target).is_empty():
+            instances.extend(requests_for.get_default(target, []))
+    mut at := 0
+    while at < instances.len():
+        if uses_in.contains_key(instances[at]):
+            uses := uses_in[instances[at]]
+            for tid in uses.decoded:
+                add_new(decoded, tid)
+            for request in uses.instances:
+                add_new(instances, request)
+        at += 1
+    return decoded

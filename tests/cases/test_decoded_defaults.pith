@@ -1,0 +1,104 @@
+# a decoder gives a field that the document leaves out its default. a default that makes a new
+# value is the struct's own, so a task may change it. what one type takes from a global doesn't
+# concern another type that the same generic function decodes.
+
+import std.config as config
+import std.json as json
+import std.toml as toml
+from std.json import JsonDecodeError
+
+TEXT := "\{\}"
+NAMES := ["a", "b"]
+PORTS := made(3)
+
+# these need no global below them, although LATE is a default of Page
+SETTINGS := json.decode_text[Settings](TEXT)
+AGAIN := load[Settings](TEXT)
+FROM_METHOD := Loader[Settings](TEXT).load()
+FROM_TOML := toml.decode_text[Limits]("low = 4")
+FROM_CONFIG := config.from_toml_typed[Limits]("")
+
+LATE := made(2).len()
+
+struct Settings:
+    pub mut ports: List[Int] = PORTS.copy()
+    pub limits: Limits = Limits(high: 20)
+
+struct Limits:
+    pub low: Int = PORTS.len()
+    pub high: Int = 10
+
+struct Page:
+    pub size: Int = LATE
+    pub mut names: List[String] = NAMES
+
+struct Tags:
+    pub mut names: List[String] = tags()
+    pub mut ids: List[Int] = [1, 2]
+    pub mut counts: Map[String, Int] = {"a": 1}
+    pub inner: Inner = Inner()
+    pub more: List[Inner] = [Inner(["c"])]
+
+struct Inner:
+    pub mut names: List[String] = tags()
+
+struct Fixed:
+    pub frozen names: List[String] = NAMES
+    pub size: Int = 0
+
+struct Loader[T]:
+    text: String
+
+impl Loader[T]:
+    fn load() -> T!JsonDecodeError:
+        return json.decode_text[T](self.text)!
+
+fn load[T](text: String) -> T!JsonDecodeError:
+    return json.decode_text[T](text)!
+
+fn made(n: Int) -> List[Int]:
+    mut out: List[Int] := []
+    for i in 0..n:
+        out.push(i)
+    return out
+
+fn tags() -> List[String]:
+    return NAMES.copy()
+
+fn grow(tags: Tags) -> Int:
+    tags.names.push("t")
+    tags.ids.push(3)
+    tags.counts["b"] = 2
+    tags.inner.names.push("i")
+    tags.more[0].names.push("m")
+    return tags.names.len() + tags.ids.len() + tags.counts.len() + tags.inner.names.len() + tags.more[0].names.len()
+
+fn grow_sent(sent: Channel[Tags]) -> Int:
+    return if let tags = sent.recv(): grow(tags) else: 0
+
+fn grow_own() -> Int!JsonDecodeError:
+    return grow(json.decode_text[Tags](TEXT)!)
+
+fn read(fixed: Fixed) -> Int:
+    return fixed.names.len()
+
+fn main() -> Int!:
+    print("{SETTINGS.is_ok} {AGAIN.is_ok} {FROM_METHOD.is_ok} {FROM_TOML.is_ok} {FROM_CONFIG.is_ok}")
+    page := json.decode_text[Page](TEXT) catch Page()
+    same := load[Page](TEXT) catch Page()
+    print("{page.size} {page.names} {same.names} {Loader[Page](TEXT).load().is_ok}")
+
+    a := json.decode_text[Tags](TEXT) catch Tags()
+    b := load[Tags](TEXT) catch Tags()
+    c := Loader[Tags](TEXT).load() catch Tags()
+    sent := Channel[Tags](1)
+    sent.send(load[Tags]("\{\"ids\": [7], \"inner\": \{\}\}") catch Tags())
+    tasks := [spawn grow(a), spawn grow(b), spawn grow(c), spawn grow_sent(sent)]
+    for task in tasks:
+        print("grown to {await task}")
+    print("{(await spawn grow_own()) catch 0} {(await spawn json.decode_text[Tags](TEXT)).is_ok}")
+
+    fixed := json.decode_text[Fixed](TEXT) catch Fixed()
+    print("{await spawn read(fixed)}")
+    print("{NAMES} {PORTS}")
+    return 0

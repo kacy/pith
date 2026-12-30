@@ -6,7 +6,8 @@
 # of re-walking every module AST four times.
 
 from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generic_params, parse_import_spec, from_import_alias_receiver
-from checker import c_generic_node_tids, c_text_method, c_user_method
+from checker import c_generic_node_tids, c_struct_field_default_node, c_text_method, c_user_method
+from checker_instances import decoded_types
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type, is_constructor_name
 from checker_methods import method_tid_key, has_method_declaration, get_method_declaration_index
 from driver import get_resolved_module_path
@@ -668,6 +669,61 @@ pub fn struct_literal_tids(idx: Int) -> List[Int]:
 ## whether a call or brace-init expression builds a struct.
 pub fn is_struct_literal(idx: Int) -> Bool:
     return struct_literal_tids(idx).len() > 0
+
+## the default of the field `field` of the struct `tid`, where a value of that type is built
+## without the field.
+pub struct UsedDefault:
+    pub tid: Int
+    pub field: String
+    pub node: Int
+
+## the defaults that a call or a literal uses: those of the fields that it leaves out, and for a
+## call with a decoder behind it, those of each struct that the decoder can make. a document can
+## leave out any field, so all of them count. `targets` are the functions that the call can run,
+## and `every_instance` is as in decoded_types.
+pub fn used_defaults(idx: Int, targets: List[Int], every_instance: Bool) -> List[UsedDefault]:
+    mut defaults: List[UsedDefault] := []
+    for tid in struct_literal_tids(idx):
+        add_defaults(tid, get_node(idx), defaults)
+    mut decoded: List[Int] := []
+    for tid in decoded_types(idx, targets, every_instance):
+        add_structs(tid, decoded)
+    for tid in decoded:
+        add_defaults(tid, none, defaults)
+    return defaults
+
+# add the defaults of the fields of `tid` that `literal` doesn't give, or all of them.
+fn add_defaults(tid: Int, literal: Node?, defaults: List[UsedDefault]):
+    info := get_type_info(tid)
+    for name, i in info.fields:
+        value := c_struct_field_default_node(info.name, name)
+        mut given := false
+        if let built = literal:
+            given = gives_field(built, name, i)
+        if value >= 0 and not given:
+            defaults.push(UsedDefault(tid, name, value))
+
+# whether a literal has a value for its field `name`, by that name or by the place `at`.
+fn gives_field(literal: Node, name: String, at: Int) -> Bool:
+    first := if literal.kind == "struct_init": 0 else: 1
+    for child, i in literal.children:
+        arg := get_node(child)
+        label := if arg.kind == "arg": arg.value else: ""
+        if label == name or label == "" and i == at + first:
+            return true
+    return false
+
+# add `tid` and every struct inside it to `structs`: those that a decoder of a `tid` makes.
+fn add_structs(tid: Int, structs: List[Int]):
+    info := get_type_info(tid)
+    if info.kind == "optional" or info.kind == "list":
+        add_structs(info.inner, structs)
+    elif info.kind == "map":
+        add_structs(info.value_type, structs)
+    elif info.kind == "struct" and not structs.contains(tid):
+        structs.push(tid)
+        for field in info.field_types:
+            add_structs(field, structs)
 
 ## the parameter an argument binds: by name for a named argument, else by
 ## position, or -1.

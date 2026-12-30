@@ -12,13 +12,11 @@ pub const RC_WEAK_RETAIN: usize = 3;
 pub const RC_WEAK_RELEASE: usize = 4;
 pub const RC_LIST_RETAIN: usize = 5;
 pub const RC_LIST_RELEASE: usize = 6;
-pub const RC_MAP_RETAIN: usize = 7;
-pub const RC_MAP_RELEASE: usize = 8;
-pub const RC_CLOSURE_RETAIN: usize = 9;
-pub const RC_CLOSURE_RELEASE: usize = 10;
-pub const RC_BYTES_RETAIN: usize = 11;
-pub const RC_BYTES_RELEASE: usize = 12;
-const RC_OP_NAMES: [&str; 13] = [
+pub const RC_CLOSURE_RETAIN: usize = 7;
+pub const RC_CLOSURE_RELEASE: usize = 8;
+pub const RC_BYTES_RETAIN: usize = 9;
+pub const RC_BYTES_RELEASE: usize = 10;
+const RC_OP_NAMES: [&str; 11] = [
     "struct retain",
     "struct release",
     "struct sole-owner release",
@@ -26,14 +24,12 @@ const RC_OP_NAMES: [&str; 13] = [
     "weak release",
     "list retain",
     "list release",
-    "map retain",
-    "map release",
     "closure retain",
     "closure release",
     "bytes retain",
     "bytes release",
 ];
-pub static PERF_RC_OPS: [AtomicUsize; 13] = [const { AtomicUsize::new(0) }; 13];
+pub static PERF_RC_OPS: [AtomicUsize; 11] = [const { AtomicUsize::new(0) }; 11];
 // struct allocations by field count, the last bucket holding 16 and up. an
 // optional shell has two fields and a result box three, so the small buckets
 // say how much of the struct traffic is wrappers rather than user types.
@@ -97,22 +93,6 @@ pub static PERF_LIST_GET_ELEM_OTHER: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_LIST_SETS: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_LIST_INSERTS: AtomicUsize = AtomicUsize::new(0);
 pub static PERF_LIST_REMOVES: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_INSERTS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_STRING_INSERTS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_GETS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_STRING_GETS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_CONTAINS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_STRING_CONTAINS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_REMOVES: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_STRING_REMOVES: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_FAST_INSERTS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_FAST_GETS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_FAST_CONTAINS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_FAST_REMOVES: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_FALLBACK_INSERTS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_FALLBACK_GETS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_FALLBACK_CONTAINS: AtomicUsize = AtomicUsize::new(0);
-pub static PERF_MAP_INT_FALLBACK_REMOVES: AtomicUsize = AtomicUsize::new(0);
 
 static PERF_STATS_REGISTERED: AtomicBool = AtomicBool::new(false);
 
@@ -333,30 +313,5 @@ pub fn dump_perf_stats() {
         PERF_LIST_SETS.load(Ordering::Relaxed),
         PERF_LIST_INSERTS.load(Ordering::Relaxed),
         PERF_LIST_REMOVES.load(Ordering::Relaxed)
-    );
-    eprintln!(
-        "  map int ops: insert={} get={} contains={} remove={}",
-        PERF_MAP_INT_INSERTS.load(Ordering::Relaxed),
-        PERF_MAP_INT_GETS.load(Ordering::Relaxed),
-        PERF_MAP_INT_CONTAINS.load(Ordering::Relaxed),
-        PERF_MAP_INT_REMOVES.load(Ordering::Relaxed)
-    );
-    eprintln!(
-        "  map int path: fast_insert={} fast_get={} fast_contains={} fast_remove={} fallback_insert={} fallback_get={} fallback_contains={} fallback_remove={}",
-        PERF_MAP_INT_FAST_INSERTS.load(Ordering::Relaxed),
-        PERF_MAP_INT_FAST_GETS.load(Ordering::Relaxed),
-        PERF_MAP_INT_FAST_CONTAINS.load(Ordering::Relaxed),
-        PERF_MAP_INT_FAST_REMOVES.load(Ordering::Relaxed),
-        PERF_MAP_INT_FALLBACK_INSERTS.load(Ordering::Relaxed),
-        PERF_MAP_INT_FALLBACK_GETS.load(Ordering::Relaxed),
-        PERF_MAP_INT_FALLBACK_CONTAINS.load(Ordering::Relaxed),
-        PERF_MAP_INT_FALLBACK_REMOVES.load(Ordering::Relaxed)
-    );
-    eprintln!(
-        "  map string ops: insert={} get={} contains={} remove={}",
-        PERF_MAP_STRING_INSERTS.load(Ordering::Relaxed),
-        PERF_MAP_STRING_GETS.load(Ordering::Relaxed),
-        PERF_MAP_STRING_CONTAINS.load(Ordering::Relaxed),
-        PERF_MAP_STRING_REMOVES.load(Ordering::Relaxed)
     );
 }

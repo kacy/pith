@@ -99,6 +99,10 @@ callback NAME RESULT TYPE... declares a function of the program that C or the
                              a `blocking` C function gets one that takes the
                              address of its arguments, for `pith_call_blocking`.
 link LIBRARY                 a library to link, as the linker's `-l` takes it.
+export NAME                  makes function NAME of the Pith library visible to the
+                             programs that link it, with the symbol `p.NAME`.
+import NAME NPARAM RETTYPE   declares a function of the Pith library that this
+                             program calls (see [The Pith library](#the-pith-library)).
 func_meta SYM FILE LINE "display"
                              attaches a 1-based file ID, definition line, and
                              human-readable display name to function SYM.
@@ -230,18 +234,17 @@ salloc REG STRUCT_NAME NFIELDS FIELD...
 ```
 
 `call` covers direct calls that return a single value: runtime functions, user
-functions, and void calls. `RETKIND` names how to treat the result (see the
-type vocabulary). A void call is a `call` with a `void` retkind whose result
-register is never read. There is no separate `callv`.
+functions, and void calls. `FNAME` is the symbol of a function, here and in `rcall`. A
+parameter, a local variable, a global or a struct can have the same name, and the call
+still reaches the function. A name that no function has is an error. `RETKIND` names how
+to treat the result (see the type vocabulary). A void call is a `call` with a `void`
+retkind whose result register is never read. There is no separate `callv`.
 
 `callc` is the explicit closure-call form. `CLOSURE_REG` holds a closure handle
 (loaded from a local, parameter, loop variable, threadlocal, global, field, or
 expression); the consumer extracts its code pointer and hidden environment
 pointer and invokes it with `NARGS` user arguments, typing the return value
-according to `RETKIND`. All closure invocations emitted by the self-hosted
-compiler use `callc` directly. (The consumer and count checker still recognize
-the legacy `call REG LOCAL_SLOT ...` shape for backward compatibility with older
-hand-written IR tests.)
+according to `RETKIND`. It is the only way to call a closure.
 
 `rcall` is the register-pair form. It calls a function that returns an
 `(is_ok_or_some, payload)` pair and lands the two values in two registers:
@@ -249,10 +252,10 @@ hand-written IR tests.)
 The callee is either a declared function whose retkind is `result_reg` or
 `result_reg_f`, or a runtime builtin whose row in `runtime_functions.txt`
 returns `I64,I64` (including both fallible Result builtins and consumed
-zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`,
-`pith_map_get_*_opt_pair`, and `pith_channel_*_recv_pair`). A `float` payload
-from a runtime builtin arrives as the f64's bits in the second integer word,
-where a `result_reg_f` function returns an actual f64; the consumer handles
+zero-allocation optional getters such as `pith_list_{get,first,last}_opt_pair`).
+`channel_recv_pair` and `channel_try_recv_pair` are functions of the first kind,
+in the Pith library. A `float` payload from a runtime builtin arrives as the
+f64's bits in the second integer word, where a `result_reg_f` function returns an actual f64; the consumer handles
 both. A plain `call` to a pair-returning callee is a consumer error, as is an
 `rcall` to anything else, and `ir_driver --validate` rejects both before the
 consumer sees them.
@@ -262,8 +265,7 @@ slots via `pith_struct_alloc` and stores each `FIELD` argument into slot
 `0..NFIELDS-1` (leaving `REG`'s tracked kind cleared, the same as an explicit
 allocation). The self-hosted emitter currently lowers struct literals via
 explicit `__struct_alloc` + `sstore` (and `pith_struct_set_dtor` when needed),
-while the consumer, IR validator, and count checker accept both `salloc` and
-the legacy `call REG StructName ...` form.
+while the consumer, IR validator, and count checker accept `salloc` as well.
 
 **Memory and fields**
 
@@ -565,6 +567,8 @@ The borrow rule relies on some facts that it can't check in the IR:
 - A runtime function is done with its arguments before it runs a destructor. For
   example, `clear` empties the list before it releases the elements, and a map insert
   releases the old value as its last step. New runtime functions must do the same.
+- `MAP_FUNCTIONS` in `backend/shared/pith/facts.pith` says the same about the functions
+  of `std/runtime/maps.pith`. A test fails if a function of that module is missing there.
 - No other task changes the value. The IR doesn't say which values two tasks share.
 
 `tests/count_marks/borrows.txt` has a small case for each part of the rule, with its
@@ -738,9 +742,7 @@ something the caller named
 reads `<name> failed: <path or address>: <reason>`
 (`ffi_util::named_result`). The self-hosted emitter fuses
 `ByteBuffer.write_string_utf8(n.to_string())` directly into
-`pith_byte_buffer_write_int`, and temporary substring/buffer/slice map keys
-directly into `pith_map_*_{cstr_substr,cstr_buf,bkey_slice}*` without backend
-wrapper scanning. The payload is the ok value
+`pith_byte_buffer_write_int` without backend wrapper scanning. The payload is the ok value
 (a float as its bits) when `is_ok` is 1, and an owned error string when it is
 0; the caller releases that string on its error arm. `ir_builtin_result_retkind`
 names them `tuple` because that is the kind of the box a call site folds the
@@ -793,8 +795,7 @@ parameters in the module that declares the struct,
 `<mod>$__default_<Struct>.<field>`, and the construction calls it and takes over
 the count of the value. For an array, that function takes the address to write
 it to (see Arrays). The consumer, validator, and count checker also
-support explicit `salloc REG StructName NFIELDS f0 ...` and the legacy
-`call REG StructName NFIELDS f0 ...` construction forms.
+support explicit `salloc REG StructName NFIELDS f0 ...`.
 
 **Runtime functions.** The set of runtime functions and their machine signatures
 lives in `runtime/abi/runtime_functions.txt`, one
@@ -834,18 +835,49 @@ name (`RUNS_CLOSURE` in `backend/shared/pith/facts.pith`). Only names that start
 `pith_` can be in such a block, and they can't be in any other. A test in
 `runtime/src/abi.rs` compares the declarations in `std/` with the functions.
 
-## Consumer-side legacy compatibility & fast paths
+Both backends write a call of one of the atomic operations (`runtime/src/atomics.rs`) as an
+instruction. A build with a sanitizer or a quarantine on Cranelift keeps the calls, because
+the thread sanitizer only knows the operations of code that it has instrumented.
 
-The consumer keeps only minimal backward-compatibility handling for legacy IR
-shapes alongside backend-native inline fast paths:
+### The Pith library
 
-- **Legacy `call REG StructName` / `call REG LOCAL_SLOT` compatibility.** The
-  self-hosted emitter emits `__struct_alloc`+`sstore` and explicit `callc`,
-  while the consumer retains fallback dispatch for older IR tests.
+The builtins for sets, maps and channels are in `std/runtime/table.pith`, `sets.pith`,
+`maps.pith` and `channel.pith`. A build would spend more time on these modules than on a
+small program, so they are compiled once, into the object `pith_library.cranelift.o` or
+`pith_library.llvm.o`. It is beside `libpith_runtime.a` in a release. In a checkout it is
+in `target/release/`. `pith` makes it there when a program first needs it, and again when the
+compiler or one of the modules changes or part of the file is missing. If `pith` can't write
+to that directory, each build that needs a new object makes one in its own work directory. A
+release without a whole object for a backend compiles the modules with each program that needs
+them.
 
-These are distinct from code-generation choices that belong in the back end
-regardless. The LLVM back end makes its own (see
-[its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
+`ir_driver --library std/runtime/library.pith` writes the IR of the library, which has an
+`export` line for each builtin. Its `main` has the name `library.start`. That function sets
+the library's globals and registers its tracers.
+
+Each function of the library has a section of its own, so the linker leaves out the functions
+that a program doesn't use. A symbol table or a table of overflow traps would refer to every
+function and keep them all in the program, so the library has neither. A stack trace
+therefore has no frames of the library. Arithmetic that traps would stop a program without a
+message, so the modules use `wrapping_add` and similar functions, or check for an overflow
+and call `pith_runtime_error`.
+
+`ir_driver --with-library` leaves these modules out of a program. Dead code removal then
+writes an `import` line for each function of the library that live code calls. `main` calls
+`library.start` ahead of the program's own globals. If the program needs nothing else from
+the library, the call is removed and the object is not linked. A program that imports one
+of the three modules compiles them all and doesn't use the library, so it never has two
+copies of one function.
+
+The library is compiled with the usual settings. These builds compile the modules from
+source, because they need other code or the whole IR: `PITH_QUARANTINE`, `PITH_SANITIZE`,
+`PITH_CPU`, `PITH_INLINE=0`, `PITH_GREEN_PREEMPT=0`, `PITH_CHECK_COUNTS` and
+`PITH_DUMP_IR`.
+
+## Consumer fast paths
+
+Some code-generation choices belong in the back end. The LLVM back end makes its own
+(see [its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
 block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) and calls
 `pith_struct_alloc_unset` only when the list is empty. The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,

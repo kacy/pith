@@ -22,26 +22,18 @@ fn fields_stored(code: List[Instruction], start: Int, object: String) -> Int:
     return count
 
 impl Lowering:
-    ## a call of a name, which can be a struct, a closure in a variable, a function
-    ## of the program's own, or one of the runtime.
+    ## a call of a function by its name: one of the program's own, one of a C library, or
+    ## one of the runtime.
     pub fn call(call: Call):
         name := call.callee
-        if not self.variables.contains(name) and not self.program.structs.contains(name):
-            if let function = self.program.functions.get(name):
-                self.call_function(function, call)
-                return
+        if let function = self.program.functions.get(name):
+            self.call_function(function, call)
+            return
         values := self.values(call.arguments)
-        if self.program.structs.contains(name):
-            self.allocate_struct(call.result, values)
-            return
-        if self.variables.contains(name) or self.program.globals.contains_key(name):
-            closure := self.instruction("load i64, ptr {self.address(name)}, align 8")
-            self.call_closure(call.result, closure, values)
-            return
         if let function = self.program.externs.get(name):
             self.call_extern(call.result, function, values)
-            return
-        self.call_runtime(call, values)
+        else:
+            self.call_runtime(call, values)
 
     fn call_function(function: IrFunction, call: Call):
         name := function.name
@@ -251,7 +243,7 @@ impl Lowering:
                 self.statement("call void @pith.str_release(i64 {value})")
                 return "0"
             "pith_struct_release" => return if value == "0": "0" else: none
-            "pith_list_release_handle" | "pith_map_release_handle" | "pith_bytes_release" | "pith_closure_release" =>
+            "pith_list_release_handle" | "pith_bytes_release" | "pith_closure_release" =>
                 # a null handle has nothing to release, and a variable without a
                 # value yet holds null
                 if value != "0":

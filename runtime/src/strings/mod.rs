@@ -171,28 +171,6 @@ fn cstring_substring_impl(bytes: &[u8], start: i64, end: i64) -> *mut i8 {
     crate::pith_copy_bytes_to_cstring(&bytes[lo..hi])
 }
 
-/// Borrow the validated byte slice `s[start..end]` without allocating a new
-/// `CString`. Enforces the exact same clamping and UTF-8 boundary split traps
-/// as `pith_cstring_substring`, returning `None` only when `s` is null.
-///
-/// # Safety
-/// `s` must be null or a valid null-terminated C string for the duration of `f`.
-#[inline(always)]
-pub(crate) unsafe fn with_cstr_substring_bytes<R>(
-    s: *const i8,
-    start: i64,
-    end: i64,
-    f: impl FnOnce(&[u8]) -> R,
-) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller; borrow is scoped to `f`.
-    unsafe {
-        with_cstr_bytes(s, |bytes| {
-            let (lo, hi) = substring_bounds(bytes, start, end);
-            f(&bytes[lo..hi])
-        })
-    }
-}
-
 /// Extract substring from C string (start inclusive, end exclusive)
 /// Returns newly allocated C string
 ///

@@ -8,8 +8,12 @@
 #   lib/llvm_driver               the llvm backend, for PITH_BACKEND=llvm
 #   lib/count_checker             the count checker, for PITH_CHECK_COUNTS
 #   lib/libpith_runtime.a         the runtime every program links against
+#   lib/pith_library.*.o          the builtins for sets, maps and channels, for each backend
 #   std/                          the standard library
 #   docs/                         the guides, which `pith doc <topic>` shows
+#
+# LLVM_LIBRARY=1 adds the library for the llvm backend, which needs the llvm tools. without
+# that file, the backend compiles those builtins with each program.
 #
 # the asset name carries no version, so the latest release always serves the
 # same url for a platform; the version is in the top-level directory name.
@@ -39,7 +43,14 @@ asset="pith-$os-$arch"
 stage="dist/pith-$version-$os-$arch"
 
 cargo build --release --locked
+# the first program that needs a library makes it, and each of these programs needs the first one
+rm -f target/release/pith_library.*.o
 make self-host-ir-driver self-host llvm-driver count-checker
+if [ "${LLVM_LIBRARY:-}" = 1 ]; then
+    probe=$(mktemp)
+    PITH_BACKEND=llvm ./target/release/pith build tests/cases/test_sets.pith -o "$probe"
+    rm "$probe"
+fi
 
 cli_version=$(./target/release/pith version)
 if [ "$cli_version" != "pith $version" ]; then
@@ -50,7 +61,7 @@ fi
 rm -rf "$stage" "dist/$asset.tar.gz" "dist/$asset.tar.gz.sha256"
 mkdir -p "$stage/bin" "$stage/lib"
 cp target/release/pith "$stage/bin/"
-cp target/release/libpith_runtime.a compiler/pith_main compiler/ir_driver \
+cp target/release/libpith_runtime.a target/release/pith_library.*.o compiler/pith_main compiler/ir_driver \
     backend/llvm/pith/llvm_driver backend/shared/pith/count_checker "$stage/lib/"
 if [ -f compiler/ir_driver.abi ]; then
     cp compiler/ir_driver.abi "$stage/lib/"

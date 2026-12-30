@@ -4,7 +4,7 @@
 # display formatting, and owned `to_string` rendering for Result and Optional
 # values.
 
-from types import TID_STRING, get_type_info, get_type_name, is_array_type, type_text
+from types import TID_STRING, get_type_info, get_type_name, is_array_type, type_text, TID_BYTES
 from type_names import written_names
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str
 from ir_collections_ops import ir_for_iter_conversion_call
@@ -12,7 +12,7 @@ from ir_state import ir_boxed_enums, ir_internal_error, ir_reset_func_frame, ir_
 from ir_storage_emit import ir_emit_func_header, ir_struct_array
 from ir_count_marks import ir_emit_count_marks
 from ir_types import ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
-from ir_primitives import ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_text
+from ir_primitives import ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_text, ir_emit_call4
 from ir_type_infer import ir_is_unsigned_word, ir_lookup_impl_method_name, ir_struct_field_is_guarded, ir_struct_field_is_weak
 from checker import c_text_method, type_supports_stringify
 from checker_arrays import array_as_list_type
@@ -163,18 +163,23 @@ fn ir_emit_display_list(list_r: Int, elem_tid: Int, sorted: Bool) -> Int:
 # map is held meanwhile, since a show() may drop what the program holds it by.
 fn ir_emit_display_map(map_r: Int, key_tid: Int, val_tid: Int) -> Int:
     code := ir_display_kind_code(val_tid)
-    if code >= 0:
-        return ir_emit_display_call("pith_display_map", map_r, ir_display_kind_code(key_tid), code)
-    ir_rc_retain_reg(map_r, "map")
+    ir_rc_retain_reg(map_r, "struct")
+    key_code := ir_display_kind_code(key_tid)
+    keys_r := ir_reg()
+    keys_call := if key_tid == TID_BYTES: "map_keys_bkey" elif key_code == 3: "map_keys" else: "map_keys_ikey"
+    ir_emit_call1(keys_r, keys_call, "list", map_r)
     values_r := ir_reg()
     ir_emit_call1(values_r, "map_values", "list", map_r)
-    texts_r := ir_emit_element_texts(values_r, val_tid)
+    texts_r := if code >= 0: values_r else: ir_emit_element_texts(values_r, val_tid)
     key_code_r := ir_reg()
-    ir_emit("iconst {key_code_r} {ir_display_kind_code(key_tid)}")
+    ir_emit("iconst {key_code_r} {key_code}")
+    code_r := ir_reg()
+    ir_emit("iconst {code_r} {if code >= 0: code else: 3}")
     r := ir_reg()
-    ir_emit_call3(r, "pith_display_map_texts", "string", map_r, key_code_r, texts_r)
+    ir_emit_call4(r, "pith_display_entries", "string", keys_r, texts_r, key_code_r, code_r)
     ir_rc_release_reg(texts_r, "list")
-    ir_rc_release_reg(map_r, "map")
+    ir_rc_release_reg(keys_r, "list")
+    ir_rc_release_reg(map_r, "struct")
     return r
 
 fn ir_emit_display_set(set_r: Int, set_tid: Int, elem_tid: Int) -> Int:

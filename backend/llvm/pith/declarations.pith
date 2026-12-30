@@ -53,6 +53,11 @@ pub struct Declarations:
     pub externs: Map[String, ExternFunction] = {}
     ## the program's functions that C calls, by name
     pub callbacks: Map[String, ExternFunction] = {}
+    ## the functions that other programs call, which makes this one the library
+    pub exports: Set[String] = {}
+    ## the functions of the library that this program calls: the name, how many parameters it
+    ## has, and the kind of its result
+    pub imports: List[(String, Int, String)] = []
 
 fn is_plain(byte: Int) -> Bool:
     return match byte:
@@ -108,6 +113,8 @@ pub fn read_declarations(lines: List[String]) -> Declarations!:
             "struct" => found.structs.add(words[1])
             "extern" => found.externs["c.{words[1]}"] = read_extern(words)!
             "callback" => found.callbacks[words[1]] = read_extern(words)!
+            "export" => found.exports.add(words[1])
+            "import" => found.imports.push((words[1], number(words[2]).unwrap_or(0), words[3]))
             "struct_alias" if found.structs.contains(words[2]) => found.structs.add(words[1])
             "global" =>
                 if let value = initial_value(words[2]):
@@ -121,16 +128,19 @@ pub fn read_declarations(lines: List[String]) -> Declarations!:
             _ => continue
     return found
 
-## whether a function is a thunk the compiler made for a function value or an
-## interface method. a stack trace leaves these out. the module's own prefix can
-## come first.
-fn is_thunk(name: String) -> Bool:
-    return any(["__fnval_", "__iface_", "__callback_"], fn(kind: String) => name.starts_with(kind) or name.contains("${kind}"))
+## whether a stack trace has a frame for a function: `name` is what the trace calls it. there
+## is none for a thunk the compiler made for a function value or an interface method, where the
+## module's own prefix can come first in the symbol. there is none for `std.runtime` either, so
+## that a trace starts where the program calls a builtin.
+fn has_frame(symbol: String, name: String) -> Bool:
+    is_thunk := any(["__fnval_", "__iface_", "__callback_"], fn(kind: String) => symbol.starts_with(kind) or symbol.contains("${kind}"))
+    return not is_thunk and not name.starts_with("std.runtime.")
 
 impl Declarations:
     ## what stack traces call each of some functions, and the files they are in.
     pub fn sources_of(functions: List[String]) -> Sources:
         sources := new_sources()
+        sources.is_library = not self.exports.is_empty()
         mut numbers: Map[String, Int] := {}
         for function in functions:
             source := SourceFunction(name: function, file: 0, line: 0)
@@ -143,7 +153,7 @@ impl Declarations:
                         sources.files.push(path)
                         numbers[about.file] = sources.files.len()
                     source.file = numbers[about.file]
-            if is_thunk(function):
+            if not has_frame(function, source.name):
                 source.name = ""
             sources.functions.push(source)
         return sources

@@ -566,10 +566,8 @@ pub fn ir_rc_kind(type_hint: String) -> String:
         return "sync"
     if type_hint == "list" or type_hint == "list_string":
         return "list"
-    if type_hint == "map" or type_hint == "map_int":
-        return "map"
-    # a set is a Table of std.runtime.table
-    if type_hint == "set" or type_hint == "set_int":
+    # a map and a set are a Table of std.runtime.table
+    if type_hint == "map" or type_hint == "map_int" or type_hint == "set" or type_hint == "set_int":
         return "struct"
     if type_hint == "bytes":
         return "bytes"
@@ -678,13 +676,17 @@ pub fn ir_struct_drop_symbol(raw_name: String) -> String:
     decl_idx := ir_struct_decl_nodes[sname]
     return ir_struct_drop_symbols.get_default(decl_idx, "")
 
-# the Drop method of the struct that a set is
-SET_DROP := ir_import_impl_method_name(TABLE, "Table", "drop")
+# the Drop method of the struct that a set or a map is
+TABLE_DROP := ir_import_impl_method_name(TABLE, "Table", "drop")
 
-## whether a Drop method with this symbol can run code of the program. the one of a set's
-## table frees its memory and does nothing else, like the runtime's for a list.
+## whether a Drop method with this symbol can run code of the program. the one of a table frees
+## its memory and gives up its values, like the runtime's for a list.
 pub fn ir_drop_runs_code(symbol: String) -> Bool:
-    return symbol.len() > 0 and symbol != SET_DROP
+    return symbol.len() > 0 and symbol != TABLE_DROP
+
+## whether a struct is the one that maps are.
+pub fn ir_struct_is_map(raw_name: String) -> Bool:
+    return ir_struct_drop_symbol(raw_name) == TABLE_DROP
 
 ## RC kind of a struct field, including nested dtor-bearing structs.
 pub fn ir_rc_field_kind(ftype: String) -> String:

@@ -9,24 +9,24 @@ fn problems_of(parts: List[String]) -> List[String]!:
 
 # struct Saved: lists: Map[String, String]
 # saved := Saved(lists: {}); saved.lists.insert("a", src.name)
-fn field_store(constructor: String) -> List[String]:
+fn field_store(store: String) -> List[String]:
     return [
         "func main 0 void; mark kind saved Saved; mark kind src Src; mark owns saved struct; param src",
-        "call 56 {constructor} map 0; iconst 59 1; call 58 pith_struct_alloc struct:Saved 1 59; sstore 58 0 56",
+        "call 56 map_new map 0; iconst 59 1; call 58 pith_struct_alloc struct:Saved 1 59; sstore 58 0 56",
         "store saved 58; load 87 saved; field 88 87 0 map lists; strref 89 m0s3; load 90 src",
-        "field 91 90 0 string name; call 92 map_insert void 3 88 89 91; iconst 99 0; ret 99; endfunc"
+        "field 91 90 0 string name; call 92 {store}; iconst 99 0; ret 99; endfunc"
     ]
 
-test "a string stored in an untagged map of a field is reported":
-    problems := problems_of(field_store("pith_map_new_default"))!
+test "a plain store of a string in a map of a field is reported":
+    problems := problems_of(field_store("map_insert void 3 88 89 91"))!
     assert_eq(problems.len(), 1)
-    assert(problems[0].contains("pith_map_new_default"))
-    assert(problems_of(field_store("pith_map_new_cstr_val"))!.is_empty())
+    assert(problems[0].contains("map_new"))
+    assert(problems_of(field_store("map_insert_kind void 4 88 89 91 59"))!.is_empty())
 
 # `b := Bag()` in a generic body, with nothing to say what it holds
 test "a struct built over the error type is reported":
     problems := problems_of([
-        "func make[String] 0 struct:Bag; call 0 pith_map_new_default map 0; iconst 2 1",
+        "func make[String] 0 struct:Bag; call 0 map_new map 0; iconst 2 1",
         "call 1 pith_struct_alloc struct:Bag[<error>] 1 2; sstore 1 0 0; ret 1; endfunc",
         "func main 0 void; call 3 make[String] struct:Bag 0; iconst 99 0; ret 99; endfunc"
     ])!

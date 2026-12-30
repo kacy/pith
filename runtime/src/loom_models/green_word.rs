@@ -60,32 +60,6 @@ impl Task {
         }
     }
 
-    /// `green::wake_with`: like `wake`, but a claimed task is handed a value
-    /// first. true when the task was claimed and `fetch` ran.
-    pub(super) fn wake_with(&self, handoff: &Mutex<Option<i64>>, fetch: impl FnOnce() -> Option<i64>) -> bool {
-        let mut word = self.word.load(Ordering::Acquire);
-        loop {
-            let (next, claimed) = match wake_step(word, |owner| owner) {
-                WakeStep::Claim(next, _) => (next, true),
-                WakeStep::Pend(next) => (next, false),
-                WakeStep::Skip => return false,
-            };
-            match self
-                .word
-                .compare_exchange_weak(word, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) => {
-                    if claimed {
-                        *handoff.lock().unwrap() = fetch();
-                        self.enqueue();
-                    }
-                    return claimed;
-                }
-                Err(current) => word = current,
-            }
-        }
-    }
-
     /// `green::park_current` from the task's side, through to its next
     /// resume: the yield arm settles the word, and the worker later claims
     /// it back with the Ready -> Running CAS.

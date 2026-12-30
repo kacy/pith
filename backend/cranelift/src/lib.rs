@@ -80,12 +80,14 @@ pub fn create_codegen_for(cpu: TargetCpu) -> Result<CodeGen, CompileError> {
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-    let builder = ObjectBuilder::new(
+    let mut builder = ObjectBuilder::new(
         isa,
         "pith_module",
         cranelift_module::default_libcall_names(),
     )
     .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+    // so that the linker can leave out the functions of the library that a program doesn't call
+    builder.per_function_section(true);
     Ok(CodeGen {
         module: ObjectModule::new(builder),
         literal_prefixes: std::collections::HashMap::new(),

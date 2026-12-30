@@ -81,21 +81,6 @@ unsafe fn with_byte_buffer_ref<R>(
     unsafe { crate::handle_registry::with_handle_ref::<PithByteBuffer, R>(handle as *const (), f) }
 }
 
-/// Validate `handle` as a `PithByteBuffer` and borrow its accumulated bytes
-/// read-only for the duration of `f`. Returns `None` on invalid/stale handles.
-///
-/// # Safety
-/// `handle` must be a valid `PithByteBuffer` handle or garbage, and not
-/// concurrently mutated during `f`.
-#[inline(always)]
-pub(crate) unsafe fn with_byte_buffer_slice<R>(
-    handle: i64,
-    f: impl FnOnce(&[u8]) -> R,
-) -> Option<R> {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { with_byte_buffer_ref(handle, |buf| f(&buf.data)) }
-}
-
 /// Validate `handle` as a `PithByteBuffer` and borrow its backing `Vec<u8>`
 /// mutably for the duration of `f`, writing back updated raw parts before
 /// returning. Returns `None` on invalid/stale handles.

@@ -34,15 +34,33 @@ The basic channel surface is:
 - `len() -> Int`
 - `cap() -> Int`
 
+`len()` counts the values in the buffer. Without a buffer it is 1 while a call of `send`
+waits, and 0 otherwise. A `select` that waits to send does not count.
+
 A send on a closed channel returns `false`. A recv on a closed and drained channel returns `none`.
 
 `close()` does not free the channel, and it does not need to. A channel handle
-is reference-counted like a string or a list, so the channel's memory (448
-bytes plus 16 per buffered slot, allocated eagerly at construction) returns
+is reference-counted like a string or a list, so the channel's memory (192
+bytes plus 16 per slot, allocated eagerly at construction) returns
 when the last binding, field, element, or capture holding it is released, and
 any values still queued are released with it. `PITH_PERF_STATS=1` reports
 `new`, `closed`, `freed`, `retained_bytes` and `freed_bytes` on the
 `channels:` line; docs/channel_ownership.md has the design.
+
+The methods of a channel and `select` are Pith functions in
+`std/runtime/channel.pith`. A program links the functions of this module that it
+calls from the [Pith library](../ir-contract.md#the-pith-library). The runtime
+(`runtime/src/concurrency/`) keeps what depends on the platform or on the
+scheduler: `channel.rs` makes and frees channels, and shows them to the cycle
+collector, and `parking.rs` lets a task or a thread sleep and wakes it.
+
+Tasks use the buffer without a lock. A task that has to wait goes on a list of
+the channel, under the channel's lock. When a value or a slot comes up, the first
+one on the list is told to try again. While the buffer is empty, a value goes
+past it, from the sender to a receiver that waits. The comment at the top of the
+module describes the protocol and why no wake is lost, and `make loom-check` runs
+the module itself in every order that the memory model allows
+([testing.md](testing.md#protocols-between-threads)).
 
 ## Select
 
@@ -58,13 +76,13 @@ picked := select:
 Use `default` when you want a non-blocking probe. Use `timeout` when you want to wait for a bounded amount of time.
 
 The channels and the values to send are evaluated once, in the order of the
-arms, before the select looks at any channel. The runtime
-(`runtime/src/concurrency/channel/select.rs`) then tries each arm, starting at
-a different one each time. When none can go on, the task leaves an entry on
-every channel and parks. A task on the other side of an unbuffered channel
-completes the entry directly, so two selects can meet there. On a buffered
-channel it wakes the select, which tries its arms again. A value that was not
-sent is released.
+arms, before the select looks at any channel. The select then tries each arm,
+starting at a different one each time. When none can go on, it leaves an entry
+on the list of every channel and sleeps. A task on the other side of an empty
+channel completes the entry directly, so two selects can meet there. Otherwise
+that task wakes the select, which tries its arms again. If it then goes on with
+another arm, it wakes the next one on the list of the channel that it was told
+of. A value that was not sent is released.
 
 ## Contexts
 

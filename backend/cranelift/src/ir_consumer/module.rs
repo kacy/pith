@@ -9,6 +9,7 @@ use super::inliner::{define_with_inlining, BuiltFunc};
 use super::instrumentation::{cached_data_gv, declare_sanitize_hooks};
 use super::lower::arrays::define_global_array;
 use super::lower::{compile_ir_function_with_loc, Global, ModuleCtx};
+use super::post_passes::atomics::Atomic;
 use super::post_passes::loop_hoist::{HoistCallSets, LASTING_FLAGS};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::{CodeGen, CompileError};
@@ -16,7 +17,7 @@ use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 use pith_backend_shared::ir::{decode_string_literal, ir_functions, parse_i64_operand};
 use pith_backend_shared::ir_symbols::{
-    CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX,
+    CC_REGISTER_TRACERS, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX, LIBRARY_START,
 };
 use pith_backend_shared::loop_calls::*;
 use pith_backend_shared::options::CompileOptions;
@@ -48,11 +49,11 @@ pub fn compile_from_ir_with_options(
     let c_functions = declare_c_functions(codegen, &lines)?;
     let extern_symbols: HashSet<&str> = c_functions.externs.values().map(|(_, function)| function.symbol()).collect();
     let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
+    let mut exports: HashSet<&str> = HashSet::new();
     let mut string_data: Vec<(String, String)> = Vec::new();
     let mut ir_files: HashMap<u32, String> = HashMap::new();
     let mut func_meta: HashMap<String, (u32, u32, String)> = HashMap::new();
-    // the struct names (and aliases) the IR declares: a legacy call to one is
-    // its constructor, and a load of one is a zero
+    // the struct names (and aliases) the IR declares: a load of one is a zero
     let mut struct_names: HashSet<String> = HashSet::new();
     let mut global_data: HashMap<String, Global> = HashMap::new();
     let mut str_globals: Vec<(String, String)> = Vec::new(); // (global_name, string_id)
@@ -99,7 +100,11 @@ pub fn compile_from_ir_with_options(
         "PITH_INVALID_HANDLE_SENTINEL",
         Linkage::Import,
     )?;
-    let has_overflow_traps = runtime_funcs.contains_key("pith_register_overflow_traps");
+    // these tables name functions, and the linker keeps every function that has a name there.
+    // the library has none, so that a program gets only the functions it calls
+    let has_tables = !func_names.contains(LIBRARY_START);
+    let has_overflow_traps =
+        has_tables && runtime_funcs.contains_key("pith_register_overflow_traps");
     let overflow_traps_data = match (
         declare_data_if(codegen, has_overflow_traps, "__pith_overflow_traps", Linkage::Local)?,
         declare_data_if(
@@ -114,7 +119,7 @@ pub fn compile_from_ir_with_options(
     };
     let symtab_desc_data = declare_data_if(
         codegen,
-        runtime_funcs.contains_key("pith_register_symtab"),
+        has_tables && runtime_funcs.contains_key("pith_register_symtab"),
         "__pith_symtab_desc",
         Linkage::Local,
     )?;
@@ -135,6 +140,18 @@ pub fn compile_from_ir_with_options(
         match parts[0] {
             "runtime_abi" | "extern" | "callback" | "link" => {}
             tok if tok.starts_with(';') || tok.starts_with('#') || tok.starts_with("//") => {}
+            "export" if parts.len() == 2 => {
+                exports.insert(parts[1]);
+            }
+            "import" if parts.len() == 4 => {
+                let nparam = parameter_count(parts[2], parts[1])?;
+                let sig = c_functions.signature(codegen, parts[1], nparam, parts[3])?;
+                let func_id = codegen
+                    .module
+                    .declare_function(&library_symbol(parts[1]), Linkage::Import, &sig)
+                    .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+                declared_funcs.insert(parts[1].to_string(), func_id);
+            }
             "file" if parts.len() >= 3 => {
                 if let Ok(file_id) = parts[1].parse::<u32>() {
                     if file_id > 0 {
@@ -217,29 +234,19 @@ pub fn compile_from_ir_with_options(
                 }
             }
             "func" if parts.len() >= 4 => {
-                const MAX_IR_PARAMS: usize = 256;
                 in_func = true;
                 let name = parts[1];
                 if !declared_funcs.contains_key(name) {
-                    let nparam: usize = parts[2].parse().map_err(|_| {
-                        CompileError::ModuleError(format!(
-                            "IR consumer: invalid parameter count '{}' in function '{}'",
-                            parts[2], name
-                        ))
-                    })?;
-                    if nparam > MAX_IR_PARAMS {
-                        return Err(CompileError::ModuleError(format!(
-                            "IR consumer: parameter count {} exceeds limit {} in function '{}'",
-                            nparam, MAX_IR_PARAMS, name
-                        )));
-                    }
+                    let nparam = parameter_count(parts[2], name)?;
                     let sig = c_functions.signature(codegen, name, nparam, parts[3])?;
-                    let linkage = if name == "main" {
+                    let linkage = if name == "main" || exports.contains(name) {
                         Linkage::Export
                     } else {
                         Linkage::Local
                     };
-                    let symbol = if extern_symbols.contains(name) {
+                    let symbol = if exports.contains(name) {
+                        library_symbol(name)
+                    } else if extern_symbols.contains(name) {
                         format!("{GLOBAL_SHADOW_PREFIX}{name}")
                     } else {
                         name.to_string()
@@ -396,11 +403,18 @@ pub fn compile_from_ir_with_options(
         release_other: &release_other,
         preserve_live: &preserve_live,
     };
+    let mut atomic_calls = HashMap::new();
+    if fast_paths {
+        for (id, function) in c_functions.externs.values() {
+            atomic_calls.extend(Atomic::of(function.symbol()).map(|atomic| (id.as_u32(), atomic)));
+        }
+    }
     let compiled_meta = define_with_inlining(
         codegen,
         built,
         &hoist_calls,
         preempt_yield_id,
+        &atomic_calls,
         options.inline_small_fns,
     )?;
     if let Some((table_id, len_id)) = overflow_traps_data {
@@ -412,18 +426,41 @@ pub fn compile_from_ir_with_options(
     Ok(declared_funcs)
 }
 
+fn parameter_count(text: &str, name: &str) -> Result<usize, CompileError> {
+    const MAX_IR_PARAMS: usize = 256;
+    let count: usize = text.parse().map_err(|_| {
+        CompileError::ModuleError(format!(
+            "IR consumer: invalid parameter count '{text}' in function '{name}'"
+        ))
+    })?;
+    if count > MAX_IR_PARAMS {
+        return Err(CompileError::ModuleError(format!(
+            "IR consumer: parameter count {count} exceeds limit {MAX_IR_PARAMS} in function '{name}'"
+        )));
+    }
+    Ok(count)
+}
+
+/// What the linker calls a function that the library exports to programs. The LLVM backend
+/// gives every function this name.
+fn library_symbol(name: &str) -> String {
+    format!("p.{name}")
+}
+
 /// The start of `main`: `pith_runtime_start`, which arms the stack overflow
-/// report, then the static string globals (so any global initializer sees a
-/// valid pointer and any `mut` write survives), then any module tracer
+/// report and which the library leaves to the program, then the static string
+/// globals (so any global initializer sees a valid pointer and any `mut` write
+/// survives), then any module tracer
 /// registration or `__init_globals*` not already invoked explicitly by `main`.
 pub(super) fn emit_main_prologue(
+    name: &str,
     codegen: &mut CodeGen,
     builder: &mut FunctionBuilder<'_>,
     data_gv_cache: &mut HashMap<DataId, cranelift::codegen::ir::GlobalValue>,
     ctx: &ModuleCtx<'_>,
     tokenized: &[Vec<&str>],
 ) {
-    if let Some(&start_id) = ctx.runtime_funcs.get("pith_runtime_start") {
+    if let Some(&start_id) = ctx.runtime_funcs.get("pith_runtime_start").filter(|_| name == "main") {
         let start_ref = codegen
             .module
             .declare_func_in_func(start_id, builder.func);

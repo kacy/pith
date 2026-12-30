@@ -48,7 +48,7 @@ pith source (.pith)
        backend/cranelift/ (text IR -> Cranelift IR -> machine code)
        backend/llvm/ (text IR -> LLVM modules -> clang, opt and llc in parallel -> ld -r)
   -> object file (.o)
-  -> system linker ($CC / cc) + libpith_runtime
+  -> system linker ($CC / cc) + libpith_runtime, and pith_library for sets, maps and channels
   -> native executable
 ```
 
@@ -111,8 +111,8 @@ lower layer needs to invoke expression lowering:
 
 - **ABI single source of truth**: `runtime/src/abi.rs` (header layouts, magic values, `PithByteBuffer` layout, and `ListTypeTag` documentation/constants re-exported from `collections/list/mod.rs`, imported directly by the backends), `runtime/src/child_kind.rs` (cycle-collector & share traversal child-kind codes), `runtime/abi/runtime_functions.txt`, `runtime/abi/runtime_ownership.txt`
 - **Core memory, RC, diagnostics & values**: `runtime_core/` (`struct_rc.rs`, `struct_weak.rs`, `pool.rs`, `closure.rs`, `cstring.rs`, `cstring_ops.rs`, `primitives.rs`, `tls.rs`, `unit_variant.rs`), `cycle/` (concurrent cycle collector & tracer table), `share.rs`, `backtrace.rs` (native stack trace capture and `.rodata` symbolization), `failure.rs` (isolated handler trap recovery), `stack_guard.rs`, `overflow_trap.rs`, `quarantine.rs`, `switches.rs`, `strings/`, `bytes/`, `json.rs`
-- **Collections**: `collections/` (`list/`, `map/`, `key.rs`, and `table.rs` with what the hash table of `Set` in `std/runtime/table.pith` needs)
-- **Concurrency & I/O**: `concurrency/` (`green/` work-stealing fiber runtime, `channel/`, `task.rs`, `mutex.rs`, `atomic_int.rs`, `parking.rs` (tasks and threads that wait for a word to change), `blocking.rs`, `c_call.rs`, `errand.rs`, `scheduler.rs`, `sync_handle.rs`), `netpoll/` (`epoll` on Linux, `kqueue` on macOS/BSDs, `fallback.rs`, `registry.rs`, `pollers.rs` for which workers wait for a file), `network.rs` (addresses, and new sockets that never block), `host_fs/` (`info.rs` and `directory.rs` for what depends on the platform's headers), `terminal.rs` (raw mode, its restore at exit, window size), `signals.rs` (the handler, which writes a signal's number to a pipe that `std/runtime/signals.pith` reads), `fdio/` (waiting for a file, `handle.rs` for what `std.runtime.handle` asks of the reactor, `pipe.rs` for new pipes), `crypto.rs`, `encoding.rs`, `loom_models/`; `atomics.rs` has the atomic operations for protocols that are written in Pith, and `runtime/loom_pith/` checks those (`make loom-check`)
+- **Collections**: `collections/` (`list/`, and `table.rs` with what the hash table of `Set` and `Map` in `std/runtime/table.pith` needs)
+- **Concurrency & I/O**: `concurrency/` (`green/` work-stealing fiber runtime, `channel.rs` (the memory of a channel, whose operations are in `std/runtime/channel.pith`), `task.rs`, `mutex.rs`, `atomic_int.rs`, `parking.rs` (tasks and threads that wait for a word to change, or sleep until another one wakes them), `blocking.rs`, `c_call.rs`, `errand.rs`, `scheduler.rs`, `sync_handle.rs`), `netpoll/` (`epoll` on Linux, `kqueue` on macOS/BSDs, `fallback.rs`, `registry.rs`, `pollers.rs` for which workers wait for a file), `network.rs` (addresses, and new sockets that never block), `host_fs/` (`info.rs` and `directory.rs` for what depends on the platform's headers), `terminal.rs` (raw mode, its restore at exit, window size), `signals.rs` (the handler, which writes a signal's number to a pipe that `std/runtime/signals.pith` reads), `fdio/` (waiting for a file, `handle.rs` for what `std.runtime.handle` asks of the reactor, `pipe.rs` for new pipes), `crypto.rs`, `encoding.rs`, `loom_models/`; `atomics.rs` has the atomic operations for protocols that are written in Pith, and `runtime/loom_pith/` checks those (`make loom-check`)
 
 ## Ownership boundaries
 

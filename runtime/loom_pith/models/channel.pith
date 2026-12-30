@@ -1,0 +1,154 @@
+# the protocol of std.runtime.channel, checked by `make loom-check`. `tests/models.rs` has the
+# wrong versions of the module that these checks find.
+#
+# a call that sleeps for ever ends the program with loom's message, so every check here is
+# also one for lost wakes.
+
+import std.runtime.channel as channel
+from loom_check import check
+
+extern "c":
+    fn calloc(count: Int, size: Int) -> Pointer
+
+extern "pith":
+    fn pith_loom_note(word: Pointer, count: Int)
+    fn pith_loom_noted(word: Pointer) -> Int
+    fn pith_channel_new(capacity: Int, tag: Int) -> Int
+    fn pith_channel_hold(channel: Int)
+
+# each value is a digit of its own, and so are the notes about them: 1, 2 and 1 again are 121
+NOTES := unsafe calloc(3, 8)
+SENT := 0
+RECEIVED := 8
+# how many receives said that a channel is closed and empty
+ENDS := 16
+
+FOREVER := 9223372036854775807
+
+fn noted(what: Int) -> Int:
+    return unsafe pith_loom_noted(NOTES.offset(what))
+
+fn note(what: Int, value: Int):
+    unsafe pith_loom_note(NOTES.offset(what), value)
+
+fn send(ch: Int, value: Int):
+    if channel.channel_send(ch, value):
+        note(SENT, value)
+
+fn receive(ch: Int):
+    value := channel.channel_recv_pair(ch) catch:
+        note(ENDS, 1)
+        return
+    note(RECEIVED, value)
+
+fn receive_two(ch: Int):
+    receive(ch)
+    receive(ch)
+
+fn send_and_receive(ch: Int, value: Int):
+    send(ch, value)
+    receive(ch)
+
+fn close(ch: Int):
+    channel.channel_close(ch)
+
+fn try_both(ch: Int, value: Int):
+    if channel.channel_try_send(ch, value):
+        note(SENT, value)
+    note(RECEIVED, channel.channel_try_recv_pair(ch) catch 0)
+
+fn try_to_receive(ch: Int):
+    note(RECEIVED, channel.channel_try_recv_pair(ch) catch 0)
+
+fn note_received(waiting: Int):
+    if let value = channel.select_received(waiting):
+        note(RECEIVED, value)
+    else:
+        note(ENDS, 1)
+
+# a select takes over a count of each channel
+fn held(ch: Int) -> Int:
+    unsafe pith_channel_hold(ch)
+    return ch
+
+# a select that receives from one channel, or sends a value to another. it returns the number of
+# the arm.
+fn receive_or_send(first: Int, second: Int, value: Int, most_ms: Int) -> Int:
+    waiting := channel.select_new(2)
+    channel.select_recv(waiting, 0, held(first))
+    channel.select_send(waiting, 1, held(second), value)
+    picked := channel.select_wait(waiting, most_ms)
+    if picked == 0:
+        note_received(waiting)
+    else:
+        channel.select_end(waiting)
+        if picked == 1:
+            note(SENT, value)
+    return picked
+
+# whoever waits for the second channel gets a value of this task in any case
+fn receive_or_send_and_send(first: Int, second: Int, value: Int):
+    if receive_or_send(first, second, value, FOREVER) == 0:
+        send(second, value * 100)
+
+# the first channel has another task that waits for a value. if the select took one from there,
+# it gets one back.
+fn receive_either(first: Int, second: Int):
+    waiting := channel.select_new(2)
+    channel.select_recv(waiting, 0, held(first))
+    channel.select_recv(waiting, 1, held(second))
+    picked := channel.select_wait(waiting, FOREVER)
+    note_received(waiting)
+    if picked == 0:
+        send(first, 100)
+
+fn send_one_receive_other(first: Int, second: Int):
+    send(first, 1)
+    receive(second)
+
+fn send_and_close(first: Int, second: Int):
+    send(first, 10)
+    close(first)
+    close(second)
+
+# whether what was sent is what was received, together with what is still there. nothing may be
+# left in a channel that a receive found closed and empty.
+fn is_complete(channels: List[Int]) -> Bool:
+    mut found := noted(RECEIVED)
+    for ch in channels:
+        if noted(ENDS) > 0 and channel.channel_is_closed(ch) and channel.channel_len(ch) > 0:
+            return false
+        while channel.channel_len(ch) > 0:
+            found += channel.channel_try_recv_pair(ch) catch 1000000
+    return found == noted(SENT)
+
+fn nothing():
+    ()
+
+fn main():
+    (direct, one, two) := unsafe (pith_channel_new(0, 0), pith_channel_new(1, 0), pith_channel_new(2, 0))
+    other := unsafe pith_channel_new(0, 0)
+    all := [direct, one, two, other]
+    is_right := fn() => is_complete(all)
+
+    check("two senders and a receiver", fn() => send(two, 1), fn() => send(two, 10), fn() => receive_two(two), is_right)
+    check("a full channel", fn() => send(one, 1), fn() => send(one, 10), fn() => receive_two(one), is_right)
+    check("two receivers and two senders", fn() => send(two, 1), fn() => send_and_receive(two, 10), fn() => receive(two), is_right)
+    check("a close", fn() => send(one, 1), fn() => receive_two(one), fn() => close(one), is_right)
+    check("no buffer", fn() => send(direct, 1), fn() => send(direct, 10), fn() => receive_two(direct), is_right)
+    check("a close without a buffer", fn() => send(direct, 1), fn() => receive(direct), fn() => close(direct), is_right)
+    check("tries and a close", fn() => try_both(one, 1), fn() => try_both(one, 10), fn() => close(one), is_right)
+    check("two selects that meet", fn() => meet(direct, other, 1), fn() => meet(other, direct, 10), nothing, is_right)
+    check("a select with both sides of a channel", fn() => meet(direct, direct, 1), fn() => receive(direct), nothing, is_right)
+    # a select that waits starts with the first address the first time, and then with the second
+    (low, high) := if one < two: (one, two) else: (two, one)
+    check("a select that is told, and takes another arm", fn() => receive_either(low, high), fn() => send_one_receive_other(high, low), fn() => send(low, 10), is_right)
+    check("a select that sends", fn() => receive_or_send_and_send(one, direct, 1), fn() => receive(direct), fn() => send(one, 10), is_right)
+    check("a select that sends, and a close", fn() => meet(one, direct, 1), fn() => receive(direct), fn() => send_and_close(one, direct), is_right)
+    check("a select with a limit", fn() => meet_soon(two, direct, 1), fn() => send(two, 10), fn() => try_to_receive(direct), is_right)
+
+fn meet(first: Int, second: Int, value: Int):
+    _picked := receive_or_send(first, second, value, FOREVER)
+
+fn meet_soon(first: Int, second: Int, value: Int):
+    _picked := receive_or_send(first, second, value, 1)

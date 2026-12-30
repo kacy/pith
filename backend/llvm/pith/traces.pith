@@ -32,7 +32,7 @@ MAX_FILE := 4094
 
 ## what the traces say about one function.
 pub struct SourceFunction:
-    ## empty for a thunk, which gets no frame
+    ## empty for a function that has no frame
     pub name: String
     pub file: Int
     pub line: Int
@@ -57,6 +57,8 @@ pub struct Sources:
     places: Places = Places()
     ## how many loops have a metadata number
     loops: Int = 0
+    ## whether these are the sources of the library
+    pub is_library: Bool = false
 
 ## sources with nothing in them yet.
 pub fn new_sources() -> Sources:
@@ -156,7 +158,9 @@ impl Sources:
                 text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
         return text.string()
 
-    ## the assembly of a module, with trace tables in place of debug info.
+    ## the assembly of a module, with trace tables in place of debug info. the tables name every
+    ## function of the module, and the linker keeps what they name: so the library has none, and
+    ## a program gets only the functions it calls.
     pub fn tables(assembly: String, module: Int, modules: Int) -> String:
         out := bytes.buffer_with_capacity(assembly.len())
         format := format_of(assembly)
@@ -188,7 +192,8 @@ impl Sources:
                     out.write_line_utf8("{label}:")
                 pending = none
             out.write_line_utf8(line)
-        tables.write(out, module, modules)
+        if not self.is_library:
+            tables.write(out, module, modules)
         return out.string()
 
 ## the comment at the end of a line.
@@ -442,3 +447,11 @@ test "trace tables for a mac use its object format":
         "\t.byte\t109,97,105,110,97,112,112,46,112,105,116,104\n"
     ].join("\n")
     assert_eq(text, expected)
+
+test "the library has no trace tables":
+    sources := new_sources()
+    sources.functions.push(SourceFunction(name: "map_len", file: 0, line: 0))
+    sources.is_library = true
+    start := "\t.text\n\"p.map_len\":\n.Lfunc_begin0:\n"
+    text := sources.tables("{start}\t.loc\t1 7 0                          # 0:7\n\tcallq\tone\n.Lfunc_end0:\n", 0, 1)
+    assert_eq(text, "{start}.Lpith_at0:\n\tcallq\tone\n.Lfunc_end0:\n")

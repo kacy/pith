@@ -35,7 +35,6 @@ pub const POISON: u8 = 0xDE;
 pub enum Kind {
     Struct = 1,
     List = 2,
-    Map = 3,
     Bytes = 5,
     ByteBuffer = 6,
     Closure = 7,
@@ -49,7 +48,6 @@ impl Kind {
         Some(match code {
             1 => Kind::Struct,
             2 => Kind::List,
-            3 => Kind::Map,
             5 => Kind::Bytes,
             6 => Kind::ByteBuffer,
             7 => Kind::Closure,
@@ -64,7 +62,6 @@ impl Kind {
         match self {
             Kind::Struct => "struct",
             Kind::List => "list",
-            Kind::Map => "map",
             Kind::Bytes => "bytes",
             Kind::ByteBuffer => "byte buffer",
             Kind::Closure => "closure",
@@ -320,11 +317,11 @@ mod tests {
     fn a_buried_block_is_poisoned_and_names_its_kind() {
         let mut block = [0u64; 4];
         let base = block.as_mut_ptr() as *mut u8;
-        unsafe { bury_now(base, 32, base.add(8) as *mut u32, Kind::Map) };
+        unsafe { bury_now(base, 32, base.add(8) as *mut u32, Kind::List) };
         let bytes = unsafe { std::slice::from_raw_parts(base, 32) };
         assert!(bytes[..8].iter().chain(&bytes[12..]).all(|&b| b == POISON));
         let word = unsafe { (base.add(8) as *const u32).read() };
-        assert_eq!(freed_kind(word), Some(Kind::Map));
+        assert_eq!(freed_kind(word), Some(Kind::List));
     }
 
     #[test]

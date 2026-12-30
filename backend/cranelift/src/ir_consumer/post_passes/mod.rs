@@ -10,9 +10,11 @@
 //! - `small_loops`: preemption polls, left out of loops with a few passes
 //! - `loop_poll`: preemption polls, once per batch of passes
 //! - `float_regs`: floats kept in float registers between operations
+//! - `atomics`: the runtime's atomic operations, as instructions
 //!
 //! `counted_loop` has what the loop passes share.
 
+pub(crate) mod atomics;
 mod counted_loop;
 pub(crate) mod float_regs;
 pub(crate) mod handle_checks;

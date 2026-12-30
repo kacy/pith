@@ -7,10 +7,11 @@
 # declaration keeps it, and each later one is renamed, with every use, to
 # `Item__in_<module>`. from then on a type name means one type.
 #
-# std modules are named first, since the compiler looks a few of their types
-# up by name, and the entry file last, so what the entry declares never
-# changes the name of an imported type. the language server relies on that: it
-# keeps the imports it has checked while the entry file is edited.
+# std modules are named first, since the compiler looks a few of their types up
+# by name, and those of the library before the others. the entry file is last, so
+# what the entry declares never changes the name of an imported type. the language
+# server relies on that: it keeps the imports it has checked while the entry file
+# is edited.
 #
 # `Item(1)` makes a value of a type or calls a function, so a type and a function can't
 # share a name either, though two functions can. the functions of std, of the other imports
@@ -24,6 +25,7 @@
 # for anything a person reads.
 
 from ast import Node, binding_name, extern_library, from_import_alias_receiver, get_node, node_kind, node_value, parse_import_spec, set_node_value, unwrap_pub
+from pith_builtins import LIBRARY_MODULES
 from std.collections import sort_by
 from std.strings import split_keep_empty
 
@@ -360,6 +362,13 @@ fn rename_module(root: Int, module_path: String):
         else:
             rename_uses(child, scope)
 
+# the modules of the library come first: it is compiled with the names that they give their
+# types, whatever a program imports beside them. the rest of std follows.
+fn naming_turn(module_path: String) -> Int:
+    if LIBRARY_MODULES.contains(module_path):
+        return 0
+    return if module_path.starts_with("std."): 1 else: 2
+
 ## name the types the imported modules declare. `paths` holds the module path of
 ## each root. call this once per program, after the imports are parsed and
 ## before any of them is checked.
@@ -373,10 +382,10 @@ pub fn separate_import_types(import_roots: List[Int], paths: List[String]):
     function_keys = {}
     shared_names = {}
     modules_with_renames = {}
-    for std_first in [true, false]:
+    for turn in 0..3:
         for functions in [true, false]:
             for root, i in import_roots:
-                if paths[i].starts_with("std.") == std_first:
+                if naming_turn(paths[i]) == turn:
                     name_declarations(root, paths[i], functions)
     if renamed_types.len() > 0:
         for root, i in import_roots:

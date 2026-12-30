@@ -142,7 +142,7 @@ impl LoopReader:
         if let Instruction.CallFunction(call) = self.code.definition(register):
             if let kind = length_kind(call.callee):
                 if let name = self.code.loaded(call.arguments[0]):
-                    if self.program.is_builtin(call.callee, self.variables) and self.is_fixed(name) and not self.has_release():
+                    if self.program.is_builtin(call.callee) and self.is_fixed(name) and not self.has_release():
                         return Bound.Length(kind, name, more)
         return none
 
@@ -185,7 +185,7 @@ impl LoopReader:
             Instruction.Jump(target) => return self.code.label(target)
             Instruction.Branch(_, taken, _) => return self.code.label(taken)
             Instruction.CallFunction(call) =>
-                return if length_kind(call.callee) != none and self.program.is_builtin(call.callee, self.variables): line + 1 else: none
+                return if length_kind(call.callee) != none and self.program.is_builtin(call.callee): line + 1 else: none
             Instruction.Binary("lt" | "gt" | "lte" | "gte" | "subc" | "sub", _, _, _) => return line + 1
             Instruction.Load(_, _) | Instruction.Integer(_, _) | Instruction.Label(_, _) => return line + 1
             Instruction.Note | Instruction.Location(_) => return line + 1
@@ -365,10 +365,10 @@ fn has_sum(bound: Bound) -> Bool:
         _ => false
 
 ## whether a line calls something that is not a few inline instructions.
-pub fn calls_out(instruction: Instruction, program: Program, variables: Set[String]) -> Bool:
+pub fn calls_out(instruction: Instruction, program: Program) -> Bool:
     return match instruction:
-        Instruction.CallFunction(call) => not program.is_steady_call(call.callee) or variables.contains(call.callee)
-        Instruction.CallForPair(_, call) => call.callee != "pith_list_get_opt_pair" or not program.is_builtin(call.callee, variables)
+        Instruction.CallFunction(call) => not program.is_steady_call(call.callee)
+        Instruction.CallForPair(_, call) => call.callee != "pith_list_get_opt_pair" or not program.is_builtin(call.callee)
         _ => is_opaque(instruction) or joins_text(instruction)
 
 ## a count or an offset in a line that looks like a register.
@@ -397,7 +397,7 @@ fn register_uses(code: List[Instruction]) -> Map[String, Span]:
 
 ## whether a pass can get from the start of a loop back to it without a call or an
 ## inner loop on the way.
-fn has_quiet_pass(lines: List[Instruction], inner: List[Span], program: Program, variables: Set[String]) -> Bool:
+fn has_quiet_pass(lines: List[Instruction], inner: List[Span], program: Program) -> Bool:
     header := label_in(lines[0])
     mut reached := {header}
     mut is_quiet := false
@@ -413,7 +413,7 @@ fn has_quiet_pass(lines: List[Instruction], inner: List[Span], program: Program,
             if target == header:
                 return true
             reached.add(target)
-        is_quiet = not instruction.is_last() and not calls_out(instruction, program, variables)
+        is_quiet = not instruction.is_last() and not calls_out(instruction, program)
     return false
 
 ## the loops inside the one at an index, counted from its first line.
@@ -434,9 +434,9 @@ pub fn counted_loops(code: List[Instruction], jumps: Jumps, program: Program, va
     for span, i in jumps.loops:
         lines := span.of(code)
         inner := inner_loops(jumps.loops, i)
-        has_calls := any(lines, fn(line: Instruction) => calls_out(line, program, variables))
+        has_calls := any(lines, fn(line: Instruction) => calls_out(line, program))
         # next to an inner loop a poll costs nothing, unless a pass can go by it
-        is_worth := if has_calls: has_quiet_pass(lines, inner, program, variables) else: inner.is_empty()
+        is_worth := if has_calls: has_quiet_pass(lines, inner, program) else: inner.is_empty()
         if not is_worth:
             continue
         # one way in, and nothing computed in the loop used after it
@@ -491,7 +491,7 @@ pub fn small_loops(code: List[Instruction], jumps: Jumps, program: Program, vari
         i -= 1
         span := jumps.loops[i]
         lines := span.of(code)
-        if any(lines, fn(line: Instruction) => calls_out(line, program, variables)):
+        if any(lines, fn(line: Instruction) => calls_out(line, program)):
             continue
         inner := inner_loops(jumps.loops, i)
         if let pass_lines = lines_of_pass(lines, inner, found, program):

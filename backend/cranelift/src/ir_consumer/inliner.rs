@@ -4,6 +4,7 @@
 use super::arith::OVERFLOW_TRAP_CODE;
 use super::instrumentation::{declare_preempt_yield_stub, define_preempt_yield_stub};
 use super::post_passes::{
+    atomics::{self, Atomic},
     float_regs, loop_bce, loop_hoist, loop_overflow, loop_poll, range_check,
     select_fold, stack_slot_elim,
 };
@@ -66,6 +67,7 @@ fn run_post_inline_passes(
     effective_hoist_calls: &loop_hoist::HoistCallSets<'_>,
     overflow_code: TrapCode,
     preempt_yield_id: Option<FuncId>,
+    atomic_calls: &HashMap<u32, Atomic>,
 ) {
     // After inlining, collapse straight-line single-predecessor jump chains
     // left by Cranelift's inliner, eliminate dead header/env stores on
@@ -84,6 +86,7 @@ fn run_post_inline_passes(
         loop_poll::batch_loop_polls(func, yield_id.as_u32());
     }
     float_regs::keep_floats_in_registers(func);
+    atomics::inline_atomics(func, atomic_calls);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,6 +96,7 @@ fn compile_one_built_function(
     bodies: &InlineBodies,
     effective_hoist_calls: &loop_hoist::HoistCallSets<'_>,
     preempt_yield_id: Option<FuncId>,
+    atomic_calls: &HashMap<u32, Atomic>,
     preempt_stub_id: Option<FuncId>,
     used_preempt_stub: &AtomicBool,
     overflow_code: TrapCode,
@@ -114,6 +118,7 @@ fn compile_one_built_function(
         effective_hoist_calls,
         overflow_code,
         preempt_yield_id,
+        atomic_calls,
     );
     if let (Some(yield_id), Some(stub_id)) = (preempt_yield_id, preempt_stub_id) {
         if promote_call_free_loop_safepoints(&mut ctx.func, yield_id, |func: &mut Function| {
@@ -205,6 +210,7 @@ pub(super) fn define_with_inlining(
     built: Vec<BuiltFunc>,
     hoist_calls: &loop_hoist::HoistCallSets<'_>,
     preempt_yield_id: Option<FuncId>,
+    atomic_calls: &HashMap<u32, Atomic>,
     enabled: bool,
 ) -> Result<CompiledMetadata, CompileError> {
     let user_keep_calls = collect_header_preserving_user_funcs(&built, hoist_calls);
@@ -279,6 +285,7 @@ pub(super) fn define_with_inlining(
                                 bodies_ref,
                                 hoist_ref,
                                 preempt_yield_id,
+                                atomic_calls,
                                 preempt_stub_id,
                                 used_ref,
                                 overflow_code,
@@ -364,6 +371,7 @@ pub(super) fn define_with_inlining(
             &effective_hoist_calls,
             overflow_code,
             preempt_yield_id,
+            atomic_calls,
         );
         if let Some(yield_id) = preempt_yield_id {
             promote_call_free_loop_safepoints(&mut ctx.func, yield_id, |func: &mut Function| {

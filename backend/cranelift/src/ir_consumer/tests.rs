@@ -518,8 +518,17 @@ fn malformed_store_returns_compile_error() {
 
 #[test]
 fn call_to_unknown_function_returns_compile_error() {
-    let err = compile_err_for_ir("func main 0 int\ncall 1 vanished int 0\nendfunc\n");
-    assert!(err.contains("call to unknown function 'vanished'"));
+    // a variable, a global or a struct of that name is not what a call names
+    for (ahead, store) in [
+        ("", ""),
+        ("", "store vanished 0\n"),
+        ("global vanished 0 int\n", ""),
+        ("struct vanished x\n", ""),
+    ] {
+        let ir = format!("{ahead}func main 0 int\niconst 0 7\n{store}call 1 vanished int 0\nendfunc\n");
+        let err = compile_err_for_ir(&ir);
+        assert!(err.contains("call to unknown function 'vanished'"), "{ir}{err}");
+    }
 }
 
 // with the runtime declared, a call nothing resolves used to compile to
@@ -655,7 +664,7 @@ fn closure_call_respects_fast_paths_and_sanitizes_global_closure() {
         .expect("declare global");
     let mut globals = HashMap::new();
     globals.insert("__g_cb".to_string(), Global { data: g_id, flags: MemFlags::new() });
-    let lines = vec!["call 2 __g_cb int 0", "ret 2"];
+    let lines = vec!["load 1 __g_cb", "callc 2 1 int 0", "ret 2"];
     let empty_funcs = HashMap::new();
     let empty_lits = HashMap::new();
     let empty_structs = HashSet::new();
@@ -772,7 +781,7 @@ fn malformed_ir_bounds_duplicate_labels_and_arity_return_compile_error() {
 }
 
 #[test]
-fn nonneg_ignores_shadowed_local_or_global_length_calls() {
+fn a_length_call_is_nonneg_unless_a_function_has_its_name() {
     use crate::ir_consumer::passes::nonneg::var_ranges;
     let body = vec![
         vec!["iconst", "1", "0"],
@@ -780,22 +789,13 @@ fn nonneg_ignores_shadowed_local_or_global_length_calls() {
         vec!["call", "2", "bytes_len", "int", "1", "1"],
         vec!["store", "x", "2"],
     ];
-    let ranges = var_ranges(&body, &[], |_| false, |_| false);
-    assert!(
-        !ranges.get("x").is_some_and(|r| r.is_nonneg()),
-        "local-shadowed bytes_len must not be treated as nonneg"
-    );
-
-    let body_global = vec![
-        vec!["iconst", "1", "0"],
-        vec!["call", "2", "bytes_len", "int", "1", "1"],
-        vec!["store", "y", "2"],
-    ];
-    let ranges_g = var_ranges(&body_global, &[], |n| n == "bytes_len", |_| false);
-    assert!(
-        !ranges_g.get("y").is_some_and(|r| r.is_nonneg()),
-        "global-shadowed bytes_len must not be treated as nonneg"
-    );
+    let is_nonneg = |is_own: fn(&str) -> bool| {
+        var_ranges(&body, &[], |_| false, is_own)
+            .get("x")
+            .is_some_and(|r| r.is_nonneg())
+    };
+    assert!(is_nonneg(|_| false), "a variable called bytes_len is not what the call names");
+    assert!(!is_nonneg(|name| name == "bytes_len"));
 }
 
 #[test]
@@ -1034,12 +1034,8 @@ fn scan_known_closures_ignores_branch_only_local_closure_store() {
     ];
     let tokenized: Vec<Vec<&str>> = lines.iter().map(|l| l.split_whitespace().collect()).collect();
     let params = vec!["cond".to_string()];
-    let (known_regs, known_vars) =
+    let known_regs =
         super::passes::scans::scan_known_closures(&tokenized, &params, &HashMap::new());
-    assert!(
-        !known_vars.contains_key("f"),
-        "branch-only local store must not mark `f` unconditionally known"
-    );
     assert!(
         !known_regs.contains_key(&3),
         "load of branch-only local `f` must not mark reg 3 known"
@@ -1048,7 +1044,8 @@ fn scan_known_closures_ignores_branch_only_local_closure_store() {
 
 #[test]
 fn shadowed_short_runtime_name_compiles_with_integer_add() {
-    // Calling a user `func pow 2 int` and adding 1 must lower to iadd, not fadd.
+    // Calling a user `func pow 2 int` and adding 1 must lower to iadd, not fadd. The call
+    // names the function, also beside a variable and a struct called `pow`.
     let ir = "\
 func pow 2 int
 param x word
@@ -1061,6 +1058,7 @@ endfunc
 func main 0 int
 iconst 1 3
 iconst 2 4
+store pow 2
 call 3 pow int 2 1 2
 store z 3
 load 4 z
@@ -1082,14 +1080,14 @@ endfunc
     let mut declared_funcs = HashMap::new();
     declared_funcs.insert("pow".to_string(), pow_id);
     let empty_lits = HashMap::new();
-    let empty_structs = HashSet::new();
+    let structs = HashSet::from(["pow".to_string()]);
     let empty_globals = HashMap::new();
     let mctx = ModuleCtx {
         runtime_funcs: &runtime,
         declared_funcs: &declared_funcs,
         c_functions: &Default::default(),
         string_lits: &empty_lits,
-        struct_names: &empty_structs,
+        struct_names: &structs,
         global_data: &empty_globals,
         str_globals: &[],
         preempt_flag: None,
@@ -1104,6 +1102,7 @@ endfunc
     let main_lines = vec![
         "iconst 1 3",
         "iconst 2 4",
+        "store pow 2",
         "call 3 pow int 2 1 2",
         "store z 3",
         "load 4 z",
@@ -1116,6 +1115,7 @@ endfunc
     let clif = func.display().to_string();
     assert!(!clif.contains("fadd"), "shadowed pow must not promote to fadd:\n{clif}");
     assert!(clif.contains("iadd"), "expected integer iadd:\n{clif}");
+    assert!(!clif.contains("call_indirect"), "a variable took the call:\n{clif}");
     compile_with_runtime_for_ir(ir).expect("full module with shadowed pow compiles");
 }
 
@@ -1925,11 +1925,13 @@ endfunc
         "expected __pith_safepoint_yield PreserveAll trampoline in compiled object"
     );
     if let (Some(stub), Some(spin)) = (stub_sym, spin_sym) {
+        // each function has a section of its own
+        let place = |symbol: &cranelift_object::object::Symbol<'_, '_>| symbol.section_index().map(|section| section.0);
         assert!(
-            stub.address() > spin.address(),
-            "expected __pith_safepoint_yield to be emitted after user functions (stub={:#x}, spin={:#x})",
-            stub.address(),
-            spin.address()
+            place(&stub) > place(&spin),
+            "expected __pith_safepoint_yield to be emitted after user functions (stub={:?}, spin={:?})",
+            place(&stub),
+            place(&spin)
         );
     }
 

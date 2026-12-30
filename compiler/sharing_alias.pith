@@ -1,6 +1,6 @@
 # sharing_alias.pith — E248/E275/E276/E309 interprocedural buffer-alias soundness pass
 
-from ast import Node, get_node, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
+from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_struct_field_default_node
@@ -863,7 +863,7 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
     # an enum variant or a builtin function keeps nothing. a method on a
     # value whose type names no declaration may keep its receiver and
     # arguments.
-    if node.kind == "method_call" and receiver_kind(node.children[0]) == "":
+    if node.kind == "method_call" and receiver_kind(node.children[0]) == "" and not makes_variant(af, idx):
         for child in node.children:
             push_alias_event(body, "escape", -1, arg_value(child), idx, block, "")
 
@@ -974,6 +974,11 @@ fn receiver_kind(idx: Int) -> String:
         if get_type_info(t).kind != kind:
             return ""
     return kind
+
+# whether the call makes a variant of a generic enum. the `Opt` of `Opt.Some(x)` has no type, and
+# the checker records the enum for the call.
+fn makes_variant(af: AliasFlow, call: Int) -> Bool:
+    return af.defs.contains_key(call) and node_kind(af.defs[call]) == "enum_decl"
 
 fn receiver_is_runtime_buffer(idx: Int) -> Bool:
     for t in node_typings(idx):
@@ -1268,7 +1273,7 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
                 else:
                     part_roots(af, av, r)
             return
-        if rkind == "":
+        if rkind == "" and not makes_variant(af, idx):
             push_source(r.sources, "x")
             return
         if content_safe(af, idx):

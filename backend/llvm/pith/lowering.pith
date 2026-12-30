@@ -68,7 +68,7 @@ pub struct View:
     pub value: String
 
 # what a register holds.
-pub struct Held:
+pub struct Register:
     pub value: String
     # the same as a double, for one that was computed as such
     pub float: String? = none
@@ -83,7 +83,7 @@ pub struct Lowering:
     pub number: Int
     pub code: List[Instruction]
 
-    # what facts.pith finds out ahead of the first line. nothing changes it afterwards.
+    # what function_facts.pith finds out ahead of the first line. nothing changes it afterwards.
     #
     # the calls, by line, that became the runtime call they forward to
     pub forwarded: Map[Int, Forward] = {}
@@ -124,7 +124,7 @@ pub struct Lowering:
     pub seen: Set[String] = {}
     # set while lowering an unchecked copy
     pub loop_copy: LoopCopy? = none
-    registers: Map[String, Held] = {}
+    registers: Map[String, Register] = {}
     # the registers with the address of an array, which is not a word and so not in
     # `registers`
     pub addresses: Map[String, String] = {}
@@ -269,18 +269,18 @@ impl Lowering:
             _ => self.instruction("{kind.widen} {kind.name} {value} to i64")
 
     # note what a register holds from here on.
-    pub fn hold(register: String, held: Held):
+    pub fn hold(register: String, held: Register):
         if number(register).unwrap_or(-1) < 0:
             self.fail_with("bad register {register} in {self.function.name}")
         self.registers[register] = held
 
     # set a register to a value.
     pub fn set(register: String, value: String):
-        self.hold(register, Held(value))
+        self.hold(register, Register(value))
 
     # set a register to a double.
     pub fn set_double(register: String, value: String):
-        self.hold(register, Held(self.as_word(value), value))
+        self.hold(register, Register(self.as_word(value), value))
 
     # set a register to a truth value.
     pub fn set_bool(register: String, value: String):
@@ -353,7 +353,7 @@ impl Lowering:
             value := self.load_variable(name)
             if name == "__closure" and self.vouched.contains("%a0"):
                 self.vouched.add(value)
-            self.hold(register, Held(value: value, prefix: self.literal_variables.get(name)))
+            self.hold(register, Register(value: value, prefix: self.literal_variables.get(name)))
         elif self.program.globals.contains_key(name):
             self.set(register, self.instruction("load i64, ptr {self.address(name)}, align 8{GLOBAL_MARK}"))
         elif self.program.structs.contains(name):

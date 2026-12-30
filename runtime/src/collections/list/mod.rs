@@ -1,6 +1,6 @@
 //! List[T]: an ordered, reference-counted collection.
 //!
-//! The storage is a Rust `Vec` behind a `#[repr(C)]` header whose field
+//! The storage is a buffer of words behind a `#[repr(C)]` header whose field
 //! offsets the codegen reads directly for its inlined fast paths.
 
 use crate::runtime_core::VecParts;
@@ -30,10 +30,9 @@ pub struct PithList {
 
 /// The list behind a handle.
 ///
-/// Eight-byte elements (ints, floats, bools and every heap handle) live
-/// packed in `values`; any other element size keeps one byte vector per
-/// element in `elements`. Heap elements are stored as handles, and
-/// `type_tag` says which retain/release pair they take.
+/// Every element is one word in `values`: an int, a float, a bool, or the
+/// handle of a heap value. `type_tag` says which retain/release pair the
+/// handles take.
 #[repr(C)]
 pub struct ListImpl {
     /// Magic number to identify ListImpl pointers (0x464F5247 = "FORG")

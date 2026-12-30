@@ -752,10 +752,8 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     ir_emit("store {temp_name} {ok_value_r}")
     ir_emit("jmp " + merge_l)
     ir_emit_label(fallback_l)
-    # build the fallback INSIDE the error arm: on the ok path it is never
-    # needed, and evaluating it eagerly before the branch leaked a heap default
-    # (`r.unwrap_or(bytes.empty())`) every ok iteration. this mirrors the
-    # optional unwrap_or, which already defers its default into the none arm.
+    # build the fallback INSIDE the error arm: the ok path never needs it, and
+    # nothing there would release a heap default (`r.unwrap_or(bytes.empty())`)
     if operand_class != "borrowed":
         ir_inflight_push(box_r, "result:" + recv_tid.to_string())
     # consumers treat every heap-kind unwrap_or value as owned and release it,
@@ -901,11 +899,9 @@ fn ir_emit_indirect_expr_call(idx: Int, node: Node, callee_idx: Int, hooks: IrEm
         ir_rc_release_reg(callee_r, callee_pin)
     # the callee expression is a value like any other, and this call is its
     # only consumer. a lambda literal, a named function, a call that built a
-    # closure and a payload pulled out of an optional all arrive owned, so
-    # without this release the whole environment allocation stranded per
-    # call, around 190 bytes a round for `mk(i)(1)`, and every extraction
-    # spelling that calls what it pulled out. a borrowed callee (a local, a
-    # struct field, a container element) belongs to its owner: left alone.
+    # closure (`mk(i)(1)`) and a payload pulled out of an optional all arrive
+    # owned. a borrowed callee (a local, a struct field, a container element)
+    # belongs to its owner: left alone.
     if not ir_expr_is_borrowed(callee_idx):
         ir_rc_release_reg(callee_r, "closure")
     return r

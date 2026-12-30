@@ -49,26 +49,22 @@ pub unsafe extern "C" fn pith_list_new_struct() -> PithList {
 }
 
 /// List that owns Bytes elements (List[Bytes]): push/insert retain, and the
-/// free-time cascade releases each element. without this a List[Bytes] was
-/// created untagged, so a literal like `[buf]` stored a handle the list did
-/// not own and the element was freed out from under it at scope exit.
+/// free-time cascade releases each element.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_bytes() -> PithList {
     new_list(ListTypeTag::Bytes)
 }
 
 /// List that owns closure elements (List[fn(...) -> T]): push/insert retain,
-/// and the free-time cascade releases each element. a route table or a
-/// middleware chain is exactly this shape, and untagged it held handles it
-/// did not own -- so an owned closure handed to a function that stored one
-/// was freed at the call site while the list still pointed at it.
+/// and the free-time cascade releases each element. A route table or a
+/// middleware chain is such a list.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_closure() -> PithList {
     new_list(ListTypeTag::Closure)
 }
 
-/// a list of channel handles owns one count per element, like a list of any
-/// other counted handle; without the tag it held handles it did not own.
+/// List of channel handles: owns one count per element, like a list of any
+/// other counted handle.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_channel() -> PithList {
     new_list(ListTypeTag::Channel)

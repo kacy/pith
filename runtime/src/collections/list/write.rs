@@ -113,9 +113,8 @@ pub unsafe extern "C" fn pith_list_push_value(list: PithList, value: i64) {
 /// which is what leaves a directly stored temporary with exactly one owner.
 ///
 /// An untagged list holds no counts at all, so there is nothing for it to
-/// take: the caller's count stays outstanding, exactly as it did before.
-/// That is a leak rather than an element the list cannot keep alive, which
-/// is why the ownership decision lives here and not in the emitter.
+/// take, and the caller's count stays outstanding: a leak rather than an
+/// element that the list can't keep alive.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_push_value_owned(list: PithList, value: i64) {
     // SAFETY: Preconditions forwarded from caller.

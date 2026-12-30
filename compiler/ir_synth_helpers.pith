@@ -40,8 +40,8 @@ pub fn ir_emit_some_over(value_r: Int, val_idx: Int, retain_borrowed: Bool) -> I
     actual_tid := c_get_expr_type(val_idx)
     # an optional handed to a deeper optional (`x: Int?` into an `Int??`): the
     # inner shell is the payload, and the outer shell owns it the way it owns
-    # a tuple payload. the checker's record brought the value here; without it
-    # the kind test above called the inner shell the outer one (#1051).
+    # a tuple payload. only the checker's record tells the two apart: by the
+    # kind test above the inner shell is already the outer one.
     if actual_tid >= 0 and get_type_info(actual_tid).kind == "optional":
         ir_optional_tuple_dtor_needed = true
         return ir_emit_owned_some_taking(value_r, val_idx, "tuple", "tuple", retain_borrowed)
@@ -938,9 +938,8 @@ fn ir_record_closure_param_return(param_idx: Int):
 pub fn ir_emit_named_param(name: String, param_type: String):
     r := ir_reg()
     # a `mut` parameter's node value carries the flag (`p mut`), which the
-    # consumer reads off the param line. the name the body uses is the bare
-    # one: keyed with the flag, nothing could find the parameter, so a body
-    # that reassigned it never took ownership of the new value and leaked it.
+    # consumer reads off the param line. the body uses the bare name, so
+    # that is the key.
     bare := name.strip_suffix(" mut").unwrap_or(name)
     ir_var_regs.insert(bare, r)
     if param_type.len() > 0:

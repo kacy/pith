@@ -445,12 +445,11 @@ fn ir_known_method_return_type(obj_type: String, meth: String) -> String:
         return "bool"
     # `to_string` on a scalar kind mints a fresh string. this is the emitter's
     # own inference, consulted only where the checked type is absent, and the
-    # retkind is what pairs the fresh buffer with a release: "unknown" here
-    # leaked every such temporary (issue #949). gated on the scalar kinds only: a string
-    # receiver lowers to identity (no fresh buffer, the receiver register
-    # itself), so kinding it would hand the borrow classifier a value it
-    # releases out from under the receiver's owner; an unresolved receiver
-    # stays unknown rather than guessed at.
+    # retkind is what pairs the fresh buffer with a release. gated on the
+    # scalar kinds only: a string receiver lowers to identity (no fresh
+    # buffer, the receiver register itself), so kinding it would hand the
+    # borrow classifier a value it releases out from under the receiver's
+    # owner; an unresolved receiver stays unknown rather than guessed at.
     if meth == "to_string" and (obj_type == "int" or obj_type == "float" or obj_type == "bool"):
         return "string"
     string_type := ir_known_string_method_return_type(meth)
@@ -1207,11 +1206,8 @@ pub fn ir_method_call_arg_expr(node: Node, arg_index: Int) -> Int:
 
 # a channel send hands the value to whoever receives it, on another task and
 # usually after the sender's frame is gone. both forms transfer ownership, so
-# both need the same count: try_send used to be missing here, which let a
-# borrowed value (`ch.try_send(wire.ok)`) reach the receiver with no count of
-# its own and an owned temporary be released the moment the call returned.
-# a send that fails leaves the extra count behind: a bounded leak, and the
-# same trade already accepted for the blocking form.
+# both need the same count. a send that fails leaves the extra count behind: a
+# bounded leak.
 pub fn ir_is_channel_send_name(emit_name: String) -> Bool:
     if emit_name == "send" or emit_name == "channel_send":
         return true
@@ -1530,10 +1526,8 @@ pub fn ir_enter_return_type(decl_idx: Int):
     ir_current_func_optional_inner_kind = if is_optional: ir_kind_or_unknown(get_type_info(tid).inner) else: ""
     ir_current_func_miss_fails = ir_fn_miss_fails(decl_idx)
 
-# true when the function declared at `fn_idx` returns a Result (T! or T!E).
-# used to decide whether index-expression codegen should propagate a fail
-# on miss.
-# true for `T!` and `T!String`: the function's error can hold a miss message.
+# whether a missing key or index fails the function declared at `fn_idx`. true for `T!` and
+# `T!String`, whose error can hold the message.
 pub fn ir_fn_miss_fails(fn_idx: Int) -> Bool:
     node := get_node(fn_idx)
     for child in node.children:

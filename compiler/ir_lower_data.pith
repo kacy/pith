@@ -56,8 +56,7 @@ pub fn ir_emit_weak_payload_with(val_idx: Int, hooks: IrEmitHooks) -> Int:
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", val_r)
     # so does a fresh struct (`h.w = Child(n: 1)`): nothing holds its strong
     # count, so it is dropped here and the field reads back none, as for any
-    # target whose last strong reference is gone. kept, the count leaked the
-    # struct and the field read it back alive.
+    # target whose last strong reference is gone.
     elif value_kind == "struct" and not ir_expr_is_borrowed(val_idx):
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", val_r)
     return payload_r
@@ -127,7 +126,7 @@ fn ir_emit_optional_for_target(val_idx: Int, vn: Node, target_inner: String, hoo
         if ir_value_is_already_the_optional(val_idx, get_type_info(actual_tid), target_inner):
             # owned at this position: take a count when it arrives borrowed so
             # the holder can release it. a freshly wrapped optional below is
-            # already owned, and the struct-construction site no longer retains
+            # already owned, and the struct-construction site doesn't retain
             # tuple-typed fields, so this is the single owning retain.
             if ir_expr_is_borrowed(val_idx):
                 ir_rc_retain_reg(value_r, "tuple")
@@ -141,8 +140,7 @@ pub fn ir_emit_value_for_target_inner_with(val_idx: Int, target_type: String, ta
         return ir_emit_optional_for_target(val_idx, vn, target_inner, hooks)
     # an empty literal the checker typed builds from that type, which knows
     # the element and value types; the target name below is only the
-    # container kind. a `{}` field of a Map[String, String] built from the
-    # name alone was a map that owned none of the strings stored into it.
+    # container kind, and a map built from it owns none of its strings.
     if ir_empty_literal_is_typed(val_idx, vn):
         return hooks.emit_expr(val_idx)
     empty_init_call := ir_empty_collection_init_call_name(vn.kind, vn.children.len(), ir_bytes_keyed_target(val_idx, target_type))
@@ -547,11 +545,6 @@ pub fn ir_emit_owned_field_default(sname: String, tid: Int, field_name: String, 
         return r
     return ir_emit_inline_default(sname, tid, field_name, default_idx, hooks)
 
-# emit a struct built with named fields (`Point(x: 3, y: 4)`). fields can be
-# given in any order and any defaulted field may be omitted, so we walk the
-# struct's declaration order and pull each field's value by name, falling back
-# to its default. the checker has already validated names and required fields.
-# `tid` is the construction's checked type id (or -1), used to resolve the field
 fn ir_try_claim_return_move(value_idx: Int, field_kind: String) -> Bool:
     if field_kind.len() == 0 or field_kind == "tuple" or ir_return_move_candidates.len() == 0:
         return false
@@ -732,8 +725,8 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
             if ir_expr_is_borrowed(arg_idx) and not c_argument_widens(arg_idx):
                 if not ir_try_claim_return_move(arg_idx, payload_kind):
                     ir_rc_retain_reg(arg_r, payload_kind)
-            # it is in flight while the rest of the payload is built:
-            # `Pair.Of(name(), parse_int(body)!)` leaked the name when the parse failed
+            # it is in flight while the rest of the payload is built, which can
+            # leave the function: `Pair.Of(name(), parse_int(body)!)`
             ir_inflight_push(arg_r, payload_kind)
             inflight = inflight + 1
         payload.push(arg_r)
@@ -833,9 +826,7 @@ pub fn ir_emit_set_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         ir_emit_call2(ir_reg(), ir_set_call("set_add", literal_type), "void", set_r, elem_r)
         # a set copies the element bytes into its own storage rather than
         # keeping the caller's value, so a freshly built element dies right
-        # here. `s.add("s-" + tag)` gets that release from the general call
-        # path; the literal had no such path and stranded one element per
-        # entry, which is why the same set built by adding was flat.
+        # here
         ir_release_owned_operand(child, elem_r, ir_infer_type(child))
     ir_inflight_drop(set_r)
     return set_r
@@ -899,8 +890,8 @@ pub fn ir_emit_list_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # at that owner's scope), so only release non-borrowed elements. untagged
     # (primitive) lists don't retain, so nothing to drop.
     retaining := ctor != "pith_list_new_default"
-    # the list is in flight while its elements are built: `[a()!, b()!]`
-    # leaked the list holding a's value when b failed
+    # the list is in flight while its elements are built, which can leave the
+    # function: `[a()!, b()!]`
     ir_inflight_push(list_r, "list")
     for child in node.children:
         elem_r := ir_emit_holder_value_with(child, elem_target, elem_inner, hooks)

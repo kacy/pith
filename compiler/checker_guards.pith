@@ -1114,6 +1114,10 @@ fn report_escape(at: Int, name: String, how: String):
 fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int, lock: String):
     node := get_node(idx)
     note_guarded_alias_at(idx, node, block)
+    if is_only_called_in(idx, block):
+        for child in get_node(node.children[node.children.len() - 1]).children:
+            check_escape_sites(child, inner, block, lock)
+        return
     if node.kind == "assignment" and node.children.len() >= 2:
         name := escaping_guarded_read(node.children[1])
         target := get_node(node.children[0])
@@ -1149,6 +1153,31 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int, lock: String)
         return
     for child in node.children:
         check_escape_sites(child, inner, block, lock)
+
+## whether `binding` names a closure that `block` only calls, so what it captures doesn't leave the
+## block with it. a closure that returns something which can have a buffer in it doesn't count.
+pub fn is_only_called_in(binding: Int, block: Int) -> Bool:
+    node := get_node(binding)
+    if node.kind != "binding" or node.children.is_empty() or node_kind(node.children[node.children.len() - 1]) != "lambda":
+        return false
+    tid := c_get_expr_type(node.children[node.children.len() - 1])
+    if is_error_type(tid) or get_type_info(tid).kind != "function":
+        return false
+    result := get_type_info(get_type_info(tid).return_type).kind
+    return (result == "primitive" or result == "void") and only_calls(block, binding, false)
+
+# whether each use of the local `decl` under a node calls it at once. in a closure, a task or a
+# `defer`, a call can run after the block.
+fn only_calls(idx: Int, decl: Int, is_later: Bool) -> Bool:
+    node := get_node(idx)
+    if node.kind == "ident":
+        return not definition_of_contains(idx) or definition_of_get(idx) != decl
+    later := is_later or ",lambda,spawn,defer,errdefer,".contains(",{node.kind},")
+    for child, i in node.children:
+        is_callee := i == 0 and node.kind == "call" and node_kind(child) == "ident"
+        if not (is_callee and not later) and not only_calls(child, decl, later):
+            return false
+    return true
 
 ## whether a `locked` block unconditionally takes the value read at `read_idx`
 ## out of its guard *after* the read: assigning the path a new value, or

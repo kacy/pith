@@ -1414,7 +1414,9 @@ A guarded field or global holding a collection, or a struct that reaches one
 outside a guard block, is reached safely only while its mutex is held. Inside
 `locked`, its value may not be stored in a variable declared outside the
 block, returned from the block, or captured by a closure made in the block.
-Each of these keeps a handle to the buffer after the lock is released.
+Each of these keeps a handle to the buffer after the lock is released. A
+closure with a name may capture one if the block does nothing with the closure
+but call it, and it returns a number, a `Bool`, a `String` or nothing.
 
 It also may not be stored into a container that outlives the block. That is
 a list, map, set or struct reached through a local declared outside the

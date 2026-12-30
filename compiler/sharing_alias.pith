@@ -4,7 +4,7 @@ from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collec
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_check_deferred_body
-from checker_guards import COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
+from checker_guards import is_only_called_in, COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
 from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_within
 
@@ -104,6 +104,7 @@ struct AliasSummary:
 # - "guarded": `b` is stored into the guarded `a` inside the `locked` block
 #   `block`; "guarded_init": `b` sets the guarded field or global `what` when
 #   it is built
+# - "capture": the closure `a`, made in a `locked` block, uses the local `b` from outside of it
 # - "drop": the call or the literal `a` makes a value whose `drop()` is `b`. it runs at some time
 #   after that, wherever the value has got to
 struct AliasEvent:
@@ -711,6 +712,10 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
     node := get_node(idx)
     kind := node.kind
     if kind == "lambda":
+        if block >= 0:
+            mut inside: Map[Int, Bool] := {}
+            collect_subtree(idx, inside)
+            push_captures(af, body, idx, idx, inside, block)
         # a closure's parameters take whatever it is called with
         for child in node.children:
             cn := get_node(child)
@@ -803,6 +808,13 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
             continue
         child_loop := if is_loop and not (kind == "for_stmt" and i == 0): idx else: loop_node
         alias_collect(af, body, child, in_lambda, block, child_loop)
+
+# note each use of a local under a closure whose declaration isn't `inside` of it
+fn push_captures(af: AliasFlow, body: AliasBody, lam: Int, idx: Int, inside: Map[Int, Bool], block: Int):
+    if ",ident,self,".contains(",{node_kind(idx)},") and af.defs.contains_key(idx) and not inside.contains_key(af.defs[idx]) and not names_global(af, idx):
+        push_alias_event(body, "capture", lam, idx, idx, block, "")
+    for child in get_node(idx).children:
+        push_captures(af, body, lam, child, inside, block)
 
 # how a local takes a value: "take" for a guarded path its `locked` block
 # then empties, else as alias_kind_of says
@@ -2812,8 +2824,15 @@ fn report_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it in a container that outlives the block", false)
         elif ev.kind == "escape" or ev.kind == "param_call":
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this hands it where the checker cannot follow it", false)
+        elif ev.kind == "capture" and not is_only_called_in(parent_of(body, ev.a), ev.block):
+            report_lock_leak(af, body, st, g, ev.b, ev.block, "a closure made inside the block captures it", true)
         elif ev.kind == "call":
             report_call_lock_leaks(af, body, st, g, ev)
+
+fn parent_of(body: AliasBody, idx: Int) -> Int:
+    if body.parents.is_empty():
+        note_parents(body.decl, body.parents)
+    return body.parents.get_default(idx, body.decl)
 
 # a guarded value passed to a callee that keeps it past the call
 fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent):

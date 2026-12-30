@@ -4,12 +4,10 @@
 #
 # usage: explain_case_failure.sh <expected-file> <stdout-file> <stderr-file> <exit-status>
 #
-# the corpus gates in the Makefile used to report only `FAIL <name>`. a
-# failure that never reproduces locally (#1092: a tls handshake test failing
-# in ci and nowhere else) then leaves nothing to work from: not whether the
-# program timed out, crashed, or printed a different line. this prints the
-# exit status (naming the `timeout` sentinel), the first lines of a unified
-# diff of expected against actual stdout, and the first lines of stderr.
+# some failures only happen in ci, so the log has to say whether the program
+# timed out, crashed, or printed a different line. this prints the exit status
+# (naming the `timeout` sentinel), the first lines of a unified diff of expected
+# against actual stdout, and the first lines of stderr.
 set -u
 
 expected="$1"

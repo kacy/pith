@@ -8,10 +8,8 @@
 # the reuse flag off. a later bind to that number fails with EADDRINUSE even
 # with SO_REUSEADDR set, so a corpus program with a fixed port there fails
 # whenever any program in the previous minute (or the ci runner itself) dialed
-# out from that number. #1092 was exactly this: the tls 1.2 tests had 13 such
-# ports and printed `listen-error` for one of them a few times a week in ci,
-# never locally, where nothing else was dialing. #1149 was the same collision
-# in tests/live, whose ports this check did not cover at the time.
+# out from that number. that happens a few times a week in ci, and never on a
+# machine where nothing else is dialing.
 #
 # only lines that name a port are inspected (a PORT constant, a listen or
 # dial, a per-case helper that takes the port as an argument), so a count or

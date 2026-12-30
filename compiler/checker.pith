@@ -1284,19 +1284,18 @@ fn refuse_builtin_type_name(node_idx: Int, use: String) -> Bool:
 # report each part of `decl` of one kind that has the name of a part ahead of it. a `guard`
 # block in a struct declares a field too, for its lock, and it comes after the others.
 fn refuse_repeated_names(decl: Node, kind: String):
-    mut lines: Map[String, Int] := {}
-    mut locks: Set[String] := {}
+    mut parts: Map[String, Int] := {}
     for child in decl.children:
         part := get_node(child)
         if part.kind != kind:
             continue
         name := binding_name(part.value)
-        if let line = lines.get(name):
-            fix := if locks.contains(name): "take out the other `{name}`: `guard {name}:` declares the lock itself" else: ""
-            report_error_with_fix_at_name(child, "E203", "duplicate definition of '{name}', which line {line} defines too", fix)
+        if let first = parts.get(name):
+            guarded := decl.children.filter(fn(field: Int) => guard_of_value(node_value(field)) == name)
+            fix := if guarded.is_empty(): "" else: "take out the other `{name}`: `guard {name}:` declares the lock itself"
+            report_error_with_fix_at_name(child, "E203", "duplicate definition of '{name}', which line {get_node(first).name_line} defines too", fix)
         else:
-            lines.insert(name, part.name_line)
-            locks.add(guard_of_value(part.value))
+            parts.insert(name, child)
 
 fn register_struct_declaration(node_idx: Int, node: Node):
     name := node.value

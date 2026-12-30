@@ -1496,7 +1496,10 @@ error[E276]: 'batch' keeps its value until the function returns, after the lock 
 
 A function of its own drops the value when it returns, while the caller still has the lock. A
 value without a name, as in `Batch(cache.items).rows.len()`, is dropped inside the block. A
-`drop` that uses only other fields of the value is allowed.
+`drop` that uses only other fields of the value is allowed. The types of an interface value and
+of a closure don't tell what is inside, so the checker looks at the functions that made the
+value: `size := sizer(Batch(cache.items))` is refused when the closure that `sizer` returns
+keeps the batch.
 
 A value stored into a guarded collection is reached under the lock from then
 on, so nothing outside the lock may still hold it. It must be fresh or a

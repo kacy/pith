@@ -7,15 +7,15 @@
 
 from ast import Node, get_node, node_kind, unwrap_tail_match, collect_tail_match_exprs
 from checker_diagnostics import checker_current_file_path, checker_is_reporting, report_error_with_fix_at
-from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type, is_type_argument
+from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_runtime_buffer_type, is_type_argument, parse_integer_string, writes_through_pointer
 from errors import Diagnostic
 from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
 from types import get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
 
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
-## methods that mutate a std.bytes ByteBuffer or ByteArray in place.
-pub BYTE_BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,room,grew,"
+## the methods that write to a value for which writes_through_pointer is true.
+pub BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,room,grew,wipe,"
 
 # the mutex paths held at the statement being checked: the function's
 # `holding` paths first, then the `locked` blocks around the statement,
@@ -318,6 +318,23 @@ fn locked_path_variables(idx: Int) -> List[String]:
 pub fn locked_body_reassigns(body_idx: Int, path_idx: Int) -> String:
     return reassigned_part(body_idx, locked_path_key(path_idx), locked_path_variables(path_idx))
 
+## whether the mutex path at `path_idx` names the same mutex on each pass of `loop_node`, in the
+## function `fn_decl`. the path can use a mutex global, a number as its shard, `self`, and locals
+## from outside of the loop.
+pub fn is_one_lock_in(fn_decl: Int, loop_node: Int, path_idx: Int) -> Bool:
+    node := get_node(path_idx)
+    if node.kind == "index" and node.children.len() >= 2:
+        return node_kind(node.children[0]) == "ident" and node_kind(node.children[1]) == "int_lit"
+    if node.kind != "field_access":
+        return node.kind == "ident"
+    base := node.children[0]
+    decl := if node_kind(base) == "ident" and definition_of_contains(base): definition_of_get(base) else: -1
+    is_local := node_kind(base) == "self" or (is_under(fn_decl, decl) and not is_under(loop_node, decl))
+    return is_local and locked_body_reassigns(loop_node, path_idx) == ""
+
+fn is_under(idx: Int, wanted: Int) -> Bool:
+    return idx == wanted or get_node(idx).children.filter(fn(child: Int) => is_under(child, wanted)).len() > 0
+
 fn reassigned_part(idx: Int, path: String, variables: List[String]) -> String:
     node := get_node(idx)
     if node.kind == "lambda":
@@ -367,7 +384,7 @@ pub fn buffer_path(tid: Int, seen: Map[Int, Bool]) -> String:
             if inner != "":
                 return join_buffer_path(i.to_string(), inner)
         return ""
-    if info.kind == "struct" and is_runtime_buffer_type(tid):
+    if info.kind == "struct" and writes_through_pointer(tid):
         return "."
     if (info.kind != "struct" and info.kind != "enum") or seen.contains_key(tid):
         return ""
@@ -698,9 +715,9 @@ pub fn shared_field_errors() -> List[Diagnostic]:
 fn is_frozen_mutator_call(node: Node) -> Bool:
     if COLLECTION_MUTATORS.contains("," + node.value + ","):
         return true
-    if BYTE_BUFFER_MUTATORS.contains("," + node.value + ","):
+    if BUFFER_MUTATORS.contains("," + node.value + ","):
         recv_tid := c_get_expr_type(node.children[0])
-        if not is_error_type(recv_tid) and is_runtime_buffer_type(recv_tid):
+        if not is_error_type(recv_tid) and writes_through_pointer(recv_tid):
             return true
     return false
 
@@ -788,6 +805,21 @@ pub fn global_guard_key_of(decl_idx: Int) -> String:
         return "m:#" + d.to_string()
     return "m:" + owner + ":" + guard
 
+## which shard of its guard the path `idx` reads, as in "[0]", when it is an element of a global
+## with a guard such as `shard[4]`. "[?]" is any shard, and "" is every other path.
+pub fn shard_of(idx: Int) -> String:
+    node := get_node(idx)
+    if node.kind != "index" or node.children.len() < 2 or not definition_of_contains(node.children[0]):
+        return ""
+    lock := global_guard_key_of(definition_of_get(node.children[0])).strip_prefix("m:#").unwrap_or("")
+    if lock == "":
+        return ""
+    mutex := get_node(parse_integer_string(lock))
+    if mutex.children.len() == 0 or get_node(mutex.children[mutex.children.len() - 1]).kind != "list":
+        return ""
+    key := shard_index_key_pair(node.children[1]).1
+    return if key == "": "[?]" else: "[{key}]"
+
 ## the first guarded field or guarded global a path passes through, or ""
 pub fn guarded_segment(idx: Int) -> String:
     node := get_node(idx)
@@ -814,7 +846,7 @@ pub fn guarded_segment(idx: Int) -> String:
     return ""
 
 ## canonical lock identity of the guard protecting the path `idx`, or "".
-## distinguishes distinct instances (`a.items` vs `b.items`), distinct structs,
+## distinguishes distinct instances (`a.items` vs `b.items`), distinct structs, distinct shards,
 ## and struct fields vs module globals so cross-lock aliasing cannot pass E276.
 pub fn guarded_lock_key(idx: Int) -> String:
     node := get_node(idx)
@@ -844,7 +876,9 @@ pub fn guarded_lock_key(idx: Int) -> String:
                 return ""
         return guarded_lock_key(node.children[0])
     if node.kind == "index" and node.children.len() >= 1:
-        return guarded_lock_key(node.children[0])
+        shard := shard_of(idx)
+        # any two of the shards that the checker can't name may differ
+        return if shard == "[?]": "" else: guarded_lock_key(node.children[0]) + shard
     return ""
 
 ## type-level guard identity of the guard protecting `idx` (struct-type + guard
@@ -932,11 +966,18 @@ fn returns_parameter(decl: Int) -> Bool:
 
 fn expr_returns_parameter(expr_idx: Int, decl: Int) -> Bool:
     root := path_root_node(expr_idx)
-    if root >= 0 and definition_of_contains(root):
+    if root < 0:
+        return false
+    if definition_of_contains(root):
         target := definition_of_get(root)
-        if target == decl or get_node(target).kind == "param":
-            return true
-    return false
+        return target == decl or get_node(target).kind == "param"
+    # a function further down has not been checked yet, so its names have no declaration
+    name := get_node(root).value
+    return node_kind(root) == "self" or get_node(decl).children.filter(fn(child: Int) => is_param_named(child, name)).len() > 0
+
+fn is_param_named(idx: Int, name: String) -> Bool:
+    node := get_node(idx)
+    return node.kind == "param" and node.value.strip_suffix(" mut").unwrap_or(node.value) == name
 
 fn tail_match_returns_parameter(match_idx: Int, decl: Int) -> Bool:
     mut exprs: List[Int] := []
@@ -1055,12 +1096,12 @@ fn collect_guarded_aliases_in_block(idx: Int, inner: Map[Int, Bool], block: Int)
     for child in node.children:
         collect_guarded_aliases_in_block(child, inner, block)
 
-# the key of the lock that a `locked` statement takes, as guarded_lock_key writes it for what the
-# lock guards. a shard has the key of its whole guard.
-fn key_of_lock(mutex: Int) -> String:
+## the key of the lock that a `locked` statement or a `holding` names, as guarded_lock_key writes
+## it for what the lock guards.
+pub fn key_of_lock(mutex: Int) -> String:
     node := get_node(mutex)
-    if node.kind == "index" and node.children.len() > 0:
-        return key_of_lock(node.children[0])
+    if node.kind == "index" and node.children.len() >= 2:
+        return "{key_of_lock(node.children[0])}[{shard_index_key_pair(node.children[1]).1}]"
     if definition_of_contains(mutex):
         return "m:#{definition_of_get(mutex)}"
     base := if node.kind == "field_access": locked_path_key(node.children[0]) else: ""
@@ -1090,6 +1131,10 @@ fn report_escape(at: Int, name: String, how: String):
 fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int, lock: String):
     node := get_node(idx)
     note_guarded_alias_at(idx, node, block)
+    if is_only_called_in(idx, block):
+        for child in get_node(node.children[node.children.len() - 1]).children:
+            check_escape_sites(child, inner, block, lock)
+        return
     if node.kind == "assignment" and node.children.len() >= 2:
         name := escaping_guarded_read(node.children[1])
         target := get_node(node.children[0])
@@ -1126,6 +1171,31 @@ fn check_escape_sites(idx: Int, inner: Map[Int, Bool], block: Int, lock: String)
     for child in node.children:
         check_escape_sites(child, inner, block, lock)
 
+# whether `binding` names a closure that `block` only calls, so what it captures doesn't leave the
+# block with it. a closure that returns something which can have a buffer in it doesn't count.
+fn is_only_called_in(binding: Int, block: Int) -> Bool:
+    node := get_node(binding)
+    if node.kind != "binding" or node.children.is_empty() or node_kind(node.children[node.children.len() - 1]) != "lambda":
+        return false
+    tid := c_get_expr_type(node.children[node.children.len() - 1])
+    if is_error_type(tid) or get_type_info(tid).kind != "function":
+        return false
+    result := get_type_info(get_type_info(tid).return_type).kind
+    return (result == "primitive" or result == "void") and only_calls(block, binding, false)
+
+# whether each use of the local `decl` under a node calls it at once. in a closure or a task, a call
+# can run after the block.
+fn only_calls(idx: Int, decl: Int, is_later: Bool) -> Bool:
+    node := get_node(idx)
+    if node.kind == "ident":
+        return not definition_of_contains(idx) or definition_of_get(idx) != decl
+    later := is_later or ",lambda,spawn,".contains(",{node.kind},")
+    for child, i in node.children:
+        is_callee := i == 0 and node.kind == "call" and node_kind(child) == "ident"
+        if not (is_callee and not later) and not only_calls(child, decl, later):
+            return false
+    return true
+
 ## whether a `locked` block unconditionally takes the value read at `read_idx`
 ## out of its guard *after* the read: assigning the path a new value, or
 ## removing the element read (`v = xs[k]` then `xs.remove(k)`). an assignment
@@ -1154,36 +1224,56 @@ pub fn block_replaces(block: Int, read_idx: Int) -> Bool:
     mut pass := 0
     while pass < 6:
         before := tainted.len()
-        collect_tainted_locals(block, path, tainted)
+        collect_tainted_locals(block, read_idx, tainted)
         if tainted.len() == before:
             break
         pass += 1
     return block_replaces_after_read(block, path, read_idx, remove_base, remove_key, remove_key_is_ident, tainted)
 
-fn collect_tainted_locals(idx: Int, path: String, tainted: Map[Int, Bool]):
+fn collect_tainted_locals(idx: Int, read_idx: Int, tainted: Map[Int, Bool]):
     node := get_node(idx)
     if node.kind == "binding" and node.children.len() > 0:
         rhs := node.children[node.children.len() - 1]
-        if expr_mentions_guarded_or_tainted(rhs, path, tainted):
+        if expr_mentions_guarded_or_tainted(rhs, read_idx, tainted):
             tainted.insert(idx, true)
     elif node.kind == "assignment" and node.children.len() >= 2:
         lhs := get_node(node.children[0])
         if lhs.kind == "ident" and definition_of_contains(node.children[0]):
-            if expr_mentions_guarded_or_tainted(node.children[1], path, tainted):
+            if expr_mentions_guarded_or_tainted(node.children[1], read_idx, tainted):
                 tainted.insert(definition_of_get(node.children[0]), true)
     for child in node.children:
-        collect_tainted_locals(child, path, tainted)
+        collect_tainted_locals(child, read_idx, tainted)
 
-fn expr_mentions_guarded_or_tainted(idx: Int, path: String, tainted: Map[Int, Bool]) -> Bool:
-    if locked_path_key(idx) == path or guarded_segment(idx) != "":
+# whether a value can hold what the guarded path `read_idx` reads. what another lock guards can't.
+fn expr_mentions_guarded_or_tainted(idx: Int, read_idx: Int, tainted: Map[Int, Bool]) -> Bool:
+    if locked_path_key(idx) == locked_path_key(read_idx):
         return true
+    if guarded_segment(idx) != "":
+        return not are_two_locks(guarded_lock_key(idx), guarded_lock_key(read_idx))
     node := get_node(idx)
     if node.kind == "ident" and definition_of_contains(idx) and tainted.contains_key(definition_of_get(idx)):
         return true
     for child in node.children:
-        if expr_mentions_guarded_or_tainted(child, path, tainted):
+        if expr_mentions_guarded_or_tainted(child, read_idx, tainted):
             return true
     return false
+
+# whether two keys of guarded_lock_key name two locks for sure: those of two module guards, or of
+# two shards with a number as index. `a.mu` and `b.mu` can be one lock, and so can `shard[i]` and
+# `shard[j]`.
+fn are_two_locks(first: String, second: String) -> Bool:
+    if not first.starts_with("m:#") or not second.starts_with("m:#"):
+        return false
+    first_parts := first.split("[")
+    second_parts := second.split("[")
+    if first_parts[0] != second_parts[0]:
+        return true
+    return first_parts.len() == 2 and second_parts.len() == 2 and is_number(first_parts[1]) and is_number(second_parts[1]) and first_parts[1] != second_parts[1]
+
+# whether `shard` is the end of a shard's key, as in "0]", with a plain number
+fn is_number(shard: String) -> Bool:
+    number := shard.strip_suffix("]").unwrap_or("")
+    return number != "" and parse_integer_string(number).to_string() == number
 
 fn type_is_immutable_scalar_inner(tid: Int, seen: Map[Int, Bool]) -> Bool:
     if tid < 0 or is_error_type(tid):
@@ -1321,7 +1411,7 @@ fn stmt_replaces_unconditionally(idx: Int, path: String, read_idx: Int, remove_b
     node := get_node(idx)
     if node.kind == "assignment" and node.children.len() >= 2 and node.children[1] != read_idx:
         if locked_path_key(node.children[0]) == path and locked_path_key(node.children[1]) != path:
-            if not stmt_may_exit_early(node.children[1]) and not expr_mentions_guarded_or_tainted(node.children[1], path, tainted):
+            if not stmt_may_exit_early(node.children[1]) and not expr_mentions_guarded_or_tainted(node.children[1], read_idx, tainted):
                 return true
     if stmt_is_remove_call(idx, remove_base, remove_key, remove_key_is_ident):
         return true

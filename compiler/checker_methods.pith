@@ -10,8 +10,9 @@
 
 mut method_decl_index_map: Map[String, Int] := {}
 mut method_decl_owner_map: Map[String, Int] := {}
-# a type can declare a method by itself and again for an interface: the second -> the first
-mut repeated_methods: Map[Int, Int] := {}
+# a type can declare a method by itself and again for an interface: the plain one -> the
+# interface's
+mut replaced_methods: Map[Int, Int] := {}
 
 ## forget every registered method, name keys and tid owners together.
 ## only initialize_checker calls this, once per check run: the registry
@@ -20,7 +21,7 @@ mut repeated_methods: Map[Int, Int] := {}
 pub fn checker_methods_reset():
     method_decl_index_map = {}
     method_decl_owner_map = {}
-    repeated_methods = {}
+    replaced_methods = {}
 
 ## point a lookup key at the fn_decl node that declares the method.
 ## registering a key that already exists overwrites it, so the last
@@ -73,27 +74,28 @@ pub fn clear_method_owner(key: String):
 pub fn method_declaration_owner(key: String) -> Int:
     return method_decl_owner_map.get_default(key, -1)
 
-## note that the method at `node_idx` is one that the type has already, from the impl with `first`.
-pub fn note_repeated_method(node_idx: Int, first: Int):
-    repeated_methods[node_idx] = first
+## note that the type has the method at `plain_idx` again for an interface, at `interface_idx`.
+pub fn note_replaced_method(plain_idx: Int, interface_idx: Int):
+    replaced_methods[plain_idx] = interface_idx
 
-## the declaration whose body the program has for the method at `node_idx`.
-pub fn first_method_declaration(node_idx: Int) -> Int:
-    return repeated_methods.get_default(node_idx, node_idx)
+## the declaration that runs when the function or method at `node_idx` is called: the interface's
+## where a type has a method twice.
+pub fn declaration_that_runs(node_idx: Int) -> Int:
+    return replaced_methods.get_default(node_idx, node_idx)
 
 ## both registries copied, so a run can be put back to the state they
 ## held after some modules were checked.
 pub struct MethodsSnapshot:
     pub decl_index: Map[String, Int]
     pub decl_owner: Map[String, Int]
-    pub repeated: Map[Int, Int]
+    pub replaced: Map[Int, Int]
 
 ## copy the registries out.
 pub fn take_methods_snapshot() -> MethodsSnapshot:
-    return MethodsSnapshot(method_decl_index_map.copy(), method_decl_owner_map.copy(), repeated_methods.copy())
+    return MethodsSnapshot(method_decl_index_map.copy(), method_decl_owner_map.copy(), replaced_methods.copy())
 
 ## make the live registries a copy of the snapshot.
 pub fn restore_methods_snapshot(s: MethodsSnapshot):
     method_decl_index_map = s.decl_index.copy()
     method_decl_owner_map = s.decl_owner.copy()
-    repeated_methods = s.repeated.copy()
+    replaced_methods = s.replaced.copy()

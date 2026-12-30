@@ -9,7 +9,7 @@ from ast import Node, add_node, get_node, unwrap_pub, binding_name, strip_generi
 from checker import c_check_deferred_body, c_generic_node_tids, c_struct_field_default_node, c_take_walked, c_text_method, c_user_method, type_implements_drop
 from checker_instances import decoded_in_drop, decoded_types
 from checker_tables import c_get_expr_type, called_declaration, get_definition_of, is_interface_value_type, is_constructor_name
-from checker_methods import first_method_declaration, get_method_declaration_index, has_method_declaration, method_tid_key
+from checker_methods import declaration_that_runs, get_method_declaration_index, has_method_declaration, method_tid_key
 from driver import get_resolved_module_path
 from pith_builtins import ASSERTIONS, CHANNEL, TABLE_TRACE, TYPES_WITH_METHODS, builtin_method, builtins_of, builtins_of_map, builtins_of_set, pith_builtins
 from types import TID_STRING, get_type_info, get_type_name, is_error_type, is_integer_type
@@ -77,6 +77,15 @@ pub fn program_has_spawn(roots: List[Int]) -> Bool:
 ## module's (roots[0]) functions, or from any module's top level, whose
 ## globals are built when the program starts. reuses a prebuilt ProgramFns.
 pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: ProgramFns) -> String:
+    found := find_reached_spawn(roots, files, fns)
+    if found == "" or fns.pruned:
+        return found
+    # few programs get here without the walk that tells which destructors and defaults of
+    # fields in std can run
+    prune_dead_std(roots, fns)
+    return if fns.pruned: find_reached_spawn(roots, files, fns) else: found
+
+fn find_reached_spawn(roots: List[Int], files: List[String], fns: ProgramFns) -> String:
     # a depth-first search. a function's calls are resolved only when the
     # search reaches it, and the search ends at the first spawn, so a
     # function visited without one cannot reach one.
@@ -106,11 +115,6 @@ pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: Prog
         for drop_idx in fns.methods_by_name["drop"]:
             found := spawn_reached_from(drop_idx, fns, files, visited)
             if found != "":
-                # few programs get here without the walk that tells which destructors can run
-                if not fns.pruned:
-                    prune_dead_std(roots, fns)
-                    if fns.pruned:
-                        return reached_spawn_with_graph(roots, files, fns)
                 return found
     return ""
 
@@ -141,7 +145,7 @@ fn collect_functions(idx: Int, module: Int, in_impl: Bool, fns: ProgramFns):
         fns.modules.push(module)
         fns.module_of.insert(idx, module)
         if node.kind == "fn_decl" and in_impl:
-            if first_method_declaration(idx) == idx:
+            if declaration_that_runs(idx) == idx:
                 fns.methods_by_name.get_or_insert(node.value, []).push(idx)
         elif node.kind == "fn_decl":
             fns.free_fns.insert(module.to_string() + "\t" + node.value, idx)
@@ -744,8 +748,8 @@ pub fn types_within(tid: Int) -> List[Int]:
         at += 1
     return found
 
-# the types that a value of type `tid` is made of, or -1 where it has none.
-fn types_in(tid: Int) -> List[Int]:
+## the types that a value of type `tid` is made of, or -1 where it has none.
+pub fn types_in(tid: Int) -> List[Int]:
     info := get_type_info(tid)
     mut parts := [info.inner, info.key_type, info.value_type]
     parts.extend(info.elements)
@@ -920,7 +924,7 @@ fn collect_iface_metadata(
                     for mc in tn.children:
                         m_idx := unwrap_pub(mc)
                         if get_node(m_idx).kind == "fn_decl":
-                            list.push(first_method_declaration(m_idx))
+                            list.push(declaration_that_runs(m_idx))
                     if iface_defaults_by_name.contains_key(iface):
                         for d_idx in iface_defaults_by_name[iface]:
                             list.push(d_idx)

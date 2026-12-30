@@ -20,9 +20,9 @@
 # same url for a platform; the version is in the top-level directory name.
 set -eu
 
-# Clear ambient PITH_* overrides so packaging always builds and links against
-# this checkout rather than a previously installed toolchain.
-unset PITH_HOME PITH_SELF_HOST PITH_IR_DRIVER PITH_RUNTIME_LIB PITH_NATIVE PITH_BACKEND
+# Clear every PITH_* setting, so that packaging builds and links against this checkout
+# rather than a previously installed toolchain, and for every CPU of the platform.
+unset $(env | sed -n 's/^\(PITH_[A-Z_]*\)=.*/\1/p')
 
 case "$(uname -s)" in
     Linux) os=linux ;;

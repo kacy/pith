@@ -1,4 +1,5 @@
-# pith code that the runtime runs on a thread of its own, away from the other tasks
+# pith code that the runtime runs on a thread of its own, away from the other tasks. `make
+# green-errands` runs these tests with one worker and with a thread for each task too.
 
 import std.runtime.errand as errand
 import std.runtime.files as files
@@ -67,19 +68,45 @@ fn tick(ticks: AtomicInt, done: AtomicInt):
         sleep(1)
         ticks.fetch_add(1)
 
-fn main():
-    print("{errand.run(fn() => 1 + 1)} {fails() catch -1}")
+test "an errand returns what it makes, or its failure":
+    assert_eq(errand.run(fn() => 1 + 1), 2)
+    assert_eq(fails().err, "no luck")
+
+test "what an errand makes and changes belongs to the task":
     mut tasks: List[Task[Int]] := []
     for number in 0..200:
         tasks.push(spawn in_a_task(number))
     mut total := 0
     for task in tasks:
         total += await task
-    print("{total} {notes.len()}")
-    path := "/etc/passwd"
-    print("{(await spawn reads(path)) == files.file_size(path)}")
+    assert_eq(total, 600)
+    assert_eq(notes.len(), 0)
 
-    # many of them at once hold up no other task
+# an errand gets values, changes them and returns others
+fn carry(seen: List[String]) -> Int:
+    held := [Counted("held", seen)]
+    made := errand.run(fn() -> List[Counted]:
+        held.push(Counted("pushed", seen))
+        return held.map(fn(each: Counted) => Counted(each.label + "?", seen))
+    )
+    return made.len() + held.len()
+
+# how many of the values are gone after 50 errands with four each
+fn gone() -> Int:
+    seen: List[String] := []
+    for _ in 0..50:
+        assert_eq(carry(seen), 4)
+    return seen.len()
+
+test "nothing keeps the values of an errand":
+    assert_eq(gone(), 200)
+    assert_eq(await spawn gone(), 200)
+
+test "a task reads a file in an errand":
+    path := "/etc/passwd"
+    assert_eq(await spawn reads(path), files.file_size(path))
+
+test "many errands at once hold up no other task":
     ticks := AtomicInt(0)
     done := AtomicInt(0)
     stuck := AtomicInt(0)
@@ -92,4 +119,4 @@ fn main():
         saw += await task
     done.store(1)
     await ticking
-    print("{saw} saw the ticks go on")
+    assert_eq(saw, 200)

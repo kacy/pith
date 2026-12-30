@@ -1,0 +1,34 @@
+# the parts of files and directories that no other module of std passes on
+
+import std.bytes as bytes
+import std.fs as fs
+import std.runtime.fd as fd
+import std.runtime.files as files
+
+extern "c":
+    fn symlink(target: String, path: String) -> Int32
+
+EEXIST := 17
+OWNER_WRITES := 384
+OWNER_ENTERS := 448
+
+test "a file or a directory that must be new isn't made through a link, or over a file":
+    dir := fs.make_temp_dir("pith-new-files")!
+    defer fs.remove_tree(dir)
+    kept := dir + "/kept"
+    link := dir + "/link"
+    fs.write(kept, "keep")!
+    unsafe symlink(kept, link)
+    evil := bytes.from_string_utf8("evil")
+    for path in [link, kept]:
+        assert_eq(files.create_new(path, evil, OWNER_WRITES), EEXIST)
+        assert_eq(fd.create_directory(path, OWNER_ENTERS), EEXIST)
+    assert_eq(fs.read(kept)!, "keep")
+
+test "a new file has the data, and a path with a zero byte is an error":
+    dir := fs.make_temp_dir("pith-new-files")!
+    defer fs.remove_tree(dir)
+    fresh := dir + "/fresh"
+    assert_eq(files.create_new(fresh, bytes.from_string_utf8("mine"), OWNER_WRITES), 0)
+    assert_eq(fs.read(fresh)!, "mine")
+    assert_eq(files.create_new("{dir}/te\0xt", bytes.empty(), OWNER_WRITES), fd.EINVAL)

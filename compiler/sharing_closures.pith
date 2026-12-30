@@ -1,12 +1,12 @@
 # sharing_closures.pith — E248 closure task-flow soundness pass
 
-from ast import get_node, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
+from ast import get_node, node_kind, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import METHOD_RECEIVER, c_check_deferred_body, c_generic_node_tids
 from checker_guards import capture_refusal
 from checker_tables import c_get_expr_type, field_write_key, interface_value_implementers, parse_integer_string
-from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn, node_typings, used_defaults
+from program_graph import ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn, node_typings, used_defaults, drop_method
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
 
@@ -35,7 +35,8 @@ HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,fi
 # expressions flowing into it, and a marked expression marks the slot it
 # reads. a value of a struct type that crosses marks every field of that type
 # holding a function value, through nested structs, collections and the
-# implementers of an interface value.
+# implementers of an interface value. a struct literal whose value stays with
+# the function that makes it is left out of that (stays_here).
 #
 # the pass reads the expression types the checker recorded. a generic
 # function's body has none of its own, so a capture there is judged by the
@@ -50,6 +51,9 @@ struct TaskFlow:
     alias_targets: Map[String, List[String]]
     marked_containers: Map[String, Bool]
     reaching: Map[String, String]
+    # the fields marked for their type alone, which leaves out the values that stay_here says
+    # reach no task
+    reaching_by_type: Map[String, Bool]
     marked: Map[Int, Bool]
     crossing: Map[Int, Bool]
     call_targets: Map[Int, List[Int]]
@@ -67,13 +71,31 @@ struct TaskFlow:
     reaches_fn_cache: Map[Int, Bool]
     judged: Map[Int, Bool]
     walked: Map[Int, Bool]
+    # the struct literal that an argument with a function in it is for
+    literal_of: Map[Int, Int]
+    # the function around a struct literal or a call, and the calls of each function
+    fn_around: Map[Int, Int]
+    callers: Map[Int, List[Int]]
+    # the function being walked, or -1
+    mut current_fn: Int
+    # whether the value of a struct literal stays with the function that makes it
+    stays: Map[Int, Bool]
+    nodes: LocalNodes
     out: List[Diagnostic]
+
+# where the nodes of the functions looked at so far are: the parent of each, the innermost
+# function, closure or `spawn` around it, and the uses of each local
+struct LocalNodes:
+    fns: Map[Int, Bool] = {}
+    parents: Map[Int, Int] = {}
+    owners: Map[Int, Int] = {}
+    uses: Map[Int, List[Int]] = {}
 
 ## the E248 errors for closures that capture a shared value and can reach
 ## another task, over the program rooted at `roots` (the entry first), read
 ## from `files`.
 pub fn closure_sharing_errors_with_graph(roots: List[Int], files: List[String], fns: ProgramFns) -> List[Diagnostic]:
-    flow := TaskFlow(fns: fns, files: files, defs: fns.defs, sources: {}, writes: {}, alias_targets: {}, marked_containers: {}, reaching: {}, marked: {}, crossing: {}, call_targets: {}, roots: [], root_why: [], spawns: [], globals: {}, lambda_file: {}, lambda_params: {}, param_owner: {}, param_fn: {}, value_fns: {}, backstop_targets: [], in_test: false, reaches_fn_cache: {}, judged: {}, walked: {}, out: [])
+    flow := TaskFlow(fns: fns, files: files, defs: fns.defs, sources: {}, writes: {}, alias_targets: {}, marked_containers: {}, reaching: {}, reaching_by_type: {}, marked: {}, crossing: {}, call_targets: {}, roots: [], root_why: [], spawns: [], globals: {}, lambda_file: {}, lambda_params: {}, param_owner: {}, param_fn: {}, value_fns: {}, backstop_targets: [], in_test: false, reaches_fn_cache: {}, judged: {}, walked: {}, literal_of: {}, fn_around: {}, callers: {}, current_fn: -1, stays: {}, nodes: LocalNodes(), out: [])
     for r, i in roots:
         flow_module(flow, r, i)
     # the same backstop as the alias pass: walk any target that was pruned
@@ -152,6 +174,8 @@ fn flow_fn(flow: TaskFlow, idx: Int, module: Int):
     node := get_node(idx)
     prev_in_test := flow.in_test
     flow.in_test = node.kind == "test_decl"
+    prev_fn := flow.current_fn
+    flow.current_fn = idx
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "param":
@@ -161,6 +185,7 @@ fn flow_fn(flow: TaskFlow, idx: Int, module: Int):
             flow_walk(flow, child, module, "r{idx}")
             flow_tail_return(flow, child, "r{idx}")
     flow.in_test = prev_in_test
+    flow.current_fn = prev_fn
 
 # add `expr` to the values flowing into `slot`
 fn add_flow(flow: TaskFlow, slot: String, expr: Int):
@@ -401,11 +426,10 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
     mut targets: List[Int] := []
     resolve_call(idx, module, flow.fns, targets)
     flow.call_targets.insert(idx, targets)
+    flow.fn_around.insert(idx, flow.current_fn)
     for target in targets:
-        mut params: List[Int] := []
-        for child in get_node(target).children:
-            if get_node(child).kind == "param":
-                params.push(child)
+        flow.callers.get_or_insert(target, []).push(idx)
+        params := params_of(target)
         if node.kind == "method_call":
             add_flow(flow, "n{target}", node.children[0])
         for child, i in node.children:
@@ -422,6 +446,7 @@ fn is_function_value_call(flow: TaskFlow, idx: Int) -> Bool:
 # default) flows into its field, including specialized generic structs
 fn flow_struct_literal(flow: TaskFlow, idx: Int):
     node := get_node(idx)
+    flow.fn_around.insert(idx, flow.current_fn)
     first_arg := if node.kind == "struct_init": 0 else: 1
     for tid in struct_literal_tids(idx):
         info := get_type_info(tid)
@@ -435,6 +460,7 @@ fn flow_struct_literal(flow: TaskFlow, idx: Int):
             elif i - first_arg < info.fields.len():
                 fname = info.fields[i - first_arg]
             if fname != "":
+                flow.literal_of.insert(arg_value(child), idx)
                 add_flow(flow, "f" + field_write_key(tid, fname), arg_value(child))
     # a decoder makes no function, so only a literal matters here
     for used in used_defaults(idx, [], false):
@@ -528,6 +554,18 @@ fn mark_slot(flow: TaskFlow, slot: String, why: String):
     if flow.sources.contains_key(slot):
         reason := slot_reason(flow, slot, why)
         for e in flow.sources[slot]:
+            mark_expr(flow, e, reason)
+    mark_container_writes(flow, slot, why)
+
+# a value of the struct with the field of `slot` crosses to another task. the functions that a
+# literal sets the field to reach it, unless the value of that literal stays where it is made.
+fn mark_field_by_type(flow: TaskFlow, slot: String, why: String):
+    if flow.reaching.contains_key(slot) or flow.reaching_by_type.contains_key(slot):
+        return
+    flow.reaching_by_type.insert(slot, true)
+    reason := slot_reason(flow, slot, why)
+    for e in flow.sources.get_default(slot, []):
+        if not flow.literal_of.contains_key(e) or not stays_here(flow, flow.literal_of[e]):
             mark_expr(flow, e, reason)
     mark_container_writes(flow, slot, why)
 
@@ -641,8 +679,169 @@ fn mark_type(flow: TaskFlow, tid: Int, why: String):
     for fname, i in info.fields:
         ftid := info.field_types[i]
         if holds_function_type(ftid):
-            mark_slot(flow, "f" + field_write_key(tid, fname), "a " + get_type_name(tid) + " that reaches " + why)
+            mark_field_by_type(flow, "f" + field_write_key(tid, fname), "a " + get_type_name(tid) + " that reaches " + why)
         mark_type(flow, ftid, why)
+
+# ---------------------------------------------------------------
+# struct values that stay with the function that makes them
+# ---------------------------------------------------------------
+#
+# the type of a value says that it can hold a function, and not which one. so a program with a
+# global `Handler` would have every closure of every `Handler` judged. a literal is left out when
+# each use of its value is one that these rules know to be harmless: through locals, containers
+# made in place, the parameters of the functions it goes to, and the calls of a function that
+# returns it. any other use counts as one that
+# can take the value to a task. a function read out of a field is no way around that, because
+# mark_expr follows it back to every value that the field was given.
+
+# whether the value of a struct literal can reach only the function around it and what it calls
+fn stays_here(flow: TaskFlow, literal: Int) -> Bool:
+    if not flow.stays.contains_key(literal):
+        flow.stays.insert(literal, literal_stays(flow, literal, {}))
+    return flow.stays[literal]
+
+fn literal_stays(flow: TaskFlow, literal: Int, seen: Map[Int, Bool]) -> Bool:
+    for tid in struct_literal_tids(literal):
+        drop := drop_method(tid)
+        if drop >= 0 and not parameter_stays(flow, drop, drop, seen):
+            return false
+    return made_value_stays(flow, literal, seen)
+
+# value_stays for a literal or a call, which can stand in a function that note_nodes hasn't read
+fn made_value_stays(flow: TaskFlow, idx: Int, seen: Map[Int, Bool]) -> Bool:
+    around := flow.fn_around.get_default(idx, -1)
+    if around < 0:
+        return false
+    note_nodes(flow, around)
+    return value_stays(flow, idx, seen)
+
+# whether every call of `decl` does harmless things with what it returns
+fn result_stays(flow: TaskFlow, decl: Int, seen: Map[Int, Bool]) -> Bool:
+    # `decl` itself is the key of its `self`
+    if seen.contains_key(-decl):
+        return true
+    seen.insert(-decl, true)
+    if flow.value_fns.contains_key(decl):
+        return false
+    return flow.callers.get_default(decl, []).filter(fn(call: Int) => not made_value_stays(flow, call, seen)).is_empty()
+
+fn note_nodes(flow: TaskFlow, decl: Int):
+    if not flow.nodes.fns.contains_key(decl):
+        flow.nodes.fns.insert(decl, true)
+        note_nodes_in(flow, decl, decl)
+
+fn note_nodes_in(flow: TaskFlow, idx: Int, owner: Int):
+    node := get_node(idx)
+    flow.nodes.owners.insert(idx, owner)
+    if (node.kind == "ident" or node.kind == "self") and flow.defs.contains_key(idx):
+        flow.nodes.uses.get_or_insert(flow.defs[idx], []).push(idx)
+    inner := if node.kind == "lambda" or node.kind == "spawn": idx else: owner
+    for child in node.children:
+        flow.nodes.parents.insert(child, idx)
+        note_nodes_in(flow, child, inner)
+
+# whether every use of a parameter of the function `decl` is harmless. `self` is declared by the
+# function.
+fn parameter_stays(flow: TaskFlow, decl: Int, param: Int, seen: Map[Int, Bool]) -> Bool:
+    if not flow.walked.contains_key(decl):
+        return false
+    note_nodes(flow, decl)
+    return local_stays(flow, param, decl, seen)
+
+# whether every use of a local is harmless. `owner` is the function or the closure that has it: a
+# use in a closure or a `spawn` further in can run at another time or on another task.
+fn local_stays(flow: TaskFlow, decl: Int, owner: Int, seen: Map[Int, Bool]) -> Bool:
+    if seen.contains_key(decl):
+        return true
+    seen.insert(decl, true)
+    for use in flow.nodes.uses.get_default(decl, []):
+        if decl == owner and node_kind(use) != "self":
+            continue
+        if flow.nodes.owners[use] != owner or not value_stays(flow, use, seen):
+            return false
+    return true
+
+# whether what is done with the value of the expression `idx` is harmless
+fn value_stays(flow: TaskFlow, idx: Int, seen: Map[Int, Bool]) -> Bool:
+    parent := flow.nodes.parents.get_default(idx, -1)
+    owner := flow.nodes.owners.get_default(idx, -1)
+    if parent < 0 or node_kind(owner) == "spawn":
+        return false
+    node := get_node(parent)
+    kind := node.kind
+    is_first := node.children[0] == idx
+    if is_struct_literal(parent):
+        return literal_stays(flow, parent, seen)
+    if ",arg,list,map,set,tuple,entry,unwrap,try,if_expr,catch_expr,".contains(",{kind},"):
+        return value_stays(flow, parent, seen)
+    if kind == "return":
+        return node_kind(owner) == "fn_decl" and result_stays(flow, owner, seen)
+    if kind == "binding":
+        return not node.value.contains(" of ") and local_stays(flow, parent, owner, seen)
+    if kind == "field_access" or kind == "index":
+        return is_first and (is_harmless_part(flow, parent) or is_target(flow, parent) or value_stays(flow, parent, seen))
+    if kind == "assignment":
+        # the name takes another value, or this one goes to another name
+        target := node.children[0]
+        if node.value != "" and node.value != "=":
+            return false
+        if is_first:
+            return true
+        decl := flow.defs.get_default(target, -1)
+        is_local := node_kind(target) == "ident" and node_kind(decl) == "binding" and flow.nodes.owners.get_default(decl, -1) == owner
+        return is_local and local_stays(flow, decl, owner, seen)
+    if kind == "for_stmt" and is_first and is_container(idx):
+        return local_stays(flow, node.children[2], owner, seen) and (node.children.len() < 4 or local_stays(flow, node.children[3], owner, seen))
+    if kind == "call" or kind == "method_call":
+        return argument_stays(flow, parent, idx, seen)
+    return false
+
+# whether the part of a value that `idx` reads has no struct in it that can hold a function
+fn is_harmless_part(flow: TaskFlow, idx: Int) -> Bool:
+    tid := c_get_expr_type(idx)
+    if is_error_type(tid):
+        return false
+    if get_type_info(tid).kind == "function":
+        # a method as a value has the receiver in it
+        return node_kind(idx) != "field_access" or is_function_field(idx)
+    return not reaches_function_type(flow, tid)
+
+fn is_function_field(idx: Int) -> Bool:
+    base := c_get_expr_type(get_node(idx).children[0])
+    return not is_error_type(base) and get_type_info(base).fields.contains(get_node(idx).value)
+
+# whether the path `idx` is what an assignment writes to
+fn is_target(flow: TaskFlow, idx: Int) -> Bool:
+    parent := flow.nodes.parents[idx]
+    return node_kind(parent) == "assignment" and get_node(parent).children[0] == idx
+
+fn is_container(idx: Int) -> Bool:
+    tid := c_get_expr_type(idx)
+    return not is_error_type(tid) and ",list,map,set,".contains(",{get_type_info(tid).kind},")
+
+# whether a call does nothing with its receiver or its argument `idx` but harmless things
+fn argument_stays(flow: TaskFlow, call: Int, idx: Int, seen: Map[Int, Bool]) -> Bool:
+    node := get_node(call)
+    is_receiver := node.kind == "method_call" and node.children[0] == idx
+    if is_function_value_call(flow, call):
+        # `hook.run()` calls the function in a field
+        return is_receiver
+    targets := flow.call_targets.get_default(call, [])
+    if targets.is_empty():
+        # a builtin method of a container can return a part of it, or hand it to a function
+        given := node.children.filter(fn(child: Int) => child != idx and may_hold_function(arg_value(child)))
+        return is_receiver and is_container(idx) and given.is_empty() and (is_harmless_part(flow, call) or value_stays(flow, call, seen))
+    for target in targets:
+        mut param := if is_receiver: target else: -1
+        for child, i in node.children:
+            if not is_receiver and i >= 1 and (child == idx or arg_value(child) == idx):
+                param = param_for_arg(params_of(target), child, i - 1)
+        if param < 0 or not parameter_stays(flow, target, param, seen):
+            return false
+    return true
+
+fn params_of(decl: Int) -> List[Int]:
+    return get_node(decl).children.filter(fn(child: Int) => node_kind(child) == "param")
 
 # whether a value of this type is or directly holds a function value
 fn holds_function_type(tid: Int) -> Bool:

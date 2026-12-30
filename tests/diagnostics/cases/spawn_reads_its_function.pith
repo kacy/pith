@@ -1,0 +1,37 @@
+# a task finds the function that it calls itself, so a list or a struct that has the function can't
+# change while the task runs.
+struct Job:
+    pub mut run: fn() -> Int
+
+fn one() -> Int:
+    return 1
+
+fn changed_list() -> Int:
+    mut runs := [fn() => one()]
+    task := spawn (runs[0])()
+    runs.clear()
+    return await task
+
+fn changed_field() -> Int:
+    mut job := Job(fn() => one())
+    task := spawn (job.run)()
+    job.run = fn() => 2
+    return await task
+
+# nothing changes these
+
+fn read_list() -> Int:
+    runs := [fn() => one()]
+    first := spawn (runs[0])()
+    second := spawn (runs[0])()
+    return await first + await second
+
+fn taken() -> Int:
+    mut runs := [fn() => one()]
+    run := runs[0]
+    task := spawn run()
+    runs.clear()
+    return await task
+
+fn main():
+    print("{changed_list()} {changed_field()} {read_list()} {taken()}")

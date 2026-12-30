@@ -1,14 +1,15 @@
 # ir_count_marks.pith: `PITH_CHECK_COUNTS` count-checker mark directives
 #
 # emits `mark kind`, `mark owns`, `mark mixed`, and `mark untracked` lines at
-# function exit and loop setup, and `mark holds`, `mark payload` and some `mark kind` lines
-# next to the instructions they describe, so that the checker in `backend/shared/` can verify
-# reference-count balance without affecting generated machine code.
+# function exit and loop setup, and `mark holds`, `mark payload`, `mark element` and some
+# `mark kind` lines next to the instructions they describe, so that the checker in
+# `backend/shared/` can verify reference-count balance without affecting generated machine code.
 
 from ir_builder import ir_emit
 from ir_state import ir_count_marks, ir_count_marks_seeded, ir_kinded_rc_binds, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
-from ir_types import ir_dropped_kinds, ir_held_kinds, ir_type_from_tid, ir_unboxed_enum_hint
-from types import get_type_info
+from ir_types import ir_dropped_kinds, ir_held_kinds, ir_rc_kind, ir_type_from_tid, ir_unboxed_enum_hint
+from ir_storage_emit import ir_name_is_func_local
+from types import TID_NONE, get_type_info
 
 # a name as the one token loads and stores use. a `mut` parameter is
 # recorded as "items mut", the way its `param` line spells it.
@@ -27,6 +28,14 @@ pub fn ir_count_mark_kind(kind: String) -> String:
         return "int"
     return k
 
+# the same for a slot that borrows a value of the type `kind`: the family that `mark owns`
+# has, such as `struct`, and `int` for anything without a count.
+pub fn ir_count_mark_family(kind: String) -> String:
+    family := ir_rc_kind(kind)
+    if family.len() > 0:
+        return family
+    return if kind.len() == 0 or kind == "unknown": "unknown" else: "int"
+
 # the mark for a register with a container of type `tid`: the kinds of the values
 # inside it. without it, a release of the container could run any destructor, for
 # all the checker knows.
@@ -34,9 +43,23 @@ pub fn ir_emit_holds_mark(reg: Int, tid: Int):
     if not ir_count_marks:
         return
     ir_emit_kinds_mark(reg, ir_held_kinds(tid))
-    # those are the kinds at any depth. the instruction that reads the value can leave out
-    # the kind of the value itself
+    # those are the kinds at any depth, without the containers between. so this says what the
+    # container itself holds
     ir_emit_payload_mark(reg, tid)
+    ir_emit_element_mark(reg, tid)
+    if tid == TID_NONE:
+        ir_emit_value_mark(reg, tid)
+
+# the mark for a register with a list or a channel: the kind of an element, when that has a
+# count or isn't known. a constructor without a tag is wrong for such a type.
+fn ir_emit_element_mark(reg: Int, tid: Int):
+    if tid < 0:
+        return
+    info := get_type_info(tid)
+    if info.kind == "list" or info.kind == "channel":
+        family := ir_count_mark_family(ir_payload_mark_kind(info.inner))
+        if family != "int":
+            ir_emit("mark element {reg} {family}")
 
 # the mark for a register with a value that a destructor is about to release.
 pub fn ir_emit_drop_mark(reg: Int, tid: Int):
@@ -65,6 +88,8 @@ pub fn ir_emit_value_mark(reg: Int, tid: Int):
         ir_emit("mark kind {reg} {ir_payload_mark_kind(tid)}")
 
 fn ir_payload_mark_kind(tid: Int) -> String:
+    if tid == TID_NONE:
+        return "void"
     return if tid < 0: "unknown" else: ir_count_mark_kind(ir_type_from_tid(tid))
 
 # the marks for the function being closed. they come last so they describe
@@ -74,7 +99,7 @@ pub fn ir_emit_count_marks():
         return
     mut names: List[String] := []
     for name, kind in ir_var_types:
-        if ir_count_marks_seeded.contains_key(name) and ir_count_marks_seeded[name] == kind:
+        if not ir_name_is_func_local(name) and ir_count_marks_seeded.contains_key(name) and ir_count_marks_seeded[name] == kind:
             continue
         names.push(name)
     for name in names.sort():

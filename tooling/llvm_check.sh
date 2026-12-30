@@ -82,9 +82,16 @@ echo "--- programs in four llvm modules, beside the pith library ---"
 # be a symbol of the library as well. the first program makes the library again, without the
 # setting for its own modules
 rm -f target/release/pith_library.llvm.o
-for name in test_sets library_modules_imported own_modules_named_like_builtins table_without_map test_library_state; do
+for name in test_sets own_modules_named_like_builtins test_library_state; do
   out=$(PITH_LLVM_SHARDS=4 timeout 60 ./target/release/pith run "tests/cases/$name.pith" 2>&1) || true
   [ "$out" = "$(cat "tests/expected/$name.txt")" ] && continue
+  echo "FAIL $name in four llvm modules"
+  echo "$out" | head -n 10
+  bad=1
+done
+# these import modules of the library, which only std can
+for name in library_test table_test; do
+  out=$(PITH_LLVM_SHARDS=4 timeout 60 ./target/release/pith test "std/runtime/$name.pith" 2>&1) && continue
   echo "FAIL $name in four llvm modules"
   echo "$out" | head -n 10
   bad=1

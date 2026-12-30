@@ -1,0 +1,68 @@
+# a global has a `Hook`, so every task can reach that one. a `Hook` that stays with the function
+# that made it is no part of that, whatever its closure captures.
+struct Hook:
+    pub mut run: fn() -> List[String]
+
+struct Page:
+    pub mut hook: Hook
+
+struct Sender:
+    pub mut hook: Hook
+
+BOX := Channel[Hook](8)
+SHARED: Hook := Hook(fn() => ["shared"])
+
+impl Hook:
+    fn size() -> Int:
+        return (self.run)().len()
+
+# drops what it has into the channel
+impl Drop for Sender:
+    fn drop():
+        BOX.send(self.hook)
+
+fn made(tags: List[String]) -> Hook:
+    return Hook(fn() => tags)
+
+fn total(hooks: List[Hook]) -> Int:
+    mut sum := 0
+    for hook in hooks:
+        sum += hook.size()
+    return sum
+
+# none of these gets to a task
+fn stays(tags: List[String]) -> Int:
+    hook := Hook(fn() => tags)
+    page := Page(Hook(fn() => tags))
+    return hook.size() + page.hook.size() + total([Hook(fn() => tags), hook]) + made(tags).size()
+
+fn is_sent(tags: List[String]):
+    hook := Hook(fn() => tags)
+    BOX.send(hook)
+
+fn is_sent_from_a_list(tags: List[String]):
+    hooks := [Hook(fn() => tags)]
+    for hook in hooks:
+        BOX.send(hook)
+
+fn is_sent_by_a_drop(tags: List[String]) -> Int:
+    sender := Sender(Hook(fn() => tags))
+    return sender.hook.size()
+
+fn made_to_send(tags: List[String]) -> Hook:
+    return Hook(fn() => tags)
+
+fn is_sent_by_the_caller(tags: List[String]):
+    BOX.send(made_to_send(tags))
+
+fn read() -> Int:
+    return SHARED.size()
+
+fn main():
+    task := spawn read()
+    tags := ["a"]
+    print("{stays(tags)} {await task}")
+    is_sent(tags)
+    is_sent_from_a_list(tags)
+    is_sent_by_the_caller(tags)
+    print("{is_sent_by_a_drop(tags)}")

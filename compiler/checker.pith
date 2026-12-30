@@ -36,9 +36,9 @@ from checker_extern import C_FLOAT, check_c_callback, check_extern_function, che
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
 from checker_builtins import is_builtin_binding, register_builtin_types, builtin_scope_id, set_builtin_scope_id
-from checker_diagnostics import checker_add_diagnostics, checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module
+from checker_diagnostics import checker_add_diagnostics, checker_reset_diagnostics, checker_set_file_path, checker_get_diagnostics, checker_set_current_node, checker_restore_current_node, checker_current_node_index, checker_reported_at_current, checker_reported_at, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_reporting, checker_is_reporting, checker_set_message_suffix, checker_begin_dedup, checker_end_dedup, DiagnosticsSnapshot, take_diagnostics_snapshot, restore_diagnostics_snapshot, checker_note_alias_module, report_error_with_fix_at_name
 from checker_interfaces import checker_interfaces_reset, register_interface_declaration_name, has_interface_declaration, take_interfaces_snapshot, restore_interfaces_snapshot
-from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, note_repeated_method, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
+from checker_methods import checker_methods_reset, register_method_signature, has_method_declaration, get_method_declaration_index, method_tid_key, register_method_owner, clear_method_owner, method_declaration_owner, note_replaced_method, MethodsSnapshot, take_methods_snapshot, restore_methods_snapshot
 from return_paths import missing_return_sites, statement_always_diverges
 
 # import alias -> module path, for `import x` and `import x as y`
@@ -129,7 +129,7 @@ pub mut method_type_map: Map[String, Int] := {}
 # "<key>#inherent" / "<key>#iface". a SAME-kind re-declaration is the E263
 # duplicate; the inherent+interface pair is std/io's deliberate
 # conformance idiom, so the two kinds are tracked independently.
-mut method_declared_kinds: Map[String, Bool] := {}
+mut method_declared_kinds: Map[String, Int] := {}
 # whether each name at the top of a module was declared `pub`, keyed by its
 # module-qualified symbol. every module's names share one table, so an import and an
 # `alias.name` consult this to keep a module's private names private.
@@ -233,6 +233,8 @@ enum Takes:
 
 # the same for the place of each expression with branches that has a type in literal_targets
 mut place_takes: Map[Int, Takes] := {}
+# how many children the source gives a call to which default arguments were added
+mut written_children: Map[Int, Int] := {}
 # bindings declared from an empty collection literal with no annotation
 # (`mut tasks := []`), keyed by binding arena index, valued with the
 # literal's node index. such a name is open: it has no element type until the
@@ -362,6 +364,7 @@ pub fn initialize_checker(file_path: String):
     interface_coercions.clear()
     literal_targets.clear()
     place_takes.clear()
+    written_children.clear()
     open_empty_literal_bindings.clear()
     untyped_empties.clear()
     unsettled_receivers.clear()
@@ -1568,7 +1571,7 @@ fn register_implementation_declaration(node_idx: Int, node: Node):
             cn = get_node(method_node_idx)
         if cn.kind == "fn_decl":
             method_params := suppress_method_type_params(concrete_name, cn)
-            register_method_declaration(concrete_name, method_node_idx, cn, interface_name != "")
+            register_method_declaration(concrete_name, method_node_idx, cn, if interface_name != "": "interface" else: "plain")
             release_method_type_params(method_params)
             register_impl_member_module(method_node_idx, current_checker_module_path)
     active_assoc_bindings = {}
@@ -1634,8 +1637,46 @@ fn method_owner_type_id(type_name: String) -> Int:
         return scoped
     return lookup_type_id(resolve_imported_type_name(type_name))
 
-# register one impl method.
-fn register_method_declaration(type_name: String, node_idx: Int, node: Node, from_interface: Bool):
+# whether two methods of a type take and return the same types and can be called in the same way.
+fn have_same_signature(type_name: String, first: Int, second: Int) -> Bool:
+    a := get_node(first)
+    b := get_node(second)
+    if a.is_unsafe != b.is_unsafe or fn_decl_has_holding(first) != fn_decl_has_holding(second):
+        return false
+    mut names := collect_generic_parameter_names(a)
+    if names.join(",") != collect_generic_parameter_names(b).join(","):
+        return false
+    if has_generic_declaration(type_name):
+        names.extend(collect_generic_parameter_names(get_node(get_generic_declaration_index(type_name))))
+    # each type parameter stands for a type that a method of a generic type hardly names
+    stand_ins := [TID_POINTER, TID_BYTES, TID_FLOAT, TID_BOOL]
+    mut tids: List[Int] := []
+    for _, i in names:
+        tids.push(stand_ins[i % stand_ins.len()])
+    owner := method_owner_type_id(type_name)
+    if owner >= 0:
+        names.push("Self")
+        tids.push(owner)
+    mut types: List[List[Int]] := []
+    for idx in [first, second]:
+        scope := enter_signature_scope(idx)
+        mut found := collect_function_param_types_with_subst(get_node(idx), names, tids)
+        found.push(collect_function_return_type_with_subst(get_node(idx), names, tids))
+        leave_signature_scope(scope)
+        types.push(found)
+    if types[0].len() != types[1].len() or count_required_parameters(a) != count_required_parameters(b):
+        return false
+    for tid, i in types[0]:
+        if not types_structurally_equal(tid, types[1][i]):
+            return false
+    return true
+
+fn count_required_parameters(decl: Node) -> Int:
+    return decl.children.filter(fn(child: Int) => node_kind(child) == "param" and parameter_default_argument(child) < 0).len()
+
+# register one method. `kind` is "plain" for one that the type declares by itself, "interface" for
+# one in the `impl` of an interface, and "default" for one that the type has from the interface.
+fn register_method_declaration(type_name: String, node_idx: Int, node: Node, kind: String):
     mut method_name := node.value
     # an interface's default method names types as the interface's module does
     signature_scope := enter_signature_scope(node_idx)
@@ -1643,43 +1684,32 @@ fn register_method_declaration(type_name: String, node_idx: Int, node: Node, fro
     leave_signature_scope(signature_scope)
     key := type_name + "." + method_name
     owner := method_owner_type_id(type_name)
-    # a second impl block giving the same declaration the same method used to
-    # overwrite the first silently, and which body answered depended on
-    # module order. duplicates are keyed by the OWNER TID, not the bare name:
-    # two modules may each declare a struct with this name and each give its
-    # own struct the method, and an impl in another module may add NEW
-    # methods to a type it can see (std.fs extends std.io's FileStream) —
-    # both stay legal. a generic base has no tid and its name is globally
-    # unique, so it dedups by the name key. only a SAME-KIND collision is an
-    # error — std/io's conformance idiom declares each method twice on
-    # purpose, once in the inherent block and once in the interface impl
-    # (`impl StringReader: fn read` and `impl Reader for StringReader:
-    # fn read`, identical bodies), and that pair stays legal in either order.
-    mut kind_key := key
-    if owner >= 0:
-        kind_key = method_tid_key(owner, method_name)
-    else:
-        # a generic base has no tid, and its bare name is NOT globally
-        # unique — std.iter's MapIter and a user module's MapIter both
-        # register "MapIter.next". scope the duplicate check to the
-        # declaring module, so same-named generics in different modules
-        # never collide; a genuine duplicate within one module still
-        # errors.
-        kind_key = current_checker_module_path + ":" + key
-    new_kind := if from_interface: "iface" else: "inherent"
-    # the first of such a pair is the one that both mean, for the calls and for the emitter
-    declared := get_method_declaration_index(if owner >= 0: method_tid_key(owner, method_name) else: key)
-    if method_declared_kinds.contains_key(kind_key + "#" + (if from_interface: "inherent" else: "iface")) and declaration_module(declared) == current_checker_module_path:
-        note_repeated_method(node_idx, declared)
-        return
-    # an impl target that resolves to neither a tid nor a generic base is
-    # exempt from the duplicate check: with no owner to key on, the check
-    # could only collide unrelated same-named types.
-    dup_check_applies := owner >= 0 or has_generic_declaration(type_name)
-    seen_key := kind_key + "#" + new_kind
-    if dup_check_applies and method_declared_kinds.contains_key(seen_key):
-        report_error_at(node_idx, "E263", "duplicate method '" + method_name + "' on '" + type_name + "': another impl block already declares it")
-    method_declared_kinds.insert(seen_key, true)
+    # a type has one method of a name, wherever in the program its impl blocks are. it may declare
+    # that one by itself and again for an interface, as std/io does for direct calls that need
+    # no interface. then the interface's is the one that runs, in every call.
+    #
+    # the type is known by its tid or, for a generic one, by its declaration, since modules can
+    # have types with the same name. an impl target that is neither can't be compared.
+    mut owner_key := "{owner}"
+    if owner < 0 and has_generic_declaration(type_name):
+        owner_key = "generic {get_generic_declaration_index(type_name)}"
+    if owner_key != "-1":
+        seen_key := "{owner_key}.{method_name}#"
+        as_interface := kind != "plain"
+        if method_declared_kinds.contains_key(seen_key + as_interface.to_string()):
+            report_error_at_name(node_idx, "E263", "duplicate method '" + method_name + "' on '" + type_name + "': another impl block already declares it")
+        # a type's own method takes the place of a default, which is for other types too
+        method_declared_kinds.insert(seen_key + as_interface.to_string(), if kind == "default": -1 else: node_idx)
+        other := method_declared_kinds.get_default(seen_key + (not as_interface).to_string(), -1)
+        if other >= 0 and kind != "default":
+            if not have_same_signature(type_name, other, node_idx):
+                other_module := declaration_module(other)
+                place := if other_module == current_checker_module_path: "" else: "; the other is in module '{other_module}'"
+                report_error_with_fix_at_name(node_idx, "E263", "duplicate method '{method_name}' on '{type_name}': the type has one by itself and one for an interface, and their signatures differ{place}", "rename the one in `impl {type_name}`, or the method of the interface")
+            if kind == "plain":
+                note_replaced_method(node_idx, other)
+                return
+            note_replaced_method(other, node_idx)
     method_type_map.insert(key, fn_tid)
     register_method_signature(key, node_idx)
     # two modules can each declare a struct with this name, so the bare-name
@@ -1739,7 +1769,7 @@ fn fill_impl_defaults(node: Node):
                 provides_own = has_method_declaration(method_tid_key(owner, mn.value))
             if provides_own == false:
                 default_params := suppress_method_type_params(concrete_name, mn)
-                register_method_declaration(concrete_name, member, mn, true)
+                register_method_declaration(concrete_name, member, mn, "default")
                 release_method_type_params(default_params)
 
 fn check_type_implements_interface(type_name: String, iface_name: String) -> Bool:
@@ -3187,6 +3217,8 @@ fn fill_default_arguments(call_idx: Int, decl_idx: Int, arg_indices: List[Int]):
             return
         defaults.push(default_arg)
         i += 1
+    if not defaults.is_empty():
+        written_children[call_idx] = node_child_count(call_idx)
     for default_arg in defaults:
         expr := node_child(default_arg, 0)
         if node_kind(expr) == "field_access":
@@ -11767,8 +11799,16 @@ fn queue_dispatched_method(method_idx: Int, receiver_tid: Int) -> Int:
 fn forget_conversions(node: Node):
     for child in node.children:
         forget_conversion(child)
+        forget_default_arguments(child)
         place_takes.remove(child)
         forget_conversions(get_node(child))
+
+# in a generic body, the method that a call means depends on the instance, and so do its defaults
+fn forget_default_arguments(call_idx: Int):
+    if let written = written_children.get(call_idx):
+        written_children.remove(call_idx)
+        call := get_node(call_idx)
+        rewrite_node(call_idx, call.value, call.children.slice(0, written))
 
 fn forget_conversion(expr_idx: Int):
     optional_widened_arguments.remove(expr_idx)
@@ -12031,7 +12071,7 @@ pub struct CheckerSnapshot:
     pub checker_module_alias_lists: Map[String, String]
     pub current_scope: Int
     pub method_type_map: Map[String, Int]
-    pub method_declared_kinds: Map[String, Bool]
+    pub method_declared_kinds: Map[String, Int]
     pub name_visibility: Map[String, Bool]
     pub declaring_modules: Map[String, List[String]]
     pub predeclared_type_ids: Map[Int, Int]
@@ -12059,6 +12099,7 @@ pub struct CheckerSnapshot:
     pub interface_coercions: Map[Int, Int]
     pub literal_targets: Map[Int, Int]
     pub place_takes: Map[Int, Takes]
+    pub written_children: Map[Int, Int]
     pub open_empty_literal_bindings: Map[Int, Int]
     pub caught_error_type: Int
     pub type_resolve_depth: Int
@@ -12140,6 +12181,7 @@ pub fn take_checker_snapshot() -> CheckerSnapshot:
         interface_coercions: interface_coercions.copy(),
         literal_targets: literal_targets.copy(),
         place_takes: place_takes.copy(),
+        written_children: written_children.copy(),
         open_empty_literal_bindings: open_empty_literal_bindings.copy(),
         caught_error_type: caught_error_type,
         type_resolve_depth: type_resolve_depth,
@@ -12224,6 +12266,7 @@ pub fn restore_checker_snapshot(s: CheckerSnapshot):
     interface_coercions = s.interface_coercions.copy()
     literal_targets = s.literal_targets.copy()
     place_takes = s.place_takes.copy()
+    written_children = s.written_children.copy()
     open_empty_literal_bindings = s.open_empty_literal_bindings.copy()
     caught_error_type = s.caught_error_type
     type_resolve_depth = s.type_resolve_depth

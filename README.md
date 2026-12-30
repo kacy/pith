@@ -113,35 +113,37 @@ It is short, and it builds one program from the first line to a running server.
 ## Performance
 
 Pith is in the same range as Go and Rust on most of the project's benchmark
-suite, and behind on some of it. These are median wall times from 2026-12-27 on
-a Ryzen 9 9950X, pinned to eight cores (16 hardware threads). "Pith" is the
-default build, and "Pith with LLVM" is `pith build --release`, which needs LLVM
-installed ([docs/performance.md](docs/performance.md#release-builds)):
+suite, and behind on some of it. These are median wall times from 2026-12-30 on
+a Ryzen 9 9950X, pinned to eight cores (16 hardware threads). The HTTP and gRPC
+rows are from 2026-12-27. "Pith" is the default build, and "Pith with LLVM" is
+`pith build --release`, which needs LLVM installed
+([docs/performance.md](docs/performance.md#release-builds)):
 
 | Workload | Pith | Pith with LLVM | Go | Rust |
 |---|---:|---:|---:|---:|
-| JSON decode, 20M small objects | 563 ms | 481 ms | 3832 ms | 1116 ms |
-| JSON encode, streaming writer | 51.7 ms | 43.7 ms | 144 ms | 57.5 ms |
-| Regex matching, log lines | 44.6 ms | 34.8 ms | 200 ms | 25.8 ms |
-| Sort 100k ints, 30 rounds | 82.3 ms | 63.0 ms | 509 ms | 61.2 ms |
-| Levenshtein distance, 6,320 pairs | 1230 ms | 1131 ms | 1278 ms | 1124 ms |
-| Search index (BM25), single thread | 352 ms | 306 ms | 359 ms | 303 ms |
-| SHA-512, 256 MB (hash only) | 243 ms | 248 ms | 190 ms | 219 ms |
-| Spawn and await 2M tasks from main | 398 ms | 396 ms | 245 ms | 393 ms |
+| JSON decode, 20M small objects | 439 ms | 357 ms | 3997 ms | 1099 ms |
+| JSON encode, streaming writer | 41.5 ms | 23.9 ms | 142 ms | 56.5 ms |
+| Regex matching, log lines | 47.8 ms | 35.2 ms | 199 ms | 25.9 ms |
+| Sort 100k ints, 30 rounds | 80.8 ms | 61.7 ms | 507 ms | 61.2 ms |
+| Levenshtein distance, 6,320 pairs | 1236 ms | 1132 ms | 1277 ms | 1123 ms |
+| Search index (BM25), single thread | 348 ms | 296 ms | 357 ms | 301 ms |
+| SHA-512, 256 MB (hash only) | 248 ms | 245 ms | 189 ms | 216 ms |
+| Spawn and await 2M tasks from main | 403 ms | 396 ms | 243 ms | 396 ms |
 | HTTP server, 256 connections | 2.00M req/s | 2.06M req/s | 977k req/s (net/http) | 1.74M req/s (hyper) |
 | gRPC unary calls, 16 B, 8 at once | 119.8k/s | 122.0k/s | 115.2k/s (grpc-go) | 92.9k/s (tonic) |
 
 Pith is slower than Go on protobuf decoding, recursive enum trees, reference
 cycles and spawning many tasks from the main thread, and the default build is
-slower than Rust on most single-threaded compute. All numbers come from one
+slower than Rust on about half of the compute rows. All numbers come from one
 machine with clients and servers on loopback. The Go and Rust versions were
 written for this project, so they may not be the fastest possible versions;
 faster ports are welcome. The full tables, with C, C++ and Blood, and the
 commands to rerun them are in [bench/README.md](bench/README.md), and
 [docs/performance.md](docs/performance.md) covers how they are measured.
 
-On the same machine, hello world compiles in 0.02 seconds (with `ld.lld`), the
-HTTP benchmark server in 0.44 seconds, and the compiler itself in 2.96 seconds.
+On the same machine, on 2026-12-27, hello world compiled in 0.02 seconds (with
+`ld.lld`), the HTTP benchmark server in 0.44 seconds, and the compiler itself in
+2.91 seconds.
 
 ## What it does not do yet
 

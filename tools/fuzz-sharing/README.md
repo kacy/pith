@@ -56,7 +56,7 @@ To run the tool by itself, start it from the root of the repository:
 - `--forms` only compares the forms. It is fast and needs no special runtime.
   `make fuzz-check` runs it.
 - `--show 7012` prints the program of a seed.
-- `--open` adds the shapes below.
+- `--open` adds the open shapes, which are described below.
 
 A seed always gives the same program, until `shapes.txt` or the generator
 changes. A program with a finding is saved in `tools/fuzz-sharing/findings/`
@@ -64,21 +64,11 @@ together with its other forms.
 
 ## Open shapes
 
-The compiler is or was wrong about these, so the tool leaves them out unless
-it gets `--open`:
+A shape with the flag `open` in `shapes.txt` is one that the compiler is known to
+be wrong about. The tool leaves it out unless it gets `--open`. When the compiler is
+fixed, remove the flag, and the short run covers the shape.
 
-- one value twice in a list, and each element sent to a task (`two_in_a_list`)
-- a value that moves from one shard of a guard to another (`two_shards`)
-- a guarded value that a `drop` or a closure uses after the lock is gone (the
-  shapes with the flag `late` inside a `locked` block, and `take closure`)
-- a frozen field that has the value of a guard (`freezes` next to `guards`)
-- a `spawn` of a closure from a list, which is accepted and doesn't build
-  (`list_of_closures`)
-- a closure or a `spawn` that captures the variable of a `for`, after the list is
-  gone (`captured_in_a_loop`, `in_a_loop`)
-
-When one of them is fixed, remove its `open` or `late` flag in `shapes.txt`, or
-its line in `Writer.allows`. The short run then covers it.
+No shape has the flag at the moment.
 
 ## Files
 

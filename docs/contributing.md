@@ -101,8 +101,8 @@ string as the language, so the block is still highlighted as Pith.
 - Dead code removal and the closure passes: `backend/ir/`. Run `make backend-tests` and
   `make self-host-ir-driver` after a change
 - IR parsing in Rust, and build options: `backend/shared/src/`
-- The count checker: `backend/shared/pith/`. Run `make backend-tests` and
-  `make count-marks-check-only` after a change
+- The count checker: `backend/shared/pith/`. Run `make backend-tests`,
+  `make count-marks-check-only` and `make count-marks-check-result-box-only` after a change
 - Cranelift lowering and native code generation: `backend/cranelift/src/`
 - The LLVM backend: `backend/llvm/pith/`. Run `make backend-tests` and `make llvm-check`
   after a change

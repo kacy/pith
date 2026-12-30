@@ -499,8 +499,10 @@ tag.
 
 The checker skips a function without marks, so each function that comes from the source
 has one, and so do closures, spawned calls and the adapters for functions used as values.
-One with no local of its own gets `mark kind _ int`, which names no slot. Functions that
-the emitter makes itself, such as destructors and tracers, carry no marks.
+One with no local of its own gets `mark kind _ int`, which names no slot. The functions
+that decode a text into a value have marks too, and so do those that give globals and
+threadlocals their first values. The helpers that release, trace or compare the parts of a
+value carry no marks. `tooling/ir_corpus_check.sh` reports any other function without marks.
 
 A user function borrows every parameter: the caller keeps its count. A
 parameter with an `owns` mark is one the function's prologue retains, and
@@ -518,7 +520,8 @@ that made the count in question. It checks three rules:
   once, by a release, a store into a holder, or the return. A tuple or an optional that
   goes to a holder or to the caller has a count of each value in it, and a destructor
   that releases them. A result needs no destructor, since its receiver releases the
-  values.
+  values. The rule for a tuple also covers a struct until it gets its destructor. A global
+  is empty at the start of the function that stores its first value.
 - Borrow: a function doesn't use a value that it holds no count of after something
   could have dropped the value. A value read from a field, an element or a global has
   only its owner's count. For each register and slot, the checker tracks the places
@@ -557,10 +560,12 @@ runtime's ownership table from a file that `pith` writes, and has the names of t
 emitter's helpers in `facts.pith`.
 
 The build itself never fails on a finding. It does fail when the checker can't be
-started, stops with an error, or prints no report. `make count-marks-check-only`,
-which CI runs, checks the test programs, the examples, the benchmarks, the compiler, the
+started, stops with an error, or prints no report. `make count-marks-check-only`
+checks the test programs, the examples, the benchmarks, the compiler, the
 Pith programs in `backend/` and the tools. It fails on any unbalanced function or borrow
-finding, and on any function that the checker can't settle. On 2026-12-27 it covered
+finding, and on any function that the checker can't settle.
+`make count-marks-check-result-box-only` does the same with `PITH_RESULT_REG=0`, where
+every function that can fail returns a result box. CI runs both. On 2026-12-27 it covered
 1,347 programs, and all 194,613 functions with marks balance. `make pithgen-check` does
 the same for random programs ([tools/pithgen](../tools/pithgen/README.md)).
 

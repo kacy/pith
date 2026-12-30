@@ -36,8 +36,8 @@ if [ "$mode" = "count-marks" ]; then
 
   # the settings under test are for the programs, not for the checker itself
   checker=backend/shared/pith/count_checker
-  env -u PITH_CHECK_COUNTS -u PITH_SANITIZE -u PITH_QUARANTINE -u PITH_GREEN_PREEMPT PITH_BACKEND=cranelift \
-    ./target/release/pith build "$checker.pith" -o "$checker" > /dev/null
+  env -u PITH_CHECK_COUNTS -u PITH_RESULT_REG -u PITH_SANITIZE -u PITH_QUARANTINE -u PITH_GREEN_PREEMPT \
+    PITH_BACKEND=cranelift ./target/release/pith build "$checker.pith" -o "$checker" > /dev/null
   facts="$tmpdir/facts"
   mkdir -p "$facts"
   ./target/release/pith runtime-facts "$facts"
@@ -94,14 +94,19 @@ run_one() {
     if ! cmp -s "$work/plain.ir" "$work/marked.ir"; then
       printf 'MARKS CHANGE THE IR: %s\n' "$f" > "$status_dir/$idx.diff"
     fi
-    # a function that can't be settled can hide a mistake, so it is a finding here, and
-    # so is a checker that stops early
+    # a function that can't be settled can hide a mistake, so it is a finding here. so is one
+    # without marks, which the checker leaves out, unless it is a helper that takes a value
+    # apart, and so is a checker that stops early
     if ! check_counts "$work/withmarks.ir" "$work/check" > "$work/report.out" 2>&1; then
       {
         printf 'COUNT CHECKER STOPPED: %s\n' "$f"
         tail -n 5 "$work/report.out" | cut -c 1-200
       } > "$status_dir/$idx.unbalanced"
-    elif grep -E '^  (unbalanced|borrow|undecided fn|join): ' "$work/report.out" > "$work/counts.out"; then
+    elif {
+      grep -E '^  (unbalanced|borrow|undecided fn|join): ' "$work/report.out" || true
+      awk '$1=="func"{name=$2; marked=0} $1=="mark"{marked=1}
+        $1=="endfunc" && !marked && name !~ /(^|\$)__(cc|dtor|opt|tuple|result|kinded_release|enum_eq)_/{print "  without marks: " name}' "$work/withmarks.ir"
+    } > "$work/counts.out" && [ -s "$work/counts.out" ]; then
       {
         printf 'COUNT CHECK: %s\n' "$f"
         cat "$work/counts.out"

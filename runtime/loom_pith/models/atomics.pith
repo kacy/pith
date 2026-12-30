@@ -1,6 +1,8 @@
 # what `runtime/src/atomics.rs` promises of `pith_atomic_compare_set`. a module may count on
 # it, though the table of handles needs it only for fresh memory, which loom can't see.
 
+from loom_check import check
+
 extern "c":
     fn calloc(count: Int, size: Int) -> Pointer
 
@@ -10,10 +12,6 @@ extern "pith":
     fn pith_atomic_compare_set(word: Pointer, old: Int, new: Int) -> Int
     fn pith_loom_note(word: Pointer, count: Int)
     fn pith_loom_noted(word: Pointer) -> Int
-    fn pith_loom_check(first: fn(), second: fn(), third: fn(), is_right: fn() -> Bool) -> Int
-
-extern "pith_loom":
-    fn loom_link()
 
 WORDS := unsafe calloc(3, 8)
 VALUE := WORDS
@@ -39,14 +37,9 @@ fn fail_to_write():
 fn nothing():
     ()
 
-fn check(what: String, reads: fn()) -> Bool:
-    orders := unsafe pith_loom_check(write_value, reads, nothing, fn() => (unsafe pith_loom_noted(WRONG)) == 0)
-    print(if orders > 0: "right in all {orders} orders: {what}" else: "wrong in {-orders} orders: {what}")
-    return orders > 0
+fn nothing_is_wrong() -> Bool:
+    return (unsafe pith_loom_noted(WRONG)) == 0
 
 fn main():
-    unsafe loom_link()
-    first := check("a value that goes with a compare_set", take_value)
-    second := check("a compare_set that writes nothing", fail_to_write)
-    if not (first and second):
-        exit(1)
+    check("a value that goes with a compare_set", write_value, take_value, nothing, nothing_is_wrong)
+    check("a compare_set that writes nothing", write_value, fail_to_write, nothing, nothing_is_wrong)

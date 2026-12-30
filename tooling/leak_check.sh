@@ -64,6 +64,7 @@ cases=(
   tests/leaks/leak_template_markdown
   tests/leaks/leak_io_registry_drop
   tests/leaks/leak_byte_array_drop
+  tests/leaks/leak_array_in_struct
   tests/leaks/leak_returned_shell_dtor
   tests/leaks/leak_weak_if_let_shell
   tests/leaks/leak_match_call_subject
@@ -101,6 +102,18 @@ cases=(
   "tests/leaks/leak_errdefer_returned_result SHAPE=5"
   "tests/leaks/leak_errdefer_returned_result SHAPE=6"
   "tests/leaks/leak_errdefer_returned_result SHAPE=7"
+  "tests/leaks/leak_deferred_miss SHAPE=1"
+  "tests/leaks/leak_deferred_miss SHAPE=2"
+  "tests/leaks/leak_deferred_miss SHAPE=3"
+  "tests/leaks/leak_deferred_miss SHAPE=4"
+  "tests/leaks/leak_deferred_miss SHAPE=5"
+  "tests/leaks/leak_deferred_miss SHAPE=6"
+  "tests/leaks/leak_deferred_miss SHAPE=7"
+  "tests/leaks/leak_deferred_miss SHAPE=8"
+  "tests/leaks/leak_imported_generics SHAPE=1"
+  "tests/leaks/leak_imported_generics SHAPE=2"
+  "tests/leaks/leak_imported_generics SHAPE=3"
+  "tests/leaks/leak_imported_generics SHAPE=4"
   tests/leaks/leak_sort_engine
   tests/leaks/leak_interface_values
   tests/leaks/leak_interface_pair_adapter
@@ -229,6 +242,8 @@ cases=(
   tests/leaks/leak_arena_truncate
   tests/leaks/leak_task_threadlocal
   tests/leaks/leak_stack_result_box
+  tests/leaks/leak_wrapped_result_local
+  tests/leaks/leak_none_only_branches
   tests/leaks/leak_json_decode_struct
   tests/leaks/leak_json_fill_struct
   tests/leaks/leak_json_fill_nested
@@ -242,6 +257,7 @@ cases=(
   tests/leaks/leak_module_global_store
   tests/leaks/leak_shadowed_names
   tests/leaks/leak_result_box_reads
+  tests/leaks/leak_generic_nested_results
   tests/leaks/leak_temporary_container_reads
   tests/leaks/leak_interpolated_collection
   tests/leaks/leak_interp_early_exit
@@ -256,6 +272,12 @@ cases=(
   "tests/leaks/leak_select_recv SHAPE=2"
   "tests/leaks/leak_select_recv SHAPE=3"
   "tests/leaks/leak_select_recv SHAPE=4"
+  "tests/leaks/leak_select_send SHAPE=1"
+  "tests/leaks/leak_select_send SHAPE=2"
+  "tests/leaks/leak_select_send SHAPE=3"
+  "tests/leaks/leak_select_send SHAPE=4"
+  "tests/leaks/leak_select_send SHAPE=5"
+  "tests/leaks/leak_select_send SHAPE=6"
   tests/leaks/leak_threadlocal_fn_value
   tests/leaks/leak_concat_early_exit
   tests/leaks/leak_rebound_result_local
@@ -402,6 +424,7 @@ cases=(
   tests/leaks/leak_element_of_temporary
   tests/leaks/leak_early_exits
   tests/leaks/leak_sets
+  tests/leaks/leak_maps
   "tests/leaks/leak_set_cycle PITH_CYCLE_GC=1"
 )
 

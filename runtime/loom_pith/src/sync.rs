@@ -12,7 +12,7 @@ use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
 /// How many words a model can use.
-const WORDS: usize = 32;
+const WORDS: usize = 48;
 
 /// A word of the program, as loom has it. Loom wants its words made before the threads start,
 /// and which addresses the program uses is known only later. So each starts at 0, and counts

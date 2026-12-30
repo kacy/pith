@@ -1,0 +1,75 @@
+# arrays in structs that C sees
+import std.c as c
+
+extern "c":
+    struct Pair:
+        parts: Array[Int32, 2]
+
+    struct Address:
+        bytes: Array[UInt8, 4]
+
+    fn div(numerator: Int32, denominator: Int32) -> Pair
+    fn inet_ntoa(address: Address) -> Pointer
+
+extern "m":
+    struct Complex:
+        parts: Array[Float, 2]
+
+    struct SmallComplex:
+        parts: Array[Float32, 2]
+
+    fn cabs(z: Complex) -> Float
+    fn csqrt(z: Complex) -> Complex
+    fn conjf(z: SmallComplex) -> SmallComplex
+    fn cabsf(z: SmallComplex) -> Float32
+
+extern "c":
+    # C has these at 0, 1, 8, 20, 32, 35 and 40, and 48 bytes in all
+    struct Packet:
+        tag: UInt8
+        id: Array[UInt8, 6]
+        weights: Array[Float32, 3]
+        grid: Array[Array[Int16, 2], 3]
+        flags: Array[Bool, 3]
+        origin: Address
+        last: Int
+
+    struct Samples:
+        count: Int32
+        values: Array[Int32, 20]
+        levels: Array[Float32, 20]
+
+fn packet() -> Packet:
+    return Packet(7, [1, 2, 3, 4, 5, 255], [0.5, -1.5, 2.25], [[1, -2], [3, -4], [5, -32768]], [true, false, true], Address([127, 0, 0, 1]), -9)
+
+fn show(p: Packet) -> String:
+    return "{p.tag} {p.id} {p.weights} {p.grid} {p.flags} {p.origin.bytes} {p.last}"
+
+fn in_memory() -> Int!:
+    room := c.buffer(256)!
+    unsafe:
+        memory := room.pointer()
+        memory.store[Packet](packet(), 8)
+        at := memory.offset(8)
+        print("{at.load[UInt8](1)} {at.load[UInt8](6)} {at.load[Float32](12)} {at.load[Int16](30)} {at.load[Bool](32)} {at.load[UInt8](35)} {at.load[Int](40)}")
+        # C's bool is one byte, and any number but 0 is true
+        at.store[UInt8](9, 33)
+        at.store[Int16](-7, 22)
+        print(show(memory.load[Packet](8)))
+        samples := Samples(20, Array[Int32, 20](-1), Array[Float, 20](0.25))
+        samples.values[19] = 2147483647
+        samples.levels[19] = 1e10
+        memory.store[Samples](samples)
+        print("{memory.load[Int32](80)} {memory.load[Float32](160)} {memory.load[Float32](156)}")
+        back := memory.load[Samples]()
+        print("{back.values == samples.values} {back.levels == samples.levels} {back.levels[19] > 9e9}")
+    return 0
+
+fn main():
+    print("{unsafe div(17, 5).parts} {unsafe div(-17, 5).parts}")
+    print("{unsafe c.text(inet_ntoa(Address([192, 168, 0, 254]))) catch ""}")
+    root := unsafe csqrt(Complex([-3.0, 4.0]))
+    print("{root.parts} {unsafe cabs(root) > 2.2} {unsafe cabs(Complex([3.0, 4.0]))}")
+    print("{unsafe conjf(SmallComplex([0.5, 0.25])).parts} {unsafe cabsf(SmallComplex([3.0, -4.0]))}")
+    print("{in_memory().is_ok}")
+    print(show(packet()))

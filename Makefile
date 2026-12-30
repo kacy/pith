@@ -1,4 +1,4 @@
-.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-edge-waits green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
+.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-edge-waits green-channel-rounds green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check
 
 
 # prints a bounded account of a failed regression case: exit status, the
@@ -94,15 +94,15 @@ check-tls-barriers:
 # thread a forced collect spawns lives for the rest of the process, so these
 # tests cannot share a parallel test binary with unrelated suites.
 test-cycle-gc:
-	cargo test -p pith-runtime --locked -- --ignored --test-threads=1 cycle:: collections::map::tests::buffered_map
+	cargo test -p pith-runtime --locked -- --ignored --test-threads=1 cycle::
 
 # model-check the runtime's park/wake and count protocols (the blocking-pool
-# handshake, channel park/wake, task await, weak upgrade, mutex, semaphore and
-# wait group) with loom; see runtime/src/loom_models. then do the same for the
-# protocols of std that are written in Pith; see runtime/loom_pith. the models
-# with three threads explore up to three preemptions by default, which takes
-# about a second. LOOM_MAX_PREEMPTIONS=5 takes ten, and 100, which lifts the
-# bound, more than ten minutes.
+# handshake, task await, weak upgrade, mutex, semaphore and wait group) with
+# loom; see runtime/src/loom_models. then do the same for the protocols of std
+# that are written in Pith; see runtime/loom_pith. the models with three
+# threads explore up to three preemptions by default. that takes about three
+# minutes, nearly all of it for channels. LOOM_MAX_PREEMPTIONS changes the
+# bound, and without one (100) even the small models take more than ten minutes.
 # its own target dir, since the cfg flag rebuilds every crate.
 loom-check: build
 	RUSTFLAGS="--cfg loom" cargo test --release -p pith-runtime --locked --target-dir target/loom --lib loom_
@@ -1370,13 +1370,25 @@ green-edge-waits: build
 		exit 1; \
 	fi
 
+# --- lost wakes of a channel ---
+# the corpus runs this case too, with fewer rounds. a lost wake is likelier with os
+# threads, because the system can stop those anywhere.
+green-channel-rounds: build
+	@echo "--- channel wakes over many rounds (os threads, green with 1 and default workers) ---"
+	@expected=$$(cat tests/expected/test_channel_rounds.txt); \
+	for backend in "PITH_GREEN=0" "PITH_GREEN=1 PITH_GREEN_WORKERS=1" "PITH_GREEN=1"; do \
+		found=$$($(TIMEOUT) 120 env CHANNEL_ROUNDS=400000 $$backend ./target/release/pith run tests/cases/test_channel_rounds.pith 2>/dev/null); \
+		if [ "$$found" != "$$expected" ]; then echo "FAIL $$backend: $$found"; exit 1; fi; \
+	done; \
+	echo "ok   every round is over"
+
 # --- green-thread test suite ---
 # the deterministic, bounded green-thread tests, gathered so ci can run them as
 # one step. each compares PITH_GREEN=0 against PITH_GREEN=1 and must match
 # byte-for-byte. green-echo is intentionally left out: it binds a
 # fixed loopback port and races a sleep to let the server start, which is too
 # flaky for a shared runner.
-green-tests: green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-starvation green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-pool-wake green-edge-waits
+green-tests: green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-starvation green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-pool-wake green-edge-waits green-channel-rounds
 	@echo "all green-thread tests passed"
 
 # --- full corpus under each backend ---
@@ -2067,6 +2079,16 @@ cli-regressions-only:
 	status=$$?; \
 	set -e; \
 	if [ $$status -eq 0 ] && [ -x "$$tmpdir/dead_call" ]; then pass=$$((pass+1)); echo "ok   unreachable unknown call builds"; else echo "FAIL unreachable unknown call"; echo "$$out"; fail=$$((fail+1)); fi; \
+	for bad in "store at 1" "sstore 2 0 1" "call 3 pith_print_cstr void 1 1" "array_copy 1 2 8" "array_load 3 i64 1 2 2 trap" "ret 1"; do \
+		printf 'func main 0 int\narray xs 8\narray_addr 1 xs\niconst 2 0\n%s\nret 2\nendfunc\n' "$$bad" > "$$tmpdir/array.ir"; \
+		for inline in 0 1; do \
+			set +e; \
+			out=$$(PITH_INLINE=$$inline ./target/release/pith build-ir "$$tmpdir/array.ir" "$$tmpdir/array" 2>&1); \
+			status=$$?; \
+			set -e; \
+			if [ $$status -ne 0 ] && echo "$$out" | grep -qF "main: \`$$bad\` has " && [ ! -e "$$tmpdir/array" ]; then pass=$$((pass+1)); echo "ok   an address is refused in \`$$bad\` (PITH_INLINE=$$inline)"; else echo "FAIL an address in \`$$bad\`"; echo "$$out"; fail=$$((fail+1)); fi; \
+		done; \
+	done; \
 	mkdir -p "$$tmpdir/abi/compiler/bootstrap" "$$tmpdir/abi/target/release"; \
 	cp target/release/pith "$$tmpdir/abi/target/release/pith"; \
 	printf 'runtime_abi 0000000000000000\nfunc main 0 int\niconst 1 0\nret 1\nendfunc\n' > "$$tmpdir/abi/compiler/bootstrap/ir_driver.ir"; \
@@ -2432,6 +2454,11 @@ ir-contract-regressions-only:
 		pass=$$((pass+1)); echo "ok   a variant without fields allocates nothing"; \
 	else \
 		echo "FAIL a variant without fields allocates nothing"; fail=$$((fail+1)); \
+	fi; \
+	if timeout 15 ./compiler/ir_driver --combined tests/cases/test_array_indexes.pith | awk '/^func / { f=$$2 } /^array_(at|load|store) / { all[f]++; if ($$NF != "-") tests[f]++ } END { exit !(all["main.known"] > 10 && tests["main.known"] == 0 && all["main.tested"] == 4 && tests["main.tested"] == 4) }'; then \
+		pass=$$((pass+1)); echo "ok   only an unknown array index is tested"; \
+	else \
+		echo "FAIL only an unknown array index is tested"; fail=$$((fail+1)); \
 	fi; \
 	if PITH_CHECK_COUNTS=only timeout 30 ./target/release/pith build tests/cases/test_await_ownership.pith 2>&1 | grep -q ' 0 unbalanced, 0 undecided'; then \
 		pass=$$((pass+1)); echo "ok   an awaited value has a kind the count checker knows"; \

@@ -5,12 +5,13 @@
 # ir_alias_registry onto ir_state and ir_types with zero *_with_state wrappers.
 
 from ast import Node, get_node, from_import_names, from_import_name_aliases, from_import_alias_receiver
-from checker import c_ident_is_shadowed_alias, decode_tid_list
-from types import get_type_info, get_type_name
+from checker import c_ident_is_shadowed_alias
+from checker_type_intern import instance_type_arg_name
+from types import is_error_type
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind
-from ir_common import ir_base_decl_name, ir_import_target_name, ir_global_storage_symbol, ir_method_symbol, ir_module_default_alias, ir_push_string, ir_root_items
-from ir_state import ir_current_module_path, ir_layout_only_structs, ir_import_renames, ir_local_func_names, ir_local_sym, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_threadlocal_slots, ir_tls_key_in, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_enum_variant_lists, ir_interface_decl_index, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_current_impl_subst_params, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_specialization_keys, ir_generic_specialization_names, ir_generic_specialization_type_lists, ir_generic_method_owners, ir_generic_method_owner_param_counts, ir_generic_specialization_by_symbol, ir_generic_specialization_subst_tids
-from ir_types import ir_is_int_primitive_name, ir_resolve_plain_type_node, ir_resolve_type_hint, ir_resolve_result_type_kind, ir_type_from_tid
+from ir_common import ir_base_decl_name, ir_import_target_name, ir_global_storage_symbol, ir_method_symbol, ir_module_default_alias, ir_root_items
+from ir_state import ir_current_module_path, ir_layout_only_structs, ir_import_renames, ir_local_func_names, ir_local_sym, ir_module_aliases, ir_import_declared_functions, ir_import_declared_globals, ir_import_mutable_global_symbols, ir_threadlocal_slots, ir_tls_key_in, ir_global_slot_names, ir_global_map_value_types, ir_record_global_type, ir_struct_names, ir_enum_variant_lists, ir_interface_decl_index, ir_func_returns, ir_active_generic_params, ir_active_generic_concrete_types, ir_active_generic_module_path, ir_current_impl_subst_params, ir_generic_decl_indices, ir_generic_decl_module_paths, ir_generic_method_owners, ir_generic_method_owner_param_counts, GenericInstance, ir_generic_instances, ir_generic_instance_queue, ir_internal_error
+from ir_types import ir_resolve_plain_type_node, ir_resolve_type_hint, ir_resolve_result_type_kind
 
 # ===========================================================================
 # Static callee & module-alias resolution
@@ -282,37 +283,6 @@ pub fn ir_resolve_generic_module_call_name(module_path: String, member_name: Str
         return ir_import_target_name(module_path, member_name)
     return ir_local_func_names.get_default(member_name, ir_local_sym(member_name))
 
-## pack type names into one tab-joined string for map storage.
-pub fn ir_encode_type_list(type_names: List[String]) -> String:
-    return type_names.join("\t")
-
-## unpack a tab-joined type-name list.
-pub fn ir_decode_type_list(encoded: String) -> List[String]:
-    if encoded.len() == 0:
-        return []
-    return encoded.split("\t")
-
-## deduplication key for one kind-keyed generic specialization request.
-pub fn ir_generic_specialization_key(name: String, type_names: List[String]) -> String:
-    return name + "\t" + ir_encode_type_list(type_names)
-
-fn ir_sanitize_symbol_part(name: String) -> String:
-    mut out := ""
-    for i in 0..name.len():
-        ch := name[i]
-        if ch == "[" or ch == "]" or ch == "," or ch == " " or ch == "." or ch == ":":
-            out = out + "_"
-        else:
-            out = out + ch
-    return out
-
-## emitted symbol name for one kind-keyed generic specialization.
-pub fn ir_generic_specialization_name(name: String, type_names: List[String]) -> String:
-    mut suffix_parts: List[String] := []
-    for type_name in type_names:
-        suffix_parts.push(ir_sanitize_symbol_part(type_name))
-    return name + "__" + suffix_parts.join("_")
-
 ## substitute generic parameters in a written type name.
 pub fn ir_specialize_type_name(name: String, generic_params: List[String], concrete_types: List[String]) -> String:
     for generic_param, i in generic_params:
@@ -328,6 +298,8 @@ pub fn ir_resolve_type_node_with_subst(type_idx: Int, generic_params: List[Strin
     if tn.kind == "type" or tn.kind == "ident":
         return ir_resolve_type_hint(ir_specialize_type_name(tn.value, generic_params, concrete_types))
     if tn.kind == "generic_type":
+        if tn.value == "Array":
+            return ir_resolve_plain_type_node(type_idx)
         if tn.value == "List":
             if tn.children.len() > 0:
                 inner := ir_resolve_type_node_with_subst(tn.children[0], generic_params, concrete_types)
@@ -390,18 +362,6 @@ pub fn ir_extract_return_type_with_subst(fn_idx: Int, generic_params: List[Strin
                     return ir_resolve_type_node_with_subst(returns_child, generic_params, concrete_types)
     return "unknown"
 
-## inner kind of an optional return under a generic substitution, or "".
-pub fn ir_extract_optional_inner_type_with_subst(fn_idx: Int, generic_params: List[String], concrete_types: List[String]) -> String:
-    node := get_node(fn_idx)
-    for child in node.children:
-        cn := get_node(child)
-        if cn.kind == "returns":
-            for returns_child in cn.children:
-                rn := get_node(returns_child)
-                if rn.kind == "optional_type" and rn.children.len() > 0:
-                    return ir_resolve_type_node_with_subst(rn.children[0], generic_params, concrete_types)
-    return ""
-
 ## parameter emission kinds of a generic function node under a substitution.
 pub fn ir_extract_param_types_with_subst(fn_idx: Int, generic_params: List[String], concrete_types: List[String]) -> List[String]:
     node := get_node(fn_idx)
@@ -442,117 +402,36 @@ pub fn ir_generic_owner_param_count(name: String) -> Int:
 pub fn ir_is_generic_method_name(name: String) -> Bool:
     return ir_generic_method_owners.contains_key(name)
 
-# qualify a specialization emitted by the current module so two modules
-# instantiating a third module's generic over same-named local structs keep
-# distinct symbols, without double-prefixing a generic this module declares.
-fn ir_qualify_spec_name(base_name: String, raw_spec: String) -> String:
-    if ir_current_module_path.len() == 0:
-        return raw_spec
-    if ir_generic_decl_module_paths.contains_key(base_name) and ir_generic_decl_module_paths[base_name] == ir_current_module_path:
-        return raw_spec
-    return ir_local_sym(raw_spec)
+# type arguments the way a symbol has them. a type has one name in a program, and neither
+# that nor the name of a function has a bracket or a comma in it, so two instances never
+# get the same symbol.
+fn ir_type_arguments_text(tids: List[Int]) -> String:
+    return "[" + tids.map(instance_type_arg_name).join(",") + "]"
 
-## request a kind-keyed generic specialization, returning its emitted symbol.
-pub fn ir_queue_generic_specialization(name: String, arg_types: List[String], ret_type: String) -> String:
-    key := ir_generic_specialization_key(name, arg_types)
-    if ir_generic_specialization_names.contains_key(key):
-        return ir_generic_specialization_names[key]
-    spec_name := ir_qualify_spec_name(name, ir_generic_specialization_name(name, arg_types))
-    if ir_generic_specialization_by_symbol.contains_key(spec_name):
-        return spec_name
-    ir_generic_specialization_by_symbol.insert(spec_name, key)
-    ir_generic_specialization_keys = ir_push_string(ir_generic_specialization_keys, key)
-    ir_generic_specialization_names.insert(key, spec_name)
-    ir_generic_specialization_type_lists.insert(key, ir_encode_type_list(arg_types))
-    ir_func_returns.insert(spec_name, ret_type)
-    return spec_name
-
-## stable symbol spelling for one concrete type argument tid.
-pub fn ir_tid_symbol_spelling(tid: Int) -> String:
-    if tid < 0:
-        return "unknown"
-    info := get_type_info(tid)
-    if info.kind == "optional":
-        return "opt_" + ir_tid_symbol_spelling(info.inner)
-    if info.kind == "result":
-        if info.value_type >= 0:
-            return "res_" + ir_tid_symbol_spelling(info.inner) + "_" + ir_tid_symbol_spelling(info.value_type)
-        return "res_" + ir_tid_symbol_spelling(info.inner)
-    if info.kind == "tuple":
-        mut parts: List[String] := []
-        for element in info.elements:
-            parts.push(ir_tid_symbol_spelling(element))
-        return "tup_" + parts.join("_") + "_end"
-    if info.kind == "list":
-        return "list_" + ir_tid_symbol_spelling(info.inner)
-    if info.kind == "set":
-        return "set_" + ir_tid_symbol_spelling(info.inner)
-    if info.kind == "map":
-        return "map_" + ir_tid_symbol_spelling(info.key_type) + "_" + ir_tid_symbol_spelling(info.value_type)
-    if info.kind == "task":
-        return "task_" + ir_tid_symbol_spelling(info.inner)
-    if info.kind == "channel":
-        return "chan_" + ir_tid_symbol_spelling(info.inner)
-    if info.kind == "function":
-        mut parts: List[String] := []
-        for param in info.param_types:
-            parts.push(ir_tid_symbol_spelling(param))
-        return "fn_" + parts.join("_") + "_r_" + ir_tid_symbol_spelling(info.return_type)
-    if info.kind == "enum":
-        return ir_sanitize_symbol_part(info.name)
-    # the kind of every integer type is "int", and their arithmetic and comparisons
-    # differ, so one body cannot serve two of them.
-    if info.kind == "primitive" and info.name != "Int" and ir_is_int_primitive_name(info.name):
-        return ir_sanitize_symbol_part(info.name)
-    kind := ir_type_from_tid(tid)
-    if kind.len() > 0:
-        return ir_sanitize_symbol_part(kind)
-    return "{ir_sanitize_symbol_part(get_type_name(tid))}_t{tid}"
-
-## request a tid-keyed generic specialization, recording its substitution tids.
-pub fn ir_queue_generic_specialization_for_tids(name: String, tids: List[Int], ret_type: String) -> String:
-    mut spellings: List[String] := []
-    mut kinds: List[String] := []
-    for tid in tids:
-        spellings.push(ir_tid_symbol_spelling(tid))
-        mut kind := ir_type_from_tid(tid)
-        if kind.len() == 0:
-            kind = "unknown"
-        kinds.push(kind)
-    key := name + "\t" + "tids" + "\t" + spellings.join("\t")
-    if ir_generic_specialization_names.contains_key(key):
-        return ir_generic_specialization_names[key]
-    spec_name := ir_qualify_spec_name(name, ir_generic_specialization_symbol(name, spellings))
-    if ir_generic_specialization_by_symbol.contains_key(spec_name):
-        return spec_name
-    ir_generic_specialization_by_symbol.insert(spec_name, key)
-    ir_generic_specialization_keys = ir_push_string(ir_generic_specialization_keys, key)
-    ir_generic_specialization_names.insert(key, spec_name)
-    ir_generic_specialization_type_lists.insert(key, ir_encode_type_list(kinds))
-    mut parts: List[String] := []
-    for tid in tids:
-        parts.push(tid.to_string())
-    ir_generic_specialization_subst_tids.insert(key, parts.join(","))
-    ir_func_returns.insert(spec_name, ret_type)
-    return spec_name
-
-fn ir_generic_specialization_symbol(name: String, spellings: List[String]) -> String:
+# the symbol of the generic `name` for `tids`: `find[Int]`, or `Box[Int].with[String]` for a
+# method with type parameters of its own.
+fn ir_generic_instance_symbol(name: String, tids: List[Int]) -> String:
     owner_count := ir_generic_owner_param_count(name)
-    if owner_count == 0 or owner_count >= spellings.len():
-        return name + "__" + spellings.join("_")
+    if owner_count == 0:
+        return name + ir_type_arguments_text(tids)
     method_name := get_node(ir_generic_decl_indices[name]).value
     owner_symbol := name.substring(0, name.len() - method_name.len() - 1)
-    mut owner_part: List[String] := []
-    mut method_part: List[String] := []
-    for spelling, i in spellings:
-        if i < owner_count:
-            owner_part.push(spelling)
-        else:
-            method_part.push(spelling)
-    return ir_method_symbol(owner_symbol + "_" + owner_part.join("_"), method_name) + "__" + method_part.join("_")
+    owner := owner_symbol + ir_type_arguments_text(tids.slice(0, owner_count))
+    return ir_method_symbol(owner, method_name) + ir_type_arguments_text(tids.slice(owner_count, tids.len()))
 
-## decode the comma-joined substitution tids recorded for a specialization key.
-pub fn ir_decode_generic_spec_subst_tids(key: String) -> List[Int]:
-    if not ir_generic_specialization_subst_tids.contains_key(key):
-        return []
-    return decode_tid_list(ir_generic_specialization_subst_tids[key])
+## ask for the instance of the generic function or method `name` with the type arguments
+## `tids`, and return its symbol. the first module that asks for an instance emits it.
+pub fn ir_queue_generic_instance(name: String, tids: List[Int], ret_type: String) -> String:
+    for tid in tids:
+        if tid < 0 or is_error_type(tid):
+            ir_internal_error("a type argument of `{name}` is unknown")
+    symbol := ir_generic_instance_symbol(name, tids)
+    ir_add_generic_instance(symbol, GenericInstance(name, tids, ""), ret_type)
+    return symbol
+
+## have an instance emitted under `symbol`, once.
+pub fn ir_add_generic_instance(symbol: String, instance: GenericInstance, ret_type: String):
+    if not ir_generic_instances.contains_key(symbol):
+        ir_generic_instances.insert(symbol, instance)
+        ir_generic_instance_queue.push(symbol)
+        ir_func_returns.insert(symbol, ret_type)

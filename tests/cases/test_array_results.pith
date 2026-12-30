@@ -1,0 +1,135 @@
+# results and optionals that hold a struct with an array, handed on by generic functions,
+# methods, closures and tasks. the array is read out of what they return.
+
+struct Row:
+    mut name: String
+    mut cells: Array[Int, 12]
+    mut small: Array[UInt8, 3] = [1, 2, 3]
+
+struct Box[T]:
+    mut v: T
+
+struct Two[T]:
+    mut a: T
+    mut b: T
+
+impl Two[T]:
+    fn first() -> T:
+        return Box(self.a).v
+
+    fn either(x: T, c: Bool) -> T:
+        return if c: (x, 1).0 else: self.b
+
+interface Hands:
+    type Out
+    fn hand(x: Row!) -> Out
+
+impl Hands for Row:
+    type Out = Row!
+    fn hand(x: Row!) -> Out:
+        return [x][0]
+
+fn load(i: Int) -> Row!:
+    if i % 3 == 0:
+        fail "bad {i}"
+    return Row("row {i}", Array[Int, 12](i))
+
+fn find(i: Int) -> Row?:
+    return if i % 3 == 0: none else: Row("found {i}", Array[Int, 12](i))
+
+fn sum(row: Row) -> Int:
+    mut total := row.small[2].to_int()
+    for cell in row.cells:
+        total += cell
+    return total
+
+fn size(x: Row!) -> Int:
+    return if x.is_ok: x.ok.cells[11] + sum(x.ok) else: x.err.len()
+
+fn size_of(x: Row?) -> Int:
+    return if let row = x: row.cells[11] + sum(row) else: 1
+
+fn same[T](x: T) -> T:
+    return x
+
+fn of_field[T](x: T) -> T:
+    return Box(x).v
+
+fn of_tuple[T](x: T) -> T:
+    z := (x, 1).0
+    return z
+
+fn of_last[T](x: T, y: T) -> T:
+    mut xs := [y, x]
+    return xs.pop().unwrap_or(y)
+
+fn of_match[T](x: T, y: T, i: Int) -> T:
+    return match i % 3:
+        0 => (x, 1).0
+        1 => Box(y).v
+        _ => same(x)
+
+fn of_call[T, U](x: T, f: fn(T) -> U) -> U:
+    return f(x)
+
+fn of_row[H: Hands](h: H, x: Row!) -> H.Out:
+    return h.hand(x)
+
+fn wrap[T](x: T) -> T?:
+    return x
+
+fn checked[T](x: T, ok: Bool) -> T!:
+    if not ok:
+        fail "not ok"
+    return x
+
+# what each of them hands on for a result
+fn results(p: Row!, q: Row!, i: Int) -> String:
+    short := fn(x: Row!) => Box(x).v
+    block := fn(x: Row!):
+        return [x, q][0]
+    kept := fn(n: Int) => if n % 2 == 0: p else: q
+    a := of_field(p)
+    b := of_last(p, q)
+    c := short(p)
+    d := await spawn of_tuple(p)
+    from_functions := [size(a), size(b), size(of_match(p, q, i)), size(of_call(p, fn(x: Row!) => (x, 1).0)), size(of_row(Row("h", Array[Int, 12](0)), p))]
+    from_methods := [size(Two(p, q).first()), size(Two(q, p).either(p, i % 2 == 0))]
+    from_closures := [size(c), size(block(p)), size(kept(i)), size(d)]
+    return "{from_functions} {from_methods} {from_closures}"
+
+fn optionals(p: Row?, q: Row?, i: Int) -> String:
+    short := fn(x: Row?) => Box(x).v
+    kept := fn(n: Int) => if n % 2 == 0: p else: q
+    a := of_field(p)
+    b := short(p)
+    from_functions := [size_of(a), size_of(of_last(p, q)), size_of(of_match(p, q, i)), size_of(of_call(p, fn(x: Row?) => (x, 1).0))]
+    return "{from_functions} {[size_of(Two(p, q).first()), size_of(b), size_of(kept(i)), size_of(await spawn of_tuple(p))]}"
+
+# arrays that are read from what a call returns, which nothing else holds
+fn reads(i: Int) -> Int!:
+    row := same(load(i))!
+    a := of_field(load(i))!.cells[i]
+    b := checked(row, true)!.cells
+    c := checked(Row("new", Array[Int, 12](i * 2)), i != 5)!.cells
+    d := of_call(i, fn(n: Int) => load(n))!.small
+    e := wrap(row).unwrap_or(row).cells
+    f := wrap(Row("other", Array[Int, 12](7))).unwrap_or(row).cells[3]
+    mut own := of_field(row).cells
+    own[0] = 1000
+    of_field(row).cells[1] = 50
+    return a + b[2] + c[3] + d[1].to_int() + e[1] + f + own[0] + row.cells[0] + row.cells[1]
+
+fn main():
+    for i in 1..4:
+        p := load(i)
+        q := load(i + 1)
+        r := find(i)
+        s := find(i + 1)
+        print("{size(p)} {size(q)} {size_of(r)} {size_of(s)}")
+        before := size(p) + size(q) + size_of(r) + size_of(s)
+        for round in 0..3:
+            print("{i} {results(p, q, round)} {optionals(r, s, round)}")
+        print("{size(p) + size(q) + size_of(r) + size_of(s) == before}")
+    for i in [1, 2, 3, 5]:
+        print("{reads(i)}")

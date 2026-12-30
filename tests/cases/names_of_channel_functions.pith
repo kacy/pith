@@ -1,0 +1,49 @@
+# a program can use the names of the functions behind channels and `select` for its own things.
+# the calls that the compiler makes itself still reach the functions.
+
+struct select_send:
+    channel_cap: Int
+
+mut select_received := 3
+channel_close := "a global"
+
+fn select_with(channel: Channel[Int], select_end: Int, select_wait: Int) -> Int:
+    return select:
+        value := channel.recv() => value.unwrap_or(0) + select_end
+        timeout 1 => select_wait
+
+fn give(channel: Channel[String], channel_send: String) -> Bool:
+    return channel.send(channel_send)
+
+fn locals():
+    (select_new, select_recv, channel_recv, channel_try_send) := (1, 2, 6, 8)
+    (channel_try_recv, channel_recv_pair, channel_try_recv_pair, channel_is_closed) := (9, 7, 10, 11)
+    numbers := Channel[Int](1)
+    print("{select_with(numbers, 7, 5)}")
+    numbers.send(channel_try_send)
+    print("{select_with(numbers, 7, 5)}")
+    other := Channel[Int]()
+    sent := select:
+        numbers.send(channel_recv) => "sent"
+        _value := other.recv() => "received"
+    channel_len := numbers.len()
+    print("{sent} {numbers.len()} {channel_len} {numbers.cap()} {numbers.try_send(1)} {numbers.recv()} {numbers.try_recv()}")
+    print("{[select_new, select_recv, channel_recv, channel_try_send, channel_try_recv, channel_recv_pair]}")
+    print("{[channel_try_recv_pair, channel_is_closed]}")
+
+fn loops_and_captures():
+    texts := Channel[String]()
+    giver := spawn give(texts, "a text")
+    print("{texts.recv()} {await giver} {texts.close()} {texts.is_closed()}")
+    numbers := Channel[Int](4)
+    channel_send := 20
+    for channel_recv in 0..3:
+        numbers.send(channel_recv + channel_send)
+    totals := [1, 2].map(fn(select_wait: Int) => select_wait + channel_send + numbers.recv().unwrap_or(0))
+    print("{totals} {numbers.len()}")
+
+fn main():
+    locals()
+    loops_and_captures()
+    select_received += select_with(Channel[Int](), 1, 2)
+    print("{select_received} {channel_close} {select_send(4).channel_cap}")

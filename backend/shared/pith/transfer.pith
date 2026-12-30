@@ -2,7 +2,7 @@
 
 import std.collections as collections
 from domain import BORROWED, COUNTED_READ, EMPTIED, NONE_IS_NULL, NULL, NullTest, OWNED, PLAIN, RESULT_SHELL, ReadFrom, SHARED_SHELL, SHELL, STACK_CLOSURE, STACK_SHELL, State, Tag, TagTest, UNKNOWN, Undecided, is_object, object_of
-from facts import RETAINS, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
+from facts import RETAINS, VALUE_READ, Ownership, ResultValue, has_count, is_emitted_release, is_emitted_unshare, is_scalar, is_stack_cascade, never_returns
 from function_check import FunctionCheck, SlotClass
 from ir import Call, FieldRead, Instruction
 
@@ -11,11 +11,11 @@ pub NOT_DEFINED := "a call of a function that nothing defines"
 
 ## calls that keep the count of an argument only when they succeed, which their
 ## result says.
-CONDITIONAL_TAKES := {"pith_channel_send", "pith_channel_try_send", "pith_list_set_value_owned_checked"}
+CONDITIONAL_TAKES := {"channel_send", "channel_try_send", "pith_list_set_value_owned_checked"}
 
 ## calls that hand back an optional without a shell when nothing came.
 OPTIONAL_RESULTS := {
-    "pith_channel_recv", "pith_channel_try_recv", "pith_select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt"
+    "channel_recv", "channel_try_recv", "select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt"
 }
 
 ## the instructions of one block, as they change its state.
@@ -50,6 +50,9 @@ impl Transfer:
             Instruction.Binary("concat", result, _, _) | Instruction.Concat(result, _, _) | Instruction.ClosureOf(result, _) => self.make(result, 1)
             Instruction.Binary(_, result, _, _) | Instruction.Not(result, _) | Instruction.Float(result, _) => self.set(result, PLAIN)
             Instruction.Literal(result, _) | Instruction.FunctionAddress(result, _) => self.set(result, PLAIN)
+            Instruction.ArrayAddress(result, _) | Instruction.ArrayField(result, _, _, _) => self.set(result, PLAIN)
+            Instruction.ArrayAt(result, _) | Instruction.ArrayLoad(result, _) => self.set(result, PLAIN)
+            Instruction.ArrayRoom(_, _) | Instruction.ArrayStore(_, _) | Instruction.ArrayCopy(_, _, _) => return false
             Instruction.Append(result, _, parts) =>
                 self.take(parts[0], "appendn")!
                 self.make(result, 1)
@@ -180,7 +183,10 @@ impl Transfer:
     fn compare(target: String, is_equal: Bool, left: String, right: String):
         self.compare_with(target, is_equal, left, right)
         self.compare_with(target, is_equal, right, left)
-        self.set(target, PLAIN)
+        # whether a search of a map found something is 0 or not, like the address itself, and
+        # that is still known after paths join
+        is_found := not is_equal and self.check.places.contains(left)
+        self.set(target, if is_found: self.state.value(left) else: PLAIN)
 
     ## what a test says about a register when the other side is a null, a 0 or a 1.
     fn compare_with(target: String, is_equal: Bool, register: String, other: String):
@@ -314,18 +320,12 @@ impl Transfer:
             return false
         return collections.any([self.state.value(values[1]), self.state.value(values[2])], fn(value: String) => value == NULL or value == PLAIN)
 
-    ## whether a call is to a closure in a slot. a slot can have the name of a function.
-    fn is_closure_call(callee: String) -> Bool:
-        if self.check.kind_of(callee) == "closure":
-            return true
-        return not self.check.facts.runtime.contains_key(callee) and self.check.stored_slots.contains(callee)
-
-    ## what a runtime function does with counts. none for a closure or a function of the
-    ## program's own, even when it has the name of a runtime function.
+    ## what a runtime function does with counts, also when it is one of the builtins in Pith. none
+    ## for any other function of the program, whatever its name is.
     fn runtime_ownership(callee: String) -> Ownership?!Undecided:
-        if self.check.ir.function_names.contains(callee) or self.is_closure_call(callee):
+        if self.check.ir.function_names.contains(callee) and not self.check.facts.is_builtin(callee):
             return none
-        if let ownership = self.check.facts.runtime.get(callee):
+        if let ownership = self.check.facts.ownership(callee):
             return ownership
         fail Undecided.Because(NOT_DEFINED)
 
@@ -487,7 +487,12 @@ impl Transfer:
         return 0
 
     fn runtime_result(call: Call, result: ResultValue) -> String:
-        if is_scalar(call.kind):
+        # the address that a search of a map gives stands for the value there
+        if call.callee == VALUE_READ and has_count(call.kind):
+            return self.state.value(call.arguments[0])
+        if self.check.facts.is_map_search(call.callee):
+            self.check.places.add(call.result)
+        elif is_scalar(call.kind):
             return PLAIN
         match result:
             ResultValue.Owned | ResultValue.Shell(_) => return if call.kind == "unknown": self.owned_result(call) else: self.new_object(call.result, 1)
@@ -512,7 +517,7 @@ impl Transfer:
         if call.kind == "unknown":
             fail Undecided.Because(MEETS_UNKNOWN)
         is_counted := has_count(call.kind)
-        is_receive := call.callee == "pith_channel_recv_pair" or call.callee == "pith_channel_try_recv_pair"
+        is_receive := call.callee == "channel_recv_pair" or call.callee == "channel_try_recv_pair"
         mut is_borrowed := false
         if let ownership = self.runtime_ownership(call.callee)!:
             self.consume(call, ownership)!

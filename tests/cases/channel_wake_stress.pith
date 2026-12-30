@@ -1,0 +1,123 @@
+# every wake of a channel counts here: a lost one leaves a task asleep, and the program hangs.
+# a value that gets lost, or that two tasks get, shows up in a sum. the main thread takes part,
+# and it waits in another way than a task.
+
+SENDERS := 4
+RECEIVERS := 4
+
+# what the receivers got: how many values, their sum, and how many came before an earlier one of
+# the same sender
+struct Got:
+    pub count: AtomicInt
+    pub sum: AtomicInt
+    pub late: AtomicInt
+
+fn nothing() -> Got:
+    return Got(AtomicInt(0), AtomicInt(0), AtomicInt(0))
+
+# a value has its sender's number, and counts up
+fn value_of(sender: Int, i: Int) -> Int:
+    return sender * 1000000 + i
+
+fn send_all(ch: Channel[Int], sender: Int, rounds: Int):
+    for i in 1..rounds + 1:
+        ch.send(value_of(sender, i))
+
+# the same, with each way to send in turn
+fn send_mixed(ch: Channel[Int], never: Channel[Int], sender: Int, rounds: Int):
+    for i in 1..rounds + 1:
+        value := value_of(sender, i)
+        match i % 4:
+            0 =>
+                while not ch.try_send(value):
+                    sleep(0)
+            1 =>
+                select:
+                    ch.send(value) => ()
+                    _none := never.recv() => ()
+            2 =>
+                mut is_sent := false
+                while not is_sent:
+                    select:
+                        ch.send(value) =>
+                            is_sent = true
+                        timeout 1 => ()
+            _ => ch.send(value)
+
+fn note(got: Got, last: List[Int], value: Int):
+    sender := value / 1000000
+    if value <= last[sender]:
+        got.late.fetch_add(1)
+    last[sender] = value
+    got.count.fetch_add(1)
+    got.sum.fetch_add(value)
+
+fn receive_all(ch: Channel[Int], got: Got):
+    mut last := [0, 0, 0, 0]
+    while let value = ch.recv():
+        note(got, last, value)
+
+fn receive_mixed(ch: Channel[Int], never: Channel[Int], got: Got):
+    mut last := [0, 0, 0, 0]
+    while not ch.is_closed() or ch.len() > 0:
+        select:
+            value := ch.recv() =>
+                if let value = value:
+                    note(got, last, value)
+            _none := never.recv() => ()
+            timeout 1 => ()
+        if let value = ch.try_recv():
+            note(got, last, value)
+
+fn run(capacity: Int, rounds: Int, is_mixed: Bool) -> Got:
+    ch := Channel[Int](capacity)
+    never := Channel[Int](0)
+    got := nothing()
+    mut senders: List[Task[Void]] := []
+    mut receivers: List[Task[Void]] := []
+    for sender in 1..SENDERS:
+        senders.push(if is_mixed and sender % 2 == 0: spawn send_mixed(ch, never, sender, rounds) else: spawn send_all(ch, sender, rounds))
+    for receiver in 0..RECEIVERS:
+        receivers.push(if is_mixed and receiver % 2 == 0: spawn receive_mixed(ch, never, got) else: spawn receive_all(ch, got))
+    send_all(ch, 0, rounds)
+    for task in senders:
+        await task
+    ch.close()
+    for task in receivers:
+        await task
+    return got
+
+# each of these sends to one channel and receives from the other, with one select
+fn both_ways(out: Channel[Int], into: Channel[Int], rounds: Int) -> Int:
+    mut sent := 0
+    mut received := 0
+    mut sum := 0
+    while sent < rounds or received < rounds:
+        if sent == rounds:
+            sum += into.recv().unwrap_or(0)
+            received += 1
+        elif received == rounds:
+            out.send(sent + 1)
+            sent += 1
+        else:
+            select:
+                out.send(sent + 1) =>
+                    sent += 1
+                value := into.recv() =>
+                    sum += value.unwrap_or(0)
+                    received += 1
+    return sum
+
+fn main():
+    for capacity in [0, 1, 2, 3, 64]:
+        for is_mixed in [false, true]:
+            rounds := if is_mixed: 1000 else: 5000
+            got := run(capacity, rounds, is_mixed)
+            sum := rounds * value_of(SENDERS * (SENDERS - 1) / 2, 0) + SENDERS * rounds * (rounds + 1) / 2
+            is_right := got.count.load() == SENDERS * rounds and got.sum.load() == sum and got.late.load() == 0
+            print("capacity {capacity}, mixed {is_mixed}: {is_right}")
+    for capacity in [0, 1]:
+        (one, two) := (Channel[Int](capacity), Channel[Int](capacity))
+        other := spawn both_ways(one, two, 5000)
+        mine := both_ways(two, one, 5000)
+        print("both ways, capacity {capacity}: {mine == (await other)}")

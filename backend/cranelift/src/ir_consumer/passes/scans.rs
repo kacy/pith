@@ -2,17 +2,18 @@
 
 use std::collections::{HashMap, HashSet};
 
-/// Registers and entry-block-initialized local variables whose sole closure
-/// target is statically known from `closure_stack` or `closure_ref`, allowing
-/// `callc` to devirtualize into a direct call. Only variables unconditionally
-/// stored in the entry block (before any `label`/`brif`/`jmp`) with no
-/// intervening load and no conflicting store anywhere in the function are
-/// tracked; multi-block CFG must-analysis is handled by `devirt.rs`.
+/// Registers whose sole closure target is statically known from `closure_stack`
+/// or `closure_ref`, allowing `callc` to devirtualize into a direct call. A
+/// register loaded from a variable counts only when the variable is
+/// unconditionally stored in the entry block (before any `label`/`brif`/`jmp`)
+/// with no intervening load and no conflicting store anywhere in the function.
+/// `with_direct_calls` in `backend/ir/closures.pith` follows closures through
+/// more than one block.
 pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
     tokenized: &[Vec<&'ir str>],
     param_names: &[String],
     global_data: &HashMap<String, crate::ir_consumer::lower::Global>,
-) -> (HashMap<usize, &'ir str>, HashMap<&'ir str, &'ir str>) {
+) -> HashMap<usize, &'ir str> {
     let mut reg_defs: HashMap<usize, u32> = HashMap::new();
     // Implicit parameter registers `0..nparams` are defined at entry, so a body
     // def reusing one is never single-def.
@@ -49,7 +50,7 @@ pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
 
     direct_reg.retain(|r, _| reg_defs.get(r).copied() == Some(1));
     if direct_reg.is_empty() {
-        return (HashMap::new(), HashMap::new());
+        return HashMap::new();
     }
 
     let param_set: HashSet<&str> = param_names.iter().map(String::as_str).collect();
@@ -113,5 +114,5 @@ pub(in crate::ir_consumer) fn scan_known_closures<'ir>(
         }
     }
 
-    (known_regs, known_vars)
+    known_regs
 }

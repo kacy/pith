@@ -220,42 +220,44 @@ Call arguments:
   value goes through the variant of the store that keeps the caller's
   count instead of taking a second one, namely
   `pith_list_push_value_owned`, `pith_list_set_value_owned`,
-  `pith_list_insert_value_owned`, `pith_map_insert_cstr_owned` and
-  `pith_map_insert_ikey_owned`. The emitter picks the variant from the
-  value's ownership alone (`ir_owned_container_store_name`). Whether there
-  is a count to take is the container's own business, since only it knows
-  if it was built tagged. An untagged container takes nothing and the
-  caller's count stays outstanding, which is a leak rather than an element
-  nothing keeps alive.
+  `pith_list_insert_value_owned`, `map_insert_owned_kind` and its
+  `_ikey` and `_bkey` twins. The emitter picks the variant from the
+  value's ownership alone (`ir_owned_container_store_name` and
+  `ir_map_kind_store_name`). Whether there is a count to take is the list's
+  own business, since only it knows if it was built tagged. An untagged list
+  takes nothing and the caller's count stays outstanding, which is a leak
+  rather than an element nothing keeps alive.
 - A *borrowed* heap value stored into a container carries its kind with
   it, and the container takes the one count it needs. The list stores
   are `pith_list_push_value_kind`, `pith_list_insert_value_kind` and
-  `pith_list_set_value_kind`, and the map stores are
-  `pith_map_insert_cstr_kind`, `pith_map_insert_ikey_kind` and their
-  `_owned_` twins. They are chosen by `ir_list_kind_store_name` and
-  `ir_map_kind_store_name` and gated on `ir_store_learns_kind`. The
+  `pith_list_set_value_kind`, and the map stores are `map_insert_kind`,
+  `map_insert_ikey_kind`, `map_insert_bkey_kind` and their `_owned_`
+  twins. They are chosen by `ir_list_kind_store_name` and
+  `ir_map_kind_store_name` and gated on `ir_store_carries_kind`. The
   emitter adds no count of its own at a container store, which is what
   stopped a tagged list counting its elements twice. See "Container
   flavors" for why the count is taken at the store and not by the
   constructor.
 - `m[k] = m[k] + d` and `m.insert(k, m[k] + d)` lower to one call that
   reads, adds and writes the slot in a single probe
-  (`pith_map_upsert_add_cstr` and its `_ikey` and `_bkey` twins, chosen by
-  `ir_map_upsert_add_call_name`). It is not an exception to any of the
-  above: the emitter only reaches for it when the map's values are
-  integers, which is a map that owns no counts at all, and the runtime
-  exits loudly if it is ever handed a counted one.
+  (`map_upsert_add` and its `_ikey`, `_ukey` and `_bkey` twins, chosen by
+  `ir_map_upsert_add_call_name`). The `_ukey` twin reports a missing key as
+  an unsigned number. The call is not an exception to any of the above: the
+  emitter only reaches for it when the map's values are integers, which is
+  a map that owns no counts at all.
 - A channel send is a store into a counted container, so a borrowed value
   sent takes a count there (`ir_channel_send_needs_retain`), and an owned
-  value transfers. `pith_channel_send` and `pith_channel_try_send` consume
-  that transferred or retained count only on success (`1`): whoever receives
+  value transfers. `channel_send` and `channel_try_send` consume that
+  transferred or retained count only on success (`1`): whoever receives
   the value consumes the count (the receive hands its optional shell a
   destructor for the payload), or the channel's own free drains whatever was
   never received and releases each value by the payload tag the constructor
   recorded. When send returns `0` (a full or closed channel), the call site
   releases that count instead. A `select` arm hands its counts of the channel
-  and the value to the runtime, which releases the value if the arm did not
-  send it.
+  and the value to `std.runtime.channel`, which releases the value if the arm did
+  not send it. To these builtins a value is a plain number, so the count checker
+  has a list of the arguments that they take over (`BUILTIN_FUNCTIONS` in
+  `backend/shared/pith/facts.pith`).
 - A callee that may hand an argument straight back out takes no count on
   either branch, so the caller takes one on the *result* instead.
   `m.get_default(k, d)` returns `d` unchanged when the key is missing and
@@ -273,8 +275,9 @@ Call arguments:
   that returns it.
 - An index key is an argument like any other, and the container-store
   exception does not cover it. A lookup reads the key and keeps nothing,
-  and a store copies the key bytes into the map's own storage, so an owned
-  key in `m[a + ":" + b]` dies with the operation either way. The stored
+  and a store copies a short key and takes a count of its own of a long
+  one, so an owned key in `m[a + ":" + b]` is released after the operation
+  either way. The stored
   *value* is still under the exception. A map *literal* is a store like
   any other and follows both rules: `{k(): "v-" + tag}` releases the key
   and transfers the value. It did not do so until the two lines that say
@@ -344,10 +347,12 @@ Lambdas and function values:
 
 ## Container flavors
 
-A map or list is built by a constructor that matches its element
-type: string-valued maps use the retaining constructor, and int maps the
-plain one. The flavor is chosen at emission time from the declared or
-checked type, which is why an empty `{}` literal must know what it
+A list is built by a constructor that matches its element type: a list of
+strings uses the retaining constructor, and a list of ints the plain one.
+A map has a constructor for each kind of key (`map_new` for text and
+bytes, `map_new_int` for numbers), and learns the kind of its values
+later. The flavor is chosen at emission time from the declared or
+checked type, which is why an empty literal must know what it
 is initializing. Losing that information across a module boundary is
 exactly the bug that broke the emitter split twice. Imported globals
 now carry their type kinds so a reassigned `{}` keeps the right
@@ -360,31 +365,16 @@ that shape, and untagged they held handles they did not own. That
 was survivable only while every closure that reached one was leaking a
 count somewhere else.
 
-A map's values carry the same tag a list's elements do (the runtime
-shares one `ListTypeTag` and one retain/release pair between them), so a
-map owns a count on every heap value it holds, of every kind.
+A map owns a count of each heap value in it. The kind of its values is a
+number in the map, from the same codes as the tags of a list's elements.
+The emitter doesn't always know the kind when it makes a map: the `{}` in
+`f({})` has no entries to take it from. For this reason each store of a
+heap value has the kind as an argument (`map_insert_kind` and its
+variants), and the map records it with `learn_kind`. All values of a map
+have one type, so every store gives the same kind. A map without a
+recorded kind holds plain words and releases nothing.
 
-The tag comes from the *store* rather than only the constructor, which
-is what makes that sound. A container normally picks its flavor at
-construction from the checked type, but `ir_emit_map_literal` reads its
-value kind off the literal's first entry and an empty `{}` has none. So
-`f({})` built a map that could never own what was put into it, however
-well the checker had typed the parameter. A store instead carries the
-value's kind (`pith_map_insert_cstr_kind` and friends) and the map
-adopts it, so ownership no longer depends on the constructor having
-guessed right. `MapImpl::adopt_value_tag` only adopts into an *empty*
-map, which is what keeps the change count-neutral: there are no
-already-stored values whose counts a new tag would start releasing. A
-map that cannot adopt (one already holding values under a different
-tag) takes a compensating count in the runtime instead, so the
-fallback is a leak and never a freed value. The constructor still picks
-the flavor where it can, because a map that owns strings has always been
-built that way and an int-keyed map with primitive values keeps its
-scalar fast path. Adoption drops out of that fast path the moment the
-map holds handles.
-
-A list store carries the element's kind for the same reason and with
-the same fallback (`pith_list_push_value_kind`,
+A list store carries the element's kind too (`pith_list_push_value_kind`,
 `pith_list_insert_value_kind`, `pith_list_set_value_kind`, and
 `ListImpl::adopt_element_tag`), but it fixes the opposite error. A list
 was tagged correctly nearly always, so the runtime store already
@@ -410,7 +400,7 @@ stores.
 
 The constructor a literal picks comes from the checked type of the
 literal node, so for a list it is only as good as what the checker
-recorded there (a map has the store as its second chance, above).
+recorded there (a map learns the kind from a store, as described above).
 An empty `[]` or `{}` has no type of its own and takes one from context.
 The checker propagates that context for an annotated bind, a `return`, a
 struct constructor, an assignment and a call or method argument, and the
@@ -492,16 +482,15 @@ keys are strings, and `map.values()` when the values are heap values.
   the name mapping in `compiler/ir_metadata.pith`, and the
   kind-to-constructor table `ir_list_ctor_for_elem_kind` in
   `compiler/ir_type_infer.pith`. Adding a tag means updating all five.
-- The map value tag: `MapImpl.val_tag` and `adopt_value_tag` in
-  `runtime/src/collections/map/mod.rs`, which reuse `ListTypeTag`
-  and its `retain_element`/`release_element` pair so a map and a list
-  can never disagree about what a kind means.
+- The kind of a map's values: `learn_kind`, `retain_value` and
+  `release_value` in `std/runtime/table.pith`. For kinds other than strings
+  and structs, the last two call `pith_retain_value` and
+  `pith_release_value`, which share their code with lists.
 - The kind-carrying stores: `ListImpl::adopt_element_tag` in
   `runtime/src/collections/list/mod.rs`, the
   `pith_list_*_value_kind` entry points in `runtime/src/collections/list/write.rs`,
-  and `adopt_value_tag` and the `pith_map_insert_*_kind` ones in
-  `runtime/src/collections/map/{mod,ops_str,ops_int,ops_bytes}.rs`.
-  The emitter side is `ir_store_learns_kind`, `ir_list_kind_store_name`,
+  and the `map_insert_*_kind` functions in `std/runtime/maps.pith`.
+  The emitter side is `ir_store_carries_kind`, `ir_list_kind_store_name`,
   `ir_map_kind_store_name` (`compiler/ir_type_infer.pith`) and
   `ir_element_tag_code` (`compiler/ir_storage_emit.pith`). That last one
   writes the wire codes, which are part of the IR contract and must not be

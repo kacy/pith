@@ -89,7 +89,13 @@ impl ExternFunction:
     ## how a call starts. llvm wants to see the types of a function that takes `...`.
     pub fn call_start() -> String:
         types := if self.fixed != none: self.declared_params() + " " else: ""
-        return "call {self.result.name} {types}@{self.symbol}"
+        return "call {self.result.name} {types}@{self.callee()}"
+
+    # the prelude has the atomic operations of the runtime, as functions that get inlined
+    fn callee() -> String:
+        if let operation = self.symbol.strip_prefix("pith_atomic_"):
+            return "pith.atomic_{operation}"
+        return self.symbol
 
 test "a C function is declared with its machine types":
     line := "extern f i32 i8 u16 f64 bool i64 f32"

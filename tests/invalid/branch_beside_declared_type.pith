@@ -1,0 +1,45 @@
+# a branch goes only where its value would go without the other branches: each
+# expression here has a branch that the plain statement refuses as well.
+fn number(i: Int) -> Int!:
+    if i == 0:
+        fail "zero"
+    return i
+
+struct Patch:
+    nick: (String?)?
+
+fn take(x: (Int?)?) -> Bool:
+    return if let y = x: y.unwrap_or(0) > 0 else: false
+
+# `return k` is refused: an Int is no Int?
+fn returned(c: Bool, k: Int) -> (Int?)?:
+    return if c: k else: none
+
+fn in_a_match(c: Bool, k: Int) -> (Int?)?:
+    return match c:
+        true => none
+        _ => k
+
+fn in_a_select(ch: Channel[Int], k: Int) -> (Int?)?:
+    x: (Int?)? := select:
+        _ := ch.recv() => none
+        default => k
+    return x
+
+fn in_a_binding(c: Bool, k: Int, m: Int?) -> (Int?)?:
+    x: (Int?)? := if c: k else: m
+    return x
+
+fn in_a_field(c: Bool, nick: String) -> Patch:
+    return Patch(nick: if c: none else: nick)
+
+fn in_an_argument(c: Bool, k: Int) -> Bool:
+    return take(if c: k else: none)
+
+fn in_a_nested_result(c: Bool, k: Int) -> (Int!)!:
+    return if c: k else: number(0)
+
+fn main():
+    ch := Channel[Int](1)
+    print("{returned(true, 1)} {in_a_match(true, 1)} {in_a_select(ch, 1)} {in_a_binding(true, 1, 2)}")
+    print("{in_a_field(true, "a")} {in_an_argument(true, 1)} {in_a_nested_result(true, 1)}")

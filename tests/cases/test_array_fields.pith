@@ -1,0 +1,120 @@
+# arrays in the fields of structs, which copy as arrays in variables do
+
+struct Hash:
+    state: Array[UInt32, 4] = [1, 2, 3, 4]
+    pub count: Int = 0
+    block: Array[UInt8, 5] = Array[UInt8, 5](0)
+    name: String = "hash"
+    grid: Array[Array[Int, 2], 2] = [[1, 2], [3, 4]]
+
+impl Hash:
+    fn add(byte: Int):
+        self.block[self.count] = UInt8(byte % 256)
+        self.count += 1
+        self.state[self.count % 4] += 10
+
+    fn next() -> Int:
+        self.count += 1
+        return self.count - 1
+
+    fn snapshot() -> Array[UInt32, 4]:
+        return self.state
+
+    fn replace(state: Array[UInt32, 4]):
+        self.state = state
+
+struct Holder:
+    hash: Hash
+    tags: List[String]
+
+struct Pair[T]:
+    left: T
+    codes: Array[Int, 3]
+    right: T
+
+struct Locked:
+    guard lock:
+        slots: Array[Int, 3] = [0, 0, 0]
+    frozen table: Array[Int, 3] = [7, 8, 9]
+
+impl Locked:
+    fn bump(at: Int) -> Int:
+        locked self.lock:
+            self.slots[at] += self.table[at]
+            return self.slots[at]
+
+    fn all() -> Array[Int, 3]:
+        locked self.lock:
+            return self.slots
+
+mut SHARED: Holder := Holder(Hash(name: "shared"), ["a"])
+
+fn made(first: Int) -> Hash:
+    return Hash(state: [UInt32(first), 0, 0, 0], name: "made {first}")
+
+fn total(numbers: Array[UInt32, 4]) -> Int:
+    return numbers[0].to_int() + numbers[1].to_int() + numbers[2].to_int() + numbers[3].to_int()
+
+fn drop_shared() -> Int:
+    SHARED = Holder(Hash(name: "new", grid: [[9, 9], [9, 9]]), ["b"])
+    return 1
+
+fn clear(hash: Hash) -> Int:
+    hash.state = [0, 0, 0, 0]
+    return 5
+
+fn sum_after(numbers: Array[UInt32, 4], hash: Hash) -> Int:
+    hash.state[0] = 1000
+    return total(numbers)
+
+fn main():
+    a := Hash()
+    mut state := a.state
+    state[0] = 50
+    print("{a.state} {state} {a.state == state} {a.state != [1, 2, 3, 4]}")
+    a.state = state
+    state[1] = 51
+    print("{a.state} {state}")
+    a.add(200)
+    a.add(300)
+    print("{a}")
+    b := Hash(a.state, 7, a.block)
+    b.state[2] = 0
+    b.block[4] = a.block[1]
+    print("{a.state} {b}")
+    b.replace(a.snapshot())
+    a.state[0] = 1
+    print("{a.state} {b.state} {total(a.state)} {total(made(6).state)} {made(7).state[0]} {made(8).state.len()}")
+    # the fields around an array keep their values
+    b.grid[1] = b.grid[0]
+    b.grid[0][1] = 20
+    b.grid[0] = [b.grid[0][1], b.grid[1][1]]
+    print("{b.grid} {b.name} {b.count}")
+    for row, i in b.grid:
+        b.grid[i] = [0, 0]
+        print("{i} {row}")
+    print("{b.grid}")
+    # an index that frees the struct with the array
+    print("{SHARED.hash.grid[drop_shared()][0]} {SHARED.hash.name} {SHARED.tags}")
+    SHARED.hash.grid[drop_shared()][0] = drop_shared() + 40
+    print("{SHARED.hash.grid} {SHARED.hash.grid[drop_shared()] == SHARED.hash.grid[0]}")
+    SHARED.hash.state = [UInt32(clear(SHARED.hash)), SHARED.hash.state[0], 3, SHARED.hash.state[1]]
+    print("{SHARED.hash.state} {sum_after(SHARED.hash.state, SHARED.hash)} {SHARED.hash.state}")
+    print("{a.block[a.next()]} {a.block[a.next()]} {a.count}")
+    both := [Holder(a, ["x"]), Holder(made(1), [])]
+    both[1].hash.state = both[0].hash.state
+    both[0].hash.state[3] = 77
+    both[1].hash.state[0] = 5
+    print("{both[0].hash.state} {both[1].hash.state} {a.state}")
+    p := Pair("l", [1, 2, 3], "r")
+    q := Pair(1.5, p.codes, 2.5)
+    q.codes[1] = 0
+    print("{p} {q} {q.codes.to_list().len()}")
+    for x in p.codes:
+        p.codes = [0, 0, 0]
+        print("{x}")
+    locked := Locked()
+    print("{locked.bump(1)} {locked.bump(1)} {locked.bump(2)} {locked.all()}")
+    show := fn(at: Int) => p.codes[at] + q.codes[0]
+    p.codes[2] = 9
+    print("{show(2)}")

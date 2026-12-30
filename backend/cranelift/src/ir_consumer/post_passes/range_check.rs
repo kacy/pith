@@ -32,7 +32,7 @@ fn def(func: &Function, v: Value) -> Option<InstructionData> {
     }
 }
 
-fn constant(func: &Function, v: Value) -> Option<i64> {
+pub(super) fn constant(func: &Function, v: Value) -> Option<i64> {
     match def(func, v)? {
         InstructionData::UnaryImm {
             opcode: Opcode::Iconst,

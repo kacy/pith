@@ -25,6 +25,19 @@ pub struct FieldRead:
     ## whether the value stays alive until the function returns
     pub is_lasting: Bool
 
+## an element of an array, which is its machine type, or its size in bytes for one that is
+## an array too.
+pub struct Element:
+    ## the address of the array
+    pub array: String
+    pub index: String
+    pub kind: String
+    ## how many elements the array has
+    pub count: Int
+    ## what an index outside of the array does: "trap" stops the program, "-" is for one
+    ## that can't be, and any other is the label to go to
+    pub miss: String
+
 pub enum Instruction:
     ## a name, and whether it is on a rare path
     Label(String, Bool)
@@ -72,6 +85,21 @@ pub enum Instruction:
     CallForPair(String, Call)
     CallPointer(Call)
     CallClosure(Call)
+    ## storage for an array for as long as the function runs, and its size in bytes
+    ArrayRoom(String, Int)
+    ## a result, and the storage, parameter or global that it is the address of
+    ArrayAddress(String, String)
+    ## a result, which is the address of an array in a struct: the struct, how many bytes
+    ## into it the array is, and the size of the array
+    ArrayField(String, String, Int, Int)
+    ## a result, which is the address of an array in an array
+    ArrayAt(String, Element)
+    ## a result
+    ArrayLoad(String, Element)
+    ## a value
+    ArrayStore(String, Element)
+    ## the address to copy to, the one to copy from, and how many bytes
+    ArrayCopy(String, String, Int)
     ## a parameter's name. its kind, which nothing reads, is left out.
     Parameter(String)
     ## a line of the source
@@ -117,6 +145,11 @@ fn read_field(words: List[String]) -> Instruction?:
             name: if is_short: "" else: words[5],
             is_lasting: words.len() > 6 and words[6] == "lasts"
         ))
+    return none
+
+fn element_in(words: List[String]) -> Element?:
+    if let count = number(words[5]):
+        return Element(array: words[3], index: words[4], kind: words[2], count: count, miss: words[6])
     return none
 
 fn is_note(op: String) -> Bool:
@@ -171,6 +204,26 @@ fn known(words: List[String]) -> Instruction?:
         "rcall" if count > 5 =>
             if let call = call_in(words, 2):
                 return Instruction.CallForPair(words[1], call)
+        "array" if count > 2 =>
+            if let size = number(words[2]):
+                return Instruction.ArrayRoom(words[1], size)
+        "array_addr" if count > 2 => return Instruction.ArrayAddress(words[1], words[2])
+        "array_field" if count > 4 =>
+            if let offset = number(words[3]):
+                if let size = number(words[4]):
+                    return Instruction.ArrayField(words[1], words[2], offset, size)
+        "array_at" if count > 6 =>
+            if let element = element_in(words):
+                return Instruction.ArrayAt(words[1], element)
+        "array_load" if count > 6 =>
+            if let element = element_in(words):
+                return Instruction.ArrayLoad(words[1], element)
+        "array_store" if count > 6 =>
+            if let element = element_in(words):
+                return Instruction.ArrayStore(words[1], element)
+        "array_copy" if count > 3 =>
+            if let size = number(words[3]):
+                return Instruction.ArrayCopy(words[1], words[2], size)
         "loc" => return Instruction.Location(if count > 1: number(words[1]).unwrap_or(0) else: 0)
         _ =>
             if count > 3 and BINARY.contains(words[0]):
@@ -199,6 +252,16 @@ impl Call:
     fn renamed(register: fn(String) -> String, callee: String) -> Call:
         return Call(register(self.result), callee, self.kind, self.arguments.map(register))
 
+impl Element:
+    fn text(op: String, register: String) -> String:
+        return "{op} {register} {self.kind} {self.array} {self.index} {self.count} {self.miss}"
+
+    fn renamed(register: fn(String) -> String) -> Element:
+        return Element(array: register(self.array), index: register(self.index), kind: self.kind, count: self.count, miss: self.miss)
+
+    fn targets() -> List[String]:
+        return if self.miss == "-" or self.miss == "trap": [] else: [self.miss]
+
 impl FieldRead:
     fn text() -> String:
         if self.kind == "":
@@ -225,6 +288,8 @@ impl Instruction:
             Instruction.StackTuple(result, _) | Instruction.Load(result, _) | Instruction.HasValue(result, _) => [result]
             Instruction.ValueOf(result, _, _) | Instruction.Not(result, _) | Instruction.Binary(_, result, _, _) => [result]
             Instruction.Concat(result, _, _) | Instruction.Append(result, _, _) | Instruction.Allocate(result, _, _) => [result]
+            Instruction.ArrayAddress(result, _) | Instruction.ArrayField(result, _, _, _) => [result]
+            Instruction.ArrayAt(result, _) | Instruction.ArrayLoad(result, _) => [result]
             Instruction.ReadField(field) => [field.result]
             Instruction.CallFunction(call) | Instruction.CallPointer(call) | Instruction.CallClosure(call) => [call.result]
             Instruction.CallForPair(flag, call) => [flag, call.result]
@@ -238,6 +303,10 @@ impl Instruction:
             Instruction.ReturnPair(first, second) | Instruction.Binary(_, _, first, second) => [first, second]
             Instruction.StoreField(first, _, second) => [first, second]
             Instruction.ReadField(field) => [field.object]
+            Instruction.ArrayField(_, object, _, _) => [object]
+            Instruction.ArrayAt(_, element) | Instruction.ArrayLoad(_, element) => [element.array, element.index]
+            Instruction.ArrayStore(value, element) => [value, element.array, element.index]
+            Instruction.ArrayCopy(to, source, _) => [to, source]
             Instruction.Concat(_, _, values) | Instruction.Append(_, _, values) | Instruction.Allocate(_, _, values) => values
             Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => call.arguments
             Instruction.CallPointer(call) | Instruction.CallClosure(call) => call.registers()
@@ -248,6 +317,7 @@ impl Instruction:
         return match self:
             Instruction.Jump(label) => [label]
             Instruction.Branch(_, taken, other) => [taken, other]
+            Instruction.ArrayAt(_, element) | Instruction.ArrayLoad(_, element) | Instruction.ArrayStore(_, element) => element.targets()
             _ => []
 
     ## whether the next line runs only when something jumps to it.
@@ -286,6 +356,13 @@ impl Instruction:
             Instruction.Concat(result, count, parts) => Instruction.Concat(register(result), count, parts.map(register))
             Instruction.Append(result, count, parts) => Instruction.Append(register(result), count, parts.map(register))
             Instruction.Allocate(result, name, fields) => Instruction.Allocate(register(result), name, fields.map(register))
+            Instruction.ArrayRoom(name, size) => Instruction.ArrayRoom(variable(name), size)
+            Instruction.ArrayAddress(result, name) => Instruction.ArrayAddress(register(result), variable(name))
+            Instruction.ArrayField(result, object, offset, size) => Instruction.ArrayField(register(result), register(object), offset, size)
+            Instruction.ArrayAt(result, element) => Instruction.ArrayAt(register(result), element.renamed(register))
+            Instruction.ArrayLoad(result, element) => Instruction.ArrayLoad(register(result), element.renamed(register))
+            Instruction.ArrayStore(value, element) => Instruction.ArrayStore(register(value), element.renamed(register))
+            Instruction.ArrayCopy(to, source, size) => Instruction.ArrayCopy(register(to), register(source), size)
             Instruction.CallFunction(call) => Instruction.CallFunction(call.renamed(register, call.callee))
             Instruction.CallForPair(flag, call) => Instruction.CallForPair(register(flag), call.renamed(register, call.callee))
             Instruction.CallPointer(call) => Instruction.CallPointer(call.renamed(register, register(call.callee)))
@@ -322,6 +399,13 @@ impl Instruction:
             Instruction.CallForPair(flag, call) => call.text("rcall {flag}")
             Instruction.CallPointer(call) => call.text("calli")
             Instruction.CallClosure(call) => call.text("callc")
+            Instruction.ArrayRoom(name, size) => "array {name} {size}"
+            Instruction.ArrayAddress(result, name) => "array_addr {result} {name}"
+            Instruction.ArrayField(result, object, offset, size) => "array_field {result} {object} {offset} {size}"
+            Instruction.ArrayAt(result, element) => element.text("array_at", result)
+            Instruction.ArrayLoad(result, element) => element.text("array_load", result)
+            Instruction.ArrayStore(value, element) => element.text("array_store", value)
+            Instruction.ArrayCopy(to, source, size) => "array_copy {to} {source} {size}"
             Instruction.Parameter(name) => "param {name}"
             Instruction.Location(number) => "loc {number}"
             Instruction.Note => ""
@@ -333,7 +417,8 @@ LINES := [
     "field 1 2 16 int size", "field 1 2 16 string name lasts", "sstore 1 0 2", "optflag 1 2", "optval 1 2 int value",
     "bnot 1 2", "add 1 2 3", "concat 1 2 3", "concatn 1 258 2 3", "appendn 1 2 4 5 6", "salloc 1 Point 2 4 5",
     "call 1 f int 2 3 4", "call 1 f void 0", "rcall 1 2 f string 1 3", "calli 1 2 int 1 3", "callc 1 2 int 1 3", "param x",
-    "loc 12"
+    "loc 12", "array xs 40", "array_addr 1 xs", "array_field 1 2 16 40", "array_at 1 32 2 3 4 trap", "array_load 1 f64 2 3 4 -", "array_store 1 u8 2 3 4 L5",
+    "array_copy 1 2 40"
 ]
 
 fn instruction(text: String) -> Instruction:
@@ -364,14 +449,16 @@ test "an instruction names the registers it uses":
         "field 1 2 16 int size": "1 < 2",
         "appendn 1 2 4 5 6": "1 < 4 5 6",
         "brif 1 a b": " < 1",
-        "iconst 1 5": "1 < "
+        "iconst 1 5": "1 < ",
+        "array_load 1 i64 2 3 4 trap": "1 < 2 3",
+        "array_store 1 i64 2 3 4 -": " < 1 2 3"
     }
     for text, uses in cases:
         read := instruction(text)
         assert_eq("{read.writes().join(" ")} < {read.reads().join(" ")}", uses)
 
 test "a line with something missing is not an instruction":
-    for text in ["call 1 f int 2 3", "call 1 f int 1 2 3", "call 1 f int", "load 1", "add 1 2", "frobnicate 1", "sstore 1 x 2", "ret"]:
+    for text in ["call 1 f int 2 3", "call 1 f int 1 2 3", "call 1 f int", "load 1", "add 1 2", "frobnicate 1", "sstore 1 x 2", "ret", "array_load 1 i64 2 3 x -", "array xs"]:
         match instruction(text):
             Instruction.Unknown(words) => assert_eq(words.join(" "), text)
             _ => assert(false)

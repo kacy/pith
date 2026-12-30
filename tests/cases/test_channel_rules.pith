@@ -1,0 +1,115 @@
+# what a channel promises: how much it holds, what a call that doesn't wait returns, and what a
+# close does to values and to those who wait. each case runs again and again, with other tasks
+# that are on their way at the same time.
+
+fn wait_until_someone_sends(ch: Channel[Int]):
+    while ch.len() == 0:
+        sleep(0)
+
+fn add_all(ch: Channel[Int], sum: AtomicInt):
+    while let value = ch.recv():
+        sum.fetch_add(value)
+
+# a capacity that is no power of two, where the buffer has more slots than that
+fn holds_what_it_says():
+    for capacity in [1, 2, 3, 5, 200]:
+        ch := Channel[Int](capacity)
+        mut in_order := true
+        for round in 0..5:
+            for i in 0..capacity:
+                in_order = ch.try_send(round * capacity + i) and in_order
+            in_order = in_order and not ch.try_send(-1) and ch.len() == capacity
+            for i in 0..capacity:
+                in_order = ch.recv() == round * capacity + i and in_order
+            in_order = in_order and ch.try_recv() == none
+        print("capacity {ch.cap()}: {in_order}")
+
+fn tries_without_a_buffer():
+    ch := Channel[Int]()
+    print("nobody is there: {ch.try_send(1)}, {ch.try_recv() == none}")
+    sender := spawn ch.send(5)
+    wait_until_someone_sends(ch)
+    print("a sender waits: {ch.try_recv()}, {await sender}, {ch.len()}")
+    receiver := spawn ch.recv()
+    while not ch.try_send(6):
+        sleep(0)
+    print("a receiver waits: {await receiver}")
+
+fn select_send(ch: Channel[Int], most: Int) -> String:
+    return select:
+        ch.send(7) => "sent"
+        timeout most => "too late"
+
+# a select that waits to send can still go on with another arm, so its value isn't there yet
+fn a_select_that_sends():
+    ch := Channel[Int]()
+    selecting := spawn select_send(ch, 60000)
+    mut waiting := 0
+    mut value: Int? := none
+    while value == none:
+        sleep(5)
+        waiting = max(waiting, ch.len())
+        value = ch.try_recv()
+    print("a select waits to send: {waiting}, {value}, {await selecting}")
+
+fn select_receive(ch: Channel[Int], most: Int) -> String:
+    return select:
+        value := ch.recv() => "{value}"
+        timeout most => "too late"
+
+fn a_close():
+    ch := Channel[Int](3)
+    ch.send(1)
+    ch.send(2)
+    print("closed: {ch.close()}, {ch.close()}, {ch.is_closed()}, {ch.send(3)}, {ch.try_send(3)}")
+    print("what was sent is still there: {ch.recv()}, {ch.try_recv()}, {ch.recv()}, {ch.try_recv()}")
+    mut right := 0
+    for _round in 0..200:
+        (full, empty) := (Channel[Int](1), Channel[Int]())
+        full.send(1)
+        (sender, receiver, selecting) := (spawn full.send(2), spawn empty.recv(), spawn select_receive(empty, 60000))
+        unsent := spawn Channel[Int]().try_send(1)
+        full.close()
+        empty.close()
+        if not (await sender) and (await receiver) == none and (await selecting) == "none" and not (await unsent):
+            right += 1
+    print("a close ends every wait: {right}")
+
+# send until the channel is closed, and add up what a send said it sent
+fn send_until_closed(ch: Channel[Int], sent: AtomicInt):
+    mut value := 1
+    while ch.send(value):
+        sent.fetch_add(value)
+        value += 1
+
+fn a_close_loses_nothing():
+    for capacity in [0, 1, 3, 64]:
+        mut right := 0
+        for round in 0..100:
+            ch := Channel[Int](capacity)
+            (sent, received) := (AtomicInt(0), AtomicInt(0))
+            tasks := [spawn send_until_closed(ch, sent), spawn send_until_closed(ch, sent), spawn add_all(ch, received), spawn add_all(ch, received)]
+            for _i in 0..round:
+                sleep(0)
+            ch.close()
+            for task in tasks:
+                await task
+            if sent.load() == received.load() and ch.len() == 0:
+                right += 1
+        print("a close while others send, capacity {capacity}: {right}")
+
+fn a_late_select():
+    ch := Channel[Int]()
+    first := select_receive(ch, 1)
+    # nothing of the first select is left on the channel, or it would get this value
+    print("{first}, {ch.try_send(1)}")
+    sender := spawn ch.send(7)
+    print("{select_receive(ch, 60000)}, {await sender}")
+
+fn main():
+    holds_what_it_says()
+    tries_without_a_buffer()
+    a_select_that_sends()
+    a_close()
+    a_close_loses_nothing()
+    a_late_select()

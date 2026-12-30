@@ -39,6 +39,11 @@ impl CompileOptions {
         })
     }
 
+    /// Whether a program can use the library, which is compiled with the usual options.
+    pub fn fit_library(&self) -> bool {
+        self.green_preempt && self.inline_small_fns && self.fast_paths()
+    }
+
     /// Whether inline Cranelift fast paths may be emitted. Disabled whenever
     /// quarantine or sanitizer hooks need every handle access to cross a call.
     pub fn fast_paths(&self) -> bool {

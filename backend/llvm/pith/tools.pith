@@ -125,7 +125,13 @@ impl Tools:
         mut objects: List[String] := []
         for _, at in writer.modules:
             objects.push("{directory}/{at}.o")
-        run_steps(ctx, [Step("o", "ld", "-r")], objects, "{directory}/all")!
+        # apple's `ld -r` makes hidden symbols local, and a program calls those of the library.
+        # the library is one module, so its object needs no `ld`
+        if objects.len() == 1:
+            if not fs.rename(objects[0], "{directory}/all.o"):
+                fail "cannot rename {objects[0]}"
+        else:
+            run_steps(ctx, [Step("o", "ld", "-r")], objects, "{directory}/all")!
         return 0
 
 test "every command of llvm is from the directory that was found":

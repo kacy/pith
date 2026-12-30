@@ -435,6 +435,13 @@ fn parse_type_expr_nested() -> Int:
 
     return base
 
+# a type, or the length of an array
+fn parse_type_argument() -> Int:
+    if check("int_lit"):
+        mark := current_token_position
+        return add_leaf_from_mark("array_length", advance_token().value, mark)
+    return parse_type_expr()
+
 fn parse_base_type() -> Int:
     # token via _cur_tok_kind/_cur_tok_value
     mark := current_token_position
@@ -460,9 +467,9 @@ fn parse_base_type() -> Int:
         # check for generic args: Type[T, U]
         if check("lbracket"):
             advance_token()
-            mut args: List[Int] := [parse_type_expr()]
+            mut args: List[Int] := [parse_type_argument()]
             while match_tok("comma"):
-                args.push(parse_type_expr())
+                args.push(parse_type_argument())
             expect("rbracket")
 
             # build inline representation: "Name[Arg1, Arg2]"
@@ -874,10 +881,12 @@ fn method_type_args_follow(recv_idx: Int) -> Bool:
     mut depth := 0
     mut i := 0
     mut first_word_seen := false
+    mut names_array := false
     while true:
         kind := _peek_ahead_kind(i)
         if kind == "eof":
             return false
+        names_array = names_array or _peek_ahead_value(i) == "Array"
         if kind == "lbracket":
             depth += 1
         elif kind == "rbracket":
@@ -892,7 +901,7 @@ fn method_type_args_follow(recv_idx: Int) -> Bool:
                 first_word_seen = true
             else:
                 return false
-        elif i > 0 and type_list_token(kind) == false:
+        elif i > 0 and not type_list_token(kind) and not (names_array and kind == "int_lit"):
             return false
         i += 1
 
@@ -1937,7 +1946,7 @@ fn looks_like_binding() -> Bool:
             return true
         if ak == "eof" or ak == "newline" or ak == "dedent":
             return false
-        if ak == "identifier" or ak == "dot" or ak == "lbracket" or ak == "rbracket" or ak == "lparen" or ak == "rparen" or ak == "comma" or ak == "question" or ak == "bang" or ak == "arrow" or ak == "kw_fn" or ak == "plus":
+        if ak == "identifier" or ak == "dot" or ak == "lbracket" or ak == "rbracket" or ak == "lparen" or ak == "rparen" or ak == "comma" or ak == "question" or ak == "bang" or ak == "arrow" or ak == "kw_fn" or ak == "plus" or ak == "int_lit":
             i += 1
             continue
         return false

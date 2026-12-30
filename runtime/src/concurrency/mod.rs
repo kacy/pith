@@ -23,11 +23,10 @@ pub use atomic_int::{
 pub use c_call::{pith_call_blocking, pith_calls_go_to_pool};
 pub use callback::{pith_callback_enter, pith_callback_leave};
 pub use channel::{
-    pith_channel_cap, pith_channel_close, pith_channel_is_closed, pith_channel_len,
-    pith_channel_new, pith_channel_recv, pith_channel_release, pith_channel_retain,
-    pith_channel_send, pith_channel_try_recv, pith_channel_try_send, pith_select_end,
-    pith_select_new, pith_select_received, pith_select_recv, pith_select_send, pith_select_wait,
+    pith_channel_count_close, pith_channel_drop_value, pith_channel_hold, pith_channel_let_go,
+    pith_channel_new, pith_channel_not_found, pith_channel_release, pith_channel_retain,
 };
 pub use errand::pith_run_errand;
-pub use mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
+pub use mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock, pith_word_lock, pith_word_unlock};
+pub use parking::{pith_pause, pith_sleep_while_zero, pith_sleeper, pith_wake};
 pub use sync_handle::{pith_sync_release, pith_sync_retain};

@@ -4,15 +4,17 @@
 # and does the jumps between them.
 
 import arithmetic
+import arrays
 import calls
 import facts
 import objects
 from batches import Batch, access_key, is_short
 from forks import Fork, Way
 from ir import Instruction
+from ir.reach import LIBRARY_START
 from jumps import Span
 from loops import Counted
-from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, return_type
+from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, parameter_types, return_type
 from program import Program, symbol_of
 from sizes import Access, new_sizes
 
@@ -29,27 +31,29 @@ impl Lowering:
         if params.first() == "__closure" and self.stores["__closure"].len() == 1:
             self.vouched.add("%a0")
         self.find_loops()
-        if name == "main":
-            self.start_program()
+        if name == "main" or name == LIBRARY_START:
+            self.start_program(name)
         self.lines(Span(0, self.code.len() - 1))
         mut returns := return_type(self.function.retkind)
         if not self.is_terminated:
             self.statement("ret {returns} {if returns == "i64": "0" else: "zeroinitializer"}")
         mut parameters: List[String] := []
-        for _, i in params:
-            parameters.push("i64 %a{i}")
+        for kind, i in parameter_types(self.function):
+            parameters.push("{kind} %a{i}")
         if let callback = self.program.callbacks.get(name):
             returns = "{callback.returns().attribute} {callback.returns().name}".trim()
             # some machines leave anything above a narrow argument, so nothing is said of it
             for param, i in callback.params:
                 parameters[i] = "{param.name} %a{i}"
         head := "{returns} {symbol_of(name)}({parameters.join(", ")}) #0 align 64 !dbg !{self.program.sources.scope(self.number)}"
-        return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n\n"
+        return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n{self.notes.string()}\n"
 
-    ## what `main` does before its own code.
-    fn start_program():
-        self.statement("call void @pith_runtime_start()")
-        self.statement("call void @pith_register_symtab(i64 ptrtoint (ptr @\"pith.traces.0\" to i64))")
+    ## what `main` does before its own code. the `main` of the library leaves the start of the
+    ## runtime to the program, and the library has no trace tables.
+    fn start_program(name: String):
+        if name == "main":
+            self.statement("call void @pith_runtime_start()")
+            self.statement("call void @pith_register_symtab(i64 ptrtoint (ptr @\"pith.traces.0\" to i64))")
         for pair in self.program.literal_globals:
             if let literal = self.program.literal_ids.get(pair.1):
                 self.statement("store i64 {literal.address}, ptr @\"g.{pair.0}\", align 8")
@@ -125,6 +129,14 @@ impl Lowering:
             Instruction.StackClosureOf(result, name) => self.stack_closure(result, name)
             Instruction.StackTuple(result, fields) => self.stack_tuple(result, fields)
             Instruction.Allocate(result, _, fields) => self.allocate_struct(result, self.values(fields))
+            # `declare_variables` has made the room
+            Instruction.ArrayRoom(_, _) => return
+            Instruction.ArrayAddress(result, name) => self.array_address(result, name)
+            Instruction.ArrayField(result, object, offset, _) => self.array_field(result, object, offset)
+            Instruction.ArrayAt(result, element) => self.array_at(result, element)
+            Instruction.ArrayLoad(result, element) => self.array_load(result, element)
+            Instruction.ArrayStore(value, element) => self.array_store(value, element)
+            Instruction.ArrayCopy(to, source, size) => self.array_copy(to, source, size)
             Instruction.Concat(result, count, parts) => self.concat(result, count, parts)
             Instruction.Append(result, count, parts) => self.append(result, count, parts)
             _ => self.fail_with("unknown instruction in {self.function.name}: {instruction.text()}")
@@ -143,12 +155,6 @@ impl Lowering:
             self.block_label("O", header)
             self.statement("call void @pith.safepoint()")
             self.is_terminated = false
-
-    ## whether a label starts a small loop that polls once ahead.
-    fn polls_ahead(header: String) -> Bool:
-        if let loop = self.small.get(header):
-            return loop.polls_ahead
-        return false
 
     ## the outer loop around a counted loop: poll, then run a batch, in an unchecked
     ## copy when nothing in the batch can overflow.
@@ -216,17 +222,6 @@ impl Lowering:
                 return true
         return false
 
-    ## the block that a jump to a label goes to.
-    fn block(label: String) -> String:
-        if let copy = self.loop_copy:
-            if copy.labels.contains(label):
-                return "\"{copy.kind}.{label}\""
-        if let loop = self.counted.get(label):
-            return if loop.is_early and not loop.lines.contains(self.line): "\"L.{label}\"" else: "\"O.{label}\""
-        if self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
-            return "\"O.{label}\""
-        return "\"L.{label}\""
-
     ## poll ahead of a jump that goes back.
     fn safepoint(label: String, other: String):
         if self.runtime.is_on("preempt") and (self.seen.contains(label) or self.seen.contains(other)):
@@ -249,13 +244,19 @@ impl Lowering:
             if self.loop_copy != none or self.seen.contains(label):
                 self.next_pass(loop)
                 return
+        mut mark := ""
         if self.small.contains_key(label) and self.seen.contains(label):
+            small := self.small[label]
             # only the passes from zero on are few
-            counter := self.load_variable(self.small[label].loop.counter)
+            counter := self.load_variable(small.loop.counter)
             self.statement("call void @pith.safepoint_if(i1 {self.instruction("icmp slt i64 {counter}, 0")})")
+            if small.is_unrolled:
+                number := self.program.sources.new_loop()
+                self.notes.write_string_utf8("!{number} = distinct !\{!{number}, !34}\n")
+                mark = ", !llvm.loop !{number}"
         else:
             self.safepoint(label, label)
-        self.statement("br label %{self.block(label)}")
+        self.statement("br label %{self.block(label)}{mark}")
         self.is_terminated = true
 
     ## go back for another pass of a counted loop, or to its outer loop when the

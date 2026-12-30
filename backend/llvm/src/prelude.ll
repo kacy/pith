@@ -105,6 +105,50 @@ d:
   ret void
 }
 
+; the atomic operations of runtime/src/atomics.rs. inlining one keeps its order: llvm
+; moves no other access past it that the order forbids.
+define internal i64 @pith.atomic_load(i64 %word) alwaysinline nounwind {
+  %p = inttoptr i64 %word to ptr
+  %v = load atomic i64, ptr %p acquire, align 8
+  ret i64 %v
+}
+
+define internal i64 @pith.atomic_load_relaxed(i64 %word) alwaysinline nounwind {
+  %p = inttoptr i64 %word to ptr
+  %v = load atomic i64, ptr %p monotonic, align 8
+  ret i64 %v
+}
+
+define internal void @pith.atomic_store(i64 %word, i64 %v) alwaysinline nounwind {
+  %p = inttoptr i64 %word to ptr
+  store atomic i64 %v, ptr %p release, align 8
+  ret void
+}
+
+define internal void @pith.atomic_store_relaxed(i64 %word, i64 %v) alwaysinline nounwind {
+  %p = inttoptr i64 %word to ptr
+  store atomic i64 %v, ptr %p monotonic, align 8
+  ret void
+}
+
+define internal i64 @pith.atomic_compare_set(i64 %word, i64 %old, i64 %new) alwaysinline nounwind {
+  %p = inttoptr i64 %word to ptr
+  %r = cmpxchg ptr %p, i64 %old, i64 %new acq_rel acquire, align 8
+  %v = extractvalue {i64, i1} %r, 0
+  ret i64 %v
+}
+
+define internal i64 @pith.atomic_add(i64 %word, i64 %delta) alwaysinline nounwind {
+  %p = inttoptr i64 %word to ptr
+  %v = atomicrmw add ptr %p, i64 %delta acq_rel, align 8
+  ret i64 %v
+}
+
+define internal void @pith.atomic_fence() alwaysinline nounwind {
+  fence seq_cst
+  ret void
+}
+
 define internal i64 @pith.fit(i64 %x, i64 %lo, i64 %span) alwaysinline nounwind {
   %s = sub i64 %x, %lo
   %bad = icmp ugt i64 %s, %span
@@ -1315,5 +1359,9 @@ define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline c
 !21 = !{!19, !19, i64 0}
 !30 = !{!"struct pool", !19, i64 0}
 !31 = !{!30, !30, i64 0}
+!32 = !{!"array", !19, i64 0}
+!33 = !{!32, !32, i64 0}
+; all the passes of a loop, one after another
+!34 = !{!"llvm.loop.unroll.full"}
 !26 = !{!29, !29, i64 0}
 !27 = !{!28, !28, i64 0}

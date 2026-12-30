@@ -91,8 +91,8 @@ pub use preempt::{pith_green_maybe_yield, PITH_PREEMPT_REQUESTED};
 pub(crate) use preempt::{clear_gc_preempt, set_gc_preempt};
 pub use probe::{encode_probe, pith_green_cross_thread_probe};
 pub use stats::note_channel_wake;
-pub(crate) use task::io_outcome_slot;
-pub(crate) use wake::{park_current, take_handoff, wake, wake_in_place, wake_pool, wake_with};
+pub(crate) use task::{io_outcome_slot, sleeper_words};
+pub(crate) use wake::{park_current, wake, wake_in_place, wake_pool};
 
 /// the pieces of the scheduling word the loom models drive: its states and
 /// flags, and the pure transitions a wake and a suspend make on it.

@@ -1,0 +1,137 @@
+# structs that hold arrays, inside of maps, sets and channels, and elements of arrays as what
+# these hold
+
+struct Row:
+    mut cells: Array[Int, 3]
+    name: String
+
+struct Table:
+    mut rows: Map[String, Row]
+    mut seen: Set[Int]
+    last: Array[UInt8, 4]
+
+fn row(n: Int, name: String) -> Row:
+    return Row([n, n + 1, n + 2], name)
+
+fn doubled(cells: Array[Int, 3]) -> Array[Int, 3]:
+    return [cells[0] * 2, cells[1] * 2, cells[2] * 2]
+
+fn total(cells: Array[Int, 3]) -> Int:
+    mut sum := 0
+    for x in cells:
+        sum += x
+    return sum
+
+fn in_maps():
+    mut rows := {"a": row(1, "first"), "b": row(10, "second")}
+    rows["c"] = row(20, "third")
+    rows["a"].cells[1] = 50
+    rows["a"].cells[2] += rows["b"].cells[0]
+    print("{rows["a"].cells} {total(rows["a"].cells)} {doubled(rows["b"].cells)}")
+    copied := rows["a"].cells
+    rows["a"].cells = doubled(rows["a"].cells)
+    print("{copied} {rows["a"].cells} {rows["a"].name}")
+    if let found = rows.get("b"):
+        found.cells[0] = 7
+    print("{rows["b"].cells} {rows.get("z") == none} {rows.contains_key("c")}")
+    taken := rows.pop("c").unwrap_or(row(0, "none"))
+    print("{taken.cells} {taken.name} {rows.len()}")
+    mut names: List[String] := []
+    for name, held in rows:
+        names.push("{name}={total(held.cells)}")
+    print("{names.sort()}")
+    mut numbered: Map[Int, Row] := {}
+    a: Array[Int, 3] := [4, 5, 6]
+    numbered[a[0]] = Row(a, "four")
+    numbered[a[1]] = Row(doubled(a), "five")
+    print("{numbered[4].cells == a} {numbered[a[1]].cells}")
+    mut lists: Map[String, List[Row]] := {"x": [row(1, "one")]}
+    lists["x"].push(row(2, "two"))
+    print("{lists["x"].map(fn(r: Row) => total(r.cells))}")
+
+fn elements_in_maps():
+    mut a: Array[Int, 3] := [3, 1, 2]
+    mut counts: Map[Int, Int] := {}
+    for i in 0..9:
+        counts[a[i % 3]] = counts.get(a[i % 3]).unwrap_or(0) + 1
+    counts[a[1]] += a[2]
+    print("{counts[1]} {counts[2]} {counts[3]}")
+    places := {"x": 0, "y": 1, "z": 2}
+    a[places["z"]] = counts[1]
+    b: Array[Int, 3] := [places["y"], places["z"], a[places["z"]]]
+    print("{a} {b}")
+    mut seen := {a[0], b[0]}
+    seen.add(a[2])
+    print("{seen.len()} {seen.contains(b[2])} {seen.contains(77)}")
+    shares: Array[Float, 2] := [0.25, 0.75]
+    parts := {"quarter": shares[0], "rest": shares[1]}
+    print("{parts["quarter"] + parts["rest"]}")
+
+fn in_a_struct():
+    table := Table({"k": row(5, "kept")}, {1, 2}, [1, 2, 3, 250])
+    table.rows["k"].cells[0] = table.last[3].to_int()
+    table.seen.add(table.rows["k"].cells[0])
+    print("{table.rows["k"].cells} {table.seen.contains(250)} {table.last}")
+
+fn through_channels():
+    rows := Channel[Row](2)
+    rows.send(row(1, "sent"))
+    print("{rows.try_send(row(2, "also sent"))} {rows.try_send(row(3, "refused"))} {rows.len()}")
+    if let got = rows.recv():
+        got.cells[0] = 9
+        print("{got.cells} {got.name}")
+    print("{rows.try_recv().unwrap_or(row(0, "none")).cells}")
+    tables := Channel[Map[String, Row]](1)
+    tables.send({"m": row(30, "mapped")})
+    print("{tables.recv().unwrap_or({})["m"].cells}")
+    done := spawn sums(rows)
+    for n in 0..5:
+        rows.send(row(n, "row {n}"))
+    rows.close()
+    print("{await done}")
+    numbers := Channel[Int](3)
+    mut a: Array[Int, 3] := [7, 8, 9]
+    for x in a:
+        numbers.send(x)
+    for i in 0..3:
+        a[2 - i] = numbers.recv().unwrap_or(0)
+    print("{a}")
+
+fn sums(rows: Channel[Row]) -> List[Int]:
+    mut out: List[Int] := []
+    while let got = rows.recv():
+        out.push(total(got.cells))
+    return out
+
+fn in_a_select():
+    rows := Channel[Row](1)
+    kept: Array[Int, 3] := [1, 2, 3]
+    mut first := select:
+        rows.send(Row(kept, "from a select")) => kept
+        default => [0, 0, 0]
+    first[0] = 100
+    second: Array[Int, 3] := select:
+        got := rows.recv() => got.unwrap_or(row(0, "none")).cells
+        timeout 1000 => [0, 0, 0]
+    third: Array[Int, 3] := select:
+        got := rows.recv() => got.unwrap_or(row(0, "none")).cells
+        default => [5, 5, 5]
+    print("{first} {second} {third} {kept}")
+
+# a call of a function that takes an array, beside other things of its name
+struct doubling:
+    by: Int
+
+fn a_name_of_its_own(cells: Array[Int, 3]) -> Array[Int, 3]:
+    total := total(cells)
+    doubled := doubled(cells)
+    row := row(total, "named like the function")
+    return [doubled[0], total, row.cells[2] + doubling(3).by]
+
+fn main():
+    in_maps()
+    elements_in_maps()
+    in_a_struct()
+    through_channels()
+    in_a_select()
+    print("{a_name_of_its_own([1, 2, 3])}")

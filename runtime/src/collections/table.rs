@@ -1,6 +1,8 @@
 //! What `std/runtime/table.pith` and the modules for sets and maps need of the runtime.
 
-use super::list::{element_tag_from_code, list_from_words, release_element, retain_element, retain_words, ListTypeTag, PithList};
+use super::list::{
+    element_tag_from_code, list_from_words, release_element, release_elements, retain_element, retain_elements, ListTypeTag, PithList,
+};
 use std::hash::{BuildHasher, Hasher};
 use std::sync::OnceLock;
 
@@ -103,7 +105,7 @@ pub unsafe extern "C" fn pith_value_list(words: *mut i64, count: i64, kind: i64)
 pub unsafe extern "C" fn pith_retain_values(words: *const i64, count: i64, kind: i64) {
     // SAFETY: forwarded from the caller. The memory of an empty list has an address too.
     unsafe {
-        retain_words(std::slice::from_raw_parts(words, count as usize), element_tag_from_code(kind as i32));
+        retain_elements(element_tag_from_code(kind as i32), std::slice::from_raw_parts(words, count as usize));
     }
 }
 
@@ -139,18 +141,8 @@ pub unsafe extern "C" fn pith_release_value(value: i64, kind: i64) {
 pub unsafe extern "C" fn pith_release_values(words: *mut i64, count: i64, kind: i64) {
     // SAFETY: forwarded from the caller.
     let words = unsafe { Vec::from_raw_parts(words, count as usize, count as usize) };
-    let values = in_memory_order(words).into_iter().filter(|&value| value != 0);
-    // SAFETY: forwarded from the caller. The kind is chosen once for all of the values.
-    unsafe {
-        match element_tag_from_code(kind as i32) {
-            ListTypeTag::Struct => {
-                let switches = crate::switches::get();
-                values.for_each(|value| crate::runtime_core::release_struct_for(value, switches));
-            }
-            ListTypeTag::String => values.for_each(|value| crate::pith_cstring_release(value as *const i8)),
-            tag => values.for_each(|value| release_element(tag, value)),
-        }
-    }
+    // SAFETY: forwarded from the caller.
+    unsafe { release_elements(element_tag_from_code(kind as i32), &in_memory_order(words)) };
 }
 
 /// Put handles in memory order, highest first.

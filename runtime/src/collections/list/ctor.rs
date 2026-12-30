@@ -133,27 +133,3 @@ pub(crate) fn list_from_words(words: Vec<i64>, tag: ListTypeTag) -> PithList {
     unsafe { (*(list.ptr as *mut ListImpl)).values = words.into() };
     list
 }
-
-/// Take a count of each of `words`, for a new list with them. The kind is chosen once for
-/// all of them.
-///
-/// # Safety
-/// Each word must be 0 or a live value of the kind `tag`.
-pub(crate) unsafe fn retain_words(words: &[i64], tag: ListTypeTag) {
-    let values = words.iter().copied().filter(|&word| word != 0);
-    match tag {
-        ListTypeTag::Primitive => {}
-        ListTypeTag::Struct => {
-            let switches = crate::switches::get();
-            // SAFETY: Forwarded from the caller.
-            values.for_each(|word| unsafe { crate::runtime_core::retain_struct_for(word, switches) });
-        }
-        ListTypeTag::String => values.for_each(|word| {
-            crate::perf_count(&crate::PERF_CSTRING_RETAINS_PUSH, 1);
-            // SAFETY: Forwarded from the caller.
-            unsafe { crate::pith_cstring_retain(word as *const i8) };
-        }),
-        // SAFETY: Forwarded from the caller.
-        _ => values.for_each(|word| unsafe { super::retain_element(tag, word) }),
-    }
-}

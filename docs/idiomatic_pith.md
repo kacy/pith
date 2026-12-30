@@ -227,6 +227,9 @@ localhost:8080, example.com:443
 
 `Point(3, 4)` is fine without names.
 
+A default is worked out each time a struct is built without the field. It can call a function,
+and it can read a global that is declared above the struct.
+
 ## Sort
 
 ```pith

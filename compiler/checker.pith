@@ -1304,23 +1304,7 @@ fn register_struct_declaration(node_idx: Int, node: Node):
                     check_weak_field(fname, ftid)
                     register_struct_field_weak(tid, fname)
                 if cn.children.len() > 1:
-                    note_literal_target(cn.children[1], ftid)
-                    # Field defaults run inline at construction sites (including
-                    # on spawned tasks), not at module init, so guard/holding
-                    # checks must treat them as non-init code.
-                    enter_guard_lambda()
-                    default_tid := c_check_expr(cn.children[1], current_scope)
-                    leave_guard_lambda()
-                    reject_untyped_collection(cn.children[1], default_tid, ftid, current_scope, "E219", "default for field '" + fname + "': ")
-                    if optional_target_accepts_value(cn.children[1], default_tid, ftid):
-                        struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
-                    elif is_error_type(default_tid) == false and default_tid != ftid:
-                        if types_structurally_equal(default_tid, ftid) == false:
-                            report_error("E219", "default for field '" + fname + "' must be " + type_text(ftid) + ", got " + type_text(default_tid))
-                        else:
-                            struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
-                    else:
-                        struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
+                    struct_field_default_nodes.insert(base_name + "." + fname, cn.children[1])
             else:
                 field_types.push(TID_ERR)
             field_pub.push(is_pub)
@@ -2184,10 +2168,14 @@ fn check_declaration(node_idx: Int):
         current_checked_fn_idx = node_idx
         check_function_declaration(node)
         current_checked_fn_idx = prev_fn
-    elif node.kind == "struct_decl" and extern_library(node) != "":
-        check_extern_struct(predeclared_type_ids.get_default(node_idx, -1), node_idx)
     elif node.kind == "struct_decl" and declaration_has_generic_params(node):
         check_generic_struct_non_param_fields(node)
+    elif node.kind == "struct_decl" and predeclared_type_ids.contains_key(node_idx):
+        struct_tid := predeclared_type_ids[node_idx]
+        for child, i in node.children.filter(fn(part: Int) => node_kind(part) == "field"):
+            check_field_default(get_node(child), get_type_info(struct_tid).field_types[i])
+        if extern_library(node) != "":
+            check_extern_struct(struct_tid, node_idx)
     elif node.kind == "binding":
         check_binding_statement(node_idx, current_scope)
     elif node.kind == "impl_decl":
@@ -2208,15 +2196,26 @@ fn check_generic_struct_non_param_fields(node: Node):
         ftid := resolve_type_implementation(cn.children[0])
         if cn.value.contains(" weak"):
             check_weak_field(fname, ftid)
-        if cn.children.len() > 1:
-            note_literal_target(cn.children[1], ftid)
-            enter_guard_lambda()
-            default_tid := c_check_expr(cn.children[1], current_scope)
-            leave_guard_lambda()
-            reject_untyped_collection(cn.children[1], default_tid, ftid, current_scope, "E219", "default for field '" + fname + "': ")
-            if not optional_target_accepts_value(cn.children[1], default_tid, ftid) and not is_error_type(default_tid) and not is_error_type(ftid) and default_tid != ftid:
-                if not types_structurally_equal(default_tid, ftid):
-                    report_error_at(cn.children[1], "E219", "default for field '" + fname + "' must be " + type_text(ftid) + ", got " + type_text(default_tid))
+        check_field_default(cn, ftid)
+
+# hold the default of a field to `declared`, the type of the field. a default can use what a
+# function in its place could: every function and type of the module, and the globals above.
+# global_order.pith refuses a construction that comes before one of those has its value.
+fn check_field_default(field: Node, declared: Int):
+    if field.children.len() < 2:
+        return
+    default_idx := field.children[1]
+    what := "default for field '" + binding_name(field.value) + "'"
+    note_literal_target(default_idx, declared)
+    # a default runs where a struct is built, which can be on a task, and not at startup
+    enter_guard_lambda()
+    actual := c_check_expr(default_idx, current_scope)
+    leave_guard_lambda()
+    reject_untyped_collection(default_idx, actual, declared, current_scope, "E219", what + ": ")
+    if optional_target_accepts_value(default_idx, actual, declared) or is_error_type(actual) or is_error_type(declared):
+        return
+    if not types_structurally_equal(actual, declared):
+        report_error_at(default_idx, "E219", what + " must be " + type_text(declared) + ", got " + type_text(actual))
 
 # ---------------------------------------------------------------
 # pass 2 — function checking

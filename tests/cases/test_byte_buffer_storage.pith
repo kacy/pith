@@ -151,6 +151,25 @@ fn fill(out: ByteBuffer, count: Int) -> ByteBuffer:
         out.write_word(48 + i % 10, 1)
     return out
 
+fn next_length(buffers: Channel[ByteBuffer]) -> Int:
+    if let out = buffers.recv():
+        return fill(out, 1).len()
+    return 0
+
+# a buffer that only one task has at a time can go from one to the other
+fn handed_on() -> Int!:
+    own := bytes.buffer()
+    fill(own, 100)
+    task := spawn fill(own, 100)
+    print("moved: {(await task).len()}")
+    buffers := Channel[ByteBuffer](1)
+    sent := bytes.buffer()
+    fill(sent, 200)
+    buffers.send(sent)
+    receiver := spawn next_length(buffers)
+    print("sent: {await receiver}")
+    return 0
+
 fn places() -> Int!:
     page := page_of("field")!
     page.out.write_string_utf8(" of a struct")!
@@ -173,4 +192,5 @@ fn main() -> Int!:
     numbers()!
     print("reused: {reused()!}")
     places()!
+    handed_on()!
     return 0

@@ -244,7 +244,7 @@ pub extern "C" fn pith_storage_take() -> *mut u8 {
 pub unsafe extern "C" fn pith_storage_keep(start: *mut u8, size: i64) {
     // SAFETY: Caller hands over the storage, which has room for a word.
     unsafe {
-        if size <= STORAGE_POOL_MAX {
+        if size <= STORAGE_POOL_MAX && !crate::quarantine::on() {
             start.cast::<i64>().write_unaligned(size);
             if crate::runtime_core::pool::storage_pool_return(start) {
                 return;

@@ -11,7 +11,7 @@ from ir.closures import CAPTURES
 from ir.finish import finished
 from loops import MAX_BATCHED_LINES
 from modules import Module, ModuleWriter, new_module_writer
-from program import COPIED_LINES, read_program
+from program import COPIED_LINES, NUMBER_APPEND, read_program
 from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, parse_runtime_info
 from text import lines_of
 
@@ -472,6 +472,23 @@ test "a small number is written to a buffer inline":
     ir := "func f 2 int; param out word; param n word; load 1 out; load 2 n; rcall 3 4 pith_byte_buffer_write_int int 2 1 2; ret 4; endfunc; "
     assert(emitted(ir, {})!.contains("call \{i64, i64} @pith.buffer_write_int(i64 "))
     assert(emitted(ir, {"quarantine": 1})!.contains("call \{i64, i64} @pith_byte_buffer_write_int(i64 "))
+
+test "an append is a part of its caller and sees what a literal has":
+    # llvm folds a load at an offset from a literal, and not one at a sum with its address
+    body := "2 int; param start word; param at word; load 1 start; load 2 at; call 3 pith_load_u64 int 2 1 2; ret 3; endfunc; "
+    texts := "func known 1 int; param text word; load 1 text; call 2 pith_known_length int 1 1; ret 2; endfunc; "
+    masks := "func masks 2 int; param low word; param high word; load 1 low; load 2 high; call 3 pith_json_mask16 int 2 1 2; ret 3; endfunc; "
+    append := "std$bytes$copy_plain"
+    out := emitted("func {append} {body}func other {body}func {NUMBER_APPEND} {body}{texts}{masks}", {})!
+    in_append := definition(out, append)!
+    assert(ahead_of(in_append, "\n").contains(" alwaysinline"))
+    assert(in_append.contains("getelementptr i8, ptr "))
+    in_other := definition(out, "other")!
+    assert(not ahead_of(in_other, "\n").contains("inline"))
+    assert(in_other.contains(" = add i64 ") and not in_other.contains("getelementptr i8, ptr "))
+    assert(ahead_of(definition(out, NUMBER_APPEND)!, "\n").contains(" noinline"))
+    assert(definition(out, "known")!.contains("call i64 @pith.known_length(i64 "))
+    assert(definition(out, "masks")!.contains("call i64 @pith.json_mask16(i64 "))
 
 test "only a function that leaves headers alone is marked":
     # a name, what it does, and the mark on a call to it

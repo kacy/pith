@@ -2102,6 +2102,18 @@ fn mask_eq16_inlines_to_one_compare_of_16_bytes() {
 }
 
 #[test]
+fn json_mask16_and_known_length_call_nothing() {
+    let body = ["load 1 low", "load 2 high", "call 3 pith_json_mask16 int 2 1 2", "ret 3"];
+    let clif = compile_test_fn(&["low", "high"], &body).display().to_string();
+    assert!(clif.contains("vhigh_bits"), "a bit for each byte:\n{clif}");
+    assert!(!clif.contains(" = call "), "no runtime call:\n{clif}");
+    let clif = compile_test_fn(&["text"], &["load 1 text", "call 2 pith_known_length int 1 1", "ret 2"]);
+    let clif = clif.display().to_string();
+    assert!(clif.contains("iconst.i64 -1"), "no text is known:\n{clif}");
+    assert!(!clif.contains(" = call "), "no runtime call:\n{clif}");
+}
+
+#[test]
 fn int_trailing_zeros_inlines_to_ctz() {
     let body = [
         "load 1 x",

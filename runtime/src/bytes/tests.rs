@@ -691,3 +691,53 @@ fn bytes_mask16_ops_and_trailing_zeros_cover_edges_and_unaligned_offsets() {
         pith_bytes_release(h);
     }
 }
+
+#[test]
+fn a_small_storage_goes_to_a_later_buffer() {
+    // the pool belongs to the thread, so that no other test takes from it
+    std::thread::spawn(|| unsafe {
+        while !pith_storage_take().is_null() {}
+        let sized = |size: usize| libc::malloc(size).cast::<u8>();
+        let (small, most, large) = (sized(64), sized(4096), sized(4097));
+        pith_storage_keep(small, 64);
+        pith_storage_keep(most, 4096);
+        pith_storage_keep(large, 4097);
+        // the last one first, each with its size, and the large one is gone
+        for (storage, size) in [(most, 4096), (small, 64)] {
+            let taken = pith_storage_take();
+            assert_eq!(taken, storage);
+            assert_eq!(taken.cast::<i64>().read_unaligned(), size);
+            libc::free(taken.cast());
+        }
+        assert!(pith_storage_take().is_null());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn bytes_take_over_the_storage_of_a_buffer() {
+    unsafe {
+        let storage = libc::malloc(64).cast::<u8>();
+        storage.copy_from(b"abc\0de".as_ptr(), 6);
+        let data = pith_bytes_adopt(storage, 6, 64);
+        assert_eq!(with_bytes(data, <[u8]>::to_vec).unwrap(), b"abc\0de");
+        assert_eq!(pith_bytes_data_ptr(data), storage as i64);
+        pith_bytes_release(data);
+    }
+}
+
+#[test]
+fn json_mask16_finds_what_json_escapes() {
+    for byte in 0..=255u8 {
+        let escaped = byte < b' ' || byte == b'"' || byte == b'\\';
+        for place in 0..16 {
+            let mut window = [b'a'; 16];
+            window[place] = byte;
+            let word = |at: usize| i64::from_le_bytes(window[at..at + 8].try_into().unwrap());
+            assert_eq!(pith_json_mask16(word(0), word(8)), i64::from(escaped) << place, "{byte} at {place}");
+        }
+    }
+    assert_eq!(pith_json_mask16(0, 0), 0xffff);
+    assert_eq!(pith_known_length(c"text".as_ptr().cast()), -1);
+}

@@ -4,8 +4,8 @@ from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collec
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_check_deferred_body
-from checker_guards import is_only_called_in, COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from checker_tables import c_get_expr_type, field_write_key, is_runtime_buffer_type, parse_integer_string
+from checker_guards import is_only_called_in, is_one_lock_in, COLLECTION_MUTATORS, BYTE_BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
 from program_graph import ProgramFns, is_live_fn, BUILTIN_RECEIVER_KINDS, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_within
 
 HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
@@ -188,8 +188,8 @@ struct AliasSolve:
     loop_stores: List[AliasEvent]
     multi_stored: Map[Int, Bool]
     # the groups of the names that took parts of a value which can have one buffer in it twice
-    # with the kind of the "split" event
-    split: Map[Int, String]
+    # with the loop that does so on each pass, or -1
+    split: Map[Int, Int]
     frozen_roots: Map[Int, String]
 
 # the builtin methods that take their result out of the receiver
@@ -1921,7 +1921,7 @@ fn note_splits(af: AliasFlow, body: AliasBody, st: AliasSolve):
             continue
         if expr_has_internal_alias(af, st, ev.b) or (ev.what == "next" and returns_what_it_keeps(af, ev.b)):
             for name in names:
-                st.split.insert(uf_find(st, name), ev.what)
+                st.split.insert(uf_find(st, name), if ev.what == "": -1 else: parent_of(body, ev.a))
 
 # the names of a pattern that can share a value
 fn pattern_names(af: AliasFlow, pat: Int) -> List[Int]:
@@ -2071,7 +2071,9 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
         lkey := guarded_lock_key(ev.a)
         slot := guarded_segment(ev.a)
         rv := alias_roots(af, st, ev.b)
-        loop_alias := ev.loop_node >= 0 and value_escapes_loop_scope(af, st, groups, rv, ev.loop_node)
+        # each pass takes another value out of a place that the block fills again
+        taken := local_take_kind(ev.b, ev.block) == "take" and not take_is_blocked(af, ev.b)
+        loop_alias := ev.loop_node >= 0 and not taken and value_escapes_loop_scope(af, st, groups, rv, ev.loop_node)
         mut aliases := loop_alias or expr_has_internal_alias(af, st, ev.b)
         mut cross_aliases := loop_alias and guard_has_multiple_buffer_slots(af, ev.a)
         if not seen_store_groups.contains_key(tkey):
@@ -2556,11 +2558,19 @@ fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
 fn frozen_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String]) -> String:
     return value_refusal(af, body, st, g, value, consumed, "*", true, -1)
 
-# whether every pass of a loop does nothing with its part but store it, as `value`, under the
-# lock `guard`. then only that lock has the buffer, however often.
-fn each_goes_to(af: AliasFlow, body: AliasBody, guard: String, what: String, members: List[Int], value: Int) -> Bool:
-    if guard == "" or guard == "*" or what == "":
+# whether every pass of the loop `loop_node` does nothing with its part but store it, as `value`,
+# under the lock `guard`, which is the same one each time. then only that lock has the buffer,
+# however often.
+fn each_goes_to(af: AliasFlow, body: AliasBody, guard: String, loop_node: Int, members: List[Int], value: Int) -> Bool:
+    if guard == "" or guard == "*" or loop_node < 0:
         return false
+    # a lock that is taken outside of the loop is held for all passes
+    mut at := parent_of(body, value)
+    while at != body.decl and at != loop_node:
+        node := get_node(at)
+        if node.kind == "locked_stmt" and key_of_lock(node.children[0]) == guard and not is_one_lock_in(body.decl, loop_node, node.children[0]):
+            return false
+        at = parent_of(body, at)
     mut inside: Map[Int, Bool] := {}
     collect_subtree(value, inside)
     mut uses: List[Int] := []

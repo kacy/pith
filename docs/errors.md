@@ -1467,7 +1467,8 @@ of a guard.
 
 Each shard of a guard such as `shard[4]` is a lock of its own. `rows[0] = rows[1]` would put
 one list under two locks, so it is refused even while both shards are held. A copy is fine, and
-so is a swap through a local when the indexes are numbers.
+so is a swap through a local when the indexes are numbers. A loop that stores one value under
+`shard[k]`, with another `k` on each pass, is refused as well.
 
 A name made inside a `locked` block keeps its value until the function returns, after the
 unlock. If a value that is made there runs a `drop`, that `drop` can't use what the lock guards:

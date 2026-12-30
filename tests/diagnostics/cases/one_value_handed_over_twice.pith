@@ -20,6 +20,16 @@ struct Repeat:
 guard mu:
     mut kept: List[Job] := []
 
+guard shard[2]:
+    mut stored: List[List[Job]] := [[], []]
+
+guard side[2]:
+    mut sides: List[List[Job]] := [[], []]
+
+struct Store:
+    guard mu:
+        jobs: List[Job]
+
 impl Iterator for Repeat:
     type Item = Job
     fn next() -> Job?:
@@ -73,6 +83,22 @@ fn to_a_task():
     for task in tasks:
         print("{await task}")
 
+# each pass has another lock
+fn to_a_new_guard():
+    mut tasks: List[Task[Int]] := []
+    for job in twice(Job("a", ["x"])):
+        store := Store([])
+        locked store.mu:
+            store.jobs.push(job)
+        tasks.push(spawn grow(store))
+    for task in tasks:
+        print("{await task}")
+
+fn to_two_shards():
+    for job, k in twice(Job("a", ["x"])):
+        locked shard[k]:
+            stored[k].push(job)
+
 # each of these has a value once, or gives it to one owner
 fn accepted(out: Channel[Job]):
     for job in made(["a", "b"]):
@@ -84,9 +110,34 @@ fn accepted(out: Channel[Job]):
     for job in twice(Job("a", ["x"])):
         locked mu:
             kept.push(job)
+    store := Store([])
+    for job in twice(Job("a", ["x"])):
+        locked store.mu:
+            store.jobs.push(job)
+
+# a pass takes another list each time out of a place that it fills again
+fn swapped():
+    for i in 0..3:
+        locked side[0]:
+            locked side[1]:
+                jobs := sides[0]
+                sides[0] = sides[1]
+                sides[1] = jobs
+
+fn moved():
+    for i in 0..3:
+        locked side[0]:
+            locked side[1]:
+                sides[0] = sides[1]
+                sides[1] = []
 
 fn size(job: Job) -> Int:
     return job.parts.len()
+
+fn grow(store: Store) -> Int:
+    locked store.mu:
+        store.jobs[0].parts.push("y")
+        return store.jobs.len()
 
 fn main():
     out := Channel[Job](16)
@@ -97,3 +148,7 @@ fn main():
     from_an_iterator(out)
     from_a_pattern(out)
     to_a_task()
+    to_a_new_guard()
+    to_two_shards()
+    swapped()
+    moved()

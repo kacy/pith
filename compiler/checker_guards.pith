@@ -318,6 +318,23 @@ fn locked_path_variables(idx: Int) -> List[String]:
 pub fn locked_body_reassigns(body_idx: Int, path_idx: Int) -> String:
     return reassigned_part(body_idx, locked_path_key(path_idx), locked_path_variables(path_idx))
 
+## whether the mutex path at `path_idx` names the same mutex on each pass of `loop_node`, in the
+## function `fn_decl`. the path can use a mutex global, a number as its shard, `self`, and locals
+## from outside of the loop.
+pub fn is_one_lock_in(fn_decl: Int, loop_node: Int, path_idx: Int) -> Bool:
+    node := get_node(path_idx)
+    if node.kind == "index" and node.children.len() >= 2:
+        return node_kind(node.children[0]) == "ident" and node_kind(node.children[1]) == "int_lit"
+    if node.kind != "field_access":
+        return node.kind == "ident"
+    base := node.children[0]
+    decl := if node_kind(base) == "ident" and definition_of_contains(base): definition_of_get(base) else: -1
+    is_local := node_kind(base) == "self" or (is_under(fn_decl, decl) and not is_under(loop_node, decl))
+    return is_local and locked_body_reassigns(loop_node, path_idx) == ""
+
+fn is_under(idx: Int, wanted: Int) -> Bool:
+    return idx == wanted or get_node(idx).children.filter(fn(child: Int) => is_under(child, wanted)).len() > 0
+
 fn reassigned_part(idx: Int, path: String, variables: List[String]) -> String:
     node := get_node(idx)
     if node.kind == "lambda":

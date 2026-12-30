@@ -976,6 +976,15 @@ specialization the program uses. A closure that stays on the task that made
 it, such as one passed to `map`, may capture anything. The message names the
 capture and the path to the task.
 
+When a value of a struct type reaches a task, the closures in the fields of
+that type count as reaching it too. A struct literal is left out if its value
+stays with the function that makes it. The check follows the value through
+locals, list, map, set and tuple literals, other struct literals, parameters,
+and the callers of a function that returns it. A program can have a global
+`Hook` and a local `Hook(fn() => tags)`. Any other use of the value, such as
+in a closure, in a `match` or as the argument of a function value, counts as a
+way to a task. So does a closure that is assigned to a field later.
+
 ```
 error[E248]: a closure that reaches another task cannot capture 'seen' (a list), which the scope that made the closure still holds; the closure reaches the task through parameter 'handler' of 'get', then parameter 'handler' of 'handle', then ... a spawn at std/web.pith:758
   9 |         seen.push(req.path)

@@ -213,11 +213,10 @@ pub mut interface_coercions: Map[Int, Int] := {}
 # interface value has no common element type of its own, so it takes the
 # target's.
 mut literal_targets: Map[Int, Int] := {}
-# what the place that a value goes to takes beside a value of the type it declares: nothing
-# (an argument of most built-in methods), a `T` for a `T?` (an argument, a field, an element),
-# or a `T` for a `T!` as well (a binding, an assignment, a return, the payload of a variant).
+# what the place that a value goes to takes beside a value of the type it declares: a `T` for
+# a `T?` (an argument, a field, an element), or a `T` for a `T!` as well (a binding, an
+# assignment, a return, the payload of a variant).
 enum Takes:
-    ItsType
     ForOptional
     ForResult
 
@@ -6677,11 +6676,13 @@ fn check_list_reduce_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
 # parameter's type at an ordinary call.
 fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: String, scope_id: Int) -> Int:
     fn_tid := c_check_expr(call_arg_expr_index(fn_arg), scope_id)
+    fn_info := get_type_info(fn_tid)
     init_idx := call_arg_expr_index(init_arg)
+    if fn_info.kind == "function" and fn_info.param_types.len() == 2:
+        note_literal_target(init_idx, fn_info.param_types[0])
     mut init_tid := c_check_expr(init_idx, scope_id)
     if is_error_type(fn_tid):
         return TID_ERR
-    fn_info := get_type_info(fn_tid)
     if fn_info.kind != "function":
         report_error("E208", "reduce expects a function as the " + fn_position + " argument")
         return TID_ERR
@@ -6700,16 +6701,18 @@ fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: St
             if init_node.children.len() == 0 and (init_node.kind == "list" or init_node.kind == "map" or init_node.kind == "set"):
                 report_error_at(init_idx, "E219", "the empty reduce accumulator cannot take the callback's accumulator type " + type_text(fn_info.param_types[0]))
             return TID_ERR
-    if types_structurally_equal(fn_info.param_types[0], init_tid) == false:
+    if not value_fits(init_idx, init_tid, fn_info.param_types[0], Takes.ForOptional, scope_id):
         report_error("E219", "reduce accumulator parameter mismatch: expected " + type_text(init_tid) + ", got " + type_text(fn_info.param_types[0]))
         return TID_ERR
+    # the start value can become an optional or an interface value on its way
+    acc_tid := if types_structurally_equal(fn_info.param_types[0], init_tid): init_tid else: fn_info.param_types[0]
     if types_structurally_equal(fn_info.param_types[1], elem) == false:
         report_error("E219", "reduce element parameter mismatch: expected " + type_text(elem) + ", got " + type_text(fn_info.param_types[1]))
         return TID_ERR
-    if types_structurally_equal(fn_info.return_type, init_tid) == false:
-        report_error("E219", "reduce callback return mismatch: expected " + type_text(init_tid) + ", got " + type_text(fn_info.return_type))
+    if types_structurally_equal(fn_info.return_type, acc_tid) == false:
+        report_error("E219", "reduce callback return mismatch: expected " + type_text(acc_tid) + ", got " + type_text(fn_info.return_type))
         return TID_ERR
-    return init_tid
+    return acc_tid
 
 # Method-call forms of the higher-order list builtins. The receiver is the
 # list (its element type is info.inner), so these take one fewer argument than
@@ -7913,7 +7916,7 @@ fn check_method_value(node_idx: Int, receiver_tid: Int, name: String, scope_id: 
         arm := add_node("arm", "", [add_node("pat_binding", METHOD_RECEIVER, [], node.line, node.col), body], node.line, node.col)
         replace_node(node_idx, "match_expr", "", [receiver_idx, arm])
     if literal_targets.contains_key(node_idx):
-        note_literal_target(node_idx, literal_targets[node_idx], place_takes.get_default(node_idx, Takes.ItsType))
+        note_literal_target(node_idx, literal_targets[node_idx], place_takes.get_default(node_idx, Takes.ForOptional))
     return c_check_expr(node_idx, scope_id)
 
 struct MethodParameters:
@@ -8643,7 +8646,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
     tid_bool := lookup_type_id("Bool")
     tid_void := lookup_type_id("Void")
     if method == "push":
-        expect_one_widened_argument(method, args, elem, scope_id)
+        expect_one_typed_argument(method, args, elem, scope_id)
         return tid_void
     if method == "len":
         expect_no_arguments(method, args)
@@ -8665,10 +8668,10 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
             report_error("E207", "insert expects 2 arguments (index, value), got " + args.len().to_string())
             return tid_void
         check_argument_type(args[0], tid_int, scope_id)
-        check_widened_argument_type(args[1], elem, scope_id)
+        check_argument_type(args[1], elem, scope_id)
         return tid_void
     if method == "contains":
-        expect_one_widened_argument(method, args, elem, scope_id)
+        expect_one_typed_argument(method, args, elem, scope_id)
         return tid_bool
     if method == "join":
         expect_one_typed_argument(method, args, tid_string, scope_id)
@@ -8678,7 +8681,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
             report_error("E219", "join requires a list of String or Int elements, got List[" + type_text(elem) + "]; map elements to String first")
         return tid_string
     if method == "index_of":
-        expect_one_widened_argument(method, args, elem, scope_id)
+        expect_one_typed_argument(method, args, elem, scope_id)
         return add_type_info(ti_optional(tid_int))
     if method == "slice":
         expect_two_int_arguments(method, args, scope_id)
@@ -8731,11 +8734,8 @@ fn check_map_method_call(method: String, info: TypeInfo, args: List[Int], scope_
         if args.len() != 2:
             report_error("E207", "insert expects 2 arguments, got " + args.len().to_string())
             return tid_void
-        # the key is a query position as much as a store one — the map looks
-        # it up to decide whether this replaces an entry — so only the value
-        # takes the store widening.
         check_argument_type(args[0], key_t, scope_id)
-        check_widened_argument_type(args[1], val_t, scope_id)
+        check_argument_type(args[1], val_t, scope_id)
         return tid_void
     if method == "len":
         expect_no_arguments(method, args)
@@ -8781,7 +8781,7 @@ fn check_map_method_call(method: String, info: TypeInfo, args: List[Int], scope_
             report_error("E207", "get_or_insert expects 2 arguments, got " + args.len().to_string())
             return val_t
         check_argument_type(args[0], key_t, scope_id)
-        check_widened_argument_type(args[1], val_t, scope_id)
+        check_argument_type(args[1], val_t, scope_id)
         return val_t
     if method == "copy":
         expect_no_arguments(method, args)
@@ -8800,10 +8800,6 @@ fn check_set_method_call(method: String, info: TypeInfo, args: List[Int], scope_
         report_error_with_fix("E209", "Set has no method 'insert'", "use add(value)")
         return TID_ERR
     if method == "add":
-        # `add` stores, but there is nothing to widen into: an unhashable
-        # element type — an optional, a container, a struct — is rejected
-        # outright (E254), since a set hashes int, string and bytes flavors
-        # only and none of those values is any of them.
         expect_one_typed_argument(method, args, elem, scope_id)
         return TID_VOID
     if method == "len":
@@ -8896,7 +8892,7 @@ fn check_channel_method_call(method: String, info: TypeInfo, args: List[Int], sc
     # a send is a store into the channel's element type, so a plain value
     # widens into an optional payload there the same way a list push does.
     if method == "send":
-        expect_one_widened_argument("Channel.send", args, inner, scope_id)
+        expect_one_typed_argument("Channel.send", args, inner, scope_id)
         check_sent_value(args, scope_id)
         return tid_bool
     if method == "recv":
@@ -8904,7 +8900,7 @@ fn check_channel_method_call(method: String, info: TypeInfo, args: List[Int], sc
         expect_no_arguments("Channel.recv", args)
         return add_type_info(ti_optional(inner))
     if method == "try_send":
-        expect_one_widened_argument("Channel.try_send", args, inner, scope_id)
+        expect_one_typed_argument("Channel.try_send", args, inner, scope_id)
         check_sent_value(args, scope_id)
         return tid_bool
     if method == "try_recv":
@@ -8985,50 +8981,19 @@ fn expect_two_typed_arguments(method: String, args: List[Int], first: Int, secon
     check_argument_type(args[0], first, scope_id)
     check_argument_type(args[1], second, scope_id)
 
-fn check_argument_type(arg_idx: Int, expected: Int, scope_id: Int):
-    expr_idx := argument_expression_index(arg_idx)
-    note_literal_target(expr_idx, expected, Takes.ItsType)
-    actual := c_check_expr(expr_idx, scope_id)
-    propagate_empty_argument_collection_type(arg_idx, expected, actual, scope_id)
-    if is_error_type(actual) == false:
-        if actual != expected:
-            if types_structurally_equal(actual, expected) == false:
-                report_error_at(expr_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
-
-# the argument check for a position that takes the container's declared
-# element type: a plain value widens into an optional element there the same
-# way a binding, a struct field and a plain function's parameter already do.
-# `xs.push(3)` into a List[Int?] keeps the Some(3) the list is declared to
-# hold, and `xs.contains(3)` builds one to search with.
+# hold an argument of a built-in method to the type that the method takes. where that is a
+# `T?`, a plain value is wrapped, as in a binding, a field or an argument of a function of the
+# program: `xs.push(3)` stores a `Some(3)` into a `List[Int?]`, and `xs.contains(3)` builds one
+# to compare with, since a list compares optionals by what they hold.
 #
-# a search position may only widen where the search compares structurally. a
-# list's does — an optional element compares by tag and payload, so the shell
-# built here finds the equal element it names. a map key and a set element
-# never reach this question: the containers hash int, string and bytes
-# flavors only, so Set[T?], Map[T?, V] and every other unhashable element or key type are
-# rejected as types (E254) before any store or search could ask for widening.
-fn check_widened_argument_type(arg_idx: Int, expected: Int, scope_id: Int):
+# a map key and an element of a set are never optionals (E254), so nothing is wrapped there.
+fn check_argument_type(arg_idx: Int, expected: Int, scope_id: Int):
     expr_idx := argument_expression_index(arg_idx)
     note_literal_target(expr_idx, expected)
     actual := c_check_expr(expr_idx, scope_id)
     propagate_empty_argument_collection_type(arg_idx, expected, actual, scope_id)
-    if is_error_type(actual):
-        return
-    if actual == expected:
-        return
-    if types_structurally_equal(actual, expected):
-        return
-    if optional_target_accepts_value(expr_idx, actual, expected):
-        return
-    if collection_literal_matches_target(expr_idx, expected, scope_id):
-        return
-    report_error_at(expr_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
-
-fn expect_one_widened_argument(method: String, args: List[Int], expected: Int, scope_id: Int):
-    if args.len() != 1:
-        report_error("E207", method + " expects 1 argument, got " + args.len().to_string())
-        return
-    check_widened_argument_type(args[0], expected, scope_id)
+    if not is_error_type(actual) and not value_fits(expr_idx, actual, expected, Takes.ForOptional, scope_id):
+        report_error_at(expr_idx, "E219", "argument type mismatch: expected " + type_text(expected) + ", got " + type_text(actual))
 
 # ---------------------------------------------------------------
 # field access
@@ -9535,7 +9500,7 @@ fn settle_branches(node_idx: Int, what: String, scope_id: Int) -> Int:
         if let array = types.filter(is_array_type).first():
             hold_ends_to(node_idx, ends, array, Takes.ForOptional, scope_id)
             return settle_branches(node_idx, what, scope_id)
-    takes := place_takes.get_default(node_idx, Takes.ItsType)
+    takes := place_takes.get_default(node_idx, Takes.ForOptional)
     if declared < 0 or (have_one_type(types) and would_fit(node_idx, common_type(types), declared, takes, scope_id)):
         return merge_branches(ends, types, what, scope_id)
     refused := first_refused(ends, types, declared, takes, scope_id)
@@ -9583,10 +9548,10 @@ fn value_fits(expr_idx: Int, actual: Int, declared: Int, takes: Takes, scope_id:
         settled := c_get_expr_type(expr_idx)
         return is_error_type(settled) or value_fits(expr_idx, settled, declared, takes, scope_id)
     kind := node_kind(expr_idx)
-    if takes != Takes.ItsType and (kind == "list" or kind == "map" or kind == "set"):
+    if kind == "list" or kind == "map" or kind == "set":
         if collection_literal_matches_target(expr_idx, declared, scope_id):
             return true
-    if takes != Takes.ItsType and optional_target_accepts_value(expr_idx, actual, declared):
+    if optional_target_accepts_value(expr_idx, actual, declared):
         return true
     if takes == Takes.ForResult and result_target_accepts_value(expr_idx, actual, declared):
         return true

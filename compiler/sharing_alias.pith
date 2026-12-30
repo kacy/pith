@@ -275,6 +275,9 @@ struct AliasSolve:
     # for each local that is asked for, what its closures hold something of
     captured: Map[Int, HeldGroups] = {}
 
+# how a value leaves a lock through a function that the pass doesn't know
+NOT_FOLLOWED := "this hands it where the checker cannot follow it"
+
 # the builtin methods that take their result out of the receiver
 REMOVING_METHODS := ",remove,take,pop,pop_front,remove_at,"
 
@@ -1030,12 +1033,10 @@ fn record_higher_order_builtin_events(af: AliasFlow, body: AliasBody, idx: Int, 
         if elem_may_share:
             push_alias_event(body, "ho_call", receiver, av, idx, block, "")
         # what a closure does with its parameters is judged in its body
-        if get_node(av).kind != "lambda" and (elem_may_share or node.value == "reduce"):
-            if note_targets(af, af.fv_targets, body, av, callback_targets(af, av)):
-                push_alias_event(body, "callback", receiver, av, idx, block, "")
-            elif af.fns.pruned:
+        if get_node(av).kind != "lambda":
+            if not note_targets(af, af.fv_targets, body, av, callback_targets(af, av)):
                 af.fv_targets.insert(av, [])
-                push_alias_event(body, "callback", receiver, av, idx, block, "")
+            push_alias_event(body, "callback", receiver, av, idx, block, "")
 
 fn alias_struct_literal_events(body: AliasBody, idx: Int, block: Int):
     node := get_node(idx)
@@ -3660,14 +3661,31 @@ fn report_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
         elif ev.kind == "store" and outlives_block(af, body, st, g, ev.a, ev.block):
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it in a container that outlives the block", false)
         elif ev.kind == "escape" or ev.kind == "param_call":
-            if is_out_of_reach(af, ev) or node_may_share(af, ev.b):
-                report_lock_leak(af, body, st, g, ev.b, ev.block, "this hands it where the checker cannot follow it", false)
+            is_followed := not is_out_of_reach(af, ev)
+            if not is_followed or node_may_share(af, ev.b):
+                report_lock_leak(af, body, st, g, ev.b, ev.block, NOT_FOLLOWED, false, is_followed)
         elif ev.kind == "guarded" or ev.kind == "put":
             # a closure that is stored under a lock can be taken out and called without it
             if ev.kind == "guarded" or outlives_block(af, body, st, g, ev.a, ev.block):
                 report_kept_by_closure(af, body, st, g, ev.b, "this stores it where it outlives the block")
         elif ev.kind == "call":
-            report_call_lock_leaks(af, body, st, g, ev)
+            report_call_lock_leaks(af, body, st, g, ev, af.targets[ev.a])
+        elif ev.kind == "callback":
+            callback := known_function(af, ev.b)
+            if callback >= 0 and node_kind(callback) == "fn_decl":
+                report_call_lock_leaks(af, body, st, g, ev, [callback])
+            elif callback < 0 or not (inside_block(af, ev.block, callback) or ho_callback_is_non_mutating(af, callback)):
+                for arg in callback_args(ev.site, ev.b, 0):
+                    report_given(af, body, st, g, ev, arg, NOT_FOLLOWED)
+
+# the function or the closure that the value of a node always is, or -1
+fn known_function(af: AliasFlow, value: Int) -> Int:
+    decl := if node_kind(value) == "ident": af.defs.get_default(value, -1) else: value
+    if decl < 0 or node_kind(decl) == "fn_decl" or node_kind(decl) == "lambda":
+        return decl
+    node := get_node(decl)
+    is_fixed := node.kind == "binding" and not node.value.ends_with(" mut") and not node.children.is_empty()
+    return if is_fixed: known_function(af, node.children[node.children.len() - 1]) else: -1
 
 fn parent_of(body: AliasBody, idx: Int) -> Int:
     if body.parents.is_empty():
@@ -3675,43 +3693,61 @@ fn parent_of(body: AliasBody, idx: Int) -> Int:
     return body.parents.get_default(idx, body.decl)
 
 # a guarded value passed to a callee that keeps it past the call
-fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent):
-    for t in af.targets[ev.a]:
+fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, targets: List[Int]):
+    for t in targets:
         s := summary_of(af, t).unwrap_or(af.nothing)
         name := get_node(t).value
-        for key in s.escaped:
-            arg := call_arg(af, ev.a, t, key)
-            if arg >= 0:
-                report_lock_leak(af, body, st, g, arg, ev.block, "'" + name + "' lets it escape", false)
+        mut escaped := s.escaped.copy()
         for cb_key, arg_keys in s.param_calls:
-            cb_arg := call_arg(af, ev.a, t, cb_key)
-            if cb_arg >= 0 and callback_is_readonly(af, cb_arg):
-                continue
-            for key in arg_keys:
-                arg := call_arg(af, ev.a, t, key)
-                if arg >= 0:
-                    report_lock_leak(af, body, st, g, arg, ev.block, "'" + name + "' lets it escape", false)
+            if event_args(af, ev, t, cb_key).filter(fn(cb_arg: Int) => callback_is_readonly(af, cb_arg)).is_empty():
+                escaped.extend(arg_keys)
+        for key in escaped:
+            for arg in event_args(af, ev, t, key):
+                report_given(af, body, st, g, ev, arg, "'{name}' lets it escape")
         for key, val in s.stores:
-            container := call_arg(af, ev.a, t, key)
-            if container < 0 or is_guarded_write(body, container) or content_safe(af, container):
-                continue
-            if not outlives_block(af, body, st, g, container, ev.block):
-                continue
-            for src in val:
-                if is_param_source(src):
-                    value := call_arg(af, ev.a, t, src)
-                    if value >= 0:
-                        report_lock_leak(af, body, st, g, value, ev.block, "'" + name + "' stores it in an argument that outlives the block", false)
+            for container in event_args(af, ev, t, key):
+                if is_guarded_write(body, container) or content_safe(af, container) or not outlives_block(af, body, st, g, container, ev.block):
+                    continue
+                for src in val.filter(is_param_source):
+                    for value in event_args(af, ev, t, src):
+                        report_given(af, body, st, g, ev, value, "'{name}' stores it in an argument that outlives the block")
         for key, val in s.puts:
-            container := if key == "x": -1 else: call_arg(af, ev.a, t, key)
-            if key == "x" or (container >= 0 and outlives_block(af, body, st, g, container, ev.block)):
-                for src in val.filter(fn(src: String) => src != key):
-                    value := call_arg_of(af, ev.a, t, src)
-                    how := "'{name}' keeps it in a closure that outlives the block"
-                    if value >= 0 and src.starts_with(CLOSURES_OF):
+            if key != "x" and event_args(af, ev, t, key).filter(fn(container: Int) => outlives_block(af, body, st, g, container, ev.block)).is_empty():
+                continue
+            for src in val.filter(fn(src: String) => src != key):
+                how := "'{name}' keeps it in a closure that outlives the block"
+                for value in event_args(af, ev, t, src.strip_prefix(CLOSURES_OF).unwrap_or(src)):
+                    if src.starts_with(CLOSURES_OF):
                         report_kept_by_closure(af, body, st, g, value, how)
-                    elif value >= 0:
-                        report_lock_leak(af, body, st, g, value, ev.block, how, false)
+                    else:
+                        report_given(af, body, st, g, ev, value, how)
+
+# what a "call" or a "callback" event passes for the parameter `key` of `target`
+fn event_args(af: AliasFlow, ev: AliasEvent, target: Int, key: String) -> List[Int]:
+    if not is_param_source(key):
+        return []
+    if ev.kind == "callback":
+        return callback_args(ev.site, target, if key == "p0": 0 else: 1)
+    arg := call_arg(af, ev.a, target, key)
+    return if arg < 0: [] else: [arg]
+
+# what the builtin call `call` passes for the parameter at `place` of `callback`: the receiver,
+# which stands for its elements, or what `reduce` starts with and then what the callback returned
+fn callback_args(call: Int, callback: Int, place: Int) -> List[Int]:
+    args := get_node(call).children.map(arg_value)
+    if args.len() < 3 or place > 0:
+        return [args[0]]
+    mut first := [args[1]]
+    first.extend(if node_kind(callback) == "lambda": lambda_results(callback) else: [args[0]])
+    return first
+
+# report a value that an event passes to a function which keeps it
+fn report_given(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, value: Int, how: String):
+    # a callback gets the elements of the receiver only
+    if ev.kind == "callback" and value == ev.a and content_safe(af, value):
+        report_kept_by_closure(af, body, st, g, value, how)
+    else:
+        report_lock_leak(af, body, st, g, value, ev.block, how, false)
 
 # a name made inside a `locked` block keeps its value until the function returns, after the
 # unlock. the `drop` of a value that was made there can't use what the lock guards (E276).
@@ -3862,29 +3898,44 @@ fn add_given(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r: 
             continue
         seen.insert(root, true)
         for l in g.members.get_default(root, [root]):
-            if node_kind(l) != "param" or node_kind(parent_of(body, l)) != "lambda":
-                continue
-            for arg in given_with(af, body, parent_of(body, l)):
+            for arg in given_to(af, body, l):
                 given := alias_roots(af, st, arg)
                 merge_roots(r, given, true)
                 left.extend(given.locals)
                 left.extend(given.held_locals)
 
-# the receiver and the arguments of each call that gets the closure `lam`, or that calls it by its
-# name: its parameters can be those or parts of them.
-fn given_with(af: AliasFlow, body: AliasBody, lam: Int) -> List[Int]:
+# what the parameter `param` of a closure can be, or can be a part of. nothing for any other local.
+fn given_to(af: AliasFlow, body: AliasBody, param: Int) -> List[Int]:
+    lam := parent_of(body, param)
+    mut given: List[Int] := []
+    for use in uses_of_closure(af, body, param):
+        call := call_around(body, use)
+        if runs_callback(af, call):
+            given.extend(callback_args(call, lam, if get_node(lam).children[0] == param: 0 else: 1))
+        else:
+            given.extend(get_node(call).children.map(arg_value).filter(fn(arg: Int) => arg != use))
+    return given
+
+# where a call gets the closure with the parameter `param`, or calls it by its name
+fn uses_of_closure(af: AliasFlow, body: AliasBody, param: Int) -> List[Int]:
+    lam := parent_of(body, param)
+    if node_kind(param) != "param" or node_kind(lam) != "lambda":
+        return []
     mut uses := [lam]
     if node_kind(parent_of(body, lam)) == "binding":
         uses.extend(uses_of(af, body.decl, parent_of(body, lam)))
-    mut given: List[Int] := []
-    for use in uses:
-        parent := parent_of(body, use)
-        call := if node_kind(parent) == "arg": parent_of(body, parent) else: parent
-        if ",call,method_call,".contains(",{node_kind(call)},"):
-            for child in get_node(call).children:
-                if arg_value(child) != use:
-                    given.push(arg_value(child))
-    return given
+    return uses.filter(fn(use: Int) => ",call,method_call,".contains(",{node_kind(call_around(body, use))},"))
+
+# the node that has `idx` as a child or as an argument
+fn call_around(body: AliasBody, idx: Int) -> Int:
+    parent := parent_of(body, idx)
+    return if node_kind(parent) == "arg": parent_of(body, parent) else: parent
+
+# whether a call is of a builtin method that calls the function it gets
+fn runs_callback(af: AliasFlow, call: Int) -> Bool:
+    if node_kind(call) != "method_call" or af.targets.contains_key(call) or not HIGHER_ORDER_METHODS.contains(",{get_node(call).value},"):
+        return false
+    return BUILTIN_RECEIVER_KINDS.contains(",{receiver_kind(get_node(call).children[0])},")
 
 # the places under a node that name the local `decl`
 fn uses_of(af: AliasFlow, idx: Int, decl: Int) -> List[Int]:
@@ -3983,13 +4034,19 @@ fn add_fields_used_in(af: AliasFlow, idx: Int, parent: Int, param: Int, seen: Ma
 # report a value that holds a guarded buffer and leaves the `locked` block
 # `block` as `how` says. the checker already judges a guarded path stored in
 # a variable or returned (`paths_judged`). a guarded path the block then
-# empties is a take, not an escape.
-fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, block: Int, how: String, paths_judged: Bool):
+# empties is a take, not an escape. with `is_result`, a closure returns the value, so what the
+# closure was called with only goes back to that call.
+fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, block: Int, how: String, paths_judged: Bool, is_result: Bool = false):
     path := guarded_segment(value) != ""
     blocked := take_is_blocked(af, value)
     if path and (paths_judged or (not blocked and block_replaces(block, value))):
         return
-    guarded := if node_may_share(af, value): guarded_source(st, g, alias_roots(af, st, value), []) else: ""
+    r := empty_roots()
+    if node_may_share(af, value):
+        merge_roots(r, alias_roots(af, st, value), false)
+        if not is_result:
+            add_given(af, body, st, g, r)
+    guarded := guarded_source(st, g, r, [])
     if guarded == "":
         report_kept_by_closure(af, body, st, g, value, how)
     else:
@@ -4209,9 +4266,8 @@ fn ways_into(af: AliasFlow, body: AliasBody, l: Int) -> ClosureWays:
                         push_local(body.ways.get_or_insert(owner, ClosureWays()).calls, ev.a)
         # a closure's parameter is a part of what the closure is called with
         for param, first in body.initial:
-            if node_kind(parent_of(body, param)) == "lambda":
-                for arg in given_with(af, body, parent_of(body, param)):
-                    note_value_of(af, body, param, arg)
+            for arg in given_to(af, body, param):
+                note_value_of(af, body, param, arg)
     return body.ways.get_or_insert(l, ClosureWays())
 
 fn note_value_of(af: AliasFlow, body: AliasBody, l: Int, value: Int):
@@ -4336,6 +4392,12 @@ fn outlives_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
             for m in g.members[root]:
                 if not inside_block(af, block, m):
                     return true
+                for arg in given_to(af, body, m):
+                    given := alias_roots(af, st, arg)
+                    if given.sources.len() + given.held_sources.len() > 0:
+                        return true
+                    for l in given.locals:
+                        push_local(groups, uf_find(st, l))
         for h, i in st.holders:
             if uf_find(st, st.held[i]) == root:
                 push_local(groups, uf_find(st, h))

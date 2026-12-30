@@ -1,0 +1,81 @@
+# a builtin such as `map` can call a function with the elements of a guarded list while the lock is
+# held. what leaves the block is a copy or a number.
+struct Shelf:
+    pub mut all: List[List[String]]
+
+impl Shelf:
+    fn put_copy(rows: List[String]) -> Int:
+        self.all.push(rows.copy())
+        return rows.len()
+
+guard mu:
+    mut all: List[List[String]] := [["a"], ["b", "c"]]
+    mut names: List[String] := ["a", "b"]
+
+threadlocal mut last: String := ""
+
+fn size(rows: List[String]) -> Int:
+    return rows.len()
+
+fn has_two(rows: List[String]) -> Bool:
+    return rows.len() > 1
+
+fn copied(rows: List[String]) -> List[String]:
+    return rows.copy()
+
+fn adds(out: List[List[String]], rows: List[String]) -> List[List[String]]:
+    out.push(rows)
+    return out
+
+fn adds_copy(out: List[List[String]], rows: List[String]) -> List[List[String]]:
+    out.push(rows.copy())
+    return out
+
+fn adds_size(n: Int, rows: List[String]) -> Int:
+    return n + rows.len()
+
+fn notes(name: String) -> Int:
+    last = name
+    return name.len()
+
+fn grow() -> Int:
+    locked mu:
+        for rows in all:
+            rows.push("x")
+        return all.len()
+
+fn sizes() -> Int:
+    size_here := fn(rows: List[String]) => rows.len()
+    size_there := size
+    locked mu:
+        mut n := all.map(size).len() + all.map(size_here).len() + all.map(size_there).len()
+        n += all.filter(has_two).len() + all.reduce(0, adds_size)
+        return n + all.reduce([], adds).len()
+
+fn copies() -> List[List[String]]:
+    locked mu:
+        return all.map(copied)
+
+fn copies_by_reduce(out: List[List[String]]) -> Int:
+    locked mu:
+        return all.reduce(out, adds_copy).len()
+
+fn copies_by_a_method(shelf: Shelf) -> Int:
+    locked mu:
+        return all.map(fn(rows: List[String]) => shelf.put_copy(rows)).len()
+
+fn strings() -> Int:
+    locked mu:
+        return names.map(notes).len()
+
+fn main():
+    task := spawn grow()
+    print("{await task} {sizes()}")
+    mine := copies()
+    mine[0].push("mine")
+    print("{mine[0].len()} {mine[1].len()}")
+    mut out: List[List[String]] := []
+    print("{copies_by_reduce(out)} {out.len()}")
+    shelf := Shelf([])
+    print("{copies_by_a_method(shelf)} {shelf.all[1].len()}")
+    print("{strings()} {last}")

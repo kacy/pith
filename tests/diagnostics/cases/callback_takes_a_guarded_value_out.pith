@@ -1,0 +1,104 @@
+# a builtin such as `map` passes each element to its function. for an element of a guarded list that is
+# judged like a call of the function in the `locked` block (E276).
+struct Shelf:
+    pub mut all: List[List[String]]
+
+impl Shelf:
+    fn put(rows: List[String]) -> Int:
+        self.all.push(rows)
+        return rows.len()
+
+struct Store:
+    mu: Mutex
+    guard mu:
+        mut rows: List[List[String]] = []
+
+impl Store:
+    fn is_read_from_a_field(shelf: Shelf) -> Int:
+        locked self.mu:
+            return self.rows.map(fn(r: List[String]) => shelf.put(r)).len()
+
+guard mu:
+    mut all: List[List[String]] := [["a"], ["b"]]
+    mut held: List[String] := ["a"]
+
+threadlocal mut last: List[String] := []
+threadlocal mut later: fn() -> Int := fn() => 0
+
+fn keeps(rows: List[String]) -> Int:
+    last = rows
+    return 1
+
+fn keeps_in_a_closure(rows: List[String]) -> Bool:
+    later = fn() => rows.len()
+    return true
+
+fn adds(out: List[List[String]], rows: List[String]) -> List[List[String]]:
+    out.push(rows)
+    return out
+
+fn keeps_first(first: List[String], rows: List[String]) -> List[String]:
+    last = first
+    return rows
+
+fn by_a_method(shelf: Shelf) -> Int:
+    locked mu:
+        return all.map(fn(r: List[String]) => shelf.put(r)).len()
+
+fn by_a_function() -> Int:
+    locked mu:
+        return all.map(keeps).len()
+
+fn by_filter() -> Int:
+    locked mu:
+        return all.filter(keeps_in_a_closure).len()
+
+fn by_reduce(out: List[List[String]]) -> Int:
+    locked mu:
+        return all.reduce(out, adds).len()
+
+fn by_what_reduce_gets_back() -> Int:
+    locked mu:
+        return all.reduce([], keeps_first).len()
+
+fn by_a_closure_with_a_name(shelf: Shelf) -> Int:
+    put := fn(r: List[String]) => shelf.put(r)
+    locked mu:
+        return all.map(put).len()
+
+fn by_a_closure_in_the_block(shelf: Shelf) -> Int:
+    locked mu:
+        put := fn(r: List[String]) => shelf.put(r)
+        return all.map(put).len()
+
+fn by_a_parameter(use: fn(List[String]) -> Int) -> Int:
+    locked mu:
+        return all.map(use).len()
+
+fn from_a_new_list(shelf: Shelf) -> Int:
+    locked mu:
+        return [held].map(fn(r: List[String]) => shelf.put(r)).len()
+
+# these only read, or keep a copy.
+fn size(rows: List[String]) -> Int:
+    return rows.len()
+
+fn accepted(shelf: Shelf) -> Int:
+    size_here := fn(r: List[String]) => r.len()
+    locked mu:
+        mut n := all.map(size).len() + all.map(size_here).len()
+        n += all.map(fn(r: List[String]) => shelf.put(r.copy())).len()
+        n += all.filter(fn(r: List[String]) => r.len() > 1).len()
+        return n + all.reduce([], adds).len()
+
+fn grow() -> Int:
+    locked mu:
+        held.push("x")
+        return all.len()
+
+fn main():
+    task := spawn grow()
+    shelf := Shelf([])
+    print("{Store(Mutex()).is_read_from_a_field(shelf)} {by_a_method(shelf)} {by_a_function()} {by_filter()}")
+    print("{by_reduce([])} {by_what_reduce_gets_back()} {by_a_closure_with_a_name(shelf)}")
+    print("{by_a_closure_in_the_block(shelf)} {by_a_parameter(size)} {from_a_new_list(shelf)} {accepted(shelf)} {await task}")

@@ -1494,6 +1494,11 @@ error[E276]: this value holds the guarded global 'items', and 'keep' stores it i
   fix: copy what is needed inside the block
 ```
 
+`map`, `filter` and `reduce` pass each element to the function they get, which is judged like a call
+of that function in the block. `all.map(fn(rows: List[String]) => shelf.put(rows))` is refused if
+`put` stores its argument in `shelf`. `all.map(size)` is accepted if `size` returns `rows.len()`. A
+parameter that is a function is refused, because the checker doesn't know what it keeps.
+
 A value stored under the lock can't be a part of something whose `drop` uses it
 either, since that `drop` runs without the lock. Store a copy.
 

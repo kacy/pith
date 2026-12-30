@@ -15,7 +15,7 @@ mod structs;
 use self::bytes::{
     inline_byte_buffer_len, inline_byte_buffer_write_byte, inline_byte_buffer_write_word,
     inline_bytes_field, inline_bytes_get, inline_bytes_get_strict, inline_bytes_mask_any4_16,
-    inline_bytes_mask_eq16, inline_bytes_mask_lt16, inline_bytes_read_word, inline_mask_eq16,
+    inline_bytes_mask_eq16, inline_bytes_mask_lt16, inline_bytes_read_word, inline_json_mask16, inline_mask_eq16,
 };
 use self::closure::{inline_closure_get_env, inline_closure_set_env};
 use self::cstring::{inline_cstring_byte_at, inline_cstring_len};
@@ -347,6 +347,7 @@ pub(super) fn inline_runtime_call(
             }
         }
         ("pith_mask_eq16", 2) => inline_mask_eq16(builder, args[0], args[1]),
+        ("pith_json_mask16", 2) => inline_json_mask16(builder, args[0], args[1]),
         ("pith_known_length", 1) => builder.ins().iconst(types::I64, -1),
         ("bytes_read_word", 3) => {
             let Some(sentinel) = invalid_sentinel else {

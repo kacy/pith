@@ -538,6 +538,20 @@ define internal i64 @pith.mask_eq16(i64 %p, i64 %b) alwaysinline nounwind {
   %z = zext i16 %m to i64
   ret i64 %z
 }
+; which of the 16 bytes of two words json escapes: a control byte, a quote or a backslash.
+define internal i64 @pith.json_mask16(i64 %low, i64 %high) alwaysinline nounwind {
+  %w0 = insertelement <2 x i64> undef, i64 %low, i64 0
+  %w1 = insertelement <2 x i64> %w0, i64 %high, i64 1
+  %v = bitcast <2 x i64> %w1 to <16 x i8>
+  %control = icmp ult <16 x i8> %v, splat (i8 32)
+  %quote = icmp eq <16 x i8> %v, splat (i8 34)
+  %backslash = icmp eq <16 x i8> %v, splat (i8 92)
+  %a0 = or <16 x i1> %control, %quote
+  %a1 = or <16 x i1> %a0, %backslash
+  %m = bitcast <16 x i1> %a1 to i16
+  %z = zext i16 %m to i64
+  ret i64 %z
+}
 ; how long a text is if llvm knows it, or -1. it knows a short literal once the functions that
 ; pass it on are inlined. `llvm.objectsize` is -1 for a text that is only known when the program
 ; runs.

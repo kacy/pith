@@ -744,6 +744,16 @@ pub unsafe extern "C" fn pith_mask_eq16(start: i64, byte: i64) -> i64 {
     equal_bytes(&window, byte as u8)
 }
 
+/// Which of 16 bytes JSON escapes in a text: bit `j` is set if byte `j` is a control byte, a
+/// quote or a backslash. `low` has the first 8 of them, and the first byte of each word is
+/// its lowest. The codegen inlines this, as it does `pith_mask_eq16`.
+#[no_mangle]
+pub extern "C" fn pith_json_mask16(low: i64, high: i64) -> i64 {
+    let window = (low as u64 as u128 | (high as u64 as u128) << 64).to_le_bytes();
+    let bits = window.iter().enumerate();
+    bits.fold(0, |mask, (j, &b)| mask | i64::from(b < b' ' || b == b'"' || b == b'\\') << j)
+}
+
 /// How long a text is if the compiler knows it, as LLVM does for a short literal, or -1. The
 /// codegen writes out the answer, and this is the one of a backend that never knows.
 #[no_mangle]

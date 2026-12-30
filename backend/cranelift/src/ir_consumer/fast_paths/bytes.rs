@@ -301,6 +301,30 @@ pub(super) fn inline_mask_eq16(
     builder.ins().vhigh_bits(types::I64, equal)
 }
 
+/// Inline `pith_json_mask16(low, high)`: which of the 16 bytes of two words JSON escapes.
+pub(super) fn inline_json_mask16(
+    builder: &mut FunctionBuilder<'_>,
+    low: Value,
+    high: Value,
+) -> Value {
+    let words = builder.ins().scalar_to_vector(types::I64X2, low);
+    let words = builder.ins().insertlane(words, high, 1);
+    let lanes = MemFlags::new().with_endianness(Endianness::Little);
+    let chunk = builder.ins().bitcast(types::I8X16, lanes, words);
+    let mut hits = Vec::with_capacity(3);
+    for (cc, byte) in [
+        (IntCC::UnsignedLessThan, b' '),
+        (IntCC::Equal, b'"'),
+        (IntCC::Equal, b'\\'),
+    ] {
+        let byte = builder.ins().iconst(types::I64, i64::from(byte));
+        hits.push(cmp_chunk_byte(builder, chunk, cc, byte));
+    }
+    let quoted = builder.ins().bor(hits[1], hits[2]);
+    let any = builder.ins().bor(hits[0], quoted);
+    builder.ins().vhigh_bits(types::I64, any)
+}
+
 /// Inline `bytes_mask_any4_16(bytes, off, b0, b1, b2, b3)`: 16-byte unaligned
 /// vector load (`ELEM_FLAGS`), 4-way byte equality `bor` tree, and `vhigh_bits`
 /// into a 16-bit `i64` mask.

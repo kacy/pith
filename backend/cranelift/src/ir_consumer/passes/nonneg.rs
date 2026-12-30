@@ -306,6 +306,7 @@ impl IntRange {
             | "pith_wrapping_uint16"
             | "bytes_mask_eq16"
             | "pith_mask_eq16"
+            | "pith_json_mask16"
             | "bytes_mask_any4_16"
             | "bytes_mask_lt16" => Some(Self {
                 lo: 0,

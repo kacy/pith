@@ -2843,19 +2843,17 @@ fn allowed_source(src: String, guard: String) -> Bool:
 
 # whether a source is the buffer under the same guard lock `guard_key`
 fn source_of_guard(src: String, guard_key: String) -> Bool:
-    if guard_key == "":
-        return false
+    return guard_key != "" and lock_of_source(src) == guard_key
+
+# the lock that guards the buffer of a source, or "" when none does or it isn't known
+fn lock_of_source(src: String) -> String:
     if let rest = src.strip_prefix("q"):
-        tab := rest.index_of("\t")
-        if tab < 0:
-            return false
-        src_key := rest.substring(0, tab)
-        return src_key != "" and src_key == guard_key
-    if src.starts_with("t"):
-        src_key := global_guard_key_of(source_global(src))
-        shard := src.index_of("[")
-        return src_key != "" and guard_key == src_key + (if shard < 0: "" else: src.substring(shard, src.len()))
-    return false
+        return rest.substring(0, max(rest.index_of("\t"), 0))
+    if not src.starts_with("t"):
+        return ""
+    key := global_guard_key_of(source_global(src))
+    shard := src.index_of("[")
+    return if key == "" or shard < 0: key else: key + src.substring(shard, src.len())
 
 fn describe_source(af: AliasFlow, src: String) -> String:
     if src.starts_with("t"):
@@ -3631,7 +3629,7 @@ fn report_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it where it outlives the block", true)
         elif ev.kind == "take" and not inside_block(af, ev.block, ev.a) and take_is_blocked(af, ev.b):
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it where it outlives the block", false)
-        elif ev.kind == "store" and outlives_block(af, body, st, g, ev.a, ev.block):
+        elif ev.kind == "store" and not is_made_in_block(af, body, st, g, ev.a, ev.block, false, only_lock_in(af, body, st, g, ev.b)):
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it in a container that outlives the block", false)
         elif ev.kind == "escape" or ev.kind == "param_call":
             is_followed := not is_out_of_reach(af, ev)
@@ -3639,7 +3637,7 @@ fn report_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
                 report_lock_leak(af, body, st, g, ev.b, ev.block, NOT_FOLLOWED, false, is_followed)
         elif ev.kind == "guarded" or ev.kind == "put":
             # a closure that is stored under a lock can be taken out and called without it
-            if ev.kind == "guarded" or outlives_block(af, body, st, g, ev.a, ev.block):
+            if ev.kind == "guarded" or not is_made_in_block(af, body, st, g, ev.a, ev.block, false, ""):
                 report_kept_by_closure(af, body, st, g, ev.b, "this stores it where it outlives the block")
         elif ev.kind == "call":
             report_call_lock_leaks(af, body, st, g, ev)
@@ -3671,11 +3669,11 @@ fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Ali
                 continue
             for src in val:
                 value := call_arg_of(af, ev.a, t, src)
-                if value >= 0 and outlives_block(af, body, st, g, container, ev.block):
+                if value >= 0 and not is_made_in_block(af, body, st, g, container, ev.block, s.deep.contains(key), only_lock_in(af, body, st, g, value)):
                     report_lock_leak(af, body, st, g, value, ev.block, "'{name}' stores it in an argument that outlives the block", false)
         for key, val in s.puts:
             container := if key == "x": -1 else: call_arg(af, ev.a, t, key)
-            if key != "x" and (container < 0 or not outlives_block(af, body, st, g, container, ev.block)):
+            if key != "x" and (container < 0 or is_made_in_block(af, body, st, g, container, ev.block, true, "")):
                 continue
             for src in val.filter(fn(src: String) => src != key):
                 how := "'{name}' keeps it in a closure that outlives the block"
@@ -4313,56 +4311,100 @@ fn is_out_of_reach(af: AliasFlow, ev: AliasEvent) -> Bool:
         return ",call,method_call,spawn,".contains(",{node_kind(ev.site)},")
     return ev.kind == "guarded" or ev.kind == "param_call"
 
-# whether a container reaches storage that outlives the `locked` block
-# `block`: a global, a guarded field, a value the pass cannot follow, or a
-# local whose group, or a group holding it, has a member declared outside
-# the block (a parameter and self count as declared outside)
-fn outlives_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, container: Int, block: Int) -> Bool:
-    r := alias_roots(af, st, container)
-    # a new container can have what a lock guards
-    held := r.held_sources.filter(fn(src: String) => not is_guard_source(src))
-    if r.sources.len() > 0 or held.len() > 0 or is_outside(af, body, container, block):
-        return true
-    mut groups: List[Int] := []
-    for l in r.locals:
-        push_local(groups, uf_find(st, l))
-    for l in r.held_locals:
-        push_local(groups, uf_find(st, l))
-    mut at := 0
-    while at < groups.len():
-        root := groups[at]
-        at += 1
-        if g.members.contains_key(root):
-            for m in g.members[root]:
-                if not inside_block(af, block, m):
-                    return true
-                for arg in given_to(af, body, m):
-                    given := alias_roots(af, st, arg)
-                    if given.sources.len() + given.held_sources.len() > 0:
-                        return true
-                    for l in given.locals:
-                        push_local(groups, uf_find(st, l))
-        for h, i in st.holders:
-            if uf_find(st, st.held[i]) == root:
-                push_local(groups, uf_find(st, h))
-    return false
-
-# whether what is put into the value of a node can be reached by a name from outside of `block`
-fn is_outside(af: AliasFlow, body: AliasBody, value: Int, block: Int) -> Bool:
-    if names_global(af, value):
-        return true
-    if not is_shared_holder(af, value):
+# whether `container` is made in the block and can't be reached from outside it, so that a value which
+# is stored in it stays in the block as well. what an expression takes from elsewhere is a source of
+# its roots (a global, a parameter, what a lock guards, the result of a function value) or a local of
+# another block. a value with neither comes from a literal, a builtin that makes a new one, or a
+# function that returns a new one, and a local is as new as all that it can be. if the value can go
+# into something that the container has in it, as it can with `deep`, all of that has to be new too.
+# a local can have what `lock` guards: that is the lock of the value, which stays under it there.
+fn is_made_in_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, container: Int, block: Int, deep: Bool, lock: String) -> Bool:
+    whole := alias_roots(af, st, container)
+    if names_global(af, container) or not whole.sources.is_empty():
         return false
-    mut owners := owners_of(af, value)
+    if (deep or not node_may_share(af, container)) and not is_new_holder(af, body, container, block, {}):
+        return false
+    in_parts := deep or whole.part
+    mut values := [container]
+    mut groups: List[Int] := []
     mut at := 0
-    while at < owners.len():
-        l := owners[at]
-        at += 1
-        if l == GLOBAL_OWNER or not inside_block(af, block, l):
+    while let value = values.pop():
+        r := alias_roots(af, st, value)
+        if has_other_source(r.sources, lock) or (in_parts and has_other_source(r.held_sources, lock)):
+            return false
+        for l in r.locals:
+            push_local(groups, uf_find(st, l))
+        if in_parts:
+            for l in r.held_locals:
+                push_local(groups, uf_find(st, l))
+        while at < groups.len():
+            root := groups[at]
+            at += 1
+            for m in g.members.get_default(root, [root]):
+                if not inside_block(af, block, m) or not has_known_values(af, body, st, m, in_parts, lock):
+                    return false
+                values.extend(given_to(af, body, m))
+            if in_parts:
+                for h, i in st.holders:
+                    if uf_find(st, h) == root:
+                        push_local(groups, uf_find(st, st.held[i]))
+    return true
+
+# whether nothing that the local `l` gets comes from elsewhere. a closure's parameter has the source
+# "x" from the start, which says nothing more when every call of the closure is known.
+fn has_known_values(af: AliasFlow, body: AliasBody, st: AliasSolve, l: Int, in_parts: Bool, lock: String) -> Bool:
+    first := if is_called_here_only(af, body, l): body.initial.get_default(l, "") else: ""
+    own := list_of(st.srcs, l).filter(fn(src: String) => src != first)
+    return not has_other_source(own, lock) and not (in_parts and has_other_source(list_of(st.held_srcs, l), lock))
+
+# whether one of the sources isn't something that `lock` guards
+fn has_other_source(sources: List[String], lock: String) -> Bool:
+    return not sources.filter(fn(src: String) => not source_of_guard(src, lock)).is_empty()
+
+# the lock that guards something in the value of a node, or "" when there is none, or not only one
+fn only_lock_in(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int) -> String:
+    r := empty_roots()
+    merge_roots(r, alias_roots(af, st, value), false)
+    add_given(af, body, st, g, r)
+    locks := all_sources(st, g, r).filter(is_guard_source).map(lock_of_source)
+    return if locks.is_empty() or not locks.filter(fn(lock: String) => lock != locks[0]).is_empty(): "" else: locks[0]
+
+# whether `param` is a parameter, which never changes, of a closure that only builtins and calls by
+# its name run, so that `given_to` has all that the parameter can be
+fn is_called_here_only(af: AliasFlow, body: AliasBody, param: Int) -> Bool:
+    lam := parent_of(body, param)
+    if node_kind(param) != "param" or node_kind(lam) != "lambda" or node_value(param).ends_with(" mut"):
+        return false
+    mut uses := [lam]
+    if node_kind(parent_of(body, lam)) == "binding":
+        uses = uses_of(af, body.decl, parent_of(body, lam))
+    for use in uses:
+        call := call_around(body, use)
+        is_callee := node_kind(call) == "call" and get_node(call).children[0] == use
+        if not is_callee and callback_builtin(af.defs, call) == "":
+            return false
+    return true
+
+# whether a container that only closures can be put into is made in the block, with all that it has
+# in it. what a function returns can be a container from anywhere.
+fn is_new_holder(af: AliasFlow, body: AliasBody, value: Int, block: Int, seen: Map[Int, Bool]) -> Bool:
+    if not is_shared_holder(af, value) or is_new_list_of_closures(af, value):
+        return true
+    kind := node_kind(value)
+    if kind == "ident" or kind == "self":
+        l := af.defs.get_default(value, -1)
+        if l < 0 or names_global(af, value) or not inside_block(af, block, l) or (node_kind(l) == "param" and not is_called_here_only(af, body, l)):
+            return false
+        if seen.contains_key(l):
             return true
-        for whole in ways_into(af, body, l).values:
-            add_owners(af, whole, -1, owners)
-    return false
+        seen.insert(l, true)
+        ways := ways_into(af, body, l)
+        mut values := ways.values.copy()
+        values.extend(ways.stored)
+        return values.filter(fn(part: Int) => not is_new_holder(af, body, part, block, seen)).is_empty()
+    if kind == "await" or calls_function_value(af.defs, value) or af.targets.contains_key(value):
+        return false
+    return get_node(value).children.filter(fn(child: Int) => not is_new_holder(af, body, arg_value(child), block, seen)).is_empty()
 
 # the first guarded buffer a value holds, as a source, or "". `held` has the keys of locks that
 # don't count.

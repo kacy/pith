@@ -4,6 +4,10 @@ struct Shelf:
     pub mut all: List[List[String]]
 
 impl Shelf:
+    fn put(rows: List[String]) -> Int:
+        self.all.push(rows)
+        return self.all.len()
+
     fn put_copy(rows: List[String]) -> Int:
         self.all.push(rows.copy())
         return rows.len()
@@ -65,6 +69,20 @@ fn copies_by_a_method(shelf: Shelf) -> Int:
     locked mu:
         return all.map(fn(rows: List[String]) => shelf.put_copy(rows)).len()
 
+# a list or a struct that the block makes can get what the lock guards
+fn kept_in_the_block() -> Int:
+    locked mu:
+        inner := Shelf([])
+        mut n := all.map(fn(rows: List[String]) => inner.put(rows)).len() + inner.put(all[0])
+        mut out: List[List[String]] := []
+        n += all.reduce(out, adds).len() + all.filter(has_two).reduce([], adds).len()
+        n += adds(adds([], all[0]), all[1]).len()
+        same := inner.all
+        same.push(all[1])
+        for rows in all.map(copied).reduce([], adds):
+            out.push(rows)
+        return n + same.len() + out.len()
+
 fn strings() -> Int:
     locked mu:
         return names.map(notes).len()
@@ -80,3 +98,4 @@ fn main():
     shelf := Shelf([])
     print("{copies_by_a_method(shelf)} {shelf.all[1].len()}")
     print("{strings()} {last}")
+    print("{kept_in_the_block()}")

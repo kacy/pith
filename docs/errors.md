@@ -1493,6 +1493,13 @@ it. A call that only reads its argument keeps nothing and stays allowed:
 `len`, iteration, indexing, and a function that reads the list and returns a
 count.
 
+A container stays in the block if the block makes it: a literal, a copy, the
+result of `map`, or a list that a called function builds. The value of a
+`threadlocal` and the result of a function value can be reached after the
+block, and so can a struct around either of them, so a guarded value can't be
+stored there. The same applies to a second name. If `stash` is a
+`threadlocal`, `rows.push(items)` is refused after `rows := stash`.
+
 ```
 error[E276]: this value holds the guarded global 'items', and 'keep' stores it in an argument that outlives the block, so the buffer is reached after the lock is released
   22 |         keep(out, ident(items))

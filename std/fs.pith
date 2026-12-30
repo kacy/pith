@@ -9,7 +9,7 @@ import std.runtime.directory as directory
 import std.runtime.fd as fd
 import std.runtime.files as files
 
-# std.fs — file system operations
+# std.fs: file system operations
 #
 # file system utilities for checking existence, reading, writing,
 # and managing files and directories. all paths are strings.
@@ -88,33 +88,28 @@ fn temp_path_impl(dir_path: String, prefix: String, suffix: String) -> String:
     token := encoding.to_hex(crypto_random.bytes(TEMP_NAME_RANDOM_BYTES) catch bytes.empty())
     return path.join(dir_path, prefix + token + suffix)
 
-# create a new file under a fresh temp name and write data to it, retrying
-# while the name is taken. the create never follows a symlink and never
-# opens an existing file. the file is private to its owner, or can be used by
-# the same people as the one that it is going to replace.
-fn create_temp_file(dir_path: String, prefix: String, suffix: String, data: Bytes, replaces: String) -> String!:
-    for attempt in 0..TEMP_CREATE_ATTEMPTS:
-        file_path := temp_path_impl(dir_path, prefix, suffix)
-        errno := if replaces == "": files.create_new(file_path, data, fd.OWNER_WRITES) else: files.create_replacement(file_path, data, replaces)
-        if errno == 0:
-            return file_path
-        if errno != EEXIST:
-            fail "could not create temp file: {file_path} (os error {errno})"
-    fail "could not find an unused temp file name in " + dir_path
+# create something under a fresh temp name, with another name while the one is taken.
+# `create` never follows a link and never uses what is there already. it returns 0, or the
+# error code.
+fn create_temp(kind: String, dir_path: String, prefix: String, suffix: String, create: fn(String) -> Int) -> String!:
+    for _attempt in 0..TEMP_CREATE_ATTEMPTS:
+        temp_path := temp_path_impl(dir_path, prefix, suffix)
+        code := create(temp_path)
+        if code == 0:
+            return temp_path
+        if code != EEXIST:
+            fail "could not create temp {kind}: {temp_path} (os error {code})"
+    fail "could not find an unused temp {kind} name in " + dir_path
 
-# create a new private directory under a fresh temp name, retrying while
-# the name is taken.
+# create an empty file that is private to its owner.
+fn create_temp_file(dir_path: String, prefix: String, suffix: String) -> String!:
+    return create_temp("file", dir_path, prefix, suffix, fn(temp_path: String) => files.create_new(temp_path, bytes.empty(), fd.OWNER_WRITES))
+
+# create a directory that is private to its owner.
 fn create_temp_dir(dir_path: String, prefix: String) -> String!:
     if not make_dirs(dir_path):
         fail "could not create temp dir parent: " + dir_path
-    for attempt in 0..TEMP_CREATE_ATTEMPTS:
-        temp_dir_path := temp_path_impl(dir_path, prefix, "")
-        errno := fd.create_directory(temp_dir_path, fd.OWNER_ENTERS)
-        if errno == 0:
-            return temp_dir_path
-        if errno != EEXIST:
-            fail "could not create temp dir: {temp_dir_path} (os error {errno})"
-    fail "could not find an unused temp dir name in " + dir_path
+    return create_temp("dir", dir_path, prefix, "", fn(temp_path: String) => fd.create_directory(temp_path, fd.OWNER_ENTERS))
 
 fn entry_for_path(entry_path: String) -> Entry!:
     meta := info(entry_path)!
@@ -224,16 +219,20 @@ fn require_link_inside(link: String, dir: String) -> Bool!:
     rf.close()
     return true
 
+# create the directory that a new file goes in, unless it's there. returns its path.
+fn make_parent(file_path: String) -> String!:
+    parent := path.dir(file_path)
+    if parent != "." and not is_dir(parent) and not make_dirs(parent):
+        fail "could not create parent dir: " + parent
+    return parent
+
 # write data to a new temp file next to target_path and rename it over the
 # target. the temp file is created exclusively in the target's own directory,
 # so the rename stays on one file system and replaces the target in one step.
 fn write_bytes_atomic_impl(target_path: String, data: Bytes) -> Bool!:
-    dir_path := path.dir(target_path)
-    if dir_path != "." and not is_dir(dir_path):
-        if not make_dirs(dir_path):
-            fail "could not create parent dir: " + dir_path
+    dir_path := make_parent(target_path)!
     prefix := "." + path.base(target_path) + "."
-    temp_path := create_temp_file(dir_path, prefix, ".tmp", data, target_path)!
+    temp_path := create_temp("file", dir_path, prefix, ".tmp", fn(temp_path: String) => files.create_replacement(temp_path, data, target_path))!
     if not rename(temp_path, target_path):
         remove(temp_path)
         fail "could not replace file atomically: " + target_path
@@ -343,13 +342,6 @@ pub fn create(path: String) -> FileStream!:
 pub fn open_append(path: String) -> FileStream!:
     return io.file_stream(fd.open_shared(path, fd.APPEND, fd.ANYONE_WRITES)!)
 
-# FileStream's methods live on the struct's home module: std.io declares
-# read/read_all/write/write_all/close and the rest, and they resolve from
-# here too. this module used to re-declare nine of them with its own
-# (behaviorally identical) bodies, which made "which body answers" a
-# module-order accident — the duplicate impl block is gone and E263 now
-# rejects the shape.
-
 # ===============================================================
 # File and Directory Management
 # ===============================================================
@@ -385,26 +377,14 @@ pub fn rename(old_path: String, new_path: String) -> Bool:
 pub fn move(old_path: String, new_path: String) -> Bool:
     return rename(old_path, new_path)
 
-# create one directory.
+# create a directory and any missing parents.
 pub fn make_dir(path: String) -> Bool:
     return mkdir(path)
 
-# create a directory and any missing parents.
+# the same after `path.clean`, so `missing/../new` is only `new`.
 pub fn make_dirs(dir_path: String) -> Bool:
     cleaned := path.clean(dir_path)
-    if cleaned == "." or cleaned == "/":
-        return true
-    if is_dir(cleaned):
-        return true
-
-    parent := path.dir(cleaned)
-    if parent != "." and parent != cleaned:
-        if not make_dirs(parent):
-            return false
-
-    if is_dir(cleaned):
-        return true
-    return make_dir(cleaned)
+    return is_dir(cleaned) or mkdir(cleaned)
 
 # list direct entries in a directory.
 pub fn list(path: String) -> List[String]:
@@ -465,19 +445,13 @@ pub fn tree_usage_dedup(dir_path: String, max_depth: Int) -> Bytes!:
 # copy one file from one path to another. a new file gets the permissions of the
 # old one, without what the umask takes away. a file that is there keeps its own.
 pub fn copy(from_path: String, to_path: String) -> Bool!:
-    parent := path.dir(to_path)
-    if parent != "." and not is_dir(parent):
-        if not make_dirs(parent):
-            fail "could not create parent dir: " + parent
+    make_parent(to_path)!
     found := files.read_with_permissions(from_path)!
     return files.write_with_permissions(to_path, found.0, found.1)
 
 fn copy_read_file_to(rf: ReadFile, to_path: String) -> Bool!:
     defer rf.close()
-    parent := path.dir(to_path)
-    if parent != "." and not is_dir(parent):
-        if not make_dirs(parent):
-            fail "could not create parent dir: " + parent
+    make_parent(to_path)!
     permissions := rf.file.get()!.permissions()!
     out := io.file_stream(fd.open_shared(to_path, fd.WRITE, permissions)!)
     defer out.close()
@@ -596,11 +570,11 @@ pub fn make_temp_dir_in(dir_path: String, prefix: String) -> String!:
 # create a new empty temporary file, readable only by its owner, and return
 # its path.
 pub fn make_temp_file(prefix: String, suffix: String) -> String!:
-    return create_temp_file(os.temp_dir(), prefix, suffix, bytes.empty(), "")
+    return create_temp_file(os.temp_dir(), prefix, suffix)
 
 # create a new empty temporary file inside a specific directory.
 pub fn make_temp_file_in(dir_path: String, prefix: String, suffix: String) -> String!:
-    return create_temp_file(dir_path, prefix, suffix, bytes.empty(), "")
+    return create_temp_file(dir_path, prefix, suffix)
 
 # walk a file tree in preorder starting at root_path.
 # a link is listed as the file or directory it leads to, and a link to a directory
@@ -638,6 +612,25 @@ test "fs writes reads appends and removes files":
     assert_eq(read(file_path)!, "hello world")
     assert(remove(file_path))
     assert(remove_empty_dir(dir))
+
+test "a directory is made with the ones around it":
+    dir := make_temp_dir("pith-std-fs-")!
+    defer remove_tree(dir)
+    for name, i in ["a", "b/c/d", "b/c/d", "e//f/", "g/../h/./i", "../../../../../../../..", "b/c"]:
+        assert(make_dirs("{dir}/{name}"))
+        assert(make_dir("{dir}/{i}/{i}"))
+    assert(is_dir(dir + "/h/i") and not exists(dir + "/g"))
+    for name in ["", ".", "/", ".."]:
+        assert(make_dirs(name))
+    assert(write(dir + "/file", "text")!)
+    exec_output("ln -s nowhere {dir}/gone")
+    exec_output("ln -s a {dir}/link")
+    for name in ["file", "file/a", "gone", "gone/a", "nul\0/a"]:
+        assert(not make_dirs("{dir}/{name}"))
+        assert(not make_dir("{dir}/{name}"))
+    assert(make_dirs(dir + "/link/new"))
+    assert(is_dir(dir + "/a/new") and not exists(dir + "/nowhere"))
+    assert_eq(read(dir + "/file")!, "text")
 
 test "fs reports when a file was last modified":
     dir := make_temp_dir("pith-std-fs-")!
@@ -776,7 +769,7 @@ test "a tree with links is walked once, and links out of it are refused":
     assert(copy_tree(tree, dir + "/copy")!)
     assert_eq(read(dir + "/copy/inner.txt")!, "kept")
 
-    # two links to a parent used to double the walk at every level
+    # following two links to a parent would double the walk at every level
     link(".", "a")
     link(".", "b")
     names := walk(tree)!.map(fn(e: Entry) -> String => e.name).sort().join(",")

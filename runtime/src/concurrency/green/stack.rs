@@ -108,7 +108,7 @@ const _: () = assert!(
 /// spawn/await loops never touch the shared pool's cache line.
 ///
 /// Under low-water (`shared_len < STACK_POOL_LOW_WATER`), donates
-/// `min(excess_over_min, WORKER_STACK_SPILL)` stacks — pairs in steady state —
+/// `min(excess_over_min, WORKER_STACK_SPILL)` stacks, pairs in steady state,
 /// which halves `STACK_POOL` lock traffic without hoarding stacks across idle
 /// workers in low-spawn workloads.
 /// Zero-alloc variant of `recycle_into_cache` writing spilled/donated stacks

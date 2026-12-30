@@ -11,11 +11,18 @@ the value, and then changes or reads it 300 times. The steps have types, so
 every program is a valid one, and only the sharing rules decide whether the
 compiler accepts it.
 
-There are two tests:
+In one of five programs, only a `drop` uses the value beside the task. The value
+is taken out of a struct with a `drop`, and the function that starts the task
+returns while the task runs.
+
+There are three tests:
 
 - An accepted program is built with ThreadSanitizer and runs twice, with green
   tasks and with a thread for each task. A race, a use of freed memory, a crash
   or a program that doesn't end is a finding.
+- It is built again with `PITH_QUARANTINE=1` and runs twice. This build never
+  hands out freed memory again, and stops when something uses it. It takes the
+  backend from `PITH_BACKEND`, and ThreadSanitizer always has Cranelift.
 - The same program is written in two other forms, with its functions and types in
   another order and with each change in a function of its own. The compiler has
   to give all three the same answer. Every value that has a name keeps it, because

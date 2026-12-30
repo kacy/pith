@@ -58,6 +58,9 @@ mut program_externs: Map[String, String] := {}
 # type id of a struct in an `extern` block -> its declaration
 mut extern_structs: Map[Int, Int] := {}
 
+# "<struct name>.<field>" -> the default of the field
+mut struct_default_nodes: Map[String, Int] := {}
+
 # ---------------------------------------------------------------
 # reset & snapshots
 # ---------------------------------------------------------------
@@ -87,6 +90,7 @@ pub struct CheckerTablesSnapshot:
     pub constructor_names: Set[Int]
     pub program_externs: Map[String, String]
     pub extern_structs: Map[Int, Int]
+    pub struct_default_nodes: Map[String, Int]
 
 ## clear every shared table in place for a fresh check run.
 pub fn reset_checker_tables():
@@ -109,6 +113,7 @@ pub fn reset_checker_tables():
     constructor_names.clear()
     program_externs.clear()
     extern_structs.clear()
+    struct_default_nodes.clear()
 
 ## capture a snapshot of all shared checker lookup tables.
 pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
@@ -130,7 +135,8 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         type_arguments: type_arguments.copy(),
         constructor_names: constructor_names.copy(),
         program_externs: program_externs.copy(),
-        extern_structs: extern_structs.copy())
+        extern_structs: extern_structs.copy(),
+        struct_default_nodes: struct_default_nodes.copy())
 
 ## restore all shared checker lookup tables from a prior snapshot.
 pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
@@ -152,6 +158,7 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     constructor_names = s.constructor_names.copy()
     program_externs = s.program_externs.copy()
     extern_structs = s.extern_structs.copy()
+    struct_default_nodes = s.struct_default_nodes.copy()
 
 # ---------------------------------------------------------------
 # expression types & definitions
@@ -288,6 +295,14 @@ pub fn enum_instance_decl_of(tid: Int) -> Int:
 ## record the owning module path for struct `tid`.
 pub fn register_struct_decl_module(tid: Int, module_path: String):
     struct_decl_modules.insert(tid, module_path)
+
+## record the expression that a field of a struct has as its default.
+pub fn register_struct_default(struct_name: String, field: String, value: Int):
+    struct_default_nodes.insert("{struct_name}.{field}", value)
+
+## the expression that a field of a struct has as its default, or -1.
+pub fn struct_default_of(struct_name: String, field: String) -> Int:
+    return struct_default_nodes.get_default("{struct_name}.{field}", -1)
 
 ## record the owning module path for generic declaration `decl_idx`.
 pub fn register_generic_decl_module(decl_idx: Int, module_path: String):

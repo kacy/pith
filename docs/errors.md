@@ -850,6 +850,13 @@ A value may cross only when nothing else holds what it holds:
   same buffer over once per pass. A use in another branch of the same `if` or
   `match`, or after a `return` that follows the handoff, does not count; a
   use in a closure, a `defer` or an `errdefer` does, wherever it is written.
+- A closure that a function returns holds what the function captured in it. After
+  `size := sizer(rows)`, where `sizer` returns `fn() => rows.len()`, each later use
+  of `size` counts as a use of `rows`. So does the end of the scope if a value that
+  only the closure still has uses `rows` in its `drop`. A closure that isn't used
+  after the handoff doesn't count, and neither does one that captured a copy or
+  `n := rows.len()`. If a function stores the closure in a `threadlocal`, `rows`
+  can't cross at all.
 - A parameter can be moved the same way. The function then keeps what it is
   handed, and each call to it is judged as a handoff of its argument.
 - A part of a value can't cross by itself if the value's `drop` uses it. That

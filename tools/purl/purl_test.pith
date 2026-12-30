@@ -99,6 +99,12 @@ test "purl_cookies stores, matches, expires, and persists netscape jars":
     tmp := fs.make_temp_dir("purl-cookie-test-")!
     jar_path := path_mod.join(tmp, "cookies.txt")
     save_cookie_file(jar, jar_path)!
+    # a new file is for its owner only, and one that is there keeps its permissions
+    assert(exec_output("ls -l {jar_path}")!.starts_with("-rw-------"))
+    exec("chmod 640 {jar_path}")
+    save_cookie_file(jar, jar_path)!
+    assert(exec_output("ls -l {jar_path}")!.starts_with("-rw-r-----"))
+    assert_eq(fs.list(tmp).len(), 1)
 
     jar2 := new_jar()
     loaded := load_cookie_file(jar2, jar_path)!

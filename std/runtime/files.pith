@@ -20,6 +20,8 @@ extern "c":
 extern "pith":
     fn pith_run_errand(work: fn())
     fn pith_calls_go_to_pool() -> Int
+    fn pith_string_room(text: Pointer, length: Int) -> Pointer
+    fn pith_string_in_room(text: Pointer, length: Int) -> String
 
 # error codes, which are the same on every system
 ENOENT := 2
@@ -35,29 +37,13 @@ LARGEST_INT := 9223372036854775807
 # the longest path that the system knows, with room to spare on macos
 LONGEST_PATH := 4096
 
-# the top bit of each byte in a word, which only text that isn't ascii has
-TOP_BITS := -9187201950435737472
-
 # the error of a builtin that works on a path
 fn failure(builtin: String, path: String, reason: String) -> String:
     return "{builtin} failed: {if path == "": "\"\"" else: path}: {reason}"
 
 # whether text is utf-8. a part that was cut out of a longer text might not be.
 fn is_utf8(text: String) -> Bool:
-    start := text.pointer()
-    count := text.len()
-    # four words at a time, in two halves that the processor can work on side by side
-    mut left := 0
-    mut right := 0
-    for block in 0..count / 32:
-        at := start.offset(block * 32)
-        unsafe:
-            left = bit_or(left, bit_or(at.load[Int](), at.load[Int](8)))
-            right = bit_or(right, bit_or(at.load[Int](16), at.load[Int](24)))
-    mut seen := bit_or(left, right)
-    for at in count - count % 32..count:
-        seen = bit_or(seen, ord(text[at]))
-    return bit_and(seen, TOP_BITS) == 0 or bytes.decode_utf8(bytes.from_string_utf8(text)).is_ok
+    return unsafe bytes.are_utf8(text.pointer(), text.len())
 
 # whether the next `blocking` call of this task would go to another thread. otherwise the
 # task makes the calls itself, which is quicker than an errand.
@@ -117,11 +103,37 @@ fn add_range(data: bytes.ByteBuffer, path: String, offset: Int, max_len: Int) ->
     file := fd.open_regular(path, fd.READ_NOW)!
     return read_part(data, file, file.info(fd.SIZE), offset, max_len)!
 
+# everything in a file as a string, whether it is utf-8 or not. it is read to where it stays,
+# so a large file takes its memory once.
+unsafe fn read_string(file: fd.OpenFile, size: Int) -> String!:
+    mut length := if size > 0: size else: READ_STEP
+    mut room := pith_string_room(Pointer(0), length)
+    mut count := 0
+    while not room.is_null():
+        # one byte more than there should be, where the zero after the text goes: when it
+        # doesn't come, that's the end
+        got := file.read_some(room.offset(count), min(length + 1 - count, fd.LARGEST_CALL))
+        if got < 0:
+            _nothing := pith_string_in_room(room, 0)
+            fail fd.error_text(-got)
+        count += got
+        if got == 0 or count == size:
+            return pith_string_in_room(room, count)
+        if count > length:
+            length *= 2
+            longer := pith_string_room(room, length)
+            if longer.is_null():
+                _nothing := pith_string_in_room(room, 0)
+            room = longer
+    fail "out of memory"
+
 fn text_in(path: String) -> String!:
-    data := bytes.buffer()
-    add_all(data, path)!
-    return bytes.to_string_utf8(data.take_bytes()) catch:
+    file := fd.open_file(path, fd.READ, 0)!
+    # a pipe or a device has a size of 0, and a directory can't be read
+    text := (unsafe read_string(file, file.info(fd.SIZE)))!
+    if not is_utf8(text):
         fail "stream did not contain valid UTF-8"
+    return text
 
 # an errand puts what it found in a buffer or a list that the task made. if it handed over a
 # result, the task's thread would free it, and could keep up to 1 MiB of such blocks.

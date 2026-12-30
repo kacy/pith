@@ -233,6 +233,53 @@ fn can_follow(first: Int, second: Int) -> Bool:
         _ => 191
     return second >= lowest and second <= highest
 
+# the top bit of each byte in a word, which only text that isn't ascii has
+TOP_BITS := -9187201950435737472
+
+# how many bytes the character has that a word starts with, from its lowest byte on, or 0 if
+# it isn't utf-8. the character isn't ascii. like `can_follow`, this refuses one that is too
+# long, half of a surrogate pair, or beyond the last character.
+fn character_size(word: Int) -> Int:
+    if bit_and(word, 0xC0E0) == 0x80C0:
+        return if bit_and(word, 0x1E) == 0: 0 else: 2
+    if bit_and(word, 0xC0C0F0) == 0x8080E0:
+        top := bit_and(word, 0x200F)
+        return if top == 0 or top == 0x200D: 0 else: 3
+    if bit_and(word, 0xC0C0C0F8) == 0x808080F0:
+        plane := bit_and(word, 7) * 4 + bit_and(bit_shr(word, 12), 3)
+        return if plane == 0 or plane > 16: 0 else: 4
+    return 0
+
+## whether the `count` bytes at an address are utf-8.
+pub unsafe fn are_utf8(start: Pointer, count: Int) -> Bool:
+    mut at := 0
+    while at < count:
+        # as long as it is ascii, four words at a time
+        if at + 32 <= count:
+            left := bit_or(start.load[Int](at), start.load[Int](at + 8))
+            right := bit_or(start.load[Int](at + 16), start.load[Int](at + 24))
+            if bit_and(bit_or(left, right), TOP_BITS) == 0:
+                at += 32
+                continue
+        stop := min(at + 32, count)
+        while at < stop:
+            mut word := 0
+            if at + 8 <= count:
+                word = start.load[Int](at)
+            else:
+                # zeros in the place of what is missing, which no character goes on with
+                for later in at..count:
+                    word = bit_or(word, bit_shl(start.load[UInt8](later).to_int(), (later - at) * 8))
+            if bit_and(word, 0x80) == 0:
+                # on to the next character that isn't ascii, or past the word
+                at += bit_shr(bit_and(word, TOP_BITS).trailing_zeros(), 3)
+                continue
+            size := character_size(word)
+            if size == 0:
+                return false
+            at += size
+    return true
+
 # decode utf-8 bytes, with U+FFFD in the place of what isn't utf-8. a character that ends
 # too early gets one for all of its bytes.
 pub fn to_string_lossy(data: Bytes) -> String:
@@ -768,6 +815,22 @@ test "bytes decode utf8 surfaces typed errors":
     assert(invalid.err.message.contains("utf"))
     assert(compat.is_err)
     assert(compat.err.contains("utf"))
+
+test "utf-8 in memory is what decodes":
+    # each two bytes that a character can start with, with what completes one, and with less.
+    # some come right before the end, and some where the check takes four words at a time.
+    for before in [0, 30, 63]:
+        for ending in [[], [128], [65, 128], [191, 128], [128, 128, 65], [128, 200], [191, 128, 120, 120, 120, 120, 120, 120, 120]]:
+            for first in 120..256:
+                for second in 0..256:
+                    data := array_filled(before, 120)!
+                    data.push(first)!
+                    data.push(second)!
+                    for byte in ending:
+                        data.push(byte)!
+                    given := data.bytes()
+                    is_text := unsafe are_utf8(given.pointer(), given.len())
+                    assert_eq(is_text, decode_utf8(given).is_ok)
 
 test "a character that isn't utf-8 has a replacement":
     broken := array()

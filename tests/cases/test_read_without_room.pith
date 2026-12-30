@@ -1,0 +1,48 @@
+# reading a file that never ends, until there is no memory. the read fails and gives back
+# what it had, so that many of them leave room for a large text.
+
+import std.c as c
+import std.os as os
+
+extern "c":
+    fn setrlimit(resource: Int32, limit: Pointer) -> Int32
+
+ADDRESS_SPACE := 9
+MIB := 1048576
+
+# the memory that the program has mapped
+fn mapped() -> Int!:
+    for line in read_file("/proc/self/status")!.split("\n"):
+        if line.starts_with("VmSize:"):
+            return parse_int(line.replace("VmSize:", "").replace("kB", "").trim())! * 1024
+    fail "no size"
+
+fn allow_only(more: Int) -> Bool!:
+    # the current limit and the highest one, which are two 64-bit numbers
+    limits := c.buffer(16)!
+    most := mapped()! + more
+    unsafe:
+        limits.pointer().store[Int](most, 0)
+        limits.pointer().store[Int](most, 8)
+    return unsafe setrlimit(Int32(ADDRESS_SPACE), limits.pointer()) == 0
+
+fn why(result: String!) -> String:
+    return if result.is_ok: "worked" else: result.err
+
+fn check() -> Bool!:
+    for _i in 0..5:
+        assert(why(read_file("/dev/zero")).contains("out of memory"))
+    assert("x".repeat(60 * MIB).len() == 60 * MIB)
+    return true
+
+fn run() -> Bool!:
+    # macos doesn't keep to such a limit, and has no way to ask for the size
+    if os.platform() != "linux":
+        return true
+    assert(allow_only(100 * MIB)!)
+    check()!
+    return (await spawn check())!
+
+fn main():
+    ran := run()
+    print(if ran.is_ok: "true" else: ran.err)

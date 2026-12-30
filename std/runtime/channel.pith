@@ -377,6 +377,7 @@ unsafe fn wait_to_send(channel: Pointer, value: Int) -> Bool:
 
 unsafe fn wait_to_receive(channel: Pointer) -> Int!:
     pith_channel_hold(channel)
+    defer pith_channel_let_go(channel)
     owner := pith_sleeper()
     mut has_ended := false
     while not has_ended:
@@ -384,14 +385,10 @@ unsafe fn wait_to_receive(channel: Pointer) -> Int!:
         has_ended = is_shut(channel)
         must_wait := not has_ended and not is_soon(channel, RECEIVERS, owner)
         if must_wait and wait(channel, RECEIVERS, 0, owner):
-            value := owner.load[Int](WAITERS + VALUE)
-            pith_channel_let_go(channel)
-            return value
+            return owner.load[Int](WAITERS + VALUE)
         value := take(channel) catch:
             continue
-        pith_channel_let_go(channel)
         return value
-    pith_channel_let_go(channel)
     fail ""
 
 # `Channel.send`: send a value, once there is room for it, or once somebody receives it when the

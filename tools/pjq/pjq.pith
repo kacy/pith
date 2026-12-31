@@ -459,22 +459,18 @@ fn compare_int(lhs: Int, op: CmpOp, rhs: Int) -> Bool:
         CmpOp.Lt => lhs < rhs
         CmpOp.Le => lhs <= rhs
 
+# Below, at or above zero as the text in `[start, end)` sorts before, with or after `target`.
+# It compares bytes, because the text need not be UTF-8.
+fn text_order(data: Bytes, start: Int, end: Int, target: Bytes) -> Int:
+    length := end - start
+    for i in 0..min(length, target.len()):
+        difference := data[start + i] - target[i]
+        if difference != 0:
+            return difference
+    return length - target.len()
+
 fn compare_str_span(data: Bytes, start: Int, end: Int, op: CmpOp, target: Bytes) -> Bool:
-    eq := bytes_eq_slice(data, start, end, target)
-    match op:
-        CmpOp.Eq =>
-            return eq
-        CmpOp.Ne =>
-            return not eq
-        _ =>
-            s := bytes.substring_utf8(data, start, end) catch ""
-            t := bytes.to_string_utf8(target) catch ""
-            return match op:
-                CmpOp.Gt => s > t
-                CmpOp.Ge => s >= t
-                CmpOp.Lt => s < t
-                CmpOp.Le => s <= t
-                _ => false
+    return compare_int(text_order(data, start, end, target), op, 0)
 
 # Single-pass zero-allocation scanner for a flat JSON object line `[start, end)`.
 # Returns:

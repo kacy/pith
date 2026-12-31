@@ -1,0 +1,152 @@
+# Concurrency, Context cancellation, concurrent close, batching, and Drop
+# behavior for std.net.udp under both green tasks and OS threads.
+
+import std.bytes as bytes
+import std.concurrent as concurrent
+import std.net.udp as udp
+import std.time as time
+
+fn limit(ms: Int) -> concurrent.Context:
+    return concurrent.with_timeout(concurrent.background(), ms).0
+
+fn send_late(addr: udp.UdpAddr, payload: String):
+    sleep(60)
+    sender := udp.bind("127.0.0.1", 0) catch:
+        return
+    defer sender.close()
+    sender.send_to_text(addr.host, addr.port, payload) catch 0
+
+fn cancel_late(token: concurrent.CancelToken):
+    sleep(60)
+    token.cancel()
+
+fn close_late(sock: udp.UdpSocket):
+    sleep(60)
+    sock.close()
+
+fn parked_reader(sock: udp.UdpSocket) -> Bool:
+    got := sock.recv_from(64)
+    return got.is_err and got.err.contains("closed")
+
+fn echo_worker(server_addr: udp.UdpAddr, worker_id: Int, count: Int) -> Int:
+    client := udp.connect(server_addr.host, server_addr.port) catch:
+        return -1
+    defer client.close()
+    client.set_timeout(5000)
+    mut ok := 0
+    for i in 0..count:
+        msg := "w{worker_id}-{i}"
+        sent := client.send_text(msg) catch -1
+        if sent != msg.len():
+            return -1
+        reply := client.recv(64) catch bytes.empty()
+        text := reply.to_string_utf8() catch ""
+        if text == msg:
+            ok += 1
+    return ok
+
+fn echo_server(sock: udp.UdpSocket, total: Int) -> Int:
+    sock.set_timeout(5000)
+    mut echoed := 0
+    for _ in 0..total:
+        pkt := sock.recv_from(128) catch:
+            break
+        wrote := sock.send_to_addr(pkt.addr, pkt.data) catch -1
+        if wrote >= 0:
+            echoed += 1
+    return echoed
+
+fn drop_without_close() -> Int!:
+    sock := udp.bind("127.0.0.1", 0)!
+    addr := sock.local_addr()!
+    return addr.port
+
+fn run() -> Bool!:
+    sock := udp.bind("127.0.0.1", 0)!
+    defer sock.close()
+    addr := sock.local_addr()!
+
+    # Context deadline expires promptly when no packet arrives.
+    start := time.mono_millis()
+    timed_out := sock.recv_from_ctx(limit(50), 64)
+    print("recv_from_ctx deadline: {timed_out.is_err and timed_out.err.is_deadline_exceeded()}")
+    print("deadline prompt: {time.mono_millis() - start < 5000}")
+
+    # Context cancellation wakes a parked reader.
+    pair := concurrent.with_cancel(concurrent.background())
+    spawn cancel_late(pair.1)
+    cancelled := sock.recv_from_ctx(pair.0, 64)
+    print("recv_from_ctx cancelled: {cancelled.is_err and cancelled.err.is_cancelled()}")
+
+    # Context receive succeeds when a datagram arrives before the deadline.
+    spawn send_late(addr, "arrived")
+    arrived := sock.recv_from_ctx(limit(5000), 64)
+    print("recv_from_ctx arrived: {arrived.is_ok and (arrived.ok.text() catch "") == "arrived"}")
+
+    # Context batch receive succeeds when a datagram arrives.
+    spawn send_late(addr, "batched")
+    batch_arrived := sock.recv_batch_ctx(limit(5000), 8, 64)
+    print("recv_batch_ctx arrived: {batch_arrived.is_ok and batch_arrived.ok.len() == 1 and (batch_arrived.ok[0].text() catch "") == "batched"}")
+
+    # Concurrent close wakes a task blocked in recv_from on an unconnected socket.
+    closing := udp.bind("127.0.0.1", 0)!
+    reader_task := spawn parked_reader(closing)
+    spawn close_late(closing)
+    print("concurrent close woke reader: {await reader_task}")
+
+    # Closed socket fails context reads cleanly.
+    after_close := closing.recv_from_ctx(limit(5000), 64)
+    print("recv_from_ctx after close: {after_close.is_err and after_close.err.is_failed()}")
+
+    # Multi-task concurrent echo through one shared server socket.
+    hub := udp.bind("127.0.0.1", 0)!
+    defer hub.close()
+    hub_addr := hub.local_addr()!
+    workers := 4
+    per_worker := 15
+    srv := spawn echo_server(hub, workers * per_worker)
+    mut tasks: List[Task[Int]] := []
+    for wid in 0..workers:
+        tasks.push(spawn echo_worker(hub_addr, wid, per_worker))
+    mut total_ok := 0
+    for task in tasks:
+        total_ok += await task
+    echoed := await srv
+    print("concurrent echo ok: {total_ok == workers * per_worker and echoed == workers * per_worker}")
+
+    # Multi-chunk send_batch (> MAX_BATCH_SIZE) delivers packets across chunk boundaries.
+    batch_rx := udp.bind("127.0.0.1", 0)!
+    defer batch_rx.close()
+    batch_rx.set_timeout(3000)
+    batch_rx.set_read_buffer_size(262144)!
+    batch_tx := udp.bind("127.0.0.1", 0)!
+    defer batch_tx.close()
+    batch_addr := batch_rx.local_addr()!
+    mut outgoing: List[udp.OutgoingDatagram] := []
+    for idx in 0..70:
+        outgoing.push(udp.OutgoingDatagram(batch_addr, bytes.from_string_utf8("m{idx}")))
+    sent_count := batch_tx.send_batch_ctx(limit(5000), outgoing)
+    print("multi-chunk send_batch_ctx: {sent_count.is_ok and sent_count.ok == 70}")
+    mut recv_count := 0
+    while recv_count < 70:
+        chunk := batch_rx.recv_batch(32, 32) catch:
+            break
+        recv_count += chunk.len()
+    print("multi-chunk recv_batch: {recv_count == 70}")
+
+    # Drop closes sockets without explicit close().
+    mut dropped_ok := true
+    for _ in 0..32:
+        port := drop_without_close()!
+        if port <= 0:
+            dropped_ok = false
+    print("drop closes sockets: {dropped_ok}")
+
+    # Unconnected socket reports an error from peer_addr().
+    print("unconnected peer_addr err: {sock.peer_addr().is_err}")
+    return true
+
+fn main() -> Int!:
+    ran := run()
+    print(if ran.is_ok: "done" else: "failed: {ran.err}")
+    return 0

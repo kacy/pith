@@ -121,6 +121,27 @@ mod tests {
     }
 
     #[test]
+    fn a_close_ends_a_wait_on_unconnected_udp() {
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+        sock.set_nonblocking(true).expect("nonblocking");
+        let fd = sock.as_raw_fd();
+        let state = Arc::new(AtomicI64::new(HandleState::LIVE));
+        let waiter_state = Arc::clone(&state);
+        let waiter = thread::spawn(move || unsafe {
+            pith_file_wait(i64::from(fd), 1, 5_000, Arc::as_ptr(&waiter_state))
+        });
+        thread::sleep(Duration::from_millis(30));
+        state.store(0, Ordering::SeqCst);
+        unsafe {
+            let _ = libc::shutdown(fd, libc::SHUT_RDWR);
+        }
+        pith_file_ended(i64::from(fd));
+        let result = waiter.join().expect("the waiter panicked");
+        drop(sock);
+        assert_eq!(result, -1);
+    }
+
+    #[test]
     fn a_shutdown_ends_a_wait_as_if_the_file_was_ready() {
         let (held, _theirs) = Held::pair();
         let shut_down = HandleState::LIVE | HandleState::SHUT_DOWN;

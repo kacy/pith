@@ -1,0 +1,1202 @@
+# std.net.udp - IPv4 and IPv6 UDP sockets
+#
+# Unconnected and connected datagram sockets backed by Pith's shared handle
+# table and reactor. Calls block the current task without pinning a worker
+# thread, and closing a socket from another task wakes parked reads and writes
+# with an error.
+#
+#   import std.bytes as bytes
+#   import std.net.udp as udp
+#
+#   server := udp.bind("127.0.0.1", 0)!
+#   defer server.close()
+#   addr := server.local_addr()!
+#
+#   client := udp.bind("127.0.0.1", 0)!
+#   defer client.close()
+#   client.send_to(addr.host, addr.port, bytes.from_string_utf8("ping"))!
+#   packet := server.recv_from(1024)!
+
+import std.bytes as bytes
+import std.c as c
+import std.io as io
+import std.runtime.fd as fd
+import std.runtime.handle as handles
+import std.runtime.socket as socket
+from std.bytes import ByteBuffer
+from std.concurrent import Context, BlockingError, as_blocking, blocking_failed
+
+extern "c":
+    fn send(file: Int32, source: Pointer, count: Int, flags: Int32) -> Int
+    fn sendto(file: Int32, source: Pointer, count: Int, flags: Int32, name: Pointer, length: UInt32) -> Int
+
+extern "pith":
+    fn pith_net_open_udp(family: Int, flags: Int) -> Int
+    fn pith_net_set_udp_option(file: Int, option: Int, value: Int) -> Int
+    fn pith_net_get_udp_option(file: Int, option: Int) -> Int
+    fn pith_net_udp_multicast_v4(file: Int, join: Int, group: Pointer, iface: Pointer) -> Int
+    fn pith_net_udp_multicast_v6(file: Int, join: Int, group: Pointer, iface_index: Int) -> Int
+    fn pith_net_udp_recvmsg(file: Int, into: Pointer, count: Int, sender: Pointer, truncated_out: Pointer) -> Int
+    fn pith_net_udp_recv_batch(file: Int, slab: Pointer, stride: Int, senders: Pointer, meta: Pointer, count: Int) -> Int
+    fn pith_net_udp_send_batch(file: Int, slices: Pointer, to: Pointer, count: Int) -> Int
+
+# Upper bound of the 16-bit UDP length field (65,535 bytes), used to clamp
+# receive buffer allocations. Usable payload limits are 65,507 bytes over IPv4
+# and 65,527 bytes over IPv6.
+pub MAX_DATAGRAM_SIZE := 65535
+
+# Maximum number of datagrams processed per kernel call in recv_batch,
+# recv_batch_ctx, send_batch, and send_batch_ctx.
+pub MAX_BATCH_SIZE := 64
+
+LARGEST_PORT := 65535
+
+UDP_OPEN_REUSE_ADDR := 1
+UDP_OPEN_REUSE_PORT := 2
+UDP_OPEN_IPV6_ONLY := 4
+
+UDP_OPT_BROADCAST := 1
+UDP_OPT_TTL := 2
+UDP_OPT_HOP_LIMIT := 3
+UDP_OPT_RCVBUF := 4
+UDP_OPT_SNDBUF := 5
+UDP_OPT_MULTICAST_LOOP_V4 := 6
+UDP_OPT_MULTICAST_TTL_V4 := 7
+UDP_OPT_MULTICAST_LOOP_V6 := 8
+UDP_OPT_MULTICAST_HOPS_V6 := 9
+
+# A host and port pair identifying a UDP endpoint.
+pub struct UdpAddr:
+    pub host: String
+    pub port: Int
+
+impl UdpAddr:
+    # Format the endpoint as "host:port", wrapping IPv6 literals in brackets.
+    pub fn to_string() -> String:
+        if self.host.contains(":"):
+            return "[{self.host}]:{self.port}"
+        return "{self.host}:{self.port}"
+
+# A datagram returned by recv_from or recv_batch.
+# `truncated` is true when the sender's packet was larger than the receive
+# buffer and the kernel discarded the excess bytes.
+pub struct Datagram:
+    pub data: Bytes
+    pub addr: UdpAddr
+    pub truncated: Bool
+
+impl Datagram:
+    # Number of payload bytes received in this datagram.
+    pub fn len() -> Int:
+        return self.data.len()
+
+    # Decode the payload as strict UTF-8 text. Fails if the bytes are not valid UTF-8.
+    pub fn text() -> String!:
+        return bytes.to_string_utf8(self.data)
+
+    # Decode the payload as UTF-8, replacing invalid byte sequences with U+FFFD.
+    pub fn text_lossy() -> String:
+        return bytes.to_string_lossy(self.data)
+
+# Metadata returned by recv_from_into after appending payload bytes into a
+# caller-owned ByteBuffer.
+pub struct RecvInfo:
+    pub bytes_read: Int
+    pub addr: UdpAddr
+    pub truncated: Bool
+
+# A target endpoint and payload queued for send_batch.
+pub struct OutgoingDatagram:
+    pub addr: UdpAddr
+    pub data: Bytes
+
+# An open IPv4 or IPv6 UDP socket.
+# The socket closes automatically when the last value holding it is dropped,
+# or earlier when close() is called.
+pub struct UdpSocket:
+    pub fd: Int
+    family: Int
+
+# Parse an endpoint string such as "127.0.0.1:5353", "[::1]:8080", or
+# "localhost:9000" into a UdpAddr. IPv6 literals must be enclosed in brackets.
+pub fn parse_addr(text: String) -> UdpAddr!:
+    if text.is_empty():
+        fail "udp address is empty"
+    if c.has_nul(text):
+        fail "udp address can't have a NUL byte"
+    mut host := ""
+    mut port_text := ""
+    if text.starts_with("["):
+        close_at := text.index_of("]:")
+        if close_at <= 1:
+            fail "invalid bracketed udp address: {text}"
+        host = text.substring(1, close_at)
+        if host.contains("[") or host.contains("]"):
+            fail "invalid bracketed udp address: {text}"
+        port_text = text.substring(close_at + 2, text.len())
+    else:
+        colon_at := text.index_of(":")
+        if colon_at <= 0:
+            fail "udp address must include a host and port: {text}"
+        rest := text.substring(colon_at + 1, text.len())
+        if rest.contains(":"):
+            fail "IPv6 udp address must wrap the host in brackets: {text}"
+        host = text.substring(0, colon_at)
+        port_text = rest
+    if not is_ascii_digits(port_text):
+        fail "invalid udp port in address: {text}"
+    port := parse_int(port_text) catch:
+        fail "invalid udp port in address: {text}"
+    if port < 0 or port > LARGEST_PORT:
+        fail "udp port must be between 0 and {LARGEST_PORT}: {port}"
+    return UdpAddr(host, port)
+
+fn is_ascii_digits(text: String) -> Bool:
+    if text.is_empty():
+        return false
+    raw := bytes.from_string_utf8(text)
+    for idx in 0..raw.len():
+        ch := raw[idx]
+        if ch < 48 or ch > 57:
+            return false
+    return true
+
+fn open_handle(family: Int, flags: Int) -> Int!:
+    socket.ignore_sigpipe()
+    handle := handles.of_new(unsafe pith_net_open_udp(family, flags))
+    if handle < 0:
+        fail fd.error_text(-handle)
+    return handle
+
+fn bind_with_flags(host: String, port: Int, flags: Int) -> UdpSocket!:
+    name := if host.is_empty(): "0.0.0.0" else: host
+    addresses := socket.look_up(name, port) catch reason:
+        fail "udp bind failed: {name}:{port}: {reason}"
+    mut last_reason := ""
+    for at in 0..addresses.len():
+        family := addresses.family(at)
+        handle := open_handle(family, flags) catch reason:
+            last_reason = reason
+            continue
+        bound := socket.bind_at(handle, addresses, at)
+        if bound.is_ok:
+            return UdpSocket(handle, family)
+        handles.close(handle)
+        last_reason = bound.err
+    fail "udp bind failed: {name}:{port}: {last_reason}"
+
+# Bind a UDP socket to `host` and `port`.
+# Pass "" for `host` to bind all IPv4 interfaces ("0.0.0.0"), or "::" for IPv6.
+# Pass 0 for `port` to let the kernel assign an ephemeral port, then read it
+# back with local_addr().
+pub fn bind(host: String, port: Int) -> UdpSocket!:
+    return bind_with_flags(host, port, 0)
+
+# Bind a UDP socket with SO_REUSEADDR and SO_REUSEPORT enabled before binding.
+# Useful when several worker sockets share one port or when receiving multicast
+# traffic on a shared port.
+pub fn bind_reuse(host: String, port: Int) -> UdpSocket!:
+    return bind_with_flags(host, port, UDP_OPEN_REUSE_ADDR + UDP_OPEN_REUSE_PORT)
+
+# Bind an IPv6 UDP socket with IPV6_V6ONLY enabled so it accepts only native
+# IPv6 traffic and rejects IPv4-mapped addresses. Pass "" for `host` to bind
+# all IPv6 interfaces ("::"). Fails if `host` resolves only to IPv4.
+pub fn bind_v6_only(host: String, port: Int) -> UdpSocket!:
+    name := if host.is_empty(): "::" else: host
+    addresses := socket.look_up(name, port) catch reason:
+        fail "udp bind_v6_only failed: {name}:{port}: {reason}"
+    mut last_reason := "address is not IPv6"
+    for at in 0..addresses.len():
+        if addresses.is_ipv4(at):
+            continue
+        family := addresses.family(at)
+        handle := open_handle(family, UDP_OPEN_IPV6_ONLY) catch reason:
+            last_reason = reason
+            continue
+        bound := socket.bind_at(handle, addresses, at)
+        if bound.is_ok:
+            return UdpSocket(handle, family)
+        handles.close(handle)
+        last_reason = bound.err
+    fail "udp bind_v6_only failed: {name}:{port}: {last_reason}"
+
+# Open a UDP socket and set its default remote peer to `host` and `port`.
+# Pass "" for `host` to connect to "127.0.0.1". UDP connect does not send
+# network packets; it lets you use send() and recv() and makes the kernel drop
+# incoming datagrams from other peers.
+pub fn connect(host: String, port: Int) -> UdpSocket!:
+    name := if host.is_empty(): "127.0.0.1" else: host
+    addresses := socket.look_up(name, port) catch reason:
+        fail "udp connect failed: {name}:{port}: {reason}"
+    mut last_reason := ""
+    for at in 0..addresses.len():
+        family := addresses.family(at)
+        handle := open_handle(family, 0) catch reason:
+            last_reason = reason
+            continue
+        connected := socket.connect_at(handle, addresses, at)
+        if connected.is_ok:
+            return UdpSocket(handle, family)
+        handles.close(handle)
+        last_reason = connected.err
+    fail "udp connect failed: {name}:{port}: {last_reason}"
+
+fn addr_from_slot(addresses: socket.Addresses, at: Int) -> UdpAddr!:
+    host := addresses.host_with_scope(at)!
+    if host.is_empty():
+        return UdpAddr("", 0)
+    return UdpAddr(host, addresses.port(at))
+
+fn finish_received_bytes(data: ByteBuffer, got: Int, read_size: Int) -> Bytes:
+    if got <= 0:
+        return bytes.empty()
+    # Keep large over-allocated buffers from pinning unused memory on small packets.
+    if read_size > fd.DEFAULT_CHUNK and got * 2 >= read_size:
+        return data.take_bytes()
+    return data.bytes()
+
+fn check_context(ctx: Context) -> Bool!BlockingError:
+    return ctx.check() catch over:
+        fail over.to_blocking()
+
+fn read_bytes_limit(max_bytes: Int) -> Int!:
+    if max_bytes < 0:
+        fail "udp receive size must be non-negative"
+    return min(max_bytes, MAX_DATAGRAM_SIZE)
+
+fn pick_family_slot(addresses: socket.Addresses, wanted_family: Int) -> Int:
+    for at in 0..addresses.len():
+        if addresses.family(at) == wanted_family:
+            return at
+    return 0
+
+fn pick_ip_slot(addresses: socket.Addresses, want_v4: Bool) -> Int!:
+    for at in 0..addresses.len():
+        if addresses.is_ipv4(at) == want_v4:
+            return at
+    fail if want_v4: "no IPv4 address found" else: "no IPv6 address found"
+
+fn send_to_resolved(sock_fd: Int, target: socket.Addresses, at: Int, data: Bytes) -> Int!:
+    mut end := handles.NOT_KNOWN
+    while true:
+        number := handles.hold(sock_fd) catch reason:
+            fail "udp send_to failed: {reason}"
+        payload_ptr := if data.len() == 0: target.start(at) else: data.pointer()
+        sent := unsafe sendto(Int32(number), payload_ptr, data.len(), 0, target.name(at), target.length(at))
+        code := handles.release(sock_fd, sent)
+        if code == 0:
+            return sent
+        end = handles.wait_after(sock_fd, code, false, end) catch reason:
+            fail "udp send_to failed: {reason}"
+    return 0
+
+fn set_udp_option(sock_fd: Int, option: Int, value: Int, label: String) -> Bool!:
+    number := handles.hold(sock_fd) catch reason:
+        fail "udp {label} failed: {reason}"
+    status := unsafe pith_net_set_udp_option(number, option, value)
+    code := handles.release_status(sock_fd, status)
+    if code != 0:
+        fail "udp {label} failed: {handles.failure(code)}"
+    return true
+
+fn get_udp_option(sock_fd: Int, option: Int, label: String) -> Int!:
+    number := handles.hold(sock_fd) catch reason:
+        fail "udp {label} failed: {reason}"
+    result := unsafe pith_net_get_udp_option(number, option)
+    code := handles.release_status(sock_fd, result)
+    if code != 0:
+        fail "udp {label} failed: {handles.failure(code)}"
+    return result
+
+fn udp_multicast_v4(sock_fd: Int, join: Bool, group: String, interface_addr: String, label: String) -> Bool!:
+    group_addr := socket.look_up(group, 0) catch reason:
+        fail "udp {label} failed: {group}: {reason}"
+    group_at := pick_ip_slot(group_addr, true) catch reason:
+        fail "udp {label} failed: {group}: {reason}"
+    iface_name := if interface_addr.is_empty(): "0.0.0.0" else: interface_addr
+    iface_addr := socket.look_up(iface_name, 0) catch reason:
+        fail "udp {label} failed: {iface_name}: {reason}"
+    iface_at := pick_ip_slot(iface_addr, true) catch reason:
+        fail "udp {label} failed: {iface_name}: {reason}"
+    number := handles.hold(sock_fd) catch reason:
+        fail "udp {label} failed: {reason}"
+    status := unsafe pith_net_udp_multicast_v4(number, if join: 1 else: 0, group_addr.start(group_at), iface_addr.start(iface_at))
+    code := handles.release_status(sock_fd, status)
+    if code != 0:
+        fail "udp {label} failed: {handles.failure(code)}"
+    return true
+
+fn udp_multicast_v6(sock_fd: Int, join: Bool, group: String, interface_index: Int, label: String) -> Bool!:
+    group_addr := socket.look_up(group, 0) catch reason:
+        fail "udp {label} failed: {group}: {reason}"
+    group_at := pick_ip_slot(group_addr, false) catch reason:
+        fail "udp {label} failed: {group}: {reason}"
+    number := handles.hold(sock_fd) catch reason:
+        fail "udp {label} failed: {reason}"
+    status := unsafe pith_net_udp_multicast_v6(number, if join: 1 else: 0, group_addr.start(group_at), interface_index)
+    code := handles.release_status(sock_fd, status)
+    if code != 0:
+        fail "udp {label} failed: {handles.failure(code)}"
+    return true
+
+impl UdpSocket:
+    # Set the default remote peer on this socket to `host` and `port`.
+    # After connect(), send() and recv() communicate with that peer and the
+    # kernel filters out datagrams from other addresses.
+    pub fn connect(host: String, port: Int) -> Bool!:
+        name := if host.is_empty(): "127.0.0.1" else: host
+        addresses := socket.look_up(name, port) catch reason:
+            fail "udp connect failed: {name}:{port}: {reason}"
+        mut last_reason := ""
+        for at in 0..addresses.len():
+            connected := socket.connect_at(self.fd, addresses, at)
+            if connected.is_ok:
+                return true
+            last_reason = connected.err
+        fail "udp connect failed: {name}:{port}: {last_reason}"
+
+    # Return the local address and port bound to this socket.
+    pub fn local_addr() -> UdpAddr!:
+        found := socket.room_for(1)!
+        socket.local_name(self.fd, found) catch reason:
+            fail "udp local_addr failed: {reason}"
+        return addr_from_slot(found, 0) catch reason:
+            fail "udp local_addr failed: {reason}"
+
+    # Return the remote peer address set by connect(). Fails when the socket
+    # is unconnected or closed.
+    pub fn peer_addr() -> UdpAddr!:
+        found := socket.room_for(1)!
+        socket.peer_name(self.fd, found) catch reason:
+            fail "udp peer_addr failed: {reason}"
+        return addr_from_slot(found, 0) catch reason:
+            fail "udp peer_addr failed: {reason}"
+
+    # Wait until the socket can be read without blocking, up to `timeout_ms`
+    # milliseconds (negative waits indefinitely). Returns 1 when ready, 0 on
+    # timeout, or -1 if the socket is closed.
+    pub fn wait_readable(timeout_ms: Int) -> Int:
+        return handles.ready(self.fd, true, timeout_ms)
+
+    # Wait until the socket can be written without blocking, up to `timeout_ms`
+    # milliseconds (negative waits indefinitely). Returns 1 when ready, 0 on
+    # timeout, or -1 if the socket is closed.
+    pub fn wait_writable(timeout_ms: Int) -> Int:
+        return handles.ready(self.fd, false, timeout_ms)
+
+    # Set the per-receive timeout in milliseconds. Pass 0 or less to clear it.
+    pub fn set_timeout(ms: Int):
+        handles.set_limit(self.fd, handles.READ_TIMEOUT, ms)
+
+    # Set a read deadline `ms` milliseconds from now. Pass 0 or less to clear it.
+    pub fn set_read_deadline(ms: Int):
+        handles.set_limit(self.fd, handles.READ_DEADLINE, ms)
+
+    # Set a write deadline `ms` milliseconds from now. Pass 0 or less to clear it.
+    pub fn set_write_deadline(ms: Int):
+        handles.set_limit(self.fd, handles.WRITE_DEADLINE, ms)
+
+    # Send one datagram to `host` and `port`. Returns the number of bytes sent,
+    # which is 0 for an empty datagram.
+    pub fn send_to(host: String, port: Int, data: Bytes) -> Int!:
+        target := socket.look_up(host, port) catch reason:
+            fail "udp send_to failed: {host}:{port}: {reason}"
+        slot := pick_family_slot(target, self.family)
+        return send_to_resolved(self.fd, target, slot, data)
+
+    # Send a UTF-8 string as one datagram to `host` and `port`.
+    pub fn send_to_text(host: String, port: Int, data: String) -> Int!:
+        return self.send_to(host, port, bytes.from_string_utf8(data))
+
+    # Send one datagram to a UdpAddr endpoint.
+    pub fn send_to_addr(addr: UdpAddr, data: Bytes) -> Int!:
+        return self.send_to(addr.host, addr.port, data)
+
+    # Send one datagram to `host` and `port`, stopping if `ctx` is cancelled or
+    # its deadline expires while waiting for send buffer space.
+    pub fn send_to_ctx(ctx: Context, host: String, port: Int, data: Bytes) -> Int!BlockingError:
+        check_context(ctx)!
+        target := socket.look_up(host, port) catch reason:
+            fail blocking_failed("udp send_to failed: {host}:{port}: {reason}")
+        slot := pick_family_slot(target, self.family)
+        while true:
+            check_context(ctx)!
+            number := handles.hold(self.fd) catch reason:
+                fail blocking_failed("udp send_to failed: {reason}")
+            payload_ptr := if data.len() == 0: target.start(slot) else: data.pointer()
+            sent := unsafe sendto(Int32(number), payload_ptr, data.len(), 0, target.name(slot), target.length(slot))
+            code := handles.release(self.fd, sent)
+            if code == 0:
+                return sent
+            if code == fd.EINTR:
+                continue
+            if not fd.is_not_ready(code):
+                fail blocking_failed("udp send_to failed: {handles.failure(code)}")
+            io.wait_blocking(ctx, fn(most_ms: Int) => self.wait_writable(most_ms) != 0)!
+        return 0
+
+    # Send one datagram to the connected peer set by connect().
+    pub fn send(data: Bytes) -> Int!:
+        mut end := handles.NOT_KNOWN
+        while true:
+            number := handles.hold(self.fd) catch reason:
+                fail "udp send failed: {reason}"
+            mut sent := 0
+            mut code := 0
+            if data.len() == 0:
+                scratch := c.buffer(1) catch reason:
+                    handles.release(self.fd, 0)
+                    fail "udp send failed: {reason}"
+                sent = unsafe send(Int32(number), scratch.pointer(), 0, 0)
+                # Read errno via handles.release before scratch drops and calls free().
+                code = handles.release(self.fd, sent)
+            else:
+                sent = unsafe send(Int32(number), data.pointer(), data.len(), 0)
+                code = handles.release(self.fd, sent)
+            if code == 0:
+                return sent
+            end = handles.wait_after(self.fd, code, false, end) catch reason:
+                fail "udp send failed: {reason}"
+        return 0
+
+    # Send a UTF-8 string as one datagram to the connected peer.
+    pub fn send_text(data: String) -> Int!:
+        return self.send(bytes.from_string_utf8(data))
+
+    # Send one datagram to the connected peer, stopping if `ctx` ends before
+    # buffer space becomes available.
+    pub fn send_ctx(ctx: Context, data: Bytes) -> Int!BlockingError:
+        while true:
+            check_context(ctx)!
+            number := handles.hold(self.fd) catch reason:
+                fail blocking_failed("udp send failed: {reason}")
+            mut sent := 0
+            mut code := 0
+            if data.len() == 0:
+                scratch := c.buffer(1) catch reason:
+                    handles.release(self.fd, 0)
+                    fail blocking_failed("udp send failed: {reason}")
+                sent = unsafe send(Int32(number), scratch.pointer(), 0, 0)
+                # Read errno via handles.release before scratch drops and calls free().
+                code = handles.release(self.fd, sent)
+            else:
+                sent = unsafe send(Int32(number), data.pointer(), data.len(), 0)
+                code = handles.release(self.fd, sent)
+            if code == 0:
+                return sent
+            if code == fd.EINTR:
+                continue
+            if not fd.is_not_ready(code):
+                fail blocking_failed("udp send failed: {handles.failure(code)}")
+            io.wait_blocking(ctx, fn(most_ms: Int) => self.wait_writable(most_ms) != 0)!
+        return 0
+
+    # Receive one datagram of up to `max_bytes` bytes along with the sender's
+    # address. A 0-byte datagram succeeds with empty data and truncated = false.
+    pub fn recv_from(max_bytes: Int) -> Datagram!:
+        read_size := read_bytes_limit(max_bytes)!
+        mut code := 0
+        mut end := handles.NOT_KNOWN
+        while true:
+            if code != 0:
+                # Allocate buffers after waiting so idle tasks hold no receive memory.
+                end = handles.wait_after(self.fd, code, true, end) catch reason:
+                    fail "udp recv_from failed: {reason}"
+            data := bytes.buffer()
+            room := unsafe data.room(read_size)
+            if room.is_null():
+                fail "udp recv_from failed: out of memory"
+            sender := socket.room_for(1)!
+            trunc_buf := c.buffer(8)!
+            number := handles.hold(self.fd) catch reason:
+                fail "udp recv_from failed: {reason}"
+            got := unsafe pith_net_udp_recvmsg(number, room, read_size, sender.start(0), trunc_buf.pointer())
+            code = handles.release_status(self.fd, got)
+            if code == 0:
+                if got > 0:
+                    unsafe data.grew(got)
+                truncated := (unsafe trunc_buf.pointer().load[Int]()) != 0
+                addr := addr_from_slot(sender, 0) catch reason:
+                    fail "udp recv_from failed: {reason}"
+                return Datagram(finish_received_bytes(data, got, read_size), addr, truncated)
+        return Datagram(bytes.empty(), UdpAddr("", 0), false)
+
+    # Receive one datagram and sender address, stopping if `ctx` is cancelled
+    # or its deadline expires while waiting.
+    pub fn recv_from_ctx(ctx: Context, max_bytes: Int) -> Datagram!BlockingError:
+        read_size := as_blocking(read_bytes_limit(max_bytes))!
+        mut wait_first := false
+        while true:
+            if wait_first:
+                # Wait before allocating buffers so parked tasks hold no receive memory.
+                io.wait_blocking(ctx, fn(most_ms: Int) => self.wait_readable(most_ms) != 0)!
+                wait_first = false
+            check_context(ctx)!
+            data := bytes.buffer()
+            room := unsafe data.room(read_size)
+            if room.is_null():
+                fail blocking_failed("udp recv_from failed: out of memory")
+            sender := as_blocking(socket.room_for(1))!
+            trunc_buf := as_blocking(c.buffer(8))!
+            number := handles.hold(self.fd) catch reason:
+                fail blocking_failed("udp recv_from failed: {reason}")
+            got := unsafe pith_net_udp_recvmsg(number, room, read_size, sender.start(0), trunc_buf.pointer())
+            code := handles.release_status(self.fd, got)
+            if code == 0:
+                if got > 0:
+                    unsafe data.grew(got)
+                truncated := (unsafe trunc_buf.pointer().load[Int]()) != 0
+                addr := addr_from_slot(sender, 0) catch reason:
+                    fail blocking_failed("udp recv_from failed: {reason}")
+                return Datagram(finish_received_bytes(data, got, read_size), addr, truncated)
+            if code == fd.EINTR:
+                continue
+            if not fd.is_not_ready(code):
+                fail blocking_failed("udp recv_from failed: {handles.failure(code)}")
+            wait_first = true
+        return Datagram(bytes.empty(), UdpAddr("", 0), false)
+
+    # Receive one datagram directly into `buf` (appending up to `max_bytes`
+    # bytes) without allocating a fresh Bytes object. Reuse `buf` across calls
+    # with buf.clear() in high-rate packet loops.
+    pub fn recv_from_into(buf: ByteBuffer, max_bytes: Int) -> RecvInfo!:
+        read_size := read_bytes_limit(max_bytes)!
+        mut code := 0
+        mut end := handles.NOT_KNOWN
+        while true:
+            if code != 0:
+                end = handles.wait_after(self.fd, code, true, end) catch reason:
+                    fail "udp recv_from_into failed: {reason}"
+            room := unsafe buf.room(read_size)
+            if room.is_null():
+                fail "udp recv_from_into failed: out of memory"
+            sender := socket.room_for(1)!
+            trunc_buf := c.buffer(8)!
+            number := handles.hold(self.fd) catch reason:
+                fail "udp recv_from_into failed: {reason}"
+            got := unsafe pith_net_udp_recvmsg(number, room, read_size, sender.start(0), trunc_buf.pointer())
+            code = handles.release_status(self.fd, got)
+            if code == 0:
+                if got > 0:
+                    unsafe buf.grew(got)
+                truncated := (unsafe trunc_buf.pointer().load[Int]()) != 0
+                addr := addr_from_slot(sender, 0) catch reason:
+                    fail "udp recv_from_into failed: {reason}"
+                return RecvInfo(got, addr, truncated)
+        return RecvInfo(0, UdpAddr("", 0), false)
+
+    # Append one datagram (up to `max_bytes` bytes) into `buf` and return the
+    # sender address and truncation flag, stopping if `ctx` ends while waiting.
+    pub fn recv_from_into_ctx(ctx: Context, buf: ByteBuffer, max_bytes: Int) -> RecvInfo!BlockingError:
+        read_size := as_blocking(read_bytes_limit(max_bytes))!
+        while true:
+            check_context(ctx)!
+            room := unsafe buf.room(read_size)
+            if room.is_null():
+                fail blocking_failed("udp recv_from_into failed: out of memory")
+            sender := as_blocking(socket.room_for(1))!
+            trunc_buf := as_blocking(c.buffer(8))!
+            number := handles.hold(self.fd) catch reason:
+                fail blocking_failed("udp recv_from_into failed: {reason}")
+            got := unsafe pith_net_udp_recvmsg(number, room, read_size, sender.start(0), trunc_buf.pointer())
+            code := handles.release_status(self.fd, got)
+            if code == 0:
+                if got > 0:
+                    unsafe buf.grew(got)
+                truncated := (unsafe trunc_buf.pointer().load[Int]()) != 0
+                addr := addr_from_slot(sender, 0) catch reason:
+                    fail blocking_failed("udp recv_from_into failed: {reason}")
+                return RecvInfo(got, addr, truncated)
+            if code == fd.EINTR:
+                continue
+            if not fd.is_not_ready(code):
+                fail blocking_failed("udp recv_from_into failed: {handles.failure(code)}")
+            io.wait_blocking(ctx, fn(most_ms: Int) => self.wait_readable(most_ms) != 0)!
+        return RecvInfo(0, UdpAddr("", 0), false)
+
+    # Receive one datagram of up to `max_bytes` bytes on a connected socket.
+    pub fn recv(max_bytes: Int) -> Bytes!:
+        read_size := read_bytes_limit(max_bytes)!
+        mut code := 0
+        mut end := handles.NOT_KNOWN
+        while true:
+            if code != 0:
+                end = handles.wait_after(self.fd, code, true, end) catch reason:
+                    fail "udp recv failed: {reason}"
+            data := bytes.buffer()
+            room := unsafe data.room(read_size)
+            if room.is_null():
+                fail "udp recv failed: out of memory"
+            number := handles.hold(self.fd) catch reason:
+                fail "udp recv failed: {reason}"
+            got := unsafe pith_net_udp_recvmsg(number, room, read_size, Pointer(0), Pointer(0))
+            code = handles.release_status(self.fd, got)
+            if code == 0:
+                if got > 0:
+                    unsafe data.grew(got)
+                return finish_received_bytes(data, got, read_size)
+        return bytes.empty()
+
+    # Receive one datagram on a connected socket, stopping if `ctx` ends while waiting.
+    pub fn recv_ctx(ctx: Context, max_bytes: Int) -> Bytes!BlockingError:
+        read_size := as_blocking(read_bytes_limit(max_bytes))!
+        mut wait_first := false
+        while true:
+            if wait_first:
+                io.wait_blocking(ctx, fn(most_ms: Int) => self.wait_readable(most_ms) != 0)!
+                wait_first = false
+            check_context(ctx)!
+            data := bytes.buffer()
+            room := unsafe data.room(read_size)
+            if room.is_null():
+                fail blocking_failed("udp recv failed: out of memory")
+            number := handles.hold(self.fd) catch reason:
+                fail blocking_failed("udp recv failed: {reason}")
+            got := unsafe pith_net_udp_recvmsg(number, room, read_size, Pointer(0), Pointer(0))
+            code := handles.release_status(self.fd, got)
+            if code == 0:
+                if got > 0:
+                    unsafe data.grew(got)
+                return finish_received_bytes(data, got, read_size)
+            if code == fd.EINTR:
+                continue
+            if not fd.is_not_ready(code):
+                fail blocking_failed("udp recv failed: {handles.failure(code)}")
+            wait_first = true
+        return bytes.empty()
+
+    # Receive one datagram directly into `buf` on a connected socket.
+    # Returns the number of bytes appended.
+    pub fn recv_into(buf: ByteBuffer, max_bytes: Int) -> Int!:
+        read_size := read_bytes_limit(max_bytes)!
+        mut code := 0
+        mut end := handles.NOT_KNOWN
+        while true:
+            if code != 0:
+                end = handles.wait_after(self.fd, code, true, end) catch reason:
+                    fail "udp recv_into failed: {reason}"
+            room := unsafe buf.room(read_size)
+            if room.is_null():
+                fail "udp recv_into failed: out of memory"
+            number := handles.hold(self.fd) catch reason:
+                fail "udp recv_into failed: {reason}"
+            got := unsafe pith_net_udp_recvmsg(number, room, read_size, Pointer(0), Pointer(0))
+            code = handles.release_status(self.fd, got)
+            if code == 0:
+                if got > 0:
+                    unsafe buf.grew(got)
+                return got
+        return 0
+
+    # Append one datagram (up to `max_bytes` bytes) into `buf` on a connected
+    # socket, stopping if `ctx` ends while waiting.
+    pub fn recv_into_ctx(ctx: Context, buf: ByteBuffer, max_bytes: Int) -> Int!BlockingError:
+        read_size := as_blocking(read_bytes_limit(max_bytes))!
+        while true:
+            check_context(ctx)!
+            room := unsafe buf.room(read_size)
+            if room.is_null():
+                fail blocking_failed("udp recv_into failed: out of memory")
+            number := handles.hold(self.fd) catch reason:
+                fail blocking_failed("udp recv_into failed: {reason}")
+            got := unsafe pith_net_udp_recvmsg(number, room, read_size, Pointer(0), Pointer(0))
+            code := handles.release_status(self.fd, got)
+            if code == 0:
+                if got > 0:
+                    unsafe buf.grew(got)
+                return got
+            if code == fd.EINTR:
+                continue
+            if not fd.is_not_ready(code):
+                fail blocking_failed("udp recv_into failed: {handles.failure(code)}")
+            io.wait_blocking(ctx, fn(most_ms: Int) => self.wait_readable(most_ms) != 0)!
+        return 0
+
+    # Receive up to `max_packets` datagrams (clamped to MAX_BATCH_SIZE per call),
+    # each up to `max_packet_size` bytes. Uses recvmmsg on Linux and a non-blocking
+    # recvmsg drain loop on macOS. Waits until at least one datagram arrives.
+    pub fn recv_batch(max_packets: Int, max_packet_size: Int) -> List[Datagram]!:
+        if max_packets < 0:
+            fail "udp batch packet count must be non-negative"
+        stride := read_bytes_limit(max_packet_size)!
+        if max_packets == 0:
+            if not handles.is_active(self.fd):
+                fail "udp recv_batch failed: {handles.CLOSED}"
+            return []
+        batch_n := min(max_packets, MAX_BATCH_SIZE)
+        slot_stride := max(stride, 1)
+        mut code := 0
+        mut end := handles.NOT_KNOWN
+        while true:
+            if code != 0:
+                end = handles.wait_after(self.fd, code, true, end) catch reason:
+                    fail "udp recv_batch failed: {reason}"
+            slab := c.buffer(batch_n * slot_stride)!
+            senders := socket.room_for(batch_n)!
+            meta := c.buffer(batch_n * 16)!
+            number := handles.hold(self.fd) catch reason:
+                fail "udp recv_batch failed: {reason}"
+            got := unsafe pith_net_udp_recv_batch(number, slab.pointer(), stride, senders.start(0), meta.pointer(), batch_n)
+            code = handles.release_status(self.fd, got)
+            if code == 0:
+                return unpack_batch(slab, slot_stride, senders, meta, got)!
+        return []
+
+    # Receive up to `max_packets` datagrams (clamped to MAX_BATCH_SIZE per call),
+    # stopping if `ctx` is cancelled or its deadline expires while waiting.
+    pub fn recv_batch_ctx(ctx: Context, max_packets: Int, max_packet_size: Int) -> List[Datagram]!BlockingError:
+        if max_packets < 0:
+            fail blocking_failed("udp batch packet count must be non-negative")
+        stride := as_blocking(read_bytes_limit(max_packet_size))!
+        if max_packets == 0:
+            check_context(ctx)!
+            if not handles.is_active(self.fd):
+                fail blocking_failed("udp recv_batch failed: {handles.CLOSED}")
+            return []
+        batch_n := min(max_packets, MAX_BATCH_SIZE)
+        slot_stride := max(stride, 1)
+        mut wait_first := false
+        while true:
+            if wait_first:
+                io.wait_blocking(ctx, fn(most_ms: Int) => self.wait_readable(most_ms) != 0)!
+                wait_first = false
+            check_context(ctx)!
+            slab := as_blocking(c.buffer(batch_n * slot_stride))!
+            senders := as_blocking(socket.room_for(batch_n))!
+            meta := as_blocking(c.buffer(batch_n * 16))!
+            number := handles.hold(self.fd) catch reason:
+                fail blocking_failed("udp recv_batch failed: {reason}")
+            got := unsafe pith_net_udp_recv_batch(number, slab.pointer(), stride, senders.start(0), meta.pointer(), batch_n)
+            code := handles.release_status(self.fd, got)
+            if code == 0:
+                return as_blocking(unpack_batch(slab, slot_stride, senders, meta, got))!
+            if code == fd.EINTR:
+                continue
+            if not fd.is_not_ready(code):
+                fail blocking_failed("udp recv_batch failed: {handles.failure(code)}")
+            wait_first = true
+        return []
+
+    # Send a list of datagrams in chunks of up to MAX_BATCH_SIZE using sendmmsg
+    # on Linux and a sendto loop on macOS. Validates all packet sizes and
+    # resolves every target address before sending. Returns the number of
+    # datagrams sent.
+    pub fn send_batch(packets: List[OutgoingDatagram]) -> Int!:
+        total := packets.len()
+        if total == 0:
+            if not handles.is_active(self.fd):
+                fail "udp send_batch failed: {handles.CLOSED}"
+            return 0
+        all_targets := socket.room_for(total)!
+        all_slices := c.buffer(total * 16)!
+        for idx in 0..total:
+            pkt := packets[idx]
+            if pkt.data.len() > MAX_DATAGRAM_SIZE:
+                fail "udp send_batch failed: datagram exceeds {MAX_DATAGRAM_SIZE} bytes"
+            resolved := socket.look_up(pkt.addr.host, pkt.addr.port) catch reason:
+                fail "udp send_batch failed: {pkt.addr.to_string()}: {reason}"
+            slot := pick_family_slot(resolved, self.family)
+            all_targets.copy_slot(idx, resolved, slot)
+            ptr_val := if pkt.data.len() == 0: 0 else: pkt.data.pointer().address()
+            unsafe:
+                all_slices.pointer().store[Int](ptr_val, idx * 16)
+                all_slices.pointer().store[Int](pkt.data.len(), idx * 16 + 8)
+        mut sent_total := 0
+        mut end := handles.NOT_KNOWN
+        while sent_total < total:
+            rem := min(total - sent_total, MAX_BATCH_SIZE)
+            number := handles.hold(self.fd) catch reason:
+                fail "udp send_batch failed: {reason}"
+            sent := unsafe pith_net_udp_send_batch(number, all_slices.pointer().offset(sent_total * 16), all_targets.start(sent_total), rem)
+            code := handles.release_status(self.fd, sent)
+            if code == 0 and sent > 0:
+                sent_total += sent
+                continue
+            if code == 0:
+                fail "udp send_batch failed: kernel accepted 0 packets"
+            end = handles.wait_after(self.fd, code, false, end) catch reason:
+                fail "udp send_batch failed: {reason}"
+        return sent_total
+
+    # Send a list of datagrams in chunks of up to MAX_BATCH_SIZE, stopping if
+    # `ctx` ends while waiting for send buffer space. Validates all packet sizes
+    # and resolves every target address before sending.
+    pub fn send_batch_ctx(ctx: Context, packets: List[OutgoingDatagram]) -> Int!BlockingError:
+        check_context(ctx)!
+        total := packets.len()
+        if total == 0:
+            if not handles.is_active(self.fd):
+                fail blocking_failed("udp send_batch failed: {handles.CLOSED}")
+            return 0
+        all_targets := as_blocking(socket.room_for(total))!
+        all_slices := as_blocking(c.buffer(total * 16))!
+        for idx in 0..total:
+            pkt := packets[idx]
+            if pkt.data.len() > MAX_DATAGRAM_SIZE:
+                fail blocking_failed("udp send_batch failed: datagram exceeds {MAX_DATAGRAM_SIZE} bytes")
+            resolved := socket.look_up(pkt.addr.host, pkt.addr.port) catch reason:
+                fail blocking_failed("udp send_batch failed: {pkt.addr.to_string()}: {reason}")
+            slot := pick_family_slot(resolved, self.family)
+            all_targets.copy_slot(idx, resolved, slot)
+            ptr_val := if pkt.data.len() == 0: 0 else: pkt.data.pointer().address()
+            unsafe:
+                all_slices.pointer().store[Int](ptr_val, idx * 16)
+                all_slices.pointer().store[Int](pkt.data.len(), idx * 16 + 8)
+        mut sent_total := 0
+        while sent_total < total:
+            check_context(ctx)!
+            rem := min(total - sent_total, MAX_BATCH_SIZE)
+            number := handles.hold(self.fd) catch reason:
+                fail blocking_failed("udp send_batch failed: {reason}")
+            sent := unsafe pith_net_udp_send_batch(number, all_slices.pointer().offset(sent_total * 16), all_targets.start(sent_total), rem)
+            code := handles.release_status(self.fd, sent)
+            if code == 0 and sent > 0:
+                sent_total += sent
+                continue
+            if code == fd.EINTR:
+                continue
+            if code == 0:
+                fail blocking_failed("udp send_batch failed: kernel accepted 0 packets")
+            if not fd.is_not_ready(code):
+                fail blocking_failed("udp send_batch failed: {handles.failure(code)}")
+            io.wait_blocking(ctx, fn(most_ms: Int) => self.wait_writable(most_ms) != 0)!
+        return sent_total
+
+    # Enable or disable sending to IPv4 broadcast addresses (SO_BROADCAST).
+    pub fn set_broadcast(enabled: Bool) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_BROADCAST, if enabled: 1 else: 0, "set_broadcast")
+
+    # Report whether SO_BROADCAST is enabled on this socket.
+    pub fn broadcast() -> Bool!:
+        return get_udp_option(self.fd, UDP_OPT_BROADCAST, "broadcast")! != 0
+
+    # Set the IPv4 unicast time-to-live (1 to 255).
+    pub fn set_ttl(ttl: Int) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_TTL, ttl, "set_ttl")
+
+    # Read the IPv4 unicast time-to-live.
+    pub fn ttl() -> Int!:
+        return get_udp_option(self.fd, UDP_OPT_TTL, "ttl")
+
+    # Set the IPv6 unicast hop limit (1 to 255).
+    pub fn set_hop_limit(hops: Int) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_HOP_LIMIT, hops, "set_hop_limit")
+
+    # Read the IPv6 unicast hop limit. Returns 64 when the OS reports the unset
+    # system default (-1 on macOS).
+    pub fn hop_limit() -> Int!:
+        return get_udp_option(self.fd, UDP_OPT_HOP_LIMIT, "hop_limit")
+
+    # Request a kernel receive buffer size in bytes (SO_RCVBUF). The OS may
+    # adjust or double the requested value to account for kernel bookkeeping.
+    pub fn set_read_buffer_size(size: Int) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_RCVBUF, size, "set_read_buffer_size")
+
+    # Read the current kernel receive buffer size in bytes.
+    pub fn read_buffer_size() -> Int!:
+        return get_udp_option(self.fd, UDP_OPT_RCVBUF, "read_buffer_size")
+
+    # Request a kernel send buffer size in bytes (SO_SNDBUF). The OS may
+    # adjust or double the requested value to account for kernel bookkeeping.
+    pub fn set_write_buffer_size(size: Int) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_SNDBUF, size, "set_write_buffer_size")
+
+    # Read the current kernel send buffer size in bytes.
+    pub fn write_buffer_size() -> Int!:
+        return get_udp_option(self.fd, UDP_OPT_SNDBUF, "write_buffer_size")
+
+    # Control whether outgoing IPv4 multicast datagrams loop back to local sockets.
+    pub fn set_multicast_loop_v4(enabled: Bool) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_MULTICAST_LOOP_V4, if enabled: 1 else: 0, "set_multicast_loop_v4")
+
+    # Report whether IPv4 multicast loopback is enabled.
+    pub fn multicast_loop_v4() -> Bool!:
+        return get_udp_option(self.fd, UDP_OPT_MULTICAST_LOOP_V4, "multicast_loop_v4")! != 0
+
+    # Set the time-to-live (0 to 255) for outgoing IPv4 multicast datagrams.
+    pub fn set_multicast_ttl_v4(ttl: Int) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_MULTICAST_TTL_V4, ttl, "set_multicast_ttl_v4")
+
+    # Read the time-to-live for outgoing IPv4 multicast datagrams.
+    pub fn multicast_ttl_v4() -> Int!:
+        return get_udp_option(self.fd, UDP_OPT_MULTICAST_TTL_V4, "multicast_ttl_v4")
+
+    # Join an IPv4 multicast group on `interface_addr` (pass "0.0.0.0" for the
+    # default routing interface).
+    pub fn join_multicast_v4(group: String, interface_addr: String) -> Bool!:
+        return udp_multicast_v4(self.fd, true, group, interface_addr, "join_multicast_v4")
+
+    # Leave an IPv4 multicast group on `interface_addr`.
+    pub fn leave_multicast_v4(group: String, interface_addr: String) -> Bool!:
+        return udp_multicast_v4(self.fd, false, group, interface_addr, "leave_multicast_v4")
+
+    # Control whether outgoing IPv6 multicast datagrams loop back to local sockets.
+    pub fn set_multicast_loop_v6(enabled: Bool) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_MULTICAST_LOOP_V6, if enabled: 1 else: 0, "set_multicast_loop_v6")
+
+    # Report whether IPv6 multicast loopback is enabled.
+    pub fn multicast_loop_v6() -> Bool!:
+        return get_udp_option(self.fd, UDP_OPT_MULTICAST_LOOP_V6, "multicast_loop_v6")! != 0
+
+    # Set the hop limit (0 to 255) for outgoing IPv6 multicast datagrams.
+    pub fn set_multicast_hops_v6(hops: Int) -> Bool!:
+        return set_udp_option(self.fd, UDP_OPT_MULTICAST_HOPS_V6, hops, "set_multicast_hops_v6")
+
+    # Read the hop limit for outgoing IPv6 multicast datagrams.
+    pub fn multicast_hops_v6() -> Int!:
+        return get_udp_option(self.fd, UDP_OPT_MULTICAST_HOPS_V6, "multicast_hops_v6")
+
+    # Join an IPv6 multicast group on interface index `interface_index` (pass 0
+    # for the default interface).
+    pub fn join_multicast_v6(group: String, interface_index: Int) -> Bool!:
+        return udp_multicast_v6(self.fd, true, group, interface_index, "join_multicast_v6")
+
+    # Leave an IPv6 multicast group on interface index `interface_index`.
+    pub fn leave_multicast_v6(group: String, interface_index: Int) -> Bool!:
+        return udp_multicast_v6(self.fd, false, group, interface_index, "leave_multicast_v6")
+
+    # Close the socket handle. Safe to call more than once and from another task
+    # while a read or write is parked on the socket.
+    pub fn close():
+        handles.close(self.fd)
+
+impl io.Closer for UdpSocket:
+    fn close():
+        handles.close(self.fd)
+
+impl Drop for UdpSocket:
+    fn drop():
+        handles.close(self.fd)
+
+fn unpack_batch(slab: c.Buffer, slot_stride: Int, senders: socket.Addresses, meta: c.Buffer, count: Int) -> List[Datagram]!:
+    mut out: List[Datagram] := []
+    for idx in 0..count:
+        n := unsafe meta.pointer().load[Int](idx * 16)
+        truncated := (unsafe meta.pointer().load[Int](idx * 16 + 8)) != 0
+        payload := if n <= 0: bytes.empty() else: unsafe c.copy_bytes(slab.pointer().offset(idx * slot_stride), n)
+        addr := addr_from_slot(senders, idx)!
+        out.push(Datagram(payload, addr, truncated))
+    return out
+
+test "parse_addr accepts IPv4, bracketed IPv6, and hostnames and rejects malformed inputs":
+    v4 := parse_addr("127.0.0.1:5353")!
+    assert_eq(v4.host, "127.0.0.1")
+    assert_eq(v4.port, 5353)
+    assert_eq(v4.to_string(), "127.0.0.1:5353")
+
+    v6 := parse_addr("[::1]:8080")!
+    assert_eq(v6.host, "::1")
+    assert_eq(v6.port, 8080)
+    assert_eq(v6.to_string(), "[::1]:8080")
+
+    scoped := parse_addr("[fe80::1%2]:5353")!
+    assert_eq(scoped.host, "fe80::1%2")
+    assert_eq(scoped.port, 5353)
+    assert_eq(scoped.to_string(), "[fe80::1%2]:5353")
+
+    named := parse_addr("localhost:0")!
+    assert_eq(named.host, "localhost")
+    assert_eq(named.port, 0)
+
+    assert(parse_addr("").is_err)
+    assert(parse_addr("127.0.0.1").is_err)
+    assert(parse_addr("::1:8080").is_err)
+    assert(parse_addr("[::1]").is_err)
+    assert(parse_addr("[]:80").is_err)
+    assert(parse_addr("127.0.0.1:65536").is_err)
+    assert(parse_addr("127.0.0.1:-1").is_err)
+    assert(parse_addr("127.0.0.1:+80").is_err)
+    assert(parse_addr("127.0.0.1: 80").is_err)
+
+test "unconnected IPv4 echo, 0-byte datagram, truncation, and recv_from_into":
+    server := bind("127.0.0.1", 0)!
+    defer server.close()
+    server.set_timeout(3000)
+    server_addr := server.local_addr()!
+    assert_eq(server_addr.host, "127.0.0.1")
+    assert(server_addr.port > 0)
+
+    client := bind("127.0.0.1", 0)!
+    defer client.close()
+    client.set_timeout(3000)
+    client_addr := client.local_addr()!
+
+    assert_eq(client.send_to_text(server_addr.host, server_addr.port, "hello udp")!, 9)
+    pkt := server.recv_from(64)!
+    assert_eq(pkt.text()!, "hello udp")
+    assert_eq(pkt.len(), 9)
+    assert(not pkt.truncated)
+    assert_eq(pkt.addr.host, "127.0.0.1")
+    assert_eq(pkt.addr.port, client_addr.port)
+
+    assert_eq(server.send_to_addr(pkt.addr, bytes.from_string_utf8("pong"))!, 4)
+    reply := client.recv_from(64)!
+    assert_eq(reply.text()!, "pong")
+    assert(not reply.truncated)
+
+    # 0-byte datagram must arrive as an empty packet, not EOF.
+    assert_eq(client.send_to(server_addr.host, server_addr.port, bytes.empty())!, 0)
+    empty_pkt := server.recv_from(64)!
+    assert_eq(empty_pkt.len(), 0)
+    assert(not empty_pkt.truncated)
+
+    # Truncation flag is set when the buffer is smaller than the datagram.
+    assert_eq(client.send_to_text(server_addr.host, server_addr.port, "0123456789")!, 10)
+    short_pkt := server.recv_from(4)!
+    assert_eq(short_pkt.text()!, "0123")
+    assert(short_pkt.truncated)
+
+    # A 0-byte receive buffer consumes a packet and flags truncation when non-empty.
+    assert_eq(client.send_to_text(server_addr.host, server_addr.port, "abc")!, 3)
+    zero_buf_nonempty := server.recv_from(0)!
+    assert_eq(zero_buf_nonempty.len(), 0)
+    assert(zero_buf_nonempty.truncated)
+
+    assert_eq(client.send_to(server_addr.host, server_addr.port, bytes.empty())!, 0)
+    zero_buf_empty := server.recv_from(0)!
+    assert_eq(zero_buf_empty.len(), 0)
+    assert(not zero_buf_empty.truncated)
+
+    # Receive directly into a reusable ByteBuffer without allocating a Bytes object.
+    reusable := bytes.buffer_with_capacity(64)
+    defer reusable.free()
+    assert_eq(client.send_to_text(server_addr.host, server_addr.port, "reused")!, 6)
+    info := server.recv_from_into(reusable, 64)!
+    assert_eq(info.bytes_read, 6)
+    assert(not info.truncated)
+    assert_eq(info.addr.port, client_addr.port)
+    assert_eq(reusable.string(), "reused")
+
+test "connected UDP socket round-trips bytes and exposes peer_addr":
+    server := bind("127.0.0.1", 0)!
+    defer server.close()
+    server.set_timeout(3000)
+    server_addr := server.local_addr()!
+
+    client := connect("127.0.0.1", server_addr.port)!
+    defer client.close()
+    client.set_timeout(3000)
+    peer := client.peer_addr()!
+    assert_eq(peer.host, "127.0.0.1")
+    assert_eq(peer.port, server_addr.port)
+
+    assert_eq(client.send_text("connected")!, 9)
+    pkt := server.recv_from(64)!
+    assert_eq(pkt.text()!, "connected")
+    server.connect(pkt.addr.host, pkt.addr.port)!
+    assert_eq(server.send_text("ack")!, 3)
+
+    got := client.recv(64)!
+    assert_eq(got.to_string_utf8()!, "ack")
+
+    buf := bytes.buffer_with_capacity(32)
+    defer buf.free()
+    assert_eq(server.send(bytes.from_string_utf8("into"))!, 4)
+    assert_eq(client.recv_into(buf, 32)!, 4)
+    assert_eq(buf.string(), "into")
+
+    assert_eq(server.send(bytes.empty())!, 0)
+    assert_eq(client.recv(32)!.len(), 0)
+
+test "batch send and receive preserve payloads, empty packets, and truncation":
+    server := bind("127.0.0.1", 0)!
+    defer server.close()
+    server.set_timeout(3000)
+    target := server.local_addr()!
+
+    client := bind("127.0.0.1", 0)!
+    defer client.close()
+
+    outgoing := [
+        OutgoingDatagram(target, bytes.from_string_utf8("one")),
+        OutgoingDatagram(target, bytes.empty()),
+        OutgoingDatagram(target, bytes.from_string_utf8("0123456789"))
+    ]
+    assert_eq(client.send_batch(outgoing)!, 3)
+
+    mut got: List[Datagram] := []
+    while got.len() < 3:
+        chunk := server.recv_batch(8, 5)!
+        for pkt in chunk:
+            got.push(pkt)
+    assert_eq(got.len(), 3)
+    assert_eq(got[0].text()!, "one")
+    assert(not got[0].truncated)
+    assert_eq(got[1].len(), 0)
+    assert(not got[1].truncated)
+    assert_eq(got[2].text()!, "01234")
+    assert(got[2].truncated)
+
+test "socket options and timeouts report expected results":
+    sock := bind_reuse("127.0.0.1", 0)!
+    defer sock.close()
+    addr := sock.local_addr()!
+    sock2 := bind_reuse("127.0.0.1", addr.port)!
+    defer sock2.close()
+
+    sock.set_broadcast(true)!
+    assert(sock.broadcast()!)
+    sock.set_broadcast(false)!
+    assert(not sock.broadcast()!)
+
+    sock.set_ttl(32)!
+    assert_eq(sock.ttl()!, 32)
+    assert(sock.set_ttl(0).is_err)
+    assert(sock.set_ttl(256).is_err)
+
+    sock.set_read_buffer_size(65536)!
+    assert(sock.read_buffer_size()! > 0)
+    sock.set_write_buffer_size(65536)!
+    assert(sock.write_buffer_size()! > 0)
+
+    sock.set_multicast_loop_v4(false)!
+    assert(not sock.multicast_loop_v4()!)
+    sock.set_multicast_ttl_v4(2)!
+    assert_eq(sock.multicast_ttl_v4()!, 2)
+
+    # Multicast validation rejects mismatched address families and bad interface indices.
+    assert(sock.join_multicast_v4("::1", "0.0.0.0").is_err)
+    assert(sock.leave_multicast_v4("::1", "0.0.0.0").is_err)
+    assert(sock.join_multicast_v6("127.0.0.1", 0).is_err)
+    assert(sock.join_multicast_v6("ff02::1", -1).is_err)
+    # Join and leave on IPv4 loopback when the host has a multicast route.
+    if sock.join_multicast_v4("224.0.0.251", "127.0.0.1").is_ok:
+        sock.leave_multicast_v4("224.0.0.251", "127.0.0.1")!
+
+    # Read timeout fires when no packet arrives.
+    sock.set_timeout(40)
+    timed_out := sock.recv_from(64)
+    assert(timed_out.is_err)
+    assert(timed_out.err.contains("timed out"))
+
+    # Negative buffer sizes and operations on a closed socket fail cleanly.
+    assert(sock.recv_from(-1).is_err)
+    assert(sock.recv_batch(-1, 64).is_err)
+    sock.close()
+    assert(sock.recv_from(64).is_err)
+    assert(sock.send_to("127.0.0.1", addr.port, bytes.empty()).is_err)
+    assert(sock.local_addr().is_err)
+
+test "IPv6 loopback socket binds and exchanges datagrams when available":
+    assert(bind_v6_only("127.0.0.1", 0).is_err)
+    v6 := bind_v6_only("::1", 0) catch:
+        return
+    defer v6.close()
+    v6.set_timeout(3000)
+    v6_addr := v6.local_addr()!
+    assert_eq(v6_addr.host, "::1")
+    assert(v6_addr.port > 0)
+
+    v6.set_hop_limit(16)!
+    assert_eq(v6.hop_limit()!, 16)
+    v6.set_multicast_loop_v6(true)!
+    assert(v6.multicast_loop_v6()!)
+    v6.set_multicast_hops_v6(1)!
+    assert_eq(v6.multicast_hops_v6()!, 1)
+
+    peer := bind_v6_only("::1", 0)!
+    defer peer.close()
+    assert_eq(peer.send_to_text("::1", v6_addr.port, "ipv6")!, 4)
+    pkt := v6.recv_from(64)!
+    assert_eq(pkt.text()!, "ipv6")
+    assert_eq(pkt.addr.host, "::1")

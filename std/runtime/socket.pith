@@ -13,8 +13,10 @@ extern "c":
     fn bind(file: Int32, name: Pointer, length: UInt32) -> Int32
     fn connect(file: Int32, name: Pointer, length: UInt32) -> Int32
     fn getpeername(file: Int32, name: Pointer, length: Pointer) -> Int32
+    fn getsockname(file: Int32, name: Pointer, length: Pointer) -> Int32
     fn inet_ntop(family: Int32, address: Pointer, into: Pointer, room: UInt32) -> Pointer
     fn listen(file: Int32, most_waiting: Int32) -> Int32
+    fn memmove(to: Pointer, source: Pointer, count: Int) -> Pointer
     fn recv(file: Int32, into: Pointer, count: Int, flags: Int32) -> Int
 
 extern "pith":
@@ -32,8 +34,8 @@ ADDRESS_SIZE := 136
 NAME := 8
 NAME_SIZE := 128
 
-# the family of an ipv4 address. ipv6 has another number on each system
-IPV4 := 2
+# the family of an ipv4 address. ipv6 has another number on each system.
+pub IPV4 := 2
 
 # where the parts of an ip address are, which is the same on every system
 PORT_AT := 2
@@ -81,33 +83,62 @@ STDERR := 2
 # when it said so last, by the clock of `time_nanos`, or 0
 LAST_REPORT := AtomicInt(0)
 
-# the addresses of a host, as the system has them
-struct Addresses:
+# the addresses of a host, in the operating system's sockaddr layout.
+pub struct Addresses:
     memory: c.Buffer
     count: Int
 
-fn room_for(count: Int) -> Addresses!:
+# allocate space for `count` system socket addresses.
+pub fn room_for(count: Int) -> Addresses!:
+    if count < 0:
+        fail "address count must be non-negative"
     return Addresses(c.buffer(count * ADDRESS_SIZE)!, count)
 
 impl Addresses:
-    # where an address starts, with its length before it
-    fn start(at: Int) -> Pointer:
+    # number of address slots held in this buffer.
+    pub fn len() -> Int:
+        return self.count
+
+    # pointer to the start of slot `at`, where its length precedes the sockaddr bytes.
+    pub fn start(at: Int) -> Pointer:
+        assert(at >= 0 and at < self.count)
         return unsafe self.memory.pointer().offset(at * ADDRESS_SIZE)
 
-    fn name(at: Int) -> Pointer:
+    # pointer to the sockaddr bytes in slot `at`.
+    pub fn name(at: Int) -> Pointer:
         return unsafe self.start(at).offset(NAME)
 
-    fn length(at: Int) -> UInt32:
+    # byte length of the sockaddr stored in slot `at`.
+    pub fn length(at: Int) -> UInt32:
         return unsafe self.start(at).load[UInt32]()
 
-    fn family(at: Int) -> Int:
+    # address family stored in slot `at`, handling Linux and macOS header layouts.
+    pub fn family(at: Int) -> Int:
         # linux has it in two bytes, the low one first. macos has the length in the first
         # byte, and the family in the second
         second := unsafe self.name(at).load[UInt8](1).to_int()
         return if second != 0: second else: unsafe self.name(at).load[UInt8]().to_int()
 
-    # the ip address as text, or "" when it isn't one
-    fn host(at: Int) -> String!:
+    # true when slot `at` holds an IPv4 address.
+    pub fn is_ipv4(at: Int) -> Bool:
+        return self.family(at) == IPV4
+
+    # network port decoded from an IPv4 or IPv6 address in slot `at`.
+    pub fn port(at: Int) -> Int:
+        name := self.name(at)
+        return unsafe name.load[UInt8](PORT_AT).to_int() * 256 + name.load[UInt8](PORT_AT + 1).to_int()
+
+    # copy one address slot from `source` at `source_at` into slot `dest_at`.
+    pub fn copy_slot(dest_at: Int, source: Addresses, source_at: Int):
+        assert(dest_at >= 0 and dest_at < self.count)
+        assert(source_at >= 0 and source_at < source.count)
+        dst := self.start(dest_at)
+        src := source.start(source_at)
+        if dst.address() != src.address():
+            unsafe memmove(dst, src, ADDRESS_SIZE)
+
+    # the ip address as text, or "" when it isn't one.
+    pub fn host(at: Int) -> String!:
         name := self.name(at)
         text := c.buffer(TEXT_SIZE)!
         unsafe:
@@ -115,21 +146,28 @@ impl Addresses:
             inet_ntop(Int32(self.family(at)), address, text.pointer(), UInt32(TEXT_SIZE))
         return text.text()
 
-    # the ip address with its port, such as "127.0.0.1:80" and "[::1]:80"
-    fn host_and_port(at: Int) -> String!:
+    # the ip address as text, keeping the numeric scope suffix on link-local IPv6 addresses.
+    pub fn host_with_scope(at: Int) -> String!:
+        host := self.host(at)!
+        if host.is_empty() or self.family(at) == IPV4:
+            return host
+        scope := unsafe self.name(at).load[UInt32](SCOPE_AT).to_int()
+        return if scope == 0: host else: "{host}%{scope}"
+
+    # the ip address with its port, such as "127.0.0.1:80" and "[::1]:80".
+    pub fn host_and_port(at: Int) -> String!:
         host := self.host(at)!
         if host.is_empty():
             return ""
-        name := self.name(at)
-        port := unsafe name.load[UInt8](PORT_AT).to_int() * 256 + name.load[UInt8](PORT_AT + 1).to_int()
+        port := self.port(at)
         if self.family(at) == IPV4:
             return "{host}:{port}"
         # which network a local address is on
-        scope := unsafe name.load[UInt32](SCOPE_AT).to_int()
+        scope := unsafe self.name(at).load[UInt32](SCOPE_AT).to_int()
         return if scope == 0: "[{host}]:{port}" else: "[{host}%{scope}]:{port}"
 
-# the addresses of a host, the ones to try first at the start
-fn look_up(host: String, port: Int) -> Addresses!:
+# resolve a host name or IP literal and port into one or more system socket addresses.
+pub fn look_up(host: String, port: Int) -> Addresses!:
     if c.has_nul(host):
         fail "a host name can't have a NUL byte"
     if port < 0 or port > LARGEST_PORT:
@@ -145,6 +183,10 @@ fn look_up(host: String, port: Int) -> Addresses!:
     if count == 0:
         fail "no address found for this host name"
     return Addresses(found.memory, count)
+
+# ignore SIGPIPE so writes to disconnected sockets return errors instead of killing the process.
+pub fn ignore_sigpipe():
+    unsafe pith_ignore_sigpipe()
 
 fn unix_address(path: String) -> Addresses!:
     if path.is_empty():
@@ -232,6 +274,55 @@ fn connect_result(socket: Int) -> Int!:
     if code == 0 and got == 0 and not is_connected:
         fail "the connection ended at once"
     return code
+
+# bind a socket handle to slot `at` of `addresses`. fails with the OS error if binding fails.
+pub fn bind_at(socket: Int, addresses: Addresses, at: Int) -> Bool!:
+    if at < 0 or at >= addresses.count:
+        fail "address index out of bounds"
+    number := handles.hold(socket)!
+    status := unsafe bind(Int32(number), addresses.name(at), addresses.length(at))
+    code := handles.release(socket, status.to_int())
+    if code != 0:
+        fail handles.failure(code)
+    return true
+
+# connect a socket handle directly to slot `at` of `addresses` (non-blocking).
+# fails with the OS error if connect fails immediately.
+pub fn connect_at(socket: Int, addresses: Addresses, at: Int) -> Bool!:
+    if at < 0 or at >= addresses.count:
+        fail "address index out of bounds"
+    number := handles.hold(socket)!
+    status := unsafe connect(Int32(number), addresses.name(at), addresses.length(at))
+    code := handles.release(socket, status.to_int())
+    if code != 0:
+        fail handles.failure(code)
+    return true
+
+# store the local address of a socket in slot 0 of `into`. fails when the socket is closed
+# or `into` has no slots.
+pub fn local_name(socket: Int, into: Addresses) -> Bool!:
+    if into.count <= 0:
+        fail "address buffer is empty"
+    number := handles.hold(socket)!
+    unsafe into.start(0).store[UInt32](UInt32(NAME_SIZE))
+    status := unsafe getsockname(Int32(number), into.name(0), into.start(0))
+    code := handles.release(socket, status.to_int())
+    if code != 0:
+        fail handles.failure(code)
+    return true
+
+# store the connected peer address of a socket in slot 0 of `into`. fails when unconnected,
+# closed, or `into` has no slots.
+pub fn peer_name(socket: Int, into: Addresses) -> Bool!:
+    if into.count <= 0:
+        fail "address buffer is empty"
+    number := handles.hold(socket)!
+    unsafe into.start(0).store[UInt32](UInt32(NAME_SIZE))
+    status := unsafe getpeername(Int32(number), into.name(0), into.start(0))
+    code := handles.release(socket, status.to_int())
+    if code != 0:
+        fail handles.failure(code)
+    return true
 
 # store the address of the other end of a socket. returns false when there is none
 unsafe fn ask_peer(number: Int, peer: Addresses) -> Bool:

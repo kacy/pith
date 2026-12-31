@@ -876,9 +876,9 @@ A value may cross only when nothing else holds what it holds:
 - A store counts under every name. After `all := stash` with a `threadlocal` named
   `stash`, `all.push(rows)` puts `rows` into `stash`, so `rows` can't cross after a
   call to a function that does this. The same goes for a list that a function value
-  returns or that a task gives, because someone else can have that list. The parameter
-  of a closure stands for what the closure is called with: `shelves.map(put)` stores
-  into the shelves if `put` stores into its parameter.
+  returns or that a task gives, because the checker can't tell who else has it. The
+  parameter of a closure stands for what the closure is called with:
+  `shelves.map(put)` stores into the shelves if `put` stores into its parameter.
 - An error is a part of the result as well. If `check(rows)` can fail with a
   struct that holds `rows`, its result shares `rows` with the scope. The same
   applies to a function that passes the error on with `!`, and to a closure. Let

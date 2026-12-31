@@ -1081,79 +1081,38 @@ fn parse_from_import_alias_use(alias: String) -> Int:
     return add_node_from_mark("field_access", from_import_renames[alias], children, mark)
 
 fn parse_primary() -> Int:
+    kind := _cur_tok_kind()
+    match kind:
+        "int_lit" | "float_lit" | "string_lit" => return take_leaf(kind)
+        "string_start" => return parse_string_interpolation()
+        "kw_true" | "kw_false" => return take_leaf("bool_lit")
+        "kw_none" =>
+            advance_token()
+            return add_leaf_with_position("none_lit", "")
+        "kw_self" =>
+            advance_token()
+            return add_leaf_with_position("self", "")
+        "identifier" =>
+            name := _cur_tok_value()
+            return if from_import_renames.contains_key(name): parse_from_import_alias_use(name) else: take_leaf("ident")
+        "lparen" => return parse_grouped_or_tuple()
+        "lbracket" => return parse_list_literal()
+        "lbrace" => return parse_map_or_set_literal()
+        "kw_if" => return parse_if_expr()
+        "kw_match" => return parse_match_expr()
+        "kw_select" => return parse_select_expr()
+        "kw_fn" => return if in_index and fn_type_follows(): parse_fn_type() else: parse_lambda()
+        "eof" => parser_report_error_here("E241", "unexpected end of file while parsing expression", "")
+        # program_tokens has reported it
+        "err" => ()
+        _ if kind.starts_with("kw_") => report_reserved_name(kind, "E242")
+        _ => parser_report_error_here("E242", "unexpected token in expression: " + kind, "")
+    # none of these starts an expression
+    return take_leaf("error")
 
-    if _cur_tok_kind() == "int_lit":
-        _tv := _cur_tok_value()
-        advance_token()
-        return add_leaf_with_position("int_lit", _tv)
-
-    if _cur_tok_kind() == "float_lit":
-        _tv := _cur_tok_value()
-        advance_token()
-        return add_leaf_with_position("float_lit", _tv)
-
-    if _cur_tok_kind() == "string_lit":
-        _tv := _cur_tok_value()
-        advance_token()
-        return add_leaf_with_position("string_lit", _tv)
-
-    if _cur_tok_kind() == "string_start":
-        return parse_string_interpolation()
-
-    if _cur_tok_kind() == "kw_true":
-        advance_token()
-        return add_leaf_with_position("bool_lit", "true")
-
-    if _cur_tok_kind() == "kw_false":
-        advance_token()
-        return add_leaf_with_position("bool_lit", "false")
-
-    if _cur_tok_kind() == "kw_none":
-        advance_token()
-        return add_leaf_with_position("none_lit", "")
-
-    if _cur_tok_kind() == "kw_self":
-        advance_token()
-        return add_leaf_with_position("self", "")
-
-    if _cur_tok_kind() == "identifier":
-        _tv := _cur_tok_value()
-        if from_import_renames.contains_key(_tv):
-            return parse_from_import_alias_use(_tv)
-        advance_token()
-        return add_leaf_with_position("ident", _tv)
-
-    if _cur_tok_kind() == "lparen":
-        return parse_grouped_or_tuple()
-
-    if _cur_tok_kind() == "lbracket":
-        return parse_list_literal()
-
-    if _cur_tok_kind() == "lbrace":
-        return parse_map_or_set_literal()
-
-    if _cur_tok_kind() == "kw_if":
-        return parse_if_expr()
-
-    if _cur_tok_kind() == "kw_match":
-        return parse_match_expr()
-
-    if _cur_tok_kind() == "kw_select":
-        return parse_select_expr()
-
-    if _cur_tok_kind() == "kw_fn":
-        return if in_index and fn_type_follows(): parse_fn_type() else: parse_lambda()
-
-    # unexpected token: report it and skip it. program_tokens has reported an err token
-    if _cur_tok_kind() == "eof":
-        parser_report_error_here("E241", "unexpected end of file while parsing expression", "")
-    elif _cur_tok_kind().starts_with("kw_"):
-        report_reserved_name(_cur_tok_kind(), "E242")
-    elif _cur_tok_kind() != "err":
-        parser_report_error_here("E242", "unexpected token in expression: " + _cur_tok_kind(), "")
-    _tv := _cur_tok_value()
-    advance_token()
-    return add_leaf_with_position("error", _tv)
+# read the next token as a leaf with its text.
+fn take_leaf(kind: String) -> Int:
+    return add_leaf_with_position(kind, advance_token().value)
 
 fn parse_grouped_or_tuple() -> Int:
     mark := current_token_position
@@ -1467,58 +1426,31 @@ fn parse_lambda_param() -> Int:
 
 fn parse_string_interpolation() -> Int:
     mark := current_token_position
-    mut _tv := _cur_tok_value()
-    advance_token()
     mut parts: List[Int] := []
-
-    # the string_start token spans from the opening quote to the first
-    # brace; drop the quote here so a lone leading part (just the quote)
-    # doesn't survive the emitter's len>=2 quote stripping as a literal
-    # quote character
-    if _tv.len() > 0 and _tv[0] == "\"":
-        _tv = _tv.substring(1, _tv.len())
-    if _tv.len() > 0:
-        parts.push(add_leaf_with_position("lit", _tv))
-
-    mut keep_parsing := true
-    while keep_parsing:
-        mut matched_part := false
-
-        # interpolation expression
-        if check("interpolation_expr"):
-            interpolated := advance_token()
-            split := split_format_spec(interpolated.value)
-            interp_expr := parse_interp_expr(split.0, interpolated.line, interpolated.column)
-            if split.1.len() > 0:
-                parts.push(add_node_at_node("interp_spec", split.1, [interp_expr], interp_expr))
-            else:
-                parts.push(interp_expr)
-            matched_part = true
-
-        # string_mid — more interpolations follow
-        if matched_part == false:
-            if check("string_mid"):
-                mid_tv := _cur_tok_value()
-                advance_token()
-                if mid_tv.len() > 0:
-                    parts.push(add_leaf_with_position("lit", mid_tv))
-                matched_part = true
-
-        # string_end — done
-        if matched_part == false:
-            if check("string_end"):
-                end_tv := _cur_tok_value()
-                advance_token()
-                if end_tv.len() > 0:
-                    parts.push(add_leaf_with_position("lit", end_tv))
-                matched_part = true
-                keep_parsing = false
-
-        # unexpected
-        if matched_part == false:
-            keep_parsing = false
-
+    # the emitter takes the quotes off a literal of two characters or more, so a quote that is
+    # alone in front of the first `{}` has to go here
+    opening := advance_token().value
+    add_text_part(parts, opening.strip_prefix("\"").unwrap_or(opening))
+    while true:
+        match _cur_tok_kind():
+            "interpolation_expr" => parts.push(parse_interpolated_part())
+            "string_mid" => add_text_part(parts, advance_token().value)
+            "string_end" =>
+                add_text_part(parts, advance_token().value)
+                break
+            _ => break
     return add_node_from_mark("string_interp", "", parts, mark)
+
+fn add_text_part(parts: List[Int], text: String):
+    if text != "":
+        parts.push(add_leaf_with_position("lit", text))
+
+# one `{}` of a string: an expression, and how to show it when a format follows.
+fn parse_interpolated_part() -> Int:
+    part := advance_token()
+    (text, format) := split_format_spec(part.value)
+    shown := parse_interp_expr(text, part.line, part.column)
+    return if format == "": shown else: add_node_at_node("interp_spec", format, [shown], shown)
 
 # parse the expression in the `{}` of a string. `text` is the source between the braces, and it
 # starts at `base_line` and `base_col` of the file.
@@ -1614,11 +1546,6 @@ fn add_constant_of_module(module: String, name: Token, mark: Int) -> Int:
     set_node_name_position(constant, name.line, name.column)
     return constant
 
-# the text of a number, with the minus in front of it.
-fn take_signed_number() -> String:
-    sign := if match_tok("minus"): "-" else: ""
-    return sign + advance_token().value
-
 # the patterns in the brackets of a tuple, a variant or a struct, up to the `)`.
 # a struct pattern may name its fields, as in `Point(x: 0)`.
 fn parse_pattern_list(may_name_fields: Bool) -> List[Int]:
@@ -1641,96 +1568,76 @@ fn parse_listed_pattern(may_name_fields: Bool) -> Int:
 
 fn parse_pattern_nested() -> Int:
     mark := current_token_position
-
-    if _cur_tok_kind() == "underscore":
-        advance_token()
-        return add_leaf_with_position("pat_wildcard", "_")
-
-    # what a minus belongs to
-    number_kind := if check("minus"): _peek_ahead_kind(1) else: _cur_tok_kind()
-    if number_kind == "int_lit":
-        value := add_leaf_from_mark("pat_int", take_signed_number(), mark)
-        return if at_range(): parse_range_pattern(value, mark) else: value
-
-    if number_kind == "float_lit":
-        return add_leaf_from_mark("pat_float", take_signed_number(), mark)
-
-    if check("minus") and number_kind == "identifier":
-        low := parse_range_bound()
-        if at_range():
-            return parse_range_pattern(low, mark)
-        parser_report_error_here("E242", "negated identifier is only valid as a range pattern bound", "")
-        return low
-
-    if _cur_tok_kind() == "string_lit":
-        _tv := _cur_tok_value()
-        advance_token()
-        return add_leaf_with_position("pat_string", _tv)
-
-    if _cur_tok_kind() == "kw_true":
-        advance_token()
-        return add_leaf_with_position("pat_bool", "true")
-
-    if _cur_tok_kind() == "kw_false":
-        advance_token()
-        return add_leaf_with_position("pat_bool", "false")
-
-    if _cur_tok_kind() == "kw_none":
-        advance_token()
-        return add_leaf_with_position("pat_none", "")
-
-    if _cur_tok_kind() == "identifier":
-        type_tok := advance_token()
-        # `LO..=9`, `LO..HI`, `Alias..=HI`
-        if at_range():
-            return parse_range_pattern(parse_constant_name(type_tok, mark), mark)
-        # struct pattern: Type(fields)
-        if check("lparen"):
-            mut struct_name := type_tok.value
-            if from_import_renames.contains_key(struct_name):
-                struct_name = from_import_alias_receiver(struct_name) + "." + from_import_renames[struct_name]
-            return add_node_from_mark("pat_struct", struct_name, parse_pattern_list(true), mark)
-        # variant pattern: Type.Variant or Type.Variant(fields), with the
-        # enum optionally named through a module alias: alias.Type.Variant;
-        # or a range from a constant of a module: `mod.LO..=mod.HI`
-        if check("dot"):
+    match _cur_tok_kind():
+        "underscore" => return take_leaf("pat_wildcard")
+        "int_lit" | "float_lit" | "minus" => return parse_number_pattern(mark)
+        "string_lit" => return take_leaf("pat_string")
+        "kw_true" | "kw_false" => return take_leaf("pat_bool")
+        "kw_none" =>
             advance_token()
-            mut variant_tok := expect("identifier")
-            if at_range():
-                return parse_range_pattern(add_constant_of_module(type_tok.value, variant_tok, mark), mark)
-            # a struct named through a module alias: alias.Type(fields)
-            if check("lparen") and import_aliases.contains_key(type_tok.value):
-                return add_node_from_mark("pat_struct", type_tok.value + "." + variant_tok.value, parse_pattern_list(true), mark)
-            mut enum_name := type_tok.value
-            if check("dot"):
-                # the first name was a module alias: keep it on the enum, so
-                # the checker resolves the enum through that import
-                advance_token()
-                enum_name = type_tok.value + "." + variant_tok.value
-                variant_tok = expect("identifier")
-            elif from_import_renames.contains_key(enum_name):
-                enum_name = from_import_alias_receiver(enum_name) + "." + from_import_renames[enum_name]
+            return add_leaf_with_position("pat_none", "")
+        "identifier" => return parse_named_pattern(mark)
+        "lparen" => return add_node_from_mark("pat_tuple", "", parse_pattern_list(false), mark)
+        _ => return skip_unknown_pattern()
 
-            mut fields: List[Int] := []
-            if check("lparen"):
-                fields = parse_pattern_list(false)
-            pat := add_node_from_mark("pat_variant", enum_name + "." + variant_tok.value, fields, mark)
-            set_node_name_position(pat, variant_tok.line, variant_tok.column)
-            return pat
-
-        return add_leaf_with_position("pat_binding", type_tok.value)
-
-    if _cur_tok_kind() == "lparen":
-        return add_node_from_mark("pat_tuple", "", parse_pattern_list(false), mark)
-
-    # unexpected token: report it (an err token already was) and advance,
-    # so the caller's loop cannot spin on it
-    if _cur_tok_kind() == "eof":
+# a token that starts no pattern: report it and go past it, so that the caller's loop ends.
+fn skip_unknown_pattern() -> Int:
+    kind := _cur_tok_kind()
+    if kind == "eof":
         parser_report_error_here("E241", "unexpected end of file while parsing pattern", "")
-    elif _cur_tok_kind() != "err":
-        parser_report_error_here("E242", "unexpected token in pattern: " + _cur_tok_kind(), "")
+    elif kind != "err":
+        parser_report_error_here("E242", "unexpected token in pattern: " + kind, "")
     advance_token()
     return add_leaf_with_position("pat_wildcard", "_")
+
+# a number, or a range that starts with one or with the negative of a constant.
+fn parse_number_pattern(mark: Int) -> Int:
+    match _peek_ahead_kind(if check("minus"): 1 else: 0):
+        "int_lit" =>
+            value := parse_range_bound()
+            return if at_range(): parse_range_pattern(value, mark) else: value
+        "float_lit" =>
+            sign := if match_tok("minus"): "-" else: ""
+            return add_leaf_from_mark("pat_float", sign + advance_token().value, mark)
+        "identifier" =>
+            low := parse_range_bound()
+            if at_range():
+                return parse_range_pattern(low, mark)
+            parser_report_error_here("E242", "negated identifier is only valid as a range pattern bound", "")
+            return low
+        _ => return skip_unknown_pattern()
+
+# a pattern that starts with a name: a binding, a struct, a variant of an enum, or a range from a
+# constant. the module that a type is in can come first, as in `shapes.Shape.Circle(r)`.
+fn parse_named_pattern(mark: Int) -> Int:
+    first := advance_token()
+    name := first.value
+    if at_range():
+        return parse_range_pattern(parse_constant_name(first, mark), mark)
+    if check("lparen"):
+        return add_node_from_mark("pat_struct", imported_type_name(name), parse_pattern_list(true), mark)
+    if not match_tok("dot"):
+        return add_leaf_with_position("pat_binding", name)
+
+    second := expect("identifier")
+    if at_range():
+        return parse_range_pattern(add_constant_of_module(name, second, mark), mark)
+    if check("lparen") and import_aliases.contains_key(name):
+        return add_node_from_mark("pat_struct", name + "." + second.value, parse_pattern_list(true), mark)
+    # the checker finds the enum through the module when there is one
+    has_module := match_tok("dot")
+    enum_name := if has_module: name + "." + second.value else: imported_type_name(name)
+    variant := if has_module: expect("identifier") else: second
+    fields := if check("lparen"): parse_pattern_list(false) else: []
+    pattern := add_node_from_mark("pat_variant", enum_name + "." + variant.value, fields, mark)
+    set_node_name_position(pattern, variant.line, variant.column)
+    return pattern
+
+# what a pattern calls a type that `from m import Shape as S` may have given the name.
+fn imported_type_name(name: String) -> String:
+    if let original = from_import_renames.get(name):
+        return from_import_alias_receiver(name) + "." + original
+    return name
 
 # ---------------------------------------------------------------
 # blocks and statements
@@ -1840,66 +1747,36 @@ fn skip_indented_block():
                 break
 
 fn parse_statement() -> Int:
-
-    # a keyword used as a variable name, `from := 1` or `match = 2`. say so
-    # at the keyword and skip the line, instead of parsing the keyword as the
-    # start of its own statement and reporting what follows it
-    if _cur_tok_kind().starts_with("kw_"):
-        after := _peek_ahead_kind(1)
-        if after == "colon_eq" or after == "eq":
-            report_reserved_name(_cur_tok_kind(), "E240")
-            skip_to_line_end()
-            return add_leaf_with_position("error", "")
-
-    # mut binding
-    if _cur_tok_kind() == "kw_mut":
-        return parse_binding()
-
-    # weak binding: `weak name := expr` holds its struct target without
-    # keeping it alive; every read yields an optional
-    if _cur_tok_kind() == "kw_weak":
-        return parse_binding()
-
-    # `locked m:` holds a mutex for a block. `locked` is a keyword only here,
-    # where an identifier or `self` follows it, so a variable named `locked`
-    # still parses everywhere else.
-    if _cur_tok_kind() == "identifier" and _cur_tok_value() == "locked":
-        if _peek_ahead_kind(1) == "identifier" or _peek_ahead_kind(1) == "kw_self":
-            return parse_locked_stmt()
-
-    # binding: name := expr or name: Type := expr
-    if _cur_tok_kind() == "identifier":
-        if _peek_ahead_kind(1) == "colon_eq":
-            return parse_binding()
-        if _peek_ahead_kind(1) == "colon":
-            return parse_binding()
-
-    # control flow
-    if _cur_tok_kind() == "kw_if":
-        return parse_if_stmt()
-    if _cur_tok_kind() == "kw_for":
-        return parse_for_stmt()
-    if _cur_tok_kind() == "kw_while":
-        return parse_while_stmt()
-    if _cur_tok_kind() == "kw_match":
-        return parse_match_stmt()
-    if _cur_tok_kind() == "kw_return":
-        return parse_return_stmt()
-    if _cur_tok_kind() == "kw_fail":
-        return parse_fail_stmt()
-
-    if _cur_tok_kind() == "kw_break":
-        advance_token()
-        return add_leaf_with_position("break", "")
-    if _cur_tok_kind() == "kw_continue":
-        advance_token()
-        return add_leaf_with_position("continue", "")
-    if _cur_tok_kind() == "kw_defer":
-        return parse_deferred_stmt("defer")
-    if _cur_tok_kind() == "kw_errdefer":
-        return parse_deferred_stmt("errdefer")
-
-    return parse_expr_stmt_or_assignment()
+    kind := _cur_tok_kind()
+    next := _peek_ahead_kind(1)
+    # a keyword as the name of a variable, `from := 1` or `match = 2`. the error is at the
+    # keyword, and the line is not read as the statement that the keyword starts.
+    if kind.starts_with("kw_") and (next == "colon_eq" or next == "eq"):
+        report_reserved_name(kind, "E240")
+        skip_to_line_end()
+        return add_leaf_with_position("error", "")
+    match kind:
+        # `weak name := expr` keeps no struct alive, and every read of it is an optional
+        "kw_mut" | "kw_weak" => return parse_binding()
+        # `locked m:` holds a mutex for a block. `locked` is a keyword only ahead of a name, so
+        # a variable can have that name.
+        "identifier" if _cur_tok_value() == "locked" and (next == "identifier" or next == "kw_self") => return parse_locked_stmt()
+        "identifier" if next == "colon_eq" or next == "colon" => return parse_binding()
+        "kw_if" => return parse_if_stmt()
+        "kw_for" => return parse_for_stmt()
+        "kw_while" => return parse_while_stmt()
+        "kw_match" => return parse_match_stmt()
+        "kw_return" => return parse_return_stmt()
+        "kw_fail" => return parse_fail_stmt()
+        "kw_break" =>
+            advance_token()
+            return add_leaf_with_position("break", "")
+        "kw_continue" =>
+            advance_token()
+            return add_leaf_with_position("continue", "")
+        "kw_defer" => return parse_deferred_stmt("defer")
+        "kw_errdefer" => return parse_deferred_stmt("errdefer")
+        _ => return parse_expr_stmt_or_assignment()
 
 # `defer <stmt>` or `errdefer <stmt>`, with the statement as the only child. the emitter writes a
 # deferred statement at each exit from the scope, and that of an `errdefer` only where a `fail` or
@@ -2480,44 +2357,25 @@ fn parse_top_level_decl() -> Int:
     # makes sense on a binding, and wraps it the same way `pub` does.
     is_threadlocal := match_tok("kw_threadlocal")
 
-    cur_kind := _cur_tok_kind()
-
-    has_block := cur_kind == "kw_struct" or cur_kind == "kw_enum" or cur_kind == "kw_interface" or cur_kind == "kw_impl"
-    mut decl := 0
-    if has_block and skip_empty_declaration():
-        decl = add_leaf_with_position("error", "declaration without a body")
-    elif cur_kind == "kw_fn" or cur_kind == "kw_unsafe":
-        decl = parse_fn_decl()
-    elif cur_kind == "kw_struct":
-        decl = parse_struct_decl()
-    elif cur_kind == "kw_enum":
-        decl = parse_enum_decl()
-    elif cur_kind == "kw_interface":
-        decl = parse_interface_decl()
-    elif cur_kind == "kw_impl":
-        decl = parse_impl_decl()
-    elif cur_kind == "kw_type":
-        decl = parse_type_alias_decl()
-    elif cur_kind == "kw_test":
-        decl = parse_test_decl()
-    elif cur_kind == "kw_mut":
-        decl = parse_binding()
-    elif cur_kind == "identifier":
-        if _peek_ahead_kind(1) == "colon_eq":
-            decl = parse_binding()
-        elif _peek_ahead_kind(1) == "colon" and looks_like_binding():
-            decl = parse_binding()
-        else:
-            decl = skip_stray_declaration()
-    else:
-        decl = skip_stray_declaration()
+    kind := _cur_tok_kind()
+    next := _peek_ahead_kind(1)
+    mut decl := match kind:
+        "kw_struct" | "kw_enum" | "kw_interface" | "kw_impl" if skip_empty_declaration() => add_leaf_with_position("error", "declaration without a body")
+        "kw_fn" | "kw_unsafe" => parse_fn_decl()
+        "kw_struct" => parse_struct_decl()
+        "kw_enum" => parse_enum_decl()
+        "kw_interface" => parse_interface_decl()
+        "kw_impl" => parse_impl_decl()
+        "kw_type" => parse_type_alias_decl()
+        "kw_test" => parse_test_decl()
+        "kw_mut" => parse_binding()
+        "identifier" if next == "colon_eq" or next == "colon" and looks_like_binding() => parse_binding()
+        _ => skip_stray_declaration()
 
     if is_threadlocal:
-        mut tl_children: List[Int] := [decl]
-        decl = add_node_with_position("threadlocal", "", tl_children)
+        decl = add_node_with_position("threadlocal", "", [decl])
     if is_pub:
-        mut children: List[Int] := [decl]
-        return add_node_with_position("pub", "", children)
+        decl = add_node_with_position("pub", "", [decl])
     return decl
 
 # a function, with `unsafe` in front or not. all of an unsafe function's body

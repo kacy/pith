@@ -259,14 +259,16 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
 # the nodes sit after every module's node range, and nothing walks into them
 # from a module root. a call that resolves to no function gets no node.
 pub fn implicit_calls(idx: Int, fns: ProgramFns) -> List[Int]:
-    if fns.implicit.contains_key(idx):
-        return fns.implicit[idx]
-    mut calls: List[Int] := []
-    implicit := implicit_receivers(get_node(idx))
-    for receiver_idx in implicit.1:
-        push_implicit_call(receiver_idx, implicit.0, fns, calls)
-    fns.implicit.insert(idx, calls)
-    return calls
+    node := get_node(idx)
+    method := implicit_method(node)
+    if method == "":
+        return []
+    if not fns.implicit.contains_key(idx):
+        mut calls: List[Int] := []
+        for receiver_idx in implicit_receivers(node):
+            push_implicit_call(receiver_idx, method, fns, calls)
+        fns.implicit.insert(idx, calls)
+    return fns.implicit[idx]
 
 # leave the calls in a subtree to be found again, when its values have more types than before.
 fn forget_implicit_calls(idx: Int, fns: ProgramFns):
@@ -274,24 +276,31 @@ fn forget_implicit_calls(idx: Int, fns: ProgramFns):
     for child in get_node(idx).children:
         forget_implicit_calls(child, fns)
 
-# the method that the lowering calls at a node, and the values that it calls it on.
-fn implicit_receivers(node: Node) -> (String, List[Int]):
-    if node.kind == "for_stmt" and node.children.len() >= 2 and get_node(node.children[0]).kind != "range":
-        return ("next", [node.children[0]])
-    mut shown: List[Int] := []
+# the method that the lowering calls at a node, or "" for none.
+fn implicit_method(node: Node) -> String:
+    if node.kind == "string_interp":
+        return "show"
+    if node.kind == "for_stmt":
+        return if node.children.len() >= 2 and node_kind(node.children[0]) != "range": "next" else: ""
     if node.kind == "call" and node.children.len() == 3:
         # the message of a failed assertion has both values in it
-        name := get_node(node.children[0]).value
-        if name == "assert_eq" or name == "assert_ne":
-            shown = [arg_value(node.children[1]), arg_value(node.children[2])]
-    if node.kind == "string_interp":
-        for child in node.children:
-            mut part := child
-            if get_node(part).kind == "interp_spec" and get_node(part).children.len() > 0:
-                part = get_node(part).children[0]
-            if get_node(part).kind != "lit":
-                shown.push(part)
-    return ("show", shown)
+        name := node_value(node.children[0])
+        return if name == "assert_eq" or name == "assert_ne": "show" else: ""
+    return ""
+
+# the values that the lowering calls that method on.
+fn implicit_receivers(node: Node) -> List[Int]:
+    if node.kind == "for_stmt":
+        return [node.children[0]]
+    if node.kind == "call":
+        return [arg_value(node.children[1]), arg_value(node.children[2])]
+    mut shown: List[Int] := []
+    for child in node.children:
+        part := get_node(child)
+        value := if part.kind == "interp_spec" and part.children.len() > 0: part.children[0] else: child
+        if node_kind(value) != "lit":
+            shown.push(value)
+    return shown
 
 # the functions that run at a node, as far as the types say: the one that a call or a
 # method call names, and those that the lowering calls there without the source spelling it.
@@ -301,10 +310,10 @@ pub fn typed_targets(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
     node := get_node(idx)
     mut out: List[Int] := []
     mut shown: Map[Int, Bool] := {}
-    implicit := implicit_receivers(node)
-    for receiver_idx in implicit.1:
+    implicit := implicit_method(node)
+    for receiver_idx in if implicit == "": [] else: implicit_receivers(node):
         for tid in node_typings(receiver_idx):
-            if implicit.0 == "next":
+            if implicit == "next":
                 push_typed_method(tid, "next", fns, out)
             else:
                 push_show_for_type(tid, false, fns, shown, out)

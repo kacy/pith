@@ -5,46 +5,38 @@ from std.bytes import ByteBuffer
 
 MAX_WALK_DEPTH := 128
 MAX_WORKERS := 64
-DEFAULT_WORKERS := 16
+
+# the names that are left out by default, as bytes.read_word gives them
+GIT_WORD := 0x7469672e
+TARGET_WORD := 0x746567726174
+NODE_MOD_WORD := 0x646f6d5f65646f6e
+ULES_WORD := 0x73656c75
 
 pub enum TypeFilter:
     Any
     FileOnly
     DirOnly
 
+# A `max_depth` of 0 is no limit.
 pub struct FindConfig:
-    pub pattern: String
-    pub paths: List[String]
-    pub extensions: List[String]
-    pub type_filter: TypeFilter
-    pub max_depth: Int
-    pub include_hidden: Bool
-    pub use_default_ignores: Bool
-    pub excludes: List[String]
-    pub count_only: Bool
-    pub workers: Int
+    pub pattern: String = ""
+    pub paths: List[String] = []
+    pub extensions: List[String] = []
+    pub type_filter: TypeFilter = TypeFilter.Any
+    pub max_depth: Int = 0
+    pub include_hidden: Bool = false
+    pub use_default_ignores: Bool = true
+    pub excludes: List[String] = []
+    pub count_only: Bool = false
+    pub workers: Int = 16
 
 pub struct FindResult:
     pub count: Int
     pub output: String
 
 struct DirTask:
-    pub path: String
-    pub depth: Int
-
-fn default_config() -> FindConfig:
-    return FindConfig(
-        "",
-        [],
-        [],
-        TypeFilter.Any,
-        0,
-        false,
-        true,
-        [],
-        false,
-        DEFAULT_WORKERS,
-    )
+    path: String
+    depth: Int
 
 fn dir_prefix(dir_path: String) -> String:
     if dir_path.len() == 0:
@@ -57,285 +49,193 @@ fn dir_prefix(dir_path: String) -> String:
         return "/"
     return trimmed + "/"
 
-struct FindMatcher:
-    pat: Bytes
-    pat_len: Int
-    pat0: Int
-    exts: List[Bytes]
-    has_exts: Bool
+# What an entry has to be, with every text as bytes.
+struct Matcher:
+    pattern: Bytes
+    extensions: List[Bytes]
     excludes: List[Bytes]
-    has_excludes: Bool
-    type_code: Int
-    slab_flags: Int
+    type_filter: TypeFilter
     max_depth: Int
     include_hidden: Bool
     use_default_ignores: Bool
     count_only: Bool
 
-fn build_matcher(cfg: FindConfig) -> FindMatcher:
-    mut exts: List[Bytes] := []
-    for ext in cfg.extensions:
-        exts.push(bytes.from_string_utf8(ext))
-    mut excludes: List[Bytes] := []
-    for ex in cfg.excludes:
-        excludes.push(bytes.from_string_utf8(ex))
-    pat := bytes.from_string_utf8(cfg.pattern)
-    pat_len := pat.len()
-    pat0 := if pat_len > 0: pat[0] else: 0
-    type_code := match cfg.type_filter:
-        TypeFilter.FileOnly => 1
-        TypeFilter.DirOnly => 2
-        TypeFilter.Any => 0
-    has_exts := exts.len() > 0
-    # Pass LIST_DIR_SKIP_SYMLINKS (4) whenever symlinks can never match (-t f or -t d).
-    slab_flags := if type_code != 0: 4 else: 0
-    return FindMatcher(
-        pat,
-        pat_len,
-        pat0,
-        exts,
-        has_exts,
-        excludes,
-        excludes.len() > 0,
-        type_code,
-        slab_flags,
-        cfg.max_depth,
-        cfg.include_hidden,
-        cfg.use_default_ignores,
-        cfg.count_only,
+fn new_matcher(cfg: FindConfig) -> Matcher:
+    return Matcher(
+        pattern: bytes.from_string_utf8(cfg.pattern),
+        extensions: cfg.extensions.map(fn(text: String) => bytes.from_string_utf8(text)),
+        excludes: cfg.excludes.map(fn(text: String) => bytes.from_string_utf8(text)),
+        type_filter: cfg.type_filter,
+        max_depth: cfg.max_depth,
+        include_hidden: cfg.include_hidden,
+        use_default_ignores: cfg.use_default_ignores,
+        count_only: cfg.count_only,
     )
 
-fn span_eq(slab: Bytes, off: Int, nlen: Int, target: Bytes) -> Bool:
-    if nlen != target.len():
+# The matches so far, one line each in `out`.
+struct Found:
+    out: ByteBuffer
+    count: Int = 0
+
+# The names below are the bytes of `slab` from `start` to `end`.
+
+fn span_eq(slab: Bytes, start: Int, end: Int, target: Bytes) -> Bool:
+    if end - start != target.len():
         return false
-    if nlen == 0:
-        return true
-    if slab[off] != target[0]:
-        return false
-    for i in 1..nlen:
-        if slab[off + i] != target[i]:
+    for i in 0..target.len():
+        if slab[start + i] != target[i]:
             return false
     return true
 
-fn span_ends_with(slab: Bytes, off: Int, nlen: Int, suf: Bytes) -> Bool:
-    slen := suf.len()
-    if slen > nlen:
-        return false
-    base := off + (nlen - slen)
-    for i in 0..slen:
-        if slab[base + i] != suf[i]:
-            return false
-    return true
+fn is_default_ignored(slab: Bytes, start: Int, end: Int) -> Bool:
+    length := end - start
+    if length == 4:
+        return bytes.read_word(slab, start, 4) == GIT_WORD
+    if length == 6:
+        return bytes.read_word(slab, start, 6) == TARGET_WORD
+    return length == 12 and bytes.read_word(slab, start, 8) == NODE_MOD_WORD and bytes.read_word(slab, start + 8, 4) == ULES_WORD
 
-fn span_contains(slab: Bytes, off: Int, nlen: Int, pat: Bytes, plen: Int, first: Int) -> Bool:
-    if plen == 0:
+fn is_skipped(slab: Bytes, start: Int, end: Int, matcher: Matcher) -> Bool:
+    if start >= end or (not matcher.include_hidden and slab[start] == 46):
         return true
-    if plen > nlen:
-        return false
-    limit := off + nlen - plen
-    mut i := off
-    if plen == 1:
-        while i <= limit:
-            if slab[i] == first:
-                return true
-            i += 1
-        return false
-    while i <= limit:
-        if slab[i] == first:
-            mut ok := true
-            for j in 1..plen:
-                if slab[i + j] != pat[j]:
-                    ok = false
-                    break
-            if ok:
-                return true
-        i += 1
+    return matcher.use_default_ignores and is_default_ignored(slab, start, end)
+
+fn is_excluded(slab: Bytes, start: Int, end: Int, excludes: List[Bytes]) -> Bool:
+    for i in 0..excludes.len():
+        if span_eq(slab, start, end, excludes[i]):
+            return true
     return false
 
-fn is_default_ignored_span(slab: Bytes, off: Int, nlen: Int) -> Bool:
-    if nlen == 4:
-        return slab[off] == 46 and slab[off + 1] == 103 and slab[off + 2] == 105 and slab[off + 3] == 116
-    if nlen == 6:
-        return slab[off] == 116 and slab[off + 1] == 97 and slab[off + 2] == 114 and slab[off + 3] == 103 and slab[off + 4] == 101 and slab[off + 5] == 116
-    if nlen == 12:
-        return slab[off] == 110 and slab[off + 1] == 111 and slab[off + 2] == 100 and slab[off + 3] == 101 and slab[off + 4] == 95 and slab[off + 5] == 109 and slab[off + 6] == 111 and slab[off + 7] == 100 and slab[off + 8] == 117 and slab[off + 9] == 108 and slab[off + 10] == 101 and slab[off + 11] == 115
+fn has_extension(slab: Bytes, start: Int, end: Int, extensions: List[Bytes]) -> Bool:
+    for i in 0..extensions.len():
+        at := end - extensions[i].len()
+        if at >= start and span_eq(slab, at, end, extensions[i]):
+            return true
     return false
 
-fn should_skip_span(slab: Bytes, off: Int, nlen: Int, m: FindMatcher) -> Bool:
-    if nlen <= 0:
-        return true
-    if not m.include_hidden and slab[off] == 46:
-        return true
-    if m.use_default_ignores and is_default_ignored_span(slab, off, nlen):
-        return true
-    if m.has_excludes:
-        for ex in m.excludes:
-            if span_eq(slab, off, nlen, ex):
-                return true
-    return false
-
-fn matches_span(slab: Bytes, off: Int, nlen: Int, is_dir: Bool, is_file: Bool, m: FindMatcher, pat: Bytes) -> Bool:
-    if m.type_code == 1 and not is_file:
-        return false
-    if m.type_code == 2 and not is_dir:
-        return false
-    if m.has_exts:
-        if is_dir:
-            return false
-        mut ext_ok := false
-        for ext in m.exts:
-            if span_ends_with(slab, off, nlen, ext):
-                ext_ok = true
-                break
-        if not ext_ok:
-            return false
-    if m.pat_len > 0:
-        return span_contains(slab, off, nlen, pat, m.pat_len, m.pat0)
-    return true
-
-fn scan_dir_slab(dir_path: String, slab: Bytes, depth: Int, m: FindMatcher, buf: ByteBuffer, child_dirs: List[DirTask]) -> Int:
-    pat := m.pat
+# Read a folder. Its matches go to `found`, and the folders to go into to `child_dirs`. An entry
+# has a letter for its kind (D for a folder, F for a file), the length of its name in 2 bytes
+# and the name.
+fn scan_dir(path: String, slab: Bytes, depth: Int, matcher: Matcher, found: Found, child_dirs: List[DirTask]):
+    pattern := matcher.pattern
+    extensions := matcher.extensions
+    excludes := matcher.excludes
+    has_excludes := excludes.len() > 0
+    # the kind that an entry must be of
+    wanted := match matcher.type_filter:
+        TypeFilter.Any => 0
+        TypeFilter.FileOnly => 70
+        TypeFilter.DirOnly => 68
+    out := found.out
+    size := slab.len()
+    # where the pattern comes next in `slab`, which is before `start` when it isn't known
+    mut hit := -1
+    can_descend := depth < MAX_WALK_DEPTH and (matcher.max_depth == 0 or depth < matcher.max_depth)
+    # made when the first entry needs it
     mut prefix := ""
     mut prefix_bytes := bytes.empty()
-    mut count := 0
-    can_descend := depth < MAX_WALK_DEPTH and (m.max_depth == 0 or depth < m.max_depth)
-    mut pos := 0
-    slen := slab.len()
-    while pos + 3 <= slen:
-        kind := slab[pos]
-        nlen := slab[pos + 1] + slab[pos + 2] * 256
-        name_off := pos + 3
-        pos = name_off + nlen
-        if pos > slen:
-            break
-        if should_skip_span(slab, name_off, nlen, m):
+    mut next := 0
+    while next + 3 <= size:
+        kind := slab[next]
+        start := next + 3
+        end := start + slab[next + 1] + slab[next + 2] * 256
+        if end > size:
+            return
+        next = end
+        if is_skipped(slab, start, end, matcher) or (has_excludes and is_excluded(slab, start, end, excludes)):
             continue
-        is_dir := kind == 68
-        is_file := kind == 70
-        if matches_span(slab, name_off, nlen, is_dir, is_file, m, pat):
-            count += 1
-            if not m.count_only:
-                if prefix_bytes.len() == 0:
-                    prefix = dir_prefix(dir_path)
-                    prefix_bytes = bytes.from_string_utf8(prefix)
-                _w1 := buf.write(prefix_bytes) catch 0
-                _w2 := buf.write_range(slab, name_off, nlen)
-                _w3 := buf.write_word(10, 1)
-        if is_dir and can_descend:
-            if prefix.len() == 0:
-                prefix = dir_prefix(dir_path)
-            name := bytes.substring_utf8(slab, name_off, name_off + nlen) catch ""
+        mut fits := wanted == 0 or kind == wanted
+        if fits and extensions.len() > 0:
+            fits = kind != 68 and has_extension(slab, start, end, extensions)
+        if fits and pattern.len() > 0:
+            if hit < start:
+                hit = bytes.index_of_from(slab, pattern, start)
+                if hit < 0:
+                    hit = size
+            fits = hit + pattern.len() <= end
+        goes_in := kind == 68 and can_descend
+        if not (fits or goes_in):
+            continue
+        if prefix.len() == 0:
+            prefix = dir_prefix(path)
+            prefix_bytes = bytes.from_string_utf8(prefix)
+        if fits:
+            found.count += 1
+            if not matcher.count_only:
+                out.write(prefix_bytes) catch 0
+                out.write_range(slab, start, end - start)
+                out.write_word(10, 1)
+        if goes_in:
+            name := bytes.substring_utf8(slab, start, end) catch ""
             if name.len() > 0:
                 child_dirs.push(DirTask(prefix + name, depth + 1))
-    return count
 
-fn scan_dir_into(dir_path: String, depth: Int, m: FindMatcher, buf: ByteBuffer, child_dirs: List[DirTask]) -> Int:
-    if depth > MAX_WALK_DEPTH or (m.max_depth > 0 and depth > m.max_depth):
-        return 0
-    slab := fs.dir_slab(dir_path, m.slab_flags) catch:
-        return 0
-    return scan_dir_slab(dir_path, slab, depth, m, buf, child_dirs)
+# The entries of a folder. Symlinks are left out (4) when only files or only folders match.
+fn read_dir(path: String, matcher: Matcher) -> Bytes!:
+    return fs.dir_slab(path, if matcher.type_filter == TypeFilter.Any: 0 else: 4)!
 
-fn walk_into(dir_path: String, depth: Int, m: FindMatcher, buf: ByteBuffer) -> Int:
+fn walk(path: String, depth: Int, matcher: Matcher, found: Found):
     mut children: List[DirTask] := []
-    mut count := scan_dir_into(dir_path, depth, m, buf, children)
+    scan_dir(path, read_dir(path, matcher) catch bytes.empty(), depth, matcher, found, children)
     for child in children:
-        count += walk_into(child.path, child.depth, m, buf)
-    return count
+        walk(child.path, child.depth, matcher, found)
 
-fn clone_list_str(src: List[String]) -> List[String]:
-    mut out: List[String] := []
-    for item in src:
-        out.push(item)
-    return out
-
-fn clone_config(cfg: FindConfig) -> FindConfig:
-    return FindConfig(
-        cfg.pattern,
-        [],
-        clone_list_str(cfg.extensions),
-        cfg.type_filter,
-        cfg.max_depth,
-        cfg.include_hidden,
-        cfg.use_default_ignores,
-        clone_list_str(cfg.excludes),
-        cfg.count_only,
-        cfg.workers,
-    )
+fn copy_config(cfg: FindConfig) -> FindConfig:
+    return FindConfig(pattern: cfg.pattern, extensions: cfg.extensions.copy(), type_filter: cfg.type_filter, max_depth: cfg.max_depth, include_hidden: cfg.include_hidden, use_default_ignores: cfg.use_default_ignores, excludes: cfg.excludes.copy(), count_only: cfg.count_only)
 
 fn worker(jobs: Channel[DirTask], pending: AtomicInt, cfg: FindConfig) -> FindResult:
-    buf := bytes.buffer()
-    defer buf.free()
-    m := build_matcher(cfg)
-    mut total := 0
+    matcher := new_matcher(cfg)
+    found := Found(bytes.buffer())
     mut children: List[DirTask] := []
     while let task = jobs.recv():
         children.clear()
-        total += scan_dir_into(task.path, task.depth, m, buf, children)
+        scan_dir(task.path, read_dir(task.path, matcher) catch bytes.empty(), task.depth, matcher, found, children)
         for child in children:
             pending.fetch_add(1)
             if not jobs.try_send(DirTask(child.path, child.depth)):
                 pending.fetch_sub(1)
-                total += walk_into(child.path, child.depth, m, buf)
+                walk(child.path, child.depth, matcher, found)
         if pending.fetch_sub(1) == 1:
             jobs.close()
-    return FindResult(total, buf.string())
+    return FindResult(found.count, found.out.string())
 
 # Walk configured root directories in parallel and collect matching entries.
 pub fn run_find(cfg: FindConfig) -> FindResult!:
-    mut roots := cfg.paths
-    if roots.len() == 0:
-        roots = ["."]
-
-    out := bytes.buffer()
-    defer out.free()
-    m := build_matcher(cfg)
-    mut total := 0
-    mut work_dirs: List[DirTask] := []
-
-    for root in roots:
+    matcher := new_matcher(cfg)
+    found := Found(bytes.buffer())
+    mut dirs: List[DirTask] := []
+    for root in if cfg.paths.len() == 0: ["."] else: cfg.paths:
         if not fs.is_dir(root):
             fail "not a directory: " + root
-        slab := fs.dir_slab(root, m.slab_flags)!
-        total += scan_dir_slab(root, slab, 1, m, out, work_dirs)
+        scan_dir(root, read_dir(root, matcher)!, 1, matcher, found, dirs)
 
-    if work_dirs.len() > 0:
-        if cfg.workers <= 1:
-            for t in work_dirs:
-                total += walk_into(t.path, t.depth, m, out)
-        else:
-            # Expand top directory level(s) synchronously so the worker pool
-            # starts with enough directories to spread across OS threads.
-            target_seeds := cfg.workers * 2
-            mut head := 0
-            while head < work_dirs.len() and (work_dirs.len() - head) < target_seeds:
-                task := work_dirs[head]
-                head += 1
-                total += scan_dir_into(task.path, task.depth, m, out, work_dirs)
+    # read folders here until there are enough to start the workers with
+    mut first := 0
+    while cfg.workers > 1 and first < dirs.len() and dirs.len() - first < cfg.workers * 2:
+        dir := dirs[first]
+        first += 1
+        scan_dir(dir.path, read_dir(dir.path, matcher) catch bytes.empty(), dir.depth, matcher, found, dirs)
 
-            remaining := work_dirs.len() - head
-            if remaining > 0:
-                jobs := Channel[DirTask](16384)
-                pending := AtomicInt(0)
-                for si in head..work_dirs.len():
-                    pending.fetch_add(1)
-                    if not jobs.try_send(DirTask(work_dirs[si].path, work_dirs[si].depth)):
-                        pending.fetch_sub(1)
-                        total += walk_into(work_dirs[si].path, work_dirs[si].depth, m, out)
-                if pending.load() > 0:
-                    mut handles: List[Task[FindResult]] := []
-                    for i in 0..cfg.workers:
-                        wcfg := clone_config(cfg)
-                        handles.push(spawn worker(jobs, pending, wcfg))
-                    for h in handles:
-                        r := await h
-                        total += r.count
-                        if not cfg.count_only and r.output.len() > 0:
-                            _w := out.write_string_utf8(r.output) catch 0
+    if cfg.workers > 1 and first < dirs.len():
+        jobs := Channel[DirTask](16384)
+        pending := AtomicInt(dirs.len() - first)
+        for i in first..dirs.len():
+            if not jobs.try_send(DirTask(dirs[i].path, dirs[i].depth)):
+                pending.fetch_sub(1)
+                walk(dirs[i].path, dirs[i].depth, matcher, found)
+        mut handles: List[Task[FindResult]] := []
+        for _ in 0..cfg.workers:
+            copy := copy_config(cfg)
+            handles.push(spawn worker(jobs, pending, copy))
+        for handle in handles:
+            part := await handle
+            found.count += part.count
+            found.out.write_string_utf8(part.output) catch 0
+    elif cfg.workers <= 1:
+        for dir in dirs:
+            walk(dir.path, dir.depth, matcher, found)
 
-    if cfg.count_only:
-        return FindResult(total, "{total}\n")
-    return FindResult(total, out.string())
+    return FindResult(found.count, if cfg.count_only: "{found.count}\n" else: found.out.string())
 
 fn normalize_ext(ext: String) -> String:
     if ext.starts_with("."):
@@ -364,7 +264,7 @@ fn usage_text() -> String:
 
 # Parse command-line arguments into a `FindConfig`.
 pub fn parse_args(argv: List[String]) -> FindConfig!:
-    mut cfg := default_config()
+    cfg := FindConfig()
     mut positional: List[String] := []
     mut after_dd := false
     mut i := 1

@@ -772,125 +772,97 @@ fn usage_text() -> String:
     ]
     return lines.join("\n") + "\n"
 
+# The error when nothing comes after an option, or "" for an option without a value.
+fn missing_value(option: String) -> String:
+    return match option:
+        "-F" | "--field-separator" | "-O" | "--ofs" | "-w" | "--workers" => "missing value for " + option
+        "--where" => "missing expression for --where"
+        "--print" => "missing column list for --print"
+        "--sum" => "missing column for --sum"
+        "--gsub" => "missing spec for --gsub (expected col:old:new)"
+        _ => ""
+
+fn parse_workers(text: String) -> Int!:
+    count := parse_int(text) catch:
+        fail "invalid worker count: " + text
+    if count < 1 or count > MAX_WORKERS:
+        fail "worker count must be between 1 and {MAX_WORKERS}"
+    return count
+
+# Set what `--gsub` replaces, and return its column.
+fn set_gsub(spec: String, cfg: AwkConfig) -> Int!:
+    c1 := spec.index_of(":")
+    if c1 <= 0:
+        fail "invalid --gsub spec (expected col:old:new): " + spec
+    rest := spec.substring(c1 + 1, spec.len())
+    c2 := rest.index_of(":")
+    if c2 <= 0:
+        fail "invalid --gsub spec (expected col:old:new): " + spec
+    col := parse_col_ref(spec.substring(0, c1))!
+    cfg.gsub_spec = new_gsub_spec(col, rest.substring(0, c2), rest.substring(c2 + 1, rest.len()))
+    return col
+
 # Parse command-line arguments into an `AwkConfig`.
 pub fn parse_args(argv: List[String]) -> AwkConfig!:
     cfg := AwkConfig()
-    mut after_dd := false
     mut i := 1
     while i < argv.len():
         arg := argv[i]
-        if after_dd:
-            cfg.files.push(arg)
-            i += 1
-            continue
-        if arg == "--":
-            after_dd = true
-            i += 1
-            continue
-        if arg == "-F" or arg == "--field-separator":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.sep_byte = parse_sep_byte(argv[i + 1])!
-            cfg.whitespace_mode = false
-            i += 2
-            continue
-        if arg.starts_with("-F") and arg.len() > 2:
-            cfg.sep_byte = parse_sep_byte(arg.substring(2, arg.len()))!
-            cfg.whitespace_mode = false
-            i += 1
-            continue
-        if arg == "-O" or arg == "--ofs":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.ofs = argv[i + 1]
-            i += 2
-            continue
-        if arg == "--where":
-            if i + 1 >= argv.len():
-                fail "missing expression for --where"
-            for clause in split_outside_quotes(argv[i + 1], "&&"):
-                predicate := parse_predicate(clause)!
-                cfg.max_col = max(cfg.max_col, predicate.col)
-                cfg.predicates.push(predicate)
-            i += 2
-            continue
-        if arg == "--print":
-            if i + 1 >= argv.len():
-                fail "missing column list for --print"
-            for item in argv[i + 1].split(","):
-                col := parse_col_ref(item)!
-                cfg.max_col = max(cfg.max_col, col)
-                cfg.print_cols.push(col)
-            i += 2
-            continue
-        if arg == "--sum":
-            if i + 1 >= argv.len():
-                fail "missing column for --sum"
-            col := parse_col_ref(argv[i + 1])!
-            if col == 0:
-                fail "--sum requires a 1-based column"
-            cfg.sum_col = col
-            cfg.max_col = max(cfg.max_col, col)
-            i += 2
-            continue
-        if arg == "--count":
-            cfg.count_only = true
-            i += 1
-            continue
-        if arg == "--stats":
-            cfg.stats_mode = true
-            i += 1
-            continue
-        if arg == "--gsub":
-            if i + 1 >= argv.len():
-                fail "missing spec for --gsub (expected col:old:new)"
-            spec := argv[i + 1]
-            c1 := spec.index_of(":")
-            if c1 <= 0:
-                fail "invalid --gsub spec (expected col:old:new): " + spec
-            rest := spec.substring(c1 + 1, spec.len())
-            c2 := rest.index_of(":")
-            if c2 <= 0:
-                fail "invalid --gsub spec (expected col:old:new): " + spec
-            col := parse_col_ref(spec.substring(0, c1))!
-            cfg.gsub_spec = new_gsub_spec(col, rest.substring(0, c2), rest.substring(c2 + 1, rest.len()))
-            cfg.max_col = max(cfg.max_col, col)
-            i += 2
-            continue
-        if arg == "-w" or arg == "--workers":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            w := parse_int(argv[i + 1]) catch:
-                fail "invalid worker count: " + argv[i + 1]
-            if w < 1 or w > MAX_WORKERS:
-                fail "worker count must be between 1 and {MAX_WORKERS}"
-            cfg.workers = w
-            i += 2
-            continue
-        if arg.starts_with("-") and arg.len() > 1:
-            fail "unknown option: " + arg
-        cfg.files.push(arg)
         i += 1
+        if arg == "--":
+            cfg.files.extend(argv.slice(i, argv.len()))
+            break
+        mut value := ""
+        if missing_value(arg) != "":
+            if i == argv.len():
+                fail missing_value(arg)
+            value = argv[i]
+            i += 1
+        match arg:
+            "-F" | "--field-separator" =>
+                cfg.sep_byte = parse_sep_byte(value)!
+                cfg.whitespace_mode = false
+            "-O" | "--ofs" => cfg.ofs = value
+            "--where" =>
+                for clause in split_outside_quotes(value, "&&"):
+                    predicate := parse_predicate(clause)!
+                    cfg.max_col = max(cfg.max_col, predicate.col)
+                    cfg.predicates.push(predicate)
+            "--print" =>
+                for item in value.split(","):
+                    col := parse_col_ref(item)!
+                    cfg.max_col = max(cfg.max_col, col)
+                    cfg.print_cols.push(col)
+            "--sum" =>
+                cfg.sum_col = parse_col_ref(value)!
+                if cfg.sum_col == 0:
+                    fail "--sum requires a 1-based column"
+                cfg.max_col = max(cfg.max_col, cfg.sum_col)
+            "--count" => cfg.count_only = true
+            "--stats" => cfg.stats_mode = true
+            "--gsub" =>
+                col := set_gsub(value, cfg)!
+                cfg.max_col = max(cfg.max_col, col)
+            "-w" | "--workers" => cfg.workers = parse_workers(value)!
+            _ =>
+                if arg.starts_with("-F"):
+                    cfg.sep_byte = parse_sep_byte(arg.substring(2, arg.len()))!
+                    cfg.whitespace_mode = false
+                    continue
+                if arg.starts_with("-") and arg.len() > 1:
+                    fail "unknown option: " + arg
+                cfg.files.push(arg)
     return cfg
 
-fn pawk_flag_takes_value(arg: String) -> Bool:
-    return arg == "-F" or arg == "--field-separator" or arg == "-O" or arg == "--ofs" or arg == "--where" or arg == "--print" or arg == "--sum" or arg == "--gsub" or arg == "-w" or arg == "--workers"
-
-fn check_help_or_version(argv: List[String]) -> Int:
+# What `--help` or `--version` prints, or "". They come before any error in the arguments.
+fn info_text(argv: List[String]) -> String:
     mut i := 1
-    while i < argv.len():
-        a := argv[i]
-        if a == "--":
-            break
-        if pawk_flag_takes_value(a):
-            i += 2
-            continue
-        if a == "-h" or a == "--help":
-            return 1
-        if a == "-V" or a == "--version":
-            return 2
-        i += 1
-    return 0
+    while i < argv.len() and argv[i] != "--":
+        match argv[i]:
+            "-h" | "--help" => return usage_text()
+            "-V" | "--version" => return "pawk 0.1.0\n"
+            _ => i += if missing_value(argv[i]) != "": 2 else: 1
+    return ""
 
 fn run_file(path: String, cfg: AwkConfig) -> AwkResult!:
     if path == "-":
@@ -932,12 +904,9 @@ fn run_chunks(file: fs.ReadFile, cfg: AwkConfig) -> AwkResult!:
 
 fn main() -> Int:
     argv := args()
-    hv := check_help_or_version(argv)
-    if hv == 1:
-        io.write_stdout(usage_text()) catch 0
-        return 0
-    if hv == 2:
-        print("pawk 0.1.0")
+    info := info_text(argv)
+    if info != "":
+        io.write_stdout(info) catch 0
         return 0
 
     cfg := parse_args(argv) catch e:

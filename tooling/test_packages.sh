@@ -685,12 +685,71 @@ $sums"
 fi
 
 # with the vendored copy still there
-sed -i 's|"../ov_helper"|"../gone"|' "$over/twice/pith.toml"
+sed 's|"../ov_helper"|"../gone"|' "$over/twice/pith.toml" > "$over/twice/pith.toml.new"
+mv "$over/twice/pith.toml.new" "$over/twice/pith.toml"
 refuses "a missing directory of a locked override is named" \
     "the directory '../gone' of the override 'left' does not exist" pith_in "$over/twice" check main.pith
+refuses "a missing override is named when checked from a parent directory" \
+    "the directory 'gone' of the override 'left' does not exist" pith_in "$over" check twice/main.pith
 rm "$over/twice/pith.lock"
 refuses "a missing directory of an override is named without a lockfile" \
     "the directory '../gone' of the override 'left' does not exist" pith_in "$over/twice" check main.pith
+
+cat > "$over/app/src/sub_missing.pith" <<'EOF'
+import dep.missing
+
+fn main():
+    print("hi")
+EOF
+refuses "a missing submodule inside an existing override keeps the module error" \
+    "cannot find module 'dep.missing'" pith_in "$over/app" check src/sub_missing.pith
+sed 's|"../local_ov"|"../gone"|' "$over/app/pith.toml" > "$over/app/pith.toml.new"
+mv "$over/app/pith.toml.new" "$over/app/pith.toml"
+refuses "a missing override is named when checked from a subdirectory" \
+    "the directory '$over/gone' of the override 'dep' does not exist" pith_in "$over/app/src" check main.pith
+
+write_package "$over/missing_path" main.pith missing_path 'dep = { path = "../no_such_dep" }' <<'EOF'
+import dep
+
+fn main():
+    print(dep.bonus().to_string())
+EOF
+refuses "a missing path dependency without a lockfile keeps the module error" \
+    "cannot find module 'dep'" pith_in "$over/missing_path" check main.pith
+
+write_package "$over/same_dir" lib.pith same_dir <<'EOF'
+pub fn value() -> Int:
+    return 7
+EOF
+write_package "$over/abs_ov" main.pith abs_ov 'dep = { path = "../same_dir" }' <<'EOF'
+import dep
+
+fn main():
+    print(dep.value().to_string())
+EOF
+quietly pith_in "$over/abs_ov" package lock
+cat >> "$over/abs_ov/pith.toml" <<EOF
+
+[overrides]
+dep = { path = "$over/same_dir" }
+EOF
+rm -rf "$over/same_dir"
+refuses "a missing absolute override matching a locked relative path is named" \
+    "the directory '$over/same_dir' of the override 'dep' does not exist" pith_in "$over/abs_ov" check main.pith
+
+write_package "$over/std_ov" main.pith std_ov <<'EOF'
+import std.no_such_module
+
+fn main():
+    print("hi")
+EOF
+cat >> "$over/std_ov/pith.toml" <<'EOF'
+
+[overrides]
+std = { path = "../gone" }
+EOF
+refuses "a missing std module is not blamed on a std override" \
+    "cannot find module 'std.no_such_module'" pith_in "$over/std_ov" check main.pith
 
 repo="$TMPDIR/branch_repo"
 write_package "$repo" lib.pith brpkg <<'EOF'

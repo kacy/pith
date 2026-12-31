@@ -464,11 +464,13 @@ fn walk_imports(imports: List[String], positions: List[(Int, Int)], source_path:
         import_timings.resolve_us += (time.mono_nanos() - resolve_started) / 1000
         if not dr_source_exists(file_path):
             mut message := "cannot find module '{mod_path}'"
-            mut hint := missing_dependency_reason(mod_path, source_path)
-            if let directory = missing_override_directory(mod_path, source_path):
-                message = "the directory '{directory}' of the override '{mod_path.split(".")[0]}' does not exist"
-                hint = "correct its path under [overrides] in pith.toml, or remove it"
-            elif hint == "":
+            mut hint := ""
+            if not is_std_path(mod_path):
+                hint = missing_dependency_reason(mod_path, source_path)
+                if let directory = missing_override_directory(mod_path, source_path):
+                    message = "the directory '{directory}' of the override '{mod_path.split(".")[0]}' does not exist"
+                    hint = "correct its path under [overrides] in pith.toml, or remove it"
+            if hint == "":
                 hint = "check the module path; standard modules are imported as std.<name>"
             walk.errors = [Diagnostic("error", "E247", message, source_path, line, col, hint)]
             return roots

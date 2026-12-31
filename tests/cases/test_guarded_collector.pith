@@ -1,0 +1,133 @@
+# a guarded value collects rows that have a list of their own, and a task takes all of them out at
+# once. each struct has another set of fields beside the list, because the types decide where a store
+# can put something.
+struct Row:
+    pub name: String
+    pub mut parts: List[String]
+
+struct Tagged:
+    pub mut parts: List[String]
+    pub mut tags: List[String]
+
+struct Count:
+    pub mut n: Int
+
+struct Rows:
+    pub mut all: List[Row]
+impl Rows:
+    fn add(row: Row):
+        self.all.push(row)
+    fn add_all(rows: List[Row]):
+        self.all.extend(rows)
+
+struct State:
+    pub mut rows: List[Row]
+    pub mut late: List[Row]
+    pub mut parts: List[List[String]]
+    pub mut tags: List[String]
+    pub mut last: Row?
+    pub mut n: Int
+impl State:
+    fn add(row: Row):
+        self.rows.push(row)
+        self.n += 1
+    fn add_parts(row: Row):
+        self.parts.push(row.parts)
+
+struct Tags:
+    pub mut all: List[Tagged]
+impl Tags:
+    fn add(row: Tagged):
+        self.all.push(row)
+
+struct Counts:
+    pub mut all: List[Count]
+    pub mut late: List[Count]
+impl Counts:
+    fn add(count: Count):
+        self.all.push(count)
+
+guard mu:
+    mut rows: Rows := Rows([])
+    mut state: State := State([], [], [], [], none, 0)
+    mut tags: Tags := Tags([])
+    mut counts: Counts := Counts([], [])
+
+fn new_row(i: Int) -> Row:
+    return Row("r{i}", ["a", "b"])
+
+fn add(i: Int):
+    locked mu:
+        rows.add(new_row(i))
+        rows.add_all([new_row(i), new_row(i)])
+        state.add(new_row(i))
+        state.add_parts(new_row(i))
+        state.late.push(new_row(i))
+        tags.add(Tagged(["a"], ["t"]))
+        counts.add(Count(1))
+
+fn take_rows() -> List[Row]:
+    locked mu:
+        taken := rows.all
+        rows.all = []
+        return taken
+
+fn take_state() -> List[Row]:
+    locked mu:
+        taken := state.rows
+        state.rows = []
+        return taken
+
+fn take_late() -> List[Row]:
+    locked mu:
+        taken := state.late
+        state.late = []
+        return taken
+
+fn take_parts() -> List[List[String]]:
+    locked mu:
+        taken := state.parts
+        state.parts = []
+        return taken
+
+fn take_tags() -> List[Tagged]:
+    locked mu:
+        taken := tags.all
+        tags.all = []
+        return taken
+
+fn take_counts() -> List[Count]:
+    locked mu:
+        taken := counts.all
+        counts.all = []
+        return taken
+
+fn grow(all: List[Row]) -> Int:
+    mut n := 0
+    for row in all:
+        row.parts.push("c")
+        n += row.parts.len()
+    return n
+
+fn work() -> Int:
+    mut n := 0
+    for i in 0..50:
+        add(i)
+        n += grow(take_rows()) + grow(take_state()) + grow(take_late())
+        for parts in take_parts():
+            parts.push("c")
+            n += parts.len()
+        for row in take_tags():
+            row.tags.push("c")
+            n += row.tags.len()
+        for count in take_counts():
+            count.n += 1
+            n += count.n
+    return n
+
+fn main():
+    a := spawn work()
+    b := spawn work()
+    n := await a + await b
+    # six rows of three parts, a row of two tags and a count of two, in each of a hundred passes
+    print("{n} in all, {take_rows().len()} rows left")

@@ -1625,6 +1625,67 @@ do:
 gives: await t$N
 other: a$N
 
+# a method that a name calls puts the value into one or two places of what the lock guards, and
+# another function takes it out of the first one
+
+[start taken_out refused]
+declare:
+    struct Kept$N:
+        pub mut one: $T
+        pub mut all: List[$T] = []
+    guard mu$N:
+        mut held$N: List[Kept$N] := [Kept$N($f)]
+    impl Kept$N:
+        fn keep(x: $T):
+            self.one = x
+            self.all.push(x)
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N[0].all[0])
+    fn take$N() -> $T:
+        locked mu$N:
+            old$N := held$N[0].one
+            held$N[0].one = $f
+            return old$N
+do:
+    locked mu$N:
+        kept$N := held$N[0]
+        kept$N.keep($e)
+    a$N := take$N()
+    t$N := spawn under$N()
+    $change a$N
+gives: await t$N
+other: a$N
+
+[start taken_out]
+declare:
+    struct Kept$N:
+        pub mut one: $T
+        pub mut all: List[$T] = []
+    guard mu$N:
+        mut held$N: List[Kept$N] := [Kept$N($f)]
+    impl Kept$N:
+        fn keep(x: $T):
+            self.one = x
+            self.all.push($f)
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N[0].all[0])
+    fn take$N() -> $T:
+        locked mu$N:
+            old$N := held$N[0].one
+            held$N[0].one = $f
+            return old$N
+do:
+    locked mu$N:
+        kept$N := held$N[0]
+        kept$N.keep($e)
+    a$N := take$N()
+    t$N := spawn under$N()
+    $change a$N
+gives: await t$N
+other: a$N
+
 [start in_a_loop]
 do:
     mut t$N: List[Task[Int]] := []

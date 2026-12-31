@@ -2956,15 +2956,17 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     # Detect duplicate stores of the same alias group into a container (or
     # self-stores), as well as internally aliased literals/calls assigned to
     # locals, and propagate them to a fixed point across `st.holders`.
-    mut seen_edges: Map[String, Bool] := {}
+    mut seen_edges: Map[String, List[AliasEvent?]] := {}
     for h, i in st.holders:
         hr := uf_find(st, h)
         dr := uf_find(st, st.held[i])
         edge_key := "{hr}:{dr}"
-        if hr == dr or (seen_edges.contains_key(edge_key) and not is_taken_once(af, body, st, groups, dr)):
+        by := st.put_by[i]
+        others := seen_edges.get_or_insert(edge_key, [])
+        is_second := others.filter(fn(other: AliasEvent?) => not is_instead_of(af, body, other, by)).len() > 0
+        others.push(by)
+        if hr == dr or (is_second and not is_taken_once(af, body, st, groups, dr)):
             st.multi_stored.insert(hr, true)
-        else:
-            seen_edges.insert(edge_key, true)
     for ev in body.events:
         if (ev.kind == "alias" or ev.kind == "part" or ev.kind == "take") and expr_has_internal_alias(af, st, ev.b):
             st.multi_stored.insert(uf_find(st, ev.a), true)
@@ -2985,7 +2987,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                 st.multi_stored.insert(hr, true)
                 ms_changed = true
     note_splits(af, body, st)
-    mut seen_store_groups: Map[String, Map[Int, String]] := {}
+    mut seen_store_groups: Map[String, Map[Int, List[AliasEvent]]] := {}
     for ev in st.guarded_stores:
         if not node_may_share(af, ev.b):
             continue
@@ -3000,16 +3002,14 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
         loop_alias := ev.loop_node >= 0 and not taken and value_escapes_loop_scope(af, body, st, groups, rv, ev.loop_node)
         mut aliases := loop_alias or expr_has_internal_alias(af, st, ev.b)
         mut cross_aliases := loop_alias and guard_has_multiple_buffer_slots(af, ev.a)
-        if not seen_store_groups.contains_key(tkey):
-            mut empty_sg: Map[Int, String] := {}
-            seen_store_groups.insert(tkey, empty_sg)
+        seen_groups := seen_store_groups.get_or_insert(tkey, {})
         for rg in reachable_groups(st, rv):
-            if seen_store_groups[tkey].contains_key(rg):
-                if not is_taken_once(af, body, st, groups, rg):
-                    aliases = true
-                    cross_aliases = cross_aliases or seen_store_groups[tkey][rg] != slot
-            else:
-                seen_store_groups[tkey].insert(rg, slot)
+            others := seen_groups.get_or_insert(rg, [])
+            firsts := others.filter(fn(other: AliasEvent) => not is_instead_of(af, body, other, ev))
+            others.push(ev)
+            if firsts.len() > 0 and not is_taken_once(af, body, st, groups, rg):
+                aliases = true
+                cross_aliases = cross_aliases or firsts.filter(fn(first: AliasEvent) => guarded_segment(first.a) != slot).len() > 0
             if st.multi_stored.contains_key(rg):
                 aliases = true
             for src in list_of(groups.all, rg):
@@ -4154,6 +4154,45 @@ fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, In
         at = parent
     return false
 
+# whether a call of the function never runs both stores: they are in two branches of a choice, or the
+# function returns between them. a loop around both is judged by itself.
+fn is_instead_of(af: AliasFlow, body: AliasBody, one: AliasEvent?, other: AliasEvent?) -> Bool:
+    if let first = one:
+        if let second = other:
+            to_first := path_to(body, first.site)
+            to_second := path_to(body, second.site)
+            if to_first.is_empty() or to_second.is_empty():
+                return false
+            if exclusive_branches(body, to_first, second.site) and exclusive_branches(body, to_second, first.site):
+                return true
+            return returns_before(af, body, first.site, second.site) or returns_before(af, body, second.site, first.site)
+    return false
+
+# the child that leads to `node`, by each node above it. it is empty for a node in a closure or a
+# `defer`, which runs at another time.
+fn path_to(body: AliasBody, node: Int) -> Map[Int, Int]:
+    mut path: Map[Int, Int] := {}
+    mut at := node
+    while at != body.decl:
+        if ",lambda,defer,errdefer,".contains(",{node_kind(at)},"):
+            return {}
+        parent := parent_of(body, at)
+        path.insert(parent, at)
+        at = parent
+    return path
+
+# whether the function has returned after `node` when it would get to `later`
+fn returns_before(af: AliasFlow, body: AliasBody, node: Int, later: Int) -> Bool:
+    if get_node(later).line <= get_node(node).line:
+        return false
+    mut at := node
+    while at != body.decl:
+        parent := parent_of(body, at)
+        if returns_after(parent, at):
+            return not inside_block(af, parent, later)
+        at = parent
+    return false
+
 # whether a statement after `child` among `parent`'s children returns or fails
 fn returns_after(parent: Int, child: Int) -> Bool:
     mut seen := false
@@ -4177,13 +4216,14 @@ fn exclusive_branches(body: AliasBody, path: Map[Int, Int], use: Int) -> Bool:
         if path.contains_key(parent):
             pn := get_node(parent)
             kind := pn.kind
-            branching := kind == "if_stmt" or kind == "if_expr" or kind == "if_let_expr" or kind == "match" or kind == "match_expr"
+            is_let := kind == "if_let" or kind == "if_let_expr"
+            branching := kind == "if_stmt" or kind == "if_expr" or is_let or kind == "match" or kind == "match_expr"
             if not branching or path[parent] == at:
                 return false
             val_branch := path[parent]
             if pn.children.len() > 0 and val_branch == pn.children[0]:
                 return false
-            if kind == "if_let_expr" and pn.children.len() > 1 and val_branch == pn.children[1]:
+            if is_let and pn.children.len() > 1 and val_branch == pn.children[1]:
                 return false
             vbn := get_node(val_branch)
             if (vbn.kind == "elif" or vbn.kind == "elif_branch") and vbn.children.len() > 0 and path.contains_key(val_branch) and path[val_branch] == vbn.children[0]:

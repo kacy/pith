@@ -3726,7 +3726,7 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
         mut members: List[Int] := [root]
         if g.members.contains_key(root):
             members = g.members[root]
-        note := if tied.contains_key(root): " ('{called_name(tied[root])}' puts one value {IN_TWO_PLACES}, in line {get_node(tied[root]).line})" else: store_note(st, g, root, groups)
+        note := if tied.contains_key(root): call_note(tied[root]) else: store_note(st, g, root, groups)
         name := holder_name(members, members[0]) + note
         mut own_params: List[String] := []
         for m in members:
@@ -3764,7 +3764,8 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
         if used_again(af, body, members, value):
             if not frozen_only:
                 used := members.filter(fn(m: Int) => used_again(af, body, [m], value))
-                return "{if used.is_empty(): name else: "'{local_name(used[0])}'{note}"}, which this scope uses again"
+                why := if note == "": tie_note(st, root, groups) else: note
+                return "{holder_name(members, if used.is_empty(): members[0] else: used[0])}{why}, which this scope uses again"
             if g.mutated.contains_key(root):
                 return name + ", which this scope still changes in place"
         if not frozen_only or g.mutated.contains_key(root):
@@ -3811,6 +3812,24 @@ fn store_note(st: AliasSolve, g: AliasGroups, held: Int, groups: List[Int]) -> S
         if uf_find(st, edge.held) == held and root != held and groups.contains(root):
             return " {STORED_IN_A_PART} {holder_name(g.members.get_default(root, []), edge.holder)}, in line {get_node(edge.store.site).line})"
     return ""
+
+# the call that made the group `root` and one of `groups` hold each other, or ""
+fn tie_note(st: AliasSolve, root: Int, groups: List[Int]) -> String:
+    others := groups.filter(fn(other: Int) => other != root)
+    mut calls: List[Int] := []
+    for h, i in st.holders:
+        if let by = st.put_by[i]:
+            if uf_find(st, h) == root and others.contains(uf_find(st, st.held[i])) and is_put_in_two(by.site):
+                calls.push(by.site)
+    for h, i in st.holders:
+        if let by = st.put_by[i]:
+            if calls.contains(by.site) and uf_find(st, st.held[i]) == root and others.contains(uf_find(st, h)):
+                return call_note(by.site)
+    return ""
+
+# how a message says which call has put one value in two places
+fn call_note(call: Int) -> String:
+    return " ('{called_name(call)}' puts one value {IN_TWO_PLACES}, in line {get_node(call).line})"
 
 # the name of the function that a node calls or starts as a task
 fn called_name(idx: Int) -> String:

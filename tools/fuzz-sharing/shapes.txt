@@ -1686,6 +1686,149 @@ do:
 gives: await t$N
 other: a$N
 
+# a method puts the value into one of two places, or into both because the condition stores it too.
+# another function takes what is in the first one.
+
+[start stored_in_a_branch]
+declare:
+    struct Sorted$N:
+        pub mut one: List[$T] = []
+        pub mut all: List[$T] = []
+    guard mu$N:
+        mut held$N: Sorted$N := Sorted$N()
+    impl Sorted$N:
+        fn first(x: $T) -> Bool:
+            self.one.push(x)
+            return true
+        fn keep(x: $T, is_first: Bool):
+            if is_first:
+                self.one.push(x)
+            else:
+                self.all.push(x)
+    fn under$N() -> Int:
+        locked mu$N:
+            mut n$N := 0
+            for x$N in held$N.all:
+                n$N += $k(x$N)
+            return n$N
+    fn take$N() -> List[$T]:
+        locked mu$N:
+            old$N := held$N.one
+            held$N.one = []
+            return old$N
+do:
+    locked mu$N:
+        to$N := held$N
+        to$N.keep($e, true)
+        to$N.keep($f, false)
+    a$N := take$N()
+    t$N := spawn under$N()
+    n$N := $k(a$N[0])
+gives: await t$N
+other: a$N[0]
+
+[start stored_in_a_branch refused]
+declare:
+    struct Sorted$N:
+        pub mut one: List[$T] = []
+        pub mut all: List[$T] = []
+    guard mu$N:
+        mut held$N: Sorted$N := Sorted$N()
+    impl Sorted$N:
+        fn first(x: $T) -> Bool:
+            self.one.push(x)
+            return true
+        fn keep(x: $T, is_first: Bool):
+            if is_first and self.first(x):
+                self.all.push(x)
+            else:
+                self.all.push(x)
+    fn under$N() -> Int:
+        locked mu$N:
+            mut n$N := 0
+            for x$N in held$N.all:
+                n$N += $k(x$N)
+            return n$N
+    fn take$N() -> List[$T]:
+        locked mu$N:
+            old$N := held$N.one
+            held$N.one = []
+            return old$N
+do:
+    locked mu$N:
+        to$N := held$N
+        to$N.keep($e, true)
+        to$N.keep($f, false)
+    a$N := take$N()
+    t$N := spawn under$N()
+    n$N := $k(a$N[0])
+gives: await t$N
+other: a$N[0]
+
+# a function gets the value between the line that takes it and the one that puts a new one there. it
+# may keep it under the lock.
+
+[start taken_after_a_look]
+declare:
+    struct Seen$N:
+        pub mut last: List[$T] = []
+    guard mu$N:
+        mut held$N: List[$T] := [$f]
+        mut seen$N: Seen$N := Seen$N()
+    fn look$N(x: $T, i: Int) -> Int:
+        return [1, 2][i % 2]
+    fn under$N() -> Int:
+        locked mu$N:
+            mut n$N := $k(held$N[0])
+            for x$N in seen$N.last:
+                n$N += $k(x$N)
+            return n$N
+    fn take$N(i: Int) -> $T:
+        locked mu$N:
+            old$N := held$N[0]
+            n$N := look$N(old$N, i)
+            held$N[0] = $f
+            return old$N
+do:
+    locked mu$N:
+        held$N[0] = $e
+    a$N := take$N($N)
+    t$N := spawn under$N()
+    n$N := $k(a$N)
+gives: await t$N
+other: a$N
+
+[start taken_after_a_look refused]
+declare:
+    struct Seen$N:
+        pub mut last: List[$T] = []
+    guard mu$N:
+        mut held$N: List[$T] := [$f]
+        mut seen$N: Seen$N := Seen$N()
+    fn look$N(x: $T, i: Int) -> Int holding mu$N:
+        seen$N.last.push(x)
+        return [1, 2][i % 2]
+    fn under$N() -> Int:
+        locked mu$N:
+            mut n$N := $k(held$N[0])
+            for x$N in seen$N.last:
+                n$N += $k(x$N)
+            return n$N
+    fn take$N(i: Int) -> $T:
+        locked mu$N:
+            old$N := held$N[0]
+            n$N := look$N(old$N, i)
+            held$N[0] = $f
+            return old$N
+do:
+    locked mu$N:
+        held$N[0] = $e
+    a$N := take$N($N)
+    t$N := spawn under$N()
+    n$N := $k(a$N)
+gives: await t$N
+other: a$N
+
 [start in_a_loop]
 do:
     mut t$N: List[Task[Int]] := []

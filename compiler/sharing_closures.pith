@@ -101,12 +101,12 @@ pub fn closure_sharing_errors_with_graph(roots: List[Int], files: List[String], 
     mut bt_idx := 0
     while missing:
         missing = false
-        for targets in flow.call_targets.values():
-            for t in targets:
+        for call in flow.call_targets.keys().sort():
+            for t in flow.call_targets[call]:
                 if not flow.walked.contains_key(t) and flow.fns.module_of.contains_key(t):
                     flow_fn(flow, t, flow.fns.module_of[t])
                     missing = true
-        for vf in flow.value_fns.keys():
+        for vf in flow.value_fns.keys().sort():
             if not flow.walked.contains_key(vf) and flow.fns.module_of.contains_key(vf):
                 flow_fn(flow, vf, flow.fns.module_of[vf])
                 missing = true
@@ -289,8 +289,8 @@ fn expr_container_slots(flow: TaskFlow, idx: Int, out: List[String]):
                 expr_container_slots(flow, child, out)
 
 fn build_container_aliases(flow: TaskFlow):
-    for dst_slot, exprs in flow.sources:
-        for expr in exprs:
+    for dst_slot in flow.sources.keys().sort():
+        for expr in flow.sources[dst_slot]:
             mut srcs: List[String] := []
             expr_container_slots(flow, expr, srcs)
             for src_slot in srcs:

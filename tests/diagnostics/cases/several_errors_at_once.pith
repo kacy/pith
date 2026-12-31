@@ -1,0 +1,50 @@
+# the order of a map varies from run to run. the errors come in one order all the same, and each names
+# one place: the first one in the source.
+
+struct Page:
+    pub mut rows: List[String]
+    pub mut notes: List[String]
+
+struct Shelf:
+    pub mut rows: List[String]
+
+mut lines: List[String] := ["a"]
+
+fn grow(rows: List[String]) -> Int:
+    rows.push("b")
+    return rows.len()
+
+fn count(page: Page) -> Int:
+    return page.rows.len() + page.notes.len()
+
+# this one hands four of its parameters to another task
+
+fn start(first: List[String], second: List[String], third: List[String], fourth: List[String]) -> Int:
+    one := spawn count(Page(first, second))
+    two := spawn count(Page(third, fourth))
+    return await one + await two
+
+fn hand_on_four() -> Int:
+    first := ["a"]
+    second := ["b"]
+    third := ["c"]
+    fourth := ["d"]
+    n := start(first, second, third, fourth)
+    return n + first.len() + second.len() + third.len() + fourth.len()
+
+# this one changes a list that every task can reach, under several names
+
+fn same(shelf: Shelf) -> Shelf:
+    return shelf
+
+fn change_under_names() -> Int:
+    shelf := Shelf(lines)
+    second := same(shelf)
+    third := same(second)
+    third.rows.push("b")
+    second.rows.push("c")
+    shelf.rows.push("d")
+    return grow(lines)
+
+fn main():
+    print("{hand_on_four()} {change_under_names()}")

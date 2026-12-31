@@ -2133,6 +2133,9 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
     if node.value.contains(" of "):
         check_tuple_binding(node_idx, scope_id)
         return
+    tuple := tuple_of_binding(node_idx)
+    if tuple != "" and tuple_of_binding(lookup_binding_decl_node(scope_id, name)) == tuple:
+        report_second_value(node_idx, name)
     # children: [type_expr?, value_expr]
     # if 2 children -> first is type annotation, second is value
     # if 1 child -> no annotation, child is value
@@ -2216,6 +2219,16 @@ fn check_tuple_binding(node_idx: Int, scope_id: Int):
         else:
             c_set_expr_type(node_idx, val_type)
     define_binding_at(scope_id, name, val_type, false, node_idx)
+
+# the hidden name of the tuple that `binding` takes an element of, or "" when it is no name of a
+# tuple binding.
+fn tuple_of_binding(binding: Int) -> String:
+    if binding < 0 or node_child_count(binding) != 1:
+        return ""
+    value := get_node(node_child(binding, 0))
+    if value.kind != "field_access" or not node_value(value.children[0]).starts_with("__tuple_"):
+        return ""
+    return node_value(value.children[0])
 
 # `weak name := expr` holds a struct without keeping it alive. the type of the binding is an
 # optional of the struct's type, as for a weak field (E249): each read gives the struct, or `none`
@@ -2755,6 +2768,7 @@ fn check_while_statement(node: Node, scope_id: Int):
 # subject. bindings are visible only in the matched branch (loop body).
 fn check_let_pattern(pat_idx: Int, subj_idx: Int, branch_scope: Int, outer_scope: Int, form: String):
     bindings := pattern_bindings(pat_idx)
+    refuse_repeated_bindings(pat_idx, {})
     match_let_pattern(pat_idx, subj_idx, branch_scope, outer_scope, form)
     bind_refused_names(bindings, branch_scope)
 
@@ -2915,6 +2929,8 @@ fn check_for_statement(node: Node, scope_id: Int):
         c_set_expr_type(node.children[2], elem_type)
         if node.children.len() >= 4:
             idx_name := get_node(node.children[3]).value
+            if idx_name == elem_name and idx_name != "_":
+                report_second_value(node.children[3], idx_name)
             note_fn_binding_name(idx_name, node.children[3])
             define_binding_at(loop_scope, idx_name, second_type, false, node.children[3])
             c_set_expr_type(node.children[3], second_type)
@@ -7007,6 +7023,7 @@ fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: I
     arm_scope := create_scope(scope_id)
     # check pattern
     bindings := pattern_bindings(arm.children[0])
+    refuse_repeated_bindings(arm.children[0], {})
     walk.pattern_rejected = false
     check_pattern_match(arm.children[0], subject_type, arm_scope)
     # a match in the guard or the body sets it again
@@ -7250,19 +7267,11 @@ fn check_or_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
     if pat.children.len() < 2:
         return
     first := pattern_bindings(pat.children[0])
-    dup_first := first_duplicate_pattern_binding(first)
-    if dup_first != "":
-        report_error_at(pat.children[0], "E228", "duplicate binding '" + dup_first + "' in or-pattern alternative")
-        return
     for alt, ai in pat.children:
         if ai == 0:
             continue
         these := pattern_bindings(alt)
-        dup_alt := first_duplicate_pattern_binding(these)
-        if dup_alt != "":
-            report_error_at(alt, "E228", "duplicate binding '" + dup_alt + "' in or-pattern alternative")
-            return
-        mut differs := these.len() != first.len()
+        mut differs := false
         for b in first:
             mut matched := false
             for other in these:
@@ -7281,15 +7290,24 @@ fn check_or_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
             report_error_at(alt, "E228", "or-pattern alternatives must bind the same names with the same types")
             return
 
-# return the first binding name that appears more than once in `bindings`, or "".
-fn first_duplicate_pattern_binding(bindings: List[Int]) -> String:
-    mut seen: Map[String, Bool] := {}
-    for b in bindings:
-        name := node_value(b)
-        if seen.contains_key(name):
-            return name
-        seen.insert(name, true)
-    return ""
+# report each binding of a pattern whose name is in `names` or has a value in this pattern already.
+fn refuse_repeated_bindings(pat_idx: Int, names: Set[String]):
+    pat := get_node(pat_idx)
+    if pat.kind == "pat_binding":
+        if names.contains(pat.value):
+            report_second_value(pat_idx, pat.value)
+        names.add(pat.value)
+    elif pat.kind == "pat_or":
+        # only one alternative gives its names a value, and each has the same names
+        for alternative in pat.children.slice(1, pat.children.len()):
+            refuse_repeated_bindings(alternative, names.copy())
+        refuse_repeated_bindings(pat.children[0], names)
+    else:
+        for child in pat.children:
+            refuse_repeated_bindings(child, names)
+
+fn report_second_value(at: Int, name: String):
+    report_error_with_fix_at(at, "E203", "duplicate definition of '{name}' in one pattern", "give one of the values another name, or write `_` to leave it out")
 
 # the binding nodes a pattern introduces, at any depth
 fn collect_pattern_bindings(pat_idx: Int, out: List[Int]):

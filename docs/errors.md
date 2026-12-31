@@ -156,6 +156,9 @@ error[E203]: duplicate definition of 'mu', which line 2 defines too
   fix: take out the other `mu`: `guard mu:` declares the lock itself
 ```
 
+A pattern can't give one name to two of its values, as in `Shape.Pair(x, x)`,
+`(x, x) := pair` or `for x, x in map`. Write `_` for a value that isn't needed.
+
 Inside a function, a second binding with the same name is accepted. One in a nested
 block has a slot of its own and hides the outer one until the block ends.
 

@@ -403,11 +403,11 @@ pub(crate) fn os_thread_await(task_handle: i64) -> Option<i64> {
             state = crate::sync::wait_native(lock, cvar, state);
             state.waiters -= 1;
         }
-        // the result carries the task's count on whatever it returned, so
-        // only one awaiter may have it. the first to get here takes it, under
-        // the lock; an await of the same handle racing this one gets `None`, the
-        // answer green gives once the first await has retired the task. two
-        // awaiters each handed the value used to release it twice.
+        // the result carries the task's count on whatever it returned, so only
+        // one awaiter may have it, or it would be released twice. the first to
+        // get here takes it, under the lock; an await of the same handle racing
+        // this one gets `None`, the answer green gives once the first await has
+        // retired the task.
         state.result.take()
     };
 

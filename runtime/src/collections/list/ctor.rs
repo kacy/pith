@@ -49,26 +49,22 @@ pub unsafe extern "C" fn pith_list_new_struct() -> PithList {
 }
 
 /// List that owns Bytes elements (List[Bytes]): push/insert retain, and the
-/// free-time cascade releases each element. without this a List[Bytes] was
-/// created untagged, so a literal like `[buf]` stored a handle the list did
-/// not own and the element was freed out from under it at scope exit.
+/// free-time cascade releases each element.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_bytes() -> PithList {
     new_list(ListTypeTag::Bytes)
 }
 
 /// List that owns closure elements (List[fn(...) -> T]): push/insert retain,
-/// and the free-time cascade releases each element. a route table or a
-/// middleware chain is exactly this shape, and untagged it held handles it
-/// did not own -- so an owned closure handed to a function that stored one
-/// was freed at the call site while the list still pointed at it.
+/// and the free-time cascade releases each element. A route table or a
+/// middleware chain is such a list.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_closure() -> PithList {
     new_list(ListTypeTag::Closure)
 }
 
-/// a list of channel handles owns one count per element, like a list of any
-/// other counted handle; without the tag it held handles it did not own.
+/// List of channel handles: owns one count per element, like a list of any
+/// other counted handle.
 #[no_mangle]
 pub unsafe extern "C" fn pith_list_new_channel() -> PithList {
     new_list(ListTypeTag::Channel)
@@ -136,28 +132,4 @@ pub(crate) fn list_from_words(words: Vec<i64>, tag: ListTypeTag) -> PithList {
     // SAFETY: `list` was freshly allocated above and is exclusively owned.
     unsafe { (*(list.ptr as *mut ListImpl)).values = words.into() };
     list
-}
-
-/// Take a count of each of `words`, for a new list with them. The kind is chosen once for
-/// all of them.
-///
-/// # Safety
-/// Each word must be 0 or a live value of the kind `tag`.
-pub(crate) unsafe fn retain_words(words: &[i64], tag: ListTypeTag) {
-    let values = words.iter().copied().filter(|&word| word != 0);
-    match tag {
-        ListTypeTag::Primitive => {}
-        ListTypeTag::Struct => {
-            let switches = crate::switches::get();
-            // SAFETY: Forwarded from the caller.
-            values.for_each(|word| unsafe { crate::runtime_core::retain_struct_for(word, switches) });
-        }
-        ListTypeTag::String => values.for_each(|word| {
-            crate::perf_count(&crate::PERF_CSTRING_RETAINS_PUSH, 1);
-            // SAFETY: Forwarded from the caller.
-            unsafe { crate::pith_cstring_retain(word as *const i8) };
-        }),
-        // SAFETY: Forwarded from the caller.
-        _ => values.for_each(|word| unsafe { super::retain_element(tag, word) }),
-    }
 }

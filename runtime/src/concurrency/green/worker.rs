@@ -190,16 +190,6 @@ pub(super) struct Worker {
 /// owner's, outside the claim protocol that hands a suspended coroutine
 /// between threads (a wake's Parked -> Ready CAS, see `claim_parked`). cheap,
 /// and compiled out in release.
-///
-/// history worth keeping: re-homing a parked task to the worker that wakes it
-/// (now the default, see `claim_parked`) was first tried before the runtime's
-/// own rust frames stopped holding thread-local addresses across a suspend, and it
-/// silently dropped channel messages. the coroutine stack was never the
-/// problem and neither was the pith compiler (a `threadlocal` global lowers
-/// to a call, and `CURRENT_TLS` is per-task); see the accessor block above
-/// `current_task` for what was, and `pith_green_cross_thread_probe` with
-/// `tests/cross_thread_resume.rs` for the check that keeps it fixed against
-/// the shipped archive.
 #[cfg(debug_assertions)]
 pub(super) fn debug_assert_stealable(id: TaskId) {
     if let Some(block) = sync_block(id) {

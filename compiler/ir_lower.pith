@@ -5,23 +5,22 @@
 from ast import Node, branch_ends, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target, c_argument_widens
 from types import TID_NONE, TID_VOID, get_type_info, is_array_type, is_error_type, stored_bytes, type_text
-from ir_count_marks import ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
-from ir_ast_helpers import ir_list_contains
-from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_push_string, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index, IrBindParts
-from ir_metadata import ir_opt_getter_pair_name
-from ir_builder import ir_emit, ir_emit_func_meta, ir_emit_loc, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg, TEST_ERROR_VALUE
-from ir_state import IR_DEFER_RELEASE, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_holds_lock, ir_defer_push_scope, ir_defer_register, ir_defer_register_release, ir_defer_register_unlock, ir_defer_register_unlock_borrowed, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_iter_kinds, ir_loop_iter_vars, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot, ir_loop_var_slot_name, ir_loop_var_slots, ir_locals_may_drop, ir_map_value_types, ir_module_aliases, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_return_move_candidates, ir_return_moved_names, ir_returned_local_name, ir_set_match_pin, ir_shared_err_label, ir_shared_oob_label, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names, ir_loop_head_depth, ir_array_call_idx, ir_array_target, ir_body_source_file, DeferredLine, ir_deferred_line, ir_internal_error, ir_rc_local_kind
+from ir_count_marks import ir_count_mark_family, ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
+from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index, IrBindParts
+from ir_metadata import ir_is_map_type, ir_map_call, ir_opt_getter_pair_name
+from ir_builder import ir_emit, ir_emit_func_meta, ir_emit_loc, ir_label, ir_load_slot, ir_new_temp_name, ir_reg, ir_step_slot, ir_str, ir_zero_reg, TEST_ERROR_VALUE, ir_zero_slot
+from ir_state import IrHeldSlot, IR_DEFER_RELEASE, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_holds_lock, ir_defer_push_scope, ir_defer_register, ir_defer_register_release, ir_defer_register_unlock, ir_defer_register_unlock_borrowed, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_held, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot, ir_loop_var_slot_name, ir_loop_var_slots, ir_locals_may_drop, ir_map_value_types, ir_module_aliases, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_return_move_candidates, ir_return_moved_names, ir_returned_local_name, ir_set_match_pin, ir_shared_err_label, ir_shared_oob_label, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names, ir_loop_head_depth, ir_array_call_idx, ir_array_target, ir_body_source_file, DeferredLine, ir_deferred_line, ir_internal_error, ir_rc_local_kind
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_type, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_import_global_name, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_compound_assignment_ir_op, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_opt_shell_release, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_string_retain_reg, ir_call_arg_expr_index, ir_emit_cold_label, ir_emit_getter_pair, ir_emit_ok_result_tuple, ir_emit_err_result_tuple
-from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr, ir_map_add_or_insert_call_name, ir_map_try_upsert_add_call_name, ir_map_upsert_add_call_name
+from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name, ARRAY_RESULT, ir_array_address, ir_copy_array, ir_declare_array, ir_new_array
-from ir_type_infer import ir_await_retkind, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_container_store_takes_count, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_list_kind_store_name, ir_lookup_impl_method_for, ir_map_kind_store_name, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_owned_container_store_name, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name, ir_strict_keyed_type, ir_enter_return_type, ir_store_carries_kind
+from ir_type_infer import ir_await_retkind, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_of, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name, ir_strict_keyed_type, ir_enter_return_type
 from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_node_type_may_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_keeps_storage, ir_upsert_delta_idx, ir_subtree_mentions_ident
-from ir_rc_lifecycle import ir_attach_local_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_for_value_release, ir_emit_inflight_for_loop_jump, ir_emit_inflight_releases, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_for_iterable_needs_count, ir_for_map_borrows_values, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_arm_part_may_drop, ir_match_guard_needs_shell, ir_match_pin_name, ir_match_subject_is_owned, ir_match_value_may_view, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_pin_inflight, ir_pin_operand, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell, ir_builds_its_own_box
+from ir_rc_lifecycle import ir_attach_local_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_held_release, ir_emit_inflight_for_loop_jump, ir_emit_inflight_releases, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_for_iterable_needs_count, ir_for_map_borrows_values, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_arm_part_may_drop, ir_match_guard_needs_shell, ir_match_pin_name, ir_match_subject_is_owned, ir_match_value_may_view, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_pin_inflight, ir_pin_operand, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell, ir_builds_its_own_box
 from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_of, ir_emit_share_into_map
-from ir_synth_helpers import ir_binary_is_optional_compare, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_for_map_kv_marks, ir_emit_for_map_values_marks, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_try_emit_none_to_none_compare
+from ir_synth_helpers import ir_binary_is_optional_compare, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_try_emit_none_to_none_compare
 from ir_test_emit import ir_test_fail_return, ir_test_result_error_return
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_holder_value_with, ir_emit_interface_value, ir_emit_list_literal, ir_emit_map_literal, ir_emit_owned_branch_value_with, ir_emit_owned_field_default, ir_emit_select_expr, ir_emit_set_literal, ir_emit_string_add_expr, ir_emit_string_interp, ir_emit_struct_init, ir_emit_tuple_literal, ir_emit_value_for_target_inner_with, ir_emit_value_for_target_with, ir_emit_weak_payload_with, ir_try_emit_string_self_append, ir_emit_converted
 from ir_arrays import IrElement, ir_array_local, ir_array_storage, ir_array_until_use, ir_compare_arrays, ir_constant_array, ir_element_number, ir_element_of, ir_end_struct_use, ir_field_array, ir_field_array_in_use, ir_fill_array, ir_inner_array, ir_is_array, ir_is_array_constructor, ir_is_field_array, ir_note_loop_count, ir_note_loop_range, ir_read_element, ir_use_struct_of, ir_write_element
@@ -127,7 +126,7 @@ fn ir_defer_emit_entry(i: Int):
     current := ir_loop_var_slots
     ir_loop_var_slots = ir_defer_loop_slots[i]
     if ir_current_func_miss_fails:
-        ir_deferred_line = DeferredLine(ir_label(), ir_inflight_regs.len(), ir_loop_iter_vars.len())
+        ir_deferred_line = DeferredLine(ir_label(), ir_inflight_regs.len(), ir_loop_held.len())
     ir_stmt(ir_defer_nodes[i])
     if let line = ir_deferred_line:
         ir_emit_label(line.end_label)
@@ -426,8 +425,8 @@ fn ir_emit_binary_expr(node: Node) -> Int:
     left_pin := ir_pin_operand(node.children[0], left_r, right_drops)
     # the left operand's count, its own or a pin's, is in flight while the
     # right operand is built: a `!` or an index miss in there leaves the
-    # function, and the early exit releases it with the locals.
-    # `n.to_string() + " " + xs[0]` leaked the left string when xs was empty.
+    # function, and the early exit releases it with the locals. in
+    # `n.to_string() + " " + xs[0]` that is the left string when xs is empty.
     left_in_flight := ir_inflight_operand(node.children[0], left_r, left_pin)
     right_r := ir_emit_binary_operand(node.children[1], node.value, opt_cmp, false)
     if left_in_flight:
@@ -447,13 +446,12 @@ fn ir_emit_binary_expr(node: Node) -> Int:
 
 # emit one operand of a binary expression. a bare `none` under `==` / `!=` is
 # the exception: every comparison shape below reads the *other* side and only
-# needs the none operand to occupy a register, so building the optional tuple
-# for it would allocate one per comparison and drop it unread. `x != none` in
-# a loop leaked an optional a round.
+# needs the none operand to occupy a register, so no optional is built for it.
 #
 # an optional read out of a container is compared and released at once, unless
 # the other operand can drop the container first (`later_drops`). it then has
-# to own its payload: `xs.first() == cleared(xs)` compared a freed string.
+# to own its payload: in `xs.first() == cleared(xs)` the container is gone
+# before the comparison.
 fn ir_emit_binary_operand(idx: Int, op: String, allow_opt_pair: Bool, later_drops: Bool) -> Int:
     if op == "eq" or op == "neq":
         if node_kind(idx) == "none_lit":
@@ -471,9 +469,8 @@ fn ir_emit_binary_operand(idx: Int, op: String, allow_opt_pair: Bool, later_drop
 
 # `pre_obj_r` is the receiver register when the caller already evaluated it (the
 # ir_expr dispatch does, to check for result fields first); pass -1 to have this
-# evaluate the receiver itself. reusing it matters: evaluating a stateful
-# receiver twice (e.g. reader.read_tag()) would advance it and read the wrong
-# value, which is what a chained `reader.read_tag()!.field` used to do.
+# evaluate the receiver itself. a receiver may only be evaluated once: a second
+# `reader.read_tag()` would advance the reader and read another value.
 fn ir_emit_field_access(idx: Int, node: Node, pre_obj_r: Int) -> Int:
     fname := node_value(idx)
     if node.children.len() == 0:
@@ -804,7 +801,7 @@ fn ir_emit_try_expr(node: Node) -> Int:
 # nothing is counted; the err arm owns whatever error the callee handed over
 # and propagates or reports it exactly as the box path would.
 fn ir_can_use_shared_cold_err() -> Bool:
-    return ir_current_func_return_kind == "result_reg" and not ir_has_active_defers(true) and ir_loop_iter_vars.len() == 0 and ir_inflight_regs.len() == 0 and not ir_emitting_main_body and not (ir_emit_tests and ir_emitting_test_func)
+    return ir_current_func_return_kind == "result_reg" and not ir_has_active_defers(true) and ir_loop_held.len() == 0 and ir_inflight_regs.len() == 0 and not ir_emitting_main_body and not (ir_emit_tests and ir_emitting_test_func)
 
 fn ir_emit_try_pair(operand_idx: Int, flag_r: Int, val_r: Int) -> Int:
     operand_tid := c_get_expr_type(operand_idx)
@@ -841,8 +838,8 @@ fn ir_emit_fail_expr(node: Node) -> Int:
         # the error value transfers to the caller the same way a normal
         # return's value does: a returned local is skipped in cleanup, a
         # returned borrow gets a fresh count. the result tuple only borrows
-        # the error slot, so without this the function's other owned locals
-        # leaked on every fail (cleanup ran only on the normal return).
+        # the error slot, and the function's other owned locals are released
+        # as at a normal return.
         # when defers/errdefers are active, retain `err_r` before running them
         # and let cleanup release the local slot afterward so a defer that
         # reassigns the local can neither free `err_r` nor leak its new value.
@@ -902,7 +899,7 @@ fn ir_emit_index_expr(idx: Int, node: Node) -> Int:
     # `s.split(",")[0]`, `make().items[i]`: the container dies with the read.
     # a counted element takes a count of its own first, since the container
     # may have been its last owner; ir_expr_is_borrowed calls it owned to
-    # match. before this every such read leaked the whole container.
+    # match.
     if ir_index_container_is_owned_temp(node.children[0]):
         # the temporary is in flight while the key is built and the read
         # can miss, both of which can leave the function
@@ -1057,8 +1054,7 @@ fn ir_emit_miss_return(message: String):
         ir_emit("jmp " + ir_shared_oob_label)
     else:
         # this early return skips the normal exit, so run the deferred
-        # statements and then release the function's owned locals here too;
-        # without the cleanup every owned local leaked on an index miss.
+        # statements and then release the function's owned locals here too
         ir_defer_emit_to_function_frame(true)
         ir_emit_rc_cleanup("")
         msg := ir_str(message)
@@ -1082,9 +1078,7 @@ fn ir_emit_runtime_error(code: Int):
 
 # `.value()` on a none stops with a runtime error, or fails a fallible
 # function the way an index miss does. a none is the null pointer, so there
-# is no shell to free on that path. the payload read used to run
-# unconditionally, handing back 0, "" or a null struct handle that faulted on
-# its first field read.
+# is no shell to free on that path, and no payload to read.
 # `owns_shell` says the optional is this expression's own (a fresh one), so
 # a miss that fails the function frees it first
 fn ir_emit_optional_value_check(obj_r: Int, owns_shell: Bool):
@@ -1178,7 +1172,7 @@ fn ir_emit_map_upsert_call(map_idx: Int, key_idx: Int, delta_idx: Int, obj_type:
     delta_r := ir_expr(delta_idx)
     r := ir_reg()
     if ir_current_func_miss_fails:
-        call_name := ir_map_try_upsert_add_call_name(keyed_type)
+        call_name := ir_map_call("map_try_upsert_add", keyed_type)
         ir_emit_call3(r, call_name, "bool", map_r, key_r, delta_r)
         # release any owned key before branching so the early-return miss arm
         # cannot leak it.
@@ -1190,12 +1184,12 @@ fn ir_emit_map_upsert_call(map_idx: Int, key_idx: Int, delta_idx: Int, obj_type:
         ir_emit_miss_return("index out of bounds")
         ir_emit_label(hit_l)
         return r
-    call_name := ir_map_upsert_add_call_name(ir_strict_keyed_type(map_idx, keyed_type))
+    call_name := ir_map_call("map_upsert_add", ir_strict_keyed_type(map_idx, keyed_type))
     ir_emit_call3(r, call_name, "void", map_r, key_r, delta_r)
     # the key is read and copied by the runtime, never kept, so a key built on
-    # the spot would die here, the same release the plain store does. a pure
-    # read is never owned, so this is a no-op today and stays for the day the
-    # recognizer admits a wider key.
+    # the spot dies here, as after the plain store. the recognizer only admits
+    # keys that are pure reads, which are never owned, so this emits nothing
+    # until it admits a wider key.
     ir_release_owned_index_key(key_idx, key_r)
     return r
 
@@ -1285,14 +1279,14 @@ fn ir_try_emit_map_count_if(node: Node) -> Bool:
     init_idx := ir_count_insert_value(else_stmt, map_idx, key_idx)
     if init_idx < 0:
         return false
-    call_name := ir_map_add_or_insert_call_name(ir_bytes_keyed_type(map_idx, obj_type))
+    call_name := ir_map_call("map_add_or_insert", ir_bytes_keyed_type(map_idx, obj_type))
     map_r := ir_expr(map_idx)
     key_r := ir_expr(key_idx)
     delta_r := ir_expr(delta_idx)
     init_r := ir_expr(init_idx)
     ir_emit_call4(ir_reg(), call_name, "void", map_r, key_r, delta_r, init_r)
-    # a pure-read key is never owned, so this is a no-op today; it matches
-    # the release the fused update does.
+    # a pure-read key is never owned, so this emits nothing; it matches the
+    # release the fused update does.
     ir_release_owned_index_key(key_idx, key_r)
     return true
 
@@ -1462,73 +1456,38 @@ fn ir_emit_index_store(target_idx: Int, value_idx: Int, compound_op: String) -> 
         value_r = ir_emit_holder_value(value_idx, value_type, ir_optional_inner_type_of_tid(c_get_expr_type(target_idx)))
         if idx_owned_inflight:
             ir_inflight_drop(idx_r)
-    # tagged containers retain stored elements in the runtime. a borrowed heap
-    # value carries its kind with it, so the container adopts it where it has
-    # none and takes exactly one count either way. a list used to get a
-    # compensating retain here on top of the one the runtime store took,
-    # because nothing told a tagged list from an untagged one.
-    idx_store_kind := ir_rc_kind(value_type)
-    mut set_name := ir_index_set_call_name(ir_bytes_keyed_type(target.children[0], obj_type))
-    mut idx_borrowed := not joins_text and ir_expr_is_borrowed(value_idx)
-    # a fresh optional shell is built right here by ir_emit_value_for_target,
-    # so this frame is its only owner however the value itself classifies:
-    # a bare `none` falls through to borrowed and sent the store down the
-    # retaining path, stranding a shell per `m[k] = none`.
-    if ir_expr_is_fresh_optional_shell(value_idx):
-        idx_borrowed = false
-    # into an optional slot the value always arrives owned: the preparation
-    # above retains a borrowed shell (ir_emit_optional_for_target). treated as
-    # borrowed, the store retained it again, and `m[k] = x` with an optional
-    # parameter `x` leaked one shell per store.
-    if value_type == "tuple":
-        idx_borrowed = false
+    # an optional or a result was built or counted above, and joined text is new. so this frame
+    # owns them, whatever the expression is.
+    owned := joins_text or value_type == "tuple" or ir_expr_is_fresh_optional_shell(value_idx) or not ir_expr_is_borrowed(value_idx)
+    kind := ir_rc_kind(value_type)
+    set_name := ir_index_set_call_name(ir_bytes_keyed_type(target.children[0], obj_type))
+    store := ir_store_of(set_name, kind, owned)
     # a list store goes through the strict entry points, which stop on an
     # index outside the list the way a read does. inside a fallible function a
     # bad index fails the function instead: the store is a `_checked` one that
     # returns whether it stored, so the bounds test is the store's own.
     list_store := set_name == "pith_list_set_value"
     checked_store := list_store and ir_current_func_miss_fails
-    mut owned_kind := ""
-    if not idx_borrowed and ir_container_store_takes_count(idx_store_kind):
-        owned_kind = idx_store_kind
-    mut idx_kind_store := ir_map_kind_store_name(set_name, not idx_borrowed)
-    if idx_kind_store.len() == 0 and idx_borrowed:
-        idx_kind_store = ir_list_kind_store_name(set_name)
-    if ir_store_carries_kind(idx_kind_store, idx_store_kind):
+    owned_kind := if owned: kind else: ""
+    if store.takes_kind:
         # the kind-carrying store has no checked form, so it is checked first.
         if checked_store:
             ir_emit_list_store_bounds_check(target.children[1], obj_r, idx_r, value_r, owned_kind)
-        if list_store:
-            idx_kind_store = idx_kind_store + "_strict"
-        tag_r := ir_emit_element_tag_const(idx_store_kind)
-        ir_emit_share_into_map(idx_kind_store, obj_r, value_r, idx_store_kind)
-        ir_emit_call4(ir_reg(), idx_kind_store, "void", obj_r, idx_r, value_r, tag_r)
-        ir_release_owned_index_key(target.children[1], idx_r)
-        ir_unpin_inflight(obj_r, obj_pin)
-        ir_unpin_inflight(idx_r, idx_pin)
-        if obj_owned_inflight:
-            ir_inflight_drop(obj_r)
-        ir_release_owned_store_receiver(target.children[0], obj_r)
-        return true
-    if not idx_borrowed and ir_container_store_takes_count(idx_store_kind):
-        # `m[k] = "v-{i}"` builds a value nobody else tracks. the store takes
-        # the count the temporary was holding instead of adding its own, which
-        # is what leaves it with exactly one owner.
-        owned_store := ir_owned_container_store_name(set_name)
-        if owned_store.len() > 0:
-            set_name = owned_store
-    # a scalar into a list has no count to take or drop, and saying so lets
-    # the codegen keep a loop's list header reads out of the loop
-    if set_name == "pith_list_set_value" and ir_type_is_scalar_word(value_type):
-        set_name = "pith_list_set_scalar"
-    if checked_store:
-        stored_r := ir_reg()
-        ir_emit_call3(stored_r, set_name + "_checked", "int", obj_r, idx_r, value_r)
-        ir_emit_list_store_miss_arm(stored_r, target.children[1], idx_r, value_r, owned_kind)
+        tag_r := ir_emit_element_tag_const(kind)
+        ir_emit_share_into_map(store.call, obj_r, value_r, kind)
+        ir_emit_call4(ir_reg(), if list_store: store.call + "_strict" else: store.call, "void", obj_r, idx_r, value_r, tag_r)
     elif list_store:
-        ir_emit_call3(ir_reg(), set_name + "_strict", "void", obj_r, idx_r, value_r)
+        # a scalar has no count to take or drop, and saying so lets the
+        # codegen keep a loop's list header reads out of the loop
+        list_call := if ir_type_is_scalar_word(value_type): "pith_list_set_scalar" else: store.call
+        if checked_store:
+            stored_r := ir_reg()
+            ir_emit_call3(stored_r, list_call + "_checked", "int", obj_r, idx_r, value_r)
+            ir_emit_list_store_miss_arm(stored_r, target.children[1], idx_r, value_r, owned_kind)
+        else:
+            ir_emit_call3(ir_reg(), list_call + "_strict", "void", obj_r, idx_r, value_r)
     else:
-        ir_emit_call3(ir_reg(), set_name, "void", obj_r, idx_r, value_r)
+        ir_emit_call3(ir_reg(), store.call, "void", obj_r, idx_r, value_r)
     # a store reads its key the same way a lookup does: the runtime copies the
     # key bytes into the map's own storage rather than keeping the caller's
     # string, so an owned key temporary dies here too. the stored *value* is a
@@ -1571,12 +1530,9 @@ pub fn ir_expr(idx: Int) -> Int:
     if node.kind == "bool" or node.kind == "bool_lit":
         return ir_emit_bool_literal(node)
 
-    # a bare `none` the checker let through is the empty case of an optional
-    # (nothing else typechecks there any more), so it lowers to the canonical
-    # optional tuple. the positions that know their target (return, bind,
-    # tuple element, `== none`) still intercept above; this is what an
-    # argument position gets, which used to fall through to the zero-value
-    # fallback and hand the callee a null where it expected the wrapper.
+    # a bare `none` lowers to the canonical optional tuple. the positions that
+    # know their target (return, bind, tuple element, `== none`) intercept
+    # above; an argument position gets this one.
     if node.kind == "none_lit":
         return ir_emit_optional_none_value()
 
@@ -2032,17 +1988,12 @@ fn ir_emit_return_stmt(node: Node):
             ir_emit("ret {r}")
         ir_last_was_ret = true
 
-# return one expression as the current function's value, with the full
-# return contract: borrow retain, optional/result wrapping from the
-# function's declared kind, defers, and the tracked-local cleanup (with the
-# returned local excluded so its count transfers to the caller). split out
-# of ir_emit_return_stmt so a tail-match arm's expression body returns
-# through the same machinery. the bare `ret` it used to emit skipped the
-# cleanup, so every count an arm binding had retained leaked per call.
 fn ir_arg_is_simple_move_operand(idx: Int) -> Bool:
     k := node_kind(idx)
     return k == "ident" or k == "int_lit" or k == "float_lit" or k == "bool_lit" or k == "string_lit" or k == "none_lit"
 
+# find the locals that `return Point(a, b)` or a returned call names once each: the
+# construction can take their counts over, because nothing runs after it.
 fn ir_prepare_return_ctor_moves(expr_child: Int):
     ir_return_move_candidates = {}
     ir_return_moved_names = {}
@@ -2083,6 +2034,11 @@ fn ir_prepare_return_ctor_moves(expr_child: Int):
             if lk.len() > 0 and lk != "tuple" and ir_loop_var_slot(name).len() == 0 and not ir_name_is_weak_read(name) and not ir_name_is_threadlocal(name):
                 ir_return_move_candidates.add(name)
 
+# return one expression as the current function's value, with the full
+# return contract: borrow retain, optional/result wrapping from the
+# function's declared kind, defers, and the tracked-local cleanup (with the
+# returned local excluded so its count transfers to the caller). a tail-match
+# arm's expression body returns through it too.
 fn ir_emit_return_value(expr_child: Int):
     if ir_is_array(expr_child):
         ir_emit_array_into(expr_child, ir_array_address(ARRAY_RESULT))
@@ -2091,10 +2047,8 @@ fn ir_emit_return_value(expr_child: Int):
         ir_emit("ret {ir_zero_reg()}")
         ir_last_was_ret = true
         return
-    # `return none` builds its optional below, from the function's own
-    # return kind. going through ir_expr for it would build one optional
-    # tuple here and a second one there, and strand the first. every
-    # `return none` in the tree leaked an optional per call.
+    # `return none` builds its optional below, from the function's own return
+    # kind. ir_expr would build one here as well, which nothing releases.
     expr_tid := c_get_expr_type(expr_child)
     expr_depth := ir_tid_result_depth(expr_tid)
     # returning an inner `Result[T, E1]` from `-> Result[Result[T, E1], E2]`
@@ -2210,9 +2164,9 @@ fn ir_emit_return_value(expr_child: Int):
         # the checker records a return of the payload type into an optional
         # return as a widening (check_return_statement). that record answers
         # what the shape tests below cannot when the payload is itself an
-        # optional: `return inner` with `inner: (Int, String)?` in a function
-        # declared `-> ((Int, String)?)?` reads as already optional by kind
-        # and was forwarded without its second shell (#1051).
+        # optional: by its kind, `return inner` with `inner: (Int, String)?` in
+        # a function declared `-> ((Int, String)?)?` is already optional, but it
+        # needs a second shell.
         widened := c_argument_widens_to_optional(expr_child)
         already_optional := (not widened) and (expr_kind == "optional" or expr_tid == TID_NONE or ((result_kind == "tuple" or ident_tuple_local) and ir_current_func_optional_inner_kind != "tuple"))
         if expr_node.kind == "none_lit":
@@ -2224,20 +2178,13 @@ fn ir_emit_return_value(expr_child: Int):
             # owned (a fresh value carries its own count, a tracked local
             # transferred its count through `exclude`, and a borrowed value was
             # retained above), so the wrap takes that count over and the shell
-            # becomes the payload's owner. without the destructor the shell
-            # held the only count while freeing the shell dropped nothing, and
-            # every extraction off a call subject stranded one payload: the
-            # extraction retains what it hands out and the shell's release had
-            # nothing left to balance that against. a tuple-shaped payload is
-            # owned the same way: a genuine tuple arrives here with its own
-            # count, and so does an inner optional shell (a `T??`), whose
-            # count left its local through `exclude` or was retained above.
-            # the borrowing wrap this used to build for kind "tuple" stranded
-            # the tuple of every `-> (A, B)?` return opened straight off the
-            # call, since the direct-subject release frees the shell only
-            # (#1052); a caller that cascades instead nulls the payload slot
-            # before the shell's release, so the owning shell double-frees
-            # nothing there.
+            # becomes the payload's owner. an extraction off the call retains what
+            # it hands out, and the shell's release balances that. a tuple-shaped
+            # payload is owned the same way: a genuine tuple arrives here with its
+            # own count, and so does an inner optional shell (a `T??`), whose
+            # count left its local through `exclude` or was retained above. a
+            # caller that cascades nulls the payload slot before the shell's
+            # release, so the payload is released once.
             ret_payload_kind := ir_rc_kind(ir_current_func_optional_inner_kind)
             if ret_payload_kind.len() > 0:
                 if ret_payload_kind == "tuple":
@@ -2253,9 +2200,8 @@ fn ir_emit_return_value(expr_child: Int):
     elif ir_current_func_return_kind == "tuple" and ir_current_func_returns_result:
         # a result return: forward a whole result, wrap anything else as the
         # ok payload. the checker can only have accepted `return none` here
-        # when the ok type is an optional, so its payload is the empty shell;
-        # the zero built above was stored bare and every extraction read the
-        # null ok slot as a shell (#1076).
+        # when the ok type is an optional, so its payload is an empty shell
+        # and not the zero built above, which reads as a null box.
         if expr_node.kind == "none_lit":
             r = ir_emit_ok_result_tuple(ir_emit_optional_none_value())
         elif not box_forward:
@@ -2380,7 +2326,7 @@ fn ir_emit_catch_pair(idx: Int, node: Node, flag_r: Int, val_r: Int) -> Int:
 # the branch so both arms leave through already-settled state.
 #
 # the payload has to leave with a count the caller owns, and where that
-# count comes from depends on who owns the box (`source`, #1164):
+# count comes from depends on who owns the box (`source`):
 # - "fresh": the expression built the box (a call), so this function holds
 #   its only count. the payload takes over the count the box held on it and
 #   the destructor-less shell is freed.
@@ -2691,8 +2637,8 @@ fn ir_emit_field_assignment(target_idx: Int, value_idx: Int) -> Bool:
         ir_rc_retain_reg(value_r, fassign_kind)
     # release the value already in the field once the new one is stored, the
     # same ownership dance local and global assignment do. it is read only
-    # now, after the value: `o.name = rename(o)` overwrote the field while the
-    # value ran, and the release of a copy read beforehand freed it twice. a
+    # now, after the value: in `o.name = rename(o)` the value's own code
+    # stores the field and releases what a read before it would have seen. a
     # self-referential rhs (`obj.f = obj.f`) still works, because the value
     # took its count above before this read.
     mut old_r := -1
@@ -2988,12 +2934,11 @@ fn ir_stmt(idx: Int):
         if ir_stmt_discards_owned_value(kind) or ir_discarded_branch_value_is_owned(subject):
             stmt_tid := c_get_expr_type(subject)
             # a discarded result box carries its payload: the box has no
-            # destructor, so the payload is dropped explicitly or it leaks
-            # (this is what a bare `buf.write_byte(x)` did before). the drop
-            # is gated on the strong count for the same reason the argument
-            # release is: a callee that hands its parameter back
-            # (`forward(r)` with `r` a live local) leaves two owners on one
-            # box, and dropping the payload here emptied the local (#1075).
+            # destructor, so the payload is dropped explicitly. the drop is gated
+            # on the strong count for the same reason the argument release is: a
+            # callee that hands its parameter back (`forward(r)` with `r` a live
+            # local) leaves two owners on one box, and the payload is still the
+            # local's.
             if stmt_tid >= 0 and get_type_info(stmt_tid).kind == "result":
                 if not ir_expr_is_borrowed(subject):
                     ir_emit_result_box_release(r, stmt_tid)
@@ -3002,11 +2947,8 @@ fn ir_stmt(idx: Int):
             # and the caller holds a count on it either way: the callee
             # retained a borrowed shell on the way out and transferred a fresh
             # one. so the shell goes back here, and what it owns through its
-            # destructor goes with it. a `List[X]?` handed straight back and
-            # dropped left the caller's own local one count above zero, which
-            # stranded the shell and the list inside it. the payload of a
-            # destructor-less shell is the older leak docs/limitations.md
-            # records and is not this release's to drop.
+            # destructor goes with it. a shell without a destructor doesn't own
+            # its payload.
             if stmt_tid >= 0 and get_type_info(stmt_tid).kind == "optional" and ir_optional_subject_is_owned(subject):
                 ir_emit_call1(ir_reg(), "pith_struct_release", "void", r)
                 return
@@ -3030,12 +2972,9 @@ fn ir_stmt(idx: Int):
         # fresh string) is garbage as soon as the statement ends. this runs
         # for every statement-expression kind, the ones above included, so a
         # discarded `catch` or `match` over a fresh string is released too.
-        # reading the chain root matters here as well: `xs.reverse()` shares
-        # its name with String.reverse, the name-keyed inference calls the
-        # chain's value a fresh string, and the release that used to be
-        # emitted was a cstring release aimed at a live list handle: an
-        # invalid free on any discarded void-method statement whose name a
-        # string method shares.
+        # it reads the chain root as well: `xs.reverse()` shares its name
+        # with String.reverse, so the name-keyed inference calls the chain's
+        # value a string while the register holds the list.
         if ir_infer_type(subject) == "string" and not ir_expr_is_borrowed(subject):
             ir_string_release_reg(r)
         return
@@ -3242,17 +3181,16 @@ fn ir_emit_if_let_stmt(node: Node):
     ir_emit_label(then_l)
     ir_last_was_ret = false
     ir_emit_let_bindings(node.children[0], subj_r, node.children[1])
-    # once the binding holds its own count, an owned shell is dead. releasing
-    # it here, before the body, frees it on paths where the body returns. the
-    # release at the merge below never ran on those paths, so the shell
-    # leaked, and so did any payload it owned.
+    # once the binding holds its own count, an owned shell is dead. it is
+    # released here, before the body, because the release at the merge below
+    # never runs on a path where the body returns.
     early_release := owns_subject and ir_let_subject_releases_early(node.children[1])
     if early_release:
         ir_emit_opt_shell_release(subj_r)
     # a shell that has to outlive the binding (the payload is read through
-    # it) is in flight while the body runs, so a body that returns releases
-    # it in the exit cleanup, after the returned value took its own count.
-    # `if let v = maybe_pair(i): return "some:" + v.1` leaked it every call.
+    # it) is in flight while the body runs, so a body that returns, as in
+    # `if let v = maybe_pair(i): return "some:" + v.1`, releases it in the
+    # exit cleanup, after the returned value took its own count.
     late_shell := owns_subject and not early_release
     if late_shell:
         ir_inflight_push(subj_r, "tuple")
@@ -3296,19 +3234,15 @@ fn ir_emit_while_let_stmt(node: Node):
     # `continue` comes back through next_label, which drops this iteration's
     # shell first; jumping straight to the head skipped that release.
     next_label := ir_label()
-    ir_break_stack = ir_push_string(ir_break_stack, end_label)
-    ir_continue_stack = ir_push_string(ir_continue_stack, next_label)
     # the shell is in flight while the body runs, so a `!` or a `return` in
     # the body releases it on the way out.
     if owns_subject:
         ir_inflight_push(subj_r, "tuple")
-    ir_defer_loop_enter()
+    ir_loop_enter(next_label, end_label)
     ir_pattern_block(node.children[2], node.children[0])
-    ir_defer_loop_exit()
+    ir_loop_leave()
     if owns_subject:
         ir_inflight_drop(subj_r)
-    ir_break_stack.pop()
-    ir_continue_stack.pop()
     # release this iteration's owned shell before looping (the body borrowed its
     # value); the shell that fails the condition is released after the loop.
     # a weak-read subject is one of these, a fresh shell per iteration.
@@ -3332,16 +3266,67 @@ fn ir_emit_while_stmt(node: Node):
         ir_emit_cond_branch(node.children[0], body_label, end_label)
         ir_loop_head_depth -= 1
         ir_emit_label(body_label)
-        ir_break_stack = ir_push_string(ir_break_stack, end_label)
-        ir_continue_stack = ir_push_string(ir_continue_stack, head_label)
-        ir_defer_loop_enter()
         ir_mark_counter_steps(node.children[0], node.children[1])
+        ir_loop_enter(head_label, end_label)
         ir_block(node.children[1])
-        ir_defer_loop_exit()
-        ir_break_stack.pop()
-        ir_continue_stack.pop()
+        ir_loop_leave()
         ir_emit("jmp " + head_label)
     ir_emit_label(end_label)
+
+# --- the parts of a loop ---
+
+# lower a body between these two: a `continue` in it jumps to `continue_l`, and a `break` to
+# `break_l`.
+fn ir_loop_enter(continue_l: String, break_l: String):
+    ir_continue_stack.push(continue_l)
+    ir_break_stack.push(break_l)
+    ir_defer_loop_enter()
+
+fn ir_loop_leave():
+    ir_defer_loop_exit()
+    ir_break_stack.pop()
+    ir_continue_stack.pop()
+
+# the labels of a `for` loop. the head tests whether there is another element, and the step
+# goes on to it. a `continue` jumps to the step.
+struct IrLoopLabels:
+    head: String
+    body: String
+    step: String
+    end: String
+
+fn ir_emit_loop_head() -> IrLoopLabels:
+    labels := IrLoopLabels(ir_label(), ir_label(), ir_label(), ir_label())
+    ir_emit_label(labels.head)
+    return labels
+
+# lower the statements in a `for` loop, up to the label of its step. a `return` in them jumps
+# over the end of the loop, so it releases what the loop holds itself.
+fn ir_emit_for_body(node: Node, labels: IrLoopLabels, held: List[IrHeldSlot]):
+    ir_loop_enter(labels.step, labels.end)
+    ir_loop_held.extend(held)
+    ir_block(node.children[1])
+    for _ in held:
+        ir_loop_held.pop()
+    ir_loop_leave()
+    ir_emit_label(labels.step)
+
+# from here on, `names` mean slots of the loop `fid`. returns what they meant before, for
+# ir_restore_loop_names.
+fn ir_enter_loop_names(fid: Int, names: IrForBindingNames) -> IrForBindingNames:
+    outer_value := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
+    outer_index := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
+    return IrForBindingNames(outer_value, outer_index)
+
+fn ir_restore_loop_names(names: IrForBindingNames, outer: IrForBindingNames):
+    ir_loop_var_pop(names.index_name, outer.index_name)
+    ir_loop_var_pop(names.value_name, outer.value_name)
+
+# the number of the next `for` loop, which is part of the names of its slots.
+fn ir_next_loop() -> Int:
+    fid := ir_for_count
+    ir_for_count += 1
+    return fid
 
 fn ir_emit_for_stmt(node: Node):
     names := ir_for_binding_names(node)
@@ -3372,219 +3357,134 @@ fn ir_emit_for_stmt(node: Node):
             return
         ir_emit_for_indexed_stmt(node, names)
 
-fn ir_emit_for_map_values_stmt(node: Node, val_name: String):
-    map_r := ir_expr(node.children[0])
-    vals_r := ir_reg()
-    borrows := ir_for_map_borrows_values(node)
-    ir_emit_call1(vals_r, if borrows: "map_values_borrowed" else: "map_values", "list", map_r)
-    ir_emit_holds_mark(vals_r, c_get_expr_type(node.children[0]))
-    if not ir_expr_is_borrowed(node.children[0]):
-        ir_rc_release_reg(map_r, "struct")
-    mut val_type := ""
-    map_tid := c_get_expr_type(node.children[0])
-    if map_tid >= 0:
-        minfo := get_type_info(map_tid)
-        if minfo.kind == "map" and minfo.value_type >= 0:
-            val_type = ir_substitute_type_name(ir_type_from_tid(minfo.value_type))
-    if val_type.len() == 0 and node.children.len() >= 4:
-        val_type = ir_substitute_type_name(ir_checked_type(node.children[3]))
-    if val_type.len() == 0:
-        val_type = ir_lookup_map_value_type_for_expr(node.children[0])
-    val_ret := ir_retkind(val_type)
-    fid := ir_for_count
-    ir_for_count += 1
-    fi := "__for_idx_{fid}"
-    fl := "__for_len_{fid}"
-    ft := "__for_iter_{fid}"
+# --- loops over a list, a text, a set or a map ---
+#
+# these count an index up to a length. the loop `fid` has them in the slots `__for_idx_{fid}`
+# and `__for_len_{fid}`, and what it walks in `__for_iter_{fid}`.
+
+fn ir_emit_index_slots(fid: Int, len_call: String, walked_r: Int):
     len_r := ir_reg()
-    ir_emit_call1(len_r, "pith_list_len", "int", vals_r)
-    idx_r := ir_reg()
-    ir_emit("iconst {idx_r} 0")
-    ir_emit("store {fi} {idx_r}")
-    ir_emit("store {fl} {len_r}")
-    ir_emit("store {ft} {vals_r}")
-    if ir_count_marks:
-        ir_emit_for_map_values_marks(fid, val_name, val_type)
-    head_l := ir_label()
-    body_l := ir_label()
-    step_l := ir_label()
-    end_l := ir_label()
-    ir_emit_label(head_l)
-    ci := ir_reg()
-    ir_emit("load {ci} {fi}")
-    cl := ir_reg()
-    ir_emit("load {cl} {fl}")
-    cmp_r := ir_reg()
-    ir_emit("lt {cmp_r} {ci} {cl}")
-    ir_emit("brif {cmp_r} {body_l} {end_l}")
-    ir_emit_label(body_l)
-    prev_v_slot := ir_loop_var_push(val_name, ir_loop_var_slot_name(fid, val_name))
-    if val_name.len() > 0:
-        vl_r := ir_reg()
-        ir_emit("load {vl_r} {ft}")
-        vi_r := ir_reg()
-        ir_emit("load {vi_r} {fi}")
-        v_r := ir_reg()
-        ir_emit_call2(v_r, "__list_get_unchecked", val_ret, vl_r, vi_r)
-        mut tracked_val_type := val_type
-        if tracked_val_type.len() == 0:
-            tracked_val_type = "unknown"
-        ir_var_types.insert(val_name, tracked_val_type)
-        ir_emit_name_store(val_name, v_r)
-    ir_break_stack = ir_push_string(ir_break_stack, end_l)
-    ir_continue_stack = ir_push_string(ir_continue_stack, step_l)
-    ir_defer_loop_enter()
-    ir_loop_iter_vars.push(ft)
-    ir_loop_iter_kinds.push("list")
-    ir_block(node.children[1])
-    ir_loop_iter_vars.pop()
-    ir_loop_iter_kinds.pop()
-    ir_defer_loop_exit()
-    ir_loop_var_pop(val_name, prev_v_slot)
-    ir_break_stack.pop()
-    ir_continue_stack.pop()
-    ir_emit_label(step_l)
-    idx3 := ir_reg()
-    ir_emit("load {idx3} {fi}")
-    one_r := ir_reg()
-    ir_emit("iconst {one_r} 1")
-    inc_r := ir_reg()
-    ir_emit("addnsw {inc_r} {idx3} {one_r}")
-    ir_emit("store {fi} {inc_r}")
-    ir_emit("jmp " + head_l)
-    ir_emit_label(end_l)
-    fin_r := ir_reg()
-    ir_emit("load {fin_r} {ft}")
-    ir_rc_release_reg(fin_r, "list")
+    ir_emit_call1(len_r, len_call, "int", walked_r)
+    ir_zero_slot("__for_idx_{fid}")
+    ir_emit("store __for_len_{fid} {len_r}")
 
-fn ir_map_entries_call(keyed_type: String, borrows: Bool) -> String:
-    name := if borrows: "map_entries_borrowed" else: "map_entries"
-    return match keyed_type:
-        "map_int" => name.replace("entries", "entries_ikey")
-        "map_bytes" => name.replace("entries", "entries_bkey")
-        _ => name
+# the test at the head: the index is below the length that was taken at the start. unless
+# `live_len_call` is "", it also has to be below the length that this call gives now.
+fn ir_emit_index_test(fid: Int, labels: IrLoopLabels, live_len_call: String):
+    index_r := ir_load_slot("__for_idx_{fid}")
+    len_r := ir_load_slot("__for_len_{fid}")
+    more_r := ir_reg()
+    ir_emit("lt {more_r} {index_r} {len_r}")
+    if live_len_call.len() > 0:
+        live_l := ir_label()
+        ir_emit("brif {more_r} {live_l} {labels.end}")
+        ir_emit_label(live_l)
+        walked_r := ir_load_slot("__for_iter_{fid}")
+        live_len_r := ir_reg()
+        ir_emit_call1(live_len_r, live_len_call, "int", walked_r)
+        ir_emit("lt {more_r} {index_r} {live_len_r}")
+    ir_emit("brif {more_r} {labels.body} {labels.end}")
+    ir_emit_label(labels.body)
 
-fn ir_emit_for_map_kv_stmt(node: Node, names: IrForBindingNames, iter_type: String):
+# the head found the index below a length, and only this writes it, so the step is exact.
+fn ir_emit_index_step(fid: Int, labels: IrLoopLabels):
+    ir_step_slot("__for_idx_{fid}", "addnsw")
+    ir_emit("jmp " + labels.head)
+    ir_emit_label(labels.end)
+
+# a variable of a loop over a map, and the slot with the list of its values.
+struct IrMapColumn:
+    name: String
+    type_name: String
+    slot: String
+
+# `for key, value in map`. the loop walks copies of what is in the map, so the body can
+# change the map.
+fn ir_emit_for_map_stmt(node: Node, names: IrForBindingNames, iter_type: String):
     map_r := ir_expr(node.children[0])
-    entries_r := ir_reg()
+    map_tid := c_get_expr_type(node.children[0])
     keyed_type := ir_bytes_keyed_type(node.children[0], iter_type)
-    ir_emit_call1(entries_r, ir_map_entries_call(keyed_type, ir_for_map_borrows_values(node)), "struct", map_r)
-    ir_emit_holds_mark(entries_r, c_get_expr_type(node.children[0]))
+    only_values := names.value_name == "_"
+    copies := if only_values: "map_values" else: ir_map_call("map_entries", keyed_type)
+    held_kind := if only_values: "list" else: "struct"
+    held_r := ir_reg()
+    ir_emit_call1(held_r, if ir_for_map_borrows_values(node): copies + "_borrowed" else: copies, held_kind, map_r)
+    ir_emit_holds_mark(held_r, map_tid)
     if not ir_expr_is_borrowed(node.children[0]):
         ir_rc_release_reg(map_r, "struct")
-    keys_r := ir_reg()
-    ir_emit("field {keys_r} {entries_r} 0 list keys")
-    vals_r := ir_reg()
-    ir_emit("field {vals_r} {entries_r} 8 list vals")
-    mut key_type := ir_for_iter_item_kind(keyed_type)
-    mut val_type := ""
-    map_tid := c_get_expr_type(node.children[0])
-    if map_tid >= 0:
-        minfo := get_type_info(map_tid)
-        if minfo.kind == "map":
-            if minfo.key_type >= 0:
-                checked_key := ir_substitute_type_name(ir_type_from_tid(minfo.key_type))
-                if checked_key.len() > 0:
-                    key_type = checked_key
-            if minfo.value_type >= 0:
-                val_type = ir_substitute_type_name(ir_type_from_tid(minfo.value_type))
-    if val_type.len() == 0 and node.children.len() >= 4:
-        val_type = ir_substitute_type_name(ir_checked_type(node.children[3]))
-    if val_type.len() == 0:
-        val_type = ir_lookup_map_value_type_for_expr(node.children[0])
-    key_ret := ir_retkind(key_type)
-    val_ret := ir_retkind(val_type)
-    fid := ir_for_count
-    ir_for_count += 1
-    fi := "__for_idx_{fid}"
-    fl := "__for_len_{fid}"
-    ft := "__for_iter_{fid}"
-    fk := "__for_keys_{fid}"
-    fv := "__for_vals_{fid}"
-    len_r := ir_reg()
-    ir_emit_call1(len_r, "pith_list_len", "int", keys_r)
-    idx_r := ir_reg()
-    ir_emit("iconst {idx_r} 0")
-    ir_emit("store {fi} {idx_r}")
-    ir_emit("store {fl} {len_r}")
-    ir_emit("store {ft} {entries_r}")
-    ir_emit("store {fk} {keys_r}")
-    ir_emit("store {fv} {vals_r}")
+    fid := ir_next_loop()
+    held := IrHeldSlot("__for_iter_{fid}", held_kind)
+    value_type := ir_for_map_value_type(node)
+    mut columns: List[IrMapColumn] := []
+    if only_values:
+        columns = [IrMapColumn(names.index_name, value_type, held.name)]
+        ir_emit_index_slots(fid, "pith_list_len", held_r)
+        ir_emit("store {held.name} {held_r}")
+    else:
+        columns = [
+            IrMapColumn(names.value_name, ir_for_map_key_type(map_tid, keyed_type), "__for_keys_{fid}"),
+            IrMapColumn(names.index_name, value_type, "__for_vals_{fid}"),
+        ]
+        keys_r := ir_reg()
+        ir_emit("field {keys_r} {held_r} 0 list keys")
+        vals_r := ir_reg()
+        ir_emit("field {vals_r} {held_r} 8 list vals")
+        ir_emit_index_slots(fid, "pith_list_len", keys_r)
+        ir_emit("store {held.name} {held_r}")
+        ir_emit("store __for_keys_{fid} {keys_r}")
+        ir_emit("store __for_vals_{fid} {vals_r}")
     if ir_count_marks:
-        ir_emit_for_map_kv_marks(fid, names, key_type, val_type)
-    head_l := ir_label()
-    body_l := ir_label()
-    step_l := ir_label()
-    end_l := ir_label()
-    ir_emit_label(head_l)
-    ci := ir_reg()
-    ir_emit("load {ci} {fi}")
-    cl := ir_reg()
-    ir_emit("load {cl} {fl}")
-    cmp_r := ir_reg()
-    ir_emit("lt {cmp_r} {ci} {cl}")
-    ir_emit("brif {cmp_r} {body_l} {end_l}")
-    ir_emit_label(body_l)
-    prev_k_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
-    prev_v_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
-    if names.value_name.len() > 0:
-        kl_r := ir_reg()
-        ir_emit("load {kl_r} {fk}")
-        ki_r := ir_reg()
-        ir_emit("load {ki_r} {fi}")
-        k_r := ir_reg()
-        ir_emit_call2(k_r, "__list_get_unchecked", key_ret, kl_r, ki_r)
-        ir_var_types.insert(names.value_name, key_type)
-        ir_emit_name_store(names.value_name, k_r)
-    if names.index_name.len() > 0:
-        vl_r := ir_reg()
-        ir_emit("load {vl_r} {fv}")
-        vi_r := ir_reg()
-        ir_emit("load {vi_r} {fi}")
-        v_r := ir_reg()
-        ir_emit_call2(v_r, "__list_get_unchecked", val_ret, vl_r, vi_r)
-        mut tracked_val_type := val_type
-        if tracked_val_type.len() == 0:
-            tracked_val_type = "unknown"
-        ir_var_types.insert(names.index_name, tracked_val_type)
-        ir_emit_name_store(names.index_name, v_r)
-    ir_break_stack = ir_push_string(ir_break_stack, end_l)
-    ir_continue_stack = ir_push_string(ir_continue_stack, step_l)
-    ir_defer_loop_enter()
-    ir_loop_iter_vars.push(ft)
-    ir_loop_iter_kinds.push("struct")
-    ir_block(node.children[1])
-    ir_loop_iter_vars.pop()
-    ir_loop_iter_kinds.pop()
-    ir_defer_loop_exit()
-    ir_loop_var_pop(names.index_name, prev_v_slot)
-    ir_loop_var_pop(names.value_name, prev_k_slot)
-    ir_break_stack.pop()
-    ir_continue_stack.pop()
-    ir_emit_label(step_l)
-    idx3 := ir_reg()
-    ir_emit("load {idx3} {fi}")
-    one_r := ir_reg()
-    ir_emit("iconst {one_r} 1")
-    inc_r := ir_reg()
-    ir_emit("addnsw {inc_r} {idx3} {one_r}")
-    ir_emit("store {fi} {inc_r}")
-    ir_emit("jmp " + head_l)
-    ir_emit_label(end_l)
-    fin_r := ir_reg()
-    ir_emit("load {fin_r} {ft}")
-    ir_rc_release_reg(fin_r, "struct")
+        ir_emit_for_map_marks(fid, held, columns)
+    labels := ir_emit_loop_head()
+    ir_emit_index_test(fid, labels, "")
+    outer := ir_enter_loop_names(fid, names)
+    for column in columns:
+        list_r := ir_load_slot(column.slot)
+        index_r := ir_load_slot("__for_idx_{fid}")
+        value_r := ir_reg()
+        ir_emit_call2(value_r, "pith_list_get_value_unchecked", ir_retkind(column.type_name), list_r, index_r)
+        ir_var_types.insert(column.name, if column.type_name.len() > 0: column.type_name else: "unknown")
+        ir_emit_name_store(column.name, value_r)
+    ir_emit_for_body(node, labels, [held])
+    ir_restore_loop_names(names, outer)
+    ir_emit_index_step(fid, labels)
+    ir_emit_held_release(held)
+
+fn ir_for_map_key_type(map_tid: Int, keyed_type: String) -> String:
+    if map_tid >= 0 and get_type_info(map_tid).kind == "map" and get_type_info(map_tid).key_type >= 0:
+        checked := ir_substitute_type_name(ir_type_from_tid(get_type_info(map_tid).key_type))
+        if checked.len() > 0:
+            return checked
+    return ir_for_iter_item_kind(keyed_type)
+
+fn ir_for_map_value_type(node: Node) -> String:
+    map_tid := c_get_expr_type(node.children[0])
+    mut value_type := ""
+    if map_tid >= 0 and get_type_info(map_tid).kind == "map" and get_type_info(map_tid).value_type >= 0:
+        value_type = ir_substitute_type_name(ir_type_from_tid(get_type_info(map_tid).value_type))
+    if value_type.len() == 0 and node.children.len() >= 4:
+        value_type = ir_substitute_type_name(ir_checked_type(node.children[3]))
+    return if value_type.len() > 0: value_type else: ir_lookup_map_value_type_for_expr(node.children[0])
+
+# what the count checker has to know about the slots of a loop over a map.
+fn ir_emit_for_map_marks(fid: Int, held: IrHeldSlot, columns: List[IrMapColumn]):
+    ir_emit("mark kind __for_idx_{fid} int")
+    ir_emit("mark kind __for_len_{fid} int")
+    ir_emit("mark owns {held.name} {held.kind}")
+    ir_emit("mark kind {held.name} {held.kind}")
+    for column in columns:
+        if column.slot != held.name:
+            ir_emit("mark kind {column.slot} list")
+    for column in columns:
+        ir_emit("mark kind {ir_loop_var_slot_name(fid, column.name)} {ir_count_mark_family(column.type_name)}")
 
 fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
     iter_type := ir_infer_type(node.children[0])
-    if (iter_type == "map" or iter_type == "map_int" or iter_type == "map_bytes") and names.index_name.len() > 0:
+    if ir_is_map_type(iter_type) and names.index_name.len() > 0:
         if names.index_name == "_":
             ir_emit_for_indexed_stmt(node, IrForBindingNames(names.value_name, ""))
-            return
-        if names.value_name == "_":
-            ir_emit_for_map_values_stmt(node, names.index_name)
-            return
-        ir_emit_for_map_kv_stmt(node, names, iter_type)
+        else:
+            ir_emit_for_map_stmt(node, names, iter_type)
         return
     mut iter_r := ir_expr(node.children[0])
     # a bytes-keyed set or map converts through its own entry point and
@@ -3609,137 +3509,49 @@ fn ir_emit_for_indexed_stmt(node: Node, names: IrForBindingNames):
         # (`for ch in s: s = s + ch`) frees the value the loop still reads.
         ir_rc_retain_reg(iter_r, iter_kind)
         iter_release_kind = iter_kind
-    fid := ir_for_count
-    ir_for_count += 1
-    fi := "__for_idx_{fid}"
-    fl := "__for_len_{fid}"
-    ft := "__for_iter_{fid}"
+    fid := ir_next_loop()
+    walked := IrHeldSlot("__for_iter_{fid}", iter_release_kind)
     len_call := ir_for_len_call_name(item_kind, iter_type, conversion_call.len() > 0)
-    len_r := ir_reg()
-    ir_emit_call1(len_r, len_call, "int", iter_r)
-    idx_r := ir_reg()
-    ir_emit("iconst {idx_r} 0")
-    ir_emit("store {fi} {idx_r}")
-    ir_emit("store {fl} {len_r}")
-    ir_emit("store {ft} {iter_r}")
-    # a string loop's variable is a fresh one-byte string every iteration:
-    # char_at allocates, where a list's get borrows the element. nothing
-    # else holds a count on it, so the loop does. the slot starts null and
-    # is released at the step label (which a `continue` reaches) and nulled
-    # again there, so the end label's release (which a `break` reaches with
-    # the last byte still in the slot) is a no-op on the normal path; an
-    # early return leaves through the exit edges, which release it like the
-    # loop's iterable. before this every `for ch in s` leaked one string per
-    # byte walked, a megabyte an analysis in the checker's own name helpers.
+    ir_emit_index_slots(fid, len_call, iter_r)
+    ir_emit("store {walked.name} {iter_r}")
+    # each character of a string is a new string, which only the loop holds, so its variable
+    # owns it. the variable of a loop over a list borrows the element, unless the body can drop
+    # it (`for s in xs: xs.clear(); print(s)`). then it takes a count of its own, and the loop
+    # also stops at the length that the list has by then, so it never reads an element that is
+    # gone. a list that was made for the loop is out of the body's reach.
     #
-    # a list loop's variable borrows the element, which costs nothing while
-    # the body cannot drop it. ir_subtree_keeps_storage proves that for most
-    # loops: no write to a field, an element or a global, no evicting
-    # container method, and calls only to code that keeps storage too. any
-    # other body could free the element under the variable
-    # (`for s in xs: xs.clear(); print(s)`), so there the variable takes a
-    # count of its own on each element, held and released exactly like the
-    # char's. the head then also stops at the list's current length, so an
-    # element the body removed is never read back out of a stale slot, while
-    # the length taken at the start still caps the walk and a body that
-    # pushes does not loop forever. a converted iterable is a fresh list only
-    # the loop can reach, so it needs neither.
+    # an owned value is released at the step, and its slot is set to 0 there, so that the
+    # release at the end finds a value only after a `break`.
     may_drop := conversion_call.len() == 0 and item_kind != "char" and not ir_subtree_keeps_storage(node.children[1], none)
     item_type := ir_substitute_type_name(ir_list_element_kind(node.children[0]))
-    mut value_kind := ""
-    if item_kind == "char":
-        value_kind = "string"
-    elif may_drop:
-        value_kind = ir_rc_kind(item_type)
+    value_kind := if item_kind == "char": "string" elif may_drop: ir_rc_kind(item_type) else: ""
     owns_value := value_kind.len() > 0 and names.value_name.len() > 0
-    value_slot := ir_loop_var_slot_name(fid, names.value_name)
+    value := IrHeldSlot(ir_loop_var_slot_name(fid, names.value_name), value_kind)
     if ir_count_marks:
         # a loop over the keys of a map or over a set has no list type to ask
         ir_emit_for_loop_marks(fid, names, if item_kind == "unknown": item_type else: item_kind, iter_type, iter_release_kind, owns_value, value_kind)
+    mut held: List[IrHeldSlot] := []
+    if walked.kind.len() > 0:
+        held.push(walked)
     if owns_value:
-        null_r := ir_reg()
-        ir_emit("iconst {null_r} 0")
-        ir_emit("store {value_slot} {null_r}")
-    head_l := ir_label()
-    body_l := ir_label()
-    step_l := ir_label()
-    end_l := ir_label()
-    ir_emit_label(head_l)
-    ci := ir_reg()
-    ir_emit("load {ci} {fi}")
-    cl := ir_reg()
-    ir_emit("load {cl} {fl}")
-    cmp_r := ir_reg()
-    ir_emit("lt {cmp_r} {ci} {cl}")
-    if may_drop:
-        live_l := ir_label()
-        ir_emit("brif {cmp_r} {live_l} {end_l}")
-        ir_emit_label(live_l)
-        live_iter_r := ir_reg()
-        ir_emit("load {live_iter_r} {ft}")
-        live_len_r := ir_reg()
-        ir_emit_call1(live_len_r, len_call, "int", live_iter_r)
-        ir_emit("lt {cmp_r} {ci} {live_len_r}")
-    ir_emit("brif {cmp_r} {body_l} {end_l}")
-    ir_emit_label(body_l)
-    prev_value_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
-    prev_index_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
-    ir_emit_for_loop_value_binding(names.value_name, names.index_name, item_kind, item_type, ft, fi)
+        held.push(value)
+        ir_zero_slot(value.name)
+    labels := ir_emit_loop_head()
+    ir_emit_index_test(fid, labels, if may_drop: len_call else: "")
+    outer := ir_enter_loop_names(fid, names)
+    ir_emit_for_loop_value_binding(names.value_name, names.index_name, item_kind, item_type, walked.name, "__for_idx_{fid}")
     if owns_value and item_kind != "char":
-        # char_at already handed back a fresh char, but a list element is
-        # only borrowed, so this is where the variable takes its count
-        held_r := ir_reg()
-        ir_emit("load {held_r} {value_slot}")
-        ir_rc_retain_reg(held_r, value_kind)
-    ir_break_stack = ir_push_string(ir_break_stack, end_l)
-    ir_continue_stack = ir_push_string(ir_continue_stack, step_l)
-    ir_defer_loop_enter()
-    # an early return/fail/`!` inside the body skips end_l's release below, so
-    # register this owned iterable for the exit edges to release. break and
-    # continue reach end_l, so they still release there, not here.
-    mut pushed_iter := false
-    if iter_release_kind.len() > 0:
-        ir_loop_iter_vars.push(ft)
-        ir_loop_iter_kinds.push(iter_release_kind)
-        pushed_iter = true
+        ir_rc_retain_reg(ir_load_slot(value.name), value_kind)
+    ir_emit_for_body(node, labels, held)
+    ir_restore_loop_names(names, outer)
     if owns_value:
-        ir_loop_iter_vars.push(value_slot)
-        ir_loop_iter_kinds.push(value_kind)
-    ir_block(node.children[1])
+        ir_emit_held_release(value)
+        ir_zero_slot(value.name)
+    ir_emit_index_step(fid, labels)
     if owns_value:
-        ir_loop_iter_vars.pop()
-        ir_loop_iter_kinds.pop()
-    if pushed_iter:
-        ir_loop_iter_vars.pop()
-        ir_loop_iter_kinds.pop()
-    ir_defer_loop_exit()
-    ir_loop_var_pop(names.index_name, prev_index_slot)
-    ir_loop_var_pop(names.value_name, prev_value_slot)
-    ir_break_stack.pop()
-    ir_continue_stack.pop()
-    ir_emit_label(step_l)
-    if owns_value:
-        ir_emit_for_value_release(value_slot, value_kind)
-        null_again := ir_reg()
-        ir_emit("iconst {null_again} 0")
-        ir_emit("store {value_slot} {null_again}")
-    # the head found the index below a length, and only this step writes
-    # it, so the step is exact
-    idx3 := ir_reg()
-    ir_emit("load {idx3} {fi}")
-    one_r := ir_reg()
-    ir_emit("iconst {one_r} 1")
-    inc_r := ir_reg()
-    ir_emit("addnsw {inc_r} {idx3} {one_r}")
-    ir_emit("store {fi} {inc_r}")
-    ir_emit("jmp " + head_l)
-    ir_emit_label(end_l)
-    if owns_value:
-        ir_emit_for_value_release(value_slot, value_kind)
-    if iter_release_kind.len() > 0:
-        fin_r := ir_reg()
-        ir_emit("load {fin_r} {ft}")
-        ir_rc_release_reg(fin_r, iter_release_kind)
+        ir_emit_held_release(value)
+    if walked.kind.len() > 0:
+        ir_emit_held_release(walked)
 
 # `for i in lo..hi` lowers to a counted loop over an Int counter, with no
 # intermediate list allocation. exclusive (`..`) stops at hi, inclusive
@@ -3783,92 +3595,60 @@ fn ir_bind_loop_element(names: IrForBindingNames, element: IrElement):
 # count from `lo_r` to `hi_r`. `bind` gives the variables of the loop their values for a
 # number, except for the position, which is counted here when it is wanted.
 fn ir_emit_counted_loop(node: Node, names: IrForBindingNames, lo_r: Int, hi_r: Int, inclusive: Bool, has_index: Bool, bind: fn(Int)):
-    fid := ir_for_count
-    ir_for_count += 1
-    fv := "__for_val_{fid}"
-    fh := "__for_hi_{fid}"
-    fp := "__for_pos_{fid}"
-    ir_emit("store {fv} {lo_r}")
-    ir_emit("store {fh} {hi_r}")
+    fid := ir_next_loop()
+    number := "__for_val_{fid}"
+    limit := "__for_hi_{fid}"
+    position := "__for_pos_{fid}"
+    ir_emit("store {number} {lo_r}")
+    ir_emit("store {limit} {hi_r}")
     if has_index:
-        zero_r := ir_reg()
-        ir_emit("iconst {zero_r} 0")
-        ir_emit("store {fp} {zero_r}")
-    head_l := ir_label()
-    body_l := ir_label()
-    step_l := ir_label()
-    end_l := ir_label()
-    ir_emit_label(head_l)
-    cv := ir_reg()
-    ir_emit("load {cv} {fv}")
-    ch := ir_reg()
-    ir_emit("load {ch} {fh}")
-    cmp_r := ir_reg()
-    cmp_op := if inclusive: "lte" else: "lt"
-    ir_emit("{cmp_op} {cmp_r} {cv} {ch}")
-    ir_emit("brif {cmp_r} {body_l} {end_l}")
-    ir_emit_label(body_l)
-    prev_value_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
-    prev_index_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
-    bind_r := ir_reg()
-    ir_emit("load {bind_r} {fv}")
-    bind(bind_r)
+        ir_zero_slot(position)
+    labels := ir_emit_loop_head()
+    number_r := ir_load_slot(number)
+    limit_r := ir_load_slot(limit)
+    more_r := ir_reg()
+    ir_emit("{if inclusive: "lte" else: "lt"} {more_r} {number_r} {limit_r}")
+    ir_emit("brif {more_r} {labels.body} {labels.end}")
+    ir_emit_label(labels.body)
+    outer := ir_enter_loop_names(fid, names)
+    bind(ir_load_slot(number))
     if has_index:
-        pos_r := ir_reg()
-        ir_emit("load {pos_r} {fp}")
-        ir_var_types.insert(names.index_name, "int")
-        ir_emit_name_store(names.index_name, pos_r)
-    ir_break_stack = ir_push_string(ir_break_stack, end_l)
-    ir_continue_stack = ir_push_string(ir_continue_stack, step_l)
-    ir_defer_loop_enter()
-    ir_block(node.children[1])
-    ir_defer_loop_exit()
-    ir_loop_var_pop(names.index_name, prev_index_slot)
-    ir_loop_var_pop(names.value_name, prev_value_slot)
-    ir_break_stack.pop()
-    ir_continue_stack.pop()
-    ir_emit_label(step_l)
+        ir_bind_loop_number(names.index_name, ir_load_slot(position))
+    ir_emit_for_body(node, labels, [])
+    ir_restore_loop_names(names, outer)
     # an inclusive range can end at the largest Int, which has no next value,
     # so the loop leaves here once the value has reached hi, and otherwise
     # steps and goes straight back to the body. its head tests the value only
     # on the way in, so each value still costs one compare. an exclusive
     # range's head found the value below hi. only this step writes the value,
     # so in both cases the step is exact.
-    v3 := ir_reg()
-    ir_emit("load {v3} {fv}")
-    mut back_l := head_l
-    mut last_l := end_l
+    last_r := ir_load_slot(number)
+    mut back_l := labels.head
+    mut last_l := labels.end
     if inclusive:
-        # the exit gets a label of its own just before end_l. a branch straight
-        # to end_l, which the head branches to as well, is an edge the backend
+        # the exit gets a label of its own just before the end. a branch straight
+        # to the end, which the head branches to as well, is an edge the backend
         # splits, and the split block lands between the compare and the step,
         # so every value would take a jump over it.
         last_l = ir_label()
-        h3 := ir_reg()
-        ir_emit("load {h3} {fh}")
-        more_r := ir_reg()
-        ir_emit("lt {more_r} {v3} {h3}")
+        limit_again_r := ir_load_slot(limit)
+        goes_on_r := ir_reg()
+        ir_emit("lt {goes_on_r} {last_r} {limit_again_r}")
         next_l := ir_label()
-        ir_emit("brif {more_r} {next_l} {last_l}")
+        ir_emit("brif {goes_on_r} {next_l} {last_l}")
         ir_emit_label(next_l)
-        back_l = body_l
+        back_l = labels.body
     one_r := ir_reg()
     ir_emit("iconst {one_r} 1")
-    inc_r := ir_reg()
-    ir_emit("addnsw {inc_r} {v3} {one_r}")
-    ir_emit("store {fv} {inc_r}")
+    next_r := ir_reg()
+    ir_emit("addnsw {next_r} {last_r} {one_r}")
+    ir_emit("store {number} {next_r}")
     if has_index:
-        p3 := ir_reg()
-        ir_emit("load {p3} {fp}")
-        pone_r := ir_reg()
-        ir_emit("iconst {pone_r} 1")
-        pinc_r := ir_reg()
-        ir_emit("add {pinc_r} {p3} {pone_r}")
-        ir_emit("store {fp} {pinc_r}")
+        ir_step_slot(position, "add")
     ir_emit("jmp " + back_l)
     if inclusive:
         ir_emit_label(last_l)
-    ir_emit_label(end_l)
+    ir_emit_label(labels.end)
 
 # `for x in it` where `it` is an iterator (a struct with `next() -> T?`).
 # drives the loop by calling next() each iteration and stops at the first
@@ -3877,92 +3657,52 @@ fn ir_emit_for_iterator_stmt(node: Node, names: IrForBindingNames, next_name: St
     iter_r := ir_expr(node.children[0])
     # hold a count on the iterator for the loop's lifetime (both fresh and
     # borrowed iterators) so reassigning the binding or field inside the loop
-    # body cannot free the iterator while next() still reads __for_it.
+    # body cannot free the iterator while next() still reads its slot.
     iter_kind := ir_rc_kind(ir_infer_type(node.children[0]))
     if iter_kind.len() > 0 and ir_expr_is_borrowed(node.children[0]):
         ir_rc_retain_reg(iter_r, iter_kind)
-    fid := ir_for_count
-    ir_for_count += 1
-    it_var := "__for_it_{fid}"
-    fp := "__for_pos_{fid}"
+    fid := ir_next_loop()
+    iterator := IrHeldSlot("__for_it_{fid}", iter_kind)
+    # the optional that next() returned for this element, which the loop releases
+    shell := IrHeldSlot("__for_opt_{fid}", "tuple")
+    held := if iter_kind.len() > 0: [iterator, shell] else: [shell]
+    position := "__for_pos_{fid}"
     has_index := names.index_name.len() > 0
-    ir_emit("store {it_var} {iter_r}")
+    ir_emit("store {iterator.name} {iter_r}")
     if has_index:
-        zero_r := ir_reg()
-        ir_emit("iconst {zero_r} 0")
-        ir_emit("store {fp} {zero_r}")
+        ir_zero_slot(position)
     # the element type was cached on the loop-var node by the checker
     mut elem_kind := ir_retkind(ir_type_from_tid(c_get_expr_type(node.children[2])))
     if elem_kind.len() == 0:
         elem_kind = "unknown"
-    head_l := ir_label()
-    body_l := ir_label()
-    step_l := ir_label()
-    end_l := ir_label()
-    ir_emit_label(head_l)
-    it_cur := ir_reg()
-    ir_emit("load {it_cur} {it_var}")
+    labels := ir_emit_loop_head()
+    iterator_r := ir_load_slot(iterator.name)
     opt_r := ir_reg()
-    ir_emit("call {opt_r} {next_name} tuple 1 {it_cur}")
-    # the step's optional also lives in a slot, so a return from the body,
-    # which skips the step and end labels that release it, can release it
-    # at the function's exit edges
-    opt_var := "__for_opt_{fid}"
-    ir_emit("store {opt_var} {opt_r}")
+    ir_emit("call {opt_r} {next_name} tuple 1 {iterator_r}")
+    ir_emit("store {shell.name} {opt_r}")
     flag_r := ir_optional_flag_field(opt_r)
-    ir_emit("brif {flag_r} {body_l} {end_l}")
-    ir_emit_label(body_l)
-    prev_value_slot := ir_loop_var_push(names.value_name, ir_loop_var_slot_name(fid, names.value_name))
-    prev_index_slot := ir_loop_var_push(names.index_name, ir_loop_var_slot_name(fid, names.index_name))
+    ir_emit("brif {flag_r} {labels.body} {labels.end}")
+    ir_emit_label(labels.body)
+    outer := ir_enter_loop_names(fid, names)
     val_r := ir_reg()
     ir_emit("field {val_r} {opt_r} 8 {elem_kind} value")
     ir_var_types.insert(names.value_name, elem_kind)
     ir_emit_name_store(names.value_name, val_r)
     if has_index:
-        pos_r := ir_reg()
-        ir_emit("load {pos_r} {fp}")
-        ir_var_types.insert(names.index_name, "int")
-        ir_emit_name_store(names.index_name, pos_r)
-    ir_break_stack = ir_push_string(ir_break_stack, end_l)
-    ir_continue_stack = ir_push_string(ir_continue_stack, step_l)
-    ir_defer_loop_enter()
-    if iter_kind.len() > 0:
-        ir_loop_iter_vars.push(it_var)
-        ir_loop_iter_kinds.push(iter_kind)
-    ir_loop_iter_vars.push(opt_var)
-    ir_loop_iter_kinds.push("tuple")
-    ir_block(node.children[1])
-    ir_loop_iter_vars.pop()
-    ir_loop_iter_kinds.pop()
-    if iter_kind.len() > 0:
-        ir_loop_iter_vars.pop()
-        ir_loop_iter_kinds.pop()
-    ir_defer_loop_exit()
-    ir_loop_var_pop(names.index_name, prev_index_slot)
-    ir_loop_var_pop(names.value_name, prev_value_slot)
-    ir_break_stack.pop()
-    ir_continue_stack.pop()
-    ir_emit_label(step_l)
-    # release the optional next() returned this iteration; the element was
-    # borrowed into the loop var (the body retained it if it kept it), so the
-    # tuple's own count is dropped here. without this, one optional per step
-    # (and the none that ends the loop) leaks.
+        ir_bind_loop_number(names.index_name, ir_load_slot(position))
+    ir_emit_for_body(node, labels, held)
+    ir_restore_loop_names(names, outer)
+    # the loop variable only borrowed the element from the optional, and the body has a count
+    # of its own if it kept the element
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", opt_r)
     if has_index:
-        p3 := ir_reg()
-        ir_emit("load {p3} {fp}")
-        pone_r := ir_reg()
-        ir_emit("iconst {pone_r} 1")
-        pinc_r := ir_reg()
-        ir_emit("add {pinc_r} {p3} {pone_r}")
-        ir_emit("store {fp} {pinc_r}")
-    ir_emit("jmp " + head_l)
-    ir_emit_label(end_l)
+        ir_step_slot(position, "add")
+    ir_emit("jmp " + labels.head)
+    ir_emit_label(labels.end)
+    # the `none` that ended the loop, or the optional of the element that a `break` stopped at
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", opt_r)
     if iter_kind.len() > 0:
-        it_end := ir_reg()
-        ir_emit("load {it_end} {it_var}")
-        ir_rc_release_reg(it_end, iter_kind)
+        ir_emit_held_release(iterator)
 
 fn ir_stmt_control(idx: Int, node: Node):
     if node.kind == "if" or node.kind == "if_stmt":

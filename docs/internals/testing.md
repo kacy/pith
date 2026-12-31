@@ -604,9 +604,16 @@ measured serially.
 
 To add a case, drop a `.pith` file in `tests/leaks/` that imports `leakprobe`,
 runs its churn `probe.rounds()` times, and prints `probe.peak_kb()` and nothing
-else. Then list it in the `cases` array in `tooling/leak_check.sh`. Keep the round
-body allocation-heavy and free of anything that is supposed to grow: a collection
-that keeps filling up looks exactly like a leak.
+else. Its name has to start with `leak_`. A case that needs environment variables lists
+the settings of each run in a comment, and is measured once for each. `default` stands
+for a run without any:
+
+```pith
+# leak-check: SHAPE=1, SHAPE=2, SHAPE=2 PITH_GREEN=0
+```
+
+Keep the round body allocation-heavy and free of anything that is supposed to grow: a
+collection that keeps filling up looks exactly like a leak.
 
 ## Sanitizers
 

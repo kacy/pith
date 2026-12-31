@@ -1,4 +1,4 @@
-# std.archive.tar — small ustar archive helpers
+# std.archive.tar: small ustar archive helpers
 #
 # handles regular files and directories only. entry names are cleaned on
 # both write and read, and any name that would escape the output directory
@@ -6,6 +6,7 @@
 # their permissions, without what the umask takes away where they are extracted.
 
 import std.bytes as bytes
+import std.fmt as fmt
 import std.fs as fs
 import std.os.path as path
 import std.runtime.fd as fd
@@ -15,8 +16,21 @@ from std.bytes import ByteBuffer
 BLOCK_SIZE := 512
 TYPE_FILE := "0"
 TYPE_DIR := "5"
-TAR_MODE_OFFSET := 100
-TAR_CHECKSUM_OFFSET := 148
+NAME_WIDTH := 100
+
+# where the fields of a header start. a field that isn't here is empty.
+MODE_FIELD := 100
+OWNER_FIELD := 108
+GROUP_FIELD := 116
+SIZE_FIELD := 124
+MODIFIED_FIELD := 136
+CHECKSUM_FIELD := 148
+TYPE_FIELD := 156
+MAGIC_FIELD := 257
+VERSION_FIELD := 263
+DEVICE_MAJOR_FIELD := 329
+DEVICE_MINOR_FIELD := 337
+PREFIX_FIELD := 345
 
 # one entry in a tar archive.
 pub struct TarEntry:
@@ -38,85 +52,34 @@ fn tar_padded_size(size: Int) -> Int:
         return size
     return size + (BLOCK_SIZE - rem)
 
-fn tar_push_zeroes(out: List[Int], count: Int):
-    for i in 0..count:
-        out.push(0)
+fn tar_write_zeroes(out: ByteBuffer, count: Int):
+    for _ in 0..count:
+        out.write_byte(0)
 
-fn tar_push_string_field(out: List[Int], text: String, width: Int) -> Bool!:
-    if text.len() > width:
-        fail "tar field too long"
+# put text in a field of the header that starts at `header`.
+fn tar_set_field(out: ByteBuffer, header: Int, field: Int, text: String):
     for i in 0..text.len():
-        out.push(ord(text[i]))
-    tar_push_zeroes(out, width - text.len())
-    return true
+        out.set(header + field + i, ord(text[i]))
 
-fn tar_octal_digits(value: Int) -> String!:
+# a number for a field of `width` bytes. posix wants the digits zero-filled to the width,
+# then a nul.
+fn tar_octal(value: Int, width: Int) -> String!:
     if value < 0:
         fail "negative tar value"
-    if value == 0:
-        return "0"
-    mut n := value
-    mut out := ""
-    while n > 0:
-        digit := n % 8
-        out = chr(48 + digit) + out
-        n = n / 8
-    return out
-
-fn tar_push_octal_field(out: List[Int], value: Int, width: Int) -> Bool!:
-    digits := tar_octal_digits(value)!
-    if digits.len() + 1 > width:
+    digits := fmt.oct(value).pad_left(width - 1, "0")
+    if digits.len() >= width:
         fail "tar octal field too small"
-    # posix wants the digits zero-filled to the field width, then a nul
-    mut i := 0
-    while i < width - digits.len() - 1:
-        out.push(48)
-        i += 1
-    i = 0
-    while i < digits.len():
-        out.push(ord(digits[i]))
-        i += 1
-    out.push(0)
-    return true
+    return digits + "\0"
 
-# the checksum field is six octal digits, zero-filled on the left, then a
-# nul and a space. it overwrites the eight spaces the sum was taken over.
-fn tar_set_checksum_field(header: List[Int], value: Int) -> Bool!:
-    digits := tar_octal_digits(value)!
-    if digits.len() > 6:
-        fail "tar checksum too large"
-    mut at := TAR_CHECKSUM_OFFSET
-    mut i := 0
-    while i < 6 - digits.len():
-        header[at] = 48
-        at += 1
-        i += 1
-    i = 0
-    while i < digits.len():
-        header[at] = ord(digits[i])
-        at += 1
-        i += 1
-    header[at] = 0
-    header[at + 1] = 32
-    return true
-
-fn tar_bytes_from_list(values: List[Int]) -> Bytes!:
-    out := bytes.buffer_with_capacity(values.len())
-    defer out.free()
-    for value in values:
-        out.write_byte(value)!
-    return out.bytes()
-
-fn tar_write_bytes(out: ByteBuffer, data: Bytes) -> Int!:
-    if data.len() == 0:
-        return 0
-    return out.write(data)
-
-fn tar_header_checksum(header: List[Int]) -> Int:
+# sum up the bytes of a header, with the field for the sum read as eight spaces, and fill
+# that field: six digits, a nul and a space.
+fn tar_set_checksum(out: ByteBuffer, header: Int) -> Bool!:
+    tar_set_field(out, header, CHECKSUM_FIELD, " ".repeat(8))
     mut sum := 0
-    for value in header:
-        sum = sum + value
-    return sum
+    for i in header..header + BLOCK_SIZE:
+        sum += out.get(i)
+    tar_set_field(out, header, CHECKSUM_FIELD, tar_octal(sum, 7)!)
+    return true
 
 fn tar_read_string_field(data: Bytes, offset: Int, width: Int) -> String!:
     if offset + width > data.len():
@@ -154,18 +117,18 @@ fn tar_block_checksum(data: Bytes, offset: Int) -> Int!:
         fail "tar header truncated"
     mut sum := 0
     for i in 0..BLOCK_SIZE:
-        if i >= TAR_CHECKSUM_OFFSET and i < TAR_CHECKSUM_OFFSET + 8:
+        if i >= CHECKSUM_FIELD and i < CHECKSUM_FIELD + 8:
             sum = sum + 32
         else:
             sum = sum + data[offset + i]
     return sum
 
 fn tar_validate_header(data: Bytes, offset: Int) -> Bool!:
-    expected := tar_read_octal_field(data, offset + TAR_CHECKSUM_OFFSET, 8)!
+    expected := tar_read_octal_field(data, offset + CHECKSUM_FIELD, 8)!
     actual := tar_block_checksum(data, offset)!
     if expected != actual:
         fail "tar checksum mismatch"
-    magic := tar_read_string_field(data, offset + 257, 6)!
+    magic := tar_read_string_field(data, offset + MAGIC_FIELD, 6)!
     # posix writes "ustar" and a nul; gnu tar writes "ustar" and a space
     if magic != "ustar" and magic != "ustar ":
         fail "unsupported tar format"
@@ -189,62 +152,32 @@ fn tar_archive_name(root_path: String, entry_path: String, is_dir: Bool) -> Stri
         rel := path.rel(root_path, entry_path)
         name = path.join(base, rel)
     name = tar_safe_name(name)!
-    if is_dir and not name.ends_with("/"):
-        name = name + "/"
-    return name
+    # the slash at the end tells readers that it's a directory
+    return if is_dir: name + "/" else: name
 
-fn tar_build_header(name: String, size: Int, is_dir: Bool, permissions: Int) -> Bytes!:
-    # cleaning drops a directory's trailing slash, which readers use to
-    # tell directories apart from files, so it goes back on
-    mut clean_name := tar_safe_name(name)!
-    if is_dir:
-        clean_name = clean_name + "/"
-    if clean_name.len() > 100:
+fn tar_write_header(out: ByteBuffer, name: String, size: Int, typeflag: String, permissions: Int) -> Bool!:
+    if name.len() > NAME_WIDTH:
         fail "tar path too long"
-    mut header: List[Int] := []
-    tar_push_string_field(header, clean_name, 100)!
-    tar_push_octal_field(header, permissions, 8)!
-    tar_push_octal_field(header, 0, 8)!
-    tar_push_octal_field(header, 0, 8)!
-    tar_push_octal_field(header, size, 12)!
-    tar_push_octal_field(header, 0, 12)!
-    # the checksum is summed with its own field read as eight spaces
-    mut i := 0
-    while i < 8:
-        header.push(32)
-        i += 1
-    if is_dir:
-        header.push(ord(TYPE_DIR))
-    else:
-        header.push(ord(TYPE_FILE))
-    tar_push_string_field(header, "", 100)!
-    tar_push_string_field(header, "ustar", 6)!
-    tar_push_string_field(header, "00", 2)!
-    tar_push_string_field(header, "", 32)!
-    tar_push_string_field(header, "", 32)!
-    tar_push_octal_field(header, 0, 8)!
-    tar_push_octal_field(header, 0, 8)!
-    tar_push_string_field(header, "", 155)!
-    tar_push_zeroes(header, 12)
-    tar_set_checksum_field(header, tar_header_checksum(header))!
-    return tar_bytes_from_list(header)!
-
-fn tar_write_entry(out: ByteBuffer, name: String, content: Bytes, is_dir: Bool, permissions: Int) -> Int!:
-    mut total := tar_write_bytes(out, tar_build_header(name, content.len(), is_dir, permissions)!)!
-    if not is_dir:
-        total = total + tar_write_bytes(out, content)!
-        padding := tar_padded_size(content.len()) - content.len()
-        for i in 0..padding:
-            total = total + out.write_byte(0)!
-    return total
+    header := out.len()
+    tar_write_zeroes(out, BLOCK_SIZE)
+    tar_set_field(out, header, 0, name)
+    tar_set_field(out, header, MODE_FIELD, tar_octal(permissions, 8)!)
+    tar_set_field(out, header, SIZE_FIELD, tar_octal(size, 12)!)
+    tar_set_field(out, header, MODIFIED_FIELD, tar_octal(0, 12)!)
+    for field in [OWNER_FIELD, GROUP_FIELD, DEVICE_MAJOR_FIELD, DEVICE_MINOR_FIELD]:
+        tar_set_field(out, header, field, tar_octal(0, 8)!)
+    tar_set_field(out, header, TYPE_FIELD, typeflag)
+    tar_set_field(out, header, MAGIC_FIELD, "ustar")
+    tar_set_field(out, header, VERSION_FIELD, "00")
+    return tar_set_checksum(out, header)
 
 fn tar_entry_from_header(data: Bytes, offset: Int) -> TarEntry!:
     tar_validate_header(data, offset)!
-    name := tar_read_string_field(data, offset, 100)!
-    prefix := tar_read_string_field(data, offset + 345, 155)!
+    name := tar_read_string_field(data, offset, NAME_WIDTH)!
+    prefix := tar_read_string_field(data, offset + PREFIX_FIELD, 155)!
     full_name := if prefix != "": prefix + "/" + name else: name
-    size := tar_read_octal_field(data, offset + 124, 12)!
-    typeflag := data[offset + 156]
+    size := tar_read_octal_field(data, offset + SIZE_FIELD, 12)!
+    typeflag := data[offset + TYPE_FIELD]
     is_dir := typeflag == ord(TYPE_DIR) or full_name.ends_with("/")
     if typeflag != 0 and typeflag != ord(TYPE_FILE) and typeflag != ord(TYPE_DIR):
         fail "unsupported tar entry type"
@@ -253,7 +186,7 @@ fn tar_entry_from_header(data: Bytes, offset: Int) -> TarEntry!:
 # the permissions of an entry, for a new file or directory. the ones of a program that
 # runs as another user are left out, and a field that isn't a number counts as missing.
 fn tar_permissions(data: Bytes, offset: Int) -> Int:
-    mode := tar_read_octal_field(data, offset + TAR_MODE_OFFSET, 8) catch fd.ANYONE_WRITES
+    mode := tar_read_octal_field(data, offset + MODE_FIELD, 8) catch fd.ANYONE_WRITES
     return fd.permissions_in(mode)
 
 # list entries in a tar archive.
@@ -280,15 +213,15 @@ pub fn create(paths: List[String]) -> Bytes!:
         for entry in entries:
             name := tar_archive_name(input_path, entry.path, entry.is_dir)!
             if entry.is_dir:
-                tar_write_entry(out, name, bytes.empty(), true, fd.path_permissions(entry.path))!
+                tar_write_header(out, name, 0, TYPE_DIR, fd.path_permissions(entry.path))!
             else:
                 found := files.read_with_permissions(entry.path)!
-                tar_write_entry(out, name, found.0, false, found.1)!
+                size := found.0.len()
+                tar_write_header(out, name, size, TYPE_FILE, found.1)!
+                out.write(found.0)!
+                tar_write_zeroes(out, tar_padded_size(size) - size)
     # the archive ends with two zero blocks
-    mut i := 0
-    while i < BLOCK_SIZE * 2:
-        out.write_byte(0)!
-        i += 1
+    tar_write_zeroes(out, BLOCK_SIZE * 2)
     return out.bytes()
 
 # extract a tar archive into a directory. a file or a directory that is there already
@@ -329,37 +262,14 @@ pub fn create_file(paths: List[String], output_path: String) -> Bool!:
 pub fn extract_file(archive_path: String, output_dir: String) -> Bool!:
     return extract(fs.read_bytes(archive_path)!, output_dir)
 
-fn tar_test_unsafe_archive() -> Bytes!:
-    mut header: List[Int] := []
-    tar_push_string_field(header, "../evil.txt", 100)!
-    tar_push_octal_field(header, fd.ANYONE_WRITES, 8)!
-    tar_push_octal_field(header, 0, 8)!
-    tar_push_octal_field(header, 0, 8)!
-    tar_push_octal_field(header, 0, 12)!
-    tar_push_octal_field(header, 0, 12)!
-    mut checksum_i := 0
-    while checksum_i < 8:
-        header.push(32)
-        checksum_i += 1
-    header.push(ord(TYPE_FILE))
-    tar_push_string_field(header, "", 100)!
-    tar_push_string_field(header, "ustar", 6)!
-    tar_push_string_field(header, "00", 2)!
-    tar_push_string_field(header, "", 32)!
-    tar_push_string_field(header, "", 32)!
-    tar_push_octal_field(header, 0, 8)!
-    tar_push_octal_field(header, 0, 8)!
-    tar_push_string_field(header, "", 155)!
-    tar_push_zeroes(header, 12)
-    tar_set_checksum_field(header, tar_header_checksum(header))!
-
+# an archive with one empty file, whose header has `text` at `field`.
+fn tar_test_archive(name: String, field: Int, text: String) -> Bytes!:
     out := bytes.buffer()
     defer out.free()
-    tar_write_bytes(out, tar_bytes_from_list(header)!)!
-    mut i := 0
-    while i < BLOCK_SIZE * 2:
-        out.write_byte(0)!
-        i += 1
+    tar_write_header(out, name, 0, TYPE_FILE, fd.ANYONE_WRITES)!
+    tar_set_field(out, 0, field, text)
+    tar_set_checksum(out, 0)!
+    tar_write_zeroes(out, BLOCK_SIZE * 2)
     return out.bytes()
 
 test "tar creates extracts and rejects unsafe paths":
@@ -385,66 +295,29 @@ test "tar creates extracts and rejects unsafe paths":
     out_dir2 := path.join(root, "out2")
     assert(extract_file(archive_path, out_dir2)!)
     assert_eq(fs.read(path.join(path.join(out_dir2, "bundle"), "hello.txt"))!, "hello tar")
-    assert(extract(tar_test_unsafe_archive()!, path.join(root, "unsafe")).is_err)
+    assert(extract(tar_test_archive("../evil.txt", 0, "")!, path.join(root, "unsafe")).is_err)
     assert(fs.remove_tree(root))
 
-fn tar_test_field(header: Bytes, offset: Int, width: Int) -> String:
-    mut out := ""
-    for i in 0..width:
-        out = out + chr(header[offset + i])
-    return out
-
 test "tar headers follow the posix layout":
-    header := tar_build_header("bundle", 0, true, 0o755)!
-    assert_eq(tar_test_field(header, 0, 8), "bundle/" + chr(0))
-    assert_eq(tar_test_field(header, 100, 8), "0000755" + chr(0))
-    assert_eq(tar_test_field(header, 124, 12), "00000000000" + chr(0))
-    checksum := tar_test_field(header, TAR_CHECKSUM_OFFSET, 8)
-    for i in 0..6:
-        assert(checksum[i] >= "0" and checksum[i] <= "7")
-    assert_eq(checksum.substring(6, 8), chr(0) + " ")
+    out := bytes.buffer()
+    tar_write_header(out, tar_archive_name("/tmp/bundle", "/tmp/bundle", true)!, 9, TYPE_DIR, 0o755)!
+    header := out.string()
+    assert_eq(header.len(), BLOCK_SIZE)
+    assert_eq(header.substring(0, 8), "bundle/\0")
+    assert_eq(header.substring(MODE_FIELD, OWNER_FIELD), "0000755\0")
+    assert_eq(header.substring(SIZE_FIELD, MODIFIED_FIELD), "00000000011\0")
+    assert_eq(header.substring(CHECKSUM_FIELD, TYPE_FIELD + 1), "010460\0 5")
+    assert_eq(header.substring(MAGIC_FIELD, VERSION_FIELD + 2), "ustar\0" + "00")
 
 test "tar reads the gnu magic":
-    mut header: List[Int] := []
-    built := tar_build_header("notes.txt", 0, false, fd.ANYONE_WRITES)!
-    for i in 0..built.len():
-        header.push(built[i])
-    # gnu tar writes "ustar  " and a nul over the magic and version fields
-    magic := "ustar  " + chr(0)
-    for i in 0..8:
-        header[257 + i] = ord(magic[i])
-    for i in 0..8:
-        header[TAR_CHECKSUM_OFFSET + i] = 32
-    tar_set_checksum_field(header, tar_header_checksum(header))!
-    mut archive := header
-    for i in 0..BLOCK_SIZE * 2:
-        archive.push(0)
-    entries := list(tar_bytes_from_list(archive)!)!
+    entries := list(tar_test_archive("notes.txt", MAGIC_FIELD, "ustar  \0")!)!
     assert_eq(entries.len(), 1)
     assert_eq(entries[0].name, "notes.txt")
 
-fn tar_test_prefixed_archive(prefix: String, name: String) -> Bytes!:
-    mut header: List[Int] := []
-    built := tar_build_header(name, 0, false, fd.ANYONE_WRITES)!
-    for i in 0..built.len():
-        header.push(built[i])
-    for i in 0..prefix.len():
-        header[345 + i] = ord(prefix[i])
-    for i in 0..8:
-        header[TAR_CHECKSUM_OFFSET + i] = 32
-    tar_set_checksum_field(header, tar_header_checksum(header))!
-    mut archive := header
-    for i in 0..BLOCK_SIZE * 2:
-        archive.push(0)
-    return tar_bytes_from_list(archive)!
-
 test "tar combines posix ustar prefix with name and rejects unsafe prefixes":
-    prefixed := tar_test_prefixed_archive("deep/dir/path", "hello.txt")!
-    entries := list(prefixed)!
+    entries := list(tar_test_archive("hello.txt", PREFIX_FIELD, "deep/dir/path")!)!
     assert_eq(entries.len(), 1)
     assert_eq(entries[0].name, "deep/dir/path/hello.txt")
 
-    traversal := tar_test_prefixed_archive("..", "evil.txt")!
-    assert(list(traversal).is_err)
-    absolute := tar_test_prefixed_archive("/etc", "passwd")!
-    assert(list(absolute).is_err)
+    assert(list(tar_test_archive("evil.txt", PREFIX_FIELD, "..")!).is_err)
+    assert(list(tar_test_archive("passwd", PREFIX_FIELD, "/etc")!).is_err)

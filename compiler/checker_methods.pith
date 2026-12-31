@@ -14,10 +14,8 @@ mut method_decl_owner_map: Map[String, Int] := {}
 # interface's
 mut replaced_methods: Map[Int, Int] := {}
 
-# forget every registered method, name keys and tid owners together.
-# only initialize_checker calls this, once per check run: the registry
-# deliberately spans modules, so resetting between them would hide an
-# earlier module's methods from a later one.
+# forget every method. initialize_checker calls this once per run, since a module can call the
+# methods of the ones before it.
 pub fn checker_methods_reset():
     method_decl_index_map = {}
     method_decl_owner_map = {}
@@ -33,12 +31,9 @@ pub fn checker_methods_reset():
 pub fn register_method_signature(key: String, node_idx: Int):
     method_decl_index_map.insert(key, node_idx)
 
-# whether anything is registered under this exact key. dispatch calls
-# it to walk the key ladder — tid key, then the qualified name, then
-# the generic base name — so false means "try the next key", not "no
-# such method". it says nothing about ownership: a name key can exist
-# and belong to a same-named struct from another module, which is what
-# method_declaration_owner is for.
+# whether a method is registered under this key. a caller tries the key by type id first, then the
+# qualified name and then the generic base name. the entry of a name can belong to a struct of the
+# same name in another module (see method_declaration_owner).
 pub fn has_method_declaration(key: String) -> Bool:
     return method_decl_index_map.contains_key(key)
 

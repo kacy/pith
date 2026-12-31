@@ -850,6 +850,13 @@ A value may cross only when nothing else holds what it holds:
   is refused as long as the scope uses `shelf`. The same applies to a value that
   the function stores in two arguments, and to a value that a closure in the
   argument uses. Hand over a copy.
+- A store into a part of a value counts for everything that the value was built with.
+  After `rack := Rack(shelf)`, `rack.shelf.rows = rows` puts `rows` into `shelf`, and
+  so does a function or a method that does this with its argument. `shelf` can't
+  cross then while the scope uses `rows`. An element of a list and a value of a map
+  are parts too. The checker doesn't know in which field of `rack` a value is, so
+  `rack.lists.push(rows)` counts for `shelf` as well if `shelf` has room for a list
+  of that type. Store a copy.
 - `map`, `filter` and `reduce` pass each element to the function they get. If
   `start` spawns a task with its parameter, `lists.map(start)` hands over every
   list in `lists`. The scope can't use `lists` after that, and no list can be in
@@ -1594,6 +1601,10 @@ when its struct is built, and a guarded global's initializer, are judged as
 stores. A value read under the same guard may be stored back. A guard that
 holds such a value may then hold one buffer twice, so a value taken out of it
 is not counted as fresh.
+
+A struct, a list or a map that the block makes around a guarded value reaches it
+as well: after `rack := Rack(shelf)` with a guarded `shelf`, `rack.shelf.rows =
+rows` is judged like `shelf.rows = rows`.
 
 ```
 error[E276]: 'cache' is guarded, and this stores a value that shares a buffer with 'v', which this scope uses again, so the buffer is reached outside the lock

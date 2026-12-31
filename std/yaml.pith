@@ -17,7 +17,7 @@
 # are in, and anchors, aliases, tags, merge keys, complex keys and directives
 # are out.
 
-import std.io as io
+import std.fs as fs
 import std.bytes as bytes
 from std.collections import truncate_list
 
@@ -1448,12 +1448,40 @@ pub fn parse_all(input: String) -> Int:
 pub fn parse_file(path: String) -> Int:
     return parse_file_chunked(path, YAML_FILE_CHUNK_SIZE)
 
-# parses a YAML file using a custom read chunk size.
+# parses a YAML file using a custom read chunk size, enforcing MAX_DOCUMENT_BYTES.
 pub fn parse_file_chunked(path: String, chunk_size: Int) -> Int:
-    data := io.read_file_text_chunked(path, chunk_size)
+    data := yaml_read_file_text_chunked(path, chunk_size)
     if data.is_err:
         return -1
     return parse(data.ok)
+
+fn yaml_read_file_text_chunked(path: String, chunk_size: Int) -> String!:
+    rf := fs.open_read(path)!
+    defer rf.close()
+    if rf.size > MAX_DOCUMENT_BYTES:
+        fail "yaml file exceeds maximum allowed size"
+    step := if chunk_size > 0: chunk_size else: YAML_FILE_CHUNK_SIZE
+    mut cap := if rf.size > 0: rf.size else: step
+    if cap > 1048576:
+        cap = 1048576
+    buf := bytes.buffer_with_capacity(cap)
+    errdefer buf.free()
+    mut off := 0
+    while true:
+        if rf.size > 0 and off >= rf.size:
+            break
+        remaining := MAX_DOCUMENT_BYTES - off
+        mut want := step
+        if want > remaining + 1:
+            want = remaining + 1
+        chunk := rf.pread(off, want)!
+        if chunk.is_empty():
+            break
+        if off + chunk.len() > MAX_DOCUMENT_BYTES:
+            fail "yaml file exceeds maximum allowed size"
+        buf.write(chunk)!
+        off += chunk.len()
+    return buf.take_bytes().to_string_utf8()!
 
 # --- flat scalar scanning ---------------------------------------------------
 #
@@ -2410,3 +2438,17 @@ test "yaml scan_scalars rejects invalid UTF-8 and enforces DoS caps":
     for i in 0..(MAX_COLLECTION_ENTRIES + 1):
         many.push("a: 1\n")
     assert(not scan_scalars(many.join("")).ok)
+
+test "yaml parse_file enforces MAX_DOCUMENT_BYTES before loading":
+    dir := fs.make_temp_dir("pith-yaml-bound-")!
+    defer fs.remove_tree(dir)
+    ok_path := dir + "/ok.yaml"
+    assert(fs.write(ok_path, "name: pith\n")!)
+    scope := open_scope()
+    defer close_scope(scope)
+    root := parse_file(ok_path)
+    assert(root >= 0)
+    assert_eq(get_string(root, "name"), "pith")
+    big_path := dir + "/big.yaml"
+    assert(fs.write(big_path, "a: 1\n" + "#".repeat(MAX_DOCUMENT_BYTES))!)
+    assert_eq(parse_file(big_path), -1)

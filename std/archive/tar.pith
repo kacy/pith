@@ -224,11 +224,33 @@ pub fn create(paths: List[String]) -> Bytes!:
     tar_write_zeroes(out, BLOCK_SIZE * 2)
     return out.bytes()
 
+fn tar_path_within(root_real: String, candidate: String) -> Bool:
+    resolved := fs.real_path(candidate) catch:
+        return false
+    if resolved == root_real:
+        return true
+    prefix := if root_real == "/": "/" else: root_real + "/"
+    return resolved.starts_with(prefix)
+
+fn tar_make_dirs_contained(output_dir: String, root_real: String, rel_dir: String) -> Bool:
+    mut cur := output_dir
+    for seg in rel_dir.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        cur = path.join(cur, seg)
+        if not fs.exists(cur):
+            if not fs.make_dirs(cur):
+                return false
+        if not tar_path_within(root_real, cur):
+            return false
+    return tar_path_within(root_real, cur)
+
 # extract a tar archive into a directory. a file or a directory that is there already
 # keeps its permissions.
 pub fn extract(data: Bytes, output_dir: String) -> Bool!:
     if not fs.make_dirs(output_dir):
         fail "could not create output dir"
+    root_real := fs.real_path(output_dir)!
     made: List[(String, Int)] := []
     mut offset := 0
     while offset + BLOCK_SIZE <= data.len():
@@ -240,17 +262,19 @@ pub fn extract(data: Bytes, output_dir: String) -> Bool!:
         if content_end > data.len():
             fail "tar archive truncated"
         out_path := path.join(output_dir, entry.name)
+        rel_parent := path.dir(entry.name)
+        if rel_parent != "." and not tar_make_dirs_contained(output_dir, root_real, rel_parent):
+            fail "could not create parent dir: " + rel_parent
         if entry.is_dir:
             permissions := tar_permissions(data, offset)
             is_new := files.create_directory_with(out_path, permissions) catch:
                 fail "could not create dir: " + entry.name
+            if not tar_path_within(root_real, out_path):
+                fail "tar entry escapes output dir: " + entry.name
             if is_new:
                 made.push((out_path, permissions))
         else:
-            parent := path.dir(out_path)
-            if parent != "." and not fs.make_dirs(parent):
-                fail "could not create parent dir: " + parent
-            files.write_with_permissions(out_path, data.slice(content_start, content_end), tar_permissions(data, offset))!
+            files.write_no_link_with_permissions(out_path, data.slice(content_start, content_end), tar_permissions(data, offset))!
         offset = offset + BLOCK_SIZE + tar_padded_size(entry.size)
     fail "tar archive truncated"
 
@@ -321,3 +345,25 @@ test "tar combines posix ustar prefix with name and rejects unsafe prefixes":
 
     assert(list(tar_test_archive("evil.txt", PREFIX_FIELD, "..")!).is_err)
     assert(list(tar_test_archive("passwd", PREFIX_FIELD, "/etc")!).is_err)
+
+test "tar extract refuses pre-existing file and directory symlinks":
+    root := fs.make_temp_dir("pith-tar-symlink-")!
+    defer fs.remove_tree(root)
+    outside := path.join(root, "outside")
+    assert(fs.make_dirs(outside))
+    secret := path.join(outside, "secret.txt")
+    assert(fs.write(secret, "untouched")!)
+
+    out_dir := path.join(root, "out")
+    assert(fs.make_dirs(out_dir))
+    # pre-existing file symlink inside output_dir pointing outside
+    _r1 := exec_output("ln -s {secret} {path.join(out_dir, "victim.txt")}")
+    arch1 := tar_test_archive("victim.txt", 0, "")!
+    assert(extract(arch1, out_dir).is_err)
+    assert_eq(fs.read(secret)!, "untouched")
+
+    # pre-existing directory symlink inside output_dir pointing outside
+    _r2 := exec_output("ln -s {outside} {path.join(out_dir, "escape")}")
+    arch2 := tar_test_archive("escape/pwn.txt", 0, "")!
+    assert(extract(arch2, out_dir).is_err)
+    assert(not fs.exists(path.join(outside, "pwn.txt")))

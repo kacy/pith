@@ -122,11 +122,17 @@ pub fn parse(input: String) -> URL:
         mut close := -1
         i = host_start + 1
         while i < host_end:
-            if ord(input[i]) == ord("]"):
+            b := ord(input[i])
+            if b == ord("]"):
                 close = i
                 break
+            is_alnum := (b >= ord("0") and b <= ord("9")) or (b >= ord("a") and b <= ord("z")) or (b >= ord("A") and b <= ord("Z"))
+            is_sep := b == ord(":") or b == ord(".") or b == ord("%") or b == ord("-") or b == ord("_") or b == ord("~")
+            if not is_alnum and not is_sep:
+                invalid_authority = true
+                break
             i += 1
-        if close > host_start + 1:
+        if not invalid_authority and close > host_start + 1:
             if close + 1 == host_end:
                 r_host = input.substring(host_start + 1, close)
             elif ord(input[close + 1]) == ord(":"):
@@ -495,6 +501,15 @@ test "url parse handles userinfo, bracketed ipv6, and invalid ports":
 
     v6_empty := parse("http://[]/path")
     assert_eq(host(v6_empty), "")
+
+    # bracketed IPv6 host rejects control characters, whitespace, and nested brackets
+    for bad in ["https://[::1\r\nX-Injected: 1]/", "https://[evil\0.example]/", "https://[[::1]]/", "https://[::1 foo]/"]:
+        parsed_bad := parse(bad)
+        assert_eq(host(parsed_bad), "")
+    # valid IPv6 with RFC 6874 percent-encoded zone id still parses
+    v6_zone := parse("http://[fe80::1%25eth0]:8080/ok")
+    assert_eq(host(v6_zone), "fe80::1%25eth0")
+    assert_eq(port(v6_zone), 8080)
 
     rel_with_nested_url := parse("/redirect?next=https://evil.example/a")
     assert_eq(scheme(rel_with_nested_url), "")

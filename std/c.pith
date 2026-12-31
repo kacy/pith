@@ -11,9 +11,11 @@ extern "c":
     fn free(memory: Pointer)
     fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
     fn memset(memory: Pointer, byte: Int32, count: Int) -> Pointer
-    fn strerror(code: Int32) -> Pointer
     fn strlen(text: Pointer) -> Int
     fn strnlen(text: Pointer, limit: Int) -> Int
+
+extern "pith":
+    fn pith_error_text(code: Int) -> String
 
 # how many bytes an address has
 ADDRESS_SIZE := 8
@@ -25,7 +27,7 @@ pub fn errno() -> Int:
 
 # what an error code means, such as "No such file or directory".
 pub fn error_text(code: Int) -> String:
-    return unsafe text(strerror(Int32(code))) catch "error {code}"
+    return unsafe pith_error_text(code)
 
 # a copy of `count` bytes at an address, which must be readable.
 pub unsafe fn copy_bytes(start: Pointer, count: Int) -> Bytes:
@@ -146,3 +148,4 @@ test "text is copied up to its end":
 
 test "an error code has a meaning":
     assert_eq(error_text(2), "No such file or directory")
+    assert(error_text(999991).len() > 0)

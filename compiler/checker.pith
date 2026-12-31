@@ -25,7 +25,7 @@ from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, 
 from checker_instances import enter_request, enter_type_request, note_decoded_type, note_instance_call
 from checker_unlocks import check_unlocks
 from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, note_deferred_locals, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
-from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_misplaced_array
+from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_array_interface_part, refuse_misplaced_array
 from checker_equality import types_structurally_equal, types_compatible, is_same_type
 from checker_extern import check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
 from checker_exhaustiveness import collect_arm_pattern_bindings, check_match_exhaustiveness
@@ -266,7 +266,20 @@ fn check_interface_value_types(node: Node):
             for payload in part.children:
                 refuse_interface_value_type(payload)
         elif part.kind == "fn_decl" or part.kind == "fn_sig":
+            if node.kind == "interface_decl":
+                check_interface_array_signature(part)
             check_interface_value_types(part)
+
+# refuse aliased fixed-size arrays in interface method parameters and returns.
+fn check_interface_array_signature(method: Node):
+    for child in method.children:
+        part := get_node(child)
+        if (part.kind == "param" or part.kind == "returns") and part.children.len() > 0:
+            type_idx := part.children[0]
+            if node_kind(type_idx) == "type":
+                resolved := resolve_type_name_module_scoped(node_value(type_idx))
+                if resolved >= 0:
+                    refuse_array_interface_part(type_idx, resolved)
 
 # whether the type is an interface that can't be a value type and E316 has said so. a value that
 # doesn't fit it needs no second report then.

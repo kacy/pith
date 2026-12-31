@@ -304,6 +304,8 @@ fn reserve(buffer: ByteBuffer, more: Int):
 
 # add `count` bytes from memory that isn't the buffer's
 fn append(buffer: ByteBuffer, source: Pointer, count: Int):
+    if count <= 0:
+        return
     if count > buffer.size.wrapping_sub(buffer.count):
         reserve(buffer, count)
     unsafe memcpy(buffer.start.offset(buffer.count), source, count)
@@ -980,3 +982,13 @@ test "bytes mask16 intrinsics and Int.trailing_zeros":
     assert_eq(mask_eq16(short, 0, 48), 0)
     assert_eq(mask_any4_16(short, 0, 48, 49, 50, 51), 0)
     assert_eq(mask_lt16(short, 0, 256), 0)
+
+test "ByteBuffer empty writes on unallocated buffer succeed without UB":
+    buf := buffer()
+    defer buf.free()
+    buf.write(empty())!
+    buf.write_string_utf8("")!
+    assert_eq(buf.len(), 0)
+    buf.write_string_utf8("ok")!
+    buf.write(empty())!
+    assert_eq(buf.take_bytes().to_string_utf8()!, "ok")

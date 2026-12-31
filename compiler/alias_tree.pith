@@ -4,7 +4,7 @@
 # over. It reads the syntax tree of the function and never the solved groups.
 
 from ast import get_node, node_kind, node_value
-from program_graph import callback_builtin, builtin_calls, lambda_results, arg_value, collect_subtree
+from program_graph import callback_builtin, builtin_args, builtin_calls, lambda_results, arg_value, collect_subtree
 from alias_state import AliasEvent, AliasBody, AliasFlow
 from alias_types import node_may_share
 
@@ -207,13 +207,20 @@ pub fn parent_of(body: AliasBody, idx: Int) -> Int:
         note_parents(body.decl, body.parents)
     return body.parents.get_default(idx, body.decl)
 
+# whether `use` is the callback parameter of a callback-taking builtin call.
+fn is_builtin_callback_arg(af: AliasFlow, call: Int, use: Int) -> Bool:
+    if callback_builtin(af.defs, call) == "":
+        return false
+    args := builtin_args(call)
+    return not args.is_empty() and args[args.len() - 1] == use
+
 # what the parameter `param` of a closure can be, or can be a part of. nothing for any other local.
 pub fn given_to(af: AliasFlow, body: AliasBody, param: Int) -> List[Int]:
     lam := parent_of(body, param)
     mut given: List[Int] := []
     for use in uses_of_closure(af, body, param):
         call := call_around(body, use)
-        if callback_builtin(af.defs, call) != "":
+        if is_builtin_callback_arg(af, call, use):
             if let place = get_node(lam).children.index_of(param):
                 for made in builtin_calls(call, af.fns).calls:
                     arg := get_node(made).children[place + 1]
@@ -266,6 +273,6 @@ pub fn is_called_here_only(af: AliasFlow, body: AliasBody, param: Int) -> Bool:
     for use in uses:
         call := call_around(body, use)
         is_callee := node_kind(call) == "call" and get_node(call).children[0] == use
-        if not is_callee and callback_builtin(af.defs, call) == "":
+        if not is_callee and not is_builtin_callback_arg(af, call, use):
             return false
     return true

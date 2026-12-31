@@ -417,6 +417,8 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
                     pos += 1
                     nbits += 8
         if lex > 0:
+            if lex > nbits:
+                fail "inflate: unexpected end of stream"
             length += bit_and(acc, bit_shl(1, lex) - 1)
             acc = bit_shr(acc, lex)
             nbits -= lex
@@ -440,6 +442,8 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
             dex = dist_extra[dsym]
             distance = dist_base[dsym]
         else:
+            if dclen > nbits:
+                fail "inflate: unexpected end of stream"
             dsym := bit_and(bit_shr(dentry, 5), 2047)
             acc = bit_shr(acc, dclen)
             nbits -= dclen
@@ -448,6 +452,8 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
             dex = bit_and(bit_shr(dentry, 16), 15)
             distance = bit_shr(dentry, 20)
         if dex > 0:
+            if dex > nbits:
+                fail "inflate: unexpected end of stream"
             distance += bit_and(acc, bit_shl(1, dex) - 1)
             acc = bit_shr(acc, dex)
             nbits -= dex
@@ -702,3 +708,37 @@ test "dynamic huffman blocks reject invalid counts and oversubscribed trees":
     assert(inflate(make_raw([5, 31, 0, 0, 0, 0]), 0).is_err)
     # Oversubscribed code-length Huffman tree (3 symbols of length 1)
     assert(inflate(make_raw([5, 0, 146, 0, 0, 0, 0, 0]), 0).is_err)
+
+test "fast loop rejects truncated length and distance extra bits without trapping":
+    # Pack LSB-first DEFLATE bits for a fixed-Huffman block (`bfinal=1, btype=01`) with no EOB:
+    # literal 'a' (97) has 8-bit fixed code 145 (0b10010001) -> bit-reversed 0b10001001 (0x89),
+    # length 284 (lex=5) has 8-bit fixed code 196 (0b11000100) -> bit-reversed 0b00100011 (0x23),
+    # distance 29 (dex=13) has 5-bit fixed code 29 (0b11101) -> bit-reversed 0b10111 (0x17).
+    mut bits := 0
+    mut nbits := 0
+    buf := bytes.buffer()
+    # header: bfinal=1, btype=01 (3 bits = 0b011)
+    bits = 3
+    nbits = 3
+    # 12 literals of 'a' to cross the 8-byte fast window and populate output
+    for _ in 0..12:
+        bits = bit_or(bits, bit_shl(0x89, nbits))
+        nbits += 8
+        while nbits >= 8:
+            buf.write_byte(bit_and(bits, 255)) catch 0
+            bits = bit_shr(bits, 8)
+            nbits -= 8
+    # length symbol 284 (8 bits, 5 extra bits), 5 zero extra bits, distance symbol 29 (5 bits, 13 extra bits)
+    bits = bit_or(bits, bit_shl(0x23, nbits))
+    nbits += 8
+    nbits += 5
+    bits = bit_or(bits, bit_shl(0x17, nbits))
+    nbits += 5
+    while nbits > 0:
+        buf.write_byte(bit_and(bits, 255)) catch 0
+        bits = bit_shr(bits, 8)
+        nbits -= 8
+    stream := buf.take_bytes()
+    # Every prefix (from 1 byte up to the full truncated stream missing distance extra bits) must return Err, never trap.
+    for cut in 1..stream.len() + 1:
+        assert(inflate(stream.slice(0, cut), 0).is_err)

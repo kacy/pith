@@ -13,11 +13,14 @@
 #   host := toml.get_string(db, "host")
 
 import std.bytes as bytes
-import std.io as io
+import std.fs as fs
 import std.bits as bits
 from std.collections import truncate_list
 
 TOML_FILE_CHUNK_SIZE := 4096
+
+# largest document this parser will accept, in bytes.
+pub MAX_DOCUMENT_BYTES := 16777216
 
 # TOML decode failure with a human-readable message.
 pub struct TomlDecodeError:
@@ -881,6 +884,8 @@ pub fn parse(input: String) -> Int:
     return root
 
 fn toml_parse(input: String) -> Int:
+    if input.len() > MAX_DOCUMENT_BYTES:
+        return -1
     parser_input = input
     parser_position = 0
     parser_error = false
@@ -916,10 +921,38 @@ pub fn parse_file_chunked(path: String, chunk_size: Int) -> Int:
     return toml_parse_file_chunked(path, chunk_size)
 
 fn toml_parse_file_chunked(path: String, chunk_size: Int) -> Int:
-    data_result := io.read_file_text_chunked(path, chunk_size)
+    data_result := toml_read_file_text_chunked(path, chunk_size)
     if data_result.is_err:
         return -1
     return parse(data_result.ok)
+
+fn toml_read_file_text_chunked(path: String, chunk_size: Int) -> String!:
+    rf := fs.open_read(path)!
+    defer rf.close()
+    if rf.size > MAX_DOCUMENT_BYTES:
+        fail "toml file exceeds maximum allowed size"
+    step := if chunk_size > 0: chunk_size else: TOML_FILE_CHUNK_SIZE
+    mut cap := if rf.size > 0: rf.size else: step
+    if cap > 1048576:
+        cap = 1048576
+    buf := bytes.buffer_with_capacity(cap)
+    errdefer buf.free()
+    mut off := 0
+    while true:
+        if rf.size > 0 and off >= rf.size:
+            break
+        remaining := MAX_DOCUMENT_BYTES - off
+        mut want := step
+        if want > remaining + 1:
+            want = remaining + 1
+        chunk := rf.pread(off, want)!
+        if chunk.is_empty():
+            break
+        if off + chunk.len() > MAX_DOCUMENT_BYTES:
+            fail "toml file exceeds maximum allowed size"
+        buf.write(chunk)!
+        off += chunk.len()
+    return buf.take_bytes().to_string_utf8()!
 
 # Parse TOML and fail if the input is invalid.
 # --- flat scalar scanning ---------------------------------------------------
@@ -1787,3 +1820,17 @@ test "toml reads every form of number and refuses the rest":
         assert_eq(parse("t = " + text + "\n"), -1)
         assert(not scan_scalars("t = " + text + "\n").ok)
     assert_eq(scan_scalars("t = 1_000\n").int_or("t", 0), 1000)
+
+test "toml parse_file reads regular files and enforces MAX_DOCUMENT_BYTES":
+    dir := fs.make_temp_dir("pith-toml-bound-")!
+    defer fs.remove_tree(dir)
+    ok_path := dir + "/ok.toml"
+    assert(fs.write(ok_path, "name = \"pith\"\n")!)
+    scope := open_scope()
+    defer close_scope(scope)
+    root := parse_file(ok_path)
+    assert(root >= 0)
+    assert_eq(get_string(root, "name"), "pith")
+    big_path := dir + "/big.toml"
+    assert(fs.write(big_path, "a = 1\n" + "#".repeat(MAX_DOCUMENT_BYTES))!)
+    assert_eq(parse_file(big_path), -1)

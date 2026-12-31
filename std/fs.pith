@@ -942,3 +942,28 @@ test "fs open_read_nofollow, FIFO symlink handling, and defensive slab decoding"
     assert_eq(parsed.len(), 1)
     assert_eq(parsed[0].name, "ok")
     assert_eq(parsed[0].size, 0)
+
+test "remove_tree handles deep trees and write_bytes_atomic does not copy symlink target permissions":
+    dir := make_temp_dir("pith-std-fs-deep-")!
+    defer remove_tree(dir)
+    # 160 nested directories exceed DEEPEST (128) and must still remove cleanly with 1 open DIR* fd
+    mut deep := path.join(dir, "deep")
+    assert(make_dir(deep))
+    for i in 0..160:
+        deep = path.join(deep, "d{i}")
+        assert(make_dir(deep))
+    assert(write(path.join(deep, "leaf.txt"), "leaf")!)
+    assert(remove_tree(path.join(dir, "deep")))
+    assert(not exists(path.join(dir, "deep")))
+
+    # write_bytes_atomic over a symlink must replace the link without modifying the target
+    # and without adopting the symlink target's world-readable permissions (0644)
+    target := path.join(dir, "target.txt")
+    assert(write(target, "original")!)
+    _ch := exec_output("chmod 644 {target}")
+    link_path := path.join(dir, "link.txt")
+    _ln := exec_output("ln -s {target} {link_path}")
+    assert(write_bytes_atomic(link_path, bytes.from_string_utf8("secret"))!)
+    assert_eq(read(target)!, "original")
+    assert_eq(read(link_path)!, "secret")
+    assert_eq(fd.path_permissions(link_path), 0o600)

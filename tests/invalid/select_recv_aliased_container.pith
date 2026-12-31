@@ -1,0 +1,33 @@
+# receiving an internally aliased list through `select` must preserve `multi_stored` taint on guarded storage.
+
+guard mu:
+    mut held: List[List[Int]] := []
+
+fn send_aliased(ch: Channel[List[List[Int]]]):
+    xs := [0]
+    ch.send([xs, xs])
+
+fn recv_into_guard(ch: Channel[List[List[Int]]]):
+    select:
+        opt := ch.recv() =>
+            if let rows = opt:
+                locked mu:
+                    held = rows
+
+fn take_one() -> List[Int]:
+    locked mu:
+        return held.pop().value()
+
+fn bump(xs: List[Int]):
+    xs.push(1)
+
+fn main():
+    ch := Channel[List[List[Int]]](1)
+    send_aliased(ch)
+    recv_into_guard(ch)
+    a := take_one()
+    b := take_one()
+    t1 := spawn bump(a)
+    t2 := spawn bump(b)
+    await t1
+    await t2

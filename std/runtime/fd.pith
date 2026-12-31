@@ -22,6 +22,7 @@ extern "c":
 extern "pith":
     blocking fn pith_file_open(parent: Int, path: String, purpose: Int, permissions: Int) -> Int
     fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
+    fn pith_file_lstat(path: Pointer, out: Pointer) -> Int
 
 # error codes, which are the same on every system
 pub EINTR := 4
@@ -63,8 +64,10 @@ pub WRITE := 2
 pub APPEND := 3
 # ... create the file, where nothing may be yet, not even a link, ...
 pub CREATE := 4
-# ... or read as with `READ_NOW` a file that the path itself names, and not a link to it.
+# ... or read as with `READ_NOW` a file that the path itself names, and not a link to it, ...
 pub READ_NO_LINK := 5
+# ... or write/create a file directly without following a symlink at the final path component.
+pub WRITE_NO_LINK := 6
 
 # what to ask about a file: its kind and permissions, ...
 MODE := 0
@@ -119,6 +122,28 @@ pub fn chunk_size(max_bytes: Int) -> Int:
 # something about the file that a path leads to, or -1 when it can't be looked up.
 pub fn path_info(path: String, what: Int) -> Int:
     return if c.has_nul(path): -1 else: unsafe pith_file_info(-1, path.pointer(), what)
+
+# mode, owner, and group of a path from one lstat(2) call (without following symlinks).
+pub struct LinkInfo:
+    pub found: Bool
+    pub error: Int
+    pub mode: Int
+    pub owner: Int
+    pub group: Int
+
+# look up mode, owner, and group of `path` with one lstat(2) call.
+pub fn link_info(path: String) -> LinkInfo:
+    if c.has_nul(path):
+        return LinkInfo(false, EINVAL, -1, -1, -1)
+    raw := c.buffer(24) catch:
+        return LinkInfo(false, ENOMEM, -1, -1, -1)
+    if (unsafe pith_file_lstat(path.pointer(), raw.pointer())) != 0:
+        return LinkInfo(false, c.errno(), -1, -1, -1)
+    unsafe:
+        mode := raw.pointer().load[Int](0)
+        owner := raw.pointer().load[Int](8)
+        group := raw.pointer().load[Int](16)
+        return LinkInfo(true, 0, mode, owner, group)
 
 fn is_kind(mode: Int, kind: Int) -> Bool:
     return mode >= 0 and bit_and(mode, KIND_BITS) == kind
@@ -222,13 +247,18 @@ pub fn restrict_directory(path: String, permissions: Int) -> Int:
 # the error code. with `CREATE`, nothing is left of a file that can't be written. when the
 # file is going to replace the one at `old`, it can be used by the same people afterwards.
 pub unsafe fn write_file(path: String, purpose: Int, permissions: Int, old: String, start: Pointer, count: Int) -> Int:
+    info := if old != "": link_info(old) else: LinkInfo(false, 0, -1, -1, -1)
+    return write_file_replacing(path, purpose, permissions, info, start, count)
+
+# open a file to write `count` bytes from an address, adopting permissions/owner from a prior lstat snapshot.
+pub unsafe fn write_file_replacing(path: String, purpose: Int, permissions: Int, old: LinkInfo, start: Pointer, count: Int) -> Int:
     number := open_number(HERE, path, purpose, permissions)
     if number < 0:
         return -number
     file := OpenFile(number)
     mut code := file.write_all(start, count)
-    if code == 0 and old != "":
-        code = file.take_over(old)
+    if code == 0 and old.found:
+        code = file.take_over_info(old)
     if code != 0 and purpose == CREATE:
         unlink(path)
     return code
@@ -254,22 +284,18 @@ impl OpenFile:
         return if unsafe fchmod(Int32(self.number), UInt32(mode)) == 0: 0 else: c.errno()
 
     # give a new file, which only its owner can open, the owner, the group and the permissions
-    # of the one at a path. when there's no file on a disk any more, nothing changes. returns
-    # 0, or the error code.
-    fn take_over(path: String) -> Int:
-        mode := path_info(path, MODE)
-        if not is_kind(mode, KIND_REGULAR):
+    # captured from a single lstat of the replaced regular file. returns 0, or the error code.
+    fn take_over_info(info: LinkInfo) -> Int:
+        if not info.found or not is_kind(info.mode, KIND_REGULAR):
             return 0
-        permissions := permissions_in(mode)
+        permissions := permissions_in(info.mode)
         # the group comes first: for a moment, these permissions would be those of another one
-        allowed := if self.has_group_of(path): permissions else: without_group(permissions)
+        allowed := if self.has_group(info.owner, info.group): permissions else: without_group(permissions)
         return if permissions_in(self.info(MODE)) == allowed: 0 else: self.set_mode(allowed)
 
-    # give the file the owner and the group of the one at a path. only root can give a file to
-    # another user. returns false when it can't have that group either.
-    fn has_group_of(path: String) -> Bool:
-        owner := path_info(path, OWNER)
-        group := path_info(path, GROUP)
+    # give the file `owner` and `group`. only root can give a file to another user.
+    # returns false when it can't have that group either.
+    fn has_group(owner: Int, group: Int) -> Bool:
         if owner < 0 or group < 0:
             return false
         if owner == self.info(OWNER) and group == self.info(GROUP):

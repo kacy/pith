@@ -1,0 +1,22 @@
+# passing a closure as `reduce`'s initial accumulator must not strip external-caller taint from its parameter.
+
+struct Box:
+    xs: List[Int]
+
+fn writer(xs: List[Int]):
+    xs.push(1)
+
+fn make_storer(xs: List[Int]) -> fn(List[Box]) -> Int:
+    f := fn(o: List[Box]) -> Int:
+        o.push(Box(xs))
+        return 0
+    return [1].reduce(f, fn(acc: fn(List[Box]) -> Int, _: Int) => acc)
+
+fn main():
+    xs := [1, 2]
+    g := make_storer(xs)
+    mut out: List[Box] := []
+    _r := g(out)
+    t := spawn writer(xs)
+    print("{out[0].xs.len()}")
+    await t

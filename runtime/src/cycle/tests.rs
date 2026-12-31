@@ -4,7 +4,7 @@ use super::suspects::*;
 use super::thread::*;
 use super::tracers::*;
 use super::*;
-use crate::child_kind::STRUCT as CHILD_KIND_STRUCT;
+use crate::child_kind;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar};
@@ -241,9 +241,8 @@ fn buffered_closure_dies_into_the_graveyard() {
     unsafe { pith_struct_weak_retain(captured) };
 
     let closure = pith_closure_new(0x1000);
-    // tag 6 = struct, per the closure env tag codes; ownership of the
-    // strong count transfers into the closure.
-    unsafe { pith_closure_set_env_rc(closure, 0, captured, 6) };
+    // ownership of the strong count transfers into the closure.
+    unsafe { pith_closure_set_env_rc(closure, 0, captured, child_kind::STRUCT as i64) };
 
     unsafe { pith_closure_retain(closure) };
     unsafe { pith_closure_release(closure) }; // 2 -> 1: buffered
@@ -333,7 +332,7 @@ fn visit_with_no_hook_is_inert_and_counts_only_when_enabled() {
     let _guard = locked();
     force_enabled_for_tests(false);
     let before = CYCLE_VISITS_UNHOOKED.load(Ordering::Relaxed);
-    pith_cc_visit(0x1234, 6);
+    pith_cc_visit(0x1234, child_kind::STRUCT as i64);
     assert_eq!(
         CYCLE_VISITS_UNHOOKED.load(Ordering::Relaxed),
         before,
@@ -341,10 +340,10 @@ fn visit_with_no_hook_is_inert_and_counts_only_when_enabled() {
     );
 
     force_enabled_for_tests(true);
-    pith_cc_visit(0x1234, 6);
-    pith_cc_visit(0x5678, 2);
+    pith_cc_visit(0x1234, child_kind::STRUCT as i64);
+    pith_cc_visit(0x5678, child_kind::LIST as i64);
     assert_eq!(CYCLE_VISITS_UNHOOKED.load(Ordering::Relaxed), before + 2);
-    pith_cc_visit(0, 6); // a none payload is not a child
+    pith_cc_visit(0, child_kind::STRUCT as i64); // a none payload is not a child
     assert_eq!(CYCLE_VISITS_UNHOOKED.load(Ordering::Relaxed), before + 2);
     force_enabled_for_tests(false);
 }
@@ -363,9 +362,9 @@ fn visit_dispatches_to_an_installed_hook() {
     force_enabled_for_tests(true);
     install_visit_hook(recording_hook as *const () as usize);
     let unhooked_before = CYCLE_VISITS_UNHOOKED.load(Ordering::Relaxed);
-    pith_cc_visit(0xabcd, 7);
+    pith_cc_visit(0xabcd, child_kind::CLOSURE as i64);
     assert_eq!(SEEN_CHILD.load(Ordering::Relaxed), 0xabcd);
-    assert_eq!(SEEN_KIND.load(Ordering::Relaxed), 7);
+    assert_eq!(SEEN_KIND.load(Ordering::Relaxed), child_kind::CLOSURE as u64);
     assert_eq!(
         CYCLE_VISITS_UNHOOKED.load(Ordering::Relaxed),
         unhooked_before,
@@ -373,7 +372,7 @@ fn visit_dispatches_to_an_installed_hook() {
     );
 
     install_visit_hook(0);
-    pith_cc_visit(0x9999, 3);
+    pith_cc_visit(0x9999, child_kind::LIST as i64);
     assert_eq!(SEEN_CHILD.load(Ordering::Relaxed), 0xabcd, "hook removed");
     assert_eq!(
         CYCLE_VISITS_UNHOOKED.load(Ordering::Relaxed),
@@ -864,7 +863,7 @@ unsafe extern "C" fn ring_dtor(ptr: i64) {
 /// tracer twin of `ring_dtor`: report the field instead of releasing it.
 extern "C" fn ring_tracer(ptr: i64) {
     let field = unsafe { *(ptr as *const i64) };
-    pith_cc_visit(field, 6);
+    pith_cc_visit(field, child_kind::STRUCT as i64);
 }
 
 /// dtor for a one-field box whose field holds a closure.
@@ -877,7 +876,7 @@ unsafe extern "C" fn holder_dtor(ptr: i64) {
 
 extern "C" fn holder_tracer(ptr: i64) {
     let closure = unsafe { *(ptr as *const i64) };
-    pith_cc_visit(closure, 7);
+    pith_cc_visit(closure, child_kind::CLOSURE as i64);
 }
 
 /// run a collection against a provably stopped world, retrying because
@@ -919,13 +918,13 @@ fn trial_deletion_graph_separates_garbage_cycles_from_live_roots() {
     // - Cycle 1 <-> 2 with counts (1, 1) -> garbage (both white)
     // - Cycle 3 <-> 4 with counts (2, 1) -> externally rooted at 3 (both black)
     let graph: HashMap<usize, (i64, Vec<(usize, u8)>)> = HashMap::from([
-        (1, (1, vec![(2, CHILD_KIND_STRUCT)])),
-        (2, (1, vec![(1, CHILD_KIND_STRUCT)])),
-        (3, (2, vec![(4, CHILD_KIND_STRUCT)])),
-        (4, (1, vec![(3, CHILD_KIND_STRUCT)])),
+        (1, (1, vec![(2, child_kind::STRUCT)])),
+        (2, (1, vec![(1, child_kind::STRUCT)])),
+        (3, (2, vec![(4, child_kind::STRUCT)])),
+        (4, (1, vec![(3, child_kind::STRUCT)])),
     ]);
     let mut whites = run_trial_deletion(
-        &[(1, CHILD_KIND_STRUCT), (3, CHILD_KIND_STRUCT)],
+        &[(1, child_kind::STRUCT), (3, child_kind::STRUCT)],
         |nodes, ptr, kind| {
             if nodes.contains_key(&ptr) {
                 return true;
@@ -947,7 +946,7 @@ fn trial_deletion_graph_separates_garbage_cycles_from_live_roots() {
         |_| 0,
     );
     whites.sort_unstable();
-    assert_eq!(whites, vec![(1, CHILD_KIND_STRUCT), (2, CHILD_KIND_STRUCT)]);
+    assert_eq!(whites, vec![(1, child_kind::STRUCT), (2, child_kind::STRUCT)]);
 }
 
 #[test]
@@ -959,15 +958,15 @@ fn trial_deletion_keeps_non_drop_cycle_that_owns_a_user_drop_struct() {
     // Non-Drop cycle 1 <-> 2 where 1 owns helper 3 which owns Drop struct 4;
     // plus an unrelated non-Drop cycle 10 <-> 11 that must still be collected.
     let graph: HashMap<usize, (i64, Vec<(usize, u8)>)> = HashMap::from([
-        (1, (1, vec![(2, CHILD_KIND_STRUCT), (3, CHILD_KIND_STRUCT)])),
-        (2, (1, vec![(1, CHILD_KIND_STRUCT)])),
-        (3, (1, vec![(4, CHILD_KIND_STRUCT)])),
+        (1, (1, vec![(2, child_kind::STRUCT), (3, child_kind::STRUCT)])),
+        (2, (1, vec![(1, child_kind::STRUCT)])),
+        (3, (1, vec![(4, child_kind::STRUCT)])),
         (4, (1, vec![])),
-        (10, (1, vec![(11, CHILD_KIND_STRUCT)])),
-        (11, (1, vec![(10, CHILD_KIND_STRUCT)])),
+        (10, (1, vec![(11, child_kind::STRUCT)])),
+        (11, (1, vec![(10, child_kind::STRUCT)])),
     ]);
     let mut whites = run_trial_deletion(
-        &[(1, CHILD_KIND_STRUCT), (10, CHILD_KIND_STRUCT)],
+        &[(1, child_kind::STRUCT), (10, child_kind::STRUCT)],
         |nodes, ptr, kind| {
             if nodes.contains_key(&ptr) {
                 return true;
@@ -993,7 +992,7 @@ fn trial_deletion_keeps_non_drop_cycle_that_owns_a_user_drop_struct() {
     whites.sort_unstable();
     assert_eq!(
         whites,
-        vec![(10, CHILD_KIND_STRUCT), (11, CHILD_KIND_STRUCT)],
+        vec![(10, child_kind::STRUCT), (11, child_kind::STRUCT)],
         "non-Drop ancestors of a Drop struct must stay black so STW never invokes user Drop"
     );
 }
@@ -1140,10 +1139,10 @@ fn a_garbage_ring_through_a_user_drop_is_left_alone() {
 #[test]
 fn a_weak_upgrade_refuses_a_guarded_white_struct() {
     let s = unsafe { pith_struct_alloc(1) };
-    unsafe { guard_white(s as usize, CHILD_KIND_STRUCT) };
+    unsafe { guard_white(s as usize, child_kind::STRUCT) };
     assert_eq!(unsafe { pith_struct_weak_upgrade(s) }, 0, "a white is being torn down");
     // the guard is 2^31 on a u32 count, so a second one wraps it off
-    unsafe { guard_white(s as usize, CHILD_KIND_STRUCT) };
+    unsafe { guard_white(s as usize, child_kind::STRUCT) };
     assert_eq!(unsafe { pith_struct_weak_upgrade(s) }, s, "unguarded again");
     unsafe { pith_struct_release(s) };
     unsafe { pith_struct_release(s) };
@@ -1195,7 +1194,7 @@ fn a_closure_capture_ring_is_collected_through_the_env_slots() {
     unsafe { pith_struct_set_dtor(s, holder_dtor as *const () as usize as i64) };
     let c = pith_closure_new(0x1000);
     unsafe { pith_struct_retain(s) };
-    unsafe { pith_closure_set_env_rc(c, 0, s, 6) }; // closure captures the struct
+    unsafe { pith_closure_set_env_rc(c, 0, s, child_kind::STRUCT as i64) }; // closure captures the struct
     unsafe { *(s as *mut i64) = c }; // the struct's field owns the closure back
     unsafe { pith_struct_weak_retain(s) };
 
@@ -1332,8 +1331,8 @@ extern "C" fn struct_with_channel_tracer(ptr: i64) {
     let fields = ptr as *const i64;
     let next = unsafe { *fields };
     let ch = unsafe { *fields.add(1) };
-    pith_cc_visit(next, crate::child_kind::STRUCT as i64);
-    pith_cc_visit(ch, crate::child_kind::CHANNEL as i64);
+    pith_cc_visit(next, child_kind::STRUCT as i64);
+    pith_cc_visit(ch, child_kind::CHANNEL as i64);
 }
 
 /// dtor for a 2-field box: field 0 = struct, field 1 = list.
@@ -1353,8 +1352,8 @@ extern "C" fn struct_with_list_tracer(ptr: i64) {
     let fields = ptr as *const i64;
     let next = unsafe { *fields };
     let list = unsafe { *fields.add(1) };
-    pith_cc_visit(next, crate::child_kind::STRUCT as i64);
-    pith_cc_visit(list, crate::child_kind::LIST as i64);
+    pith_cc_visit(next, child_kind::STRUCT as i64);
+    pith_cc_visit(list, child_kind::LIST as i64);
 }
 
 /// dtor for a 1-field box whose field holds a channel.
@@ -1367,20 +1366,17 @@ unsafe extern "C" fn channel_holder_dtor(ptr: i64) {
 
 extern "C" fn channel_holder_tracer(ptr: i64) {
     let ch = unsafe { *(ptr as *const i64) };
-    pith_cc_visit(ch, crate::child_kind::CHANNEL as i64);
+    pith_cc_visit(ch, child_kind::CHANNEL as i64);
 }
 
 #[test]
 fn channel_children_and_list_channel_code_are_traced_for_cycle_gc() {
-    use crate::child_kind::{CHANNEL as CHILD_KIND_CHANNEL, STRUCT as CK_STRUCT};
-    use crate::collections::list::cycle_child_code;
     use crate::concurrency::channel::{
         pith_channel_new, pith_channel_release, put_for_tests,
     };
 
-    assert_eq!(
-        cycle_child_code(ListTypeTag::Channel),
-        Some(CHILD_KIND_CHANNEL),
+    assert!(
+        child_kind::can_be_in_cycle(ListTypeTag::Channel as u8),
         "List[Channel[T]] and Map[K, Channel[T]] must report channel children"
     );
 
@@ -1390,30 +1386,29 @@ fn channel_children_and_list_channel_code_are_traced_for_cycle_gc() {
     let ch = pith_channel_new(4, ListTypeTag::Struct as i64);
     unsafe { put_for_tests(ch, s1) };
     unsafe { put_for_tests(ch, s2) };
-    let children = unsafe { children_of(ch as usize, CHILD_KIND_CHANNEL) };
-    assert_eq!(children, vec![(s1 as usize, CK_STRUCT), (s2 as usize, CK_STRUCT)]);
+    let children = unsafe { children_of(ch as usize, child_kind::CHANNEL) };
+    assert_eq!(children, vec![(s1 as usize, child_kind::STRUCT), (s2 as usize, child_kind::STRUCT)]);
     // Non-destructive: calling children_of again sees the exact same queued payloads.
-    let children_again = unsafe { children_of(ch as usize, CHILD_KIND_CHANNEL) };
-    assert_eq!(children_again, vec![(s1 as usize, CK_STRUCT), (s2 as usize, CK_STRUCT)]);
+    let children_again = unsafe { children_of(ch as usize, child_kind::CHANNEL) };
+    assert_eq!(children_again, vec![(s1 as usize, child_kind::STRUCT), (s2 as usize, child_kind::STRUCT)]);
     unsafe { pith_channel_release(ch) };
 }
 
 #[test]
 fn trial_deletion_keeps_cycle_reaching_user_drop_through_channel() {
-    use crate::child_kind::CHANNEL as CHILD_KIND_CHANNEL;
     let _guard = locked();
     const FAKE_DROP_DTOR: usize = 0xdead_beef_0099;
     crate::sync::lock(&USER_DROPS).insert(FAKE_DROP_DTOR);
 
     // Cycle 1 <-> 2 holds channel 3 which buffers user-Drop struct 4.
     let graph: HashMap<usize, (i64, Vec<(usize, u8)>)> = HashMap::from([
-        (1, (1, vec![(2, CHILD_KIND_STRUCT), (3, CHILD_KIND_CHANNEL)])),
-        (2, (1, vec![(1, CHILD_KIND_STRUCT)])),
-        (3, (1, vec![(4, CHILD_KIND_STRUCT)])),
+        (1, (1, vec![(2, child_kind::STRUCT), (3, child_kind::CHANNEL)])),
+        (2, (1, vec![(1, child_kind::STRUCT)])),
+        (3, (1, vec![(4, child_kind::STRUCT)])),
         (4, (1, vec![])),
     ]);
     let whites = run_trial_deletion(
-        &[(1, CHILD_KIND_STRUCT)],
+        &[(1, child_kind::STRUCT)],
         |nodes, ptr, kind| {
             if nodes.contains_key(&ptr) {
                 return true;

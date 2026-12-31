@@ -16,8 +16,8 @@ from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_load_slot,
 from ir_state import ir_closure_return_kinds, ir_current_func_return_kind, ir_current_impl_type, ir_emitting_main_body, ir_enter_nested_func, ir_func_result_ok_kinds, ir_interface_adapters, ir_interface_decl_index, ir_interface_type_ids, ir_lambda_bodies, ir_lambda_count, ir_leave_nested_func, ir_local_sym, ir_loop_var_slot_name, ir_named_fn_value_wrappers, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_reset_func_frame, ir_result_reg_funcs, ir_stack_box_built, ir_stack_box_call_idx, ir_struct_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_copied_params, ir_emitted_functions, ir_internal_error, ir_rc_local_kind
 from ir_types import ir_binary_enum_eq_symbol, ir_declared_callable_return_type, ir_lookup_name_type, ir_rc_kind, ir_resolve_assoc_type, ir_strip_type_args, ir_type_from_tid
 from ir_symbols import ir_ident_callee, ir_resolve_type_node
-from ir_primitives import ir_binary_simple_ir_op, ir_child_kind_code, ir_count_opt_payload, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_emit_ok_result_tuple, ir_emit_err_result_tuple
-from ir_storage_emit import ir_boxed_array, ir_element_tag_code, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_unbox_array
+from ir_primitives import ir_binary_simple_ir_op, ir_count_opt_payload, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_float_binary, ir_emit_label, ir_emit_optional_none_compare, ir_emit_optional_none_value, ir_emit_optional_optional_compare, ir_emit_optional_owned_some, ir_emit_optional_plain_compare, ir_emit_optional_some_value, ir_emit_result_error_message, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_value_eq_for_tid, ir_emit_weak_read, ir_is_float_arithmetic, ir_is_float_comparison, ir_join_arg_regs, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_emit_ok_result_tuple, ir_emit_err_result_tuple
+from ir_storage_emit import ir_boxed_array, ir_emit_element_tag_const, ir_emit_func_header, ir_emit_name_load, ir_emit_name_store, ir_unbox_array
 from ir_collections_ops import ir_for_loop_item_call_name, ir_for_loop_item_return_kind
 from ir_match_emit import ir_emit_match_bindings, ir_emit_match_cond
 from ir_type_infer import ir_binary_op_is_comparison, ir_call_returns_pair, ir_extract_param_type, ir_infer_type, ir_int_op, ir_is_pair_builtin, ir_kind_is_owned_optional_payload, ir_legacy_call_result_wraps, ir_lookup_impl_method_name, ir_param_count, ir_plain_compare_operand_ok, ir_substitute_type_name, ir_temp_name, ir_tuple_elem_kind
@@ -105,8 +105,7 @@ pub fn ir_emit_lambda_capture_setup(closure_r: Int, captures: List[String], borr
 
 # give a closure a captured value, whose count it takes over
 fn ir_emit_env_store(closure_r: Int, slot_r: Int, value_r: Int, kind: String):
-    tag_r := ir_reg()
-    ir_emit("iconst {tag_r} {ir_child_kind_code(kind)}")
+    tag_r := ir_emit_element_tag_const(kind)
     ir_emit_call_text(ir_reg(), "pith_closure_set_env_rc", "void", 4, " {closure_r} {slot_r} {value_r} {tag_r}")
 
 # emit lambda hidden param.
@@ -349,9 +348,7 @@ pub fn ir_push_channel_ctor_args(call_idx: Int, arg_regs: List[Int]):
     made := get_type_info(c_get_expr_type(call_idx))
     if made.kind != "channel":
         ir_internal_error("a channel of an unknown type")
-    tag_r := ir_reg()
-    ir_emit("iconst {tag_r} {ir_element_tag_code(ir_rc_kind(ir_type_from_tid(made.inner)))}")
-    arg_regs.push(tag_r)
+    arg_regs.push(ir_emit_element_tag_const(ir_rc_kind(ir_type_from_tid(made.inner))))
 
 # a call through a local that holds a known lambda, emitted as a direct call to
 # the lambda's symbol. the lambda's abi takes the closure as its first parameter

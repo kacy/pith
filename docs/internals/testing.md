@@ -415,12 +415,13 @@ other kinds of test, all wired through the `Makefile`:
   against `tests/expected/<name>.txt`. Good for end-to-end behavior. Run with
   `make run-regressions`. A failing case prints its exit status, a diff of the
   expected and actual stdout, and its stderr, each cut to 60 lines. A case that
-  listens on a socket uses a fixed port in the 20xxx range, outside Linux's
-  ephemeral range (32768-60999). The kernel assigns ephemeral ports to outgoing
-  connections, and a client socket that closes first holds its port in
-  TIME_WAIT for a minute; a listen on that number fails with EADDRINUSE until
-  it expires, even with SO_REUSEADDR set. `make check-test-ports` enforces the
-  rule.
+  listens on a socket uses a fixed port from 17000 to 32767 that no other test,
+  example or std file uses, since two programs can run at the same time.
+  The range is outside Linux's ephemeral range (32768-60999). The kernel assigns
+  ephemeral ports to outgoing connections, and a client socket that closes first
+  holds its port in TIME_WAIT for a minute; a listen on that number fails with
+  EADDRINUSE until it expires, even with SO_REUSEADDR set. `make check-test-ports`
+  enforces both rules.
 - **Rejected programs.** Files under `tests/invalid/` (run with
   `make check-invalid`) and `tests/invalid_parse/` (run with
   `make check-parse-invalid`) that must fail to compile, guarding error

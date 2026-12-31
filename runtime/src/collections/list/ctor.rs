@@ -25,7 +25,7 @@ pub(crate) fn new_list(tag: ListTypeTag) -> PithList {
 /// all of them up.
 #[no_mangle]
 pub extern "C" fn pith_list_new(kind: i64) -> PithList {
-    new_list(element_tag_from_code(kind as i32))
+    new_list(element_tag_from_code(kind as u8))
 }
 
 /// The most elements one `pith_list_of` call takes.
@@ -53,7 +53,7 @@ pub unsafe extern "C" fn pith_list_of(
     v7: i64,
 ) -> PithList {
     let count = (count.max(0) as usize).min(LIST_OF_MAX);
-    let list = new_list(element_tag_from_code(type_tag as i32));
+    let list = new_list(element_tag_from_code(type_tag as u8));
     crate::perf_stats!(PERF_LIST_PUSHES += count);
     let mut values: Vec<i64> = crate::runtime_core::pool::list_buf_pool_take(count);
     // one store per value, from the register it arrived in. gathering them

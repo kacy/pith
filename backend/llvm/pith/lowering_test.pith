@@ -12,7 +12,7 @@ from ir.finish import finished
 from loops import MAX_BATCHED_LINES
 from metadata import ARRAY_MARK, CLOSURE_MARK, COUNT_MARK, ELEMENT_MARK, FIELD_MARK, GLOBAL_MARK, Kept, MOSTLY, RARELY, STRUCT_HEADER_MARK, UNROLLED, UNTIL_BATCH_ENDS
 from modules import Module, ModuleWriter, new_module_writer
-from program import COPIED_LINES, NUMBER_APPEND, read_program
+from program import COLD_TABLE_HELPERS, COPIED_LINES, NUMBER_APPEND, PURE_MAP_READERS, TABLE_PARTS, read_program
 from runtime_info import INLINE_CALLS, RuntimeInfo, parse_runtime_info
 from text import lines_of
 
@@ -736,6 +736,37 @@ test "every inline call is one of a function that the runtime has":
         if not functions.contains_key(name):
             unknown.push(name)
     assert_eq(unknown.join(" "), "")
+
+# the names of the functions of a module of std.runtime.
+fn functions_of(module: String) -> Set[String]!:
+    mut names: Set[String] := {}
+    for line in lines_of(fs.read("std/runtime/{module}.pith")!):
+        for start in ["fn ", "pub fn ", "unsafe fn ", "pub unsafe fn "]:
+            if let function = line.strip_prefix(start):
+                names.add(function.split_once("(").unwrap_or((function, "")).0)
+    return names
+
+# the names that are not in `others`.
+fn missing(names: Set[String], others: Set[String]) -> String:
+    mut found: List[String] := []
+    for name in names:
+        if not others.contains(name):
+            found.push(name)
+    return found.sort().join(" ")
+
+test "the lists of map functions name functions that exist, and every search":
+    maps := functions_of("maps")!
+    assert_eq(missing(PURE_MAP_READERS, maps), "")
+    table := functions_of("table")!
+    assert_eq(missing(COLD_TABLE_HELPERS, table), "")
+    assert_eq(missing(TABLE_PARTS, table), "")
+    mut searches: Set[String] := {}
+    for name in maps:
+        # these make a text, or end the program when they find nothing
+        is_other := name.starts_with("map_find_substring") or name.ends_with("_strict_inline")
+        if (name.starts_with("map_find") or name.starts_with("map_contains")) and not is_other:
+            searches.add(name)
+    assert_eq(missing(searches, PURE_MAP_READERS), "")
 
 test "the closure passes know how much a closure holds":
     assert_eq(runtime_with({})!.number("CLOSURE_ENV_SLOTS"), CAPTURES)

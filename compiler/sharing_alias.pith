@@ -3444,8 +3444,9 @@ fn reachable_groups(st: AliasSolve, r: Roots) -> List[Int]:
 # while mutated locals, escaped locals, and closure params are refused; otherwise
 # any further use or external holder refuses. unrefused parameters propagate to
 # callers via `consumed`. an escape at `site`, a call through a function value
-# being judged, is that call handing the value over, so it does not count.
-fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String], guard: String, frozen_only: Bool, site: Int) -> String:
+# being judged, is that call handing the value over, so it does not count. nor does
+# a holder in one of the groups `under_lock`.
+fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String], guard: String, frozen_only: Bool, site: Int, under_lock: List[Int]) -> String:
     r := alias_roots(af, st, value)
     for src in r.sources:
         if not allowed_source(src, guard):
@@ -3479,8 +3480,8 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
         if not elsewhere.is_empty() or (g.escaped.contains_key(root) and g.escaped[root] != site) or (g.param_escaped.contains_key(root) and g.param_escaped[root] != site):
             return name + ", which is also stored where the checker cannot follow it"
         for h, i in st.holders:
-            if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)):
-                hroot := uf_find(st, h)
+            hroot := uf_find(st, h)
+            if uf_find(st, st.held[i]) == root and not groups.contains(hroot) and not under_lock.contains(hroot):
                 if not frozen_only or g.mutated.contains_key(hroot) or g.escaped.contains_key(hroot):
                     return "{name}, which {holder_name(g.members.get_default(hroot, [h]), h)} also holds"
         owner := owner_left(af, body, st, members, r, frozen_only)
@@ -3784,10 +3785,10 @@ fn is_captured(af: AliasFlow, body: AliasBody, g: AliasGroups, root: Int) -> Boo
     return false
 
 fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String], guard: String) -> String:
-    return value_refusal(af, body, st, g, value, consumed, guard, false, -1)
+    return value_refusal(af, body, st, g, value, consumed, guard, false, -1, [])
 
 fn frozen_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String]) -> String:
-    return value_refusal(af, body, st, g, value, consumed, "*", true, -1)
+    return value_refusal(af, body, st, g, value, consumed, "*", true, -1, [])
 
 # whether every pass of the loop `loop_node` does nothing with its part but store it, as `value`,
 # under the lock `guard`, which is the same one each time. then only that lock has the buffer,
@@ -4059,7 +4060,41 @@ fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
         guard = guarded_lock_key(ev.a)
     if ev.b < 0:
         return if allowed_source(ev.what, guard): "" else: describe_source(af, ev.what)
-    return shared_refusal(af, body, st, g, ev.b, consumed, guard)
+    return value_refusal(af, body, st, g, ev.b, consumed, guard, false, -1, groups_under_lock(af, body, st, g, ev))
+
+# the groups that only the lock of the guarded store `ev` reaches, such as the one of `s` after
+# `s := sessions[0]`. what goes into `s` is under the lock then, and `s` is no second holder. all
+# names of such a group are in the block and have nothing from elsewhere, and what the lock guards
+# can't leave the block. a function can put one value into two guarded fields, and one of them can be
+# taken out later, so a group with more than one field counts only for a store into one place.
+fn groups_under_lock(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> List[Int]:
+    mut found: List[Int] := []
+    lock := guarded_lock_key(ev.a)
+    if lock == "" or ev.block < 0:
+        return found
+    one_place := stores_in_one_place(body, ev)
+    for h in st.holders:
+        root := uf_find(st, h)
+        if found.contains(root):
+            continue
+        fields := list_of(g.all, root).filter(is_guard_source)
+        if fields.is_empty() or (fields.len() > 1 and not one_place):
+            continue
+        names := g.members.get_default(root, [root])
+        if names.filter(fn(l: Int) => not inside_block(af, ev.block, l) or not has_known_values(af, body, st, l, true, lock)).is_empty():
+            found.push(root)
+    return found
+
+# whether the store `ev` is an assignment or a builtin method that runs once each time the block does
+fn stores_in_one_place(body: AliasBody, ev: AliasEvent) -> Bool:
+    if node_kind(ev.site) != "assignment" and not is_builtin_method(get_node(ev.site)):
+        return false
+    mut at := ev.site
+    while at != ev.block and at != body.decl:
+        if node_kind(at) == "lambda":
+            return false
+        at = parent_of(body, at)
+    return true
 
 # how to fix a refusal because of `what`. a value that isn't used again is no help against a `drop`.
 fn fix_for(what: String, usual: String) -> String:
@@ -4180,7 +4215,7 @@ fn judge_argument(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
         return
     mut moved: List[String] := []
     frozen := code == "E248f"
-    mut what := value_refusal(af, body, st, g, arg, moved, if frozen: "*" else: "", frozen, site)
+    mut what := value_refusal(af, body, st, g, arg, moved, if frozen: "*" else: "", frozen, site, [])
     if what == "" and each and not frozen and (not moved.is_empty() or expr_has_internal_alias(af, st, arg)):
         what = "another element, because one buffer can be in it twice"
     if what == "":

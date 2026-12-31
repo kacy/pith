@@ -1,0 +1,147 @@
+# a store reaches the guarded value however the container was found: by a function, in an `if`, a
+# `match`, a new struct, an enum or a list. the caller still has the list that is stored. a new list
+# is refused where a second place keeps it: another field of the guard, which can be taken out by
+# itself, or a value that can be from outside of the block.
+struct Session:
+    name: String
+    pub mut logs: List[List[String]]
+
+struct Box:
+    pub mut session: Session
+
+enum Found:
+    Yes(Session)
+    No
+
+guard mu:
+    mut sessions: List[Session] := [Session("a", [])]
+    mut spare: Session := Session("b", [])
+
+struct Store:
+    guard mu:
+        pub mut all: List[Session]
+
+fn find(all: List[Session], name: String) -> Session?:
+    for session in all:
+        if session.name == name:
+            return session
+    return none
+
+fn look(all: List[Session]) -> Found:
+    return if all.is_empty(): Found.No else: Found.Yes(all[0])
+
+fn by_a_function(rows: List[String]):
+    locked mu:
+        if let session = find(sessions, "a"):
+            session.logs.push(rows)
+
+fn by_a_choice(rows: List[String]):
+    locked mu:
+        session := if sessions.is_empty(): Session("n", []) else: sessions[0]
+        session.logs.push(rows)
+
+fn by_a_match(rows: List[String]):
+    locked mu:
+        session := match sessions.len():
+            0 => Session("n", [])
+            _ => sessions[0]
+        session.logs = [rows]
+
+fn by_a_new_struct(rows: List[String]):
+    locked mu:
+        box := Box(spare)
+        box.session.logs.push(rows)
+
+fn by_an_enum(rows: List[String]):
+    locked mu:
+        if let Found.Yes(session) = look(sessions):
+            session.logs.push(rows)
+
+fn by_a_filter(rows: List[String]):
+    locked mu:
+        for session in sessions.filter(fn(one: Session) => one.name == "a"):
+            session.logs.push(rows)
+
+struct Two:
+    pub mut first: Session
+    pub mut second: Session
+
+impl Two:
+    fn fill(rows: List[String]):
+        self.first.logs.push(rows)
+        self.second.logs.push(rows)
+
+fn into_two_fields():
+    locked mu:
+        two := Two(sessions[0], spare)
+        fresh := ["n"]
+        two.fill(fresh)
+
+fn into_each():
+    locked mu:
+        fresh := ["n"]
+        for session in [sessions[0], spare].filter(fn(one: Session) => one.name != ""):
+            session.logs.push(fresh)
+
+fn maybe_from_outside(outer: Session, name: String):
+    locked mu:
+        session := if name == "a": sessions[0] else: outer
+        fresh := ["n"]
+        session.logs.push(fresh)
+
+fn from_outside_first(name: String) -> Int:
+    outer := Session("o", [])
+    locked mu:
+        mut session := outer
+        fresh := ["n"]
+        session.logs.push(fresh)
+        session = sessions[0]
+        session.logs.push(fresh)
+    return outer.logs.len()
+
+impl Store:
+    fn by_a_method(rows: List[String]):
+        locked self.mu:
+            if let session = find(self.all, "a"):
+                session.logs.push(rows)
+
+# these store nothing that the caller still has
+
+fn a_copy(rows: List[String]):
+    locked mu:
+        if let session = find(sessions, "a"):
+            session.logs.push(rows.copy())
+
+fn a_new_list():
+    locked mu:
+        box := Box(spare)
+        box.session.logs.push(["n"])
+
+fn in_a_new_session(rows: List[String]) -> Int:
+    locked mu:
+        session := Session("n", [])
+        session.logs.push(rows)
+        return session.logs.len() + sessions.len()
+
+fn fill(rows: List[String]):
+    by_a_function(rows)
+    by_a_choice(rows)
+    by_a_match(rows)
+    by_a_new_struct(rows)
+    by_an_enum(rows)
+    by_a_filter(rows)
+    Store([Session("a", [])]).by_a_method(rows)
+    into_two_fields()
+    into_each()
+    maybe_from_outside(Session("o", []), "a")
+    print("{from_outside_first("a")}")
+    a_copy(rows)
+    a_new_list()
+    print("{in_a_new_session(rows)}")
+
+fn main():
+    rows := ["a"]
+    fill(rows)
+    task := spawn a_new_list()
+    rows.push("b")
+    await task

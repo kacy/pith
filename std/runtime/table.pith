@@ -1365,13 +1365,14 @@ pub fn insert_number_inline(mut map: Table, key: Int, fields: Pointer, retains: 
             put_inline(map, entry.offset(WORD), fields, retains)
             return
     empty := unsafe pith_mask_eq16(slots.offset(at), EMPTY)
-    mut slot := bit_not(at.wrapping_add(empty.trailing_zeros()))
+    mut end := at.wrapping_add(empty.trailing_zeros())
     if empty == 0 or without_first(same) != 0:
-        slot = seek_groups_inline(map, hash, key)
+        slot := seek_groups_inline(map, hash, key)
         if slot >= 0:
             put_inline(map, inline_entry_at(map, slot).offset(WORD), fields, retains)
             return
-    entry := new_entry(map, hash, bit_not(slot))
+        end = bit_not(slot)
+    entry := new_entry(map, hash, end)
     unsafe entry.store[Int](key)
     store_fields(entry.offset(WORD), fields, map.layout, retains)
 
@@ -1391,13 +1392,14 @@ pub unsafe fn insert_text_inline(mut map: Table, start: Pointer, count: Int, fie
             put_inline(map, entry.offset(TEXT), fields, retains)
             return
     empty := pith_mask_eq16(slots.offset(at), EMPTY)
-    mut slot := bit_not(at.wrapping_add(empty.trailing_zeros()))
+    mut end := at.wrapping_add(empty.trailing_zeros())
     if empty == 0 or without_first(same) != 0:
-        slot = seek_words_inline(map, hash, words[0], words[1], words[2])
+        slot := seek_words_inline(map, hash, words[0], words[1], words[2])
         if slot >= 0:
             put_inline(map, inline_entry_at(map, slot).offset(TEXT), fields, retains)
             return
-    entry := new_entry(map, hash, bit_not(slot))
+        end = bit_not(slot)
+    entry := new_entry(map, hash, end)
     entry.store[Int](words[0])
     entry.store[Int](words[1], 8)
     entry.store[Int](words[2], 16)
@@ -1423,12 +1425,12 @@ fn store_fields(place: Pointer, fields: Pointer, layout: Int, retains: Bool):
     if retains:
         retain_inline_fields(place, layout)
 
-# an entry for a key that the map doesn't have, whose words the caller has to write. `empty` is
-# where the search for the key ended.
-fn new_entry(mut map: Table, hash: Int, empty: Int) -> Pointer:
+# an entry for a key that the map doesn't have, whose words the caller has to write. `end` is the
+# empty slot where the search for the key ended.
+fn new_entry(mut map: Table, hash: Int, end: Int) -> Pointer:
     mut slots := map.slots
     mut mask := mask_of(map)
-    mut slot := bit_and(empty, mask)
+    mut slot := bit_and(end, mask)
     # as in `add_entry`, but a slot with `REMOVED` is looked for in the whole group
     if unsafe room_at(slots, mask).load[Int]() >= -1:
         at := bit_and(bit_shr(hash, 28), mask)

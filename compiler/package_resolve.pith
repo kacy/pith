@@ -911,6 +911,14 @@ pub fn pr_fetch_locked(root_dir: String, offline: Bool) -> Int!:
             count += 1
     return count
 
+# Where to copy a locked package from. A local one can have changed since it was vendored, so its
+# own directory comes before the copy.
+fn pr_vendor_source(root_dir: String, pkg: LockedPackage) -> String:
+    live := pm_normalize_path(pm_join_path(root_dir, pkg.source))
+    if pkg.source_kind == "path" and fs.is_dir(live):
+        return live
+    return pm_resolve_locked_package_dir(root_dir, pkg)
+
 # Vendor every locked package into `<root>/.pith/vendor/<id>` atomically
 # (using a unique staging directory and backup swap). Returns vendored count.
 pub fn pr_vendor_locked(root_dir: String, offline: Bool) -> Int!:
@@ -929,7 +937,7 @@ pub fn pr_vendor_locked(root_dir: String, offline: Bool) -> Int!:
 
     mut count := 0
     for pkg in lock.packages:
-        src_dir := pm_resolve_locked_package_dir(norm_root, pkg)
+        src_dir := pr_vendor_source(norm_root, pkg)
         if src_dir.len() == 0 or not fs.is_dir(src_dir):
             fail "could not locate package '{pkg.id}' for vendoring"
         dst_dir := pm_join_path(stage_vendor, pm_sanitize_id_segment(pkg.id))
@@ -1013,6 +1021,32 @@ test "MVS resolves transitive git version ranges and picks minimum compatible ta
         assert_eq(pr_vendor_locked(app_dir, true)!, 2)
         assert(exec_output("ls -l {vendored}")!.starts_with("-r--r--r--"))
     assert(fs.is_dir(pm_vendor_dir_for_id(app_dir, "leaf@1.2.0")))
+
+test "vendoring again takes what changed in a local package":
+    tmp := fs.make_temp_dir("pith-vendor-again-")!
+    defer fs.remove_tree(tmp)
+    lib_dir := pm_join_path(tmp, "lib")
+    app_dir := pm_join_path(tmp, "app")
+    fs.make_dirs(lib_dir)
+    fs.make_dirs(app_dir)
+    fs.write(pm_join_path(lib_dir, "pith.toml"), "[package]\nname = \"lib\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n")!
+    fs.write(pm_join_path(lib_dir, "lib.pith"), "# one\n")!
+    fs.write(pm_join_path(lib_dir, "old.pith"), "")!
+    fs.write(pm_join_path(app_dir, "pith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\nlib = \{ path = \"../lib\" \}\n")!
+    lock := pr_resolve_graph(app_dir, ResolveOptions(true, false, [], "0.2.17"))!
+    fs.write(pm_join_path(app_dir, "pith.lock"), pm_format_lockfile(lock))!
+    copied := pm_vendor_dir_for_id(app_dir, "lib@0.1.0")
+    assert_eq(pr_vendor_locked(app_dir, true)!, 1)
+    assert_eq(fs.read(pm_join_path(copied, "lib.pith"))!, "# one\n")
+    fs.write(pm_join_path(lib_dir, "lib.pith"), "# two\n")!
+    fs.remove(pm_join_path(lib_dir, "old.pith"))
+    assert_eq(pr_vendor_locked(app_dir, true)!, 1)
+    assert_eq(fs.read(pm_join_path(copied, "lib.pith"))!, "# two\n")
+    assert(not fs.exists(pm_join_path(copied, "old.pith")))
+    # a project that moved without its local packages keeps the copy
+    fs.remove_tree(lib_dir)
+    assert_eq(pr_vendor_locked(app_dir, true)!, 1)
+    assert_eq(fs.read(pm_join_path(copied, "lib.pith"))!, "# two\n")
 
 test "PKG-C14: forged transitive edges under path deps are rejected before fetch or vendor":
     tmp := fs.make_temp_dir("pith-pkg-c14-")!

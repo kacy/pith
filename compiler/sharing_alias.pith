@@ -1908,18 +1908,16 @@ fn call_arg(af: AliasFlow, call: Int, target: Int, key: String) -> Int:
     return -1
 
 fn uf_find(st: AliasSolve, l: Int) -> Int:
-    if not st.parent.contains_key(l):
+    parent := st.parent.get_default(l, NO_GROUP)
+    if parent == NO_GROUP:
         st.parent.insert(l, l)
         return l
-    mut at := l
-    while st.parent[at] != at:
-        at = st.parent[at]
-    mut walk := l
-    while st.parent[walk] != at:
-        next := st.parent[walk]
-        st.parent.insert(walk, at)
-        walk = next
-    return at
+    if parent == l:
+        return l
+    root := uf_find(st, parent)
+    if root != parent:
+        st.parent.insert(l, root)
+    return root
 
 # join two groups; true when they were apart
 fn uf_union(st: AliasSolve, a: Int, b: Int) -> Bool:
@@ -2123,11 +2121,18 @@ fn is_one_store(one: AliasEvent?, other: AliasEvent?) -> Bool:
             return a.a == b.a and a.b == b.b
     return false
 
+# whether something is known to be in a value because of `store`
+fn has_put_something(st: AliasSolve, store: AliasEvent) -> Bool:
+    for by in st.put_by:
+        if is_one_store(by, store):
+            return true
+    return false
+
 # `store` stores into a part of a value. that part can be any local that the value was built with, or
 # be in it, if the type of the local has room for what is stored. what only this store puts there isn't
 # in the value before it, so `items.push(row)` doesn't put `row` into itself, unless it runs again.
 fn part_holders(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEvent) -> List[Int]:
-    but: AliasEvent? := if can_repeat(af, body, st, store): none else: store
+    but: AliasEvent? := if has_put_something(st, store) and can_repeat(af, body, st, store): none else: store
     return locals_inside(st, alias_roots(af, st, store.a), but).filter(fn(l: Int) => local_has_room(af, body, st, l, store))
 
 # whether `store` can run again with something that it has stored before. a loop or a closure around it
@@ -2558,6 +2563,10 @@ fn record_param_call_arg(st: AliasSolve, r: Roots, cb_key: String, site: Int):
         if not is_param_source(s):
             mark_source_site(st.direct_esc, s, site)
 
+# the keys of `m` in order. most summaries have nothing in most of their maps.
+fn sorted_keys[T](m: Map[String, T]) -> List[String]:
+    return if m.is_empty(): [] else: m.keys().sort()
+
 # a call applies its callee's summary to what it passes
 fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, reassigned_params: Map[Int, Bool]):
     call := ev.a
@@ -2576,7 +2585,7 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
             arg := call_arg(af, call, t, key)
             if arg >= 0:
                 mark_escaped(st, alias_roots(af, st, arg), ev.site)
-        for cb_key in s.param_calls.keys().sort():
+        for cb_key in sorted_keys(s.param_calls):
             cb_arg := call_arg(af, call, t, cb_key)
             if cb_arg >= 0 and callback_is_readonly(af, cb_arg):
                 continue
@@ -2600,7 +2609,7 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
                 continue
             twice := AliasEvent(kind: "twice", a: arg, b: -1, site: ev.site, block: ev.block, what: "", loop_node: ev.loop_node)
             note_store(af, st, twice, s.deep.contains(key))
-        for key in s.stores.keys().sort():
+        for key in sorted_keys(s.stores):
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
                 continue

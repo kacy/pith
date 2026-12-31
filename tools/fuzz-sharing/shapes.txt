@@ -468,6 +468,12 @@ do:
 do:
     self.others.push($x)
 
+[end fills_a_part refused]
+declare:
+    threadlocal mut own$N: $T := $f
+do:
+    self.others.push(own$N)
+
 [end stores_by_a_local refused]
 do:
     mut all$N: List[$T] := []
@@ -889,6 +895,72 @@ declare:
 do:
     s$N := Shelf$N($f)
     keep$N(s$N, $e)
+gives: s$N.v
+
+# a function stores the value by another name of something that isn't its own
+
+[step stored_by_another_name]
+declare:
+    threadlocal mut stash$N: List[$T] := []
+    fn keep$N(x: $T):
+        all := stash$N
+        all.push(x)
+do:
+    stash$N = []
+    keep$N($e)
+gives: stash$N[0]
+
+[step stored_by_another_name]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    threadlocal mut stash$N: List[Shelf$N] := []
+    fn keep$N(x: $T):
+        mut all: List[Shelf$N] := []
+        if stash$N.len() > 0:
+            all = stash$N
+        for one in all:
+            one.v = x
+do:
+    stash$N = [Shelf$N($f)]
+    keep$N($e)
+gives: stash$N[0].v
+
+[step stored_by_another_name]
+declare:
+    fn keep$N(x: $T, get: fn() -> List[$T]):
+        all := get()
+        all.push(x)
+do:
+    s$N: List[$T] := []
+    keep$N($e, fn() => s$N)
+gives: s$N[0]
+
+[step stored_by_another_name]
+declare:
+    fn made$N() -> List[$T]:
+        return []
+    fn keep$N(x: $T, task: Task[List[$T]]):
+        all := await task
+        all.push(x)
+do:
+    s$N := spawn made$N()
+    keep$N($e, s$N)
+gives: (await s$N)[0]
+
+[step stored_by_another_name]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    fn keep$N(s: Shelf$N, x: $T) -> Int:
+        put := fn(all: List[Shelf$N]) -> Int:
+            for one in all:
+                one.v = x
+            return 1
+        return put([s])
+do:
+    s$N := Shelf$N($f)
+    r$N := keep$N(s$N, $e)
 gives: s$N.v
 
 # ---------------------------------------------------------------- ways to another task
@@ -1449,6 +1521,43 @@ do:
         held$N = $e
     t$N := spawn under$N()
 gives: await t$N
+
+# the block stores the value by another name of what the lock guards
+
+[start guard_by_another_name]
+declare:
+    guard mu$N:
+        mut held$N: List[$T] := []
+    fn add$N(all: List[$T], x: $T) -> Int:
+        all.push(x)
+        return 1
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N[0])
+do:
+    a$N := $e
+    locked mu$N:
+        held$N = []
+        [held$N].map(fn(all: List[$T]) => add$N(all, a$N))
+    t$N := spawn under$N()
+gives: await t$N
+other: a$N
+
+[start guard_by_another_name]
+declare:
+    guard mu$N:
+        mut held$N: List[$T] := []
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N[0])
+do:
+    a$N := $e
+    locked mu$N:
+        held$N = []
+        (if held$N.is_empty(): held$N else: []).push(a$N)
+    t$N := spawn under$N()
+gives: await t$N
+other: a$N
 
 # a function that is called under the lock gets the value from somewhere else, and stores it
 

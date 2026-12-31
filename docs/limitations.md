@@ -157,10 +157,10 @@ edges](book/rough-edges.md).
 
 ## Tooling
 
-- **The language server caches one import closure**. Editing a module that others import
-  checks everything again, and so does switching between two open files. In a large
-  program, finding the references of a common name can fail to answer (#1071). [The
-  language server](lsp.md) lists what else to expect.
+- **The language server caches whole import closures, up to eight open files**. Switching
+  between open files reuses their cached imports, while editing a module that another file
+  imports checks that dependent's whole closure again rather than only the changed module.
+  [The language server](lsp.md) lists what else to expect.
 - **A declaration or a statement points at its last token**. An error in an expression,
   a type or a pattern points at where it starts. One about a whole function or statement
   names its last line, so a duplicate method is reported at the end of its body.

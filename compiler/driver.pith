@@ -8,7 +8,7 @@ from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors, set_defers_bodies, take_deferred_names
 from ast import get_node, node_count, node_kind, node_value, set_node_value, unwrap_pub, parse_import_spec
 from errors import Diagnostic, unreadable_source_diagnostic
-from package_graph import PackageGraph, absolute_path, dependency_module_file, load_packages, missing_dependency_reason, missing_override_directory, module_path_below, name_in_package, package_of, restore_packages, save_packages
+from package_graph import PackageGraph, absolute_path, dependency_module_file, load_packages, missing_dependency_reason, missing_override_directory, module_path_below, name_in_package, package_of, restore_packages, save_packages, swap_packages
 from package_manifest import pm_directory_above, pm_join_path, pm_normalize_path, pm_safe_rel_path
 from pith_builtins import TABLE, TESTING, builtin_modules_named, builtin_modules_of, is_in_library
 from test_blocks import without_tests
@@ -184,6 +184,19 @@ pub fn imported_file(source: String, module_path: String) -> String:
             found = edge.file
     return found
 
+# O(1) lookup tables matching `imported_file` over the last walk's import edges:
+# the first map keys on "source<TAB>module_path" (first edge wins), and the
+# second keys on "module_path" (last edge wins) as the cross-file fallback.
+pub fn walk_edge_files() -> (Map[String, String], Map[String, String]):
+    mut exact: Map[String, String] := {}
+    mut by_path: Map[String, String] := {}
+    for edge in walk.edges:
+        key := edge.source + "\t" + edge.path
+        if not exact.contains_key(key):
+            exact.insert(key, edge.file)
+        by_path.insert(edge.path, edge.file)
+    return (exact, by_path)
+
 # what is known after a walk. a later run that finds the same files doesn't walk again. it needs the
 # packages too, since the walk looks at one only when an import names it.
 pub struct DriverSnapshot:
@@ -199,16 +212,28 @@ pub fn restore_driver_snapshot(snapshot: DriverSnapshot):
     walk = snapshot.walk.copy()
     restore_packages(snapshot.packages)
     unfinished_files = []
+    runtime_files.clear()
     import_timings = WalkTimings()
 
 # whether another walk would find the same: each manifest and lockfile and each file has the text
-# that it had, and each import means the same file.
+# that it had, and each import means the same file. evaluates resolution against the snapshot's
+# own stdlib root and package graph so validating a cached closure for another entry file cannot
+# read the currently active file's package state.
 pub fn walk_is_unchanged(snapshot: DriverSnapshot) -> Bool:
     if not snapshot.packages.is_up_to_date():
         return false
+    saved_walk := walk
+    saved_packages := swap_packages(snapshot.packages.copy())
+    walk = snapshot.walk
+    mut edges_ok := true
     for edge in snapshot.walk.edges:
         if dr_resolve_module_file(edge.path, edge.source) != edge.file:
-            return false
+            edges_ok = false
+            break
+    walk = saved_walk
+    _discard := swap_packages(saved_packages)
+    if not edges_ok:
+        return false
     for read in snapshot.walk.read_files:
         text := dr_read_source(read.path) catch:
             return false

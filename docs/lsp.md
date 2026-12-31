@@ -54,11 +54,12 @@ Fix any errors first. Rename can miss a line that has one.
 
 - It knows the file you have open and everything that file imports. Find references and
   symbol search don't look at the rest of your project.
-- If you change a function's signature, other open files that use it are checked again. A
-  file that isn't open is checked when you open it.
-- It's quickest when you stay in one file. Editing a module that many files import, or
-  switching between open files, checks everything again. On a big project that can take a
-  second or more.
+- If you change a function's public signature, other open files that use it are checked
+  again. Changing a private function or global that no public generic function calls only
+  checks the file you edited. A file that isn't open is checked when you open it.
+- The server caches import closures for up to 8 open files (`PITH_LSP_CACHE_ENTRIES`
+  overrides the limit), so switching between open files reuses their checked imports.
+  Editing a module that many files import still checks each open dependent's closure again.
 
 ## When something is wrong
 

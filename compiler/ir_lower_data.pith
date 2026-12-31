@@ -573,103 +573,58 @@ pub fn ir_emit_inline_map_new(inline_info: IrInlineMapInfo, map_kind: String) ->
     ir_emit_call2(map_r, "map_new_inline", map_kind, size_r, layout_r)
     return map_r
 
-# evaluate all field registers for a named struct construction without allocating the struct.
-fn ir_emit_struct_named_fields(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> List[Int]:
-    total_fields := ir_ctor_field_count(sname, tid)
-    mut field_regs: List[Int] := []
-    mut field_idx := 0
-    mut inflight := 0
-    while field_idx < total_fields:
-        field_name := ir_ctor_field_name_at(sname, tid, field_idx)
-        field_type := ir_ctor_field_type_name(sname, tid, field_name)
-        mut value_node := -1
-        for an_idx in arg_nodes:
-            an := get_node(an_idx)
-            if an.kind == "arg" and an.value == field_name and an.children.len() > 0:
-                value_node = an.children[0]
-        if ir_struct_field_is_weak(sname, field_name):
-            if value_node >= 0:
-                field_regs.push(ir_emit_weak_payload_with(value_node, hooks))
-            else:
-                field_regs.push(ir_emit_weak_default(sname, tid, field_name, hooks))
-        elif value_node >= 0:
-            mut fr := ir_emit_holder_value_with(value_node, field_type, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
-            if ir_is_array(value_node):
-                fr = ir_array_until_use(value_node, fr, arg_nodes)
-            named_field_kind := ir_rc_kind(field_type)
-            if named_field_kind.len() > 0 and named_field_kind != "tuple" and ir_expr_is_borrowed(value_node):
-                if not ir_try_claim_return_move(value_node, named_field_kind):
-                    ir_rc_retain_reg(fr, named_field_kind)
-            inflight = inflight + ir_inflight_field_value(fr, named_field_kind)
-            field_regs.push(fr)
-        else:
-            default_idx := ir_struct_field_default_node(sname, field_name)
-            if default_idx >= 0:
-                dr := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
-                def_field_kind := ir_rc_kind(field_type)
-                inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
-                field_regs.push(dr)
-            else:
-                field_regs.push(ir_zero_reg())
-        field_idx += 1
-    ir_inflight_pop_n(inflight)
-    return field_regs
+# the argument of a constructor for the field `name`, or for the one at `index` where the arguments
+# have no names. -1 if there is none.
+fn ir_ctor_argument(arg_nodes: List[Int], has_names: Bool, name: String, index: Int) -> Int:
+    if has_names:
+        for arg_idx in arg_nodes:
+            arg := get_node(arg_idx)
+            if arg.kind == "arg" and arg.value == name and not arg.children.is_empty():
+                return arg.children[0]
+        return -1
+    if index >= arg_nodes.len():
+        return -1
+    arg := get_node(arg_nodes[index])
+    is_wrapped := (arg.kind == "field_init" or arg.kind == "arg") and not arg.children.is_empty()
+    return if is_wrapped: arg.children[0] else: arg_nodes[index]
 
-# layout unambiguously across same-named structs.
-fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> Int:
-    return ir_emit_struct_of(sname, tid, ir_emit_struct_named_fields(sname, arg_nodes, tid, hooks))
-
-# evaluate all field registers for a positional or named struct construction without allocating.
-fn ir_emit_struct_init_fields(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> List[Int]:
-    if ir_struct_args_have_names(arg_nodes):
-        return ir_emit_struct_named_fields(sname, arg_nodes, tid, hooks)
+# lower the values of all the fields for a construction of the struct `tid`, each with the count
+# that its holder needs.
+fn ir_emit_struct_fields(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> List[Int]:
+    has_names := ir_struct_args_have_names(arg_nodes)
     mut field_regs: List[Int] := []
-    mut field_idx := 0
     mut inflight := 0
-    while field_idx < arg_nodes.len():
-        child := arg_nodes[field_idx]
-        cn := get_node(child)
-        field_name := ir_ctor_field_name_at(sname, tid, field_idx)
-        ftype := ir_ctor_field_type_name(sname, tid, field_name)
-        mut value_idx := child
-        if cn.kind == "field_init" and cn.children.len() > 0:
-            value_idx = cn.children[0]
-        elif cn.kind == "arg" and cn.children.len() > 0:
-            value_idx = cn.children[0]
-        if ir_struct_field_is_weak(sname, field_name):
-            field_regs.push(ir_emit_weak_payload_with(value_idx, hooks))
-            field_idx += 1
-            continue
-        mut fr := ir_emit_holder_value_with(value_idx, ftype, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
-        if ir_is_array(value_idx):
-            fr = ir_array_until_use(value_idx, fr, arg_nodes)
-        pos_field_kind := ir_rc_kind(ftype)
-        if pos_field_kind.len() > 0 and pos_field_kind != "tuple" and ir_expr_is_borrowed(value_idx):
-            if not ir_try_claim_return_move(value_idx, pos_field_kind):
-                ir_rc_retain_reg(fr, pos_field_kind)
-        inflight = inflight + ir_inflight_field_value(fr, pos_field_kind)
-        field_regs.push(fr)
-        field_idx += 1
-    total_fields := ir_ctor_field_count(sname, tid)
-    while field_idx < total_fields:
-        field_name := ir_ctor_field_name_at(sname, tid, field_idx)
+    for i in 0..ir_ctor_field_count(sname, tid):
+        field_name := ir_ctor_field_name_at(sname, tid, i)
+        value_idx := ir_ctor_argument(arg_nodes, has_names, field_name, i)
         default_idx := ir_struct_field_default_node(sname, field_name)
         if ir_struct_field_is_weak(sname, field_name):
-            field_regs.push(ir_emit_weak_default(sname, tid, field_name, hooks))
-        elif default_idx >= 0:
-            dr := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
-            def_field_kind := ir_rc_kind(ir_ctor_field_type_name(sname, tid, field_name))
-            inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
-            field_regs.push(dr)
-        else:
+            # the address of the target, or 0 for none. it has no count, so it keeps nothing alive
+            field_regs.push(if value_idx >= 0: ir_emit_weak_payload_with(value_idx, hooks) else: ir_emit_weak_default(sname, tid, field_name, hooks))
+            continue
+        if value_idx < 0 and default_idx < 0:
             field_regs.push(ir_zero_reg())
-        field_idx += 1
+            continue
+        field_type := ir_ctor_field_type_name(sname, tid, field_name)
+        kind := ir_rc_kind(field_type)
+        mut field_r := -1
+        if value_idx < 0:
+            field_r = ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
+        else:
+            field_r = ir_emit_holder_value_with(value_idx, field_type, ir_ctor_field_inner_type_name(sname, tid, field_name), hooks)
+            if ir_is_array(value_idx):
+                field_r = ir_array_until_use(value_idx, field_r, arg_nodes)
+            # an optional arrives with a count of its own
+            if kind != "" and kind != "tuple" and ir_expr_is_borrowed(value_idx) and not ir_try_claim_return_move(value_idx, kind):
+                ir_rc_retain_reg(field_r, kind)
+        inflight += ir_inflight_field_value(field_r, kind)
+        field_regs.push(field_r)
     ir_inflight_pop_n(inflight)
     return field_regs
 
-# lower struct positional init.
+# lower the construction of a struct.
 pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> Int:
-    return ir_emit_struct_of(sname, tid, ir_emit_struct_init_fields(sname, arg_nodes, tid, hooks))
+    return ir_emit_struct_of(sname, tid, ir_emit_struct_fields(sname, arg_nodes, tid, hooks))
 
 # extract constructor argument nodes if `val_idx` directly constructs `struct_tid`, or none.
 fn ir_direct_struct_ctor_args(val_idx: Int, struct_tid: Int) -> List[Int]?:
@@ -687,7 +642,7 @@ fn ir_direct_struct_ctor_args(val_idx: Int, struct_tid: Int) -> List[Int]?:
 # write straight into a stack buffer with zero heap struct allocation.
 pub fn ir_emit_inline_map_store_with(map_r: Int, key_r: Int, val_idx: Int, minfo: IrInlineMapInfo, is_put: Bool, place_r: Int, hooks: IrEmitHooks):
     if let ctor_args = ir_direct_struct_ctor_args(val_idx, minfo.struct_tid):
-        field_regs := ir_emit_struct_init_fields(minfo.struct_name, ctor_args, minfo.struct_tid, hooks)
+        field_regs := ir_emit_struct_fields(minfo.struct_name, ctor_args, minfo.struct_tid, hooks)
         ir_emit_share_into_inline_fields(map_r, minfo.struct_tid, field_regs)
         buf_r := ir_reg()
         ir_emit("tuple_stack {buf_r} {minfo.val_words}")

@@ -1,0 +1,117 @@
+# a callback of `map`, `filter` or `reduce` inside a `locked` block can store guarded elements into
+# a local list or struct. a closure that captures that local and leaves the block, or a `drop` that
+# runs after unlock, still reaches the guarded buffer (E276). the same callback store outside a lock
+# also shares the source list with any task that takes the closure (E248).
+guard mu:
+    mut held: List[List[Int]] := [[1]]
+    mut nested: List[List[List[Int]]] := [[[1]]]
+
+struct Box:
+    pub mut all: List[List[Int]]
+
+struct Cleanup:
+    pub mut rows: List[List[Int]]
+
+impl Drop for Cleanup:
+    fn drop():
+        for r in self.rows:
+            r.push(1)
+
+fn put(into: List[List[Int]], r: List[Int]) -> Int:
+    into.push(r)
+    return 1
+
+fn put_keep(into: List[List[Int]], r: List[Int]) -> Bool:
+    into.push(r)
+    return true
+
+fn put_acc(into: List[List[Int]], acc: Int, r: List[Int]) -> Int:
+    into.push(r)
+    return acc + 1
+
+fn grow(rows: List[List[Int]]) -> Int:
+    for r in rows:
+        r.push(1)
+    return rows.len()
+
+fn maker(rows: List[List[Int]]) -> fn() -> Int:
+    return fn() => grow(rows)
+
+fn run(f: fn() -> Int) -> Int:
+    return f()
+
+fn map_closure_escape() -> Int:
+    mut job := fn() => 1
+    locked mu:
+        out: List[List[Int]] := []
+        n := held.map(fn(r: List[Int]) => put(out, r))
+        job = fn() => grow(out)
+    return job()
+
+fn filter_closure_escape() -> Int:
+    mut job := fn() => 1
+    locked mu:
+        out: List[List[Int]] := []
+        n := held.filter(fn(r: List[Int]) => put_keep(out, r))
+        job = fn() => grow(out)
+    return job()
+
+fn reduce_closure_escape() -> Int:
+    mut job := fn() => 1
+    locked mu:
+        out: List[List[Int]] := []
+        n := held.reduce(0, fn(acc: Int, r: List[Int]) => put_acc(out, acc, r))
+        job = fn() => grow(out)
+    return job()
+
+fn direct_push_return_closure() -> fn() -> Int:
+    locked mu:
+        out: List[List[Int]] := []
+        n := held.map(fn(r: List[Int]) -> Int:
+            out.push(r)
+            return 1)
+        return fn() => grow(out)
+
+fn box_wrapped_closure_escape() -> Int:
+    mut job := fn() => 1
+    locked mu:
+        out: List[List[Int]] := []
+        n := held.map(fn(r: List[Int]) => put(out, r))
+        box := Box(out)
+        job = fn() => grow(box.all)
+    return job()
+
+fn helper_made_closure_escape() -> Int:
+    mut job := fn() => 1
+    locked mu:
+        out: List[List[Int]] := []
+        n := held.map(fn(r: List[Int]) => put(out, r))
+        job = maker(out)
+    return job()
+
+fn nested_map_escape() -> Int:
+    mut job := fn() => 1
+    locked mu:
+        out: List[List[Int]] := []
+        n := nested.map(fn(xs: List[List[Int]]) => xs.map(fn(r: List[Int]) => put(out, r)))
+        job = fn() => grow(out)
+    return job()
+
+fn drop_after_unlock() -> Int:
+    locked mu:
+        out: List[List[Int]] := []
+        n := held.map(fn(r: List[Int]) => put(out, r))
+        cleanup := Cleanup(out)
+        return cleanup.rows.len()
+
+fn spawn_closure_escape() -> Int:
+    rows := [[1]]
+    out: List[List[Int]] := []
+    n := rows.map(fn(r: List[Int]) => put(out, r))
+    job := fn() => grow(out)
+    t := spawn run(job)
+    return rows[0].len() + await t
+
+fn main():
+    f := direct_push_return_closure()
+    print("{map_closure_escape()} {filter_closure_escape()} {reduce_closure_escape()} {f()} {box_wrapped_closure_escape()} {helper_made_closure_escape()} {nested_map_escape()} {drop_after_unlock()} {spawn_closure_escape()}")

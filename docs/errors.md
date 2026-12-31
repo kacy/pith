@@ -1532,6 +1532,12 @@ A function that `map`, `filter`, `reduce` or `or_else` calls is judged as if the
 `numbers.reduce(page.rows, add)` is refused if `add` pushes to its first argument, and accepted if
 `add` returns a new list instead.
 
+A frozen field also cannot hold a value whose `drop` changes one of its parts in place. Another
+task can keep reading that part after dropping the struct, so the `drop` can race with the read.
+Put the part that `drop` changes inside a `guard` block, or drop `frozen` and guard the field
+instead. A `drop` that only reads its parts, or only changes a guarded field, is allowed in a
+frozen field.
+
 ```
 error[E275]: 'rows' is frozen, and its value is changed in place through another name, while another task may be reading it
   13 |     xs.push("main")
@@ -1594,8 +1600,10 @@ error[E276]: this value holds the guarded global 'items', and 'keep' stores it i
 
 `map`, `filter` and `reduce` pass each element to the function they get, which is judged like a call
 of that function in the block. `all.map(fn(rows: List[String]) => shelf.put(rows))` is refused if
-`put` stores its argument in `shelf`. `all.map(size)` is accepted if `size` returns `rows.len()`. A
-parameter that is a function is refused, because the checker doesn't know what it keeps.
+`put` stores its argument in `shelf`. `all.map(size)` is accepted if `size` returns `rows.len()`.
+Storing elements into a local list inside the callback and letting that local leave the block,
+whether directly or through a closure, is refused as well. A parameter that is a function is
+refused, because the checker doesn't know what it keeps.
 
 A value stored under the lock can't be a part of something whose `drop` uses it
 either, since that `drop` runs without the lock. Store a copy.

@@ -3,6 +3,11 @@ tests/diagnostics/cases/shared_with_a_drop.pith:17:28: error[E248]: a spawned ta
                                   ^
   fix: use a copy, or the whole value that this is a part of
 
+tests/diagnostics/cases/shared_with_a_drop.pith:65:17: error[E275]: 'batch' is frozen, and a `drop` in its value changes a part in place, while another task may still be reading it
+  65 |     return Page(Batch(names, 0))
+                       ^
+  fix: keep the part that `drop` changes in a `guard` block, or drop `frozen` and put the field in a `guard` block
+
 tests/diagnostics/cases/shared_with_a_drop.pith:77:24: error[E248]: a spawned task cannot take this value: it shares a buffer with 'batch', whose `drop` uses it, and both tasks would reach it
   77 |     return spawn total(names)
                               ^
@@ -63,15 +68,10 @@ tests/diagnostics/cases/shared_with_a_drop.pith:127:29: error[E248]: 'names' is 
                                     ^
   fix: use a copy, or the whole value that this is a part of
 
-tests/diagnostics/cases/shared_with_a_drop.pith:132:18: error[E248]: 'batch' is frozen, and the value this builds it with shares a buffer with 'report', whose `drop` uses it while something else changes it, so this scope could still change what a task reads
+tests/diagnostics/cases/shared_with_a_drop.pith:132:18: error[E275]: 'batch' is frozen, and a `drop` in its value changes a part in place, while another task may still be reading it
   132 |     page := Page(Batch(names, 2))
                          ^
-  fix: use a copy, or the whole value that this is a part of
-
-tests/diagnostics/cases/shared_with_a_drop.pith:138:21: error[E248]: 'page_of' stores it in a frozen field, so it must hold no buffer anything else reaches, and this argument shares one with 'report', whose `drop` uses it while something else changes it
-  138 |     page := page_of(names)
-                            ^
-  fix: use a copy, or the whole value that this is a part of
+  fix: keep the part that `drop` changes in a `guard` block, or drop `frozen` and put the field in a `guard` block
 
 tests/diagnostics/cases/shared_with_a_drop.pith:143:18: error[E248]: a spawned task returns a part of 'batch', whose `drop` uses it, while this scope still has that value
   143 |     return spawn batch.list()

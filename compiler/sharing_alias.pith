@@ -4099,6 +4099,13 @@ fn is_captured(af: AliasFlow, body: AliasBody, g: AliasGroups, root: Int) -> Boo
 fn shared_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String], guard: String) -> String:
     return value_refusal(af, body, st, g, value, consumed, guard, false, -1, [])
 
+# whether a value of `idx` can have one in it whose `drop()` changes a part
+fn drop_may_change_parts(af: AliasFlow, idx: Int) -> Bool:
+    for tid in node_typings(idx):
+        if can_change_parts(af, tid):
+            return true
+    return false
+
 fn frozen_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, consumed: List[String]) -> String:
     return value_refusal(af, body, st, g, value, consumed, "*", true, -1, [])
 
@@ -4539,13 +4546,18 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
                 node := get_node(init_place(af, ev))
                 af.out.push(Diagnostic("error", "E276", "'" + ev.what + "' is guarded, and the value this builds it with shares a buffer with " + what + ", so the buffer is reached outside the lock", file, node.line, node.col, fix_for(what, "build the value in the call, or store a copy")))
         elif ev.kind == "frozen_init" and node_may_share(af, ev.b):
-            mut moved: List[String] := []
-            what := frozen_refusal(af, body, st, g, ev.b, moved)
-            if what == "":
-                note_consumed(st, consumed, moved, "E248f", ev.b)
-            elif report:
-                node := get_node(init_place(af, ev))
-                af.out.push(Diagnostic("error", "E248", "'{ev.what}' is frozen, and the value this builds it with shares a buffer with " + what + ", so this scope could still change what a task reads", file, node.line, node.col, fix_for(what, "build the value in the call, move a local the scope does not use again, or pass a copy")))
+            if drop_may_change_parts(af, ev.b):
+                if report:
+                    node := get_node(init_place(af, ev))
+                    af.out.push(Diagnostic("error", "E275", "'{ev.what}' is frozen, and a `drop` in its value changes a part in place, while another task may still be reading it", file, node.line, node.col, "keep the part that `drop` changes in a `guard` block, or drop `frozen` and put the field in a `guard` block"))
+            else:
+                mut moved: List[String] := []
+                what := frozen_refusal(af, body, st, g, ev.b, moved)
+                if what == "":
+                    note_consumed(st, consumed, moved, "E248f", ev.b)
+                elif report:
+                    node := get_node(init_place(af, ev))
+                    af.out.push(Diagnostic("error", "E248", "'{ev.what}' is frozen, and the value this builds it with shares a buffer with " + what + ", so this scope could still change what a task reads", file, node.line, node.col, fix_for(what, "build the value in the call, move a local the scope does not use again, or pass a copy")))
         elif ev.kind == "call" or ev.kind == "fv_call":
             site := if ev.kind == "fv_call": ev.a else: -1
             for t in event_targets(af, ev):
@@ -4845,6 +4857,9 @@ fn add_given(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r: 
                 merge_roots(r, given, true)
                 left.extend(given.locals)
                 left.extend(given.held_locals)
+        for h, i in st.holders:
+            if uf_find(st, h) == root:
+                left.push(st.held[i])
 
 # what the parameter `param` of a closure can be, or can be a part of. nothing for any other local.
 fn given_to(af: AliasFlow, body: AliasBody, param: Int) -> List[Int]:

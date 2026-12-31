@@ -1,0 +1,109 @@
+# a frozen field cannot hold a value whose `drop` changes one of its parts in place (E275).
+# another task can keep reading that part after dropping the struct, or two `drop`s can run
+# on different tasks at the same time.
+struct Owner:
+    pub mut name: String
+
+struct Reader:
+    pub mut v: Owner
+
+impl Drop for Reader:
+    fn drop():
+        print("{self.v.name.len()}")
+
+struct Writer:
+    pub mut v: Owner
+
+impl Drop for Writer:
+    fn drop():
+        self.v.name = "x"
+
+struct FrozenWriter:
+    pub frozen v: Writer
+
+fn reset(o: Owner):
+    o.name = "reset"
+
+struct IndirectWriter:
+    pub mut v: Owner
+
+impl Drop for IndirectWriter:
+    fn drop():
+        reset(self.v)
+
+struct FrozenIndirect:
+    pub frozen v: IndirectWriter
+
+struct Logger:
+    pub mut lines: List[String]
+
+impl Drop for Logger:
+    fn drop():
+        self.lines.push("end")
+
+struct Outer:
+    pub frozen log: Logger
+
+struct Pair:
+    pub a: Logger
+    pub b: Logger
+
+struct FrozenPair:
+    pub frozen pair: Pair
+
+struct Wrap[T]:
+    pub frozen item: T
+
+struct WithDefault:
+    pub frozen log: Logger = Logger(["default"])
+
+fn use_writer(w: FrozenWriter) -> Int:
+    return w.v.v.name.len()
+
+fn use_indirect(w: FrozenIndirect) -> Int:
+    return w.v.v.name.len()
+
+fn use_outer(o: Outer) -> Int:
+    return o.log.lines.len()
+
+fn use_pair(p: FrozenPair) -> Int:
+    return p.pair.a.lines.len()
+
+fn make_wrap[T](x: T) -> Wrap[T]:
+    return Wrap(x)
+
+fn use_wrap(w: Wrap[Logger]) -> Int:
+    return w.item.lines.len()
+
+fn use_default(d: WithDefault) -> Int:
+    return d.log.lines.len()
+
+fn beside_reader() -> Task[Int]:
+    owner := Owner("a")
+    reader := Reader(owner)
+    wrapped := FrozenWriter(Writer(owner))
+    return spawn use_writer(wrapped)
+
+fn single_logger() -> Task[Int]:
+    outer := Outer(Logger(["x"]))
+    return spawn use_outer(outer)
+
+fn pair_of_loggers() -> Task[Int]:
+    lines := ["x"]
+    pair := FrozenPair(Pair(Logger(lines), Logger(lines)))
+    return spawn use_pair(pair)
+
+fn indirect_drop() -> Task[Int]:
+    wrapped := FrozenIndirect(IndirectWriter(Owner("a")))
+    return spawn use_indirect(wrapped)
+
+fn generic_frozen() -> Task[Int]:
+    wrapped := make_wrap(Logger(["x"]))
+    return spawn use_wrap(wrapped)
+
+fn default_frozen() -> Task[Int]:
+    wrapped := WithDefault()
+    return spawn use_default(wrapped)
+
+fn main():
+    print("{await beside_reader()} {await single_logger()} {await pair_of_loggers()} {await indirect_drop()} {await generic_frozen()} {await default_frozen()}")

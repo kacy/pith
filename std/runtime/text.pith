@@ -63,6 +63,30 @@ pub fn string_char_at_strict(text: String, index: Int) -> String:
         return chr(unsafe pith_cstring_byte_at_strict(text.pointer(), index))
     return chr(unsafe text.pointer().load[UInt8](index).to_int())
 
+# `a == b` on strings: same bytes and same length.
+pub fn string_eq(a: String, b: String) -> Bool:
+    pa := a.pointer()
+    pb := b.pointer()
+    if pa.address() == pb.address():
+        return true
+    if pa.is_null() or pb.is_null():
+        return false
+    if (unsafe pa.load[UInt8]()) != (unsafe pb.load[UInt8]()):
+        return false
+    la := a.len()
+    if la != b.len():
+        return false
+    if la <= 1:
+        return true
+    if la <= 8:
+        if la >= 4:
+            tail := la.wrapping_sub(4)
+            return (unsafe pa.load[UInt32]()) == (unsafe pb.load[UInt32]()) and (unsafe pa.load[UInt32](tail)) == (unsafe pb.load[UInt32](tail))
+        if la == 2:
+            return (unsafe pa.load[UInt8](1)) == (unsafe pb.load[UInt8](1))
+        return (unsafe pa.load[UInt16](1)) == (unsafe pb.load[UInt16](1))
+    return (unsafe memcmp(pa.offset(1), pb.offset(1), la.wrapping_sub(1))) == 0
+
 # `a < b` on strings: unsigned byte order, then shorter before longer.
 pub fn string_lt(a: String, b: String) -> Bool:
     pa := a.pointer()
@@ -208,3 +232,26 @@ test "ord, indexing, and string ordering handle unsigned bytes and NUL":
         _ch := "abc"[3]
     )
     assert(oob.contains("string index out of bounds: 3 for string of length 3"))
+
+test "string_eq covers empty, short, embedded NUL, and long strings":
+    nul := chr(0)
+    assert(string_eq("", ""))
+    assert(not string_eq("", "a"))
+    assert(string_eq("a", "a"))
+    assert(string_eq("ab", "a" + "b"))
+    assert(not string_eq("ab", "ac"))
+    assert(string_eq("abc", "a" + "bc"))
+    assert(not string_eq("abc", "abd"))
+    assert(string_eq("abcd", "ab" + "cd"))
+    assert(not string_eq("abcd", "abce"))
+    assert(string_eq("abcdefg", "abc" + "defg"))
+    assert(not string_eq("abcdefg", "abcdeFg"))
+    assert(string_eq("abcdefgh", "abcd" + "efgh"))
+    assert(not string_eq("abcdefgh", "abcdefgi"))
+    assert(string_eq("a" + nul + "b", "a" + nul + "b"))
+    assert(not string_eq("a" + nul + "b", "a" + nul + "c"))
+    long_a := "0123456789abcdef" + "xyz"
+    long_b := "0123456789abcdef" + "xyz"
+    long_c := "0123456789abcdef" + "xyZ"
+    assert(string_eq(long_a, long_b))
+    assert(not string_eq(long_a, long_c))

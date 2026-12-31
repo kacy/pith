@@ -136,31 +136,6 @@ pub unsafe extern "C" fn pith_string_grow_unique(base: *const i8, added: i64) ->
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pith_cstring_eq(a: *const i8, b: *const i8) -> i64 {
-    if a.is_null() && b.is_null() {
-        return 1;
-    }
-    if a.is_null() || b.is_null() {
-        return 0;
-    }
-    if std::ptr::eq(a, b) {
-        return 1;
-    }
-    // most unequal pairs differ in the first byte, which settles it before
-    // either length is taken. an empty string's first byte is its zero
-    // terminator, so this holds for empty strings too.
-    // SAFETY: Both pointers are non-null valid NUL-terminated C strings, so byte 0 is readable.
-    if unsafe { *a != *b } {
-        return 0;
-    }
-    // compare by length, then bytes. a heap string's length is one header
-    // read, and a string holding a zero byte compares in full rather than
-    // stopping at the zero.
-    // SAFETY: Both pointers are non-null valid NUL-terminated C strings.
-    unsafe { crate::ffi_util::with_cstr_bytes2(a, b, |sa, sb| (sa == sb) as i64) }.unwrap_or(0)
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn pith_chr_cstr(n: i64) -> *mut i8 {
     // the string is static and never written: retain and release leave a
     // string with the literal magic alone.

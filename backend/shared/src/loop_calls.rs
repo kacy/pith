@@ -32,7 +32,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_byte_at",
     "pith_cstring_byte_at_strict",
     "pith_cstring_len",
-    "pith_cstring_eq",
     "pith_cstring_index_of_from",
     "pith_cstring_index_of_any_from",
     "pith_cstring_index_of_multi_from",
@@ -164,6 +163,7 @@ pub const LOOP_LIBRARY_CALLS: &[&str] = &[
     "string_split",
     "string_split_exact",
     "string_replace",
+    "string_eq",
 ];
 
 /// Every call that leaves the headers of the lists, bytes and strings a loop
@@ -200,6 +200,7 @@ mod tests {
                 let decl = format!("pub fn {name}(");
                 runtime_decl(name).is_some()
                     || lists.contains(&decl)
+                    || text.contains(&decl)
                     || new_text.contains(&decl)
                     || numbers.contains(&decl)
                     || joins.contains(&decl)

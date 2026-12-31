@@ -526,11 +526,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         }
 
         // `s == "literal"`: settle the common mismatch on the first bytes.
-        if self.mctx.fast_paths
-            && !is_own
-            && fname == "pith_cstring_eq"
-            && args.len() == 2
-        {
+        if self.mctx.fast_paths && is_own && fname == "string_eq" && args.len() == 2 {
             let literal = match (
                 self.literal_prefixes.get(&args[0]),
                 self.literal_prefixes.get(&args[1]),
@@ -540,13 +536,13 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
                 (None, None) => None,
             };
             if let Some((s, lit, prefix)) = literal {
-                let fallback = runtime_func_ref(
+                let func_id = self.mctx.declared_funcs[fname];
+                let fallback = cached_func_ref(
                     self.codegen,
                     &mut self.builder,
                     &mut self.func_ref_cache,
-                    self.mctx.runtime_funcs,
-                    fname,
-                )?;
+                    func_id,
+                );
                 let value =
                     inline_cstring_eq_literal(&mut self.builder, s, lit, prefix, fallback);
                 self.regs.insert(reg, value);

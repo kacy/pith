@@ -73,10 +73,29 @@ fuzz_target!(|data| {
                 assert_eq!(pith_runtime::pith_cstring_index_of_any_from(h.ptr(), n.ptr(), 0), any);
             }
             3 => {
-                let a = PStr::new(input.chunk(), kind);
-                let b = PStr::new(input.rest(), kind >> 2);
-                let (ac, bc) = (a.content(), b.content());
-                assert_eq!(pith_runtime::pith_cstring_eq(a.ptr(), b.ptr()), (ac == bc) as i64);
+                let head = input.chunk();
+                let extra = input.rest();
+                let base = pith_runtime::pith_string_copy(head.as_ptr(), head.len() as i64);
+                let shared = (kind & 1) != 0;
+                if shared {
+                    pith_runtime::pith_cstring_retain(base);
+                }
+                let grown = pith_runtime::pith_string_grow_unique(base, extra.len() as i64);
+                if grown.is_null() {
+                    if shared {
+                        pith_runtime::pith_cstring_release(base);
+                    }
+                    pith_runtime::pith_cstring_release(base);
+                } else {
+                    assert!(!shared && head.len() >= 2);
+                    if !extra.is_empty() {
+                        std::ptr::copy_nonoverlapping(extra.as_ptr(), grown.add(head.len()) as *mut u8, extra.len());
+                    }
+                    let mut want = head.to_vec();
+                    want.extend_from_slice(extra);
+                    assert_eq!(cstr_vec(grown).expect("grown string"), want);
+                    pith_runtime::pith_cstring_release(grown);
+                }
             }
             _ => {
                 let s = PStr::new(input.rest(), kind);

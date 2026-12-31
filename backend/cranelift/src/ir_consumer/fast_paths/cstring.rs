@@ -116,7 +116,7 @@ pub(super) fn inline_cstring_len(
 
 /// Inline `s == "literal"`. Two different strings nearly always differ in
 /// their first two bytes, so those are tested here and only a match that is
-/// not the same literal calls `pith_cstring_eq`.
+/// not the same literal calls `string_eq`.
 ///
 /// The reads stay inside `s`: every non-null string has a readable byte 0,
 /// its terminator if it is empty, and byte 1 is read only once byte 0 has

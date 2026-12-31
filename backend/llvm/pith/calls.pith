@@ -28,6 +28,10 @@ impl Lowering:
     pub fn call(call: Call):
         name := call.callee
         if let function = self.program.functions.get(name):
+            if name == "string_eq" and call.arguments.len() == 2 and not self.runtime.is_on("quarantine"):
+                if let value = self.compare_literal(call, self.values(call.arguments)):
+                    self.set(call.result, value)
+                    return
             self.call_function(function, call)
             return
         values := self.values(call.arguments)
@@ -186,8 +190,6 @@ impl Lowering:
         if values.len() == 1:
             if let value = self.inline_release(call, values[0]):
                 return value
-        if name == "pith_cstring_eq" and values.len() == 2:
-            return self.compare_literal(call, values)
         if name == "pith_list_get_value_strict" and values.len() == 2 and call.kind == "float":
             return self.as_word(self.instruction("call double @pith.list_get_strict_float({words_text(values)})"))
         if let kind = read_kind(name):
@@ -267,10 +269,11 @@ impl Lowering:
     # compare a string with a literal, whose first two bytes are known here. none
     # when neither is one.
     fn compare_literal(call: Call, values: List[String]) -> String?:
+        fallback := if self.program.functions.contains_key(call.callee): self.program.symbol_of(call.callee) else: "@{call.callee}"
         for literal in [1, 0]:
             if let prefix = self.literal_prefix(call.arguments[literal]):
                 bytes := "i8 {signed(prefix % 256, 8)}, i8 {signed(prefix / 256, 8)}"
-                return self.instruction("call i64 @pith.str_eq_lit(i64 {values[1 - literal]}, i64 {values[literal]}, {bytes})")
+                return self.instruction("call i64 @pith.str_eq_lit(i64 {values[1 - literal]}, i64 {values[literal]}, {bytes}, ptr {fallback})")
         return none
 
     # a conversion between number types.

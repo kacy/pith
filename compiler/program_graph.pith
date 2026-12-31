@@ -15,7 +15,7 @@ from types import TID_STRING, TypeInfo, get_type_info, get_type_name, is_error_t
 
 # the kinds of type with builtin methods. ask `is_builtin_method` whether a call runs one, since a
 # program can add methods to a primitive type
-pub BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
+BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
 
 # the methods that store an argument into the collection they are called on
 pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,get_or_insert,"
@@ -297,18 +297,13 @@ fn push_implicit_call(receiver_idx: Int, name: String, fns: ProgramFns, calls: L
         fns.implicit_nodes.remove(call)
 
 fn resolve_implicit_call(node: Node, fns: ProgramFns, out: List[Int]):
-    receiver_idx := node.children[0]
+    typings := node_typings(node.children[0])
     if node.value != "show":
-        mut iterates := false
-        for t in node_typings(receiver_idx):
-            if not BUILTIN_RECEIVER_KINDS.contains("," + get_type_info(t).kind + ","):
-                iterates = true
-        if iterates or node_typings(receiver_idx).len() == 0:
-            push_method(receiver_idx, node.value, fns, out)
+        if typings.is_empty() or not typings.filter(fn(tid: Int) => not has_builtin_kind(tid)).is_empty():
+            push_method(node.children[0], node.value, fns, out)
         return
-    typings := node_typings(receiver_idx)
-    if typings.len() == 0 and fns.methods_by_name.contains_key("show"):
-        out.extend(fns.methods_by_name["show"])
+    if typings.is_empty():
+        push_methods_named("show", fns, out)
     mut seen: Map[Int, Bool] := {}
     for t in typings:
         push_show_for_type(t, true, fns, seen, out)
@@ -321,8 +316,8 @@ fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Map[Int, B
         return
     seen.insert(tid, true)
     if is_error_type(tid):
-        if by_name and fns.methods_by_name.contains_key("show"):
-            out.extend(fns.methods_by_name["show"])
+        if by_name:
+            push_methods_named("show", fns, out)
         return
     info := get_type_info(tid)
     if info.kind == "optional" or info.kind == "result" or info.kind == "list" or info.kind == "set":
@@ -337,9 +332,9 @@ fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Map[Int, B
     if show_idx >= 0:
         out.push(show_idx)
         return
-    if by_name and get_type_name(tid).contains("[") and fns.methods_by_name.contains_key("show"):
+    if by_name and get_type_name(tid).contains("["):
         # a generic instance whose show() the name does not find
-        out.extend(fns.methods_by_name["show"])
+        push_methods_named("show", fns, out)
     for field in info.field_types:
         push_show_for_type(field, by_name, fns, seen, out)
 
@@ -358,18 +353,17 @@ pub fn node_typings(idx: Int) -> List[Int]:
 fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     node := get_node(idx)
     if node.kind == "ident":
-        if fns.defs.contains_key(idx) and fns.module_of.contains_key(fns.defs[idx]):
-            out.push(fns.defs[idx])
+        decl := fns.defs.get_default(idx, -1)
+        if fns.module_of.contains_key(decl):
+            out.push(decl)
         push_named_fn(module, node.value, fns, out)
     elif node.kind == "field_access" and node.children.len() > 0:
-        if not push_module_call(module, node.children[0], node.value, fns, out):
-            # a method taken as a value (including inside generic bodies)
-            mut is_fn_val := false
-            for tid in node_typings(idx):
-                if not is_error_type(tid) and get_type_info(tid).kind == "function":
-                    is_fn_val = true
-            if is_fn_val:
-                push_method(node.children[0], node.value, fns, out)
+        # a method can be taken as a value
+        if not push_module_call(module, node.children[0], node.value, fns, out) and has_function(node_typings(idx)):
+            push_method(node.children[0], node.value, fns, out)
+
+fn has_function(tids: List[Int]) -> Bool:
+    return not tids.filter(fn(tid: Int) => get_type_info(tid).kind == "function").is_empty()
 
 # the named functions a subtree in `module` takes as values rather than calls
 # by name: a plain name, an imported module's member, or a method of a typed
@@ -406,19 +400,19 @@ pub fn named_functions(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
     node := get_node(idx)
     mut decls: List[Int] := []
     if node.kind == "ident":
-        if fns.defs.contains_key(idx) and fns.module_of.contains_key(fns.defs[idx]) and get_node(fns.defs[idx]).kind == "fn_decl":
-            decls.push(fns.defs[idx])
+        decl := fns.defs.get_default(idx, -1)
+        if fns.module_of.contains_key(decl) and node_kind(decl) == "fn_decl":
+            decls.push(decl)
     elif node.kind == "field_access" and node.children.len() > 0:
-        if not push_module_call(module, node.children[0], node.value, fns, decls):
-            for rtid in node_typings(node.children[0]):
-                if not is_error_type(rtid):
-                    mut mkey := method_tid_key(rtid, node.value)
-                    if not has_method_declaration(mkey) and get_type_name(rtid).contains("["):
-                        mkey = strip_generic_params(get_type_name(rtid)) + "." + node.value
-                    if has_method_declaration(mkey):
-                        mdecl := get_method_declaration_index(mkey)
-                        if not decls.contains(mdecl):
-                            decls.push(mdecl)
+        if push_module_call(module, node.children[0], node.value, fns, decls):
+            return decls
+        for tid in node_typings(node.children[0]):
+            mut key := method_tid_key(tid, node.value)
+            if not has_method_declaration(key) and get_type_name(tid).contains("["):
+                key = strip_generic_params(get_type_name(tid)) + "." + node.value
+            decl := get_method_declaration_index(key)
+            if decl >= 0 and not decls.contains(decl):
+                decls.push(decl)
     return decls
 
 fn push_free_fn(module: Int, name: String, fns: ProgramFns, out: List[Int]):
@@ -475,10 +469,15 @@ fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int])
         if has_method_declaration(key):
             out.push(get_method_declaration_index(key))
             return
-        if BUILTIN_RECEIVER_KINDS.contains("," + get_type_info(tid).kind + ","):
+        if has_builtin_kind(tid):
             return
-    if fns.methods_by_name.contains_key(name):
-        out.extend(fns.methods_by_name[name])
+    push_methods_named(name, fns, out)
+
+fn push_methods_named(name: String, fns: ProgramFns, out: List[Int]):
+    out.extend(fns.methods_by_name.get_default(name, []))
+
+fn has_builtin_kind(tid: Int) -> Bool:
+    return BUILTIN_RECEIVER_KINDS.contains(",{get_type_info(tid).kind},")
 
 # the expression an argument node carries.
 pub fn arg_value(idx: Int) -> Int:
@@ -501,33 +500,7 @@ pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
         # a global of another module can have a function in it
         kind := node_kind(decl)
         return kind == "binding" or kind == "threadlocal"
-    if node.kind == "method_call":
-        mut rtids: List[Int] := []
-        rtid := c_get_expr_type(node.children[0])
-        if not is_error_type(rtid):
-            rtids.push(rtid)
-        else:
-            rtids = c_generic_node_tids(node.children[0])
-        for t in rtids:
-            if is_error_type(t):
-                continue
-            rinfo := get_type_info(t)
-            if rinfo.kind != "struct":
-                continue
-            mut fi := 0
-            while fi < rinfo.fields.len():
-                if rinfo.fields[fi] == node.value and fi < rinfo.field_types.len():
-                    if get_type_info(rinfo.field_types[fi]).kind == "function":
-                        return true
-                fi += 1
-        return false
-    ctid := c_get_expr_type(callee)
-    if not is_error_type(ctid):
-        return get_type_info(ctid).kind == "function"
-    for gt in c_generic_node_tids(callee):
-        if not is_error_type(gt) and get_type_info(gt).kind == "function":
-            return true
-    return false
+    return has_function(fn_value_callee_tids(idx))
 
 # the function types a call through a function value calls: its callee's, or
 # for `h.run(x)` the type of the field `run`
@@ -589,7 +562,7 @@ fn declared_method(tid: Int, name: String) -> Int:
 pub fn builtin_method_types(call: Node) -> List[Int]:
     if call.kind != "method_call":
         return []
-    return node_typings(call.children[0]).filter(fn(tid: Int) => BUILTIN_RECEIVER_KINDS.contains(",{get_type_info(tid).kind},") and declared_method(tid, call.value) < 0)
+    return node_typings(call.children[0]).filter(fn(tid: Int) => has_builtin_kind(tid) and declared_method(tid, call.value) < 0)
 
 # whether a method call only runs a builtin method. `x.push(row)` in a generic function can run one
 # for a list and a method of the program for a struct.
@@ -716,49 +689,41 @@ pub fn function_meant(defs: Map[Int, Int], value: Int) -> Int:
     kind := node_kind(value)
     return if kind == "ident" or kind == "field_access": decl else: -1
 
-# struct type ids constructed by `idx` (via `Foo(...)`, `mod.Foo(...)`, or
-# `Foo{...}`), consulting generic specialization types when `idx` sits inside
-# a generic body.
+# the types of the struct that the expression at `idx` builds: `Foo(...)`, `mod.Foo(...)` or
+# `Foo{...}`. there are none for any other expression, and several in a generic function.
 pub fn struct_literal_tids(idx: Int) -> List[Int]:
-    mut out: List[Int] := []
     node := get_node(idx)
-    mut tids: List[Int] := []
-    tid := c_get_expr_type(idx)
-    if not is_error_type(tid):
-        tids.push(tid)
-    else:
-        tids = c_generic_node_tids(idx)
+    mut structs: List[Int] := []
+    if node.kind == "struct_init" or node.kind == "call" or node.kind == "method_call":
+        for tid in node_typings(idx):
+            if get_type_info(tid).kind == "struct" and not structs.contains(tid) and builds_struct(idx, tid):
+                structs.push(tid)
+    return structs
+
+# whether an expression with the struct type `tid` builds a value of it.
+fn builds_struct(idx: Int, tid: Int) -> Bool:
+    node := get_node(idx)
     if node.kind == "struct_init":
-        for t in tids:
-            if not is_error_type(t) and get_type_info(t).kind == "struct" and not out.contains(t):
-                out.push(t)
-        return out
-    if node.children.len() == 0:
-        return out
-    for t in tids:
-        if is_error_type(t) or get_type_info(t).kind != "struct":
-            continue
-        name := strip_generic_params(get_type_name(t))
-        if node.kind == "call":
-            mut callee := get_node(node.children[0])
-            if callee.kind == "index" and callee.children.len() > 0:
-                callee_tid := c_get_expr_type(node.children[0])
-                if not is_error_type(callee_tid) and get_type_info(callee_tid).kind == "function":
-                    continue
-                callee = get_node(callee.children[0])
-            if is_constructor_name(node.children[0]) or callee.value != "" and (name == callee.value or name.ends_with("." + callee.value) or name.ends_with("__" + callee.value)):
-                if not out.contains(t):
-                    out.push(t)
-        elif node.kind == "method_call":
-            if called_declaration(idx) < 0 and is_error_type(c_get_expr_type(node.children[0])):
-                if is_constructor_name(idx) or name == node.value or name.ends_with("." + node.value) or name.ends_with("__" + node.value):
-                    if not out.contains(t):
-                        out.push(t)
-    return out
+        return true
+    if node.kind == "method_call":
+        is_module_member := called_declaration(idx) < 0 and is_error_type(c_get_expr_type(node.children[0]))
+        return is_module_member and (is_constructor_name(idx) or is_type_called(tid, node.value))
+    mut callee := get_node(node.children[0])
+    if callee.kind == "index":
+        # `Pair[Int, Int](...)` builds one, and `makers[0](...)` calls a function
+        if get_type_info(c_get_expr_type(node.children[0])).kind == "function":
+            return false
+        callee = get_node(callee.children[0])
+    return is_constructor_name(node.children[0]) or is_type_called(tid, callee.value)
+
+# whether the source can call the type `tid` by `name`, which has no module in it.
+fn is_type_called(tid: Int, name: String) -> Bool:
+    type_name := strip_generic_params(get_type_name(tid))
+    return name != "" and (type_name == name or type_name.ends_with("." + name) or type_name.ends_with("__" + name))
 
 # whether a call or brace-init expression builds a struct.
 pub fn is_struct_literal(idx: Int) -> Bool:
-    return struct_literal_tids(idx).len() > 0
+    return not struct_literal_tids(idx).is_empty()
 
 # the default of the field `field` of the struct `tid`, where a value of that type is built
 # without the field.

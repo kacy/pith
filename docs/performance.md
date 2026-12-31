@@ -69,10 +69,15 @@ Without `tight_loop`, which LLVM replaces with a formula, Pith's LLVM build take
 1.17 times as long as Blood on average, and the default build 1.43 times. The LLVM
 build is faster than Blood on `map_update` with 100,000 string keys,
 `json_encode/writer` and `ast_eval`, and within 12% of it on 7 more of the 16 rows.
-The largest gaps are `map_churn` (2.17x with `Int` keys and 1.64x with strings),
-`nbody` (1.78x) and `binary_trees` (1.65x). The page linked above has their causes.
-Written with [fixed-size arrays](arrays.md), as Blood's port is, `nbody` takes as long
-as Blood with the LLVM build.
+The largest gaps in that `f105715d` sweep were `map_churn` (2.17x with `Int` keys
+and 1.64x with strings), `nbody` (1.78x) and `binary_trees` (1.65x). Inline struct
+values in maps landed after `f105715d`, bringing `map_churn` with LLVM to about
+0.88x Blood on string keys and 1.06x on integer keys (see
+[history/performance-log.md](history/performance-log.md#2026-12-30-inline-struct-values-in-maps));
+the full tables stay at `f105715d` until the next quiet-host sweep. The page linked
+above has the causes for the remaining gaps. Written with
+[fixed-size arrays](arrays.md), as Blood's port is, `nbody` takes as long as Blood
+with the LLVM build.
 
 With the tools, `pawk` is ahead of Blood's `bawk2` on every row, and `pjq` is 4.3 to
 6.5 times as fast as `bjq` on totals with one worker. Blood's `bgrep` is ahead on

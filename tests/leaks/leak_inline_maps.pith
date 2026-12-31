@@ -1,0 +1,110 @@
+# inline struct-valued maps across all three RC modes (scalar, single-string,
+# general multi-RC), Int/String/Bytes keys (short and long), fused updates,
+# overwrites, removes, pops, takes, copies, clears, values/entries, direct
+# iteration, and owned temporary map[k].field reads must retain zero memory
+# across rounds.
+import leakprobe as probe
+import std.bytes as bytes
+
+struct ScalarRec:
+    a: Int
+    b: Int
+
+struct SingleStrRec:
+    id: Int
+    score: Int
+    tag: String
+
+struct MultiRcRec:
+    id: Int
+    s1: String
+    xs: List[Int]
+    s2: String
+    child: ScalarRec
+
+fn make_temp(i: Int) -> Map[Int, SingleStrRec]:
+    mut m: Map[Int, SingleStrRec] := {}
+    m.insert(1, SingleStrRec(i, i * 2, "temp-" + i.to_string()))
+    return m
+
+fn round(r: Int) -> Int:
+    mut acc := 0
+    # 1. Scalar inline map with Int keys
+    mut ms: Map[Int, ScalarRec] := {}
+    for i in 0..12:
+        ms.insert(i, ScalarRec(i, r))
+    for i in 0..6:
+        if let v = ms.get(i):
+            ms.insert(i, ScalarRec(v.a + 1, v.b + 1))
+    for i in 0..4:
+        ms.remove(i)
+    for _, v in ms:
+        acc += v.a
+    ms.clear()
+
+    # 2. Single-string inline map with Int + String (short and long) keys
+    mut mi: Map[Int, SingleStrRec] := {}
+    for i in 0..12:
+        mi.insert(i, SingleStrRec(i, i + r, "tag-" + r.to_string() + "-" + i.to_string()))
+    for i in 0..12:
+        if let v = mi.get(i):
+            mi.insert(i, SingleStrRec(v.id, v.score + 1, "upd-" + r.to_string() + "-" + i.to_string()))
+    for i in 0..6:
+        mi.remove(i)
+    if let p = mi.pop(8):
+        acc += p.tag.len()
+    acc += mi.take(9).tag.len()
+    mi_copy := mi.copy()
+    acc += mi_copy.values().len()
+    for _, v in mi_copy:
+        acc += v.score
+    acc += make_temp(r)[1].tag.len()
+
+    mut mst: Map[String, SingleStrRec] := {}
+    for i in 0..10:
+        k := if i % 2 == 0: "long-leak-test-key-over-22-bytes-" + r.to_string() + "-" + i.to_string() else: "k-" + i.to_string()
+        mst.insert(k, SingleStrRec(i, r, "sv-" + r.to_string() + "-" + i.to_string()))
+    for i in 0..5:
+        k := if i % 2 == 0: "long-leak-test-key-over-22-bytes-" + r.to_string() + "-" + i.to_string() else: "k-" + i.to_string()
+        mst.remove(k)
+    for _, v in mst:
+        acc += v.tag.len()
+
+    # 3. General multi-RC inline map with String and Bytes keys
+    mut mg: Map[String, MultiRcRec] := {}
+    for i in 0..8:
+        k := if i % 3 == 0: "multi-rc-long-key-beyond-22-bytes-" + i.to_string() else: "g-" + i.to_string()
+        mg.insert(k, MultiRcRec(i, "a-" + i.to_string(), [i, r], "b-" + i.to_string(), ScalarRec(i, r)))
+    for i in 0..4:
+        k := if i % 3 == 0: "multi-rc-long-key-beyond-22-bytes-" + i.to_string() else: "g-" + i.to_string()
+        if let v = mg.get(k):
+            mg.insert(k, MultiRcRec(v.id + 1, "na-" + i.to_string(), [r], "nb-" + i.to_string(), ScalarRec(r, i)))
+    for i in 4..6:
+        k := if i % 3 == 0: "multi-rc-long-key-beyond-22-bytes-" + i.to_string() else: "g-" + i.to_string()
+        mg.remove(k)
+    mg_copy := mg.copy()
+    acc += mg_copy.keys().len() + mg_copy.values().len()
+    mg.clear()
+
+    mut mb: Map[Bytes, MultiRcRec] := {}
+    for i in 0..6:
+        bk := if i % 2 == 0: bytes.from_string_utf8("bytes-long-key-beyond-22-bytes-" + i.to_string()) else: bytes.from_string_utf8("b-" + i.to_string())
+        mb.insert(bk, MultiRcRec(i, "ba-" + i.to_string(), [i], "bb-" + i.to_string(), ScalarRec(i, 0)))
+    for i in 0..3:
+        bk := if i % 2 == 0: bytes.from_string_utf8("bytes-long-key-beyond-22-bytes-" + i.to_string()) else: bytes.from_string_utf8("b-" + i.to_string())
+        mb.remove(bk)
+    for bk, bv in mb:
+        acc += bk.len() + bv.id
+    return acc
+
+fn main():
+    n := probe.rounds()
+    mut i := 0
+    mut checksum := 0
+    while i < n:
+        checksum = checksum + round(i)
+        i = i + 1
+    if checksum == 0 - 999:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

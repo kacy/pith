@@ -141,6 +141,38 @@ pub fn ir_emit_share_into_map(store: String, map_r: Int, value_r: Int, kind: Str
     if store.starts_with("map_"):
         ir_emit_share_into(map_r, value_r, kind)
 
+# mark any traceable field values shared when storing them into an inline map.
+pub fn ir_emit_share_into_inline_fields(map_r: Int, struct_tid: Int, field_regs: List[Int]):
+    info := get_type_info(struct_tid)
+    for ftid, i in info.field_types:
+        if i >= field_regs.len():
+            break
+        fk := ir_rc_kind(ir_type_from_tid(ftid))
+        if ir_kind_reaches_structs(fk):
+            ir_emit_share_into(map_r, field_regs[i], fk)
+
+# mark any traceable fields of a boxed struct shared when copying them into an inline map.
+pub fn ir_emit_share_into_inline_struct(map_r: Int, struct_tid: Int, struct_r: Int):
+    info := get_type_info(struct_tid)
+    for ftid, i in info.field_types:
+        fk := ir_rc_kind(ir_type_from_tid(ftid))
+        if ir_kind_reaches_structs(fk):
+            fr := ir_reg()
+            ir_emit("field {fr} {struct_r} {i * 8} {fk} {info.fields[i]}")
+            ir_emit_share_into(map_r, fr, fk)
+
+# emit the destructor function pointer for a non-generic struct, or 0 if it needs none.
+pub fn ir_emit_struct_dtor_reg(struct_tid: Int) -> Int:
+    sname := ir_struct_base_name(get_type_info(struct_tid).name)
+    if not ir_struct_needs_dtor(sname) or not ir_struct_names.contains_key(sname):
+        zero_r := ir_reg()
+        ir_emit("iconst {zero_r} 0")
+        return zero_r
+    ir_used_struct_dtors.insert(sname, true)
+    r := ir_reg()
+    ir_emit("funcref {r} {ir_local_sym("__dtor_" + sname)}")
+    return r
+
 fn ir_kind_reaches_structs(kind: String) -> Bool:
     return ir_kind_is_struct_header(kind) or kind == "list" or kind == "closure"
 

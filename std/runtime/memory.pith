@@ -4,6 +4,7 @@
 extern "c":
     fn malloc(size: Int) -> Pointer
     fn calloc(count: Int, size: Int) -> Pointer
+    fn realloc(memory: Pointer, size: Int) -> Pointer
 
 extern "pith":
     fn pith_runtime_error(code: Int) -> Int
@@ -22,7 +23,15 @@ pub fn allocate(size: Int) -> Pointer:
 pub fn allocate_zeros(size: Int) -> Pointer:
     return checked(unsafe calloc(1, size))
 
+# `memory` with room for `size` bytes, at least one. it keeps what fits, and its address can change.
+pub fn resize(memory: Pointer, size: Int) -> Pointer:
+    return checked(unsafe realloc(memory, size))
+
+# end the program, because the system doesn't have the memory.
+pub fn allocation_failed():
+    unsafe pith_runtime_error(ALLOCATION_FAILED)
+
 fn checked(memory: Pointer) -> Pointer:
     if memory.is_null():
-        unsafe pith_runtime_error(ALLOCATION_FAILED)
+        allocation_failed()
     return memory

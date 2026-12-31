@@ -1,7 +1,7 @@
 //! List reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
 use super::{
-    release_buffer, with_list_mut_handle, with_list_ref_handle, ListImpl, ListTypeTag, PithList,
+    release_buffer, with_list_mut_handle, with_list_ref_handle, ListImpl, PithList,
 };
 use crate::child_kind;
 use crate::cycle::{cycle_gc_enabled, cycle_suspect, graveyard_defer};
@@ -100,21 +100,6 @@ pub(crate) unsafe fn list_mark_shared(handle: i64) -> bool {
     unsafe { with_list_ref_handle(handle, mark) }.unwrap_or(false)
 }
 
-/// The `pith_cc_visit` child code for an element kind, or `None` when the
-/// elements are not graph nodes: primitives carry no counts, and strings and
-/// bytes are leaves the free-time cascade releases (they cannot sit in a
-/// cycle). The codes are the closure env tag codes, the one child-kind
-/// numbering the collector speaks.
-pub(crate) fn cycle_child_code(tag: ListTypeTag) -> Option<u8> {
-    match tag {
-        ListTypeTag::List => Some(child_kind::LIST),
-        ListTypeTag::Struct => Some(child_kind::STRUCT),
-        ListTypeTag::Closure => Some(child_kind::CLOSURE),
-        ListTypeTag::Channel => Some(child_kind::CHANNEL),
-        _ => None,
-    }
-}
-
 /// The list's current reference count, or `None` when the handle no longer
 /// validates (the list died into the graveyard).
 pub(crate) unsafe fn cycle_list_strong_count(handle: i64) -> Option<u32> {
@@ -129,19 +114,20 @@ pub(crate) unsafe fn cycle_list_guard_strong(handle: i64, delta: u32) {
 }
 
 fn visit_list_children(impl_ref: &ListImpl, f: &mut dyn FnMut(i64, u8)) {
-    let Some(code) = cycle_child_code(impl_ref.type_tag) else {
+    let kind = impl_ref.type_tag as u8;
+    if !child_kind::can_be_in_cycle(kind) {
         return;
-    };
+    }
     for i in 0..impl_ref.len() {
         if let Some(raw) = impl_ref.get_value(i) {
             if raw != 0 {
-                f(raw, code);
+                f(raw, kind);
             }
         }
     }
 }
 
-/// Report every element the list owns a count on, as (value, child code).
+/// Report every element the list owns a count on, with its kind.
 pub(crate) unsafe fn cycle_list_children(handle: i64, f: &mut dyn FnMut(i64, u8)) {
     // SAFETY: `with_list_ref_handle` validates `handle` before iterating its elements.
     unsafe { with_list_ref_handle(handle, |impl_ref| visit_list_children(impl_ref, f)) };

@@ -528,9 +528,12 @@ fn slot_of(map: Table, place: Pointer) -> Int:
 # ---------------------------------------------------------------
 
 # a value is one word. a map that has counts of its values knows their kind, as the number that
-# a list has for the kind of its elements. a value that is 0 has no count.
+# runtime/src/child_kind.rs has for it. a value that is 0 has no count.
 TEXTS := 1
+LISTS := 2
 STRUCTS := 4
+CLOSURES := 6
+CHANNELS := 8
 
 fn kind_of(map: Table) -> Int:
     return bit_and(bit_shr(map.shape, KIND_BIT), 15)
@@ -636,23 +639,17 @@ pub fn list_of_values(map: Table, words: Pointer, counted: Bool) -> List[Int]:
         unsafe pith_retain_values(words, map.len, kind)
     return unsafe pith_value_list(words, map.len, kind)
 
-# what the cycle collector and the marking of shared values call a kind of value, or 0 if it
-# can't lead to other values
-fn visited_kind(kind: Int) -> Int:
-    return match kind:
-        2 => 2
-        4 => 6
-        6 => 7
-        8 => 9
-        _ => 0
+# whether a value of this kind can lead to other values
+fn has_children(kind: Int) -> Bool:
+    return kind == STRUCTS or kind == LISTS or kind == CLOSURES or kind == CHANNELS
 
 # show the values of a map to the runtime.
 pub fn trace_table(map: Table):
     if map.layout != 0:
         trace_inline_table(map)
         return
-    kind := visited_kind(kind_of(map))
-    if kind == 0:
+    kind := kind_of(map)
+    if not has_children(kind):
         return
     mut slot := next_entry(map, 0)
     while slot >= 0:
@@ -1159,11 +1156,11 @@ fn trace_inline_table(table: Table):
     while idx < len:
         mut i := 0
         while i < words:
-            vk := visited_kind(field_kind_at(layout, i))
-            if vk != 0:
+            kind := field_kind_at(layout, i)
+            if has_children(kind):
                 w := unsafe cur.load[Int](i.wrapping_mul(WORD))
                 if w != 0:
-                    unsafe pith_cc_visit(w, vk)
+                    unsafe pith_cc_visit(w, kind)
             i = i.wrapping_add(1)
         cur = cur.offset(size)
         idx = idx.wrapping_add(1)
@@ -2149,7 +2146,7 @@ fn make_inline_layout(field_kinds: List[Int], key_words: Int) -> Int:
                 str_word = i
             else:
                 only_str = false
-            if visited_kind(kind) != 0:
+            if has_children(kind):
                 has_trace = true
     mut mode := RC_NONE
     if rc_count == 1 and only_str:

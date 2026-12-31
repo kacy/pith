@@ -4,11 +4,7 @@ use super::cstring::pith_cstring_release;
 use super::pool::{closure_pool_return, closure_pool_take};
 use super::struct_rc::release_struct;
 use super::struct_weak::pith_struct_weak_release;
-use crate::child_kind::{
-    BYTES as CLOSURE_TAG_BYTES, CHANNEL as CLOSURE_TAG_CHANNEL, CLOSURE as CLOSURE_TAG_CLOSURE,
-    LIST as CLOSURE_TAG_LIST, STRING as CLOSURE_TAG_STRING,
-    STRUCT as CLOSURE_TAG_STRUCT, SYNC as CLOSURE_TAG_SYNC, WEAK as CLOSURE_TAG_WEAK,
-};
+use crate::child_kind;
 use std::sync::atomic::Ordering;
 
 pub const PITH_CLOSURE_ENV_SLOTS: usize = 16;
@@ -273,14 +269,14 @@ unsafe fn with_closure_mut<R>(handle: i64, f: impl FnOnce(&mut PithClosure) -> R
 pub(super) unsafe fn release_captured_value(value: i64, tag: u8) {
     // SAFETY: Caller guarantees `value` holds one refcount of the kind named by `tag`.
     match tag {
-        CLOSURE_TAG_STRING => unsafe { pith_cstring_release(value as *const i8) },
-        CLOSURE_TAG_LIST => unsafe { crate::collections::list::release_list(value) },
-        CLOSURE_TAG_BYTES => unsafe { crate::bytes::pith_bytes_release(value) },
-        CLOSURE_TAG_STRUCT => unsafe { release_struct(value) },
-        CLOSURE_TAG_CLOSURE => unsafe { release_closure(value) },
-        CLOSURE_TAG_WEAK => unsafe { pith_struct_weak_release(value) },
-        CLOSURE_TAG_CHANNEL => unsafe { crate::concurrency::channel::release_channel(value) },
-        CLOSURE_TAG_SYNC => unsafe { crate::concurrency::sync_handle::pith_sync_release(value) },
+        child_kind::STRING => unsafe { pith_cstring_release(value as *const i8) },
+        child_kind::LIST => unsafe { crate::collections::list::release_list(value) },
+        child_kind::BYTES => unsafe { crate::bytes::pith_bytes_release(value) },
+        child_kind::STRUCT => unsafe { release_struct(value) },
+        child_kind::CLOSURE => unsafe { release_closure(value) },
+        child_kind::WEAK => unsafe { pith_struct_weak_release(value) },
+        child_kind::CHANNEL => unsafe { crate::concurrency::channel::release_channel(value) },
+        child_kind::SYNC => unsafe { crate::concurrency::sync_handle::pith_sync_release(value) },
         _ => {}
     }
 }
@@ -460,7 +456,7 @@ unsafe fn retire_closure_shell(handle: i64, buffered: bool) {
     // SAFETY: Sole owner after last release; no `&PithClosure` borrow is live.
     unsafe { (handle as *mut u32).write(0) };
     if buffered && crate::cycle::cycle_gc_enabled() {
-        crate::cycle::graveyard_defer(handle as usize, CLOSURE_TAG_CLOSURE);
+        crate::cycle::graveyard_defer(handle as usize, child_kind::CLOSURE);
         return;
     }
     // SAFETY: Sole owner and not deferred to graveyard; recycle or deallocate shell.
@@ -484,7 +480,7 @@ fn maybe_suspect_closure(closure: &PithClosure) {
     // SAFETY: Caller holds a strong count on this live `PithClosure` and just set its
     // buffered bit; its address is the closure handle.
     let handle = closure as *const PithClosure as usize;
-    unsafe { crate::cycle::cycle_suspect(handle, CLOSURE_TAG_CLOSURE) };
+    unsafe { crate::cycle::cycle_suspect(handle, child_kind::CLOSURE) };
 }
 
 /// Drop a closure's buffered mark (overflow, or a collector drain). Magic-
@@ -544,7 +540,7 @@ fn walk_closure_children(closure: &PithClosure, f: &mut dyn FnMut(i64, u8)) {
 }
 
 /// Report every captured value that carries a count, as (value, env tag).
-/// Weak captures (tag 8) are reported too, and the caller filters them: they
+/// Weak captures are reported too, and the caller filters them: they
 /// hold no strong count and are not edges of the ownership graph.
 pub(crate) unsafe fn cycle_closure_children(handle: i64, f: &mut dyn FnMut(i64, u8)) {
     // SAFETY: Preconditions forwarded from cycle collector / share walk.

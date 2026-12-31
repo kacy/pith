@@ -16,18 +16,12 @@ from ir_count_marks import ir_emit_drop_mark
 from ir_builder import ir_emit, ir_label, ir_reg
 from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, startup_init_calls, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
 from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_is_map, ir_struct_needs_dtor, ir_type_from_tid
-from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
+from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_trace_kind_enabled
 from ir_match_emit import ir_payload_kind_is_unresolved, ir_resolved_variant_kinds_for_tid
 from ir_type_infer import ir_ctor_field_count, ir_ctor_field_name_at, ir_ctor_field_type_name, ir_struct_field_is_weak, ir_tuple_dtor_code_kind, ir_tuple_dtor_name, ir_tuple_dtor_signature, ir_tuple_sig_has_rc, ir_tuple_tracer_name
-from ir_storage_emit import ir_copy_array, ir_element_tag_code, ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_struct_array
+from ir_storage_emit import ir_copy_array, ir_emit_element_tag_const, ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_struct_array
 from ir_analysis import ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_tuple_cascade_helper_name, ir_tuple_stack_cascade_helper_name
 from ir_rc_lifecycle import ir_attach_result_box_dtor_for_tid, ir_emit_clear_result_box_dtor
-
-# kinds a cycle tracer reports: children that can themselves hold
-# references. a string or bytes value is a leaf (it never points back),
-# and a weak field holds no strong count, so none of those are visited.
-fn ir_trace_kind_enabled(kind: String) -> Bool:
-    return ir_kind_is_struct_header(kind) or kind == "list" or kind == "closure" or kind == "channel"
 
 # --- marking values another task can reach -------------------------------
 #
@@ -123,8 +117,7 @@ pub fn ir_emit_share_expr(r: Int, expr_idx: Int):
 pub fn ir_emit_share_reg(r: Int, kind: String):
     if not ir_kind_reaches_structs(kind):
         return
-    tag_r := ir_reg()
-    ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")
+    tag_r := ir_emit_element_tag_const(kind)
     ir_emit_call2(ir_reg(), "pith_share", "void", r, tag_r)
 
 # the write barrier of a field store: mark `value_r` shared when `obj_r`, the
@@ -132,8 +125,7 @@ pub fn ir_emit_share_reg(r: Int, kind: String):
 pub fn ir_emit_share_into(obj_r: Int, value_r: Int, kind: String):
     if not ir_kind_reaches_structs(kind):
         return
-    tag_r := ir_reg()
-    ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")
+    tag_r := ir_emit_element_tag_const(kind)
     ir_emit_call3(ir_reg(), "pith_share_into", "void", obj_r, value_r, tag_r)
 
 # the same for a store into a map. for one into a list, the runtime does it.
@@ -219,11 +211,17 @@ fn ir_rc_walk_covers(kind: String, trace: Bool) -> Bool:
         return ir_trace_kind_enabled(kind)
     return kind.len() > 0
 
+# report a child to a tracer's visitor. the collector skips a weak one, and
+# the shared marking walks it.
+fn ir_emit_visit(r: Int, kind: String):
+    tag_r := ir_emit_element_tag_const(kind)
+    ir_emit_call2(ir_reg(), "pith_cc_visit", "void", r, tag_r)
+
 # what a walk does with one slot register: drop the count, or report the
 # child to the collector without touching it.
 fn ir_rc_walk_slot(r: Int, kind: String, trace: Bool):
     if trace:
-        ir_rc_visit_reg(r, kind)
+        ir_emit_visit(r, kind)
     else:
         ir_rc_release_reg(r, kind)
 
@@ -335,13 +333,13 @@ fn ir_emit_tuple_stack_cascade_tracer(sig: String):
     if ir_trace_kind_enabled(ok_kind):
         ok_r := ir_reg()
         ir_emit("field {ok_r} {pr} 8 unknown ok")
-        ir_rc_visit_reg(ok_r, ok_kind)
+        ir_emit_visit(ok_r, ok_kind)
     ir_emit("jmp " + done_l)
     ir_emit_label(err_l)
     if ir_trace_kind_enabled(err_kind):
         err_r := ir_reg()
         ir_emit("field {err_r} {pr} 16 unknown err")
-        ir_rc_visit_reg(err_r, err_kind)
+        ir_emit_visit(err_r, err_kind)
     ir_emit("jmp " + done_l)
     ir_emit_label(done_l)
     ir_emit_zero_ret_endfunc()
@@ -666,7 +664,7 @@ pub fn ir_emit_optional_tuple_walks():
     tdone_l := ir_label()
     ir_emit("brif {tlive_r} {tlive_l} {tdone_l}")
     ir_emit_label(tlive_l)
-    ir_rc_visit_reg(tp_r, "tuple")
+    ir_emit_visit(tp_r, "tuple")
     ir_emit_label(tdone_l)
     ir_emit_zero_ret_endfunc()
 
@@ -715,7 +713,7 @@ pub fn ir_emit_struct_walks(trace: Bool):
                 fr := ir_reg()
                 ir_emit("field {fr} {pr} {i * 8} unknown {fname}")
                 if trace:
-                    ir_emit_weak_visit(fr)
+                    ir_emit_visit(fr, "weak")
                 else:
                     rel_r := ir_reg()
                     ir_emit("call {rel_r} pith_struct_weak_release void 1 {fr}")
@@ -769,7 +767,7 @@ pub fn ir_emit_generic_struct_instance_walks(trace: Bool):
                 fr := ir_reg()
                 ir_emit("field {fr} {pr} {i * 8} unknown {ir_generic_struct_field_label(base, i)}")
                 if trace:
-                    ir_emit_weak_visit(fr)
+                    ir_emit_visit(fr, "weak")
                 else:
                     rel_r := ir_reg()
                     ir_emit("call {rel_r} pith_struct_weak_release void 1 {fr}")
@@ -790,13 +788,6 @@ fn ir_generic_struct_instance_needs_tracer(sym: String) -> Bool:
         if k == "weak" or ir_trace_kind_enabled(k):
             return true
     return false
-
-# report a weak slot to a tracer's visitor under kind 8, which the collector
-# skips and the shared marking walks
-fn ir_emit_weak_visit(r: Int):
-    code_r := ir_reg()
-    ir_emit("iconst {code_r} 8")
-    ir_emit_call2(ir_reg(), "pith_cc_visit", "void", r, code_r)
 
 fn ir_generic_enum_variant_kinds(sym: String) -> List[String]:
     mut out: List[String] := []

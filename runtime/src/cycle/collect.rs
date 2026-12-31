@@ -19,11 +19,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 // everything still owned from outside (Scan/ScanBlack), and frees what is
 // left (the white set): the members of cycles no live reference reaches.
 //
-// child kinds use the closure env tag codes, the one numbering the runtime,
-// the tracers, and `pith_cc_visit` already share: 2=list 3=map 6=struct
-// (and tuple boxes) 7=closure. strings and bytes never appear in the graph:
-// they hold no edges, so they cannot sit in a cycle, and the destruction of
-// their owner releases them the ordinary way.
+// strings and bytes never appear in the graph: they hold no edges, so they
+// cannot sit in a cycle, and the destruction of their owner releases them the
+// ordinary way.
 
 
 /// Collections that ran to completion (world stopped, whites freed).
@@ -85,30 +83,19 @@ unsafe fn real_strong_count(ptr: usize, kind: u8) -> Option<i64> {
     }
 }
 
-#[inline(always)]
-fn is_cycle_kind(kind: u8) -> bool {
-    matches!(
-        kind,
-        child_kind::LIST
-            | child_kind::STRUCT
-            | child_kind::CLOSURE
-            | child_kind::CHANNEL
-    )
-}
-
 /// Every rc edge out of the object, as (child pointer, child kind). One
 /// function for every kind:
 ///
 /// - a struct-family box reaches its children through the tracer keyed by
 ///   its destructor pointer; no destructor, or no tracer for it (only
 ///   string/bytes/weak fields), means a leaf.
-/// - a closure walks its tagged env slots; weak captures (tag 8) hold no
+/// - a closure walks its tagged env slots; weak captures hold no
 ///   strong count and are skipped with the string/bytes leaves.
 /// - lists and maps enumerate the values they own counts on.
 pub(super) unsafe fn children_of(ptr: usize, kind: u8) -> Vec<(usize, u8)> {
     let mut children: Vec<(usize, u8)> = Vec::new();
     let mut push = |child: i64, kind: u8| {
-        if child != 0 && is_cycle_kind(kind) {
+        if child != 0 && child_kind::can_be_in_cycle(kind) {
             children.push((child as usize, kind));
         }
     };

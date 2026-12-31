@@ -9,7 +9,7 @@
 
 use super::sync_handle::dec_count;
 use crate::child_kind;
-use crate::collections::list::{cycle_child_code, element_tag_from_code, release_element, ListTypeTag};
+use crate::collections::list::{element_tag_from_code, release_element, ListTypeTag};
 use crate::handle;
 use crate::quarantine::{self, Kind, Op};
 use std::alloc::Layout;
@@ -107,7 +107,7 @@ impl Channel {
     }
 
     fn element_tag(&self) -> ListTypeTag {
-        element_tag_from_code(i32::from(self.payload_tag))
+        element_tag_from_code(self.payload_tag)
     }
 
     /// The position and the slot of every value in the channel, while nobody sends or receives.
@@ -141,7 +141,7 @@ impl Channel {
         // while this count is still there, the channel can't die under the collector's hook
         if crate::cycle::cycle_gc_enabled()
             && self.refs.load(Ordering::Relaxed) > 1
-            && cycle_child_code(self.element_tag()).is_some()
+            && child_kind::can_be_in_cycle(self.payload_tag)
         {
             self.suspect();
         }
@@ -349,11 +349,11 @@ pub(crate) unsafe fn cycle_channel_guard_strong(handle: i64, delta: usize) {
 /// Report every value in the channel that can be part of a cycle, with its kind.
 pub(crate) unsafe fn cycle_channel_children(handle: i64, report: &mut dyn FnMut(i64, u8)) {
     let look = |channel: &Channel| {
-        if let Some(kind) = cycle_child_code(channel.element_tag()) {
+        if child_kind::can_be_in_cycle(channel.payload_tag) {
             for (_, slot) in channel.filled() {
                 match slot.value.load(Ordering::Relaxed) {
                     0 => (),
-                    value => report(value, kind),
+                    value => report(value, channel.payload_tag),
                 }
             }
         }

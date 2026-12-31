@@ -1371,14 +1371,12 @@ extern "C" fn channel_holder_tracer(ptr: i64) {
 
 #[test]
 fn channel_children_and_list_channel_code_are_traced_for_cycle_gc() {
-    use crate::collections::list::cycle_child_code;
     use crate::concurrency::channel::{
         pith_channel_new, pith_channel_release, put_for_tests,
     };
 
-    assert_eq!(
-        cycle_child_code(ListTypeTag::Channel),
-        Some(child_kind::CHANNEL),
+    assert!(
+        child_kind::can_be_in_cycle(ListTypeTag::Channel as u8),
         "List[Channel[T]] and Map[K, Channel[T]] must report channel children"
     );
 

@@ -56,9 +56,8 @@ create no channels.
 
 ## How the count works
 
-`"channel"` has a row in every kind table at its own code: element tag 8,
-closure capture tag 9 (`CLOSURE_TAG_CHANNEL` in `runtime_core/closure.rs`), tuple
-element letter `h`. `pith_channel_new` takes the payload's element tag as a
+The kind `"channel"` has the number 8 (`CHANNEL` in `runtime/src/child_kind.rs`)
+and the tuple element letter `h`. `pith_channel_new` takes the payload's element tag as a
 second argument and records it on the channel, because the binding keeps only
 `"channel"` and the constructor site is the one place that knows `T`. The last
 release drains values never received and releases each by that tag after it
@@ -104,7 +103,7 @@ channel.
 ## Limits
 
 - Under `PITH_CYCLE_GC=1`, `Channel[T]` buffers itself as a cycle suspect
-  (`CYCLE_KIND_CHANNEL`) on non-zero release and traces the values in its
+  on non-zero release and traces the values in its
   buffer alongside `List[Channel]`, `Map[K, Channel]`, and closure captures. The
   value of a sender that waits belongs to the sender, whose count keeps it alive.
   A cycle whose only edge to a `Channel` lives in a compiler-generated struct,

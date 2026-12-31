@@ -1453,6 +1453,99 @@ do:
 gives: await t$N
 other: a$N.all[0]
 
+# a call puts one new value in two parts of its argument, and each part has a name
+
+[start put_in_two_parts]
+declare:
+    struct Two$N:
+        pub mut a: List[$T]
+        pub mut b: List[$T]
+    fn both$N(two: Two$N, x: $T):
+        two.a.push(x)
+        two.b.push(x)
+do:
+    a$N := [$e]
+    b$N: List[$T] := []
+    both$N(Two$N(a$N, b$N), $f)
+    t$N := spawn $k(a$N[1])
+gives: await t$N
+other: b$N[0]
+
+[start put_in_two_parts]
+declare:
+    struct Two$N:
+        pub mut a: List[$T]
+        pub mut b: List[$T]
+    impl Two$N:
+        fn start():
+            x := $f
+            self.a.push(x)
+            self.b.push(x)
+    fn first$N(all: List[$T]) -> Int:
+        return $k(all[0])
+do:
+    a$N: List[$T] := []
+    b$N := [$e]
+    Two$N(a$N, b$N).start()
+    t$N := spawn first$N(a$N)
+gives: await t$N
+other: b$N[1]
+
+[start put_in_two_parts_by_map]
+declare:
+    struct Two$N:
+        pub mut a: List[$T]
+        pub mut b: List[$T]
+    fn both$N(two: Two$N) -> Int:
+        x := $f
+        two.a.push(x)
+        two.b.push(x)
+        return 1
+    fn first$N(all: List[$T]) -> Int:
+        return $k(all[0])
+do:
+    a$N: List[$T] := []
+    b$N := [$e]
+    print("{[Two$N(a$N, b$N)].map(both$N).len()}")
+    t$N := spawn first$N(a$N)
+gives: await t$N
+other: b$N[1]
+
+[start put_in_two_parts_by_types]
+declare:
+    struct Two$N[A]:
+        pub mut a: List[A]
+        pub mut b: Map[String, A]
+    fn both$N[A](two: Two$N[A], x: A):
+        two.a.push(x)
+        two.b["k"] = x
+do:
+    a$N := [$e]
+    b$N: Map[String, $T] := {}
+    both$N(Two$N(a$N, b$N), $f)
+    t$N := spawn $k(a$N[1])
+gives: await t$N
+other: b$N["k"]
+
+# the other list has the value in an item with a `drop`, and nothing names that list again
+
+[start put_beside_a_drop]
+declare:
+    struct Item$N:
+        pub mut v: $T
+    impl Drop for Item$N:
+        fn drop():
+            $k(self.v)
+    fn both$N(a: List[$T], items: List[Item$N], x: $T):
+        a.push(x)
+        items.push(Item$N(x))
+do:
+    a$N := [$e]
+    items$N: List[Item$N] := []
+    both$N(a$N, items$N, $f)
+    t$N := spawn $k(a$N[1])
+gives: await t$N
+
 # a builtin calls the function that starts the task, or the elements come out of a channel
 
 [start mapped]

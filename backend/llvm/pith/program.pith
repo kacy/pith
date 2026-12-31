@@ -26,10 +26,13 @@ TABLE := "std$runtime$table$"
 # functions of their own, so that the common path needs no room on the stack for them.
 pub COLD_TABLE_HELPERS := {
     "seek_groups", "seek_words", "seek_long", "seek_alike", "seek_hashed",
-    "seek_groups_inline", "seek_words_inline", "seek_long_inline", "seek_alike_inline", "seek_hashed_inline",
+    "seek_groups_inline", "seek_words_inline", "seek_long_inline", "seek_alike_inline", "seek_hashed_inline", "insert_long_inline",
     "make_place", "grow", "grow_inline", "release_texts", "release_inline_texts",
     "drop_values", "drop_inline_values", "put_inline_general", "remove_inline_general"
 }
+# the ones that are a part of each function that calls them. the caller knows the kind of the key,
+# and whether the map has to count what it stores.
+pub TABLE_PARTS := {"insert_number_inline", "insert_text_inline", "remove_inline_slot", "index_entries"}
 
 # the functions of std.runtime.maps that only read: they make, free and count nothing.
 pub PURE_MAP_READERS := {
@@ -57,7 +60,7 @@ pub fn inlining_of(name: String) -> String:
     if not name.starts_with(TABLE):
         return ""
     helper := name.substring(TABLE.len(), name.len())
-    return if COLD_TABLE_HELPERS.contains(helper): " noinline cold" else: ""
+    return if TABLE_PARTS.contains(helper): " alwaysinline" elif COLD_TABLE_HELPERS.contains(helper): " noinline cold" else: ""
 
 pub struct IrFunction:
     pub name: String

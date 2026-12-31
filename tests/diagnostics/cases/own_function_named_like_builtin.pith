@@ -1,0 +1,30 @@
+# a generic function of the program can have the name of a builtin. a call of it is judged by what the
+# function does.
+threadlocal mut stash: List[List[String]] := []
+
+fn grow(rows: List[String]) -> Int:
+    rows.push("m")
+    return rows.len()
+
+fn sha256_blocks[T](tag: T, rows: List[String]) -> Task[Int]:
+    return spawn grow(rows)
+
+fn map[T](value: T, keep: fn(T) -> Int) -> Int:
+    return keep(value)
+
+fn hand_over() -> Int:
+    rows := ["a"]
+    task := sha256_blocks(1, rows)
+    rows.push("b")
+    return await task
+
+fn store(rows: List[String]) -> Int:
+    stash.push(rows)
+    return stash.len()
+
+fn main():
+    rows := ["a"]
+    n := map(rows, store) + hand_over()
+    task := spawn grow(rows)
+    stash[0].push("b")
+    print("{n} {await task}")

@@ -1,0 +1,33 @@
+# in a generic function, one `x.to_string()` runs the method of a struct for one type and renders
+# the payload of a result through show() for another. that show() is the program's only spawn, so
+# the global both tasks write is shared (E309).
+import support.implicit_call_spawn_lib as lib
+
+mut log: List[String] := []
+
+struct Label:
+    text: String
+
+impl Label:
+    fn to_string() -> String:
+        return self.text
+
+fn fill(tag: String) -> Int:
+    log.push(tag)
+    if log.len() > 64:
+        log.clear()
+    return log.len()
+
+fn bg() -> Int:
+    return fill("bg")
+
+fn make() -> lib.Tag!:
+    return lib.Tag(job: bg)
+
+fn text_of[T](value: T) -> String:
+    return value.to_string()
+
+fn main():
+    print(text_of(make()))
+    print(text_of(Label("label")))
+    print("{fill("main")}")

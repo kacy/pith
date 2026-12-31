@@ -1,0 +1,59 @@
+# a function that is called under a lock can use a `threadlocal` or a function value, as long as it
+# stores a copy, a new value or a text in what the lock guards.
+struct Shelf:
+    pub mut rows: List[String] = []
+
+guard mu:
+    mut held: Shelf := Shelf()
+
+threadlocal mut stash: List[String] := []
+
+DEFAULTS := ["d"]
+
+impl Shelf:
+    fn take_copy():
+        self.rows = stash.copy()
+
+    fn take_new():
+        self.rows = ["n"]
+
+    fn take_text():
+        self.rows.push("{stash.len()}")
+
+fn put_defaults(shelf: Shelf):
+    shelf.rows = DEFAULTS.copy()
+
+fn put_number(shelf: Shelf, count: fn() -> Int):
+    shelf.rows.push("{count()}")
+
+fn put_result(shelf: Shelf, source: fn() -> List[String]):
+    shelf.rows = source().copy()
+
+# `rows` is one of two lists, and the shelf keeps its own
+fn longest(shelf: Shelf, own: Bool) -> Int:
+    mut rows := shelf.rows
+    if own:
+        rows = stash
+    return rows.len()
+
+fn grow() -> Int:
+    locked mu:
+        held.rows.push("x")
+        return held.rows.len()
+
+fn main():
+    stash = ["a", "b"]
+    locked mu:
+        held.take_copy()
+        held.take_text()
+        print("{held.rows}")
+        held.take_new()
+        print("{held.rows} {longest(held, true)} {longest(held, false)}")
+        put_defaults(held)
+        put_number(held, fn() => stash.len())
+        print("{held.rows}")
+        put_result(held, fn() => stash)
+        print("{held.rows}")
+    task := spawn grow()
+    stash.push("c")
+    print("{await task} {stash}")

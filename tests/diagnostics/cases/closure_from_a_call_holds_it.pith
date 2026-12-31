@@ -46,6 +46,9 @@ fn owner_of(rows: List[String]) -> fn() -> Int:
     batch := Batch(rows)
     return fn() => batch.rows.len()
 
+fn giver(all: List[List[String]]) -> fn() -> List[List[String]]:
+    return fn() => all
+
 fn put(all: List[fn() -> Int], rows: List[String]):
     all.push(toucher(rows))
 
@@ -56,6 +59,18 @@ fn made_into(all: List[fn() -> Int]) -> List[String]:
     rows := ["a"]
     all.push(toucher(rows))
     return rows
+
+fn keep_new(n: Int) -> List[String]:
+    rows := ["a"]
+    kept = toucher(rows)
+    return rows
+
+fn keep_next(before: List[String], n: Int) -> List[String]:
+    return keep_new(n)
+
+fn is_kept(rows: List[String]) -> Bool:
+    kept = toucher(rows)
+    return true
 
 fn begin(run: fn() -> Int, rows: List[String]) -> Task[Int]:
     task := spawn touch(rows)
@@ -90,6 +105,41 @@ fn called_from_a_list() -> Int:
 fn called_from_a_threadlocal() -> Int:
     rows := ["a"]
     keep(rows)
+    task := spawn touch(rows)
+    return kept() + await task
+
+# the list that comes out of the closure is `all`, so `rows` is in `all` as well.
+fn put_into_what_a_closure_gives() -> Int:
+    rows := ["a"]
+    all: List[List[String]] := []
+    gives := [giver(all)]
+    gives[0]().push(rows)
+    task := spawn touch(rows)
+    return touch(all[0]) + await task
+
+# a builtin such as `map` calls the function that keeps the closure.
+fn kept_by_map() -> Int:
+    rows := [1].map(keep_new)[0]
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn kept_by_filter() -> Int:
+    rows := [["a"]].filter(is_kept)[0]
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn kept_by_a_closure_in_filter() -> Int:
+    rows := [["a"]].filter(fn(all: List[String]) => is_kept(all))[0]
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn kept_by_reduce() -> Int:
+    rows := [1].reduce(["b"], keep_next)
+    task := spawn touch(rows)
+    return kept() + await task
+
+fn kept_by_map_with_two_arguments() -> Int:
+    rows := map([1], keep_new)[0]
     task := spawn touch(rows)
     return kept() + await task
 
@@ -128,6 +178,27 @@ fn given_to_a_function() -> Int:
     rows := ["a"]
     return await begin(toucher(rows), rows)
 
+# a list without a closure can still have what a closure returned.
+fn getter(rows: List[String]) -> fn() -> List[String]:
+    return fn() => rows
+
+fn returned_by_the_closure() -> Int:
+    rows := ["a"]
+    get := getter(rows)
+    mut all: List[List[String]] := []
+    all.push(get())
+    task := spawn touch(rows)
+    return all[0].len() + await task
+
+fn returned_into_a_part() -> Int:
+    rows := ["a"]
+    get := getter(rows)
+    mut all: List[List[String]] := []
+    made := (all, fn() => 1)
+    made.0.push(get())
+    task := spawn touch(rows)
+    return all[0].len() + (made.1)() + await task
+
 fn sent() -> Int:
     rows := ["a"]
     run := toucher(rows)
@@ -155,8 +226,11 @@ fn drop_calls_it() -> Task[Int]:
 fn main():
     print("{called_after()} {called_through_two_closures()} {called_from_a_field()}")
     print("{called_from_a_list()} {called_from_a_threadlocal()} {called_in_a_loop()}")
+    print("{put_into_what_a_closure_gives()}")
     print("{list_and_closure_from_one_call()} {given_to_a_function()} {sent()}")
     (run, task) := returned()
     print("{run()} {await task}")
     print("{result_and_closure_in_a_list()} {result_is_sent()}")
     print("{await owner_goes_with_the_scope()} {await drop_calls_it()}")
+    print("{kept_by_map()} {kept_by_filter()} {kept_by_a_closure_in_filter()} {kept_by_reduce()}")
+    print("{kept_by_map_with_two_arguments()} {returned_by_the_closure()} {returned_into_a_part()}")

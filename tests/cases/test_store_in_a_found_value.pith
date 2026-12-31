@@ -1,0 +1,125 @@
+# under the lock, a new list can go into a guarded value that a function, a method, an index, a
+# `match`, an `if` or a new struct found. the name of that value is no second holder of the list.
+struct Session:
+    name: String
+    pub mut last: List[String] = []
+    pub mut logs: List[List[String]] = []
+
+struct Box:
+    pub mut session: Session
+
+guard mu:
+    mut sessions: List[Session] := [Session("a"), Session("b")]
+    mut spare: Session := Session("c")
+
+struct Store:
+    guard mu:
+        pub mut all: List[Session]
+
+fn find(all: List[Session], name: String) -> Session?:
+    for session in all:
+        if session.name == name:
+            return session
+    return none
+
+fn need(all: List[Session], name: String) -> Session!:
+    if let session = find(all, name):
+        return session
+    fail "no session '{name}'"
+
+fn set_last(session: Session, rows: List[String]):
+    session.last = rows
+
+impl Session:
+    fn add(rows: List[String]):
+        self.logs.push(rows)
+
+impl Store:
+    fn fill(name: String) -> Int:
+        rows := ["{name} in a store"]
+        locked self.mu:
+            if let session = find(self.all, name):
+                session.last = rows
+                return session.last.len()
+        return 0
+
+fn by_a_function(name: String):
+    locked mu:
+        if let session = find(sessions, name):
+            fresh := ["by a function"]
+            session.last = fresh
+
+# the list is made before the lock, and nothing uses it after the store
+fn from_before(name: String):
+    rows := ["from before"]
+    locked mu:
+        if let session = find(sessions, name):
+            session.logs.push(rows)
+
+fn by_a_call(name: String):
+    rows := ["by a call"]
+    locked mu:
+        if let session = find(sessions, name):
+            set_last(session, rows)
+
+fn by_a_method(name: String):
+    rows := ["by a method"]
+    locked mu:
+        if let session = find(sessions, name):
+            session.add(rows)
+
+fn by_a_result(name: String) -> Int!:
+    locked mu:
+        session := need(sessions, name)!
+        fresh := ["by a result"]
+        session.logs.push(fresh)
+        return session.logs.len()
+
+fn by_an_index():
+    locked mu:
+        session := sessions[0]
+        fresh := ["by an index"]
+        session.last = fresh
+
+fn by_a_match(name: String):
+    locked mu:
+        match find(sessions, name):
+            session =>
+                fresh := ["by a match"]
+                session.logs.push(fresh)
+            none => print("no session")
+
+fn by_a_choice(first: Bool):
+    locked mu:
+        session := if first: sessions[0] else: spare
+        fresh := ["by a choice"]
+        session.last = fresh
+
+fn by_a_new_struct():
+    locked mu:
+        box := Box(spare)
+        fresh := ["by a new struct"]
+        box.session.logs.push(fresh)
+
+fn show_all():
+    locked mu:
+        for session in sessions:
+            print("{session.name} {session.last} {session.logs}")
+        print("{spare.name} {spare.last} {spare.logs}")
+
+fn fill() -> Int!:
+    by_a_function("a")
+    from_before("a")
+    by_a_call("b")
+    by_a_method("b")
+    by_an_index()
+    by_a_match("b")
+    by_a_choice(false)
+    by_a_new_struct()
+    return by_a_result("a")!
+
+fn main():
+    store := Store([Session("d")])
+    print("{await spawn store.fill("d")}")
+    print("{(await spawn fill()) catch 0}")
+    show_all()

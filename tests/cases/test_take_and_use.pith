@@ -1,0 +1,125 @@
+# between the read of a guarded value and its new value, a block can use the old value, also in code
+# that can fail: only locals have it, and an error ends them with the function.
+
+struct Row:
+    name: String
+    pub mut tags: List[String] = []
+
+struct Batch:
+    pub mut rows: List[Row] = []
+    pub mut number: Int = 0
+
+impl Batch:
+    fn show() -> String:
+        return "batch {self.number} with {self.rows.len()} rows"
+
+guard mu:
+    mut rows: List[Row] := []
+    mut batch: Batch := Batch()
+    mut by_name: Map[String, List[Row]] := {}
+    mut waiting: List[Row]? := none
+    mut last: String := ""
+    mut count: Int := 0
+    mut lists: List[List[Row]] := [[], []]
+
+taken := AtomicInt(0)
+
+fn size(some_rows: List[Row]) -> Int:
+    return some_rows.len()
+
+fn mark(some_rows: List[Row]):
+    for row in some_rows:
+        row.tags.push("taken")
+
+fn half(number: Int) -> Int!:
+    if number % 2 == 1:
+        fail "{number} is odd"
+    return number / 2
+
+fn put(name: String):
+    locked mu:
+        rows.push(Row(name))
+        batch.rows.push(Row(name))
+        batch.number += 1
+        by_name[name] = [Row(name)]
+        waiting = [Row(name)]
+        lists[0].push(Row(name))
+
+fn take_rows() -> List[Row]:
+    locked mu:
+        old := rows
+        print("took {old.len()}, the first is {old[0].name}")
+        count = count * 2 + size(old)
+        taken.fetch_add(old.len())
+        for row in old:
+            if row.name == "b":
+                break
+            last = row.name
+        mark(old)
+        old.push(Row("end"))
+        rows = []
+        return old
+
+fn take_batch() -> Batch:
+    locked mu:
+        old := batch
+        last = "{old}"
+        batch = Batch()
+        return old
+
+fn take_part() -> List[Row]:
+    mut old: List[Row] := []
+    locked mu:
+        old = batch.rows
+        mark(old)
+        batch.rows = []
+    return old
+
+fn take_name(name: String) -> List[Row]:
+    locked mu:
+        old := by_name[name]
+        last = old.map(fn(row: Row) => row.name).join(",")
+        by_name.remove(name)
+        return old
+
+fn take_waiting() -> List[Row]?:
+    locked mu:
+        old := waiting
+        if let some_rows = old:
+            count += half(some_rows.len()) catch 0
+        waiting = none
+        return old
+
+fn take_list(at: Int) -> List[Row]:
+    locked mu:
+        old := lists[at]
+        count += 10 / (size(old) + 1)
+        lists[at] = []
+        return old
+
+fn work(name: String) -> Int:
+    mut sum := 0
+    for i in 0..200:
+        put(name)
+        locked mu:
+            if rows.is_empty():
+                rows.push(Row(name))
+        for row in take_part():
+            row.tags.push(name)
+            sum += 1
+    return sum
+
+fn main():
+    for name in ["a", "b", "c"]:
+        put(name)
+    some_rows := take_rows()
+    print("{some_rows.len()} {some_rows[2].tags} {taken.load()}")
+    locked mu:
+        print("{rows.len()} {count} {last}")
+    print("{take_part().len()} {take_batch()}")
+    print("{take_name("b")[0].name} {take_waiting().unwrap_or([]).len()} {take_list(0).len()}")
+    locked mu:
+        print("{by_name.len()} {waiting.unwrap_or([]).len()} {lists[0].len()} {count} {last}")
+    first := spawn work("a")
+    second := spawn work("b")
+    print("{await first + await second + take_part().len()}")

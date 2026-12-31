@@ -1,0 +1,108 @@
+# a name that a pattern or `catch err:` makes has what it was taken from. a frozen field keeps its
+# rule under the name that a struct pattern gives it, and an error can have a list that the function
+# got from its caller.
+
+struct Page:
+    title: String
+    frozen rows: List[String]
+    frozen notes: List[String]
+    frozen links: List[String]
+
+struct Book:
+    page: Page
+
+struct Bad:
+    why: String
+    rows: List[String]
+
+guard mu:
+    mut failed: List[Bad] := []
+
+fn total(rows: List[String]) -> Int:
+    mut n := 0
+    for row in rows:
+        n += row.len()
+    return n
+
+fn read(page: Page) -> Int:
+    return total(page.rows) + total(page.notes) + total(page.links)
+
+fn changed_by_match(page: Page):
+    match page:
+        Page(rows: r) => r.push("b")
+
+fn changed_in_another_pattern(book: Book):
+    if let Book(page: Page(title, _, notes, _)) = book:
+        notes.push(title)
+
+fn links_of(page: Page) -> List[String]:
+    if let Page(links: l) = page:
+        return l
+    return []
+
+fn only_read(page: Page) -> Int:
+    match page:
+        Page(title: t, rows: r) =>
+            mine := r.copy()
+            mine.push(t)
+            return total(mine) + total(r)
+
+fn check(rows: List[String]) -> Int!Bad:
+    if rows.len() > 1:
+        fail Bad("too many", rows)
+    return rows.len()
+
+fn check_copy(rows: List[String]) -> Int!Bad:
+    if rows.len() > 1:
+        fail Bad("too many", rows.copy())
+    return rows.len()
+
+fn total_of(bad: Bad) -> Int:
+    return total(bad.rows)
+
+fn error_to_a_task(rows: List[String]) -> Int:
+    n := check(rows) catch bad:
+        task := spawn total_of(bad)
+        rows.push("c")
+        return await task
+    return n
+
+fn error_under_a_lock(rows: List[String]):
+    n := check(rows) catch bad:
+        locked mu:
+            failed.push(bad)
+        rows.push("c")
+        return
+    print("{n}")
+
+fn error_with_a_copy(rows: List[String]):
+    n := check_copy(rows) catch bad:
+        locked mu:
+            failed.push(bad)
+        rows.push("c")
+        return
+    print("{n}")
+
+fn closure_in_an_error(rows: List[String]) -> Int!fn() -> Int:
+    fail fn() => total(rows)
+
+fn error_is_a_closure(rows: List[String]) -> Int:
+    n := closure_in_an_error(rows) catch job:
+        task := spawn run(job)
+        rows.push("c")
+        return await task
+    return n
+
+fn run(job: fn() -> Int) -> Int:
+    return job()
+
+fn main():
+    page := Page("t", ["a"], [], [])
+    task := spawn read(page)
+    changed_by_match(page)
+    changed_in_another_pattern(Book(page))
+    links_of(page).push("b")
+    print("{only_read(page)} {await task}")
+    error_under_a_lock(["a", "b"])
+    error_with_a_copy(["a", "b"])
+    print("{error_to_a_task(["a", "b"])} {error_is_a_closure(["a"])}")

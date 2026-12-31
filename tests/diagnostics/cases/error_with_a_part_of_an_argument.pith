@@ -1,0 +1,112 @@
+# a function or a closure that fails returns the error. if the error has a list of an argument in it,
+# the result shares that list, also when `!` passes the error on.
+struct Bad:
+    pub mut rows: List[String]
+
+struct Page:
+    frozen rows: List[String]
+
+guard mu:
+    mut held: List[String] := ["a"]
+
+fn grow(bad: Bad) -> Int:
+    bad.rows.push("b")
+    return bad.rows.len()
+
+fn check(rows: List[String]) -> Int!Bad:
+    if rows.len() < 5:
+        fail Bad(rows)
+    return rows.len()
+
+fn check_twice(rows: List[String]) -> Int!Bad:
+    n := check(rows)!
+    return n + check(rows)!
+
+fn pass_on(result: Int!Bad) -> Int!Bad:
+    print("{result!}")
+    return 1
+
+fn from_a_closure(lists: List[List[String]]) -> Task[Int]:
+    results := lists.map(fn(rows: List[String]) -> Int!Bad:
+        fail Bad(rows))
+    bad := results[0].err
+    return spawn grow(bad)
+
+fn from_a_closure_with_a_name(lists: List[List[String]]) -> Task[Int]:
+    refuse := fn(rows: List[String]) -> Int!Bad:
+        if rows.len() < 5:
+            fail Bad(rows)
+        return 1
+    results := lists.map(refuse)
+    bad := results[0].err
+    return spawn grow(bad)
+
+fn what_the_closure_captured(rows: List[String]) -> Task[Int]:
+    results := [1].map(fn(n: Int) -> Int!Bad:
+        fail Bad(rows))
+    bad := results[0].err
+    return spawn grow(bad)
+
+fn from_reduce(lists: List[List[String]], start: Int!Bad) -> Task[Int]:
+    result := lists.reduce(start, fn(before: Int!Bad, rows: List[String]) -> Int!Bad:
+        fail Bad(rows))
+    bad := result.err
+    return spawn grow(bad)
+
+fn passed_on_by_a_closure(results: List[Int!Bad]) -> Task[Int]:
+    more := results.map(fn(result: Int!Bad) -> Int!Bad:
+        n := result!
+        return n + 1)
+    bad := more[0].err
+    return spawn grow(bad)
+
+fn passed_on_by_a_function(rows: List[String]) -> Task[Int]:
+    result := check_twice(rows)
+    bad := result.err
+    return spawn grow(bad)
+
+fn passed_on_without_a_name(rows: List[String]) -> Task[Int]:
+    result := pass_on(check(rows))
+    bad := result.err
+    return spawn grow(bad)
+
+fn out_of_the_lock() -> Int!Bad:
+    locked mu:
+        return check(held)! + 1
+
+fn out_of_a_page(page: Page) -> Int:
+    bads := [page.rows].map(fn(rows: List[String]) -> Int!Bad:
+        fail Bad(rows))
+    bads[0].err.rows.push("c")
+    return page.rows.len()
+
+# these errors have nothing of an argument
+
+fn check_a_copy(rows: List[String]) -> Task[Int]:
+    results := [rows].map(fn(rows: List[String]) -> Int!Bad:
+        fail Bad(rows.copy()))
+    result := check_twice(rows.copy())
+    bad := if rows.is_empty(): results[0].err else: result.err
+    return spawn grow(bad)
+
+fn fail_with_a_text(rows: List[String]) -> List[String]!:
+    if rows.is_empty():
+        fail "no rows"
+    return rows
+
+fn size_of_held() -> Int!:
+    locked mu:
+        rows := fail_with_a_text(held)!
+        return rows.len()
+
+fn run() -> Int!Bad:
+    lists := [["a"]]
+    print("{await from_a_closure(lists)} {await from_a_closure_with_a_name(lists)}")
+    print("{await what_the_closure_captured(lists[0])} {await from_reduce(lists, check([]))}")
+    print("{await passed_on_by_a_closure([check(lists[0])])} {await passed_on_by_a_function(lists[0])}")
+    print("{await passed_on_without_a_name(lists[0])} {out_of_a_page(Page(["a"]))}")
+    print("{await check_a_copy(lists[0])} {size_of_held().ok}")
+    return out_of_the_lock()!
+
+fn main():
+    print("{run().is_ok}")

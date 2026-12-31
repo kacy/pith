@@ -1,0 +1,127 @@
+# a method that puts a value into one of several places, but never into two of them in the same call.
+# a block may take the rows out of each place, and a name for the guarded value changes nothing.
+struct Row:
+    pub id: Int
+    pub mut parts: List[String]
+
+struct Board:
+    pub mut open: List[Row]
+    pub mut closed: List[Row]
+    pub mut newest: List[Row]
+impl Board:
+    fn add(row: Row):
+        if row.id % 3 == 0:
+            self.open.push(row)
+        elif row.id % 3 == 1:
+            self.closed.push(row)
+        else:
+            self.newest.push(row)
+
+    fn add_early(row: Row):
+        if row.id % 2 == 0:
+            self.open.push(row)
+            return
+        self.closed.push(row)
+
+    fn add_by_kind(row: Row):
+        match row.id % 2:
+            0 => self.open.push(row)
+            _ => self.closed.push(row)
+
+    fn add_if_known(row: Row, limit: Int?):
+        if let most = limit:
+            if row.id > most:
+                self.closed.push(row)
+            else:
+                self.open.push(row)
+        else:
+            self.newest.push(row)
+
+guard mu:
+    mut board: Board := Board([], [], [])
+# nothing is taken out of this one
+guard seen_mu:
+    mut seen: Board := Board([], [], [])
+
+fn new_row(id: Int) -> Row:
+    return Row(id, ["a"])
+
+fn fill(id: Int):
+    locked mu:
+        board.add(new_row(id))
+        board.add_early(new_row(id))
+        known := board
+        known.add_by_kind(new_row(id))
+        known.add_if_known(new_row(id), 10)
+        known.add_if_known(new_row(id), none)
+        row := new_row(id)
+        if id % 2 == 0:
+            known.add(row)
+        else:
+            known.add_early(row)
+
+impl Board:
+    # reads a row that is there, and adds another one
+    fn follow(row: Row) -> Int:
+        mut last := 0
+        for other in self.open:
+            last = other.id
+        self.open.push(row)
+        return last
+
+fn note(id: Int) -> Int:
+    locked seen_mu:
+        rows := seen
+        return rows.follow(new_row(id))
+
+fn take_open() -> List[Row]:
+    locked mu:
+        taken := board.open
+        board.open = []
+        return taken
+
+fn take_closed() -> List[Row]:
+    locked mu:
+        taken := board.closed
+        board.closed = []
+        return taken
+
+fn take_newest() -> List[Row]:
+    locked mu:
+        taken := board.newest
+        board.newest = []
+        return taken
+
+fn grow(rows: List[Row]) -> Int:
+    mut n := 0
+    for row in rows:
+        row.parts.push("b")
+        n += row.parts.len()
+    return n
+
+fn work() -> Int:
+    mut n := 0
+    for id in 0..60:
+        fill(id)
+        n += grow(take_open()) + grow(take_closed()) + grow(take_newest())
+        note(id)
+    return n
+
+# only one branch uses the list, so the other one may give it away
+fn send_one(out: Channel[List[Int]], limit: Int?):
+    numbers := [1]
+    if let most = limit:
+        numbers.push(most)
+        print("{numbers}")
+    else:
+        out.send(numbers)
+
+fn main():
+    first := spawn work()
+    second := spawn work()
+    print("{await first + await second}")
+    out := Channel[List[Int]](1)
+    send_one(out, 5)
+    send_one(out, none)
+    if let numbers = out.recv():
+        print("{numbers}")

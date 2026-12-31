@@ -1,0 +1,43 @@
+# a function that is called under a lock can store a value in the guarded argument that it doesn't get
+# from its caller: the value of a `threadlocal`, or what a function value returns. that is judged like
+# the same store in the block.
+struct Shelf:
+    pub mut rows: List[String] = []
+
+struct Rack:
+    pub shelf: Shelf
+
+guard mu:
+    mut held: Shelf := Shelf()
+
+threadlocal mut stash: List[String] := []
+
+impl Shelf:
+    fn take_stash():
+        self.rows = stash
+
+fn put_stash(shelf: Shelf):
+    shelf.rows = stash
+
+fn put_result(shelf: Shelf, source: fn() -> List[String]):
+    shelf.rows = source()
+
+fn put_in_part(rack: Rack):
+    rack.shelf.rows = stash
+
+fn grow() -> Int:
+    locked mu:
+        held.rows.push("x")
+        return held.rows.len()
+
+fn main():
+    rows := ["a"]
+    task := spawn grow()
+    locked mu:
+        held.take_stash()
+        put_stash(held)
+        put_result(held, fn() => rows)
+        put_in_part(Rack(held))
+        rack := Rack(held)
+        rack.shelf.rows = stash
+    print("{rows.len()} {stash.len()} {await task}")

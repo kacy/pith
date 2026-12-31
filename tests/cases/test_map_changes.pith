@@ -10,15 +10,17 @@ impl Drop for Item:
     fn drop():
         self.log.push(self.name)
 
+# the map that gives these up. it isn't a field, because a `drop` can't store a part of its value.
+threadlocal mut refilled: Map[String, Refill] := {}
+
 struct Refill:
     name: String
-    target: Map[String, Refill]
 
 impl Drop for Refill:
     fn drop():
         # the map that gives this value up has room for others already
         if self.name.len() < 6:
-            self.target[self.name + "+"] = Refill(self.name + "+", self.target)
+            refilled[self.name + "+"] = Refill(self.name + "+")
 
 fn next(state: Int) -> Int:
     return bit_and(state * 1103515245 + 12345, 0x7fffffff)
@@ -133,15 +135,14 @@ fn changes_in_a_loop():
     print("in a loop: {seen} seen, {m.len()} left")
 
 fn refills():
-    target: Map[String, Refill] := {}
-    target["a"] = Refill("a", target)
-    target.remove("a")
-    print("refilled: {target.keys().sort().join(" ")}")
-    target.clear()
-    print("again: {target.keys().sort().join(" ")}")
-    while target.len() > 0:
-        target.clear()
-    print("empty: {target.len()}")
+    refilled["a"] = Refill("a")
+    refilled.remove("a")
+    print("refilled: {refilled.keys().sort().join(" ")}")
+    refilled.clear()
+    print("again: {refilled.keys().sort().join(" ")}")
+    while refilled.len() > 0:
+        refilled.clear()
+    print("empty: {refilled.len()}")
 
 fn many_kinds():
     mut optionals: Map[String, String?] := {}

@@ -1,0 +1,98 @@
+# in a `locked` block, a guarded value can go into a list that the block makes. every other list can
+# be reached after the block, also when it has a name in the block.
+guard mu:
+    mut held: List[List[String]] := [["a"], ["b"]]
+
+threadlocal mut stash: List[List[String]] := []
+
+struct Shelf:
+    pub mut rows: List[List[String]]
+
+fn stashed() -> List[List[String]]:
+    return stash
+
+fn add(out: List[List[String]], row: List[String]) -> List[List[String]]:
+    out.push(row)
+    return out
+
+fn stashed_or_new(out: List[List[String]], row: List[String]) -> List[List[String]]:
+    return stash
+
+fn second_name():
+    locked mu:
+        rows := stash
+        rows.push(held[0])
+
+fn third_name():
+    locked mu:
+        rows := stash
+        same := rows
+        same.push(held[0])
+
+fn one_of_two(is_new: Bool):
+    locked mu:
+        rows := if is_new: [["c"]] else: stash
+        rows.push(held[0])
+
+fn returned_by_a_function():
+    locked mu:
+        rows := stashed()
+        rows.push(held[0])
+
+fn returned_by_a_function_value(get: fn() -> List[List[String]]):
+    locked mu:
+        rows := get()
+        rows.push(held[0])
+
+fn stored_by_a_function():
+    locked mu:
+        rows := stash
+        n := add(rows, held[0]).len()
+
+fn in_a_struct():
+    locked mu:
+        shelf := Shelf(stash)
+        shelf.rows.push(held[0])
+
+fn returned_by_a_callback():
+    locked mu:
+        n := held.reduce(held.reduce([], stashed_or_new), add).len()
+
+fn awaited(task: Task[List[List[String]]]):
+    locked mu:
+        rows := await task
+        rows.push(held[0])
+
+# these stay in the block
+
+fn in_a_new_list() -> Int:
+    locked mu:
+        rows: List[List[String]] := []
+        rows.push(held[0])
+        n := add(rows, held[1]).len()
+        shelf := Shelf([])
+        shelf.rows.push(held[0])
+        return n + shelf.rows.len() + held.reduce([], add).len()
+
+fn a_copy_leaves():
+    locked mu:
+        rows := stash
+        rows.push(held[0].copy())
+
+fn run():
+    second_name()
+    third_name()
+    one_of_two(true)
+    returned_by_a_function()
+    returned_by_a_function_value(stashed)
+    stored_by_a_function()
+    in_a_struct()
+    returned_by_a_callback()
+    awaited(spawn stashed())
+    print("{in_a_new_list()}")
+    a_copy_leaves()
+
+fn main():
+    task := spawn run()
+    run()
+    await task

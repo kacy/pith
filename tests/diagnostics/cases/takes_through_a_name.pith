@@ -1,0 +1,79 @@
+# a `locked` block can take a value out through a name that it has for something of the guard. the
+# value stays reachable when it is also somewhere else in the guard, and the name doesn't change
+# that (E276).
+
+struct Session:
+    mut logs: List[List[String]]
+    mut last: List[String]
+
+guard mu:
+    mut sessions: List[Session] := []
+    mut by_name: Map[String, Session] := {}
+    mut state: (List[Session], Int) := ([], 0)
+
+guard calm_mu:
+    mut calm: List[Session] := []
+
+fn note_last():
+    locked mu:
+        sessions[0].last = sessions[0].logs[0]
+
+fn from_an_element() -> List[List[String]]:
+    locked mu:
+        s := sessions[0]
+        old := s.logs
+        s.logs = []
+        return old
+
+fn from_a_loop() -> List[List[String]]:
+    locked mu:
+        for s in sessions:
+            old := s.logs
+            s.logs = []
+            return old
+    return []
+
+fn from_a_pattern() -> List[List[String]]:
+    locked mu:
+        if let s = by_name.get("a"):
+            old := s.logs
+            s.logs = []
+            return old
+    return []
+
+fn from_a_second_name() -> List[List[String]]:
+    locked mu:
+        all := sessions
+        s := all[0]
+        old := s.logs
+        s.logs = []
+        return old
+
+fn from_a_tuple() -> List[List[String]]:
+    locked mu:
+        s := state.0[0]
+        old := s.logs
+        s.logs = []
+        return old
+
+# nothing puts a list of this guard into it a second time
+fn from_another_guard() -> List[List[String]]:
+    locked calm_mu:
+        s := calm[0]
+        old := s.logs
+        s.logs = []
+        return old
+
+fn read_all() -> Int:
+    mut n := 0
+    locked mu:
+        for s in sessions:
+            n += s.last.len()
+    return n
+
+fn main():
+    task := spawn read_all()
+    note_last()
+    print("{from_an_element().len()} {from_a_loop().len()} {from_a_pattern().len()}")
+    print("{from_a_second_name().len()} {from_a_tuple().len()} {from_another_guard().len()}")
+    print("{await task}")

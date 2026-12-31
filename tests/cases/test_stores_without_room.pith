@@ -1,0 +1,48 @@
+# a store into a new list doesn't reach what the list was filled from when that has no room for the
+# value: `all` can take a list, and an element of `all` can't.
+struct Shelf:
+    pub mut all: List[List[String]]
+
+impl Shelf:
+    fn put(rows: List[String]) -> Int:
+        self.all.push(rows)
+        return self.all.len()
+
+guard mu:
+    mut all: List[List[String]] := [["a"], ["b", "c"]]
+
+threadlocal mut stash: List[String] := ["s"]
+
+# `inner` gets each element of `all`, and `same` is its list
+fn from_a_guard() -> Int:
+    locked mu:
+        inner := Shelf([])
+        n := all.map(fn(rows: List[String]) => inner.put(rows)).len()
+        same := inner.all
+        same.push(all[1])
+        return n + inner.all.len()
+
+fn by_a_name(rows: List[String]) -> Int:
+    inner := Shelf([])
+    inner.put(stash)
+    same := inner.all
+    same.push(rows)
+    return inner.all.len()
+
+fn in_a_loop(rows: List[String]) -> Int:
+    inner := Shelf([stash])
+    for one in inner.all:
+        if one.len() > 0:
+            inner.all.push(rows)
+            break
+    return inner.all.len()
+
+fn count(rows: List[String]) -> Int:
+    return rows.len()
+
+fn main():
+    task := spawn from_a_guard()
+    print("{from_a_guard()} {await task}")
+    rows := ["r"]
+    print("{by_a_name(rows)} {in_a_loop(rows)}")
+    print("{await spawn count(rows)}")

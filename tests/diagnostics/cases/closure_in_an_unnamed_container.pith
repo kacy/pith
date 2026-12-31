@@ -1,0 +1,119 @@
+# a closure can go into a container that has no name where it's stored: one that a call, a `match` or
+# a tuple gives. it runs in the task that gets the container all the same (E248).
+
+struct Bus:
+    mut by_name: Map[String, List[fn() -> Int]]
+
+impl Bus:
+    fn jobs(name: String) -> List[fn() -> Int]:
+        return self.by_name[name]
+
+interface Runs:
+    fn all() -> List[fn() -> Int]
+
+struct Hooks:
+    jobs: List[fn() -> Int]
+
+impl Runs for Hooks:
+    fn all() -> List[fn() -> Int]:
+        return self.jobs
+
+fn total(rows: List[String]) -> Int:
+    mut n := 0
+    for row in rows:
+        n += row.len()
+    return n
+
+fn run_all(jobs: List[fn() -> Int]) -> Int:
+    mut n := 0
+    for job in jobs:
+        n += job()
+    return n
+
+fn first[T](xs: List[T]) -> T:
+    return xs[0]
+
+fn checked(jobs: List[fn() -> Int]) -> List[fn() -> Int]!:
+    if jobs.len() > 9:
+        fail "too many"
+    return jobs
+
+fn from_a_builtin(rows: List[String]) -> List[fn() -> Int]:
+    mut by_name: Map[String, List[fn() -> Int]] := {}
+    by_name.get_or_insert("a", []).push(fn() => total(rows))
+    return by_name["a"]
+
+fn from_a_method(rows: List[String]) -> List[fn() -> Int]:
+    bus := Bus({"a": []})
+    bus.jobs("a").push(fn() => total(rows) + 1)
+    return bus.by_name["a"]
+
+fn from_an_interface(runs: Runs, rows: List[String]):
+    runs.all().push(fn() => total(rows) + 2)
+
+fn from_a_generic(rows: List[String]) -> List[fn() -> Int]:
+    mut lists: List[List[fn() -> Int]] := [[]]
+    first(lists).push(fn() => total(rows) + 3)
+    return lists[0]
+
+fn from_a_match(rows: List[String]) -> List[fn() -> Int]:
+    mut few: List[fn() -> Int] := []
+    mut many: List[fn() -> Int] := []
+    chosen := match rows.len():
+        0 | 1 => few
+        _ => many
+    chosen.push(fn() => total(rows) + 4)
+    return few
+
+fn from_a_tuple(rows: List[String]) -> List[fn() -> Int]:
+    mut jobs: List[fn() -> Int] := []
+    pair := (jobs, 1)
+    pair.0.push(fn() => total(rows) + 5)
+    return jobs
+
+fn after_a_catch(rows: List[String]) -> List[fn() -> Int]:
+    mut jobs: List[fn() -> Int] := []
+    same := checked(jobs) catch err:
+        print(err)
+        return []
+    same.push(fn() => total(rows) + 6)
+    return jobs
+
+fn no_jobs() -> List[fn() -> Int]:
+    return []
+
+# the checker doesn't follow what a task returns, so this one is refused although it stays here
+fn from_a_task(rows: List[String]) -> Int:
+    (await spawn no_jobs()).push(fn() => total(rows) + 7)
+    return total(rows)
+
+# no task gets this one
+fn stays_here(rows: List[String]) -> Int:
+    mut by_name: Map[String, List[fn() -> Int]] := {}
+    by_name.get_or_insert("a", []).push(fn() => total(rows) + 8)
+    return run_all(by_name["a"])
+
+# the closure has only a number
+fn has_a_number(rows: List[String]) -> List[fn() -> Int]:
+    mut by_name: Map[String, List[fn() -> Int]] := {}
+    size := total(rows)
+    by_name.get_or_insert("a", []).push(fn() => size)
+    return by_name["a"]
+
+fn main():
+    rows := ["a"]
+    hooks := Hooks([])
+    from_an_interface(hooks, rows)
+    a := from_a_builtin(rows)
+    b := from_a_method(rows)
+    c := from_a_generic(rows)
+    d := from_a_match(rows)
+    e := from_a_tuple(rows)
+    f := after_a_catch(rows)
+    g := has_a_number(rows)
+    h := hooks.jobs
+    tasks := [spawn run_all(a), spawn run_all(b), spawn run_all(c), spawn run_all(d), spawn run_all(e), spawn run_all(f), spawn run_all(g), spawn run_all(h)]
+    rows.push("b")
+    print("{stays_here(rows)} {from_a_task(rows)}")
+    for task in tasks:
+        print("{await task}")

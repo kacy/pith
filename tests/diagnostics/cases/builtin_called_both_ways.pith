@@ -1,0 +1,111 @@
+# `reduce(xs, start, f)` is the same as `xs.reduce(start, f)`, and `map` and `filter` have both forms as
+# well. each pair of functions here is one program in its two forms, and both are refused (E248, E276).
+guard mu:
+    mut held: List[List[String]] := [["a"], ["b"]]
+
+fn total(rows: List[String]) -> Int:
+    return rows.len()
+
+fn total_of(all: List[List[String]]) -> Int:
+    return all.map(total).len()
+
+fn last(so_far: List[String], rows: List[String]) -> List[String]:
+    return rows
+
+fn first(so_far: List[String], rows: List[String]) -> List[String]:
+    return so_far
+
+fn is_long(rows: List[String]) -> Bool:
+    return rows.len() > 1
+
+fn same(rows: List[String]) -> List[String]:
+    return rows
+
+fn an_element(all: List[List[String]]) -> Task[Int]:
+    rows := all.reduce([""], last)
+    task := spawn total(rows)
+    all[0].push("c")
+    return task
+
+fn an_element_again(all: List[List[String]]) -> Task[Int]:
+    rows := reduce(all, [""], last)
+    task := spawn total(rows)
+    all[0].push("c")
+    return task
+
+fn what_it_starts_with(all: List[List[String]], start: List[String]) -> Task[Int]:
+    task := spawn total(all.reduce(start, first))
+    start.push("c")
+    return task
+
+fn what_it_starts_with_again(all: List[List[String]], start: List[String]) -> Task[Int]:
+    task := spawn total(reduce(all, start, first))
+    start.push("c")
+    return task
+
+fn by_a_closure(all: List[List[String]]) -> Task[Int]:
+    task := spawn total(all.reduce([""], fn(so_far: List[String], rows: List[String]) => rows))
+    all[0].push("c")
+    return task
+
+fn by_a_closure_again(all: List[List[String]]) -> Task[Int]:
+    task := spawn total(reduce(all, [""], fn(so_far: List[String], rows: List[String]) => rows))
+    all[0].push("c")
+    return task
+
+fn pick(all: List[List[String]], start: List[String]) -> List[String]:
+    return all.reduce(start, first)
+
+fn pick_again(all: List[List[String]], start: List[String]) -> List[String]:
+    return reduce(all, start, first)
+
+fn by_a_function() -> Task[Int]:
+    start := ["a"]
+    task := spawn total(pick([], start))
+    start.push("c")
+    return task
+
+fn by_a_function_again() -> Task[Int]:
+    start := ["a"]
+    task := spawn total(pick_again([], start))
+    start.push("c")
+    return task
+
+fn filtered(all: List[List[String]]) -> Task[Int]:
+    task := spawn total_of(all.filter(is_long))
+    all[0].push("c")
+    return task
+
+fn filtered_again(all: List[List[String]]) -> Task[Int]:
+    task := spawn total_of(filter(all, is_long))
+    all[0].push("c")
+    return task
+
+fn mapped(all: List[List[String]]) -> Task[Int]:
+    task := spawn total_of(all.map(same))
+    all[0].push("c")
+    return task
+
+fn mapped_again(all: List[List[String]]) -> Task[Int]:
+    task := spawn total_of(map(all, same))
+    all[0].push("c")
+    return task
+
+fn from_a_guard() -> List[String]:
+    locked mu:
+        return held.reduce([""], last)
+    return []
+
+fn from_a_guard_again() -> List[String]:
+    locked mu:
+        return reduce(held, [""], last)
+    return []
+
+fn main():
+    all := [["a"], ["b"]]
+    tasks := [an_element(all), an_element_again(all), what_it_starts_with(all, ["a"]), what_it_starts_with_again(all, ["a"])]
+    tasks.extend([by_a_closure(all), by_a_closure_again(all), by_a_function(), by_a_function_again()])
+    tasks.extend([filtered(all), filtered_again(all), mapped(all), mapped_again(all)])
+    for task in tasks:
+        print("{await task}")
+    print("{from_a_guard().len()} {from_a_guard_again().len()}")

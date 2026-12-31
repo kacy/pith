@@ -1,0 +1,138 @@
+# a program can add methods to the builtin types, also with names that lists, maps and channels have.
+# such a method is judged by what it does, on every type and however it's called (E248, E276).
+import std.bytes as bytes
+
+guard mu:
+    mut kept: List[List[String]] := []
+
+fn total(rows: List[String]) -> Int:
+    return rows.len()
+
+fn total_of(all: List[List[String]]) -> Int:
+    return all.map(total).len()
+
+interface Starts:
+    fn push(rows: List[String]) -> Task[Int]
+
+impl Starts for Int:
+    fn push(rows: List[String]) -> Task[Int]:
+        return spawn total(rows)
+
+impl Starts for bytes.ByteBuffer:
+    fn push(rows: List[String]) -> Task[Int]:
+        return spawn total(rows)
+
+interface Keeps:
+    fn copy(rows: List[String]) -> Int
+
+impl Keeps for String:
+    fn copy(rows: List[String]) -> Int:
+        locked mu:
+            kept.push(rows)
+        return rows.len()
+
+interface Gives:
+    fn trimmed(rows: List[String]) -> List[String]
+    fn map(rows: List[String]) -> List[String]
+
+impl Gives for Bool:
+    fn trimmed(rows: List[String]) -> List[String]:
+        return rows
+
+    fn map(rows: List[String]) -> List[String]:
+        return rows.copy()
+
+impl Gives for Float:
+    fn trimmed(rows: List[String]) -> List[String]:
+        return rows
+
+    fn map(rows: List[String]) -> List[String]:
+        return rows
+
+struct Box:
+    n: Int
+
+impl Box:
+    fn extend(all: List[List[String]]):
+        print("{all.len() + self.n}")
+
+    fn copy() -> List[List[String]]:
+        return []
+
+# a list keeps what it's extended with, and a Box doesn't.
+fn extend[T](to: T, all: List[List[String]]):
+    to.extend(all)
+
+fn copied[T](what: T) -> List[List[String]]:
+    return what.copy()
+
+fn start_all[T: Starts](by: T, rows: List[String]) -> Task[Int]:
+    return by.push(rows)
+
+fn starts_a_task(rows: List[String]) -> Task[Int]:
+    task := 7.push(rows)
+    rows.push("b")
+    return task
+
+fn starts_a_task_by_a_buffer(rows: List[String]) -> Task[Int]:
+    task := bytes.buffer().push(rows)
+    rows.push("b")
+    return task
+
+fn starts_a_task_in_a_generic_function(rows: List[String]) -> Task[Int]:
+    task := start_all(7, rows)
+    rows.push("b")
+    return task
+
+fn starts_a_task_by_its_name(rows: List[String]) -> Task[Int]:
+    start := 7.push
+    task := start(rows)
+    rows.push("b")
+    return task
+
+fn is_kept() -> Int:
+    rows := ["a"]
+    count := "text".copy(rows)
+    rows.push("b")
+    return count
+
+fn gives_it_back(rows: List[String]) -> Task[Int]:
+    given := true.trimmed(rows)
+    task := spawn total(given)
+    rows.push("b")
+    return task
+
+fn gives_it_back_as_map(rows: List[String]) -> Task[Int]:
+    given := 1.5.map(rows)
+    task := spawn total(given)
+    rows.push("b")
+    return task
+
+fn gives_a_copy(rows: List[String]) -> Task[Int]:
+    given := true.map(rows)
+    task := spawn total(given)
+    rows.push("b")
+    return task
+
+fn a_list_or_a_box(rows: List[String]) -> Task[Int]:
+    all: List[List[String]] := []
+    extend(Box(1), all)
+    extend(all, [rows])
+    task := spawn total_of(all)
+    rows.push("b")
+    return task
+
+fn copied_from_either(rows: List[String]) -> Task[Int]:
+    print("{copied(Box(1)).len()}")
+    all := copied([rows])
+    task := spawn total_of(all)
+    rows.push("b")
+    return task
+
+fn main():
+    rows := ["a"]
+    tasks := [starts_a_task(rows), starts_a_task_by_a_buffer(rows), starts_a_task_in_a_generic_function(rows), starts_a_task_by_its_name(rows)]
+    tasks.extend([gives_it_back(rows), gives_it_back_as_map(rows), gives_a_copy(rows), a_list_or_a_box(rows), copied_from_either(rows)])
+    for task in tasks:
+        print("{await task}")
+    print("{is_kept()}")

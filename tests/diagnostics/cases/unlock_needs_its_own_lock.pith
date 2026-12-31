@@ -1,0 +1,135 @@
+# `unlock()` releases a mutex whoever holds it, so a function can only unlock what it has locked
+# itself, on every way that leads there. otherwise it could end the lock of a caller (E272).
+
+struct Store:
+    guard mu:
+        mut rows: List[String]
+
+guard mu:
+    mut held: List[String] := []
+
+release_later := fn() => mu.unlock()
+
+fn release():
+    mu.unlock()
+
+fn release_given(m: Mutex):
+    m.unlock()
+
+fn release_other_name(store: Store):
+    m := store.mu
+    m.unlock()
+
+fn release_in_closure():
+    mu.lock()
+    done := fn() => mu.unlock()
+    done()
+
+fn locks_on_one_way(m: Mutex, quiet: Bool):
+    if not quiet:
+        m.lock()
+    m.unlock()
+
+fn unlocks_twice(m: Mutex):
+    m.lock()
+    defer m.unlock()
+    m.unlock()
+
+fn unlocks_on_each_pass(m: Mutex):
+    m.lock()
+    for i in 0..3:
+        m.unlock()
+
+fn unlocks_another(first: Mutex, second: Mutex):
+    mut m := first
+    m.lock()
+    m = second
+    m.unlock()
+
+fn unlocks_an_element(all: List[Mutex]):
+    all[0].lock()
+    all.reverse()
+    all[0].unlock()
+
+fn unlocks_every_element(all: List[Mutex]):
+    for m in all:
+        m.lock()
+    for m in all:
+        m.unlock()
+
+# these unlock what they have locked
+
+fn pair(store: Store) -> Int:
+    store.mu.lock()
+    store.mu.unlock()
+    mu.lock()
+    defer mu.unlock()
+    return 1
+
+fn keeps_a_handle(all: List[Mutex]):
+    m := all[0]
+    m.lock()
+    all.reverse()
+    m.unlock()
+
+fn leaves_early(m: Mutex, sizes: List[Int]) -> Int:
+    m.lock()
+    if sizes.is_empty():
+        m.unlock()
+        return 0
+    n := parse_int("{sizes[0]}") catch err:
+        print(err)
+        m.unlock()
+        return 1
+    match n:
+        1 => m.unlock()
+        _ =>
+            m.unlock()
+            return 2
+    return n
+
+fn waits(m: Mutex, sizes: List[Int]):
+    m.lock()
+    while sizes.is_empty():
+        m.unlock()
+        sleep(1)
+        m.lock()
+    m.unlock()
+
+fn first_free(all: List[Mutex]):
+    for m in all:
+        m.lock()
+        if all.len() == 1:
+            m.unlock()
+            continue
+        m.unlock()
+    while true:
+        mu.lock()
+        if all.is_empty():
+            break
+        mu.unlock()
+    mu.unlock()
+
+fn closure_with_both(m: Mutex) -> fn() -> Void:
+    return fn():
+        m.lock()
+        m.unlock()
+
+fn main():
+    m := Mutex()
+    release()
+    release_given(m)
+    release_other_name(Store([], m))
+    release_in_closure()
+    release_later()
+    locks_on_one_way(m, true)
+    unlocks_twice(m)
+    unlocks_on_each_pass(m)
+    unlocks_another(m, m)
+    unlocks_an_element([m])
+    unlocks_every_element([m])
+    keeps_a_handle([m])
+    waits(m, [1])
+    first_free([])
+    closure_with_both(m)()
+    print("{pair(Store([], m))} {leaves_early(m, [1])}")

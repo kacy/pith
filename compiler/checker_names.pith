@@ -9,7 +9,7 @@ from types import lookup_type_id, TID_ERR
 from type_names import module_of_type, type_parameter_names, written_name
 from scope import binding_module_of_decl, lookup_binding_decl_node_in_module, lookup_module_member, lookup_binding_index_preferring, binding_decl_node_at, module_declared_top_level
 from ast import Node, binding_name, get_node, node_child, node_kind, node_value, parse_import_spec, from_import_alias_of, from_import_alias_receiver
-from checker_modules import module_generic_target_name, module_import_target_name, split_qualified_name
+from checker_modules import module_generic_target_name, split_qualified_name
 from checker_tables import record_definition, register_generic_decl_module, declaration_module
 from checker_guards import guard_of_value
 from checker_diagnostics import report_error_at, report_error_with_fix_at, report_error_with_fix_at_name, checker_note_alias_module
@@ -134,18 +134,12 @@ pub fn report_not_imported(node_idx: Int, name: String) -> Int:
     return TID_ERR
 
 # the binding that `alias.name` means in the aliased module, or -1. a function has its qualified
-# name, and those of some modules are builtins with a prefix (`json.parse` is `json_parse`). a
-# builtin of the bare name doesn't count: `os.args()` would mean the builtin `args()`, and std.os
-# has no such function to call.
+# name. a builtin of the bare name doesn't count: `os.args()` would mean the builtin `args()`, and
+# std.os has no such function to call.
 pub fn module_member_binding(module_path: String, name: String) -> Int:
     function_idx := lookup_module_member(module_generic_target_name(module_path, name), module_path)
     if function_idx >= 0:
         return function_idx
-    prefixed := module_import_target_name(module_path, name)
-    if prefixed != name:
-        prefixed_idx := lookup_module_member(prefixed, module_path)
-        if prefixed_idx >= 0:
-            return prefixed_idx
     idx := lookup_module_member(name, module_path)
     return if binding_decl_node_at(idx) >= 0: idx else: -1
 

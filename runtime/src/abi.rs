@@ -31,12 +31,12 @@
 //! Closure (ptr points to Closure):
 //!   [  0] func_ptr: usize   [  8] magic: u32 / env_len: u32
 //!   [ 16] rc: AtomicI64     [ 24] flags: AtomicU8 ...
-//!   [ ..] env: [i64; N], env_tags: [u8; N] (tagged via `child_kind::*`)
+//!   [ ..] env: [i64; N], env_tags: [u8; N] (each a `child_kind`, or 0)
 //!
 //! ListImpl (ptr points to ListImpl; field offsets exported in `collections::list`):
 //!   [  0] magic: u32 ("FORG"), rc: AtomicU32
 //!   [ ..] values: VecParts<i64> (ptr, len, cap: for inlined `xs[i]` and `push`)
-//!   [ ..] type_tag (`ListTypeTag`), cycle_flags
+//!   [ ..] type_tag (a `child_kind`, or 0), cycle_flags
 //!
 //! PithBytes (ptr points to PithBytes; data_ptr/len pinned at 0/8 for inlined `b[i]`):
 //!   [  0] data_ptr: *const u8   [  8] data_len: usize
@@ -46,20 +46,10 @@
 //!   [  0] magic: u32, rc: AtomicUsize, payload
 //! ```
 //!
-//! # Two ABI Tag Spaces (Do Not Confuse or Renumber)
+//! # Kinds of Values
 //!
-//! | Code | `ListTypeTag` (containers, `share.rs`) | `child_kind` (closures, `pith_cc_visit`) |
-//! |---:|---|---|
-//! | 0 | Primitive | (uncounted / plain word) |
-//! | 1 | String | STRING |
-//! | 2 | List | LIST |
-//! | 4 | Struct | — |
-//! | 5 | Bytes | BYTES |
-//! | 6 | Closure | STRUCT |
-//! | 7 | — | CLOSURE |
-//! | 8 | Channel | WEAK |
-//! | 9 | Sync | CHANNEL |
-//! | 10 | — | SYNC |
+//! Containers, closures, thread-locals, `pith_share` and `pith_cc_visit` say with a number of
+//! `child_kind` how a value is counted. 0 is a word without a count.
 //!
 //! # Non-Function Linker Contract
 //!

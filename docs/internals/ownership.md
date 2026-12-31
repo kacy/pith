@@ -390,7 +390,7 @@ reasons to refuse a struct from the record, and searches the syntax tree only
 for the stores and reads that make the inline form worthwhile.
 
 The map's `Table.layout`
-word packs the per-field element-tag codes, field count, RC mode, and whether
+word packs the kind of each field, the field count, RC mode, and whether
 any field is traceable. The map owns one count on each RC field directly inside
 its dense entries array (retained on copy stores, transferred on direct
 constructor stores, released on overwrite/remove/drop, and visited by
@@ -500,12 +500,14 @@ keys are strings, and `map.values()` when the values are heap values.
   `ir_method_result_retains_over_args`, and the one whose receiver
   relinquishes its own count into the result (map `take`) is
   `ir_method_result_transfers_count`.
-- The element tags: `ListTypeTag` in `runtime/src/collections/list/mod.rs`
-  (documented and re-exported in `runtime/src/abi.rs`), the matches over it and
-  `element_tag_from_code` in `runtime/src/collections/list/elements.rs`, and
-  `ir_element_tag_code` in `compiler/ir_storage_emit.pith`, which gives a kind the
-  code that `pith_list_new`, `pith_list_of` and the stores take. Adding a tag means
-  updating all of them.
+- The numbers of the kinds: the constants in `runtime/src/child_kind.rs`, which
+  `RUNTIME_ABI` includes. `ir_element_tag_code` in `compiler/ir_storage_emit.pith`
+  has the same numbers for the IR, and `std/runtime/table.pith` has the ones it
+  needs. A test in `child_kind.rs` compares them.
+- What a kind means: the matches over `ListTypeTag` and `element_tag_from_code` in
+  `runtime/src/collections/list/elements.rs`, `release_captured_value` in
+  `runtime/src/runtime_core/closure.rs`, `mark_one` in `runtime/src/share.rs`, and the
+  matches in `runtime/src/cycle/`. A new kind has to be added to all of them.
 - The kind of a map's values: `learn_kind`, `retain_value` and
   `release_value` in `std/runtime/table.pith`. For kinds other than strings
   and structs, the last two call `pith_retain_value` and
@@ -514,10 +516,7 @@ keys are strings, and `map.values()` when the values are heap values.
   `runtime/src/collections/list/mod.rs`, the
   `pith_list_*_value_kind` entry points in `runtime/src/collections/list/write.rs`,
   and the `map_insert_*_kind` functions in `std/runtime/maps.pith`.
-  The emitter side is `ir_store_of` (`compiler/ir_type_infer.pith`) and
-  `ir_element_tag_code` (`compiler/ir_storage_emit.pith`). That last one
-  writes the wire codes, which are part of the IR contract and must not be
-  renumbered.
+  The emitter side is `ir_store_of` (`compiler/ir_type_infer.pith`).
 - The runtime counts: `runtime/src/runtime_core/` and the
   per-type files under `runtime/src/collections/`.
 
@@ -555,12 +554,9 @@ gaps are all bounded leaks rather than dangling pointers:
   and reports whether it ran. `std.concurrent.gc_stats()` prints the
   collector's counters. `Channel[T]` holds counted edges by `payload_tag`
   (including detached unbuffered values), buffers itself as a suspect
-  (`CYCLE_KIND_CHANNEL`) on non-zero release, and traces buffered payloads
-  alongside `List[Channel]`, `Map[K, Channel]`, and closure captures. Some
+  on non-zero release, and traces buffered payloads. Some
   shapes stay uncollectable even with the flag on and degrade to the leak
-  they always were: a cycle whose only edge to a `Channel` lives in a
-  compiler-generated struct, enum, tuple, or optional tracer (those tracers
-  do not yet emit channel visits), a cycle through a task handle, a cycle
+  they always were: a cycle through a task handle, a cycle
   through an untagged container that never learned its element kind, and any
   cycle running through or transitively reaching a `Drop` struct. With the
   flag off (the default), the only cost is one predicted branch per release,

@@ -1,16 +1,14 @@
 //! Suspect buffer and graveyard queues for trial-deletion cycle collection.
 
 use super::thread::wake_collector_if_needed;
-use super::{
-    CYCLE_KIND_CHANNEL, CYCLE_KIND_CLOSURE, CYCLE_KIND_LIST, CYCLE_KIND_STRUCT,
-    CYCLE_SUSPECT_CAP,
-};
+use super::CYCLE_SUSPECT_CAP;
+use crate::child_kind;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 // the suspect buffer and the graveyard are plain locked vecs: both are
 // touched only with the flag on, from #[cold] outlined bodies, so contention
-// is not a design constraint yet. entries are (pointer, kind code); struct
+// is not a design constraint yet. entries are (pointer, `child_kind`); struct
 // entries hold the data pointer (base + 32), the form every struct entry
 // point takes.
 static SUSPECTS: Mutex<Vec<(usize, u8)>> = Mutex::new(Vec::new());
@@ -40,22 +38,22 @@ pub(super) fn lock_graveyard() -> std::sync::MutexGuard<'static, Vec<(usize, u8)
 /// meantime degrades to a no-op.
 pub(super) unsafe fn discard_suspect(ptr: usize, kind: u8) {
     match kind {
-        CYCLE_KIND_STRUCT => {
+        child_kind::STRUCT => {
             // SAFETY: Caller guarantees `ptr` came from a buffered struct entry.
             unsafe {
                 crate::runtime_core::cycle_clear_struct_buffered(ptr as i64);
                 crate::runtime_core::pith_struct_weak_release(ptr as i64);
             }
         }
-        CYCLE_KIND_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: Caller guarantees `ptr` came from a buffered closure entry.
             unsafe { crate::runtime_core::cycle_clear_closure_buffered(ptr as i64) }
         }
-        CYCLE_KIND_LIST => {
+        child_kind::LIST => {
             // SAFETY: Caller guarantees `ptr` came from a buffered list entry.
             unsafe { crate::collections::list::cycle_clear_list_buffered(ptr as i64) }
         }
-        CYCLE_KIND_CHANNEL => {
+        child_kind::CHANNEL => {
             // SAFETY: Caller guarantees `ptr` came from a buffered channel entry.
             unsafe { crate::concurrency::channel::cycle_clear_channel_buffered(ptr as i64) }
         }

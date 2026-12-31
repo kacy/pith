@@ -4,7 +4,7 @@ use super::cstring_ops::*;
 use super::struct_rc::*;
 use super::struct_weak::*;
 use super::*;
-use crate::child_kind::STRUCT as CLOSURE_TAG_STRUCT;
+use crate::child_kind;
 use crate::strings as string;
 use std::sync::atomic::Ordering;
 
@@ -628,7 +628,7 @@ fn spilled_rc_capture_is_released_with_the_closure() {
             handle,
             PITH_CLOSURE_ENV_SLOTS as i64 + 3,
             s,
-            CLOSURE_TAG_STRUCT as i64,
+            child_kind::STRUCT as i64,
         );
         pith_closure_release(handle);
         assert_eq!(struct_counts(s).0, 1, "spilled capture was not released");
@@ -648,7 +648,7 @@ fn recycled_closure_clears_tags_without_zeroing_env() {
 
         let first = pith_closure_new(11);
         pith_closure_set_env(first, 0, 100);
-        pith_closure_set_env_rc(first, 1, s, CLOSURE_TAG_STRUCT as i64);
+        pith_closure_set_env_rc(first, 1, s, child_kind::STRUCT as i64);
         pith_closure_release(first);
         assert_eq!(struct_counts(s).0, 1, "first closure released its capture");
 
@@ -780,7 +780,7 @@ fn cstring_and_list_buf_pools_recycle_and_scrub_magic() {
 
         // `pith_list_of` with string elements recycles both the ListImpl shell and Vec<i64> buffer.
         for _ in 0..128 {
-            let l = pith_list_of(1, 2, s2 as i64, s2 as i64, 0, 0, 0, 0, 0, 0);
+            let l = pith_list_of(child_kind::STRING as i64, 2, s2 as i64, s2 as i64, 0, 0, 0, 0, 0, 0);
             pith_cstring_retain(s2);
             pith_cstring_retain(s2);
             assert_eq!(pith_list_len(l), 2);

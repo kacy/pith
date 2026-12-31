@@ -75,7 +75,7 @@ pub unsafe extern "C" fn pith_value_list(words: *mut i64, count: i64, kind: i64)
         // SAFETY: forwarded from the caller. Rust's allocator is `malloc`.
         _ => unsafe { Vec::from_raw_parts(words, count as usize, count as usize) },
     };
-    list_from_words(words, element_tag_from_code(kind as i32))
+    list_from_words(words, element_tag_from_code(kind as u8))
 }
 
 /// The same for strings.
@@ -96,7 +96,7 @@ pub unsafe extern "C" fn pith_text_list(words: *mut i64, count: i64) -> PithList
 pub unsafe extern "C" fn pith_retain_values(words: *const i64, count: i64, kind: i64) {
     // SAFETY: forwarded from the caller. The memory of an empty list has an address too.
     unsafe {
-        retain_elements(element_tag_from_code(kind as i32), std::slice::from_raw_parts(words, count as usize));
+        retain_elements(element_tag_from_code(kind as u8), std::slice::from_raw_parts(words, count as usize));
     }
 }
 
@@ -108,7 +108,7 @@ pub unsafe extern "C" fn pith_retain_values(words: *const i64, count: i64, kind:
 pub unsafe extern "C" fn pith_retain_value(value: i64, kind: i64) {
     if value != 0 {
         // SAFETY: forwarded from the caller.
-        unsafe { retain_element(element_tag_from_code(kind as i32), value) };
+        unsafe { retain_element(element_tag_from_code(kind as u8), value) };
     }
 }
 
@@ -120,7 +120,7 @@ pub unsafe extern "C" fn pith_retain_value(value: i64, kind: i64) {
 pub unsafe extern "C" fn pith_release_value(value: i64, kind: i64) {
     if value != 0 {
         // SAFETY: forwarded from the caller.
-        unsafe { release_element(element_tag_from_code(kind as i32), value) };
+        unsafe { release_element(element_tag_from_code(kind as u8), value) };
     }
 }
 
@@ -133,7 +133,7 @@ pub unsafe extern "C" fn pith_release_values(words: *mut i64, count: i64, kind: 
     // SAFETY: forwarded from the caller.
     let words = unsafe { Vec::from_raw_parts(words, count as usize, count as usize) };
     // SAFETY: forwarded from the caller.
-    unsafe { release_elements(element_tag_from_code(kind as i32), &in_memory_order(words)) };
+    unsafe { release_elements(element_tag_from_code(kind as u8), &in_memory_order(words)) };
 }
 
 /// Put handles in memory order, highest first.

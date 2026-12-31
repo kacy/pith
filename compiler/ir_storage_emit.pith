@@ -1,5 +1,5 @@
 # ir_storage_emit.pith: function headers, local/global/TLS storage emission,
-# and ListTypeTag element-tag constants.
+# and the numbers of the kinds of values.
 #
 # sits at Layer 2 right above ir_primitives so ir_type_infer stays focused on
 # pure type/ABI queries while storage/TLS/header emission lives in one place.
@@ -120,11 +120,10 @@ pub fn ir_emit_zero_ret_endfunc():
     ir_emit("ret {end_r}")
     ir_emit("endfunc")
 
-# --- container / TLS / share element-tag codes (ListTypeTag ABI) -----------
+# --- the numbers of the kinds (runtime/src/child_kind.rs) ------------------
 
-# the element-tag code a heap kind is written as in the ir. these are the
-# codes `pith_list_new` / `pith_list_of` / `pith_share` / `pith_tls_*` take and the
-# kind-carrying map/list stores carry; matches ListTypeTag in the runtime.
+# the number that the ir has for a kind of value: of the elements of a container, a capture,
+# a thread-local, a value to share, and a child that a tracer reports. 0 is a plain value.
 pub fn ir_element_tag_code(kind: String) -> Int:
     return match kind:
         "string" => 1
@@ -132,11 +131,12 @@ pub fn ir_element_tag_code(kind: String) -> Int:
         "struct" | "tuple" => 4
         "bytes" => 5
         "closure" => 6
+        "weak" => 7
         "channel" => 8
         "sync" => 9
         _ => 0
 
-# materialize an element-tag code into a register, for container/TLS stores.
+# put the number of a kind into a register.
 pub fn ir_emit_element_tag_const(kind: String) -> Int:
     tag_r := ir_reg()
     ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")

@@ -872,7 +872,7 @@ unsafe fn maybe_suspect_struct(ptr: i64, h: &StructHeader) {
     }
     h.weak.fetch_add(1, Ordering::Relaxed);
     // SAFETY: Caller holds a strong count on `ptr`, buffered bit is set, and buffer owns a weak count.
-    unsafe { crate::cycle::cycle_suspect(ptr as usize, crate::cycle::CYCLE_KIND_STRUCT) };
+    unsafe { crate::cycle::cycle_suspect(ptr as usize, crate::child_kind::STRUCT) };
 }
 
 /// Drop a struct's buffered mark (overflow, or a collector drain). The

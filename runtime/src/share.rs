@@ -26,10 +26,7 @@
 //! another task updates a local count, which is how a missing mark shows up.
 //! `PITH_LOCAL_COUNTS=0` keeps every count atomic, for comparison.
 
-use crate::child_kind::{
-    CLOSURE as CHILD_CLOSURE, LIST as CHILD_LIST, STRUCT as CHILD_STRUCT,
-    WEAK as CHILD_WEAK,
-};
+use crate::child_kind;
 use crate::collections::list::ListTypeTag;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -37,8 +34,8 @@ use std::sync::Mutex;
 /// The mark a list, map or closure carries in its flag byte once shared.
 pub(crate) const CONTAINER_SHARED_FLAG: u8 = 0x80;
 
-/// Mark `value`, a heap value of the kind `tag` (an element tag code), and
-/// everything it reaches as shared.
+/// Mark `value`, a heap value of the kind `tag` (`child_kind`), and everything
+/// it reaches as shared.
 ///
 /// # Safety
 /// `value` must be a live value of that kind, or 0.
@@ -47,7 +44,7 @@ pub unsafe extern "C" fn pith_share(value: i64, tag: i64) {
     if value == 0 {
         return;
     }
-    let kind = crate::collections::list::element_tag_from_code(tag as i32);
+    let kind = crate::collections::list::element_tag_from_code(tag as u8);
     // SAFETY: Caller guarantees `value` is a live heap value matching `tag`.
     unsafe { share_value(value, kind) };
 }
@@ -66,28 +63,13 @@ pub unsafe extern "C" fn pith_share_into(holder: i64, value: i64, tag: i64) {
     }
 }
 
-#[inline(always)]
-fn tag_to_child_kind(tag: ListTypeTag) -> Option<u8> {
-    match tag {
-        ListTypeTag::Struct => Some(CHILD_STRUCT),
-        ListTypeTag::Closure => Some(CHILD_CLOSURE),
-        ListTypeTag::List => Some(CHILD_LIST),
-        // strings, bytes and channels hold no struct, and their own
-        // counts do not depend on a mark
-        _ => None,
-    }
-}
-
 pub(crate) unsafe fn share_value(value: i64, tag: ListTypeTag) {
-    let Some(child) = tag_to_child_kind(tag) else {
-        return;
-    };
     // the common case is a value with nothing to walk: one already shared, or
     // a spawn's closure over plain values. the work list stays empty, and so
     // unallocated, until a child turns up.
     let mut work: Vec<(i64, u8)> = Vec::new();
     // SAFETY: Caller guarantees `value` is a live heap value matching `tag`.
-    unsafe { mark_one(value, child, &mut work) };
+    unsafe { mark_one(value, tag as u8, &mut work) };
     while let Some((v, kind)) = work.pop() {
         // SAFETY: `v` and `kind` were reported as live child edges of a marked parent.
         unsafe { mark_one(v, kind, &mut work) };
@@ -101,12 +83,12 @@ unsafe fn mark_one(v: i64, kind: u8, work: &mut Vec<(i64, u8)>) {
         return;
     }
     let mut push = |c: i64, k: u8| {
-        if c != 0 && matches!(k, CHILD_LIST | CHILD_STRUCT | CHILD_CLOSURE | CHILD_WEAK) {
-            work.push((c, if k == CHILD_WEAK { CHILD_STRUCT } else { k }));
+        if c != 0 && matches!(k, child_kind::LIST | child_kind::STRUCT | child_kind::CLOSURE | child_kind::WEAK) {
+            work.push((c, if k == child_kind::WEAK { child_kind::STRUCT } else { k }));
         }
     };
     match kind {
-        CHILD_STRUCT => {
+        child_kind::STRUCT => {
             // SAFETY: Caller guarantees `v` is a live struct handle.
             if unsafe { crate::runtime_core::struct_mark_shared(v) } {
                 forget_owner(v);
@@ -114,20 +96,22 @@ unsafe fn mark_one(v: i64, kind: u8, work: &mut Vec<(i64, u8)>) {
                 unsafe { crate::cycle::struct_children(v, &mut push) };
             }
         }
-        CHILD_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: Caller guarantees `v` is a live closure handle.
             if unsafe { crate::runtime_core::closure_mark_shared(v) } {
                 // SAFETY: `v` is a live closure whose env slots can be enumerated.
                 unsafe { crate::runtime_core::cycle_closure_children(v, &mut push) };
             }
         }
-        CHILD_LIST => {
+        child_kind::LIST => {
             // SAFETY: Caller guarantees `v` is a live list handle.
             if unsafe { crate::collections::list::list_mark_shared(v) } {
                 // SAFETY: `v` is a live list whose owned elements can be enumerated.
                 unsafe { crate::collections::list::cycle_list_children(v, &mut push) };
             }
         }
+        // strings, bytes and channels hold no struct, and their own counts
+        // do not depend on a mark
         _ => {}
     }
 }

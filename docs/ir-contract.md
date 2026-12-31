@@ -785,22 +785,27 @@ Windows x64 returns a 16-byte struct through a hidden pointer, so
 `runtime_imports.rs` refuses to declare a pair-returning runtime function under
 any calling convention other than System V or Apple aarch64.
 
-**Runtime tag spaces (do not confuse them).** Two integer tag spaces cross the
-IR/runtime boundary for different purposes:
+**The kind of a value.** Some runtime calls take a value together with its kind,
+which says how to release it and whether it can lead to other values. These are
+the constructors and stores of containers, the calls for thread-locals,
+`pith_closure_set_env_rc`, `pith_share` and `pith_cc_visit`. The kind is a number.
+`runtime/src/child_kind.rs` defines the numbers, and `ir_element_tag_code` in
+`compiler/ir_storage_emit.pith` writes them:
 
-| Code | `ListTypeTag` (`collections/list/mod.rs`, documented in `abi.rs` / `ir_element_tag_code`): container, TLS & `pith_share` tags | `child_kind` (`child_kind.rs`): `pith_cc_visit` & closure environments |
-|------|-------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------|
-| `0` | `Primitive` (scalar / uncounted) | unused / plain |
-| `1` | `String` | `STRING` (closure environments; leaf to CC) |
-| `2` | `List` | `LIST` |
-| `3` | `Map` | `MAP` |
-| `4` | `Struct` | `SET` |
-| `5` | `Bytes` | `BYTES` (closure environments; leaf to CC) |
-| `6` | `Closure` | `STRUCT` (struct, boxed enum, tuple) |
-| `7` | `Set` | `CLOSURE` |
-| `8` | `Channel` | `WEAK` (reported by tracers for `pith_share`; skipped by CC) |
-| `9` | `Sync` | `CHANNEL` (cycle collector `CYCLE_KIND_CHANNEL` and closure environments) |
-| `10` | - | `SYNC` (closure environments) |
+| Number | Constant | Value |
+|--------|----------|-------|
+| `0` | none | A plain word without a count |
+| `1` | `STRING` | A string |
+| `2` | `LIST` | A list |
+| `4` | `STRUCT` | A value with the header of a struct: a struct, map, set, tuple, optional, result or boxed enum |
+| `5` | `BYTES` | Bytes |
+| `6` | `CLOSURE` | A function value |
+| `7` | `WEAK` | A weak reference to a struct, in a closure or from a tracer. `pith_share` follows it, and the cycle collector does not |
+| `8` | `CHANNEL` | A channel |
+| `9` | `SYNC` | A `Mutex`, `WaitGroup`, `Semaphore` or `AtomicInt` |
+
+`RUNTIME_ABI` includes these numbers. If one of them changes, `pith` refuses an
+older seed or `ir_driver`.
 
 **Synthesized `__*` symbol conventions.** The functions and globals that the
 compiler makes up have names that start with `__`. These files know some of

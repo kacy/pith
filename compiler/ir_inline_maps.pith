@@ -10,6 +10,8 @@ from checker import c_boxed_types
 from checker_guards import is_weak_field, is_written_field, struct_field_guard_of
 from checker_tables import c_get_expr_type, enum_instance_tids, extern_struct_declaration, interface_implementer_tids, is_constructor_name, is_interface_type, is_interface_value_type, is_runtime_buffer_type, struct_declared_module, struct_instance_base_name, struct_instance_tids
 from ir_common import ir_for_binding_names
+from ir_primitives import ir_trace_kind_enabled
+from ir_storage_emit import ir_element_tag_code
 from ir_symbols import ir_plain_method_name
 from ir_type_infer import ir_is_sync_primitive_name, ir_is_unsigned_word
 from pith_builtins import for_key, is_in_library
@@ -25,7 +27,6 @@ INLINE_KEY_WORDS_BIT := 44
 INLINE_RC_NONE := 0
 INLINE_RC_SINGLE_STRING := 1
 INLINE_RC_GENERAL := 2
-INLINE_TEXT_CODE := 1
 INLINE_WORD_BYTES := 8
 
 # concrete struct TypeIds approved for inline map storage in the active build.
@@ -83,48 +84,39 @@ fn inline_is_builtin_internal_struct(tid: Int, name: String) -> Bool:
         return true
     return ["Table", "Entries", "Mutex", "AtomicInt", "Semaphore", "WaitGroup", "ByteBuffer", "ByteArray", "Buffer"].contains(name)
 
-# map a concrete field TypeId directly to its runtime ListTypeTag code (or -1 if ineligible).
-# reads TypeInfo directly so classification never drifts across modules or same-named enums.
-fn inline_field_rc_code(ftid: Int) -> Int:
+# the kind that the value of a concrete field is counted as, "" for a plain one, or none if an
+# inline map can't store the field. reads TypeInfo directly so classification never drifts
+# across modules or same-named enums.
+fn inline_field_kind(ftid: Int) -> String?:
     if ftid < 0 or is_error_type(ftid) or is_array_type(ftid):
-        return -1
+        return none
     if ftid == TID_STRING:
-        return 1
+        return "string"
     if ftid == TID_BYTES:
-        return 5
+        return "bytes"
     if ftid == TID_VOID or ftid == TID_NONE or ftid == TID_ERR:
-        return -1
+        return none
     info := get_type_info(ftid)
     if info.kind == "primitive":
-        return 0
-    if info.kind == "list":
-        return 2
+        return ""
+    if info.kind == "list" or info.kind == "channel":
+        return info.kind
     if info.kind == "map" or info.kind == "set" or info.kind == "optional" or info.kind == "result" or info.kind == "tuple":
-        return 4
+        return "struct"
     if info.kind == "function":
-        return 6
-    if info.kind == "channel":
-        return 8
+        return "closure"
     if info.kind == "enum":
         for vlist in info.variant_types:
             if vlist.len() > 0:
-                return 4
-        return 0
+                return "struct"
+        return ""
     if info.kind == "struct":
         if is_interface_type(ftid) or is_interface_value_type(ftid) or extern_struct_declaration(ftid) >= 0:
-            return -1
+            return none
         if ir_is_sync_primitive_name(info.name):
-            return 9
-        return 4
-    return -1
-
-fn inline_visited_kind(code: Int) -> Int:
-    return match code:
-        2 => 2
-        4 => 6
-        6 => 7
-        8 => 9
-        _ => 0
+            return "sync"
+        return "struct"
+    return none
 
 # pack the Table.layout word for a concrete inline struct and key width (1 or 3 words).
 pub fn ir_inline_layout_word(struct_tid: Int, key_words: Int) -> Int:
@@ -136,15 +128,15 @@ pub fn ir_inline_layout_word(struct_tid: Int, key_words: Int) -> Int:
     mut only_str := true
     mut has_trace := false
     for ftid, i in info.field_types:
-        code := inline_field_rc_code(ftid)
-        layout = bit_or(layout, bit_shl(code, i * 4))
-        if code != 0:
+        kind := inline_field_kind(ftid).unwrap_or("")
+        layout = bit_or(layout, bit_shl(ir_element_tag_code(kind), i * 4))
+        if kind != "":
             rc_count += 1
-            if code == INLINE_TEXT_CODE:
+            if kind == "string":
                 str_word = i
             else:
                 only_str = false
-            if inline_visited_kind(code) != 0:
+            if ir_trace_kind_enabled(kind):
                 has_trace = true
     mut mode := INLINE_RC_NONE
     if rc_count == 1 and only_str:
@@ -302,7 +294,7 @@ fn is_inline_shape(tid: Int) -> Bool:
     if info.fields.len() < 1 or info.fields.len() > 8 or inline_is_builtin_internal_struct(tid, info.name):
         return false
     for ftid, i in info.field_types:
-        if info.field_mut[i] or inline_field_rc_code(ftid) < 0:
+        if info.field_mut[i] or inline_field_kind(ftid) == none:
             return false
     return not holds_sync_handle(tid, {})
 

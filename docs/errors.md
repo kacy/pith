@@ -1606,6 +1606,11 @@ A struct, a list or a map that the block makes around a guarded value reaches it
 as well: after `rack := Rack(shelf)` with a guarded `shelf`, `rack.shelf.rows =
 rows` is judged like `shelf.rows = rows`.
 
+A function that the block calls is judged by everything that it stores in a
+guarded argument. That includes what it doesn't get from the block: the value of a
+`threadlocal`, or the result of a function value. The error is at the call. Store
+a copy in the function.
+
 ```
 error[E276]: 'cache' is guarded, and this stores a value that shares a buffer with 'v', which this scope uses again, so the buffer is reached outside the lock
   16 |         cache.push(v)

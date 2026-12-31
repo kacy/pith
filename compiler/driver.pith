@@ -477,10 +477,10 @@ fn walk_imports(imports: List[String], positions: List[(Int, Int)], source_path:
         if canon_path != mod_path:
             walk.respellings.insert(import_respelling_key(source_path, mod_path), canon_path)
         # a file that is not finished imports this one, by itself or through others
-        if unfinished_files.contains(visit_key):
-            mut chain := [file_path]
-            chain.extend(unfinished_files)
-            walk.errors = [Diagnostic("error", "E235", "import cycle detected: " + chain.join(" -> "), source_path, line, col, "break the circular import by extracting shared declarations into a separate module")]
+        if let first = unfinished_files.index_of(visit_key):
+            mut cycle := unfinished_files.slice(first, unfinished_files.len())
+            cycle.push(visit_key)
+            walk.errors = [Diagnostic("error", "E235", "import cycle detected: " + cycle.join(" -> "), source_path, line, col, "break the circular import by extracting shared declarations into a separate module")]
             return roots
         if walk.visited.contains(visit_key):
             continue

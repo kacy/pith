@@ -13,6 +13,7 @@ from checker_state import CheckerSnapshot, initialize_checker, restore_checker_s
 from errors import Diagnostic, has_errors
 from sharing_lint import add_sharing_errors
 from type_names import separate_entry_types, separate_import_types, type_name_in
+import std.os.path as paths
 import std.time as time
 
 # where the time of a run went. the language server logs it on request. the clock costs
@@ -328,6 +329,16 @@ test "pipeline reports parse failures without checking":
     outcome := run_check_pipeline("__overlay_parse.pith")!
     assert(not outcome.parse_ok)
     assert(outcome.diags.len() > 0)
+    clear_source_overlays()
+
+test "an import cycle names its files in the order of their imports":
+    set_source_overlay("__cycle_main.pith", "import __cycle_a\n")
+    set_source_overlay("__cycle_a.pith", "import __cycle_b\n")
+    set_source_overlay("__cycle_b.pith", "import __cycle_a\n")
+    found := run_check_pipeline("__cycle_main.pith")!.diags[0]
+    files := found.message.split(" -> ").map(fn(path: String) => paths.base(path))
+    assert_eq(files.join(" "), "__cycle_a.pith __cycle_b.pith __cycle_a.pith")
+    assert_eq(found.file, "__cycle_b.pith")
     clear_source_overlays()
 
 test "definition map links uses of a local back to its binding":

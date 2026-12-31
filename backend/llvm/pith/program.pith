@@ -146,13 +146,15 @@ impl Program:
     pub fn keeps(name: String) -> String:
         if let mark = self.keepers.get(name):
             return mark
-        if PURE_MAP_READERS.contains(name):
+        if PURE_MAP_READERS.contains(name) and (self.in_library.contains(name) or self.is_builtin(name)):
             return KEEPS_HEADERS
         return if self.runtime.keeps.contains(name) and not self.functions.contains_key(name): KEEPS_HEADERS else: ""
 
     # whether a runtime call leaves the headers of every list and bytes alone.
     pub fn keeps_lists(name: String) -> Bool:
-        if name == "pith_cstring_release" or self.runtime.keeps.contains(name) or PURE_MAP_READERS.contains(name):
+        if name == "pith_cstring_release" or self.runtime.keeps.contains(name):
+            return true
+        if PURE_MAP_READERS.contains(name) and (self.in_library.contains(name) or self.is_builtin(name)):
             return true
         return is_inline_call(name) and not is_releasing_store(name)
 

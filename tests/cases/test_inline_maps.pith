@@ -1,4 +1,6 @@
 import std.bytes as bytes
+import std.json as json
+from std.json import decode_text as load_json_text
 
 # Inline-eligible structs across all RC modes and widths
 struct OneField:
@@ -55,6 +57,38 @@ struct GenericVal:
 struct WeakTarget:
     v: Int
 
+struct WeakFieldTarget:
+    v: Int
+
+struct WeakFieldHolder:
+    weak target: WeakFieldTarget? = none
+
+struct WeakLocalTarget:
+    v: Int
+
+struct GenericEqVal:
+    v: Int
+
+struct JsonWrapped:
+    pub n: Int
+
+struct JsonGenericDoc[T]:
+    pub items: Map[String, T]
+
+struct JsonAliased:
+    pub n: Int
+
+struct JsonAliasedDoc:
+    pub items: Map[String, JsonAliased]
+
+struct KeyCursor:
+    key: Int
+
+struct DummyRes:
+    x: Int
+
+threadlocal mut g_clear_map: Map[String, Rec4] := {}
+
 fn make_rec(id: Int, tag: String) -> Rec4:
     return Rec4(id, id * 10, 1, tag)
 
@@ -70,6 +104,41 @@ fn insert_fallible(mut m: Map[Int, Rec4], k: Int, raw: String) -> Int!:
 
 fn generic_has[V](m: Map[Int, V], k: Int) -> Bool:
     return m.contains_key(k)
+
+fn generic_same[T](a: T, b: T) -> Bool:
+    return a == b
+
+fn clear_global_map_and_make[T](ignored: T) -> DummyRes:
+    g_clear_map.clear()
+    return DummyRes(1)
+
+fn clear_list_and_make[T](mut xs: List[String], ignored: T) -> DummyRes:
+    xs.clear()
+    return DummyRes(1)
+
+fn replace_first_map(mut maps: List[Map[String, Rec4]]) -> String:
+    mut empty: Map[String, Rec4] := {}
+    maps[0] = empty
+    return "alive"
+
+fn decode_map_has[T](doc: String, k: String) -> Bool:
+    r := json.decode_text[JsonGenericDoc[T]](doc)
+    if r.is_ok:
+        return r.ok.items.contains_key(k)
+    return false
+
+fn decode_aliased_n(doc: String) -> Int:
+    r := load_json_text[JsonAliasedDoc](doc)
+    if r.is_ok:
+        return r.ok.items["k"].n
+    return -1
+
+fn test_defer_in_fused_update(mut m: Map[Int, Rec4]) -> Int:
+    mut observed := 0
+    if let rec = m.get(1):
+        defer observed = rec.score
+        m.insert(1, Rec4(rec.id, rec.score + 50, rec.count + 1, "after"))
+    return observed
 
 fn test_scalar_and_float():
     mut m1: Map[Int, OneField] := {1: OneField(10), 2: OneField(20)}
@@ -365,9 +434,90 @@ fn test_disqualifiers():
     assert(wref != none)
     print("disqualifiers=ok")
 
+fn test_security_and_memory_edges():
+    # C1: key_expr replaces container holding the map -> must not UAF inside if let body
+    mut inner: Map[String, Rec4] := {}
+    inner.insert("alive", Rec4(1, 10, 1, "safe-" + "payload-long-heap-string"))
+    mut maps: List[Map[String, Rec4]] := [inner]
+    mut seen_tag := ""
+    if let rec = maps[0].get(replace_first_map(maps)):
+        seen_tag = rec.tag
+    assert_eq(seen_tag, "safe-payload-long-heap-string")
+
+    # C2: generic function returning struct is NOT a pure struct constructor (tested against live inline map!)
+    mut xs: List[String] := ["heap-key-" + "0123456789abcdef"]
+    k0 := xs[0]
+    clear_list_and_make(xs, 1)
+    assert_eq(k0, "heap-key-0123456789abcdef")
+
+    g_clear_map.insert("a", Rec4(1, 2, 3, "keep-" + "heap-string-data"))
+    mut after_clear := ""
+    if let rec = g_clear_map.get("a"):
+        clear_global_map_and_make(1)
+        after_clear = rec.tag
+    assert_eq(after_clear, "keep-heap-string-data")
+
+    g_clear_map.insert("b", Rec4(4, 5, 6, "loop-" + "heap-string-data"))
+    mut loop_seen := ""
+    for _, rec in g_clear_map:
+        clear_global_map_and_make(2)
+        loop_seen = rec.tag
+    assert_eq(loop_seen, "loop-heap-string-data")
+
+    # C3: generic wrapper around json.decode_text + aliased import
+    assert(decode_map_has[JsonWrapped]("{{\"items\":{{\"k\":{{\"n\":7}}}}}}", "k"))
+    assert_eq(decode_aliased_n("{{\"items\":{{\"k\":{{\"n\":9}}}}}}"), 9)
+
+    # H5: generic identity equality must disqualify GenericEqVal
+    mut eqm: Map[Int, GenericEqVal] := {}
+    gv := GenericEqVal(11)
+    eqm.insert(1, gv)
+    assert(generic_same(eqm[1], gv))
+    assert(not generic_same(eqm[1], GenericEqVal(11)))
+
+    # H6: weak struct field target (initialized via field assignment from map element)
+    mut wfm: Map[Int, WeakFieldTarget] := {}
+    wft := WeakFieldTarget(22)
+    wfm.insert(1, wft)
+    wfh := WeakFieldHolder()
+    wfh.target = wfm[1]
+    assert(wfh.target != none)
+
+    mut wlm: Map[Int, WeakLocalTarget] := {}
+    wlt := WeakLocalTarget(33)
+    wlm.insert(1, wlt)
+    weak wl := wlm[1]
+    assert(wl != none)
+
+    # H7: aliased struct field key mutated inside if let body must insert under new key
+    mut km: Map[Int, Rec4] := {}
+    km.insert(1, Rec4(1, 10, 1, "one"))
+    c := KeyCursor(1)
+    c2 := c
+    if let rec = km.get(c.key):
+        c2.key = 999
+        km.insert(c.key, Rec4(rec.id, rec.score + 5, rec.count + 1, "moved"))
+    assert_eq(km[1].score, 10)
+    assert_eq(km[999].score, 15)
+
+    # H8: defer inside fused if let must observe original bound record
+    mut dm: Map[Int, Rec4] := {}
+    dm.insert(1, Rec4(1, 40, 1, "before"))
+    assert_eq(test_defer_in_fused_update(dm), 40)
+    assert_eq(dm[1].score, 90)
+
+    # L15: fused index assignment `m[k] = Rec4(...)`
+    key1 := 1
+    if let rec = dm.get(key1):
+        dm[key1] = Rec4(rec.id, rec.score + 10, rec.count + 1, "indexed")
+    assert_eq(dm[1].score, 100)
+    assert_eq(dm[1].tag, "indexed")
+    print("security_edges=ok")
+
 fn main():
     test_scalar_and_float()
     test_rec4_all_ops()
     test_string_and_bytes_keys()
     test_wide8_general_rc_and_sharing()
     test_disqualifiers()
+    test_security_and_memory_edges()

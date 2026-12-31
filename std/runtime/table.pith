@@ -158,6 +158,15 @@ pub fn new_table(size: Int) -> Table:
 
 # an empty table whose entries store struct fields inline after the key.
 pub fn new_inline_table(size: Int, layout: Int) -> Table:
+    words := val_words_of(layout)
+    kw := bit_and(bit_shr(layout, KEY_WORDS_BIT), 3)
+    mode := rc_mode_of(layout)
+    bad_words := words < 1 or words > 8
+    bad_key := kw != 1 and kw != 3
+    bad_size := size != (kw + words) * WORD
+    bad_str := mode == RC_SINGLE_STRING and single_str_word_of(layout) >= words
+    if bad_words or bad_key or bad_size or bad_str:
+        unsafe pith_runtime_error(ALLOCATION_FAILED)
     return Table(NO_SLOTS, bit_shl(size, SIZE_BIT), 0, layout)
 
 impl Drop for Table:
@@ -977,7 +986,7 @@ pub fn copy_table(table: Table) -> Table:
     size := size_of(table)
     count := count_of(table)
     if table.len == 0:
-        return new_inline_table(size, table.layout)
+        return if table.layout != 0: new_inline_table(size, table.layout) else: new_table(size)
     if table.layout != 0:
         return copy_inline_table(table)
     copy := Table(new_slots(count, size), table.shape, table.len, 0)
@@ -1217,8 +1226,8 @@ fn grow_inline(mut table: Table):
     if new_cap > 0x7fffffff:
         unsafe pith_runtime_error(ALLOCATION_FAILED)
     old_entries := if before == 0: Pointer(0) else: inline_entries_of(table)
-    entries := if before == 0: allocate(new_cap * size) elif count != before: checked(unsafe realloc(old_entries, new_cap * size)) else: old_entries
     slots := new_inline_slots(count)
+    entries := if before == 0: allocate(new_cap * size) elif count != before: checked(unsafe realloc(old_entries, new_cap * size)) else: old_entries
     unsafe:
         slots.store[Pointer](entries, -16)
         slots.store[Int](new_cap, -8)
@@ -1312,6 +1321,8 @@ unsafe fn find_slot_by_index(slots: Pointer, mask: Int, hash: Int, target_idx: I
             if inline_slot_index(slots, s) == target_idx:
                 return s
             same = without_first(same)
+        if pith_mask_eq16(slots.offset(at), EMPTY) != 0 or step > mask:
+            return -1
         step = step.wrapping_add(16)
         at = bit_and(at.wrapping_add(step), mask)
     return -1
@@ -1330,6 +1341,8 @@ unsafe fn rebind_moved_slot(slots: Pointer, mask: Int, hash: Int, old_idx: Int, 
                 slots.store[UInt32](new_idx.wrapping_uint32(), idx_off)
                 return
             same = without_first(same)
+        if pith_mask_eq16(slots.offset(at), EMPTY) != 0 or step > mask:
+            return
         step = step.wrapping_add(16)
         at = bit_and(at.wrapping_add(step), mask)
 
@@ -1882,18 +1895,27 @@ pub fn remove_inline_slot(mut map: Table, slot: Int):
 
 # remove an inline entry by its value pointer (used for zero-copy slice/substring remove).
 pub fn remove_inline_place(mut map: Table, place: Pointer):
-    if place.is_null():
+    if place.is_null() or map.len == 0 or bit_and(map.shape, MASK) == 0:
         return
     entries := inline_entries_of(map)
     size := size_of(map)
-    idx := place.address().wrapping_sub(entries.address()).wrapping_sub(key_size_of(map)) / size
+    if entries.is_null() or size <= 0:
+        return
+    delta := place.address().wrapping_sub(entries.address()).wrapping_sub(key_size_of(map))
+    if delta < 0 or delta >= map.len * size or delta % size != 0:
+        return
+    idx := delta / size
     entry := entries.offset(idx.wrapping_mul(size))
     hash := unsafe entry_hash_inline(entry, is_text_key(map))
     slot := unsafe find_slot_by_index(map.slots, mask_of(map), hash, idx)
+    if slot < 0:
+        return
     remove_inline_slot(map, slot)
 
 # materialize an inline value as a heap struct with its destructor attached.
 pub fn box_inline_at(place: Pointer, layout: Int, dtor: Int, retain: Bool) -> Int:
+    if place.is_null():
+        return 0
     words := val_words_of(layout)
     obj := unsafe pith_struct_alloc(words)
     if dtor != 0:

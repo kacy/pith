@@ -748,25 +748,44 @@ pub fn map_values_inline(map: Table, dtor: Int) -> List[Int]:
 
 # boxed values for `keys`, used by map formatting.
 pub fn map_values_for_inline(map: Table, keys: List[String], dtor: Int) -> List[Int]:
-    if map.len == 0:
+    count := keys.len()
+    if count == 0:
         return []
-    words := allocate(map.len * WORD)
+    words := allocate(count * WORD)
     mut i := 0
-    while i < keys.len():
+    while i < count:
         key := keys[i]
-        unsafe words.store[Int](box_inline_value(map, map_find_inline(map, key.pointer()), dtor), i * WORD)
+        place := map_find_inline(map, key.pointer())
+        if place.is_null():
+            mut j := i
+            while j < count:
+                unsafe words.store[Int](0, j * WORD)
+                j = j + 1
+            unsafe pith_value_list(words, count, STRUCT_LIST_KIND)
+            unsafe pith_map_has_no_text(key.pointer())
+        unsafe words.store[Int](box_inline_value(map, place, dtor), i * WORD)
         i = i + 1
-    return unsafe pith_value_list(words, map.len, STRUCT_LIST_KIND)
+    return unsafe pith_value_list(words, count, STRUCT_LIST_KIND)
 
 pub fn map_values_for_ikey_inline(map: Table, keys: List[Int], dtor: Int) -> List[Int]:
-    if map.len == 0:
+    count := keys.len()
+    if count == 0:
         return []
-    words := allocate(map.len * WORD)
+    words := allocate(count * WORD)
     mut i := 0
-    while i < keys.len():
-        unsafe words.store[Int](box_inline_value(map, map_find_ikey_inline(map, keys[i]), dtor), i * WORD)
+    while i < count:
+        key := keys[i]
+        place := map_find_ikey_inline(map, key)
+        if place.is_null():
+            mut j := i
+            while j < count:
+                unsafe words.store[Int](0, j * WORD)
+                j = j + 1
+            unsafe pith_value_list(words, count, STRUCT_LIST_KIND)
+            unsafe pith_map_has_no_number(key)
+        unsafe words.store[Int](box_inline_value(map, place, dtor), i * WORD)
         i = i + 1
-    return unsafe pith_value_list(words, map.len, STRUCT_LIST_KIND)
+    return unsafe pith_value_list(words, count, STRUCT_LIST_KIND)
 
 # entries for an inline map.
 pub fn map_entries_inline(map: Table, dtor: Int) -> Entries[String]:

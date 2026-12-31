@@ -3321,6 +3321,11 @@ fn ir_pure_expr_unchanged_in(expr_idx: Int, body_idx: Int) -> Bool:
             return false
     return true
 
+# a key expression that cannot be mutated indirectly through an aliased struct field or container.
+fn ir_is_stable_map_key_expr(idx: Int) -> Bool:
+    k := node_kind(idx)
+    return k == "ident" or k == "int_lit" or k == "int" or k == "integer" or k == "string_lit" or k == "string" or k == "str_lit" or k == "bool_lit" or k == "bool"
+
 # if `stmt_idx` is `m.insert(k, v)` or `m[k] = v` for the exact `(map_idx, key_idx)`, return `v`, else -1.
 fn ir_extract_fused_map_update_val(stmt_idx: Int, map_idx: Int, key_idx: Int) -> Int:
     mut cur := stmt_idx
@@ -3332,7 +3337,7 @@ fn ir_extract_fused_map_update_val(stmt_idx: Int, map_idx: Int, key_idx: Int) ->
         v2 := ir_method_call_arg_expr(n, 1)
         if ir_same_pure_expr(n.children[0], map_idx) and ir_same_pure_expr(k2, key_idx):
             return v2
-    if n.kind == "assign" and n.children.len() == 2:
+    if n.kind == "assignment" and n.value == "=" and n.children.len() == 2:
         lhs := get_node(n.children[0])
         if lhs.kind == "index" and lhs.children.len() >= 2:
             if ir_same_pure_expr(lhs.children[0], map_idx) and ir_same_pure_expr(lhs.children[1], key_idx):
@@ -3362,7 +3367,7 @@ fn ir_subtree_may_release_opaque_rc(idx: Int) -> Bool:
     kind := node.kind
     if kind == "lambda" or kind == "spawn":
         return false
-    if kind == "if_let" or kind == "if_let_expr" or kind == "while_let" or kind == "elif_let_branch" or kind == "match_expr" or kind == "try" or kind == "try_expr" or kind == "unwrap" or kind == "catch_expr" or kind == "catch_block":
+    if kind == "defer" or kind == "errdefer" or kind == "if_let" or kind == "if_let_expr" or kind == "while_let" or kind == "elif_let_branch" or kind == "match_expr" or kind == "try" or kind == "try_expr" or kind == "unwrap" or kind == "catch_expr" or kind == "catch_block":
         return true
     if ir_is_binding_kind(kind):
         parts := ir_collect_bind_parts(node)
@@ -3407,7 +3412,7 @@ fn ir_try_emit_if_let_map_get(node: Node) -> Bool:
     # fast path 1: single-lookup fused update (`if let v = m.get(k): ... m.insert(k, expr)`)
     if body.kind == "block" and body.children.len() >= 1 and get_node(map_idx).kind == "ident":
         map_name := get_node(map_idx).value
-        if ir_pure_read_expr(key_idx) and not ir_subtree_assigns_name(body_idx, map_name) and ir_pure_expr_unchanged_in(key_idx, body_idx):
+        if ir_is_stable_map_key_expr(key_idx) and not ir_subtree_assigns_name(body_idx, map_name) and ir_pure_expr_unchanged_in(key_idx, body_idx):
             last_i := body.children.len() - 1
             val_idx := ir_extract_fused_map_update_val(body.children[last_i], map_idx, key_idx)
             if val_idx >= 0 and ir_subtree_keeps_storage(val_idx, none) and not ir_subtree_may_release_opaque_rc(val_idx):
@@ -3519,15 +3524,12 @@ fn ir_try_emit_if_let_map_get(node: Node) -> Bool:
     # fast path 2: read-only borrowed inline place (`if let rec = m.get(k): ... rec.field ...`)
     if let minfo = inline_opt:
         map_stable := get_node(map_idx).kind != "ident" or not ir_subtree_assigns_name(body_idx, get_node(map_idx).value)
-        if map_stable and ir_var_only_field_reads(body_idx, pat.value) and ir_subtree_keeps_storage(body_idx, none) and not ir_subtree_may_release_opaque_rc(body_idx):
-            later_drops := ir_later_operands_drop([map_idx, key_idx])
+        if map_stable and ir_subtree_keeps_storage(key_idx, none) and ir_var_only_field_reads(body_idx, pat.value) and ir_subtree_keeps_storage(body_idx, none) and not ir_subtree_may_release_opaque_rc(body_idx):
             map_r := ir_expr(map_idx)
-            map_pin := ir_pin_inflight(map_idx, map_r, later_drops[0])
             key_r := ir_expr(key_idx)
             place_r := ir_reg()
             ir_emit_call2(place_r, "map_find{minfo.key_suffix}_inline", "int", map_r, key_r)
             ir_release_owned_index_key(key_idx, key_r)
-            ir_unpin_inflight(map_r, map_pin)
             cond_r := ir_reg()
             ir_emit("neq {cond_r} {place_r} {ir_zero_reg()}")
             then_l := ir_label()
@@ -3853,7 +3855,6 @@ fn ir_emit_for_map_direct_values(node: Node, names: IrForBindingNames, keyed_typ
     fseen := "__for_seen_{fid}"
     fat := "__for_at_{fid}"
     fent := "__for_ent_{fid}"
-    foff := "__for_off_{fid}"
     ir_emit("store {fslots} {slots_r}")
     ir_emit("store {fcount} {count_r}")
     ir_zero_slot(fat)
@@ -3883,10 +3884,7 @@ fn ir_emit_for_map_direct_values(node: Node, names: IrForBindingNames, keyed_typ
         ir_emit("mark kind {fseen} int")
         ir_emit("mark kind {fat} int")
         ir_emit("mark kind {fent} int")
-        if minfo_opt != none:
-            ir_emit("mark kind {foff} int")
-        else:
-            ir_emit("mark kind {ir_loop_var_slot_name(fid, names.index_name)} {ir_count_mark_family(value_type)}")
+        ir_emit("mark kind {ir_loop_var_slot_name(fid, names.index_name)} {ir_count_mark_family(value_type)}")
     outer_l := ir_label()
     outer_body_l := ir_label()
     inner_l := ir_label()
@@ -3926,8 +3924,8 @@ fn ir_emit_for_map_direct_values(node: Node, names: IrForBindingNames, keyed_typ
     ir_emit("add {slot_r} {ir_load_slot(fat)} {grp_i}")
     not_slot_r := ir_reg()
     ir_emit("bnot {not_slot_r} {slot_r}")
-    stride := if let m = minfo_opt: m.entry_size else: (if keyed_type == "map_int": 16 else: 32)
-    key_bytes := if let m = minfo_opt: m.key_words * 8 else: (if keyed_type == "map_int": 8 else: 24)
+    stride := if keyed_type == "map_int": 16 else: 32
+    key_bytes := if keyed_type == "map_int": 8 else: 24
     stride_r := ir_reg()
     ir_emit("iconst {stride_r} {stride}")
     entry_r := ir_reg()
@@ -3937,21 +3935,15 @@ fn ir_emit_for_map_direct_values(node: Node, names: IrForBindingNames, keyed_typ
     off_r := ir_reg()
     ir_emit("add {off_r} {entry_r} {kb_r}")
     labels := IrLoopLabels(inner_l, body_l, step_l, end_l)
-    if let minfo = minfo_opt:
-        ir_emit("store {foff} {off_r}")
-        prev := ir_push_inline_place(names.index_name, "{fslots}|{foff}", minfo.struct_tid)
-        ir_emit_for_body(node, labels, [])
-        ir_pop_inline_place(names.index_name, prev)
-    else:
-        outer := ir_enter_loop_names(fid, names)
-        sr2 := ir_load_slot(fslots)
-        v_rc := ir_rc_kind(value_type)
-        val_r := ir_reg()
-        ir_emit_call2(val_r, "pith_load_u64", if v_rc.len() > 0: v_rc else: "int", sr2, off_r)
-        ir_var_types.insert(names.index_name, if value_type.len() > 0: value_type else: "unknown")
-        ir_emit_name_store(names.index_name, val_r)
-        ir_emit_for_body(node, labels, [])
-        ir_restore_loop_names(names, outer)
+    outer := ir_enter_loop_names(fid, names)
+    sr2 := ir_load_slot(fslots)
+    v_rc := ir_rc_kind(value_type)
+    val_r := ir_reg()
+    ir_emit_call2(val_r, "pith_load_u64", if v_rc.len() > 0: v_rc else: "int", sr2, off_r)
+    ir_var_types.insert(names.index_name, if value_type.len() > 0: value_type else: "unknown")
+    ir_emit_name_store(names.index_name, val_r)
+    ir_emit_for_body(node, labels, [])
+    ir_restore_loop_names(names, outer)
     e_cur := ir_load_slot(fent)
     one_r := ir_reg()
     ir_emit("iconst {one_r} 1")
@@ -3979,7 +3971,7 @@ fn ir_emit_for_map_stmt(node: Node, names: IrForBindingNames, iter_type: String)
     keyed_type := ir_bytes_keyed_type(node.children[0], iter_type)
     only_values := names.value_name == "_"
     inline_opt := ir_inline_map_info_for_tid(map_tid)
-    if only_values and ir_for_map_borrows_values(node) and ir_expr_is_borrowed(node.children[0]):
+    if only_values and ir_for_map_borrows_values(node) and ir_expr_is_borrowed(node.children[0]) and not ir_subtree_may_release_opaque_rc(node.children[1]):
         can_direct := if inline_opt != none: ir_var_only_field_reads(node.children[1], names.index_name) else: true
         if can_direct:
             ir_emit_for_map_direct_values(node, names, keyed_type, inline_opt)

@@ -1,7 +1,7 @@
 # ir_rc_lifecycle.pith: ownership/borrow classification, RC prologue prepass,
 # task-owner/stack-closure/cascade analysis, operand pinning, and exit cleanup.
 
-from ast import Node, branch_ends, get_node, node_child, node_child_count, node_kind, node_value
+from ast import Node, branch_ends, extern_library, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target, called_declaration
 from types import get_type_info
 from return_paths import statement_always_diverges
@@ -16,7 +16,7 @@ from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, 
 from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_pattern_slot_kinds_for
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key, ir_emit_array_prologue
 from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
-from ir_analysis import IrBodyNameStats, ir_bound_names, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_index_stores_plain_word, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
+from ir_analysis import IrBodyNameStats, ir_bound_names, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_index_stores_plain_word, ir_is_plain_struct_ctor_call, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
 from ir_inline_maps import ir_is_inline_map_expr
 
 # the functions of std.runtime.maps that give a value, by what happens to its count. a getter
@@ -1365,10 +1365,13 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
         if ir_name_is_func_local(callee.value) or ir_loop_var_slot(callee.value).len() > 0 or ir_global_slot_names.contains(callee.value):
             return false
         resolved := ir_ident_callee(callee.value).name
+        declaration := called_declaration(idx)
+        if declaration >= 0 and extern_library(get_node(declaration)) != "":
+            return false
         if ir_is_declared_callable(resolved):
             if not ir_is_storage_keeper(resolved):
                 return false
-        elif c_get_expr_type(idx) >= 0 and get_type_info(c_get_expr_type(idx)).kind == "struct" and ir_lookup_name_type(callee.value) != "closure":
+        elif ir_is_plain_struct_ctor_call(idx):
             sinfo := get_type_info(c_get_expr_type(idx))
             for fname in sinfo.fields:
                 d_idx := ir_struct_field_default_node(sinfo.name, fname)

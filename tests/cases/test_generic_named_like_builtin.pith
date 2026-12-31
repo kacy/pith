@@ -1,20 +1,56 @@
-# a generic function of the program can have the name of a builtin, with other parameters
-fn filter[T](value: T) -> List[T]:
-    return [value]
+# a generic function of the program that has the name of a builtin is the one that a call means, in
+# its own module and where it is imported. `filter` and `map` ran the builtin without a word, and
+# the others were held to the parameters of the builtin.
+import own_lock_names_builtin as other
+import generic_named_like_builtin_lib as lib
+from generic_named_like_builtin_lib import reduce, Semaphore
 
-fn map[T](value: T, keep: fn(T) -> Bool) -> Int:
-    return if keep(value): 1 else: 0
+fn filter[T](xs: List[T], drop: fn(T) -> Bool) -> List[T]:
+    mut out: List[T] := []
+    for x in xs:
+        if not drop(x):
+            out.push(x)
+    return out
 
-fn reduce[T](value: T) -> T:
-    return value
+fn map[T](x: T, n: Int) -> List[T]:
+    mut out: List[T] := []
+    for _ in 0..n:
+        out.push(x)
+    return out
 
-fn sha256_blocks[T](value: T, times: Int) -> (T, Int):
-    return (value, times)
+fn max[T](xs: List[T]) -> T:
+    return xs[xs.len() - 1]
 
-fn count(rows: List[String]) -> Int:
-    return filter(1).len() + reduce(2) + rows.len()
+fn Mutex[T](x: T) -> List[T]:
+    return [x]
+
+fn Channel[T](x: T) -> (T, T):
+    return (x, x)
+
+fn Array[T](x: T, y: T) -> List[T]:
+    return [y, x]
+
+fn assert_eq[T](x: T) -> T:
+    return x
+
+# this one is not generic, and gets a function, as the builtin can
+fn Pointer(f: fn(Int) -> Int) -> Int:
+    return f(3)
+
+fn twice(x: Int) -> Int:
+    return x * 2
+
+fn call(Pointer: fn(fn(Int) -> Int) -> String) -> String:
+    return Pointer(twice)
 
 fn main():
-    rows := ["a"]
-    print("{map(rows, fn(given: List[String]) => given.len() > 0)} {sha256_blocks(4, 2)}")
-    print("{await spawn count(rows)}")
+    print("{filter([1, 2, 3], fn(x: Int) => x > 1)} {filter(["a", "bc"], fn(x: String) => x.len() == 1)}")
+    print("{map("a", 3)} {map(1, 2)}")
+    print("{max([1, 5, 3])} {max(["a", "b"])}")
+    print("{Mutex(1)} {Mutex("s")} {Mutex[String?]("s")[0] == none}")
+    print("{Channel(4)} {Channel[Int?](5).0 == none} {Array(1, 2)} {Array[String]("a", "b")}")
+    print("{assert_eq(4)} {assert_eq("four")}")
+    print("{Pointer(twice)} {call(fn(f: fn(Int) -> Int) => "r{f(4)}")}")
+    print("{reduce("s", false)} {reduce(3, true)} {Semaphore("x").len()} {lib.reduce(1, true)}")
+    print(lib.own())
+    print("builtin elsewhere: {other.used(other.locks())}")

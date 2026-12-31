@@ -24,7 +24,7 @@ import checker_tables as ct
 from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, declaration_module, struct_declared_module, is_runtime_buffer_type, interface_declaration_node, declaration_has_generic_params, is_interface_type, is_interface_value_type, encode_tid_list, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string, enum_instance_base_name, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, struct_default_of, type_implements_drop
 from checker_instances import enter_request, enter_type_request, note_decoded_type, note_instance_call
 from checker_unlocks import check_unlocks
-from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
+from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, note_deferred_locals, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_misplaced_array
 from checker_equality import types_structurally_equal, types_compatible, is_same_type
 from checker_extern import check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
@@ -1154,6 +1154,7 @@ fn check_defer_body(node: Node, scope_id: Int):
         # the emitter.
         check_statement(inner_idx, scope_id)
         if not defer_body_has_forbidden_node(inner_idx, true):
+            note_deferred_locals(inner_idx)
             return
     report_error_with_fix_at(statement_idx, "E260", "a deferred statement must be a plain side-effect (no return/fail/break/continue, no `!`/`?`, no defer or binding)", "move the control flow out of the defer, or wrap the cleanup in a helper function")
 

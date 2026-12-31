@@ -781,15 +781,14 @@ fn is_frozen_mutator_call(node: Node) -> Bool:
 # run frozen-mutation (E275) and lock-escape (E276) checks over `body_idx`.
 pub fn check_guard_rules(body_idx: Int):
     check_frozen_writes(body_idx)
-    note_deferred_locals(body_idx, false)
     check_lock_escapes(body_idx, body_idx)
 
-fn note_deferred_locals(idx: Int, is_deferred: Bool):
-    node := get_node(idx)
-    if is_deferred and node.kind == "ident" and definition_of_contains(idx):
+# note the locals that a statement of a `defer` or an `errdefer` names
+pub fn note_deferred_locals(idx: Int):
+    if node_kind(idx) == "ident" and definition_of_contains(idx):
         deferred_locals.insert(definition_of_get(idx), true)
-    for child in node.children:
-        note_deferred_locals(child, is_deferred or node.kind == "defer" or node.kind == "errdefer")
+    for child in get_node(idx).children:
+        note_deferred_locals(child)
 
 # the first frozen field on a path such as `a.b[i].c`, or ""
 fn frozen_field_on_path(idx: Int) -> String:

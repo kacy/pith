@@ -28,6 +28,12 @@ impl LLVM:
     pub fn tool(name: String) -> String:
         return paths.join(self.bin, name)
 
+    # which llvm this is: the file of its clang, and when that was written. an update can put
+    # another llvm in the same place.
+    pub fn identity() -> String!:
+        clang := fs.real_path(self.tool("clang"))!
+        return "{clang} {fs.modified_nanos(clang)!}"
+
 # the llvm with its tools in a directory.
 pub fn llvm_in(bin: String) -> LLVM:
     return LLVM(bin)
@@ -132,6 +138,20 @@ test "llvm is found on the path or where packages put it":
     linked := process.command("ln").args(["-s", paths.join(root, "lib/llvm-18/bin/clang"), path]).run()!
     assert_eq(linked, 0)
     assert_eq(find_tools(path, homes), brewed)
+
+test "an llvm is the same one through a link, and another one after an update":
+    root := fs.real_path(fs.make_temp_dir("pith-find-llvm-")!)!
+    defer fs.remove_tree(root)
+    first := llvm_in(install(root, "lib/llvm-21/bin", LLVM_TOOLS)!)
+    second := llvm_in(install(root, "lib/llvm-22/bin", LLVM_TOOLS)!)
+    known := first.identity()!
+    assert(known != second.identity()!)
+    linked := process.command("ln").args(["-s", first.bin, paths.join(root, "bin")]).run()!
+    assert_eq(linked, 0)
+    assert_eq(llvm_in(paths.join(root, "bin")).identity()!, known)
+    sleep(20)
+    fs.write(first.tool("clang"), "new")!
+    assert(first.identity()! != known)
 
 test "versions are read from what clang prints":
     assert_eq(major_version("Ubuntu clang version 18.1.3 (1ubuntu1)\nTarget: x86_64"), 18)

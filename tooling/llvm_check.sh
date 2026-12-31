@@ -97,6 +97,30 @@ for name in library_test table_test; do
   bad=1
 done
 
+# whether a build makes the library again when it has another llvm than the build before it. the
+# other one here runs the same tools, from a directory of its own.
+library_of_two_llvms() {
+  local library=target/release/pith_library.llvm.o tool first
+  mkdir "$work/other"
+  for tool in clang opt llc; do
+    printf '#!/bin/sh\nexec "%s" "$@"\n' "$(command -v "$tool")" >"$work/other/$tool"
+    chmod +x "$work/other/$tool"
+  done
+  ./target/release/pith build tests/cases/test_sets.pith -o "$work/sets" || return 1
+  first=$(cat "$library.llvm")
+  PATH="$work/other:$PATH" ./target/release/pith build tests/cases/test_sets.pith -o "$work/sets" || return 1
+  grep -q "/other/clang " "$library.llvm" || { echo "the library is still the one of $first"; return 1; }
+  # nothing changed for the next build
+  touch "$work/before"
+  PATH="$work/other:$PATH" ./target/release/pith build tests/cases/test_sets.pith -o "$work/sets" || return 1
+  [ "$work/before" -nt "$library" ] || { echo "the library was made again for the same llvm"; return 1; }
+  ./target/release/pith build tests/cases/test_sets.pith -o "$work/sets" || return 1
+  [ "$(cat "$library.llvm")" = "$first" ] || { echo "the library is not made again for the first llvm"; return 1; }
+}
+
+echo "--- the library of two llvms ---"
+library_of_two_llvms >"$work/two_llvms.log" 2>&1 || { tail -n 5 "$work/two_llvms.log"; echo "FAIL the library of two llvms"; bad=1; }
+
 # whether the library made for a mac has what a program for a mac calls. apple's `ld -r` would
 # hide that, and the one here can't read these objects, so neither may go through it.
 mac_library() {

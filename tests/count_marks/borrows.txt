@@ -359,3 +359,35 @@ label L1; load 7 __copy; load 8 i; call 9 pith_list_get_value string 2 7 8; call
 label L2; load 12 __copy; call 13 pith_list_release_handle void 1 12; iconst 99 0; ret 99; endfunc
 > f: `callc 10 4 int 1 9` can drop 9 while it still uses it
 > f: `call 11 pith_print_cstr void 1 9` uses 9, which `callc 10 4 int 1 9` can have dropped
+
+== a loop over a fresh counted list literal only needs the literal
+func f 2 void; param s; param each; load 1 s; call 2 pith_cstring_retain void 1 1; iconst 3 1; iconst 4 1; iconst 5 0; call 6 pith_list_of list 10 3 4 1 5 5 5 5 5 5 5; load 7 each; iconst 8 0
+label L1; call 9 pith_list_get_value string 2 6 8; callc 10 7 int 1 9; call 11 pith_print_cstr void 1 9; brif 10 L1 L2
+label L2; call 12 pith_list_release_handle void 1 6; iconst 99 0; ret 99; endfunc
+
+== a fresh tagged list filled with pushes stays private while nothing else holds it
+func f 2 void; param s; param each; load 1 s; iconst 2 1; call 3 pith_list_new list 1 2; call 4 pith_list_push_value void 2 3 1; load 5 each; iconst 6 0
+label L1; call 7 pith_list_get_value string 2 3 6; callc 8 5 int 1 7; call 9 pith_print_cstr void 1 7; brif 8 L1 L2
+label L2; call 10 pith_list_release_handle void 1 3; iconst 99 0; ret 99; endfunc
+
+== releasing a fresh list literal still drops an element borrowed from it
+func f 1 void; param s; load 1 s; call 2 pith_cstring_retain void 1 1; iconst 3 1; iconst 4 1; iconst 5 0; call 6 pith_list_of list 10 3 4 1 5 5 5 5 5 5 5; iconst 7 0
+call 8 pith_list_get_value string 2 6 7; call 9 pith_list_release_handle void 1 6; call 10 pith_print_cstr void 1 8; iconst 99 0; ret 99; endfunc
+> f: `call 10 pith_print_cstr void 1 8` uses 8, which `call 9 pith_list_release_handle void 1 6` can have dropped
+
+== a fresh list literal captured by a closure can be cleared by that closure
+func f 2 void; param s; param cl; load 1 s; call 2 pith_cstring_retain void 1 1; iconst 3 1; iconst 4 1; iconst 5 0; call 6 pith_list_of list 10 3 4 1 5 5 5 5 5 5 5; load 7 cl; iconst 8 0
+call 9 pith_closure_set_env void 3 7 8 6; call 10 pith_list_get_value string 2 6 8; callc 11 7 int 0; call 12 pith_print_cstr void 1 10; call 13 pith_list_release_handle void 1 6; iconst 99 0; ret 99; endfunc
+> f: `call 12 pith_print_cstr void 1 10` uses 10, which `callc 11 7 int 0` can have dropped
+
+== a fresh list pushed into another list is no longer private
+func f 3 void; param outer; param s; param each; load 1 outer; load 2 s; call 3 pith_cstring_retain void 1 2; iconst 4 1; iconst 5 1; iconst 6 0; call 7 pith_list_of list 10 4 5 2 6 6 6 6 6 6 6
+call 8 pith_list_push_value void 2 1 7; load 9 each; iconst 10 0; call 11 pith_list_get_value string 2 7 10; callc 12 9 int 1 11; call 13 pith_print_cstr void 1 11; call 14 pith_list_release_handle void 1 7; iconst 99 0; ret 99; endfunc
+> f: `callc 12 9 int 1 11` can drop 11 while it still uses it
+> f: `call 13 pith_print_cstr void 1 11` uses 11, which `callc 12 9 int 1 11` can have dropped
+
+== an untagged list literal does not count as private
+func f 2 void; param s; param each; load 1 s; iconst 2 0; iconst 3 1; call 4 pith_list_of list 10 2 3 1 2 2 2 2 2 2 2; load 5 each
+call 6 pith_list_get_value string 2 4 2; callc 7 5 int 1 6; call 8 pith_print_cstr void 1 6; call 9 pith_list_release_handle void 1 4; iconst 99 0; ret 99; endfunc
+> f: `callc 7 5 int 1 6` can drop 6 while it still uses it
+> f: `call 8 pith_print_cstr void 1 6` uses 6, which `callc 7 5 int 1 6` can have dropped

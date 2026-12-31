@@ -12,6 +12,23 @@ TAIL_READ_CHUNK_BYTES := 67108864
 # How much is scanned for punctuation at a time, so that it and the positions fit in the cache.
 WINDOW_BYTES := 16384
 
+NEWLINE := 10
+SPACE := 32
+QUOTE := 34
+COMMA := 44
+MINUS := 45
+ZERO := 48
+COLON := 58
+OPEN_BRACKET := 91
+BACKSLASH := 92
+CLOSE_BRACKET := 93
+OPEN_BRACE := 123
+CLOSE_BRACE := 125
+# the words of JSON as bytes.read_word gives them
+TRUE_WORD := 0x65757274
+FALSE_WORD := 0x65736c6166
+NULL_WORD := 0x6c6c756e
+
 enum CmpOp:
     Eq
     Ne
@@ -125,7 +142,7 @@ impl Run:
             io.write_stdout_bytes(part.out.take_bytes()) catch 0
 
 fn is_ws(b: Int) -> Bool:
-    return b == 32 or b == 9 or b == 13 or b == 10
+    return b == SPACE or b == 9 or b == 13 or b == NEWLINE
 
 fn bytes_eq_slice(data: Bytes, start: Int, end: Int, target: Bytes) -> Bool:
     n := target.len()
@@ -146,7 +163,7 @@ fn read_int(data: Bytes, start: Int, end: Int, into: Member) -> Bool:
         return false
     mut i := start
     mut neg := false
-    if data[i] == 45:
+    if data[i] == MINUS:
         neg = true
         i += 1
         if i >= end:
@@ -253,6 +270,7 @@ impl FlatQuery:
             if member.start < record:
                 return Verdict.Differs
             op := condition.op
+            # t, f or n for a word, which the scan has checked
             first := data[member.start]
             mut fits := false
             match condition.literal:
@@ -309,47 +327,39 @@ fn compare_text(data: Bytes, start: Int, end: Int, op: CmpOp, target: Bytes) -> 
             return compare(difference, op, 0)
     return compare(length, op, target.len())
 
-fn is_valid_json_number(data: Bytes, start: Int, end: Int) -> Bool:
-    if start >= end:
-        return false
-    mut i := start
-    if data[i] == 45:
-        i += 1
-        if i >= end:
-            return false
-    if data[i] == 48:
-        i += 1
-    elif data[i] >= 49 and data[i] <= 57:
-        i += 1
-        while i < end and data[i] >= 48 and data[i] <= 57:
-            i += 1
-    else:
-        return false
-    if i < end and data[i] == 46:
-        i += 1
-        if i >= end or data[i] < 48 or data[i] > 57:
-            return false
-        while i < end and data[i] >= 48 and data[i] <= 57:
-            i += 1
-    if i < end and (data[i] == 101 or data[i] == 69):
-        i += 1
-        if i < end and (data[i] == 43 or data[i] == 45):
-            i += 1
-        if i >= end or data[i] < 48 or data[i] > 57:
-            return false
-        while i < end and data[i] >= 48 and data[i] <= 57:
-            i += 1
-    return i == end
+fn is_digit(byte: Int) -> Bool:
+    return byte >= 48 and byte <= 57
 
+fn digits_end(data: Bytes, start: Int, end: Int) -> Int:
+    mut at := start
+    while at < end and is_digit(data[at]):
+        at += 1
+    return at
+
+# Whether `[start, end)` is a number, `true`, `false` or `null` as JSON writes them.
 fn is_valid_json_scalar(data: Bytes, start: Int, end: Int) -> Bool:
-    len := end - start
-    if len == 4 and data[start] == 116 and data[start + 1] == 114 and data[start + 2] == 117 and data[start + 3] == 101:
+    length := end - start
+    word := key_word(data, start, length)
+    if (length == 4 and (word == TRUE_WORD or word == NULL_WORD)) or (length == 5 and word == FALSE_WORD):
         return true
-    if len == 5 and data[start] == 102 and data[start + 1] == 97 and data[start + 2] == 108 and data[start + 3] == 115 and data[start + 4] == 101:
-        return true
-    if len == 4 and data[start] == 110 and data[start + 1] == 117 and data[start + 2] == 108 and data[start + 3] == 108:
-        return true
-    return is_valid_json_number(data, start, end)
+    first := if start < end and data[start] == MINUS: start + 1 else: start
+    mut at := digits_end(data, first, end)
+    # no digits, or a zero with others after it
+    if at == first or (data[first] == ZERO and at > first + 1):
+        return false
+    if at < end and data[at] == 46:
+        fraction := at + 1
+        at = digits_end(data, fraction, end)
+        if at == fraction:
+            return false
+    # e or E
+    if at < end and bit_or(data[at], 32) == 101:
+        at += 1
+        exponent := if at < end and (data[at] == 43 or data[at] == MINUS): at + 1 else: at
+        at = digits_end(data, exponent, end)
+        if at == exponent:
+            return false
+    return at == end
 
 # Print what the query wants of the record at `[start, end)`, or add it to the sum.
 fn emit_flat_match(data: Bytes, start: Int, end: Int, query: FlatQuery, sum: Sum, out: ByteBuffer):
@@ -363,12 +373,12 @@ fn emit_flat_match(data: Bytes, start: Int, end: Int, query: FlatQuery, sum: Sum
         Output.Whole => out.write_range(data, start, end - start)
         Output.Field => write_member(data, start, query.columns[0], query.raw_output, out)
         Output.Project =>
-            out.write_word(123, 1)
+            out.write_word(OPEN_BRACE, 1)
             for member, i in query.columns:
                 out.write(query.labels[i]) catch 0
                 write_member(data, start, member, false, out)
-            out.write_word(125, 1)
-    out.write_word(10, 1)
+            out.write_word(CLOSE_BRACE, 1)
+    out.write_word(NEWLINE, 1)
 
 fn write_member(data: Bytes, record: Int, member: Member, without_quotes: Bool, out: ByteBuffer):
     if member.start < record:
@@ -406,7 +416,7 @@ fn scan_tokens(data: Bytes, tokens: List[Int], count: Int, first: Int, query: Fl
     mut token := first + 1
     # everything before this position has been read
     mut read := record + 1
-    if token < count and data[tokens[token]] == 125:
+    if token < count and data[tokens[token]] == CLOSE_BRACE:
         query.next = token + 1
         return if is_blank(data, read, tokens[token]): query.verdict(data, record) else: Verdict.AskParser
     while token + 3 < count:
@@ -414,12 +424,12 @@ fn scan_tokens(data: Bytes, tokens: List[Int], count: Int, first: Int, query: Fl
         key := tokens[token]
         key_end := tokens[token + 1]
         colon := tokens[token + 2]
-        if data[key] != 34 or data[colon] != 58 or (key != read and not is_blank(data, read, key)) or (colon != key_end + 1 and not is_blank(data, key_end + 1, colon)):
+        if data[key] != QUOTE or data[colon] != COLON or (key != read and not is_blank(data, read, key)) or (colon != key_end + 1 and not is_blank(data, key_end + 1, colon)):
             return Verdict.AskParser
         token += 3
         mut start := colon + 1
         mut end := tokens[token]
-        is_text := data[end] == 34
+        is_text := data[end] == QUOTE
         if is_text:
             if token + 2 >= count or (end != start and not is_blank(data, start, end)):
                 return Verdict.AskParser
@@ -429,7 +439,7 @@ fn scan_tokens(data: Bytes, tokens: List[Int], count: Int, first: Int, query: Fl
             if end != tokens[token] and not is_blank(data, end, tokens[token]):
                 return Verdict.AskParser
         else:
-            if data[start] <= 32:
+            if data[start] <= SPACE:
                 start = skip_space(data, start, end)
             # most scalars are whole numbers of up to 15 digits
             digits := bit_and(bytes.mask_lt16(data, start, 58), bit_xor(bytes.mask_lt16(data, start, 48), 65535))
@@ -438,14 +448,14 @@ fn scan_tokens(data: Bytes, tokens: List[Int], count: Int, first: Int, query: Fl
                 if not is_valid_json_scalar(data, start, end):
                     return Verdict.AskParser
         after := data[tokens[token]]
-        if after != 44 and after != 125:
+        if after != COMMA and after != CLOSE_BRACE:
             return Verdict.AskParser
         read = tokens[token] + 1
         token += 1
         length := key_end - key - 1
         if bit_and(query.first_bytes, first_byte_bit(data, key + 1, length)) != 0 and not query.note(data, key + 1, length, start, end, is_text):
             return Verdict.AskParser
-        if after == 125:
+        if after == CLOSE_BRACE:
             query.next = token
             return query.verdict(data, record)
     return Verdict.AskParser
@@ -453,14 +463,14 @@ fn scan_tokens(data: Bytes, tokens: List[Int], count: Int, first: Int, query: Fl
 fn find_line_start_back(data: Bytes, pos: Int, floor: Int) -> Int:
     mut i := pos
     while i > floor:
-        if data[i - 1] == 10:
+        if data[i - 1] == NEWLINE:
             return i
         i -= 1
     return floor
 
 # The first backslash from `start` on, or the end of the data.
 fn backslash_from(data: Bytes, start: Int) -> Int:
-    found := bytes.index_of_byte_from(data, 92, start)
+    found := bytes.index_of_byte_from(data, BACKSLASH, start)
     return if found < 0: data.len() else: found
 
 # Run the query on the lines in `[start, end)`.
@@ -510,12 +520,12 @@ fn scan_lines(data: Bytes, start: Int, end: Int, tokens: List[Int], count: Int, 
         if record == line or is_blank(data, line, record):
             if record != line:
                 line = find_line_start_back(data, record, line)
-            if data[record] == 123:
+            if data[record] == OPEN_BRACE:
                 verdict = scan_tokens(data, tokens, count, token, query)
         mut line_end := 0
         if verdict != Verdict.AskParser:
             line_end = tokens[query.next - 1] + 1
-            while line_end < end and data[line_end] != 10:
+            while line_end < end and data[line_end] != NEWLINE:
                 if not is_ws(data[line_end]):
                     verdict = Verdict.AskParser
                     break
@@ -585,7 +595,7 @@ fn dom_write_node(node: Int, raw_output: Bool, out: ByteBuffer):
         out.write_string_utf8(json.get_string(node)) catch 0
     else:
         json.write_bytes_to(out, node) catch 0
-    out.write_word(10, 1)
+    out.write_word(NEWLINE, 1)
 
 fn eval_dom_record(root: Int, cfg: JqConfig, run: Run):
     for predicate in cfg.predicates:
@@ -649,16 +659,16 @@ fn value_end(data: Bytes, start: Int, limit: Int, in_array: Bool) -> Int:
     while at < limit:
         byte := data[at]
         at += 1
-        if byte == 34:
+        if byte == QUOTE:
             at = string_end(data, at, limit)
             if at < 0:
                 return -1
-        elif byte == 123 or byte == 91:
+        elif byte == OPEN_BRACE or byte == OPEN_BRACKET:
             depth += 1
-        elif byte == 125 or byte == 93:
+        elif byte == CLOSE_BRACE or byte == CLOSE_BRACKET:
             depth -= 1
         elif depth == 0:
-            while at < limit and not is_ws(data[at]) and data[at] != 34 and data[at] != 123 and data[at] != 91 and not (in_array and data[at] == 44):
+            while at < limit and not is_ws(data[at]) and data[at] != QUOTE and data[at] != OPEN_BRACE and data[at] != OPEN_BRACKET and not (in_array and data[at] == COMMA):
                 at += 1
         if depth <= 0:
             return at
@@ -670,21 +680,21 @@ fn string_end(data: Bytes, start: Int, limit: Int) -> Int:
     mut at := start
     while at < limit:
         if at + 16 <= limit:
-            mask := bytes.mask_any4_16(data, at, 34, 92, 10, 34)
+            mask := bytes.mask_any4_16(data, at, QUOTE, BACKSLASH, NEWLINE, QUOTE)
             if mask == 0:
                 at += 16
                 continue
             at += mask.trailing_zeros()
         byte := data[at]
-        if byte == 34:
+        if byte == QUOTE:
             return at + 1
-        if byte == 10:
+        if byte == NEWLINE:
             return -1
-        at += if byte == 92: 2 else: 1
+        at += if byte == BACKSLASH: 2 else: 1
     return -1
 
 fn line_end_from(data: Bytes, pos: Int) -> Int:
-    nl := bytes.index_of_byte_from(data, 10, pos)
+    nl := bytes.index_of_byte_from(data, NEWLINE, pos)
     return if nl < 0: data.len() else: nl
 
 # Where to go on after a value that is never closed: the next line that starts
@@ -693,7 +703,7 @@ fn next_record(data: Bytes, pos: Int) -> Int:
     n := data.len()
     mut at := line_end_from(data, pos) + 1
     while at < n:
-        if data[at] == 123 or data[at] == 91:
+        if data[at] == OPEN_BRACE or data[at] == OPEN_BRACKET:
             return at
         at = line_end_from(data, at) + 1
     return n
@@ -730,7 +740,7 @@ fn run_values(data: Bytes, cfg: JqConfig) -> Run:
     return run_values_at(data, cfg, 1)
 
 fn count_newlines(data: Bytes, end: Int) -> Int:
-    return bytes.count_byte_range(data, 10, 0, end)
+    return bytes.count_byte_range(data, NEWLINE, 0, end)
 
 # True when the first line leaves a bracket open, so the input is not NDJSON.
 fn starts_multi_line(data: Bytes) -> Bool:
@@ -740,7 +750,7 @@ fn starts_multi_line(data: Bytes) -> Bool:
         return false
     first := data[start]
     last := data[trim_end(data, start, line_end) - 1]
-    return (first == 123 and last != 125) or (first == 91 and last != 93)
+    return (first == OPEN_BRACE and last != CLOSE_BRACE) or (first == OPEN_BRACKET and last != CLOSE_BRACKET)
 
 fn finish_run(run: Run, cfg: JqConfig) -> JqResult:
     sum := run.sum.value
@@ -780,7 +790,7 @@ fn replay_chunk_result(data: Bytes, cr: ChunkResult, cfg: JqConfig, run: Run) ->
 fn run_array(data: Bytes, cfg: JqConfig, run: Run) -> Bool:
     open := skip_space(data, 0, data.len())
     close := trim_end(data, open, data.len()) - 1
-    if close <= open or data[open] != 91 or data[close] != 93:
+    if close <= open or data[open] != OPEN_BRACKET or data[close] != CLOSE_BRACKET:
         return false
     query := new_flat_query(cfg)
     # as in scan_lines
@@ -813,7 +823,7 @@ fn run_array(data: Bytes, cfg: JqConfig, run: Run) -> Bool:
         while token < count and tokens[token] < at:
             token += 1
         mut verdict := Verdict.AskParser
-        if token < count and data[at] == 123:
+        if token < count and data[at] == OPEN_BRACE:
             verdict = scan_tokens(data, tokens, count, token, query)
         mut end := 0
         if verdict != Verdict.AskParser:
@@ -826,13 +836,13 @@ fn run_array(data: Bytes, cfg: JqConfig, run: Run) -> Bool:
             end = value_end(data, at, close, true)
             if end <= at or not eval_parsed(data, at, end, false, cfg, run):
                 return false
-        at = if data[end] <= 32: skip_space(data, end, close) else: end
+        at = if data[end] <= SPACE: skip_space(data, end, close) else: end
         if at == close:
             return true
-        if data[at] != 44:
+        if data[at] != COMMA:
             return false
         at += 1
-        if data[at] <= 32:
+        if data[at] <= SPACE:
             at = skip_space(data, at, close)
     # a comma with nothing after it
     return false
@@ -840,7 +850,7 @@ fn run_array(data: Bytes, cfg: JqConfig, run: Run) -> Bool:
 # The end of the last object in `[start, end)`, or `start` when none ends there.
 fn last_object_end(data: Bytes, start: Int, end: Int) -> Int:
     mut last := end
-    while last > start and data[last - 1] != 125:
+    while last > start and data[last - 1] != CLOSE_BRACE:
         last -= 1
     return last
 
@@ -898,11 +908,11 @@ fn hide_quoted(s: String) -> Bytes:
         byte := data[at]
         if is_escaped:
             is_escaped = false
-        elif byte == 34:
+        elif byte == QUOTE:
             in_quotes = not in_quotes
         else:
-            is_escaped = in_quotes and byte == 92
-        hidden.write_word(if in_quotes: 34 else: byte, 1)
+            is_escaped = in_quotes and byte == BACKSLASH
+        hidden.write_word(if in_quotes: QUOTE else: byte, 1)
     return hidden.take_bytes()
 
 fn split_outside_quotes(s: String, separator: String) -> List[String]:

@@ -978,9 +978,7 @@ fn parse_string_raw_in(pool: JsonPool, input: String, n: Int) -> String:
     pool.parser_position = pos + 1
     if not had_escape:
         return val
-    # the raw slice kept the backslashes; hand back the decoded text. this
-    # once returned the escaped span as-is, so any string with a quote,
-    # backslash or \u in it survived encode but came back wrong from parse.
+    # the raw slice still has its escapes
     decoded := json_unescape_text(val)
     if decoded == "":
         pool.parser_error = true
@@ -1091,11 +1089,7 @@ fn parse_value_in(pool: JsonPool, input: String, n: Int, depth: Int) -> Int:
         return -1
     c := ord(input[pos])
 
-    # string. the decoded text has its own name on purpose: `val` below is
-    # an Int (a child node handle) in the array and object branches, and a
-    # name bound to different kinds in sibling branches is one the emitter
-    # cannot release at exit (ir_prepass_track_or_poison), so a `val` here
-    # stranded every string value the parser ever read (#1108).
+    # string
     if c == 34:
         text := parse_string_raw_in(pool, input, n)
         return new_string_node_in(pool, text)

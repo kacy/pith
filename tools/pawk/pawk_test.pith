@@ -1,4 +1,5 @@
 import std.bytes as bytes
+import std.time as time
 import pawk as pawk
 
 test "pawk filters TSV rows, sums numeric columns, and computes gsub stats":
@@ -181,3 +182,27 @@ test "pawk parses and sums i64::MIN (-9223372036854775808) cleanly":
     assert_eq(res_where.matched, 1)
     assert(not res_where.overflow)
     assert_eq(res_where.output.to_string_utf8()!, "-9223372036854775808\n")
+
+# The shortest of a few runs over `data`, `times` in a row.
+fn shortest_time(data: Bytes, cfg: pawk.AwkConfig, times: Int) -> Int:
+    mut shortest := 0
+    for run in 0..5:
+        started := time.mono_nanos()
+        for _ in 0..times:
+            pawk.run_awk_bytes(data, cfg)
+        elapsed := time.mono_nanos() - started
+        if run == 0 or elapsed < shortest:
+            shortest = elapsed
+    return shortest
+
+test "pawk searches a long field without reading the rows after it":
+    rows := ("a".repeat(100) + "\tb\n").repeat(500)
+    once := bytes.from_string_utf8(rows.repeat(32))
+    for args in [["--gsub", "1:zz:y"], ["--gsub", "1:z:y", "--stats"], ["--where", "$1 ~ \"zz\""]]:
+        mut argv := ["pawk", "-F", "\\t"]
+        argv.extend(args)
+        cfg := pawk.parse_args(argv)!
+        # the same bytes in one piece take about as long as in 32, where a search that goes on
+        # to the end of the piece takes 32 times as long
+        in_pieces := shortest_time(bytes.from_string_utf8(rows), cfg, 32)
+        assert(shortest_time(once, cfg, 1) < in_pieces * 6)

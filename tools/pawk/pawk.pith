@@ -202,93 +202,49 @@ fn scan_columns(data: Bytes, line_start: Int, line_end: Int, cfg: AwkConfig, lim
     ends[col] = line_end
     return col
 
+# The first `needle` inside `[start, end)`, or -1. A search in std.bytes has no end: for a
+# field without a hit it would read on through the rows that follow, once per field.
+fn next_hit(data: Bytes, start: Int, end: Int, needle: Bytes) -> Int:
+    length := needle.len()
+    last := end - length
+    if length == 0 or start > last:
+        return -1
+    first := needle[0]
+    mut at := start
+    while at <= last:
+        is_wide := at + 16 <= data.len()
+        mut mask := if is_wide: bytes.mask_eq16(data, at, first) else: if data[at] == first: 1 else: 0
+        while mask != 0:
+            hit := at + mask.trailing_zeros()
+            if hit > last:
+                return -1
+            mut same := 1
+            while same < length and data[hit + same] == needle[same]:
+                same += 1
+            if same == length:
+                return hit
+            mask = bit_and(mask, mask - 1)
+        at += if is_wide: 16 else: 1
+    return -1
+
 # Count non-overlapping occurrences of `needle` strictly inside `[start, end)`.
 fn count_occurrences_in_span(data: Bytes, start: Int, end: Int, needle: Bytes) -> Int:
-    nlen := needle.len()
-    span := end - start
-    if nlen == 0 or span < nlen:
-        return 0
-    if nlen == 1 and span >= 32:
-        return bytes.count_byte_range(data, needle[0], start, end)
-    if nlen >= 2 and span >= 64:
-        mut count := 0
-        mut cur := start
-        limit := end - nlen
-        while cur <= limit:
-            hit := bytes.index_of_from(data, needle, cur)
-            if hit < 0 or hit > limit:
-                break
-            count += 1
-            cur = hit + nlen
-        return count
     mut count := 0
-    mut i := start
-    limit := end - nlen
-    first := needle[0]
-    while i <= limit:
-        if data[i] == first:
-            mut ok := true
-            for j in 1..nlen:
-                if data[i + j] != needle[j]:
-                    ok = false
-                    break
-            if ok:
-                count += 1
-                i += nlen
-                continue
-        i += 1
+    mut hit := next_hit(data, start, end, needle)
+    while hit >= 0:
+        count += 1
+        hit = next_hit(data, hit + needle.len(), end, needle)
     return count
 
 fn write_gsub_span(data: Bytes, start: Int, end: Int, old_bytes: Bytes, new_bytes: Bytes, out: ByteBuffer):
-    nlen := old_bytes.len()
-    span := end - start
-    if nlen == 0 or span < nlen:
-        out.write_range(data, start, span)
-        return
-    if span >= 48:
-        mut last := start
-        mut cur := start
-        limit := end - nlen
-        if nlen == 1:
-            first := old_bytes[0]
-            while cur <= limit:
-                hit := bytes.index_of_byte_from(data, first, cur)
-                if hit < 0 or hit > limit:
-                    break
-                out.write_range(data, last, hit - last)
-                _w := out.write(new_bytes) catch 0
-                cur = hit + 1
-                last = cur
-        else:
-            while cur <= limit:
-                hit := bytes.index_of_from(data, old_bytes, cur)
-                if hit < 0 or hit > limit:
-                    break
-                out.write_range(data, last, hit - last)
-                _w := out.write(new_bytes) catch 0
-                cur = hit + nlen
-                last = cur
-        out.write_range(data, last, end - last)
-        return
-    mut last := start
-    mut i := start
-    limit := end - nlen
-    first := old_bytes[0]
-    while i <= limit:
-        if data[i] == first:
-            mut ok := true
-            for j in 1..nlen:
-                if data[i + j] != old_bytes[j]:
-                    ok = false
-                    break
-            if ok:
-                out.write_range(data, last, i - last)
-                _w := out.write(new_bytes) catch 0
-                i += nlen
-                last = i
-                continue
-        i += 1
-    out.write_range(data, last, end - last)
+    mut written := start
+    mut hit := next_hit(data, start, end, old_bytes)
+    while hit >= 0:
+        out.write_range(data, written, hit - written)
+        out.write(new_bytes) catch 0
+        written = hit + old_bytes.len()
+        hit = next_hit(data, written, end, old_bytes)
+    out.write_range(data, written, end - written)
 
 fn op_code(op: AwkOp) -> Int:
     return match op:
@@ -347,7 +303,7 @@ fn eval_single_pred(data: Bytes, num_cols: Int, starts: List[Int], ends: List[In
                 return true
         return false
     if code == 6:
-        return count_occurrences_in_span(data, s, e, str_bytes) > 0
+        return next_hit(data, s, e, str_bytes) >= 0
     return compare_int_code(compare_span(data, s, e, str_bytes), code, 0)
 
 fn eval_predicates(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int], preds: List[AwkPredicate], tmp_int: List[Int]) -> Bool:
@@ -370,7 +326,7 @@ fn eval_predicates(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int
                     if bytes_eq_span(data, s, e, pred.str_bytes):
                         return false
                 AwkOp.Contains =>
-                    if count_occurrences_in_span(data, s, e, pred.str_bytes) == 0:
+                    if next_hit(data, s, e, pred.str_bytes) < 0:
                         return false
                 _ =>
                     if not compare_int(compare_span(data, s, e, pred.str_bytes), pred.op, 0):
@@ -718,7 +674,7 @@ fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> A
                         overflow = true
                     else:
                         sum_val += v
-            if has_gsub and cfg.gsub_spec.col <= num_cols:
+            if cfg.stats_mode and has_gsub and cfg.gsub_spec.col <= num_cols:
                 gs := starts[cfg.gsub_spec.col]
                 ge := ends[cfg.gsub_spec.col]
                 hits := count_occurrences_in_span(data, gs, ge, cfg.gsub_spec.old_bytes)

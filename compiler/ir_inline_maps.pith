@@ -12,6 +12,7 @@ from checker_tables import c_get_expr_type, enum_instance_tids, extern_struct_de
 from ir_common import ir_for_binding_names
 from ir_symbols import ir_plain_method_name
 from ir_type_infer import ir_is_sync_primitive_name
+from pith_builtins import is_in_library
 from types import TID_BYTES, TID_ERR, TID_NONE, TID_STRING, TID_VOID, TypeInfo, get_type_count, get_type_info, is_array_type, is_error_type, is_integer_type
 
 # layout bit positions matching std/runtime/table.pith.
@@ -69,7 +70,9 @@ fn inline_is_unsigned_key_tid(key_tid: Int) -> Bool:
 fn inline_is_builtin_internal_struct(tid: Int, name: String) -> Bool:
     if is_runtime_buffer_type(tid):
         return true
-    if struct_declared_module(tid).starts_with("std.runtime."):
+    # the functions of the library are compiled without the program, and take every map with boxes
+    module := struct_declared_module(tid)
+    if module.starts_with("std.runtime.") or is_in_library(module):
         return true
     return ["Table", "Entries", "Mutex", "AtomicInt", "Semaphore", "WaitGroup", "ByteBuffer", "ByteArray", "Buffer"].contains(name)
 

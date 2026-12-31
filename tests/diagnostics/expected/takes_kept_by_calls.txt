@@ -1,0 +1,39 @@
+tests/diagnostics/cases/takes_kept_by_calls.pith:44:23: error[E276]: this value holds the guarded global 'held', and 'keep' stores it in an argument that outlives the block, so the buffer is reached after the lock is released
+  44 |         n := box.keep(old) + sizes[0]
+                             ^
+  fix: put the new value into the guard before a function gets the old one
+
+tests/diagnostics/cases/takes_kept_by_calls.pith:47:16: error[E276]: this value holds the guarded global 'held', and this returns it out of the block, so the buffer is reached after the lock is released
+  47 |         return old
+                      ^
+  fix: put the new value into the guard before a function gets the old one
+
+tests/diagnostics/cases/takes_kept_by_calls.pith:52:51: error[E276]: this value holds the guarded global 'held', and 'keep' stores it in an argument that outlives the block, so the buffer is reached after the lock is released
+  52 |         sizes := old.map(fn(row: Row) => box.keep([row]))
+                                                         ^
+  fix: copy what is needed inside the block
+
+tests/diagnostics/cases/takes_kept_by_calls.pith:55:16: error[E276]: this value holds the guarded global 'held', and this returns it out of the block, so the buffer is reached after the lock is released
+  55 |         return old
+                      ^
+  fix: put the new value into the guard before a function gets the old one
+
+tests/diagnostics/cases/takes_kept_by_calls.pith:60:20: error[E276]: 'closing' keeps its value until the function returns, after the lock is released, and the `drop` of that value uses the guarded global 'held'
+  60 |         closing := Closing(old)
+                          ^
+  fix: make the value in a function of its own, mark this function `holding` the lock, or give the value a copy
+
+tests/diagnostics/cases/takes_kept_by_calls.pith:71:16: error[E276]: this value holds the guarded global 'held', and this returns it out of the block, so the buffer is reached after the lock is released
+  71 |         return old
+                      ^
+  fix: put the new value into the guard before a function gets the old one
+
+tests/diagnostics/cases/takes_kept_by_calls.pith:75:54: error[E248]: a spawned task cannot take this value: it shares a buffer with the guarded global 'held', and both tasks would reach it
+  75 |     print("{only_looks(box, [1]).len()} {await spawn function_keeps(box, [1]).len()}")
+                                                            ^
+  fix: hand over a value nothing else holds: build it in the call, or move a local the scope does not use again
+
+tests/diagnostics/cases/takes_kept_by_calls.pith:76:84: error[E276]: 'function_adds' stores it under a lock, so it must hold no buffer anything else reaches, and this argument shares one with the guarded global 'held'
+  76 |     print("{callback_keeps(box).len()} {dropped_later([1]) catch 0} {function_adds(box).len()}")
+                                                                                          ^
+  fix: pass a value nothing else holds, or a copy

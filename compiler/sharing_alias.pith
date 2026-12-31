@@ -4,10 +4,10 @@ from ast import Node, get_node, node_kind, node_value, unwrap_pub, unwrap_tail_m
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import c_check_deferred_body
-from checker_guards import is_guarded_alias, is_one_lock_in, COLLECTION_MUTATORS, BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, block_replaces
+from checker_guards import is_guarded_alias, is_one_lock_in, HIGHER_ORDER_METHODS, COLLECTION_MUTATORS, BUFFER_MUTATORS, reassigned_field_of, guarded_segment, guarded_lock_key, key_of_lock, shard_of, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_frozen_field, is_guarded_field, GivenTo, taken_out
 from checker_tables import called_declaration, interface_value_implementers, is_interface_type, c_get_expr_type, field_write_key, writes_through_pointer, parse_integer_string
 from taken_values import is_taken_twice
-from program_graph import ProgramFns, is_live_fn, HIGHER_ORDER_METHODS, builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_builtin, called_method, builtin_args, builtin_calls, lambda_results, returns_child, known_value, function_meant, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_in, types_within
+from program_graph import ProgramFns, is_live_fn, builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_builtin, called_method, builtin_args, builtin_calls, lambda_results, returns_child, known_value, function_meant, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, resolve_call, implicit_calls, collect_function_values, collect_fn_function_values, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, node_typings, types_fit, fn_value_callee_tids, used_defaults, made_with_drop, drop_method, holds_type, holds_itself, types_in, types_within
 
 # how often a summary can change before it keeps every fact that it had
 MAX_SUMMARY_CHANGES := 12
@@ -239,6 +239,8 @@ struct AliasFlow:
     dropped_types: Map[Int, Map[Int, Bool]] = {}
     block_nodes: Map[Int, Map[Int, Bool]]
     reported: Map[String, Bool]
+    # what gets a value that a block takes out of a guard before the guard has a new one, by the read
+    given_in_takes: Map[Int, List[GivenTo]] = {}
     aliasing_guards: Map[String, Bool]
     cross_aliasing_guards: Map[String, Bool]
     guard_buffer_slots: Map[String, Int]
@@ -589,15 +591,61 @@ fn is_whole_guarded_take(af: AliasFlow, expr: Int) -> Bool:
         return not is_error_type(tid) and struct_field_guard_of(tid, node.value) != ""
     return false
 
-# whether what a block takes out of a guard can still be somewhere else in it. nothing is known
-# about a path without a key.
+# whether what a block takes out of a guard can still be somewhere else in it, or has got somewhere
+# else before the guard has a new value. nothing is known about a path without a key.
 fn take_is_blocked(af: AliasFlow, expr: Int) -> Bool:
     tkey := guarded_type_key(expr, true)
     if tkey == "" or af.cross_aliasing_guards.contains_key(tkey):
         return true
-    if is_whole_guarded_take(af, expr):
+    is_whole := is_whole_guarded_take(af, expr)
+    if not is_whole and af.aliasing_guards.contains_key(tkey):
+        return true
+    given := af.given_in_takes.get_default(expr, [])
+    if given.is_empty():
         return false
-    return af.aliasing_guards.contains_key(tkey)
+    may_change := is_whole or not can_lead_back(af, expr)
+    return given.filter(fn(one: GivenTo) => can_keep(af, one, may_change)).len() > 0
+
+# whether what a path reads can have something in it that the path goes through, so that a change of
+# the value could give the path another meaning
+fn can_lead_back(af: AliasFlow, path: Int) -> Bool:
+    tids := node_typings(path)
+    mut at := path
+    while node_kind(at) == "index" or node_kind(at) == "field_access":
+        at = get_node(at).children[0]
+        on_path := node_typings(at)
+        for tid in tids:
+            if type_hides_parts(af, tid) or shared_parts(af, tid).filter(fn(part: Int) => on_path.filter(fn(t: Int) => types_fit(part, t)).len() > 0).len() > 0:
+                return true
+        if on_path.is_empty():
+            return true
+    return tids.is_empty()
+
+# whether the code that `given` names can keep the value that it gets, pass it on, or put something
+# into it that isn't new. unless `may_change`, it can't change it at all.
+fn can_keep(af: AliasFlow, given: GivenTo, may_change: Bool) -> Bool:
+    if callback_builtin(af.defs, given.at) != "":
+        return not callback_only_reads(af, given.value)
+    is_call := node_kind(given.at) == "call" or node_kind(given.at) == "method_call"
+    for call in if is_call: [given.at] else: implicit_calls(given.at, af.fns):
+        if not only_uses(af, call, given.value) or gets_shared(af, call, given.value, may_change):
+            return true
+    return false
+
+# whether a call puts something into the argument `value` that something else has as well, or, unless
+# `may_change`, changes it in any way
+fn gets_shared(af: AliasFlow, call: Int, value: Int, may_change: Bool) -> Bool:
+    for t in af.targets.get_default(call, []):
+        s := summary_of(af, t).unwrap_or(af.nothing)
+        mut keys := s.stores.keys()
+        keys.extend(s.multi_stores)
+        keys.extend(s.puts.keys())
+        if not may_change:
+            keys.extend(s.mutated)
+        for key in keys:
+            if call_arg(af, call, t, key) == value:
+                return true
+    return false
 
 fn guard_has_multiple_buffer_slots(af: AliasFlow, expr: Int) -> Bool:
     mut cur := expr
@@ -920,13 +968,13 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         value := node.children[node.children.len() - 1]
         # the catch block gives the name of its error a value
         if node_kind(value) != "caught_error":
-            push_alias_event(body, local_take_kind(value, block), idx, value, idx, block, "")
+            push_alias_event(body, local_take_kind(af, value, block), idx, value, idx, block, "")
     elif kind == "assignment" and node.children.len() >= 2:
         target := node.children[0]
         value := node.children[1]
         tn := get_node(target)
         if tn.kind == "ident" and af.defs.contains_key(target) and not names_global(af, target):
-            push_alias_event(body, local_take_kind(value, block), af.defs[target], value, idx, block, "")
+            push_alias_event(body, local_take_kind(af, value, block), af.defs[target], value, idx, block, "")
         elif is_guarded_write(body, target):
             push_guarded_store(body, target, value, idx, block, loop_node)
         else:
@@ -978,14 +1026,16 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
 
 # how a local takes a value: "take" for a guarded path its `locked` block
 # then empties, else as alias_kind_of says
-fn local_take_kind(value: Int, block: Int) -> String:
-    if block >= 0 and guarded_segment(value) != "" and block_replaces(block, value):
-        return "take"
+fn local_take_kind(af: AliasFlow, value: Int, block: Int) -> String:
+    if block >= 0 and guarded_segment(value) != "":
+        if let given = taken_out(block, value):
+            af.given_in_takes.insert(value, given)
+            return "take"
     return alias_kind_of(value)
 
 # whether the block takes the value of a store out of a guard, which has nothing of it afterwards
 fn is_taken_out(af: AliasFlow, store: AliasEvent) -> Bool:
-    return store.b >= 0 and local_take_kind(store.b, store.block) == "take" and not take_is_blocked(af, store.b)
+    return store.b >= 0 and local_take_kind(af, store.b, store.block) == "take" and not take_is_blocked(af, store.b)
 
 # a local bound to a name takes that name's buffer whole; bound to anything
 # else, it may take a part of it
@@ -4643,7 +4693,7 @@ fn literal_roots(af: AliasFlow, st: AliasSolve, made: AliasEvent) -> Roots:
         value := arg_value(child)
         if i < first_arg or not fields.contains(literal_field(tids[0], child, i - first_arg)):
             continue
-        if local_take_kind(value, made.block) != "take" or take_is_blocked(af, value):
+        if local_take_kind(af, value, made.block) != "take" or take_is_blocked(af, value):
             merge_roots(r, alias_roots(af, st, value), true)
     return r
 
@@ -4723,8 +4773,7 @@ fn add_fields_used_in(af: AliasFlow, idx: Int, parent: Int, param: Int, seen: Ma
 # closure was called with only goes back to that call.
 fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, block: Int, how: String, paths_judged: Bool, is_result: Bool = false):
     path := guarded_segment(value) != ""
-    blocked := take_is_blocked(af, value)
-    if path and (paths_judged or (not blocked and block_replaces(block, value))):
+    if path and (paths_judged or (local_take_kind(af, value, block) == "take" and not take_is_blocked(af, value))):
         return
     r := empty_roots()
     if node_may_share(af, value):
@@ -4749,7 +4798,14 @@ fn report_leaving(af: AliasFlow, body: AliasBody, value: Int, what: String):
         return
     af.reported.insert(key, true)
     node := get_node(value)
-    af.out.push(Diagnostic("error", "E276", what + ", so the buffer is reached after the lock is released", af.files[body.module], node.line, node.col, "copy what is needed inside the block"))
+    fix := if keeps_a_take(af, body, value): "put the new value into the guard before a function gets the old one" else: "copy what is needed inside the block"
+    af.out.push(Diagnostic("error", "E276", what + ", so the buffer is reached after the lock is released", af.files[body.module], node.line, node.col, fix))
+
+# whether a value is a local that would have been taken out of a guard, if the code that gets the
+# value before the guard has a new one couldn't keep it
+fn keeps_a_take(af: AliasFlow, body: AliasBody, value: Int) -> Bool:
+    decl := af.defs.get_default(value, -1)
+    return body.events.filter(fn(ev: AliasEvent) => ev.kind == "take" and ev.a == decl and not af.given_in_takes.get_default(ev.b, []).is_empty()).len() > 0
 
 # what the closures in the value of a node hold: sources that a guard or a parameter has.
 fn kept_by_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int) -> List[String]:

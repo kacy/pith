@@ -1,0 +1,95 @@
+# until the guard has its new value, code that can fail may run only while nothing but locals has the
+# old one (E276). an error leaves the old value in the guard, with all that was put into it, and what
+# else has got it then reaches it without the lock.
+
+struct Row:
+    pub mut tags: List[String] = []
+
+struct Box:
+    pub mut rows: List[Row] = []
+    pub mut jobs: List[fn() -> Int] = []
+
+impl Box:
+    fn keep(rows: List[Row]) -> Int:
+        self.rows = rows
+        return 1
+
+    fn look(rows: List[Row]) -> Int:
+        return rows.len()
+
+guard mu:
+    mut held: List[Row] := [Row()]
+    mut lists: List[List[Row]] := [[], []]
+
+fn only_looks(box: Box, sizes: List[Int]) -> List[Row]:
+    locked mu:
+        old := held
+        n := box.look(old) + sizes[0]
+        old.push(Row(["{n}"]))
+        held = []
+        return old
+
+fn closure_keeps(box: Box, sizes: List[Int]) -> List[Row]:
+    locked mu:
+        old := held
+        box.jobs.push(fn() => old.len())
+        n := sizes[0]
+        held = []
+        print("{n}")
+        return old
+
+fn part_is_kept(box: Box, sizes: List[Int]) -> List[Row]:
+    locked mu:
+        old := held
+        for row in old:
+            box.rows.push(row)
+        n := sizes[0]
+        held = []
+        print("{n}")
+        return old
+
+fn deferred(sizes: List[Int], out: Channel[List[Row]]) -> List[Row]!:
+    mut old: List[Row] := []
+    defer out.send(old)
+    locked mu:
+        old = held
+        n := sizes[0]
+        held = []
+        print("{n}")
+    return []
+
+fn gets_a_shared_row(box: Box, sizes: List[Int]) -> List[Row]:
+    locked mu:
+        old := held
+        old.push(box.rows[0])
+        n := sizes[0]
+        held = []
+        print("{n}")
+        return old
+
+fn leaves_the_loop(sizes: List[Int]) -> List[Row]:
+    mut old: List[Row] := []
+    for size in sizes:
+        locked mu:
+            old = held
+            if size > 1:
+                break
+            held = []
+    return old
+
+fn moves_the_element(sizes: List[Int]) -> List[Row]:
+    locked mu:
+        all := lists
+        old := lists[0]
+        all.reverse()
+        n := sizes[0]
+        lists[0] = []
+        print("{n}")
+        return old
+
+fn main():
+    box := Box()
+    out := Channel[List[Row]](1)
+    print("{only_looks(box, [1]).len()} {await spawn closure_keeps(box, [1]).len()}")
+    print("{part_is_kept(box, [1]).len()} {(deferred([1], out) catch []).len()}")
+    print("{gets_a_shared_row(box, [1]).len()} {leaves_the_loop([1]).len()} {moves_the_element([1]).len()}")

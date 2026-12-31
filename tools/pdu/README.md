@@ -25,24 +25,25 @@ pith build tools/pdu/pdu.pith
 
 ## Benchmarks
 
-These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
+These are medians of 7 runs in milliseconds from 2026-12-31 (`aaf78d35`) on a
 Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
 programs in turns, writes their output to a pipe, and checks that it matches.
 "LLVM" is the tool built with `pith build --release`. The other programs
-are Blood 0.0.23's `bdu` and GNU du 9.12.
+are Blood 0.0.25's `bdu` and GNU du 9.12.
 
 | workload | Cranelift | LLVM | bdu | du |
 |---|---:|---:|---:|---:|
-| /usr/share/doc -sb | 2.45 | 2.45 | 2.22 | 7.46 |
-| std/ -sb | 0.54 | 0.56 | 0.91 | 0.42 |
-| /usr/include -sb | 6.67 | 6.64 | 16.02 | 36.92 |
-| /usr/include -b -d 1 | 6.75 | 6.50 | 16.70 | 37.21 |
-| /usr/include -sb (1 worker) | 38.50 | 37.97 | 37.01 | 39.42 |
+| /usr/share/doc -sb | 2.39 | 2.40 | 2.19 | 6.79 |
+| std/ -sb | 0.61 | 0.60 | 0.86 | 0.43 |
+| /usr/include -sb | 6.48 | 6.46 | 18.46 | 36.58 |
+| /usr/include -b -d 1 | 6.56 | 6.57 | 14.51 | 37.28 |
+| /usr/include -sb (1 worker) | 33.99 | 36.06 | 38.04 | 38.89 |
 
-In `/usr/include`, `pdu` takes 18% of the time of `du` and 42% of the time of
-`bdu` with several workers, and about the same time with one. In a small tree
-such as `std/`, `du` is the fastest. The totals match to the byte. A file with
-several hard links counts once, also when different workers find the links.
+In `/usr/include`, `pdu` takes 18% of the time of `du` and 35% to 45% of the
+time of `bdu` with several workers, and is slightly faster than both with one.
+In a small tree such as `std/`, `du` is the fastest. The totals match to the
+byte. A file with several hard links counts once, also when different workers
+find the links.
 
 ## Testing
 

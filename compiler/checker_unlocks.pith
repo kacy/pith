@@ -4,12 +4,16 @@
 # what the lock guards to other tasks, and the block doesn't see it. so a function or a closure may
 # only unlock what it has locked itself, on every way that leads to the `unlock()`. a mutex that it
 # can't name counts as one that it hasn't locked.
+#
+# only a mutex that guards something needs that. such a mutex has no other name as long as the program
+# never uses it as a value, so then the rule is only for the ones with the name of a guard.
 
-from ast import Node, get_node, node_kind
+from ast import Node, get_node, node_kind, node_value
 from checker_diagnostics import report_error_with_fix_at
-from checker_guards import locked_body_reassigns, locked_path_contains_index, locked_path_key, locked_path_text, note_locked_path_fields
+from checker_guards import global_guard_key_of, is_guarding_field, noted_unlocks, note_unsure_unlock, locked_body_reassigns, locked_path_contains_index, locked_path_key, locked_path_text, note_locked_path_fields
 from checker_tables import called_declaration, c_get_expr_type, definition_of_contains, definition_of_get
-from types import get_type_name
+from errors import Diagnostic
+from types import get_type_info, get_type_name, is_error_type
 
 # the nodes whose children run one after the other. a child of any other node may not run at all.
 RUNS_IN_ORDER := ",block,body,then,else,elif,arm,select_recv_arm,select_send_arm,select_timeout_arm,select_default_arm,expr_stmt,"
@@ -111,13 +115,13 @@ fn report_unlock(path: Int, is_in_block: Bool):
         report_error_with_fix_at(path, "E272", "this unlocks '{name}' inside its `locked` block, which releases it at the end", "remove the `unlock()`, or end the block here")
         return
     if locked_path_contains_index(path):
-        report_error_with_fix_at(path, "E272", "'{name}' can be another mutex here than the one that was locked, so this can release a lock that a caller or another task holds", "use `locked {name}:` with a block, or `m := {name}` and then `m.lock()` and `m.unlock()`")
+        note_unsure_unlock(path, "'{name}' can be another mutex here than the one that was locked, so this can release a lock that a caller or another task holds", "use `locked {name}:` with a block, or `m := {name}` and then `m.lock()` and `m.unlock()`")
         return
     is_each := definition_of_contains(path) and node_kind(definition_of_get(path)) == "loop_var"
     what := if name == "": "a mutex" else: "'{name}'"
     block := if name == "": "bind the mutex to a name and use a `locked` block" else: "use `locked {name}:` with a block"
     every := if is_each: ". to hold every mutex of a list, use `locked all[i]:` in a function that calls itself for `i + 1` in the block" else: ""
-    report_error_with_fix_at(path, "E272", "this unlocks {what}, but not every way here has its own `lock()` in the same function, so it can release a lock that a caller or another task holds", block + every)
+    note_unsure_unlock(path, "this unlocks {what}, but not every way here has its own `lock()` in the same function, so it can release a lock that a caller or another task holds", block + every)
 
 # what is still held under the same path when the node at `idx` can give a part of a path a new value
 fn without_changed(idx: Int, held: Held) -> Held:
@@ -167,3 +171,61 @@ fn held_after_pass(node: Node, entry: Held, walk: Walk) -> Held:
     for child in node.children:
         held = held_after(child, held, walk)
     return meet(held, walk.repeats)
+
+# the errors for the `unlock()` calls that could release a lock of somebody else (E272). run once every
+# module is checked.
+pub fn unlock_errors(roots: List[Int]) -> List[Diagnostic]:
+    mut found: List[Diagnostic] := []
+    if noted_unlocks().is_empty():
+        return found
+    mut keys: Set[String] := {}
+    for root in roots:
+        note_guard_keys(root, keys)
+    has_other_names := roots.filter(fn(root: Int) => uses_guard_mutex(root, keys)).len() > 0
+    for path in noted_unlocks().keys().sort():
+        if has_other_names or is_guard_mutex(path, keys):
+            found.push(noted_unlocks()[path])
+    return found
+
+# the locks of the guarded globals, as global_guard_key_of writes them
+fn note_guard_keys(idx: Int, keys: Set[String]):
+    if node_kind(idx) == "binding":
+        keys.add(global_guard_key_of(idx))
+    for child in get_node(idx).children:
+        note_guard_keys(child, keys)
+
+# whether a path names a mutex that guards something, or a list of them
+fn is_guard_mutex(path: Int, keys: Set[String]) -> Bool:
+    node := get_node(path)
+    if node.kind == "index":
+        return is_guard_mutex(node.children[0], keys)
+    if definition_of_contains(path) and keys.contains("m:#{definition_of_get(path)}"):
+        return true
+    return node.kind == "field_access" and is_guarding_field(c_get_expr_type(node.children[0]), node.value)
+
+# whether code under a node uses a mutex that guards something as a value, or gives such a struct a
+# mutex of its own choice. the names of a pattern count as well, since they can be the mutex.
+fn uses_guard_mutex(idx: Int, keys: Set[String]) -> Bool:
+    node := get_node(idx)
+    makes_guard := ",call,method_call,struct_init,".contains(",{node.kind},") and has_guard(c_get_expr_type(idx))
+    for child, i in node.children:
+        value := if node_kind(child) == "arg": get_node(child).children[0] else: child
+        is_receiver := i == 0 and (node.kind == "index" or node.kind == "locked_stmt" or node.kind == "method_call" and ",lock,unlock,".contains(",{node.value},"))
+        if is_guard_mutex(value, keys) and not is_receiver and node.kind != "holding":
+            return true
+        if makes_guard and is_mutex_type(c_get_expr_type(value)) and not is_new_mutex(value) or uses_guard_mutex(child, keys):
+            return true
+    return node.kind == "pat_struct" and has_guard(c_get_expr_type(idx))
+
+fn is_new_mutex(idx: Int) -> Bool:
+    node := get_node(idx)
+    return node.kind == "call" and called_declaration(idx) < 0 and node_value(node.children[0]) == "Mutex"
+
+fn is_mutex_type(tid: Int) -> Bool:
+    if is_error_type(tid):
+        return false
+    info := get_type_info(tid)
+    return info.name == "Mutex" or info.kind == "list" and is_mutex_type(info.inner)
+
+fn has_guard(tid: Int) -> Bool:
+    return not is_error_type(tid) and get_type_info(tid).fields.filter(fn(field: String) => is_guarding_field(tid, field)).len() > 0

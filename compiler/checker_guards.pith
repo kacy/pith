@@ -52,6 +52,8 @@ mut shared_field_site_seen: Map[String, Bool] := {}
 # struct fields traversed by a `locked <path>:` header (must not be reassigned anywhere)
 mut locked_path_field_sites: List[LockedPathFieldSite] := []
 mut locked_path_field_site_seen: Map[String, Bool] := {}
+# the `unlock()` calls that could release a lock of somebody else, by the mutex, with the error
+mut unsure_unlocks: Map[Int, Diagnostic] := {}
 # names bound inside a `locked` block from a guarded value
 mut guarded_aliases: Map[Int, String] := {}
 # canonical lock identity for each entry in guarded_aliases ("" if mixed)
@@ -75,6 +77,7 @@ pub struct GuardStateSnapshot:
     pub shared_field_site_seen: Map[String, Bool]
     pub locked_path_field_sites: List[LockedPathFieldSite]
     pub locked_path_field_site_seen: Map[String, Bool]
+    pub unsure_unlocks: Map[Int, Diagnostic]
     pub guarded_aliases: Map[Int, String]
     pub guarded_alias_keys: Map[Int, String]
     pub guarded_alias_types: Map[Int, String]
@@ -93,6 +96,7 @@ pub fn reset_guard_state():
     shared_field_site_seen.clear()
     locked_path_field_sites.clear()
     locked_path_field_site_seen.clear()
+    unsure_unlocks.clear()
     guarded_aliases.clear()
     guarded_alias_keys.clear()
     guarded_alias_types.clear()
@@ -112,6 +116,7 @@ pub fn take_guard_snapshot() -> GuardStateSnapshot:
         shared_field_site_seen: shared_field_site_seen.copy(),
         locked_path_field_sites: locked_path_field_sites.copy(),
         locked_path_field_site_seen: locked_path_field_site_seen.copy(),
+        unsure_unlocks: unsure_unlocks.copy(),
         guarded_aliases: guarded_aliases.copy(),
         guarded_alias_keys: guarded_alias_keys.copy(),
         guarded_alias_types: guarded_alias_types.copy(),
@@ -130,6 +135,7 @@ pub fn restore_guard_snapshot(s: GuardStateSnapshot):
     shared_field_site_seen = s.shared_field_site_seen.copy()
     locked_path_field_sites = s.locked_path_field_sites.copy()
     locked_path_field_site_seen = s.locked_path_field_site_seen.copy()
+    unsure_unlocks = s.unsure_unlocks.copy()
     guarded_aliases = s.guarded_aliases.copy()
     guarded_alias_keys = s.guarded_alias_keys.copy()
     guarded_alias_types = s.guarded_alias_types.copy()
@@ -153,6 +159,10 @@ pub fn register_struct_field_guard(tid: Int, fname: String, guard: String):
 pub fn struct_field_guard_of(tid: Int, fname: String) -> String:
     key := "{tid}.{fname}"
     return struct_field_guards.get_default(key, "")
+
+# whether the field `fname` of a struct is the mutex of a `guard` block.
+pub fn is_guarding_field(tid: Int, fname: String) -> Bool:
+    return not is_error_type(tid) and get_type_info(tid).fields.filter(fn(field: String) => struct_field_guard_of(tid, field) == fname).len() > 0
 
 # record that `fname` on struct `tid` is declared `frozen`.
 pub fn register_struct_field_frozen(tid: Int, fname: String):
@@ -538,6 +548,16 @@ pub fn note_field_write(receiver_tid: Int, fname: String, at: Int):
     key := field_write_key(receiver_tid, fname)
     if not struct_field_writes.contains_key(key):
         struct_field_writes.insert(key, "{checker_current_file_path()}:{get_node(at).line}")
+
+# note an `unlock()` of the mutex `path` that is an error when the mutex can guard something
+pub fn note_unsure_unlock(path: Int, message: String, fix: String):
+    if checker_is_reporting():
+        node := get_node(path)
+        unsure_unlocks[path] = Diagnostic("error", "E272", message, checker_current_file_path(), node.line, node.col, fix)
+
+# the errors that note_unsure_unlock has noted, by the mutex
+pub fn noted_unlocks() -> Map[Int, Diagnostic]:
+    return unsure_unlocks
 
 # whether the program assigns the field `fname` of a struct after making it.
 pub fn is_written_field(tid: Int, fname: String) -> Bool:

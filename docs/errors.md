@@ -621,6 +621,8 @@ interface. Add the missing associated type binding inside the `impl` block.
 
 ```
 error[E229]: impl of Source for Shelf is missing associated type: Item
+  11 | impl Source for Shelf:
+            ^
 ```
 
 (Using `self` outside a method body reports `E201`, `undefined variable: self`.)

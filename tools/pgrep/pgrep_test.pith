@@ -4,12 +4,23 @@ import std.os.path as path
 import std.os.process as process
 import pgrep as pgrep
 
-test "pgrep counts matching lines without double-counting multiple hits per line":
-    data := bytes.from_string_utf8("foo bar foo\nnope\nfoo\nanother foo here")
-    needle := bytes.from_string_utf8("foo")
-    first := bytes.index_of_from(data, needle, 0)
-    assert_eq(first, 0)
-    assert_eq(pgrep.count_matching_lines(data, needle, first), 3)
+test "pgrep counts a line once when it has several matches":
+    root := fs.make_temp_dir("pith-pgrep-count-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "a.txt")
+    fs.write(file, "foo bar foo\nnope\nfoo\nanother foo here")!
+    assert_eq(pgrep.run_grep(pgrep.parse_args(["pgrep", "-c", "foo", file])!)!.output, "3\n")
+
+test "pgrep counts the lines that it prints when a pattern has a line break":
+    root := fs.make_temp_dir("pith-pgrep-break-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "a.txt")
+    fs.write(file, "a\n\nb\n\n\nc a\nb\n")!
+    for pattern in ["\n", "\n\n", "a\n", "a\nb"]:
+        lines := pgrep.run_grep(pgrep.parse_args(["pgrep", "-F", pattern, file])!)!
+        count := pgrep.run_grep(pgrep.parse_args(["pgrep", "-F", "-c", pattern, file])!)!
+        assert_eq(count.matches, lines.matches)
+        assert_eq(bytes.count_byte(bytes.from_string_utf8(lines.output), 10), lines.matches)
 
 test "pgrep walks directories, skips binaries and ignored dirs, and prints line numbers":
     root := fs.make_temp_dir("pith-pgrep-test-")!
@@ -228,7 +239,7 @@ test "pgrep regex stays line-scoped, handles non-UTF-8 with -a, and expands -i c
 
     # -e -h treats -h as a pattern value, not a help flag.
     cfg_dash := pgrep.parse_args(["pgrep", "-e", "-h", two_lines])!
-    assert_eq(cfg_dash.pattern, "-h")
+    assert_eq(cfg_dash.patterns, ["-h"])
 
 test "pgrep prints the lines of a large file in file order":
     # the order is lost only on the way to stdout, so this runs the program with

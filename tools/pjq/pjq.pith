@@ -1055,70 +1055,62 @@ fn usage_text() -> String:
     ]
     return lines.join("\n") + "\n"
 
+# The error when nothing comes after an option, or "" for an option without a value.
+fn missing_value(option: String) -> String:
+    return match option:
+        "--sum" | "--stats" => "missing field name for " + option
+        "-w" | "--workers" => "missing value for " + option
+        _ => ""
+
+fn parse_workers(text: String) -> Int!:
+    count := parse_int(text) catch:
+        fail "invalid worker count: " + text
+    if count < 1 or count > MAX_WORKERS:
+        fail "worker count must be between 1 and {MAX_WORKERS}"
+    return count
+
 # Parse command-line arguments into a `JqConfig`.
 pub fn parse_args(argv: List[String]) -> JqConfig!:
     cfg := JqConfig()
-    mut positional: List[String] := []
-    mut after_dd := false
+    mut words: List[String] := []
     # what an option prints in place of what the filter says
     mut summary := Output.Whole
     mut summed: List[String] := []
     mut i := 1
     while i < argv.len():
         arg := argv[i]
-        if after_dd:
-            positional.push(arg)
-            i += 1
-            continue
-        if arg == "--":
-            after_dd = true
-            i += 1
-            continue
-        if arg == "-c" or arg == "--compact":
-            i += 1
-            continue
-        if arg == "-r" or arg == "--raw-output":
-            cfg.raw_output = true
-            i += 1
-            continue
-        if arg == "--count":
-            summary = Output.Count
-            summed = []
-            i += 1
-            continue
-        if arg == "--sum":
-            if i + 1 >= argv.len():
-                fail "missing field name for --sum"
-            summary = Output.Sum
-            summed = [argv[i + 1]]
-            i += 2
-            continue
-        if arg == "--stats":
-            if i + 1 >= argv.len():
-                fail "missing field name for --stats"
-            summary = Output.Stats
-            summed = [argv[i + 1]]
-            i += 2
-            continue
-        if arg == "-w" or arg == "--workers":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            w := parse_int(argv[i + 1]) catch:
-                fail "invalid worker count: " + argv[i + 1]
-            if w < 1 or w > MAX_WORKERS:
-                fail "worker count must be between 1 and {MAX_WORKERS}"
-            cfg.workers = w
-            i += 2
-            continue
-        if arg.starts_with("-") and arg.len() > 1:
-            fail "unknown option: " + arg
-        positional.push(arg)
         i += 1
+        if arg == "--":
+            words.extend(argv.slice(i, argv.len()))
+            break
+        mut value := ""
+        if missing_value(arg) != "":
+            if i == argv.len():
+                fail missing_value(arg)
+            value = argv[i]
+            i += 1
+        match arg:
+            # this is how values are printed anyway
+            "-c" | "--compact" => 0
+            "-r" | "--raw-output" => cfg.raw_output = true
+            "--count" =>
+                summary = Output.Count
+                summed = []
+            "--sum" =>
+                summary = Output.Sum
+                summed = [value]
+            "--stats" =>
+                summary = Output.Stats
+                summed = [value]
+            "-w" | "--workers" => cfg.workers = parse_workers(value)!
+            _ =>
+                if arg.starts_with("-") and arg.len() > 1:
+                    fail "unknown option: " + arg
+                words.push(arg)
 
-    if positional.len() > 0:
-        parse_filter_into(positional[0], cfg)!
-        for j in 1..positional.len():
-            cfg.files.push(positional[j])
+    if words.len() > 0:
+        parse_filter_into(words[0], cfg)!
+        cfg.files = words.slice(1, words.len())
 
     if summary.is_summary():
         cfg.output = summary
@@ -1128,24 +1120,15 @@ pub fn parse_args(argv: List[String]) -> JqConfig!:
 
     return cfg
 
-fn pjq_flag_takes_value(arg: String) -> Bool:
-    return arg == "--sum" or arg == "--stats" or arg == "-w" or arg == "--workers"
-
-fn check_help_or_version(argv: List[String]) -> Int:
+# What `--help` or `--version` prints, or "". They come before any error in the arguments.
+fn info_text(argv: List[String]) -> String:
     mut i := 1
-    while i < argv.len():
-        a := argv[i]
-        if a == "--":
-            break
-        if pjq_flag_takes_value(a):
-            i += 2
-            continue
-        if a == "-h" or a == "--help":
-            return 1
-        if a == "-V" or a == "--version":
-            return 2
-        i += 1
-    return 0
+    while i < argv.len() and argv[i] != "--":
+        match argv[i]:
+            "-h" | "--help" => return usage_text()
+            "-V" | "--version" => return "pjq 0.1.0\n"
+            _ => i += if missing_value(argv[i]) != "": 2 else: 1
+    return ""
 
 # The bytes of a file from `start` to its end. One read gives 256 MiB at most.
 fn read_to_end(file: fs.ReadFile, start: Int) -> Bytes!:
@@ -1205,12 +1188,9 @@ fn run_chunks(file: fs.ReadFile, cfg: JqConfig) -> JqResult!:
 
 fn main() -> Int:
     argv := args()
-    hv := check_help_or_version(argv)
-    if hv == 1:
-        io.write_stdout(usage_text()) catch 0
-        return 0
-    if hv == 2:
-        print("pjq 0.1.0")
+    info := info_text(argv)
+    if info != "":
+        io.write_stdout(info) catch 0
         return 0
 
     cfg := parse_args(argv) catch e:

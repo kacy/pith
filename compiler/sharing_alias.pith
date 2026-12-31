@@ -2601,6 +2601,10 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
                 value := if is_param_source(src): call_arg(af, call, t, src) else: -1
                 if value < 0 and is_param_source(src):
                     continue
+                # a part that goes into the same argument stays under the lock
+                if guarded and value == arg and guarded_type_key(arg, true) != "":
+                    note_aliasing(af, arg)
+                    continue
                 store := AliasEvent(kind: if guarded: "guarded" else: "store", a: arg, b: value, site: ev.site, block: ev.block, what: if value < 0: src else: "", loop_node: ev.loop_node)
                 if guarded:
                     st.guarded_stores.push(store)
@@ -2991,7 +2995,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     for ev in st.guarded_stores:
         if not node_may_share(af, ev.b):
             continue
-        tkey := guarded_type_key(ev.a)
+        tkey := guarded_type_key(ev.a, true)
         if tkey == "" or (af.aliasing_guards.contains_key(tkey) and af.cross_aliasing_guards.contains_key(tkey)):
             continue
         lkey := guarded_lock_key(ev.a)
@@ -4260,7 +4264,7 @@ fn collect_uses(af: AliasFlow, idx: Int, members: List[Int], skip: Map[Int, Bool
 # why a value stored into a guarded collection is shared, or "". a value read
 # under the same guard lock stays there, when note_aliasing_guards saw it.
 fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, consumed: List[String]) -> String:
-    tkey := guarded_type_key(ev.a)
+    tkey := guarded_type_key(ev.a, true)
     mut guard := ""
     if tkey != "" and af.aliasing_guards.contains_key(tkey):
         guard = guarded_lock_key(ev.a)

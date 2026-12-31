@@ -3,12 +3,11 @@
 //! indexes, each checked against a plain slice-based model.
 #![no_main]
 
-use pith_runtime::collections::list::{pith_list_get_value, pith_list_len, pith_list_release_handle, PithList};
+use pith_runtime::collections::list::{
+    pith_list_get_value, pith_list_len, pith_list_new, pith_list_push_value_owned,
+    pith_list_release_handle, PithList,
+};
 use pith_runtime_fuzz::{cstr_vec, fuzz_target, take_cstr, Input, PStr};
-
-/// The most bytes a call may be asked to produce. Past this a replacement is an
-/// allocation the program asked for, not a runtime defect.
-const MAX_OUT: usize = 1 << 16;
 
 fn find_from(h: &[u8], n: &[u8], start: usize) -> Option<usize> {
     if start > h.len() {
@@ -18,35 +17,6 @@ fn find_from(h: &[u8], n: &[u8], start: usize) -> Option<usize> {
         return Some(start);
     }
     h[start..].windows(n.len()).position(|w| w == n).map(|at| start + at)
-}
-
-fn model_split(s: &[u8], d: &[u8]) -> Vec<Vec<u8>> {
-    let mut parts = Vec::new();
-    let mut start = 0;
-    if !d.is_empty() {
-        while let Some(at) = find_from(s, d, start) {
-            parts.push(s[start..at].to_vec());
-            start = at + d.len();
-        }
-    }
-    parts.push(s[start..].to_vec());
-    parts.retain(|p| !p.is_empty());
-    parts
-}
-
-fn model_replace(s: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
-    if from.is_empty() {
-        return s.to_vec();
-    }
-    let mut out = Vec::new();
-    let mut copied = 0;
-    while let Some(at) = find_from(s, from, copied) {
-        out.extend_from_slice(&s[copied..at]);
-        out.extend_from_slice(to);
-        copied = at + from.len();
-    }
-    out.extend_from_slice(&s[copied..]);
-    out
 }
 
 /// Whether `index` falls strictly inside a well-formed utf-8 character, the
@@ -95,7 +65,7 @@ fuzz_target!(|data| {
     let op = input.byte();
     let kind = input.byte();
     unsafe {
-        match op % 7 {
+        match op % 6 {
             0 => {
                 let text = input.chunk();
                 let a = input.index(text.len());
@@ -124,42 +94,28 @@ fuzz_target!(|data| {
                 }
             }
             2 => {
-                let text = input.chunk();
-                let delim = input.chunk();
-                let s = PStr::new(text, kind);
-                let d = PStr::new(delim, kind >> 2);
-                let want = model_split(&s.content(), &d.content());
-                let list = pith_runtime::pith_string_split_to_list(s.ptr(), d.ptr());
-                let handle = list.ptr as i64;
-                assert_eq!(list_strings(handle), want);
-                let mut sorted = want;
+                let list = pith_list_new(1);
+                let mut sorted = Vec::new();
+                for _ in 0..8 {
+                    let chunk = input.chunk();
+                    let s = pith_runtime::pith_string_copy(chunk.as_ptr(), chunk.len() as i64);
+                    pith_list_push_value_owned(list, s as i64);
+                    sorted.push(chunk.to_vec());
+                }
                 sorted.sort();
                 pith_runtime::pith_sort_texts(list);
-                assert_eq!(take_list(handle), sorted);
+                assert_eq!(take_list(list.ptr as i64), sorted);
             }
             3 => {
-                let s = PStr::new(input.chunk(), kind);
-                let from = PStr::new(input.chunk(), kind >> 2);
-                let to = PStr::new(input.rest(), kind >> 4);
-                let want = model_replace(&s.content(), &from.content(), &to.content());
-                if want.len() > MAX_OUT {
-                    return 0;
-                }
-                let got = take_cstr(pith_runtime::pith_cstring_replace(s.ptr(), from.ptr(), to.ptr()));
-                assert_eq!(got, Some(want));
-            }
-            4 => {
                 let h = PStr::new(input.chunk(), kind);
                 let n = PStr::new(input.rest(), kind >> 2);
                 let (hc, nc) = (h.content(), n.content());
                 let first = find_from(&hc, &nc, 0);
                 assert_eq!(pith_runtime::pith_cstring_index_of_from(h.ptr(), n.ptr(), 0), first.map_or(-1, |i| i as i64));
-                let last = (0..=hc.len()).rev().find(|&at| hc[at..].starts_with(&nc));
-                assert_eq!(pith_runtime::pith_cstring_last_index_of(h.ptr(), n.ptr()), last.map_or(-1, |i| i as i64));
                 let any = hc.iter().position(|b| nc.contains(b)).map_or(-1, |i| i as i64);
                 assert_eq!(pith_runtime::pith_cstring_index_of_any_from(h.ptr(), n.ptr(), 0), any);
             }
-            5 => {
+            4 => {
                 let a = PStr::new(input.chunk(), kind);
                 let b = PStr::new(input.rest(), kind >> 2);
                 let (ac, bc) = (a.content(), b.content());
@@ -172,9 +128,6 @@ fuzz_target!(|data| {
                 let s = PStr::new(input.rest(), kind);
                 let c = s.content();
                 assert_eq!(pith_runtime::pith_cstring_len(s.ptr()), c.len() as i64);
-                assert_eq!(pith_runtime::pith_cstring_is_empty(s.ptr()), c.is_empty() as i64);
-                let copy = pith_runtime::pith_strdup(s.ptr());
-                assert_eq!(take_cstr(copy), Some(c));
             }
         }
     }

@@ -76,12 +76,14 @@ pub unsafe extern "C" fn pith_concat_cstr(a: *const i8, b: *const i8) -> *mut i8
             std::ptr::null_mut()
         } else {
             // SAFETY: Preconditions forwarded from caller.
-            unsafe { pith_strdup(b) }
+            unsafe { crate::ffi_util::with_cstr_bytes(b, pith_copy_bytes_to_cstring) }
+                .unwrap_or(std::ptr::null_mut())
         };
     }
     if b.is_null() {
         // SAFETY: Preconditions forwarded from caller.
-        return unsafe { pith_strdup(a) };
+        return unsafe { crate::ffi_util::with_cstr_bytes(a, pith_copy_bytes_to_cstring) }
+            .unwrap_or(std::ptr::null_mut());
     }
 
     // SAFETY: Both `a` and `b` are non-null valid C strings per caller contract.
@@ -391,12 +393,6 @@ pub unsafe extern "C" fn pith_cstring_append_many(
     data
 }
 
-pub unsafe fn pith_strdup(ptr: *const i8) -> *mut i8 {
-    // SAFETY: Caller guarantees `ptr` is null or a valid NUL-terminated C string.
-    unsafe { crate::ffi_util::with_cstr_bytes(ptr, pith_copy_bytes_to_cstring) }
-        .unwrap_or(std::ptr::null_mut())
-}
-
 #[no_mangle]
 pub unsafe extern "C" fn pith_cstring_eq(a: *const i8, b: *const i8) -> i64 {
     if a.is_null() && b.is_null() {
@@ -596,12 +592,6 @@ pub(super) fn format_float(n: f64) -> String {
 #[no_mangle]
 pub extern "C" fn pith_float_to_cstr(n: f64) -> *mut i8 {
     pith_copy_bytes_to_cstring(format_float(n).as_bytes())
-}
-
-#[no_mangle]
-pub extern "C" fn pith_bool_to_cstr(b: i64) -> *mut i8 {
-    let s = if b != 0 { "true" } else { "false" };
-    pith_copy_bytes_to_cstring(s.as_bytes())
 }
 
 #[cfg(test)]

@@ -102,7 +102,10 @@ BUILTINS_BY_NAME := {
     "assert_sides": ASSERTIONS,
     "assert_failed": ASSERTIONS,
     "format_pad": NEW_TEXT,
+    "bool_to_string": TEXT,
+    "string_is_empty": TEXT,
     "string_index_of": TEXT,
+    "string_last_index_of": TEXT,
     "string_contains": TEXT,
     "string_index_of_any": TEXT,
     "string_starts_with": TEXT,
@@ -118,6 +121,9 @@ BUILTINS_BY_NAME := {
     "string_strip_prefix": TEXT,
     "string_strip_suffix": TEXT,
     "string_split_once": TEXT,
+    "string_split": NEW_TEXT,
+    "string_split_exact": NEW_TEXT,
+    "string_replace": NEW_TEXT,
     "semaphore_acquire": SYNC,
     "semaphore_release": SYNC,
     "waitgroup_add": SYNC,
@@ -166,7 +172,7 @@ BUILTINS_BY_NAME := {
 # the methods of a List that are written in Pith, ...
 LIST_METHODS := ["join", "slice", "copy", "insert", "remove", "sort"]
 # ... what else calls one of these builtins, because it can show a list, a set or a map, ...
-SHOWS_VALUES := {"to_string", "assert_eq", "assert_ne"}
+pub SHOWS_VALUES := {"to_string", "assert_eq", "assert_ne"}
 # ... and the builtins: one for every kind of element that needs its own.
 LIST_BUILTINS := ["list_join", "list_join_int", "list_join_uint", "list_join_float", "list_slice_copy", "list_copy", "list_move_last", "list_remove", "list_sort_copy", "list_sort_uints_copy", "list_sort_floats_copy", "list_sort_strings_copy", "entries_text", "entries_text_int", "entries_text_uint"]
 
@@ -227,7 +233,7 @@ pub fn builtin_method(type_name: String, name: String) -> String:
 # the modules of the names that a program calls builtins by, and of the types whose methods
 # are builtins. a method of a String has its own name, without the start of the builtin's.
 fn modules_by_name() -> Map[String, String]:
-    mut modules := {"Set": SETS, "Map": MAPS, "Semaphore": SYNC, "WaitGroup": SYNC, "Channel": CHANNEL, "assert": ASSERTIONS, "assert_eq": ASSERTIONS, "assert_ne": ASSERTIONS}
+    mut modules := {"Set": SETS, "Map": MAPS, "Semaphore": SYNC, "WaitGroup": SYNC, "Channel": CHANNEL, "assert": ASSERTIONS, "assert_eq": ASSERTIONS, "assert_ne": ASSERTIONS, "to_string": TEXT}
     for name, module in PITH_BUILTINS:
         if name.starts_with(STRING_METHOD):
             modules[name.substring(STRING_METHOD.len(), name.len())] = module
@@ -257,6 +263,7 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
         node := get_node(idx)
         if node.kind == "string_interp" or SHOWS_VALUES.contains(node.value):
             modules.add(LISTS)
+            modules.add(TEXT)
         if node.kind == "map":
             modules.add(MAPS)
         if node.kind == "set":

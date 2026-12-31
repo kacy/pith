@@ -13,9 +13,42 @@ extern "c":
 # looking
 # ---------------------------------------------------------------
 
+# `text.is_empty()`: whether the text has no bytes.
+pub fn string_is_empty(text: String) -> Bool:
+    return text.len() == 0
+
 # `text.index_of(part)`: the first place that has the part, or -1. "" is at 0.
 pub fn string_index_of(text: String, part: String) -> Int:
     return pith_cstring_index_of_from(text, part, 0)
+
+# `text.last_index_of(part)`: the last place that has the part, or -1. "" is at the end.
+pub fn string_last_index_of(text: String, part: String) -> Int:
+    size := part.len()
+    if size == 0:
+        return text.len()
+    mut at := text.len() - size
+    if at < 0:
+        return -1
+    haystack := text.pointer()
+    needle := part.pointer()
+    first := unsafe needle.load[UInt8]()
+    if size == 1:
+        while at >= 0:
+            if (unsafe haystack.load[UInt8](at)) == first:
+                return at
+            at -= 1
+        return -1
+    last := unsafe needle.load[UInt8](size - 1)
+    while at >= 0:
+        if (unsafe haystack.load[UInt8](at)) == first and (unsafe haystack.load[UInt8](at + size - 1)) == last:
+            if size == 2 or (unsafe memcmp(haystack.offset(at + 1), needle.offset(1), size - 2)) == 0:
+                return at
+        at -= 1
+    return -1
+
+# the text of a Bool, for `value.to_string()` and string interpolation.
+pub fn bool_to_string(value: Bool) -> String:
+    return if value: "true" else: "false"
 
 # `text.contains(part)`: whether the text has the part somewhere.
 pub fn string_contains(text: String, part: String) -> Bool:
@@ -91,3 +124,20 @@ pub fn string_split_once(text: String, separator: String) -> (String, String)?:
     if at < 0:
         return none
     return (piece(text, 0, at), piece(text, at + separator.len(), text.len()))
+
+test "last_index_of handles non-utf8 bytes and empty needles":
+    ff := chr(0xff)
+    fe := chr(0xfe)
+    e9 := chr(0xe9)
+    assert_eq(("a." + ff + "." + e9).last_index_of("."), 3)
+    assert_eq((ff + fe + ff).last_index_of(ff), 2)
+    assert_eq((ff + fe + ff).last_index_of(ff + fe), 0)
+    assert_eq(ff.last_index_of(""), 1)
+    assert_eq(ff.last_index_of(ff + ff), -1)
+    assert_eq("é.é".last_index_of("é"), 3)
+    assert_eq("".last_index_of(""), 0)
+    assert_eq("".last_index_of("a"), -1)
+    assert("".is_empty())
+    assert(not ff.is_empty())
+    assert_eq(true.to_string(), "true")
+    assert_eq(false.to_string(), "false")

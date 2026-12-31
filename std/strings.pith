@@ -13,6 +13,7 @@
 # characters only while the text is ascii. Anything that counts or cuts and
 # could see non-ascii text goes through std.text.
 
+import std.runtime.new_text as new_text
 import std.text as text
 
 # ---------------------------------------------------------------
@@ -373,19 +374,7 @@ pub fn split_n(s: String, sep: String, max_splits: Int) -> List[String]:
 # leading, trailing, or consecutive separators (unlike String.split, which drops them).
 # `String.split_exact` is the same split as a method.
 pub fn split_keep_empty(s: String, sep: String) -> List[String]:
-    if sep.len() == 0:
-        return [s]
-
-    mut result: List[String] := []
-    mut start := 0
-    while true:
-        found := index_of_from(s, sep, start)
-        if found < 0:
-            break
-        result.push(s.substring(start, found))
-        start = found + sep.len()
-    result.push(s.substring(start, s.len()))
-    return result
+    return s.split_exact(sep)
 
 fn partition_at(s: String, sep: String, pos: Int) -> List[String]:
     if sep.len() == 0 or pos < 0:
@@ -594,33 +583,9 @@ pub fn indent_nonempty(s: String, prefix: String) -> String:
 
 # replaces at most count occurrences of old with new.
 pub fn replace_n(s: String, old: String, new: String, count: Int) -> String:
-    old_len := old.len()
-    if count <= 0 or old_len == 0:
+    if count <= 0:
         return s
-
-    mut found := pith_cstring_index_of_from(s, old, 0)
-    if found < 0:
-        return s
-
-    s_len := s.len()
-    mut parts: List[String] := []
-    mut pos := 0
-    mut replacements := 0
-
-    while found >= 0 and replacements < count:
-        if found > pos:
-            parts.push(s.substring(pos, found))
-        parts.push(new)
-        pos = found + old_len
-        replacements += 1
-        if replacements >= count or pos >= s_len:
-            break
-        found = pith_cstring_index_of_from(s, old, pos)
-
-    if pos < s_len:
-        parts.push(s.substring(pos, s_len))
-
-    return parts.join("")
+    return new_text.replace_limit(s, old, new, count)
 
 fn shared_prefix(a: String, b: String) -> String:
     mut i := 0

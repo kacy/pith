@@ -9,8 +9,7 @@ pub mod search;
 
 pub use search::*;
 
-use crate::collections::list::{new_list, ListTypeTag, PithList};
-use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2};
+use crate::ffi_util::with_cstr_bytes;
 
 /// The byte length of a cstring: read from the 16-byte header when it has one,
 /// counted to the NUL otherwise.
@@ -244,80 +243,6 @@ pub unsafe extern "C" fn pith_string_copy(start: *const u8, length: i64) -> *mut
     copy
 }
 
-fn split_impl(s_slice: &[u8], delim_slice: &[u8], keep_empty: bool) -> PithList {
-    use crate::collections::list::pith_list_push_value_owned;
-
-    let s_len = s_slice.len();
-    let delim_len = delim_slice.len();
-
-    if s_len == 0 && !keep_empty {
-        return new_list(ListTypeTag::String);
-    }
-
-    // string-tagged: the pushes retain and the free path cascades, so the
-    // list is the sole owner of its parts
-    let list = new_list(ListTypeTag::String);
-    let push_part = |part: &[u8]| {
-        if !keep_empty && part.is_empty() {
-            return;
-        }
-        // the fresh part's one count moves into the list (static 0/1-byte
-        // parts carry CSTRING_STATIC_MAGIC, so retain/release are no-ops).
-        let part_ptr = if part.is_empty() {
-            crate::pith_cstring_empty()
-        } else if part.len() == 1 {
-            // SAFETY: `pith_chr_cstr` returns a static 1-byte string.
-            unsafe { crate::pith_chr_cstr(part[0] as i64) }
-        } else {
-            crate::pith_copy_bytes_to_cstring(part)
-        };
-        // SAFETY: `list` is freshly allocated and `part_ptr` transfers its single count.
-        unsafe { pith_list_push_value_owned(list, part_ptr as i64) };
-    };
-    // an empty delimiter never matches, so the whole string is one part.
-    // each delimiter is found from the end of the previous one, so a
-    // delimiter that overlaps itself ("aa" in "aaa") is consumed once and
-    // the search resumes after it.
-    let mut start = 0;
-    if delim_len > 0 {
-        while let Some(at) = search::find_from(s_slice, delim_slice, start) {
-            push_part(&s_slice[start..at]);
-            start = at + delim_len;
-        }
-    }
-    push_part(&s_slice[start..]);
-
-    list
-}
-
-/// Split a string by delimiter and return as a PithList of strings
-unsafe fn split_to_list_inner(s: *const i8, delim: *const i8, keep_empty: bool) -> PithList {
-    // SAFETY: Caller guarantees `s` and `delim` are null or valid C strings.
-    unsafe { with_cstr_bytes2(s, delim, |sb, db| split_impl(sb, db, keep_empty)) }
-        .unwrap_or_else(|| new_list(ListTypeTag::String))
-}
-
-/// Split string into a list of strings by delimiter, dropping empty parts.
-///
-/// # Safety
-/// Both s and delim must be valid null-terminated C strings
-#[no_mangle]
-pub unsafe extern "C" fn pith_string_split_to_list(s: *const i8, delim: *const i8) -> PithList {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { split_to_list_inner(s, delim, false) }
-}
-
-/// Split string into a list of strings by delimiter, preserving empty parts on
-/// leading, trailing, and consecutive delimiters.
-///
-/// # Safety
-/// Both s and delim must be valid null-terminated C strings
-#[no_mangle]
-pub unsafe extern "C" fn pith_string_split_exact_to_list(s: *const i8, delim: *const i8) -> PithList {
-    // SAFETY: Preconditions forwarded from caller.
-    unsafe { split_to_list_inner(s, delim, true) }
-}
-
 #[cold]
 #[inline(never)]
 fn string_index_oob_fail(index: i64, len: i64) -> ! {
@@ -422,113 +347,17 @@ pub unsafe extern "C" fn pith_cstring_byte_at_strict(s: *const i8, index: i64) -
     read.unwrap_or_else(|| invalid_string_handle_exit())
 }
 
-fn replace_impl(s_bytes: &[u8], from_bytes: &[u8], to_bytes: &[u8]) -> *mut i8 {
-    let s_len = s_bytes.len();
-    let from_len = from_bytes.len();
-
-    if from_len == 0 {
-        return crate::pith_copy_bytes_to_cstring(s_bytes);
-    }
-
-    let mut result: Vec<u8> = Vec::with_capacity(s_len);
-    let mut copied = 0;
-    // each match is found from the end of the previous one, so matches never
-    // overlap and the bytes between them are copied in one piece.
-    while let Some(at) = search::find_from(s_bytes, from_bytes, copied) {
-        result.extend_from_slice(&s_bytes[copied..at]);
-        result.extend_from_slice(to_bytes);
-        copied = at + from_len;
-    }
-    result.extend_from_slice(&s_bytes[copied..]);
-
-    crate::pith_copy_bytes_to_cstring(&result)
-}
-
-/// Replace all occurrences of `from` with `to` in `s`
-/// Returns newly allocated C string
-///
-/// # Safety
-/// All pointers must be valid null-terminated C strings
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_replace(
-    s: *const i8,
-    from: *const i8,
-    to: *const i8,
-) -> *mut i8 {
-    // SAFETY: All non-null pointers are valid null-terminated C strings for this call.
-    unsafe {
-        with_cstr_bytes(s, |s_bytes| {
-            crate::ffi_util::with_cstr_bytes_or_empty(from, |from_bytes| {
-                crate::ffi_util::with_cstr_bytes_or_empty(to, |to_bytes| replace_impl(s_bytes, from_bytes, to_bytes))
-            })
-        })
-    }
-    .unwrap_or(std::ptr::null_mut())
-}
-
-/// Check if a C string is empty (null or zero-length)
-///
-/// # Safety
-/// s must be null or a valid null-terminated C string
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_is_empty(s: *const i8) -> i64 {
-    // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    let is_empty = unsafe { with_cstr_bytes(s, <[u8]>::is_empty) }.unwrap_or(true);
-    i64::from(is_empty)
-}
-
-#[inline(always)]
-fn last_index_of_impl(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    match (std::str::from_utf8(haystack), std::str::from_utf8(needle)) {
-        // the search of `str` is much faster, but takes nothing that isn't UTF-8
-        (Ok(text), Ok(part)) => text.rfind(part),
-        _ if needle.is_empty() => Some(haystack.len()),
-        _ => haystack.windows(needle.len()).rposition(|bytes| bytes == needle),
-    }
-}
-
-/// Byte offset of the last occurrence of needle in haystack, or -1. An empty needle is found
-/// at the end.
-///
-/// # Safety
-/// Both arguments must be valid null-terminated C strings
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_last_index_of(haystack: *const i8, needle: *const i8) -> i64 {
-    // SAFETY: Both arguments are null or valid null-terminated C strings.
-    unsafe { with_cstr_bytes2(haystack, needle, last_index_of_impl) }.flatten().map_or(-1, |at| at as i64)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn string_helpers_handle_null_and_invalid_utf8() {
-        let invalid = [0xffu8, 0x00];
-        let ptr = invalid.as_ptr() as *const i8;
-
+    fn string_helpers_handle_null() {
         unsafe {
             assert!(pith_cstring_substring(std::ptr::null(), 0, 1).is_null());
             let ch = pith_cstring_char_at(std::ptr::null(), 0);
             assert_eq!(with_cstr_bytes(ch, <[u8]>::to_vec), Some(Vec::new()));
-            assert_eq!(pith_cstring_is_empty(std::ptr::null()), 1);
-            assert_eq!(pith_cstring_is_empty(ptr), 0);
-            assert_eq!(
-                pith_cstring_last_index_of(ptr, b"x\0".as_ptr() as *const i8),
-                -1
-            );
         }
-    }
-
-    #[test]
-    fn the_last_place_of_a_text_next_to_bytes_that_are_not_utf8() {
-        let last = |text: &[u8], part: &[u8]| last_index_of_impl(text, part);
-        assert_eq!(last(b"a.\xff.\xe9", b"."), Some(3));
-        assert_eq!(last(b"\xff\xfe\xff", b"\xff"), Some(2));
-        assert_eq!(last(b"\xff\xfe\xff", b"\xff\xfe"), Some(0));
-        assert_eq!(last(b"\xff", b""), Some(1));
-        assert_eq!(last(b"\xff", b"\xff\xff"), None);
-        assert_eq!(last("é.é".as_bytes(), "é".as_bytes()), Some(3));
     }
 
     #[test]
@@ -557,127 +386,4 @@ mod tests {
             assert!(pith_string_room(std::ptr::null_mut(), i64::MAX).is_null());
         }
     }
-
-    fn replace(text: &str, from: &str, to: &str) -> String {
-        let t = std::ffi::CString::new(text).unwrap();
-        let f = std::ffi::CString::new(from).unwrap();
-        let o = std::ffi::CString::new(to).unwrap();
-        unsafe {
-            let out = pith_cstring_replace(t.as_ptr(), f.as_ptr(), o.as_ptr());
-            let text = String::from_utf8(with_cstr_bytes(out, <[u8]>::to_vec).unwrap()).unwrap();
-            crate::pith_cstring_release(out);
-            text
-        }
-    }
-
-    fn split(text: &str, delim: &str) -> Vec<String> {
-        use crate::collections::list::{pith_list_get_value, pith_list_len, pith_list_release};
-        let t = std::ffi::CString::new(text).unwrap();
-        let d = std::ffi::CString::new(delim).unwrap();
-        unsafe {
-            let list = pith_string_split_to_list(t.as_ptr(), d.as_ptr());
-            let mut parts = Vec::new();
-            for i in 0..pith_list_len(list) {
-                let part = pith_list_get_value(list, i) as *const i8;
-                parts.push(
-                    String::from_utf8(with_cstr_bytes(part, <[u8]>::to_vec).unwrap()).unwrap(),
-                );
-            }
-            pith_list_release(list);
-            parts
-        }
-    }
-
-    #[test]
-    fn replace_edge_cases() {
-        // empty needle: the text is copied unchanged
-        assert_eq!(replace("abc", "", "x"), "abc");
-        assert_eq!(replace("", "", "x"), "");
-        // needle longer than the text
-        assert_eq!(replace("ab", "abc", "x"), "ab");
-        assert_eq!(replace("", "a", "x"), "");
-        // needle at either end, growing and shrinking
-        assert_eq!(replace("abcXYabc", "abc", "-"), "-XY-");
-        assert_eq!(replace("abc", "abc", ""), "");
-        assert_eq!(replace("abc", "c", "cccc"), "abcccc");
-        // repeated first bytes: matches are consumed left to right and
-        // never overlap
-        assert_eq!(replace("aaaaaaab", "ab", "!"), "aaaaaa!");
-        assert_eq!(replace("aaaa", "a", "bb"), "bbbbbbbb");
-        assert_eq!(replace("aaaa", "aa", "b"), "bb");
-        assert_eq!(replace("aaaaa", "aa", "b"), "bba");
-        assert_eq!(replace("abab", "aba", "X"), "Xb");
-        // a needle sharing a prefix with an earlier non-match
-        assert_eq!(replace("abcabdabcabd", "abd", "_"), "abc_abc_");
-        assert_eq!(replace("ababac", "abac", "Y"), "abY");
-        // bytes above 0x7f
-        assert_eq!(replace("héllo wörld", "ö", "oe"), "héllo woerld");
-    }
-
-    #[test]
-    fn split_edge_cases() {
-        let none: Vec<String> = Vec::new();
-        // an empty delimiter never matches, so the text is one part; an
-        // empty text has no parts at all
-        assert_eq!(split("abc", ""), vec!["abc"]);
-        assert_eq!(split("", ""), none);
-        assert_eq!(split("", ","), none);
-        // delimiter longer than the text
-        assert_eq!(split("ab", "abc"), vec!["ab"]);
-        // delimiters at either end and back to back add no empty parts
-        assert_eq!(split(",a,b,", ","), vec!["a", "b"]);
-        assert_eq!(split("a,,b,,,c", ","), vec!["a", "b", "c"]);
-        assert_eq!(split("abcXYabc", "abc"), vec!["XY"]);
-        assert_eq!(split("abc", "abc"), none);
-        // repeated first bytes
-        assert_eq!(split("aaXaaXaa", "aa"), vec!["X", "X"]);
-        assert_eq!(split("aaaaaaab", "ab"), vec!["aaaaaa"]);
-        // a self-overlapping delimiter is consumed once per match and the
-        // search resumes after it. the old loop kept scanning inside the
-        // match it had just consumed and crashed on the second one.
-        assert_eq!(split("aaa", "aa"), vec!["a"]);
-        assert_eq!(split("aaaa", "aa"), none);
-        assert_eq!(split("aaaaa", "aa"), vec!["a"]);
-        // a delimiter sharing a prefix with an earlier non-match
-        assert_eq!(split("abcabdabcabd", "abd"), vec!["abc", "abc"]);
-        // bytes above 0x7f
-        assert_eq!(split("日本語のテキスト", "の"), vec!["日本語", "テキスト"]);
-        // the path shape
-        assert_eq!(
-            split("data//north/./users/../users/17.json", "/"),
-            vec!["data", "north", ".", "users", "..", "users", "17.json"]
-        );
-    }
-
-    fn split_exact(text: &str, delim: &str) -> Vec<String> {
-        use crate::collections::list::{pith_list_get_value, pith_list_len, pith_list_release};
-        let t = std::ffi::CString::new(text).unwrap();
-        let d = std::ffi::CString::new(delim).unwrap();
-        unsafe {
-            let list = pith_string_split_exact_to_list(t.as_ptr(), d.as_ptr());
-            let mut parts = Vec::new();
-            for i in 0..pith_list_len(list) {
-                let part = pith_list_get_value(list, i) as *const i8;
-                parts.push(
-                    String::from_utf8(with_cstr_bytes(part, <[u8]>::to_vec).unwrap()).unwrap(),
-                );
-            }
-            pith_list_release(list);
-            parts
-        }
-    }
-
-    #[test]
-    fn split_exact_edge_cases() {
-        assert_eq!(split_exact("abc", ""), vec!["abc"]);
-        assert_eq!(split_exact("", ""), vec![""]);
-        assert_eq!(split_exact("", ","), vec![""]);
-        assert_eq!(split_exact(",", ","), vec!["", ""]);
-        assert_eq!(split_exact(",a,b,", ","), vec!["", "a", "b", ""]);
-        assert_eq!(split_exact("a,,b", ","), vec!["a", "", "b"]);
-        assert_eq!(split_exact("a\n\nb", "\n"), vec!["a", "", "b"]);
-        assert_eq!(split_exact("a----b", "--"), vec!["a", "", "b"]);
-        assert_eq!(split_exact("aaa", "aa"), vec!["", "a"]);
-    }
-
 }

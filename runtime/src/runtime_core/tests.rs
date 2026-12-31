@@ -177,17 +177,14 @@ fn literals_and_null_are_no_ops() {
 }
 
 #[test]
-fn concat_and_strdup_produce_owned_cstrings() {
+fn concat_produces_owned_cstrings() {
     unsafe {
         let a = pith_copy_bytes_to_cstring(b"ab");
         let b = pith_copy_bytes_to_cstring(b"cd");
         let joined = pith_concat_cstr(a, b);
         assert_eq!(heap_refcount(joined), 1);
         assert_eq!(crate::strings::pith_cstring_len(joined), 4);
-        let dup = pith_strdup(joined);
-        assert_eq!(heap_refcount(dup), 1);
         pith_cstring_release(joined);
-        pith_cstring_release(dup);
         pith_cstring_release(a);
         pith_cstring_release(b);
     }

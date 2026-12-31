@@ -4,6 +4,8 @@
 extern "pith":
     fn pith_string_new(length: Int) -> String
     fn pith_string_copy(start: Pointer, length: Int) -> String
+    fn pith_string_room(text: Pointer, length: Int) -> Pointer
+    fn pith_string_in_room(text: Pointer, length: Int) -> String
     fn pith_runtime_error(code: Int) -> Int
 
 extern "c":
@@ -161,3 +163,162 @@ pub fn format_pad(text: String, width: Int, align: Int, fill: Int) -> String:
             room.pointer().store[UInt8](UInt8(ord(text[0])))
             room.pointer().store[UInt8](UInt8(fill), missing)
     return room
+
+# ---------------------------------------------------------------
+# splitting and replacing
+# ---------------------------------------------------------------
+
+# a byte slice of `text` from `start` to `end`, which must be inside it
+fn copy_part(text: String, start: Int, end: Int) -> String:
+    size := end - start
+    if size == 0:
+        return ""
+    if size == 1:
+        return chr(unsafe text.pointer().load[UInt8](start).to_int())
+    if start == 0 and size == text.len():
+        return text
+    return unsafe pith_string_copy(text.pointer().offset(start), size)
+
+# split `text` on every non-overlapping `separator`.
+fn split_text(text: String, separator: String, keep_empty: Bool) -> List[String]:
+    size := text.len()
+    if size == 0 and not keep_empty:
+        return []
+    mut parts: List[String] := []
+    sep_len := separator.len()
+    mut start := 0
+    if sep_len > 0:
+        while start < size:
+            at := pith_cstring_index_of_from(text, separator, start)
+            if at < 0:
+                break
+            if keep_empty or at > start:
+                parts.push(copy_part(text, start, at))
+            start = at + sep_len
+    if keep_empty or size > start:
+        parts.push(copy_part(text, start, size))
+    return parts
+
+# `text.split(separator)`: parts between separators, without empty ones.
+pub fn string_split(text: String, separator: String) -> List[String]:
+    return split_text(text, separator, false)
+
+# `text.split_exact(separator)`: parts between separators, keeping empty ones.
+pub fn string_split_exact(text: String, separator: String) -> List[String]:
+    return split_text(text, separator, true)
+
+# replace up to `limit` non-overlapping occurrences of `old` with `replacement`.
+# a negative `limit` replaces every occurrence.
+pub fn replace_limit(text: String, old: String, replacement: String, limit: Int) -> String:
+    old_len := old.len()
+    if limit == 0 or old_len == 0:
+        return text
+    mut found := pith_cstring_index_of_from(text, old, 0)
+    if found < 0:
+        return text
+    size := text.len()
+    rep_len := replacement.len()
+    source := text.pointer()
+    rep_ptr := replacement.pointer()
+    mut capacity := size
+    if rep_len > old_len:
+        delta := rep_len - old_len
+        capacity = if capacity <= LARGEST_INT - delta: capacity + delta else: LARGEST_INT
+    if capacity < 16:
+        capacity = 16
+    mut room := unsafe pith_string_room(Pointer(0), capacity)
+    if room.is_null():
+        unsafe pith_string_in_room(Pointer(0), capacity)
+    mut written := 0
+    mut copied := 0
+    mut count := 0
+    while found >= 0:
+        before := found - copied
+        if before > LARGEST_INT - written or rep_len > LARGEST_INT - (written + before):
+            _nothing := unsafe pith_string_in_room(room, 0)
+            unsafe pith_string_in_room(Pointer(0), -1)
+        need := written + before + rep_len
+        if need > capacity:
+            mut next_cap := if capacity <= LARGEST_INT / 2: capacity * 2 else: LARGEST_INT
+            if next_cap < need:
+                next_cap = need
+            grown := unsafe pith_string_room(room, next_cap)
+            if grown.is_null():
+                _nothing := unsafe pith_string_in_room(room, 0)
+                unsafe pith_string_in_room(Pointer(0), next_cap)
+            room = grown
+            capacity = next_cap
+        unsafe:
+            if before > 0:
+                memcpy(room.offset(written), source.offset(copied), before)
+                written += before
+            if rep_len > 0:
+                memcpy(room.offset(written), rep_ptr, rep_len)
+                written += rep_len
+        copied = found + old_len
+        count += 1
+        if limit > 0 and count >= limit:
+            break
+        if copied >= size:
+            break
+        found = pith_cstring_index_of_from(text, old, copied)
+    tail := size - copied
+    if tail > 0:
+        if tail > LARGEST_INT - written:
+            _nothing := unsafe pith_string_in_room(room, 0)
+            unsafe pith_string_in_room(Pointer(0), -1)
+        need := written + tail
+        if need > capacity:
+            grown := unsafe pith_string_room(room, need)
+            if grown.is_null():
+                _nothing := unsafe pith_string_in_room(room, 0)
+                unsafe pith_string_in_room(Pointer(0), need)
+            room = grown
+        unsafe:
+            memcpy(room.offset(written), source.offset(copied), tail)
+            written += tail
+    return unsafe pith_string_in_room(room, written)
+
+# `text.replace(old, replacement)`: replace every non-overlapping `old` with `replacement`.
+pub fn string_replace(text: String, old: String, replacement: String) -> String:
+    return replace_limit(text, old, replacement, -1)
+
+test "replace handles overlaps, growth, shrinking, and multibyte text":
+    assert_eq("abc".replace("", "x"), "abc")
+    assert_eq("".replace("", "x"), "")
+    assert_eq("ab".replace("abc", "x"), "ab")
+    assert_eq("".replace("a", "x"), "")
+    assert_eq("abcXYabc".replace("abc", "-"), "-XY-")
+    assert_eq("abc".replace("abc", ""), "")
+    assert_eq("abc".replace("c", "cccc"), "abcccc")
+    assert_eq("aaaaaaab".replace("ab", "!"), "aaaaaa!")
+    assert_eq("aaaa".replace("a", "bb"), "bbbbbbbb")
+    assert_eq("aaaa".replace("aa", "b"), "bb")
+    assert_eq("aaaaa".replace("aa", "b"), "bba")
+    assert_eq("abab".replace("aba", "X"), "Xb")
+    assert_eq("abcabdabcabd".replace("abd", "_"), "abc_abc_")
+    assert_eq("ababac".replace("abac", "Y"), "abY")
+    assert_eq("héllo wörld".replace("ö", "oe"), "héllo woerld")
+
+test "split and split_exact handle edges and self-overlapping separators":
+    assert_eq("abc".split("").join("|"), "abc")
+    assert_eq("".split("").len(), 0)
+    assert_eq("".split(",").len(), 0)
+    assert_eq("ab".split("abc").join("|"), "ab")
+    assert_eq(",a,b,".split(",").join("|"), "a|b")
+    assert_eq("a,,b,,,c".split(",").join("|"), "a|b|c")
+    assert_eq("abcXYabc".split("abc").join("|"), "XY")
+    assert_eq("abc".split("abc").len(), 0)
+    assert_eq("aaa".split("aa").join("|"), "a")
+    assert_eq("aaaa".split("aa").len(), 0)
+    assert_eq("aaaaa".split("aa").join("|"), "a")
+    assert_eq("abcabdabcabd".split("abd").join("|"), "abc|abc")
+    assert_eq("日本語のテキスト".split("の").join("|"), "日本語|テキスト")
+    assert_eq("abc".split_exact("").join("|"), "abc")
+    assert_eq("".split_exact("").len(), 1)
+    assert_eq("".split_exact(",")[0], "")
+    assert_eq(",".split_exact(",").join("|"), "|")
+    assert_eq(",a,b,".split_exact(",").join("|"), "|a|b|")
+    assert_eq("a,,b".split_exact(",").join("|"), "a||b")
+    assert_eq("a----b".split_exact("--").join("|"), "a||b")
+    assert_eq("aaa".split_exact("aa").join("|"), "|a")

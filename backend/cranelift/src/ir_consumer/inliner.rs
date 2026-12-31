@@ -11,18 +11,21 @@ use super::post_passes::{
 use super::symtab::{collect_compiled_sym, CompiledSym, InlinedLine};
 use pith_backend_shared::ir_symbols::INIT_GLOBALS;
 use crate::{CodeGen, CompileError};
+use cranelift::codegen::control::ControlPlane;
 use cranelift::codegen::dominator_tree::DominatorTree;
 use cranelift::codegen::flowgraph::ControlFlowGraph;
 use cranelift::codegen::ir::{
     AliasRegion, ExtFuncData, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, Inst,
     InstructionData, SourceLoc, TrapCode, UserExternalName,
 };
+use cranelift::codegen::isa::{CallConv, TargetIsa};
 use cranelift::codegen::loop_analysis::{Loop, LoopAnalysis};
 use cranelift::codegen::traversals::Dfs;
+use cranelift::codegen::{CodegenError, Context};
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module, ModuleReloc};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Callees with more hot (non-cold) instructions than this keep their call.
 /// Sized to keep small std wrappers around magic-checked fast paths and
@@ -57,8 +60,8 @@ struct InlineBody {
 
 type InlineBodies = HashMap<FuncId, InlineBody>;
 
-/// Compiled output of one function ready for sequential emission into `ObjectModule`.
-struct CompiledFuncOutput {
+/// The machine code of a function, and what goes with it into the object.
+struct CompiledFunc {
     func_id: FuncId,
     func_name: String,
     alignment: u64,
@@ -68,152 +71,107 @@ struct CompiledFuncOutput {
     sym: Option<CompiledSym>,
 }
 
-/// Run all post-inlining CLIF optimization passes in canonical order so parallel
-/// and sequential compilation execute the exact same pipeline.
-fn run_post_inline_passes(
-    func: &mut Function,
-    did_inline: bool,
-    effective_hoist_calls: &loop_hoist::HoistCallSets<'_>,
-    overflow_code: TrapCode,
+/// The way of a function from its CLIF to machine code, and what the way needs that is the
+/// same for all functions of the module.
+struct Pipeline<'a> {
+    bodies: InlineBodies,
+    hoist_calls: loop_hoist::HoistCallSets<'a>,
+    atomic_calls: &'a HashMap<u32, Atomic>,
     preempt_yield_id: Option<FuncId>,
-    atomic_calls: &HashMap<u32, Atomic>,
-) {
-    // After inlining, collapse straight-line single-predecessor jump chains
-    // left by Cranelift's inliner, eliminate dead header/env stores on
-    // non-escaping stack closures/tuples, and hoist loop-invariant list
-    // header reads.
-    if did_inline {
-        stack_slot_elim::merge_single_pred_jumps(func);
-    }
-    stack_slot_elim::elim_dead_stack_slots(func);
-    select_fold::fold_pure_diamonds(func);
-    range_check::fuse_range_checks(func);
-    loop_hoist::hoist_list_headers_with_calls(func, effective_hoist_calls);
-    loop_bce::eliminate_counted_loop_bounds_checks(func, effective_hoist_calls);
-    loop_overflow::hoist_counted_loop_overflow_checks(func, overflow_code);
-    if let Some(yield_id) = preempt_yield_id {
-        loop_poll::batch_loop_polls(func, yield_id.as_u32());
-    }
-    float_regs::keep_floats_in_registers(func);
-    atomics::inline_atomics(func, atomic_calls);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compile_one_built_function(
-    item: BuiltFunc,
-    isa: &dyn cranelift::codegen::isa::TargetIsa,
-    bodies: &InlineBodies,
-    effective_hoist_calls: &loop_hoist::HoistCallSets<'_>,
-    preempt_yield_id: Option<FuncId>,
-    atomic_calls: &HashMap<u32, Atomic>,
-    preempt_stub_id: Option<FuncId>,
-    used_preempt_stub: &AtomicBool,
-    overflow_code: TrapCode,
-    enabled: bool,
-) -> Result<CompiledFuncOutput, CompileError> {
-    let BuiltFunc {
-        func_id,
-        func_name,
-        display_name,
-        def_loc,
-        func,
-    } = item;
-    let mut ctx = cranelift::codegen::Context::new();
-    ctx.func = func;
-    let inlined = inline_small_callees(&mut ctx, func_id, &func_name, bodies, enabled)?;
-    run_post_inline_passes(
-        &mut ctx.func,
-        inlined.is_some(),
-        effective_hoist_calls,
-        overflow_code,
-        preempt_yield_id,
-        atomic_calls,
-    );
-    if let (Some(yield_id), Some(stub_id)) = (preempt_yield_id, preempt_stub_id) {
-        if promote_call_free_loop_safepoints(&mut ctx.func, yield_id, |func: &mut Function| {
-            let sig_ref = func.import_signature(Signature::new(
-                cranelift::codegen::isa::CallConv::PreserveAll,
-            ));
-            let name_ref = func.declare_imported_user_function(UserExternalName {
-                namespace: 0,
-                index: stub_id.as_u32(),
-            });
-            Ok(func.import_function(ExtFuncData {
-                name: ExternalName::User(name_ref),
-                signature: sig_ref,
-                colocated: true,
-                patchable: false,
-            }))
-        })? {
-            used_preempt_stub.store(true, Ordering::Relaxed);
-        }
-    }
+/// A function that is ready to become machine code.
+struct Optimized {
+    func_id: FuncId,
+    func_name: String,
+    display_name: String,
+    def_loc: u32,
+    ctx: Context,
+    inlined: Option<Vec<InlinedLine>>,
+}
 
-    let mut ctrl_plane = cranelift::codegen::control::ControlPlane::default();
-    let compile_err = match ctx.compile(isa, &mut ctrl_plane) {
-        Ok(_) => None,
-        Err(e) => {
+impl Pipeline<'_> {
+    /// Inline the small functions that a function calls, and run every pass that follows.
+    /// `yield_stub` says which function `__pith_safepoint_yield` is, for a loop that calls it.
+    fn optimize(
+        &self,
+        built: BuiltFunc,
+        yield_stub: impl FnOnce() -> Result<FuncId, CompileError>,
+    ) -> Result<Optimized, CompileError> {
+        let BuiltFunc { func_id, func_name, display_name, def_loc, func } = built;
+        let mut ctx = Context::for_function(func);
+        let inlined = inline_small_callees(&mut ctx, func_id, &func_name, &self.bodies)?;
+        let func = &mut ctx.func;
+        // Cranelift's inliner leaves chains of jumps, and the passes see through straight
+        // code only.
+        if inlined.is_some() {
+            stack_slot_elim::merge_single_pred_jumps(func);
+        }
+        stack_slot_elim::elim_dead_stack_slots(func);
+        select_fold::fold_pure_diamonds(func);
+        range_check::fuse_range_checks(func);
+        loop_hoist::hoist_list_headers_with_calls(func, &self.hoist_calls);
+        loop_bce::eliminate_counted_loop_bounds_checks(func, &self.hoist_calls);
+        loop_overflow::hoist_counted_loop_overflow_checks(func, TrapCode::unwrap_user(OVERFLOW_TRAP_CODE));
+        if let Some(yield_id) = self.preempt_yield_id {
+            loop_poll::batch_loop_polls(func, yield_id.as_u32());
+        }
+        float_regs::keep_floats_in_registers(func);
+        atomics::inline_atomics(func, self.atomic_calls);
+        if let Some(yield_id) = self.preempt_yield_id {
+            promote_call_free_loop_safepoints(func, yield_id, yield_stub)?;
+        }
+        Ok(Optimized { func_id, func_name, display_name, def_loc, ctx, inlined })
+    }
+}
+
+impl Optimized {
+    /// Compile the function. An error names the instructions that the verifier rejects.
+    fn compile(mut self, isa: &dyn TargetIsa) -> Result<CompiledFunc, CompileError> {
+        if let Err(e) = self.ctx.compile(isa, &mut ControlPlane::default()) {
+            let message = e.inner.to_string();
             let detail = match &e.inner {
-                cranelift::codegen::CodegenError::Verifier(errors) => errors
-                    .0
-                    .iter()
-                    .map(|err| format!("  {}", err))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                other => format!("  {}", other),
+                CodegenError::Verifier(errors) => {
+                    errors.0.iter().map(|err| format!("  {err}")).collect::<Vec<_>>().join("\n")
+                }
+                other => format!("  {other}"),
             };
-            Some((format!("{}", e.inner), detail))
+            let (name, ir) = (&self.func_name, self.ctx.func.display());
+            eprintln!("IR consumer verifier error in '{name}':\n{detail}\nIR:\n{ir}");
+            return Err(CompileError::ModuleError(format!("IR consumer: {message}\n{detail}")));
         }
-    };
-    if let Some((err_msg, detail)) = compile_err {
-        eprintln!(
-            "IR consumer verifier error in '{}':\n{}\nIR:\n{}",
-            func_name,
-            detail,
-            ctx.func.display()
-        );
-        return Err(CompileError::ModuleError(format!(
-            "IR consumer: {}\n{}",
-            err_msg, detail
-        )));
+        let code = self.ctx.compiled_code().ok_or_else(|| {
+            CompileError::ModuleError(format!("IR consumer: no code after compiling '{}'", self.func_name))
+        })?;
+        let overflows = code.buffer.traps().iter().filter(|trap| trap.code == TrapCode::unwrap_user(OVERFLOW_TRAP_CODE));
+        let relocs = code.buffer.relocs().iter();
+        Ok(CompiledFunc {
+            func_id: self.func_id,
+            alignment: code.buffer.alignment as u64,
+            bytes: code.buffer.data().to_vec(),
+            relocs: relocs.map(|reloc| ModuleReloc::from_mach_reloc(reloc, &self.ctx.func, self.func_id)).collect(),
+            overflow_traps: overflows.map(|trap| (self.func_id, trap.offset)).collect(),
+            sym: collect_compiled_sym(self.func_id, &self.func_name, self.display_name, self.def_loc, self.inlined, code),
+            func_name: self.func_name,
+        })
     }
-    let code = ctx.compiled_code().ok_or_else(|| {
-        CompileError::ModuleError(format!(
-            "IR consumer: compiled_code missing after compile for '{}'",
-            func_name
-        ))
-    })?;
-
-    let mut overflow_traps = Vec::new();
-    for trap in code.buffer.traps() {
-        if trap.code == overflow_code {
-            overflow_traps.push((func_id, trap.offset));
-        }
-    }
-    let sym = collect_compiled_sym(func_id, &func_name, display_name, def_loc, inlined, code);
-    let alignment = code.buffer.alignment as u64;
-    let bytes = code.buffer.data().to_vec();
-    let relocs: Vec<ModuleReloc> = code
-        .buffer
-        .relocs()
-        .iter()
-        .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, func_id))
-        .collect();
-
-    Ok(CompiledFuncOutput {
-        func_id,
-        func_name,
-        alignment,
-        bytes,
-        relocs,
-        overflow_traps,
-        sym,
-    })
 }
 
-/// Define every built function, first inlining the small functions it calls,
-/// then hoisting loop-invariant list header reads. Returns overflow trap sites
-/// and per-function symbol/line metadata collected from Cranelift's output.
+/// How many functions a module needs before it is worth to start threads for them.
+const MIN_PARALLEL_FUNCS: usize = 16;
+
+/// Most threads that compile the functions of a module.
+const MAX_THREADS: usize = 16;
+
+/// How many functions a thread takes at a time.
+const FUNCS_PER_TURN: usize = 4;
+
+/// Define every built function: inline the small functions it calls, run the other passes
+/// and compile it. Returns the overflow trap sites, and the symbol and the lines of each
+/// function.
+///
+/// A module of some size is compiled on several threads. The functions go into the object in
+/// the order of `built` either way.
 pub(super) fn define_with_inlining(
     codegen: &mut CodeGen,
     built: Vec<BuiltFunc>,
@@ -223,201 +181,83 @@ pub(super) fn define_with_inlining(
     enabled: bool,
 ) -> Result<CompiledMetadata, CompileError> {
     let user_keep_calls = collect_header_preserving_user_funcs(&built, hoist_calls);
-    let effective_hoist_calls = loop_hoist::HoistCallSets {
-        extra_keep_calls: (!user_keep_calls.is_empty()).then_some(&user_keep_calls),
-        ..*hoist_calls
+    let pipeline = Pipeline {
+        bodies: if enabled { collect_inline_bodies(codegen, &built) } else { HashMap::new() },
+        hoist_calls: loop_hoist::HoistCallSets {
+            extra_keep_calls: (!user_keep_calls.is_empty()).then_some(&user_keep_calls),
+            ..*hoist_calls
+        },
+        atomic_calls,
+        preempt_yield_id,
     };
-    let bodies = if enabled {
-        collect_inline_bodies(codegen, &built)
-    } else {
-        HashMap::new()
-    };
-    let overflow_code = TrapCode::unwrap_user(OVERFLOW_TRAP_CODE);
-    let total = built.len();
-    let num_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(16);
+    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let threads = cores.min(MAX_THREADS).min(built.len() / 8);
 
-    // Parallel path for multi-function modules: run post-passes and
-    // `Context::compile` concurrently across threads, then emit compiled bytes
-    // into `ObjectModule` sequentially in deterministic input order.
-    if total >= 16 && num_threads > 1 {
-        let preempt_stub_id = if preempt_yield_id.is_some() {
-            Some(declare_preempt_yield_stub(codegen)?)
-        } else {
-            None
-        };
-        let used_preempt_stub = AtomicBool::new(false);
+    // the threads can't declare the stub, so it is there before them. a small module has it
+    // only when a loop calls it.
+    let mut yield_stub = None;
+    let compiled = if built.len() >= MIN_PARALLEL_FUNCS && threads > 1 {
+        if preempt_yield_id.is_some() {
+            yield_stub = Some(declare_preempt_yield_stub(codegen)?);
+        }
+        let stub = || yield_stub.ok_or_else(|| CompileError::ModuleError("IR consumer: no stub to yield with".into()));
         let isa = codegen.module.isa();
-        let workers = num_threads.min((total / 8).max(1));
-        let slots: Vec<Option<BuiltFunc>> = built.into_iter().map(Some).collect();
-        let mut outputs: Vec<Option<Result<CompiledFuncOutput, CompileError>>> =
-            (0..total).map(|_| None).collect();
-        let next_idx = AtomicUsize::new(0);
-
-        // SAFETY-free parallel work-stealing via Mutex-free index claiming:
-        // each worker pulls an exclusive chunk of indices, takes `slots[i]`
-        // (unique per index), and writes to its own `Vec<(usize, Result)>`.
-        let slots_mut = std::sync::Mutex::new(slots);
-        let worker_results: Result<
-            Vec<Vec<(usize, Result<CompiledFuncOutput, CompileError>)>>,
-            CompileError,
-        > = std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(workers);
-            for _ in 0..workers {
-                let next_ref = &next_idx;
-                let slots_ref = &slots_mut;
-                let bodies_ref = &bodies;
-                let hoist_ref = &effective_hoist_calls;
-                let used_ref = &used_preempt_stub;
-                handles.push(scope.spawn(move || {
-                    let mut local = Vec::new();
-                    loop {
-                        let start = next_ref.fetch_add(4, Ordering::Relaxed);
-                        if start >= total {
-                            break;
-                        }
-                        let end = (start + 4).min(total);
-                        let batch: Vec<(usize, BuiltFunc)> = {
-                            let mut guard = slots_ref
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            (start..end)
-                                .filter_map(|i| guard[i].take().map(|b| (i, b)))
-                                .collect()
-                        };
-                        for (i, item) in batch {
-                            let res = compile_one_built_function(
-                                item,
-                                isa,
-                                bodies_ref,
-                                hoist_ref,
-                                preempt_yield_id,
-                                atomic_calls,
-                                preempt_stub_id,
-                                used_ref,
-                                overflow_code,
-                                enabled,
-                            );
-                            local.push((i, res));
-                        }
-                    }
-                    local
-                }));
-            }
-            let mut all = Vec::with_capacity(handles.len());
-            for h in handles {
-                let chunk = h.join().map_err(|_| {
-                    CompileError::ModuleError("IR consumer: parallel codegen worker panicked".into())
-                })?;
-                all.push(chunk);
-            }
-            Ok(all)
-        });
-        for chunk in worker_results? {
-            for (i, res) in chunk {
-                outputs[i] = Some(res);
-            }
+        in_parallel(built, threads, |function| pipeline.optimize(function, stub)?.compile(isa))?
+    } else {
+        let mut compiled = Vec::with_capacity(built.len());
+        for function in built {
+            let optimized = pipeline.optimize(function, || match yield_stub {
+                Some(id) => Ok(id),
+                None => Ok(*yield_stub.insert(declare_preempt_yield_stub(codegen)?)),
+            })?;
+            compiled.push(optimized.compile(codegen.module.isa()));
         }
-
-        let mut overflow_traps: Vec<(FuncId, u32)> = Vec::new();
-        let mut syms: Vec<CompiledSym> = Vec::with_capacity(total);
-        for slot in outputs {
-            let compiled = slot.ok_or_else(|| {
-                CompileError::ModuleError("IR consumer: missing compiled function output".into())
-            })??;
-            codegen
-                .module
-                .define_function_bytes(
-                    compiled.func_id,
-                    compiled.alignment,
-                    &compiled.bytes,
-                    &compiled.relocs,
-                )
-                .map_err(|e| {
-                    CompileError::ModuleError(format!(
-                        "IR consumer: define_function_bytes '{}': {}",
-                        compiled.func_name, e
-                    ))
-                })?;
-            overflow_traps.extend(compiled.overflow_traps);
-            if let Some(sym) = compiled.sym {
-                syms.push(sym);
-            }
-        }
-        if let (Some(stub_id), Some(yield_id)) = (preempt_stub_id, preempt_yield_id) {
-            // Always define the pre-declared local stub if referenced (or even
-            // if unused, defining it avoids an undefined local symbol in the object).
-            let _ = used_preempt_stub.load(Ordering::Relaxed);
-            define_preempt_yield_stub(codegen, stub_id, yield_id)?;
-        }
-        return Ok(CompiledMetadata {
-            overflow_traps,
-            syms,
-        });
-    }
+        compiled
+    };
 
     let mut overflow_traps: Vec<(FuncId, u32)> = Vec::new();
-    let mut syms: Vec<CompiledSym> = Vec::with_capacity(total);
-    let mut preempt_yield_stub: Option<FuncId> = None;
-
-    for BuiltFunc {
-        func_id,
-        func_name,
-        display_name,
-        def_loc,
-        func,
-    } in built
-    {
-        let mut ctx = codegen.module.make_context();
-        ctx.func = func;
-        let inlined = inline_small_callees(&mut ctx, func_id, &func_name, &bodies, enabled)?;
-        run_post_inline_passes(
-            &mut ctx.func,
-            inlined.is_some(),
-            &effective_hoist_calls,
-            overflow_code,
-            preempt_yield_id,
-            atomic_calls,
-        );
-        if let Some(yield_id) = preempt_yield_id {
-            promote_call_free_loop_safepoints(&mut ctx.func, yield_id, |func: &mut Function| {
-                let stub_id = match preempt_yield_stub {
-                    Some(id) => id,
-                    None => {
-                        let id = declare_preempt_yield_stub(codegen)?;
-                        preempt_yield_stub = Some(id);
-                        id
-                    }
-                };
-                let stub_ref = codegen.module.declare_func_in_func(stub_id, func);
-                func.dfg.ext_funcs[stub_ref].colocated = true;
-                Ok(stub_ref)
-            })?;
-        }
-        define_built_function(codegen, func_id, &func_name, &mut ctx)?;
-
-        if let Some(code) = ctx.compiled_code() {
-            for trap in code.buffer.traps() {
-                if trap.code == overflow_code {
-                    overflow_traps.push((func_id, trap.offset));
-                }
-            }
-            if let Some(sym) =
-                collect_compiled_sym(func_id, &func_name, display_name, def_loc, inlined, code)
-            {
-                syms.push(sym);
-            }
-        }
+    let mut syms: Vec<CompiledSym> = Vec::with_capacity(compiled.len());
+    for function in compiled {
+        let function = function?;
+        codegen
+            .module
+            .define_function_bytes(function.func_id, function.alignment, &function.bytes, &function.relocs)
+            .map_err(|e| CompileError::ModuleError(format!("IR consumer: cannot define '{}': {e}", function.func_name)))?;
+        overflow_traps.extend(function.overflow_traps);
+        syms.extend(function.sym);
     }
-    if let (Some(stub_id), Some(yield_id)) = (preempt_yield_stub, preempt_yield_id) {
+    if let (Some(stub_id), Some(yield_id)) = (yield_stub, preempt_yield_id) {
         define_preempt_yield_stub(codegen, stub_id, yield_id)?;
     }
-    Ok(CompiledMetadata {
-        overflow_traps,
-        syms,
-    })
+    Ok(CompiledMetadata { overflow_traps, syms })
+}
+
+/// Do `work` for every item on several threads. The results are in the order of the items.
+fn in_parallel<T: Send, R: Send>(
+    items: Vec<T>,
+    threads: usize,
+    work: impl Fn(T) -> R + Sync,
+) -> Result<Vec<R>, CompileError> {
+    let queue = Mutex::new(items.into_iter().enumerate());
+    let take_turns = || {
+        let mut done = Vec::new();
+        loop {
+            let turn: Vec<(usize, T)> =
+                queue.lock().unwrap_or_else(PoisonError::into_inner).by_ref().take(FUNCS_PER_TURN).collect();
+            if turn.is_empty() {
+                return done;
+            }
+            done.extend(turn.into_iter().map(|(at, item)| (at, work(item))));
+        }
+    };
+    let done = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..threads).map(|_| scope.spawn(take_turns)).collect();
+        running.into_iter().map(|thread| thread.join()).collect::<Result<Vec<_>, _>>()
+    });
+    let done = done.map_err(|_| CompileError::ModuleError("IR consumer: a thread that compiles functions panicked".into()))?;
+    let mut done: Vec<(usize, R)> = done.into_iter().flatten().collect();
+    done.sort_unstable_by_key(|&(at, _)| at);
+    Ok(done.into_iter().map(|(_, result)| result).collect())
 }
 
 /// Upgrade `pith_green_maybe_yield` calls to the `CallConv::PreserveAll`
@@ -437,14 +277,12 @@ pub(super) fn define_with_inlining(
 /// already clobber all caller-saved registers, so promoting the safepoint alone
 /// cannot free registers and can only perturb register allocator spill choices.
 ///
-/// `resolve_stub` is invoked only when at least one safepoint is promoted, so
-/// sequential compilation can declare the stub lazily while parallel workers
-/// import a pre-declared `FuncId` directly without touching `ObjectModule`.
+/// `yield_stub` is asked for the trampoline only when there is a loop to upgrade.
 fn promote_call_free_loop_safepoints(
     func: &mut Function,
     yield_id: FuncId,
-    resolve_stub: impl FnOnce(&mut Function) -> Result<FuncRef, CompileError>,
-) -> Result<bool, CompileError> {
+    yield_stub: impl FnOnce() -> Result<FuncId, CompileError>,
+) -> Result<(), CompileError> {
     let yield_idx = yield_id.as_u32();
     let is_yield_fref = |func: &Function, fref: FuncRef| -> bool {
         let ExternalName::User(name) = func.dfg.ext_funcs[fref].name else {
@@ -455,11 +293,11 @@ fn promote_call_free_loop_safepoints(
     };
 
     if !func.dfg.ext_funcs.keys().any(|fref| is_yield_fref(func, fref)) {
-        return Ok(false);
+        return Ok(());
     }
     // on aarch64 the trampoline keeps only the lower half of a vector register
     if cfg!(target_arch = "aarch64") && func.dfg.values().any(|value| func.dfg.value_type(value).is_vector()) {
-        return Ok(false);
+        return Ok(());
     }
 
     let cfg = ControlFlowGraph::with_function(func);
@@ -467,7 +305,7 @@ fn promote_call_free_loop_safepoints(
     let mut loops = LoopAnalysis::new();
     loops.compute(func, &cfg, &domtree);
     if loops.loops().next().is_none() {
-        return Ok(false);
+        return Ok(());
     }
 
     struct LoopInfo {
@@ -544,10 +382,13 @@ fn promote_call_free_loop_safepoints(
     }
 
     if to_promote.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
 
-    let stub_ref = resolve_stub(func)?;
+    let signature = func.import_signature(Signature::new(CallConv::PreserveAll));
+    let stub = UserExternalName { namespace: 0, index: yield_stub()?.as_u32() };
+    let name = ExternalName::User(func.declare_imported_user_function(stub));
+    let stub_ref = func.import_function(ExtFuncData { name, signature, colocated: true, patchable: false });
     for inst in to_promote {
         if let InstructionData::Call {
             ref mut func_ref, ..
@@ -556,7 +397,7 @@ fn promote_call_free_loop_safepoints(
             *func_ref = stub_ref;
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Two-phase fixpoint analysis finding module-local user functions that cannot
@@ -756,13 +597,12 @@ fn line_of(func: &Function, inst: Inst) -> u32 {
 /// Replace calls of small functions by copies of their code. Returns the lines the
 /// copies stand for, or none when there is no such call.
 fn inline_small_callees(
-    ctx: &mut cranelift::codegen::Context,
+    ctx: &mut Context,
     func_id: FuncId,
     func_name: &str,
     bodies: &InlineBodies,
-    enabled: bool,
 ) -> Result<Option<Vec<InlinedLine>>, CompileError> {
-    if !enabled || bodies.is_empty() || !calls_any_inline_candidate(&ctx.func, func_id, bodies) {
+    if bodies.is_empty() || !calls_any_inline_candidate(&ctx.func, func_id, bodies) {
         return Ok(None);
     }
     let gv_len_before = ctx.func.global_values.len();
@@ -963,39 +803,4 @@ impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
             None => InlineCommand::KeepCall,
         }
     }
-}
-
-/// Define one built function, naming the failing instruction when the
-/// verifier rejects it.
-fn define_built_function(
-    codegen: &mut CodeGen,
-    func_id: FuncId,
-    func_name: &str,
-    ctx: &mut cranelift::codegen::Context,
-) -> Result<(), CompileError> {
-    codegen
-        .module
-        .define_function(func_id, ctx)
-        .map_err(|e| {
-            let detail = match &e {
-                cranelift_module::ModuleError::Compilation(
-                    cranelift::codegen::CodegenError::Verifier(errors),
-                ) => errors
-                    .0
-                    .iter()
-                    .map(|err| format!("  {}", err))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                other => format!("  {}", other),
-            };
-            eprintln!(
-                "IR consumer verifier error in '{}':\n{}\nIR:\n{}",
-                func_name,
-                detail,
-                ctx.func.display()
-            );
-            CompileError::ModuleError(format!("IR consumer: {}\n{}", e, detail))
-        })?;
-
-    Ok(())
 }

@@ -196,10 +196,9 @@ struct Member:
     start: Int = -1
     end: Int = 0
     is_text: Bool = false
-    is_int: Bool = false
-    number: Int = 0
-    # whether a condition compares it with a number
+    # whether a condition compares it with a number, which is read into `number` then
     is_compared: Bool = false
+    number: Int = 0
 
 fn first_byte_bit(data: Bytes, start: Int, length: Int) -> Int:
     return bit_shl(1, if length > 0: bit_and(data[start], 63) else: 0)
@@ -259,8 +258,7 @@ impl FlatQuery:
                 member.start = start
                 member.end = end
                 member.is_text = is_text
-                member.is_int = not is_text and read_int(data, start, end, member)
-                return is_text or member.is_int or not member.is_compared
+                return is_text or not member.is_compared or read_int(data, start, end, member)
         return true
 
     fn verdict(data: Bytes, record: Int) -> Verdict:
@@ -274,7 +272,7 @@ impl FlatQuery:
             first := data[member.start]
             mut fits := false
             match condition.literal:
-                Literal.Number(number) => fits = member.is_int and compare(member.number, op, number)
+                Literal.Number(number) => fits = not member.is_text and compare(member.number, op, number)
                 Literal.Text(text) => fits = member.is_text and compare_text(data, member.start + 1, member.end - 1, op, text)
                 Literal.Truth(truth) => fits = (first == 116 or first == 102) and is_or_not(op, (first == 116) == truth)
                 Literal.Null => fits = is_or_not(op, first == 110)
@@ -367,7 +365,7 @@ fn emit_flat_match(data: Bytes, start: Int, end: Int, query: FlatQuery, sum: Sum
         Output.Count => return
         Output.Sum | Output.Stats =>
             member := query.columns[0]
-            if member.start > start and member.is_int:
+            if member.start > start and not member.is_text and (member.is_compared or read_int(data, member.start, member.end, member)):
                 sum.add(member.number)
             return
         Output.Whole => out.write_range(data, start, end - start)

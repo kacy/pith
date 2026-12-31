@@ -348,7 +348,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     mut recovered_any := false
     while missing:
         missing = false
-        for t in af.called.keys():
+        for t in af.called.keys().sort():
             if not has_body.contains_key(t) and af.fns.module_of.contains_key(t):
                 has_body.insert(t, true)
                 mod_i := af.fns.module_of[t]
@@ -1916,6 +1916,11 @@ fn mark_site(table: Map[Int, Int], l: Int, site: Int):
     if not table.contains_key(l):
         table.insert(l, site)
 
+# keep the place that comes first in the source, whatever the order of the calls
+fn mark_first_site(table: Map[Int, Int], l: Int, site: Int):
+    if table.get_default(l, site) >= site:
+        table.insert(l, site)
+
 fn mark_source_site(table: Map[String, Int], src: String, site: Int):
     if not table.contains_key(src):
         table.insert(src, site)
@@ -2403,7 +2408,7 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
             arg := call_arg(af, call, t, key)
             if arg >= 0:
                 mark_escaped(st, alias_roots(af, st, arg), ev.site)
-        for cb_key, arg_keys in s.param_calls:
+        for cb_key in s.param_calls.keys().sort():
             cb_arg := call_arg(af, call, t, cb_key)
             if cb_arg >= 0 and callback_is_readonly(af, cb_arg):
                 continue
@@ -2412,7 +2417,7 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
                 cd := af.defs[cb_arg]
                 if body.initial.contains_key(cd) and body.initial[cd].starts_with("p") and not reassigned_params.contains_key(cd):
                     fwd_key = body.initial[cd]
-            for key in arg_keys:
+            for key in s.param_calls[cb_key]:
                 arg := call_arg(af, call, t, key)
                 if arg < 0:
                     continue
@@ -2434,12 +2439,12 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
                     st.multi_stored.insert(uf_find(st, h), true)
                 if s.deep.contains(key):
                     st.part_doubles.push(arg)
-        for key, val in s.stores:
+        for key in s.stores.keys().sort():
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
                 continue
             guarded := stores_in_guard(af, body, st, s, key, arg)
-            for src in val:
+            for src in s.stores[key]:
                 value := if is_param_source(src): call_arg(af, call, t, src) else: -1
                 if value < 0 and is_param_source(src):
                     continue
@@ -2772,9 +2777,9 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                     for i in 0..st.holders.len():
                         if uf_find(st, st.holders[i]) == lr and take_from(af, body, st, ev.a, st.held[i], false):
                             changed = true
-                    for hl, hsrcs in st.held_srcs:
+                    for hl in st.held_srcs.keys().sort():
                         if uf_find(st, hl) == lr:
-                            for s in hsrcs:
+                            for s in st.held_srcs[hl]:
                                 if not list_of(st.srcs, ev.a).contains(s):
                                     add_local_source(st.srcs, ev.a, s)
                                     add_local_source(st.from_parts, ev.a, s)
@@ -3111,14 +3116,16 @@ fn alias_groups(st: AliasSolve) -> AliasGroups:
         for s in st.held_srcs[l]:
             add_local_source(g.all, root, s)
     # an error names the first place, so one that changes what the value holds goes first
-    for l, val in st.deep_muts:
+    for l, site in st.deep_muts:
         root := uf_find(st, l)
-        mark_site(g.mutated, root, val)
+        mark_first_site(g.mutated, root, site)
         g.deep.insert(root, true)
-    for l, val in st.muts:
-        mark_site(g.mutated, uf_find(st, l), val)
-    for l, val in st.escs:
-        mark_site(g.escaped, uf_find(st, l), val)
+    for l, site in st.muts:
+        root := uf_find(st, l)
+        if not g.deep.contains_key(root):
+            mark_first_site(g.mutated, root, site)
+    for l, site in st.escs:
+        mark_first_site(g.escaped, uf_find(st, l), site)
     # a holder reaches everything it holds: their sources are its sources,
     # its escape is theirs, and a change through a part of it may change them
     mut changed := true
@@ -3243,7 +3250,7 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
     mut deep := g.deep.copy()
     for l in st.parts:
         deep.insert(uf_find(st, l), true)
-    for root in g.members.keys():
+    for root in g.members.keys().sort():
         for src in list_of(g.own, root):
             if is_param_source(src):
                 if g.mutated.contains_key(root):
@@ -3339,7 +3346,7 @@ fn summarize_shared(af: AliasFlow, body: AliasBody, st: AliasSolve, by_closures:
     if st.holders.is_empty() and by_closures.is_empty():
         return
     holders := st.holders.map(fn(h: Int) => uf_find(st, h))
-    params := body.initial.keys().filter(fn(d: Int) => is_param_source(body.initial[d]) and (by_closures.contains_key(d) or holders.contains(uf_find(st, d))))
+    params := body.initial.keys().sort().filter(fn(d: Int) => is_param_source(body.initial[d]) and (by_closures.contains_key(d) or holders.contains(uf_find(st, d))))
     if params.is_empty():
         return
     mut in_result: List[Int] := []
@@ -3702,15 +3709,15 @@ fn add_cuts_held(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
         for call in ways.calls:
             for t in af.targets[call]:
                 s := summary_of(af, t).unwrap_or(af.nothing)
-                for key, cuts in s.cuts:
+                for key in s.cuts.keys().sort():
                     if key != "r" and owners_of(af, call_arg(af, call, t, key)).contains(m):
                         r := empty_roots()
-                        for cut in cuts:
+                        for cut in s.cuts[key]:
                             add_call_cut(af, call, t, cut, r)
                         merge_cuts(found.cuts, r.cuts)
-                for key, stored in s.stores:
+                for key in s.stores.keys().sort():
                     if owners_of(af, call_arg(af, call, t, key)).contains(m):
-                        for src in stored:
+                        for src in s.stores[key]:
                             if is_param_source(src) and call_arg(af, call, t, src) >= 0:
                                 add_cuts(af, body, st, g, call_arg(af, call, t, src), found)
     for h, i in st.holders:
@@ -4170,11 +4177,12 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
         elif ev.kind == "call" or ev.kind == "fv_call":
             site := if ev.kind == "fv_call": ev.a else: -1
             for t in event_targets(af, ev):
-                for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
+                taken := summary_of(af, t).unwrap_or(af.nothing).consumed
+                for key in taken.keys().sort():
                     if af.fns.made_at.contains_key(ev.a):
-                        judge_given(af, body, st, g, ev.a, t, key, code, consumed, report)
+                        judge_given(af, body, st, g, ev.a, t, key, taken[key], consumed, report)
                     else:
-                        judge_argument(af, body, st, g, call_arg(af, ev.a, t, key), t, code, site, false, consumed, report)
+                        judge_argument(af, body, st, g, call_arg(af, ev.a, t, key), t, taken[key], site, false, consumed, report)
     if report:
         report_lock_leaks(af, body, st, g)
         report_late_drops(af, body, st, g)
@@ -4282,27 +4290,27 @@ fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Ali
         s := summary_of(af, t).unwrap_or(af.nothing)
         name := get_node(t).value
         mut escaped := s.escaped.copy()
-        for cb_key, arg_keys in s.param_calls:
+        for cb_key in s.param_calls.keys().sort():
             cb_arg := call_arg(af, ev.a, t, cb_key)
             if cb_arg < 0 or not callback_is_readonly(af, cb_arg):
-                escaped.extend(arg_keys)
+                escaped.extend(s.param_calls[cb_key])
         for key in escaped:
             value := call_arg_of(af, ev.a, t, key)
             if value >= 0:
                 report_lock_leak(af, body, st, g, value, ev.block, "'{name}' lets it escape", false)
-        for key, val in s.stores:
+        for key in s.stores.keys().sort():
             container := call_arg(af, ev.a, t, key)
             if container < 0 or stores_in_guard(af, body, st, s, key, container) or content_safe(af, container):
                 continue
-            for src in val:
+            for src in s.stores[key]:
                 value := call_arg_of(af, ev.a, t, src)
                 if value >= 0 and not is_made_in_block(af, body, st, g, container, ev.block, s.deep.contains(key), only_lock_in(af, body, st, g, value)):
                     report_lock_leak(af, body, st, g, value, ev.block, "'{name}' stores it in an argument that outlives the block", false)
-        for key, val in s.puts:
+        for key in s.puts.keys().sort():
             container := if key == "x": -1 else: call_arg(af, ev.a, t, key)
             if key != "x" and (container < 0 or is_made_in_block(af, body, st, g, container, ev.block, true, "")):
                 continue
-            for src in val.filter(fn(src: String) => src != key):
+            for src in s.puts[key].filter(fn(src: String) => src != key):
                 how := "'{name}' keeps it in a closure that outlives the block"
                 value := call_arg_of(af, ev.a, t, src)
                 if value < 0:
@@ -4363,9 +4371,10 @@ fn named_function(af: AliasFlow, value: Int) -> Int:
 # add the values that `target` makes when `call` calls it, or when it calls `target` itself and
 # `by_name` is set
 fn add_made(af: AliasFlow, st: AliasSolve, call: Int, target: Int, by_name: Bool, made: List[Made]):
-    for method, sources in summary_of(af, target).unwrap_or(af.nothing).made:
+    by_method := summary_of(af, target).unwrap_or(af.nothing).made
+    for method in by_method.keys().sort():
         uses := empty_roots()
-        for src in sources:
+        for src in by_method[method]:
             if by_name and is_param_source(src):
                 for child in get_node(call).children:
                     merge_roots(uses, alias_roots(af, st, arg_value(child)), true)
@@ -4532,8 +4541,9 @@ fn stored_source(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
             stores.push((ev.a, ev.b))
         elif ev.kind == "call":
             for t in af.targets[ev.a]:
-                for key, sources in summary_of(af, t).unwrap_or(af.nothing).stores:
-                    for src in sources:
+                stored := summary_of(af, t).unwrap_or(af.nothing).stores
+                for key in stored.keys().sort():
+                    for src in stored[key]:
                         if is_param_source(src):
                             stores.push((call_arg(af, ev.a, t, key), call_arg(af, ev.a, t, src)))
         for store in stores:
@@ -4688,7 +4698,7 @@ fn add_kept(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, valu
     elif kind == "lambda":
         mut inside: Map[Int, Bool] := {}
         collect_subtree(value, inside)
-        for used in inside.keys():
+        for used in inside.keys().sort():
             if ",ident,self,".contains(",{node_kind(used)},") and not inside.contains_key(af.defs.get_default(used, used)):
                 was_in_drop := held.in_drop
                 held.in_drop = was_in_drop or is_used_by_drop(af, used)
@@ -4793,7 +4803,8 @@ fn has_result_of(af: AliasFlow, value: Int, call: Int) -> Bool:
 fn taken_from(af: AliasFlow, body: AliasBody, call: Int) -> List[Int]:
     mut locals: List[Int] := []
     ways_into(af, body, GLOBAL_OWNER)
-    for l, ways in body.ways:
+    for l in body.ways.keys().sort():
+        ways := body.ways[l]
         if l != GLOBAL_OWNER and node_may_share(af, l):
             for values in [ways.values, ways.stored]:
                 if not values.filter(fn(value: Int) => has_result_of(af, value, call)).is_empty():
@@ -4813,9 +4824,10 @@ fn add_kept_by_local(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGro
         add_kept_by_local(af, body, st, g, part, held)
     for call in ways.calls:
         for t in af.targets[call]:
-            for key, sources in summary_of(af, t).unwrap_or(af.nothing).puts:
+            puts := summary_of(af, t).unwrap_or(af.nothing).puts
+            for key in puts.keys().sort():
                 if key != "x" and owners_of(af, call_arg(af, call, t, key)).contains(l):
-                    add_mapped(af, body, st, g, call, t, sources, held)
+                    add_mapped(af, body, st, g, call, t, puts[key], held)
 
 fn ways_into(af: AliasFlow, body: AliasBody, l: Int) -> ClosureWays:
     if body.ways.is_empty():
@@ -4831,7 +4843,7 @@ fn ways_into(af: AliasFlow, body: AliasBody, l: Int) -> ClosureWays:
                     for owner in owners_of(af, arg_value(child)):
                         push_local(body.ways.get_or_insert(owner, ClosureWays()).calls, ev.a)
         # a closure's parameter is a part of what the closure is called with
-        for param, first in body.initial:
+        for param in body.initial.keys().sort():
             for arg in given_to(af, body, param):
                 note_value_of(af, body, param, arg)
     if not body.ways.contains_key(l):
@@ -4910,7 +4922,8 @@ fn note_same_values(af: AliasFlow, body: AliasBody, st: AliasSolve, held: HeldSo
     if held.locals.is_empty() and held.results.is_empty():
         return
     found := groups_held(st, held)
-    for l, first in body.initial:
+    for l in body.initial.keys().sort():
+        first := body.initial[l]
         if is_param_source(first):
             note_same_value(af, reachable_groups(st, Roots([l], [], [], [], false)), l, first, found, held)
     for ev in body.events:
@@ -4928,9 +4941,10 @@ fn note_same_value(af: AliasFlow, groups: List[Int], value: Int, same: String, f
 fn put_out_of_reach(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> HeldSources:
     held := HeldSources({}, [])
     for t in event_targets(af, ev):
-        for key, sources in summary_of(af, t).unwrap_or(af.nothing).puts:
+        puts := summary_of(af, t).unwrap_or(af.nothing).puts
+        for key in puts.keys().sort():
             if key == "x" or is_out_there(af, body, st, g, call_arg(af, ev.a, t, key), true):
-                add_mapped(af, body, st, g, ev.a, t, sources, held)
+                add_mapped(af, body, st, g, ev.a, t, puts[key], held)
     return held
 
 # whether a closure that is stored in the value of a node, or with `deep` maybe in a part of it, can

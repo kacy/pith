@@ -3,6 +3,7 @@
 # build_cli.pith has the commands that compile. they start other programs: `ir_driver`,
 # the backends and the linker.
 
+from std.collections import any
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
 from ast import reset_arena
@@ -12,9 +13,10 @@ from formatter import fmt_source
 from linter import lint_module, source_is_generated
 from sharing_lint import lint_shared_globals
 from lock_order import lint_lock_order
-from errors import render_diagnostics, render_diagnostics_for_path, render_diagnostics_json, has_errors, unreadable_source_message
+from errors import Diagnostic, render_diagnostics, render_diagnostics_for_path, render_diagnostics_json, has_errors, unreadable_source_message
 from docgen import doc_extract, doc_format, doc_format_json, doc_check, doc_search
 from doc_examples import check_examples
+from driver import own_directory
 from package_graph import package_directory
 from build_cli import read_build_arguments, run_build_request, run_tool_command
 from toolchain import read_native
@@ -35,25 +37,11 @@ PITH_VERSION := "0.2.20"
 # the native program, which has cranelift and knows the runtime
 # ---------------------------------------------------------------
 
-# the directory holding this executable, from argv[0]: the path it was
-# started by, or the PATH entry that holds it when it was started by bare
-# name. "" when neither names a file.
-fn own_dir() -> String:
-    a := args()
-    if a.len() == 0:
-        return ""
-    mut exe := a[0]
-    if not exe.contains("/"):
-        exe = os.which(exe)
-    if exe == "":
-        return ""
-    return paths.dir(exe)
-
 # the toolchain root beside this executable: the checkout holding
 # `compiler/pith_main`, or the install holding `lib/pith_main`. "" when
 # the directory above has no std.
 fn own_root() -> String:
-    dir := own_dir()
+    dir := own_directory()
     if dir == "":
         return ""
     root := paths.join(dir, "..")
@@ -78,7 +66,7 @@ fn default_pith_home():
 # never relative to the caller's working directory.
 fn native_backend_candidates() -> List[String]:
     mut out: List[String] := []
-    dir := own_dir()
+    dir := own_directory()
     if dir != "":
         out.push(paths.join(dir, "../target/release/pith"))
         out.push(paths.join(dir, "../bin/pith"))
@@ -115,7 +103,7 @@ fn cmd_build_run_or_test(command: String, arguments: List[String]) -> String!:
         request.file = optional_package_root_path()
         if request.file == "":
             fail command + " requires a file argument"
-    _ok := enforce_package_env_flags(request.file)!
+    _ok := verify_package_of(request.file)!
     exit(run_build_request(request, read_native(native_backend_path())!)!)
     return ""
 
@@ -123,8 +111,8 @@ fn cmd_build_run_or_test(command: String, arguments: List[String]) -> String!:
 # check command
 # ---------------------------------------------------------------
 
-# the contents of path, or an error naming the file and exit status 1.
-# read_file's own error does not name the file or say what went wrong
+# the text of a file. a file that can't be read ends the program with an error that names it.
+# the error of read_file doesn't say which file, or what went wrong.
 fn read_source_or_exit(path: String) -> String:
     source := read_file(path) catch:
         print_err(unreadable_source_message(path))
@@ -132,36 +120,17 @@ fn read_source_or_exit(path: String) -> String:
         return ""
     return source
 
+# the errors and warnings of `path`, whose text is `source`, and of the files it imports.
+fn shown(diags: List[Diagnostic], path: String, source: String, json_mode: Bool) -> String:
+    return if json_mode: render_diagnostics_json(diags) else: render_diagnostics_for_path(diags, path, source)
+
 fn cmd_check(path: String, json_mode: Bool) -> String!:
     source := read_source_or_exit(path)
-    outcome := run_check_pipeline(path)!
-
-    if not outcome.parse_ok:
-        if json_mode:
-            print(render_diagnostics_json(outcome.diags))
-        else:
-            print(render_diagnostics(outcome.diags, source))
+    diags := run_check_pipeline(path)!.diags
+    failed := has_errors(diags)
+    print(if json_mode or failed: shown(diags, path, source, json_mode) else: "ok")
+    if failed:
         exit(1)
-
-    if not outcome.import_ok:
-        if json_mode:
-            print(render_diagnostics_json(outcome.diags))
-        else:
-            print(render_diagnostics_for_path(outcome.diags, path, source)!)
-        exit(1)
-
-    if json_mode:
-        print(render_diagnostics_json(outcome.diags))
-        if has_errors(outcome.diags):
-            exit(1)
-    else:
-        if has_errors(outcome.diags):
-            # diagnostics may span modules; render each against its own
-            # source so excerpts quote the right file
-            print(render_diagnostics_for_path(outcome.diags, path, source)!)
-            exit(1)
-        else:
-            print("ok")
     return ""
 
 # ---------------------------------------------------------------
@@ -203,23 +172,12 @@ fn cmd_lint(path: String, json_mode: Bool) -> Bool:
         print_err("error: cannot check " + path)
         return false
 
-    if not outcome.parse_ok:
-        if json_mode:
-            print(render_diagnostics_json(outcome.diags))
-        else:
-            print(render_diagnostics(outcome.diags, source))
+    if not outcome.parse_ok or not outcome.import_ok:
+        print(shown(outcome.diags, path, source, json_mode))
         return false
 
-    if not outcome.import_ok:
-        if json_mode:
-            print(render_diagnostics_json(outcome.diags))
-        else:
-            print(render_diagnostics_for_path(outcome.diags, path, source) catch render_diagnostics(outcome.diags, source))
-        return false
-
-    # a generated file is skipped AFTER parsing and import resolution, so
-    # one that does not parse still fails here — only the convention rules
-    # are waived, not the checks that say the file is well formed.
+    # a generated file has to parse and find its imports like any other. only the
+    # conventions don't apply to it.
     if source_is_generated(source):
         if not json_mode:
             print("ok (generated)")
@@ -231,17 +189,10 @@ fn cmd_lint(path: String, json_mode: Bool) -> Bool:
     diags.extend(lint_shared_globals(outcome.root, path, outcome.import_roots))
     diags.extend(lint_lock_order(outcome.root, path, outcome.import_roots))
 
-    if json_mode:
-        print(render_diagnostics_json(diags))
-    elif diags.len() > 0:
-        print(render_diagnostics_for_path(diags, path, source) catch render_diagnostics(diags, source))
-    else:
-        print("ok")
-    # a warning fails too. every lint rule is a convention this
-    # tree already follows everywhere, so a new warning means new
-    # drift rather than a pre-existing debt to triage — and a
-    # warning nobody has to act on is one nobody reads.
-    return diags.len() == 0
+    passed := diags.is_empty()
+    print(if json_mode or not passed: shown(diags, path, source, json_mode) else: "ok")
+    # a warning fails too, since a warning that nobody has to act on is one that nobody reads
+    return passed
 
 # ---------------------------------------------------------------
 # doc command
@@ -366,166 +317,104 @@ fn cmd_doc_search(query: String) -> String!:
 fn print_package_usage():
     print_err("usage: pith package <check|build|run|test|lint|doc|deps|add|remove|lock|update|fetch|vendor|install|inspect|context>")
 
-fn split_package_mode_flags(tail: List[String]) -> (Bool, Bool, List[String]):
-    mut frozen := env("PITH_FROZEN") == "1"
-    mut offline := env("PITH_OFFLINE") == "1"
-    mut rest: List[String] := []
-    for arg in tail:
-        if arg == "--frozen":
-            frozen = true
-        elif arg == "--offline":
-            offline = true
-        else:
-            rest.push(arg)
-    return (frozen, offline, rest)
+# the arguments of a package command: the two flags that most of them take, and the rest.
+struct PackageArguments:
+    frozen: Bool
+    offline: Bool
+    rest: List[String]
 
-fn cmd_package_toolchain(action: String, tail: List[String]) -> String!:
-    root := package_root_path()!
-    parsed := split_package_mode_flags(tail)
-    frozen := parsed.0
-    offline := parsed.1
-    rest := parsed.2
+fn read_package_arguments(arguments: List[String]) -> PackageArguments:
+    return PackageArguments(
+        frozen: env("PITH_FROZEN") == "1" or arguments.contains("--frozen"),
+        offline: env("PITH_OFFLINE") == "1" or arguments.contains("--offline"),
+        rest: arguments.filter(fn(each: String) => each != "--frozen" and each != "--offline"))
 
-    if action == "check":
-        mut json_out := false
-        for arg in rest:
-            if arg == "--json":
-                json_out = true
-            else:
-                print_err("usage: pith package check [--json] [--frozen] [--offline]")
-                exit(1)
-        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
-        return cmd_check(root, json_out)
-    if action == "build" or action == "run" or action == "test":
-        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
-        rest.insert(0, root)
-        request := read_build_arguments(action, rest)!
-        exit(run_build_request(request, read_native(native_backend_path())!)!)
-    if action == "lint":
-        mut json_out := false
-        for arg in rest:
-            if arg == "--json":
-                json_out = true
-            else:
-                print_err("usage: pith package lint [--json] [--frozen] [--offline]")
-                exit(1)
-        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
-        if not cmd_lint(root, json_out):
-            exit(1)
-        return ""
-    if action == "doc":
-        _ok := package_verify_flags(frozen, offline, PITH_VERSION)!
-        if rest.len() == 0:
-            return cmd_doc(root, false)
-        if rest.len() == 1 and rest[0] == "--json":
-            return cmd_doc(root, true)
-        if rest.len() == 1 and rest[0] == "--check":
-            if not cmd_doc_check(root):
-                exit(1)
-            return ""
-        print_err("usage: pith package doc [--json|--check] [--frozen] [--offline]")
-        exit(1)
-    return ""
-
-fn cmd_package_graph(action: String, tail: List[String]) -> String!:
-    if action == "add":
-        return cmd_package_add(tail, PITH_VERSION)
-    if action == "remove":
-        parsed := split_package_mode_flags(tail)
-        if parsed.0:
-            fail "--frozen cannot be combined with 'pith package remove'"
-        if parsed.2.len() != 1 or parsed.2[0].starts_with("-"):
-            print_err("usage: pith package remove <name> [--offline]")
-            exit(1)
-        return cmd_package_remove(parsed.2[0], parsed.1, PITH_VERSION)
-    if action == "lock":
-        parsed := split_package_mode_flags(tail)
-        if parsed.2.len() > 0:
-            print_err("usage: pith package lock [--frozen] [--offline]")
-            exit(1)
-        return cmd_package_lock_with(parsed.0, parsed.1, PITH_VERSION)
-    if action == "update":
-        parsed := split_package_mode_flags(tail)
-        if parsed.0:
-            fail "--frozen cannot be combined with 'pith package update'"
-        for arg in parsed.2:
-            if arg.starts_with("-"):
-                print_err("usage: pith package update [name...] [--offline]")
-                exit(1)
-        return cmd_package_update(parsed.2, parsed.1, PITH_VERSION)
-    if action == "fetch":
-        parsed := split_package_mode_flags(tail)
-        if parsed.2.len() > 0:
-            print_err("usage: pith package fetch [--frozen] [--offline]")
-            exit(1)
-        return cmd_package_fetch(parsed.0, parsed.1, PITH_VERSION)
-    if action == "vendor":
-        parsed := split_package_mode_flags(tail)
-        if parsed.2.len() > 0:
-            print_err("usage: pith package vendor [--frozen] [--offline]")
-            exit(1)
-        return cmd_package_vendor(parsed.0, parsed.1, PITH_VERSION)
-    if action == "install":
-        parsed := split_package_mode_flags(tail)
-        mut refresh := false
-        for arg in parsed.2:
-            if arg == "--refresh":
-                refresh = true
-            else:
-                print_err("usage: pith package install [--refresh] [--frozen] [--offline]")
-                exit(1)
-        return cmd_package_install_with(refresh, parsed.0, parsed.1, PITH_VERSION)
-    return ""
-
-fn cmd_package_inspect_dispatch(action: String, tail: List[String]) -> String!:
-    if action == "deps":
-        if tail.len() > 0:
-            print_err("usage: pith package deps")
-            exit(1)
-        return cmd_package_deps()
-    if action == "inspect":
-        mut name := "."
-        mut have_name := false
-        mut api_only := false
-        mut files_only := false
-        for arg in tail:
-            if arg == "--api":
-                api_only = true
-            elif arg == "--files":
-                files_only = true
-            elif arg.starts_with("-"):
-                print_err("usage: pith package inspect [package] [--api|--files]")
-                exit(1)
-            elif not have_name:
-                name = arg
-                have_name = true
-            else:
-                print_err("usage: pith package inspect [package] [--api|--files]")
-                exit(1)
-        return cmd_package_inspect(name, api_only, files_only)
-    if action == "context":
-        mut name := "."
-        if tail.len() > 1 or (tail.len() == 1 and tail[0].starts_with("-")):
-            print_err("usage: pith package context [package]")
-            exit(1)
-        if tail.len() == 1:
-            name = tail[0]
-        return cmd_package_context(name)
-    return ""
-
-fn cmd_package(action: String, args_list: List[String]) -> String!:
-    if action == "--help" or action == "-h" or action == "help":
-        print_package_usage()
-        return ""
-    tail := args_list.slice(3, args_list.len())
-    if action == "check" or action == "build" or action == "run" or action == "test" or action == "lint" or action == "doc":
-        return cmd_package_toolchain(action, tail)
-    if action == "add" or action == "remove" or action == "lock" or action == "update" or action == "fetch" or action == "vendor" or action == "install":
-        return cmd_package_graph(action, tail)
-    if action == "deps" or action == "inspect" or action == "context":
-        return cmd_package_inspect_dispatch(action, tail)
-    print_package_usage()
+# end the program with the usage of a command.
+fn exit_with_usage(usage: String):
+    print_err("usage: pith " + usage)
     exit(1)
+
+fn has_option(arguments: List[String]) -> Bool:
+    return any(arguments, fn(each: String) => each.starts_with("-"))
+
+# whether `arguments` has the only flag that a command takes. any other argument ends the
+# program with the usage.
+fn has_only_flag(arguments: List[String], flag: String, usage: String) -> Bool:
+    for argument in arguments:
+        if argument != flag:
+            exit_with_usage(usage)
+    return not arguments.is_empty()
+
+# check, build, run, test, lint or document the package around the working directory.
+fn cmd_package_toolchain(action: String, given: PackageArguments) -> String!:
+    root := package_root_path()!
+    has_json_only := action == "check" or action == "lint"
+    json_mode := has_json_only and has_only_flag(given.rest, "--json", "package {action} [--json] [--frozen] [--offline]")
+    _ok := package_verify_flags(given.frozen, given.offline, PITH_VERSION)!
+    match action:
+        "check" => return cmd_check(root, json_mode)
+        "lint" => exit_unless(cmd_lint(root, json_mode))
+        "doc" => return cmd_package_doc(root, given.rest)
+        _ =>
+            mut arguments := [root]
+            arguments.extend(given.rest)
+            exit(run_build_request(read_build_arguments(action, arguments)!, read_native(native_backend_path())!)!)
+    return ""
+
+fn cmd_package_doc(root: String, options: List[String]) -> String!:
+    match options.join(" "):
+        "" => return cmd_doc(root, false)
+        "--json" => return cmd_doc(root, true)
+        "--check" => exit_unless(cmd_doc_check(root))
+        _ => exit_with_usage("package doc [--json|--check] [--frozen] [--offline]")
+    return ""
+
+fn cmd_package_inspect_with(arguments: List[String]) -> String!:
+    names := arguments.filter(fn(each: String) => each != "--api" and each != "--files")
+    if names.len() > 1 or has_option(names):
+        exit_with_usage("package inspect [package] [--api|--files]")
+    return cmd_package_inspect(names.first().unwrap_or("."), arguments.contains("--api"), arguments.contains("--files"))
+
+fn cmd_package(action: String, arguments: List[String]) -> String!:
+    given := read_package_arguments(arguments)
+    rest := given.rest
+    # removing or updating a dependency changes the lockfile
+    if given.frozen and (action == "remove" or action == "update"):
+        fail "--frozen cannot be combined with 'pith package {action}'"
+    match action:
+        "--help" | "-h" | "help" => print_package_usage()
+        "check" | "build" | "run" | "test" | "lint" | "doc" => return cmd_package_toolchain(action, given)
+        "add" => return cmd_package_add(arguments, PITH_VERSION)
+        "remove" =>
+            if rest.len() != 1 or has_option(rest):
+                exit_with_usage("package remove <name> [--offline]")
+            return cmd_package_remove(rest[0], given.offline, PITH_VERSION)
+        "update" =>
+            if has_option(rest):
+                exit_with_usage("package update [name...] [--offline]")
+            return cmd_package_update(rest, given.offline, PITH_VERSION)
+        "lock" | "fetch" | "vendor" =>
+            if not rest.is_empty():
+                exit_with_usage("package {action} [--frozen] [--offline]")
+            match action:
+                "lock" => return cmd_package_lock_with(given.frozen, given.offline, PITH_VERSION)
+                "fetch" => return cmd_package_fetch(given.frozen, given.offline, PITH_VERSION)
+                _ => return cmd_package_vendor(given.frozen, given.offline, PITH_VERSION)
+        "install" =>
+            refresh := has_only_flag(rest, "--refresh", "package install [--refresh] [--frozen] [--offline]")
+            return cmd_package_install_with(refresh, given.frozen, given.offline, PITH_VERSION)
+        "deps" =>
+            if not arguments.is_empty():
+                exit_with_usage("package deps")
+            return cmd_package_deps()
+        "inspect" => return cmd_package_inspect_with(arguments)
+        "context" =>
+            if arguments.len() > 1 or has_option(arguments):
+                exit_with_usage("package context [package]")
+            return cmd_package_context(arguments.first().unwrap_or("."))
+        _ =>
+            print_package_usage()
+            exit(1)
     return ""
 
 # ---------------------------------------------------------------
@@ -634,171 +523,153 @@ fn print_help():
 # CLI entry point
 # ---------------------------------------------------------------
 
-# the files after `pith <command>`, past `flag` when it comes first. any
-# other option is refused rather than read as a file name.
-fn file_operands(a: List[String], command: String, flag: String) -> List[String]:
-    start := if a.len() > 2 and a[2] == flag: 3 else: 2
-    files := a.slice(start, a.len())
-    if files.len() == 0:
-        print("usage: pith " + command + " [" + flag + "] <file.pith>")
+# end the program with status 1 when a command failed that has said why.
+fn exit_unless(passed: Bool):
+    if not passed:
         exit(1)
-    for f in files:
-        if f.starts_with("-"):
-            print_err("error: unknown option '" + f + "' for " + command)
-            exit(1)
-    return files
 
-fn enforce_package_env_flags_once(target_path: String, verified_roots: Map[String, Bool]) -> Bool!:
+fn refuse_option(option: String, command: String):
+    print_err("error: unknown option '{option}' for {command}")
+    exit(1)
+
+# the files that a command gets, and whether `flag` comes ahead of them. any other option is
+# refused rather than read as a file name.
+fn read_files(arguments: List[String], command: String, flag: String) -> (List[String], Bool):
+    has_flag := not arguments.is_empty() and arguments[0] == flag
+    files := if has_flag: arguments.slice(1, arguments.len()) else: arguments
+    if files.is_empty():
+        print("usage: pith {command} [{flag}] <file.pith>")
+        exit(1)
+    for file in files:
+        if file.starts_with("-"):
+            refuse_option(file, command)
+    return (files, has_flag)
+
+# the packages that verify_package_of has looked at
+mut verified_packages: Set[String] := {}
+
+# check the lockfile of the package that `file` is in, when PITH_FROZEN or PITH_OFFLINE asks for
+# that. a file outside any package counts as one of the package in the working directory.
+fn verify_package_of(file: String) -> Bool!:
     frozen := env("PITH_FROZEN") == "1"
     offline := env("PITH_OFFLINE") == "1"
     if not frozen and not offline:
         return true
-    mut pkg_root := ""
-    if target_path.len() > 0:
-        pkg_root = package_directory(target_path)
-    if pkg_root.len() == 0 and file_exists("pith.toml"):
-        pkg_root = "."
-    if pkg_root.len() > 0 and not verified_roots.contains_key(pkg_root):
-        _ok := package_verify_flags_at(pkg_root, frozen, offline, PITH_VERSION)!
-        verified_roots.insert(pkg_root, true)
+    mut root := package_directory(file)
+    if root == "" and file_exists("pith.toml"):
+        root = "."
+    if root != "" and not verified_packages.contains(root):
+        _ok := package_verify_flags_at(root, frozen, offline, PITH_VERSION)!
+        verified_packages.add(root)
     return true
 
-fn enforce_package_env_flags(target_path: String) -> Bool!:
-    mut seen: Map[String, Bool] := {}
-    return enforce_package_env_flags_once(target_path, seen)
+fn run_check(arguments: List[String]) -> String!:
+    mut files: List[String] := []
+    for argument in arguments:
+        if not argument.starts_with("-"):
+            files.push(argument)
+        elif argument != "--json":
+            refuse_option(argument, "check")
+    if files.is_empty():
+        files.push(optional_package_root_path())
+        if files[0] == "":
+            exit_with_usage("check [--json] <file.pith>")
+    if files.len() > 1:
+        print_err("error: check takes one file, and '{files[1]}' is a second one")
+        exit(1)
+    _ok := verify_package_of(files[0])!
+    return cmd_check(files[0], arguments.contains("--json"))
+
+# fmt, lint and `doc --check` go on after a file that fails
+
+fn run_fmt(arguments: List[String]):
+    (files, check_mode) := read_files(arguments, "fmt", "--check")
+    mut passed := true
+    for file in files:
+        passed = cmd_fmt(file, check_mode) and passed
+    exit_unless(passed)
+
+fn run_lint(arguments: List[String]) -> String!:
+    (files, json_mode) := read_files(arguments, "lint", "--json")
+    mut passed := true
+    for file in files:
+        _ok := verify_package_of(file)!
+        passed = cmd_lint(file, json_mode) and passed
+    exit_unless(passed)
+    return ""
+
+fn run_doc_check(arguments: List[String]) -> String!:
+    (files, _) := read_files(arguments, "doc", "--check")
+    mut passed := true
+    for file in files:
+        _ok := verify_package_of(file)!
+        passed = cmd_doc_check(file) and passed
+    exit_unless(passed)
+    return ""
+
+fn run_doc(arguments: List[String]) -> String!:
+    if arguments.is_empty():
+        print("usage: pith doc [--json|--check] <file.pith>")
+        print("       pith doc --check <file.md>...")
+        print("       pith doc <topic>|<file.md>")
+        print("       pith doc search <query>")
+        print("topics: " + guide_names(guides_dir()))
+        exit(1)
+    wanted := arguments[0]
+    match wanted:
+        "search" =>
+            if arguments.len() < 2:
+                print("usage: pith doc search <query>")
+                exit(1)
+            return cmd_doc_search(arguments[1])
+        "--json" =>
+            if arguments.len() < 2:
+                print("usage: pith doc --json <file.pith>")
+                exit(1)
+            _ok := verify_package_of(arguments[1])!
+            return cmd_doc(arguments[1], true)
+        "--check" => return run_doc_check(arguments)
+        _ if wanted.ends_with(".md") or (not wanted.ends_with(".pith") and not file_exists(wanted)) =>
+            exit_unless(cmd_doc_page(wanted))
+        _ =>
+            _ok := verify_package_of(wanted)!
+            return cmd_doc(wanted, false)
+    return ""
 
 fn run_cli() -> String!:
     a := args()
     if a.len() < 2:
         print_help()
         exit(1)
-
     command := a[1]
-
-    if command == "version" or command == "--version":
-        print_version()
-        return ""
-    if command == "help" or command == "--help" or command == "-h":
-        print_help()
-        return ""
-
-    if command == "check":
-        mut json_flag := false
-        mut files: List[String] := []
-        for arg in a.slice(2, a.len()):
-            if arg == "--json":
-                json_flag = true
-            elif arg.starts_with("-"):
-                print_err("error: unknown option '" + arg + "' for check")
+    arguments := a.slice(2, a.len())
+    match command:
+        "version" | "--version" => print_version()
+        "help" | "--help" | "-h" => print_help()
+        "check" => return run_check(arguments)
+        "fmt" => run_fmt(arguments)
+        "lint" => return run_lint(arguments)
+        "doc" => return run_doc(arguments)
+        "package" =>
+            if arguments.is_empty():
+                print_package_usage()
                 exit(1)
-            else:
-                files.push(arg)
-        if files.len() == 0:
-            pkg_root := optional_package_root_path()
-            if pkg_root.len() > 0:
-                files = [pkg_root]
-            else:
-                print_err("usage: pith check [--json] <file.pith>")
-                exit(1)
-        if files.len() > 1:
-            print_err("error: check takes one file, and '" + files[1] + "' is a second one")
+            return cmd_package(arguments[0], arguments.slice(1, arguments.len()))
+        "new" =>
+            if arguments.is_empty():
+                exit_with_usage("new <name>")
+            return cmd_new(arguments[0])
+        "lsp" => exit(run_lsp_server(PITH_VERSION))
+        "build" | "run" | "test" => return cmd_build_run_or_test(command, arguments)
+        "compile" | "build-ir" => exit(run_tool_command(command, arguments, read_native(native_backend_path())!)!)
+        "lex" | "parse" =>
+            if arguments.is_empty():
+                exit_with_usage("{command} <file.pith>")
+            return if command == "lex": cmd_lex(arguments[0]) else: cmd_parse(arguments[0])
+        _ =>
+            print_err("unknown command: " + command)
+            print_help()
             exit(1)
-        _ok := enforce_package_env_flags(files[0])!
-        _result := cmd_check(files[0], json_flag)!
-        return ""
-
-    # fmt and lint check every file given and fail when any of them fails
-    if command == "fmt":
-        mut ok := true
-        for path in file_operands(a, "fmt", "--check"):
-            if not cmd_fmt(path, a[2] == "--check"):
-                ok = false
-        if not ok:
-            exit(1)
-        return ""
-
-    if command == "lint":
-        mut ok := true
-        mut verified_roots: Map[String, Bool] := {}
-        for path in file_operands(a, "lint", "--json"):
-            _ok := enforce_package_env_flags_once(path, verified_roots)!
-            if not cmd_lint(path, a[2] == "--json"):
-                ok = false
-        if not ok:
-            exit(1)
-        return ""
-
-    if command == "doc":
-        if a.len() < 3:
-            print("usage: pith doc [--json|--check] <file.pith>")
-            print("       pith doc --check <file.md>...")
-            print("       pith doc <topic>|<file.md>")
-            print("       pith doc search <query>")
-            print("topics: " + guide_names(guides_dir()))
-            exit(1)
-        if a[2] == "search":
-            if a.len() < 4:
-                print("usage: pith doc search <query>")
-                exit(1)
-            _result := cmd_doc_search(a[3])!
-            return ""
-        if a[2] == "--json":
-            if a.len() < 4:
-                print("usage: pith doc --json <file.pith>")
-                exit(1)
-            _ok := enforce_package_env_flags(a[3])!
-            _result := cmd_doc(a[3], true)!
-        elif a[2] == "--check":
-            mut ok := true
-            mut verified_roots: Map[String, Bool] := {}
-            for path in file_operands(a, "doc", "--check"):
-                _ok := enforce_package_env_flags_once(path, verified_roots)!
-                if not cmd_doc_check(path):
-                    ok = false
-            if not ok:
-                exit(1)
-        elif a[2].ends_with(".md") or (not a[2].ends_with(".pith") and not file_exists(a[2])):
-            if not cmd_doc_page(a[2]):
-                exit(1)
-        else:
-            _ok := enforce_package_env_flags(a[2])!
-            _result := cmd_doc(a[2], false)!
-        return ""
-
-    if command == "package":
-        if a.len() < 3:
-            print_package_usage()
-            exit(1)
-        _result := cmd_package(a[2], a)!
-        return ""
-
-    if command == "new":
-        if a.len() < 3:
-            print_err("usage: pith new <name>")
-            exit(1)
-        _result := cmd_new(a[2])!
-        return ""
-
-    if command == "lsp":
-        exit(run_lsp_server(PITH_VERSION))
-        return ""
-
-    if command == "build" or command == "run" or command == "test":
-        return cmd_build_run_or_test(command, a.slice(2, a.len()))
-
-    if command == "compile" or command == "build-ir":
-        exit(run_tool_command(command, a.slice(2, a.len()), read_native(native_backend_path())!)!)
-        return ""
-
-    if command == "lex" or command == "parse":
-        if a.len() < 3:
-            print_err("usage: pith " + command + " <file.pith>")
-            exit(1)
-        return if command == "lex": cmd_lex(a[2]) else: cmd_parse(a[2])
-
-    print_err("unknown command: " + command)
-    print_help()
-    exit(1)
     return ""
 
 # an error that nothing below handled fails the command with a message
@@ -821,7 +692,7 @@ test "the native program is never looked for in the working directory":
         return
     tmp := fs.make_temp_dir("pith-c12-h3-")!
     defer fs.remove_tree(tmp)
-    # Plant a decoy ./target/release/pith in CWD that writes a marker file if executed
+    # a program in the working directory that leaves a file when it runs
     decoy_dir := paths.join(tmp, "target/release")
     assert(fs.make_dirs(decoy_dir))
     marker := paths.join(tmp, "pwned")
@@ -848,64 +719,63 @@ test "the native program is never looked for in the working directory":
     assert_eq(built.status, 0)
     assert(file_exists(paths.join(spaced, "out put")))
 
-test "PKG-C13, PKG-C15, and CHK-H6: frozen env enforcement, deep package isolation, and trusted std/bytes":
-    repo_root := os.cwd()
-    pith_main_bin := paths.join(repo_root, "compiler/pith_main")
-    if not file_exists(pith_main_bin):
+# write a package with one source file into `directory`. `dependencies` are lines of pith.toml.
+fn write_package(directory: String, root: String, dependencies: String, source: String) -> Bool!:
+    name := paths.base(directory)
+    _made := fs.make_dirs(directory)
+    _manifest := fs.write(paths.join(directory, "pith.toml"), "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nroot = \"{root}\"\n\n[dependencies]\n{dependencies}")!
+    return fs.write(paths.join(directory, root), source)
+
+fn path_dependency(name: String) -> String:
+    return name + " = \{ path = \"../" + name + "\" }\n"
+
+test "a frozen package refuses a manifest or a lockfile that was changed":
+    pith := paths.join(os.cwd(), "compiler/pith_main")
+    if not file_exists(pith):
         return
-    tmp := fs.make_temp_dir("pith-r3-e2e-")!
+    tmp := fs.make_temp_dir("pith-frozen-")!
     defer fs.remove_tree(tmp)
+    app := paths.join(tmp, "app")
+    manifest := paths.join(app, "pith.toml")
+    _dep := write_package(paths.join(tmp, "dep"), "lib.pith", "", "pub fn v() -> Int:\n    return 1\n")!
+    _app := write_package(app, "main.pith", path_dependency("dep"), "import dep\nfn main():\n    print(dep.v().to_string())\n")!
+    assert_eq(process.command(pith).args(["package", "lock"]).cwd(app).output()!.status, 0)
 
-    # PKG-C13: PITH_FROZEN=1 enforced on build, run, test, lint, doc, check
-    ob := chr(123)
-    cb := chr(125)
-    dep_dir := paths.join(tmp, "dep")
-    pkg_dir := paths.join(tmp, "pkg")
-    assert(fs.make_dirs(dep_dir))
-    assert(fs.make_dirs(pkg_dir))
-    assert(fs.write(paths.join(dep_dir, "pith.toml"), "[package]\nname = \"dep\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n")!)
-    assert(fs.write(paths.join(dep_dir, "lib.pith"), "pub fn v() -> Int:\n    return 1\n")!)
-    assert(fs.write(paths.join(pkg_dir, "pith.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\ndep = " + ob + " path = \"../dep\" " + cb + "\n")!)
-    assert(fs.write(paths.join(pkg_dir, "main.pith"), "import dep\nfn main():\n    print(dep.v().to_string())\n")!)
-    lock_res := process.command(pith_main_bin).args(["package", "lock"]).cwd(pkg_dir).output()!
-    assert_eq(lock_res.status, 0)
-    # Introduce drift in pith.toml without re-locking
-    assert(fs.write(paths.join(pkg_dir, "pith.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\ndep = " + ob + " path = \"../dep\" " + cb + "\nextra = " + ob + " path = \"../dep\" " + cb + "\n")!)
-    for sub in ["check", "build", "run", "test", "lint", "doc"]:
-        r := process.command(pith_main_bin).args([sub, "main.pith"]).cwd(pkg_dir).env("PITH_FROZEN", "1").output()!
-        assert(r.status != 0)
-        assert(r.stderr.contains("--frozen"))
+    # a dependency that the lockfile doesn't have
+    locked_manifest := read_file(manifest)!
+    assert(fs.write(manifest, locked_manifest + "extra = \{ path = \"../dep\" }\n")!)
+    for command in ["check", "build", "run", "test", "lint", "doc"]:
+        refused := process.command(pith).args([command, "main.pith"]).cwd(app).env("PITH_FROZEN", "1").output()!
+        assert(refused.status != 0)
+        assert(refused.stderr.contains("--frozen"))
 
-    # PKG-C14: `package vendor --frozen` must not create .pith/vendor on a forged path-dep edge
-    forged_lock := read_file(paths.join(pkg_dir, "pith.lock"))! + "\n[package.deps]\nevil = \"evil@0.1.0\"\n\n[[package]]\nid = \"evil@0.1.0\"\nname = \"evil\"\nversion = \"0.1.0\"\nsource = \"url+http://127.0.0.1:1/evil.tar.gz\"\nhash = \"sha256-0000000000000000000000000000000000000000000000000000000000000000\"\n"
-    assert(fs.write(paths.join(pkg_dir, "pith.toml"), "[package]\nname = \"pkg\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\ndep = " + ob + " path = \"../dep\" " + cb + "\n")!)
-    assert(fs.write(paths.join(pkg_dir, "pith.lock"), forged_lock)!)
-    vend_res := process.command(pith_main_bin).args(["package", "vendor", "--frozen"]).cwd(pkg_dir).output()!
-    assert(vend_res.status != 0)
-    assert(vend_res.stderr.contains("removed from its pith.toml") or vend_res.stderr.contains("non-https"))
-    assert(not fs.exists(paths.join(pkg_dir, ".pith/vendor")))
+    # a package in the lockfile that no manifest asks for: nothing is fetched or written for it
+    assert(fs.write(manifest, locked_manifest)!)
+    lockfile := paths.join(app, "pith.lock")
+    assert(fs.write(lockfile, read_file(lockfile)! + "\n[package.deps]\nevil = \"evil@0.1.0\"\n\n[[package]]\nid = \"evil@0.1.0\"\nname = \"evil\"\nversion = \"0.1.0\"\nsource = \"url+http://127.0.0.1:1/evil.tar.gz\"\nhash = \"sha256-0000000000000000000000000000000000000000000000000000000000000000\"\n")!)
+    vendored := process.command(pith).args(["package", "vendor", "--frozen"]).cwd(app).output()!
+    assert(vendored.status != 0)
+    assert(vendored.stderr.contains("removed from its pith.toml") or vendored.stderr.contains("non-https"))
+    assert(not fs.exists(paths.join(app, ".pith/vendor")))
 
-    # PKG-C15: 26-level nested file inside a package keeps package isolation (E247)
-    leaf_dir := paths.join(tmp, "deep_leaf")
-    mid_dir := paths.join(tmp, "deep_mid")
-    app_dir := paths.join(tmp, "deep_app")
-    assert(fs.make_dirs(leaf_dir))
-    assert(fs.make_dirs(mid_dir))
-    assert(fs.make_dirs(app_dir))
-    assert(fs.write(paths.join(leaf_dir, "pith.toml"), "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n")!)
-    assert(fs.write(paths.join(leaf_dir, "lib.pith"), "pub fn secret() -> Int:\n    return 7\n")!)
-    assert(fs.write(paths.join(mid_dir, "pith.toml"), "[package]\nname = \"mid\"\nversion = \"0.1.0\"\nroot = \"lib.pith\"\n\n[dependencies]\nleaf = " + ob + " path = \"../deep_leaf\" " + cb + "\n")!)
-    assert(fs.write(paths.join(mid_dir, "lib.pith"), "import leaf\npub fn x() -> Int:\n    return leaf.secret()\n")!)
-    assert(fs.write(paths.join(app_dir, "pith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nroot = \"main.pith\"\n\n[dependencies]\nmid = " + ob + " path = \"../deep_mid\" " + cb + "\n")!)
-    assert(fs.write(paths.join(app_dir, "main.pith"), "import mid\nfn main():\n    print(mid.x().to_string())\n")!)
-    mut nested := app_dir
-    for d in 0..26:
-        nested = paths.join(nested, "d" + d.to_string())
+test "a file far below its package can import only what the package depends on":
+    pith := paths.join(os.cwd(), "compiler/pith_main")
+    if not file_exists(pith):
+        return
+    tmp := fs.make_temp_dir("pith-nested-")!
+    defer fs.remove_tree(tmp)
+    app := paths.join(tmp, "app")
+    _leaf := write_package(paths.join(tmp, "leaf"), "lib.pith", "", "pub fn secret() -> Int:\n    return 7\n")!
+    _mid := write_package(paths.join(tmp, "mid"), "lib.pith", path_dependency("leaf"), "import leaf\npub fn x() -> Int:\n    return leaf.secret()\n")!
+    _app := write_package(app, "main.pith", path_dependency("mid"), "import mid\nfn main():\n    print(mid.x().to_string())\n")!
+    assert_eq(process.command(pith).args(["package", "lock"]).cwd(app).output()!.status, 0)
+
+    mut nested := app
+    for depth in 0..26:
+        nested = paths.join(nested, "d{depth}")
     assert(fs.make_dirs(nested))
-    deep_file := paths.join(nested, "phantom.pith")
-    assert(fs.write(deep_file, "import leaf\nfn main():\n    print(leaf.secret().to_string())\n")!)
-    deep_lock := process.command(pith_main_bin).args(["package", "lock"]).cwd(app_dir).output()!
-    assert_eq(deep_lock.status, 0)
-    deep_chk := process.command(pith_main_bin).args(["check", deep_file]).cwd(app_dir).output()!
-    assert(deep_chk.status != 0)
-    assert(deep_chk.stdout.contains("E247") or deep_chk.stderr.contains("E247"))
+    file := paths.join(nested, "in.pith")
+    assert(fs.write(file, "import leaf\nfn main():\n    print(leaf.secret().to_string())\n")!)
+    checked := process.command(pith).args(["check", file]).cwd(app).output()!
+    assert(checked.status != 0)
+    assert(checked.stdout.contains("E247") or checked.stderr.contains("E247"))

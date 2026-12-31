@@ -1067,6 +1067,15 @@ specialization the program uses. A closure that stays on the task that made
 it, such as one passed to `map`, may capture anything. The message names the
 capture and the path to the task.
 
+A closure that is stored in a list, a map or a set reaches every task that the
+container reaches. The container needs no name: after
+`hooks.get_or_insert("a", []).push(job)`, `job` is in `hooks`. The same applies
+to a container that comes from a function, an `if`, a `match` or a tuple, and to
+a global of another module. If the checker can't tell where the container comes
+from, the closure counts as one that reaches a task. All calls of a function
+count as one. If `same(xs)` returns `xs` and one of its results goes to a task,
+a closure that is pushed to any other result of `same` counts as well.
+
 When a value of a struct type reaches a task, the closures in the fields of
 that type count as reaching it too. A struct literal is left out if its value
 stays with the function that makes it. The check follows the value through

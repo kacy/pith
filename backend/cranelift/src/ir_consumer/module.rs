@@ -480,8 +480,9 @@ fn library_symbol(name: &str) -> String {
 /// The start of `main`: `pith_runtime_start`, which arms the stack overflow
 /// report and which the library leaves to the program, then the static string
 /// globals (so any global initializer sees a valid pointer and any `mut` write
-/// survives), then any module tracer
-/// registration or `__init_globals*` not already invoked explicitly by `main`.
+/// survives), then any module tracer registration or `__init_globals*` not
+/// already invoked explicitly by `main`. `startup_functions` in
+/// `backend/llvm/pith/program.pith` has the same order.
 pub(super) fn emit_main_prologue(
     name: &str,
     codegen: &mut CodeGen,

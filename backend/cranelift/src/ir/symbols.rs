@@ -1,5 +1,7 @@
 //! The names and prefixes that `compiler/ir_*.pith` gives the functions and globals
 //! it makes, as this crate knows them.
+//! `backend/ir/reach.pith` knows most of them too, and `has_frame` is also in
+//! `backend/llvm/pith/declarations.pith`.
 
 /// Prefix prepended to a module global's linker symbol when its source name
 /// collides with a function name in the same binary.

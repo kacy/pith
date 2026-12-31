@@ -373,12 +373,23 @@ have one type, so every store gives the same kind. A map without a
 recorded kind holds plain words and releases nothing.
 
 When a struct type is value-safe across the whole program (`1..8` word-sized
-fields, no `mut`, `weak`, or guarded fields, no sync or channel handles, no
-`Drop` impl, no identity `==`/`!=`, no interface coercion, no generic, extern,
-or decoder escape, and at least one direct-constructor store plus one zero-box
+fields, no `mut`, `weak`, guarded, or assigned fields, no sync or channel
+handles, no `Drop` impl, no identity test such as `==` or `contains`, no weak
+local, no interface coercion, no use as a type argument or in the signature of
+a generic function, and at least one direct-constructor store plus one zero-box
 read so read-heavy handle caches stay boxed; classified by
 `compiler/ir_inline_maps.pith`), a `Map[K, S]` uses `map_new_inline` instead
-of boxing one heap struct per entry. Its `Table.layout`
+of boxing one heap struct per entry.
+
+The checker records the types of these uses as it checks them, in `boxed_types`
+(`checker_state.pith`) and in the written fields of `checker_guards.pith`. It
+checks a generic body, and a default method of an interface with associated
+types, once for each set of types, and the table of expression types keeps only
+the last check. The record keeps every check. The classifier therefore takes its
+reasons to refuse a struct from the record, and searches the syntax tree only
+for the stores and reads that make the inline form worthwhile.
+
+The map's `Table.layout`
 word packs the per-field element-tag codes, field count, RC mode, and whether
 any field is traceable. The map owns one count on each RC field directly inside
 its dense entries array (retained on copy stores, transferred on direct

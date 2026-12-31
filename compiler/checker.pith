@@ -141,6 +141,14 @@ fn check_top_level_declarations(node_idx: Int):
     else:
         check_declaration(node_idx)
 
+# note that a map can't store the structs in a `tid` without a box.
+fn note_boxed(tid: Int):
+    program.boxed_types.add(tid)
+
+# the types that note_boxed was given, for ir_inline_maps.pith.
+pub fn c_boxed_types() -> Set[Int]:
+    return program.boxed_types
+
 # ---------------------------------------------------------------
 # interface values
 # ---------------------------------------------------------------
@@ -227,6 +235,7 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
     elif type_implements_drop(actual_tid) and interface_method_declaration(expected_tid, "drop") >= 0:
         report_error_at(value_idx, "E320", type_text(actual_tid) + " cannot convert to " + get_type_info(expected_tid).name + ": Drop.drop() cannot be exposed through another interface")
     program.interface_coercions.insert(value_idx, expected_tid)
+    note_boxed(actual_tid)
     return true
 
 # whether a type implements an interface named by its bare name. an impl
@@ -2251,6 +2260,7 @@ fn check_weak_binding(node_idx: Int, scope_id: Int, name: String):
         report_error_at(val_idx, "E261", "a weak binding must hold a struct value, got " + type_text(val_type))
         define_binding_at(scope_id, name, TID_ERR, false, node_idx)
         return
+    note_boxed(val_type)
     define_binding_at(scope_id, name, add_type_info(ti_optional(val_type)), false, node_idx)
 
 # ---------------------------------------------------------------
@@ -3442,6 +3452,8 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
             return TID_BOOL
         if right_is_none and get_type_info(left).kind == "optional":
             return TID_BOOL
+        note_boxed(left)
+        note_boxed(right)
 
     if is_error_type(left) or is_error_type(right):
         return TID_ERR
@@ -4404,6 +4416,8 @@ fn check_assertion_equality(call_idx: Int, name: String, arg_indices: List[Int],
         c_check_expr(second_expr, scope_id)
     t1 := read_as_list(first_expr, if first_expr == first_idx: call_idx else: first_idx, c_get_expr_type(first_expr), scope_id)
     t2 := read_as_list(second_expr, if second_expr == second_idx: call_idx else: second_idx, c_get_expr_type(second_expr), scope_id)
+    note_boxed(t1)
+    note_boxed(t2)
     if is_error_type(t1) == false:
         if is_error_type(t2) == false:
             if t1 != t2 and types_structurally_equal(t1, t2) == false:
@@ -5817,6 +5831,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
         check_argument_type(args[1], elem, scope_id)
         return TID_VOID
     if method == "contains":
+        note_boxed(elem)
         expect_one_typed_argument(method, args, elem, scope_id)
         return TID_BOOL
     if method == "join":
@@ -5827,6 +5842,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
             report_error("E219", "join requires a list of String or Int elements, got List[" + type_text(elem) + "]; map elements to String first")
         return TID_STRING
     if method == "index_of":
+        note_boxed(elem)
         expect_one_typed_argument(method, args, elem, scope_id)
         return add_type_info(ti_optional(TID_INT))
     if method == "slice":
@@ -8408,6 +8424,11 @@ fn walk_specialization(decl_idx: Int, self_tid: Int, params: List[String], args:
     decl_node := get_node(decl_idx)
     param_types := collect_function_param_types_with_subst(decl_node, params, args)
     ret_type := collect_function_return_type_with_subst(decl_node, params, args)
+    for tid in args:
+        note_boxed(tid)
+    for tid in param_types:
+        note_boxed(tid)
+    note_boxed(ret_type)
     walk_specialized_body(decl_idx, decl_node, self_tid, param_types, ret_type)
     leave_body(saved)
     checker_set_reporting(reporting)

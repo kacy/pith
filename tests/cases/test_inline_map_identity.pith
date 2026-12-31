@@ -1,0 +1,155 @@
+# a map stores a small struct without a box only when nothing in the program can tell. a body with
+# type parameters, or the default of an interface with an associated type, is checked for each
+# type, and what one of those checks finds has to count. every struct here is stored and read in a
+# way that would do without a box, and each has one use that needs it.
+
+struct Compared:
+    id: Int
+    name: String
+
+struct Searched:
+    id: Int
+    name: String
+
+struct Watched:
+    id: Int
+    name: String
+
+struct Written:
+    id: Int
+    name: String
+
+threadlocal mut compared: Map[Int, Compared] := {}
+threadlocal mut searched: Map[Int, Searched] := {}
+threadlocal mut watched: Map[Int, Watched] := {}
+threadlocal mut written: Map[Int, Written] := {}
+
+fn text(n: Int) -> String:
+    return "number {n}, which is long enough for the heap"
+
+fn is_same[T](x: T) -> Bool:
+    return compared[1] == compared[1] and not (compared[1] != compared[1])
+
+fn position[T](x: T) -> Int:
+    list := [searched[2], searched[1]]
+    assert(list.contains(searched[1]))
+    return list.index_of(searched[1]).unwrap_or(-1)
+
+fn held_weakly[T](x: T) -> String:
+    weak w := watched[1]
+    if let target = w:
+        return target.name
+    return "gone"
+
+fn test_generic_bodies():
+    for i in 0..3:
+        compared[i] = Compared(i, text(i))
+        searched[i] = Searched(i, text(i))
+        watched[i] = Watched(i, text(i))
+        written[i] = Written(i, text(i))
+    assert_eq(compared[1].id + searched[1].id + watched[1].id + written[1].id, 4)
+    assert(is_same(1.5))
+    assert_eq(position(1.5), 1)
+    assert_eq(held_weakly(1.5), text(1))
+    print("generic_bodies=ok")
+
+# the last type that a default is checked for has none of these uses
+interface Source:
+    type Item
+    fn item() -> Item
+    fn gives_one() -> Bool:
+        return self.item() == self.item()
+
+struct Record:
+    id: Int
+    name: String
+
+struct Records:
+    all: Map[Int, Record]
+
+struct Numbers:
+    first: Int
+
+impl Source for Records:
+    type Item = Record
+    fn item() -> Record:
+        return self.all[1]
+
+impl Source for Numbers:
+    type Item = Int
+    fn item() -> Int:
+        return self.first
+
+interface Counter:
+    type Item
+    fn item() -> Item
+    fn count_up():
+        item := self.item()
+        item.id += 1
+
+struct Plain:
+    id: Int
+    weight: Int
+
+struct Ones:
+    all: Map[Int, Written]
+
+struct Twos:
+    one: Plain
+
+impl Counter for Ones:
+    type Item = Written
+    fn item() -> Written:
+        return self.all[2]
+
+impl Counter for Twos:
+    type Item = Plain
+    fn item() -> Plain:
+        return self.one
+
+fn test_interface_defaults():
+    mut records: Map[Int, Record] := {}
+    records[1] = Record(1, text(1))
+    assert_eq(records[1].id, 1)
+    assert(Records(records).gives_one())
+    assert(Numbers(4).gives_one())
+    Ones(written).count_up()
+    assert_eq(written[2].id, 3)
+    twos := Twos(Plain(5, 1))
+    twos.count_up()
+    assert_eq(twos.one.id, 6)
+    print("interface_defaults=ok")
+
+struct Entry:
+    id: Int
+    name: String
+
+# the count checker has to find these functions balanced. the fallback has been read before, so
+# it knows it by its fields as well.
+fn with_fallback(entries: Map[Int, Entry], key: Int) -> String:
+    fallback := Entry(9, text(9))
+    assert_eq(fallback.name, text(9))
+    entry := entries.get_default(key, fallback)
+    return entry.name
+
+fn with_stored_fallback(mut entries: Map[Int, Entry], key: Int) -> String:
+    fallback := Entry(9, text(9))
+    assert_eq(fallback.name, text(9))
+    entry := entries.get_or_insert(key, fallback)
+    return "{entry.name} {fallback.name}"
+
+fn test_fallbacks():
+    mut entries: Map[Int, Entry] := {}
+    entries[1] = Entry(1, text(1))
+    assert_eq(entries[1].id, 1)
+    assert_eq(with_fallback(entries, 1), text(1))
+    assert_eq(with_fallback(entries, 2), text(9))
+    assert_eq(with_stored_fallback(entries, 1), "{text(1)} {text(9)}")
+    assert_eq(with_stored_fallback(entries, 2), "{text(9)} {text(9)}")
+    assert_eq(entries[2].name, text(9))
+    print("fallbacks=ok")
+
+fn main():
+    test_generic_bodies()
+    test_interface_defaults()
+    test_fallbacks()

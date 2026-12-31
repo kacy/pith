@@ -3385,6 +3385,13 @@ fn ir_subtree_may_release_opaque_rc(idx: Int) -> Bool:
             return true
     return false
 
+# whether the entry of the map at `key_idx` stays where it is, and the map and the key stay what
+# they are, while this part of a body runs.
+fn ir_keeps_map_place(part_idx: Int, map_idx: Int, key_idx: Int) -> Bool:
+    if ir_subtree_assigns_name(part_idx, get_node(map_idx).value) or not ir_pure_expr_unchanged_in(key_idx, part_idx):
+        return false
+    return ir_subtree_keeps_storage(part_idx, none) and not ir_subtree_may_release_opaque_rc(part_idx)
+
 # fast paths for `if let v = m.get(k):`:
 # 1. single-lookup fused update when the body ends with `m.insert(k, expr)` or `m[k] = expr`
 #    (works for both inline struct maps and regular maps);
@@ -3410,116 +3417,111 @@ fn ir_try_emit_if_let_map_get(node: Node) -> Bool:
     inline_opt := ir_inline_map_info_for_tid(map_tid)
 
     # fast path 1: single-lookup fused update (`if let v = m.get(k): ... m.insert(k, expr)`)
-    if body.kind == "block" and body.children.len() >= 1 and get_node(map_idx).kind == "ident":
-        map_name := get_node(map_idx).value
-        if ir_is_stable_map_key_expr(key_idx) and not ir_subtree_assigns_name(body_idx, map_name) and ir_pure_expr_unchanged_in(key_idx, body_idx):
-            last_i := body.children.len() - 1
-            val_idx := ir_extract_fused_map_update_val(body.children[last_i], map_idx, key_idx)
-            if val_idx >= 0 and ir_subtree_keeps_storage(val_idx, none) and not ir_subtree_may_release_opaque_rc(val_idx):
-                mut prefix_ok := true
-                for pi in 0..last_i:
-                    if not ir_subtree_keeps_storage(body.children[pi], none) or ir_subtree_may_release_opaque_rc(body.children[pi]):
-                        prefix_ok = false
-                        break
-                if prefix_ok:
-                    if let minfo = inline_opt:
-                        if ir_var_only_field_reads(body_idx, pat.value):
-                            map_r := ir_expr(map_idx)
-                            key_r := ir_expr(key_idx)
-                            place_r := ir_reg()
-                            ir_emit_call2(place_r, "map_find{minfo.key_suffix}_inline", "int", map_r, key_r)
-                            ir_release_owned_index_key(key_idx, key_r)
-                            cond_r := ir_reg()
-                            ir_emit("neq {cond_r} {place_r} {ir_zero_reg()}")
-                            then_l := ir_label()
-                            else_l := ir_label()
-                            end_l := ir_label()
-                            ir_emit("brif {cond_r} {then_l} {else_l}")
-                            ir_emit_label(then_l)
-                            ir_last_was_ret = false
-                            place_slot := ir_new_temp_name("inline_place")
-                            ir_emit("store {place_slot} {place_r}")
-                            if ir_count_marks:
-                                ir_emit("mark kind {place_slot} struct")
-                            prev := ir_push_inline_place(pat.value, place_slot, minfo.struct_tid)
-                            ir_defer_push_scope()
-                            for pi in 0..last_i:
-                                ir_block(body.children[pi])
-                                if ir_last_was_ret:
-                                    break
-                            if not ir_last_was_ret:
-                                ir_emit_inline_map_store_with(map_r, -1, val_idx, minfo, true, ir_load_slot(place_slot), ir_lower_hooks())
-                            ir_defer_pop_scope_emit()
-                            ir_pop_inline_place(pat.value, prev)
-                            if not ir_last_was_ret:
-                                ir_emit("jmp " + end_l)
-                            ir_emit_label(else_l)
-                            ir_last_was_ret = false
-                            if node.children.len() > 3:
-                                ir_block(node.children[3])
-                            ir_emit_label(end_l)
-                            ir_last_was_ret = false
-                            return true
-                    else:
-                        val_tid := get_type_info(map_tid).value_type
-                        val_type := if val_tid >= 0: ir_substitute_type_name(ir_type_from_tid(val_tid)) else: ""
-                        val_rc := ir_rc_kind(val_type)
-                        plain_val := val_rc.len() == 0 or val_rc == "string" or val_rc == "bytes"
-                        rc_ok := plain_val and (val_rc.len() == 0 or ir_rc_local_kind(pat.value) == val_rc)
-                        if rc_ok and val_type.len() > 0 and not ir_subtree_assigns_name(body_idx, pat.value):
-                            keyed_type := ir_bytes_keyed_type(map_idx, ir_infer_type(map_idx))
-                            map_r := ir_expr(map_idx)
-                            key_r := ir_expr(key_idx)
-                            place_r := ir_reg()
-                            ir_emit_call2(place_r, ir_map_call("map_find", keyed_type), "int", map_r, key_r)
-                            ir_release_owned_index_key(key_idx, key_r)
-                            cond_r := ir_reg()
-                            ir_emit("neq {cond_r} {place_r} {ir_zero_reg()}")
-                            then_l := ir_label()
-                            else_l := ir_label()
-                            end_l := ir_label()
-                            ir_emit("brif {cond_r} {then_l} {else_l}")
-                            ir_emit_label(then_l)
-                            ir_last_was_ret = false
-                            place_slot := ir_new_temp_name("map_place")
-                            ir_emit("store {place_slot} {place_r}")
-                            if ir_count_marks:
-                                ir_emit("mark kind {place_slot} struct")
-                            cur_r := ir_reg()
-                            ir_emit_call2(cur_r, "pith_load_u64", if val_rc.len() > 0: val_rc else: "int", place_r, ir_zero_reg())
-                            ir_var_regs.insert(pat.value, cur_r)
-                            ir_var_types.insert(pat.value, val_type)
-                            if val_rc.len() > 0:
-                                ir_rc_retain_reg(cur_r, val_rc)
-                                old_r := ir_reg()
-                                ir_emit("load {old_r} {pat.value}")
-                                ir_rc_release_reg(old_r, val_rc)
-                            ir_emit("store {pat.value} {cur_r}")
-                            ir_defer_push_scope()
-                            for pi in 0..last_i:
-                                ir_block(body.children[pi])
-                                if ir_last_was_ret:
-                                    break
-                            if not ir_last_was_ret:
-                                new_val_r := ir_emit_holder_value(val_idx, val_type, "")
-                                p2_r := ir_load_slot(place_slot)
-                                if val_rc.len() == 0:
-                                    ir_emit_call2(ir_reg(), "map_put", "void", p2_r, new_val_r)
-                                else:
-                                    tag_r := ir_emit_element_tag_const(val_rc)
-                                    ir_emit_share_into(map_r, new_val_r, val_rc)
-                                    put_fn := if ir_expr_is_borrowed(val_idx): "map_put_kind" else: "map_put_owned_kind"
-                                    ir_emit_call4(ir_reg(), put_fn, "void", map_r, p2_r, new_val_r, tag_r)
-                            ir_defer_pop_scope_emit()
-                            if not ir_last_was_ret:
-                                ir_emit("jmp " + end_l)
-                            ir_emit_label(else_l)
-                            ir_last_was_ret = false
-                            if node.children.len() > 3:
-                                ir_block(node.children[3])
-                            ir_emit_label(end_l)
-                            ir_last_was_ret = false
-                            return true
+    if body.kind == "block" and body.children.len() >= 1 and get_node(map_idx).kind == "ident" and ir_is_stable_map_key_expr(key_idx):
+        last_i := body.children.len() - 1
+        val_idx := ir_extract_fused_map_update_val(body.children[last_i], map_idx, key_idx)
+        mut keeps_place := val_idx >= 0 and ir_keeps_map_place(val_idx, map_idx, key_idx)
+        for pi in 0..last_i:
+            keeps_place = keeps_place and ir_keeps_map_place(body.children[pi], map_idx, key_idx)
+        if keeps_place:
+            if let minfo = inline_opt:
+                if ir_var_only_field_reads(body_idx, pat.value):
+                    map_r := ir_expr(map_idx)
+                    key_r := ir_expr(key_idx)
+                    place_r := ir_reg()
+                    ir_emit_call2(place_r, "map_find{minfo.key_suffix}_inline", "int", map_r, key_r)
+                    ir_release_owned_index_key(key_idx, key_r)
+                    cond_r := ir_reg()
+                    ir_emit("neq {cond_r} {place_r} {ir_zero_reg()}")
+                    then_l := ir_label()
+                    else_l := ir_label()
+                    end_l := ir_label()
+                    ir_emit("brif {cond_r} {then_l} {else_l}")
+                    ir_emit_label(then_l)
+                    ir_last_was_ret = false
+                    place_slot := ir_new_temp_name("inline_place")
+                    ir_emit("store {place_slot} {place_r}")
+                    if ir_count_marks:
+                        ir_emit("mark kind {place_slot} struct")
+                    prev := ir_push_inline_place(pat.value, place_slot, minfo.struct_tid)
+                    ir_defer_push_scope()
+                    for pi in 0..last_i:
+                        ir_block(body.children[pi])
+                        if ir_last_was_ret:
+                            break
+                    if not ir_last_was_ret:
+                        ir_emit_inline_map_store_with(map_r, -1, val_idx, minfo, true, ir_load_slot(place_slot), ir_lower_hooks())
+                    ir_defer_pop_scope_emit()
+                    ir_pop_inline_place(pat.value, prev)
+                    if not ir_last_was_ret:
+                        ir_emit("jmp " + end_l)
+                    ir_emit_label(else_l)
+                    ir_last_was_ret = false
+                    if node.children.len() > 3:
+                        ir_block(node.children[3])
+                    ir_emit_label(end_l)
+                    ir_last_was_ret = false
+                    return true
+            else:
+                val_tid := get_type_info(map_tid).value_type
+                val_type := if val_tid >= 0: ir_substitute_type_name(ir_type_from_tid(val_tid)) else: ""
+                val_rc := ir_rc_kind(val_type)
+                plain_val := val_rc.len() == 0 or val_rc == "string" or val_rc == "bytes"
+                rc_ok := plain_val and (val_rc.len() == 0 or ir_rc_local_kind(pat.value) == val_rc)
+                if rc_ok and val_type.len() > 0 and not ir_subtree_assigns_name(body_idx, pat.value):
+                    keyed_type := ir_bytes_keyed_type(map_idx, ir_infer_type(map_idx))
+                    map_r := ir_expr(map_idx)
+                    key_r := ir_expr(key_idx)
+                    place_r := ir_reg()
+                    ir_emit_call2(place_r, ir_map_call("map_find", keyed_type), "int", map_r, key_r)
+                    ir_release_owned_index_key(key_idx, key_r)
+                    cond_r := ir_reg()
+                    ir_emit("neq {cond_r} {place_r} {ir_zero_reg()}")
+                    then_l := ir_label()
+                    else_l := ir_label()
+                    end_l := ir_label()
+                    ir_emit("brif {cond_r} {then_l} {else_l}")
+                    ir_emit_label(then_l)
+                    ir_last_was_ret = false
+                    place_slot := ir_new_temp_name("map_place")
+                    ir_emit("store {place_slot} {place_r}")
+                    if ir_count_marks:
+                        ir_emit("mark kind {place_slot} struct")
+                    cur_r := ir_reg()
+                    ir_emit_call2(cur_r, "pith_load_u64", if val_rc.len() > 0: val_rc else: "int", place_r, ir_zero_reg())
+                    ir_var_regs.insert(pat.value, cur_r)
+                    ir_var_types.insert(pat.value, val_type)
+                    if val_rc.len() > 0:
+                        ir_rc_retain_reg(cur_r, val_rc)
+                        old_r := ir_reg()
+                        ir_emit("load {old_r} {pat.value}")
+                        ir_rc_release_reg(old_r, val_rc)
+                    ir_emit("store {pat.value} {cur_r}")
+                    ir_defer_push_scope()
+                    for pi in 0..last_i:
+                        ir_block(body.children[pi])
+                        if ir_last_was_ret:
+                            break
+                    if not ir_last_was_ret:
+                        new_val_r := ir_emit_holder_value(val_idx, val_type, "")
+                        p2_r := ir_load_slot(place_slot)
+                        if val_rc.len() == 0:
+                            ir_emit_call2(ir_reg(), "map_put", "void", p2_r, new_val_r)
+                        else:
+                            tag_r := ir_emit_element_tag_const(val_rc)
+                            ir_emit_share_into(map_r, new_val_r, val_rc)
+                            put_fn := if ir_expr_is_borrowed(val_idx): "map_put_kind" else: "map_put_owned_kind"
+                            ir_emit_call4(ir_reg(), put_fn, "void", map_r, p2_r, new_val_r, tag_r)
+                    ir_defer_pop_scope_emit()
+                    if not ir_last_was_ret:
+                        ir_emit("jmp " + end_l)
+                    ir_emit_label(else_l)
+                    ir_last_was_ret = false
+                    if node.children.len() > 3:
+                        ir_block(node.children[3])
+                    ir_emit_label(end_l)
+                    ir_last_was_ret = false
+                    return true
 
     # fast path 2: read-only borrowed inline place (`if let rec = m.get(k): ... rec.field ...`)
     if let minfo = inline_opt:

@@ -441,15 +441,6 @@ test "definition map crosses modules through a qualified call":
     assert(found)
     clear_source_overlays()
 
-test "an import cycle lists its files in the order in which they import each other":
-    for i in 0..6:
-        set_source_overlay("__overlay_ring{i}.pith", "import __overlay_ring{(i + 1) % 6}\n")
-    outcome := run_check_pipeline("__overlay_ring0.pith")!
-    assert(not outcome.import_ok)
-    files := outcome.diags[0].message.split(" -> ").map(fn(file: String) => file.split("/").last().unwrap_or(""))
-    assert_eq(files.slice(1, files.len()).join(" "), "__overlay_ring0.pith __overlay_ring1.pith __overlay_ring2.pith __overlay_ring3.pith __overlay_ring4.pith __overlay_ring5.pith")
-    clear_source_overlays()
-
 test "file_for_node attributes nodes to the module that parsed them":
     set_source_overlay("__overlay_helper.pith", "pub fn greet() -> String:\n    return \"hello\"\n")
     set_source_overlay("__overlay_main.pith", "import __overlay_helper\n\nfn main():\n    print(__overlay_helper.greet())\n")

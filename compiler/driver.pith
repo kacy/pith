@@ -228,9 +228,9 @@ pub fn respell_imports(root_idx: Int, source_path: String):
 # keep it global so the recursive import walk can mutate one shared map.
 mut visited_files: Map[String, Bool] := {}
 
-# the files whose imports are being read, each imported by the one before it. a file that is in
-# there and gets imported again closes a cycle.
-mut files_being_checked: List[String] := []
+# global checking map for cycle detection.
+# tracks files currently being processed to detect circular imports.
+mut files_being_checked: Map[String, Bool] := {}
 
 # whether each file that an import has named is a module of std.runtime, since a look at the links
 # of a path takes time
@@ -457,7 +457,7 @@ pub fn take_driver_snapshot() -> DriverSnapshot:
 pub fn restore_driver_snapshot(s: DriverSnapshot):
     stdlib_root_directory = s.stdlib_root
     visited_files = s.visited.copy()
-    files_being_checked = []
+    files_being_checked = {}
     driver_parse_diagnostics = s.parse_diagnostics.copy()
     resolved_module_paths = s.module_paths.copy()
     resolved_module_files = s.module_files.copy()
@@ -1109,7 +1109,7 @@ pub fn resolve_imports(root_idx: Int, source_path: String) -> List[Int]!:
 # whose builtins the program gets from the library.
 pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool, linked: List[String]) -> List[Int]!:
     entry := dr_abs_path(source_path)
-    files_being_checked = files_being_checked.filter(fn(file: String) => file != entry)
+    files_being_checked.remove(entry)
     visited_files.remove(entry)
     mut roots: List[Int] := []
     mut wanted: List[String] := if emit_tests: [TESTING] else: []
@@ -1213,15 +1213,15 @@ fn walk_imports(imports: List[String], lines: List[Int], cols: List[Int], source
         # check for import cycles before skipping already-visited files:
         # a file still in files_being_checked is currently on the active DFS
         # stack, so reaching it again means a circular dependency.
-        if files_being_checked.contains(visit_key):
+        if files_being_checked.contains_key(visit_key):
             mut cycle_msg := "import cycle detected: " + file_path
-            for checking_path in files_being_checked:
+            for checking_path in files_being_checked.keys():
                 cycle_msg = cycle_msg + " -> " + checking_path
             driver_parse_diagnostics = [Diagnostic("error", "E235", cycle_msg, source_path, lines[position], cols[position], "break the circular import by extracting shared declarations into a separate module")]
             return roots
         if visited_files.contains_key(visit_key):
             continue
-        files_being_checked.push(visit_key)
+        files_being_checked.insert(visit_key, true)
         visited_files.insert(visit_key, true)
         read_started := time.mono_nanos()
         content := dr_read_source(file_path) catch:
@@ -1251,7 +1251,7 @@ fn walk_imports(imports: List[String], lines: List[Int], cols: List[Int], source
         sub_roots := resolve_imports(mod_root, file_path)!
         if driver_parse_diagnostics.len() > 0:
             return roots
-        files_being_checked.pop()
+        files_being_checked.remove(visit_key)
         roots.extend(sub_roots)
         roots.push(mod_root)
     return roots
@@ -1313,7 +1313,7 @@ pub fn begin_driver(source_path: String, with_tests: Bool):
     dr_load_root_package_graph(source_path)
     entry_abs := dr_abs_path(source_path)
     entry_directory = get_directory(entry_abs)
-    files_being_checked.push(entry_abs)
+    files_being_checked.insert(entry_abs, true)
     visited_files.insert(entry_abs, true)
 
 # attribute the arena slice [start, end) to the entry file. the slice

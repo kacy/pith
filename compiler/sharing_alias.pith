@@ -1931,9 +1931,13 @@ fn apply_value_store(af: AliasFlow, st: AliasSolve, store: AliasEvent, deep: Boo
 
 fn note_store(af: AliasFlow, st: AliasSolve, store: AliasEvent, deep: Bool):
     st.stores.push(store)
-    # a name and a new collection stand for the whole value, and any other expression can be a part
-    if (deep or not ",ident,self,list,map,set,tuple,".contains(",{node_kind(store.a)},")) and node_may_share(af, store.b):
+    if (deep or not is_whole_value(store.a)) and node_may_share(af, store.b):
         st.part_stores.push(store)
+
+# whether an expression stands for a whole value: a name or a new collection. any other one can be a
+# part of a value.
+fn is_whole_value(idx: Int) -> Bool:
+    return ",ident,self,list,map,set,tuple,".contains(",{node_kind(idx)},")
 
 # what `store` stores goes into `into`
 fn store_into(af: AliasFlow, st: AliasSolve, store: AliasEvent, into: Roots):
@@ -4890,13 +4894,14 @@ fn put_out_of_reach(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGrou
     held := HeldSources({}, [])
     for t in event_targets(af, ev):
         for key, sources in summary_of(af, t).unwrap_or(af.nothing).puts:
-            if key == "x" or is_out_there(af, body, st, g, call_arg(af, ev.a, t, key)):
+            if key == "x" or is_out_there(af, body, st, g, call_arg(af, ev.a, t, key), true):
                 add_mapped(af, body, st, g, ev.a, t, sources, held)
     return held
 
-# whether what is stored in the value of a node can be reached from outside of the function
-fn is_out_there(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, idx: Int) -> Bool:
-    if idx >= 0 and names_global(af, idx):
+# whether a closure that is stored in the value of a node, or with `deep` maybe in a part of it, can
+# be reached from outside of the function
+fn is_out_there(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, idx: Int, deep: Bool) -> Bool:
+    if idx >= 0 and (names_global(af, idx) or has_outside_holder(af, body, st, idx, deep)):
         return true
     mut seen: List[Int] := []
     mut owners := owners_of(af, idx)
@@ -4911,14 +4916,42 @@ fn is_out_there(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, 
             if not sources_outside(af, body, st, l).filter(fn(src: String) => not is_guard_source(src)).is_empty():
                 return true
             for arg in (if is_called_here_only(af, body, l): given_to(af, body, l) else: []):
+                if has_outside_holder(af, body, st, arg, deep):
+                    return true
                 owners.extend(owners_of(af, arg))
+    return false
+
+# whether a closure that is stored in the value of a node can go into something from outside of the
+# function: after `own := Own(stash)`, `own.hooks.push(step)` puts `step` into `stash`
+fn has_outside_holder(af: AliasFlow, body: AliasBody, st: AliasSolve, idx: Int, deep: Bool) -> Bool:
+    is_whole := is_whole_value(idx)
+    if is_whole and not deep:
+        return false
+    mut stored_in: List[Int] := []
+    for tid in node_typings(idx):
+        stored_in.extend(if is_whole: types_directly_in(tid) else: [tid])
+    if not takes_closures(af, stored_in) and not node_typings(idx).is_empty():
+        return false
+    note_all_outside(af, body, st)
+    for found in outside_of(af, st, idx):
+        tids := node_typings(found.node)
+        if not is_guard_source(found.source) and (tids.is_empty() or takes_closures(af, tids)):
+            return true
+    return false
+
+# whether a closure can be stored in a value of one of the types `tids`, or in a part of it
+fn takes_closures(af: AliasFlow, tids: List[Int]) -> Bool:
+    for tid in tids:
+        for part in types_directly_in(tid):
+            if type_hides_parts(af, part):
+                return true
     return false
 
 # whether an event puts a value where the function can't follow it. what a closure returns belongs
 # to the closure.
 fn is_out_of_reach(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> Bool:
     if ev.kind == "store" or ev.kind == "put":
-        return is_out_there(af, body, st, g, ev.a)
+        return is_out_there(af, body, st, g, ev.a, false)
     if ev.kind == "escape":
         return ",call,method_call,spawn,".contains(",{node_kind(ev.site)},")
     return ev.kind == "guarded" or ev.kind == "param_call"

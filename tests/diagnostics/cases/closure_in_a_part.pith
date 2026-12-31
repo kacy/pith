@@ -1,0 +1,99 @@
+# a function that stores a closure in a part of its argument can store it in something that outlives
+# the caller. what the closure holds is then reached from there, so it can't cross to a task (E248).
+
+struct Hooks:
+    pub mut all: List[fn() -> Int]
+    pub mut names: List[String]
+
+impl Hooks:
+    fn add(rows: List[String]):
+        self.all.push(fn() => total(rows))
+
+struct Site:
+    pub mut hooks: Hooks
+
+threadlocal mut stash: List[fn() -> Int] := []
+threadlocal mut kept: Hooks := Hooks([], [])
+threadlocal mut labels: List[String] := []
+
+fn total(rows: List[String]) -> Int:
+    rows.push("z")
+    return rows.len()
+
+fn put(hooks: Hooks, rows: List[String]):
+    hooks.all.push(fn() => total(rows))
+
+fn put_in_site(site: Site, rows: List[String]):
+    site.hooks.all.push(fn() => total(rows))
+
+fn put_in_first(lists: List[List[fn() -> Int]], rows: List[String]):
+    lists[0].push(fn() => total(rows))
+
+fn wrapped() -> Hooks:
+    return Hooks(stash, [])
+
+fn in_a_field() -> Int:
+    rows := ["a"]
+    hooks := Hooks(stash, [])
+    put(hooks, rows)
+    return await spawn total(rows)
+
+fn in_a_method() -> Int:
+    rows := ["a"]
+    hooks := Hooks(stash, [])
+    hooks.add(rows)
+    return await spawn total(rows)
+
+fn by_another_name() -> Int:
+    rows := ["a"]
+    held := kept
+    site := Site(held)
+    put_in_site(site, rows)
+    return await spawn total(rows)
+
+fn in_an_element() -> Int:
+    rows := ["a"]
+    lists := [stash]
+    put_in_first(lists, rows)
+    return await spawn total(rows)
+
+fn from_a_function() -> Int:
+    rows := ["a"]
+    hooks := wrapped()
+    put(hooks, rows)
+    return await spawn total(rows)
+
+# the caller only knows what the function says that it does
+fn keep(rows: List[String]):
+    all := [Hooks(stash, [])]
+    all.map(fn(hooks: Hooks) => put(hooks, rows))
+
+fn from_a_closure() -> Int:
+    rows := ["a"]
+    keep(rows)
+    return await spawn total(rows)
+
+# all of these are fine
+
+fn in_a_new_list() -> Int:
+    rows := ["a"]
+    hooks := Hooks([], labels)
+    put(hooks, rows)
+    return hooks.all[0]() + await spawn total(rows)
+
+fn in_a_copy() -> Int:
+    rows := ["a"]
+    hooks := Hooks(stash.copy(), [])
+    put(hooks, rows)
+    return hooks.all.len() + await spawn total(rows)
+
+fn with_a_copy() -> Int:
+    rows := ["a"]
+    hooks := Hooks(stash, [])
+    put(hooks, rows.copy())
+    return await spawn total(rows)
+
+fn main():
+    print("{in_a_field()} {in_a_method()} {by_another_name()} {in_an_element()}")
+    print("{from_a_function()} {from_a_closure()}")
+    print("{in_a_new_list()} {in_a_copy()} {with_a_copy()}")

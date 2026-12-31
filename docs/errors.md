@@ -872,7 +872,9 @@ A value may cross only when nothing else holds what it holds:
   cross then while the scope uses `rows`. An element of a list and a value of a map
   are parts too. The checker doesn't know in which field of `rack` a value is, so
   `rack.lists.push(rows)` counts for `shelf` as well if `shelf` has room for a list
-  of that type. Store a copy.
+  of that type. A closure counts the same way: if `hooks.steps` is the list in a
+  `threadlocal`, a function that stores `fn() => count(rows)` in `hooks.steps` keeps
+  `rows` there. Store a copy.
 - A store counts under every name. After `all := stash` with a `threadlocal` named
   `stash`, `all.push(rows)` puts `rows` into `stash`, so `rows` can't cross after a
   call to a function that does this. The same goes for a list that a function value

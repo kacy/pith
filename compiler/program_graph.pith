@@ -756,17 +756,18 @@ fn collect_lambda_returns(idx: Int, out: List[Int]):
     node := get_node(idx)
     if node.kind == "lambda":
         return
-    if returns_child(idx):
+    if returns_child(node):
         out.push(node.children[0])
     for child in node.children:
         collect_lambda_returns(child, out)
 
 # whether a node makes the function around it return what its child has. `x!` returns the error in
 # `x`, which matters if the error is more than a text or a number.
-pub fn returns_child(idx: Int) -> Bool:
-    node := get_node(idx)
-    if node.children.is_empty() or node.kind != "try":
-        return not node.children.is_empty() and (node.kind == "return" or node.kind == "fail")
+pub fn returns_child(node: Node) -> Bool:
+    if node.kind == "return" or node.kind == "fail":
+        return not node.children.is_empty()
+    if node.kind != "try":
+        return false
     failures := node_typings(node.children[0]).map(get_type_info).filter(fn(info: TypeInfo) => info.kind == "result")
     return not failures.filter(fn(info: TypeInfo) => get_type_info(info.value_type).kind != "primitive").is_empty()
 

@@ -356,7 +356,7 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
         flow_spawn(flow, node.children[0], "{flow.files[module]}:{node.line}")
     elif kind == "call" or kind == "method_call" or kind == "struct_init":
         flow_call(flow, idx, module)
-    elif function_meant(flow.defs, idx) >= 0:
+    elif (kind == "ident" or kind == "field_access") and function_meant(flow.defs, idx) >= 0:
         # a named function used as a value; a callee is skipped below
         flow.value_fns.insert(flow.defs[idx], true)
     # the next() a loop runs and the show() an interpolated part runs carry
@@ -419,15 +419,16 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
         if is_struct_literal(idx):
             flow_struct_literal(flow, idx)
         return
-    if node.kind == "method_call":
+    is_sent := node.value == "send" or node.value == "try_send"
+    is_stored := STORING_METHODS.contains(",{node.value},")
+    if node.kind == "method_call" and (is_sent or is_stored):
         kinds := builtin_method_types(node).map(fn(tid: Int) => get_type_info(tid).kind)
-        is_only_builtin := is_builtin_method(node)
-        if kinds.contains("channel") and (node.value == "send" or node.value == "try_send") and node.children.len() >= 2:
+        if kinds.contains("channel") and is_sent and node.children.len() >= 2:
             flow.roots.push(arg_value(node.children[1]))
             flow.root_why.push("a channel send at {flow.files[module]}:{node.line}")
-            if is_only_builtin:
+            if is_builtin_method(node):
                 return
-        if (kinds.contains("list") or kinds.contains("map") or kinds.contains("set")) and STORING_METHODS.contains("," + node.value + ","):
+        if (kinds.contains("list") or kinds.contains("map") or kinds.contains("set")) and is_stored:
             slots := path_slots(flow, node.children[0])
             for child, i in node.children:
                 if i >= 1:
@@ -435,7 +436,7 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
                     for slot in slots:
                         add_flow(flow, slot, av)
                         add_write(flow, slot, av)
-            if is_only_builtin:
+            if is_builtin_method(node):
                 return
     if callback_builtin(flow.defs, idx) != "":
         for call in builtin_calls(idx, flow.fns).calls:

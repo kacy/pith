@@ -856,7 +856,7 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
             push_alias_event_loop(body, "store", tn.children[0], value, idx, block, "", loop_node)
         else:
             push_alias_event_loop(body, "store", target, value, idx, block, "", loop_node)
-    elif returns_child(idx):
+    elif returns_child(node):
         if in_lambda:
             push_alias_event(body, "escape", -1, node.children[0], idx, block, "")
         else:
@@ -980,9 +980,12 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
 fn record_builtin_method_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_node: Int):
     node := get_node(idx)
     receiver := node.children[0]
+    is_sent := node.value == "send" or node.value == "try_send"
+    if not is_sent and not STORING_METHODS.contains(",{node.value},") and not COLLECTION_MUTATORS.contains(",{node.value},"):
+        return
     kinds := builtin_method_types(node).map(fn(tid: Int) => get_type_info(tid).kind)
     args := builtin_args(idx).slice(1, node.children.len())
-    if kinds.contains("channel") and (node.value == "send" or node.value == "try_send"):
+    if kinds.contains("channel") and is_sent:
         for arg in args:
             push_handoff(body, arg, block, "a channel send cannot hand over")
     if not kinds.contains("list") and not kinds.contains("map") and not kinds.contains("set"):
@@ -3264,12 +3267,13 @@ impl HeldGroups:
 # over, or "". a use of the closure is a use of what it holds.
 fn closure_that_holds(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, root: Int, members: List[Int], value: Int) -> String:
     for ev in body.events:
-        mut held := HeldSources({}, [])
-        if ev.kind == "call":
-            held = put_out_of_reach(af, body, st, g, ev)
-        elif body.has_closures and is_out_of_reach(af, ev):
+        if ev.kind != "call" and not (body.has_closures and is_out_of_reach(af, ev)):
+            continue
+        held := if ev.kind == "call": put_out_of_reach(af, body, st, g, ev) else: HeldSources({}, [])
+        if ev.kind != "call":
             add_kept(af, body, st, g, ev.b, held)
-        if groups_held(st, held).has(af, root, value, false):
+        holds_nothing := held.locals.is_empty() and held.results.is_empty()
+        if not holds_nothing and groups_held(st, held).has(af, root, value, false):
             return "a closure holds that is stored where the checker cannot follow it"
     if not body.has_closures:
         return ""
@@ -3740,7 +3744,9 @@ fn values_made(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, e
 
 # the function that a name stands for, also when it is a local that starts with one, or -1
 fn named_function(af: AliasFlow, value: Int) -> Int:
-    decl := get_node(af.defs.get_default(value, value))
+    if not af.defs.contains_key(value):
+        return -1
+    decl := get_node(af.defs[value])
     if node_kind(value) == "ident" and decl.kind == "binding" and decl.children.len() > 0:
         return named_function(af, decl.children[decl.children.len() - 1])
     return function_meant(af.defs, value)
@@ -4219,7 +4225,9 @@ fn ways_into(af: AliasFlow, body: AliasBody, l: Int) -> ClosureWays:
         for param, first in body.initial:
             for arg in given_to(af, body, param):
                 note_value_of(af, body, param, arg)
-    return body.ways.get_or_insert(l, ClosureWays())
+    if not body.ways.contains_key(l):
+        body.ways.insert(l, ClosureWays())
+    return body.ways[l]
 
 fn note_value_of(af: AliasFlow, body: AliasBody, l: Int, value: Int):
     body.ways.get_or_insert(l, ClosureWays()).values.push(value)

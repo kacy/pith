@@ -857,6 +857,12 @@ A value may cross only when nothing else holds what it holds:
   are parts too. The checker doesn't know in which field of `rack` a value is, so
   `rack.lists.push(rows)` counts for `shelf` as well if `shelf` has room for a list
   of that type. Store a copy.
+- A store counts under every name. After `all := stash` with a `threadlocal` named
+  `stash`, `all.push(rows)` puts `rows` into `stash`, so `rows` can't cross after a
+  call to a function that does this. The same goes for a list that a function value
+  returns or that a task gives, because someone else can have that list. The parameter
+  of a closure stands for what the closure is called with: `shelves.map(put)` stores
+  into the shelves if `put` stores into its parameter.
 - `map`, `filter` and `reduce` pass each element to the function they get. If
   `start` spawns a task with its parameter, `lists.map(start)` hands over every
   list in `lists`. The scope can't use `lists` after that, and no list can be in
@@ -893,7 +899,8 @@ A value may cross only when nothing else holds what it holds:
 - A `drop` can't hand over or store a part of its value that can still be changed. It
   can't send the part, start a task with it, or store it under a lock, in a
   `threadlocal`, in a `frozen` field or in another part of the value. Other code can
-  have that part too, and the source doesn't show when the `drop` runs. A copy, a new
+  have that part too, and the source doesn't show when the `drop` runs. For the same
+  reason, it can't store a `threadlocal` in a part of its value. A copy, a new
   value, a `String` and a part that is already `frozen` can go. So can a part that the
   `drop` takes out of the value's own guard. A closure is checked where it captures
   something, so the `drop` can hand it over. [Hand something over in a
@@ -1604,7 +1611,8 @@ is not counted as fresh.
 
 A struct, a list or a map that the block makes around a guarded value reaches it
 as well: after `rack := Rack(shelf)` with a guarded `shelf`, `rack.shelf.rows =
-rows` is judged like `shelf.rows = rows`.
+rows` is judged like `shelf.rows = rows`. So is a store by way of an expression or a
+closure, such as `(if full: spare else: shelf).rows.push(row)` or `[shelf].map(put)`.
 
 A function that the block calls is judged by everything that it stores in a
 guarded argument. That includes what it doesn't get from the block: the value of a

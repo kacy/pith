@@ -321,18 +321,6 @@ fn weak_field_calls_lock_only_a_shared_holder() {
     }
 }
 
-#[test]
-fn ord_reads_a_byte_from_0_to_255() {
-    let high = b"\xc3\xa9\0";
-    let ascii = b"A\0";
-    unsafe {
-        assert_eq!(pith_ord_cstr(high.as_ptr() as *const i8), 195);
-        assert_eq!(pith_ord_cstr(ascii.as_ptr() as *const i8), 65);
-        assert_eq!(pith_ord_cstr(b"\0".as_ptr() as *const i8), 0);
-        assert_eq!(pith_ord_cstr(std::ptr::null()), 0);
-    }
-}
-
 /// a compiled literal's header gives its length, and retain and release
 /// leave it alone.
 #[test]
@@ -663,30 +651,18 @@ fn recycled_closure_clears_tags_without_zeroing_env() {
 }
 
 #[test]
-fn one_byte_string_ops_return_static_char_and_empty_slices_return_static_empty() {
+fn static_char_and_empty_strings_ignore_retain_and_release() {
     unsafe {
-        let s = pith_copy_bytes_to_cstring(b"abc");
-        let c0 = string::pith_cstring_char_at(s, 0);
-        let c1 = string::pith_cstring_char_at_strict(s, 1);
-        let sub1 = string::pith_cstring_substring(s, 2, 3);
-        let sub0 = string::pith_cstring_substring(s, 1, 1);
-
-        assert_eq!(c0 as *const i8, pith_chr_cstr(b'a' as i64));
-        assert_eq!(c1 as *const i8, pith_chr_cstr(b'b' as i64));
-        assert_eq!(sub1 as *const i8, pith_chr_cstr(b'c' as i64));
-        assert_eq!(sub0 as *const i8, pith_cstring_empty());
+        let c0 = pith_chr_cstr(b'a' as i64);
+        let empty = pith_cstring_empty();
         assert!(cstring_base(c0).is_none());
-        assert!(cstring_base(c1).is_none());
-        assert!(cstring_base(sub1).is_none());
-        assert!(cstring_base(sub0).is_none());
+        assert!(cstring_base(empty).is_none());
 
-        // Retaining/releasing static results must be harmless no-ops.
-        for ptr in [c0, c1, sub1, sub0] {
+        for ptr in [c0, empty] {
             pith_cstring_retain(ptr);
             pith_cstring_release(ptr);
             pith_cstring_release(ptr);
         }
-        pith_cstring_release(s);
     }
 }
 

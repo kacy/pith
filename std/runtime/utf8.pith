@@ -6,10 +6,14 @@ import std.bytes as bytes
 # the top bit of each byte in a word, which only text that isn't ascii has
 TOP_BITS := -9187201950435737472
 
+# whether a byte is a utf-8 continuation byte (10xxxxxx).
+pub fn is_continuation_byte(byte: Int) -> Bool:
+    return bit_and(byte, 0xC0) == 0x80
+
 # how many bytes the character has that a word starts with, from its lowest byte on, or 0 if
 # it isn't utf-8. the character isn't ascii. one that is too long, half of a surrogate pair, or
 # beyond the last character isn't utf-8 either.
-fn character_size(word: Int) -> Int:
+pub fn character_size(word: Int) -> Int:
     if bit_and(word, 0xC0E0) == 0x80C0:
         return if bit_and(word, 0x1E) == 0: 0 else: 2
     if bit_and(word, 0xC0C0F0) == 0x8080E0:
@@ -19,6 +23,25 @@ fn character_size(word: Int) -> Int:
         plane := bit_and(word, 7) * 4 + bit_and(bit_shr(word, 12), 3)
         return if plane == 0 or plane > 16: 0 else: 4
     return 0
+
+# if `index` lands inside a valid multi-byte utf-8 character in `start[0..count]`, return its
+# `(lead, width)`; otherwise return `(0, 0)`.
+pub unsafe fn split_character(start: Pointer, count: Int, index: Int) -> (Int, Int):
+    if index <= 0 or index >= count:
+        return (0, 0)
+    if not is_continuation_byte(start.load[UInt8](index).to_int()):
+        return (0, 0)
+    mut lead := index
+    while lead > 0 and is_continuation_byte(start.load[UInt8](lead).to_int()) and index - lead < 3:
+        lead -= 1
+    mut word := 0
+    stop := min(lead + 4, count)
+    for at in lead..stop:
+        word = bit_or(word, bit_shl(start.load[UInt8](at).to_int(), (at - lead) * 8))
+    width := character_size(word)
+    if width == 0 or lead + width > count or index >= lead + width:
+        return (0, 0)
+    return (lead, width)
 
 # whether the `count` bytes at an address are utf-8.
 pub unsafe fn are_utf8(start: Pointer, count: Int) -> Bool:

@@ -33,8 +33,6 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_byte_at_strict",
     "pith_cstring_len",
     "pith_cstring_eq",
-    "pith_cstring_lt",
-    "pith_cstring_lte",
     "pith_cstring_index_of_from",
     "pith_cstring_index_of_any_from",
     "pith_cstring_index_of_multi_from",
@@ -75,7 +73,7 @@ pub const LOOP_ALLOC_BYTES_CALLS: &[&str] = &[
 /// modifying any other handle.
 pub const LOOP_ALLOC_CSTRING_CALLS: &[&str] = &[
     "pith_cstring_from_raw",
-    "pith_cstring_substring",
+    "string_substring",
     "bytes_to_string_utf8",
     "bytes_substring_utf8",
     "int_to_string",
@@ -132,6 +130,8 @@ pub const LOOP_STORAGE_CALLS: &[&str] = &[
     "c.pith_string_new",
     "c.pith_string_room",
     "c.pith_string_in_room",
+    "c.pith_string_split_error",
+    "c.pith_cstring_byte_at_strict",
 ];
 
 /// The functions of `std/runtime/` in the library that make a new list or text and change nothing

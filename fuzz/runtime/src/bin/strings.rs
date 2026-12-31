@@ -19,33 +19,6 @@ fn find_from(h: &[u8], n: &[u8], start: usize) -> Option<usize> {
     h[start..].windows(n.len()).position(|w| w == n).map(|at| start + at)
 }
 
-/// Whether `index` falls strictly inside a well-formed utf-8 character, the
-/// cut pith_cstring_substring refuses by exiting the program. A copy of the
-/// runtime's rule, so the harness only makes the calls that return.
-fn splits_a_character(bytes: &[u8], index: usize) -> bool {
-    if index == 0 || index >= bytes.len() || (bytes[index] & 0xC0) != 0x80 {
-        return false;
-    }
-    let mut lead = index;
-    while lead > 0 && (bytes[lead] & 0xC0) == 0x80 && index - lead < 3 {
-        lead -= 1;
-    }
-    let width = match bytes[lead] {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
-        _ => return false,
-    };
-    lead + width <= bytes.len() && std::str::from_utf8(&bytes[lead..lead + width]).is_ok() && index < lead + width
-}
-
-fn clamp(len: usize, start: i64, end: i64) -> (usize, usize) {
-    let len = len as i64;
-    let lo = start.max(0).min(len);
-    let hi = end.max(lo).min(len);
-    (lo as usize, hi as usize)
-}
-
 /// The strings in a string list, read in place.
 unsafe fn list_strings(handle: i64) -> Vec<Vec<u8>> {
     let list = PithList { ptr: handle as *mut () };
@@ -65,35 +38,19 @@ fuzz_target!(|data| {
     let op = input.byte();
     let kind = input.byte();
     unsafe {
-        match op % 6 {
+        match op % 5 {
             0 => {
-                let text = input.chunk();
-                let a = input.index(text.len());
-                let b = input.index(text.len());
-                let s = PStr::new(text, kind);
-                let content = s.content();
-                let (lo, hi) = clamp(content.len(), a, b);
-                if splits_a_character(&content, lo) || splits_a_character(&content, hi) {
-                    return 0;
-                }
-                let got = take_cstr(pith_runtime::pith_cstring_substring(s.ptr(), a, b));
-                assert_eq!(got.as_deref(), Some(&content[lo..hi]), "substring({a}, {b})");
-            }
-            1 => {
                 let text = input.chunk();
                 let i = input.index(text.len());
                 let s = PStr::new(text, kind);
                 let content = s.content();
                 let want = usize::try_from(i).ok().and_then(|i| content.get(i)).copied();
-                let got = take_cstr(pith_runtime::pith_cstring_char_at(s.ptr(), i)).expect("char_at");
-                assert_eq!(got, want.map(|b| vec![b]).unwrap_or_default());
                 assert_eq!(pith_runtime::pith_cstring_byte_at(s.ptr(), i), want.map_or(-1, |b| b as i64));
                 if let Some(b) = want {
-                    let strict = pith_runtime::pith_cstring_char_at_strict(s.ptr(), i);
-                    assert_eq!(take_cstr(strict), Some(vec![b]));
+                    assert_eq!(pith_runtime::pith_cstring_byte_at_strict(s.ptr(), i), b as i64);
                 }
             }
-            2 => {
+            1 => {
                 let list = pith_list_new(1);
                 let mut sorted = Vec::new();
                 for _ in 0..8 {
@@ -106,7 +63,7 @@ fuzz_target!(|data| {
                 pith_runtime::pith_sort_texts(list);
                 assert_eq!(take_list(list.ptr as i64), sorted);
             }
-            3 => {
+            2 => {
                 let h = PStr::new(input.chunk(), kind);
                 let n = PStr::new(input.rest(), kind >> 2);
                 let (hc, nc) = (h.content(), n.content());
@@ -115,7 +72,7 @@ fuzz_target!(|data| {
                 let any = hc.iter().position(|b| nc.contains(b)).map_or(-1, |i| i as i64);
                 assert_eq!(pith_runtime::pith_cstring_index_of_any_from(h.ptr(), n.ptr(), 0), any);
             }
-            4 => {
+            3 => {
                 let a = PStr::new(input.chunk(), kind);
                 let b = PStr::new(input.rest(), kind >> 2);
                 let (ac, bc) = (a.content(), b.content());

@@ -419,22 +419,6 @@ pub unsafe extern "C" fn pith_cstring_eq(a: *const i8, b: *const i8) -> i64 {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn pith_ord_cstr(s: *const i8) -> i64 {
-    if s.is_null() {
-        return 0;
-    }
-    // SAFETY: Caller guarantees non-null `s` points to a readable NUL-terminated C string.
-    let first = unsafe { *s };
-    if first == 0 {
-        return 0;
-    }
-    // a byte, 0 to 255, as `ord(s[i])` reads it (pith_cstring_byte_at).
-    // widening the signed `i8` turned bytes from 128 up negative, so the same
-    // byte read through a variable and through an index compared unequal.
-    first as u8 as i64
-}
-
-#[no_mangle]
 pub unsafe extern "C" fn pith_chr_cstr(n: i64) -> *mut i8 {
     // the string is static and never written: retain and release leave a
     // string with the literal magic alone.
@@ -457,42 +441,6 @@ pub(super) static STATIC_CHARS: [StaticChar; 256] = {
     }
     table
 };
-
-fn compare_bytes(sa: &[u8], sb: &[u8]) -> i64 {
-    match sa.cmp(sb) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
-}
-
-unsafe fn compare(a: *const i8, b: *const i8) -> i64 {
-    if a.is_null() && b.is_null() {
-        return 0;
-    }
-    if a.is_null() {
-        return -1;
-    }
-    if b.is_null() {
-        return 1;
-    }
-    // compare the full bytes so a zero byte inside a string does not end
-    // the compare; a string that is a prefix of the other sorts first
-    // SAFETY: Both pointers are non-null valid NUL-terminated C strings.
-    unsafe { crate::ffi_util::with_cstr_bytes2(a, b, compare_bytes) }.unwrap_or(0)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_lt(a: *const i8, b: *const i8) -> i64 {
-    // SAFETY: Preconditions forwarded from caller.
-    i64::from(unsafe { compare(a, b) } < 0)
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_lte(a: *const i8, b: *const i8) -> i64 {
-    // SAFETY: Preconditions forwarded from caller.
-    i64::from(unsafe { compare(a, b) } <= 0)
-}
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_int_to_cstr(n: i64) -> *mut i8 {

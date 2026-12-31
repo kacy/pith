@@ -59,66 +59,24 @@ pub unsafe extern "C" fn pith_cstring_len(cstr: *const i8) -> i64 {
     unsafe { cstr_len_fast(cstr) as i64 }
 }
 
-/// Report whether a byte offset lands strictly inside a well-formed multi-byte
-/// utf-8 character.
+/// Abort with the substring UTF-8 split diagnostic.
 ///
-/// The test deliberately requires the surrounding bytes to *decode*, not merely
-/// to look like a continuation. A String is a byte string, and code that keeps
-/// binary data in one is entitled to slice it wherever it likes; only text gets
-/// a character boundary. Requiring a valid sequence means this answers "this cut
-/// would corrupt a character that was really there" rather than "this byte has
-/// the high bits of a continuation".
-fn splits_a_character(bytes: &[u8], index: usize) -> bool {
-    if index == 0 || index >= bytes.len() {
-        return false;
-    }
-    if (bytes[index] & 0xC0) != 0x80 {
-        return false;
-    }
-
-    // walk back to the byte that could have started this sequence. a utf-8
-    // character is at most 4 bytes, so this stops after at most 3 steps.
-    let mut lead = index;
-    while lead > 0 && (bytes[lead] & 0xC0) == 0x80 && index - lead < 3 {
-        lead -= 1;
-    }
-
-    let width = match bytes[lead] {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        0xF0..=0xF4 => 4,
-        // not a lead byte: these bytes are not a character, so there is
-        // nothing here to split.
-        _ => return false,
-    };
-
-    if lead + width > bytes.len() {
-        return false;
-    }
-    if std::str::from_utf8(&bytes[lead..lead + width]).is_err() {
-        return false;
-    }
-    index < lead + width
-}
-
-/// Abort with a diagnostic naming the cut that would have corrupted a
-/// character.
+/// # Safety
+/// `text` must point to at least `lead + width` readable bytes of valid UTF-8.
 #[cold]
 #[inline(never)]
-fn report_split(bytes: &[u8], index: usize, start: i64, end: i64) -> ! {
-    let mut lead = index;
-    while lead > 0 && (bytes[lead] & 0xC0) == 0x80 {
-        lead -= 1;
-    }
-    let width = match bytes[lead] {
-        0xC2..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
-    };
-    let character = std::str::from_utf8(&bytes[lead..lead + width])
-        .map(|s| s.to_string())
-        .unwrap_or_default();
-
+#[no_mangle]
+pub unsafe extern "C" fn pith_string_split_error(
+    text: *const u8,
+    lead: i64,
+    width: i64,
+    index: i64,
+    start: i64,
+    end: i64,
+) -> ! {
+    // SAFETY: Caller verified `lead..lead + width` is a valid UTF-8 sequence inside `text`.
+    let bytes = unsafe { std::slice::from_raw_parts(text.add(lead as usize), width as usize) };
+    let character = std::str::from_utf8(bytes).unwrap_or("");
     let message = format!(
         "substring({}, {}) would split the character '{}' \
          at byte {} (it occupies bytes {}..{})\n  \
@@ -134,57 +92,7 @@ fn report_split(bytes: &[u8], index: usize, start: i64, end: i64) -> ! {
         lead,
         lead + width
     );
-    // `fail` skips this frame, so nothing it owns may be left to drop.
-    drop(character);
     crate::failure::fail(message)
-}
-
-#[inline(always)]
-fn substring_bounds(bytes: &[u8], start: i64, end: i64) -> (usize, usize) {
-    let len = bytes.len() as i64;
-    let lo = start.max(0).min(len) as usize;
-    let hi = end.max(lo as i64).min(len) as usize;
-
-    if splits_a_character(bytes, lo) {
-        report_split(bytes, lo, start, end);
-    }
-    if splits_a_character(bytes, hi) {
-        report_split(bytes, hi, start, end);
-    }
-
-    (lo, hi)
-}
-
-#[inline(always)]
-fn cstring_substring_impl(bytes: &[u8], start: i64, end: i64) -> *mut i8 {
-    let (lo, hi) = substring_bounds(bytes, start, end);
-
-    if hi - lo == 0 {
-        return crate::pith_cstring_empty();
-    }
-    if hi - lo == 1 {
-        // SAFETY: `pith_chr_cstr` returns a static `CSTRING_STATIC_MAGIC` 1-byte string.
-        return unsafe { crate::pith_chr_cstr(bytes[lo] as i64) };
-    }
-
-    crate::pith_copy_bytes_to_cstring(&bytes[lo..hi])
-}
-
-/// Extract substring from C string (start inclusive, end exclusive)
-/// Returns newly allocated C string
-///
-/// Aborts when either bound would cut a well-formed utf-8 character in half.
-/// That cut used to succeed and hand back a string that no longer round-trips
-/// through utf-8, which is silent corruption of user text; failing loudly
-/// matches `pith_cstring_char_at_strict` and the other strict accessors.
-///
-/// # Safety
-/// s must be a valid null-terminated C string
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_substring(s: *const i8, start: i64, end: i64) -> *mut i8 {
-    // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    unsafe { with_cstr_bytes(s, |bytes| cstring_substring_impl(bytes, start, end)) }
-        .unwrap_or(std::ptr::null_mut())
 }
 
 /// A new string of `length` bytes. The caller writes them before anything reads the string.
@@ -258,46 +166,6 @@ fn invalid_string_handle_exit() -> ! {
     runtime_fatal!("string indexing on invalid string handle");
 }
 
-#[inline(always)]
-fn char_at_impl(bytes: &[u8], index: i64) -> *mut i8 {
-    if index < 0 || index as usize >= bytes.len() {
-        return crate::pith_cstring_empty();
-    }
-    // SAFETY: `pith_chr_cstr` returns a static `CSTRING_STATIC_MAGIC` 1-byte string.
-    unsafe { crate::pith_chr_cstr(bytes[index as usize] as i64) }
-}
-
-/// Get a single character from a C string at index as a C string.
-/// Returns a static 1-byte string (or empty string if out of bounds) with no heap allocation.
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_char_at(s: *const i8, index: i64) -> *mut i8 {
-    // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    unsafe { with_cstr_bytes(s, |bytes| char_at_impl(bytes, index)) }
-        .unwrap_or_else(crate::pith_cstring_empty)
-}
-
-#[inline(always)]
-fn char_at_strict_impl(bytes: &[u8], index: i64) -> *mut i8 {
-    let len = bytes.len() as i64;
-    if index < 0 || index >= len {
-        string_index_oob_fail(index, len);
-    }
-    // SAFETY: `pith_chr_cstr` returns a static `CSTRING_STATIC_MAGIC` 1-byte string.
-    unsafe { crate::pith_chr_cstr(bytes[index as usize] as i64) }
-}
-
-/// Strict indexed character access for `s[i]` on a String. Aborts with a
-/// structured diagnostic on out-of-bounds instead of returning silent "".
-/// Callers who want the checked shape have `.get(i)` (returns String?).
-#[no_mangle]
-pub unsafe extern "C" fn pith_cstring_char_at_strict(s: *const i8, index: i64) -> *mut i8 {
-    // SAFETY: `s` is null or a valid null-terminated C string for this call.
-    match unsafe { with_cstr_bytes(s, |bytes| char_at_strict_impl(bytes, index)) } {
-        Some(ptr) => ptr,
-        None => invalid_string_handle_exit(),
-    }
-}
-
 /// Format a float with a fixed number of decimal places.
 ///
 /// # Safety
@@ -350,15 +218,6 @@ pub unsafe extern "C" fn pith_cstring_byte_at_strict(s: *const i8, index: i64) -
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn string_helpers_handle_null() {
-        unsafe {
-            assert!(pith_cstring_substring(std::ptr::null(), 0, 1).is_null());
-            let ch = pith_cstring_char_at(std::ptr::null(), 0);
-            assert_eq!(with_cstr_bytes(ch, <[u8]>::to_vec), Some(Vec::new()));
-        }
-    }
 
     #[test]
     fn a_string_keeps_its_bytes_when_its_room_changes() {

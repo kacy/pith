@@ -1,11 +1,14 @@
 # std.runtime.new_text: the methods of String that make a new text, and the padding of
 # `{name:>10}`. the compiler has them in its library, so a program that uses one links it.
 
+import std.runtime.utf8 as utf8
+
 extern "pith":
     fn pith_string_new(length: Int) -> String
     fn pith_string_copy(start: Pointer, length: Int) -> String
     fn pith_string_room(text: Pointer, length: Int) -> Pointer
     fn pith_string_in_room(text: Pointer, length: Int) -> String
+    fn pith_string_split_error(text: Pointer, lead: Int, width: Int, index: Int, start: Int, end: Int)
     fn pith_runtime_error(code: Int) -> Int
 
 extern "c":
@@ -283,6 +286,31 @@ pub fn replace_limit(text: String, old: String, replacement: String, limit: Int)
 pub fn string_replace(text: String, old: String, replacement: String) -> String:
     return replace_limit(text, old, replacement, -1)
 
+# abort when `at` lands inside a valid multi-byte utf-8 character in `text`.
+fn check_split(text: Pointer, count: Int, at: Int, start: Int, end: Int):
+    if at > 0 and at < count and utf8.is_continuation_byte((unsafe text.load[UInt8](at)).to_int()):
+        (lead, width) := unsafe utf8.split_character(text, count, at)
+        if width > 0:
+            unsafe pith_string_split_error(text, lead, width, at, start, end)
+
+# `text.substring(start, end)`: the bytes from `start` to before `end`, clamped to the
+# text. aborts if either bound cuts through a multi-byte utf-8 character.
+pub fn string_substring(text: String, start: Int, end: Int) -> String:
+    count := text.len()
+    lo := min(max(start, 0), count)
+    hi := max(min(end, count), lo)
+    ptr := text.pointer()
+    check_split(ptr, count, lo, start, end)
+    check_split(ptr, count, hi, start, end)
+    size := hi - lo
+    if size == 0:
+        return ""
+    if size == 1:
+        return chr(unsafe ptr.load[UInt8](lo).to_int())
+    if lo == 0 and size == count:
+        return text
+    return unsafe pith_string_copy(ptr.offset(lo), size)
+
 test "replace handles overlaps, growth, shrinking, and multibyte text":
     assert_eq("abc".replace("", "x"), "abc")
     assert_eq("".replace("", "x"), "")
@@ -322,3 +350,19 @@ test "split and split_exact handle edges and self-overlapping separators":
     assert_eq("a,,b".split_exact(",").join("|"), "a||b")
     assert_eq("a----b".split_exact("--").join("|"), "a||b")
     assert_eq("aaa".split_exact("aa").join("|"), "|a")
+
+test "substring clamps bounds, refuses utf-8 splits, and allows invalid utf-8":
+    assert_eq("abcdef".substring(1, 4), "bcd")
+    assert_eq("abcdef".substring(-5, 2), "ab")
+    assert_eq("abcdef".substring(4, 2), "")
+    assert_eq("abcdef".substring(0, 99), "abcdef")
+    assert_eq("aé".substring(0, 1), "a")
+    assert_eq("aé".substring(1, 3), "é")
+    err := isolate_call(fn():
+        _part := "aé".substring(0, 2)
+    )
+    assert(err.contains("substring(0, 2) would split the character 'é' at byte 2 (it occupies bytes 1..3)"))
+    # invalid utf-8 bytes can be sliced at any offset
+    overlong := chr(0xc0) + chr(0x80)
+    assert_eq(overlong.substring(0, 1).len(), 1)
+    assert_eq(overlong.substring(1, 2).len(), 1)

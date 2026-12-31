@@ -194,17 +194,12 @@ pub fn compile_from_ir_with_options(
     let resolve_ids = |names: &[&str]| -> Vec<u32> {
         names
             .iter()
-            .filter_map(|name| runtime_funcs.get(*name))
+            .filter_map(|name| runtime_funcs.get(*name).or_else(|| declared.funcs.get(*name)))
             .map(|id| id.as_u32())
             .collect()
     };
     let mut keep_calls = resolve_ids(LOOP_KEEP_CALLS);
-    keep_calls.extend(
-        LOOP_LIBRARY_CALLS
-            .iter()
-            .filter_map(|name| declared.funcs.get(*name))
-            .map(|id| id.as_u32()),
-    );
+    keep_calls.extend(resolve_ids(LOOP_LIBRARY_CALLS));
     let storage_calls = LOOP_STORAGE_CALLS.iter().filter_map(|name| c_functions.externs.get(*name));
     keep_calls.extend(storage_calls.map(|(id, _)| id.as_u32()));
     let alloc_list = resolve_ids(LOOP_ALLOC_LIST_CALLS);

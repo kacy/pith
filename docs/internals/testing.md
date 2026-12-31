@@ -615,6 +615,18 @@ for a run without any:
 Keep the round body allocation-heavy and free of anything that is supposed to grow: a
 collection that keeps filling up looks exactly like a leak.
 
+A case that starts programs prints `probe.resident_kb()`, its resident set at the end.
+Linux counts pages per core and takes the peak from an estimate of their sum. Each start
+moves pages between cores, so the peak rises by up to 2 MB in 25,000 starts even when the
+program allocates nothing.
+
+A case whose rounds are slow runs fewer of them, and the general limit would let a small
+leak pass. Such a case has a lower limit of its own:
+
+```pith
+# leak-limit-kb: 512
+```
+
 ## Sanitizers
 
 ThreadSanitizer and AddressSanitizer both run Pith programs on either backend.

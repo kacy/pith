@@ -568,15 +568,17 @@ pub fn arg_value(idx: Int) -> Int:
 # in a local, a parameter, a field or an element, rather than a named function.
 pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
     node := get_node(idx)
-    if node.children.len() == 0:
+    if node.children.is_empty() or (node.kind != "call" and node.kind != "method_call"):
         return false
-    # a global of another module
+    callee := node.children[0]
+    if node.kind == "call" and node_kind(callee) == "ident":
+        return defs.contains_key(callee) and node_kind(defs[callee]) != "fn_decl"
     decl := called_declaration(idx)
-    if decl >= 0 and ",binding,threadlocal,".contains(",{node_kind(decl)},"):
-        return true
+    if decl >= 0:
+        # a global of another module can have a function in it
+        kind := node_kind(decl)
+        return kind == "binding" or kind == "threadlocal"
     if node.kind == "method_call":
-        if decl >= 0:
-            return false
         mut rtids: List[Int] := []
         rtid := c_get_expr_type(node.children[0])
         if not is_error_type(rtid):
@@ -595,13 +597,6 @@ pub fn calls_function_value(defs: Map[Int, Int], idx: Int) -> Bool:
                     if get_type_info(rinfo.field_types[fi]).kind == "function":
                         return true
                 fi += 1
-        return false
-    if node.kind != "call":
-        return false
-    callee := node.children[0]
-    if get_node(callee).kind == "ident":
-        return defs.contains_key(callee) and get_node(defs[callee]).kind != "fn_decl"
-    if decl >= 0:
         return false
     ctid := c_get_expr_type(callee)
     if not is_error_type(ctid):
@@ -742,13 +737,14 @@ fn made_call(idx: Int, callback: Int, args: List[Int], fns: ProgramFns) -> Int:
     c_set_node_types(call, node_typings(callback).map(get_type_info).filter(fn(info: TypeInfo) => info.kind == "function").map(fn(info: TypeInfo) => info.return_type))
     return call
 
-# the expressions that a closure can return
+# the expressions that a closure can return, also as an error
 pub fn lambda_results(closure: Int) -> List[Int]:
     mut results: List[Int] := []
     for child in get_node(closure).children:
         cn := get_node(child)
         if cn.kind == "body" and cn.children.len() > 0:
             results.push(cn.children[0])
+            collect_lambda_returns(child, results)
         elif cn.kind == "block":
             collect_lambda_returns(child, results)
             tail := unwrap_tail_match(child)
@@ -760,11 +756,20 @@ fn collect_lambda_returns(idx: Int, out: List[Int]):
     node := get_node(idx)
     if node.kind == "lambda":
         return
-    if node.kind == "return" and node.children.len() > 0:
+    if returns_child(node):
         out.push(node.children[0])
-        return
     for child in node.children:
         collect_lambda_returns(child, out)
+
+# whether a node makes the function around it return what its child has. `x!` returns the error in
+# `x`, which matters if the error is more than a text or a number.
+pub fn returns_child(node: Node) -> Bool:
+    if node.kind == "return" or node.kind == "fail":
+        return not node.children.is_empty()
+    if node.kind != "try":
+        return false
+    failures := node_typings(node.children[0]).map(get_type_info).filter(fn(info: TypeInfo) => info.kind == "result")
+    return not failures.filter(fn(info: TypeInfo) => get_type_info(info.value_type).kind != "primitive").is_empty()
 
 # the expression that gives a name its value, when that can't change: the closure for `step` after
 # `step := fn(n: Int) => n + 1`. any other expression is its own.
@@ -776,8 +781,11 @@ pub fn known_value(defs: Map[Int, Int], value: Int) -> Int:
 
 # the function that a name or an imported module's member stands for, or -1
 pub fn function_meant(defs: Map[Int, Int], value: Int) -> Int:
-    decl := defs.get_default(value, value)
-    return if ",ident,field_access,".contains(",{node_kind(value)},") and node_kind(decl) == "fn_decl": decl else: -1
+    decl := defs.get_default(value, -1)
+    if decl < 0 or node_kind(decl) != "fn_decl":
+        return -1
+    kind := node_kind(value)
+    return if kind == "ident" or kind == "field_access": decl else: -1
 
 # struct type ids constructed by `idx` (via `Foo(...)`, `mod.Foo(...)`, or
 # `Foo{...}`), consulting generic specialization types when `idx` sits inside

@@ -8,10 +8,18 @@ struct Page:
     frozen fifth: List[String]
     frozen sixth: List[String]
 
+struct Book:
+    frozen first: List[List[String]]
+    frozen second: List[List[String]]
+    frozen third: List[List[String]]
+
 mut seen: List[String] := ["a"]
 
 fn total(page: Page) -> Int:
     return page.first.len() + page.second.len() + page.third.len() + page.fourth.len() + page.fifth.len() + page.sixth.len()
+
+fn pages(book: Book) -> Int:
+    return book.first.len() + book.second.len() + book.third.len()
 
 fn seen_total() -> Int:
     return seen.len()
@@ -56,7 +64,26 @@ fn of_a_global() -> Int:
     rows := [1, 2].reduce(seen, add)
     return await task
 
-# this function only reads
+# the closure calls the function through a builtin of its own
+
+fn in_a_closure(book: Book) -> Int:
+    task := spawn pages(book)
+    sizes := [book.first].map(fn(lists: List[List[String]]) => lists.map(grow).len())
+    return sizes[0] + await task
+
+fn in_a_closure_by_a_name(book: Book) -> Int:
+    task := spawn pages(book)
+    sizes := [book.second].map(fn(lists: List[List[String]]) -> Int:
+        change := grow
+        return lists.map(change).len())
+    return sizes[0] + await task
+
+# these functions only read
+
+fn reads_in_a_closure(book: Book) -> Int:
+    task := spawn pages(book)
+    sizes := [book.third].map(fn(lists: List[List[String]]) => lists.map(fn(rows: List[String]) => rows.len()).len())
+    return sizes[0] + await task
 
 fn only_reads(page: Page) -> Int:
     task := spawn total(page)
@@ -67,3 +94,5 @@ fn main():
     page := Page(["a"], ["b"], ["c"], ["d"], ["e"], ["f"])
     print("{of_a_frozen_field(page)} {as_a_function(page)} {with_a_closure(page)}")
     print("{inside_a_function(page)} {with_a_parameter(page, add)} {of_a_global()} {only_reads(page)}")
+    book := Book([["a"]], [["b"]], [["c"]])
+    print("{in_a_closure(book)} {in_a_closure_by_a_name(book)} {reads_in_a_closure(book)}")

@@ -521,7 +521,7 @@ pub fn pr_resolve_graph_seeded(root_dir: String, opts: ResolveOptions, tag_cache
 
         # Re-evaluate all git constraint sets across the full graph
         mut changed := false
-        for gkey in constraints_by_key.keys():
+        for gkey in constraints_by_key.keys().sort():
             c := constraints_by_key[gkey]
             prev_rev := pinned_git_rev.get_default(gkey, "")
             prev_ref := pinned_git_ref.get_default(gkey, "")
@@ -707,7 +707,7 @@ fn pr_verify_pkg_manifest_against_lock(norm_root: String, root_abs: String, pkg:
         if not pkg_by_id.contains_key(tid):
             fail "--frozen: transitive dependency '" + tid + "' of '" + pkg.id + "' is missing from pith.lock"
         pr_verify_dep_against_locked(d.name, spec, applied.1, root_abs, pkg_by_id[tid])!
-    for locked_edge in pkg.deps.keys():
+    for locked_edge in pkg.deps.keys().sort():
         if not dep_declared.contains_key(locked_edge):
             fail "--frozen: transitive dependency '" + locked_edge + "' of '" + pkg.id + "' was removed from its pith.toml"
     return true
@@ -766,7 +766,7 @@ pub fn pr_verify_frozen_manifest(root_dir: String, pith_version: String) -> Lock
             fail "--frozen: locked package '" + target_id + "' missing from pith.lock"
         pr_verify_dep_against_locked(raw_dep.name, applied.0, applied.1, root_abs, pkg_by_id[target_id])!
 
-    for locked_name in lock.root_deps.keys():
+    for locked_name in lock.root_deps.keys().sort():
         if not declared.contains_key(locked_name):
             fail "--frozen: dependency '" + locked_name + "' in pith.lock was removed from pith.toml"
 
@@ -780,7 +780,7 @@ pub fn pr_verify_frozen_manifest(root_dir: String, pith_version: String) -> Lock
     for pkg in lock.packages:
         pr_verify_locked_trust_boundary(pkg, local_trusted.contains_key(pkg.id))!
         pkg_dir := pm_resolve_locked_package_dir(norm_root, pkg)
-        for dep_alias in pkg.deps.keys():
+        for dep_alias in pkg.deps.keys().sort():
             target_id := pkg.deps[dep_alias]
             if not pkg_by_id.contains_key(target_id):
                 fail "--frozen: transitive dependency '" + target_id + "' of '" + pkg.id + "' is missing from pith.lock"

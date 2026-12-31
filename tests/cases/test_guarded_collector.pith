@@ -20,6 +20,10 @@ impl Rows:
     fn add_all(rows: List[Row]):
         self.all.extend(rows)
 
+struct Session:
+    pub id: Int
+    pub mut parts: List[String]
+
 struct State:
     pub mut rows: List[Row]
     pub mut late: List[Row]
@@ -27,12 +31,19 @@ struct State:
     pub mut tags: List[String]
     pub mut last: Row?
     pub mut n: Int
+    pub mut sessions: List[Session]
+    pub mut by_id: Map[Int, Session]
 impl State:
     fn add(row: Row):
         self.rows.push(row)
         self.n += 1
     fn add_parts(row: Row):
         self.parts.push(row.parts)
+    # each argument has a list, but none that another one fits into
+    fn log_in(row: Row, session: Session, kept: Session):
+        self.rows.push(row)
+        self.sessions.push(session)
+        self.by_id[kept.id] = kept
 
 struct Tags:
     pub mut all: List[Tagged]
@@ -49,7 +60,7 @@ impl Counts:
 
 guard mu:
     mut rows: Rows := Rows([])
-    mut state: State := State([], [], [], [], none, 0)
+    mut state: State := State([], [], [], [], none, 0, [], {})
     mut tags: Tags := Tags([])
     mut counts: Counts := Counts([], [])
 
@@ -65,6 +76,9 @@ fn add(i: Int):
         state.late.push(new_row(i))
         tags.add(Tagged(["a"], ["t"]))
         counts.add(Count(1))
+        row := new_row(i)
+        session := Session(i, ["a", "b"])
+        state.log_in(row, session, Session(i, ["a", "b"]))
 
 fn take_rows() -> List[Row]:
     locked mu:
@@ -82,6 +96,18 @@ fn take_late() -> List[Row]:
     locked mu:
         taken := state.late
         state.late = []
+        return taken
+
+fn take_sessions() -> List[Session]:
+    locked mu:
+        taken := state.sessions
+        state.sessions = []
+        return taken
+
+fn take_by_id() -> Map[Int, Session]:
+    locked mu:
+        taken := state.by_id
+        state.by_id = {}
         return taken
 
 fn take_parts() -> List[List[String]]:
@@ -117,6 +143,12 @@ fn work() -> Int:
         for parts in take_parts():
             parts.push("c")
             n += parts.len()
+        for session in take_sessions():
+            session.parts.push("c")
+            n += session.parts.len()
+        # how many are left depends on the other task, which uses the same ids
+        for _, session in take_by_id():
+            session.parts.push("c")
         for row in take_tags():
             row.tags.push("c")
             n += row.tags.len()
@@ -129,5 +161,6 @@ fn main():
     a := spawn work()
     b := spawn work()
     n := await a + await b
-    # six rows of three parts, a row of two tags and a count of two, in each of a hundred passes
+    # seven rows and a session of three parts, a row of two tags and a count of two, in each of a
+    # hundred passes
     print("{n} in all, {take_rows().len()} rows left")

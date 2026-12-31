@@ -111,6 +111,8 @@ struct AliasSummary:
     deep: List[String]
     escaped: List[String]
     stores: Map[String, List[String]]
+    # the types of what the function stores into, if that can be in a parameter
+    changed: List[Int] = []
     multi_stores: List[String]
     param_calls: Map[String, List[String]]
     consumed: Map[String, String]
@@ -925,10 +927,8 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
             push_alias_event(body, local_take_kind(value, block), af.defs[target], value, idx, block, "")
         elif is_guarded_write(body, target):
             push_guarded_store(body, target, value, idx, block, loop_node)
-        elif (tn.kind == "index" or (tn.kind == "field_access" and not af.defs.contains_key(target))) and tn.children.len() >= 1:
-            push_alias_event_loop(body, "store", tn.children[0], value, idx, block, "", loop_node)
         else:
-            push_alias_event_loop(body, "store", target, value, idx, block, "", loop_node)
+            push_alias_event_loop(body, "store", changed_by_assignment(af, target), value, idx, block, "", loop_node)
     elif returns_child(node):
         if in_lambda:
             push_alias_event(body, "escape", -1, node.children[0], idx, block, "")
@@ -1058,6 +1058,12 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
     if node.kind == "method_call" and receiver_kind(node.children[0]) == "" and not makes_variant(af, idx):
         for child in node.children:
             push_alias_event(body, "escape", -1, arg_value(child), idx, block, "")
+
+# what an assignment to `target` changes: `rack` for `rack.rows = rows`
+fn changed_by_assignment(af: AliasFlow, target: Int) -> Int:
+    node := get_node(target)
+    is_part := node.kind == "index" or (node.kind == "field_access" and not af.defs.contains_key(target))
+    return if is_part and not node.children.is_empty(): node.children[0] else: target
 
 # what a method call does where it runs a builtin method: a channel hands on what is sent, and a
 # collection keeps what is stored
@@ -2062,7 +2068,7 @@ fn is_one_store(one: AliasEvent?, other: AliasEvent?) -> Bool:
 # in the value before it, so `items.push(row)` doesn't put `row` into itself, unless it runs again.
 fn part_holders(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEvent) -> List[Int]:
     but: AliasEvent? := if can_repeat(af, body, st, store): none else: store
-    return locals_inside(st, alias_roots(af, st, store.a), but).filter(fn(l: Int) => local_has_room(af, body, st, l, store.b))
+    return locals_inside(st, alias_roots(af, st, store.a), but).filter(fn(l: Int) => local_has_room(af, body, st, l, store))
 
 # whether `store` can run again with something that it has stored before. a loop or a closure around it
 # repeats it, and only what is made in there is new each time.
@@ -2091,12 +2097,13 @@ fn is_made_in(af: AliasFlow, st: AliasSolve, r: Roots, block: Int) -> Bool:
                 return false
     return true
 
-# whether the type of the local `l` has room for the value of a node
-fn local_has_room(af: AliasFlow, body: AliasBody, st: AliasSolve, l: Int, value: Int) -> Bool:
-    known := st.room_for.get_or_insert(value, {})
+# whether `store` can go into the local `l`, or into a part of it, by their types
+fn local_has_room(af: AliasFlow, body: AliasBody, st: AliasSolve, l: Int, store: AliasEvent) -> Bool:
+    tids := body.types.get_default(l, node_typings(l))
+    known := st.room_for.get_or_insert(store.b, {})
     if not known.contains_key(l):
-        known.insert(l, has_room(af, body.types.get_default(l, node_typings(l)), value))
-    return known[l]
+        known.insert(l, has_room(af, tids, store.b))
+    return known[l] and has_what_changes(af, tids, store)
 
 # let the locals that `store` can store into hold the value: after `own := Own(shelf)`,
 # `own.shelf.rows = rows` puts `rows` into `shelf`. false when nothing is new.
@@ -2139,7 +2146,7 @@ fn outside_of(af: AliasFlow, st: AliasSolve, idx: Int) -> List[Outside]:
 # a store into a part of a value that has something from outside in it, such as `Own(held)`
 fn store_outside(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEvent):
     for found in outside_of(af, st, store.a):
-        if found.node >= 0 and not has_room(af, node_typings(found.node), store.b):
+        if found.node >= 0 and not can_go_into(af, node_typings(found.node), store):
             continue
         if not is_guard_source(found.source):
             store_into(af, st, store, Roots([], [found.source], [], [], false))
@@ -2188,7 +2195,7 @@ fn store_in_arguments(af: AliasFlow, body: AliasBody, st: AliasSolve) -> Bool:
 # `store` goes into the parameter `param` of a closure, or with `deep` maybe into a part of it
 fn store_in_argument(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEvent, param: Int, deep: Bool):
     # the store can be into another local of the parameter's group
-    if not local_has_room(af, body, st, param, store.b):
+    if not local_has_room(af, body, st, param, store):
         return
     for arg in given_to(af, body, param):
         key := "{arg} {store.b} {store.what} {deep}"
@@ -2217,8 +2224,8 @@ fn store_by_other_names(af: AliasFlow, body: AliasBody, st: AliasSolve):
         for l in into.locals:
             for name in names.get_default(uf_find(st, l), []):
                 # a group has the parts of a value in it too, and the store can't go into each of them
-                if local_has_room(af, body, st, name, store.b):
-                    add_sources(sources, sources_outside(af, body, st, name).filter(fn(src: String) => part_has_room(af, st, name, src, store.b)))
+                if local_has_room(af, body, st, name, store):
+                    add_sources(sources, sources_outside(af, body, st, name).filter(fn(src: String) => part_has_room(af, st, name, src, store)))
         for src in sources:
             if not is_guard_source(src):
                 store_into(af, st, store, Roots([], [src], [], [], false))
@@ -2228,19 +2235,54 @@ fn store_by_other_names(af: AliasFlow, body: AliasBody, st: AliasSolve):
                     store_under_lock(st, store, named)
 
 # whether the local `l`, where it only has the source `src` because it takes a part of a value, can be
-# something from that source that has room for the value of a node
-fn part_has_room(af: AliasFlow, st: AliasSolve, l: Int, src: String, value: Int) -> Bool:
+# something from that source that `store` can go into
+fn part_has_room(af: AliasFlow, st: AliasSolve, l: Int, src: String, store: AliasEvent) -> Bool:
     if not list_of(st.from_parts, l).contains(src):
         return true
     groups := reachable_groups(st, Roots([l], [], [], [], false))
     found := st.outside.filter(fn(part: Outside) => part.source == src and groups.contains(uf_find(st, part.holder)))
-    return found.is_empty() or not found.filter(fn(part: Outside) => part.node < 0 or has_room(af, node_typings(part.node), value)).is_empty()
+    return found.is_empty() or not found.filter(fn(part: Outside) => part.node < 0 or can_go_into(af, node_typings(part.node), store)).is_empty()
 
 # the sources of the local `l` that aren't a parameter. when every call of a closure is known, its
 # parameter is no source: it is what the calls pass.
 fn sources_outside(af: AliasFlow, body: AliasBody, st: AliasSolve, l: Int) -> List[String]:
     sources := list_of(st.srcs, l).filter(fn(src: String) => not is_param_source(src))
     return if sources.contains("x") and is_called_here_only(af, body, l): sources.filter(fn(src: String) => src != "x") else: sources
+
+# stands for a type that the checker doesn't know
+UNKNOWN_TYPE := -1
+
+# whether `store` can go into a value of one of the types `tids`, or into a part of it
+fn can_go_into(af: AliasFlow, tids: List[Int], store: AliasEvent) -> Bool:
+    return has_room(af, tids, store.b) and has_what_changes(af, tids, store)
+
+# whether a value of one of the types `tids` can be what `store` changes, or have it in it: a `User`
+# without a `List[Session]` can't be the place of `sessions.push(session)`
+fn has_what_changes(af: AliasFlow, tids: List[Int], store: AliasEvent) -> Bool:
+    changed := changed_by(af, store)
+    if tids.is_empty() or changed.is_empty() or changed.contains(UNKNOWN_TYPE):
+        return true
+    for tid in tids:
+        if type_hides_parts(af, tid):
+            return true
+        for part in shared_parts(af, tid):
+            if changed.filter(fn(t: Int) => types_fit(part, t)).len() > 0:
+                return true
+    return false
+
+# the types of the values that `store` changes, or [] when they aren't known. a call changes what the
+# function does.
+fn changed_by(af: AliasFlow, store: AliasEvent) -> List[Int]:
+    node := get_node(store.site)
+    if node.kind == "assignment":
+        return node_typings(changed_by_assignment(af, node.children[0]))
+    mut changed := builtin_method_types(node)
+    for t in af.targets.get_default(store.site, []):
+        if let s = summary_of(af, t):
+            changed.extend(s.changed)
+        else:
+            changed.push(UNKNOWN_TYPE)
+    return changed
 
 # whether something in a value of one of the types `tids` can take the value of a node, or a part of
 # it that can be changed
@@ -3253,6 +3295,8 @@ fn keep_facts(s: AliasSummary, earlier: AliasSummary):
     add_sources(s.escaped, earlier.escaped)
     add_sources(s.multi_stores, earlier.multi_stores)
     add_sources(s.kept, earlier.kept)
+    for tid in earlier.changed:
+        push_local(s.changed, tid)
     add_sources_by_key(s.stores, earlier.stores)
     add_sources_by_key(s.param_calls, earlier.param_calls)
     add_sources_by_key(s.puts, earlier.puts)
@@ -3287,6 +3331,7 @@ fn summary_sig(s: AliasSummary) -> String:
     for k in s.puts.keys():
         keys.push(k + "<" + s.puts[k].sort().join(","))
     keys.push("kept " + s.kept.sort().join(","))
+    keys.push("changed {s.changed.sort()}")
     for k in s.cuts.keys():
         keys.push("{k} cut " + s.cuts[k].sort().join(","))
     ra_tag := if s.returns_aliased: "1" else: "0"
@@ -3370,8 +3415,18 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
                         push_source(s.made.get_or_insert(value.method, []), src)
     summarize_shared(af, body, st, summarize_closures(af, body, st, g, s), s)
     summarize_cuts(af, body, st, g, s)
+    summarize_changed(af, st, s)
     s.sig = summary_sig(s)
     return s
+
+fn summarize_changed(af: AliasFlow, st: AliasSolve, s: AliasSummary):
+    if s.stores.is_empty():
+        return
+    for stores in [st.stores, st.guarded_stores]:
+        for store in stores:
+            changed := changed_by(af, store)
+            for tid in (if changed.is_empty(): [UNKNOWN_TYPE] else: changed):
+                push_local(s.changed, tid)
 
 # whether the group `root`, which can be from the source `src`, can also have something from there
 # stored in it. a name that is a part of a parameter or gets another value, as in `rows = other`,

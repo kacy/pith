@@ -684,6 +684,14 @@ else
 $sums"
 fi
 
+# with the vendored copy still there
+sed -i 's|"../ov_helper"|"../gone"|' "$over/twice/pith.toml"
+refuses "a missing directory of a locked override is named" \
+    "the directory '../gone' of the override 'left' does not exist" pith_in "$over/twice" check main.pith
+rm "$over/twice/pith.lock"
+refuses "a missing directory of an override is named without a lockfile" \
+    "the directory '../gone' of the override 'left' does not exist" pith_in "$over/twice" check main.pith
+
 repo="$TMPDIR/branch_repo"
 write_package "$repo" lib.pith brpkg <<'EOF'
 pub fn which() -> String:

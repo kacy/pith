@@ -839,6 +839,9 @@ or uncached dependency triggers `E247` with a hint to run
 dependency not declared in the current package's own `pith.toml` also
 fails with `E247`.
 
+When the directory of a package in `[overrides]` does not exist, the message
+names the override and the directory.
+
 ```
 error[E247]: cannot find module 'fs'
   1 | import fs

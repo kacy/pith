@@ -1,7 +1,7 @@
 # a store reaches the guarded value however the container was found: by a function, in an `if`, a
 # `match`, a new struct, an enum or a list. the caller still has the list that is stored. a new list
 # is refused where a second place keeps it: another field of the guard, which can be taken out by
-# itself, or a value that can be from outside of the block.
+# itself, or a value that can be from outside of the block or from another lock.
 struct Session:
     name: String
     pub mut logs: List[List[String]]
@@ -16,6 +16,9 @@ enum Found:
 guard mu:
     mut sessions: List[Session] := [Session("a", [])]
     mut spare: Session := Session("b", [])
+
+guard other:
+    mut others: List[Session] := [Session("o", [])]
 
 struct Store:
     guard mu:
@@ -99,6 +102,13 @@ fn from_outside_first(name: String) -> Int:
         session.logs.push(fresh)
     return outer.logs.len()
 
+fn maybe_from_another_lock(name: String):
+    locked other:
+        locked mu:
+            session := if name == "a": sessions[0] else: others[0]
+            fresh := ["n"]
+            session.logs.push(fresh)
+
 impl Store:
     fn by_a_method(rows: List[String]):
         locked self.mu:
@@ -135,6 +145,7 @@ fn fill(rows: List[String]):
     into_each()
     maybe_from_outside(Session("o", []), "a")
     print("{from_outside_first("a")}")
+    maybe_from_another_lock("a")
     a_copy(rows)
     a_new_list()
     print("{in_a_new_session(rows)}")

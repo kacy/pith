@@ -191,6 +191,8 @@ struct AliasBody:
     ways: Map[Int, ClosureWays] = {}
     # for each local, the places that name it. noted when that is first asked.
     uses: Map[Int, List[Int]] = {}
+    # for a node, the way that leads to it. noted when that is first asked.
+    paths: Map[Int, Map[Int, Int]] = {}
 
 # the nodes through which closures get into a local
 struct ClosureWays:
@@ -231,6 +233,8 @@ struct AliasFlow:
     # whether a value of a type can have something in it that the type doesn't tell
     hides: Map[Int, Bool]
     shared_parts: Map[Int, List[Int]] = {}
+    # by a type, whether its values can be one of another type or have one in them
+    holds_type: Map[Int, Map[Int, Bool]] = {}
     # where a `drop()` changes something that the value was built with, or was given since
     drop_sites: Map[Int, Bool]
     # the fields of its value that each `drop()` uses
@@ -2332,12 +2336,16 @@ fn has_what_changes(af: AliasFlow, tids: List[Int], store: AliasEvent) -> Bool:
     if tids.is_empty() or changed.is_empty() or changed.contains(UNKNOWN_TYPE):
         return true
     for tid in tids:
-        if type_hides_parts(af, tid):
-            return true
-        for part in shared_parts(af, tid):
-            if changed.filter(fn(t: Int) => types_fit(part, t)).len() > 0:
+        for held in changed:
+            if can_hold_type(af, tid, held):
                 return true
     return false
+
+fn can_hold_type(af: AliasFlow, tid: Int, held: Int) -> Bool:
+    known := af.holds_type.get_or_insert(tid, {})
+    if not known.contains_key(held):
+        known.insert(held, type_hides_parts(af, tid) or shared_parts(af, tid).filter(fn(part: Int) => types_fit(part, held)).len() > 0)
+    return known[held]
 
 # the types of the values that `store` changes, or [] when they aren't known. a call changes what the
 # function does.
@@ -4163,6 +4171,8 @@ fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, In
 fn is_instead_of(af: AliasFlow, body: AliasBody, one: AliasEvent?, other: AliasEvent?) -> Bool:
     if let first = one:
         if let second = other:
+            if first.site == second.site:
+                return false
             to_first := path_to(body, first.site)
             to_second := path_to(body, second.site)
             if to_first.is_empty() or to_second.is_empty():
@@ -4175,6 +4185,11 @@ fn is_instead_of(af: AliasFlow, body: AliasBody, one: AliasEvent?, other: AliasE
 # the child that leads to `node`, by each node above it. it is empty for a node in a closure or a
 # `defer`, which runs at another time.
 fn path_to(body: AliasBody, node: Int) -> Map[Int, Int]:
+    if not body.paths.contains_key(node):
+        body.paths.insert(node, new_path_to(body, node))
+    return body.paths[node]
+
+fn new_path_to(body: AliasBody, node: Int) -> Map[Int, Int]:
     mut path: Map[Int, Int] := {}
     mut at := node
     while at != body.decl:

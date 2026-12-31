@@ -103,6 +103,7 @@ HAS_TRACEABLE := 0x80000000000
 KEY_WORDS_BIT := 44
 RC_NONE := 0
 RC_SINGLE_STRING := 1
+RC_GENERAL := 2
 
 fn mask_of(table: Table) -> Int:
     return bit_and(table.shape, MASK)
@@ -2135,154 +2136,128 @@ test "a copy grows like any other table":
                 assert_eq(seek(table, i, false) >= 0, i < held)
             assert_sound(table)
 
-fn make_inline_layout(field_kinds: List[Int], key_words: Int) -> Int:
-    mut layout := bit_or(bit_shl(field_kinds.len(), VAL_WORDS_BIT), bit_shl(key_words, KEY_WORDS_BIT))
-    mut rc_count := 0
-    mut str_word := 0
-    mut only_str := true
-    mut has_trace := false
-    for kind, i in field_kinds:
-        layout = bit_or(layout, bit_shl(kind, i * 4))
-        if kind != 0:
-            rc_count += 1
-            if kind == TEXTS:
-                str_word = i
-            else:
-                only_str = false
-            if visited_kind(kind) != 0:
-                has_trace = true
+# what a map knows of fields with these kinds, as the compiler makes it
+fn layout_of(kinds: List[Int], key_size: Int) -> Int:
+    mut layout := bit_or(bit_shl(kinds.len(), VAL_WORDS_BIT), bit_shl(key_size / WORD, KEY_WORDS_BIT))
     mut mode := RC_NONE
-    if rc_count == 1 and only_str:
-        mode = RC_SINGLE_STRING
-        layout = bit_or(layout, bit_shl(str_word, STR_WORD_BIT))
-    elif rc_count > 0:
-        mode = 2
-    layout = bit_or(layout, bit_shl(mode, RC_MODE_BIT))
-    if has_trace:
-        layout = bit_or(layout, HAS_TRACEABLE)
-    return layout
+    for kind, i in kinds:
+        layout = bit_or(layout, bit_shl(kind, i * 4))
+        if kind == TEXTS and mode == RC_NONE:
+            mode = RC_SINGLE_STRING
+            layout = bit_or(layout, bit_shl(i, STR_WORD_BIT))
+        elif kind != 0:
+            mode = RC_GENERAL
+        if visited_kind(kind) != 0:
+            layout = bit_or(layout, HAS_TRACEABLE)
+    return bit_or(layout, bit_shl(mode, RC_MODE_BIT))
 
-test "inline tables store, overwrite, grow, remove, copy, and clear soundly":
-    for key_words in [1, 3]:
-        for val_words in [1, 2, 4, 8]:
+# a map with fields of these kinds, for numbers or for texts, some of which are long
+fn map_with(kinds: List[Int], key_size: Int) -> Table:
+    return new_inline_table(key_size + kinds.len() * WORD, layout_of(kinds, key_size))
+
+fn text_key(key: Int) -> String:
+    return if key % 5 == 0: "a key of more than 22 bytes: {key}" else: "k{key}"
+
+fn insert(map: Table, key: Int, fields: Pointer, retains: Bool):
+    if key_size_of(map) == WORD:
+        insert_slot_inline(map, seek_number_inline(map, key, true), fields, retains)
+        return
+    text := text_key(key)
+    insert_slot_inline(map, unsafe seek_text_inline(map, text.pointer(), text.len(), true), fields, retains)
+
+fn find(map: Table, key: Int) -> Pointer:
+    if key_size_of(map) == WORD:
+        return find_number_inline(map, key)
+    text := text_key(key)
+    return find_text_inline(map, text.pointer(), text.len())
+
+fn remove(map: Table, key: Int):
+    if key_size_of(map) == WORD:
+        remove_inline_slot(map, seek_number_inline(map, key, false))
+        return
+    text := text_key(key)
+    remove_inline_slot(map, unsafe seek_text_inline(map, text.pointer(), text.len(), false))
+
+# fail unless each entry has a slot of its own that knows it
+fn assert_indexed(map: Table):
+    assert_sound(map)
+    for index in 0..map.len:
+        entry := inline_entries_of(map).offset(index * size_of(map))
+        slot := unsafe find_slot_by_index(map.slots, mask_of(map), entry_hash_inline(entry, key_size_of(map) == TEXT), index)
+        assert(slot >= 0)
+
+test "a map keeps the fields of its values through each change":
+    for key_size in [WORD, TEXT]:
+        for words in [1, 2, 3, 4, 8]:
             mut kinds: List[Int] := []
-            for _ in 0..val_words:
+            for _ in 0..words:
                 kinds.push(0)
-            layout := make_inline_layout(kinds, key_words)
-            table := new_inline_table((key_words + val_words) * WORD, layout)
-            buf := allocate(val_words * WORD)
-            for i in 0..200:
-                for w in 0..val_words:
-                    unsafe buf.store[Int](i * 100 + w, w * WORD)
-                mut slot := -1
-                if key_words == 1:
-                    slot = seek_number_inline(table, i, true)
-                else:
-                    k := if i % 5 == 0: "long-inline-table-key-exceeds-22-bytes-{i}" else: "k{i}"
-                    slot = unsafe seek_text_inline(table, k.pointer(), k.len(), true)
-                insert_slot_inline(table, slot, buf, false)
-            assert_eq(table.len, 200)
-            assert_sound(table)
-            # overwrite every other entry via put_inline and check reads
-            for i in 0..200:
-                mut place := Pointer(0)
-                if key_words == 1:
-                    place = find_number_inline(table, i)
-                else:
-                    k := if i % 5 == 0: "long-inline-table-key-exceeds-22-bytes-{i}" else: "k{i}"
-                    place = find_text_inline(table, k.pointer(), k.len())
-                assert(not place.is_null())
-                for w in 0..val_words:
-                    assert_eq(unsafe place.load[Int](w * WORD), i * 100 + w)
-                if i % 2 == 0:
-                    for w in 0..val_words:
-                        unsafe buf.store[Int](i * 1000 + w, w * WORD)
-                    put_inline(table, place, buf, false)
-            copy := copy_table(table)
+            map := map_with(kinds, key_size)
+            fields := allocate(words * WORD)
+            assert(find(map, 1).is_null())
+            remove(map, 1)
+            for key in 0..200:
+                for i in 0..words:
+                    unsafe fields.store[Int](key * 100 + i, i * WORD)
+                insert(map, key, fields, false)
+                assert_eq(map.len, key + 1)
+                assert_indexed(map)
+            for key in 0..200:
+                for i in 0..words:
+                    assert_eq(unsafe find(map, key).load[Int](i * WORD), key * 100 + i)
+                    unsafe fields.store[Int](key * 1000 + i, i * WORD)
+                if key % 2 == 0:
+                    insert(map, key, fields, false)
+            copy := copy_table(map)
+            for key in 0..200:
+                if key % 2 == 1:
+                    remove(map, key)
+                    assert_indexed(map)
+            assert_eq(map.len, 100)
+            for key in 0..200:
+                assert_eq(find(map, key).is_null(), key % 2 == 1)
+                for i in 0..words:
+                    assert_eq(unsafe find(copy, key).load[Int](i * WORD), key * (if key % 2 == 0: 1000 else: 100) + i)
             assert_eq(copy.len, 200)
-            assert_sound(copy)
-            # remove odd keys from original, verify copy unaffected
-            for i in 0..200:
-                if i % 2 == 1:
-                    mut slot := -1
-                    if key_words == 1:
-                        slot = seek_number_inline(table, i, false)
-                    else:
-                        k := if i % 5 == 0: "long-inline-table-key-exceeds-22-bytes-{i}" else: "k{i}"
-                        slot = unsafe seek_text_inline(table, k.pointer(), k.len(), false)
-                    remove_inline_slot(table, slot)
-            assert_eq(table.len, 100)
-            assert_eq(copy.len, 200)
-            assert_sound(table)
-            for i in 0..200:
-                mut place := Pointer(0)
-                if key_words == 1:
-                    place = find_number_inline(table, i)
-                else:
-                    k := if i % 5 == 0: "long-inline-table-key-exceeds-22-bytes-{i}" else: "k{i}"
-                    place = find_text_inline(table, k.pointer(), k.len())
-                if i % 2 == 0:
-                    assert(not place.is_null())
-                    assert_eq(unsafe place.load[Int](0), i * 1000)
-                else:
-                    assert(place.is_null())
-            clear_table(table)
-            assert_eq(table.len, 0)
-            assert_sound(table)
-            unsafe free(buf)
+            assert_indexed(copy)
+            # new entries take the slots of the ones that are gone
+            for key in 200..260:
+                insert(map, key, fields, false)
+                assert_indexed(map)
+            clear_table(map)
+            assert_eq(map.len, 0)
+            assert_sound(map)
+            unsafe free(fields)
 
-test "inline tables manage single-string and multi-rc fields cleanly":
-    # mode 1: single String field at word 3 (like Record)
-    layout1 := make_inline_layout([0, 0, 0, TEXTS], 1)
-    t1 := new_inline_table(5 * WORD, layout1)
-    buf1 := allocate(4 * WORD)
-    tags := ["alpha", "beta-longer-string-value", "gamma", "delta"]
-    for i in 0..150:
-        tag := tags[i % 4] + "-{i}"
-        unsafe:
-            buf1.store[Int](i, 0)
-            buf1.store[Int](i * 2, 8)
-            buf1.store[Int](i * 3, 16)
-            buf1.store[Pointer](tag.pointer(), 24)
-        insert_slot_inline(t1, seek_number_inline(t1, i, true), buf1, true)
-    assert_eq(t1.len, 150)
-    assert_sound(t1)
-    # overwrite, copy, remove half, clear
-    for i in 0..75:
-        tag := "updated-{i}"
-        unsafe:
-            buf1.store[Int](i, 0)
-            buf1.store[Int](i + 1, 8)
-            buf1.store[Int](i + 2, 16)
-            buf1.store[Pointer](tag.pointer(), 24)
-        put_inline(t1, find_number_inline(t1, i), buf1, true)
-    c1 := copy_table(t1)
-    assert_eq(c1.len, 150)
-    for i in 75..150:
-        remove_inline_slot(t1, seek_number_inline(t1, i, false))
-    assert_eq(t1.len, 75)
-    clear_table(t1)
-    assert_eq(t1.len, 0)
-    unsafe free(buf1)
-    # mode 2: two String fields at words 0 and 2
-    layout2 := make_inline_layout([TEXTS, 0, TEXTS], 3)
-    t2 := new_inline_table(6 * WORD, layout2)
-    buf2 := allocate(3 * WORD)
-    for i in 0..80:
-        a := "first-{i}"
-        b := "second-{i}"
-        k := "key-{i}"
-        unsafe:
-            buf2.store[Pointer](a.pointer(), 0)
-            buf2.store[Int](i, 8)
-            buf2.store[Pointer](b.pointer(), 16)
-            insert_slot_inline(t2, seek_text_inline(t2, k.pointer(), k.len(), true), buf2, true)
-    assert_eq(t2.len, 80)
-    assert_sound(t2)
-    for i in 0..40:
-        k := "key-{i}"
-        remove_inline_slot(t2, unsafe seek_text_inline(t2, k.pointer(), k.len(), false))
-    assert_eq(t2.len, 40)
-    clear_table(t2)
-    assert_eq(t2.len, 0)
-    unsafe free(buf2)
+test "a map has counts of its fields":
+    # the only String of four fields, and Strings among other fields
+    for kinds in [[0, 0, 0, TEXTS], [TEXTS, 0, TEXTS]]:
+        for key_size in [WORD, TEXT]:
+            map := map_with(kinds, key_size)
+            fields := allocate(kinds.len() * WORD)
+            for round in 0..2:
+                for key in 0..150:
+                    text := "the text for {key} of round {round}"
+                    for kind, i in kinds:
+                        unsafe fields.store[Int](if kind == TEXTS: text.pointer().address() else: key, i * WORD)
+                    # the test has a count of the text only until the end of this pass
+                    insert(map, key, fields, true)
+                assert_eq(map.len, 150)
+            copy := copy_table(map)
+            for key in 0..75:
+                remove(map, key)
+            assert_eq(map.len, 75)
+            assert_indexed(map)
+            place := unsafe find(copy, 3).load[Pointer]((kinds.len() - 1) * WORD)
+            assert_eq(unsafe pith_text_list(one_word(place), 1)[0], "the text for 3 of round 1")
+            clear_table(map)
+            assert_eq(map.len, 0)
+            unsafe free(fields)
+
+# memory with a text, for a list that has a count of it
+fn one_word(text: Pointer) -> Pointer:
+    words := allocate(WORD)
+    unsafe:
+        pith_cstring_retain(text)
+        words.store[Pointer](text)
+    return words

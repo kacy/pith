@@ -11,6 +11,8 @@ pub ASSERTIONS := "std.runtime.assertions"
 pub TESTING := "std.runtime.testing"
 TEXT := "std.runtime.text"
 NEW_TEXT := "std.runtime.new_text"
+NUMBERS := "std.runtime.numbers"
+JOINS := "std.runtime.joins"
 FILES := "std.runtime.files"
 STANDARD := "std.runtime.standard"
 ENVIRONMENT := "std.runtime.environment"
@@ -30,7 +32,7 @@ pub CHANNEL := "std.runtime.channel"
 
 # the modules whose builtins are also in the library: an object that is made with the compiler,
 # so that a build links them and doesn't compile them. std.runtime.library is its program.
-pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, FILES, STANDARD, ENVIRONMENT, LISTS]
+pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, NUMBERS, JOINS, FILES, STANDARD, ENVIRONMENT, LISTS]
 pub LIBRARY := "std.runtime.library"
 # the other modules with functions in the library
 LIBRARY_PARTS := ["std.bytes", "std.c", "std.os.path", "std.runtime.assertions", "std.runtime.fd", "std.runtime.memory", "std.runtime.sync", "std.runtime.text", "std.runtime.utf8"]
@@ -42,7 +44,9 @@ STRING_METHOD := "string_"
 pub TYPES_WITH_METHODS := {"string": STRING_METHOD, "Semaphore": "semaphore_", "WaitGroup": "waitgroup_"}
 
 BUILTINS_BY_NAME := {
-    "parse_int": "std.runtime.numbers",
+    "parse_int": NUMBERS,
+    "format_int": NUMBERS,
+    "format_uint": NUMBERS,
     "format_time": "std.runtime.calendar",
     "random_float": "std.runtime.random",
     "random_int": "std.runtime.random",
@@ -102,7 +106,10 @@ BUILTINS_BY_NAME := {
     "assert_sides": ASSERTIONS,
     "assert_failed": ASSERTIONS,
     "format_pad": NEW_TEXT,
+    "bool_to_string": TEXT,
+    "string_is_empty": TEXT,
     "string_index_of": TEXT,
+    "string_last_index_of": TEXT,
     "string_contains": TEXT,
     "string_index_of_any": TEXT,
     "string_starts_with": TEXT,
@@ -118,6 +125,16 @@ BUILTINS_BY_NAME := {
     "string_strip_prefix": TEXT,
     "string_strip_suffix": TEXT,
     "string_split_once": TEXT,
+    "string_split": NEW_TEXT,
+    "string_split_exact": NEW_TEXT,
+    "string_replace": NEW_TEXT,
+    "string_substring": NEW_TEXT,
+    "string_char_at": TEXT,
+    "string_char_at_strict": TEXT,
+    "string_eq": TEXT,
+    "string_lt": TEXT,
+    "string_lte": TEXT,
+    "string_ord": TEXT,
     "semaphore_acquire": SYNC,
     "semaphore_release": SYNC,
     "waitgroup_add": SYNC,
@@ -166,7 +183,7 @@ BUILTINS_BY_NAME := {
 # the methods of a List that are written in Pith, ...
 LIST_METHODS := ["join", "slice", "copy", "insert", "remove", "sort"]
 # ... what else calls one of these builtins, because it can show a list, a set or a map, ...
-SHOWS_VALUES := {"to_string", "assert_eq", "assert_ne"}
+pub SHOWS_VALUES := {"to_string", "assert_eq", "assert_ne"}
 # ... and the builtins: one for every kind of element that needs its own.
 LIST_BUILTINS := ["list_join", "list_join_int", "list_join_uint", "list_join_float", "list_slice_copy", "list_copy", "list_move_last", "list_remove", "list_sort_copy", "list_sort_uints_copy", "list_sort_floats_copy", "list_sort_strings_copy", "entries_text", "entries_text_int", "entries_text_uint"]
 
@@ -199,8 +216,15 @@ pub fn for_key(name: String, key: String) -> String:
             return name.substring(0, name.len() - end.len()) + key + end
     return name + key
 
+pub JOIN_BUILTINS := [
+    "text_join_2", "text_join_3", "text_join_4", "text_join_str_int", "text_join_int_str", "text_join_str_int_str", "text_join_str_int_str_str", "text_join_many",
+    "text_append_1", "text_append_2", "text_append_3", "text_append_str_int_str", "text_append_many"
+]
+
 fn all_builtins() -> Map[String, String]:
     mut all := BUILTINS_BY_NAME.copy()
+    for name in JOIN_BUILTINS:
+        all[name] = JOINS
     for name in MAP_BUILTINS:
         all[name] = MAPS
     for name in MAP_KEY_BUILTINS:
@@ -227,7 +251,7 @@ pub fn builtin_method(type_name: String, name: String) -> String:
 # the modules of the names that a program calls builtins by, and of the types whose methods
 # are builtins. a method of a String has its own name, without the start of the builtin's.
 fn modules_by_name() -> Map[String, String]:
-    mut modules := {"Set": SETS, "Map": MAPS, "Semaphore": SYNC, "WaitGroup": SYNC, "Channel": CHANNEL, "assert": ASSERTIONS, "assert_eq": ASSERTIONS, "assert_ne": ASSERTIONS}
+    mut modules := {"Set": SETS, "Map": MAPS, "Semaphore": SYNC, "WaitGroup": SYNC, "Channel": CHANNEL, "assert": ASSERTIONS, "assert_eq": ASSERTIONS, "assert_ne": ASSERTIONS, "to_string": TEXT, "int_to_string": NUMBERS, "uint_to_string": NUMBERS}
     for name, module in PITH_BUILTINS:
         if name.starts_with(STRING_METHOD):
             modules[name.substring(STRING_METHOD.len(), name.len())] = module
@@ -257,6 +281,13 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
         node := get_node(idx)
         if node.kind == "string_interp" or SHOWS_VALUES.contains(node.value):
             modules.add(LISTS)
+            modules.add(TEXT)
+            modules.add(NUMBERS)
+            modules.add(JOINS)
+        if (node.kind == "binary" and node.value == "add") or (node.kind == "assignment" and node.value == "+="):
+            modules.add(JOINS)
+        if node.kind == "index" or node.kind == "for_stmt" or node.kind == "match_expr" or node.kind == "pat_string" or (node.kind == "binary" and ["lt", "lte", "gt", "gte", "eq", "neq"].contains(node.value)):
+            modules.add(TEXT)
         if node.kind == "map":
             modules.add(MAPS)
         if node.kind == "set":
@@ -295,7 +326,8 @@ pub fn builtins_of(module_path: String) -> List[String]:
 
 # whether a builtin makes a new text from others. a call of it drops nothing.
 pub fn makes_text(name: String) -> Bool:
-    return PITH_BUILTINS.get(name).unwrap_or("") == NEW_TEXT
+    module := PITH_BUILTINS.get(name).unwrap_or("")
+    return module == NEW_TEXT or module == NUMBERS or module == JOINS
 
 # the names of the builtins in the library.
 pub fn library_builtins() -> List[String]:

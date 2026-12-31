@@ -3745,7 +3745,7 @@ endfunc
         // a string that is another one on each pass has a header of its own
         let rebound = string_ir.replace(
             "call 8 other void 0\n",
-            "call 8 other void 0\nload 20 text\ncall 21 pith_concat_cstr string 2 20 20\nstore text 21\n",
+            "call 8 other void 0\nload 20 text\ncall 21 pith_cstring_from_raw string 2 20 20\nstore text 21\n",
         );
         let func = lower_and_hoist_with_full_sets(&rebound);
         assert!(count_in_loop_header_loads(&func) > 0, "{}", func.display());

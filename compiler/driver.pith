@@ -586,21 +586,24 @@ test "a program gets the modules of the builtins that it calls, however it write
     for lines in ["m := \{\}", "m := \{1: 2\}", "f := fn(m: Map [Int, Int]) => 1"]:
         assert_eq(modules_for("fn main():\n    {lines}\n"), "maps")
     assert_eq(modules_for("fn main():\n    s := \{1, 2\}\n"), "sets")
-    # a text has a `contains` too
-    assert_eq(modules_for("fn main():\n    s := \{\}\n    print(\"\{s. contains(1)\}\")\n"), "lists maps sets text")
+    # a text has a `contains` too, and interpolation can format numbers, bools, lists, and joins
+    assert_eq(modules_for("fn main():\n    s := \{\}\n    print(\"\{s. contains(1)\}\")\n"), "joins lists maps numbers sets text")
     assert_eq(modules_for("type Names = Set[String]\n"), "sets")
     assert_eq(modules_for("fn f(s: Set # of\n  [Int]):\n    print(\"\")\n"), "sets")
     for lines in ["print(\"a\". trim())", "print((\"a\"\n    .trim()))", "f := \"a\".trim"]:
         assert_eq(modules_for("fn main():\n    {lines}\n"), "text")
     assert_eq(modules_for("fn main():\n    print(\"a\".repeat(2))\n"), "new_text")
-    # what a text shows can be a list
-    assert_eq(modules_for("fn main():\n    print(\"\{4:>10\}\")\n"), "lists new_text")
-    for lines in ["xs := [1]. copy()", "f := fn(xs: List[Int]) => xs.sort()", "[1].remove(0)", "print([1]\n        .to_string())"]:
+    # what a text shows can be a list, number, bool, or join
+    assert_eq(modules_for("fn main():\n    print(\"\{4:>10\}\")\n"), "joins lists new_text numbers text")
+    for lines in ["xs := [1]. copy()", "f := fn(xs: List[Int]) => xs.sort()", "[1].remove(0)"]:
         assert_eq(modules_for("fn main():\n    {lines}\n"), "lists")
+    assert_eq(modules_for("fn main():\n    print([1]\n        .to_string())\n"), "joins lists numbers text")
     assert_eq(modules_for("fn main():\n    s := Semaphore (1)\n    s.acquire()\n"), "sync")
-    for lines in ["c := Channel [Int](1)", "f := fn(c: Channel[Int]) => 1", "n := select:\n        timeout 5 => 1"]:
+    assert_eq(modules_for("fn main():\n    c := Channel [Int](1)\n"), "channel text")
+    for lines in ["f := fn(c: Channel[Int]) => 1", "n := select:\n        timeout 5 => 1"]:
         assert_eq(modules_for("fn main():\n    {lines}\n"), "channel")
 
 test "a name in a comment or a text is no call":
     assert_eq(modules_for("# a Set[Int], or read_file\nfn main():\n    print(\"Set[Int] assert\")\n"), "")
-    assert_eq(modules_for("fn main():\n    xs := [1]\n    xs[0] = 2\n    Sum(1).add(2)\n"), "")
+    # indexing loads text before types are known, but neither xs[0] nor Sum(1).add(2) pulls maps or sets
+    assert_eq(modules_for("fn main():\n    xs := [1]\n    xs[0] = 2\n    Sum(1).add(2)\n"), "text")

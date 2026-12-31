@@ -28,6 +28,10 @@ impl Lowering:
     pub fn call(call: Call):
         name := call.callee
         if let function = self.program.functions.get(name):
+            if name == "string_eq" and call.arguments.len() == 2 and not self.runtime.is_on("quarantine"):
+                if let value = self.compare_literal(call, self.values(call.arguments)):
+                    self.set(call.result, value)
+                    return
             self.call_function(function, call)
             return
         values := self.values(call.arguments)
@@ -186,8 +190,6 @@ impl Lowering:
         if values.len() == 1:
             if let value = self.inline_release(call, values[0]):
                 return value
-        if name == "pith_cstring_eq" and values.len() == 2:
-            return self.compare_literal(call, values)
         if name == "pith_list_get_value_strict" and values.len() == 2 and call.kind == "float":
             return self.as_word(self.instruction("call double @pith.list_get_strict_float({words_text(values)})"))
         if let kind = read_kind(name):
@@ -267,10 +269,11 @@ impl Lowering:
     # compare a string with a literal, whose first two bytes are known here. none
     # when neither is one.
     fn compare_literal(call: Call, values: List[String]) -> String?:
+        fallback := if self.program.functions.contains_key(call.callee): self.program.symbol_of(call.callee) else: "@{call.callee}"
         for literal in [1, 0]:
             if let prefix = self.literal_prefix(call.arguments[literal]):
                 bytes := "i8 {signed(prefix % 256, 8)}, i8 {signed(prefix / 256, 8)}"
-                return self.instruction("call i64 @pith.str_eq_lit(i64 {values[1 - literal]}, i64 {values[literal]}, {bytes})")
+                return self.instruction("call i64 @pith.str_eq_lit(i64 {values[1 - literal]}, i64 {values[literal]}, {bytes}, ptr {fallback})")
         return none
 
     # a conversion between number types.
@@ -351,18 +354,33 @@ impl Lowering:
         shift := self.runtime.number("JOIN_INT_SHIFT")
         return if parts > most: 0 else: bit_shl(bit_shr(count, shift), shift)
 
-    # call a runtime join, with its arguments padded to the number it takes.
-    fn call_join(name: String, first: List[String], parts: List[String], count: Int) -> String:
+    # call a join function of the library, padded to `count` arguments.
+    fn call_join(name: String, first: List[String], parts: List[String], count: Int, mark: String) -> String:
         mut values := first
         values.extend(parts)
         while values.len() < count:
             values.push("0")
-        return self.instruction("call i64 @{name}({words_text(values)}){Kept.Lists.mark()}")
+        return self.instruction("call i64 {self.program.symbol_of(name)}({words_text(values)}){mark}")
 
     # join some parts to a new string.
     pub fn concat(result: String, count: Int, registers: List[String]):
         mut parts := self.values(registers)
         most := self.runtime.number("CONCAT_MANY_MAX")
+        shift := self.runtime.number("JOIN_INT_SHIFT")
+        if parts.len() <= most:
+            ints := bit_and(bit_shr(count, shift), bit_shl(1, parts.len()) - 1)
+            specialized := match (parts.len(), ints):
+                (2, 0) => "text_join_2"
+                (2, 1) => "text_join_int_str"
+                (2, 2) => "text_join_str_int"
+                (3, 0) => "text_join_3"
+                (3, 2) => "text_join_str_int_str"
+                (4, 0) => "text_join_4"
+                (4, 2) => "text_join_str_int_str_str"
+                _ => ""
+            if specialized != "":
+                self.set(result, self.call_join(specialized, [], parts, parts.len(), Kept.All.mark()))
+                return
         bits := self.integer_bits(count, parts.len(), most)
         # the text so far is the first part of the next group
         mut joined: List[String] := []
@@ -371,7 +389,7 @@ impl Lowering:
             size := joined.len() + taken
             mut group := joined.copy()
             group.extend(parts.slice(0, taken))
-            next := self.call_join("pith_concat_cstr_many", ["{bit_or(size, bits)}"], group, most + 1)
+            next := self.call_join("text_join_many", ["{bit_or(size, bits)}"], group, most + 1, Kept.All.mark())
             for text in joined:
                 self.statement("call void @pith_cstring_release(i64 {text}){Kept.Lists.mark()}")
             joined = [next]
@@ -384,9 +402,21 @@ impl Lowering:
         mut joined := values[0]
         mut parts := values.slice(1, values.len())
         most := self.runtime.number("APPEND_MANY_MAX")
+        shift := self.runtime.number("JOIN_INT_SHIFT")
+        if parts.len() <= most:
+            ints := bit_and(bit_shr(count, shift), bit_shl(1, parts.len()) - 1)
+            specialized := match (parts.len(), ints):
+                (1, 0) => "text_append_1"
+                (2, 0) => "text_append_2"
+                (3, 0) => "text_append_3"
+                (3, 2) => "text_append_str_int_str"
+                _ => ""
+            if specialized != "":
+                self.set(result, self.call_join(specialized, [joined], parts, parts.len() + 1, Kept.Lists.mark()))
+                return
         bits := self.integer_bits(count, parts.len(), most)
         while not parts.is_empty():
             size := min(most, parts.len())
-            joined = self.call_join("pith_cstring_append_many", ["{bit_or(size, bits)}", joined], parts.slice(0, size), most + 2)
+            joined = self.call_join("text_append_many", ["{bit_or(size, bits)}", joined], parts.slice(0, size), most + 2, Kept.Lists.mark())
             parts = parts.slice(size, parts.len())
         self.set(result, joined)

@@ -5,6 +5,7 @@
 
 extern "pith":
     fn pith_string_copy(start: Pointer, length: Int) -> String
+    fn pith_cstring_byte_at_strict(text: Pointer, index: Int) -> Int
 
 extern "c":
     fn memcmp(one: Pointer, other: Pointer, count: Int) -> Int32
@@ -13,9 +14,108 @@ extern "c":
 # looking
 # ---------------------------------------------------------------
 
+# `text.is_empty()`: whether the text has no bytes.
+pub fn string_is_empty(text: String) -> Bool:
+    return text.len() == 0
+
 # `text.index_of(part)`: the first place that has the part, or -1. "" is at 0.
 pub fn string_index_of(text: String, part: String) -> Int:
     return pith_cstring_index_of_from(text, part, 0)
+
+# `text.last_index_of(part)`: the last place that has the part, or -1. "" is at the end.
+pub fn string_last_index_of(text: String, part: String) -> Int:
+    size := part.len()
+    if size == 0:
+        return text.len()
+    mut at := text.len() - size
+    if at < 0:
+        return -1
+    haystack := text.pointer()
+    needle := part.pointer()
+    first := unsafe needle.load[UInt8]()
+    if size == 1:
+        while at >= 0:
+            if (unsafe haystack.load[UInt8](at)) == first:
+                return at
+            at -= 1
+        return -1
+    last := unsafe needle.load[UInt8](size - 1)
+    while at >= 0:
+        if (unsafe haystack.load[UInt8](at)) == first and (unsafe haystack.load[UInt8](at + size - 1)) == last:
+            if size == 2 or (unsafe memcmp(haystack.offset(at + 1), needle.offset(1), size - 2)) == 0:
+                return at
+        at -= 1
+    return -1
+
+# the text of a Bool, for `value.to_string()` and string interpolation.
+pub fn bool_to_string(value: Bool) -> String:
+    return if value: "true" else: "false"
+
+# one byte of `text` as a 1-byte String, or "" when out of range (for `for c in s`).
+pub fn string_char_at(text: String, index: Int) -> String:
+    if index < 0 or index >= text.len():
+        return ""
+    return chr(unsafe text.pointer().load[UInt8](index).to_int())
+
+# one byte of `text` as a 1-byte String, aborting when out of range (for `s[i]`).
+pub fn string_char_at_strict(text: String, index: Int) -> String:
+    if index < 0 or index >= text.len():
+        return chr(unsafe pith_cstring_byte_at_strict(text.pointer(), index))
+    return chr(unsafe text.pointer().load[UInt8](index).to_int())
+
+# `a == b` on strings: same bytes and same length.
+pub fn string_eq(a: String, b: String) -> Bool:
+    pa := a.pointer()
+    pb := b.pointer()
+    if pa.address() == pb.address():
+        return true
+    if pa.is_null() or pb.is_null():
+        return false
+    if (unsafe pa.load[UInt8]()) != (unsafe pb.load[UInt8]()):
+        return false
+    la := a.len()
+    if la != b.len():
+        return false
+    if la <= 1:
+        return true
+    if la <= 8:
+        if la >= 4:
+            tail := la.wrapping_sub(4)
+            return (unsafe pa.load[UInt32]()) == (unsafe pb.load[UInt32]()) and (unsafe pa.load[UInt32](tail)) == (unsafe pb.load[UInt32](tail))
+        if la == 2:
+            return (unsafe pa.load[UInt8](1)) == (unsafe pb.load[UInt8](1))
+        return (unsafe pa.load[UInt16](1)) == (unsafe pb.load[UInt16](1))
+    return (unsafe memcmp(pa.offset(1), pb.offset(1), la.wrapping_sub(1))) == 0
+
+# `a < b` on strings: unsigned byte order, then shorter before longer.
+pub fn string_lt(a: String, b: String) -> Bool:
+    pa := a.pointer()
+    pb := b.pointer()
+    if pa.address() == pb.address():
+        return false
+    if pa.is_null():
+        return true
+    if pb.is_null():
+        return false
+    la := a.len()
+    lb := b.len()
+    common := min(la, lb)
+    if common > 0:
+        cmp := unsafe memcmp(pa, pb, common)
+        if cmp != 0:
+            return cmp < 0
+    return la < lb
+
+# `a <= b` on strings.
+pub fn string_lte(a: String, b: String) -> Bool:
+    return not string_lt(b, a)
+
+# the builtin `ord(text)`: first byte as 0..255, or 0 for empty/null.
+pub fn string_ord(text: String) -> Int:
+    ptr := text.pointer()
+    if ptr.is_null():
+        return 0
+    return (unsafe ptr.load[UInt8]()).to_int()
 
 # `text.contains(part)`: whether the text has the part somewhere.
 pub fn string_contains(text: String, part: String) -> Bool:
@@ -91,3 +191,67 @@ pub fn string_split_once(text: String, separator: String) -> (String, String)?:
     if at < 0:
         return none
     return (piece(text, 0, at), piece(text, at + separator.len(), text.len()))
+
+test "last_index_of handles non-utf8 bytes and empty needles":
+    ff := chr(0xff)
+    fe := chr(0xfe)
+    e9 := chr(0xe9)
+    assert_eq(("a." + ff + "." + e9).last_index_of("."), 3)
+    assert_eq((ff + fe + ff).last_index_of(ff), 2)
+    assert_eq((ff + fe + ff).last_index_of(ff + fe), 0)
+    assert_eq(ff.last_index_of(""), 1)
+    assert_eq(ff.last_index_of(ff + ff), -1)
+    assert_eq("é.é".last_index_of("é"), 3)
+    assert_eq("".last_index_of(""), 0)
+    assert_eq("".last_index_of("a"), -1)
+    assert("".is_empty())
+    assert(not ff.is_empty())
+    assert_eq(true.to_string(), "true")
+    assert_eq(false.to_string(), "false")
+
+test "ord, indexing, and string ordering handle unsigned bytes and NUL":
+    assert_eq(ord("é"), 195)
+    assert_eq(ord("A"), 65)
+    assert_eq(ord(""), 0)
+    nul := chr(0)
+    assert_eq(ord(nul), 0)
+    assert("a" < "b")
+    assert("ab" < "abc")
+    assert(not ("abc" < "ab"))
+    assert(chr(0x7f) < chr(0x80))
+    assert(("a" + nul + "b") < ("a" + nul + "c"))
+    assert("a" <= "a")
+    assert("a" <= "b")
+    assert(not ("b" <= "a"))
+    mut seen := ""
+    for ch in "ab":
+        seen += ch
+    assert_eq(seen, "ab")
+    assert_eq("abc"[1], "b")
+    oob := isolate_call(fn():
+        _ch := "abc"[3]
+    )
+    assert(oob.contains("string index out of bounds: 3 for string of length 3"))
+
+test "string_eq covers empty, short, embedded NUL, and long strings":
+    nul := chr(0)
+    assert(string_eq("", ""))
+    assert(not string_eq("", "a"))
+    assert(string_eq("a", "a"))
+    assert(string_eq("ab", "a" + "b"))
+    assert(not string_eq("ab", "ac"))
+    assert(string_eq("abc", "a" + "bc"))
+    assert(not string_eq("abc", "abd"))
+    assert(string_eq("abcd", "ab" + "cd"))
+    assert(not string_eq("abcd", "abce"))
+    assert(string_eq("abcdefg", "abc" + "defg"))
+    assert(not string_eq("abcdefg", "abcdeFg"))
+    assert(string_eq("abcdefgh", "abcd" + "efgh"))
+    assert(not string_eq("abcdefgh", "abcdefgi"))
+    assert(string_eq("a" + nul + "b", "a" + nul + "b"))
+    assert(not string_eq("a" + nul + "b", "a" + nul + "c"))
+    long_a := "0123456789abcdef" + "xyz"
+    long_b := "0123456789abcdef" + "xyz"
+    long_c := "0123456789abcdef" + "xyZ"
+    assert(string_eq(long_a, long_b))
+    assert(not string_eq(long_a, long_c))

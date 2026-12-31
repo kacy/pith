@@ -18,7 +18,7 @@ const _: () = assert!(CSTRING_STATIC_MAGIC == CSTRING_MAGIC | 1);
 /// Mirrors `runtime_core::cstring::cstring_header_len`. Uses the zeroed `.rodata`
 /// sentinel (`PITH_INVALID_HANDLE_SENTINEL + CSTRING_HEADER_SIZE`) as the
 /// stand-in and `loop_hoist::HEADER_FLAGS` (NOT `readonly`, since
-/// `pith_cstring_append_many` mutates `data_len` in place and `pith_cstring_release`
+/// `pith_string_grow_unique` mutates `data_len` in place and `pith_cstring_release`
 /// scrubs `magic` and recycles the block).
 fn cstring_header(
     codegen: &mut CodeGen,
@@ -116,7 +116,7 @@ pub(super) fn inline_cstring_len(
 
 /// Inline `s == "literal"`. Two different strings nearly always differ in
 /// their first two bytes, so those are tested here and only a match that is
-/// not the same literal calls `pith_cstring_eq`.
+/// not the same literal calls `string_eq`.
 ///
 /// The reads stay inside `s`: every non-null string has a readable byte 0,
 /// its terminator if it is empty, and byte 1 is read only once byte 0 has

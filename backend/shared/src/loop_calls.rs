@@ -32,12 +32,7 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
     "pith_cstring_byte_at",
     "pith_cstring_byte_at_strict",
     "pith_cstring_len",
-    "pith_cstring_eq",
-    "pith_cstring_lt",
-    "pith_cstring_lte",
-    "pith_cstring_is_empty",
     "pith_cstring_index_of_from",
-    "pith_cstring_last_index_of",
     "pith_cstring_index_of_any_from",
     "pith_cstring_index_of_multi_from",
     "pith_cstring_retain",
@@ -77,11 +72,20 @@ pub const LOOP_ALLOC_BYTES_CALLS: &[&str] = &[
 /// modifying any other handle.
 pub const LOOP_ALLOC_CSTRING_CALLS: &[&str] = &[
     "pith_cstring_from_raw",
-    "pith_cstring_substring",
+    "string_substring",
     "bytes_to_string_utf8",
     "bytes_substring_utf8",
-    "int_to_string",
+    "format_int",
+    "format_uint",
     "float_to_string",
+    "text_join_2",
+    "text_join_3",
+    "text_join_4",
+    "text_join_int_str",
+    "text_join_str_int",
+    "text_join_str_int_str",
+    "text_join_str_int_str_str",
+    "text_join_many",
 ];
 
 /// Runtime retain calls that validate/dereference their `List` handle argument
@@ -122,12 +126,23 @@ pub const LOOP_PRESERVE_LIVE_CALLS: &[&str] = &[
     "bytes_scan_json_structural",
 ];
 
-/// The C functions that a ByteBuffer grows and is filled with, by what the IR calls them.
-/// Its storage has no header.
-pub const LOOP_STORAGE_CALLS: &[&str] =
-    &["c.memcpy", "c.realloc", "c.pith_storage_take", "c.pith_runtime_error"];
+/// The C functions that a ByteBuffer or string helper uses without touching other handles.
+pub const LOOP_STORAGE_CALLS: &[&str] = &[
+    "c.memcpy",
+    "c.memcmp",
+    "c.memset",
+    "c.realloc",
+    "c.pith_storage_take",
+    "c.pith_runtime_error",
+    "c.pith_string_copy",
+    "c.pith_string_new",
+    "c.pith_string_room",
+    "c.pith_string_in_room",
+    "c.pith_string_split_error",
+    "c.pith_cstring_byte_at_strict",
+];
 
-/// The functions of `std/runtime/lists.pith` that make a new list or text and change nothing
+/// The functions of `std/runtime/` in the library that make a new list or text and change nothing
 /// else. LLVM reads the bodies of a program's own functions, and these are in the library.
 pub const LOOP_LIBRARY_CALLS: &[&str] = &[
     "list_slice_copy",
@@ -139,6 +154,16 @@ pub const LOOP_LIBRARY_CALLS: &[&str] = &[
     "list_join",
     "list_join_int",
     "list_join_uint",
+    "string_to_upper",
+    "string_to_lower",
+    "string_repeat",
+    "string_pad_left",
+    "string_pad_right",
+    "format_pad",
+    "string_split",
+    "string_split_exact",
+    "string_replace",
+    "string_eq",
 ];
 
 /// Every call that leaves the headers of the lists, bytes and strings a loop
@@ -161,10 +186,25 @@ mod tests {
     #[test]
     fn every_name_is_one_of_a_function() {
         let lists = include_str!("../../../std/runtime/lists.pith");
+        let text = include_str!("../../../std/runtime/text.pith");
+        let new_text = include_str!("../../../std/runtime/new_text.pith");
+        let numbers = include_str!("../../../std/runtime/numbers.pith");
+        let joins = include_str!("../../../std/runtime/joins.pith");
         let bytes = include_str!("../../../std/bytes.pith");
         let is_known = |name: &str| match name.strip_prefix("c.") {
-            Some(symbol) => bytes.contains(&format!(" fn {symbol}(")),
-            None => runtime_decl(name).is_some() || lists.contains(&format!("pub fn {name}(")),
+            Some(symbol) => {
+                let decl = format!(" fn {symbol}(");
+                bytes.contains(&decl) || text.contains(&decl) || new_text.contains(&decl)
+            }
+            None => {
+                let decl = format!("pub fn {name}(");
+                runtime_decl(name).is_some()
+                    || lists.contains(&decl)
+                    || text.contains(&decl)
+                    || new_text.contains(&decl)
+                    || numbers.contains(&decl)
+                    || joins.contains(&decl)
+            }
         };
         let others = [
             LOOP_RETAIN_LIST_CALLS,

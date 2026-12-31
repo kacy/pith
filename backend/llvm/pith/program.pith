@@ -152,11 +152,15 @@ impl Program:
     pub fn is_builtin(name: String) -> Bool:
         return not self.functions.contains_key(name)
 
+    # whether `name` is an imported function from the prebuilt library.
+    fn is_imported(name: String) -> Bool:
+        return self.in_library.contains(name) and not self.exports.contains(name)
+
     # the mark for a call to `name`, or "" for one that may change headers.
     pub fn mark_of(name: String) -> String:
         if let kept = self.keepers.get(name):
             return kept.mark()
-        return if self.reads_a_map(name) or self.is_builtin(name) and self.runtime.keeps.contains(name): Kept.All.mark() else: ""
+        return if self.reads_a_map(name) or (self.is_builtin(name) or self.is_imported(name)) and self.runtime.keeps.contains(name): Kept.All.mark() else: ""
 
     # whether a call to `name` only reads a map of the runtime.
     fn reads_a_map(name: String) -> Bool:
@@ -166,7 +170,7 @@ impl Program:
     pub fn keeps_lists(name: String) -> Bool:
         if self.reads_a_map(name):
             return true
-        return if self.is_builtin(name): self.runtime_keeps(name, Kept.Lists) else: self.keepers.contains_key(name)
+        return if self.is_builtin(name) or self.is_imported(name): self.runtime_keeps(name, Kept.Lists) else: self.keepers.contains_key(name)
 
     # whether a runtime function leaves these headers alone.
     fn runtime_keeps(name: String, kept: Kept) -> Bool:
@@ -256,7 +260,7 @@ impl Program:
         mut own: List[String] := []
         for instruction in function.code:
             if let call = instruction.named_call():
-                if self.functions.contains_key(call.callee):
+                if self.functions.contains_key(call.callee) and not self.is_imported(call.callee):
                     own.push(call.callee)
                 elif not self.runtime_keeps(call.callee, kept):
                     return none

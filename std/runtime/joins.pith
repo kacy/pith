@@ -1,0 +1,394 @@
+# std.runtime.joins: string concatenation and in-place append helpers.
+#
+# these functions work on raw string pointers and integer values so the compiler's
+# `concat`, `concatn`, and `appendn` instructions call them without extra retain/release
+# traffic. no function here may concatenate or interpolate strings.
+
+from std.runtime.numbers import int_text_len, write_int_text
+
+extern "pith":
+    fn pith_string_new(length: Int) -> Pointer
+    fn pith_cstring_len(text: Pointer) -> Int
+    fn pith_cstring_release(text: Pointer)
+    fn pith_string_grow_unique(base: Pointer, added: Int) -> Pointer
+
+extern "c":
+    fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
+
+LARGEST_INT := 9223372036854775807
+MOST_CONCAT_PARTS := 8
+MOST_APPEND_PARTS := 7
+FIRST_INT_BIT := 8
+
+fn len_of(text: Pointer) -> Int:
+    return if text.is_null(): 0 else: unsafe pith_cstring_len(text)
+
+fn checked_add(a: Int, b: Int) -> Int:
+    if b > LARGEST_INT.wrapping_sub(a):
+        unsafe pith_string_new(-1)
+    return a.wrapping_add(b)
+
+unsafe fn copy_bytes(target: Pointer, source: Pointer, size: Int) -> Pointer:
+    if size <= 0:
+        return target
+    if size <= 16:
+        if size >= 8:
+            tail := size.wrapping_sub(8)
+            target.store[UInt64](source.load[UInt64]())
+            target.store[UInt64](source.load[UInt64](tail), tail)
+        elif size >= 4:
+            tail := size.wrapping_sub(4)
+            target.store[UInt32](source.load[UInt32]())
+            target.store[UInt32](source.load[UInt32](tail), tail)
+        elif size >= 2:
+            tail := size.wrapping_sub(2)
+            target.store[UInt16](source.load[UInt16]())
+            target.store[UInt16](source.load[UInt16](tail), tail)
+        else:
+            target.store[UInt8](source.load[UInt8]())
+    else:
+        memcpy(target, source, size)
+    return target.offset(size)
+
+fn is_int_part(ints: Int, index: Int) -> Bool:
+    return bit_and(bit_shr(ints, index), 1) == 1
+
+# ---------------------------------------------------------------
+# specialized joins (2 to 4 parts)
+# ---------------------------------------------------------------
+
+# join two strings, returning null only when both inputs are null.
+pub fn text_join_2(a: Pointer, b: Pointer) -> Pointer:
+    if a.is_null() and b.is_null():
+        return Pointer(0)
+    la := len_of(a)
+    lb := len_of(b)
+    total := checked_add(la, lb)
+    unsafe:
+        out := pith_string_new(total)
+        at := copy_bytes(out, a, la)
+        copy_bytes(at, b, lb)
+        return out
+
+# join three strings, returning null only when all inputs are null.
+pub fn text_join_3(a: Pointer, b: Pointer, c: Pointer) -> Pointer:
+    if a.is_null() and b.is_null() and c.is_null():
+        return Pointer(0)
+    la := len_of(a)
+    lb := len_of(b)
+    lc := len_of(c)
+    total := checked_add(checked_add(la, lb), lc)
+    unsafe:
+        out := pith_string_new(total)
+        mut at := copy_bytes(out, a, la)
+        at = copy_bytes(at, b, lb)
+        copy_bytes(at, c, lc)
+        return out
+
+# join four strings, returning null only when all inputs are null.
+pub fn text_join_4(a: Pointer, b: Pointer, c: Pointer, d: Pointer) -> Pointer:
+    if a.is_null() and b.is_null() and c.is_null() and d.is_null():
+        return Pointer(0)
+    la := len_of(a)
+    lb := len_of(b)
+    lc := len_of(c)
+    ld := len_of(d)
+    total := checked_add(checked_add(checked_add(la, lb), lc), ld)
+    unsafe:
+        out := pith_string_new(total)
+        mut at := copy_bytes(out, a, la)
+        at = copy_bytes(at, b, lb)
+        at = copy_bytes(at, c, lc)
+        copy_bytes(at, d, ld)
+        return out
+
+# join a string followed by a decimal integer (`"{a}{n}"`).
+pub fn text_join_str_int(a: Pointer, n: Int) -> Pointer:
+    la := len_of(a)
+    ln := int_text_len(n)
+    total := checked_add(la, ln)
+    unsafe:
+        out := pith_string_new(total)
+        at := copy_bytes(out, a, la)
+        write_int_text(at, n, ln)
+        return out
+
+# join a decimal integer followed by a string (`"{n}{a}"`).
+pub fn text_join_int_str(n: Int, a: Pointer) -> Pointer:
+    ln := int_text_len(n)
+    la := len_of(a)
+    total := checked_add(ln, la)
+    unsafe:
+        out := pith_string_new(total)
+        write_int_text(out, n, ln)
+        copy_bytes(out.offset(ln), a, la)
+        return out
+
+# join string, decimal integer, string (`"{a}{n}{b}"`).
+pub fn text_join_str_int_str(a: Pointer, n: Int, b: Pointer) -> Pointer:
+    la := len_of(a)
+    ln := int_text_len(n)
+    lb := len_of(b)
+    total := checked_add(checked_add(la, ln), lb)
+    unsafe:
+        out := pith_string_new(total)
+        at := copy_bytes(out, a, la)
+        write_int_text(at, n, ln)
+        copy_bytes(at.offset(ln), b, lb)
+        return out
+
+# join string, decimal integer, string, string (`"{a}{n}{b}{c}"`).
+pub fn text_join_str_int_str_str(a: Pointer, n: Int, b: Pointer, c: Pointer) -> Pointer:
+    la := len_of(a)
+    ln := int_text_len(n)
+    lb := len_of(b)
+    lc := len_of(c)
+    total := checked_add(checked_add(checked_add(la, ln), lb), lc)
+    unsafe:
+        out := pith_string_new(total)
+        mut at := copy_bytes(out, a, la)
+        write_int_text(at, n, ln)
+        at = copy_bytes(at.offset(ln), b, lb)
+        copy_bytes(at, c, lc)
+        return out
+
+# ---------------------------------------------------------------
+# general multi-part join (up to 8 parts)
+# ---------------------------------------------------------------
+
+# join up to 8 parts into one fresh string. the low byte of `packed` is the part count,
+# and bit `8 + i` is set when part `i` is a signed Int formatted in decimal.
+pub fn text_join_many(packed: Int, s0: Int, s1: Int, s2: Int, s3: Int, s4: Int, s5: Int, s6: Int, s7: Int) -> Pointer:
+    count := min(bit_and(packed, 0xff), MOST_CONCAT_PARTS)
+    ints := bit_and(bit_shr(packed, FIRST_INT_BIT), bit_shl(1, count) - 1)
+    parts: Array[Int, 8] := [s0, s1, s2, s3, s4, s5, s6, s7]
+    mut sizes := Array[Int, 8](0)
+    mut total := 0
+    mut any := ints != 0
+    for i in 0..count:
+        if is_int_part(ints, i):
+            size := int_text_len(parts[i])
+            sizes[i] = size
+            total = checked_add(total, size)
+        else:
+            p := parts[i]
+            if p != 0:
+                any = true
+                size := unsafe pith_cstring_len(Pointer(p))
+                sizes[i] = size
+                total = checked_add(total, size)
+    if not any:
+        return Pointer(0)
+    unsafe:
+        out := pith_string_new(total)
+        mut at := out
+        for i in 0..count:
+            size := sizes[i]
+            if is_int_part(ints, i):
+                write_int_text(at, parts[i], size)
+                at = at.offset(size)
+            else:
+                at = copy_bytes(at, Pointer(parts[i]), size)
+        return out
+
+# ---------------------------------------------------------------
+# in-place appends (consuming caller's count on `base`)
+# ---------------------------------------------------------------
+
+# `base + a`, mutating `base` in place when uniquely owned and non-aliasing.
+pub fn text_append_1(base: Pointer, a: Pointer) -> Pointer:
+    la := len_of(a)
+    if a.address() != base.address():
+        before := len_of(base)
+        room := unsafe pith_string_grow_unique(base, la)
+        if not room.is_null():
+            unsafe copy_bytes(room.offset(before), a, la)
+            return room
+    fresh := text_join_2(base, a)
+    unsafe pith_cstring_release(base)
+    return fresh
+
+# `base + a + b`, mutating `base` in place when uniquely owned and non-aliasing.
+pub fn text_append_2(base: Pointer, a: Pointer, b: Pointer) -> Pointer:
+    la := len_of(a)
+    lb := len_of(b)
+    added := checked_add(la, lb)
+    if a.address() != base.address() and b.address() != base.address():
+        before := len_of(base)
+        room := unsafe pith_string_grow_unique(base, added)
+        if not room.is_null():
+            unsafe:
+                at := copy_bytes(room.offset(before), a, la)
+                copy_bytes(at, b, lb)
+            return room
+    fresh := text_join_3(base, a, b)
+    unsafe pith_cstring_release(base)
+    return fresh
+
+# `base + a + b + c`, mutating `base` in place when uniquely owned and non-aliasing.
+pub fn text_append_3(base: Pointer, a: Pointer, b: Pointer, c: Pointer) -> Pointer:
+    la := len_of(a)
+    lb := len_of(b)
+    lc := len_of(c)
+    added := checked_add(checked_add(la, lb), lc)
+    if a.address() != base.address() and b.address() != base.address() and c.address() != base.address():
+        before := len_of(base)
+        room := unsafe pith_string_grow_unique(base, added)
+        if not room.is_null():
+            unsafe:
+                mut at := copy_bytes(room.offset(before), a, la)
+                at = copy_bytes(at, b, lb)
+                copy_bytes(at, c, lc)
+            return room
+    fresh := text_join_4(base, a, b, c)
+    unsafe pith_cstring_release(base)
+    return fresh
+
+# `base + a + n + b`, mutating `base` in place when uniquely owned and non-aliasing.
+pub fn text_append_str_int_str(base: Pointer, a: Pointer, n: Int, b: Pointer) -> Pointer:
+    la := len_of(a)
+    ln := int_text_len(n)
+    lb := len_of(b)
+    added := checked_add(checked_add(la, ln), lb)
+    if a.address() != base.address() and b.address() != base.address():
+        before := len_of(base)
+        room := unsafe pith_string_grow_unique(base, added)
+        if not room.is_null():
+            unsafe:
+                at := copy_bytes(room.offset(before), a, la)
+                write_int_text(at, n, ln)
+                copy_bytes(at.offset(ln), b, lb)
+            return room
+    fresh := text_join_many(bit_or(4, bit_shl(4, FIRST_INT_BIT)), base.address(), a.address(), n, b.address(), 0, 0, 0, 0)
+    unsafe pith_cstring_release(base)
+    return fresh
+
+# append up to 7 parts onto `base`, consuming the caller's count on `base`.
+pub fn text_append_many(packed: Int, base: Int, s0: Int, s1: Int, s2: Int, s3: Int, s4: Int, s5: Int, s6: Int) -> Pointer:
+    count := min(bit_and(packed, 0xff), MOST_APPEND_PARTS)
+    ints := bit_and(bit_shr(packed, FIRST_INT_BIT), bit_shl(1, count) - 1)
+    parts: Array[Int, 7] := [s0, s1, s2, s3, s4, s5, s6]
+    mut sizes := Array[Int, 7](0)
+    mut added := 0
+    mut reads_base := false
+    for i in 0..count:
+        is_num := is_int_part(ints, i)
+        if not is_num and parts[i] == base:
+            reads_base = true
+        size := if is_num: int_text_len(parts[i]) else: len_of(Pointer(parts[i]))
+        sizes[i] = size
+        added = checked_add(added, size)
+    base_ptr := Pointer(base)
+    if not reads_base:
+        before := len_of(base_ptr)
+        room := unsafe pith_string_grow_unique(base_ptr, added)
+        if not room.is_null():
+            unsafe:
+                mut at := room.offset(before)
+                for i in 0..count:
+                    size := sizes[i]
+                    if is_int_part(ints, i):
+                        write_int_text(at, parts[i], size)
+                        at = at.offset(size)
+                    else:
+                        at = copy_bytes(at, Pointer(parts[i]), size)
+            return room
+    fresh := text_join_many(bit_or(count + 1, bit_shl(ints, FIRST_INT_BIT + 1)), base, s0, s1, s2, s3, s4, s5, s6)
+    unsafe pith_cstring_release(base_ptr)
+    return fresh
+
+# compare a raw owned string pointer against `expected` and release `raw`.
+fn check_owned(raw: Pointer, expected: String):
+    assert(not raw.is_null())
+    got_len := unsafe pith_cstring_len(raw)
+    assert_eq(got_len, expected.len())
+    exp_ptr := expected.pointer()
+    for i in 0..got_len:
+        assert_eq((unsafe raw.load[UInt8](i)).to_int(), (unsafe exp_ptr.load[UInt8](i)).to_int())
+    unsafe pith_cstring_release(raw)
+
+test "text_join specialized shapes handle text, ints, empty strings, and null":
+    assert(text_join_2(Pointer(0), Pointer(0)).is_null())
+    assert(text_join_3(Pointer(0), Pointer(0), Pointer(0)).is_null())
+    assert(text_join_4(Pointer(0), Pointer(0), Pointer(0), Pointer(0)).is_null())
+    check_owned(text_join_2(Pointer(0), "hi".pointer()), "hi")
+    check_owned(text_join_2("hi".pointer(), Pointer(0)), "hi")
+    check_owned(text_join_2("ab".pointer(), "cd".pointer()), "abcd")
+    check_owned(text_join_3("a".pointer(), Pointer(0), "c".pointer()), "ac")
+    check_owned(text_join_4("a".pointer(), "b".pointer(), "c".pointer(), "d".pointer()), "abcd")
+    check_owned(text_join_str_int("n=".pointer(), -9223372036854775807 - 1), "n=-9223372036854775808")
+    check_owned(text_join_str_int(Pointer(0), 42), "42")
+    check_owned(text_join_int_str(0, "ms".pointer()), "0ms")
+    check_owned(text_join_int_str(-7, Pointer(0)), "-7")
+    check_owned(text_join_str_int_str("[".pointer(), 99, "]".pointer()), "[99]")
+    check_owned(text_join_str_int_str_str("id=".pointer(), 12345, " HTTP/1.1".pointer(), "\r\n".pointer()), "id=12345 HTTP/1.1\r\n")
+
+test "text_join_many masks high int bits and joins up to 8 parts":
+    # count = 1, bit 9 set (beyond count): must treat part 0 as a string, not an int
+    packed_masked := bit_or(1, bit_shl(2, FIRST_INT_BIT))
+    check_owned(text_join_many(packed_masked, "ok".pointer().address(), 0, 0, 0, 0, 0, 0, 0), "ok")
+    # all-null non-int parts return null
+    assert(text_join_many(3, 0, 0, 0, 0, 0, 0, 0, 0).is_null())
+    # single int part with zero value still produces "0"
+    check_owned(text_join_many(bit_or(1, bit_shl(1, FIRST_INT_BIT)), 0, 0, 0, 0, 0, 0, 0, 0), "0")
+    # 8 mixed parts (indices 1, 3, 5, 7 are ints -> mask 0b10101010 = 170)
+    packed_8 := bit_or(8, bit_shl(170, FIRST_INT_BIT))
+    out := text_join_many(
+        packed_8,
+        "a=".pointer().address(),
+        1,
+        ",b=".pointer().address(),
+        -2,
+        ",c=".pointer().address(),
+        300,
+        ",d=".pointer().address(),
+        -9223372036854775807 - 1
+    )
+    check_owned(out, "a=1,b=-2,c=300,d=-9223372036854775808")
+
+test "text_append handles unique growth, static fallback, and self-aliasing":
+    # static literal base falls back to fresh copy
+    check_owned(text_append_1("hi".pointer(), "!".pointer()), "hi!")
+    # unique heap base grows in place across size classes
+    mut buf := text_join_2("start".pointer(), ":".pointer())
+    buf = text_append_1(buf, "a".pointer())
+    buf = text_append_2(buf, "b".pointer(), "c".pointer())
+    buf = text_append_3(buf, "d".pointer(), "e".pointer(), "f".pointer())
+    buf = text_append_str_int_str(buf, "[".pointer(), 42, "]".pointer())
+    # self-aliasing must not corrupt the source bytes
+    buf = text_append_1(buf, buf)
+    expected_twice := "start:abcdef[42]start:abcdef[42]"
+    # text_append_many with high bit beyond count masked off + mixed int/string
+    # 5 parts: ":", -9, ":", "end", "!" -> int mask bit 1 (value 2), plus stray bit 6 (64)
+    packed_app := bit_or(5, bit_shl(66, FIRST_INT_BIT))
+    buf = text_append_many(
+        packed_app,
+        buf.address(),
+        ":".pointer().address(),
+        -9,
+        ":".pointer().address(),
+        "end".pointer().address(),
+        "!".pointer().address(),
+        0,
+        0
+    )
+    check_owned(buf, expected_twice + ":-9:end!")
+
+test "high-level string concat, interpolation, and append over 8 parts":
+    mut s := ""
+    for i in 0..25:
+        s = s + "{i},"
+    assert_eq(s, "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,")
+    # shared copy must not be mutated by later append
+    mut base := "x" + "y"
+    snap := base
+    base = base + "z"
+    assert_eq(snap, "xy")
+    assert_eq(base, "xyz")
+    # self-append at high level
+    mut dbl := "a" + "b"
+    dbl = dbl + dbl
+    assert_eq(dbl, "abab")
+    # more than 8 parts in one interpolation
+    big := "p{1}q{2}r{3}s{4}t{5}u{6}"
+    assert_eq(big, "p1q2r3s4t5u6")

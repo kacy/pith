@@ -391,7 +391,7 @@ fn a_plain_call_to_a_runtime_pair_builtin_is_an_error() {
 #[test]
 fn rcall_to_a_single_return_function_is_an_error() {
     let err = compile_with_runtime_for_ir(
-        "string 0 \"12\"\nfunc main 0 int\nstrref 1 0\nrcall 2 3 ord int 1 1\nret 2\nendfunc\n",
+        "string 0 \"12\"\nfunc main 0 int\nstrref 1 0\nrcall 2 3 pith_cstring_len int 1 1\nret 2\nendfunc\n",
     )
     .expect_err("an rcall to a single-return builtin must not compile");
     assert!(err.contains("does not return a register pair"), "{err}");
@@ -1300,7 +1300,7 @@ endfunc
         "param `x` and `s` must shadow globals instead of loading/storing global_value:\n{shadowed_clif}"
     );
     assert!(
-        !shadowed_clif.contains("pith_concat_cstr"),
+        !shadowed_clif.contains("text_join_2"),
         "word param `s` shadowing string global must not tag load as string:\n{shadowed_clif}"
     );
 

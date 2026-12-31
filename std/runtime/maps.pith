@@ -8,6 +8,7 @@
 
 from std.runtime.memory import allocate
 from std.runtime.table import SHORT, TEXT, TEXT_PAIR, WORD, WORD_PAIR, Table, STRUCTS, box_inline_value, clear_table, copy_number_pairs, copy_table, copy_text_pairs, drop_value, inline_entries_of, find_number_inline, find_text_inline, inline_slot_of, insert_number_inline, insert_text_inline, key_size_of, learn_kind, list_of_values, new_inline_table, new_table, numbers_of, place_of_number, place_of_text, put_inline, release_value, remove_inline_slot, retain_value, seek_number_inline, seek_text_inline, slot_count_of, slots_of, take_inline_slot, take_value, texts_of, values_inline_of, values_of
+from std.runtime.utf8 import is_continuation_byte, split_character
 
 extern "pith":
     fn pith_value_list(words: Pointer, count: Int, kind: Int) -> List[Int]
@@ -18,7 +19,7 @@ extern "pith":
     fn pith_map_has_no_bytes(start: Pointer, count: Int)
     fn pith_runtime_error(code: Int) -> Int
     fn pith_cstring_len(text: Pointer) -> Int
-    fn pith_cstring_substring(text: Pointer, start: Int, end: Int) -> Pointer
+    fn pith_string_split_error(text: Pointer, lead: Int, width: Int, index: Int, start: Int, end: Int)
     fn pith_string_copy(start: Pointer, length: Int) -> Pointer
     fn pith_cstring_release(text: Pointer)
 
@@ -49,21 +50,20 @@ pub fn map_is_empty(map: Table) -> Bool:
 pub fn map_find(map: Table, key: Pointer) -> Pointer:
     return place_of_text(map, key, unsafe pith_cstring_len(key), false)
 
-# the bytes of a text from 128 to 191 are inside a character
-fn is_inside(text: Pointer, at: Int, count: Int) -> Bool:
-    return at < count and bit_and((unsafe text.load[UInt8](at)).to_int(), 0xc0) == 0x80
+# abort when `at` lands inside a valid multi-byte utf-8 character in `text`.
+fn check_substring_cut(text: Pointer, count: Int, at: Int, from_byte: Int, to: Int):
+    if at > 0 and at < count and is_continuation_byte((unsafe text.load[UInt8](at)).to_int()):
+        (lead, width) := unsafe split_character(text, count, at)
+        if width > 0:
+            unsafe pith_string_split_error(text, lead, width, at, from_byte, to)
 
 # where the value of `text.substring(from, to)` is, or null.
 pub fn map_find_substring(map: Table, text: Pointer, from_byte: Int, to: Int) -> Pointer:
     count := unsafe pith_cstring_len(text)
     start := min(max(from_byte, 0), count)
     end := max(min(to, count), start)
-    if is_inside(text, start, count) or is_inside(text, end, count):
-        # this stops the program, unless the text has no characters there
-        part := unsafe pith_cstring_substring(text, from_byte, to)
-        place := map_find(map, part)
-        unsafe pith_cstring_release(part)
-        return place
+    check_substring_cut(text, count, start, from_byte, to)
+    check_substring_cut(text, count, end, from_byte, to)
     return place_of_text(map, text.offset(start), end - start, false)
 
 # where the value of a text with these bytes is, or null. the bytes are those of a ByteBuffer,
@@ -586,11 +586,8 @@ pub fn map_find_substring_inline(map: Table, text: Pointer, from_byte: Int, to: 
     count := unsafe pith_cstring_len(text)
     start := min(max(from_byte, 0), count)
     end := max(min(to, count), start)
-    if is_inside(text, start, count) or is_inside(text, end, count):
-        part := unsafe pith_cstring_substring(text, from_byte, to)
-        place := map_find_inline(map, part)
-        unsafe pith_cstring_release(part)
-        return place
+    check_substring_cut(text, count, start, from_byte, to)
+    check_substring_cut(text, count, end, from_byte, to)
     return unsafe find_text_inline(map, text.offset(start), end - start)
 
 # where the inline value of a span of bytes is, or null.

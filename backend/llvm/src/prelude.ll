@@ -656,7 +656,7 @@ sl:
   %r = call range(i64 -1, 256) i64 %slow(i64 %s, i64 %i) nounwind memory(read, inaccessiblemem: readwrite), !tbaa !21
   ret i64 %r
 }
-define internal i64 @pith.str_eq_lit(i64 %s, i64 %lit, i8 %b0, i8 %b1) alwaysinline nounwind {
+define internal i64 @pith.str_eq_lit(i64 %s, i64 %lit, i8 %b0, i8 %b1, ptr %fallback) alwaysinline nounwind {
   %z = icmp eq i64 %s, 0
   br i1 %z, label %no, label %a
 a:
@@ -676,7 +676,7 @@ same:
   %sm = icmp eq i64 %s, %lit
   br i1 %sm, label %yes, label %slow
 slow:
-  %r = call i64 @pith_cstring_eq(i64 %s, i64 %lit) memory(read), !tbaa !21
+  %r = call i64 %fallback(i64 %s, i64 %lit) memory(read), !tbaa !21
   ret i64 %r
 yes:
   ret i64 1

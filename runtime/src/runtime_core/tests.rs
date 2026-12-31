@@ -22,14 +22,6 @@ unsafe fn text(s: *const i8) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-unsafe fn append(base: *const i8, parts: &[*const i8]) -> *mut i8 {
-    let mut p = [std::ptr::null(); APPEND_MANY_MAX];
-    p[..parts.len()].copy_from_slice(parts);
-    unsafe {
-        pith_cstring_append_many(parts.len() as i64, base, p[0], p[1], p[2], p[3], p[4], p[5], p[6])
-    }
-}
-
 #[test]
 fn size_classes_cover_the_length_and_grow_geometrically() {
     assert_eq!(cstring_alloc_size(0), 24);
@@ -52,46 +44,35 @@ fn size_classes_cover_the_length_and_grow_geometrically() {
 }
 
 #[test]
-fn a_sole_owner_appends_in_place() {
+fn grow_unique_resizes_sole_owner_and_rejects_shared_or_static() {
     unsafe {
         let s = pith_copy_bytes_to_cstring(b"ab");
-        let tail = pith_copy_bytes_to_cstring(b"cd");
-        let grown = append(s, &[tail, std::ptr::null()]);
+        let grown = pith_string_grow_unique(s, 2);
         assert_eq!(grown, s, "still inside the size class");
+        std::ptr::copy_nonoverlapping(b"cd".as_ptr(), grown.add(2).cast::<u8>(), 2);
         assert_eq!(text(grown), "abcd");
         assert_eq!(heap_refcount(grown), 1);
-        // past the class: a realloc, same contents, still one count
-        let mut acc = grown;
-        for _ in 0..100 {
-            acc = append(acc, &[tail]);
-        }
-        assert_eq!(text(acc).len(), 4 + 200);
-        assert!(text(acc).ends_with("cdcd"));
-        assert_eq!(heap_refcount(acc), 1);
-        pith_cstring_release(acc);
-        pith_cstring_release(tail);
-    }
-}
 
-#[test]
-fn a_shared_or_literal_base_is_copied() {
-    unsafe {
-        let s = pith_copy_bytes_to_cstring(b"ab");
-        pith_cstring_retain(s); // a second owner
-        let tail = pith_copy_bytes_to_cstring(b"!");
-        let fresh = append(s, &[tail]);
-        assert_ne!(fresh, s as *mut i8);
-        assert_eq!(text(s), "ab", "the other owner's value is untouched");
-        assert_eq!(text(fresh), "ab!");
-        assert_eq!(heap_refcount(s), 1, "the caller's count moved to the result");
-        pith_cstring_release(s);
-        pith_cstring_release(fresh);
+        // Crossing size classes preserves bytes and refcount 1.
+        let bigger = pith_string_grow_unique(grown, 200);
+        assert!(!bigger.is_null());
+        std::ptr::write_bytes(bigger.add(4), b'x', 200);
+        assert_eq!(text(bigger).len(), 204);
+        assert!(text(bigger).starts_with("abcdxxxx"));
+        assert_eq!(heap_refcount(bigger), 1);
 
-        let literal = b"lit\0".as_ptr() as *const i8;
-        let from_literal = append(literal, &[tail]);
-        assert_eq!(text(from_literal), "lit!");
-        pith_cstring_release(from_literal);
-        pith_cstring_release(tail);
+        // Shared string (rc == 2) must not grow in place.
+        pith_cstring_retain(bigger);
+        assert!(pith_string_grow_unique(bigger, 4).is_null());
+        assert_eq!(heap_refcount(bigger), 2);
+        pith_cstring_release(bigger);
+        pith_cstring_release(bigger);
+
+        // Static, bare C string, and null must return null.
+        assert!(pith_string_grow_unique(pith_cstring_empty(), 4).is_null());
+        assert!(pith_string_grow_unique(pith_chr_cstr(b'a' as i64), 4).is_null());
+        assert!(pith_string_grow_unique(b"bare\0".as_ptr() as *const i8, 4).is_null());
+        assert!(pith_string_grow_unique(std::ptr::null(), 4).is_null());
     }
 }
 
@@ -108,16 +89,6 @@ fn the_shared_empty_string_carries_a_literal_header() {
 }
 
 #[test]
-fn appending_a_string_to_itself_copies() {
-    unsafe {
-        let s = pith_copy_bytes_to_cstring(b"xy");
-        let doubled = append(s, &[s]);
-        assert_eq!(text(doubled), "xyxy");
-        pith_cstring_release(doubled);
-    }
-}
-
-#[test]
 fn heap_cstrings_carry_a_refcount() {
     unsafe {
         let s = pith_copy_bytes_to_cstring(b"hello");
@@ -127,24 +98,6 @@ fn heap_cstrings_carry_a_refcount() {
         pith_cstring_release(s);
         assert_eq!(heap_refcount(s), 1);
         pith_cstring_release(s); // frees; magic is scrubbed first
-    }
-}
-
-#[test]
-fn integers_format_in_decimal() {
-    unsafe {
-        for n in [0, 7, -7, 10, 99, -100, 1234567890, i64::MAX, i64::MIN] {
-            let s = pith_int_to_cstr(n);
-            let text = std::ffi::CStr::from_ptr(s).to_str().unwrap().to_owned();
-            assert_eq!(text, n.to_string());
-            assert_eq!(cstring_header_len(s), Some(text.len() as i64));
-            pith_cstring_release(s);
-        }
-        for n in [0u64, 42, u64::MAX] {
-            let s = pith_uint_to_cstr(n as i64);
-            assert_eq!(std::ffi::CStr::from_ptr(s).to_str().unwrap(), n.to_string());
-            pith_cstring_release(s);
-        }
     }
 }
 
@@ -173,23 +126,6 @@ fn literals_and_null_are_no_ops() {
         let empty = pith_cstring_empty();
         pith_cstring_release(empty);
         assert_eq!(*empty, 0);
-    }
-}
-
-#[test]
-fn concat_and_strdup_produce_owned_cstrings() {
-    unsafe {
-        let a = pith_copy_bytes_to_cstring(b"ab");
-        let b = pith_copy_bytes_to_cstring(b"cd");
-        let joined = pith_concat_cstr(a, b);
-        assert_eq!(heap_refcount(joined), 1);
-        assert_eq!(crate::strings::pith_cstring_len(joined), 4);
-        let dup = pith_strdup(joined);
-        assert_eq!(heap_refcount(dup), 1);
-        pith_cstring_release(joined);
-        pith_cstring_release(dup);
-        pith_cstring_release(a);
-        pith_cstring_release(b);
     }
 }
 
@@ -324,18 +260,6 @@ fn weak_field_calls_lock_only_a_shared_holder() {
     }
 }
 
-#[test]
-fn ord_reads_a_byte_from_0_to_255() {
-    let high = b"\xc3\xa9\0";
-    let ascii = b"A\0";
-    unsafe {
-        assert_eq!(pith_ord_cstr(high.as_ptr() as *const i8), 195);
-        assert_eq!(pith_ord_cstr(ascii.as_ptr() as *const i8), 65);
-        assert_eq!(pith_ord_cstr(b"\0".as_ptr() as *const i8), 0);
-        assert_eq!(pith_ord_cstr(std::ptr::null()), 0);
-    }
-}
-
 /// a compiled literal's header gives its length, and retain and release
 /// leave it alone.
 #[test]
@@ -355,66 +279,6 @@ fn a_literal_header_gives_the_length_and_is_never_counted() {
         pith_cstring_release(s);
         assert_eq!((base.add(4) as *const u32).read(), 0);
         assert_eq!((base as *const u32).read(), CSTRING_STATIC_MAGIC);
-    }
-}
-
-#[test]
-fn a_join_writes_its_int_parts_in_decimal() {
-    unsafe {
-        let a = crate::pith_copy_bytes_to_cstring(b"id=");
-        let b = crate::pith_copy_bytes_to_cstring(b";");
-        let null = std::ptr::null();
-        let int = |n: i64| n as *const i8;
-        let ints = |bits: i64| bits << JOIN_INT_SHIFT;
-        for n in [0, 7, 10, 99, 100, -1, -10, 1234567890123, i64::MAX, i64::MIN] {
-            assert_eq!(int_text_len(n), n.to_string().len());
-            let joined = pith_concat_cstr_many(3 | ints(0b010), a, int(n), b, null, null, null, null, null);
-            assert_eq!(text(joined), format!("id={};", n));
-            assert_eq!(cstring_header_len(joined), Some(n.to_string().len() as i64 + 4));
-            pith_cstring_release(joined);
-        }
-        // an int part of 0 is text, where a null string part is empty
-        let zero = pith_concat_cstr_many(1 | ints(0b1), int(0), null, null, null, null, null, null, null);
-        assert_eq!(text(zero), "0");
-        // a bit past the count is ignored
-        let one = pith_concat_cstr_many(1 | ints(0b10), a, int(5), null, null, null, null, null, null);
-        assert_eq!(text(one), "id=");
-
-        // appended in place, and through the copy a shared base takes
-        let s = pith_copy_bytes_to_cstring(b"n");
-        let grown = pith_cstring_append_many(2 | ints(0b01), s, int(-42), b, null, null, null, null, null);
-        assert_eq!(grown as *const i8, s as *const i8, "still inside the size class");
-        assert_eq!(text(grown), "n-42;");
-        pith_cstring_retain(grown);
-        let copy = pith_cstring_append_many(2 | ints(0b10), grown, b, int(8), null, null, null, null, null);
-        assert_ne!(copy as *const i8, grown as *const i8);
-        assert_eq!(text(copy), "n-42;;8");
-        assert_eq!(text(grown), "n-42;");
-        for s in [zero, one, copy, grown, a, b] {
-            pith_cstring_release(s);
-        }
-    }
-}
-
-#[test]
-fn concat_many_joins_its_parts_like_a_chain_of_concats() {
-    unsafe {
-        let a = crate::pith_copy_bytes_to_cstring(b"ab");
-        let b = crate::pith_copy_bytes_to_cstring(b"");
-        let c = crate::pith_copy_bytes_to_cstring(b"cde");
-        let null = std::ptr::null();
-        let joined = pith_concat_cstr_many(4, a, null, b, c, a, a, a, a);
-        assert_eq!(std::ffi::CStr::from_ptr(joined).to_bytes(), b"abcde");
-        assert_eq!(cstring_header_len(joined), Some(5));
-        assert_eq!(heap_refcount(joined), 1);
-        let all = pith_concat_cstr_many(8, a, a, a, a, a, a, a, c);
-        assert_eq!(std::ffi::CStr::from_ptr(all).to_bytes(), b"abababababababcde");
-        assert!(pith_concat_cstr_many(2, null, null, a, a, a, a, a, a).is_null());
-        // the parts keep their own counts
-        assert_eq!(heap_refcount(a), 1);
-        for s in [joined, all, a, b, c] {
-            pith_cstring_release(s);
-        }
     }
 }
 
@@ -666,30 +530,18 @@ fn recycled_closure_clears_tags_without_zeroing_env() {
 }
 
 #[test]
-fn one_byte_string_ops_return_static_char_and_empty_slices_return_static_empty() {
+fn static_char_and_empty_strings_ignore_retain_and_release() {
     unsafe {
-        let s = pith_copy_bytes_to_cstring(b"abc");
-        let c0 = string::pith_cstring_char_at(s, 0);
-        let c1 = string::pith_cstring_char_at_strict(s, 1);
-        let sub1 = string::pith_cstring_substring(s, 2, 3);
-        let sub0 = string::pith_cstring_substring(s, 1, 1);
-
-        assert_eq!(c0 as *const i8, pith_chr_cstr(b'a' as i64));
-        assert_eq!(c1 as *const i8, pith_chr_cstr(b'b' as i64));
-        assert_eq!(sub1 as *const i8, pith_chr_cstr(b'c' as i64));
-        assert_eq!(sub0 as *const i8, pith_cstring_empty());
+        let c0 = pith_chr_cstr(b'a' as i64);
+        let empty = pith_cstring_empty();
         assert!(cstring_base(c0).is_none());
-        assert!(cstring_base(c1).is_none());
-        assert!(cstring_base(sub1).is_none());
-        assert!(cstring_base(sub0).is_none());
+        assert!(cstring_base(empty).is_none());
 
-        // Retaining/releasing static results must be harmless no-ops.
-        for ptr in [c0, c1, sub1, sub0] {
+        for ptr in [c0, empty] {
             pith_cstring_retain(ptr);
             pith_cstring_release(ptr);
             pith_cstring_release(ptr);
         }
-        pith_cstring_release(s);
     }
 }
 

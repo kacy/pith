@@ -234,7 +234,8 @@ fn ir_match_fused_map_key(key_idx: Int, is_bytes_map: Bool) -> IrFusedMapKey:
         mname := ir_plain_method_name(kn.value)
         if mname == "substring" and kn.children.len() == 3:
             recv_type := ir_method_receiver_type(kn)
-            if recv_type == "string" and ir_lookup_impl_method_for(kn.children[0], recv_type, "substring").len() == 0:
+            sub_impl := ir_lookup_impl_method_for(kn.children[0], recv_type, "substring")
+            if recv_type == "string" and (sub_impl == "" or sub_impl == "string_substring"):
                 return IrFusedMapKey("map_find_substring", [kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1)])
         if mname == "string" and kn.children.len() == 1:
             recv_type := ir_method_receiver_type(kn)
@@ -1223,7 +1224,7 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 if recv_info.name == "UInt" or recv_info.name == "UInt8" or recv_info.name == "UInt16" or recv_info.name == "UInt32" or recv_info.name == "UInt64":
                     obj_r := hooks.emit_expr(node.children[0])
                     out_r := ir_reg()
-                    ir_emit_call1(out_r, "uint_to_string", "string", obj_r)
+                    ir_emit_call1(out_r, "format_uint", "string", obj_r)
                     return out_r
             if recv_info.kind == TypeKind.Result:
                 if mname == "unwrap_or":

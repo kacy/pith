@@ -250,96 +250,41 @@ fn write_gsub_span(data: Bytes, start: Int, end: Int, old_bytes: Bytes, new_byte
         hit = next_hit(data, written, end, old_bytes)
     out.write_range(data, written, end - written)
 
-fn op_code(op: AwkOp) -> Int:
-    return match op:
-        AwkOp.Eq => 0
-        AwkOp.Ne => 1
-        AwkOp.Gt => 2
-        AwkOp.Ge => 3
-        AwkOp.Lt => 4
-        AwkOp.Le => 5
-        AwkOp.Contains => 6
+fn write_columns(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int], cols: List[Int], ofs: Bytes, gsub: GsubSpec, out: ByteBuffer):
+    for i in 0..cols.len():
+        if i > 0:
+            out.write(ofs) catch 0
+        col := cols[i]
+        if col > num_cols:
+            continue
+        if gsub.active and gsub.col == col:
+            write_gsub_span(data, starts[col], ends[col], gsub.old_bytes, gsub.new_bytes, out)
+        else:
+            out.write_range(data, starts[col], ends[col] - starts[col])
+    out.write_word(10, 1)
 
-fn compare_int_code(lhs: Int, code: Int, rhs: Int) -> Bool:
-    if code == 0:
-        return lhs == rhs
-    if code == 1:
-        return lhs != rhs
-    if code == 2:
-        return lhs > rhs
-    if code == 3:
-        return lhs >= rhs
-    if code == 4:
-        return lhs < rhs
-    if code == 5:
-        return lhs <= rhs
-    return false
-
-fn eval_single_pred(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int], col: Int, code: Int, is_int: Bool, int_val: Int, str_bytes: Bytes, str_len: Int, str_b0: Int, tmp_int: List[Int]) -> Bool:
+# Whether column `col` fits. The value comes apart from its predicate, because taking it out of
+# there counts references, which is slow for each row.
+fn fits(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int], col: Int, op: AwkOp, is_int: Bool, int_val: Int, text: Bytes, tmp_int: List[Int]) -> Bool:
     if col > num_cols:
         return false
-    s := starts[col]
-    e := ends[col]
+    start := starts[col]
+    end := ends[col]
     if is_int:
-        if not parse_int_into(data, s, e, tmp_int):
-            return false
-        return compare_int_code(tmp_int[0], code, int_val)
-    if code == 0:
-        if e - s != str_len:
-            return false
-        if str_len == 0:
-            return true
-        if data[s] != str_b0:
-            return false
-        for i in 1..str_len:
-            if data[s + i] != str_bytes[i]:
-                return false
-        return true
-    if code == 1:
-        if e - s != str_len:
-            return true
-        if str_len == 0:
-            return false
-        if data[s] != str_b0:
-            return true
-        for i in 1..str_len:
-            if data[s + i] != str_bytes[i]:
-                return true
-        return false
-    if code == 6:
-        return next_hit(data, s, e, str_bytes) >= 0
-    return compare_int_code(compare_span(data, s, e, str_bytes), code, 0)
+        return parse_int_into(data, start, end, tmp_int) and compare_int(tmp_int[0], op, int_val)
+    if op == AwkOp.Contains:
+        return next_hit(data, start, end, text) >= 0
+    if op == AwkOp.Eq or op == AwkOp.Ne:
+        return bytes_eq_span(data, start, end, text) == (op == AwkOp.Eq)
+    return compare_int(compare_span(data, start, end, text), op, 0)
 
-fn eval_predicates(data: Bytes, num_cols: Int, starts: List[Int], ends: List[Int], preds: List[AwkPredicate], tmp_int: List[Int]) -> Bool:
-    for pred in preds:
-        if pred.col > num_cols:
-            return false
-        s := starts[pred.col]
-        e := ends[pred.col]
-        if pred.is_int:
-            if not parse_int_into(data, s, e, tmp_int):
-                return false
-            if not compare_int(tmp_int[0], pred.op, pred.int_val):
-                return false
-        else:
-            match pred.op:
-                AwkOp.Eq =>
-                    if not bytes_eq_span(data, s, e, pred.str_bytes):
-                        return false
-                AwkOp.Ne =>
-                    if bytes_eq_span(data, s, e, pred.str_bytes):
-                        return false
-                AwkOp.Contains =>
-                    if next_hit(data, s, e, pred.str_bytes) < 0:
-                        return false
-                _ =>
-                    if not compare_int(compare_span(data, s, e, pred.str_bytes), pred.op, 0):
-                        return false
-    return true
+# Whether the predicate looks for a text that fits in one word, which compares in one step.
+fn is_word_test(predicate: AwkPredicate) -> Bool:
+    return not predicate.is_int and (predicate.op == AwkOp.Eq or predicate.op == AwkOp.Ne) and predicate.str_bytes.len() <= 8
 
-# Fast dedicated single-pass path for unfiltered single-column `--sum` with a
-# single-byte delimiter: scans straight to `sum_col` inline, parses the integer
-# without allocations, and skips the remainder of the line via memchr.
+# The sum of one column with nothing else to do, for a separator of one byte. It reads the number
+# where the column starts and then goes on to the next line. The general loop below takes 25 to
+# 50 % more instructions for this on LLVM.
 fn process_chunk_sum_fast(data: Bytes, start_pos: Int, end_pos: Int, sep: Int, sum_col: Int) -> AwkResult:
     mut matched := 0
     mut sum_val := 0
@@ -458,11 +403,14 @@ fn process_chunk_sum_fast(data: Bytes, start_pos: Int, end_pos: Int, sep: Int, s
 fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> AwkResult:
     preds := cfg.predicates
     np := preds.len()
-    has_preds := np > 0
-    has_gsub := cfg.gsub_spec.active
+    gsub := cfg.gsub_spec
+    has_gsub := gsub.active
+    old_bytes := gsub.old_bytes
+    new_bytes := gsub.new_bytes
+    print_cols := cfg.print_cols
     sum_col := cfg.sum_col
     emit_rows := cfg.prints_rows()
-    if not has_preds and not has_gsub and not emit_rows and sum_col > 0 and not cfg.whitespace_mode and cfg.sep_byte != 10:
+    if np == 0 and not has_gsub and not emit_rows and sum_col > 0 and not cfg.whitespace_mode and cfg.sep_byte != 10:
         return process_chunk_sum_fast(data, start_pos, end_pos, cfg.sep_byte, sum_col)
 
     out := bytes.buffer()
@@ -482,37 +430,41 @@ fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> A
         ends.push(0)
     mut tmp_int: List[Int] := [0]
 
-    # Hoist first 2 predicates into scalar locals to avoid per-row List/Struct
-    # refcount traffic on the common 1- and 2-predicate filter paths.
-    empty_b := bytes.empty()
-    p0_col := if np >= 1: preds[0].col else: 0
-    p0_code := if np >= 1: op_code(preds[0].op) else: 0
-    p0_is_int := if np >= 1: preds[0].is_int else: false
-    p0_int := if np >= 1: preds[0].int_val else: 0
-    p0_str := if np >= 1: preds[0].str_bytes else: empty_b
+    # Most queries have one or two predicates. Their values are in variables, because taking them
+    # out of the list for each row costs 30 % more instructions.
+    unused := AwkPredicate(0, AwkOp.Lt)
+    first := if np >= 1: preds[0] else: unused
+    second := if np >= 2: preds[1] else: unused
+    p0_col := first.col
+    p0_op := first.op
+    p0_is_int := first.is_int
+    p0_int := first.int_val
+    p0_str := first.str_bytes
     p0_len := p0_str.len()
-    p0_b0 := if p0_len > 0: p0_str[0] else: 0
-
-    p1_col := if np >= 2: preds[1].col else: 0
-    p1_code := if np >= 2: op_code(preds[1].op) else: 0
-    p1_is_int := if np >= 2: preds[1].is_int else: false
-    p1_int := if np >= 2: preds[1].int_val else: 0
-    p1_str := if np >= 2: preds[1].str_bytes else: empty_b
+    p0_is_word := is_word_test(first)
+    p0_word := bytes.read_word(p0_str, 0, p0_len)
+    p1_col := second.col
+    p1_op := second.op
+    p1_is_int := second.is_int
+    p1_int := second.int_val
+    p1_str := second.str_bytes
     p1_len := p1_str.len()
-    p1_b0 := if p1_len > 0: p1_str[0] else: 0
+    p1_is_word := is_word_test(second)
+    p1_word := bytes.read_word(p1_str, 0, p1_len)
 
     ws_mode := cfg.whitespace_mode
     sep := cfg.sep_byte
-    need_whole_line := emit_rows and cfg.print_cols.len() == 0
-    delta_len := cfg.gsub_spec.new_bytes.len() - cfg.gsub_spec.old_bytes.len()
+    prints_columns := emit_rows and print_cols.len() > 0
+    delta_len := new_bytes.len() - old_bytes.len()
 
     mut pos := start_pos
     while pos < end_pos:
         mut num_cols := 0
         mut line_end := pos
         mut next_pos := end_pos
-        if not ws_mode and sep != 10 and limit > 0 and not need_whole_line:
-            # Single-pass delimiter scan up to `limit` columns, then jump to `\n`.
+        if not ws_mode and sep != 10 and limit > 0 and (prints_columns or not emit_rows):
+            # One pass over the columns up to `limit`, then on to the newline. This is not a function:
+            # each shorter form that was measured took 3 to 19 % more instructions.
             b0 := data[pos]
             if b0 == 10:
                 pos += 1
@@ -630,46 +582,16 @@ fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> A
             num_cols = if limit > 0: scan_columns(data, pos, line_end, cfg, limit, starts, ends) else: 0
 
         mut row_ok := true
-        if has_preds:
-            if np <= 2:
-                # Fast inline check for p0 (and p1 when np == 2) on common Eq/Int predicates.
-                if p0_col > num_cols:
-                    row_ok = false
-                elif not p0_is_int and p0_code == 0:
-                    s0 := starts[p0_col]
-                    e0 := ends[p0_col]
-                    if e0 - s0 != p0_len:
-                        row_ok = false
-                    elif p0_len > 0:
-                        if data[s0] != p0_b0:
-                            row_ok = false
-                        else:
-                            for k in 1..p0_len:
-                                if data[s0 + k] != p0_str[k]:
-                                    row_ok = false
-                                    break
-                else:
-                    row_ok = eval_single_pred(data, num_cols, starts, ends, p0_col, p0_code, p0_is_int, p0_int, p0_str, p0_len, p0_b0, tmp_int)
-                if row_ok and np == 2:
-                    if p1_col > num_cols:
-                        row_ok = false
-                    elif not p1_is_int and p1_code == 0:
-                        s1 := starts[p1_col]
-                        e1 := ends[p1_col]
-                        if e1 - s1 != p1_len:
-                            row_ok = false
-                        elif p1_len > 0:
-                            if data[s1] != p1_b0:
-                                row_ok = false
-                            else:
-                                for k in 1..p1_len:
-                                    if data[s1 + k] != p1_str[k]:
-                                        row_ok = false
-                                        break
-                    else:
-                        row_ok = eval_single_pred(data, num_cols, starts, ends, p1_col, p1_code, p1_is_int, p1_int, p1_str, p1_len, p1_b0, tmp_int)
-            else:
-                row_ok = eval_predicates(data, num_cols, starts, ends, preds, tmp_int)
+        if p0_is_word:
+            row_ok = p0_col <= num_cols and (ends[p0_col] - starts[p0_col] == p0_len and bytes.read_word(data, starts[p0_col], p0_len) == p0_word) == (p0_op == AwkOp.Eq)
+        elif np > 0:
+            row_ok = fits(data, num_cols, starts, ends, p0_col, p0_op, p0_is_int, p0_int, p0_str, tmp_int)
+        if row_ok and p1_is_word:
+            row_ok = p1_col <= num_cols and (ends[p1_col] - starts[p1_col] == p1_len and bytes.read_word(data, starts[p1_col], p1_len) == p1_word) == (p1_op == AwkOp.Eq)
+        elif row_ok and np > 1:
+            row_ok = fits(data, num_cols, starts, ends, p1_col, p1_op, p1_is_int, p1_int, p1_str, tmp_int)
+        for i in 2..np:
+            row_ok = row_ok and fits(data, num_cols, starts, ends, preds[i].col, preds[i].op, preds[i].is_int, preds[i].int_val, preds[i].str_bytes, tmp_int)
 
         if row_ok:
             matched += 1
@@ -680,39 +602,22 @@ fn process_chunk(data: Bytes, start_pos: Int, end_pos: Int, cfg: AwkConfig) -> A
                         overflow = true
                     else:
                         sum_val += v
-            if cfg.stats_mode and has_gsub and cfg.gsub_spec.col <= num_cols:
-                gs := starts[cfg.gsub_spec.col]
-                ge := ends[cfg.gsub_spec.col]
-                hits := count_occurrences_in_span(data, gs, ge, cfg.gsub_spec.old_bytes)
-                replaced_len += (ge - gs) + hits * delta_len
-            if emit_rows:
-                if cfg.print_cols.len() == 0:
-                    if has_gsub and cfg.gsub_spec.col == 0:
-                        write_gsub_span(data, pos, line_end, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_bytes, out)
-                        out.write_word(10, 1)
-                    elif has_gsub and cfg.gsub_spec.col > 0 and cfg.gsub_spec.col <= num_cols:
-                        gs := starts[cfg.gsub_spec.col]
-                        ge := ends[cfg.gsub_spec.col]
-                        out.write_range(data, pos, gs - pos)
-                        write_gsub_span(data, gs, ge, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_bytes, out)
-                        out.write_range(data, ge, line_end - ge)
-                        out.write_word(10, 1)
-                    else:
-                        out.write_range(data, pos, line_end - pos)
-                        out.write_word(10, 1)
-                else:
-                    for ci in 0..cfg.print_cols.len():
-                        if ci > 0:
-                            _w := out.write(ofs) catch 0
-                        col := cfg.print_cols[ci]
-                        if col <= num_cols:
-                            cs := starts[col]
-                            ce := ends[col]
-                            if has_gsub and cfg.gsub_spec.col == col:
-                                write_gsub_span(data, cs, ce, cfg.gsub_spec.old_bytes, cfg.gsub_spec.new_bytes, out)
-                            else:
-                                out.write_range(data, cs, ce - cs)
+            if has_gsub and gsub.col <= num_cols and not prints_columns:
+                start := starts[gsub.col]
+                end := ends[gsub.col]
+                if emit_rows:
+                    out.write_range(data, pos, start - pos)
+                    write_gsub_span(data, start, end, old_bytes, new_bytes, out)
+                    out.write_range(data, end, line_end - end)
                     out.write_word(10, 1)
+                elif cfg.stats_mode:
+                    hits := count_occurrences_in_span(data, start, end, old_bytes)
+                    replaced_len += end - start + hits * delta_len
+            elif prints_columns:
+                write_columns(data, num_cols, starts, ends, print_cols, ofs, gsub, out)
+            elif emit_rows:
+                out.write_range(data, pos, line_end - pos)
+                out.write_word(10, 1)
         pos = next_pos
 
     return AwkResult(matched, sum_val, replaced_len, out.take_bytes(), overflow)

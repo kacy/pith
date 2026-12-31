@@ -154,7 +154,8 @@ struct Made:
 #   task
 # - "guarded": `b` is stored into the guarded `a` inside the `locked` block
 #   `block`; "guarded_init": `b` sets the guarded field or global `what` when
-#   it is built
+#   it is built. a "store" or a "guarded" of a called function has the source `what` in place of `b`
+#   (-1) when the function doesn't get the value from its caller
 # - "put": the list `a` takes the closures of the list `b`
 # - "drop": the call or the literal `a` makes a value whose `drop()` is `b`. it runs at some time
 #   after that, wherever the value has got to
@@ -948,7 +949,7 @@ fn local_take_kind(value: Int, block: Int) -> String:
 
 # whether the block takes the value of a store out of a guard, which has nothing of it afterwards
 fn is_taken_out(af: AliasFlow, store: AliasEvent) -> Bool:
-    return local_take_kind(store.b, store.block) == "take" and not take_is_blocked(af, store.b)
+    return store.b >= 0 and local_take_kind(store.b, store.block) == "take" and not take_is_blocked(af, store.b)
 
 # a local bound to a name takes that name's buffer whole; bound to anything
 # else, it may take a part of it
@@ -1879,11 +1880,19 @@ fn mark_source_site(table: Map[String, Int], src: String, site: Int):
 # and only the parts are there after the call.
 fn apply_value_store(af: AliasFlow, st: AliasSolve, store: AliasEvent, deep: Bool):
     into := alias_roots(af, st, store.a)
-    if store.a != store.b or not into.locals.is_empty():
+    if store.b < 0:
+        # the summary of the function says what it changes
+        for l in into.locals:
+            add_local_source(st.held_srcs, l, store.what)
+    elif store.a != store.b or not into.locals.is_empty():
         apply_store(st, into, alias_roots(af, st, store.b), store.site)
     st.stores.push(store)
     if (deep or not is_name(store.a)) and node_may_share(af, store.b):
         st.part_stores.push(store)
+
+# the roots of what `store` stores
+fn stored_roots(af: AliasFlow, st: AliasSolve, store: AliasEvent) -> Roots:
+    return if store.b < 0: Roots([], [store.what], [], [], false) else: alias_roots(af, st, store.b)
 
 # `rv` is stored into the container `rr`
 fn apply_store(st: AliasSolve, rr: Roots, rv: Roots, site: Int):
@@ -1915,7 +1924,14 @@ fn note_all_outside(af: AliasFlow, body: AliasBody, st: AliasSolve):
             note_outside(af, st, ev.a, ev.b, st.outside)
     for store in st.stores:
         for l in alias_roots(af, st, store.a).locals:
-            note_outside(af, st, l, store.b, st.outside)
+            note_stored_outside(af, st, l, store, st.outside)
+
+# add what in the value of `store` comes from outside of the function's locals, for the local `l`
+fn note_stored_outside(af: AliasFlow, st: AliasSolve, l: Int, store: AliasEvent, into: List[Outside]):
+    if store.b < 0:
+        into.push(Outside(l, -1, store.what))
+    else:
+        note_outside(af, st, l, store.b, into)
 
 # add what in `value` comes from outside of the function's locals, for the local `l` that takes it
 fn note_outside(af: AliasFlow, st: AliasSolve, l: Int, value: Int, into: List[Outside]):
@@ -1964,7 +1980,7 @@ fn part_holders(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEven
 # let the locals that `store` can store into hold the value: after `own := Own(shelf)`,
 # `own.shelf.rows = rows` puts `rows` into `shelf`. false when nothing is new.
 fn store_in_parts(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEvent) -> Bool:
-    value := alias_roots(af, st, store.b)
+    value := stored_roots(af, st, store)
     mut held := value.locals.copy()
     held.extend(value.held_locals)
     mut changed := false
@@ -1976,7 +1992,7 @@ fn store_in_parts(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEv
                 st.held.push(l)
                 changed = true
         mut outside: List[Outside] := []
-        note_outside(af, st, holder, store.b, outside)
+        note_stored_outside(af, st, holder, store, outside)
         for found in outside:
             if not list_of(st.held_srcs, holder).contains(found.source):
                 add_local_source(st.held_srcs, holder, found.source)
@@ -2007,9 +2023,10 @@ fn store_outside(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEve
         if found.node >= 0 and not has_room(af, node_typings(found.node), store.b):
             continue
         if not is_guard_source(found.source):
-            apply_store(st, Roots([], [found.source], [], [], false), alias_roots(af, st, store.b), store.site)
+            if store.b >= 0:
+                apply_store(st, Roots([], [found.source], [], [], false), alias_roots(af, st, store.b), store.site)
         elif not guarded and found.node >= 0:
-            st.guarded_stores.push(AliasEvent(kind: "guarded", a: found.node, b: store.b, site: store.site, block: store.block, what: "", loop_node: store.loop_node))
+            st.guarded_stores.push(AliasEvent(kind: "guarded", a: found.node, b: store.b, site: store.site, block: store.block, what: store.what, loop_node: store.loop_node))
             guarded = true
 
 # whether something in a value of one of the types `tids` can take the value of a node, or a part of
@@ -2244,19 +2261,14 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
                 continue
             guarded := stores_in_guard(af, body, st, s, key, arg)
             for src in val:
-                if is_param_source(src):
-                    value := call_arg(af, call, t, src)
-                    if value < 0:
-                        continue
-                    store := AliasEvent(kind: if guarded: "guarded" else: "store", a: arg, b: value, site: ev.site, block: ev.block, what: "", loop_node: ev.loop_node)
-                    if guarded:
-                        st.guarded_stores.push(store)
-                    else:
-                        apply_value_store(af, st, store, s.deep.contains(key))
-                elif not guarded:
-                    for h in alias_roots(af, st, arg).locals:
-                        add_local_source(st.held_srcs, h, src)
-                        st.outside.push(Outside(h, -1, src))
+                value := if is_param_source(src): call_arg(af, call, t, src) else: -1
+                if value < 0 and is_param_source(src):
+                    continue
+                store := AliasEvent(kind: if guarded: "guarded" else: "store", a: arg, b: value, site: ev.site, block: ev.block, what: if value < 0: src else: "", loop_node: ev.loop_node)
+                if guarded:
+                    st.guarded_stores.push(store)
+                else:
+                    apply_value_store(af, st, store, s.deep.contains(key))
 
 # whether a function with the summary `s` stores into what a lock guards when `arg` is its argument
 # `key`. `add([], held[0])` returns the new list, so a function that stores into that list alone
@@ -2599,7 +2611,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     # A store inside a loop whose value originates outside the loop can place
     # the exact same buffer into the container on multiple iterations.
     for ev in st.stores:
-        if ev.loop_node >= 0 and value_escapes_loop_scope(af, body, st, groups, alias_roots(af, st, ev.b), ev.loop_node):
+        if ev.loop_node >= 0 and value_escapes_loop_scope(af, body, st, groups, stored_roots(af, st, ev), ev.loop_node):
             for h in alias_roots(af, st, ev.a).locals:
                 st.multi_stored.insert(uf_find(st, h), true)
     # Detect duplicate stores of the same alias group into a container (or
@@ -2621,7 +2633,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
             for h in alias_roots(af, st, ev.a).locals:
                 st.multi_stored.insert(uf_find(st, h), true)
     for store in st.part_stores:
-        if expr_has_internal_alias(af, st, store.b) or (store.loop_node >= 0 and value_escapes_loop_scope(af, body, st, groups, alias_roots(af, st, store.b), store.loop_node)):
+        if expr_has_internal_alias(af, st, store.b) or (store.loop_node >= 0 and value_escapes_loop_scope(af, body, st, groups, stored_roots(af, st, store), store.loop_node)):
             for l in part_holders(af, body, st, store):
                 st.multi_stored.insert(uf_find(st, l), true)
     for arg in st.part_doubles:
@@ -2649,7 +2661,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
             continue
         lkey := guarded_lock_key(ev.a)
         slot := guarded_segment(ev.a)
-        rv := alias_roots(af, st, ev.b)
+        rv := stored_roots(af, st, ev)
         # each pass takes another value out of a place that the block fills again
         taken := is_taken_out(af, ev)
         loop_alias := ev.loop_node >= 0 and not taken and value_escapes_loop_scope(af, body, st, groups, rv, ev.loop_node)
@@ -3034,7 +3046,7 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
                 if st.multi_stored.contains_key(root):
                     push_source(s.multi_stores, src)
                 for other in list_of(g.all, root):
-                    if other != src:
+                    if other != src and (is_param_source(other) or has_stored(st, g, root, other)):
                         if not s.stores.contains_key(src):
                             mut stored: List[String] := []
                             s.stores.insert(src, stored)
@@ -3096,6 +3108,20 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, con
     summarize_cuts(af, body, st, g, s)
     s.sig = summary_sig(s)
     return s
+
+# whether the group `root`, which can be from the source `src`, can also have something from there
+# stored in it. a name that is a part of a parameter or gets another value, as in `rows = other`,
+# stores nothing in the parameter.
+fn has_stored(st: AliasSolve, g: AliasGroups, root: Int, src: String) -> Bool:
+    if not list_of(g.own, root).contains(src) or g.escaped.contains_key(root):
+        return true
+    for l, sources in st.held_srcs:
+        if uf_find(st, l) == root and sources.contains(src):
+            return true
+    for h, i in st.holders:
+        if uf_find(st, h) == root and list_of(g.all, uf_find(st, st.held[i])).contains(src):
+            return true
+    return false
 
 # a value that the function puts into a parameter and also returns is a part of that parameter for the
 # caller. one that it puts into two parameters makes the first one hold the second. `by_closures` has
@@ -3815,6 +3841,8 @@ fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
     mut guard := ""
     if tkey != "" and af.aliasing_guards.contains_key(tkey):
         guard = guarded_lock_key(ev.a)
+    if ev.b < 0:
+        return if allowed_source(ev.what, guard): "" else: describe_source(af, ev.what)
     return shared_refusal(af, body, st, g, ev.b, consumed, guard)
 
 # how to fix a refusal because of `what`. a value that isn't used again is no help against a `drop`.
@@ -3907,7 +3935,7 @@ fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, r
             if why == "":
                 note_consumed(st, consumed, moved, "E276", ev.b)
             elif report:
-                node := get_node(ev.b)
+                node := get_node(if ev.b < 0: ev.site else: ev.b)
                 af.out.push(Diagnostic("error", "E276", "'" + guarded_segment(ev.a) + "' is guarded, and this stores a value that shares a buffer with " + why + ", so the buffer is reached outside the lock", file, node.line, node.col, fix_for(why, "store a copy, or build the value inside the block")))
     return consumed
 
@@ -4814,7 +4842,7 @@ fn is_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve, read: AliasEven
     return false
 
 fn values_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve) -> List[Int]:
-    mut values := st.guarded_stores.map(fn(ev: AliasEvent) => ev.b)
+    mut values := st.guarded_stores.map(fn(ev: AliasEvent) => ev.b).filter(fn(value: Int) => value >= 0)
     for ev in body.events:
         if ",return,handoff,guarded_init,guarded_global_init,".contains(",{ev.kind},"):
             values.push(ev.b)

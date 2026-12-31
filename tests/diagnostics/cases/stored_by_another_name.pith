@@ -8,6 +8,8 @@ threadlocal mut stash: List[List[String]] := []
 
 threadlocal mut own_shelves: List[Shelf] := []
 
+threadlocal mut own_rows: List[String] := []
+
 guard mu:
     mut held: List[List[String]] := []
 
@@ -52,6 +54,31 @@ fn by_a_part_of_a_parameter(shelf: Shelf, rows: List[String]):
         return 1
     print("{put([shelf])}")
 
+fn adder(rows: List[String]) -> fn(Shelf) -> Int:
+    put := fn(one: Shelf) -> Int:
+        one.rows = rows
+        return 1
+    return put
+
+# `adder` doesn't know what its closure is called with
+fn by_a_returned_closure(shelf: Shelf, rows: List[String]):
+    [shelf].map(adder(rows))
+
+# `rows` is a part of `shelf` and `own_rows` as well
+fn put_own(shelf: Shelf) -> Int:
+    shelf.rows = own_rows
+    rows := shelf.rows
+    return rows.len()
+
+fn put_either(shelf: Shelf):
+    mut rows := shelf.rows
+    if rows.is_empty():
+        rows = own_rows
+    shelf.rows = rows
+
+fn count(shelf: Shelf) -> Int:
+    return shelf.rows.len()
+
 fn by_a_callback_under_a_lock(rows: List[String]):
     locked mu:
         add := fn(all: List[List[String]]) -> Int:
@@ -94,6 +121,18 @@ fn refused():
     rows_g := ["g"]
     by_a_new_list(rows_g)
     print("{await spawn grow(rows_g)}")
+    rows_h := ["h"]
+    by_a_returned_closure(shelf, rows_h)
+    task_h := spawn grow(rows_h)
+    print("{grow(shelf.rows)} {await task_h}")
+    own := Shelf()
+    print("{put_own(own)}")
+    task_i := spawn count(own)
+    print("{grow(own_rows)} {await task_i}")
+    either := Shelf()
+    put_either(either)
+    task_j := spawn count(either)
+    print("{grow(own_rows)} {await task_j}")
 
 fn refused_under_a_lock():
     rows := ["a"]

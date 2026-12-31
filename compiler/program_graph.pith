@@ -678,15 +678,21 @@ pub fn is_builtin_method(call: Node) -> Bool:
 pub fn may_run_builtin(targets: Map[Int, List[Int]], call: Int) -> Bool:
     return not targets.contains_key(call) or targets[call].is_empty() or not builtin_method_types(get_node(call)).is_empty()
 
+# the name of the builtin function that `call` runs, or "" for any other call. the program can have a
+# function with that name: a generic one is noted at the call, and any other one at the name.
+pub fn called_builtin(defs: Map[Int, Int], call: Int) -> String:
+    node := get_node(call)
+    if node.kind != "call" or node.children.is_empty() or node_kind(node.children[0]) != "ident":
+        return ""
+    return if defs.contains_key(node.children[0]) or defs.contains_key(call): "" else: node_value(node.children[0])
+
 # the name of the builtin that `call` can run and that calls the function it gets, or "". it is the
 # same for `xs.map(f)` and for `map(xs, f)`.
 pub fn callback_builtin(defs: Map[Int, Int], call: Int) -> String:
     node := get_node(call)
     if node.kind == "method_call":
         return if HIGHER_ORDER_METHODS.contains(",{node.value},") and not builtin_method_types(node).is_empty(): node.value else: ""
-    if node.kind != "call" or node.children.is_empty() or node_kind(node.children[0]) != "ident" or defs.contains_key(node.children[0]):
-        return ""
-    name := node_value(node.children[0])
+    name := called_builtin(defs, call)
     return if ",map,filter,reduce,".contains(",{name},"): name else: ""
 
 # the method that `call` runs, or "" for the call of a function. `map(xs, f)` runs a method as well.

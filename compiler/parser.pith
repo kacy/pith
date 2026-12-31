@@ -1,4 +1,4 @@
-# parser.pith — recursive descent parser for pith
+# parser.pith: recursive descent parser for pith
 #
 # reads a list of tokens from the lexer and builds the tree in the arena of ast.pith. the entry
 # points are parse_with_file, for a module, and parse_deferred_body.
@@ -312,11 +312,8 @@ fn is_last_true(flags: List[Bool]) -> Bool:
 pub fn parser_diagnostics() -> List[Diagnostic]:
     return parser_diag_list
 
-# whether the most recent parse recorded anything. the parser never
-# stops at the first problem — it recovers and keeps going, and still
-# hands back a module root with "error" leaves standing in for the parts
-# it could not read — so this is the check that decides whether the tree
-# is worth passing on to the checker.
+# whether the last parse found an error. the parser goes on after an error, and puts an "error"
+# leaf in the place of what it could not read. such a tree is not for the checker.
 pub fn parser_has_errors() -> Bool:
     return parser_diag_list.len() > 0
 
@@ -348,13 +345,9 @@ fn report_reserved_name(kind: String, code: String):
     at := position_from_mark(current_token_position)
     parser_report_error_at(at.0, at.1, code, "`" + word + "` is a reserved word, so it can't be a name", "pick another name, such as `" + word + "_value`")
 
-# add a node at the position of its FIRST token instead of its last.
-# add_node_with_position reads the token the parser just consumed, which
-# for anything spanning more than one token is the token that closed the
-# construct — an error about a whole expression then puts its caret on
-# the `)` that ended it. every expression, type and pattern takes a mark
-# before it reads anything and builds through here, so a diagnostic
-# lands where the construct is written.
+# add a node at the position of its first token, which is where an error about the whole of it
+# belongs. add_node_with_position takes the last one, such as the `)` of a call. every
+# expression, type and pattern takes a mark before it reads anything, and is made here.
 fn add_node_from_mark(kind: String, value: String, children: List[Int], mark: Int) -> Int:
     pos := position_from_mark(mark)
     return track_tree_depth(add_node(kind, value, children, pos.0, pos.1), kind, children)
@@ -428,8 +421,8 @@ fn enter_nesting() -> Bool:
     recursion_depth += 1
     return true
 
-# a statement that starts outside any expression starts clean: the
-# overflow of an earlier statement no longer silences errors.
+# reading goes on with the first statement after one that was nested too deep, when that is
+# outside any expression.
 fn begin_statement():
     if recursion_depth == 0:
         nesting_overflow = false
@@ -603,28 +596,20 @@ fn parse_tuple_type() -> Int:
                 break
             types.push(parse_type_expr())
     expect("rparen")
-    # `(T)` groups a type, it does not build a one-element tuple. the parens
-    # are the only way to say "an optional over a fn" — without the grouping
-    # `fn(Int) -> Int?` reads as a fn returning `Int?` — so treating them as a
-    # tuple made `(fn(Int) -> Int)?` name an optional over a tuple, which no fn
-    # value could ever widen into. a trailing comma still spells the one-tuple.
+    # `(T)` is the type T, and `(T,)` is a tuple with one element. an optional function needs the
+    # brackets, as in `(fn(Int) -> Int)?`: `fn(Int) -> Int?` returns an optional.
     if types.len() == 1 and saw_comma == false:
         return types[0]
     return add_node_from_mark("tuple_type", "", types, mark)
 
 # ---------------------------------------------------------------
-# expressions — precedence tower
+# expressions, from the operators that bind least to those that bind most
 # ---------------------------------------------------------------
 
-# parse one expression at the current token and return its arena node
-# index; the token position is left just past it. this is the top of the
-# precedence tower, so it accepts anything down to a literal.
+# parse the expression at the next token and return its node.
 #
-# nesting is capped at 256 levels: past that it reports E242 and returns
-# an "error" leaf rather than recursing, which keeps a pathological input
-# like a thousand open parens from taking the process down. that means a
-# returned index is not proof the expression parsed — check
-# parser_has_errors().
+# a thousand open brackets would use up the stack, so an expression that is nested deeper than
+# max_depth is an E242 and an "error" leaf.
 pub fn parse_expression() -> Int:
     if not enter_nesting():
         return add_leaf_with_position("error", "max recursion_depth exceeded")
@@ -660,11 +645,8 @@ fn parse_catch_expression() -> Int:
     mut left := parse_or_expression()
     while check("kw_catch"):
         advance_token()
-        # block form: `catch:` opening an indented block. the colon has to be
-        # followed by a newline, so an inline `catch fallback` anywhere in an
-        # expression is untouched. the block runs on the error path and must
-        # leave (return, fail, continue, break) — it produces no value, so
-        # falling out of it would leave the binding with nothing.
+        # `catch:` and a line end open a block that runs after an error. it gives no value, so
+        # it has to leave with a return, fail, continue or break.
         if check("colon") and _peek_ahead_kind(1) == "newline":
             advance_token()
             block := parse_block()
@@ -2044,19 +2026,13 @@ fn parse_fail_stmt() -> Int:
 # declarations
 # ---------------------------------------------------------------
 
-# parse a whole module and return the arena index of its "module" node,
-# whose children are the imports followed by the top-level declarations.
-# `file_path` is only ever used to label diagnostics.
+# parse a module and return its "module" node, whose children are the imports and then the
+# declarations. `file_path` is for the errors.
 #
-# this resets the parser (token table, position, diagnostics) but not the
-# node arena: nodes are appended to whatever is already there, which is
-# what lets the driver parse a module and all of its imports into one
-# arena and tell them apart by node range. call reset_arena() yourself
-# when you want a fresh one.
+# the new nodes go after those that are in the arena, so a program and its imports share one arena
+# and the driver tells them apart by the range of their nodes. reset_arena() empties it.
 #
-# it always returns a root, even for input that is badly broken. errors
-# are recovered from, not raised: check parser_has_errors() before
-# trusting the tree.
+# there is a root for a source with errors too: see parser_has_errors().
 pub fn parse_with_file(lexed: List[Token], file_path: String) -> Int:
     recursion_depth = 0
     in_index = false
@@ -2449,16 +2425,9 @@ fn parse_optional_holding() -> Int:
         paths.push(parse_expression())
     return add_node_with_position("holding", "", paths)
 
-# `where T: Bound + Bound, U: Bound` — the clause spelling of generic
-# bounds, shared by function declarations and interface member signatures.
-# `where` is a contextual keyword: a bare identifier can never appear
-# between the parameter list (or return type) and the colon or newline
-# that follows the signature, so no lexer keyword is needed and `where`
-# stays usable as a name everywhere else. each clause's bounds are merged
-# onto the matching generic_param node in `generics` (in place — the list
-# is the caller's), so the checker sees exactly the AST the inline
-# spelling (`[T: Bound]`) produces and needs no changes. a clause naming
-# an undeclared parameter is E264, reported at the offending name.
+# `where T: Bound + Bound, U: Bound` after a signature. the bounds go into the generic_param nodes
+# in `generics`, as if they were written `[T: Bound + Bound, U: Bound]`. no other name can come
+# after a signature, so `where` is a name like any other everywhere else.
 fn parse_optional_where_clause(generics: List[Int], owner_name: String):
     if check("identifier") == false or _cur_tok_value() != "where":
         return
@@ -2478,9 +2447,7 @@ fn parse_optional_where_clause(generics: List[Int], owner_name: String):
             parser_report_error_at(wn_tok.line, wn_tok.column, "E264", "where clause names '" + wn_tok.value + "', which is not a type parameter of '" + owner_name + "'", "declare it in the bracket list: fn " + owner_name + "[" + wn_tok.value + "](...)")
         more = match_tok("comma")
 
-# `Bound + Bound + ...` after a colon — one bound list, shared by the
-# inline bracket spelling and the where clause so the two grammars can
-# never drift apart.
+# `Bound + Bound` after the colon of a type parameter, in brackets or in a where clause.
 fn parse_bound_list() -> List[Int]:
     mut bounds: List[Int] := [parse_type_expr()]
     while match_tok("plus"):
@@ -2497,12 +2464,8 @@ fn merge_generic_param_bounds(gp_idx: Int, extra: List[Int]) -> Int:
     merged.extend(extra)
     return add_node_with_position("generic_param", gp.value, merged)
 
-# tags on a test block: `test "name" [slow, network]:`. the labels are
-# identifiers in the bracketed list shape the language already spells
-# everywhere else, and they land on a `test_tags` child holding them joined by
-# commas. the body stays a child found by kind, so every walker that looks for
-# it — checker, printer, emitter, linter — is unaffected by a test that carries
-# tags.
+# the tags of a test, as in `test "name" [slow, network]:`: a `test_tags` node with their names,
+# joined by commas.
 fn parse_test_tags() -> Int:
     expect("lbracket")
     mut names: List[String] := []
@@ -2715,9 +2678,6 @@ fn parse_fn_sig() -> Int:
         mut ret_children: List[Int] := [ret]
         ret_node = add_node_with_position("returns", "", ret_children)
 
-    # an interface member takes the where spelling of bounds exactly like
-    # a free function or an impl method; the merged generic_param nodes
-    # flow into the same fn_sig / fn_decl shape either way.
     parse_optional_where_clause(generics, name_tok.value)
 
     mut children: List[Int] := []

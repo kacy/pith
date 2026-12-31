@@ -1,0 +1,193 @@
+# a `drop` may send, store and lend what nobody else can change: a copy, a new list, text, a part
+# that was always frozen, and what it takes out of the value's own guard.
+
+struct Batcher:
+    mut rows: List[String]
+    out: Channel[List[String]]
+
+impl Batcher:
+    fn add(row: String):
+        self.rows.push(row)
+        if self.rows.len() == 3:
+            self.flush()
+
+    fn flush():
+        if not self.rows.is_empty():
+            self.out.send(self.rows.copy())
+            self.rows.clear()
+
+impl Drop for Batcher:
+    fn drop():
+        self.flush()
+
+# keeps the list under a guard, so that `flush()` can take it out without a copy
+struct Mover:
+    guard mu:
+        mut rows: List[String]
+    out: Channel[List[String]]
+
+impl Mover:
+    fn add(row: String):
+        locked self.mu:
+            self.rows.push(row)
+
+    fn flush():
+        mut full: List[String] := []
+        locked self.mu:
+            full = self.rows
+            self.rows = []
+        if not full.is_empty():
+            self.out.send(full)
+
+impl Drop for Mover:
+    fn drop():
+        self.flush()
+
+struct Conn:
+    mut log: List[String]
+
+impl Conn:
+    fn query(text: String) -> Int:
+        self.log.push(text)
+        return self.log.len()
+
+struct Pool:
+    guard mu:
+        mut idle: List[Conn]
+
+impl Pool:
+    fn put(conn: Conn):
+        locked self.mu:
+            self.idle.push(conn)
+
+    fn lease() -> Lease?:
+        mut conn: Conn? := none
+        locked self.mu:
+            conn = self.idle.pop()
+        if let c = conn:
+            return Lease(self, c)
+        return none
+
+struct Lease:
+    pool: Pool
+    guard mu:
+        mut conn: Conn?
+
+impl Lease:
+    fn query(text: String) -> Int:
+        locked self.mu:
+            if let conn = self.conn:
+                return conn.query(text)
+        return 0
+
+impl Drop for Lease:
+    fn drop():
+        mut conn: Conn? := none
+        locked self.mu:
+            conn = self.conn
+            self.conn = none
+        if let back = conn:
+            self.pool.put(back)
+
+struct Page:
+    pub frozen rows: List[String]
+
+NO_ROWS := ["nothing"]
+
+struct Summary:
+    name: String
+    mut rows: List[String]
+    page: Page
+    done: AtomicInt
+    names: Channel[String]
+    out: Channel[List[String]]
+    pages: Channel[Page]
+
+impl Drop for Summary:
+    fn drop():
+        # names for the list, which end with the `drop`
+        shown := if self.rows.is_empty(): NO_ROWS else: self.rows
+        (all, extra) := (self.rows, 1)
+        self.names.send("{shown[0]} {all.len() + extra}")
+        self.names.send(self.name)
+        self.names.send("{self.name} has {self.rows.len()} rows")
+        self.out.send(self.rows.filter(fn(row: String) => row != ""))
+        self.out.send([self.name, self.rows[0]])
+        self.pages.send(self.page)
+        self.pages.send(Page(self.rows.copy()))
+        self.done.fetch_add(1)
+
+fn count(lists: Channel[List[String]]) -> Int:
+    mut rows := 0
+    while let list = lists.recv():
+        list.push("")
+        rows += list.len() - 1
+    return rows
+
+fn read(pages: Channel[Page]) -> Int:
+    mut rows := 0
+    while let page = pages.recv():
+        rows += page.rows.len()
+    return rows
+
+fn batches() -> Int:
+    lists := Channel[List[String]](2)
+    task := spawn count(lists)
+    first := ["a"]
+    if true:
+        batcher := Batcher(first, lists)
+        for i in 0..6:
+            batcher.add("{i}")
+        for row in batcher.rows:
+            print("still has {row}")
+    first.push("mine")
+    if true:
+        mover := Mover([], lists)
+        for i in 0..5:
+            mover.add("{i}")
+            if i == 2:
+                mover.flush()
+    lists.close()
+    return await task
+
+fn work(pool: Pool) -> Int:
+    mut done := 0
+    for i in 0..50:
+        if let lease = pool.lease():
+            if lease.query("select {i}") > 0:
+                done += 1
+    return done
+
+fn leases() -> Int:
+    pool := Pool([Conn([]), Conn([])])
+    tasks := [spawn work(pool), spawn work(pool)]
+    mut done := 0
+    for task in tasks:
+        done += await task
+    locked pool.mu:
+        print("{pool.idle.len()} idle")
+    return done
+
+fn summaries() -> Int:
+    lists := Channel[List[String]](8)
+    pages := Channel[Page](8)
+    names := Channel[String](8)
+    done := AtomicInt(0)
+    counter := spawn count(lists)
+    reader := spawn read(pages)
+    rows := ["x", "", "y"]
+    for i in 0..2:
+        summary := Summary("part{i}", rows, Page(["p"]), done, names, lists, pages)
+        rows.push("z")
+    names.close()
+    while let name = names.recv():
+        print(name)
+    lists.close()
+    pages.close()
+    print("{done.load()} done")
+    return await counter * 100 + await reader
+
+fn main():
+    print("{batches()} rows in batches")
+    print("{leases()} queries")
+    print("{summaries()} in summaries")

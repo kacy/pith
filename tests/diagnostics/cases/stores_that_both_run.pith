@@ -1,0 +1,140 @@
+# a method can put one row into two places, though the stores look like a choice. no block may take the
+# rows out of one of the places then (E276).
+struct Row:
+    pub id: Int
+    pub mut parts: List[String]
+
+struct Board:
+    pub mut open: List[Row]
+    pub mut closed: List[Row]
+impl Board:
+    fn open_it(row: Row) -> Bool:
+        self.open.push(row)
+        return row.id > 3
+
+    # the condition has stored it when the branch runs
+    fn in_condition(row: Row):
+        if self.open_it(row):
+            self.closed.push(row)
+
+    fn in_elif(row: Row):
+        if row.id < 0:
+            print("no")
+        elif self.open_it(row):
+            print("open")
+        else:
+            self.closed.push(row)
+
+    fn in_guard(row: Row):
+        match row.id:
+            id if self.open_it(row) => print("{id}")
+            _ => self.closed.push(row)
+
+    # the way that returns isn't the only one
+    fn maybe_returns(row: Row):
+        if row.id > 0:
+            self.open.push(row)
+            if row.id > 5:
+                return
+        self.closed.push(row)
+
+    # one branch in each pass
+    fn in_a_loop(row: Row):
+        for pass_number in 0..2:
+            if pass_number == 0:
+                self.open.push(row)
+            else:
+                self.closed.push(row)
+
+    fn when_done(row: Row):
+        defer self.closed.push(row)
+        if row.id > 0:
+            self.open.push(row)
+            return
+
+    # moves a row that is there to another place as well
+    fn copy_first():
+        if self.open.len() > 0:
+            first := self.open[0]
+            self.closed.push(first)
+
+guard condition_mu:
+    mut by_condition: Board := Board([], [])
+guard elif_mu:
+    mut by_elif: Board := Board([], [])
+guard guard_mu:
+    mut by_guard: Board := Board([], [])
+guard return_mu:
+    mut by_return: Board := Board([], [])
+guard loop_mu:
+    mut by_loop: Board := Board([], [])
+guard defer_mu:
+    mut by_defer: Board := Board([], [])
+guard name_mu:
+    mut by_name: Board := Board([], [])
+
+fn fill(id: Int):
+    locked condition_mu:
+        by_condition.in_condition(Row(id, []))
+    locked elif_mu:
+        by_elif.in_elif(Row(id, []))
+    locked guard_mu:
+        by_guard.in_guard(Row(id, []))
+    locked return_mu:
+        by_return.maybe_returns(Row(id, []))
+    locked loop_mu:
+        by_loop.in_a_loop(Row(id, []))
+    locked defer_mu:
+        by_defer.when_done(Row(id, []))
+    locked name_mu:
+        board := by_name
+        board.open.push(Row(id, []))
+        board.copy_first()
+
+fn take_condition() -> List[Row]:
+    locked condition_mu:
+        taken := by_condition.open
+        by_condition.open = []
+        return taken
+
+fn take_elif() -> List[Row]:
+    locked elif_mu:
+        taken := by_elif.open
+        by_elif.open = []
+        return taken
+
+fn take_guard() -> List[Row]:
+    locked guard_mu:
+        taken := by_guard.open
+        by_guard.open = []
+        return taken
+
+fn take_return() -> List[Row]:
+    locked return_mu:
+        taken := by_return.open
+        by_return.open = []
+        return taken
+
+fn take_loop() -> List[Row]:
+    locked loop_mu:
+        taken := by_loop.open
+        by_loop.open = []
+        return taken
+
+fn take_defer() -> List[Row]:
+    locked defer_mu:
+        taken := by_defer.open
+        by_defer.open = []
+        return taken
+
+fn take_name() -> List[Row]:
+    locked name_mu:
+        taken := by_name.open
+        by_name.open = []
+        return taken
+
+fn main():
+    task := spawn fill(1)
+    fill(2)
+    await task
+    print("{take_condition().len() + take_elif().len() + take_guard().len() + take_return().len() + take_loop().len() + take_defer().len() + take_name().len()}")

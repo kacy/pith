@@ -1,0 +1,36 @@
+# a closure that goes into a `threadlocal` of another module can come out again and run in a task
+# (E248).
+
+import modules.hooks as hooks
+
+fn total(rows: List[String]) -> Int:
+    mut n := 0
+    for row in rows:
+        n += row.len()
+    return n
+
+fn run(job: fn() -> Int) -> Int:
+    return job()
+
+fn by_push(rows: List[String]) -> Int:
+    hooks.waiting.push(fn() => total(rows))
+    job := hooks.waiting.pop().unwrap_or(fn() => 0)
+    task := spawn run(job)
+    rows.push("b")
+    return await task
+
+fn by_key(rows: List[String]) -> Int:
+    hooks.by_name["a"] = fn() => total(rows) + 1
+    job := hooks.by_name["a"]
+    task := spawn run(job)
+    rows.push("c")
+    return await task
+
+# no task gets what is in this list
+fn stays_here(rows: List[String]) -> Int:
+    hooks.run_here.push(fn() => total(rows) + 2)
+    return hooks.run_here.map(run).len()
+
+fn main():
+    rows := ["a"]
+    print("{by_push(rows)} {by_key(rows)} {stays_here(rows)}")

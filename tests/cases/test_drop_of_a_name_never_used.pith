@@ -1,0 +1,139 @@
+# values with a `drop` whose names nothing uses again, beside a list that a task reads. the `drop`
+# only reads the list, changes something else, or has run before the list goes away.
+import std.io as io
+
+struct Page:
+    frozen rows: List[String]
+
+struct Quiet:
+    rows: List[String]
+
+impl Drop for Quiet:
+    fn drop():
+        if self.rows.is_empty():
+            print("an empty list")
+
+struct Counted:
+    open: AtomicInt
+
+impl Drop for Counted:
+    fn drop():
+        self.open.fetch_sub(1)
+
+struct Log:
+    guard mu:
+        mut lines: List[String]
+
+impl Log:
+    fn add(line: String):
+        locked self.mu:
+            self.lines.push(line)
+
+    fn text() -> String:
+        locked self.mu:
+            return self.lines.join(" ")
+
+struct Logged:
+    name: String
+    log: Log
+
+impl Drop for Logged:
+    fn drop():
+        self.log.add("closed {self.name}")
+
+struct Ending:
+    notes: List[String]
+
+impl Drop for Ending:
+    fn drop():
+        self.notes.push("end")
+
+impl Ending:
+    fn size() -> Int:
+        return self.notes.len()
+
+fn ending(notes: List[String]) -> Ending:
+    return Ending(notes)
+
+fn counted(open: AtomicInt) -> (Int, Counted):
+    open.fetch_add(1)
+    return (open.load(), Counted(open))
+
+fn only_reads(out: Channel[Page]):
+    rows := ["reads"]
+    quiet := Quiet(rows)
+    all := [Quiet(rows)]
+    out.send(Page(rows))
+
+fn counts(open: AtomicInt, out: Channel[Page]):
+    rows := ["counts"]
+    (n, one) := counted(open)
+    out.send(Page(rows))
+    print("{n} open")
+
+fn logs(log: Log, out: Channel[Page]):
+    rows := ["logs"]
+    first := Logged("first", log)
+    second: Logged? := Logged("second", log)
+    out.send(Page(rows))
+
+fn reads_a_text(out: Channel[Page]):
+    rows := ["text"]
+    reader := io.string_reader("a")
+    out.send(Page(rows))
+
+fn changes_another_list(out: Channel[Page]):
+    rows := ["another"]
+    notes := ["b"]
+    last := Ending(notes)
+    out.send(Page(rows))
+
+fn changes_a_copy(out: Channel[Page]):
+    rows := ["copy"]
+    last := Ending(rows.copy())
+    out.send(Page(rows))
+
+# a value without a name is dropped right after its use
+fn dropped_before(out: Channel[Page]):
+    rows := ["before"]
+    ending(rows)
+    if Ending(rows).size() == 2:
+        out.send(Page(rows))
+
+fn dropped_before_a_match(out: Channel[Page]):
+    rows := ["match"]
+    match Ending(rows).size():
+        1 => out.send(Page(rows))
+        _ => print("no")
+
+fn part_of_a_function(rows: List[String]):
+    last := Ending(rows)
+
+fn dropped_in_a_function(out: Channel[Page]):
+    rows := ["function"]
+    part_of_a_function(rows)
+    out.send(Page(rows))
+
+fn main():
+    out := Channel[Page](16)
+    open := AtomicInt(0)
+    log := Log([])
+    only_reads(out)
+    counts(open, out)
+    logs(log, out)
+    reads_a_text(out)
+    changes_another_list(out)
+    changes_a_copy(out)
+    dropped_before(out)
+    dropped_before_a_match(out)
+    dropped_in_a_function(out)
+    out.close()
+    task := spawn read_all(out)
+    print(await task)
+    print("{open.load()} open, {log.text()}")
+
+fn read_all(out: Channel[Page]) -> String:
+    mut texts: List[String] := []
+    while let page = out.recv():
+        texts.push(page.rows.join("+"))
+    return texts.join(" ")

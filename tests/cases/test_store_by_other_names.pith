@@ -1,0 +1,69 @@
+# a function may read a `threadlocal` or a guarded value by another name, or store a copy or a new
+# value there. what it puts into a new list stays with the caller.
+struct Shelf:
+    pub mut rows: List[String] = []
+
+threadlocal mut stash: List[Shelf] := []
+
+guard mu:
+    mut held: List[Shelf] := []
+
+fn grow(rows: List[String]) -> Int:
+    rows.push("x")
+    return rows.len()
+
+fn only_reads(rows: List[String]) -> Int:
+    all := stash
+    return all.len() + rows.len()
+
+fn puts_a_copy(rows: List[String]):
+    all := stash
+    all.push(Shelf(rows.copy()))
+
+fn puts_a_text(rows: List[String]):
+    first := stash[0]
+    first.rows.push(rows[0])
+
+fn puts_into_a_new_list(rows: List[String]) -> Int:
+    all := stash
+    mut mine := [Shelf(rows)]
+    mine.push(Shelf(["n"]))
+    return all.len() + mine.len()
+
+fn puts_into_a_new_shelf(shelf: Shelf, rows: List[String]) -> Int:
+    put := fn(one: Shelf) -> Int:
+        one.rows = rows
+        return one.rows.len()
+    return put(Shelf()) + shelf.rows.len()
+
+fn puts_a_copy_by_a_callback(shelf: Shelf, rows: List[String]):
+    put := fn(one: Shelf) -> Int:
+        one.rows = rows.copy()
+        return 1
+    shelves := [shelf]
+    shelves.map(put)
+
+fn under_a_lock(rows: List[String]) -> Int:
+    locked mu:
+        for all in [held]:
+            all.push(Shelf(rows.copy()))
+        lengths := held.map(fn(shelf: Shelf) => shelf.rows.len() + rows.len())
+        mut some := held.filter(fn(shelf: Shelf) => shelf.rows.len() > 5)
+        some.push(Shelf(rows))
+        return lengths[0] + some.len()
+
+fn main():
+    stash = [Shelf(["s"])]
+    rows := ["a", "b"]
+    shelf := Shelf(["c"])
+    print("{only_reads(rows)}")
+    puts_a_copy(rows)
+    puts_a_text(rows)
+    print("{puts_into_a_new_list(rows)} {puts_into_a_new_shelf(shelf, rows)}")
+    puts_a_copy_by_a_callback(shelf, rows)
+    print("{under_a_lock(rows)}")
+    task := spawn grow(rows)
+    stash[0].rows.push("t")
+    shelf.rows.push("d")
+    print("{stash[0].rows} {stash[1].rows} {shelf.rows}")
+    print("{await task}")

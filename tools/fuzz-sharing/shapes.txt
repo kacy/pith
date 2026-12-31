@@ -17,10 +17,17 @@
 # $e the value    $T its type    $f a new value of that type    $N a number that only this shape has
 # $change x       the lines that change or read x, which is what is inside all wrappers
 # $k              a function that takes the value, and changes it or reads it
+# $drop x         the lines of an `end` shape, which say what a `drop` does with its part x
 #
 # flags: named   $e gets a name first   holds   has the lock for the rest of the function
 #        copies  a cell that has `copy()`
 #        open    the checker is known to be wrong about it: only with --open
+#        refused a program with it has to be refused
+#        safe    a wrapper that can make a value fit for any task, or a closure, which is judged
+#                where it captures the value
+#        ends    a wrapper with a `drop` that does what an `end` shape says
+#        bare    an `end` shape for a value without wrappers
+#        changes what an `end` shape does with $change is a change, and not a read
 
 # ---------------------------------------------------------------- what is shared
 # `do` changes $x once, and `gives` reads it as a number.
@@ -184,7 +191,7 @@ do:
     if let Either$M.Full(v$N) = $e:
 gives: v$N
 
-[wrap closure named]
+[wrap closure named safe]
 type: fn() -> $T
 gives: (fn() => $e)
 
@@ -210,7 +217,7 @@ gives: held$N($e)
 [open interface]
 gives: $e.get_v()
 
-[wrap frozen]
+[wrap frozen safe]
 type: Z$N
 declare:
     struct Z$N:
@@ -220,7 +227,7 @@ gives: Z$N($e)
 [open frozen]
 gives: $e.v
 
-[wrap guarded]
+[wrap guarded safe]
 type: G$N
 declare:
     struct G$N:
@@ -280,6 +287,22 @@ declare:
             $k(self.v)
 gives: O$N($e)
 
+# its `drop` does what an `end` shape says
+[wrap owner ends]
+type: O$N
+declare:
+    struct O$N:
+        pub mut v: $T
+        pub n: Int = 0
+        pub mut others: List[$T] = []
+    impl O$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for O$N:
+        fn drop():
+            $drop self.v
+gives: O$N($e)
+
 [open owner]
 gives: $e.v
 
@@ -316,6 +339,161 @@ declare:
 do:
     v$N := await spawn opened$N($e)
 gives: v$N
+
+# ---------------------------------------------------------------- what a `drop` does
+# $x is a part of its value.
+
+[end reads bare]
+do:
+    $change $x
+
+[end changes bare changes]
+do:
+    $change $x
+
+[end reads_by_a_method bare]
+do:
+    p$N := self.part()
+    $change p$N
+
+[end reads_with_a_default bare]
+do:
+    p$N := if self.others.is_empty(): $x else: self.others[0]
+    $change p$N
+
+[end reads_a_pair bare]
+do:
+    (p$N, n$N) := ($x, 1)
+    $change p$N
+
+[end closes_once bare changes]
+do:
+    self.n += 1
+    if self.n == 1:
+        $change $x
+
+[end counts]
+declare:
+    ended$N := AtomicInt(0)
+do:
+    ended$N.fetch_add(1)
+
+[end counts_under_a_lock]
+declare:
+    guard end_mu$N:
+        mut ended$N: Int := 0
+do:
+    locked end_mu$N:
+        ended$N += 1
+
+[end writes_a_log bare]
+declare:
+    guard log_mu$N:
+        mut log$N: List[String] := []
+    fn note$N(line: String):
+        locked log_mu$N:
+            log$N.push(line)
+do:
+    $change $x
+    note$N("ended with {self.n}")
+
+[end releases bare]
+declare:
+    mut slots$N := Semaphore(1)
+do:
+    slots$N.acquire()
+    defer slots$N.release()
+    $change $x
+
+[end closes_a_file]
+declare:
+    import std.fs as fs
+do:
+    file$N := fs.open_read("/dev/null")
+    if file$N.is_ok:
+        file$N.ok.close()
+
+[end sends_text]
+declare:
+    names$N := Channel[String](4)
+do:
+    names$N.try_send("ended with {self.n}")
+
+[end sends_a_copy bare copies]
+declare:
+    copies$N := Channel[$T](4)
+do:
+    copies$N.try_send($x.copy())
+
+[end sends refused]
+declare:
+    given$N := Channel[$T](4)
+do:
+    p$N := $x
+    given$N.try_send(p$N)
+
+[end sends_in_a_function refused]
+declare:
+    given$N := Channel[$T](4)
+    fn give$N(x: $T):
+        given$N.try_send(x)
+do:
+    give$N($x)
+
+[end starts_a_task bare refused]
+declare:
+    fn late$N(x: $T) -> Int:
+        $change x
+        return 1
+do:
+    p$N := $x
+    t$N := spawn late$N(p$N)
+    t$N.detach()
+
+[end stores_under_a_lock refused]
+declare:
+    guard kept_mu$N:
+        mut kept$N: List[$T] := []
+do:
+    locked kept_mu$N:
+        kept$N.push($x)
+
+[end stores_in_a_threadlocal refused]
+declare:
+    threadlocal mut kept$N: List[$T] := []
+do:
+    kept$N.push($x)
+
+[end stores_in_a_part refused]
+do:
+    self.others.push($x)
+
+[end fills_a_part refused]
+declare:
+    threadlocal mut own$N: $T := $f
+do:
+    self.others.push(own$N)
+
+[end stores_by_a_local refused]
+do:
+    mut all$N: List[$T] := []
+    all$N.push($x)
+    self.others = all$N
+
+[end stores_a_closure refused]
+declare:
+    threadlocal mut hooks$N: List[fn() -> $T] := []
+do:
+    p$N := $x
+    hooks$N.push(fn() => p$N)
+
+[end freezes refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+do:
+    k$N := Kept$N($x)
+    n$N := k$N.v
 
 # ---------------------------------------------------------------- ways to a global with a guard
 # $e is the global, and its guard is `base_mu`. a shape without `gives` passes the value to $k,
@@ -420,6 +598,22 @@ declare:
     fn new$N(x: $T) -> $T:
         return x.copy()
 gives: [$e].map(new$N)[0]
+
+[copy stored_in_a_part]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub mut v: $T
+        pub shelf: Shelf$N
+    fn keep$N(s: Shelf$N, x: $T):
+        r := Rack$N($f, s)
+        r.shelf.v = x.copy()
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+    v$N := s$N.v
+gives: v$N
 
 [step copied_outside]
 gives: [$e].copy()[0]
@@ -559,6 +753,220 @@ do:
     own$N = $e
 gives: own$N
 
+# the value goes into a part of something that was built with `s$N`, and comes back out of `s$N`
+
+[step stored_in_a_part]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub mut v: $T
+        pub shelf: Shelf$N
+    fn keep$N(s: Shelf$N, x: $T):
+        r := Rack$N($f, s)
+        r.shelf.v = x
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_in_a_part]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub mut v: $T
+        pub shelf: Shelf$N
+    fn keep$N(s: Shelf$N, x: $T):
+        r := Rack$N(x, s)
+        r.shelf.v = r.v
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_in_a_part_by_a_function]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub mut v: $T
+        pub shelf: Shelf$N
+    fn move$N(r: Rack$N):
+        r.shelf.v = r.v
+    fn keep$N(s: Shelf$N, x: $T):
+        move$N(Rack$N(x, s))
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_in_a_part_by_a_method]
+declare:
+    struct Shelf$N:
+        pub all: List[$T]
+    struct Rack$N:
+        pub shelf: Shelf$N
+    impl Rack$N:
+        fn add(x: $T):
+            self.shelf.all.push(x)
+    fn keep$N(s: Shelf$N, x: $T):
+        Rack$N(s).add(x)
+do:
+    s$N := Shelf$N([])
+    keep$N(s$N, $e)
+gives: s$N.all[0]
+
+[step stored_in_an_element]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    fn keep$N(s: Shelf$N, x: $T):
+        all := [s]
+        all[0].v = x
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_in_an_element]
+declare:
+    fn keep$N(s: List[$T], x: $T):
+        first: List[$T] := []
+        all := [(first, 0), (s, 1)]
+        all[1].0.push(x)
+do:
+    s$N: List[$T] := []
+    keep$N(s$N, $e)
+gives: s$N[0]
+
+[step stored_in_a_map_value]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    fn put$N(m: Map[String, Shelf$N], x: $T):
+        m["k"].v = x
+    fn keep$N(s: Shelf$N, x: $T):
+        put$N({"k": s}, x)
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_by_a_function_value]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub shelf: Shelf$N
+    fn keep$N(r: Rack$N, value: fn() -> $T):
+        r.shelf.v = value()
+do:
+    s$N := Shelf$N($f)
+    keep$N(Rack$N(s$N), fn() => $e)
+gives: s$N.v
+
+[step stored_by_an_interface]
+declare:
+    interface Takes$N:
+        fn take(x: $T)
+    struct Shelf$N:
+        pub mut v: $T
+    impl Takes$N for Shelf$N:
+        fn take(x: $T):
+            self.v = x
+    fn keep$N(s: Takes$N, x: $T):
+        all := [s]
+        all[0].take(x)
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_by_a_callback]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    fn keep$N(s: Shelf$N, x: $T):
+        add := fn(p: (Shelf$N, Int)) -> Int:
+            p.0.v = x
+            return 1
+        [(s, 1)].map(add)
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+# a function stores the value by another name of something that isn't its own
+# `kept` is read before a `spawn`: the arguments of a task are worked out in the task, which has an
+# empty `stash` of its own
+
+[step stored_by_another_name]
+declare:
+    threadlocal mut stash$N: List[$T] := []
+    fn keep$N(x: $T):
+        all := stash$N
+        all.push(x)
+do:
+    stash$N = []
+    keep$N($e)
+    kept$N := stash$N[0]
+gives: kept$N
+
+[step stored_by_another_name]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    threadlocal mut stash$N: List[Shelf$N] := []
+    fn keep$N(x: $T):
+        mut all: List[Shelf$N] := []
+        if stash$N.len() > 0:
+            all = stash$N
+        for one in all:
+            one.v = x
+do:
+    stash$N = [Shelf$N($f)]
+    keep$N($e)
+    kept$N := stash$N[0].v
+gives: kept$N
+
+[step stored_by_another_name]
+declare:
+    fn keep$N(x: $T, get: fn() -> List[$T]):
+        all := get()
+        all.push(x)
+do:
+    s$N: List[$T] := []
+    keep$N($e, fn() => s$N)
+gives: s$N[0]
+
+[step stored_by_another_name]
+declare:
+    fn made$N() -> List[$T]:
+        return []
+    fn keep$N(x: $T, task: Task[List[$T]]) -> List[$T]:
+        all := await task
+        all.push(x)
+        return all
+do:
+    s$N := keep$N($e, spawn made$N())
+gives: s$N[0]
+
+[step stored_by_another_name]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    fn keep$N(s: Shelf$N, x: $T) -> Int:
+        put := fn(all: List[Shelf$N]) -> Int:
+            for one in all:
+                one.v = x
+            return 1
+        return put([s])
+do:
+    s$N := Shelf$N($f)
+    r$N := keep$N(s$N, $e)
+gives: s$N.v
+
 # ---------------------------------------------------------------- ways to another task
 # $k is a function that takes the value. `gives` waits for the task.
 
@@ -635,6 +1043,15 @@ do:
     t$N := launch$N($e)
 gives: await t$N
 
+[start function_value]
+declare:
+    fn go$N(v: $T) -> Task[Int]:
+        return spawn $k(v)
+do:
+    g$N := go$N
+    t$N := g$N($e)
+gives: await t$N
+
 [start runner]
 declare:
     fn runs$N(f: fn() -> Int) -> Task[Int]:
@@ -679,6 +1096,300 @@ do:
         timeout 50 => 0
     c$N.close()
 gives: n$N + await t$N
+
+# the `drop` of a value gives a part of it to the task
+
+[start given_by_a_drop refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    if true:
+        g$N := Giver$N($e, c$N)
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start given_by_a_drop refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    if true:
+        g$N := Giver$N($f, c$N)
+        g$N.v = $e
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start given_by_a_drop refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    g$N := [Giver$N($e, c$N)]
+    g$N.clear()
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start given_by_a_drop_in_a_function refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+    fn give$N(x: $T, c: Channel[Kept$N]):
+        g := Giver$N(x, c)
+do:
+    c$N := Channel[Kept$N](1)
+    give$N($e, c$N)
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start given_by_a_drop_in_a_function refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+    fn fill$N(g: Giver$N, x: $T):
+        g.v = x
+do:
+    c$N := Channel[Kept$N](1)
+    if true:
+        g$N := Giver$N($f, c$N)
+        fill$N(g$N, $e)
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+
+[start part_of_what_a_drop_gives refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    mut p$N := $f
+    if true:
+        g$N := Giver$N($e, c$N)
+        p$N = g$N.v
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+other: p$N
+
+[start part_of_what_a_drop_gives refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+do:
+    c$N := Channel[Kept$N](1)
+    p$N := Giver$N($e, c$N).part()
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+other: p$N
+
+[start part_of_what_a_drop_gives refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+    fn part$N(x: $T, c: Channel[Kept$N]) -> $T:
+        g := Giver$N(x, c)
+        return g.v
+do:
+    c$N := Channel[Kept$N](1)
+    p$N := part$N($e, c$N)
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+other: p$N
+
+[start part_of_what_a_drop_gives refused]
+declare:
+    struct Kept$N:
+        pub frozen v: $T
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[Kept$N]
+    impl Giver$N:
+        fn part() -> $T:
+            return self.v
+    impl Drop for Giver$N:
+        fn drop():
+            self.out.send(Kept$N(self.v))
+    fn taker$N(c: Channel[Kept$N]) -> Int:
+        if let p = c.recv():
+            return $k(p.v)
+        return 0
+    fn part$N(x: $T, c: Channel[Kept$N]) -> $T:
+        g := Giver$N(x, c)
+        return g.v
+do:
+    c$N := Channel[Kept$N](1)
+    s$N := spawn part$N($e, c$N)
+    p$N := await s$N
+    t$N := spawn taker$N(c$N)
+gives: await t$N
+other: p$N
+
+[start sent_by_a_drop refused]
+declare:
+    struct Giver$N:
+        pub mut v: $T
+        pub out: Channel[$T]
+        pub n: Int = 0
+    impl Drop for Giver$N:
+        fn drop():
+            v := self.v
+            self.out.send(v)
+    fn taker$N(c: Channel[$T]) -> Int:
+        if let p = c.recv():
+            return $k(p)
+        return 0
+do:
+    c$N := Channel[$T](1)
+    n$N := Giver$N($e, c$N).n
+    t$N := spawn taker$N(c$N)
+gives: n$N + await t$N
+
+[start locked_by_a_drop refused]
+declare:
+    guard mu$N:
+        mut held$N: $T := $f
+    struct Giver$N:
+        pub mut v: $T
+    impl Drop for Giver$N:
+        fn drop():
+            locked mu$N:
+                held$N = self.v
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N)
+do:
+    mut p$N := $f
+    if true:
+        g$N := Giver$N($e)
+        p$N = g$N.v
+    t$N := spawn under$N()
+gives: await t$N
+other: p$N
+
+[start locked_by_a_drop refused]
+declare:
+    guard mu$N:
+        mut held$N: $T := $f
+    struct Giver$N:
+        pub mut v: $T
+    impl Drop for Giver$N:
+        fn drop():
+            locked mu$N:
+                held$N = self.v
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N)
+do:
+    if true:
+        g$N := Giver$N($e)
+    t$N := spawn under$N()
+gives: await t$N
 
 # a function puts the value into an argument, and also returns it or puts it into another one
 
@@ -741,6 +1452,139 @@ do:
     t$N := spawn first$N(b$N)
 gives: await t$N
 other: a$N.all[0]
+
+# a call puts one new value in two parts of its argument, and each part has a name
+
+[start put_in_two_parts]
+declare:
+    struct Two$N:
+        pub mut a: List[$T]
+        pub mut b: List[$T]
+    fn both$N(two: Two$N, x: $T):
+        two.a.push(x)
+        two.b.push(x)
+do:
+    a$N := [$e]
+    b$N: List[$T] := []
+    both$N(Two$N(a$N, b$N), $f)
+    t$N := spawn $k(a$N[1])
+gives: await t$N
+other: b$N[0]
+
+[start put_in_two_parts]
+declare:
+    struct Two$N:
+        pub mut a: List[$T]
+        pub mut b: List[$T]
+    impl Two$N:
+        fn start():
+            x := $f
+            self.a.push(x)
+            self.b.push(x)
+    fn first$N(all: List[$T]) -> Int:
+        return $k(all[0])
+do:
+    a$N: List[$T] := []
+    b$N := [$e]
+    Two$N(a$N, b$N).start()
+    t$N := spawn first$N(a$N)
+gives: await t$N
+other: b$N[1]
+
+[start put_in_two_parts_by_map]
+declare:
+    struct Two$N:
+        pub mut a: List[$T]
+        pub mut b: List[$T]
+    fn both$N(two: Two$N) -> Int:
+        x := $f
+        two.a.push(x)
+        two.b.push(x)
+        return 1
+    fn first$N(all: List[$T]) -> Int:
+        return $k(all[0])
+do:
+    a$N: List[$T] := []
+    b$N := [$e]
+    print("{[Two$N(a$N, b$N)].map(both$N).len()}")
+    t$N := spawn first$N(a$N)
+gives: await t$N
+other: b$N[1]
+
+[start put_in_two_parts_by_filter]
+declare:
+    struct Two$N:
+        pub mut a: List[$T]
+        pub mut b: List[$T]
+    fn both$N(two: Two$N) -> Bool:
+        x := $f
+        two.a.push(x)
+        two.b.push(x)
+        return true
+    fn first$N(all: List[$T]) -> Int:
+        return $k(all[0])
+do:
+    a$N: List[$T] := []
+    b$N := [$e]
+    print("{[Two$N(a$N, b$N)].filter(both$N).len()}")
+    t$N := spawn first$N(a$N)
+gives: await t$N
+other: b$N[1]
+
+[start put_in_two_parts_by_reduce]
+declare:
+    struct Two$N:
+        pub mut a: List[$T]
+        pub mut b: List[$T]
+    fn both$N(n: Int, two: Two$N) -> Int:
+        x := $f
+        two.a.push(x)
+        two.b.push(x)
+        return n
+    fn first$N(all: List[$T]) -> Int:
+        return $k(all[0])
+do:
+    a$N: List[$T] := []
+    b$N := [$e]
+    print("{[Two$N(a$N, b$N)].reduce(0, both$N)}")
+    t$N := spawn first$N(a$N)
+gives: await t$N
+other: b$N[1]
+
+[start put_in_two_parts_by_types]
+declare:
+    struct Two$N[A]:
+        pub mut a: List[A]
+        pub mut b: Map[String, A]
+    fn both$N[A](two: Two$N[A], x: A):
+        two.a.push(x)
+        two.b["k"] = x
+do:
+    a$N := [$e]
+    b$N: Map[String, $T] := {}
+    both$N(Two$N(a$N, b$N), $f)
+    t$N := spawn $k(a$N[1])
+gives: await t$N
+other: b$N["k"]
+
+# the other list has the value in an item with a `drop`, and nothing names that list again
+
+[start put_beside_a_drop]
+declare:
+    struct Item$N:
+        pub mut v: $T
+    impl Drop for Item$N:
+        fn drop():
+            $k(self.v)
+    fn both$N(a: List[$T], items: List[Item$N], x: $T):
+        a.push(x)
+        items.push(Item$N(x))
+do:
+    a$N := [$e]
+    items$N: List[Item$N] := []
+    both$N(a$N, items$N, $f)
+    t$N := spawn $k(a$N[1])
+gives: await t$N
 
 # a builtin calls the function that starts the task, or the elements come out of a channel
 
@@ -814,6 +1658,309 @@ do:
         held$N = $e
     t$N := spawn under$N()
 gives: await t$N
+
+# the block stores the value by another name of what the lock guards
+
+[start guard_by_another_name]
+declare:
+    guard mu$N:
+        mut held$N: List[$T] := []
+    fn add$N(all: List[$T], x: $T) -> Int:
+        all.push(x)
+        return 1
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N[0])
+do:
+    a$N := $e
+    locked mu$N:
+        held$N = []
+        [held$N].map(fn(all: List[$T]) => add$N(all, a$N))
+    t$N := spawn under$N()
+gives: await t$N
+other: a$N
+
+[start guard_by_another_name]
+declare:
+    guard mu$N:
+        mut held$N: List[$T] := []
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N[0])
+do:
+    a$N := $e
+    locked mu$N:
+        held$N = []
+        (if held$N.is_empty(): held$N else: []).push(a$N)
+    t$N := spawn under$N()
+gives: await t$N
+other: a$N
+
+# a function that is called under the lock gets the value from somewhere else, and stores it
+
+[start guard_in_a_function]
+declare:
+    struct Kept$N:
+        pub mut v: $T
+    guard mu$N:
+        mut held$N: Kept$N := Kept$N($f)
+    fn keep$N(kept: Kept$N, value: fn() -> $T):
+        kept.v = value()
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N.v)
+do:
+    a$N := $e
+    locked mu$N:
+        keep$N(held$N, fn() => a$N)
+    t$N := spawn under$N()
+gives: await t$N
+other: a$N
+
+[start guard_in_a_method]
+declare:
+    struct Kept$N:
+        pub mut v: $T
+    guard mu$N:
+        mut held$N: Kept$N := Kept$N($f)
+    threadlocal mut own$N: $T := $f
+    impl Kept$N:
+        fn fill():
+            self.v = own$N
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N.v)
+do:
+    own$N = $e
+    locked mu$N:
+        held$N.fill()
+    t$N := spawn under$N()
+gives: await t$N
+other: own$N
+
+[start guard_by_a_part]
+declare:
+    struct Kept$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub kept: Kept$N
+    guard mu$N:
+        mut held$N: Kept$N := Kept$N($f)
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N.v)
+do:
+    a$N := $e
+    locked mu$N:
+        r$N := Rack$N(held$N)
+        r$N.kept.v = a$N
+    t$N := spawn under$N()
+gives: await t$N
+other: a$N
+
+# a method that a name calls puts the value into one or two places of what the lock guards, and
+# another function takes it out of the first one
+
+[start taken_out refused]
+declare:
+    struct Kept$N:
+        pub mut one: $T
+        pub mut all: List[$T] = []
+    guard mu$N:
+        mut held$N: List[Kept$N] := [Kept$N($f)]
+    impl Kept$N:
+        fn keep(x: $T):
+            self.one = x
+            self.all.push(x)
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N[0].all[0])
+    fn take$N() -> $T:
+        locked mu$N:
+            old$N := held$N[0].one
+            held$N[0].one = $f
+            return old$N
+do:
+    locked mu$N:
+        kept$N := held$N[0]
+        kept$N.keep($e)
+    a$N := take$N()
+    t$N := spawn under$N()
+    n$N := $k(a$N)
+gives: await t$N
+other: a$N
+
+[start taken_out]
+declare:
+    struct Kept$N:
+        pub mut one: $T
+        pub mut all: List[$T] = []
+    guard mu$N:
+        mut held$N: List[Kept$N] := [Kept$N($f)]
+    impl Kept$N:
+        fn keep(x: $T):
+            self.one = x
+            self.all.push($f)
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N[0].all[0])
+    fn take$N() -> $T:
+        locked mu$N:
+            old$N := held$N[0].one
+            held$N[0].one = $f
+            return old$N
+do:
+    locked mu$N:
+        kept$N := held$N[0]
+        kept$N.keep($e)
+    a$N := take$N()
+    t$N := spawn under$N()
+    n$N := $k(a$N)
+gives: await t$N
+other: a$N
+
+# a method puts the value into one of two places, or into both because the condition stores it too.
+# another function takes what is in the first one.
+
+[start stored_in_a_branch]
+declare:
+    struct Sorted$N:
+        pub mut one: List[$T] = []
+        pub mut all: List[$T] = []
+    guard mu$N:
+        mut held$N: Sorted$N := Sorted$N()
+    impl Sorted$N:
+        fn first(x: $T) -> Bool:
+            self.one.push(x)
+            return true
+        fn keep(x: $T, is_first: Bool):
+            if is_first:
+                self.one.push(x)
+            else:
+                self.all.push(x)
+    fn under$N() -> Int:
+        locked mu$N:
+            mut n$N := 0
+            for x$N in held$N.all:
+                n$N += $k(x$N)
+            return n$N
+    fn take$N() -> List[$T]:
+        locked mu$N:
+            old$N := held$N.one
+            held$N.one = []
+            return old$N
+do:
+    locked mu$N:
+        to$N := held$N
+        to$N.keep($e, true)
+        to$N.keep($f, false)
+    a$N := take$N()
+    t$N := spawn under$N()
+    n$N := $k(a$N[0])
+gives: await t$N
+other: a$N[0]
+
+[start stored_in_a_branch refused]
+declare:
+    struct Sorted$N:
+        pub mut one: List[$T] = []
+        pub mut all: List[$T] = []
+    guard mu$N:
+        mut held$N: Sorted$N := Sorted$N()
+    impl Sorted$N:
+        fn first(x: $T) -> Bool:
+            self.one.push(x)
+            return true
+        fn keep(x: $T, is_first: Bool):
+            if is_first and self.first(x):
+                self.all.push(x)
+            else:
+                self.all.push(x)
+    fn under$N() -> Int:
+        locked mu$N:
+            mut n$N := 0
+            for x$N in held$N.all:
+                n$N += $k(x$N)
+            return n$N
+    fn take$N() -> List[$T]:
+        locked mu$N:
+            old$N := held$N.one
+            held$N.one = []
+            return old$N
+do:
+    locked mu$N:
+        to$N := held$N
+        to$N.keep($e, true)
+        to$N.keep($f, false)
+    a$N := take$N()
+    t$N := spawn under$N()
+    n$N := $k(a$N[0])
+gives: await t$N
+other: a$N[0]
+
+# a function gets the value between the line that takes it and the one that puts a new one there. it
+# may keep it under the lock.
+
+[start taken_after_a_look]
+declare:
+    struct Seen$N:
+        pub mut last: List[$T] = []
+    guard mu$N:
+        mut held$N: List[$T] := [$f]
+        mut seen$N: Seen$N := Seen$N()
+    fn look$N(x: $T, i: Int) -> Int:
+        return [1, 2][i % 2]
+    fn under$N() -> Int:
+        locked mu$N:
+            mut n$N := $k(held$N[0])
+            for x$N in seen$N.last:
+                n$N += $k(x$N)
+            return n$N
+    fn take$N(i: Int) -> $T:
+        locked mu$N:
+            old$N := held$N[0]
+            n$N := look$N(old$N, i)
+            held$N[0] = $f
+            return old$N
+do:
+    locked mu$N:
+        held$N[0] = $e
+    a$N := take$N($N)
+    t$N := spawn under$N()
+    n$N := $k(a$N)
+gives: await t$N
+other: a$N
+
+[start taken_after_a_look refused]
+declare:
+    struct Seen$N:
+        pub mut last: List[$T] = []
+    guard mu$N:
+        mut held$N: List[$T] := [$f]
+        mut seen$N: Seen$N := Seen$N()
+    fn look$N(x: $T, i: Int) -> Int holding mu$N:
+        seen$N.last.push(x)
+        return [1, 2][i % 2]
+    fn under$N() -> Int:
+        locked mu$N:
+            mut n$N := $k(held$N[0])
+            for x$N in seen$N.last:
+                n$N += $k(x$N)
+            return n$N
+    fn take$N(i: Int) -> $T:
+        locked mu$N:
+            old$N := held$N[0]
+            n$N := look$N(old$N, i)
+            held$N[0] = $f
+            return old$N
+do:
+    locked mu$N:
+        held$N[0] = $e
+    a$N := take$N($N)
+    t$N := spawn under$N()
+    n$N := $k(a$N)
+gives: await t$N
+other: a$N
 
 [start in_a_loop]
 do:

@@ -21,9 +21,10 @@ from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, declaration_module, struct_declared_module, is_runtime_buffer_type, interface_declaration_node, declaration_has_generic_params, is_interface_type, is_interface_value_type, encode_tid_list, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string, enum_instance_base_name, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, declaration_module, struct_declared_module, is_runtime_buffer_type, interface_declaration_node, declaration_has_generic_params, is_interface_type, is_interface_value_type, encode_tid_list, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string, enum_instance_base_name, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, struct_default_of, type_implements_drop
 from checker_instances import enter_request, enter_type_request, note_decoded_type, note_instance_call
-from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
+from checker_unlocks import check_unlocks
+from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, note_deferred_locals, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
 from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_misplaced_array
 from checker_equality import types_structurally_equal, types_compatible, is_same_type
 from checker_extern import check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
@@ -35,7 +36,7 @@ from checker_methods import has_method_declaration, get_method_declaration_index
 from return_paths import missing_return_sites, statement_always_diverges
 from checker_state import DeferredCheck, Takes, program, walk
 from checker_names import bare_name_import_sources, current_module_imports_name, from_import_source_module, get_generic_declaration_index, has_generic_declaration, hides_builtin, is_program_generic, module_member_binding, own_binding_index, process_import_aliases, refuse_foreign_generic, refuse_foreign_type, refuse_private_member, refuse_private_type, refuse_repeated_names, refuse_type, report_not_imported
-from checker_types import build_instantiated_type_name, check_type_implements_interface, check_type_parameter_bounds, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_module_scope, enter_signature_scope, generic_instance_args_of, generic_instance_base_of, generic_instance_decl_of, get_type_node_name, instantiate_checked_generic_type, instantiate_generic_enum_type, instantiate_generic_struct_type, leave_signature_scope, name_without_module, refuse_interface_name, refuse_interface_value_type, reject_unhashable_component, request_instance, resolve_assoc_binding, resolve_assoc_type_of_instance, resolve_generic_type, resolve_imported_type_name, resolve_named_type, resolve_type_implementation, resolve_type_name_module_scoped, resolve_written_type, trim_type_text, type_implements_drop
+from checker_types import build_instantiated_type_name, check_type_implements_interface, check_type_parameter_bounds, check_weak_field, collect_function_param_types_with_subst, collect_function_return_type_with_subst, collect_generic_parameter_names, enter_module_scope, enter_signature_scope, generic_instance_args_of, generic_instance_base_of, generic_instance_decl_of, get_type_node_name, instantiate_checked_generic_type, instantiate_generic_enum_type, instantiate_generic_struct_type, leave_signature_scope, name_without_module, refuse_interface_name, refuse_interface_value_type, reject_unhashable_component, request_instance, resolve_assoc_binding, resolve_assoc_type_of_instance, resolve_generic_type, resolve_imported_type_name, resolve_named_type, resolve_type_implementation, resolve_type_name_module_scoped, resolve_written_type, trim_type_text
 from checker_declarations import c_register_all, fn_decl_has_holding, iface_type_arg_names, iface_type_base_name, parameter_default_argument, resolve_impl_target_base, type_node_mentions
 from checker_inference import METHOD_VALUE, argument_expression_index, checked_argument_type, generic_type_name_matches_instance, has_unknown_part, infer_generic_subst_from_type_node, infer_method_type_arguments, infer_subst_from_bounds, is_integer_literal, note_array_arguments, note_integer_literal, note_literal_target, open_binding, reject_unknown_return, reject_untyped_type_argument, untyped_collection_literal, with_known_inner, with_known_parts, wrapped_type
 
@@ -352,6 +353,8 @@ fn check_declaration(node_idx: Int):
         check_implementation_declaration(node)
     elif node.kind == "test_decl":
         check_test_declaration(node)
+    if node.kind == "binding" or node.kind == "struct_decl":
+        check_unlocks_since(0, node_idx)
     check_missing_returns(node_idx)
 
 fn check_generic_struct_non_param_fields(node: Node):
@@ -774,7 +777,7 @@ fn check_generic_drops():
     mut ran := true
     while ran:
         ran = false
-        for m in program.generic_drop_decls.keys():
+        for m in program.generic_drop_decls.keys().sort():
             for tid in generic_drop_instances(m):
                 key := "{m}:{tid}"
                 if program.generic_drop_walked.contains_key(key):
@@ -1045,8 +1048,10 @@ fn check_test_declaration(node: Node):
     for child in node.children:
         cn := get_node(child)
         if cn.kind == "body":
+            unlocks_before := walk.unlocks_by_hand
             check_function_body(child, test_scope)
             check_guard_rules(child)
+            check_unlocks_since(unlocks_before, child)
     walk.checking_test_decl = false
 
 # ---------------------------------------------------------------
@@ -1149,6 +1154,7 @@ fn check_defer_body(node: Node, scope_id: Int):
         # the emitter.
         check_statement(inner_idx, scope_id)
         if not defer_body_has_forbidden_node(inner_idx, true):
+            note_deferred_locals(inner_idx)
             return
     report_error_with_fix_at(statement_idx, "E260", "a deferred statement must be a plain side-effect (no return/fail/break/continue, no `!`/`?`, no defer or binding)", "move the control flow out of the defer, or wrap the cleanup in a helper function")
 
@@ -1210,6 +1216,7 @@ fn guard_shard_count_for(decl_idx: Int, guard_name: String) -> Int:
 # the function's `holding` paths, checked as mutexes in its scope, become the
 # held set its body starts with
 fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
+    unlocks_before := walk.unlocks_by_hand
     saved := swap_locked_paths([])
     mut held: List[String] := []
     for child in decl.children:
@@ -1245,6 +1252,7 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
                 if reassigned != "":
                     report_error_with_fix_at(p, "E272", "the body of this holding function changes '" + reassigned + "', so guarded accesses through it could reach a different mutex", "bind the new value to a name of its own")
     check_guard_rules(body_idx)
+    check_unlocks_since(unlocks_before, body_idx)
     if held.len() > 0:
         check_lock_escapes_in_block(body_idx, body_idx, "")
     if walk.recording_generic_types:
@@ -1275,6 +1283,18 @@ pub fn c_generic_node_tids(idx: Int) -> List[Int]:
         return program.generic_node_tids[idx]
     mut none_found: List[Int] := []
     return none_found
+
+# give a node that isn't in the source its types: one, or those of a generic function's instances
+pub fn c_set_node_types(idx: Int, tids: List[Int]):
+    if tids.len() == 1:
+        c_set_expr_type(idx, tids[0])
+    else:
+        program.generic_node_tids.insert(idx, tids)
+
+# look for the `lock()` of each `unlock()` in the body at `idx`, if its check has seen one
+fn check_unlocks_since(before: Int, idx: Int):
+    if walk.unlocks_by_hand > before:
+        check_unlocks(idx)
 
 fn is_mutex_or_mutex_list(t: Int) -> Bool:
     if get_type_name(t) == "Mutex":
@@ -1542,8 +1562,11 @@ fn check_locked_statement(node: Node, scope_id: Int):
         report_error_with_fix_at(mutex_idx, "E273", "'" + path + "' is already held by an enclosing locked block, and locking it again would deadlock", "remove the inner locked block; the outer one already holds the mutex")
         return
     body_idx := node.children[3]
+    # these two calls aren't in the source
+    seen := walk.unlocks_by_hand
     c_check_expr(node.children[1], scope_id)
     c_check_expr(node.children[2], scope_id)
+    walk.unlocks_by_hand = seen
     push_locked_path(key)
     check_block_statement(get_node(body_idx), create_scope(scope_id))
     pop_locked_path()
@@ -1712,11 +1735,7 @@ fn optional_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: 
 
 # the name comes from the type, since a constructor can be called by an alias of it.
 fn struct_field_has_default(info: TypeInfo, field_name: String) -> Bool:
-    return c_struct_field_default_node(info.name, field_name) >= 0
-
-# return the AST node index for a struct field's default expression, or -1.
-pub fn c_struct_field_default_node(struct_name: String, field_name: String) -> Int:
-    return program.struct_field_default_nodes.get_default(struct_name + "." + field_name, -1)
+    return struct_default_of(info.name, field_name) >= 0
 
 fn struct_min_required_fields(info: TypeInfo) -> Int:
     mut min_required := info.fields.len()
@@ -5990,6 +6009,7 @@ fn check_sync_primitive_method_call(type_name: String, method: String, args: Lis
             return TID_VOID
         if method == "unlock":
             expect_no_arguments("Mutex.unlock", args)
+            walk.unlocks_by_hand += 1
             return TID_VOID
     if type_name == "WaitGroup":
         if method == "add":

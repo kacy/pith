@@ -1,0 +1,110 @@
+# `both` puts one list into two places of a session. when the session is guarded, taking the list
+# out of one place leaves it in the other, so no block may return it (E276). that is the same when
+# the call gets the session by a name that the block has for it.
+struct Session:
+    pub mut last: List[String] = []
+    pub mut logs: List[List[String]] = []
+
+impl Session:
+    fn both(rows: List[String]):
+        self.last = rows
+        self.logs.push(rows)
+
+    # the list is one that the caller never sees
+    fn start():
+        rows := ["start"]
+        self.last = rows
+        self.logs.push(rows)
+
+fn same(session: Session) -> Session:
+    return session
+
+guard named_mu:
+    mut named: List[Session] := [Session()]
+
+guard each_mu:
+    mut each: List[Session] := [Session()]
+
+guard started_mu:
+    mut started: List[Session] := [Session()]
+
+guard found_mu:
+    mut found: List[Session] := [Session()]
+
+guard passed_mu:
+    mut passed: List[Session] := [Session()]
+
+guard first_mu:
+    mut first: List[Session] := [Session()]
+
+guard second_mu:
+    mut second: List[Session] := [Session()]
+
+fn fill():
+    locked named_mu:
+        session := named[0]
+        session.both(["n"])
+    locked each_mu:
+        for session in each:
+            session.both(["n"])
+    locked started_mu:
+        session := started[0]
+        session.start()
+    locked found_mu:
+        session := same(found[0])
+        session.both(["n"])
+    locked passed_mu:
+        passed.map(fn(session: Session) => session.both(["n"]))
+    locked first_mu:
+        locked second_mu:
+            mut session := first[0]
+            session = second[0]
+            session.both(["n"])
+
+fn take_named() -> List[String]:
+    locked named_mu:
+        old := named[0].last
+        named[0].last = []
+        return old
+
+fn take_each() -> List[String]:
+    locked each_mu:
+        old := each[0].last
+        each[0].last = []
+        return old
+
+fn take_started() -> List[String]:
+    locked started_mu:
+        old := started[0].last
+        started[0].last = []
+        return old
+
+fn take_found() -> List[String]:
+    locked found_mu:
+        old := found[0].last
+        found[0].last = []
+        return old
+
+fn take_passed() -> List[String]:
+    locked passed_mu:
+        old := passed[0].last
+        passed[0].last = []
+        return old
+
+fn take_first() -> List[String]:
+    locked first_mu:
+        old := first[0].last
+        first[0].last = []
+        return old
+
+fn take_second() -> List[String]:
+    locked second_mu:
+        old := second[0].last
+        second[0].last = []
+        return old
+
+fn main():
+    task := spawn fill()
+    await task
+    taken := [take_named(), take_each(), take_started(), take_found(), take_passed(), take_first(), take_second()]
+    print("{taken.len()}")

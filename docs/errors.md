@@ -874,13 +874,39 @@ A value may cross only when nothing else holds what it holds:
   is refused as long as the scope uses `shelf`. The same applies to a value that
   the function stores in two arguments, and to a value that a closure in the
   argument uses. Hand over a copy.
+- A store into a part of a value counts for everything that the value was built with.
+  After `rack := Rack(shelf)`, `rack.shelf.rows = rows` puts `rows` into `shelf`, and
+  so does a function or a method that does this with its argument. `shelf` can't
+  cross then while the scope uses `rows`. An element of a list and a value of a map
+  are parts too. The checker doesn't know in which field of `rack` a value is, so
+  `rack.lists.push(rows)` counts for `shelf` as well if `shelf` has room for a list
+  of that type. A closure counts the same way: if `hooks.steps` is the list in a
+  `threadlocal`, a function that stores `fn() => count(rows)` in `hooks.steps` keeps
+  `rows` there. Store a copy.
+- A call that puts one value in two parts of its argument ties those parts together.
+  If `split(rows, Halves(small, large))` pushes the same row into both lists, `small`
+  can't cross while the scope uses `large`. The checker doesn't follow which row goes
+  where, so `small` can't cross either if `split` pushes each row into only one of the
+  lists. Push `row.copy()`. If the scope doesn't use `large` again, `small` can cross,
+  unless something in `large` has a `drop` that uses the row.
+- A store counts under every name. After `all := stash` with a `threadlocal` named
+  `stash`, `all.push(rows)` puts `rows` into `stash`, so `rows` can't cross after a
+  call to a function that does this. The same goes for a list that a function value
+  returns or that a task gives, because the checker can't tell who else has it. The
+  parameter of a closure stands for what the closure is called with:
+  `shelves.map(put)` stores into the shelves if `put` stores into its parameter.
+- An error is a part of the result as well. If `check(rows)` can fail with a
+  struct that holds `rows`, its result shares `rows` with the scope. The same
+  applies to a function that passes the error on with `!`, and to a closure. Let
+  the function fail with a copy.
 - `map`, `filter` and `reduce` pass each element to the function they get. If
   `start` spawns a task with its parameter, `lists.map(start)` hands over every
   list in `lists`. The scope can't use `lists` after that, and no list can be in
-  it twice. The function for `filter` can't hand over an element, because the
-  result still has it. What `map` returns is fresh if its function returns a
-  fresh value. So `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)` is
-  accepted while the scope still uses `lists`.
+  it twice. `map(lists, start)` is judged like `lists.map(start)`. The function
+  for `filter` can't hand over an element, because the result still has it. What
+  `map` returns is fresh if its function returns a fresh value. So
+  `lists.map(fn(rows: List[Int]) => rows.copy()).map(start)` is accepted while
+  the scope still uses `lists`.
 - A local is moved when the scope does not use it again and nothing else
   holds it: no other local, field or closure, and no loop or closure around
   the handoff that the local was declared outside of, since that hands the
@@ -893,7 +919,8 @@ A value may cross only when nothing else holds what it holds:
   only the closure still has uses `rows` in its `drop`. A closure that isn't used
   after the handoff doesn't count, and neither does one that captured a copy or
   `n := rows.len()`. If a function stores the closure in a `threadlocal`, `rows`
-  can't cross at all.
+  can't cross at all, and that includes a function that the scope passes to `map`,
+  `filter` or `reduce`.
 - A parameter can be moved the same way. The function then keeps what it is
   handed, and each call to it is judged as a handoff of its argument.
 - A part of a value can't cross by itself if the value's `drop` uses it. That
@@ -905,6 +932,15 @@ A value may cross only when nothing else holds what it holds:
   make_batch().lines`. A task can't return such a part of an argument that the
   scope still has. For a `frozen` field, a `drop` that only reads the part
   doesn't count, unless something else changes the part.
+- A `drop` can't hand over or store a part of its value that can still be changed. It
+  can't send the part, start a task with it, or store it under a lock, in a
+  `threadlocal`, in a `frozen` field or in another part of the value. Other code can
+  have that part too, and the source doesn't show when the `drop` runs. For the same
+  reason, it can't store a `threadlocal` in a part of its value, or one value in two
+  parts. A copy, a new value, a `String` and a part that is already `frozen` can go.
+  So can a part that the `drop` takes out of the value's own guard. A closure is
+  checked where it captures something, so the `drop` can hand it over. [Hand something
+  over in a `drop`](ownership.md#hand-something-over-in-a-drop) has two examples.
 - The name of a `for` loop, or one of several names in a pattern, can be moved
   if the value it comes from can't hold one buffer twice. `twice(job)`, which
   returns `[job, job]`, can, so a loop over it can't send each element. A
@@ -1046,6 +1082,15 @@ in a generic function is judged by the types its captures take in each
 specialization the program uses. A closure that stays on the task that made
 it, such as one passed to `map`, may capture anything. The message names the
 capture and the path to the task.
+
+A closure that is stored in a list, a map or a set reaches every task that the
+container reaches. The container needs no name: after
+`hooks.get_or_insert("a", []).push(job)`, `job` is in `hooks`. The same applies
+to a container that comes from a function, an `if`, a `match` or a tuple, and to
+a global of another module. If the checker can't tell where the container comes
+from, the closure counts as one that reaches a task. All calls of a function
+count as one. If `same(xs)` returns `xs` and one of its results goes to a task,
+a closure that is pushed to any other result of `same` counts as well.
 
 When a value of a struct type reaches a task, the closures in the fields of
 that type count as reaching it too. A struct literal is left out if its value
@@ -1411,12 +1456,27 @@ named `next` or `show` cannot declare `holding` either, since a `for` loop calls
 `next()` and an interpolated string calls `show()` without checking the lock;
 take the lock inside the method instead.
 
+An `unlock()` by hand is `E272` unless the same function or closure has called
+`lock()` on that mutex before, on every way that leads there. It could release a
+lock that a `locked` block in a caller relies on. Each `lock()` allows one
+`unlock()`, and a `defer m.unlock()` is that one. The mutex has to be a name or a
+field that is never reassigned, since `locks[0]` can be another mutex by then. To
+hold every mutex of a list, use `locked locks[i]:` in a function that calls
+itself for `i + 1` in the block.
+
+A mutex that guards nothing can be locked in one function and unlocked in
+another. The checker can only tell it from the mutex of a guard as long as the
+program never uses the mutex of a guard as a value, as `free(store.mu)` or
+`Store([], m)` do. A program that does has the rule for every mutex.
+
 ```
 error[E272]: locked needs a Mutex, got Int
 error[E272]: a locked block needs a variable, a field or an indexed element that holds a Mutex
   fix: bind the mutex to a name first: `m := pick_lock()`, then `locked m:`
 error[E272]: the body of this locked block changes 'i', so the unlock at its exit could reach a different mutex
   fix: change 'i' outside the locked block
+error[E272]: this unlocks 'mu', but not every way here has its own `lock()` in the same function, so it can release a lock that a caller or another task holds
+  fix: use `locked mu:` with a block
 ```
 
 ### E273: locking a mutex the block already holds
@@ -1465,6 +1525,10 @@ a frozen `List[Int]`. Nor may it be stored into a value a caller handed in,
 laundered through a higher-order builtin (`map`, `or_else`, and the like), or
 go where the checker cannot follow it, such as a closure's argument.
 
+A function that `map`, `filter`, `reduce` or `or_else` calls is judged as if the scope called it.
+`numbers.reduce(page.rows, add)` is refused if `add` pushes to its first argument, and accepted if
+`add` returns a new list instead.
+
 ```
 error[E275]: 'rows' is frozen, and its value is changed in place through another name, while another task may be reading it
   13 |     xs.push("main")
@@ -1511,12 +1575,24 @@ it. A call that only reads its argument keeps nothing and stays allowed:
 `len`, iteration, indexing, and a function that reads the list and returns a
 count.
 
+A container stays in the block if the block makes it: a literal, a copy, the
+result of `map`, or a list that a called function builds. The value of a
+`threadlocal` and the result of a function value can be reached after the
+block, and so can a struct around either of them, so a guarded value can't be
+stored there. The same applies to a second name. If `stash` is a
+`threadlocal`, `rows.push(items)` is refused after `rows := stash`.
+
 ```
 error[E276]: this value holds the guarded global 'items', and 'keep' stores it in an argument that outlives the block, so the buffer is reached after the lock is released
   22 |         keep(out, ident(items))
                          ^
   fix: copy what is needed inside the block
 ```
+
+`map`, `filter` and `reduce` pass each element to the function they get, which is judged like a call
+of that function in the block. `all.map(fn(rows: List[String]) => shelf.put(rows))` is refused if
+`put` stores its argument in `shelf`. `all.map(size)` is accepted if `size` returns `rows.len()`. A
+parameter that is a function is refused, because the checker doesn't know what it keeps.
 
 A value stored under the lock can't be a part of something whose `drop` uses it
 either, since that `drop` runs without the lock. Store a copy.
@@ -1537,10 +1613,24 @@ A block that moves the value out and gives the field a new one, `out =
 self.items` then `self.items = []`, is a take and is allowed, since the guard
 no longer reaches the old buffer. So is reading an element and removing it
 in the same block (`v = xs[k]` then `xs.remove(k)`), and `take` on a guarded
-map. Those `take` and read-plus-remove exemptions do not apply if the container
-is mutated or reordered between the read and `remove(k)`, if the read runs
-inside a loop with replacement outside, or if the guard aliases another buffer
-or holds internal duplicates. Guarded values are also tracked through
+map. Something that can fail, such as a call or an index, may run between the
+read and the new value while only local variables of the function have the old
+value. An error ends the function, and then only the guard still has it. So
+`taken := self.items`, `n := size(taken)`, `self.items = []` is fine, and two
+elements can be swapped. If something can fail after it, the block can't give the
+old value to anything that outlives the function before the new value is in
+place: a global, a closure, a `defer`, or a function that stores it. It can't put
+a value from elsewhere into the old one there either, because the guard would
+have that value too. A `return`, `fail`, `!`, `?`, `break` or `continue` that
+leaves the block has to come after the new value. So does a call of a function
+value, an interface method or a `holding` function, which can change what the
+lock guards. The path also has to name the same place both times: with
+`rows := lists[i]`, `i` can't change before `lists[i] = []`, and no function may
+get `lists`, since it could reorder it.
+Those `take` and read-plus-remove exemptions do not apply if the container is
+mutated or reordered between the read and `remove(k)`, if the read runs inside a
+loop with replacement outside, or if the guard aliases another buffer or holds
+internal duplicates. Guarded values are also tracked through
 higher-order builtins (`map`, `or_else`, and the like) and brace-syntax struct
 literals (`Foo{...}`), so neither can move a guarded buffer out of its lock. A
 value that never changes after it is built belongs in a `frozen` field instead
@@ -1592,6 +1682,16 @@ when its struct is built, and a guarded global's initializer, are judged as
 stores. A value read under the same guard may be stored back. A guard that
 holds such a value may then hold one buffer twice, so a value taken out of it
 is not counted as fresh.
+
+A struct, a list or a map that the block makes around a guarded value reaches it
+as well: after `rack := Rack(shelf)` with a guarded `shelf`, `rack.shelf.rows =
+rows` is judged like `shelf.rows = rows`. So is a store by way of an expression or a
+closure, such as `(if full: spare else: shelf).rows.push(row)` or `[shelf].map(put)`.
+
+A function that the block calls is judged by everything that it stores in a
+guarded argument. That includes what it doesn't get from the block: the value of a
+`threadlocal`, or the result of a function value. The error is at the call. Store
+a copy in the function.
 
 ```
 error[E276]: 'cache' is guarded, and this stores a value that shares a buffer with 'v', which this scope uses again, so the buffer is reached outside the lock

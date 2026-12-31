@@ -1,0 +1,72 @@
+# a `drop` can't store something that its value doesn't have, such as a `threadlocal`, in a part of
+# the value (E248). other code can have the part too, and nothing in the source says when the `drop`
+# runs. a field of the value itself can have it, because the value goes away.
+struct Shelf:
+    pub mut rows: List[String] = []
+    pub mut lists: List[List[String]] = []
+
+threadlocal mut kept: List[String] := []
+
+fn count(shelf: Shelf) -> Int:
+    return shelf.rows.len() + shelf.lists.len()
+
+struct InAField:
+    shelf: Shelf
+
+impl Drop for InAField:
+    fn drop():
+        self.shelf.rows = kept
+
+struct InAList:
+    shelf: Shelf
+
+impl Drop for InAList:
+    fn drop():
+        self.shelf.lists.push(kept)
+
+struct ByAName:
+    shelf: Shelf
+
+impl Drop for ByAName:
+    fn drop():
+        shelf := self.shelf
+        for rows in [kept]:
+            shelf.rows = rows
+
+struct ByACallback:
+    shelf: Shelf
+
+impl Drop for ByACallback:
+    fn drop():
+        fill := fn(shelf: Shelf) -> Int:
+            shelf.rows = kept
+            return 1
+        [self.shelf].map(fill)
+
+struct InTheValue:
+    mut rows: List[String]
+    mut shelf: Shelf
+
+impl Drop for InTheValue:
+    fn drop():
+        self.rows = kept
+        self.shelf = Shelf(kept)
+
+struct ACopy:
+    shelf: Shelf
+
+impl Drop for ACopy:
+    fn drop():
+        self.shelf.rows = kept.copy()
+        self.shelf.lists.push(["n"])
+
+fn main():
+    shelf := Shelf()
+    if true:
+        a := InAField(shelf)
+        b := InAList(shelf)
+        c := ByAName(shelf)
+        d := ByACallback(shelf)
+        e := InTheValue([], shelf)
+        f := ACopy(shelf)
+    print("{count(shelf)} {await spawn count(Shelf())}")

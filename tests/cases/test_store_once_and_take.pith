@@ -1,0 +1,75 @@
+# a block can store a new list into a guarded value by a name that it has for the value, itself or
+# through a method, and another block can take the list out: nothing else in the guard has it.
+struct Session:
+    pub mut last: List[String] = []
+    pub mut logs: List[List[String]] = []
+
+impl Session:
+    fn set(rows: List[String]):
+        self.last = rows
+
+    fn set_and_note(rows: List[String]):
+        self.last = rows
+        self.logs.push(rows.copy())
+
+    fn start():
+        self.last = ["start"]
+        self.logs.push(["start"])
+
+guard mu:
+    mut sessions: List[Session] := [Session(), Session()]
+
+fn take(at: Int) -> List[String]:
+    locked mu:
+        old := sessions[at].last
+        sessions[at].last = []
+        return old
+
+fn write():
+    locked mu:
+        session := sessions[0]
+        session.last = ["written"]
+
+fn call():
+    locked mu:
+        session := sessions[0]
+        session.set(["set"])
+
+fn note():
+    locked mu:
+        session := sessions[0]
+        session.set_and_note(["noted"])
+
+fn start():
+    locked mu:
+        for session in sessions:
+            session.start()
+
+fn call_for_each():
+    locked mu:
+        for session, i in sessions:
+            fresh := ["new for {i}"]
+            session.set(fresh)
+
+fn grow(rows: List[String]) -> String:
+    rows.push("more")
+    return rows.join(", ")
+
+# what another task makes of a list that it took out
+fn grown(at: Int) -> String:
+    task := spawn grow(take(at))
+    return await task
+
+fn main():
+    write()
+    print(grown(0))
+    call()
+    print(grown(0))
+    note()
+    print(grown(0))
+    start()
+    print(grown(1))
+    call_for_each()
+    print("{grown(0)}; {grown(1)}")
+    locked mu:
+        print("{sessions[0].logs} {sessions[1].logs}")

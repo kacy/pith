@@ -5,17 +5,20 @@
 # checking succeeds. it coordinates five focused modules while building the
 # whole-program function graph (`ProgramFns`) and spawn reachability ONCE:
 #
-#   program_graph.pith    — ProgramFns index, call resolution, spawn DFS
+#   program_graph.pith    — ProgramFns index, call resolution
+#   reachable.pith        — which functions can run, and the first spawn
 #   sharing_closures.pith — E248 closures that capture shared buffers & cross tasks
 #   sharing_alias.pith    — E248/E275/E276/E309 interprocedural buffer-alias solver
 #   sharing_globals.pith  — E309 unguarded shared module globals
 #   global_order.pith     — E329 globals that are used before they have a value
 
 from checker_guards import shared_field_errors
+from checker_unlocks import unlock_errors
 from driver import get_resolved_module_file
 from errors import Diagnostic, has_errors
 from global_order import global_order_errors
-from program_graph import ProgramFns, build_program_fns, program_has_spawn, reached_spawn_with_graph, prune_dead_std
+from program_graph import ProgramFns, build_program_fns
+from reachable import program_has_spawn, prune_dead_std, reached_spawn_with_graph
 from sharing_alias import alias_sharing_errors_with_graph
 from sharing_closures import closure_sharing_errors_with_graph
 from sharing_globals import scan_shared_globals, lint_shared_globals_with_spawn, lint_shared_globals_standalone
@@ -34,6 +37,7 @@ pub fn add_sharing_errors_with_graph(diags: List[Diagnostic], roots: List[Int], 
     if has_errors(diags):
         return diags
     diags.extend(shared_field_errors())
+    diags.extend(unlock_errors(roots))
     mut files: List[String] := [entry_path]
     for r in roots.slice(1, roots.len()):
         files.push(get_resolved_module_file(r))

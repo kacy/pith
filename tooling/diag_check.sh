@@ -10,6 +10,9 @@
 # produces, so a caret that moves to the wrong token passes every one of
 # them. this is the gate that sees it.
 #
+# the order of a map varies from run to run, and an answer must not. so each
+# case is checked a few more times, each time with another order.
+#
 # each case also goes through ir_driver, the front end behind build, run
 # and test, which renders check errors on its own path. both renderings
 # must match the same expected file. a case can import a module from
@@ -78,6 +81,10 @@ for case_file in tests/diagnostics/cases/*.pith; do
 
     compare "$name" "$expected" "$got"
     compare "$name (ir_driver)" "$expected" "$("$ir_driver" "$case_file" 2>&1)"
+    for seed in 1 2 3 4; do
+        again=$(PITH_HASH_SEED=$seed "$checker" check "$case_file" 2>&1)
+        [ "$again" = "$got" ] || compare "$name (seed $seed)" "$expected" "$again"
+    done
 done
 
 if [ "$fail" -eq 0 ]; then

@@ -1,14 +1,12 @@
 # sharing_closures.pith — E248 closure task-flow soundness pass
 
-from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
+from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name, branch_ends
 from errors import Diagnostic
 from types import get_type_info, get_type_name, is_error_type, is_none_type
 from checker import METHOD_RECEIVER, c_check_deferred_body, c_generic_node_tids
 from checker_guards import capture_refusal
 from checker_tables import c_get_expr_type, field_write_key, interface_value_implementers, parse_integer_string
-from program_graph import BUILTIN_RECEIVER_KINDS, ProgramFns, STORING_METHODS, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn, node_typings, used_defaults, drop_method
-
-HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,find,sort_by,retain,for_each,"
+from program_graph import ProgramFns, STORING_METHODS, builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_method, builtin_args, builtin_calls, function_meant, lambda_results, NAMED_DECLS, resolve_call, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, param_for_arg, collect_subtree, slot_field_name, is_live_fn, node_typings, used_defaults, drop_method
 
 # ---------------------------------------------------------------
 # closures that reach another task (E248)
@@ -38,9 +36,31 @@ HIGHER_ORDER_METHODS := ",map,filter,reduce,or_else,and_then,map_err,flat_map,fi
 # implementers of an interface value. a struct literal whose value stays with
 # the function that makes it is left out of that (stays_here).
 #
+# a closure stored in a container flows into the slots of that container, which
+# container_slots finds. it need not have a name: `hooks.get_or_insert("a", [])`
+# is a part of `hooks`. when nothing says what the container is, the closure
+# counts as reaching a task (UNKNOWN_SLOT).
+#
 # the pass reads the expression types the checker recorded. a generic
 # function's body has none of its own, so a capture there is judged by the
 # types it took in each specialization the check walked.
+
+# the slot of a container when nothing says where it comes from
+UNKNOWN_SLOT := "?"
+
+# expressions with a value that no other container is a part of: each one makes a new value, takes it
+# over from another task, or leaves without one. a caught error comes from the call before it.
+NEW_VALUE_KINDS := ",lambda,spawn,await,range,unary,binary,caught_error,int_lit,float_lit,string_lit,bool_lit,none_lit,string_interp,return,fail,break,continue,"
+
+# expressions whose value is one of the parts, or has the parts in it
+PASSING_KINDS := ",arg,unwrap,try,catch_expr,list,map,set,tuple,entry,"
+
+# what the program stores in a container or gives a name
+struct Store:
+    target: Int
+    value: Int
+    # whether it goes into the container that `target` is
+    is_write: Bool
 
 struct TaskFlow:
     fns: ProgramFns
@@ -48,6 +68,7 @@ struct TaskFlow:
     defs: Map[Int, Int]
     sources: Map[String, List[Int]]
     writes: Map[String, List[Int]]
+    stores: List[Store]
     alias_targets: Map[String, List[String]]
     marked_containers: Map[String, Bool]
     reaching: Map[String, String]
@@ -95,7 +116,7 @@ struct LocalNodes:
 # another task, over the program rooted at `roots` (the entry first), read
 # from `files`.
 pub fn closure_sharing_errors_with_graph(roots: List[Int], files: List[String], fns: ProgramFns) -> List[Diagnostic]:
-    flow := TaskFlow(fns: fns, files: files, defs: fns.defs, sources: {}, writes: {}, alias_targets: {}, marked_containers: {}, reaching: {}, reaching_by_type: {}, marked: {}, crossing: {}, call_targets: {}, roots: [], root_why: [], spawns: [], globals: {}, lambda_file: {}, lambda_params: {}, param_owner: {}, param_fn: {}, value_fns: {}, backstop_targets: [], in_test: false, reaches_fn_cache: {}, judged: {}, walked: {}, literal_of: {}, fn_around: {}, callers: {}, current_fn: -1, stays: {}, nodes: LocalNodes(), out: [])
+    flow := TaskFlow(fns: fns, files: files, defs: fns.defs, sources: {}, writes: {}, stores: [], alias_targets: {}, marked_containers: {}, reaching: {}, reaching_by_type: {}, marked: {}, crossing: {}, call_targets: {}, roots: [], root_why: [], spawns: [], globals: {}, lambda_file: {}, lambda_params: {}, param_owner: {}, param_fn: {}, value_fns: {}, backstop_targets: [], in_test: false, reaches_fn_cache: {}, judged: {}, walked: {}, literal_of: {}, fn_around: {}, callers: {}, current_fn: -1, stays: {}, nodes: LocalNodes(), out: [])
     for r, i in roots:
         flow_module(flow, r, i)
     # the same backstop as the alias pass: walk any target that was pruned
@@ -103,12 +124,12 @@ pub fn closure_sharing_errors_with_graph(roots: List[Int], files: List[String], 
     mut bt_idx := 0
     while missing:
         missing = false
-        for targets in flow.call_targets.values():
-            for t in targets:
+        for call in flow.call_targets.keys().sort():
+            for t in flow.call_targets[call]:
                 if not flow.walked.contains_key(t) and flow.fns.module_of.contains_key(t):
                     flow_fn(flow, t, flow.fns.module_of[t])
                     missing = true
-        for vf in flow.value_fns.keys():
+        for vf in flow.value_fns.keys().sort():
             if not flow.walked.contains_key(vf) and flow.fns.module_of.contains_key(vf):
                 flow_fn(flow, vf, flow.fns.module_of[vf])
                 missing = true
@@ -120,6 +141,12 @@ pub fn closure_sharing_errors_with_graph(roots: List[Int], files: List[String], 
                 missing = true
     if flow.spawns.len() == 0:
         return flow.out
+    # a call in the target has its own targets only now, because the walk reaches it after the store
+    for store in flow.stores:
+        for slot in container_slots(flow, store.target):
+            add_flow(flow, slot, store.value)
+            if store.is_write:
+                flow.writes.get_or_insert(slot, []).push(store.value)
     build_container_aliases(flow)
     # a program that spawns shares its module globals with every task
     for g in flow.globals.keys().sort():
@@ -132,6 +159,7 @@ pub fn closure_sharing_errors_with_graph(roots: List[Int], files: List[String], 
                 mark_type(flow, tid, why)
     for e, i in flow.roots:
         mark_expr(flow, e, flow.root_why[i])
+    mark_container_writes(flow, UNKNOWN_SLOT, "a container that the checker can't follow")
     return flow.out
 
 fn flow_module(flow: TaskFlow, root: Int, module: Int):
@@ -193,11 +221,9 @@ fn add_flow(flow: TaskFlow, slot: String, expr: Int):
         return
     flow.sources.get_or_insert(slot, []).push(expr)
 
-# record an in-place container mutation storing `expr` into `slot`
-fn add_write(flow: TaskFlow, slot: String, expr: Int):
-    if slot == "" or expr < 0 or not may_hold_function(expr):
-        return
-    flow.writes.get_or_insert(slot, []).push(expr)
+fn add_store(flow: TaskFlow, target: Int, value: Int, is_write: Bool):
+    if may_hold_function(value):
+        flow.stores.push(Store(target, value, is_write))
 
 # whether an expression's value may be or hold a function value: a closure, a
 # value whose type holds one, or one with no recorded type. only these are
@@ -214,7 +240,7 @@ fn may_reach_function(flow: TaskFlow, expr: Int) -> Bool:
 
 # the slots an assignment target or a storing method's receiver writes: a local
 # or parameter, struct field(s) (including specialized generic structs), or the
-# container at the root of an index
+# container at the root of an index. empty for any other expression
 fn path_slots(flow: TaskFlow, idx: Int) -> List[String]:
     mut out: List[String] := []
     node := get_node(idx)
@@ -222,6 +248,9 @@ fn path_slots(flow: TaskFlow, idx: Int) -> List[String]:
         if flow.defs.contains_key(idx):
             out.push("n{flow.defs[idx]}")
         return out
+    # `store.hooks` is a global of another module
+    if node.kind == "field_access" and node_kind(flow.defs.get_default(idx, 0)) == "binding":
+        return ["n{flow.defs[idx]}"]
     if node.kind == "field_access" and node.children.len() >= 1:
         for tid in node_typings(node.children[0]):
             if not is_error_type(tid) and get_type_info(tid).kind == "struct":
@@ -233,55 +262,80 @@ fn path_slots(flow: TaskFlow, idx: Int) -> List[String]:
         return path_slots(flow, node.children[0])
     return out
 
+# what a builtin returns: these values, parts of them, or a new collection that has them
+fn parts_returned(flow: TaskFlow, idx: Int) -> List[Int]:
+    if callback_builtin(flow.defs, idx) == "":
+        return builtin_args(idx)
+    does := builtin_calls(idx, flow.fns)
+    mut parts := does.given.copy()
+    parts.extend(does.held)
+    return parts
+
+# the slots of the container that something is stored in
+fn container_slots(flow: TaskFlow, idx: Int) -> List[String]:
+    mut slots := path_slots(flow, idx)
+    if slots.is_empty():
+        expr_container_slots(flow, idx, slots)
+    return if slots.is_empty(): [UNKNOWN_SLOT] else: slots
+
+# the slots of the containers that the value of an expression can be, can be a part of, or can have
+# in it
 fn expr_container_slots(flow: TaskFlow, idx: Int, out: List[String]):
-    if idx < 0:
+    if idx < 0 or not may_hold_function(idx):
         return
     node := get_node(idx)
     kind := node.kind
-    if kind == "ident" or kind == "self" or kind == "field_access" or kind == "index":
+    if ",ident,self,field_access,index,".contains(",{kind},"):
         slots := path_slots(flow, idx)
-        if slots.len() > 0:
-            for s in slots:
-                if not out.contains(s):
-                    out.push(s)
-        elif (kind == "field_access" or kind == "index") and node.children.len() >= 1:
+        if slots.is_empty() and (kind == "field_access" or kind == "index"):
             expr_container_slots(flow, node.children[0], out)
-        return
-    if kind == "call" or kind == "method_call":
-        if flow.call_targets.contains_key(idx) and flow.call_targets[idx].len() > 0:
-            for t in flow.call_targets[idx]:
-                s := "r{t}"
-                if not out.contains(s):
-                    out.push(s)
-            return
-        if kind == "method_call" and node.children.len() > 0 and not is_struct_literal(idx):
-            expr_container_slots(flow, node.children[0], out)
-        return
-    if (kind == "unwrap" or kind == "try") and node.children.len() > 0:
+        else:
+            add_slots(if slots.is_empty(): [UNKNOWN_SLOT] else: slots, out)
+    elif kind == "call" or kind == "method_call" or kind == "struct_init":
+        call_container_slots(flow, idx, out)
+    elif ",if_expr,if_let_expr,match_expr,select_expr,".contains(",{kind},"):
+        for end in branch_ends(idx):
+            expr_container_slots(flow, end, out)
+    elif kind == "catch_block":
+        # the block under it leaves, so it has no value of its own
         expr_container_slots(flow, node.children[0], out)
-        return
-    if kind == "list" or kind == "map" or kind == "set" or kind == "tuple" or kind == "entry":
+    elif kind == "block" or kind == "body":
+        expr_container_slots(flow, node.children[node.children.len() - 1], out)
+    elif PASSING_KINDS.contains(",{kind},"):
         for child in node.children:
             expr_container_slots(flow, child, out)
+    elif not NEW_VALUE_KINDS.contains(",{kind},"):
+        add_slots([UNKNOWN_SLOT], out)
+
+fn call_container_slots(flow: TaskFlow, idx: Int, out: List[String]):
+    if is_struct_literal(idx):
+        # a field has a slot of its own
         return
-    if kind == "block" and node.children.len() > 0:
-        expr_container_slots(flow, node.children[node.children.len() - 1], out)
+    if is_function_value_call(flow, idx):
+        callee := get_node(idx).children[0]
+        if node_kind(callee) == "lambda":
+            for result in lambda_results(callee):
+                expr_container_slots(flow, result, out)
+        else:
+            # the alias pass refuses a container that goes into such a call and then to a task
+            add_slots(["ru"], out)
         return
-    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "arm":
-        for child, i in node.children:
-            if i >= 1:
-                expr_container_slots(flow, child, out)
+    add_slots(flow.call_targets.get_default(idx, []).map(fn(target: Int) => "r{target}"), out)
+    if may_run_builtin(flow.call_targets, idx):
+        for part in parts_returned(flow, idx):
+            expr_container_slots(flow, part, out)
+
+fn add_slots(slots: List[String], out: List[String]):
+    out.extend(slots.filter(fn(slot: String) => not out.contains(slot)))
 
 fn build_container_aliases(flow: TaskFlow):
-    for dst_slot, exprs in flow.sources:
-        for expr in exprs:
-            mut srcs: List[String] := []
+    for dst_slot in flow.sources.keys().sort():
+        mut srcs: List[String] := []
+        for expr in flow.sources[dst_slot]:
             expr_container_slots(flow, expr, srcs)
-            for src_slot in srcs:
-                if src_slot != "" and src_slot != dst_slot:
-                    targets := flow.alias_targets.get_or_insert(src_slot, [])
-                    if not targets.contains(dst_slot):
-                        targets.push(dst_slot)
+        for src_slot in srcs:
+            if src_slot != dst_slot:
+                flow.alias_targets.get_or_insert(src_slot, []).push(dst_slot)
 
 # every node under a pattern takes the subject's value
 fn bind_pattern(flow: TaskFlow, pat: Int, subject: Int):
@@ -308,13 +362,12 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
     if kind == "binding" and node.children.len() > 0:
         add_flow(flow, "n{idx}", node.children[node.children.len() - 1])
     elif kind == "assignment" and node.children.len() >= 2:
-        is_index_write := get_node(node.children[0]).kind == "index"
-        for slot in path_slots(flow, node.children[0]):
-            add_flow(flow, slot, node.children[1])
-            if is_index_write:
-                add_write(flow, slot, node.children[1])
+        add_store(flow, node.children[0], node.children[1], node_kind(node.children[0]) == "index")
     elif (kind == "return" or kind == "fail") and node.children.len() >= 1:
         add_flow(flow, ret_slot, node.children[0])
+    elif kind == "catch_block" and node.value != "":
+        # the binding of `catch err:`
+        add_flow(flow, "n{get_node(node.children[1]).children[0]}", node.children[0])
     elif kind == "for_stmt" and node.children.len() >= 3:
         add_flow(flow, "n{node.children[2]}", node.children[0])
         if node.children.len() >= 4:
@@ -340,7 +393,7 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
         flow_spawn(flow, node.children[0], "{flow.files[module]}:{node.line}")
     elif kind == "call" or kind == "method_call" or kind == "struct_init":
         flow_call(flow, idx, module)
-    elif kind == "ident" and flow.defs.contains_key(idx) and get_node(flow.defs[idx]).kind == "fn_decl":
+    elif (kind == "ident" or kind == "field_access") and function_meant(flow.defs, idx) >= 0:
         # a named function used as a value; a callee is skipped below
         flow.value_fns.insert(flow.defs[idx], true)
     # the next() a loop runs and the show() an interpolated part runs carry
@@ -350,7 +403,7 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
         if kind == "for_stmt" and node.children.len() >= 3:
             add_flow(flow, "n{node.children[2]}", call)
     for child, i in node.children:
-        if i == 0 and (kind == "call" or kind == "index") and get_node(child).kind == "ident":
+        if i == 0 and (kind == "call" or kind == "index") and (get_node(child).kind == "ident" or function_meant(flow.defs, child) >= 0):
             continue
         flow_walk(flow, child, module, ret_slot)
 
@@ -382,43 +435,18 @@ fn flow_task_part(flow: TaskFlow, idx: Int, why: String):
         flow.root_why.push(why)
         return
     for child, i in node.children:
-        if i == 0 and ",ident,self,field_access,index,".contains(",{node_kind(child)},") and (is_path or (is_builtin_method(node) and not runs_at_once(node) and not may_reach_function(flow, idx))):
+        if i == 0 and ",ident,self,field_access,index,".contains(",{node_kind(child)},") and (is_path or (is_builtin_method(node) and callback_builtin(flow.defs, idx) == "" and not may_reach_function(flow, idx))):
             # only what the whole path gives is used, or a number such as `hooks.len()`
             continue
         if i == 0 and node.kind == "call" and not is_function_value_call(flow, idx):
             continue
         part := arg_value(child)
-        if node_kind(part) == "lambda" and runs_at_once(node):
+        if node_kind(part) == "lambda" and callback_builtin(flow.defs, idx) != "":
             # the alias pass follows what this one reads
             for inner in get_node(part).children:
                 flow_task_part(flow, inner, why)
         else:
             flow_task_part(flow, part, why)
-
-# a builtin such as `map` calls its closure with what the receiver holds. `reduce` also gives it the
-# value that it starts with, and then what the closure returned, so that is all of the call.
-fn flow_into_callbacks(flow: TaskFlow, idx: Int):
-    call := get_node(idx)
-    for child, i in call.children:
-        callback := arg_value(child)
-        if i == 0 or not expr_is_function_type(callback):
-            continue
-        decl := flow.defs.get_default(callback, -1)
-        mut slots := ["u"]
-        if node_kind(callback) == "lambda" or (node_kind(callback) == "ident" and node_kind(decl) == "fn_decl"):
-            slots = params_of(if node_kind(callback) == "lambda": callback else: decl).map(fn(param: Int) => "n{param}")
-        for slot, k in slots:
-            add_flow(flow, slot, if call.value == "reduce" and (k == 0 or slot == "u"): idx else: call.children[0])
-
-# whether a call is one of a builtin method, such as `map`, that only calls the closures it gets
-fn runs_at_once(call: Node) -> Bool:
-    return is_builtin_method(call) and HIGHER_ORDER_METHODS.contains(",{call.value},")
-
-fn is_builtin_method(call: Node) -> Bool:
-    if call.kind != "method_call":
-        return false
-    kinds := node_typings(call.children[0]).map(fn(tid: Int) => get_type_info(tid).kind)
-    return kinds.len() > 0 and kinds.filter(fn(kind: String) => not BUILTIN_RECEIVER_KINDS.contains(",{kind},")).is_empty()
 
 fn flow_call(flow: TaskFlow, idx: Int, module: Int):
     node := get_node(idx)
@@ -428,32 +456,28 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
         if is_struct_literal(idx):
             flow_struct_literal(flow, idx)
         return
-    receiver_tid := c_get_expr_type(node.children[0])
-    if node.kind == "method_call":
-        mut is_channel := not is_error_type(receiver_tid) and get_type_info(receiver_tid).kind == "channel"
-        mut is_container := not is_error_type(receiver_tid) and (get_type_info(receiver_tid).kind == "list" or get_type_info(receiver_tid).kind == "map" or get_type_info(receiver_tid).kind == "set")
-        if is_error_type(receiver_tid):
-            for t in c_generic_node_tids(node.children[0]):
-                tk := get_type_info(t).kind
-                if tk == "channel":
-                    is_channel = true
-                elif tk == "list" or tk == "map" or tk == "set":
-                    is_container = true
-        if is_channel and (node.value == "send" or node.value == "try_send") and node.children.len() >= 2:
+    is_sent := node.value == "send" or node.value == "try_send"
+    is_stored := STORING_METHODS.contains(",{node.value},")
+    if node.kind == "method_call" and (is_sent or is_stored):
+        kinds := builtin_method_types(node).map(fn(tid: Int) => get_type_info(tid).kind)
+        if kinds.contains("channel") and is_sent and node.children.len() >= 2:
             flow.roots.push(arg_value(node.children[1]))
             flow.root_why.push("a channel send at {flow.files[module]}:{node.line}")
-            return
-        if is_container and STORING_METHODS.contains("," + node.value + ","):
-            slots := path_slots(flow, node.children[0])
+            if is_builtin_method(node):
+                return
+        if (kinds.contains("list") or kinds.contains("map") or kinds.contains("set")) and is_stored:
             for child, i in node.children:
                 if i >= 1:
-                    av := arg_value(child)
-                    for slot in slots:
-                        add_flow(flow, slot, av)
-                        add_write(flow, slot, av)
-            return
-    if runs_at_once(node):
-        flow_into_callbacks(flow, idx)
+                    add_store(flow, node.children[0], arg_value(child), true)
+            if is_builtin_method(node):
+                return
+    if callback_builtin(flow.defs, idx) != "":
+        for call in builtin_calls(idx, flow.fns).calls:
+            flow_call(flow, call, module)
+    if node.kind == "call" and node_kind(node.children[0]) == "lambda":
+        for param, i in params_of(node.children[0]):
+            add_flow(flow, "n{param}", arg_value(node.children[i + 1]))
+        return
     if is_function_value_call(flow, idx):
         for child, i in node.children:
             if i >= 1:
@@ -557,37 +581,6 @@ fn mark_container_writes(flow: TaskFlow, slot: String, why: String):
         for target in flow.alias_targets[slot]:
             mark_container_writes(flow, target, why)
 
-fn collect_lambda_return_exprs(idx: Int, out: List[Int]):
-    node := get_node(idx)
-    if node.kind == "lambda":
-        return
-    if node.kind == "return" and node.children.len() > 0:
-        out.push(node.children[0])
-        return
-    for child in node.children:
-        collect_lambda_return_exprs(child, out)
-
-fn mark_lambda_returns(flow: TaskFlow, lam_idx: Int, why: String):
-    lam := get_node(lam_idx)
-    for child in lam.children:
-        cn := get_node(child)
-        if cn.kind == "body" and cn.children.len() > 0:
-            mark_expr(flow, cn.children[0], why)
-        elif cn.kind == "block":
-            mut rets: List[Int] := []
-            collect_lambda_return_exprs(child, rets)
-            tm := unwrap_tail_match(child)
-            if tm >= 0:
-                collect_tail_match_exprs(tm, rets)
-            for e in rets:
-                mark_expr(flow, e, why)
-
-fn expr_is_function_type(idx: Int) -> Bool:
-    for t in node_typings(idx):
-        if not is_error_type(t) and get_type_info(t).kind == "function":
-            return true
-    return false
-
 fn mark_slot(flow: TaskFlow, slot: String, why: String):
     if slot == "" or flow.reaching.contains_key(slot):
         return
@@ -661,31 +654,20 @@ fn mark_expr(flow: TaskFlow, idx: Int, why: String):
         if flow.call_targets.contains_key(idx) and flow.call_targets[idx].len() > 0:
             for target in flow.call_targets[idx]:
                 mark_slot(flow, "r{target}", why)
+            if not may_run_builtin(flow.call_targets, idx):
+                return
+        if node_kind(node.children[0]) == "lambda":
+            for result in lambda_results(node.children[0]):
+                mark_expr(flow, result, why)
             return
         # a call through a function value may return what any closure returns
         if is_function_value_call(flow, idx):
             mark_slot(flow, "ru", why)
             return
-        # a builtin method such as `unwrap` or `get`, a higher-order builtin
-        # (`map`, `reduce`, `or_else`), or an enum variant constructor hands
-        # back part of its receiver, arguments, or callback result
-        if kind == "method_call":
-            is_ho := HIGHER_ORDER_METHODS.contains("," + node.value + ",")
-            for child, i in node.children:
-                av := arg_value(child)
-                mark_expr(flow, av, why)
-                if is_ho and i >= 1:
-                    avn := get_node(av)
-                    if avn.kind == "lambda":
-                        mark_lambda_returns(flow, av, why)
-                    elif avn.kind == "ident" and flow.defs.contains_key(av) and get_node(flow.defs[av]).kind == "fn_decl":
-                        mark_slot(flow, "r{flow.defs[av]}", why)
-                    elif expr_is_function_type(av):
-                        mark_slot(flow, "ru", why)
-        else:
-            for child, i in node.children:
-                if i >= 1:
-                    mark_expr(flow, arg_value(child), why)
+        # a builtin method such as `unwrap` or `get`, or an enum variant constructor hands
+        # back part of its receiver or arguments, and `map` also what its function returns
+        for part in parts_returned(flow, idx):
+            mark_expr(flow, part, why)
         return
     if kind == "spawn" or kind == "binding" or kind == "assignment" or kind == "for_stmt" or kind == "while_stmt":
         return
@@ -873,16 +855,16 @@ fn is_container(idx: Int) -> Bool:
 # whether a call does nothing with its receiver or its argument `idx` but harmless things
 fn argument_stays(flow: TaskFlow, call: Int, idx: Int, seen: Map[Int, Bool]) -> Bool:
     node := get_node(call)
-    is_receiver := node.kind == "method_call" and node.children[0] == idx
+    is_receiver := called_method(flow.defs, call) != "" and builtin_args(call)[0] == arg_value(idx)
     if is_function_value_call(flow, call):
         # `hook.run()` calls the function in a field
         return is_receiver
-    targets := flow.call_targets.get_default(call, [])
-    if targets.is_empty():
+    if may_run_builtin(flow.call_targets, call):
         # a builtin method of a container can return a part of it, or hand it to a function
-        given := node.children.filter(fn(child: Int) => child != idx and may_hold_function(arg_value(child)))
-        return is_receiver and is_container(idx) and given.is_empty() and (is_harmless_part(flow, call) or value_stays(flow, call, seen))
-    for target in targets:
+        given := builtin_args(call).filter(fn(arg: Int) => arg != arg_value(idx) and may_hold_function(arg))
+        if not is_receiver or not is_container(idx) or not given.is_empty() or not (is_harmless_part(flow, call) or value_stays(flow, call, seen)):
+            return false
+    for target in flow.call_targets.get_default(call, []):
         mut param := if is_receiver: target else: -1
         for child, i in node.children:
             if not is_receiver and i >= 1 and (child == idx or arg_value(child) == idx):

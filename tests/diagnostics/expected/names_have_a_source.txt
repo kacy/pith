@@ -1,0 +1,29 @@
+tests/diagnostics/cases/names_have_a_source.pith:87:24: error[E248]: a closure that reaches another task cannot capture 'rows' (a list), which the scope that made the closure still holds; the closure reaches the task through the result of 'closure_in_an_error', then a spawn at tests/diagnostics/cases/names_have_a_source.pith:91
+  87 |     fail fn() => total(rows)
+                              ^
+  fix: build the value inside the closure, hand the task a copy, or keep it in a `guard` block
+
+tests/diagnostics/cases/names_have_a_source.pith:32:26: error[E275]: 'rows' is frozen, and its value is changed in place through another name, while another task may be reading it
+  32 |         Page(rows: r) => r.push("b")
+                                ^
+  fix: change a copy, or move the field into a `guard` block
+
+tests/diagnostics/cases/names_have_a_source.pith:36:9: error[E275]: 'notes' is frozen, and its value is changed in place through another name, while another task may be reading it
+  36 |         notes.push(title)
+               ^
+  fix: change a copy, or move the field into a `guard` block
+
+tests/diagnostics/cases/names_have_a_source.pith:65:32: error[E248]: a spawned task cannot take this value: it shares a buffer with a value the checker cannot follow (from a call through a function value, an awaited task, or a closure's argument), and both tasks would reach it
+  65 |         task := spawn total_of(bad)
+                                      ^
+  fix: hand over a value nothing else holds: build it in the call, or move a local the scope does not use again
+
+tests/diagnostics/cases/names_have_a_source.pith:73:25: error[E276]: 'failed' is guarded, and this stores a value that shares a buffer with a value the checker cannot follow (from a call through a function value, an awaited task, or a closure's argument), so the buffer is reached outside the lock
+  73 |             failed.push(bad)
+                               ^
+  fix: store a copy, or build the value inside the block
+
+tests/diagnostics/cases/names_have_a_source.pith:104:5: error[E275]: 'links' is frozen, and its value is changed in place through another name, while another task may be reading it
+  104 |     links_of(page).push("b")
+            ^
+  fix: change a copy, or move the field into a `guard` block

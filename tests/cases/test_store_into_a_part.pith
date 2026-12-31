@@ -1,0 +1,84 @@
+# a store into a part of a value reaches what the value was built with, but a copy, a text or a number
+# doesn't connect two values. neither does a store that the types rule out.
+struct Shelf:
+    pub mut rows: List[String] = []
+    pub mut all: List[List[String]] = []
+
+struct Rack:
+    pub mut rows: List[String]
+    pub shelf: Shelf
+
+struct Counts:
+    pub mut by_name: Map[String, Int]
+    pub mut names: List[String]
+
+guard mu:
+    mut held: Shelf := Shelf()
+
+fn grow(rows: List[String]) -> Int:
+    rows.push("x")
+    return rows.len()
+
+fn count(shelf: Shelf) -> Int:
+    return shelf.rows.len() + shelf.all.len()
+
+fn put(rack: Rack, rows: List[String]):
+    rack.shelf.all.push(rows)
+
+fn put_copy(rack: Rack, rows: List[String]):
+    rack.shelf.all.push(rows.copy())
+
+fn a_copy(shelf: Shelf, rows: List[String]):
+    rack := Rack(rows, shelf)
+    rack.shelf.rows = rack.rows.copy()
+    put_copy(rack, rows)
+    all := [shelf]
+    all[0].all.push(rows.copy())
+
+fn a_text(shelf: Shelf, rows: List[String]):
+    rack := Rack(rows, shelf)
+    rack.shelf.rows.push(rack.rows[0])
+    rack.shelf.all.push([rows.join("-")])
+
+# `shelf` has no room for a number
+fn a_number(shelf: Shelf, rows: List[String]):
+    counts := (shelf, Counts({}, []))
+    counts.1.by_name["rows"] = rows.len()
+    counts.1.names.push(rows[0])
+
+# nothing outside has `rows` or the rack after this
+fn a_new_list(shelf: Shelf):
+    rows := ["new"]
+    put(Rack([], shelf), rows)
+
+fn one_each(all: List[List[String]]):
+    rack := Rack([], Shelf([], all))
+    for name in ["a", "b"]:
+        rows := [name]
+        rack.shelf.all.push(rows)
+
+fn both() -> List[List[String]]:
+    all: List[List[String]] := []
+    one_each(all)
+    return all
+
+fn under_a_lock(rows: List[String]) -> Int:
+    locked mu:
+        rack := Rack([], held)
+        rack.shelf.rows = rows.copy()
+        rack.shelf.all.push(["y"])
+        return count(held)
+
+fn main():
+    for rows in [["a", "b"]]:
+        shelf := Shelf()
+        a_copy(shelf, rows)
+        a_text(shelf, rows)
+        a_number(shelf, rows)
+        a_new_list(shelf)
+        task := spawn count(shelf)
+        locked_task := spawn under_a_lock(["c"])
+        print("{grow(rows)} {under_a_lock(rows) > 0}")
+        print("{await task} {await locked_task > 0}")
+    for rows in both():
+        print("{await spawn grow(rows)}")

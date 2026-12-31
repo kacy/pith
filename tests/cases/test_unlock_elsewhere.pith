@@ -1,0 +1,65 @@
+# a mutex that guards nothing can be locked and unlocked in different functions and branches, and as
+# an element of a list.
+
+struct Turns:
+    gate: Mutex
+    readers: AtomicInt
+    frozen stripes: List[Mutex]
+
+impl Turns:
+    fn start_read():
+        self.gate.lock()
+        self.readers.fetch_add(1)
+
+    fn end_read():
+        self.readers.fetch_add(-1)
+        self.gate.unlock()
+
+# holds the gate as long as the value lives
+struct Pass:
+    gate: Mutex
+
+impl Drop for Pass:
+    fn drop():
+        self.gate.unlock()
+
+fn enter(turns: Turns) -> Pass:
+    turns.gate.lock()
+    return Pass(turns.gate)
+
+guard mu:
+    mut log: List[Int] := []
+
+fn note(number: Int):
+    locked mu:
+        log.push(number)
+
+fn work(turns: Turns, is_quiet: Bool) -> Int:
+    mut sum := 0
+    for i in 0..100:
+        turns.start_read()
+        sum += turns.readers.load()
+        turns.end_read()
+        at := i % turns.stripes.len()
+        turns.stripes[at].lock()
+        note(i)
+        turns.stripes[at].unlock()
+        if not is_quiet:
+            turns.gate.lock()
+        note(i)
+        if not is_quiet:
+            turns.gate.unlock()
+        pass_through := enter(turns)
+    for stripe in turns.stripes:
+        stripe.lock()
+    for stripe in turns.stripes:
+        stripe.unlock()
+    return sum
+
+fn main():
+    turns := Turns(Mutex(), AtomicInt(0), [Mutex(), Mutex()])
+    first := spawn work(turns, true)
+    second := spawn work(turns, false)
+    print("{await first + await second}")
+    locked mu:
+        print("{log.len()}")

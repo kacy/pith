@@ -1,0 +1,186 @@
+# a `drop` changes a list at the end of a block, while a task may read that list. the value counts
+# from its declaration, so it makes no difference that nothing uses its name again.
+struct Page:
+    frozen rows: List[String]
+
+struct Last:
+    rows: List[String]
+
+impl Drop for Last:
+    fn drop():
+        self.rows.push("last")
+
+impl Last:
+    fn size() -> Int:
+        return self.rows.len()
+
+struct Box:
+    last: Last
+
+enum Shape:
+    One(Last)
+    Two(Int, Last)
+
+fn make(rows: List[String]) -> Last:
+    return Last(rows)
+
+fn maybe(rows: List[String]) -> Last?:
+    return Last(rows)
+
+fn try_it(rows: List[String]) -> Last!:
+    return Last(rows)
+
+fn pair(rows: List[String]) -> (Int, Last):
+    return (1, Last(rows))
+
+fn constructor(out: Channel[Page]):
+    rows := ["a"]
+    last := Last(rows)
+    out.send(Page(rows))
+
+fn call(out: Channel[Page]):
+    rows := ["a"]
+    last := make(rows)
+    out.send(Page(rows))
+
+fn in_a_list(out: Channel[Page]):
+    rows := ["a"]
+    all := [Last(rows)]
+    out.send(Page(rows))
+
+fn in_a_struct(out: Channel[Page]):
+    rows := ["a"]
+    box := Box(Last(rows))
+    out.send(Page(rows))
+
+fn in_an_enum(out: Channel[Page]):
+    rows := ["a"]
+    shape := Shape.One(Last(rows))
+    out.send(Page(rows))
+
+fn in_an_optional(out: Channel[Page]):
+    rows := ["a"]
+    last: Last? := Last(rows)
+    out.send(Page(rows))
+
+fn from_a_tuple(out: Channel[Page]):
+    rows := ["a"]
+    (n, last) := pair(rows)
+    out.send(Page(rows))
+
+# the other forms use a frozen field. this one gives the list itself away.
+fn from_a_tuple_whole(out: Channel[List[String]]):
+    rows := ["a"]
+    (n, last) := pair(rows)
+    out.send(rows)
+
+fn after_a_catch(out: Channel[Page]):
+    rows := ["a"]
+    last := try_it(rows) catch Last([])
+    out.send(Page(rows))
+
+fn in_an_if_let(out: Channel[Page]):
+    rows := ["a"]
+    if let last = maybe(rows):
+        out.send(Page(rows))
+
+# no name at all: `if let` keeps the whole value to the end of the block
+fn without_a_name(out: Channel[Page]):
+    rows := ["a"]
+    if let Shape.Two(n, _) = Shape.Two(1, Last(rows)):
+        out.send(Page(rows))
+
+fn in_a_while_let(out: Channel[Page]):
+    rows := ["a"]
+    while let last = maybe(rows):
+        out.send(Page(rows))
+        break
+
+fn in_a_match(out: Channel[Page]):
+    rows := ["a"]
+    match Shape.One(Last(rows)):
+        Shape.One(last) => out.send(Page(rows))
+        Shape.Two(n, last) => print("two")
+
+fn in_a_loop(out: Channel[Page]):
+    rows := ["a"]
+    for last in [Last(rows)]:
+        out.send(Page(rows))
+
+fn assigned_again(out: Channel[Page]):
+    rows := ["a"]
+    mut last := Last([])
+    last = Last(rows)
+    out.send(Page(rows))
+
+fn assigned_to_a_parameter(mut last: Last, out: Channel[Page]):
+    rows := ["a"]
+    last = Last(rows)
+    out.send(Page(rows))
+
+fn unused_parameter(last: Last, rows: List[String], out: Channel[Page]):
+    out.send(Page(rows))
+
+fn its_caller(out: Channel[Page]):
+    rows := ["a"]
+    unused_parameter(Last(rows), rows, out)
+
+fn rows_of_a_parameter(rows: List[String], out: Channel[Page]):
+    (n, last) := pair(rows)
+    out.send(Page(rows))
+
+# the types don't tell here what `last` and `node` are: a part of what the call gets, or built with it
+struct Work:
+    rows: List[String]
+    note: fn() -> Int
+
+fn last_of(work: Work) -> (Int, Last):
+    return (1, Last(work.rows))
+
+fn beside_a_closure(out: Channel[Page]):
+    work := Work(["a"], fn() => 1)
+    (n, last) := last_of(work)
+    out.send(Page(work.rows))
+
+struct Node:
+    children: List[Node]
+
+impl Drop for Node:
+    fn drop():
+        self.children.clear()
+
+struct Branch:
+    frozen children: List[Node]
+
+fn node_of(children: List[Node]) -> (Int, Node):
+    return (1, Node(children))
+
+fn in_a_recursive_type(out: Channel[Branch]):
+    children := [Node([])]
+    (n, node) := node_of(children)
+    out.send(Branch(children))
+
+fn in_a_closure_never_called(out: Channel[Page]):
+    rows := ["a"]
+    last := Last(rows)
+    size := fn() => last.size()
+    out.send(Page(rows))
+
+fn thrown_away_after(out: Channel[Page]):
+    rows := ["a"]
+    out.send(Page(rows))
+    make(rows)
+
+fn deferred(out: Channel[Page]):
+    rows := ["a"]
+    defer make(rows)
+    out.send(Page(rows))
+
+fn read(out: Channel[Page]) -> Int:
+    if let page = out.recv():
+        return page.rows.len()
+    return 0
+
+fn main():
+    out := Channel[Page](1)
+    print("{await spawn read(out)}")

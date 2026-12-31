@@ -10,7 +10,7 @@ from type_names import is_builtin_type_name
 from scope import define_binding_at, set_defining_module
 from ast import Node, get_node, node_child, binding_name, strip_generic_params
 from checker_modules import module_generic_target_name, split_qualified_name
-from checker_tables import register_struct_instance, struct_instance_decl_of, register_enum_instance, enum_instance_decl_of, has_declaration_module, declaration_module, has_implementation_key, is_interface_type, interface_value_blocker, is_interface_value_type, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
+from checker_tables import register_struct_instance, struct_instance_decl_of, register_enum_instance, enum_instance_decl_of, has_declaration_module, declaration_module, has_implementation_key, is_interface_type, interface_value_blocker, is_interface_value_type, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, register_struct_default
 from checker_instances import add_request, enter_new_type, enter_request, instance_refusal
 from checker_guards import register_struct_field_frozen, register_struct_field_weak
 from checker_arrays import make_array_type, refuse_array, refuse_misplaced_array
@@ -579,7 +579,7 @@ pub fn instantiate_generic_struct_type(decl_idx: Int, type_args: List[Int]) -> I
                 if cn.value.contains(" weak"):
                     check_weak_field(fname, ftid)
                 if cn.children.len() > 1:
-                    program.struct_field_default_nodes.insert(inst_name + "." + fname, cn.children[1])
+                    register_struct_default(inst_name, fname, cn.children[1])
             else:
                 field_types.push(TID_ERR)
     leave_signature_scope(user)
@@ -725,11 +725,6 @@ pub fn check_type_implements_interface(type_name: String, iface_name: String) ->
     iface_base := strip_generic_params(iface_name)
     key := type_base + "\t" + iface_base
     return has_implementation_key(key)
-
-# whether the type `tid` names implements Drop, so its destructor gives back
-# what it holds when the last value naming it goes away.
-pub fn type_implements_drop(tid: Int) -> Bool:
-    return tid >= 0 and check_type_implements_interface(get_type_name(tid), "Drop")
 
 # `Codec[Int]` for `alias.Codec[Int]`. an interface is filed under its own name,
 # and the bound may come from a module whose aliases this one doesn't have.

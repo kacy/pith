@@ -35,6 +35,10 @@ pub(crate) fn bootstrap(root: &Path) -> Result<(), String> {
     if seed_abi(root).as_deref() != Some(RUNTIME_ABI) {
         return Err(seed_abi_mismatch(root));
     }
+    // the linker of a sanitizer build puts the sanitizer into everything that it links
+    if env::var_os("PITH_SANITIZE").is_some_and(|sanitizer| !sanitizer.is_empty()) {
+        env::remove_var("CC");
+    }
     let settings = env::vars_os().map(|(name, _)| name).filter(|name| name.to_string_lossy().starts_with("PITH_"));
     settings.for_each(|name| env::remove_var(name));
     let compiler = root.join("compiler");

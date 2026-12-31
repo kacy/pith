@@ -1,0 +1,76 @@
+# a function or a callback that gets the old value of a guard before the guard has its new one can't
+# keep it or put a shared value into it: an error leaves the old value in the guard (E276).
+
+struct Row:
+    pub mut tags: List[String] = []
+
+struct Box:
+    pub mut rows: List[Row] = []
+
+impl Box:
+    fn keep(rows: List[Row]) -> Int:
+        self.rows = rows
+        return 1
+
+    fn look(rows: List[Row]) -> Int:
+        return rows.len()
+
+    fn add_to(rows: List[Row]) -> Int:
+        rows.push(self.rows[0])
+        return 1
+
+# its `drop` changes the rows after the lock ends
+struct Closing:
+    rows: List[Row]
+
+impl Drop for Closing:
+    fn drop():
+        self.rows.clear()
+
+guard mu:
+    mut held: List[Row] := [Row()]
+
+fn only_looks(box: Box, sizes: List[Int]) -> List[Row]:
+    locked mu:
+        old := held
+        n := box.look(old) + sizes[0]
+        held = []
+        print("{n}")
+        return old
+
+fn function_keeps(box: Box, sizes: List[Int]) -> List[Row]:
+    locked mu:
+        old := held
+        n := box.keep(old) + sizes[0]
+        held = []
+        print("{n}")
+        return old
+
+fn callback_keeps(box: Box) -> List[Row]:
+    locked mu:
+        old := held
+        sizes := old.map(fn(row: Row) => box.keep([row]))
+        held = []
+        print("{sizes.len()}")
+        return old
+
+fn dropped_later(sizes: List[Int]) -> Int!:
+    locked mu:
+        old := held
+        closing := Closing(old)
+        n := sizes[0]
+        held = []
+        return n + closing.rows.len()
+
+fn function_adds(box: Box) -> List[Row]:
+    locked mu:
+        old := held
+        n := box.add_to(old)
+        held = []
+        print("{n}")
+        return old
+
+fn main():
+    box := Box()
+    print("{only_looks(box, [1]).len()} {await spawn function_keeps(box, [1]).len()}")
+    print("{callback_keeps(box).len()} {dropped_later([1]) catch 0} {function_adds(box).len()}")

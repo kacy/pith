@@ -1,0 +1,100 @@
+# a store that runs again can put a node into what it stored before. in each function that fills
+# `node`, the first pass puts it into `top`, and the later ones put it into itself, which is then the
+# first node of `top`. so `node.kids` has one node more than once, and no two tasks can have them.
+struct Node:
+    pub mut kids: List[Node] = []
+    pub mut n: Int = 0
+
+fn at(top: Node, i: Int) -> Node:
+    return if i == 0: top else: top.kids[0]
+
+fn put(place: Node, node: Node) -> Int:
+    place.kids.push(node)
+    return 1
+
+fn add(top: Node, node: Node) -> Node:
+    at(top, top.kids.len()).kids.push(node)
+    return top
+
+fn by_for(top: Node, node: Node) -> List[Node]:
+    for i in 0..3:
+        at(top, i).kids.push(node)
+    return node.kids
+
+fn by_while(top: Node, node: Node) -> List[Node]:
+    mut i := 0
+    while i < 3:
+        at(top, i).kids.push(node)
+        i += 1
+    return node.kids
+
+fn by_a_new_name(top: Node, node: Node) -> List[Node]:
+    for i in 0..3:
+        again := node
+        at(top, i).kids.push(again)
+    return node.kids
+
+fn by_an_inner_loop(top: Node) -> List[Node]:
+    all: List[Node] := []
+    for _ in 0..2:
+        node := Node()
+        for i in 0..3:
+            at(top, i).kids.push(node)
+        all.extend(node.kids)
+    return all
+
+fn by_defer(top: Node, node: Node) -> List[Node]:
+    for i in 0..3:
+        defer at(top, 2 - i).kids.push(node)
+    return node.kids
+
+fn by_a_closure(top: Node, node: Node) -> List[Node]:
+    [0, 1, 2].map(fn(i: Int) => put(at(top, i), node))
+    return node.kids
+
+fn by_a_builtin(top: Node, node: Node) -> List[Node]:
+    [node, node, node].reduce(top, add)
+    return node.kids
+
+fn by_a_call(top: Node, node: Node, left: Int) -> List[Node]:
+    if left > 0:
+        at(top, 3 - left).kids.push(node)
+        by_a_call(top, node, left - 1)
+    return node.kids
+
+fn by_two_names(top: Node, node: Node) -> List[Node]:
+    same := top
+    top.kids.push(node)
+    at(same, 1).kids.push(node)
+    same.kids[0].kids.push(node)
+    return node.kids
+
+fn grow(node: Node) -> Int:
+    node.n += 1
+    return node.n
+
+fn refused():
+    mut tasks: List[Task[Int]] := []
+    for node in by_for(Node(), Node()):
+        tasks.push(spawn grow(node))
+    for node in by_while(Node(), Node()):
+        tasks.push(spawn grow(node))
+    for node in by_a_new_name(Node(), Node()):
+        tasks.push(spawn grow(node))
+    for node in by_an_inner_loop(Node()):
+        tasks.push(spawn grow(node))
+    for node in by_defer(Node(), Node()):
+        tasks.push(spawn grow(node))
+    for node in by_a_closure(Node(), Node()):
+        tasks.push(spawn grow(node))
+    for node in by_a_builtin(Node(), Node()):
+        tasks.push(spawn grow(node))
+    for node in by_a_call(Node(), Node(), 3):
+        tasks.push(spawn grow(node))
+    for node in by_two_names(Node(), Node()):
+        tasks.push(spawn grow(node))
+    for task in tasks:
+        print("{await task}")
+
+fn main():
+    refused()

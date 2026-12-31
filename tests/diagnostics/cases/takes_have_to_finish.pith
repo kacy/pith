@@ -1,0 +1,164 @@
+# a block takes a value out of its lock when it puts another one in its place. nothing between the
+# two may fail, since the lock then ends with the value both inside and outside of it, and the path
+# has to mean the same both times (E276).
+
+fn counted() -> Int:
+    return 1
+
+struct Batch:
+    mut rows: List[String] = []
+    size: Int = 0
+
+struct Counted:
+    mut rows: List[String] = []
+    size: Int = counted()
+
+struct Box:
+    mut rows: List[String]
+
+struct Ends:
+    id: Int
+
+impl Drop for Ends:
+    fn drop():
+        print("{[self.id][0]}")
+
+struct Shelf:
+    mut batch: Counted
+
+guard mu:
+    mut ends: List[Ends] := []
+    mut held: List[String] := []
+    mut lists: List[List[String]] := [["a"], ["b"]]
+    mut batches: List[Batch] := [Batch(["a"]), Batch(["b"])]
+    mut batch: Batch := Batch()
+    mut counted_batch: Counted := Counted()
+
+fn index_can_fail(box: Box, sizes: List[Int]):
+    locked mu:
+        box.rows = held
+        size := sizes[0]
+        held = []
+        print("{size}")
+
+fn call_can_fail(box: Box):
+    locked mu:
+        box.rows = held
+        size := counted()
+        held = []
+        print("{size}")
+
+fn new_value_can_fail(box: Box, sizes: List[Int]):
+    locked mu:
+        box.rows = held
+        held = ["{sizes[0]}"]
+
+fn default_can_fail(shelf: Shelf):
+    locked mu:
+        shelf.batch = counted_batch
+        counted_batch = Counted()
+
+fn nothing_can_fail(boxes: List[Box], out: Map[String, List[String]], quiet: Bool) -> List[String]:
+    mut taken := 0
+    locked mu:
+        boxes[0].rows = held
+        held = []
+    locked mu:
+        out.insert("a", held)
+        taken = 1
+        if quiet and not held.is_empty():
+            held = []
+        else:
+            held = ["b"]
+    locked mu:
+        rows: List[String] := held
+        held = []
+        return rows
+
+# a `drop` can fail like any other function
+fn stored_and_then_drops(box: Box):
+    mut last := Ends(1)
+    locked mu:
+        box.rows = held
+        last = Ends(2)
+        held = []
+    print("{last.id}")
+
+# the old value of a local goes away here. when its `drop` fails, nothing else has the new one
+fn moves_into_a_local() -> Int:
+    mut mine := [Ends(1)]
+    locked mu:
+        mine = ends
+        ends = []
+    return mine.len()
+
+fn stored_and_then_fails(box: Box, sizes: List[Int]):
+    locked mu:
+        rows := held
+        box.rows = rows
+        size := sizes[0]
+        held = []
+        print("{size}")
+
+# nothing has used the new local when these fail
+
+fn takes_a_batch(sizes: List[Int]) -> Batch:
+    locked mu:
+        old := batch
+        batch = Batch([], sizes[0] + 1)
+        return old
+
+fn swaps():
+    locked mu:
+        first := lists[0]
+        lists[0] = lists[1]
+        lists[1] = first
+
+fn index_changes() -> List[String]:
+    mut i := 0
+    locked mu:
+        rows := lists[i]
+        i = 1
+        lists[i] = []
+        return rows
+
+fn name_changes() -> List[String]:
+    locked mu:
+        mut first := batches[0]
+        rows := first.rows
+        first = batches[1]
+        first.rows = []
+        return rows
+
+fn order_changes() -> List[String]:
+    locked mu:
+        rows := lists[0]
+        lists.reverse()
+        lists[0] = []
+        return rows
+
+fn takes_all() -> List[String]:
+    mut all: List[String] := []
+    locked mu:
+        for i in 0..lists.len():
+            rows := lists[i]
+            lists[i] = []
+            all.extend(rows)
+        first := batches[0]
+        rows := first.rows
+        first.rows = []
+        all.extend(rows)
+    return all
+
+fn main():
+    box := Box([])
+    index_can_fail(box, [1])
+    call_can_fail(box)
+    new_value_can_fail(box, [1])
+    default_can_fail(Shelf(Counted()))
+    stored_and_then_fails(box, [1])
+    stored_and_then_drops(box)
+    print("{moves_into_a_local()}")
+    swaps()
+    print("{nothing_can_fail([box], {}, true).len()} {takes_a_batch([1]).size} {await spawn takes_all()}")
+    print("{index_changes().len()} {name_changes().len()} {order_changes().len()}")

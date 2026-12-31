@@ -1,0 +1,375 @@
+# reachable.pith - what a program can run
+#
+# a walk from where the program starts, through the functions that each one calls or takes as a
+# value, and through what comes with the types in it: the methods of interfaces (`Drop` is one) and
+# the defaults of fields. the emitter leaves out the functions that the walk doesn't find, and the
+# sharing rules skip those of std. on its way, the walk parses and checks each body of std that was
+# left for later.
+#
+# the search for a `spawn` that the program gets to is here too.
+
+from ast import get_node, node_kind, node_value, strip_generic_params, unwrap_pub
+from checker import c_check_deferred_body, c_take_walked
+from checker_methods import declaration_that_runs
+from driver import get_resolved_module_path
+from pith_builtins import ASSERTIONS, CHANNEL, LISTS, TABLE_TRACE, builtins_of, builtins_of_map, builtins_of_set
+from program_graph import ProgramFns, forget_implicit_calls, is_live_fn, is_runtime_module, node_typings, push_builtins, push_node_targets, types_in
+from types import get_type_info, get_type_name, is_error_type, is_integer_type
+
+# ---------------------------------------------------------------
+# what can run
+# ---------------------------------------------------------------
+
+# the declarations at the top level of a module that run nothing by themselves. what is left are
+# the globals.
+DECLARATIONS := {"fn_decl", "impl_decl", "test_decl", "interface_decl", "struct_decl", "enum_decl", "type_alias", "import", "from_import"}
+
+# the functions of std.json, std.toml, std.yaml and std.config whose bodies the compiler
+# writes, and how the names of the functions that they call start. a call of the last one, the
+# method of ByteBuffer, is one of `write_number` when the text is that of a number.
+WRITTEN_BODY_CALLS := {"decode_fields": "field_", "node_value": "node_", "decode": "read_", "put_struct": "put_", "write_string_utf8": "write_number"}
+
+# the declaration of a type, and the index of its module
+struct TypeDeclaration:
+    node: Int
+    module: Int
+
+struct Reach:
+    roots: List[Int]
+    fns: ProgramFns
+    # what comes with each type, by the type's bare name
+    methods: Map[String, List[Int]]
+    declarations: Map[String, List[TypeDeclaration]]
+    # the functions that something calls or takes as a value, in the order in which the walk goes
+    # through them. a function can be in here more than once.
+    called: List[Int] = []
+    # what the walk has been through: functions, tests, impls and declarations of types
+    found: Set[Int] = {}
+    types: Set[Int] = {}
+    type_names: Set[String] = {}
+    # the generic functions that got new types after the walk had been there
+    mut changed: List[Int] = []
+
+# the declarations that a program can reach from its start in the entry module (`roots[0]`) and from
+# the globals of all its modules. `called` are the builtins that something calls which isn't in the
+# source.
+pub fn reachable_fn_nodes(roots: List[Int], fns: ProgramFns, emit_tests: Bool, called: List[String]) -> Set[Int]:
+    reach := start_at_globals(roots, fns)
+    reach.start_at_entry(emit_tests)
+    push_builtins(called, fns, reach.called)
+    return reach.follow_calls()
+
+# limit the sharing passes to functions the program can run. every function
+# outside `std` stays live whether or not anything calls it, so user code is
+# judged in full; a `std` function stays live only when the emitter's own
+# reachability keeps it. a function that is never emitted cannot share
+# anything. `PITH_SHARING_FULL=1` keeps every function, for checking std.
+pub fn prune_dead_std(roots: List[Int], fns: ProgramFns):
+    if env("PITH_SHARING_FULL") == "1" or fns.pruned:
+        return
+    reach := start_at_globals(roots, fns)
+    reach.start_at_user_code()
+    fns.live = reach.follow_calls()
+    fns.pruned = true
+
+# a walk that has been through the globals of all modules, which get their values when the program
+# starts.
+fn start_at_globals(roots: List[Int], fns: ProgramFns) -> Reach:
+    c_take_walked()
+    reach := Reach(roots, fns, methods_by_type(roots), types_by_name(roots))
+    for root, module in roots:
+        for child in get_node(root).children:
+            if not DECLARATIONS.contains(node_kind(unwrap_pub(child))):
+                reach.look_through(unwrap_pub(child), module)
+    return reach
+
+impl Reach:
+    # start at the tests of the entry module, or at its `main`. a module without one starts at each
+    # of its functions.
+    fn start_at_entry(emit_tests: Bool):
+        entry := [self.roots[0]]
+        if emit_tests:
+            self.called.extend(declarations_in(entry, "test_decl"))
+            return
+        functions := declarations_in(entry, "fn_decl")
+        main := functions.filter(fn(function: Int) => node_value(function) == "main")
+        self.called.extend(if main.is_empty(): functions else: main)
+
+    # start at each function of the entry module and of the modules outside std.
+    fn start_at_user_code():
+        mut skipped := self.roots.map(is_std_module)
+        skipped[0] = false
+        for root, module in self.roots:
+            if skipped[module]:
+                continue
+            # an imported module's tests are in no call graph, but the closure pass judges them,
+            # and so it does the functions of std that they call
+            for test_idx in declarations_in([root], "test_decl"):
+                self.found.add(test_idx)
+                self.look_through(test_idx, module)
+        for function, k in self.fns.nodes:
+            if not skipped[self.fns.modules[k]]:
+                self.called.push(function)
+
+    # go through every function in `called`, which adds to it, and return all that was found.
+    fn follow_calls() -> Set[Int]:
+        mut next := 0
+        while next < self.called.len() or not self.changed.is_empty():
+            if next < self.called.len():
+                function := self.called[next]
+                next += 1
+                if not self.found.contains(function):
+                    self.found.add(function)
+                    self.go_through(function)
+            else:
+                changed := self.changed
+                self.changed = []
+                for function in changed:
+                    forget_implicit_calls(function, self.fns)
+                    self.go_through(function)
+        return self.found
+
+    # look through a function of the program. `called` has other declarations too, such as an impl.
+    fn go_through(function: Int):
+        if not self.fns.module_of.contains_key(function):
+            return
+        c_check_deferred_body(function)
+        for walked in c_take_walked():
+            if self.found.contains(walked) and not self.changed.contains(walked):
+                self.changed.push(walked)
+        module := self.fns.module_of[function]
+        # a body that the compiler writes (ir_decode_emit.pith) calls functions of its module
+        # that aren't in the source
+        group := WRITTEN_BODY_CALLS.get_default(node_value(function), "")
+        if group != "":
+            self.called.extend(declarations_in([self.roots[module]], "fn_decl").filter(fn(other: Int) => node_value(other).starts_with(group)))
+        self.look_through(function, module)
+
+    # note what the code at `idx` in `module` needs: types, functions and builtins.
+    fn look_through(idx: Int, module: Int):
+        node := get_node(idx)
+        for tid in node_typings(idx):
+            self.add_type(tid)
+        if node.kind == "type" or node.kind == "generic_type" or node.kind == "ident":
+            self.add_type_name(node.value)
+        push_node_targets(idx, module, self.fns, self.called)
+        if node.kind == "ident" and (node.value == "assert" or node.value == "assert_eq" or node.value == "assert_ne"):
+            self.add_builtins(builtins_of(ASSERTIONS))
+        if node.kind == "interp_spec":
+            self.add_builtins(["format_pad"])
+        # one with only a time limit has no channel
+        if node.kind == "select_expr":
+            self.add_builtins(builtins_of(CHANNEL))
+        for child in node.children:
+            self.look_through(child, module)
+
+    fn add_builtins(names: List[String]):
+        push_builtins(names, self.fns, self.called)
+
+    # note a type that the program uses, and each type that a value of it can have in it.
+    fn add_type(tid: Int):
+        if tid < 0 or is_error_type(tid) or self.types.contains(tid):
+            return
+        self.types.add(tid)
+        info := get_type_info(tid)
+        if info.kind == "list" or info.kind == "set" or info.kind == "map":
+            self.add_builtins(builtins_of(LISTS))
+        if info.kind == "set":
+            self.add_builtins(builtins_of_set(is_integer_type(info.inner)))
+        if info.kind == "map":
+            self.add_builtins(builtins_of_map(is_integer_type(info.key_type)))
+        if info.kind == "channel":
+            self.add_builtins(builtins_of(CHANNEL))
+        if info.kind == "struct" or info.kind == "enum" or info.kind == "primitive":
+            self.add_type_name(get_type_name(tid))
+        for part in types_in(tid):
+            self.add_type(part)
+        for param in info.param_types:
+            self.add_type(param)
+        self.add_type(info.return_type)
+
+    # note what comes with the types of a name. a name that no type has adds nothing.
+    fn add_type_name(name: String):
+        if self.type_names.contains(name):
+            return
+        self.type_names.add(name)
+        bare_name := bare_type_name(name)
+        if bare_name != name:
+            self.add_type_name(bare_name)
+            return
+        # a map or a set is one, and the walk that shows its values to the runtime calls this
+        if name == "Table":
+            self.add_builtins([TABLE_TRACE])
+        self.called.extend(self.methods.get_default(name, []))
+        for declaration in self.declarations.get_default(name, []):
+            # the emitter makes the function that builds a struct's defaults only for these
+            self.found.add(declaration.node)
+            self.look_through(declaration.node, declaration.module)
+
+fn is_std_module(root: Int) -> Bool:
+    path := get_resolved_module_path(root)
+    return path == "std" or path.starts_with("std.")
+
+# the declarations of a kind at the top level of some modules.
+fn declarations_in(roots: List[Int], kind: String) -> List[Int]:
+    mut found: List[Int] := []
+    for root in roots:
+        for child in get_node(root).children:
+            if node_kind(unwrap_pub(child)) == kind:
+                found.push(unwrap_pub(child))
+    return found
+
+# a type's name without its module and its type arguments.
+fn bare_type_name(name: String) -> String:
+    without_arguments := strip_generic_params(name)
+    return without_arguments.substring(without_arguments.last_index_of(".") + 1, without_arguments.len())
+
+fn types_by_name(roots: List[Int]) -> Map[String, List[TypeDeclaration]]:
+    mut types: Map[String, List[TypeDeclaration]] := {}
+    for root, module in roots:
+        for child in get_node(root).children:
+            node := get_node(unwrap_pub(child))
+            if node.kind == "struct_decl" or node.kind == "enum_decl":
+                types.get_or_insert(bare_type_name(node.value), []).push(TypeDeclaration(unwrap_pub(child), module))
+    return types
+
+# what each `impl I for T` brings to `T`: its methods and the default methods of `I`.
+fn methods_by_type(roots: List[Int]) -> Map[String, List[Int]]:
+    mut defaults: Map[String, List[Int]] := {}
+    for interface_idx in declarations_in(roots, "interface_decl"):
+        defaults.get_or_insert(bare_type_name(node_value(interface_idx)), []).extend(methods_in(interface_idx))
+    impls := declarations_in(roots, "impl_decl")
+    own_methods := methods_named_as_defaults(impls, defaults)
+    mut methods: Map[String, List[Int]] := {}
+    for impl_idx in impls:
+        (interface_name, type_name) := impl_names(impl_idx)
+        if interface_name == "":
+            continue
+        of_type := methods.get_or_insert(type_name, [])
+        # the impl itself, for the emitter: a default method can be reached
+        # through another type, and this one needs no copy of it then
+        of_type.push(impl_idx)
+        of_type.extend(methods_in(impl_idx).map(declaration_that_runs))
+        for default_method in defaults.get_default(interface_name, []):
+            of_type.push(default_method)
+            # the type's own method of that name takes the default's place
+            of_type.extend(own_methods.get_default("{type_name}.{node_value(default_method)}", []))
+    return methods
+
+# the methods of each `impl T:` that have the name of a default method, by "T.method".
+fn methods_named_as_defaults(impls: List[Int], defaults: Map[String, List[Int]]) -> Map[String, List[Int]]:
+    mut names: Set[String] := {}
+    for _, of_interface in defaults:
+        for default_method in of_interface:
+            names.add(node_value(default_method))
+    mut methods: Map[String, List[Int]] := {}
+    for impl_idx in impls:
+        (interface_name, type_name) := impl_names(impl_idx)
+        if interface_name != "":
+            continue
+        for method in methods_in(impl_idx):
+            if names.contains(node_value(method)):
+                methods.get_or_insert("{type_name}.{node_value(method)}", []).push(method)
+    return methods
+
+fn methods_in(declaration: Int) -> List[Int]:
+    return get_node(declaration).children.map(unwrap_pub).filter(fn(child: Int) => node_kind(child) == "fn_decl")
+
+# the bare names of the interface and the type of `impl I for T:`, or "" and that of the type for
+# `impl T:`.
+fn impl_names(impl_idx: Int) -> (String, String):
+    children := get_node(impl_idx).children
+    name := bare_type_name(node_value(children[0]))
+    if children.len() > 1 and node_kind(children[1]) == "for_type":
+        return (name, bare_type_name(node_value(get_node(children[1]).children[0])))
+    return ("", name)
+
+# ---------------------------------------------------------------
+# the first spawn
+# ---------------------------------------------------------------
+
+# whether any module in `roots` has a `spawn`, apart from the tests of an imported one, which are
+# in no program. the tasks of std.runtime are the runtime's own: they touch nothing that the
+# program can change, so they don't make it share anything.
+pub fn program_has_spawn(roots: List[Int]) -> Bool:
+    for root, module in roots:
+        if not is_runtime_module(root) and has_spawn(root, module != 0):
+            return true
+    return false
+
+fn has_spawn(idx: Int, skip_tests: Bool) -> Bool:
+    node := get_node(idx)
+    if node.kind == "spawn":
+        return true
+    if skip_tests and node.kind == "test_decl":
+        return false
+    for child in node.children:
+        if has_spawn(child, skip_tests):
+            return true
+    return false
+
+# where the program reaches a spawn, as "file:line", or "": from the entry
+# module's (roots[0]) functions, or from any module's top level, whose
+# globals are built when the program starts. reuses a prebuilt ProgramFns.
+pub fn reached_spawn_with_graph(roots: List[Int], files: List[String], fns: ProgramFns) -> String:
+    found := find_reached_spawn(roots, files, fns)
+    if found == "" or fns.pruned:
+        return found
+    # few programs get here without the walk that tells which destructors and defaults of
+    # fields in std can run
+    prune_dead_std(roots, fns)
+    return if fns.pruned: find_reached_spawn(roots, files, fns) else: found
+
+# a depth-first search. a function's calls are resolved only when the search reaches it, and the
+# search ends at the first spawn, so a function visited without one cannot reach one.
+struct SpawnSearch:
+    files: List[String]
+    fns: ProgramFns
+    visited: Set[Int] = {}
+
+fn find_reached_spawn(roots: List[Int], files: List[String], fns: ProgramFns) -> String:
+    search := SpawnSearch(files, fns)
+    for root, module in roots:
+        for child in get_node(root).children:
+            kind := node_kind(unwrap_pub(child))
+            if kind == "fn_decl" or kind == "impl_decl" or kind == "test_decl":
+                continue
+            found := search.from_code(unwrap_pub(child), module)
+            if found != "":
+                return found
+    starts := fns.nodes.filter(fn(function: Int) => fns.module_of[function] == 0)
+    # the `drop()` of any type can run when a value goes away, without a call in the source
+    starts.extend(fns.methods_by_name.get_default("drop", []))
+    return search.from_functions(starts)
+
+impl SpawnSearch:
+    # where the code at `idx` in `module` reaches a spawn, or "".
+    fn from_code(idx: Int, module: Int) -> String:
+        mut targets: List[Int] := []
+        spawn_idx := push_targets_until_spawn(idx, module, self.fns, targets)
+        return if spawn_idx >= 0: "{self.files[module]}:{get_node(spawn_idx).line}" else: self.from_functions(targets)
+
+    # where one of these functions reaches a spawn, or "". those that the search has been through
+    # and those that the program can't run reach none.
+    fn from_functions(functions: List[Int]) -> String:
+        for function in functions:
+            if self.visited.contains(function) or not is_live_fn(self.fns, function):
+                continue
+            self.visited.add(function)
+            found := self.from_code(function, self.fns.module_of[function])
+            if found != "":
+                return found
+        return ""
+
+# append the functions that the code at `idx` in `module` calls to `out`, up to the first spawn in
+# it, and return that or -1. past a spawn, the calls no longer matter.
+fn push_targets_until_spawn(idx: Int, module: Int, fns: ProgramFns, out: List[Int]) -> Int:
+    node := get_node(idx)
+    if node.kind == "spawn" and not fns.in_runtime[module]:
+        return idx
+    push_node_targets(idx, module, fns, out)
+    for child in node.children:
+        found := push_targets_until_spawn(child, module, fns, out)
+        if found >= 0:
+            return found
+    return -1

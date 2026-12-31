@@ -12,10 +12,25 @@ every program is a valid one, and only the sharing rules decide whether the
 compiler accepts it.
 
 In one of five programs, only a `drop` uses the value beside the task. The value
-is taken out of a struct with a `drop`, and the function that starts the task
-returns while the task runs.
+is in a struct with a `drop`, and the function that starts the task returns while
+the task runs. In some of these, nothing names that struct after the line that
+makes it.
 
-There are three tests:
+In one of ten programs, the value has a `drop` that only cleans up. It reads or
+changes its part, counts, writes a log line, releases a permit, closes a file or
+sends a copy, and the task gets the whole value or a copy of the part. The
+compiler has to accept these. The shapes with the flag `refused` have a `drop`
+that hands a part over or stores it. If that part is a list, a map or a set
+without a lock, a `frozen` field or a closure around it, the compiler has to
+refuse the program.
+
+In a little under half of the programs, the task gets a copy, or a value that
+only it uses from then on. The compiler accepts about four in ten of these, and
+a fifth of all programs. Only an accepted program is built and run. For the
+others, the search tests only that the compiler gives an answer, and that each
+form gets the same one.
+
+There are four tests:
 
 - An accepted program is built with ThreadSanitizer and runs twice, with green
   tasks and with a thread for each task. A race, a use of freed memory, a crash
@@ -27,9 +42,10 @@ There are three tests:
   another order and with each change in a function of its own. The compiler has
   to give all three the same answer. Every value that has a name keeps it, because
   the rules may accept a value without a name and refuse the same one with a name.
+- The compiler gives the right answer for a program that it has to accept or refuse.
 
-A refused program without a race is not a finding, because the rules are stricter
-than they need to be in some places.
+Any other refused program without a race is not a finding, because the rules are
+stricter than they need to be in some places.
 
 The rules allow one race: an assignment to a number or a `Bool`. The generated
 programs don't assign to one that two tasks can reach. A run starts with a test

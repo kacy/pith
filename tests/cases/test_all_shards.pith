@@ -1,0 +1,46 @@
+# a function that takes the lock of each shard in turn has them all at the last one, whatever its
+# parameter and the number of the shards are called.
+SHARDS := 4
+shards_per_mutex := 4
+
+guard row_mu[4]:
+    mut rows: List[List[String]] := [["a"], ["b"], ["c", "d"], []]
+
+guard mutex_shards[4]:
+    mut sizes: List[Int] := [1, 2, 3, 4]
+
+fn count_rows(i: Int) -> Int:
+    locked row_mu[i]:
+        if i + 1 < SHARDS:
+            return count_rows(i + 1)
+        else:
+            mut count := 0
+            for row in rows:
+                count += row.len()
+            return count
+
+fn add_row(mutex: Int, text: String) -> Int:
+    locked row_mu[mutex]:
+        if mutex + 1 < shards_per_mutex:
+            return add_row(mutex + 1, text)
+        else:
+            for row in rows:
+                row.push(text)
+            return rows.len()
+
+fn total_size(commute: Int) -> Int:
+    locked mutex_shards[commute]:
+        if commute + 1 < 4:
+            return total_size(commute + 1)
+        else:
+            return sizes.reduce(0, fn(total: Int, size: Int) => total + size)
+
+fn work() -> Int:
+    return add_row(0, "e")
+
+fn main():
+    print("{count_rows(0)}")
+    tasks := [spawn work(), spawn work()]
+    for task in tasks:
+        print("{await task}")
+    print("{count_rows(0)} {total_size(0)}")

@@ -66,7 +66,7 @@ has freed the channel. A payload that is itself a channel releases through the
 same path.
 
 A value sent is a store into a counted container: a borrowed value takes a
-count at the send (`ir_channel_send_needs_retain`), and the receive hands its
+count at the send (`ir_resolve_container_store_call`), and the receive hands its
 optional shell a destructor for the payload. See
 [ownership.md](ownership.md).
 

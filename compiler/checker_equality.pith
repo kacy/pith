@@ -1,7 +1,6 @@
-# checker_equality.pith — structural & nominal type equality
+# checker_equality.pith: whether two types are equal, by their shape or by their name
 #
-# compares two TypeIds recursively while guarding against cyclic
-# self-referential or mutually recursive structs and enums (#1508).
+# structs and enums can contain themselves, so the pairs that are being compared are remembered.
 
 from checker_guards import is_frozen_field, is_guarded_field, is_weak_field
 from checker_tables import struct_instance_decl_of, enum_instance_decl_of, is_interface_type
@@ -27,9 +26,7 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
         return true
     if is_error_type(b):
         return true
-    # `none` is not a wildcard. it names the empty case of an optional and
-    # nothing else, so it satisfies an optional target and fails against every
-    # concrete type — which is what makes `takes_int(none)` report.
+    # `none` goes with an optional and with nothing else, so `takes_int(none)` is an error
     if is_none_type(a):
         return b >= 0 and get_type_info(b).kind == "optional"
     if is_none_type(b):

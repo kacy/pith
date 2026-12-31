@@ -21,7 +21,7 @@
 
 use crate::concurrency::atomic_int::Cell;
 use crate::handle;
-use crate::quarantine::{self, Op};
+use crate::quarantine::{self, Kind, Op};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// "PATM"
@@ -92,22 +92,20 @@ fn retain_header(h: &SyncHeader) {
     h.refs.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Decrement one owner count. Returns whether that was the last one, and the
-/// caller must free the allocation.
+/// Give up one count. True if it was the last one, and the caller has to free the memory.
 #[inline(always)]
-fn dec_count(h: &SyncHeader) -> bool {
-    let prev = h.refs.fetch_sub(1, Ordering::Release);
-    if prev > 1 {
+pub(super) fn dec_count(refs: &AtomicUsize, kind: Kind) -> bool {
+    let before = refs.fetch_sub(1, Ordering::Release);
+    if before > 1 {
         return false;
     }
-    if prev == 0 {
-        quarantine::over_release(quarantine::Kind::Sync);
-        // an over-release: put the count back rather than wrap, the same
-        // guard every other kind's release has.
-        h.refs.fetch_add(1, Ordering::Relaxed);
+    if before == 0 {
+        quarantine::over_release(kind);
+        // put the count back, or it would wrap
+        refs.fetch_add(1, Ordering::Relaxed);
         return false;
     }
-    acquire_last_count!(h.refs);
+    acquire_last_count!(refs);
     true
 }
 
@@ -129,7 +127,7 @@ pub unsafe extern "C" fn pith_sync_retain(handle: i64) {
 #[no_mangle]
 pub unsafe extern "C" fn pith_sync_release(handle: i64) {
     // SAFETY: `with_cell` validates `handle`.
-    let last = unsafe { with_cell(handle, Op::Release, |cell| dec_count(cell.header())) };
+    let last = unsafe { with_cell(handle, Op::Release, |cell| dec_count(&cell.header().refs, Kind::Sync)) };
     if last == Some(true) {
         // SAFETY: `dec_count` released the last count and the borrow of the cell has ended.
         unsafe { free_cell(handle as *mut Cell) };
@@ -149,7 +147,7 @@ unsafe fn free_cell(p: *mut Cell) {
     unsafe {
         let magic = std::ptr::addr_of_mut!((*(p as *mut SyncHeader)).magic);
         *magic = 0;
-        quarantine::free_box(p, magic, quarantine::Kind::Sync);
+        quarantine::free_box(p, magic, Kind::Sync);
     }
 }
 
@@ -185,7 +183,7 @@ impl Drop for BlockCount {
     fn drop(&mut self) {
         if self.taken.get() {
             // SAFETY: `BlockCount` holds a refcount keeping `self.h` live through `dec_count`.
-            let last = dec_count(unsafe { &*self.h });
+            let last = dec_count(unsafe { &(*self.h).refs }, Kind::Sync);
             if last {
                 // SAFETY: `dec_count` released the last count and no reference to `self.h` remains.
                 unsafe { free_cell(self.h as *mut Cell) };

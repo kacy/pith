@@ -7,7 +7,7 @@
 # the place matters. what a list holds stays when a field or a map is written.
 
 import std.collections as collections
-from facts import C_FUNCTION, RUNS_CLOSURE, TUPLE_STACK_CASCADE, Facts, is_emitted_unshare, is_evicting
+from facts import C_FUNCTION, RUNS_CLOSURE, TUPLE_STACK_CASCADE, Facts, Role, is_evicting
 from ir import Call, FieldRead, Instruction
 from marked_ir import Function, MarkedIr
 
@@ -73,7 +73,7 @@ pub fn find_writes(facts: Facts, ir: MarkedIr) -> Writes:
             function: function,
             fresh: fresh_allocations(function),
             kinds: register_kinds(ir, function),
-            holds: held_kinds(function),
+            holds: held_kinds(facts, function),
             made: made_functions(function)
         ))
     )
@@ -156,7 +156,7 @@ fn made_functions(function: Function) -> Map[String, String]:
 
 # the kinds of the values in the container in each register: what a mark says, or what
 # every store to the slot it came from says.
-fn held_kinds(function: Function) -> Map[String, List[String]]:
+fn held_kinds(facts: Facts, function: Function) -> Map[String, List[String]]:
     mut holds := function.holds.copy()
     mut has_changed := not holds.is_empty()
     while has_changed:
@@ -168,7 +168,7 @@ fn held_kinds(function: Function) -> Map[String, List[String]]:
                     if let kinds = slots.get(slot):
                         holds.get_or_insert(result, kinds)
                 # it hands back the result that it was given, or a copy of it
-                Instruction.CallFunction(call) if is_emitted_unshare(call.callee) =>
+                Instruction.CallFunction(call) if facts.role(call.callee) == Role.Unshare =>
                     if let kinds = holds.get(call.arguments[0]):
                         holds.get_or_insert(call.result, kinds)
                 _ => continue
@@ -212,7 +212,7 @@ impl Writes:
         for instruction in function.body:
             match instruction:
                 Instruction.FunctionAddress(result, name) => functions[result] = name
-                Instruction.CallFunction(call) if call.callee == "pith_struct_set_dtor" and call.arguments.len() > 1 =>
+                Instruction.CallFunction(call) if self.facts.role(call.callee) == Role.SetDestructor and call.arguments.len() > 1 =>
                     if let destructor = functions.get(call.arguments[1]):
                         self.add_destructor(destructor)
                 # the call can't be read, but it has the register of one somewhere
@@ -243,7 +243,7 @@ impl Writes:
     fn find_written_fields() -> Set[String]?:
         mut written: Set[String] := {}
         for known in self.functions:
-            if self.facts.is_helper(known.function.name):
+            if self.facts.role(known.function.name).is_helper():
                 continue
             for instruction, at in known.function.body:
                 match instruction:
@@ -274,7 +274,7 @@ impl Writes:
 
     fn function_places(known: KnownFunction) -> Int:
         name := known.function.name
-        if self.facts.is_helper(name):
+        if self.facts.role(name).is_helper():
             return self.helper_places(name)
         # the release of a map counts as one of any value, and a set has only strings and numbers
         if name == TABLE_DESTRUCTOR:
@@ -289,7 +289,7 @@ impl Writes:
     # a helper of the emitter's takes its own argument apart, which only runs
     # destructors.
     fn helper_places(name: String) -> Int:
-        is_harmless := is_emitted_unshare(name) or has_plain_fields(name)
+        is_harmless := self.facts.role(name) == Role.Unshare or has_plain_fields(name)
         return if is_harmless: 0 else: self.destructor_places
 
     # where the instruction at `at` in a function can take a value out of.
@@ -328,16 +328,17 @@ impl Writes:
 
     fn call_places(known: KnownFunction, call: Call) -> Int:
         callee := call.callee
-        if self.facts.is_release(callee):
+        role := self.facts.role(callee)
+        if role.is_release():
             if let kinds = known.held_by(call, 0):
                 return self.drop_all_places(kinds)
-            if self.facts.is_helper(callee):
+            if role.is_helper():
                 return self.helper_places(callee)
             return self.release_places(callee, known.kind_of(call, 0))
         if self.is_defined(callee):
             return self.places.get(callee).unwrap_or(0)
-        if callee.starts_with("pith_tls_get_or_init"):
-            # the first read of a thread-local runs its initializer
+        if role == Role.ReadThreadlocal:
+            # the first read of a threadlocal runs its initializer
             return if let initializer = call.arguments.get(1): self.places_through(known, initializer) else: ANYWHERE
         if callee == RUNS_CLOSURE:
             return self.places_through(known, call.arguments[0])

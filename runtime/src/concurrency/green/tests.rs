@@ -16,10 +16,9 @@ fn pop_pinned_local(cache: &mut WorkerCache, fifo: &mut PinnedQueue) -> Option<T
 }
 
 // a pair of tasks handing off to each other on one worker refills the
-// affinity slot on every exchange, which is exactly the shape that used to
-// leapfrog the fifo forever: `pop` empties the slot before `push_runnext` puts
-// the partner back, so the displace-on-occupied rule never fires. the fifo
-// has to get a turn anyway.
+// affinity slot on every exchange. `pop` empties the slot before `push_runnext`
+// puts the partner back, so nothing is ever displaced from it to the fifo. the
+// fifo has to get a turn anyway.
 #[test]
 fn a_ping_ponging_pair_cannot_starve_the_fifo() {
     let mut cache = WorkerCache::default();
@@ -424,11 +423,10 @@ fn wake_on_never_used_id_is_noop() {
 const ARENA_BOUND_CHILD: &str = "PITH_GREEN_ARENA_BOUND";
 
 // arming a sync block past the end of the spine has to stop the process with
-// a diagnostic. it used to `panic!`, which on this path is far worse than a
-// crash: `ensure` runs on the spawn path, inside whatever task called spawn,
-// and `run_task` catches every panic a task raises, so the spawning task
-// would die with `join.done` never set and its awaiters would block forever,
-// with nothing on stderr to say why.
+// a diagnostic. a panic would be worse than a crash: `ensure` runs inside
+// whatever task called spawn, and `run_task` catches every panic a task raises,
+// so that task would die with `join.done` never set, and its awaiters would wait
+// forever with nothing on stderr to say why.
 //
 // `ensure` exits, so the case runs this test binary again as a child and the
 // parent asserts on how the child died.

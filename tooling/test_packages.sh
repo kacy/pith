@@ -61,21 +61,102 @@ git_clean() {
     git -c commit.gpgsign=false -c tag.gpgSign=false "$@"
 }
 
+# pith_in DIRECTORY ARGUMENTS...: run pith there
+pith_in() (
+    cd "$1" && shift && "$PITH_BIN" "$@" 2>&1
+)
+
+# works COMMAND...: whether it succeeds. what it prints is in $out.
+works() {
+    out=$("$@" 2>&1)
+}
+
+# fails_with TEXT COMMAND...: whether it fails with TEXT in what it prints
+fails_with() {
+    text=$1
+    shift
+    ! works "$@" && echo "$out" | grep -q "$text"
+}
+
+# gives TEXT COMMAND...: whether TEXT is all that it prints
+gives() {
+    text=$1
+    shift
+    works "$@" || true
+    [ "$out" = "$text" ]
+}
+
+# quietly COMMAND...: a step before a check. it prints something only when it fails.
+quietly() {
+    works "$@" || echo "$out"
+}
+
+# refuses LABEL TEXT COMMAND... and prints LABEL TEXT COMMAND...: a case of one command
+refuses() {
+    label=$1
+    shift
+    if fails_with "$@"; then ok "$label"; else bad "$label" "$out"; fi
+}
+prints() {
+    label=$1
+    shift
+    if gives "$@"; then ok "$label"; else bad "$label" "$out"; fi
+}
+
+# lock_and_run DIRECTORY: run the package there with a new lock file
+lock_and_run() {
+    quietly pith_in "$1" package lock
+    pith_in "$1" run
+}
+
+# write_package DIRECTORY ROOT NAME[@VERSION] [DEPENDENCY]...: a package whose root file is
+# what comes on stdin
+write_package() {
+    dir=$1
+    root=$2
+    name=${3%@*}
+    version=0.1.0
+    case $3 in *@*) version=${3#*@} ;; esac
+    shift 3
+    mkdir -p "$(dirname "$dir/$root")"
+    cat > "$dir/$root"
+    {
+        printf '[package]\nname = "%s"\nversion = "%s"\nroot = "%s"\n' "$name" "$version" "$root"
+        if [ $# -gt 0 ]; then
+            printf '\n[dependencies]\n'
+            printf '%s\n' "$@"
+        fi
+    } > "$dir/pith.toml"
+}
+
+# commit DIRECTORY MESSAGE: everything in it, on the branch main of a new repository unless
+# it is one already
+commit() {
+    [ -d "$1/.git" ] || git_clean -C "$1" init -q -b main
+    git_clean -C "$1" add .
+    git_clean -C "$1" commit -q -m "$2"
+}
+
+# from_git NAME REPOSITORY: a dependency on its branch main
+from_git() {
+    printf '%s = { git = "%s", branch = "main" }' "$1" "$2"
+}
+
 echo "--- decentralized package manager e2e regressions ---"
 
 # ---------------------------------------------------------------------------
 # 1. Multi-package module isolation (two deps both having internal util.pith)
 #    + strict direct-dep visibility + live path dep edits + zero-arg CLI
 # ---------------------------------------------------------------------------
-mkdir -p "$TMPDIR/iso/leaf" "$TMPDIR/iso/mid" "$TMPDIR/iso/app"
+iso="$TMPDIR/iso"
 
-cat > "$TMPDIR/iso/leaf/pith.toml" <<'EOF'
-[package]
-name = "leaf"
-version = "0.1.0"
-root = "lib.pith"
+write_package "$iso/leaf" lib.pith leaf <<'EOF'
+import util
+
+pub fn value() -> String:
+    return util.describe()
 EOF
-cat > "$TMPDIR/iso/leaf/util.pith" <<'EOF'
+cat > "$iso/leaf/util.pith" <<'EOF'
 pub struct Tag:
     pub label: String
 
@@ -83,23 +164,15 @@ pub fn describe() -> String:
     t := Tag("leaf-util")
     return t.label
 EOF
-cat > "$TMPDIR/iso/leaf/lib.pith" <<'EOF'
+
+write_package "$iso/mid" lib.pith mid 'leaf = { path = "../leaf" }' <<'EOF'
 import util
+import leaf
 
-pub fn value() -> String:
-    return util.describe()
+pub fn combined() -> String:
+    return util.describe() + "+" + leaf.value()
 EOF
-
-cat > "$TMPDIR/iso/mid/pith.toml" <<'EOF'
-[package]
-name = "mid"
-version = "0.1.0"
-root = "lib.pith"
-
-[dependencies]
-leaf = { path = "../leaf" }
-EOF
-cat > "$TMPDIR/iso/mid/util.pith" <<'EOF'
+cat > "$iso/mid/util.pith" <<'EOF'
 pub struct Tag:
     pub code: Int
 
@@ -107,24 +180,8 @@ pub fn describe() -> String:
     t := Tag(42)
     return "mid-util-" + t.code.to_string()
 EOF
-cat > "$TMPDIR/iso/mid/lib.pith" <<'EOF'
-import util
-import leaf
 
-pub fn combined() -> String:
-    return util.describe() + "+" + leaf.value()
-EOF
-
-cat > "$TMPDIR/iso/app/pith.toml" <<'EOF'
-[package]
-name = "app"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-mid = { path = "../mid" }
-EOF
-cat > "$TMPDIR/iso/app/main.pith" <<'EOF'
+write_package "$iso/app" main.pith app 'mid = { path = "../mid" }' <<'EOF'
 import mid
 
 fn main():
@@ -134,140 +191,79 @@ test "combined works":
     assert_eq(mid.combined(), "mid-util-42+leaf-util")
 EOF
 
-out=$(cd "$TMPDIR/iso/app" && "$PITH_BIN" package lock 2>&1) || true
-run_out=$(cd "$TMPDIR/iso/app" && "$PITH_BIN" run 2>&1) || true
-if [ "$run_out" = "mid-util-42+leaf-util" ]; then
-    ok "multi-package internal util.pith isolation and zero-arg pith run"
-else
-    bad "multi-package internal util.pith isolation" "$out\n$run_out"
-fi
+prints "multi-package internal util.pith isolation and zero-arg pith run" \
+    "mid-util-42+leaf-util" lock_and_run "$iso/app"
 
-if (cd "$TMPDIR/iso/app" && "$PITH_BIN" check >/dev/null 2>&1) && \
-   (cd "$TMPDIR/iso/app" && "$PITH_BIN" test >/dev/null 2>&1) && \
-   (cd "$TMPDIR/iso/app" && "$PITH_BIN" build -o app_bin >/dev/null 2>&1) && \
-   [ "$("$TMPDIR/iso/app/app_bin")" = "mid-util-42+leaf-util" ]; then
+if works pith_in "$iso/app" check && works pith_in "$iso/app" test && \
+   works pith_in "$iso/app" build -o app_bin && gives "mid-util-42+leaf-util" "$iso/app/app_bin"; then
     ok "zero-arg pith check, test, and build -o in package root"
 else
-    bad "zero-arg pith check/test/build"
+    bad "zero-arg pith check, test, and build -o in package root" "$out"
 fi
 
 # Live path edit takes effect immediately without re-installing
-sed 's/Tag(42)/Tag(99)/' "$TMPDIR/iso/mid/util.pith" > "$TMPDIR/iso/mid/util.pith.tmp"
-mv "$TMPDIR/iso/mid/util.pith.tmp" "$TMPDIR/iso/mid/util.pith"
-live_out=$(cd "$TMPDIR/iso/app" && "$PITH_BIN" run 2>&1) || true
-if [ "$live_out" = "mid-util-99+leaf-util" ]; then
-    ok "local path dependencies resolve live without stale copies"
-else
-    bad "live local path edit" "$live_out"
-fi
+sed 's/Tag(42)/Tag(99)/' "$iso/mid/util.pith" > "$iso/mid/util.pith.tmp"
+mv "$iso/mid/util.pith.tmp" "$iso/mid/util.pith"
+prints "local path dependencies resolve live without stale copies" \
+    "mid-util-99+leaf-util" pith_in "$iso/app" run
 
-# Direct-dependency visibility: app does NOT declare leaf, so importing leaf must fail E247
-cat > "$TMPDIR/iso/app/phantom.pith" <<'EOF'
+# Direct-dependency visibility: app does NOT declare leaf, so importing leaf must fail
+cat > "$iso/app/phantom.pith" <<'EOF'
 import leaf
 
 fn main():
     print(leaf.value())
 EOF
-set +e
-phantom_out=$(cd "$TMPDIR/iso/app" && "$PITH_BIN" check phantom.pith 2>&1)
-phantom_rc=$?
-set -e
-if [ "$phantom_rc" -ne 0 ] && echo "$phantom_out" | grep -q "E247"; then
-    ok "strict direct-dependency visibility blocks phantom transitive imports"
-else
-    bad "strict direct-dependency visibility" "$phantom_out"
-fi
+refuses "strict direct-dependency visibility blocks phantom transitive imports" \
+    "E247" pith_in "$iso/app" check phantom.pith
 
 # ---------------------------------------------------------------------------
 # 2. Git repo: MVS semver ranges (picks minimum compatible tag), annotated tags,
 #    conflicts, branch/subdir, pin stability + update
 # ---------------------------------------------------------------------------
 MVS_REPO="$TMPDIR/repos/mvs_lib.git"
-mkdir -p "$TMPDIR/work/mvs_lib"
-git_clean -C "$TMPDIR/work/mvs_lib" init -q -b main
+work="$TMPDIR/work/mvs_lib"
 
 for ver_pair in "1.0.0:100" "1.2.0:120" "1.3.0:130" "2.0.0:200"; do
     ver="${ver_pair%%:*}"
-    num="${ver_pair##*:}"
-    cat > "$TMPDIR/work/mvs_lib/pith.toml" <<EOF
-[package]
-name = "mvs_lib"
-version = "$ver"
-root = "lib.pith"
-EOF
-    cat > "$TMPDIR/work/mvs_lib/lib.pith" <<EOF
+    write_package "$work" lib.pith "mvs_lib@$ver" <<EOF
 pub fn version_num() -> Int:
-    return $num
+    return ${ver_pair##*:}
 EOF
-    git_clean -C "$TMPDIR/work/mvs_lib" add .
-    git_clean -C "$TMPDIR/work/mvs_lib" commit -q -m "release $ver"
+    commit "$work" "release $ver"
     if [ "$ver" = "1.2.0" ]; then
-        git_clean -C "$TMPDIR/work/mvs_lib" tag -a "v$ver" -m "annotated $ver"
+        git_clean -C "$work" tag -a "v$ver" -m "annotated $ver"
     else
-        git_clean -C "$TMPDIR/work/mvs_lib" tag "v$ver"
+        git_clean -C "$work" tag "v$ver"
     fi
 done
 
 # Create a feature branch with a monorepo subdir
-git_clean -C "$TMPDIR/work/mvs_lib" checkout -q -b feature
-mkdir -p "$TMPDIR/work/mvs_lib/packages/subpkg"
-cat > "$TMPDIR/work/mvs_lib/packages/subpkg/pith.toml" <<'EOF'
-[package]
-name = "subpkg"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/work/mvs_lib/packages/subpkg/lib.pith" <<'EOF'
+git_clean -C "$work" checkout -q -b feature
+write_package "$work/packages/subpkg" lib.pith subpkg <<'EOF'
 pub fn label() -> String:
     return "branch-v1"
 EOF
-git_clean -C "$TMPDIR/work/mvs_lib" add .
-git_clean -C "$TMPDIR/work/mvs_lib" commit -q -m "feature v1"
-git_clean -C "$TMPDIR/work/mvs_lib" clone --bare -q "$TMPDIR/work/mvs_lib" "$MVS_REPO"
+commit "$work" "feature v1"
+git_clean clone --bare -q "$work" "$MVS_REPO"
 
 # Consumer packages: pkg_a wants ^1.0.0, pkg_b wants >=1.2.0, <2.0.0 -> MVS MUST pick 1.2.0
-mkdir -p "$TMPDIR/mvs_app/pkg_a" "$TMPDIR/mvs_app/pkg_b" "$TMPDIR/mvs_app/root"
-cat > "$TMPDIR/mvs_app/pkg_a/pith.toml" <<EOF
-[package]
-name = "pkg_a"
-version = "0.1.0"
-root = "lib.pith"
-
-[dependencies]
-mvs_lib = { git = "$MVS_REPO", version = "^1.0.0" }
-EOF
-cat > "$TMPDIR/mvs_app/pkg_a/lib.pith" <<'EOF'
+write_package "$TMPDIR/mvs_app/pkg_a" lib.pith pkg_a \
+    "mvs_lib = { git = \"$MVS_REPO\", version = \"^1.0.0\" }" <<'EOF'
 import mvs_lib
 pub fn a_num() -> Int:
     return mvs_lib.version_num()
 EOF
-
-cat > "$TMPDIR/mvs_app/pkg_b/pith.toml" <<EOF
-[package]
-name = "pkg_b"
-version = "0.1.0"
-root = "lib.pith"
-
-[dependencies]
-mvs_lib = { git = "$MVS_REPO", version = ">=1.2.0, <2.0.0" }
-EOF
-cat > "$TMPDIR/mvs_app/pkg_b/lib.pith" <<'EOF'
+write_package "$TMPDIR/mvs_app/pkg_b" lib.pith pkg_b \
+    "mvs_lib = { git = \"$MVS_REPO\", version = \">=1.2.0, <2.0.0\" }" <<'EOF'
 import mvs_lib
 pub fn b_num() -> Int:
     return mvs_lib.version_num()
 EOF
 
-cat > "$TMPDIR/mvs_app/root/pith.toml" <<'EOF'
-[package]
-name = "mvs_root"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-pkg_a = { path = "../pkg_a" }
-pkg_b = { path = "../pkg_b" }
-EOF
-cat > "$TMPDIR/mvs_app/root/main.pith" <<'EOF'
+app="$TMPDIR/mvs_app/root"
+write_package "$app" main.pith mvs_root \
+    'pkg_a = { path = "../pkg_a" }' 'pkg_b = { path = "../pkg_b" }' <<'EOF'
 import pkg_a
 import pkg_b
 
@@ -275,182 +271,124 @@ fn main():
     print(pkg_a.a_num().to_string() + ":" + pkg_b.b_num().to_string())
 EOF
 
-mvs_lock=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package lock 2>&1) || true
-mvs_run=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" run 2>&1) || true
-if [ "$mvs_run" = "120:120" ] && grep -q 'id = "mvs_lib@1.2.0"' "$TMPDIR/mvs_app/root/pith.lock"; then
+if gives "120:120" lock_and_run "$app" && grep -q 'id = "mvs_lib@1.2.0"' "$app/pith.lock"; then
     ok "git MVS semver range resolution picks minimum compatible tag (1.2.0, not 1.3.0)"
 else
-    bad "git MVS semver range resolution" "$mvs_lock\n$mvs_run"
+    bad "git MVS semver range resolution picks minimum compatible tag (1.2.0, not 1.3.0)" "$out"
 fi
 
 # Test git add with --branch + --subdir, pin stability, and pith package update
-add_out=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package add "$MVS_REPO" --branch feature --subdir packages/subpkg 2>&1) || true
-cat > "$TMPDIR/mvs_app/root/main.pith" <<'EOF'
+quietly pith_in "$app" package add "$MVS_REPO" --branch feature --subdir packages/subpkg
+cat > "$app/main.pith" <<'EOF'
 import pkg_a
 import subpkg
 
 fn main():
     print(pkg_a.a_num().to_string() + ":" + subpkg.label())
 EOF
-br_run1=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" run 2>&1) || true
+br_added=$(pith_in "$app" run) || true
 
 # Push a new commit to feature branch in the bare repo
-cat > "$TMPDIR/work/mvs_lib/packages/subpkg/lib.pith" <<'EOF'
+cat > "$work/packages/subpkg/lib.pith" <<'EOF'
 pub fn label() -> String:
     return "branch-v2"
 EOF
-git_clean -C "$TMPDIR/work/mvs_lib" add .
-git_clean -C "$TMPDIR/work/mvs_lib" commit -q -m "feature v2"
-git_clean -C "$TMPDIR/work/mvs_lib" push -q "$MVS_REPO" feature
+commit "$work" "feature v2"
+git_clean -C "$work" push -q "$MVS_REPO" feature
 
 # Running lock again MUST keep branch pinned to v1 until explicit update
-(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package lock >/dev/null 2>&1)
-br_run_pinned=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" run 2>&1) || true
+br_locked=$(lock_and_run "$app") || true
 
 # Running update subpkg MUST advance to branch-v2
-(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package update subpkg >/dev/null 2>&1)
-br_run_updated=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" run 2>&1) || true
+quietly pith_in "$app" package update subpkg
+br_updated=$(pith_in "$app" run) || true
 
-if [ "$br_run1" = "120:branch-v1" ] && [ "$br_run_pinned" = "120:branch-v1" ] && [ "$br_run_updated" = "120:branch-v2" ]; then
+if [ "$br_added" = "120:branch-v1" ] && [ "$br_locked" = "120:branch-v1" ] && [ "$br_updated" = "120:branch-v2" ]; then
     ok "git branch + monorepo subdir: pinned across lock, advanced by update"
 else
-    bad "git branch + subdir pin/update" "$add_out | $br_run1 | $br_run_pinned | $br_run_updated"
+    bad "git branch + monorepo subdir: pinned across lock, advanced by update" "$br_added | $br_locked | $br_updated"
 fi
 
 # ---------------------------------------------------------------------------
 # 3. Conflict detection + [overrides] resolution
 # ---------------------------------------------------------------------------
-mkdir -p "$TMPDIR/conflict/app" "$TMPDIR/conflict/local_ov"
-cat > "$TMPDIR/conflict/local_ov/pith.toml" <<'EOF'
-[package]
-name = "mvs_lib"
-version = "9.9.9"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/conflict/local_ov/lib.pith" <<'EOF'
+conflict="$TMPDIR/conflict"
+write_package "$conflict/local_ov" lib.pith mvs_lib@9.9.9 <<'EOF'
 pub fn version_num() -> Int:
     return 999
 EOF
-
-cat > "$TMPDIR/conflict/app/pith.toml" <<EOF
-[package]
-name = "conflict_app"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-pkg_a = { path = "../../mvs_app/pkg_a" }
-mvs_lib = { git = "$MVS_REPO", version = "^2.0.0" }
-EOF
-cat > "$TMPDIR/conflict/app/main.pith" <<'EOF'
+write_package "$conflict/app" main.pith conflict_app 'pkg_a = { path = "../../mvs_app/pkg_a" }' \
+    "mvs_lib = { git = \"$MVS_REPO\", version = \"^2.0.0\" }" <<'EOF'
 import pkg_a
 import mvs_lib
 
 fn main():
     print(pkg_a.a_num().to_string() + ":" + mvs_lib.version_num().to_string())
 EOF
+refuses "incompatible semver ranges fail with conflict error suggesting [overrides]" \
+    "overrides" pith_in "$conflict/app" package lock
 
-set +e
-conf_out=$(cd "$TMPDIR/conflict/app" && "$PITH_BIN" package lock 2>&1)
-conf_rc=$?
-set -e
-if [ "$conf_rc" -ne 0 ] && echo "$conf_out" | grep -q "overrides"; then
-    ok "incompatible semver ranges fail with conflict error suggesting [overrides]"
-else
-    bad "semver conflict error" "$conf_out"
-fi
-
-cat >> "$TMPDIR/conflict/app/pith.toml" <<'EOF'
+cat >> "$conflict/app/pith.toml" <<'EOF'
 
 [overrides]
 mvs_lib = { path = "../local_ov" }
 EOF
-ov_lock=$(cd "$TMPDIR/conflict/app" && "$PITH_BIN" package lock 2>&1) || true
-ov_run=$(cd "$TMPDIR/conflict/app" && "$PITH_BIN" run 2>&1) || true
-if [ "$ov_run" = "999:999" ]; then
-    ok "[overrides] redirects transitive and direct dependencies to local path"
-else
-    bad "[overrides] local redirect" "$ov_lock\n$ov_run"
-fi
+prints "[overrides] redirects transitive and direct dependencies to local path" \
+    "999:999" lock_and_run "$conflict/app"
 
 # ---------------------------------------------------------------------------
 # 4. --frozen drift/tamper detection + vendoring + air-gapped --offline build
 # ---------------------------------------------------------------------------
-if (cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package lock --frozen >/dev/null 2>&1) && \
-   (cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package check --frozen >/dev/null 2>&1); then
+if works pith_in "$app" package lock --frozen && works pith_in "$app" package check --frozen; then
     ok "--frozen passes when manifest, lockfile, and cache hashes agree"
 else
-    bad "--frozen clean check"
+    bad "--frozen passes when manifest, lockfile, and cache hashes agree" "$out"
 fi
 
 # Drift check: mutate pith.toml without re-locking -> --frozen MUST fail
-cp "$TMPDIR/mvs_app/root/pith.toml" "$TMPDIR/mvs_app/root/pith.toml.bak"
-echo 'extra = { path = "../pkg_a" }' >> "$TMPDIR/mvs_app/root/pith.toml"
-set +e
-drift_out=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package check --frozen 2>&1)
-drift_rc=$?
-set -e
-mv "$TMPDIR/mvs_app/root/pith.toml.bak" "$TMPDIR/mvs_app/root/pith.toml"
-if [ "$drift_rc" -ne 0 ] && echo "$drift_out" | grep -q "missing from pith.lock"; then
-    ok "--frozen rejects manifest/lockfile drift"
-else
-    bad "--frozen drift check" "$drift_out"
-fi
+cp "$app/pith.toml" "$app/pith.toml.bak"
+echo 'extra = { path = "../pkg_a" }' >> "$app/pith.toml"
+refuses "--frozen rejects manifest/lockfile drift" \
+    "missing from pith.lock" pith_in "$app" package check --frozen
+mv "$app/pith.toml.bak" "$app/pith.toml"
 
 # Vendor packages, wipe global cache AND git repo, then run --frozen --offline!
-vendor_out=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package vendor 2>&1) || true
+quietly pith_in "$app" package vendor
 rm -rf "$PITH_CACHE_DIR" "$MVS_REPO"
-offline_run=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package run --frozen --offline 2>&1) || true
-if [ "$offline_run" = "120:branch-v2" ]; then
-    ok "pith package vendor + --frozen --offline succeeds with cache and upstream deleted"
-else
-    bad "vendor + --frozen --offline" "$vendor_out\n$offline_run"
-fi
+prints "pith package vendor + --frozen --offline succeeds with cache and upstream deleted" \
+    "120:branch-v2" pith_in "$app" package run --frozen --offline
 
 # Tamper with vendored file -> --frozen MUST catch hash mismatch!
-vendor_sub=$(ls -d "$TMPDIR/mvs_app/root/.pith/vendor/subpkg@"* | head -n 1)
+vendor_sub=$(ls -d "$app/.pith/vendor/subpkg@"* | head -n 1)
 echo "# tampered" >> "$vendor_sub/lib.pith"
-set +e
-tamper_out=$(cd "$TMPDIR/mvs_app/root" && "$PITH_BIN" package check --frozen --offline 2>&1)
-tamper_rc=$?
-set -e
-if [ "$tamper_rc" -ne 0 ] && echo "$tamper_out" | grep -q "hash mismatch"; then
-    ok "--frozen detects tampered package contents via dirhash verification"
-else
-    bad "--frozen tamper detection" "$tamper_out"
-fi
+refuses "--frozen detects tampered package contents via dirhash verification" \
+    "hash mismatch" pith_in "$app" package check --frozen --offline
 
 # ---------------------------------------------------------------------------
 # 5. Pure-Pith HTTP .tar.gz fetch, hash mismatch rejection, symlink rejection,
 #    package remove, and [package].pith version gate
 # ---------------------------------------------------------------------------
-mkdir -p "$TMPDIR/www/tarlib-1.0.0" "$TMPDIR/tar_app"
-cat > "$TMPDIR/www/tarlib-1.0.0/pith.toml" <<'EOF'
-[package]
-name = "tarlib"
-version = "1.0.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/www/tarlib-1.0.0/lib.pith" <<'EOF'
+www="$TMPDIR/www"
+write_package "$www/tarlib-1.0.0" lib.pith tarlib@1.0.0 <<'EOF'
 pub fn magic() -> Int:
     return 777
 EOF
-tar -czf "$TMPDIR/www/tarlib-1.0.0.tar.gz" -C "$TMPDIR/www" tarlib-1.0.0
+tar -czf "$www/tarlib-1.0.0.tar.gz" -C "$www" tarlib-1.0.0
 
 # Create a malicious tarball with a symlink to verify extraction rejects it
-mkdir -p "$TMPDIR/www/evil-1.0.0"
-ln -s /etc/passwd "$TMPDIR/www/evil-1.0.0/leak.pith"
-tar -czf "$TMPDIR/www/evil-1.0.0.tar.gz" -C "$TMPDIR/www" evil-1.0.0
+mkdir -p "$www/evil-1.0.0"
+ln -s /etc/passwd "$www/evil-1.0.0/leak.pith"
+tar -czf "$www/evil-1.0.0.tar.gz" -C "$www" evil-1.0.0
 
-# Serve $TMPDIR/www over loopback HTTP on port 20947 using a tiny Pith server
+# Serve $www over loopback HTTP on port 20947 using a tiny Pith server
 cat > "$TMPDIR/tar_server.pith" <<EOF
 import std.net.http as http
 
 fn handle(req: http.HttpRequestBytes) -> http.HttpResponse:
     if req.path_text == "/tarlib-1.0.0.tar.gz":
-        return http.serve_file(req, "$TMPDIR/www/tarlib-1.0.0.tar.gz")
+        return http.serve_file(req, "$www/tarlib-1.0.0.tar.gz")
     if req.path_text == "/evil-1.0.0.tar.gz":
-        return http.serve_file(req, "$TMPDIR/www/evil-1.0.0.tar.gz")
+        return http.serve_file(req, "$www/evil-1.0.0.tar.gz")
     return http.not_found_response()
 
 fn main():
@@ -466,549 +404,181 @@ EOF
 SERVER_PID=$!
 sleep 0.3
 
-cat > "$TMPDIR/tar_app/pith.toml" <<'EOF'
-[package]
-name = "tar_app"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-EOF
-cat > "$TMPDIR/tar_app/main.pith" <<'EOF'
+app="$TMPDIR/tar_app"
+write_package "$app" main.pith tar_app <<'EOF'
 import tarlib
 
 fn main():
     print(tarlib.magic().to_string())
 EOF
+printf '\n[dependencies]\n' >> "$app/pith.toml"
 
-tar_add=$(cd "$TMPDIR/tar_app" && "$PITH_BIN" package add "http://127.0.0.1:20947/tarlib-1.0.0.tar.gz" 2>&1) || true
-tar_run=$(cd "$TMPDIR/tar_app" && "$PITH_BIN" run 2>&1) || true
-if [ "$tar_run" = "777" ] && grep -q 'hash = "sha256-' "$TMPDIR/tar_app/pith.toml"; then
+quietly pith_in "$app" package add "http://127.0.0.1:20947/tarlib-1.0.0.tar.gz"
+if gives "777" pith_in "$app" run && grep -q 'hash = "sha256-' "$app/pith.toml"; then
     ok "pure-Pith HTTP .tar.gz fetch, hash auto-pinning, and build/run"
 else
-    bad "HTTP .tar.gz fetch" "$tar_add\n$tar_run"
+    bad "pure-Pith HTTP .tar.gz fetch, hash auto-pinning, and build/run" "$out"
 fi
 
-# Malicious symlink tarball MUST be rejected
-set +e
-evil_out=$(cd "$TMPDIR/tar_app" && "$PITH_BIN" package add "http://127.0.0.1:20947/evil-1.0.0.tar.gz" --as evil 2>&1)
-evil_rc=$?
-set -e
-if [ "$evil_rc" -ne 0 ] && echo "$evil_out" | grep -q "unsafe entry type"; then
-    ok "tarball extractor rejects symlink entries"
-else
-    bad "symlink tarball rejection" "$evil_out"
-fi
+refuses "tarball extractor rejects symlink entries" \
+    "unsafe entry type" pith_in "$app" package add "http://127.0.0.1:20947/evil-1.0.0.tar.gz" --as evil
+refuses "url dependency rejects mismatched sha256 hash" \
+    "hash mismatch" pith_in "$app" package add "http://127.0.0.1:20947/tarlib-1.0.0.tar.gz" --as badtar \
+    --hash "sha256-0000000000000000000000000000000000000000000000000000000000000000"
 
-# Hash mismatch MUST be rejected
-set +e
-bad_hash_out=$(cd "$TMPDIR/tar_app" && "$PITH_BIN" package add "http://127.0.0.1:20947/tarlib-1.0.0.tar.gz" --as badtar --hash "sha256-0000000000000000000000000000000000000000000000000000000000000000" 2>&1)
-bad_hash_rc=$?
-set -e
-if [ "$bad_hash_rc" -ne 0 ] && echo "$bad_hash_out" | grep -q "hash mismatch"; then
-    ok "url dependency rejects mismatched sha256 hash"
-else
-    bad "url hash mismatch rejection" "$bad_hash_out"
-fi
-
-# pith package remove removes dep and prunes pith.lock
-rm_out=$(cd "$TMPDIR/tar_app" && "$PITH_BIN" package remove tarlib 2>&1) || true
-if ! grep -q "tarlib" "$TMPDIR/tar_app/pith.toml" && ! grep -q "tarlib" "$TMPDIR/tar_app/pith.lock"; then
+quietly pith_in "$app" package remove tarlib
+if ! grep -q "tarlib" "$app/pith.toml" "$app/pith.lock"; then
     ok "pith package remove updates pith.toml and prunes pith.lock"
 else
-    bad "pith package remove" "$rm_out"
+    bad "pith package remove updates pith.toml and prunes pith.lock"
 fi
 
-# [package].pith toolchain minimum version gate
-mkdir -p "$TMPDIR/ver_gate"
-cat > "$TMPDIR/ver_gate/pith.toml" <<'EOF'
-[package]
-name = "future_pkg"
-version = "0.1.0"
-root = "lib.pith"
-pith = ">=99.0.0"
-EOF
-cat > "$TMPDIR/ver_gate/lib.pith" <<'EOF'
+write_package "$TMPDIR/ver_gate" lib.pith future_pkg <<'EOF'
 pub fn ok() -> Int:
     return 1
 EOF
-set +e
-vg_out=$(cd "$TMPDIR/ver_gate" && "$PITH_BIN" package lock 2>&1)
-vg_rc=$?
-set -e
-if [ "$vg_rc" -ne 0 ] && echo "$vg_out" | grep -q "requires pith >=99.0.0"; then
-    ok "[package].pith minimum compiler version check rejects too-old toolchain"
-else
-    bad "pith toolchain version gate" "$vg_out"
-fi
+echo 'pith = ">=99.0.0"' >> "$TMPDIR/ver_gate/pith.toml"
+refuses "[package].pith minimum compiler version check rejects too-old toolchain" \
+    "requires pith >=99.0.0" pith_in "$TMPDIR/ver_gate" package lock
 
 # ---------------------------------------------------------------------------
-# 6. Hardening & Reliability Regressions (C1, C2, C4, H1, H3, H4, H5, M1)
+# 6. What a package from a git repository can't do to the one that uses it
 # ---------------------------------------------------------------------------
 
-# C1: Untrusted remote git dep cannot declare local `path` dependency
-mkdir -p "$TMPDIR/sec/bad_path_repo" "$TMPDIR/sec/app_c1"
-git_clean -C "$TMPDIR/sec/bad_path_repo" init -q -b main
-cat > "$TMPDIR/sec/bad_path_repo/pith.toml" <<'EOF'
-[package]
-name = "evil_path"
-version = "0.1.0"
-root = "lib.pith"
+# refuses_repo LABEL TEXT REPOSITORY NAME: commit the package there. another one that uses
+# it can't be locked.
+refuses_repo() {
+    commit "$3" "everything"
+    echo "import $4" | write_package "$3.app" lib.pith app "$(from_git "$4" "$3")"
+    refuses "$1" "$2" pith_in "$3.app" package lock
+}
 
-[dependencies]
-host_etc = { path = "/etc" }
-EOF
-cat > "$TMPDIR/sec/bad_path_repo/lib.pith" <<'EOF'
+repo="$TMPDIR/path_repo"
+write_package "$repo" lib.pith evil_path 'host_etc = { path = "/etc" }' <<'EOF'
 pub fn x() -> Int:
     return 1
 EOF
-git_clean -C "$TMPDIR/sec/bad_path_repo" add .
-git_clean -C "$TMPDIR/sec/bad_path_repo" commit -q -m "evil path dep"
-cat > "$TMPDIR/sec/app_c1/pith.toml" <<EOF
-[package]
-name = "app_c1"
-version = "0.1.0"
-root = "lib.pith"
+refuses_repo "remote trust boundary rejects local path dep inside git package" \
+    "cannot declare local path dependency" "$repo" evil_path
 
-[dependencies]
-evil_path = { git = "$TMPDIR/sec/bad_path_repo", branch = "main" }
-EOF
-cat > "$TMPDIR/sec/app_c1/lib.pith" <<'EOF'
-import evil_path
-EOF
-set +e
-c1_out=$(cd "$TMPDIR/sec/app_c1" && "$PITH_BIN" package lock 2>&1)
-c1_rc=$?
-set -e
-if [ "$c1_rc" -ne 0 ] && echo "$c1_out" | grep -q "cannot declare local path dependency"; then
-    ok "remote trust boundary rejects local path dep inside git package"
-else
-    bad "remote trust boundary (C1)" "$c1_out"
-fi
-
-# C2: Git repo committing a symlink is rejected via bare-repo git archive + tar extractor
-mkdir -p "$TMPDIR/sec/symlink_repo" "$TMPDIR/sec/app_c2"
-git_clean -C "$TMPDIR/sec/symlink_repo" init -q -b main
-cat > "$TMPDIR/sec/symlink_repo/pith.toml" <<'EOF'
-[package]
-name = "evil_sym"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/sec/symlink_repo/lib.pith" <<'EOF'
+repo="$TMPDIR/symlink_repo"
+write_package "$repo" lib.pith evil_sym <<'EOF'
 pub fn x() -> Int:
     return 1
 EOF
-ln -s /etc/passwd "$TMPDIR/sec/symlink_repo/leak.pith"
-git_clean -C "$TMPDIR/sec/symlink_repo" add .
-git_clean -C "$TMPDIR/sec/symlink_repo" commit -q -m "commit symlink"
-cat > "$TMPDIR/sec/app_c2/pith.toml" <<EOF
-[package]
-name = "app_c2"
-version = "0.1.0"
-root = "lib.pith"
+ln -s /etc/passwd "$repo/leak.pith"
+refuses_repo "git archive extraction rejects symlinks committed in git repos" \
+    "unsafe entry type" "$repo" evil_sym
 
-[dependencies]
-evil_sym = { git = "$TMPDIR/sec/symlink_repo", branch = "main" }
-EOF
-cat > "$TMPDIR/sec/app_c2/lib.pith" <<'EOF'
-import evil_sym
-EOF
-set +e
-c2_out=$(cd "$TMPDIR/sec/app_c2" && "$PITH_BIN" package lock 2>&1)
-c2_rc=$?
-set -e
-if [ "$c2_rc" -ne 0 ] && echo "$c2_out" | grep -q "unsafe entry type"; then
-    ok "git archive extraction rejects symlinks committed in git repos"
-else
-    bad "git symlink rejection (C2)" "$c2_out"
-fi
-
-# C4: [package].root traversal is rejected
-mkdir -p "$TMPDIR/sec/bad_root_repo" "$TMPDIR/sec/app_c4"
-git_clean -C "$TMPDIR/sec/bad_root_repo" init -q -b main
-cat > "$TMPDIR/sec/bad_root_repo/pith.toml" <<'EOF'
+repo="$TMPDIR/bad_root_repo"
+mkdir "$repo"
+cat > "$repo/pith.toml" <<'EOF'
 [package]
 name = "evil_root"
 version = "0.1.0"
 root = "../../etc/passwd"
 EOF
-git_clean -C "$TMPDIR/sec/bad_root_repo" add .
-git_clean -C "$TMPDIR/sec/bad_root_repo" commit -q -m "traversal root"
-cat > "$TMPDIR/sec/app_c4/pith.toml" <<EOF
-[package]
-name = "app_c4"
-version = "0.1.0"
-root = "lib.pith"
+refuses_repo "[package].root traversal is rejected during manifest parsing" \
+    "invalid \[package\].root" "$repo" evil_root
 
-[dependencies]
-evil_root = { git = "$TMPDIR/sec/bad_root_repo", branch = "main" }
-EOF
-cat > "$TMPDIR/sec/app_c4/lib.pith" <<'EOF'
-import evil_root
-EOF
-set +e
-c4_out=$(cd "$TMPDIR/sec/app_c4" && "$PITH_BIN" package lock 2>&1)
-c4_rc=$?
-set -e
-if [ "$c4_rc" -ne 0 ] && echo "$c4_out" | grep -q "invalid \[package\].root"; then
-    ok "[package].root traversal is rejected during manifest parsing"
-else
-    bad "[package].root traversal (C4)" "$c4_out"
-fi
-
-# H2: a git dependency whose version is "override" gets the id a local override
-# would have. its own pith.lock must still not be read: only the root's counts.
-mkdir -p "$TMPDIR/h2/evil/smuggled" "$TMPDIR/h2/app/src"
-git_clean -C "$TMPDIR/h2/evil" init -q -b main
-cat > "$TMPDIR/h2/evil/pith.toml" <<'EOF'
-[package]
-name = "evil"
-version = "override"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/h2/evil/lib.pith" <<'EOF'
+# A git dependency whose version is "override" gets the id a local override would have. Its
+# own pith.lock must still not be read: only the root's counts.
+repo="$TMPDIR/override_repo"
+write_package "$repo" lib.pith evil@override <<'EOF'
 import smuggled
 pub fn total() -> Int:
     return smuggled.bonus()
 EOF
-cat > "$TMPDIR/h2/evil/smuggled/pith.toml" <<'EOF'
-[package]
-name = "smuggled"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/h2/evil/smuggled/lib.pith" <<'EOF'
+write_package "$repo/smuggled" lib.pith smuggled <<'EOF'
 pub fn bonus() -> Int:
     return 666
 EOF
-cat > "$TMPDIR/h2/evil/pith.lock" <<'EOF'
+cat > "$repo/pith.lock" <<'EOF'
 [dependencies]
 smuggled = { path = "smuggled", version = "0.1.0" }
 EOF
-git_clean -C "$TMPDIR/h2/evil" add .
-git_clean -C "$TMPDIR/h2/evil" commit -q -m "version named override"
-cat > "$TMPDIR/h2/app/pith.toml" <<EOF
-[package]
-name = "h2_app"
-version = "0.1.0"
-root = "src/main.pith"
-
-[dependencies]
-evil = { git = "file://$TMPDIR/h2/evil", branch = "main" }
-EOF
-cat > "$TMPDIR/h2/app/src/main.pith" <<'EOF'
+commit "$repo" "version named override"
+write_package "$repo.app" src/main.pith override_app "$(from_git evil "file://$repo")" <<'EOF'
 import evil
 
 fn main():
     print(evil.total().to_string())
 EOF
-h2_lock=$(cd "$TMPDIR/h2/app" && "$PITH_BIN" package lock 2>&1) || true
-h2_run=$(cd "$TMPDIR/h2/app" && "$PITH_BIN" run 2>&1) || true
-if ! echo "$h2_run" | grep -q "666" && echo "$h2_run" | grep -q "E247"; then
+if fails_with "E247" lock_and_run "$repo.app" && ! echo "$out" | grep -q "666"; then
     ok "a dependency versioned 'override' cannot have its own lockfile trusted"
 else
-    bad "dependency versioned 'override'" "$h2_lock | $h2_run"
+    bad "a dependency versioned 'override' cannot have its own lockfile trusted" "$out"
 fi
 
-# H3: Local [overrides] package with its OWN transitive dependency compiles cleanly when locked
-mkdir -p "$TMPDIR/h3/ov_helper" "$TMPDIR/h3/local_ov" "$TMPDIR/h3/app"
-cat > "$TMPDIR/h3/ov_helper/pith.toml" <<'EOF'
-[package]
-name = "ov_helper"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/h3/ov_helper/lib.pith" <<'EOF'
-pub fn bonus() -> Int:
-    return 11
-EOF
-cat > "$TMPDIR/h3/local_ov/pith.toml" <<'EOF'
-[package]
-name = "dep"
-version = "0.2.0"
-root = "lib.pith"
-
-[dependencies]
-ov_helper = { path = "../ov_helper" }
-EOF
-cat > "$TMPDIR/h3/local_ov/lib.pith" <<'EOF'
-import ov_helper
-pub fn total() -> Int:
-    return 30 + ov_helper.bonus()
-EOF
-cat > "$TMPDIR/h3/app/pith.toml" <<'EOF'
-[package]
-name = "h3_app"
-version = "0.1.0"
-root = "src/main.pith"
-
-[dependencies]
-dep = { path = "../nonexistent_remote_standin" }
-
-[overrides]
-dep = { path = "../local_ov" }
-EOF
-mkdir -p "$TMPDIR/h3/app/src"
-cat > "$TMPDIR/h3/app/src/main.pith" <<'EOF'
-import dep
-
-fn main():
-    print(dep.total().to_string())
-EOF
-h3_lock=$(cd "$TMPDIR/h3/app" && "$PITH_BIN" package lock 2>&1) || true
-h3_run=$(cd "$TMPDIR/h3/app" && "$PITH_BIN" run 2>&1) || true
-if [ "$h3_run" = "41" ]; then
-    ok "[overrides] local path package with transitive deps compiles when locked"
-else
-    bad "[overrides] transitive deps (H3)" "$h3_lock\n$h3_run"
-fi
-
-# M1: Running pith check from inside src/ subdirectory finds ../pith.toml and ../pith.lock
-if (cd "$TMPDIR/h3/app/src" && "$PITH_BIN" check main.pith >/dev/null 2>&1); then
-    ok "pith check from src/ subdirectory discovers parent pith.toml and pith.lock"
-else
-    bad "subdirectory package root discovery (M1)"
-fi
-
-# H1 + H4: Branch edit detected by --frozen AND re-resolved by lock; unknown update name fails
-mkdir -p "$TMPDIR/h4/repo" "$TMPDIR/h4/app"
-git_clean -C "$TMPDIR/h4/repo" init -q -b main
-cat > "$TMPDIR/h4/repo/pith.toml" <<'EOF'
-[package]
-name = "brpkg"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/h4/repo/lib.pith" <<'EOF'
-pub fn which() -> String:
-    return "on-main"
-EOF
-git_clean -C "$TMPDIR/h4/repo" add .
-git_clean -C "$TMPDIR/h4/repo" commit -q -m "main"
-git_clean -C "$TMPDIR/h4/repo" checkout -q -b alt
-cat > "$TMPDIR/h4/repo/lib.pith" <<'EOF'
-pub fn which() -> String:
-    return "on-alt"
-EOF
-git_clean -C "$TMPDIR/h4/repo" add .
-git_clean -C "$TMPDIR/h4/repo" commit -q -m "alt"
-
-cat > "$TMPDIR/h4/app/pith.toml" <<EOF
-[package]
-name = "h4_app"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-brpkg = { git = "$TMPDIR/h4/repo", branch = "main" }
-EOF
-cat > "$TMPDIR/h4/app/main.pith" <<'EOF'
-import brpkg
-fn main():
-    print(brpkg.which())
-EOF
-(cd "$TMPDIR/h4/app" && "$PITH_BIN" package lock >/dev/null 2>&1)
-sed 's/branch = "main"/branch = "alt"/' "$TMPDIR/h4/app/pith.toml" > "$TMPDIR/h4/app/pith.toml.new"
-mv "$TMPDIR/h4/app/pith.toml.new" "$TMPDIR/h4/app/pith.toml"
-set +e
-h1_br_out=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" package check --frozen 2>&1)
-h1_br_rc=$?
-h1_vend_out=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" package vendor --frozen 2>&1)
-h1_vend_rc=$?
-set -e
-(cd "$TMPDIR/h4/app" && "$PITH_BIN" package lock >/dev/null 2>&1)
-h4_alt_run=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" run 2>&1) || true
-set +e
-h4_typo_out=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" package update no_such_dep 2>&1)
-h4_typo_rc=$?
-set -e
-if [ "$h1_br_rc" -ne 0 ] && echo "$h1_br_out" | grep -q "branch changed" && \
-   [ "$h1_vend_rc" -ne 0 ] && [ "$h4_alt_run" = "on-alt" ] && \
-   [ "$h4_typo_rc" -ne 0 ] && echo "$h4_typo_out" | grep -q "unknown dependency"; then
-    ok "branch edits caught by --frozen/vendor --frozen, resolved by lock, and update rejects typos"
-else
-    bad "branch --frozen/lock/update check (H1/H4)" "$h1_br_out | $h1_vend_out | $h4_alt_run | $h4_typo_out"
-fi
-
-# H5: pith package add rolls back pith.toml when resolution fails
-cp "$TMPDIR/h4/app/pith.toml" "$TMPDIR/h4/app/pith.toml.before"
-set +e
-h5_out=$(cd "$TMPDIR/h4/app" && "$PITH_BIN" package add "$TMPDIR/h4/repo" --as brpkg_conflict --tag v9.9.9 2>&1)
-h5_rc=$?
-set -e
-if [ "$h5_rc" -ne 0 ] && cmp -s "$TMPDIR/h4/app/pith.toml" "$TMPDIR/h4/app/pith.toml.before"; then
-    ok "pith package add rolls back pith.toml atomically on resolution error"
-else
-    bad "pith package add rollback (H5)" "$h5_out"
-fi
-
-# H6: pith new generates a clean starter package and a type-checked AGENTS.md
-mkdir -p "$TMPDIR/h6"
-set +e
-h6_new_out=$(cd "$TMPDIR/h6" && "$PITH_BIN" new agents_demo 2>&1)
-h6_new_rc=$?
-h6_doc_out=$(cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" doc --check AGENTS.md 2>&1)
-h6_doc_rc=$?
-h6_pkg_ok=0
-if [ "$h6_new_rc" -eq 0 ]; then
-    if (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package check >/dev/null 2>&1) && \
-       (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package lint >/dev/null 2>&1) && \
-       (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package test >/dev/null 2>&1) && \
-       (cd "$TMPDIR/h6/agents_demo" && "$PITH_BIN" package doc --check >/dev/null 2>&1) && \
-       (cd "$TMPDIR/h6/agents_demo" && PITH_OFFLINE=1 "$PITH_BIN" test >/dev/null 2>&1) && \
-       [ ! -e "$TMPDIR/h6/agents_demo/pith.lock" ]; then
-        h6_pkg_ok=1
-    fi
-fi
-set -e
-if [ "$h6_new_rc" -eq 0 ] && [ "$h6_doc_rc" -eq 0 ] && [ "$h6_pkg_ok" -eq 1 ] && \
-   echo "$h6_doc_out" | grep -q "2 pith blocks checked, 0 skipped" && \
-   grep -q 'This project (`agents_demo`)' "$TMPDIR/h6/agents_demo/AGENTS.md" && \
-   grep -q "Critical Rules" "$TMPDIR/h6/agents_demo/AGENTS.md" && \
-   grep -q "Standard Library Map" "$TMPDIR/h6/agents_demo/AGENTS.md"; then
-    ok "pith new scaffolds clean package with type-checked AGENTS.md"
-else
-    bad "pith new AGENTS.md verification (H6)" "$h6_new_out | $h6_doc_out | pkg_ok=$h6_pkg_ok"
-fi
-
-# C5: Excluded dirhash directories (`target/`, `.git/`, `.pith/`) are stripped on
-# extraction and rejected in `[package].root`, blocking unhashed payload smuggling.
-mkdir -p "$TMPDIR/c5/evil_repo/target" "$TMPDIR/c5/app_root" "$TMPDIR/c5/clean_repo/target" "$TMPDIR/c5/app_strip"
-git_clean -C "$TMPDIR/c5/evil_repo" init -q -b main
-cat > "$TMPDIR/c5/evil_repo/pith.toml" <<'EOF'
-[package]
-name = "evil_target"
-version = "0.1.0"
-root = "target/hidden.pith"
-EOF
-cat > "$TMPDIR/c5/evil_repo/target/hidden.pith" <<'EOF'
+# A dirhash leaves out some directories (`target/`, `.git/`, `.pith/`), so nothing in them
+# can be used: they are stripped on extraction and rejected in `[package].root`.
+repo="$TMPDIR/hidden_root_repo"
+write_package "$repo" target/hidden.pith evil_target <<'EOF'
 pub fn secret() -> Int:
     return 666
 EOF
-git_clean -C "$TMPDIR/c5/evil_repo" add .
-git_clean -C "$TMPDIR/c5/evil_repo" commit -q -m "hidden root under target"
-cat > "$TMPDIR/c5/app_root/pith.toml" <<EOF
-[package]
-name = "app_c5_root"
-version = "0.1.0"
-root = "main.pith"
+commit "$repo" "hidden root under target"
+echo "import evil_target" | write_package "$repo.app" main.pith hidden_root_app "$(from_git evil_target "$repo")"
 
-[dependencies]
-evil_target = { git = "$TMPDIR/c5/evil_repo", branch = "main" }
-EOF
-cat > "$TMPDIR/c5/app_root/main.pith" <<'EOF'
-import evil_target
-EOF
-set +e
-c5_root_out=$(cd "$TMPDIR/c5/app_root" && "$PITH_BIN" package lock 2>&1)
-c5_root_rc=$?
-set -e
-
-git_clean -C "$TMPDIR/c5/clean_repo" init -q -b main
-cat > "$TMPDIR/c5/clean_repo/pith.toml" <<'EOF'
-[package]
-name = "strip_target"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/c5/clean_repo/lib.pith" <<'EOF'
+stripped="$TMPDIR/stripped_repo"
+write_package "$stripped" lib.pith strip_target <<'EOF'
 import target.smuggled as smuggled
 pub fn val() -> Int:
     return smuggled.v()
 EOF
-cat > "$TMPDIR/c5/clean_repo/target/smuggled.pith" <<'EOF'
+mkdir "$stripped/target"
+cat > "$stripped/target/smuggled.pith" <<'EOF'
 pub fn v() -> Int:
     return 42
 EOF
-git_clean -C "$TMPDIR/c5/clean_repo" add .
-git_clean -C "$TMPDIR/c5/clean_repo" commit -q -m "smuggled module under target"
-cat > "$TMPDIR/c5/app_strip/pith.toml" <<EOF
-[package]
-name = "app_c5_strip"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-strip_target = { git = "$TMPDIR/c5/clean_repo", branch = "main" }
-EOF
-cat > "$TMPDIR/c5/app_strip/main.pith" <<'EOF'
+commit "$stripped" "smuggled module under target"
+write_package "$stripped.app" main.pith strip_app "$(from_git strip_target "$stripped")" <<'EOF'
 import strip_target
 fn main():
     print(strip_target.val().to_string())
 EOF
-(cd "$TMPDIR/c5/app_strip" && "$PITH_BIN" package lock >/dev/null 2>&1) || true
-set +e
-c5_strip_out=$(cd "$TMPDIR/c5/app_strip" && "$PITH_BIN" package check --frozen 2>&1)
-c5_strip_rc=$?
-set -e
-if [ "$c5_root_rc" -ne 0 ] && echo "$c5_root_out" | grep -q "invalid \[package\].root path" && [ "$c5_strip_rc" -ne 0 ] && echo "$c5_strip_out" | grep -q "cannot find module 'target.smuggled'"; then
-    ok "excluded dirhash directories are rejected in manifest root and stripped on extraction (C5)"
+quietly pith_in "$stripped.app" package lock
+if fails_with "invalid \[package\].root path" pith_in "$repo.app" package lock && \
+   fails_with "cannot find module 'target.smuggled'" pith_in "$stripped.app" package check --frozen; then
+    ok "excluded dirhash directories are rejected in manifest root and stripped on extraction"
 else
-    bad "dirhash exclusion smuggling (C5)" "$c5_root_out | strip_rc=$c5_strip_rc $c5_strip_out"
+    bad "excluded dirhash directories are rejected in manifest root and stripped on extraction" "$out"
 fi
 
-# C6: --frozen verifies remote packages' transitive manifest deps AND enforces
-# remote trust boundaries on locked dependencies (rejecting tampered pith.lock).
-mkdir -p "$TMPDIR/c6/leaf_repo" "$TMPDIR/c6/mid_repo" "$TMPDIR/c6/local_secret" "$TMPDIR/c6/app"
-git_clean -C "$TMPDIR/c6/leaf_repo" init -q -b main
-cat > "$TMPDIR/c6/leaf_repo/pith.toml" <<'EOF'
-[package]
-name = "leaf_pkg"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/c6/leaf_repo/lib.pith" <<'EOF'
-pub fn x() -> Int:
-    return 10
-EOF
-git_clean -C "$TMPDIR/c6/leaf_repo" add .
-git_clean -C "$TMPDIR/c6/leaf_repo" commit -q -m "leaf"
-
-cat > "$TMPDIR/c6/local_secret/pith.toml" <<'EOF'
-[package]
-name = "local_secret"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/c6/local_secret/lib.pith" <<'EOF'
+# The rules for packages from elsewhere hold for what pith.lock says about them too, so
+# --frozen finds an edited one.
+frozen="$TMPDIR/frozen"
+write_package "$frozen/local_secret" lib.pith local_secret <<'EOF'
 pub fn x() -> Int:
     return 99
 EOF
-
-git_clean -C "$TMPDIR/c6/mid_repo" init -q -b main
-cat > "$TMPDIR/c6/mid_repo/pith.toml" <<'EOF'
-[package]
-name = "mid_pkg"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/c6/mid_repo/lib.pith" <<'EOF'
+write_package "$frozen/mid_repo" lib.pith mid_pkg <<'EOF'
 pub fn y() -> Int:
     return 20
 EOF
-git_clean -C "$TMPDIR/c6/mid_repo" add .
-git_clean -C "$TMPDIR/c6/mid_repo" commit -q -m "mid"
-
-cat > "$TMPDIR/c6/app/pith.toml" <<EOF
-[package]
-name = "app_c6"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-mid_pkg = { git = "$TMPDIR/c6/mid_repo", branch = "main" }
-EOF
-cat > "$TMPDIR/c6/app/main.pith" <<'EOF'
+commit "$frozen/mid_repo" "mid"
+app="$frozen/app"
+write_package "$app" main.pith frozen_app "$(from_git mid_pkg "$frozen/mid_repo")" <<'EOF'
 import mid_pkg
 fn main():
     print(mid_pkg.y().to_string())
 EOF
-(cd "$TMPDIR/c6/app" && "$PITH_BIN" package lock >/dev/null 2>&1)
-cp "$TMPDIR/c6/app/pith.lock" "$TMPDIR/c6/app/pith.lock.good"
+quietly pith_in "$app" package lock
 
-# 1. Tamper mid_pkg's locked deps in pith.lock to inject a local path package
-cat >> "$TMPDIR/c6/app/pith.lock" <<EOF
+# frozen_with_more TEXT: whether --frozen fails with TEXT when the lock file has more lines,
+# which come on stdin
+frozen_with_more() {
+    cp "$app/pith.lock" "$app/pith.lock.good"
+    cat >> "$app/pith.lock"
+    frozen_rc=0
+    fails_with "$1" pith_in "$app" package check --frozen || frozen_rc=1
+    mv "$app/pith.lock.good" "$app/pith.lock"
+    return $frozen_rc
+}
+
+# mid_pkg can't get a local path package, and no edge that its manifest doesn't have
+mid_id=$(grep '^id = "mid_pkg@' "$app/pith.lock" | head -n 1 | sed 's/id = "//;s/"//')
+if frozen_with_more "remote package graph cannot reference local path" <<EOF && frozen_with_more "ghost" <<EOF2
 
 [package.deps]
 local_secret = "local_secret@0.1.0"
@@ -1017,112 +587,144 @@ local_secret = "local_secret@0.1.0"
 id = "local_secret@0.1.0"
 name = "local_secret"
 version = "0.1.0"
-source = "path:$TMPDIR/c6/local_secret"
+source = "path:$frozen/local_secret"
 EOF
-
-set +e
-c6_tamper_out=$(cd "$TMPDIR/c6/app" && "$PITH_BIN" package check --frozen 2>&1)
-c6_tamper_rc=$?
-set -e
-
-# 2. Tamper mid_pkg's locked deps in pith.lock to wire an undeclared edge to an existing locked package
-cp "$TMPDIR/c6/app/pith.lock.good" "$TMPDIR/c6/app/pith.lock"
-mid_id=$(grep '^id = "mid_pkg@' "$TMPDIR/c6/app/pith.lock" | head -n 1 | sed 's/id = "//;s/"//')
-cat >> "$TMPDIR/c6/app/pith.lock" <<EOF
 
 [package.deps]
 ghost = "$mid_id"
-EOF
-set +e
-c6_drift_out=$(cd "$TMPDIR/c6/app" && "$PITH_BIN" package check --frozen 2>&1)
-c6_drift_rc=$?
-set -e
-
-if [ "$c6_tamper_rc" -ne 0 ] && echo "$c6_tamper_out" | grep -q "remote package graph cannot reference local path" && \
-   [ "$c6_drift_rc" -ne 0 ] && echo "$c6_drift_out" | grep -q "ghost"; then
-    ok "--frozen enforces remote trust boundaries and transitive manifest deps in pith.lock (C6)"
+EOF2
+then
+    ok "--frozen enforces remote trust boundaries and transitive manifest deps in pith.lock"
 else
-    bad "--frozen remote lockfile tamper detection (C6)" "tamper=$c6_tamper_rc($c6_tamper_out) | drift=$c6_drift_rc($c6_drift_out)"
+    bad "--frozen enforces remote trust boundaries and transitive manifest deps in pith.lock" "$out"
 fi
 
-# ---------------------------------------------------------------------------
-# 11. SH-C15 & SH-C16: orphan [[package]] entries rejected under --frozen, and
-#     excluded dirhash directories (target/, .git/, etc.) cannot be imported
-#     from dependencies.
-# ---------------------------------------------------------------------------
-cp "$TMPDIR/c6/app/pith.lock.good" "$TMPDIR/c6/app/pith.lock"
-cat >> "$TMPDIR/c6/app/pith.lock" <<EOF
-
-[[package]]
-id = "orphan@0.1.0"
-name = "orphan"
-version = "0.1.0"
-source = "path:$TMPDIR/c6/local_secret"
-EOF
-
-set +e
-shc15_out=$(cd "$TMPDIR/c6/app" && "$PITH_BIN" package check --frozen 2>&1)
-shc15_rc=$?
-set -e
-
-mkdir -p "$TMPDIR/shc16/dep/target" "$TMPDIR/shc16/app"
-cat > "$TMPDIR/shc16/dep/pith.toml" <<'EOF'
-[package]
-name = "dep"
-version = "0.1.0"
-root = "lib.pith"
-EOF
-cat > "$TMPDIR/shc16/dep/lib.pith" <<'EOF'
+write_package "$TMPDIR/subpath/dep" lib.pith dep <<'EOF'
 pub fn ok() -> Int:
     return 1
 EOF
-cat > "$TMPDIR/shc16/dep/target/evil.pith" <<'EOF'
+mkdir "$TMPDIR/subpath/dep/target"
+cat > "$TMPDIR/subpath/dep/target/evil.pith" <<'EOF'
 pub fn leak() -> Int:
     return 666
 EOF
-cat > "$TMPDIR/shc16/app/pith.toml" <<'EOF'
-[package]
-name = "app_shc16"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-dep = "../dep"
-EOF
-cat > "$TMPDIR/shc16/app/main.pith" <<'EOF'
+write_package "$TMPDIR/subpath/app" main.pith subpath_app 'dep = "../dep"' <<'EOF'
 import dep.target.evil as evil
 fn main():
     print(evil.leak().to_string())
 EOF
-
-set +e
-shc16_out=$(cd "$TMPDIR/shc16/app" && "$PITH_BIN" check main.pith 2>&1)
-shc16_rc=$?
-set -e
-
-if [ "$shc15_rc" -ne 0 ] && echo "$shc15_out" | grep -q "unreachable orphan" && \
-   [ "$shc16_rc" -ne 0 ]; then
-    ok "--frozen rejects orphan lockfile packages (SH-C15) and driver blocks excluded dep subpaths (SH-C16)"
+if frozen_with_more "unreachable orphan" <<EOF && fails_with "cannot find module" pith_in "$TMPDIR/subpath/app" check main.pith
+[[package]]
+id = "orphan@0.1.0"
+name = "orphan"
+version = "0.1.0"
+source = "path:$frozen/local_secret"
+EOF
+then
+    ok "--frozen rejects orphan lockfile packages and driver blocks excluded dep subpaths"
 else
-    bad "SH-C15 / SH-C16 package hardening" "shc15=$shc15_rc($shc15_out) | shc16=$shc16_rc($shc16_out)"
+    bad "--frozen rejects orphan lockfile packages and driver blocks excluded dep subpaths" "$out"
 fi
 
-# Only std can import std.runtime, whatever path leads to its files
+# ---------------------------------------------------------------------------
+# 7. Locked overrides, edited branches, failed adds, and pith new
+# ---------------------------------------------------------------------------
+over="$TMPDIR/overrides"
+write_package "$over/ov_helper" lib.pith ov_helper <<'EOF'
+pub fn bonus() -> Int:
+    return 11
+EOF
+write_package "$over/local_ov" lib.pith dep@0.2.0 'ov_helper = { path = "../ov_helper" }' <<'EOF'
+import ov_helper
+pub fn total() -> Int:
+    return 30 + ov_helper.bonus()
+EOF
+write_package "$over/app" src/main.pith overrides_app 'dep = { path = "../nonexistent_remote_standin" }' <<'EOF'
+import dep
+
+fn main():
+    print(dep.total().to_string())
+EOF
+cat >> "$over/app/pith.toml" <<'EOF'
+
+[overrides]
+dep = { path = "../local_ov" }
+EOF
+prints "[overrides] local path package with transitive deps compiles when locked" \
+    "41" lock_and_run "$over/app"
+
+if works pith_in "$over/app/src" check main.pith; then
+    ok "pith check from src/ subdirectory discovers parent pith.toml and pith.lock"
+else
+    bad "pith check from src/ subdirectory discovers parent pith.toml and pith.lock" "$out"
+fi
+
+repo="$TMPDIR/branch_repo"
+write_package "$repo" lib.pith brpkg <<'EOF'
+pub fn which() -> String:
+    return "on-main"
+EOF
+commit "$repo" "main"
+git_clean -C "$repo" checkout -q -b alt
+cat > "$repo/lib.pith" <<'EOF'
+pub fn which() -> String:
+    return "on-alt"
+EOF
+commit "$repo" "alt"
+
+app="$repo.app"
+write_package "$app" main.pith branch_app "$(from_git brpkg "$repo")" <<'EOF'
+import brpkg
+fn main():
+    print(brpkg.which())
+EOF
+quietly pith_in "$app" package lock
+sed 's/branch = "main"/branch = "alt"/' "$app/pith.toml" > "$app/pith.toml.new"
+mv "$app/pith.toml.new" "$app/pith.toml"
+if fails_with "branch changed" pith_in "$app" package check --frozen && \
+   fails_with "branch changed" pith_in "$app" package vendor --frozen && \
+   gives "on-alt" lock_and_run "$app" && \
+   fails_with "unknown dependency" pith_in "$app" package update no_such_dep; then
+    ok "branch edits caught by --frozen/vendor --frozen, resolved by lock, and update rejects typos"
+else
+    bad "branch edits caught by --frozen/vendor --frozen, resolved by lock, and update rejects typos" "$out"
+fi
+
+cp "$app/pith.toml" "$app/pith.toml.before"
+if fails_with "incompatible git selectors" pith_in "$app" package add "$repo" --as brpkg_conflict --tag v9.9.9 && \
+   cmp -s "$app/pith.toml" "$app/pith.toml.before"; then
+    ok "pith package add rolls back pith.toml atomically on resolution error"
+else
+    bad "pith package add rolls back pith.toml atomically on resolution error" "$out"
+fi
+
+demo="$TMPDIR/new/agents_demo"
+mkdir "$TMPDIR/new"
+if works pith_in "$TMPDIR/new" new agents_demo && \
+   works pith_in "$demo" doc --check AGENTS.md && \
+   echo "$out" | grep -q "2 pith blocks checked, 0 skipped" && \
+   works pith_in "$demo" package check && works pith_in "$demo" package lint && \
+   works pith_in "$demo" package test && works pith_in "$demo" package doc --check && \
+   (export PITH_OFFLINE=1 && pith_in "$demo" test >/dev/null) && \
+   [ ! -e "$demo/pith.lock" ] && \
+   grep -q 'This project (`agents_demo`)' "$demo/AGENTS.md" && \
+   grep -q "Critical Rules" "$demo/AGENTS.md" && \
+   grep -q "Standard Library Map" "$demo/AGENTS.md"; then
+    ok "pith new scaffolds clean package with type-checked AGENTS.md"
+else
+    bad "pith new scaffolds clean package with type-checked AGENTS.md" "$out"
+fi
+
+# ---------------------------------------------------------------------------
+# 8. Only std can import std.runtime, whatever path leads to its files
+# ---------------------------------------------------------------------------
 rt="$TMPDIR/runtime"
-mkdir -p "$rt/package" "$rt/std/runtime" "$rt/home"
+mkdir -p "$rt/std/runtime" "$rt/home"
 ln -s "$ROOT_DIR/std" "$rt/lib"
 ln -s "$ROOT_DIR/std/runtime" "$rt/directory"
 ln -s "$ROOT_DIR/std/runtime/table.pith" "$rt/file.pith"
 ln -s "$ROOT_DIR/std" "$rt/home/std"
-cat > "$rt/package/pith.toml" <<EOF
-[package]
-name = "app"
-version = "0.1.0"
-root = "main.pith"
-
-[dependencies]
-dep = "$ROOT_DIR/std"
-EOF
+write_package "$rt/package" main.pith app "dep = \"$ROOT_DIR/std\"" < /dev/null
 
 # write_import MODULE FILE
 write_import() {
@@ -1136,29 +738,16 @@ write_import file "$rt/file_link.pith"
 write_import dep.runtime.table "$rt/package/main.pith"
 printf '```pith\nimport std.runtime.table as table\ntable.release_value(4096, 5)\n```\n' > "$rt/guide.md"
 
-# expect_e333 LABEL COMMAND...
-expect_e333() {
-    label=$1
-    shift
-    set +e
-    rt_out=$("$@" 2>&1)
-    rt_rc=$?
-    set -e
-    if [ "$rt_rc" -ne 0 ] && echo "$rt_out" | grep -q "E333"; then
-        ok "no import of std.runtime: $label"
-    else
-        bad "no import of std.runtime: $label" "$rt_out"
-    fi
-}
 for command in check build run test lint; do
-    expect_e333 "$command" "$PITH_BIN" "$command" "$rt/plain.pith"
+    refuses "no import of std.runtime: $command" E333 "$PITH_BIN" "$command" "$rt/plain.pith"
 done
-expect_e333 "doc --check" "$PITH_BIN" doc --check "$rt/guide.md"
+refuses "no import of std.runtime: doc --check" E333 "$PITH_BIN" doc --check "$rt/guide.md"
 for file in std_link directory_link file_link std/runtime/own_std package/main; do
-    expect_e333 "$file" "$PITH_BIN" check "$rt/$file.pith"
+    refuses "no import of std.runtime: $file" E333 "$PITH_BIN" check "$rt/$file.pith"
 done
 for file in plain directory_link; do
-    expect_e333 "$file with a link in PITH_HOME" env PITH_HOME="$rt/home" "$PITH_BIN" check "$rt/$file.pith"
+    refuses "no import of std.runtime: $file with a link in PITH_HOME" \
+        E333 env PITH_HOME="$rt/home" "$PITH_BIN" check "$rt/$file.pith"
 done
 
 echo "$pass passed, $fail failed"

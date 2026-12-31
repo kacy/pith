@@ -21,6 +21,9 @@ use std::os::unix::io::RawFd;
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::Duration;
 
+/// whether a task that waits for a socket gives its worker to others.
+pub(crate) const HAS_REACTOR: bool = false;
+
 /// one park spot per green worker: a pending-notify flag and the condvar the
 /// worker waits on. the flag outlives a notify that lands before the wait, so
 /// none is lost.

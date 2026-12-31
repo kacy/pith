@@ -11,7 +11,7 @@
 from std.collections import all, any, filter_entries
 from copies import CLOSURE, Scope, Small, has_call_of, has_one_result, new_site, read_small
 from flow import Changes, Flow, Names, find_flow, find_names
-from functions import FunctionText, functions_in, stored_names, text_of
+from functions import FunctionText, functions_in, text_of
 from ir import Call, Instruction
 from reach import Reach
 
@@ -47,9 +47,9 @@ fn sets_capture(call: Call) -> Bool:
 
 # whether a line of a lambda does nothing with its closure, which these registers
 # hold, but read a capture from it.
-fn leaves_closure(instruction: Instruction, holders: Set[String]) -> Bool:
+fn leaves_closure(instruction: Instruction, holders: List[String]) -> Bool:
     match instruction:
-        Instruction.Unknown(_) | Instruction.Store("__closure", _) => return false
+        Instruction.Store("__closure", _) => return false
         Instruction.CallFunction(call) if call.callee == CLOSURE => return false
         Instruction.CallFunction(call) if reads_capture(call) => return not holders.contains(call.arguments[1])
         _ => return not any(instruction.reads(), fn(register: String) => holders.contains(register))
@@ -58,21 +58,15 @@ fn leaves_closure(instruction: Instruction, holders: Set[String]) -> Bool:
 fn only_reads_captures(function: FunctionText) -> Bool:
     if function.params.first() != CLOSURE:
         return false
-    mut holders := {"0"}
     code := function.code()
-    for instruction in code:
-        if let Instruction.Load(register, "__closure") = instruction:
-            holders.add(register)
-    # each of these registers holds the closure and nothing else
-    mut written := {"0"}
-    for instruction in code:
-        if not leaves_closure(instruction, holders):
-            return false
-        for register in instruction.writes():
-            if holders.contains(register) and written.contains(register):
-                return false
-            written.add(register)
-    return true
+    if let names = find_names(code, function.params.len()):
+        # the first parameter's register, and those that the variable is loaded in
+        mut holders := ["0"]
+        for line in names.loads_of(CLOSURE):
+            holders.extend(code[line].writes())
+        # each of them holds the closure and nothing else
+        return all(holders, names.is_written_once) and all(code, fn(line: Instruction) => leaves_closure(line, holders))
+    return false
 
 # look at every function of a program.
 pub fn find_closures(order: List[FunctionText], scope: Scope) -> Closures:
@@ -184,10 +178,10 @@ impl Closures:
     fn with_direct_calls(function: FunctionText, code: List[Instruction]) -> List[Instruction]:
         if any(code, is_closure_call):
             if let flow = find_flow(code):
-                targets := Targets(closures: self, code: code, flow: flow)
-                targets.find_made(function.params.len())
-                if not targets.made.is_empty():
-                    return Changes(replaced: targets.direct_calls()).applied_to(code)
+                if let names = find_names(code, function.params.len()):
+                    targets := Targets(closures: self, code: code, flow: flow, made: made_once(code, names))
+                    if not targets.made.is_empty():
+                        return Changes(replaced: targets.direct_calls()).applied_to(code)
         return code
 
 fn is_closure_call(instruction: Instruction) -> Bool:
@@ -416,6 +410,16 @@ impl ClosureView:
     fn capture_name(slot: Int) -> String:
         return "__cap_{self.made.line}_{slot}"
 
+# the function of each closure that some code makes in a register that holds nothing else.
+fn made_once(code: List[Instruction], names: Names) -> Map[String, String]:
+    mut made: Map[String, String] := {}
+    for instruction in code:
+        match instruction:
+            Instruction.ClosureOf(register, target) | Instruction.StackClosureOf(register, target) if names.is_written_once(register) =>
+                made[register] = target
+            _ => continue
+    return made
+
 # which function each closure in a function is for. names map to functions, and one
 # that is not there could hold any.
 struct Targets:
@@ -423,26 +427,11 @@ struct Targets:
     code: List[Instruction]
     flow: Flow
     # registers that only ever hold one closure
-    made: Map[String, String] = {}
+    made: Map[String, String]
     # the variables at the end of each block, once it is known
     after: Map[Int, Map[String, String]] = {}
 
 impl Targets:
-    fn find_made(parameters: Int):
-        mut written: Map[String, Int] := {}
-        for i in 0..parameters:
-            written["{i}"] = 1
-        for instruction in self.code:
-            for register in instruction.writes():
-                written[register] = written.get(register).unwrap_or(0) + 1
-            match instruction:
-                Instruction.ClosureOf(register, target) | Instruction.StackClosureOf(register, target) =>
-                    self.made[register] = target
-                _ => continue
-        for register in self.made.keys():
-            if written[register] != 1:
-                self.made.remove(register)
-
     # what the variables hold where a block starts, or none before any block that
     # leads there is known.
     fn at_start(block: Int) -> Map[String, String]?:

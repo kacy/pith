@@ -139,3 +139,27 @@ pub unsafe extern "C" fn pith_directory_remove(parent: i64, name: *const c_char,
     // SAFETY: Caller guarantees `name`.
     away(|| unsafe { libc::unlinkat(start_of(parent), name, flags) }).into()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Entry;
+    use std::mem::{offset_of, size_of};
+
+    /// The Pith module has these numbers too, because it can't ask for them.
+    #[test]
+    fn std_has_the_same_offsets() {
+        let source = include_str!("../../../std/runtime/directory.pith");
+        let offsets = [
+            ("NAME", offset_of!(Entry, name)),
+            ("MODE", offset_of!(Entry, mode)),
+            ("SIZE", offset_of!(Entry, size)),
+            ("LINKS", offset_of!(Entry, links)),
+            ("DEVICE", offset_of!(Entry, device)),
+            ("INODE", offset_of!(Entry, inode)),
+            ("ENTRY_SIZE", size_of::<Entry>()),
+        ];
+        for (name, offset) in offsets {
+            assert!(source.contains(&format!("\n{name} := {offset}\n")), "{name} is {offset}");
+        }
+    }
+}

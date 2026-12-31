@@ -1,8 +1,5 @@
 # ir_symbols.pith: callee resolution, import/alias registries, generic
 # specialization queue, and generic type-node substitution.
-#
-# consolidates ir_callees, ir_generics, and the non-trampoline parts of
-# ir_alias_registry onto ir_state and ir_types with zero *_with_state wrappers.
 
 from ast import Node, get_node, from_import_names, from_import_name_aliases, from_import_alias_receiver
 from checker import c_ident_is_shadowed_alias
@@ -127,7 +124,7 @@ pub fn ir_resolve_static_callee(idx: Int) -> ResolvedCallee:
 # Import & alias registration, capture blocklist, and type-node resolution
 # ===========================================================================
 
-# names a closure must never capture (aliases, renames, types, functions, globals, asserts).
+# names a closure must never capture (aliases, renames, types, functions, globals, builtins).
 pub fn ir_capture_blocked_names() -> Map[String, Bool]:
     mut blocked: Map[String, Bool] := {}
     for name in ir_module_aliases.keys():
@@ -156,9 +153,10 @@ pub fn ir_capture_blocked_names() -> Map[String, Bool]:
         blocked.insert(name, true)
     for name in ir_global_slot_names:
         blocked.insert(name, true)
-    blocked.insert("assert", true)
-    blocked.insert("assert_eq", true)
-    blocked.insert("assert_ne", true)
+    # the builtins that take values of any type. they have no binding, so is_builtin_function
+    # does not know them.
+    for name in ["assert_eq", "assert_ne", "map", "filter", "reduce"]:
+        blocked.insert(name, true)
     return blocked
 
 # record declarations and imported global kinds for one preloaded module root.

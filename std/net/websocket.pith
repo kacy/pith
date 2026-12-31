@@ -377,7 +377,10 @@ pub fn upgrade(fd: Int, req: HttpRequestBytes) -> WebSocket!:
     writer.write_bytes(response)!
     ensure_writer_flushed(writer)!
     return socket_session(stream, false)
-# reads a request from a socket and upgrades it to a websocket.
+# reads a request from a socket and upgrades it to a websocket. it waits for
+# the request as long as the socket's reads may, so set a read deadline on
+# `fd` first, and clear it afterwards. without one, a client that sends
+# nothing keeps the task waiting.
 pub fn accept(fd: Int) -> WebSocket!:
     req := http.read_request_bytes(fd)!
     return upgrade(fd, req)

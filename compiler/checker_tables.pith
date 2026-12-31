@@ -15,7 +15,7 @@
 from ast import Node, get_node, strip_generic_params
 from checker_interfaces import has_interface_declaration
 from checker_methods import declaration_that_runs
-from types import get_type_info, lookup_type_id, is_error_type, TID_ERR
+from types import get_type_info, get_type_name, lookup_type_id, is_error_type, TID_ERR
 
 # expression type cache — populated by checker, queried by guards, sharing, IR, LSP
 mut expression_type_cache: Map[Int, Int] := {}
@@ -58,6 +58,9 @@ mut program_externs: Map[String, String] := {}
 # type id of a struct in an `extern` block -> its declaration
 mut extern_structs: Map[Int, Int] := {}
 
+# "<struct name>.<field>" -> the default of the field
+mut struct_default_nodes: Map[String, Int] := {}
+
 # ---------------------------------------------------------------
 # reset & snapshots
 # ---------------------------------------------------------------
@@ -87,6 +90,7 @@ pub struct CheckerTablesSnapshot:
     pub constructor_names: Set[Int]
     pub program_externs: Map[String, String]
     pub extern_structs: Map[Int, Int]
+    pub struct_default_nodes: Map[String, Int]
 
 # clear every shared table in place for a fresh check run.
 pub fn reset_checker_tables():
@@ -109,6 +113,7 @@ pub fn reset_checker_tables():
     constructor_names.clear()
     program_externs.clear()
     extern_structs.clear()
+    struct_default_nodes.clear()
 
 # capture a snapshot of all shared checker lookup tables.
 pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
@@ -130,7 +135,8 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         type_arguments: type_arguments.copy(),
         constructor_names: constructor_names.copy(),
         program_externs: program_externs.copy(),
-        extern_structs: extern_structs.copy())
+        extern_structs: extern_structs.copy(),
+        struct_default_nodes: struct_default_nodes.copy())
 
 # restore all shared checker lookup tables from a prior snapshot.
 pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
@@ -152,6 +158,7 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     constructor_names = s.constructor_names.copy()
     program_externs = s.program_externs.copy()
     extern_structs = s.extern_structs.copy()
+    struct_default_nodes = s.struct_default_nodes.copy()
 
 # ---------------------------------------------------------------
 # expression types & definitions
@@ -289,6 +296,14 @@ pub fn enum_instance_decl_of(tid: Int) -> Int:
 pub fn register_struct_decl_module(tid: Int, module_path: String):
     struct_decl_modules.insert(tid, module_path)
 
+# record the expression that a field of a struct has as its default.
+pub fn register_struct_default(struct_name: String, field: String, value: Int):
+    struct_default_nodes.insert("{struct_name}.{field}", value)
+
+# the expression that a field of a struct has as its default, or -1.
+pub fn struct_default_of(struct_name: String, field: String) -> Int:
+    return struct_default_nodes.get_default("{struct_name}.{field}", -1)
+
 # record the owning module path for generic declaration `decl_idx`.
 pub fn register_generic_decl_module(decl_idx: Int, module_path: String):
     generic_declaration_modules.insert(decl_idx, module_path)
@@ -367,6 +382,11 @@ pub fn register_implementation(key: String):
 # return true when `"Type\tInterface"` is recorded in the impl set.
 pub fn has_implementation_key(key: String) -> Bool:
     return implementation_set.contains_key(key)
+
+# whether the type `tid` names implements Drop, so its destructor gives back
+# what it holds when the last value naming it goes away.
+pub fn type_implements_drop(tid: Int) -> Bool:
+    return tid >= 0 and has_implementation_key(strip_generic_params(get_type_name(tid)) + "\tDrop")
 
 # return true when declaration `node` carries any `generic_param` children.
 pub fn declaration_has_generic_params(node: Node) -> Bool:

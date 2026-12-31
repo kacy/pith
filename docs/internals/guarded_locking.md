@@ -478,7 +478,9 @@ settled some questions this page left open and departed from it in places:
   lock tracking stays sound. E272 also rejects a `locked` path starting at a
   mutable module global (`locked g.mu:`), indexing through a mutable container
   prefix (`locked boxes[0].mu:`), or traversing an intermediate struct field
-  reassigned anywhere in the program (`locked h.b.mu:`). E273 is a `locked`
+  reassigned anywhere in the program (`locked h.b.mu:`). An `unlock()` by hand
+  without a `lock()` of its own in the same function is E272 too, since it can
+  release a lock that a caller's block relies on. E273 is a `locked`
   block on a path an enclosing block or the function's `holding` already holds.
   E274 is a guard block's shape, including capping a sharded guard's count at
   4,096. E309 is the sharing lint.

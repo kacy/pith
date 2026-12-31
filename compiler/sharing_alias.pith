@@ -136,7 +136,8 @@ struct Made:
 
 # one thing a function body does with a value. `a` and `b` are nodes:
 # - "alias": a local `a` takes `b`; "part": a local `a` takes a part of `b`, and when `what` is
-#   "inside", it can be anything that `b` holds;
+#   "inside", it can be anything that `b` holds. a `what` such as "z12.rows" is the frozen field that
+#   a pattern reads;
 #   "take": a local `a` takes `b` out of a guard that no longer holds it
 # - "split": the names of the pattern `a` take parts of `b`, on each pass when `what` is "loop"
 #   or "next". for "next", `b` is the call of the iterator's `next()`
@@ -173,6 +174,8 @@ struct AliasBody:
     module: Int
     events: List[AliasEvent]
     initial: Map[Int, String]
+    # the locals that an event gives a value. any other one that isn't in `initial` is unknown.
+    given: Map[Int, Bool] = {}
     parents: Map[Int, Int]
     # the types of the locals and the parameters
     types: Map[Int, List[Int]] = {}
@@ -510,10 +513,12 @@ fn note_types(af: AliasFlow, body: AliasBody, decl: Int, typed: Int):
         body.has_drops = body.has_drops or not drops_within(af, tid).is_empty()
 
 fn push_alias_event(body: AliasBody, kind: String, a: Int, b: Int, site: Int, block: Int, what: String):
-    body.events.push(AliasEvent(kind: kind, a: a, b: b, site: site, block: block, what: what, loop_node: -1))
+    push_alias_event_loop(body, kind, a, b, site, block, what, -1)
 
 fn push_alias_event_loop(body: AliasBody, kind: String, a: Int, b: Int, site: Int, block: Int, what: String, loop_node: Int):
     body.events.push(AliasEvent(kind: kind, a: a, b: b, site: site, block: block, what: what, loop_node: loop_node))
+    if kind == "alias" or kind == "part" or kind == "take":
+        body.given.insert(a, true)
 
 fn push_guarded_store(body: AliasBody, target: Int, value: Int, site: Int, block: Int, loop_node: Int):
     push_alias_event_loop(body, "guarded", target, value, site, block, "", loop_node)
@@ -576,11 +581,11 @@ fn is_whole_guarded_take(af: AliasFlow, expr: Int) -> Bool:
         return not is_error_type(tid) and struct_field_guard_of(tid, node.value) != ""
     return false
 
+# whether what a block takes out of a guard can still be somewhere else in it. nothing is known
+# about a path without a key.
 fn take_is_blocked(af: AliasFlow, expr: Int) -> Bool:
-    tkey := guarded_type_key(expr)
-    if tkey == "":
-        return false
-    if af.cross_aliasing_guards.contains_key(tkey):
+    tkey := guarded_type_key(expr, true)
+    if tkey == "" or af.cross_aliasing_guards.contains_key(tkey):
         return true
     if is_whole_guarded_take(af, expr):
         return false
@@ -609,8 +614,6 @@ fn guard_has_multiple_buffer_slots(af: AliasFlow, expr: Int) -> Bool:
             continue
         break
     tkey := guarded_type_key(expr)
-    if tkey == "":
-        return false
     return af.guard_buffer_slots.get_default(tkey, 2) > 1
 
 fn note_aliasing_guards(af: AliasFlow):
@@ -793,11 +796,26 @@ fn push_task_reads_with_skip(af: AliasFlow, body: AliasBody, arg: Int, idx: Int,
     for child in node.children:
         push_task_reads_with_skip(af, body, arg, child, block, skip_decls)
 
-# every node under a pattern takes a part of the subject
-fn alias_pattern(body: AliasBody, pat: Int, subject: Int, block: Int):
-    push_alias_event(body, "part", pat, subject, pat, block, "inside")
-    for child in get_node(pat).children:
-        alias_pattern(body, child, subject, block)
+# every node under a pattern takes a part of the subject. what a struct pattern reads out of a frozen
+# field has that field as its source, as `page.rows` does.
+fn alias_pattern(body: AliasBody, pat: Int, subject: Int, block: Int, what: String = "inside"):
+    push_alias_event(body, "part", pat, subject, pat, block, what)
+    for child, i in get_node(pat).children:
+        frozen := frozen_pattern_source(pat, i)
+        alias_pattern(body, child, subject, block, if frozen == "": what else: frozen)
+
+# the source of the field that the child `i` of a pattern reads, when that is a frozen one, or "".
+# the checker has put the children of a struct pattern in the order of the fields.
+fn frozen_pattern_source(pat: Int, i: Int) -> String:
+    if node_kind(pat) != "pat_struct":
+        return ""
+    for tid in node_typings(pat):
+        info := get_type_info(tid)
+        struct_tid := if info.kind == "optional": info.inner else: tid
+        fields := get_type_info(struct_tid).fields
+        if i < fields.len() and is_frozen_field(struct_tid, fields[i]):
+            return "z{struct_tid}.{fields[i]}"
+    return ""
 
 fn split_pattern(body: AliasBody, pat: Int, subject: Int, block: Int, what: String):
     alias_pattern(body, pat, subject, block)
@@ -892,7 +910,9 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
         return
     if kind == "binding" and node.children.len() > 0:
         value := node.children[node.children.len() - 1]
-        push_alias_event(body, local_take_kind(value, block), idx, value, idx, block, "")
+        # the catch block gives the name of its error a value
+        if node_kind(value) != "caught_error":
+            push_alias_event(body, local_take_kind(value, block), idx, value, idx, block, "")
     elif kind == "assignment" and node.children.len() >= 2:
         target := node.children[0]
         value := node.children[1]
@@ -910,6 +930,12 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
             push_alias_event(body, "escape", -1, node.children[0], idx, block, "")
         else:
             push_alias_event(body, "return", -1, node.children[0], idx, block, "")
+    elif kind == "catch_block" and node.value != "":
+        # the block starts with the binding of `catch err:`, which takes what the call can fail with
+        push_alias_event(body, "part", get_node(node.children[1]).children[0], node.children[0], idx, block, "")
+    elif kind == "select_recv_arm":
+        # whoever sent the value has given it away
+        body.given.insert(idx, true)
     elif kind == "for_stmt" and node.children.len() >= 3:
         split_pattern(body, node.children[2], node.children[0], block, "loop")
         if node.children.len() >= 4 and node_has_kind(node.children[0], "map"):
@@ -1001,7 +1027,8 @@ fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_
         if BUFFER_MUTATORS.contains(",{node.value},") and receiver_writes_through_pointer(node.children[0]):
             push_alias_event(body, "mutate", node.children[0], -1, idx, block, "")
         record_builtin_method_events(af, body, idx, block, loop_node)
-        if is_builtin_method(node):
+        # a list has a builtin `show()`, which calls the one of each element
+        if is_builtin_method(node) and not af.fns.implicit_nodes.contains_key(idx):
             return
     if node.kind == "call" and get_node(node.children[0]).kind == "ident":
         bname := get_node(node.children[0]).value
@@ -1377,11 +1404,13 @@ fn value_roots(af: AliasFlow, value: Int) -> Roots:
     s := summary_of(af, value).unwrap_or(af.nothing)
     return Roots(locals: [], sources: s.direct, held_locals: [], held_sources: s.content, part: false)
 
-# the roots of what a local takes. a pattern can take something inside its subject, but a name that
-# gets a number or a text has nothing of the value.
+# the roots of what a local takes. a pattern can take something inside its subject, or the value of a
+# frozen field, but a name that gets a number or a text has nothing of the value.
 fn taken_roots(af: AliasFlow, st: AliasSolve, ev: AliasEvent) -> Roots:
     if has_no_parts(ev.a):
         return empty_roots()
+    if ev.what.starts_with("z"):
+        return Roots(locals: [], sources: [ev.what], held_locals: [], held_sources: [], part: false)
     r := alias_roots(af, st, ev.b)
     if ev.what != "inside":
         return r
@@ -1434,6 +1463,9 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
     kind := node.kind
     if kind == "self" or kind == "ident":
         if not af.defs.contains_key(idx):
+            # the name of a type or a module has no type of its own
+            if not node_typings(idx).is_empty():
+                push_source(r.sources, "x")
             return
         if names_global(af, idx):
             global_roots(af, idx, r)
@@ -1442,6 +1474,9 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
         dk := get_node(d).kind
         if kind == "self" or not (NAMED_DECLS.contains("," + dk + ",") or dk == "import" or dk == "from_import" or dk == "module"):
             push_local(r.locals, d)
+            body := af.bodies[af.current]
+            if not body.given.contains_key(d) and not body.initial.contains_key(d):
+                push_source(r.sources, "x")
         return
     if kind == "field_access" and node.children.len() >= 1:
         if names_global(af, idx):
@@ -1493,6 +1528,8 @@ fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
             if i >= 1:
                 collect_roots(af, child, r)
         return
+    if node.children.is_empty() and not ",none_lit,return,break,continue,block,".contains(",{kind},"):
+        push_source(r.sources, "x")
     for child in node.children:
         collect_roots(af, child, r)
 
@@ -2261,6 +2298,9 @@ fn lambda_body_is_readonly(af: AliasFlow, idx: Int) -> Bool:
                 for child, i in node.children:
                     if i >= 1 and node_may_share(af, arg_value(child)):
                         return false
+    for call in implicit_calls(idx, af.fns):
+        if not lambda_body_is_readonly(af, call):
+            return false
     for child, i in node.children:
         if i == 0 and kind == "call" and get_node(child).kind == "ident":
             continue
@@ -3876,9 +3916,15 @@ fn is_used_after(af: AliasFlow, body: AliasBody, members: List[Int], value: Int,
                 return true
     return false
 
+# the kinds that are done with a part when the next one runs. an interpolated string makes the text
+# of each part in turn, and the first side of a `catch` has no value when the other one runs. the rest
+# are statements and choices: what a pattern keeps of a value has a name of its own. every other kind
+# still has the values of all its parts when the last one is there.
+KINDS_DONE_WITH_A_PART := ",block,body,then,else,if_stmt,if_expr,if_let,if_let_expr,elif_let_branch,match_expr,select_expr,catch_expr,catch_block,string_interp,"
+
 # whether `u` sits in an earlier sibling operand of an expression enclosing
 # `value` (such as `xs.push(hand_off(xs))`, `xs[0] = hand_off(xs)`, or
-# `pair(xs, hand_off(xs))`) whose buffer stays live and is operated on AFTER
+# `(xs, 1) == (hand_off(xs), 1)`) whose buffer stays live and is operated on AFTER
 # `value` is handed over. pure reads that return non-shared values (such as
 # `use(xs.len(), hand_off(xs))`) finish before `value` and stay allowed.
 fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, Int], u: Int) -> Bool:
@@ -3889,12 +3935,12 @@ fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, In
             if path[parent] == at:
                 return false
             pn := get_node(parent)
-            pk := pn.kind
-            if pk == "assignment" and pn.children.len() > 0 and pn.children[0] == at:
+            if pn.kind == "assignment" and pn.children.len() > 0 and pn.children[0] == at:
                 return true
-            if pk == "method_call" or pk == "call" or pk == "index" or pk == "list" or pk == "map" or pk == "set" or pk == "tuple" or pk == "struct_init" or pk == "entry":
-                return node_may_share(af, arg_value(at))
-            return false
+            # when a guard says no, the next pattern looks at the subject again
+            is_matched_again := pn.kind == "match_expr" and path.contains_key(path[parent]) and node_kind(path[path[parent]]) == "guard"
+            is_done := KINDS_DONE_WITH_A_PART.contains(",{pn.kind},") and not is_matched_again
+            return not is_done and node_may_share(af, arg_value(at))
         at = parent
     return false
 

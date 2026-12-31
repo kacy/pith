@@ -173,6 +173,12 @@ fn main():
 0 left
 ```
 
+Put the new value in right after you read the old one. Something that can fail,
+such as a call, may be between the two only while nothing has used `taken` yet.
+`inbox = load_unread()` is fine there, unless `load_unread` is a `holding`
+function. When you take an element, as in `taken := lists[0]`, the function can't
+get `lists` either, since it could reorder the list.
+
 To take one entry out of a guarded map, use `m.take(key)`, or read `m[key]` and
 then call `m.remove(key)` in the same block. That stops working if you change the
 container between the two, or read inside a loop and replace outside it.
@@ -304,9 +310,10 @@ locals either. Use a struct.
 ### Locking by hand
 
 `scores_mu.lock()` and `scores_mu.unlock()` still work, for a lock you need to let
-go of halfway through. The compiler doesn't follow them, though. Touching guarded
-data between the two is still E271, so wrap the access in `locked`, or move it to a
-`holding` helper.
+go of halfway through. The function that unlocks must have locked it itself, on
+every way that leads to the `unlock()`. Otherwise it could release a lock that its
+caller still counts on, and that's E272. Touching guarded data between the two is
+still E271, so wrap the access in `locked`, or move it to a `holding` helper.
 
 ## What it doesn't catch
 

@@ -1,0 +1,54 @@
+# the text of a list, an optional or a map comes from the `show` of what is in it. when that changes
+# something, a value that a task reads can't be shown (E275).
+
+struct Item:
+    names: List[String]
+
+impl Item:
+    fn show() -> String:
+        self.names.push("shown")
+        return "item"
+
+struct Quiet:
+    names: List[String]
+
+impl Quiet:
+    fn show() -> String:
+        return "{self.names.len()} names"
+
+struct Page:
+    frozen items: List[Item]
+    frozen first: Item?
+    frozen by_name: Map[String, Item]
+    frozen shown: List[Item]
+    frozen quiet: List[Quiet]
+
+fn count(page: Page) -> Int:
+    mut n := 0
+    for item in page.items:
+        n += item.names.len()
+    for item in page.quiet:
+        n += item.names.len()
+    return n
+
+fn in_a_list(page: Page) -> String:
+    return "{page.items}"
+
+fn in_an_optional(page: Page) -> String:
+    return "{page.first}"
+
+fn in_a_map(page: Page) -> String:
+    return "{page.by_name}"
+
+fn in_a_closure(page: Page) -> Int:
+    return page.shown.filter(fn(item: Item) => "{item}".len() > 0).len()
+
+fn changes_nothing(page: Page) -> String:
+    return "{page.quiet} {page.quiet.filter(fn(item: Quiet) => "{item}".len() > 0).len()}"
+
+fn main():
+    page := Page([Item(["a"])], Item(["b"]), {"c": Item(["c"])}, [Item(["e"])], [Quiet(["d"])])
+    task := spawn count(page)
+    print("{in_a_list(page)} {in_an_optional(page)} {in_a_map(page)}")
+    print("{in_a_closure(page)} {changes_nothing(page)}")
+    print("{await task}")

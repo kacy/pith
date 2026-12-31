@@ -16,6 +16,16 @@ fn locks() -> List[Mutex]:
     all := [Mutex(), Mutex(), Mutex()]
     return all.copy()
 
+# hold each lock of `some` while the ones of `more` are taken and released
+fn lock_all(some: List[Mutex], more: List[Mutex], i: Int) -> Int:
+    if i == some.len():
+        for one in more:
+            one.lock()
+            one.unlock()
+        return i
+    locked some[i]:
+        return lock_all(some, more, i + 1)
+
 fn main():
     for _ in 0..3:
         some := channels()
@@ -34,11 +44,4 @@ fn main():
     for _ in 0..3:
         some := locks()
         more := locks()
-        for one in some:
-            one.lock()
-        for one in more:
-            one.lock()
-            one.unlock()
-        for one in some:
-            one.unlock()
-        print("locks: {some.len()}")
+        print("locks: {lock_all(some, more, 0)}")

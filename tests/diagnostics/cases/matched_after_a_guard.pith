@@ -1,0 +1,40 @@
+# when the guard of an arm says no, the next pattern reads the subject again. by then a task has it,
+# if the guard has started one with it (E248).
+
+struct Page:
+    rows: List[String]
+    mut size: Int
+
+fn grow(page: Page) -> Int:
+    page.size += 1
+    return page.size
+
+fn hand_over(page: Page) -> Bool:
+    task := spawn grow(page)
+    task.detach()
+    return false
+
+fn guard_says_no() -> Int:
+    page := Page(["a"], 1)
+    return match page:
+        given if hand_over(given) => 1
+        Page(size: 2) => 2
+        _ => 3
+
+# no pattern comes after the body of an arm
+fn body_of_an_arm() -> Bool:
+    page := Page(["a"], 1)
+    return match page:
+        Page(size: 2) => false
+        _ => hand_over(page)
+
+# the guard gets another page
+fn guard_has_its_own() -> Int:
+    page := Page(["a"], 1)
+    return match page:
+        given if hand_over(Page(["b"], given.size)) => 1
+        Page(size: 2) => 2
+        _ => 3
+
+fn main():
+    print("{guard_says_no()} {body_of_an_arm()} {guard_has_its_own()}")

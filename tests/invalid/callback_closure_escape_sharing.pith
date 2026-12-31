@@ -1,0 +1,25 @@
+# callbacks that store a capturing closure into a threadlocal must not count as readonly.
+
+threadlocal mut hooks: List[fn() -> Int] := []
+
+fn save_reader(xs: List[Int]) -> Int:
+    hooks.push(fn() => xs.len())
+    return 0
+
+fn apply(xs: List[Int], f: fn(List[Int]) -> Int) -> Int:
+    return f(xs)
+
+fn writer(xs: List[Int]):
+    xs.push(1)
+
+guard mu:
+    mut held: List[Int] := [1, 2]
+
+fn main():
+    xs := [1, 2]
+    _r1 := apply(xs, save_reader)
+    t := spawn writer(xs)
+    await t
+
+    locked mu:
+        _r2 := apply(held, save_reader)

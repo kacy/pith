@@ -111,11 +111,13 @@ fn decode(data: Bytes, max_output: Int) -> Bytes!:
     if is_error(unsafe ZSTD_DCtx_setParameter(context.handle, WINDOW_LOG_MAX, Int32(window_log))):
         fail "no decoder"
 
-    chunk := c.buffer(if declared > 0: min(declared, LARGEST_CHUNK_LEN) else: min(CHUNK_LEN, max_output))!
+    target_chunk := min(CHUNK_LEN, max_output)
+    mut chunk := c.buffer(if declared > 0: min(declared, LARGEST_CHUNK_LEN) else: target_chunk)!
     input := area(data.pointer(), data.len())!
+    written := area(chunk.pointer(), chunk.size)!
     output := bytes.buffer()
     while true:
-        written := area(chunk.pointer(), chunk.size)!
+        unsafe written.pointer().store[Int](0, 16)
         rest := unsafe ZSTD_decompressStream(context.handle, written.pointer(), input.pointer())
         count := position(written)
         if is_error(rest) or output.len() + count > max_output:
@@ -123,12 +125,18 @@ fn decode(data: Bytes, max_output: Int) -> Bytes!:
         used_up := position(input) == data.len()
         if used_up and rest == 0 and output.len() == 0:
             return chunk.bytes(count)
-        output.write(chunk.bytes(count))
+        output.write(chunk.bytes(count))!
         if used_up and rest == 0:
             return output.take_bytes()
         # the decoder wants more input, or it would have filled the chunk
         if used_up and count < chunk.size:
             fail "torn"
+        # a small first frame in a multi-frame stream must not pin later frames to a tiny chunk
+        if chunk.size < target_chunk:
+            chunk = c.buffer(target_chunk)!
+            unsafe:
+                written.pointer().store[Pointer](chunk.pointer())
+                written.pointer().store[Int](chunk.size, 8)
 
 # true when the data starts with the zstd frame magic. a cheap routing
 # check, not a validation — decompress is what decides malformed.
@@ -228,3 +236,13 @@ test "a frame larger than one chunk decodes, and a cut one doesn't":
     assert(decompress_bounded(packed, raw.len() - 1).is_err)
     for missing in [1, 2, packed.len() / 2, packed.len() - 1]:
         assert(decompress(packed.slice(0, packed.len() - missing)).is_err)
+
+test "multi-frame stream with 1-byte first frame grows chunk for subsequent large frame":
+    tiny := compress_string("x")
+    big_text := "a".repeat(262144)
+    big := compress_string(big_text)
+    combined := bytes.concat(tiny, big)
+    got := decompress_string(combined)!
+    assert_eq(got.len(), 262145)
+    assert_eq(got.substring(0, 4), "xaaa")
+    assert(decompress_bounded(combined, 262144).is_err)

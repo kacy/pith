@@ -361,13 +361,14 @@ pub fn tree_size_and_shared(path: String, deepest: Int) -> Bytes!:
         found.write(count.shared.take_bytes())!
     return found.take_bytes()
 
-# remove what is in a directory. returns whether it is empty then.
-fn remove_all(directory: Directory) -> Bool:
+# remove a directory with non-UTF-8 entries recursively (bounded depth fallback).
+fn remove_all_raw(directory: Directory, depth: Int) -> Bool:
+    if depth >= DEEPEST:
+        return false
     while true:
         kind := directory.next()
         if kind == END:
             return c.errno() == 0
-        # the name stays where it is while the directory inside is read
         name := directory.name()
         if kind != DIRECTORY:
             code := directory.remove(name, false)
@@ -376,15 +377,56 @@ fn remove_all(directory: Directory) -> Bool:
             if kind != UNKNOWN:
                 return false
         child := open(directory.number(), name, false, directory.entry)
-        if child.error != 0 or not remove_all(child) or directory.remove(name, true) != 0:
+        if child.error != 0 or not remove_all_raw(child, depth + 1) or directory.remove(name, true) != 0:
             return false
     return true
 
+# remove a directory tree iteratively, keeping at most one open DIR* descriptor across levels.
 fn remove_from(path: String) -> Bool:
     if c.has_nul(path):
         return false
-    root := open(fd.HERE, path.pointer(), false, new_entry())
-    return root.error == 0 and remove_all(root) and (unsafe pith_directory_remove(fd.HERE, path.pointer(), 1)) == 0
+    entry := new_entry()
+    mut stack: List[(String, Bool)] := [(path, false)]
+    while not stack.is_empty():
+        top := stack.pop().value()
+        cur := top.0
+        if top.1:
+            if (unsafe pith_directory_remove(fd.HERE, cur.pointer(), 1)) != 0 and c.errno() != ENOENT:
+                return false
+            continue
+        dir := open(fd.HERE, cur.pointer(), false, entry)
+        if dir.error != 0:
+            return false
+        mut subdirs: List[String] := []
+        while true:
+            kind := dir.next()
+            if kind == END:
+                if c.errno() != 0:
+                    dir.close()
+                    return false
+                break
+            name := dir.name()
+            if kind != DIRECTORY:
+                code := dir.remove(name, false)
+                if code == 0 or code == ENOENT:
+                    continue
+                if kind != UNKNOWN:
+                    dir.close()
+                    return false
+            # UTF-8 directory names are pushed onto the iterative stack so `dir` closes first.
+            child_name := (unsafe c.text(name)) catch ""
+            if child_name != "":
+                subdirs.push(cur + "/" + child_name)
+            else:
+                child := open(dir.number(), name, false, dir.entry)
+                if child.error != 0 or not remove_all_raw(child, 1) or dir.remove(name, true) != 0:
+                    dir.close()
+                    return false
+        dir.close()
+        stack.push((cur, true))
+        for sub in subdirs:
+            stack.push((sub, false))
+    return true
 
 # remove a directory with everything in it. what a link in it leads to stays. returns
 # whether all of it is gone.

@@ -38,7 +38,9 @@ fn waits(number: Int, to_read: Bool, timeout_ms: Int) -> Int:
 # up to `count` bytes that `input` has left
 fn take_unread(count: Int) -> Bytes:
     locked UNREAD.mu:
-        taken := UNREAD.data.slice(UNREAD.start, min(UNREAD.start + count, UNREAD.data.len()))
+        avail := UNREAD.data.len() - UNREAD.start
+        take := min(max(count, 0), avail)
+        taken := UNREAD.data.slice(UNREAD.start, UNREAD.start + take)
         UNREAD.start += taken.len()
         return taken
 
@@ -127,3 +129,12 @@ pub fn write(number: Int, data: Bytes) -> Int!:
         if not fd.is_not_ready(-wrote) or waits(number, false, -1) != fd.READY:
             fail fd.error_text(-wrote)
     return written
+
+test "take_unread handles large counts without signed overflow":
+    locked UNREAD.mu:
+        UNREAD.data = bytes.from_string_utf8("abcdef")
+        UNREAD.start = 2
+    got := take_unread(9223372036854775807)
+    assert_eq(got.to_string_utf8()!, "cdef")
+    assert_eq(take_unread(9223372036854775807).len(), 0)
+    assert_eq(take_unread(-5).len(), 0)

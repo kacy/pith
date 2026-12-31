@@ -10,7 +10,7 @@ from checker_guards import COLLECTION_MUTATORS, BUFFER_MUTATORS, guarded_lock_ke
 from checker_tables import parse_integer_string
 from program_graph import builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_builtin, called_method, builtin_args, builtin_calls, lambda_results, known_value, function_meant, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, node_typings, used_defaults, made_with_drop, drop_method, holds_type, holds_itself
 from alias_state import SAME_RESULT, Roots, Cut, AliasSummary, AliasEvent, AliasBody, AliasFlow, AliasSolve, REMOVING_METHODS, PART_ACCESSORS, threadlocal_value, push_local, push_source, merge_roots, merge_cuts, uf_find, mark_site, mark_source_site, is_param_source, is_guard_source
-from alias_types import drops_within, is_dropped_field, hides_parts, can_share_with, params_of_fn, receiver_kind, makes_variant, receiver_writes_through_pointer, type_shares, node_may_share, has_no_parts, content_safe, call_arg
+from alias_types import drops_within, is_dropped_field, hides_parts, type_hides_parts, can_share_with, params_of_fn, receiver_kind, makes_variant, receiver_writes_through_pointer, type_shares, node_may_share, has_no_parts, content_safe, call_arg
 from alias_events import names_global, literal_field
 
 # the kinds of nodes that change nothing by themselves. a call is judged by what it runs. an
@@ -475,7 +475,7 @@ fn callback_returns_shared(af: AliasFlow, cb: Int) -> Bool:
         return true
     for t in tids:
         info := get_type_info(t)
-        if info.kind != TypeKind.Function or type_shares(af, info.return_type):
+        if info.kind != TypeKind.Function or type_shares(af, info.return_type) or type_hides_parts(af, info.return_type):
             return true
     return false
 
@@ -558,7 +558,7 @@ pub fn callback_only_reads(af: AliasFlow, callback: Int) -> Bool:
 
 # whether a function neither changes, stores nor hands on what it gets, going by its summary
 fn only_reads_or_returns(s: AliasSummary) -> Bool:
-    return s.mutated.is_empty() and s.escaped.is_empty() and s.stores.is_empty() and s.consumed.is_empty() and s.param_calls.is_empty()
+    return s.mutated.is_empty() and s.escaped.is_empty() and s.stores.is_empty() and s.consumed.is_empty() and s.param_calls.is_empty() and s.puts.is_empty() and s.kept.is_empty()
 
 # whether a call lets go of its receiver or argument `part` before it returns
 pub fn only_uses(af: AliasFlow, call: Int, part: Int) -> Bool:

@@ -323,27 +323,52 @@ pub fn create(paths: List[String]) -> Bytes!:
     zip_write_eocd(out, records.len(), central_size, central_offset)!
     return out.take_bytes()
 
+fn zip_path_within(root_real: String, candidate: String) -> Bool:
+    resolved := fs.real_path(candidate) catch:
+        return false
+    if resolved == root_real:
+        return true
+    prefix := if root_real == "/": "/" else: root_real + "/"
+    return resolved.starts_with(prefix)
+
+fn zip_make_dirs_contained(output_dir: String, root_real: String, rel_dir: String) -> Bool:
+    mut cur := output_dir
+    for seg in rel_dir.split("/"):
+        if seg == "" or seg == ".":
+            continue
+        cur = path.join(cur, seg)
+        if not fs.exists(cur):
+            if not fs.make_dirs(cur):
+                return false
+        if not zip_path_within(root_real, cur):
+            return false
+    return zip_path_within(root_real, cur)
+
 # extract a zip archive into a directory. a file or a directory that is there already
 # keeps its permissions.
 pub fn extract(data: Bytes, output_dir: String) -> Bool!:
     if not fs.make_dirs(output_dir):
         fail "could not create output dir"
+    root_real := fs.real_path(output_dir)!
     records := zip_records(data)!
     made: List[(String, Int)] := []
     for record in records:
+        safe := zip_safe_name(record.name)!
+        rel_parent := path.dir(safe)
+        if rel_parent != "." and not zip_make_dirs_contained(output_dir, root_real, rel_parent):
+            fail "could not create parent dir: " + rel_parent
         if record.is_dir:
-            dir_path := path.join(output_dir, zip_safe_name(record.name)!)
+            dir_path := path.join(output_dir, safe)
             is_new := files.create_directory_with(dir_path, record.permissions) catch:
                 fail "could not create dir: " + record.name
+            if not zip_path_within(root_real, dir_path):
+                fail "zip entry escapes output dir: " + record.name
             if is_new:
                 made.push((dir_path, record.permissions))
             continue
         content := zip_validate_record_data(data, record)!
-        out_path := path.join(output_dir, zip_safe_name(record.name)!)
-        parent := path.dir(out_path)
-        if parent != "." and not fs.make_dirs(parent):
-            fail "could not create parent dir: " + parent
-        files.write_with_permissions(out_path, content, record.permissions)!
+        out_path := path.join(output_dir, safe)
+        files.write_no_link_with_permissions(out_path, content, record.permissions)!
     return files.finish_directories(made)
 
 # create a zip archive file from paths.
@@ -492,3 +517,28 @@ test "zip rejects nul bytes in entry paths and sorts reversed spans in O(N log N
     assert_eq(sorted.len(), 200)
     assert_eq(sorted[0].start, 10)
     assert_eq(sorted[199].start, 2000)
+
+test "zip extract refuses pre-existing file and directory symlinks":
+    root := fs.make_temp_dir("pith-zip-symlink-")!
+    defer fs.remove_tree(root)
+    outside := path.join(root, "outside")
+    assert(fs.make_dirs(outside))
+    secret := path.join(outside, "secret.txt")
+    assert(fs.write(secret, "untouched")!)
+
+    out_dir := path.join(root, "out")
+    assert(fs.make_dirs(out_dir))
+    payload := bytes.from_string_utf8("overwritten")
+    payload_crc := checksum.crc32(payload)
+
+    # pre-existing file symlink inside output_dir pointing outside
+    _r1 := exec_output("ln -s {secret} {path.join(out_dir, "victim.txt")}")
+    arch1 := zip_test_manual_archive("victim.txt", payload, METHOD_STORED, payload_crc)!
+    assert(extract(arch1, out_dir).is_err)
+    assert_eq(fs.read(secret)!, "untouched")
+
+    # pre-existing directory symlink inside output_dir pointing outside
+    _r2 := exec_output("ln -s {outside} {path.join(out_dir, "escape")}")
+    arch2 := zip_test_manual_archive("escape/pwn.txt", payload, METHOD_STORED, payload_crc)!
+    assert(extract(arch2, out_dir).is_err)
+    assert(not fs.exists(path.join(outside, "pwn.txt")))

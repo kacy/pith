@@ -8,6 +8,7 @@ extern "pith":
     fn pith_string_copy(start: Pointer, length: Int) -> String
     fn pith_string_room(text: Pointer, length: Int) -> Pointer
     fn pith_string_in_room(text: Pointer, length: Int) -> String
+    fn pith_cstring_release(text: Pointer)
     fn pith_string_split_error(text: Pointer, lead: Int, width: Int, index: Int, start: Int, end: Int)
     fn pith_runtime_error(code: Int) -> Int
 
@@ -238,7 +239,7 @@ pub fn replace_limit(text: String, old: String, replacement: String, limit: Int)
     while found >= 0:
         before := found - copied
         if before > LARGEST_INT - written or rep_len > LARGEST_INT - (written + before):
-            _nothing := unsafe pith_string_in_room(room, 0)
+            unsafe pith_cstring_release(room)
             unsafe pith_string_in_room(Pointer(0), -1)
         need := written + before + rep_len
         if need > capacity:
@@ -247,7 +248,7 @@ pub fn replace_limit(text: String, old: String, replacement: String, limit: Int)
                 next_cap = need
             grown := unsafe pith_string_room(room, next_cap)
             if grown.is_null():
-                _nothing := unsafe pith_string_in_room(room, 0)
+                unsafe pith_cstring_release(room)
                 unsafe pith_string_in_room(Pointer(0), next_cap)
             room = grown
             capacity = next_cap
@@ -268,13 +269,13 @@ pub fn replace_limit(text: String, old: String, replacement: String, limit: Int)
     tail := size - copied
     if tail > 0:
         if tail > LARGEST_INT - written:
-            _nothing := unsafe pith_string_in_room(room, 0)
+            unsafe pith_cstring_release(room)
             unsafe pith_string_in_room(Pointer(0), -1)
         need := written + tail
         if need > capacity:
             grown := unsafe pith_string_room(room, need)
             if grown.is_null():
-                _nothing := unsafe pith_string_in_room(room, 0)
+                unsafe pith_cstring_release(room)
                 unsafe pith_string_in_room(Pointer(0), need)
             room = grown
         unsafe:

@@ -1,0 +1,46 @@
+# user interface impl methods on primitive receivers must not be assumed to keep container storage alive.
+
+interface Nuke:
+    fn wipe(rows: List[String]) -> Int
+
+impl Nuke for String:
+    fn wipe(rows: List[String]) -> Int:
+        rows.clear()
+        for i in 0..64:
+            rows.push("reused-slot-{i}-padding-padding")
+        return rows.len()
+
+fn show_pair(a: String, b: Int):
+    print("{a} {b}")
+
+fn wrap(rows: List[String]) -> Int:
+    return "x".wipe(rows)
+
+struct Pair:
+    a: Int
+    b: Int
+
+interface WipeMap:
+    fn wipe_map(m: Map[String, Pair]) -> Int
+
+impl WipeMap for Int:
+    fn wipe_map(m: Map[String, Pair]) -> Int:
+        m.clear()
+        for i in 0..32:
+            m["other-{i}"] = Pair(i, i * 10)
+        return m.len()
+
+fn main():
+    mut rows1 := ["alpha-" + "one", "beta-" + "two"]
+    show_pair(rows1[0], "x".wipe(rows1))
+
+    mut rows2 := ["gamma-" + "three", "delta-" + "four"]
+    first := rows2[0]
+    n := wrap(rows2)
+    print("{first} {n}")
+
+    mut m: Map[String, Pair] := {}
+    m["k"] = Pair(11, 22)
+    if let v = m.get("k"):
+        cnt := 1.wipe_map(m)
+        print("{v.a} {v.b} {cnt}")

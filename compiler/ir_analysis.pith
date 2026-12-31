@@ -3,11 +3,11 @@
 
 from ast import Node, extern_library, get_node, node_child, node_child_count, node_count, node_kind, node_value, unwrap_tail_match
 from lexer import int_literal_value
-from checker import c_argument_widens_to_optional, c_get_expr_type, c_is_interface_value_type, get_definition_of
+from checker import c_argument_widens_to_optional, c_get_expr_type, c_impl_adds_method, c_is_interface_value_type, get_definition_of
 from checker_names import has_generic_declaration
 from checker_builtins import is_builtin_function
 from checker_tables import c_has_expr_type, called_declaration, is_constructor_name, is_runtime_buffer_type
-from types import TypeKind, get_type_info, get_type_name, is_error_type, lookup_type_id
+from types import TID_POINTER, TypeKind, get_type_info, get_type_name, is_error_type, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
 from pith_builtins import makes_text
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_import_impl_method_name, ir_method_symbol, ir_root_items
@@ -490,9 +490,11 @@ fn ir_tuple_method_call_symbol(idx: Int, node: Node) -> String:
     if recv_tid < 0:
         return ""
     kind := get_type_info(recv_tid).kind
-    if kind != TypeKind.Struct and kind != TypeKind.Enum:
+    if kind != TypeKind.Struct and kind != TypeKind.Enum and kind != TypeKind.Primitive:
         return ""
     mname := ir_plain_method_name(node.value)
+    if kind == TypeKind.Primitive and not c_impl_adds_method(recv_tid, mname):
+        return ""
     obj_type := ir_method_receiver_type(node)
     if ir_lookup_specialized_method(obj_type, mname).len() > 0:
         return ""
@@ -1029,8 +1031,20 @@ fn ir_method_keeps_storage(idx: Int) -> Bool:
         rk := get_type_info(recv_tid).kind
         if rk == TypeKind.Enum or rk == TypeKind.Struct or c_is_interface_value_type(recv_tid):
             return false
-    if recv_type == "string" or recv_type == "int" or recv_type == "float" or recv_type == "bool":
-        return true
+        if c_impl_adds_method(recv_tid, name):
+            return false
+        if recv_tid == TID_POINTER:
+            return ["load", "store", "address", "is_null", "offset"].contains(name)
+        if rk == TypeKind.Array:
+            return name == "len" or name == "to_list"
+    if recv_type == "string":
+        return ["len", "is_empty", "trim", "to_upper", "to_lower", "to_string", "contains", "starts_with", "ends_with", "index_of", "last_index_of", "index_of_any", "split", "split_exact", "split_once", "strip_prefix", "strip_suffix", "substring", "replace", "repeat", "pad_left", "pad_right", "chars", "get", "pointer"].contains(name)
+    if recv_type == "int":
+        return ["to_string", "to_float", "to_int", "trailing_zeros", "leading_zeros", "wrapping_add", "wrapping_sub", "wrapping_mul", "wrapping_int8", "wrapping_int16", "wrapping_int32", "wrapping_int64", "wrapping_uint8", "wrapping_uint16", "wrapping_uint32", "wrapping_uint64", "wrapping_uint"].contains(name)
+    if recv_type == "float":
+        return ["to_string", "to_int"].contains(name)
+    if recv_type == "bool":
+        return name == "to_string"
     if recv_type.starts_with("list"):
         return ["len", "is_empty", "contains", "get", "index_of", "first", "last", "slice", "join", "push", "insert", "reverse", "sort", "extend", "copy"].contains(name)
     if recv_type.starts_with("map"):
@@ -1038,7 +1052,7 @@ fn ir_method_keeps_storage(idx: Int) -> Bool:
     if recv_type.starts_with("set"):
         return ["len", "is_empty", "contains", "copy"].contains(name)
     if recv_type == "bytes":
-        return ["len", "is_empty", "get", "slice"].contains(name)
+        return ["len", "is_empty", "get", "slice", "pointer", "concat"].contains(name)
     return false
 
 # whether `name` is one of the names in `bound`, or without them a local of the function

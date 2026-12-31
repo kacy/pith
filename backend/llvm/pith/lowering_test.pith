@@ -485,6 +485,11 @@ test "an append is a part of its caller and sees what a literal has":
     assert(ahead_of(definition(out, NUMBER_APPEND)!, "\n").contains(" noinline"))
     assert(definition(out, "known")!.contains("call i64 @pith.known_length(i64 "))
     assert(definition(out, "masks")!.contains("call i64 @pith.json_mask16(i64 "))
+    # raw pointer loads/stores must use the general non-header TBAA tag (!21), not element-only (!2)
+    raw_ir := "func rw 3 int; param p word; param off int; param v int; load 1 p; load 2 off; load 3 v; call 4 pith_store_u64 void 3 1 2 3; call 5 pith_load_u64 int 2 1 2; ret 5; endfunc; "
+    rw_def := definition(emitted(raw_ir, {})!, "rw")!
+    assert(rw_def.contains("store i64 ") and rw_def.contains(", !tbaa !21"))
+    assert(not rw_def.contains(", !tbaa !2\n"))
 
 test "only a function that leaves headers alone is marked":
     # a name, what it does, and the mark on a call to it

@@ -24,6 +24,7 @@ extern "pith":
     fn pith_calls_go_to_pool() -> Int
     fn pith_string_room(text: Pointer, length: Int) -> Pointer
     fn pith_string_in_room(text: Pointer, length: Int) -> String
+    fn pith_cstring_release(text: Pointer)
 
 # error codes, which are the same on every system
 ENOENT := 2
@@ -116,7 +117,7 @@ unsafe fn read_string(file: fd.OpenFile, size: Int) -> String!:
         # doesn't come, that's the end
         got := file.read_some(room.offset(count), min(length + 1 - count, fd.LARGEST_CALL))
         if got < 0:
-            _nothing := pith_string_in_room(room, 0)
+            pith_cstring_release(room)
             fail fd.error_text(-got)
         count += got
         if got == 0 or count == size:
@@ -125,7 +126,7 @@ unsafe fn read_string(file: fd.OpenFile, size: Int) -> String!:
             length *= 2
             longer := pith_string_room(room, length)
             if longer.is_null():
-                _nothing := pith_string_in_room(room, 0)
+                pith_cstring_release(room)
             room = longer
     fail "out of memory"
 
@@ -253,6 +254,10 @@ pub fn write_file_bytes(path: String, data: Bytes) -> Bool!:
 pub fn write_with_permissions(path: String, data: Bytes, permissions: Int) -> Bool!:
     return write_data("write_file_bytes", path, fd.WRITE, permissions, data)
 
+# write bytes to a new or existing file without following a symlink at `path`.
+pub fn write_no_link_with_permissions(path: String, data: Bytes, permissions: Int) -> Bool!:
+    return write_data("write_file_bytes", path, fd.WRITE_NO_LINK, permissions, data)
+
 # the builtin `append_file_bytes`: add bytes to the end of a file.
 pub fn append_file_bytes(path: String, data: Bytes) -> Bool!:
     return write_data("append_file_bytes", path, fd.APPEND, fd.ANYONE_WRITES, data)
@@ -261,15 +266,23 @@ pub fn append_file_bytes(path: String, data: Bytes) -> Bool!:
 pub fn create_new(path: String, data: Bytes, permissions: Int) -> Int:
     return unsafe put(path, fd.CREATE, permissions, "", data.pointer(), data.len())
 
+unsafe fn put_replacing(path: String, purpose: Int, permissions: Int, old: fd.LinkInfo, start: Pointer, count: Int) -> Int:
+    if not is_errand_due():
+        return fd.write_file_replacing(path, purpose, permissions, old, start, count)
+    codes: List[Int] := []
+    pith_run_errand(fn() => codes.push(unsafe fd.write_file_replacing(path, purpose, permissions, old, start, count)))
+    return codes[0]
+
 # the same for a file that is going to replace the one at `old`. it gets the permissions and
 # the group of that one, and its owner if this is root. until then only its owner can open
 # it, so nobody can read it who can't read the old one. when it can't have the group, the
 # group can only do what all others can. the default permissions are for a file that replaces
-# nothing.
+# nothing. a symlink at `old` is replaced without adopting its target's permissions.
 pub fn create_replacement(path: String, data: Bytes, old: String) -> Int:
-    if fd.path_info(old, fd.SIZE) < 0 and c.errno() == ENOENT:
+    info := fd.link_info(old)
+    if not info.found and info.error == ENOENT:
         return create_new(path, data, fd.ANYONE_WRITES)
-    return unsafe put(path, fd.CREATE, fd.OWNER_WRITES, old, data.pointer(), data.len())
+    return unsafe put_replacing(path, fd.CREATE, fd.OWNER_WRITES, info, data.pointer(), data.len())
 
 # ---------------------------------------------------------------
 # paths

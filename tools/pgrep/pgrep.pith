@@ -6,6 +6,12 @@ import std.os.path as path
 import std.regex as regex
 from std.bytes import ByteBuffer
 
+NEWLINE := 10
+OPEN_BRACKET := 91
+BACKSLASH := 92
+CLOSE_BRACKET := 93
+CARET := 94
+
 MAX_WALK_DEPTH := 128
 MAX_WORKERS := 64
 DEFAULT_WORKERS := 16
@@ -143,7 +149,7 @@ impl Context:
         mut lines: List[Bytes] := []
         mut room := MAX_CARRIED_BYTES
         # the end of a line, whose line break isn't part of it
-        mut line_end := if data[end - 1] == 10: end - 1 else: end
+        mut line_end := if data[end - 1] == NEWLINE: end - 1 else: end
         while lines.len() < most and line_end >= 0:
             line_start := find_line_start(data, line_end, 0)
             room -= line_end - line_start
@@ -161,145 +167,89 @@ impl Context:
 fn has_wildcard(pattern: String) -> Bool:
     return pattern.contains("*") or pattern.contains("?")
 
-fn has_regex_meta(s: String) -> Bool:
-    mut i := 0
-    while i < s.len():
-        c := ord(s[i])
-        # . * + ? ( ) [ ] { } | ^ $ \
-        if c == 46 or c == 42 or c == 43 or c == 63 or c == 40 or c == 41 or c == 91 or c == 93 or c == 123 or c == 125 or c == 124 or c == 94 or c == 36 or c == 92:
-            return true
-        i += 1
-    return false
+fn has_regex_meta(text: String) -> Bool:
+    return bytes.index_of_any(bytes.from_string_utf8(text), bytes.from_string_utf8(".*+?()[]\{\}|^$\\")) >= 0
 
-fn pattern_has_line_anchor(s: String) -> Bool:
-    mut i := 0
+# Whether an expression has an anchor or can match a line break. Such a one can't run over a
+# text with several lines.
+fn needs_single_lines(pattern: String) -> Bool:
+    data := bytes.from_string_utf8(pattern)
     mut in_class := false
-    while i < s.len():
-        c := ord(s[i])
-        if c == 92 and i + 1 < s.len():
-            i += 2
-            continue
-        if in_class:
-            if c == 93:
-                in_class = false
-            i += 1
-            continue
-        if c == 91:
-            in_class = true
-            i += 1
-            continue
-        if c == 94 or c == 36:
-            return true
-        i += 1
-    return false
-
-fn is_ascii_lower(c: Int) -> Bool:
-    return c >= 97 and c <= 122
-
-fn is_ascii_upper(c: Int) -> Bool:
-    return c >= 65 and c <= 90
-
-# Rewrite a regex pattern for ASCII case-insensitive matching since std.regex
-# does not support inline (?i) flags.
-fn expand_regex_ignore_case(pattern: String) -> String:
-    out := bytes.buffer_with_capacity(pattern.len() * 2 + 16)
-    defer out.free()
-    n := pattern.len()
-    mut i := 0
-    mut in_class := false
-    mut class_first_idx := -1
-    while i < n:
-        c := ord(pattern[i])
-        if c == 92 and i + 1 < n:
-            _w1 := out.write_byte(c) catch 0
-            _w2 := out.write_byte(ord(pattern[i + 1])) catch 0
-            i += 2
-            continue
-        if not in_class:
-            if c == 91:
-                in_class = true
-                class_first_idx = i + 1
-                _w := out.write_byte(c) catch 0
-                i += 1
-                if i < n and ord(pattern[i]) == 94:
-                    class_first_idx = i + 1
-                    _w2 := out.write_byte(94) catch 0
-                    i += 1
-                continue
-            if is_ascii_lower(c):
-                _w1 := out.write_byte(91) catch 0
-                _w2 := out.write_byte(c) catch 0
-                _w3 := out.write_byte(c - 32) catch 0
-                _w4 := out.write_byte(93) catch 0
-                i += 1
-                continue
-            if is_ascii_upper(c):
-                _w1 := out.write_byte(91) catch 0
-                _w2 := out.write_byte(c) catch 0
-                _w3 := out.write_byte(c + 32) catch 0
-                _w4 := out.write_byte(93) catch 0
-                i += 1
-                continue
-            _w := out.write_byte(c) catch 0
-            i += 1
-            continue
-        # Inside character class [...]: a literal ']' immediately after '[' or
-        # '[^' is a member of the class (escaped for std.regex's parse_class).
-        if c == 93 and i == class_first_idx:
-            _w1 := out.write_byte(92) catch 0
-            _w2 := out.write_byte(93) catch 0
-            i += 1
-            continue
-        if c == 93 and i > class_first_idx:
-            in_class = false
-            _w := out.write_byte(c) catch 0
-            i += 1
-            continue
-        # Preserve ranges like a-z / A-Z by emitting both cases of the range.
-        # Do not consume '\' as a range endpoint (e.g. [a-\]] or [a-\z]).
-        if i + 2 < n and ord(pattern[i + 1]) == 45 and ord(pattern[i + 2]) != 93 and ord(pattern[i + 2]) != 92:
-            c2 := ord(pattern[i + 2])
-            _w1 := out.write_byte(c) catch 0
-            _w2 := out.write_byte(45) catch 0
-            _w3 := out.write_byte(c2) catch 0
-            if is_ascii_lower(c) and is_ascii_lower(c2):
-                _w4 := out.write_byte(c - 32) catch 0
-                _w5 := out.write_byte(45) catch 0
-                _w6 := out.write_byte(c2 - 32) catch 0
-            elif is_ascii_upper(c) and is_ascii_upper(c2):
-                _w4 := out.write_byte(c + 32) catch 0
-                _w5 := out.write_byte(45) catch 0
-                _w6 := out.write_byte(c2 + 32) catch 0
-            i += 3
-            continue
-        _w := out.write_byte(c) catch 0
-        if is_ascii_lower(c):
-            _w2 := out.write_byte(c - 32) catch 0
-        elif is_ascii_upper(c):
-            _w2 := out.write_byte(c + 32) catch 0
-        i += 1
-    return out.string()
-
-# True when a regex pattern may match a newline byte ('\n'), which would allow
-# whole-buffer matching to bridge two lines.
-fn pattern_can_match_newline(pattern: String) -> Bool:
-    n := pattern.len()
-    mut i := 0
-    while i < n:
-        c := ord(pattern[i])
-        if c == 10:
-            return true
-        if c == 92 and i + 1 < n:
-            nxt := ord(pattern[i + 1])
-            # \s (115), \D (68), \W (87), \n (110) can all match '\n'.
-            if nxt == 115 or nxt == 68 or nxt == 87 or nxt == 110:
+    mut at := 0
+    while at < data.len():
+        c := data[at]
+        next := if at + 1 < data.len(): data[at + 1] else: 0
+        if c == BACKSLASH and next != 0:
+            # \s, \D, \W and \n
+            if next == 115 or next == 68 or next == 87 or next == 110:
                 return true
-            i += 2
+            at += 2
             continue
-        if c == 91 and i + 1 < n and ord(pattern[i + 1]) == 94:
+        if c == NEWLINE or (c == OPEN_BRACKET and next == CARET):
             return true
-        i += 1
+        if in_class:
+            in_class = c != CLOSE_BRACKET
+        elif c == OPEN_BRACKET:
+            in_class = true
+        elif c == CARET or c == 36:
+            return true
+        at += 1
     return false
+
+# `c` in the other case, or as it is when it isn't an ASCII letter.
+fn other_case(c: Int) -> Int:
+    if c >= 97 and c <= 122:
+        return c - 32
+    return if c >= 65 and c <= 90: c + 32 else: c
+
+# An expression that matches both cases of each ASCII letter, because std.regex has no (?i).
+fn ignoring_case(pattern: String) -> String:
+    data := bytes.from_string_utf8(pattern)
+    out := bytes.buffer_with_capacity(data.len() * 2 + 16)
+    defer out.free()
+    mut in_class := false
+    # where the first member of the class is
+    mut first := 0
+    mut at := 0
+    while at < data.len():
+        c := data[at]
+        other := other_case(c)
+        rest := data.len() - at
+        mut size := 1
+        if c == BACKSLASH and rest > 1:
+            size = 2
+            out.write_range(data, at, size)
+        elif not in_class:
+            if c == OPEN_BRACKET:
+                in_class = true
+                size = if rest > 1 and data[at + 1] == CARET: 2 else: 1
+                first = at + size
+                out.write_range(data, at, size)
+            elif other == c:
+                out.write_byte(c) catch 0
+            else:
+                for item in [OPEN_BRACKET, c, other, CLOSE_BRACKET]:
+                    out.write_byte(item) catch 0
+        elif c == CLOSE_BRACKET:
+            # one that comes first is a member of the class, for which std.regex wants it escaped
+            in_class = at == first
+            if in_class:
+                out.write_byte(BACKSLASH) catch 0
+            out.write_byte(c) catch 0
+        elif rest > 2 and data[at + 1] == 45 and data[at + 2] != CLOSE_BRACKET and data[at + 2] != BACKSLASH:
+            # a range, which is written in the other case too when both ends are of one case
+            last := data[at + 2]
+            size = 3
+            out.write_range(data, at, size)
+            if other != c and other_case(last) - last == other - c:
+                for item in [other, 45, other_case(last)]:
+                    out.write_byte(item) catch 0
+        else:
+            out.write_byte(c) catch 0
+            if other != c:
+                out.write_byte(other) catch 0
+        at += size
+    return out.string()
 
 fn build_search_plan(cfg: GrepConfig) -> SearchPlan!:
     if cfg.patterns.len() == 0 or cfg.patterns.contains(""):
@@ -311,7 +261,7 @@ fn build_search_plan(cfg: GrepConfig) -> SearchPlan!:
     mut expression := regex.compile(combined)!
     mut method := Method.EachLine
     mut literals: List[Bytes] := []
-    if not (pattern_has_line_anchor(combined) or pattern_can_match_newline(combined)):
+    if not needs_single_lines(combined):
         literals = as_bytes(expression.literal_prefixes())
         if literals.len() > 0 and expression.is_exact_literal_prefixes():
             return SearchPlan(Method.Literals, cfg.ignore_case, literals)
@@ -320,12 +270,13 @@ fn build_search_plan(cfg: GrepConfig) -> SearchPlan!:
             literals.push(bytes.from_string_utf8(required))
         method = if literals.len() > 0: Method.LinesWithLiteral else: Method.WholeText
     if cfg.ignore_case:
-        expression = regex.compile(expand_regex_ignore_case(combined))!
+        expression = regex.compile(ignoring_case(combined))!
     return SearchPlan(method, cfg.ignore_case, literals, expression)
 
 fn as_bytes(texts: List[String]) -> List[Bytes]:
     return texts.map(fn(text: String) => bytes.from_string_utf8(text))
 
+# `pattern` is the one of the line, or what is left of it below `base_dir`.
 fn new_rule(line: IgnoreLine, pattern: String, base_dir: String, above: String) -> IgnoreRule:
     star := pattern.index_of("*")
     head := if star >= 0: pattern.substring(0, star) else: ""
@@ -529,19 +480,19 @@ fn looks_binary(data: Bytes) -> Bool:
 # The start of the line that has `pos`, which isn't before `floor`.
 fn find_line_start(data: Bytes, pos: Int, floor: Int) -> Int:
     mut start := pos
-    while start - 16 >= floor and bytes.mask_eq16(data, start - 16, 10) == 0:
+    while start - 16 >= floor and bytes.mask_eq16(data, start - 16, NEWLINE) == 0:
         start -= 16
-    while start > floor and data[start - 1] != 10:
+    while start > floor and data[start - 1] != NEWLINE:
         start -= 1
     return start
 
 # Where the line that has `pos` ends in data[0, end).
 fn find_line_end(data: Bytes, pos: Int, end: Int) -> Int:
-    newline := bytes.index_of_byte_from(data, 10, pos)
+    newline := bytes.index_of_byte_from(data, NEWLINE, pos)
     return if newline < 0 or newline > end: end else: newline
 
 fn count_newlines(data: Bytes, start: Int, end: Int) -> Int:
-    return bytes.count_byte_range(data, 10, start, end)
+    return bytes.count_byte_range(data, NEWLINE, start, end)
 
 # The bytes of data[start, end) as a String of the same length. When they aren't UTF-8, each
 # one that isn't ASCII becomes a control character, so that a position in the text is one in
@@ -606,7 +557,7 @@ fn count_lines(plan: SearchPlan, data: Bytes, text: String, first_hit: Int, end:
     mut hit := first_hit
     while hit >= 0:
         count += 1
-        newline := bytes.index_of_byte_from(data, 10, hit)
+        newline := bytes.index_of_byte_from(data, NEWLINE, hit)
         if newline < 0 or newline + 1 >= end:
             break
         # to go through next_match here costs 5 % when every third line matches
@@ -719,7 +670,7 @@ impl Searcher:
             out.write_string_utf8(number.to_string()) catch 0
             out.write_byte(mark) catch 0
         out.write_range(data, start, without_return(data, start, end) - start)
-        out.write_byte(10) catch 0
+        out.write_byte(NEWLINE) catch 0
 
     # Note the matches of a file, and write its line of `-l` or `-c`.
     fn end_file(path: String, matches: Int):
@@ -768,7 +719,7 @@ impl Searcher:
             if data.len() == 0:
                 break
             if is_before:
-                newline := bytes.index_of_byte_from(data, 10, 0)
+                newline := bytes.index_of_byte_from(data, NEWLINE, 0)
                 offset += if newline < 0: data.len() else: newline + 1
                 is_before = newline < 0
                 continue
@@ -783,7 +734,7 @@ impl Searcher:
                     usable = min(find_line_end(data, usable, data.len()) + 1, data.len())
             # the lines that start at the end or after it are the next part's
             if offset + usable > end:
-                newline := bytes.index_of_byte_from(data, 10, max(end - offset - 1, 0))
+                newline := bytes.index_of_byte_from(data, NEWLINE, max(end - offset - 1, 0))
                 if newline >= 0 and newline < usable:
                     usable = newline + 1
             text := if plan.needs_text(): text_of(data, 0, usable) else: ""
@@ -797,7 +748,7 @@ impl Searcher:
                 number += count_newlines(data, 0, usable)
             if has_context and offset + usable < size:
                 self.context.carry(data, usable, min(cfg.before_context, MAX_CARRIED_LINES))
-            is_line_start = data[usable - 1] == 10
+            is_line_start = data[usable - 1] == NEWLINE
             offset += usable
         return total
 
@@ -909,7 +860,7 @@ fn read_long_line(rf: fs.ReadFile, offset: Int, data: Bytes) -> Bytes:
         if more.len() <= had:
             break
         line = more
-        if bytes.index_of_byte_from(line, 10, had) >= 0:
+        if bytes.index_of_byte_from(line, NEWLINE, had) >= 0:
             break
     return line
 

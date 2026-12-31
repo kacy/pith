@@ -8,7 +8,7 @@ from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors, set_defers_bodies, take_deferred_names
 from ast import get_node, node_count, node_kind, node_value, set_node_value, unwrap_pub, parse_import_spec
 from errors import Diagnostic, unreadable_source_diagnostic
-from package_graph import PackageGraph, absolute_path, dependency_module_file, load_packages, missing_dependency_reason, module_path_below, name_in_package, package_of, restore_packages, save_packages
+from package_graph import PackageGraph, absolute_path, dependency_module_file, load_packages, missing_dependency_reason, missing_override_directory, module_path_below, name_in_package, package_of, restore_packages, save_packages
 from package_manifest import pm_directory_above, pm_join_path, pm_normalize_path, pm_safe_rel_path
 from pith_builtins import TABLE, TESTING, builtin_modules_named, builtin_modules_of, is_in_library
 from test_blocks import without_tests
@@ -463,10 +463,16 @@ fn walk_imports(imports: List[String], positions: List[(Int, Int)], source_path:
         file_path := dr_resolve_module_file(mod_path, source_path)
         import_timings.resolve_us += (time.mono_nanos() - resolve_started) / 1000
         if not dr_source_exists(file_path):
-            mut hint := missing_dependency_reason(mod_path, source_path)
+            mut message := "cannot find module '{mod_path}'"
+            mut hint := ""
+            if not is_std_path(mod_path):
+                hint = missing_dependency_reason(mod_path, source_path)
+                if let directory = missing_override_directory(mod_path, source_path):
+                    message = "the directory '{directory}' of the override '{mod_path.split(".")[0]}' does not exist"
+                    hint = "correct its path under [overrides] in pith.toml, or remove it"
             if hint == "":
                 hint = "check the module path; standard modules are imported as std.<name>"
-            walk.errors = [Diagnostic("error", "E247", "cannot find module '" + mod_path + "'", source_path, line, col, hint)]
+            walk.errors = [Diagnostic("error", "E247", message, source_path, line, col, hint)]
             return roots
         # the place of the file counts, since a link or a package gives it another module path
         if not for_builtins and not can_import(source_path, file_path):

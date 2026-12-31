@@ -152,7 +152,10 @@ pub fn load_packages(source_path: String):
 # the dependencies that the lockfile has for the package `owner` in `owner_directory`: the id of
 # each by its name. `needed_by` is for the message about one that has no directory.
 fn add_locked_dependencies(owner: String, owner_directory: String, dependencies: Map[String, String], needed_by: String):
-    for name, locked_id in dependencies:
+    # in the order of the names, for a directory that is the override of two of them: it keeps
+    # the id of the last one
+    for name in dependencies.keys().sort():
+        locked_id := dependencies[name]
         mut id := locked_id
         mut directory := packages.directories.get_default(locked_id, "")
         override := packages.overrides.get_default(name, "")
@@ -286,6 +289,16 @@ pub fn dependency_module_file(path: String, source_path: String) -> String:
 # nothing is known about it.
 pub fn missing_dependency_reason(path: String, source_path: String) -> String:
     return packages.problems.get_default(dependency_key(package_of(source_path), path.split(".")[0]), "")
+
+# the directory of the override that the first word of the module `path` names, when that
+# directory doesn't exist.
+pub fn missing_override_directory(path: String, source_path: String) -> String?:
+    name := path.split(".")[0]
+    if let override = packages.overrides.get(name):
+        directory := dependency_directory(source_path, name)
+        if directory != "" and absolute_path(directory) == absolute_path(override) and not dir_exists(override):
+            return override
+    return none
 
 # the name of the module in `file`, an absolute path, when that is in a package other than the
 # root: the id of the package and the path below its directory.

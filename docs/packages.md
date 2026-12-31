@@ -197,6 +197,9 @@ They go into `.pith/vendor/`, and builds use that copy before anything else. Tha
 includes your `path` dependencies, so run it again after you edit one, or delete the
 directory.
 
+A package with a `path` in `[overrides]` is the exception: builds always use that
+directory, so it has to exist wherever you build.
+
 Then build from those files only:
 
 ```sh

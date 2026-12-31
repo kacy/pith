@@ -1,0 +1,149 @@
+# values that only the new task uses, after a builtin has called a function with them.
+struct Shard:
+    pub mut idle: List[List[Int]]
+
+struct Pair:
+    pub mut a: List[List[Int]]
+    pub mut b: List[List[Int]]
+
+interface Both:
+    fn one() -> List[List[Int]]
+    fn two() -> List[List[Int]]
+
+pub enum Halves:
+    Both(List[List[Int]], List[List[Int]])
+
+guard mu:
+    mut held: List[List[Int]] := [[1]]
+    mut lists: List[List[List[Int]]] := [[[1]], [[2]]]
+    mut shard: Shard := Shard([[1]])
+    mut shards: List[Shard] := [Shard([[1]]), Shard([[1]])]
+
+fn bump(row: List[Int]) -> Int:
+    row.push(1)
+    return row.len()
+
+fn grow(rows: List[List[Int]]) -> Int:
+    mut n := 0
+    for row in rows:
+        n += bump(row)
+    return n
+
+# the lock's owner gets a new list, and `map` runs between that and the end of the lock
+fn take_held() -> List[List[Int]]:
+    locked mu:
+        old := held
+        held = [[1]]
+        print("{old.map(bump)}")
+        return old
+
+fn take_element(i: Int) -> List[List[Int]]:
+    locked mu:
+        old := lists[i]
+        lists[i] = [[1]]
+        print("{old.map(bump)}")
+        return old
+
+fn take_field() -> List[List[Int]]:
+    locked mu:
+        old := shard.idle
+        shard.idle = [[1]]
+        print("{old.map(bump)}")
+        return old
+
+fn take_field_of_an_element(i: Int) -> List[List[Int]]:
+    locked mu:
+        old := shards[i].idle
+        shards[i].idle = [[1]]
+        print("{old.map(bump)}")
+        return old
+
+fn take_field_in_a_loop() -> List[List[Int]]:
+    locked mu:
+        for s in shards:
+            old := s.idle
+            s.idle = [[1]]
+            print("{old.map(bump)}")
+            return old
+    return []
+
+fn fill(pair: Pair) -> Int:
+    row := [1]
+    pair.a.push(row)
+    pair.b.push(row)
+    return 1
+
+fn add(n: Int, pair: Pair) -> Int:
+    return n + fill(pair)
+
+fn is_filled(pair: Pair) -> Bool:
+    return fill(pair) > 0
+
+fn fill_map(by: Map[String, List[List[Int]]]) -> Int:
+    return fill(Pair(by["a"], by["b"]))
+
+fn fill_halves(halves: Halves) -> Int:
+    match halves:
+        Halves.Both(a, b) => return fill(Pair(a, b))
+
+impl Both for Pair:
+    fn one() -> List[List[Int]]:
+        return self.a
+
+    fn two() -> List[List[Int]]:
+        return self.b
+
+fn as_both(a: List[List[Int]], b: List[List[Int]]) -> Both:
+    return Pair(a, b)
+
+fn fill_both(both: Both) -> Int:
+    row := [1]
+    both.one().push(row)
+    both.two().push(row)
+    return 1
+
+# both lists get the same row, and nothing uses `spare` after that
+fn spare_by_map() -> Int:
+    given: List[List[Int]] := []
+    spare: List[List[Int]] := []
+    print("{[Pair(given, spare)].map(fill)}")
+    return await spawn grow(given)
+
+fn spare_by_filter() -> Int:
+    given: List[List[Int]] := []
+    spare: List[List[Int]] := []
+    print("{[Pair(given, spare)].filter(is_filled).len()}")
+    return await spawn grow(given)
+
+fn spare_by_reduce() -> Int:
+    given: List[List[Int]] := []
+    spare: List[List[Int]] := []
+    print("{[Pair(given, spare)].reduce(0, add)}")
+    return await spawn grow(given)
+
+fn spare_in_a_map() -> Int:
+    given: List[List[Int]] := []
+    spare: List[List[Int]] := []
+    print("{[{"a": given, "b": spare}].map(fill_map)}")
+    return await spawn grow(given)
+
+fn spare_in_an_enum() -> Int:
+    given: List[List[Int]] := []
+    spare: List[List[Int]] := []
+    print("{[Halves.Both(given, spare)].map(fill_halves)}")
+    return await spawn grow(given)
+
+fn spare_in_an_interface() -> Int:
+    given: List[List[Int]] := []
+    spare: List[List[Int]] := []
+    print("{[as_both(given, spare)].map(fill_both)}")
+    return await spawn grow(given)
+
+fn main():
+    print("{await spawn grow(take_held())}")
+    print("{await spawn grow(take_element(1))}")
+    print("{await spawn grow(take_field())}")
+    print("{await spawn grow(take_field_of_an_element(1))}")
+    print("{await spawn grow(take_field_in_a_loop())}")
+    print("{spare_by_map()} {spare_by_filter()} {spare_by_reduce()}")
+    print("{spare_in_a_map()} {spare_in_an_enum()} {spare_in_an_interface()}")

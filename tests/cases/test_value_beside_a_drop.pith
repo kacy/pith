@@ -1,0 +1,47 @@
+# items with a `drop` don't keep a value from a task when they have lists of their own, or go along with it.
+struct Item:
+    pub mut row: List[Int]
+
+struct Page:
+    pub mut items: List[Item]
+
+struct Outer:
+    pub page: Page
+
+impl Drop for Item:
+    fn drop():
+        self.row.clear()
+
+fn put_item(rows: List[List[Int]], items: List[Item]):
+    rows.push([1])
+    items.push(Item([2, 3]))
+
+fn grow(rows: List[List[Int]]) -> Int:
+    mut n := 0
+    for row in rows:
+        row.push(1)
+        n += row.len()
+    return n
+
+fn sizes(outer: Outer) -> Int:
+    mut n := 0
+    for item in outer.page.items:
+        n += item.row.len()
+    return n
+
+fn items_of_their_own() -> Int:
+    given := [[5]]
+    items: List[Item] := []
+    put_item([], items)
+    task := spawn grow(given)
+    return items[0].row.len() * 10 + await task
+
+# the items go along with the page
+fn items_in_a_page() -> Int:
+    items := [Item([1]), Item([2, 3])]
+    page := Page(items)
+    task := spawn sizes(Outer(page))
+    return await task
+
+fn main():
+    print("{items_of_their_own()} {items_in_a_page()}")

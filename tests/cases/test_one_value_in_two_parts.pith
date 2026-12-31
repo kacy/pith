@@ -1,0 +1,86 @@
+# a function that stores in two parts of its argument doesn't tie them together when each part gets
+# its own list, and a tie doesn't matter when only one of the two parts is used after that.
+struct Pair:
+    pub mut a: List[List[Int]]
+    pub mut b: List[List[Int]]
+
+fn into(pair: Pair, row: List[Int]):
+    pair.a.push(row)
+    pair.b.push(row)
+
+fn into_copy(pair: Pair, row: List[Int]):
+    pair.a.push(row)
+    pair.b.push(row.copy())
+
+fn one_each(pair: Pair) -> Int:
+    pair.a.push([1])
+    pair.b.push([2])
+    return 2
+
+fn sort(rows: List[List[Int]], pair: Pair):
+    for row in rows:
+        if row.len() > 1:
+            pair.a.push(row.copy())
+        else:
+            pair.b.push(row.copy())
+
+fn grow(rows: List[List[Int]]) -> Int:
+    mut n := 0
+    for row in rows:
+        row.push(1)
+        n += row.len()
+    return n
+
+fn a_copy() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    into_copy(Pair(given, outer), [1])
+    task := spawn grow(given)
+    return grow(outer) * 10 + await task
+
+fn sorted_copies() -> Int:
+    rows := [[1], [2, 3], [4]]
+    long: List[List[Int]] := []
+    short: List[List[Int]] := []
+    sort(rows, Pair(long, short))
+    task := spawn grow(long)
+    return grow(short) * 10 + await task + rows.len()
+
+fn by_map() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    print("{[Pair(given, outer)].map(one_each)}")
+    task := spawn grow(given)
+    return grow(outer) * 10 + await task
+
+# nothing uses `spare` after the task has started
+fn one_part_used() -> Int:
+    given: List[List[Int]] := []
+    spare: List[List[Int]] := []
+    into(Pair(given, spare), [1])
+    print("{spare}")
+    task := spawn grow(given)
+    return await task
+
+fn new_parts_each_time() -> Int:
+    tasks: List[Task[Int]] := []
+    for i in 0..3:
+        given: List[List[Int]] := []
+        spare: List[List[Int]] := []
+        into(Pair(given, spare), [i])
+        tasks.push(spawn grow(given))
+    mut n := 0
+    for task in tasks:
+        n += await task
+    return n
+
+# both parts stay in this function
+fn no_task() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    into(Pair(given, outer), [1])
+    return grow(given) * 10 + grow(outer)
+
+fn main():
+    print("{a_copy()} {sorted_copies()} {by_map()}")
+    print("{one_part_used()} {new_parts_each_time()} {no_task()}")

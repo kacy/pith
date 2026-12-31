@@ -514,6 +514,58 @@ fn test_security_and_memory_edges():
     assert_eq(dm[1].tag, "indexed")
     print("security_edges=ok")
 
+struct Number:
+    id: Int
+
+struct Text:
+    id: String
+
+# the inner `v` is another value than the one from the map, and has another type. the bodies
+# change nothing, so the outer one is read from the map's own memory.
+fn after_a_loop(numbers: Map[Int, Number], texts: List[Text]) -> String:
+    mut seen := ""
+    if let v = numbers.get(1):
+        for v in texts:
+            seen = "{seen}{v.id} "
+        seen = "{seen}{v.id}"
+    return seen
+
+fn after_an_index(numbers: Map[Int, Number], texts: List[Text]) -> String:
+    mut seen := ""
+    if let v = numbers.get(1):
+        for text, v in texts:
+            seen = "{seen}{text.id}{v} "
+        seen = "{seen}{v.id}"
+    return seen
+
+fn in_a_loop(numbers: Map[Int, Number], texts: List[Text]) -> Int:
+    mut sum := 0
+    for _, v in numbers:
+        for v in texts:
+            sum += v.id.len()
+        sum += v.id
+    return sum
+
+fn in_an_update(numbers: Map[Int, Number], texts: List[Text]) -> Int:
+    mut sum := 0
+    if let v = numbers.get(1):
+        for v in texts:
+            sum += v.id.len()
+        numbers[1] = Number(v.id + sum)
+    return numbers[1].id
+
+fn test_names_bound_again():
+    mut numbers: Map[Int, Number] := {}
+    for i in 0..4:
+        numbers[i] = Number(i + 40)
+    assert_eq(numbers[1].id, 41)
+    texts := [Text("one"), Text("two"), Text("three")]
+    assert_eq(after_a_loop(numbers, texts), "one two three 41")
+    assert_eq(after_an_index(numbers, texts), "one0 two1 three2 41")
+    assert_eq(in_a_loop(numbers, texts), 4 * 11 + 166)
+    assert_eq(in_an_update(numbers, texts), 52)
+    print("names_bound_again=ok")
+
 fn main():
     test_scalar_and_float()
     test_rec4_all_ops()
@@ -521,3 +573,4 @@ fn main():
     test_wide8_general_rc_and_sharing()
     test_disqualifiers()
     test_security_and_memory_edges()
+    test_names_bound_again()

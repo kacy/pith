@@ -14,7 +14,7 @@
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
 from blocks import Block, blocks_of
-from facts import EMPTY_LIST, FILL_LIST, VALUE_READ, Facts, Ownership, ResultValue, Role, has_no_count, is_copying
+from facts import COUNTED_LIST_TAGS, EMPTY_LIST, FILL_LIST, LIST_LITERAL, PRIVATE_LIST_APPENDS, PRIVATE_LIST_READS, VALUE_READ, Facts, Ownership, ResultValue, Role, has_no_count, is_copying
 from ir import Call, Instruction
 from ir.reach import INIT_GLOBALS
 from marked_ir import Function, MarkedIr, makes_plain, operands
@@ -451,7 +451,8 @@ impl Walk:
         if let ownership = facts.ownership(callee):
             for index in ownership.consumed:
                 if index < arguments.len():
-                    self.give(arguments[index], arguments[0], LIST + MAP)
+                    into := if callee == LIST_LITERAL: call.result else: arguments[0]
+                    self.give(arguments[index], into, LIST + MAP)
             if not self.plain.contains(call.result):
                 if let view = self.result_of(call, ownership):
                     self.state[call.result] = view
@@ -550,8 +551,8 @@ fn arrive(start: Map[String, View], end: Map[String, View]) -> Bool:
             has_changed = true
     return has_changed
 
-# the registers and slots with a copy that was made for a loop of this function
-# and that goes nowhere else: the function reads and releases it, and that is all.
+# the registers and slots with a copy or a freshly built counted list that stays inside
+# this function: the function builds, reads and releases it, and nothing else can evict from it.
 fn private_copies(module: Module, function: Function) -> Map[String, String?]:
     facts := module.facts
     mut copies: Map[String, String?] := {}
@@ -560,21 +561,34 @@ fn private_copies(module: Module, function: Function) -> Map[String, String?]:
     mut same: List[(String, String)] := []
     for instruction in function.body:
         match instruction:
-            Instruction.CallFunction(call) if call.callee == EMPTY_LIST and function.constants.get(call.arguments[0]) == "0" => empty_lists.add(call.result)
+            Instruction.CallFunction(call) if call.callee == EMPTY_LIST and not call.arguments.is_empty() =>
+                if let tag = function.constants.get(call.arguments[0]):
+                    if tag == "0":
+                        empty_lists.add(call.result)
+                    elif COUNTED_LIST_TAGS.contains(tag):
+                        copies[call.result] = none
             Instruction.CallFunction(call) if not call.arguments.is_empty() and not module.writes.is_defined(call.callee) =>
-                if is_copying(call.callee):
+                if call.callee == LIST_LITERAL:
+                    if let tag = function.constants.get(call.arguments[0]):
+                        if COUNTED_LIST_TAGS.contains(tag):
+                            copies[call.result] = none
+                elif is_copying(call.callee):
                     copies[call.result] = if call.callee.ends_with("_borrowed"): call.arguments[0] else: none
                 elif call.callee == FILL_LIST and empty_lists.contains(call.arguments[0]):
                     copies[call.arguments[0]] = none
                 if not facts.role(call.callee).is_release():
-                    share_arguments(module, shared, call)
-            Instruction.Load(to, source) | Instruction.Store(to, source) if copies.contains_key(source) =>
+                    share_arguments(shared, call)
+            Instruction.Load(to, source) =>
+                if copies.contains_key(source):
+                    copies[to] = copies[source]
+                same.push((to, source))
+            Instruction.Store(to, source) if copies.contains_key(source) =>
                 copies[to] = copies[source]
                 same.push((to, source))
             Instruction.ReadField(field) if copies.contains_key(field.object) =>
                 copies[field.result] = copies[field.object]
                 same.push((field.result, field.object))
-            Instruction.Load(_, _) | Instruction.ReadField(_) => continue
+            Instruction.ReadField(_) => continue
             Instruction.Store(slot, _) => shared.add(slot)
             _ =>
                 for register in reads(instruction):
@@ -594,13 +608,15 @@ fn private_copies(module: Module, function: Function) -> Map[String, String?]:
         copies.remove(name)
     return copies
 
-# add the arguments that a runtime call keeps or changes.
-fn share_arguments(module: Module, shared: Set[String], call: Call):
-    if module.writes.evicts_from(call.callee) == 0:
-        if let ownership = module.facts.ownership(call.callee):
-            for index in ownership.consumed:
-                if index < call.arguments.len():
-                    shared.add(call.arguments[index])
-            return
+# add the arguments that a runtime call may keep, alias or evict from.
+fn share_arguments(shared: Set[String], call: Call):
+    if PRIVATE_LIST_READS.contains(call.callee):
+        return
+    if PRIVATE_LIST_APPENDS.contains(call.callee):
+        mut index := 1
+        while index < call.arguments.len():
+            shared.add(call.arguments[index])
+            index += 1
+        return
     for argument in call.arguments:
         shared.add(argument)

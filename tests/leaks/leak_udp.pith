@@ -1,0 +1,88 @@
+# leak-check: default, PITH_GREEN=0
+# UDP sockets opened, bound, connected, read, written, batched, and dropped in a
+# loop across the main thread and spawned tasks, including failing calls.
+
+import leakprobe as probe
+import std.bytes as bytes
+import std.net.udp as udp
+
+fn failed[T](result: T!) -> Int:
+    return if result.is_ok: 0 else: result.err.len()
+
+fn round_trip(server: udp.UdpSocket, server_addr: udp.UdpAddr, i: Int) -> Int!:
+    client := udp.bind("127.0.0.1", 0)!
+    client.set_timeout(1000)
+    client.set_ttl(32)!
+    msg := bytes.from_string_utf8("pkt-{i}")
+    mut sum := client.send_to_addr(server_addr, msg)!
+    pkt := server.recv_from(64)!
+    sum += pkt.len() + pkt.addr.to_string().len()
+
+    # Zero-byte datagram and truncated receive.
+    sum += client.send_to_addr(server_addr, bytes.empty())!
+    empty := server.recv_from(16)!
+    sum += empty.len()
+
+    sum += client.send_to_text(server_addr.host, server_addr.port, "0123456789")!
+    trunc := server.recv_from(4)!
+    sum += trunc.len() + (if trunc.truncated: 1 else: 0)
+
+    # Reusable ByteBuffer path.
+    buf := bytes.buffer_with_capacity(64)
+    sum += client.send_to_text(server_addr.host, server_addr.port, "into-{i}")!
+    info := server.recv_from_into(buf, 64)!
+    sum += info.bytes_read + buf.len()
+    buf.free()
+
+    # Batch send/receive path.
+    batch := [
+        udp.OutgoingDatagram(server_addr, bytes.from_string_utf8("b0")),
+        udp.OutgoingDatagram(server_addr, bytes.empty()),
+        udp.OutgoingDatagram(server_addr, bytes.from_string_utf8("b2-{i}"))
+    ]
+    sum += client.send_batch(batch)!
+    mut got := 0
+    while got < 3:
+        chunk := server.recv_batch(8, 32)!
+        for item in chunk:
+            sum += item.len()
+        got += chunk.len()
+
+    # Connected socket path + implicit Drop on client when scope ends.
+    conn := udp.connect("127.0.0.1", server_addr.port)!
+    sum += conn.peer_addr()!.port + conn.send_text("conn")!
+    from_conn := server.recv_from(32)!
+    sum += from_conn.len()
+    conn.close()
+    sum += failed(conn.recv(16)) + failed(conn.send_text("late"))
+    return sum
+
+fn error_paths(i: Int) -> Int:
+    mut sum := failed(udp.parse_addr("::1:{i}"))
+    sum += failed(udp.bind("127.0.0.1", 70000 + i))
+    sum += failed(udp.connect("127.0.0.1", 70000 + i))
+    return sum
+
+fn nothing() -> Int:
+    return 0
+
+fn run_all() -> Int!:
+    server := udp.bind("127.0.0.1", 0)!
+    server.set_timeout(2000)
+    server_addr := server.local_addr()!
+
+    # Warm up the task table just like leak_sockets.pith before measuring peak RSS.
+    mut sum := 0
+    for _ in 0..60000:
+        sum += await spawn nothing()
+
+    for i in 0..probe.rounds() / 10:
+        sum += round_trip(server, server_addr, i)! + error_paths(i)
+        if i % 10 == 0:
+            sum += (await spawn round_trip(server, server_addr, i))!
+    server.close()
+    return sum
+
+fn main():
+    done := run_all()
+    print(if done.is_ok: "{probe.peak_kb()}" else: done.err)

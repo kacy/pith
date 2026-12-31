@@ -51,8 +51,8 @@ NANOS_PER_MS := 1000000
 # the longest limit, in milliseconds. it's 24 days, and leaves room to count with
 LONGEST_MS := 2147483647
 
-# instead of the time when a call must end: it hasn't waited yet, so nobody has asked
-NOT_KNOWN := -1
+# sentinel deadline meaning the call has not waited yet, so handle limits have not been read.
+pub NOT_KNOWN := -1
 # ... or it can wait for as long as it takes
 NEVER := 0
 
@@ -108,7 +108,16 @@ pub fn release(handle: Int, result: Int) -> Int:
     # a close ends the stream, which looks as if the other end had done it
     return if is_open or result > 0: code else: WAS_CLOSED
 
-# what a code from `release` means.
+# end a hold after a runtime call that returns a non-negative count, or a negative errno.
+# returns 0 on success (including when status > 0 after a concurrent close), the closed
+# sentinel if the handle closed with status <= 0, or the positive errno.
+pub fn release_status(handle: Int, status: Int) -> Int:
+    is_open := let_go(handle)
+    if status < 0:
+        return if is_open: -status else: WAS_CLOSED
+    return if is_open or status > 0: 0 else: WAS_CLOSED
+
+# what a code from `release` or `release_status` means.
 pub fn failure(code: Int) -> String:
     return if code == WAS_CLOSED: CLOSED else: fd.error_text(code)
 
@@ -146,7 +155,7 @@ fn end_by_limits(handle: Int, to_read: Bool) -> Int:
 # wait until a call that ended with this code can go on. it has to end at `end`, and this
 # returns when the next wait has to: a call that waits again gets what is left of its time.
 # fails when the call can't go on.
-fn wait_after(handle: Int, code: Int, to_read: Bool, end: Int) -> Int!:
+pub fn wait_after(handle: Int, code: Int, to_read: Bool, end: Int) -> Int!:
     if code == fd.EINTR:
         return end
     if not fd.is_not_ready(code):

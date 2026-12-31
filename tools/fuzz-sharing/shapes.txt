@@ -593,6 +593,22 @@ declare:
         return x.copy()
 gives: [$e].map(new$N)[0]
 
+[copy stored_in_a_part]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub mut v: $T
+        pub shelf: Shelf$N
+    fn keep$N(s: Shelf$N, x: $T):
+        r := Rack$N($f, s)
+        r.shelf.v = x.copy()
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+    v$N := s$N.v
+gives: v$N
+
 [step copied_outside]
 gives: [$e].copy()[0]
 
@@ -730,6 +746,150 @@ declare:
 do:
     own$N = $e
 gives: own$N
+
+# the value goes into a part of something that was built with `s$N`, and comes back out of `s$N`
+
+[step stored_in_a_part]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub mut v: $T
+        pub shelf: Shelf$N
+    fn keep$N(s: Shelf$N, x: $T):
+        r := Rack$N($f, s)
+        r.shelf.v = x
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_in_a_part]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub mut v: $T
+        pub shelf: Shelf$N
+    fn keep$N(s: Shelf$N, x: $T):
+        r := Rack$N(x, s)
+        r.shelf.v = r.v
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_in_a_part_by_a_function]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub mut v: $T
+        pub shelf: Shelf$N
+    fn move$N(r: Rack$N):
+        r.shelf.v = r.v
+    fn keep$N(s: Shelf$N, x: $T):
+        move$N(Rack$N(x, s))
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_in_a_part_by_a_method]
+declare:
+    struct Shelf$N:
+        pub all: List[$T]
+    struct Rack$N:
+        pub shelf: Shelf$N
+    impl Rack$N:
+        fn add(x: $T):
+            self.shelf.all.push(x)
+    fn keep$N(s: Shelf$N, x: $T):
+        Rack$N(s).add(x)
+do:
+    s$N := Shelf$N([])
+    keep$N(s$N, $e)
+gives: s$N.all[0]
+
+[step stored_in_an_element]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    fn keep$N(s: Shelf$N, x: $T):
+        all := [s]
+        all[0].v = x
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_in_an_element]
+declare:
+    fn keep$N(s: List[$T], x: $T):
+        first: List[$T] := []
+        all := [(first, 0), (s, 1)]
+        all[1].0.push(x)
+do:
+    s$N: List[$T] := []
+    keep$N(s$N, $e)
+gives: s$N[0]
+
+[step stored_in_a_map_value]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    fn put$N(m: Map[String, Shelf$N], x: $T):
+        m["k"].v = x
+    fn keep$N(s: Shelf$N, x: $T):
+        put$N({"k": s}, x)
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_by_a_function_value]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub shelf: Shelf$N
+    fn keep$N(r: Rack$N, value: fn() -> $T):
+        r.shelf.v = value()
+do:
+    s$N := Shelf$N($f)
+    keep$N(Rack$N(s$N), fn() => $e)
+gives: s$N.v
+
+[step stored_by_an_interface]
+declare:
+    interface Takes$N:
+        fn take(x: $T)
+    struct Shelf$N:
+        pub mut v: $T
+    impl Takes$N for Shelf$N:
+        fn take(x: $T):
+            self.v = x
+    fn keep$N(s: Takes$N, x: $T):
+        all := [s]
+        all[0].take(x)
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
+
+[step stored_by_a_callback]
+declare:
+    struct Shelf$N:
+        pub mut v: $T
+    fn keep$N(s: Shelf$N, x: $T):
+        add := fn(p: (Shelf$N, Int)) -> Int:
+            p.0.v = x
+            return 1
+        [(s, 1)].map(add)
+do:
+    s$N := Shelf$N($f)
+    keep$N(s$N, $e)
+gives: s$N.v
 
 # ---------------------------------------------------------------- ways to another task
 # $k is a function that takes the value. `gives` waits for the task.
@@ -1289,6 +1449,68 @@ do:
         held$N = $e
     t$N := spawn under$N()
 gives: await t$N
+
+# a function that is called under the lock gets the value from somewhere else, and stores it
+
+[start guard_in_a_function]
+declare:
+    struct Kept$N:
+        pub mut v: $T
+    guard mu$N:
+        mut held$N: Kept$N := Kept$N($f)
+    fn keep$N(kept: Kept$N, value: fn() -> $T):
+        kept.v = value()
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N.v)
+do:
+    a$N := $e
+    locked mu$N:
+        keep$N(held$N, fn() => a$N)
+    t$N := spawn under$N()
+gives: await t$N
+other: a$N
+
+[start guard_in_a_method]
+declare:
+    struct Kept$N:
+        pub mut v: $T
+    guard mu$N:
+        mut held$N: Kept$N := Kept$N($f)
+    threadlocal mut own$N: $T := $f
+    impl Kept$N:
+        fn fill():
+            self.v = own$N
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N.v)
+do:
+    own$N = $e
+    locked mu$N:
+        held$N.fill()
+    t$N := spawn under$N()
+gives: await t$N
+other: own$N
+
+[start guard_by_a_part]
+declare:
+    struct Kept$N:
+        pub mut v: $T
+    struct Rack$N:
+        pub kept: Kept$N
+    guard mu$N:
+        mut held$N: Kept$N := Kept$N($f)
+    fn under$N() -> Int:
+        locked mu$N:
+            return $k(held$N.v)
+do:
+    a$N := $e
+    locked mu$N:
+        r$N := Rack$N(held$N)
+        r$N.kept.v = a$N
+    t$N := spawn under$N()
+gives: await t$N
+other: a$N
 
 [start in_a_loop]
 do:

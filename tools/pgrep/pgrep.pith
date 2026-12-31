@@ -1093,158 +1093,90 @@ fn usage_text() -> String:
     ]
     return lines.join("\n") + "\n"
 
-fn parse_non_neg_int(flag: String, raw: String) -> Int!:
+fn parse_line_count(flag: String, raw: String) -> Int!:
     v := parse_int(raw) catch:
         fail "invalid value for {flag}: {raw}"
     if v < 0:
         fail "{flag} must be >= 0"
     return v
 
+fn takes_value(option: String) -> Bool:
+    return match option:
+        "-e" | "--regexp" | "-A" | "--after-context" | "-B" | "--before-context" | "-C" | "--context" | "-g" | "--glob" | "--exclude" | "-w" | "--workers" => true
+        _ => false
+
+fn parse_workers(text: String) -> Int!:
+    count := parse_int(text) catch:
+        fail "invalid worker count: " + text
+    if count < 1 or count > MAX_WORKERS:
+        fail "worker count must be between 1 and {MAX_WORKERS}"
+    return count
+
 # Parse command-line arguments into a `GrepConfig`.
 pub fn parse_args(argv: List[String]) -> GrepConfig!:
     cfg := GrepConfig()
-    mut positional: List[String] := []
-    mut after_dd := false
+    mut words: List[String] := []
     mut i := 1
     while i < argv.len():
         arg := argv[i]
-        if after_dd:
-            positional.push(arg)
-            i += 1
-            continue
-        if arg == "--":
-            after_dd = true
-            i += 1
-            continue
-        if arg == "-F" or arg == "--fixed-strings":
-            cfg.fixed_strings = true
-            i += 1
-            continue
-        if arg == "-E" or arg == "--regex":
-            cfg.force_regex = true
-            i += 1
-            continue
-        if arg == "-e" or arg == "--regexp":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.patterns.push(argv[i + 1])
-            i += 2
-            continue
-        if arg == "-i" or arg == "--ignore-case":
-            cfg.ignore_case = true
-            i += 1
-            continue
-        if arg == "-c" or arg == "--count":
-            cfg.mode = OutputMode.CountPerFile
-            i += 1
-            continue
-        if arg == "-s" or arg == "--summary":
-            cfg.mode = OutputMode.SummaryTotal
-            i += 1
-            continue
-        if arg == "-l" or arg == "--files-with-matches":
-            cfg.mode = OutputMode.FilesWithMatches
-            i += 1
-            continue
-        if arg == "-n" or arg == "--line-number":
-            cfg.line_numbers = true
-            i += 1
-            continue
-        if arg == "-A" or arg == "--after-context":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.after_context = parse_non_neg_int(arg, argv[i + 1])!
-            i += 2
-            continue
-        if arg == "-B" or arg == "--before-context":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.before_context = parse_non_neg_int(arg, argv[i + 1])!
-            i += 2
-            continue
-        if arg == "-C" or arg == "--context":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cval := parse_non_neg_int(arg, argv[i + 1])!
-            cfg.before_context = cval
-            cfg.after_context = cval
-            i += 2
-            continue
-        if arg == "-a" or arg == "--text":
-            cfg.search_binary = true
-            i += 1
-            continue
-        if arg == "-." or arg == "--hidden":
-            cfg.include_hidden = true
-            i += 1
-            continue
-        if arg == "--no-ignore":
-            cfg.use_default_ignores = false
-            i += 1
-            continue
-        if arg == "-g" or arg == "--glob":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.globs.push(argv[i + 1])
-            i += 2
-            continue
-        if arg == "--exclude":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.excludes.push(argv[i + 1])
-            i += 2
-            continue
-        if arg == "-w" or arg == "--workers":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            w := parse_int(argv[i + 1]) catch:
-                fail "invalid worker count: " + argv[i + 1]
-            if w < 1 or w > MAX_WORKERS:
-                fail "worker count must be between 1 and {MAX_WORKERS}"
-            cfg.workers = w
-            i += 2
-            continue
-        if arg.starts_with("-") and arg.len() > 1:
-            fail "unknown option: " + arg
-        positional.push(arg)
         i += 1
+        if arg == "--":
+            words.extend(argv.slice(i, argv.len()))
+            break
+        mut value := ""
+        if takes_value(arg):
+            if i == argv.len():
+                fail "missing value for " + arg
+            value = argv[i]
+            i += 1
+        match arg:
+            "-F" | "--fixed-strings" => cfg.fixed_strings = true
+            "-E" | "--regex" => cfg.force_regex = true
+            "-e" | "--regexp" => cfg.patterns.push(value)
+            "-i" | "--ignore-case" => cfg.ignore_case = true
+            "-c" | "--count" => cfg.mode = OutputMode.CountPerFile
+            "-s" | "--summary" => cfg.mode = OutputMode.SummaryTotal
+            "-l" | "--files-with-matches" => cfg.mode = OutputMode.FilesWithMatches
+            "-n" | "--line-number" => cfg.line_numbers = true
+            "-A" | "--after-context" => cfg.after_context = parse_line_count(arg, value)!
+            "-B" | "--before-context" => cfg.before_context = parse_line_count(arg, value)!
+            "-C" | "--context" =>
+                cfg.before_context = parse_line_count(arg, value)!
+                cfg.after_context = cfg.before_context
+            "-a" | "--text" => cfg.search_binary = true
+            "-." | "--hidden" => cfg.include_hidden = true
+            "--no-ignore" => cfg.use_default_ignores = false
+            "-g" | "--glob" => cfg.globs.push(value)
+            "--exclude" => cfg.excludes.push(value)
+            "-w" | "--workers" => cfg.workers = parse_workers(value)!
+            _ =>
+                if arg.starts_with("-") and arg.len() > 1:
+                    fail "unknown option: " + arg
+                words.push(arg)
 
-    mut path_start := 0
     if cfg.patterns.len() == 0:
-        if positional.len() == 0:
+        if words.len() == 0:
             fail "missing search pattern"
-        cfg.patterns.push(positional[0])
-        path_start = 1
-    cfg.paths = positional.slice(path_start, positional.len())
+        cfg.patterns.push(words[0])
+        words.remove(0)
+    cfg.paths = words
     return cfg
 
-fn pgrep_flag_takes_value(arg: String) -> Bool:
-    return arg == "-e" or arg == "--regexp" or arg == "-A" or arg == "--after-context" or arg == "-B" or arg == "--before-context" or arg == "-C" or arg == "--context" or arg == "-g" or arg == "--glob" or arg == "--exclude" or arg == "-w" or arg == "--workers"
-
-fn check_help_or_version(argv: List[String]) -> Int:
+# What `--help` or `--version` prints, or "". They come before any error in the arguments.
+fn info_text(argv: List[String]) -> String:
     mut i := 1
-    while i < argv.len():
-        a := argv[i]
-        if a == "--":
-            break
-        if pgrep_flag_takes_value(a):
-            i += 2
-            continue
-        if a == "-h" or a == "--help":
-            return 1
-        if a == "-V" or a == "--version":
-            return 2
-        i += 1
-    return 0
+    while i < argv.len() and argv[i] != "--":
+        match argv[i]:
+            "-h" | "--help" => return usage_text()
+            "-V" | "--version" => return "pgrep 0.2.0\n"
+            _ => i += if takes_value(argv[i]): 2 else: 1
+    return ""
 
 fn main() -> Int:
     argv := args()
-    hv := check_help_or_version(argv)
-    if hv == 1:
-        io.write_stdout(usage_text()) catch 0
-        return 0
-    if hv == 2:
-        print("pgrep 0.2.0")
+    info := info_text(argv)
+    if info != "":
+        io.write_stdout(info) catch 0
         return 0
 
     mut cfg := parse_args(argv) catch e:

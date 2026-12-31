@@ -1,5 +1,11 @@
+# leak-check: MALLOC_ARENA_MAX=1
+# leak-limit-kb: 512
 # programs started in a loop, on the task's own worker and on a pool thread, with the calls
 # that fail and with changes to the environment.
+#
+# a round that starts programs is slow, so there is one for every 400 rounds of the gate, and
+# a lower limit than for other cases. all threads share one heap, as it would take thousands
+# of rounds to fill up one for each worker.
 
 import leakprobe as probe
 import std.env as env
@@ -31,18 +37,19 @@ fn round(i: Int) -> Int!:
     left.close()
     return sum + exec_output("echo {i}")!.len() + exec("true")
 
-fn nothing() -> Int:
+fn nothing() -> Int!:
     return 0
 
 fn main():
-    # the table of tasks grows for the first forty thousand or so, and then no more
+    # this thread keeps the memory of the results that it gets from other threads, up to a
+    # limit that it reaches after some twenty thousand
     mut sum := 0
     for _ in 0..60000:
-        sum += await spawn nothing()
+        sum += (await spawn nothing()) catch 0
     for i in 0..probe.rounds() / 40:
         sum += small_round(i)
         if i % 10 == 0:
             sum += round(i) catch 0
         if i % 50 == 0:
             sum += (await spawn round(i)) catch 0
-    print(if sum > 0: "{probe.peak_kb()}" else: "the calls failed")
+    print(if sum > 0: "{probe.resident_kb()}" else: "the calls failed")

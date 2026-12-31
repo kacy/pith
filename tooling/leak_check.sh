@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 #
 # the leak growth gate. every case under tests/leaks/ runs one churn pattern
-# `PITH_LEAK_ROUNDS` times and prints its peak resident set in kilobytes. this
-# runs each case twice, once at a low round count and once at a multiple of
-# it, and fails when the peak grew between the two.
+# `PITH_LEAK_ROUNDS` times and prints its peak resident set in kilobytes. a case
+# that starts programs prints its resident set at the end instead, and
+# `leakprobe.pith` says why. this runs each case twice, once at a low round count
+# and once at a multiple of it, and fails when the number grew between the two.
 #
 # growth rather than an absolute number because a program that leaks k bytes
 # per round moves its peak by k times the extra rounds, which is a signal that
@@ -22,6 +23,8 @@ high_rounds="${PITH_LEAK_ROUNDS_HIGH:-800000}"
 # extra rounds move the peak by 12 mb at the very quietest. measured run to run
 # noise on the flat cases is under 200 kb. 2 mb sits an order of magnitude above
 # the noise and well below the smallest real signal.
+# a case that is too slow for so many rounds has a lower limit of its own, in a line
+# like `# leak-limit-kb: 512`.
 limit_kb="${PITH_LEAK_GROWTH_LIMIT_KB:-2048}"
 
 # each leak_*.pith is a case. the settings of its runs are in lines like
@@ -125,6 +128,9 @@ for entry in "${cases[@]}"; do
     continue
   fi
 
+  limit="$(sed -n 's/^# leak-limit-kb: //p' "$base.pith")"
+  limit="${limit:-$limit_kb}"
+
   # a passing case is measured once. a failing one is measured up to four more
   # times before it is called a failure. on a busy machine the peak of some cases
   # is one of two values 3 mb apart, whatever the rounds, so one retry can fail
@@ -136,7 +142,7 @@ for entry in "${cases[@]}"; do
       growth=""
       break
     fi
-    if [ "$growth" -le "$limit_kb" ]; then
+    if [ "$growth" -le "$limit" ]; then
       break
     fi
   done
@@ -144,10 +150,10 @@ for entry in "${cases[@]}"; do
   if [ -z "$growth" ]; then
     echo "FAIL $base (did not run to completion)"
     failed=1
-  elif [ "$growth" -le "$limit_kb" ]; then
+  elif [ "$growth" -le "$limit" ]; then
     echo "ok   $base (grew ${growth}kb)"
   else
-    echo "FAIL $base (grew ${growth}kb, limit ${limit_kb}kb)"
+    echo "FAIL $base (grew ${growth}kb, limit ${limit}kb)"
     failed=1
   fi
 done

@@ -3,10 +3,12 @@
 # This module finds the uses of a local, and whether one of them runs after the value was handed
 # over. It reads the syntax tree of the function and never the solved groups.
 
-from ast import get_node, node_kind, node_value
-from program_graph import callback_builtin, builtin_args, builtin_calls, lambda_results, arg_value, collect_subtree
+from ast import Node, get_node, node_kind, node_value
+from types import TypeKind, get_type_info, is_error_type
+from checker_guards import is_guarded_field, is_written_field
+from program_graph import callback_builtin, builtin_args, builtin_calls, lambda_results, arg_value, collect_subtree, node_typings, is_struct_literal
 from alias_state import AliasEvent, AliasBody, AliasFlow
-from alias_types import node_may_share
+from alias_types import node_may_share, has_no_parts
 
 # the kinds that are done with a part when the next one runs. an interpolated string makes the text
 # of each part in turn, and the first side of a `catch` has no value when the other one runs. the rest
@@ -39,6 +41,7 @@ pub fn is_used_after(af: AliasFlow, body: AliasBody, members: List[Int], value: 
     # the value.
     mut path: Map[Int, Int] := {}
     mut limit := -1
+    mut in_loop := false
     mut at := value
     while body.parents.contains_key(at):
         parent := body.parents[at]
@@ -46,36 +49,466 @@ pub fn is_used_after(af: AliasFlow, body: AliasBody, members: List[Int], value: 
         if limit < 0 and returns_after(parent, at):
             limit = parent
         kind := get_node(parent).kind
-        if kind == "for_stmt" or kind == "while_stmt" or kind == "while_let" or kind == "lambda":
+        if kind == "lambda":
             for m in members:
                 if not inside_block(af, parent, m):
                     return true
+        elif kind == "for_stmt" or kind == "while_stmt" or kind == "while_let":
+            for m in members:
+                if not inside_block(af, parent, m):
+                    in_loop = true
         at = parent
     node := get_node(value)
+    mut simple_used := in_loop
     for u in uses_outside(af, body, members, value):
         if ignored.contains(u):
             continue
         # a use inside a closure the value is not in may run at any time
         if runs_later(af, body, u, value):
             return true
-        un := get_node(u)
-        after_in_source := un.line > node.line or (un.line == node.line and un.col > node.col)
-        if after_in_source or used_in_same_enclosing_expr(af, body, path, u):
+        if used_in_same_enclosing_expr(af, body, path, u):
             if (limit < 0 or inside_block(af, limit, u)) and not exclusive_branches(body, path, u):
                 return true
+        un := get_node(u)
+        after_in_source := un.line > node.line or (un.line == node.line and un.col > node.col)
+        if after_in_source:
+            if (limit < 0 or inside_block(af, limit, u)) and not exclusive_branches(body, path, u):
+                if is_immutable_plain_field_read(body, u):
+                    continue
+                simple_used = true
+    if not simple_used:
+        return false
+    if can_try_flow_reset(af, body, members, value, in_loop, limit):
+        return is_used_after_flow(af, body, members, value, ignored)
+    return true
+
+# whether flow-sensitive reset/exit tracking can prove `members` never reach
+# the buffer handed off by `value` again (e.g. `out.send(batch); batch = []`,
+# `full := batch; batch = []; out.send(full)`, or `reply.send(orders); return`).
+fn can_try_flow_reset(af: AliasFlow, body: AliasBody, members: List[Int], value: Int, in_loop: Bool, limit: Int) -> Bool:
+    if members.is_empty() or members.len() > 8 or not inside_block(af, body.decl, value):
+        return false
+    # `value` must directly reference at least one local in `members`; indirect
+    # groups (held inside a container, captured by a closure, or tied by a call)
+    # cannot be tracked by direct member resets alone.
+    mut direct: List[Int] := []
+    collect_member_uses_in(af, value, members, direct)
+    if direct.is_empty():
+        return false
+    if in_loop and limit >= 0:
+        return true
+    for m in members:
+        for u in uses_of(af, body, m):
+            if body.parents.contains_key(u):
+                p := get_node(body.parents[u])
+                if p.kind == "assignment" and p.value == "=" and p.children.len() >= 2 and p.children[0] == u:
+                    return true
+    return false
+
+struct FlowState:
+    mut reachable: Bool = true
+    dead: Map[Int, Bool] = {}
+    aliases: Map[Int, List[Int]] = {}
+
+struct FlowWalk:
+    af: AliasFlow
+    body: AliasBody
+    members: List[Int]
+    value: Int
+    ignored: List[Int]
+    mut failed: Bool = false
+    mut at_break: FlowState = FlowState(reachable: false)
+    mut at_continue: FlowState = FlowState(reachable: false)
+
+fn copy_flow(s: FlowState) -> FlowState:
+    mut al: Map[Int, List[Int]] := {}
+    for k, vs in s.aliases:
+        al.insert(k, vs.copy())
+    return FlowState(reachable: s.reachable, dead: s.dead.copy(), aliases: al)
+
+fn join_flow(a: FlowState, b: FlowState, members: List[Int]) -> FlowState:
+    if not a.reachable:
+        return copy_flow(b)
+    if not b.reachable:
+        return copy_flow(a)
+    mut dead := a.dead.copy()
+    for k, _v in b.dead:
+        dead.insert(k, true)
+    mut al: Map[Int, List[Int]] := {}
+    for m in members:
+        mut merged := a.aliases.get_default(m, [m]).copy()
+        for k in b.aliases.get_default(m, [m]):
+            if not merged.contains(k):
+                merged.push(k)
+        al.insert(m, merged)
+    return FlowState(reachable: true, dead: dead, aliases: al)
+
+fn flow_eq(a: FlowState, b: FlowState, members: List[Int]) -> Bool:
+    if a.reachable != b.reachable or a.dead.len() != b.dead.len():
+        return false
+    for k, _v in a.dead:
+        if not b.dead.contains_key(k):
+            return false
+    for m in members:
+        al := a.aliases.get_default(m, [m])
+        bl := b.aliases.get_default(m, [m])
+        if al.len() != bl.len():
+            return false
+        for k in al:
+            if not bl.contains(k):
+                return false
+    return true
+
+# whether `rhs` only produces buffers from fresh literals/constructors or known
+# members in `members`. if false, callers conservatively alias with all members.
+fn rhs_member_deps(af: AliasFlow, idx: Int, members: List[Int], deps: List[Int]) -> Bool:
+    if idx < 0 or not node_may_share(af, idx):
+        return true
+    node := get_node(idx)
+    kind := node.kind
+    if kind == "none_lit":
+        return true
+    if kind == "ident" or kind == "self":
+        if not af.defs.contains_key(idx):
+            return false
+        d := af.defs[idx]
+        if members.contains(d):
+            if not deps.contains(d):
+                deps.push(d)
+            return true
+        return false
+    if ",list,map,set,tuple,entry,".contains(",{kind},"):
+        for child in node.children:
+            if not rhs_member_deps(af, arg_value(child), members, deps):
+                return false
+        return true
+    if kind == "struct_init" or is_struct_literal(idx):
+        first := if kind == "struct_init": 0 else: 1
+        for child, i in node.children:
+            if i >= first and not rhs_member_deps(af, arg_value(child), members, deps):
+                return false
+        return true
+    return false
+
+fn collect_member_uses_in(af: AliasFlow, idx: Int, members: List[Int], out: List[Int]):
+    node := get_node(idx)
+    if (node.kind == "ident" or node.kind == "self") and af.defs.contains_key(idx):
+        d := af.defs[idx]
+        if members.contains(d) and not out.contains(d):
+            out.push(d)
+        return
+    for child in node.children:
+        collect_member_uses_in(af, child, members, out)
+
+fn rebind_member(state: FlowState, m: Int, rhs: Int, af: AliasFlow, members: List[Int]):
+    state.dead.remove(m)
+    for k in members:
+        if k != m:
+            kept := state.aliases.get_default(k, [k]).filter(fn(x: Int) => x != m)
+            state.aliases.insert(k, kept)
+    mut deps: List[Int] := []
+    is_known := rhs >= 0 and rhs_member_deps(af, rhs, members, deps)
+    if not is_known:
+        state.aliases.insert(m, members.copy())
+        for k in members:
+            cur := state.aliases.get_default(k, [k])
+            if not cur.contains(m):
+                cur.push(m)
+            state.aliases.insert(k, cur)
+        return
+    mut group := [m]
+    for d in deps:
+        for k in state.aliases.get_default(d, [d]):
+            if not group.contains(k):
+                group.push(k)
+    state.aliases.insert(m, group)
+    for k in group:
+        cur := state.aliases.get_default(k, [k])
+        if not cur.contains(m):
+            cur.push(m)
+        state.aliases.insert(k, cur)
+
+fn merge_member_aliases(state: FlowState, group: List[Int]):
+    mut combined: List[Int] := []
+    mut any_dead := false
+    for m in group:
+        for k in state.aliases.get_default(m, [m]):
+            if not combined.contains(k):
+                combined.push(k)
+            if state.dead.contains_key(k):
+                any_dead = true
+    for k in combined:
+        state.aliases.insert(k, combined.copy())
+        if any_dead:
+            state.dead.insert(k, true)
+
+fn rebind_pattern_members(state: FlowState, pat: Int, subject: Int, af: AliasFlow, members: List[Int]):
+    if members.contains(pat):
+        rebind_member(state, pat, subject, af, members)
+    for child in get_node(pat).children:
+        rebind_pattern_members(state, child, subject, af, members)
+
+fn is_used_after_flow(af: AliasFlow, body: AliasBody, members: List[Int], value: Int, ignored: List[Int]) -> Bool:
+    mut init_al: Map[Int, List[Int]] := {}
+    mut param_members: List[Int] := []
+    for m in members:
+        if body.initial.contains_key(m):
+            param_members.push(m)
+    for m in members:
+        if body.initial.contains_key(m):
+            init_al.insert(m, param_members.copy())
+        else:
+            init_al.insert(m, [m])
+    walk := FlowWalk(af: af, body: body, members: members, value: value, ignored: ignored)
+    walk.step(body.decl, FlowState(reachable: true, dead: {}, aliases: init_al))
+    return walk.failed
+
+impl FlowWalk:
+    fn step(idx: Int, state: FlowState) -> FlowState:
+        if not state.reachable or self.failed:
+            return state
+        if idx == self.value:
+            mut used: List[Int] := []
+            collect_member_uses_in(self.af, idx, self.members, used)
+            if used.is_empty():
+                self.failed = true
+                return state
+            for m in used:
+                if state.dead.contains_key(m):
+                    self.failed = true
+                    return state
+            for m in used:
+                for k in state.aliases.get_default(m, [m]):
+                    state.dead.insert(k, true)
+            return state
+        node := get_node(idx)
+        kind := node.kind
+        if ",lambda,defer,errdefer,blocking,".contains(",{kind},"):
+            mut used: List[Int] := []
+            collect_member_uses_in(self.af, idx, self.members, used)
+            if not used.is_empty():
+                self.failed = true
+            return state
+        if kind == "binding" and self.members.contains(idx):
+            mut now := state
+            mut rhs := -1
+            if not node.children.is_empty():
+                rhs = node.children[node.children.len() - 1]
+                now = self.step(rhs, now)
+            rebind_member(now, idx, rhs, self.af, self.members)
+            return now
+        if kind == "assignment" and node.children.len() >= 2 and node.value == "=" and node_kind(node.children[0]) == "ident" and self.af.defs.contains_key(node.children[0]):
+            d := self.af.defs[node.children[0]]
+            if self.members.contains(d):
+                now := self.step(node.children[1], state)
+                rebind_member(now, d, node.children[1], self.af, self.members)
+                return now
+        if kind == "assignment" and node.children.len() >= 2:
+            now := self.step(node.children[1], self.step(node.children[0], state))
+            mut lhs_m: List[Int] := []
+            collect_member_uses_in(self.af, node.children[0], self.members, lhs_m)
+            if not lhs_m.is_empty():
+                mut rhs_deps: List[Int] := []
+                if rhs_member_deps(self.af, node.children[1], self.members, rhs_deps):
+                    if not rhs_deps.is_empty():
+                        lhs_m.extend(rhs_deps)
+                        merge_member_aliases(now, lhs_m)
+                else:
+                    merge_member_aliases(now, self.members)
+            return now
+        if kind == "call" or kind == "method_call":
+            mut now := state
+            for child in node.children:
+                now = self.step(child, now)
+            mut call_m: List[Int] := []
+            collect_member_uses_in(self.af, idx, self.members, call_m)
+            if call_m.len() >= 2:
+                merge_member_aliases(now, call_m)
+            return now
+        if (kind == "ident" or kind == "self") and self.af.defs.contains_key(idx):
+            d := self.af.defs[idx]
+            if self.members.contains(d) and not self.ignored.contains(idx) and not is_immutable_plain_field_read(self.body, idx):
+                if state.dead.contains_key(d):
+                    self.failed = true
+            return state
+        if ",if_stmt,if_expr,if_let,if_let_expr,".contains(",{kind},"):
+            return self.step_if(node, kind.starts_with("if_let"), state)
+        if kind == "match_expr":
+            return self.step_match(node, state)
+        if kind == "select_expr":
+            mut out := FlowState(reachable: false)
+            for arm in node.children:
+                out = join_flow(out, self.step(arm, copy_flow(state)), self.members)
+            return out
+        if kind == "catch_expr" or kind == "catch_block":
+            ok_s := self.step(node.children[0], copy_flow(state))
+            err_in := join_flow(state, ok_s, self.members)
+            err_s := if node.children.len() >= 2: self.step(node.children[1], err_in) else: err_in
+            return join_flow(ok_s, err_s, self.members)
+        if ",for_stmt,while_stmt,while_let,".contains(",{kind},"):
+            return self.step_loop(idx, node, state)
+        if kind == "binary" and (node.value == "and" or node.value == "or") and node.children.len() == 2:
+            s1 := self.step(node.children[0], state)
+            s2 := self.step(node.children[1], copy_flow(s1))
+            return join_flow(s1, s2, self.members)
+        mut now := state
+        for child in node.children:
+            now = self.step(child, now)
+        if kind == "return" or kind == "fail":
+            return FlowState(reachable: false)
+        if kind == "break":
+            self.at_break = join_flow(self.at_break, now, self.members)
+            return FlowState(reachable: false)
+        if kind == "continue":
+            self.at_continue = join_flow(self.at_continue, now, self.members)
+            return FlowState(reachable: false)
+        return now
+
+    fn step_if(node: Node, is_let: Bool, state: FlowState) -> FlowState:
+        first := if is_let: 2 else: 1
+        mut before := state
+        mut end := FlowState(reachable: false)
+        mut has_else := false
+        for child, i in node.children:
+            ck := node_kind(child)
+            has_else = false
+            if i < first:
+                if not (is_let and i == 0):
+                    before = self.step(child, before)
+            elif ck.starts_with("elif"):
+                parts := get_node(child).children
+                is_elif_let := ck == "elif_let_branch"
+                for part, pi in parts.slice(0, parts.len() - 1):
+                    if not (is_elif_let and pi == 0):
+                        before = self.step(part, before)
+                mut br_in := copy_flow(before)
+                if is_elif_let and parts.len() >= 2:
+                    rebind_pattern_members(br_in, parts[0], parts[1], self.af, self.members)
+                end = join_flow(end, self.step(parts[parts.len() - 1], br_in), self.members)
+            else:
+                mut br_in := copy_flow(before)
+                if is_let and i == first and node.children.len() >= 2:
+                    rebind_pattern_members(br_in, node.children[0], node.children[1], self.af, self.members)
+                end = join_flow(end, self.step(child, br_in), self.members)
+                has_else = i > first
+        return if has_else: end else: join_flow(end, before, self.members)
+
+    fn step_match(node: Node, state: FlowState) -> FlowState:
+        mut before := self.step(node.children[0], state)
+        mut end := FlowState(reachable: false)
+        for arm in node.children.slice(1, node.children.len()):
+            parts := get_node(arm).children
+            if parts.is_empty():
+                continue
+            mut arm_in := copy_flow(before)
+            rebind_pattern_members(arm_in, parts[0], node.children[0], self.af, self.members)
+            for part in parts.slice(1, parts.len() - 1):
+                arm_in = self.step(part, arm_in)
+                before = join_flow(before, arm_in, self.members)
+            end = join_flow(end, self.step(parts[parts.len() - 1], arm_in), self.members)
+        return end
+
+    fn step_loop(idx: Int, node: Node, state: FlowState) -> FlowState:
+        children := node.children
+        is_for := node.kind == "for_stmt"
+        body_i := if node.kind == "while_let": 2 else: 1
+        outer_break := self.at_break
+        outer_continue := self.at_continue
+        self.at_break = FlowState(reachable: false)
+        self.at_continue = FlowState(reachable: false)
+        mut head := if is_for: self.step(children[0], state) else: copy_flow(state)
+        is_endless := node.kind == "while_stmt" and node_kind(children[0]) == "bool_lit" and node_value(children[0]) == "true"
+        mut end := if is_endless: FlowState(reachable: false) else: copy_flow(head)
+        mut done := false
+        mut iters := 0
+        while not done and not self.failed and iters < 32:
+            iters += 1
+            mut now := copy_flow(head)
+            if is_for:
+                end = join_flow(end, head, self.members)
+                for p in children.slice(2, children.len()):
+                    rebind_pattern_members(now, p, -1, self.af, self.members)
+            else:
+                for p, pi in children.slice(0, body_i):
+                    if not (node.kind == "while_let" and pi == 0):
+                        now = self.step(p, now)
+                if not is_endless:
+                    end = join_flow(end, now, self.members)
+                if node.kind == "while_let" and children.len() >= 2:
+                    rebind_pattern_members(now, children[0], children[1], self.af, self.members)
+            body_out := self.step(children[body_i], now)
+            next_head := join_flow(head, join_flow(body_out, self.at_continue, self.members), self.members)
+            if flow_eq(next_head, head, self.members):
+                done = true
+            else:
+                head = next_head
+        if not done:
+            self.failed = true
+        out := join_flow(end, self.at_break, self.members)
+        self.at_break = outer_break
+        self.at_continue = outer_continue
+        return out
+
+# whether `u` is only the receiver of a read of a never-reassigned, unguarded
+# primitive/String/Bytes field on a concrete struct (not an assignment target).
+# reading an immutable scalar field after handoff cannot race with another task
+# mutating a sibling field or buffer.
+fn is_immutable_plain_field_read(body: AliasBody, u: Int) -> Bool:
+    if not body.parents.contains_key(u):
+        return false
+    parent := body.parents[u]
+    pn := get_node(parent)
+    if pn.kind != "field_access" or pn.children.len() < 1 or pn.children[0] != u:
+        return false
+    if body.parents.contains_key(parent):
+        gp := get_node(body.parents[parent])
+        if gp.kind == "assignment" and gp.children.len() > 0 and gp.children[0] == parent:
+            return false
+    if not has_no_parts(parent):
+        return false
+    tids := node_typings(u)
+    if tids.is_empty():
+        return false
+    for tid in tids:
+        if is_error_type(tid):
+            return false
+        info := get_type_info(tid)
+        if info.kind != TypeKind.Struct or is_guarded_field(tid, pn.value) or is_written_field(tid, pn.value):
+            return false
+    return true
+
+# whether `at` sits on the lvalue receiver spine of an enclosing assignment `assign`
+# (i.e. `assign.children[0]` stepping only through `children[0]` of field_access/index).
+fn is_on_lvalue_spine(assign: Int, at: Int) -> Bool:
+    an := get_node(assign)
+    if an.kind != "assignment" or an.children.len() == 0:
+        return false
+    mut cur := an.children[0]
+    while cur >= 0:
+        if cur == at:
+            return true
+        cn := get_node(cur)
+        if (cn.kind == "field_access" or cn.kind == "index") and cn.children.len() > 0:
+            cur = cn.children[0]
+        else:
+            break
     return false
 
 # whether `u` sits in an earlier sibling operand of an expression enclosing
 # `value` (such as `xs.push(hand_off(xs))`, `xs[0] = hand_off(xs)`, or
 # `(xs, 1) == (hand_off(xs), 1)`) whose buffer stays live and is operated on AFTER
 # `value` is handed over. pure reads that return non-shared values (such as
-# `use(xs.len(), hand_off(xs))`) finish before `value` and stay allowed.
+# `use(xs.len(), hand_off(xs))`, `by[pet.owner] = pet`, or
+# `by.get_or_insert(pet.owner, []).push(pet)`) finish before `value` and stay allowed.
 fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, Int], u: Int) -> Bool:
     mut at := u
+    mut done_as_scalar := false
     while body.parents.contains_key(at):
         parent := body.parents[at]
         if path.contains_key(parent):
             if path[parent] == at:
+                return false
+            if done_as_scalar:
                 return false
             pn := get_node(parent)
             if pn.kind == "assignment" and pn.children.len() > 0 and pn.children[0] == at:
@@ -84,6 +517,16 @@ fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, In
             is_matched_again := pn.kind == "match_expr" and path.contains_key(path[parent]) and node_kind(path[path[parent]]) == "guard"
             is_done := KINDS_DONE_WITH_A_PART.contains(",{pn.kind},") and not is_matched_again
             return not is_done and node_may_share(af, arg_value(at))
+        # if `at` evaluates to a non-shared value strictly below the shared ancestor
+        # (and is not on the lvalue spine of an enclosing assignment), no buffer
+        # reference from `u` survives past `at` into `parent`.
+        if not done_as_scalar and not node_may_share(af, arg_value(at)):
+            # find the ancestor in `path` to check if `at` is on its assignment lvalue spine
+            mut anc := parent
+            while body.parents.contains_key(anc) and not path.contains_key(anc):
+                anc = body.parents[anc]
+            if not (path.contains_key(anc) and is_on_lvalue_spine(anc, at)):
+                done_as_scalar = true
         at = parent
     return false
 

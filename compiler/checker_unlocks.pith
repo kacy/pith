@@ -10,8 +10,8 @@
 
 from ast import Node, get_node, node_kind, node_value
 from checker_diagnostics import report_error_with_fix_at
-from checker_guards import global_guard_key_of, is_guarding_field, noted_unlocks, note_unsure_unlock, locked_body_reassigns, locked_path_contains_index, locked_path_key, locked_path_text, note_locked_path_fields
-from checker_tables import called_declaration, c_get_expr_type, definition_of_contains, definition_of_get
+from checker_guards import global_guard_key_of, is_guarding_field, noted_unlocks, note_unsure_unlock, locked_body_reassigns, locked_path_contains_index, locked_path_key, locked_path_text, note_locked_path_fields, is_frozen_field, is_global, COLLECTION_MUTATORS
+from checker_tables import called_declaration, c_get_expr_type, definition_of_contains, definition_of_get, is_constructor_name, is_interface_value_type
 from errors import Diagnostic
 from types import TypeKind, get_type_info, get_type_name, is_error_type
 
@@ -28,6 +28,8 @@ struct Held:
     is_end: Bool = false
 
 struct Walk:
+    # the enclosing function or closure body being checked
+    body: Int
     # what is held where the loop around a node ends early, and where it starts over
     mut breaks: Held
     mut repeats: Held
@@ -37,7 +39,7 @@ struct Walk:
 
 # report each `unlock()` under `body` that has no `lock()` of its own before it (E272).
 pub fn check_unlocks(body: Int):
-    held_after(body, Held({}), Walk(never(), never(), true))
+    held_after(body, Held({}), Walk(body, never(), never(), true))
 
 fn never() -> Held:
     return Held({}, true)
@@ -60,7 +62,8 @@ fn held_after(idx: Int, before: Held, walk: Walk) -> Held:
         return before
     if node.kind == "lambda":
         # it runs at another time
-        held_after(node.children[node.children.len() - 1], Held({}), Walk(never(), never(), walk.reports))
+        lam_body := node.children[node.children.len() - 1]
+        held_after(lam_body, Held({}), Walk(lam_body, never(), never(), walk.reports))
         return before
     if node.kind == "locked_stmt":
         # the calls between the mutex and the block aren't in the source
@@ -89,14 +92,13 @@ fn held_after(idx: Int, before: Held, walk: Walk) -> Held:
         return never()
     if node.kind == "method_call" and (node.value == "lock" or node.value == "unlock") and called_declaration(idx) < 0 and get_type_name(c_get_expr_type(node.children[0])) == "Mutex":
         return held_after_mutex_call(node, held, walk)
-    if node.kind == "assignment" or node.kind == "method_call":
-        return without_changed(idx, held)
+    if node.kind == "assignment" or node.kind == "method_call" or node.kind == "call" or node.kind == "spawn":
+        return without_changed(idx, held, walk.body)
     return held
 
 fn held_after_mutex_call(node: Node, held: Held, walk: Walk) -> Held:
     path := node.children[0]
-    # an element can be another mutex by the time of the `unlock()`
-    key := if locked_path_contains_index(path): "" else: locked_path_key(path)
+    key := locked_path_key(path)
     paths := held.paths.copy()
     if node.value == "lock":
         if key != "":
@@ -124,12 +126,137 @@ fn report_unlock(path: Int, is_in_block: Bool):
     note_unsure_unlock(path, "this unlocks {what}, but not every way here has its own `lock()` in the same function, so it can release a lock that a caller or another task holds", block + every)
 
 # what is still held under the same path when the node at `idx` can give a part of a path a new value
-fn without_changed(idx: Int, held: Held) -> Held:
+fn without_changed(idx: Int, held: Held, body: Int) -> Held:
+    kind := node_kind(idx)
     mut paths: Map[String, Int] := {}
     for key, path in held.paths:
-        if locked_body_reassigns(idx, path) == "":
-            paths.insert(key, path)
+        if locked_body_reassigns(idx, path) != "":
+            continue
+        if locked_path_contains_index(path) and (kind == "call" or kind == "method_call" or kind == "spawn"):
+            if not indexed_mutex_stable_across_call(path, body) and not (indexed_mutex_has_local_index(path) and builtin_cannot_mutate_mutex_list(idx)):
+                continue
+        paths.insert(key, path)
     return Held(paths)
+
+fn indexed_mutex_has_local_index(path: Int) -> Bool:
+    node := get_node(path)
+    if node.kind != "index" or node.children.len() < 2:
+        return false
+    idx_node := node.children[1]
+    if node_kind(idx_node) != "int_lit" and (node_kind(idx_node) != "ident" or is_global(idx_node)):
+        return false
+    return not locked_path_contains_index(node.children[0])
+
+# whether a non-callback builtin call cannot mutate any `List[Mutex]`
+fn builtin_cannot_mutate_mutex_list(idx: Int) -> Bool:
+    if called_declaration(idx) >= 0:
+        return false
+    node := get_node(idx)
+    if node.kind == "method_call":
+        if ",map,filter,reduce,or_else,wait_until,".contains(",{node.value},"):
+            return false
+        if node.children.is_empty():
+            return false
+        recv_tid := c_get_expr_type(node.children[0])
+        if is_error_type(recv_tid) or is_interface_value_type(recv_tid):
+            return false
+        recv_name := get_type_name(recv_tid)
+        if get_type_info(recv_tid).kind == TypeKind.Struct and not ",AtomicInt,Mutex,WaitGroup,Semaphore,".contains(",{recv_name},"):
+            return false
+        if COLLECTION_MUTATORS.contains(",{node.value},") and recv_name == "List[Mutex]":
+            return false
+        return true
+    if node.kind == "call":
+        if node.children.is_empty() or node_kind(node.children[0]) != "ident":
+            return false
+        callee := node.children[0]
+        return not definition_of_contains(callee) and not is_constructor_name(callee)
+    return false
+
+# whether `idx` is a `frozen` field path whose every intermediate field step is
+# also `frozen` and whose root is a local, parameter, `self`, or non-`mut` global.
+fn path_is_immutable_mutex_list(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind != "field_access" or node.children.len() < 1:
+        return false
+    recv_tid := c_get_expr_type(node.children[0])
+    if is_error_type(recv_tid) or not is_frozen_field(recv_tid, node.value):
+        return false
+    return path_prefix_is_immutable(node.children[0])
+
+fn path_prefix_is_immutable(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "self":
+        return true
+    if node.kind == "ident":
+        if not definition_of_contains(idx):
+            return false
+        if is_global(idx):
+            decl := definition_of_get(idx)
+            return node_kind(decl) == "binding" and not get_node(decl).value.ends_with(" mut")
+        return true
+    if node.kind == "field_access" and node.children.len() >= 1:
+        recv_tid := c_get_expr_type(node.children[0])
+        if is_error_type(recv_tid) or not is_frozen_field(recv_tid, node.value):
+            return false
+        return path_prefix_is_immutable(node.children[0])
+    return false
+
+# whether an indexed mutex path such as `locks[i]` or `s.stripes[i]` cannot be
+# mutated or swapped by an intervening call: the index is a literal or local
+# variable, and the list itself is a frozen field on an immutable prefix, or a
+# fresh non-`mut` function-local list literal that never escapes or mutates.
+fn indexed_mutex_stable_across_call(path: Int, body: Int) -> Bool:
+    if not indexed_mutex_has_local_index(path):
+        return false
+    base := get_node(path).children[0]
+    if path_is_immutable_mutex_list(base):
+        return true
+    if node_kind(base) == "ident" and definition_of_contains(base):
+        decl := definition_of_get(base)
+        if not is_global(base) and node_kind(decl) == "binding" and subtree_contains_node(body, decl):
+            dn := get_node(decl)
+            if not dn.value.ends_with(" mut") and dn.children.len() > 0 and node_kind(dn.children[dn.children.len() - 1]) == "list":
+                return not body_mutates_or_passes(body, decl)
+    return false
+
+fn subtree_contains_node(idx: Int, target: Int) -> Bool:
+    if idx == target:
+        return true
+    for child in get_node(idx).children:
+        if subtree_contains_node(child, target):
+            return true
+    return false
+
+fn assignment_lhs_uses_decl(idx: Int, decl: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "ident" and definition_of_contains(idx) and definition_of_get(idx) == decl:
+        return true
+    if (node.kind == "index" or node.kind == "field_access") and node.children.len() > 0:
+        return assignment_lhs_uses_decl(node.children[0], decl)
+    return false
+
+# whether `body` ever mutates `decl`, assigns `decl`, passes `decl` to any call,
+# stores `decl`, returns `decl`, or captures `decl` in a closure (anything other
+# than reading `decl[i]` or calling `.len()`).
+fn body_mutates_or_passes(idx: Int, decl: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind == "ident" and definition_of_contains(idx) and definition_of_get(idx) == decl:
+        return true
+    if node.kind == "binding" and idx == decl:
+        return false
+    if node.kind == "assignment" and node.children.len() >= 2:
+        if assignment_lhs_uses_decl(node.children[0], decl):
+            return true
+        return body_mutates_or_passes(node.children[0], decl) or body_mutates_or_passes(node.children[1], decl)
+    if node.kind == "index" and node.children.len() >= 2 and node_kind(node.children[0]) == "ident" and definition_of_contains(node.children[0]) and definition_of_get(node.children[0]) == decl:
+        return body_mutates_or_passes(node.children[1], decl)
+    if node.kind == "method_call" and node.children.len() == 1 and (node.value == "len" or node.value == "is_empty") and called_declaration(idx) < 0 and node_kind(node.children[0]) == "ident" and definition_of_contains(node.children[0]) and definition_of_get(node.children[0]) == decl:
+        return false
+    for child in node.children:
+        if body_mutates_or_passes(child, decl):
+            return true
+    return false
 
 fn held_after_choice(node: Node, before: Held, walk: Walk) -> Held:
     first := FIRST_BRANCH[node.kind]
@@ -148,7 +275,7 @@ fn held_after_choice(node: Node, before: Held, walk: Walk) -> Held:
 
 # a pass can start with what is held before the loop and with what the pass before it has left
 fn held_after_loop(node: Node, before: Held, walk: Walk) -> Held:
-    outer := Walk(walk.breaks, walk.repeats, walk.reports)
+    outer := Walk(walk.body, walk.breaks, walk.repeats, walk.reports)
     walk.reports = false
     mut entry := before
     mut size := -1

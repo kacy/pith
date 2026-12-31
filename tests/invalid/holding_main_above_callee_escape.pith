@@ -1,0 +1,19 @@
+# Escaping a guarded handle returned by a `holding` helper declared below the
+# caller must still be rejected with E276, including via locals and two-hop calls.
+struct Box:
+    guard mu:
+        mut items: List[Int]
+
+fn main():
+    b := Box([1, 2])
+    mut escaped: List[Int] := []
+    locked b.mu:
+        escaped = outer(b)
+    escaped.push(3)
+
+fn outer(b: Box) -> List[Int] holding b.mu:
+    x := inner(b)
+    return x
+
+fn inner(b: Box) -> List[Int] holding b.mu:
+    return b.items

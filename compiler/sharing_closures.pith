@@ -409,7 +409,9 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
 
 # a spawned call: its callee when it is a function value, its receiver, and
 # its arguments all reach the new task. its result is made on the new task and
-# reaches the one that awaits it, the way a sent value does.
+# reaches the one that awaits it, the way a sent value does. arguments and the
+# callee expression evaluate in the caller before the task starts, so closures
+# only invoked during argument evaluation stay in the caller.
 fn flow_spawn(flow: TaskFlow, call_idx: Int, at: String):
     call := get_node(call_idx)
     why := "a spawn at " + at
@@ -423,30 +425,6 @@ fn flow_spawn(flow: TaskFlow, call_idx: Int, at: String):
             continue
         flow.roots.push(arg_value(child))
         flow.root_why.push(why)
-        flow_task_part(flow, arg_value(child), "an argument that the task works out, in the spawn at " + at)
-
-# the task works out the parts of the call itself, so a function value that is used in one
-# can run there.
-fn flow_task_part(flow: TaskFlow, idx: Int, why: String):
-    node := get_node(idx)
-    is_path := node.kind == "field_access" or node.kind == "index"
-    if (is_path or node.kind == "ident" or node.kind == "self" or node.kind == "lambda") and may_reach_function(flow, idx):
-        flow.roots.push(idx)
-        flow.root_why.push(why)
-        return
-    for child, i in node.children:
-        if i == 0 and ",ident,self,field_access,index,".contains(",{node_kind(child)},") and (is_path or (is_builtin_method(node) and callback_builtin(flow.defs, idx) == "" and not may_reach_function(flow, idx))):
-            # only what the whole path gives is used, or a number such as `hooks.len()`
-            continue
-        if i == 0 and node.kind == "call" and not is_function_value_call(flow, idx):
-            continue
-        part := arg_value(child)
-        if node_kind(part) == "lambda" and callback_builtin(flow.defs, idx) != "":
-            # the alias pass follows what this one reads
-            for inner in get_node(part).children:
-                flow_task_part(flow, inner, why)
-        else:
-            flow_task_part(flow, part, why)
 
 fn flow_call(flow: TaskFlow, idx: Int, module: Int):
     node := get_node(idx)
@@ -768,7 +746,7 @@ fn note_nodes_in(flow: TaskFlow, idx: Int, owner: Int):
     flow.nodes.owners.insert(idx, owner)
     if (node.kind == "ident" or node.kind == "self") and flow.defs.contains_key(idx):
         flow.nodes.uses.get_or_insert(flow.defs[idx], []).push(idx)
-    inner := if node.kind == "lambda" or node.kind == "spawn": idx else: owner
+    inner := if node.kind == "lambda": idx else: owner
     for child in node.children:
         flow.nodes.parents.insert(child, idx)
         note_nodes_in(flow, child, inner)
@@ -798,7 +776,7 @@ fn local_stays(flow: TaskFlow, decl: Int, owner: Int, seen: Map[Int, Bool]) -> B
 fn value_stays(flow: TaskFlow, idx: Int, seen: Map[Int, Bool]) -> Bool:
     parent := flow.nodes.parents.get_default(idx, -1)
     owner := flow.nodes.owners.get_default(idx, -1)
-    if parent < 0 or node_kind(owner) == "spawn":
+    if parent < 0 or node_kind(parent) == "spawn":
         return false
     node := get_node(parent)
     kind := node.kind
@@ -857,6 +835,8 @@ fn is_container(idx: Int) -> Bool:
 
 # whether a call does nothing with its receiver or its argument `idx` but harmless things
 fn argument_stays(flow: TaskFlow, call: Int, idx: Int, seen: Map[Int, Bool]) -> Bool:
+    if node_kind(flow.nodes.parents.get_default(call, -1)) == "spawn":
+        return false
     node := get_node(call)
     is_receiver := called_method(flow.defs, call) != "" and builtin_args(call)[0] == arg_value(idx)
     if is_function_value_call(flow, call):

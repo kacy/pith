@@ -1,0 +1,23 @@
+# A global `List[Mutex]` can have elements replaced by an intervening call
+# between `lock()` and `unlock()` (E272).
+guard aux_mu:
+    mut aux_val: Int := 0
+
+fn use_mutex(m: Mutex) -> Int:
+    locked m:
+        return 1
+
+locks: List[Mutex] := [Mutex(), Mutex()]
+
+fn evil():
+    locks[0] = Mutex()
+
+fn main():
+    if false:
+        _u := use_mutex(aux_mu)
+    i := 0
+    locks[i].lock()
+    evil()
+    locks[i].unlock()
+    locked aux_mu:
+        print("{aux_val}")

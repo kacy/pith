@@ -1,0 +1,23 @@
+# Storing a handed-off struct into another member's field inside a loop creates
+# a surviving alias across the reset and must be rejected (E248).
+struct Node:
+    pub mut next: Node?
+    pub mut rows: List[Int]
+
+fn worker(n: Node) -> Int:
+    return n.rows.len()
+
+fn main():
+    out := Channel[Node](4)
+    a := Node(none, [1])
+    mut b := Node(none, [2])
+    mut i := 0
+    while i < 2:
+        a.next = b
+        out.send(b)
+        b = Node(none, [])
+        i += 1
+    t := spawn worker(out.recv().unwrap_or(Node(none, [])))
+    if let n = a.next:
+        n.rows.push(99)
+    print("{await t}")

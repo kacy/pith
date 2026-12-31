@@ -254,10 +254,11 @@ hide the buffer from these checks (E248); `io.memory_writer()` is the
 in-memory `BytesWriter` that several tasks may share, since its bytes sit
 behind a lock.
 
-A spawn evaluates its arguments on the new task. So `spawn total(xs.copy())`
-copies `xs` there, while this task may still be pushing to it, and it is
-refused unless the scope does not use `xs` again. Make the copy first and
-hand it over: `own := xs.copy()` then `spawn total(own)`.
+A spawn evaluates its arguments, method receiver, and indirect callee in the
+calling task before launching the new task. So `spawn total(xs.copy())` makes
+the copy in the caller before returning the task handle, while passing an
+argument expression that still aliases `xs` (such as `spawn total(same(xs))`)
+is still refused if this scope keeps using `xs`.
 
 A function that hands its parameter to another task, or stores it in a
 guarded collection, passes the rule on to its callers: each caller must pass a

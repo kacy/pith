@@ -1,0 +1,34 @@
+# even if `Lease` itself never crosses a task, if a shared part type (`List[Int]`)
+# inside `Lease` crosses a task elsewhere, `Drop` storing `self.conn` into `pool`
+# hides an alias from callers and must remain rejected (E248).
+struct Conn:
+    mut buf: List[Int]
+
+struct LocalPool:
+    mut idle: List[Conn]
+
+struct Lease:
+    pool: LocalPool
+    conn: Conn
+
+impl Drop for Lease:
+    fn drop():
+        self.pool.idle.push(self.conn)
+
+fn wrap(pool: LocalPool, buf: List[Int]):
+    _lease := Lease(pool, Conn(buf))
+
+fn consume(ch: Channel[List[Int]]) -> Int:
+    if let xs = ch.recv():
+        return xs.len()
+    return 0
+
+fn main():
+    ch := Channel[List[Int]](1)
+    w := spawn consume(ch)
+    pool := LocalPool([])
+    buf := [1, 2]
+    wrap(pool, buf)
+    ch.send(buf)
+    pool.idle[0].buf.push(3)
+    print("{await w}")

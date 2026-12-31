@@ -1,0 +1,24 @@
+# wrapping a parameter in a local struct and storing it under a lock still
+# propagates the store requirement to callers that keep mutating the argument (E276).
+struct Finding:
+    file: String
+    lines: List[String]
+
+guard mu:
+    mut findings: List[Finding] := []
+
+fn report(file: String, lines: List[String]):
+    locked mu:
+        f := Finding(file, lines)
+        findings.push(f)
+
+fn reader() -> Int:
+    locked mu:
+        return findings.len()
+
+fn main():
+    t := spawn reader()
+    mut hits := ["line 1"]
+    report("a.pith", hits)
+    hits.push("line 2")
+    print("{await t}")

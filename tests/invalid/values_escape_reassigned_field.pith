@@ -1,0 +1,22 @@
+# `return peers.values()` must still reject when the element struct has a
+# reassigned counted field (E276), even without a spawn.
+struct Peer:
+    mut name: String
+
+struct Registry:
+    guard mu:
+        mut peers: Map[String, Peer]
+
+impl Registry:
+    fn all() -> List[Peer]:
+        locked self.mu:
+            return self.peers.values()
+
+fn rename(p: Peer):
+    p.name = "renamed"
+
+fn main():
+    reg := Registry({"a": Peer("a")})
+    ps := reg.all()
+    rename(ps[0])
+    print(ps[0].name)

@@ -1,0 +1,18 @@
+# resetting `batch = []` after send does not clear an alias `saved` created
+# before the send (E248).
+fn worker(ch: Channel[List[Int]]) -> Int:
+    mut n := 0
+    while let b = ch.recv():
+        n += b.len()
+    return n
+
+fn main():
+    ch := Channel[List[Int]](4)
+    w := spawn worker(ch)
+    mut batch: List[Int] := [1]
+    saved := batch
+    ch.send(batch)
+    batch = []
+    saved.push(2)
+    ch.close()
+    print("{await w}")

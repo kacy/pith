@@ -55,19 +55,20 @@
 #
 # this module solves the groups of each body until no summary changes any more, and then reports.
 
-from ast import get_node
+from ast import get_node, node_kind
 from errors import Diagnostic
+from checker_guards import guarded_lock_key, guarded_segment, key_of_lock
 from checker_tables import parse_integer_string
 from program_graph import ProgramFns, is_live_fn, collect_function_values, collect_fn_function_values, slot_field_name
 from alias_state import MAX_SUMMARY_CHANGES, UNKNOWN_TYPE, Roots, AliasSummary, AliasEvent, AliasBody, AliasFlow, AliasSolve, push_local, push_source, add_types, uf_find, add_edge, add_local_source, mark_site, mark_first_site, mark_source_site, AliasGroups, list_of, is_param_source, empty_summary, keep_facts, summary_sig, reachable_groups, is_guard_source, all_sources, report_error, take_sources
 from alias_types import can_have_drop, params_of_fn, fn_value_targets, event_targets, node_may_share, call_arg, is_path, doubled_types
 from alias_events import note_alias_globals, add_alias_body, add_global_inits
-from alias_sources import alias_roots, taken_roots, add_parts, default_roots, summary_of, drop_changes_parts, mark_dropped_locals, closure_only_reads, record_param_call_arg
+from alias_sources import alias_roots, taken_roots, add_parts, default_roots, map_summary_source, summary_of, drop_changes_parts, mark_dropped_locals, closure_only_reads, record_param_call_arg
 from alias_guards import note_aliasing_guards, take_is_blocked
 from alias_stores import take_from, apply_value_store, note_all_outside, store_in_parts, store_outside, store_in_arguments, store_by_other_names, changed_by, mark_mutated, mark_escaped, apply_call
 from alias_twice import expr_has_internal_alias, note_splits, note_guards_with_doubles, note_multi_stored
 from alias_held import summarize_closures
-from alias_drops import judge_drop, summarize_cuts, values_made, is_made_by, dropped_type
+from alias_drops import judge_drop, collect_crossed_types, summarize_cuts, values_made, is_made_by, dropped_type
 from alias_judge import judge_sinks
 
 # the E248, E275, E276 and E309 errors for buffers a call, a literal or an
@@ -83,13 +84,14 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     note_aliasing_guards(af)
     solve_summaries(af)
     af.reporting = true
+    crossed := collect_crossed_types(af)
     for body, i in af.bodies:
         af.current = i
         st := AliasSolve(has_cuts: body.has_drops)
         g := alias_solve(af, body, st)
         report_alias_errors(af, body, st, g)
         if dropped_type(body) >= 0:
-            judge_drop(af, body, st, g, summarize(af, body, st, g))
+            judge_drop(af, body, st, g, summarize(af, body, st, g), crossed)
     return af.out
 
 # note the globals and add a body for each function that can run, and for the values outside of functions
@@ -267,13 +269,31 @@ fn apply_event(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent):
         # the spawned function are visible to frozen-field checks too
         apply_call(af, body, st, ev)
         # a global's or a frozen field's buffer a task returns reaches
-        # the task that awaits it, which may change it
+        # the task that awaits it, which may change it (including when returned
+        # through a parameter such as `spawn same(a.rows)`)
         for t in af.targets[ev.a]:
             if let s = summary_of(af, t):
+                tr := Roots()
                 for src in s.direct:
                     mark_source_site(st.direct_esc, src, ev.site)
+                    map_summary_source(af, ev.a, t, src, tr, false)
                 for src in s.content:
                     mark_source_site(st.direct_esc, src, ev.site)
+                    map_summary_source(af, ev.a, t, src, tr, true)
+                for src in tr.sources:
+                    if src.starts_with("g") or src.starts_with("z"):
+                        mark_source_site(st.direct_esc, src, ev.site)
+                for src in tr.held_sources:
+                    if src.starts_with("g") or src.starts_with("z"):
+                        mark_source_site(st.direct_esc, src, ev.site)
+                for l in tr.locals:
+                    for src in list_of(st.srcs, l):
+                        if src.starts_with("g") or src.starts_with("z"):
+                            mark_source_site(st.direct_esc, src, ev.site)
+                for l in tr.held_locals:
+                    for src in list_of(st.srcs, l):
+                        if src.starts_with("g") or src.starts_with("z"):
+                            mark_source_site(st.direct_esc, src, ev.site)
         r := Roots()
         default_roots(af, ev.a, r)
         mark_escaped(st, r, ev.site)
@@ -469,7 +489,7 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups) -> 
                 push_source(s.param_calls.get_or_insert(pc.what, []), src)
     for ev in body.events:
         if ev.kind == "return":
-            summarize_result(af, st, g, ev.b, s)
+            summarize_result(af, body, st, g, ev.b, ev.block, s)
         for value in values_made(af, body, st, g, ev):
             if can_have_drop(af, value.at, value.method) and is_made_by(af, body, body.decl, value.at, false):
                 for src in all_sources(st, g, value.uses):
@@ -491,8 +511,21 @@ fn summarize_changed(af: AliasFlow, st: AliasSolve, s: AliasSummary):
                 push_local(s.changed, tid)
 
 # add where the buffers of the value that the function returns at the node `result` come from
-fn summarize_result(af: AliasFlow, st: AliasSolve, g: AliasGroups, result: Int, s: AliasSummary):
+fn summarize_result(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, result: Int, block: Int, s: AliasSummary):
     r := alias_roots(af, st, result)
+    # when a `holding` function stores a fresh local into a guarded collection
+    # and returns that local while the caller still holds the lock, tag the
+    # return summary with that guard source so callers cannot leak it.
+    if block >= 0 and get_node(body.decl).children.contains(block) and not r.locals.is_empty():
+        ret_groups := reachable_groups(st, r)
+        for gs in st.guarded_stores:
+            if gs.block == block and gs.b >= 0:
+                gs_groups := reachable_groups(st, alias_roots(af, st, gs.b))
+                if gs_groups.filter(fn(gr: Int) => ret_groups.contains(gr)).len() > 0:
+                    glock := guarded_lock_key(gs.a)
+                    gseg := guarded_segment(gs.a)
+                    if glock != "" and gseg != "":
+                        push_source(s.direct, "q{glock}\t{gseg}")
     if expr_has_internal_alias(af, st, result):
         s.returns_aliased = true
     else:

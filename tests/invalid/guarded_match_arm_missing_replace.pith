@@ -1,0 +1,26 @@
+# `match job:` returning the bound value without `job = none` leaks the guarded
+# struct outside the lock in a spawning program (E276).
+struct Job:
+    args: List[String]
+
+guard mu:
+    mut job: Job? := none
+
+fn reader() -> Int:
+    locked mu:
+        return if let j = job: j.args.len() else: 0
+
+fn take_bad() -> Job?:
+    locked mu:
+        match job:
+            none => return none
+            j => return j
+
+fn main():
+    t := spawn reader()
+    locked mu:
+        job = Job(["a"])
+    if let j = take_bad():
+        j.args.push("b")
+        print("{j.args.len()}")
+    print("{await t}")

@@ -1,0 +1,20 @@
+# `if let j = job:` returning `j` without clearing `job = none` leaks the
+# guarded struct outside the lock (E276).
+struct Job:
+    args: List[String]
+
+guard mu:
+    mut job: Job? := none
+
+fn take_bad() -> Job?:
+    locked mu:
+        if let j = job:
+            return j
+    return none
+
+fn main():
+    locked mu:
+        job = Job(["a"])
+    if let j = take_bad():
+        j.args.push("b")
+        print("{j.args.len()}")

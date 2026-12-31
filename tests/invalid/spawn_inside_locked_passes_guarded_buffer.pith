@@ -1,0 +1,16 @@
+# passing a guarded mutable buffer directly in a spawn argument inside `locked`
+# is rejected because the guard still holds that list (E248).
+struct Store:
+    guard mu:
+        mut rows: List[Int]
+
+fn count_rows(xs: List[Int]) -> Int:
+    return xs.len()
+
+fn main():
+    s := Store([1, 2])
+    mut t: Task[Int]? := none
+    locked s.mu:
+        t = spawn count_rows(s.rows)
+    if let task = t:
+        print("{await task}")

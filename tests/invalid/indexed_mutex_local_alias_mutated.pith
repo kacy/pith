@@ -1,0 +1,24 @@
+# A local alias of a parameter `List[Mutex]` can be mutated through the
+# parameter during an intervening call between `lock()` and `unlock()` (E272).
+guard aux_mu:
+    mut aux_val: Int := 0
+
+fn use_mutex(m: Mutex) -> Int:
+    locked m:
+        return 1
+
+fn evil(xs: List[Mutex]):
+    xs[0] = Mutex()
+
+fn work(param_locks: List[Mutex], i: Int):
+    locks := param_locks
+    locks[i].lock()
+    evil(param_locks)
+    locks[i].unlock()
+
+fn main():
+    if false:
+        _u := use_mutex(aux_mu)
+    work([Mutex(), Mutex()], 0)
+    locked aux_mu:
+        print("{aux_val}")

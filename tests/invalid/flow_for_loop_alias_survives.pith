@@ -1,0 +1,19 @@
+# An alias captured inside a `for` loop before `out.send(batch); batch = []`
+# survives past the loop and must be rejected (E248).
+fn id_list(xs: List[Int]) -> List[Int]:
+    return xs
+
+fn worker(xs: List[Int]) -> Int:
+    return xs.len()
+
+fn main():
+    out := Channel[List[Int]](4)
+    mut batch := [1, 2]
+    mut keep := [0]
+    for _i in 0..2:
+        keep = id_list(batch)
+        out.send(batch)
+        batch = []
+    t := spawn worker(out.recv().unwrap_or([]))
+    keep.push(99)
+    print("{await t}")

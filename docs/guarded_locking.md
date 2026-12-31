@@ -91,7 +91,9 @@ error[E271]: 'bump' must be called holding scores_mu, which is not held here
 ```
 
 A method can hold a field's lock (`holding self.mu`), and a function can hold a
-parameter's (`fn bump(p: Pool) holding p.mu:`).
+parameter's (`fn bump(p: Pool) holding p.mu:`). A `holding` helper may also return a
+value guarded by the lock it holds; the caller receives that value under the same lock
+and still cannot let it escape its `locked` block (E276).
 
 Interface methods can't be marked `holding`, and neither can methods named `next`
 or `show`. Loops and string interpolation call those two for you and don't check
@@ -176,19 +178,31 @@ fn main():
 Put the new value in soon after you read the old one. Something that can fail,
 such as a call, may run between the two while only local variables have the old
 value: `inbox = load_unread()` is fine, and so is `count := size(taken)` before
-`inbox = []`. Storing `taken` anywhere else, a `return` and a `!` have to wait
-until the new value is in. So does a call of a `holding` function, a function
-value or an interface method. When you take an element, as in `taken := lists[0]`,
-a function can't get `lists` in between, since it could reorder the list.
+`inbox = []`. When only block-local, non-deferred bindings hold the taken value,
+an early `return`, `fail`, `!`, or `?` that does not hand out the taken value is
+also allowed before replacement, and a `holding` helper that only touches disjoint
+scalar fields may run in between. Storing `taken` outside the block, returning it
+before replacement, or calling a function value, interface method, or a `holding`
+helper that touches guarded buffers still has to wait until the new value is in.
+When you take an element, as in `taken := lists[0]`, a function can't get `lists`
+in between, since it could reorder the list.
 
-To take one entry out of a guarded map, use `m.take(key)`, or read `m[key]` and
-then call `m.remove(key)` in the same block. That stops working if you change the
-container between the two, or read inside a loop and replace outside it.
+You can also replace the guarded slot with `defer` (`defer inbox = []; return inbox`),
+since `defer` inside `locked` runs before the lock is released, or extract and clear an
+optional with `if let j = job: job = none; return j` or a `match` whose arms clear it,
+or rotate one whole guarded field into another (`old := self.previous;
+self.previous = self.current; self.current = {}; return old`).
+
+To take one entry out of a guarded map, use `m.take(key)`, read `m[key]` and call
+`m.remove(key)`, or read `m.get(key)` and replace it with `m.insert(key, fresh)` in the
+same block. That stops working if you change the container between the two, or read
+inside a loop and replace outside it.
 
 A few details:
 
 - `.copy()` copies one level. A copied list of lists still shares the inner lists,
-  so it can't leave.
+  so it can't leave. `m.values()` can leave when the map's value type holds no
+  unguarded shared buffer and no reassigned counted field.
 - A name you bind inside the block (`list := rooms["a"]`, a loop variable, an
   `if let`) follows the same rule as the original.
 - Passing the value to a function that only reads it is fine. Passing it to one
@@ -314,8 +328,12 @@ locals either. Use a struct.
 `scores_mu.lock()` and `scores_mu.unlock()` still work, for a lock you need to let
 go of halfway through. The function that unlocks must have locked it itself, on
 every way that leads to the `unlock()`. Otherwise it could release a lock that its
-caller still counts on, and that's E272. Touching guarded data between the two is
-still E271, so wrap the access in `locked`, or move it to a `holding` helper.
+caller still counts on, and that's E272. Indexed paths such as `locks[i].lock()` and
+`locks[i].unlock()` also work when `i` is a literal or unchanged local and the list
+cannot be mutated or swapped between the two calls (a `frozen` field on an immutable
+prefix, a fresh non-`mut` local list literal that never mutates or escapes, or only
+non-mutating builtin calls in between). Touching guarded data between the two is still
+E271, so wrap the access in `locked`, or move it to a `holding` helper.
 
 A mutex that guards nothing can be unlocked in another function, which is how you
 write a read-write lock or a turnstile. That only works while no code passes the

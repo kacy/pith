@@ -1,5 +1,5 @@
-# a task reads the list in an argument of its `spawn`. this scope doesn't change the list, but it gives
-# the list to somebody who can, while the task may still read (E248).
+# a spawn argument returns an alias to the list and hands it to the new task. this scope
+# does not change the list directly, but gives it to somebody who can (E248).
 guard mu:
     mut kept: List[Int] := []
 
@@ -9,32 +9,32 @@ struct Batch:
 struct Page:
     pub frozen rows: List[Int]
 
-fn show(n: Int) -> Int:
-    return n
-
-fn first(rows: List[Int]) -> Int:
+fn count(rows: List[Int]) -> Int:
     return rows[0]
+
+fn same(rows: List[Int]) -> List[Int]:
+    return rows
 
 fn returned() -> (List[Int], Task[Int]):
     rows := [1, 2, 3]
-    task := spawn show(first(rows))
+    task := spawn count(same(rows))
     return (rows, task)
 
 fn sent(out: Channel[List[Int]]) -> Task[Int]:
     rows := [1, 2, 3]
-    task := spawn show(first(rows))
+    task := spawn count(same(rows))
     out.send(rows)
     return task
 
 fn sent_in_a_struct(out: Channel[Batch]) -> Task[Int]:
     rows := [1, 2, 3]
-    task := spawn show(first(rows))
+    task := spawn count(same(rows))
     out.send(Batch(rows))
     return task
 
 fn put_under_a_lock() -> Task[Int]:
     rows := [1, 2, 3]
-    task := spawn show(first(rows))
+    task := spawn count(same(rows))
     locked mu:
         kept = rows
     return task
@@ -44,14 +44,14 @@ fn send(rows: List[Int], out: Channel[List[Int]]):
 
 fn sent_by_a_function(out: Channel[List[Int]]) -> Task[Int]:
     rows := [1, 2, 3]
-    task := spawn show(first(rows))
+    task := spawn count(same(rows))
     send(rows, out)
     return task
 
-# in a frozen field the list is only read, and a copy is a list of its own.
-fn only_read(out: Channel[List[Int]]) -> (Page, Task[Int]):
+# a copy is a list of its own, so the task and the channel do not share a buffer.
+fn only_copy(out: Channel[List[Int]]) -> (Page, Task[Int]):
     rows := [1, 2, 3]
-    task := spawn show(first(rows))
+    task := spawn count(rows.copy())
     out.send(rows.copy())
     return (Page(rows), task)
 
@@ -60,7 +60,7 @@ fn main():
     batches := Channel[Batch](1)
     (rows, task) := returned()
     rows[0] = 5
-    (page, last) := only_read(out)
+    (page, last) := only_copy(out)
     tasks := [task, sent(out), sent_in_a_struct(batches), put_under_a_lock(), sent_by_a_function(out), last]
     for t in tasks:
         print("{await t} {page.rows.len()}")

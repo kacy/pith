@@ -1,12 +1,14 @@
-# P0-7c: a `holding` function must not escape a mutable container protected
-# by the held guard.
+# P0-7c: a `holding` function can hand a guarded container to a caller holding
+# the lock, but that caller must not let it escape the `locked` block (E276).
 guard mu:
     mut items: List[Int] := [1]
 
-fn leak_items() -> List[Int] holding mu:
+fn borrow_items() -> List[Int] holding mu:
     return items
 
 fn main():
+    mut escaped: List[Int] := []
     locked mu:
-        xs := leak_items()
-        print(xs.len().to_string())
+        escaped = borrow_items()
+    escaped.push(2)
+    print(escaped.len().to_string())

@@ -1,0 +1,23 @@
+# a `continue` between `ch.send(orders)` and `return` re-enters the loop with
+# the sent buffer still live (E248).
+fn worker(ch: Channel[List[Int]]) -> Int:
+    mut n := 0
+    while let b = ch.recv():
+        n += b.len()
+    return n
+
+fn send_loop(ch: Channel[List[Int]]):
+    mut orders: List[Int] := []
+    for i in 0..4:
+        orders.push(i)
+        ch.send(orders)
+        if i == 1:
+            continue
+        return
+
+fn main():
+    ch := Channel[List[Int]](4)
+    w := spawn worker(ch)
+    send_loop(ch)
+    ch.close()
+    print("{await w}")

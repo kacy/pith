@@ -1,0 +1,281 @@
+# Everyday sharing relaxations:
+# - batch-and-reset loops (direct send, temp move, send+return, tree insert break)
+# - earlier-sibling scalar reads before handoff + immutable scalar/String reads after handoff
+# - parameter wrapped in local struct pushed to a list
+# - inline .map lambda returning struct built from .split
+# - user method call on struct inside a frozen list
+# - return map.values() for plain and internally guarded structs
+# - await result stored in frozen field and parallel quicksort
+# - task-local Drop returning handle to a pool that never crosses tasks
+# - indexed locks[i].lock()..locks[i].unlock() with guard mutexes used as values
+
+struct Pet:
+    owner: String
+    age: Int
+    tags: List[String]
+
+struct Finding:
+    file: String
+    lines: List[String]
+
+struct Record:
+    key: String
+    parts: List[String]
+
+struct Shard:
+    guard mu:
+        mut count: Int
+
+impl Shard:
+    fn add():
+        locked self.mu:
+            self.count += 1
+
+    fn get() -> Int:
+        locked self.mu:
+            return self.count
+
+struct Sharded:
+    frozen shards: List[Shard]
+
+struct Peer:
+    id: String
+    guard mu:
+        mut sent: Int
+
+impl Peer:
+    fn bump():
+        locked self.mu:
+            self.sent += 1
+
+    fn total() -> Int:
+        locked self.mu:
+            return self.sent
+
+struct Registry:
+    guard mu:
+        mut peers: Map[String, Peer]
+
+impl Registry:
+    fn list_peers() -> List[Peer]:
+        locked self.mu:
+            return self.peers.values()
+
+struct Bucket:
+    key: Int
+    mut items: List[Int]
+
+struct SortedPair:
+    frozen left: List[Int]
+    frozen right: List[Int]
+
+struct ConnEntry:
+    op: String
+
+struct Conn:
+    id: Int
+    mut log: List[ConnEntry]
+
+struct LocalPool:
+    mut idle: List[Conn]
+
+struct Lease:
+    pool: LocalPool
+    conn: Conn
+
+impl Drop for Lease:
+    fn drop():
+        self.pool.idle.push(self.conn)
+
+struct LockStripes:
+    frozen locks: List[Mutex]
+
+impl LockStripes:
+    fn run_locked(i: Int, total: AtomicInt):
+        self.locks[i].lock()
+        bump_atomic(total)
+        self.locks[i].unlock()
+
+fn bump_atomic(total: AtomicInt):
+    total.fetch_add(1)
+
+guard aux_mu:
+    mut aux_val: Int := 0
+
+fn use_mutex(m: Mutex) -> Int:
+    locked m:
+        return 1
+
+fn noop_task(n: Int) -> Int:
+    return n + 1
+
+fn drain_batches(ch: Channel[List[Int]]) -> Int:
+    mut sum := 0
+    while let b = ch.recv():
+        for x in b:
+            sum += x
+    return sum
+
+fn produce_direct(out: Channel[List[Int]]):
+    mut batch: List[Int] := []
+    for i in 1..=6:
+        batch.push(i)
+        if batch.len() == 2:
+            out.send(batch)
+            batch = []
+    if not batch.is_empty():
+        out.send(batch)
+    out.close()
+
+fn produce_temp(out: Channel[List[Int]]):
+    mut batch: List[Int] := []
+    for i in 1..=6:
+        batch.push(i)
+        if batch.len() == 3:
+            full := batch
+            batch = []
+            out.send(full)
+    if not batch.is_empty():
+        out.send(batch)
+    out.close()
+
+fn send_once_and_return(reply: Channel[List[Int]], limit: Int):
+    mut orders: List[Int] := []
+    for i in 1..=limit:
+        orders.push(i)
+        if i == 3:
+            reply.send(orders)
+            return
+    reply.send(orders)
+
+fn place_into_bucket(buckets: List[Bucket], target: Int):
+    mut i := 0
+    while i < buckets.len():
+        if buckets[i].key == target:
+            fresh := [target, target * 10]
+            buckets[i].items = fresh
+            break
+        i += 1
+
+fn add_finding(dst: List[Finding], file: String, lines: List[String]):
+    f := Finding(file, lines)
+    dst.push(f)
+
+fn parse_records(raw: List[String]) -> List[Record]:
+    return raw.map(fn(line: String) -> Record:
+        parts := line.split(",")
+        return Record(parts[0], parts)
+    )
+
+fn quicksort(xs: List[Int]) -> List[Int]:
+    if xs.len() <= 1:
+        return xs
+    pivot := xs[0]
+    mut lo: List[Int] := []
+    mut hi: List[Int] := []
+    for i in 1..xs.len():
+        if xs[i] < pivot:
+            lo.push(xs[i])
+        else:
+            hi.push(xs[i])
+    tl := spawn quicksort(lo)
+    sr := quicksort(hi)
+    mut out := await tl
+    out.push(pivot)
+    out.extend(sr)
+    return out
+
+fn run_local_pool() -> Int:
+    pool := LocalPool([Conn(1, [ConnEntry("a")]), Conn(2, [ConnEntry("b")])])
+    if let c = pool.idle.pop():
+        lease := Lease(pool, c)
+        lease.conn.log.push(ConnEntry("c"))
+    return pool.idle.len()
+
+fn bump_indexed(locks: List[Mutex], i: Int, total: AtomicInt):
+    locks[i].lock()
+    total.fetch_add(1)
+    locks[i].unlock()
+
+fn main():
+    # Keep a real spawn so the full sharing checker runs.
+    t0 := spawn noop_task(41)
+
+    # 1. Batch-and-reset loops + send-and-return.
+    ch1 := Channel[List[Int]](4)
+    w1 := spawn drain_batches(ch1)
+    produce_direct(ch1)
+    ch2 := Channel[List[Int]](4)
+    w2 := spawn drain_batches(ch2)
+    produce_temp(ch2)
+    ch3 := Channel[List[Int]](1)
+    send_once_and_return(ch3, 5)
+    got3 := ch3.recv().unwrap_or([])
+    print("batch: {await w1} {await w2} {got3.len()}")
+
+    # 2. Fresh store followed by break inside a loop.
+    buckets := [Bucket(1, []), Bucket(2, []), Bucket(3, [])]
+    place_into_bucket(buckets, 2)
+    print("bucket: {buckets[1].items.join(",")}")
+
+    # 3. Earlier-sibling scalar reads and post-handoff immutable field reads.
+    mut by_owner: Map[String, Pet] := {}
+    mut grouped: Map[String, List[Pet]] := {}
+    p1 := Pet("ada", 4, ["cat"])
+    by_owner[p1.owner] = p1
+    p2 := Pet("grace", 6, ["dog"])
+    grouped.get_or_insert(p2.owner, []).push(p2)
+    pet_ch := Channel[Pet](1)
+    p3 := Pet("lin", 3, ["bird"])
+    pet_ch.send(p3)
+    owner_after := p3.owner
+    age_after := p3.age
+    recv_p3 := pet_ch.recv()
+    tag_n := if let rp = recv_p3: rp.tags.len() else: 0
+    print("pets: {by_owner.len()} {grouped["grace"].len()} {owner_after}:{age_after}:{tag_n}")
+
+    # 4. Param wrapped in struct + inline .map lambda.
+    mut findings: List[Finding] := []
+    add_finding(findings, "a.pith", ["l1", "l2"])
+    recs := parse_records(["k1,v1", "k2,v2,v3"])
+    print("wrap_map: {findings[0].lines.len()} {recs.len()} {recs[1].parts.len()}")
+
+    # 5. User method on struct inside frozen list.
+    sh := Sharded([Shard(0), Shard(0)])
+    t_sh := spawn sh.shards[0].add()
+    sh.shards[1].add()
+    await t_sh
+    print("sharded: {sh.shards[0].get()} {sh.shards[1].get()}")
+
+    # 6. return peers.values() with internally guarded structs.
+    reg := Registry({"a": Peer("a", 0), "b": Peer("b", 0)})
+    peers := reg.list_peers()
+    for p in peers:
+        p.bump()
+    mut psum := 0
+    for p in reg.list_peers():
+        psum += p.total()
+    print("peers: {peers.len()} {psum}")
+
+    # 7. await into frozen struct + parallel quicksort.
+    ta := spawn quicksort([4, 1, 3])
+    tb := spawn quicksort([9, 5, 7])
+    pair := SortedPair(await ta, await tb)
+    print("qsort: {pair.left.join(",")} | {pair.right.join(",")}")
+
+    # 8. Task-local Drop returning handle to pool that never crosses tasks.
+    print("pool: {run_local_pool()}")
+
+    # 9. Indexed locks[i].lock()..locks[i].unlock() even with guard mutex used as value.
+    mut aux_sum := 0
+    if false:
+        aux_sum = use_mutex(aux_mu)
+    locked aux_mu:
+        aux_val += 1
+        aux_sum += aux_val
+    locks := [Mutex(), Mutex()]
+    total := AtomicInt(0)
+    bump_indexed(locks, 1, total)
+    stripes := LockStripes([Mutex(), Mutex()])
+    stripes.run_locked(0, total)
+    print("locks: {total.load()} {aux_sum} {await t0}")

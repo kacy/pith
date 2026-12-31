@@ -1,0 +1,246 @@
+# Guarded locking relaxations (verified with live spawn):
+# - pure scalar/Void builtin chains before take-and-replace
+# - non-tainted return/fail/! before replace when only block-local bindings hold taken value
+# - if let and match extract-and-replace on guarded optional
+# - m.get(k) + m.insert(k, fresh) and mutually exclusive map replace branches
+# - disjoint scalar holding helper during whole-guard take
+# - pure scalar read from taken struct before replace
+# - defer rows = []; return rows inside locked
+# - whole-guard rotation (previous = current; current = {}) and push-then-reset
+# - non-overlapping pop/take with separate peek/.keys()/.copy() functions
+# - holding helper returning guarded element to caller holding the lock
+
+struct Cart:
+    items: List[String]
+
+struct Due:
+    id: Int
+    tasks: List[String]
+
+struct Slot:
+    next_id: Int
+    items: List[String]
+
+struct Job:
+    name: String
+    args: List[String]
+
+struct Logger:
+    guard mu:
+        mut lines: List[String]
+        mut batches: List[List[String]]
+
+impl Logger:
+    fn add_line(line: String, max: Int) -> List[String]?:
+        locked self.mu:
+            self.lines.push(line)
+            if self.lines.len() >= max:
+                full := self.lines
+                self.lines = []
+                return full
+        return none
+
+    fn rotate_batch():
+        locked self.mu:
+            self.batches.push(self.lines)
+            self.lines = []
+
+    fn batch_count() -> Int:
+        locked self.mu:
+            return self.batches.len()
+
+struct Window:
+    guard mu:
+        mut previous: Map[String, Int]
+        mut current: Map[String, Int]
+
+impl Window:
+    fn rotate() -> Map[String, Int]:
+        locked self.mu:
+            old := self.previous
+            self.previous = self.current
+            self.current = {}
+            return old
+
+struct NodeBox:
+    id: Int
+    mut edges: List[Int]
+
+guard store_mu:
+    mut carts: Map[String, Cart] := {}
+    mut rows: List[String] := []
+    mut ticks: Int := 0
+    mut pending: Job? := none
+    mut slots: Map[String, List[Int]] := {}
+    mut due_box: Due := Due(1, [])
+    mut queue: List[List[Int]] := []
+    mut nodes: Map[Int, NodeBox] := {}
+
+fn bump_ticks() holding store_mu:
+    ticks += 1
+
+fn check_ok(flag: Bool) -> Int!:
+    if not flag:
+        fail "stop"
+    return 1
+
+fn take_cart_items(user: String) -> List[String]:
+    locked store_mu:
+        if not carts.contains_key(user) or carts[user].items.is_empty():
+            return []
+        out := carts[user].items
+        carts[user].items = []
+        return out
+
+fn take_rows_guarded(flag: Bool) -> List[String]!:
+    locked store_mu:
+        out := rows
+        _n := check_ok(flag)!
+        if out.is_empty():
+            return []
+        bump_ticks()
+        rows = []
+        return out
+
+fn take_rows_defer() -> List[String]:
+    locked store_mu:
+        defer rows = []
+        return rows
+
+fn take_job_if_let() -> Job?:
+    locked store_mu:
+        if let j = pending:
+            pending = none
+            return j
+    return none
+
+fn take_job_match() -> Job?:
+    locked store_mu:
+        match pending:
+            none => return none
+            j =>
+                pending = none
+                return j
+
+fn swap_slot_get_insert(k: String, fresh: List[Int]) -> List[Int]?:
+    locked store_mu:
+        if let old = slots.get(k):
+            slots.insert(k, fresh)
+            return old
+        slots.insert(k, fresh)
+    return none
+
+fn swap_slot_branch(k: String, data: List[Int]) -> List[Int]:
+    locked store_mu:
+        if not slots.contains_key(k):
+            slots[k] = data
+            return []
+        old := slots[k]
+        slots[k] = data
+        return old
+
+fn take_due_with_scalar_read() -> (Due, Slot):
+    locked store_mu:
+        due := due_box
+        next_slot := Slot(due.id + 1, [])
+        due_box = Due(due.id + 1, [])
+        return (due, next_slot)
+
+fn peek_queue_keys_and_len() -> Int:
+    locked store_mu:
+        ks := slots.keys()
+        cp := queue.copy()
+        return ks.len() + cp.len()
+
+fn pop_queue_item() -> List[Int]?:
+    locked store_mu:
+        return queue.pop()
+
+fn get_or_create_node(id: Int) -> NodeBox holding store_mu:
+    if let existing = nodes.get(id):
+        return existing
+    n := NodeBox(id, [])
+    nodes[id] = n
+    return n
+
+fn worker_bg() -> Int:
+    locked store_mu:
+        return 42
+
+fn main():
+    bg := spawn worker_bg()
+
+    # 1. Cart take with pure scalar chain before take.
+    locked store_mu:
+        carts["ada"] = Cart(["book", "pen"])
+    c1 := take_cart_items("ada")
+    c2 := take_cart_items("ada")
+    print("cart: {c1.len()} {c2.len()}")
+
+    # 2. Local-only take with `!`, non-tainted early return, disjoint holding helper, and defer.
+    locked store_mu:
+        rows = ["r1", "r2"]
+    r_fail := take_rows_guarded(false) catch ["err"]
+    r_ok := take_rows_guarded(true) catch ["err"]
+    locked store_mu:
+        rows = ["d1", "d2", "d3"]
+    r_def := take_rows_defer()
+    mut rows_left := -1
+    locked store_mu:
+        rows_left = rows.len()
+    print("rows: {r_fail[0]} {r_ok.len()} {r_def.len()} {rows_left}")
+
+    # 3. if let and match extract-and-replace.
+    locked store_mu:
+        pending = Job("j1", ["a"])
+    j1 := take_job_if_let()
+    locked store_mu:
+        pending = Job("j2", ["b", "c"])
+    j2 := take_job_match()
+    j1n := if let x = j1: x.name else: "none"
+    j2n := if let x = j2: x.name else: "none"
+    print("jobs: {j1n} {j2n}")
+
+    # 4. Map get+insert and mutually exclusive branches.
+    s0 := swap_slot_get_insert("k", [1, 2])
+    s1 := swap_slot_get_insert("k", [3, 4, 5])
+    s2 := swap_slot_branch("k", [6])
+    s3 := swap_slot_branch("k2", [7, 8])
+    s0n := if let v = s0: v.len() else: -1
+    s1n := if let v = s1: v.len() else: -1
+    print("slots: {s0n} {s1n} {s2.len()} {s3.len()}")
+
+    # 5. Scalar read from taken struct before replace.
+    locked store_mu:
+        due_box = Due(10, ["x"])
+    (due_out, slot_out) := take_due_with_scalar_read()
+    print("due: {due_out.id}:{due_out.tasks.len()} {slot_out.next_id}")
+
+    # 6. Logger batch + rotation and Window whole-guard rotation.
+    log := Logger([], [])
+    _a := log.add_line("one", 2)
+    full := log.add_line("two", 2)
+    _b := log.add_line("three", 5)
+    log.rotate_batch()
+    win := Window({"p": 1}, {"c": 2})
+    old_w := win.rotate()
+    old_w2 := win.rotate()
+    fn_len := if let f = full: f.len() else: 0
+    print("rot: {fn_len} {log.batch_count()} {old_w["p"]} {old_w2["c"]}")
+
+    # 7. Non-overlapping peek/copy and pop.
+    locked store_mu:
+        queue.push([10, 20])
+    pk := peek_queue_keys_and_len()
+    popped := pop_queue_item()
+    pop_n := if let v = popped: v.len() else: 0
+    print("queue: {pk} {pop_n}")
+
+    # 8. holding helper returning guarded element to caller holding lock.
+    mut edge_count := 0
+    locked store_mu:
+        nb := get_or_create_node(7)
+        nb.edges.push(99)
+        nb2 := get_or_create_node(7)
+        edge_count = nb2.edges.len()
+    print("node: {edge_count} bg={await bg}")

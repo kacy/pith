@@ -1,0 +1,22 @@
+# modifying the index between `locks[i].lock()` and `locks[i].unlock()` unlocks
+# a different mutex and must be rejected when guard mutexes are used as values (E272).
+guard aux_mu:
+    mut aux_val: Int := 0
+
+fn use_mutex(m: Mutex) -> Int:
+    locked m:
+        return 1
+
+fn bad_unlock(locks: List[Mutex]):
+    mut i := 0
+    locks[i].lock()
+    i += 1
+    locks[i].unlock()
+
+fn main():
+    if false:
+        _u := use_mutex(aux_mu)
+    locks := [Mutex(), Mutex()]
+    bad_unlock(locks)
+    locked aux_mu:
+        print("{aux_val}")

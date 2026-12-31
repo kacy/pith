@@ -1,0 +1,207 @@
+# Caller-side argument evaluation for `spawn`:
+# - arguments, method receivers, and indirect callees run in the caller before the task starts
+# - reading a caller-held lock in an argument does not deadlock
+# - `!`, `?`, and `return` inside spawn arguments exit the caller before starting the task
+# - `.copy()`, closures, slices, widening, interfaces, arrays, and weak locals work directly
+
+struct Counter:
+    guard mu:
+        mut value: Int
+        mut log: List[Int]
+
+impl Counter:
+    fn current() -> Int:
+        locked self.mu:
+            return self.value
+
+    fn current_holding() -> Int holding self.mu:
+        return self.value
+
+    fn snapshot_holding() -> List[Int] holding self.mu:
+        return self.log.copy()
+
+struct Worker:
+    tag: String
+
+impl Worker:
+    fn run(n: Int) -> String:
+        return "{self.tag}:{n}"
+
+struct Job:
+    pub mut run: fn(Int) -> Int
+
+struct Box[T]:
+    pub v: T
+
+struct Rows:
+    pub wrap: List[Int]
+
+interface Label:
+    fn label() -> String
+
+struct Badge:
+    name: String
+
+impl Label for Badge:
+    fn label() -> String:
+        return self.name
+
+fn wrap[T](x: T) -> T:
+    return x
+
+fn add_one(n: Int) -> Int:
+    return n + 1
+
+fn sum_list(xs: List[Int]) -> Int:
+    mut s := 0
+    for x in xs:
+        s += x
+    return s
+
+fn record_and_double(started: AtomicInt, n: Int, tag: String) -> String:
+    started.fetch_add(1)
+    return "{tag}={n * 2}"
+
+fn risky(n: Int) -> Int!:
+    if n < 0:
+        fail "neg {n}"
+    return n
+
+fn maybe_num(flag: Bool) -> Int?:
+    if flag:
+        return 7
+    return none
+
+fn test_try_arg(started: AtomicInt, n: Int) -> String!:
+    t := spawn record_and_double(started, risky(n)!, "ok")
+    return await t
+
+fn test_opt_arg(started: AtomicInt, flag: Bool) -> String!:
+    t := spawn record_and_double(started, maybe_num(flag)?, "opt")
+    return await t
+
+fn format_try_err(started: AtomicInt, n: Int) -> String:
+    return test_try_arg(started, n) catch e:
+        return "caught:{e}"
+
+fn test_return_arg(started: AtomicInt, n: Int) -> String:
+    t := spawn record_and_double(started, if n == 0: return "early" else: n, "ret")
+    return await t
+
+fn test_hidden_generic_try(n: Int, Box: List[Int]) -> Int!:
+    wrap_list := [10, 20, 30]
+    rows := Rows([40, 50])
+    a := spawn add_one(wrap_list[risky(n)!])
+    b := spawn add_one(Box[risky(n)!])
+    c := spawn add_one(rows.wrap[risky(n)!])
+    d := spawn add_one(wrap[Int](risky(n)!))
+    e := spawn add_one(Box[Int](risky(n)!).v)
+    return await a + await b + await c + await d + await e
+
+fn make_worker(events: List[String], tag: String) -> Worker:
+    events.push("mk:{tag}")
+    return Worker(tag)
+
+fn take_opt(x: Int?) -> Int:
+    return x.unwrap_or(-1)
+
+fn take_res(x: Int!) -> Int:
+    return x catch -1
+
+fn take_label(x: Label) -> String:
+    return x.label()
+
+fn sum_arr(a: Array[Int, 3]) -> Int:
+    return a[0] + a[1] + a[2]
+
+fn check_weak(w: Worker?) -> String:
+    if let wk = w:
+        return wk.tag
+    return "gone"
+
+fn merge_sorted(a: List[Int], b: List[Int]) -> List[Int]:
+    mut out: List[Int] := []
+    mut i := 0
+    mut j := 0
+    while i < a.len() and j < b.len():
+        if a[i] <= b[j]:
+            out.push(a[i])
+            i += 1
+        else:
+            out.push(b[j])
+            j += 1
+    while i < a.len():
+        out.push(a[i])
+        i += 1
+    while j < b.len():
+        out.push(b[j])
+        j += 1
+    return out
+
+fn merge_sort(xs: List[Int]) -> List[Int]:
+    if xs.len() <= 1:
+        return xs
+    mid := xs.len() / 2
+    left := spawn merge_sort(xs.slice(0, mid))
+    right := merge_sort(xs.slice(mid, xs.len()))
+    return merge_sorted(await left, right)
+
+fn main():
+    # 1. Reading caller-held lock in spawn arguments does not deadlock.
+    c := Counter(value: 41, log: [1, 2, 3])
+    mut tasks: List[Task[Int]] := []
+    locked c.mu:
+        tasks.push(spawn add_one(c.value))
+        tasks.push(spawn add_one(c.current_holding()))
+        tasks.push(spawn sum_list(c.snapshot_holding()))
+    print("locked: {await tasks[0]} {await tasks[1]} {await tasks[2]} {c.current()}")
+
+    # 2. Inline copy and local closure called in caller while caller mutates list.
+    mut xs := [1, 2, 3]
+    size := fn() => xs.len()
+    t_copy := spawn sum_list(xs.copy())
+    t_cb := spawn add_one(size())
+    xs.push(100)
+    print("copy_cb: {await t_copy} {await t_cb} {xs.len()}")
+
+    # 3. Early exits (!, ?, return) run in caller before task launch.
+    started := AtomicInt(0)
+    ok_res := test_try_arg(started, 5) catch "err"
+    err_res := format_try_err(started, -2)
+    opt_some := test_opt_arg(started, true) catch "none"
+    opt_none := test_opt_arg(started, false) catch "none"
+    ret_early := test_return_arg(started, 0)
+    ret_run := test_return_arg(started, 4)
+    print("exits: {ok_res} | {err_res} | {opt_some} | {opt_none} | {ret_early} | {ret_run} | started={started.load()}")
+
+    # 4. Hidden-generic index vs type arg with `!`.
+    hg := test_hidden_generic_try(1, [5, 6]) catch -1
+    hg_err := test_hidden_generic_try(-1, [5, 6]) catch -1
+    print("hidden_gen: {hg} {hg_err}")
+
+    # 5. Method receiver, closure field, and list-indexed callee evaluated in caller.
+    mut events: List[String] := []
+    t_meth := spawn make_worker(events, "w1").run(9)
+    mut job := Job(fn(n: Int) => n + 10)
+    t_field := spawn (job.run)(5)
+    job.run = fn(n: Int) => n + 99
+    mut runs := [fn(n: Int) => n * 3]
+    t_idx := spawn (runs[0])(4)
+    runs.clear()
+    print("callee: {await t_meth} {await t_field} {await t_idx} {events.len()}")
+
+    # 6. Widening, interface coercion, array value copy, and weak local.
+    t_opt := spawn take_opt(12)
+    t_res := spawn take_res(risky(13))
+    t_iface := spawn take_label(Badge("gold"))
+    mut arr := Array[Int, 3](2)
+    t_arr := spawn sum_arr(arr)
+    arr[0] = 99
+    strong_w := Worker("alive")
+    weak wref := strong_w
+    t_weak := spawn check_weak(wref)
+    print("kinds: {await t_opt} {await t_res} {await t_iface} {await t_arr} {await t_weak}")
+
+    # 7. Parallel merge sort slicing directly in spawn arg.
+    sorted := merge_sort([9, 3, 7, 1, 8, 2, 6, 4, 5])
+    print("sorted: {sorted.join(",")}")

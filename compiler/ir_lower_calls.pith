@@ -1494,6 +1494,11 @@ fn ir_emit_inline_map_search(node: Node, mname: String, minfo: IrInlineMapInfo, 
     mut r := map_r
     if mname == "remove" and not is_part:
         ir_emit_call2(ir_reg(), minfo.call("map_remove_inline"), "void", map_r, regs[1])
+    elif mname == "contains_key" and not is_part:
+        # not the search of `get` and a comparison: a program that uses both has a copy of the
+        # search for each, whose branches the processor predicts better
+        r = ir_reg()
+        ir_emit_call2(r, minfo.call("map_contains_key_inline"), "bool", map_r, regs[1])
     else:
         args := ir_fused_search_args(key, map_r, regs.slice(1, regs.len()))
         place_r := ir_emit_map_find(key.search + "_inline", args.len(), ir_join_arg_regs(args))

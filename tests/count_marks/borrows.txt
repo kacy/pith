@@ -391,3 +391,69 @@ func f 2 void; param s; param each; load 1 s; iconst 2 0; iconst 3 1; call 4 pit
 call 6 pith_list_get_value string 2 4 2; callc 7 5 int 1 6; call 8 pith_print_cstr void 1 6; call 9 pith_list_release_handle void 1 4; iconst 99 0; ret 99; endfunc
 > f: `callc 7 5 int 1 6` can drop 6 while it still uses it
 > f: `call 8 pith_print_cstr void 1 6` uses 6, which `callc 7 5 int 1 6` can have dropped
+
+== a parameter overwritten on one branch with a fresh list is not private
+func f 3 void; param xs; param cond; param each; mark kind cond bool; load 1 cond; brif 1 L1 L2
+label L1; iconst 2 1; call 3 pith_list_new list 1 2; store xs 3; jmp L2
+label L2; load 4 xs; load 5 each; iconst 6 0; call 7 pith_list_get_value string 2 4 6; callc 8 5 int 1 7; call 9 pith_print_cstr void 1 7; iconst 99 0; ret 99; endfunc
+> f: `callc 8 5 int 1 7` can drop 7 while it still uses it
+> f: `call 9 pith_print_cstr void 1 7` uses 7, which `callc 8 5 int 1 7` can have dropped
+
+== a slot that mixes a borrowed map copy and a fresh list still depends on the map
+func f 3 void; param m; param s; param cond; mark kind cond bool; load 1 cond; brif 1 L1 L2
+label L1; load 2 m; call 3 map_values_borrowed list 1 2; store items 3; jmp L3
+label L2; load 4 s; call 5 pith_cstring_retain void 1 4; iconst 6 1; iconst 7 1; iconst 8 0; call 9 pith_list_of list 10 6 7 4 8 8 8 8 8 8 8; store items 9; jmp L3
+label L3; load 10 items; iconst 11 0; call 12 pith_list_get_value string 2 10 11; load 13 m; call 14 map_clear void 1 13; call 15 pith_print_cstr void 1 12; load 16 items; call 17 pith_list_release_handle void 1 16; iconst 99 0; ret 99; endfunc
+> f: `call 15 pith_print_cstr void 1 12` uses 12, which `call 14 map_clear void 1 13` can have dropped
+
+== pushing into an untagged list before list_extend does not count as private
+func f 3 void; param s; param src; param each; load 1 s; load 2 src; iconst 3 0; call 4 pith_list_new list 1 3; call 5 pith_list_push_value void 2 4 1; call 6 list_extend void 2 4 2; load 7 each; iconst 8 0
+call 9 pith_list_get_value string 2 4 8; callc 10 7 int 1 9; call 11 pith_print_cstr void 1 9; call 12 pith_list_release_handle void 1 4; iconst 99 0; ret 99; endfunc
+> f: `callc 10 7 int 1 9` can drop 9 while it still uses it
+> f: `call 11 pith_print_cstr void 1 9` uses 9, which `callc 10 7 int 1 9` can have dropped
+
+== pushing into an untagged list after list_extend does not count as private
+func f 3 void; param s; param src; param each; load 1 s; load 2 src; iconst 3 0; call 4 pith_list_new list 1 3; call 5 list_extend void 2 4 2; call 6 pith_list_push_value void 2 4 1; load 7 each; iconst 8 0
+call 9 pith_list_get_value string 2 4 8; callc 10 7 int 1 9; call 11 pith_print_cstr void 1 9; call 12 pith_list_release_handle void 1 4; iconst 99 0; ret 99; endfunc
+> f: `callc 10 7 int 1 9` can drop 9 while it still uses it
+> f: `call 11 pith_print_cstr void 1 9` uses 9, which `callc 10 7 int 1 9` can have dropped
+
+== pushing into a borrowed map value copy does not count as private
+func f 3 void; param m; param s; param each; load 1 m; load 2 s; call 3 map_values_borrowed list 1 1; call 4 pith_list_push_value void 2 3 2; load 5 each; iconst 6 0
+call 7 pith_list_get_value string 2 3 6; callc 8 5 int 1 7; call 9 pith_print_cstr void 1 7; call 10 pith_list_release_handle void 1 3; iconst 99 0; ret 99; endfunc
+> f: `callc 8 5 int 1 7` can drop 7 while it still uses it
+> f: `call 9 pith_print_cstr void 1 7` uses 7, which `callc 8 5 int 1 7` can have dropped
+
+== copying a borrowed map value list with list_extend does not make it self-owning
+func f 2 void; param m; param each; load 1 m; call 2 map_values_borrowed list 1 1; iconst 3 0; call 4 pith_list_new list 1 3; call 5 list_extend void 2 4 2; load 6 each; iconst 7 0
+call 8 pith_list_get_value string 2 4 7; call 9 map_clear void 1 1; call 10 pith_print_cstr void 1 8; call 11 pith_list_release_handle void 1 4; call 12 pith_list_release_handle void 1 2; iconst 99 0; ret 99; endfunc
+> f: `call 10 pith_print_cstr void 1 8` uses 8, which `call 9 map_clear void 1 1` can have dropped
+
+== reading a fresh counted list literal with pith_list_get_opt_pair keeps it private
+func f 2 void; param s; param each; load 1 s; call 2 pith_cstring_retain void 1 1; iconst 3 1; iconst 4 1; iconst 5 0; call 6 pith_list_of list 10 3 4 1 5 5 5 5 5 5 5; load 7 each; iconst 8 0
+rcall 9 10 pith_list_get_opt_pair string 2 6 8; callc 11 7 int 1 10; call 12 pith_print_cstr void 1 10; call 13 pith_list_release_handle void 1 6; iconst 99 0; ret 99; endfunc
+
+== a borrowed map value list that escapes to a global still depends on the map
+global __g_items list
+func f 1 void; param m; load 1 m; call 2 map_values_borrowed list 1 1; store __g_items 2; iconst 3 0
+call 4 pith_list_get_value string 2 2 3; call 5 map_clear void 1 1; call 6 pith_print_cstr void 1 4; call 7 pith_list_release_handle void 1 2; iconst 99 0; ret 99; endfunc
+> f: `call 6 pith_print_cstr void 1 4` uses 4, which `call 5 map_clear void 1 1` can have dropped
+
+== a slot mixing a counted list and a non-counted copy is not private across a push
+func f 4 void; param m; param s; param cond; param each; mark kind cond bool; load 1 cond; brif 1 L1 L2
+label L1; iconst 2 1; call 3 pith_list_new list 1 2; store items 3; jmp L3
+label L2; load 4 m; call 5 map_values list 1 4; store items 5; jmp L3
+label L3; load 6 items; load 7 s; call 8 pith_list_push_value void 2 6 7; load 9 each; iconst 10 0; call 11 pith_list_get_value string 2 6 10; callc 12 9 int 1 11; call 13 pith_print_cstr void 1 11; call 14 pith_list_release_handle void 1 6; iconst 99 0; ret 99; endfunc
+> f: `callc 12 9 int 1 11` can drop 11 while it still uses it
+> f: `call 13 pith_print_cstr void 1 11` uses 11, which `callc 12 9 int 1 11` can have dropped
+
+== a fresh counted list filled with list_extend stays private while nothing else holds it
+func f 2 void; param src; param each; load 1 src; iconst 2 1; call 3 pith_list_new list 1 2; call 4 list_extend void 2 3 1; load 5 each; iconst 6 0
+label L1; call 7 pith_list_get_value string 2 3 6; callc 8 5 int 1 7; call 9 pith_print_cstr void 1 7; brif 8 L1 L2
+label L2; call 10 pith_list_release_handle void 1 3; iconst 99 0; ret 99; endfunc
+
+== an unknown instruction disqualifies fresh list literals from being private
+func f 2 void; param s; param each; load 1 s; call 2 pith_cstring_retain void 1 1; iconst 3 1; iconst 4 1; iconst 5 0; call 6 pith_list_of list 10 3 4 1 5 5 5 5 5 5 5; load 7 each; iconst 8 0
+bogus 6; call 9 pith_list_get_value string 2 6 8; callc 10 7 int 1 9; call 11 pith_print_cstr void 1 9; call 12 pith_list_release_handle void 1 6; iconst 99 0; ret 99; endfunc
+> f: `callc 10 7 int 1 9` can drop 9 while it still uses it
+> f: `call 11 pith_print_cstr void 1 9` uses 9, which `callc 10 7 int 1 9` can have dropped

@@ -4,7 +4,7 @@ use super::{
     release_buffer, with_list_mut_handle, with_list_ref_handle, ListImpl, ListTypeTag, PithList,
 };
 use crate::child_kind;
-use crate::cycle::{cycle_gc_enabled, cycle_suspect, graveyard_defer, CYCLE_KIND_LIST};
+use crate::cycle::{cycle_gc_enabled, cycle_suspect, graveyard_defer};
 use crate::handle::magic_ok_for;
 use crate::quarantine;
 use std::sync::atomic::Ordering;
@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 unsafe fn suspect_cycle(list: &ListImpl, ptr: usize) {
     if list.cycle_flags.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
         // SAFETY: Caller still holds a strong count on `ptr` across `cycle_suspect`.
-        unsafe { cycle_suspect(ptr, CYCLE_KIND_LIST) };
+        unsafe { cycle_suspect(ptr, child_kind::LIST) };
     }
 }
 
@@ -70,7 +70,7 @@ pub(crate) unsafe fn pith_list_release(list: PithList) {
     };
     crate::perf_count(&crate::PERF_LIST_FREES, 1);
     if buffered {
-        graveyard_defer(list.ptr as usize, CYCLE_KIND_LIST);
+        graveyard_defer(list.ptr as usize, child_kind::LIST);
     } else {
         // SAFETY: Last owner, magic scrubbed, not deferred to graveyard.
         unsafe { drop_list_shell(list.ptr as *mut ListImpl) };
@@ -172,7 +172,7 @@ pub(crate) unsafe fn cycle_list_free_dead(handle: i64) {
     unsafe { (*(handle as *mut ListImpl)).magic = 0 };
     crate::perf_count(&crate::PERF_LIST_FREES, 1);
     if buffered && cycle_gc_enabled() {
-        graveyard_defer(handle as usize, CYCLE_KIND_LIST);
+        graveyard_defer(handle as usize, child_kind::LIST);
         return;
     }
     // SAFETY: Magic scrubbed and not deferred to graveyard.

@@ -8,6 +8,7 @@
 //! handle from something that another task owns, and that task can let go meanwhile.
 
 use super::sync_handle::dec_count;
+use crate::child_kind;
 use crate::collections::list::{cycle_child_code, element_tag_from_code, release_element, ListTypeTag};
 use crate::handle;
 use crate::quarantine::{self, Kind, Op};
@@ -153,12 +154,7 @@ impl Channel {
     fn suspect(&self) {
         if self.cycle_flags.fetch_or(BUFFERED, Ordering::Relaxed) & BUFFERED == 0 {
             // SAFETY: the caller holds a count, so the channel lives through the call.
-            unsafe {
-                crate::cycle::cycle_suspect(
-                    self as *const Channel as usize,
-                    crate::cycle::CYCLE_KIND_CHANNEL,
-                );
-            }
+            unsafe { crate::cycle::cycle_suspect(self as *const Channel as usize, child_kind::CHANNEL) };
         }
     }
 }
@@ -271,7 +267,7 @@ unsafe fn free(channel: *mut Channel) {
     crate::perf_count(&crate::PERF_CHANNEL_FREES, 1);
     crate::perf_count(&crate::PERF_CHANNEL_FREED_BYTES, size);
     if is_buffered && crate::cycle::cycle_gc_enabled() {
-        crate::cycle::graveyard_defer(channel as usize, crate::cycle::CYCLE_KIND_CHANNEL);
+        crate::cycle::graveyard_defer(channel as usize, child_kind::CHANNEL);
     } else {
         // SAFETY: as above.
         unsafe { cycle_drop_channel_shell(channel as usize) };

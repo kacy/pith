@@ -6,13 +6,7 @@ use super::tracers::{
     install_visit_hook, invoke_tracer, tracer_for_dtor, traced_children_push,
     traced_children_take, USER_DROPS,
 };
-use super::{
-    CYCLE_KIND_CHANNEL, CYCLE_KIND_CLOSURE, CYCLE_KIND_LIST, CYCLE_KIND_STRUCT,
-};
-use crate::child_kind::{
-    CHANNEL as CHILD_KIND_CHANNEL, CLOSURE as CHILD_KIND_CLOSURE, LIST as CHILD_KIND_LIST,
-    STRUCT as CHILD_KIND_STRUCT,
-};
+use crate::child_kind;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -71,19 +65,19 @@ pub(super) extern "C" fn collector_visit(child: i64, kind: i64) {
 /// corpse, or a miscarried edge), in which case it never joins the graph.
 unsafe fn real_strong_count(ptr: usize, kind: u8) -> Option<i64> {
     match kind {
-        CHILD_KIND_STRUCT => {
+        child_kind::STRUCT => {
             // SAFETY: Caller holds STW and `ptr` came from a root or traced struct edge.
             unsafe { crate::runtime_core::cycle_struct_strong_count(ptr as i64) }.map(i64::from)
         }
-        CHILD_KIND_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: Caller holds STW and `ptr` came from a root or traced closure edge.
             unsafe { crate::runtime_core::cycle_closure_strong_count(ptr as i64) }
         }
-        CHILD_KIND_LIST => {
+        child_kind::LIST => {
             // SAFETY: Caller holds STW and `ptr` came from a root or traced list edge.
             unsafe { crate::collections::list::cycle_list_strong_count(ptr as i64) }.map(i64::from)
         }
-        CHILD_KIND_CHANNEL => {
+        child_kind::CHANNEL => {
             // SAFETY: Caller holds STW and `ptr` came from a root or traced channel edge.
             unsafe { crate::concurrency::channel::cycle_channel_strong_count(ptr as i64) }
         }
@@ -92,13 +86,13 @@ unsafe fn real_strong_count(ptr: usize, kind: u8) -> Option<i64> {
 }
 
 #[inline(always)]
-fn is_cycle_child_kind(kind: u8) -> bool {
+fn is_cycle_kind(kind: u8) -> bool {
     matches!(
         kind,
-        CHILD_KIND_LIST
-            | CHILD_KIND_STRUCT
-            | CHILD_KIND_CLOSURE
-            | CHILD_KIND_CHANNEL
+        child_kind::LIST
+            | child_kind::STRUCT
+            | child_kind::CLOSURE
+            | child_kind::CHANNEL
     )
 }
 
@@ -113,13 +107,13 @@ fn is_cycle_child_kind(kind: u8) -> bool {
 /// - lists and maps enumerate the values they own counts on.
 pub(super) unsafe fn children_of(ptr: usize, kind: u8) -> Vec<(usize, u8)> {
     let mut children: Vec<(usize, u8)> = Vec::new();
-    let mut push = |child: i64, child_kind: u8| {
-        if child != 0 && is_cycle_child_kind(child_kind) {
-            children.push((child as usize, child_kind));
+    let mut push = |child: i64, kind: u8| {
+        if child != 0 && is_cycle_kind(kind) {
+            children.push((child as usize, kind));
         }
     };
     match kind {
-        CHILD_KIND_STRUCT => {
+        child_kind::STRUCT => {
             // SAFETY: Caller holds STW and `ptr` validated as a live struct.
             let dtor = unsafe { crate::runtime_core::cycle_struct_dtor_slot(ptr as i64) };
             if dtor != 0 {
@@ -132,15 +126,15 @@ pub(super) unsafe fn children_of(ptr: usize, kind: u8) -> Vec<(usize, u8)> {
                 }
             }
         }
-        CHILD_KIND_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: Caller holds STW and `ptr` validated as a live closure.
             unsafe { crate::runtime_core::cycle_closure_children(ptr as i64, &mut push) };
         }
-        CHILD_KIND_LIST => {
+        child_kind::LIST => {
             // SAFETY: Caller holds STW and `ptr` validated as a live list.
             unsafe { crate::collections::list::cycle_list_children(ptr as i64, &mut push) };
         }
-        CHILD_KIND_CHANNEL => {
+        child_kind::CHANNEL => {
             // SAFETY: Caller holds STW and `ptr` validated as a live channel.
             unsafe { crate::concurrency::channel::cycle_channel_children(ptr as i64, &mut push) };
         }
@@ -293,7 +287,7 @@ pub(super) fn keep_user_drops(nodes: &mut HashMap<usize, Node>, mut dtor_slot: i
         .iter()
         .filter(|(&ptr, node)| {
             node.color == Color::White
-                && node.kind == CHILD_KIND_STRUCT
+                && node.kind == child_kind::STRUCT
                 && user_drops.contains(&(dtor_slot(ptr) as usize))
         })
         .map(|(&ptr, _)| ptr)
@@ -369,7 +363,7 @@ pub(super) unsafe fn guard_white(ptr: usize, kind: u8) {
         // a struct takes the destructor guard instead, which a weak upgrade
         // refuses: a drop running during teardown must not revive a white
         // through a weak reference, since its shell is freed below.
-        CHILD_KIND_STRUCT => {
+        child_kind::STRUCT => {
             // SAFETY: `ptr` is a validated white struct under STW.
             unsafe {
                 crate::runtime_core::cycle_struct_guard_strong(
@@ -378,17 +372,17 @@ pub(super) unsafe fn guard_white(ptr: usize, kind: u8) {
                 );
             }
         }
-        CHILD_KIND_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: `ptr` is a validated white closure under STW.
             unsafe { crate::runtime_core::cycle_closure_guard_strong(ptr as i64, WHITE_GUARD) };
         }
-        CHILD_KIND_LIST => {
+        child_kind::LIST => {
             // SAFETY: `ptr` is a validated white list under STW.
             unsafe {
                 crate::collections::list::cycle_list_guard_strong(ptr as i64, WHITE_GUARD as u32);
             }
         }
-        CHILD_KIND_CHANNEL => {
+        child_kind::CHANNEL => {
             // SAFETY: `ptr` is a validated white channel under STW.
             unsafe {
                 crate::concurrency::channel::cycle_channel_guard_strong(
@@ -407,19 +401,19 @@ pub(super) unsafe fn guard_white(ptr: usize, kind: u8) {
 /// fresh suspects. both are fine, because no buffer lock is held here.
 unsafe fn destroy_white(ptr: usize, kind: u8) {
     match kind {
-        CHILD_KIND_STRUCT => {
+        child_kind::STRUCT => {
             // SAFETY: All whites are guarded under STW; safe to run struct destructor.
             unsafe { crate::runtime_core::cycle_struct_run_dtor(ptr as i64) }
         }
-        CHILD_KIND_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: All whites are guarded under STW; safe to release closure env.
             unsafe { crate::runtime_core::cycle_closure_release_env(ptr as i64) }
         }
-        CHILD_KIND_LIST => {
+        child_kind::LIST => {
             // SAFETY: All whites are guarded under STW; safe to release list elements.
             unsafe { crate::collections::list::cycle_list_release_elements(ptr as i64) }
         }
-        CHILD_KIND_CHANNEL => {
+        child_kind::CHANNEL => {
             // SAFETY: All whites are guarded under STW; safe to release channel payloads.
             unsafe { crate::concurrency::channel::cycle_channel_release_elements(ptr as i64) }
         }
@@ -431,19 +425,19 @@ unsafe fn destroy_white(ptr: usize, kind: u8) {
 /// destruction body it already ran.
 unsafe fn free_white_shell(ptr: usize, kind: u8) {
     match kind {
-        CHILD_KIND_STRUCT => {
+        child_kind::STRUCT => {
             // SAFETY: All white destruction bodies completed under STW; safe to free dead struct.
             unsafe { crate::runtime_core::cycle_struct_free_dead(ptr as i64) }
         }
-        CHILD_KIND_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: All white destruction bodies completed under STW; safe to free dead closure.
             unsafe { crate::runtime_core::cycle_closure_free_dead(ptr as i64) }
         }
-        CHILD_KIND_LIST => {
+        child_kind::LIST => {
             // SAFETY: All white destruction bodies completed under STW; safe to free dead list.
             unsafe { crate::collections::list::cycle_list_free_dead(ptr as i64) }
         }
-        CHILD_KIND_CHANNEL => {
+        child_kind::CHANNEL => {
             // SAFETY: All white destruction bodies completed under STW; safe to free dead channel.
             unsafe { crate::concurrency::channel::cycle_channel_free_dead(ptr as i64) }
         }
@@ -452,18 +446,17 @@ unsafe fn free_white_shell(ptr: usize, kind: u8) {
 }
 
 /// Validate one drained suspect under STW, clearing its buffered bit.
-/// Returns `Some((child_kind, is_live_struct))` if the suspect is live and
-/// should enter the candidate root set; dead structs have their buffer weak
-/// count released immediately.
-pub(super) unsafe fn validate_suspect(ptr: usize, kind: u8) -> Option<(u8, bool)> {
+/// Returns whether the suspect is live and should enter the candidate root
+/// set; dead structs have their buffer weak count released immediately.
+pub(super) unsafe fn validate_suspect(ptr: usize, kind: u8) -> bool {
     match kind {
-        CYCLE_KIND_STRUCT => {
+        child_kind::STRUCT => {
             // SAFETY: Caller holds STW and `ptr` is a buffered struct with a held weak count.
             match unsafe { crate::runtime_core::cycle_struct_alive(ptr as i64) } {
                 Some(true) => {
                     // SAFETY: Struct header is live and buffered.
                     unsafe { crate::runtime_core::cycle_clear_struct_buffered(ptr as i64) };
-                    Some((CHILD_KIND_STRUCT, true))
+                    true
                 }
                 Some(false) => {
                     // the value died while buffered: nothing to collect, the
@@ -473,64 +466,64 @@ pub(super) unsafe fn validate_suspect(ptr: usize, kind: u8) -> Option<(u8, bool)
                         crate::runtime_core::cycle_clear_struct_buffered(ptr as i64);
                         crate::runtime_core::pith_struct_weak_release(ptr as i64);
                     }
-                    None
+                    false
                 }
-                None => None,
+                None => false,
             }
         }
-        CYCLE_KIND_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: Caller holds STW and `ptr` came from a buffered closure entry.
             if unsafe { crate::runtime_core::cycle_closure_strong_count(ptr as i64) }
                 .is_some_and(|c| c > 0)
             {
                 // SAFETY: Closure validated live above.
                 unsafe { crate::runtime_core::cycle_clear_closure_buffered(ptr as i64) };
-                Some((CHILD_KIND_CLOSURE, false))
+                true
             } else {
                 // scrubbed magic or dying (rc == 0): the object died into the
                 // graveyard, whose snapshot below frees the shell.
-                None
+                false
             }
         }
-        CYCLE_KIND_LIST => {
+        child_kind::LIST => {
             // SAFETY: Caller holds STW and `ptr` came from a buffered list entry.
             if unsafe { crate::collections::list::cycle_list_strong_count(ptr as i64) }
                 .is_some_and(|c| c > 0)
             {
                 // SAFETY: List validated live above.
                 unsafe { crate::collections::list::cycle_clear_list_buffered(ptr as i64) };
-                Some((CHILD_KIND_LIST, false))
+                true
             } else {
-                None
+                false
             }
         }
-        CYCLE_KIND_CHANNEL => {
+        child_kind::CHANNEL => {
             // SAFETY: Caller holds STW and `ptr` came from a buffered channel entry.
             if unsafe { crate::concurrency::channel::cycle_channel_strong_count(ptr as i64) }
                 .is_some_and(|c| c > 0)
             {
                 // SAFETY: Channel validated live above.
                 unsafe { crate::concurrency::channel::cycle_clear_channel_buffered(ptr as i64) };
-                Some((CHILD_KIND_CHANNEL, false))
+                true
             } else {
-                None
+                false
             }
         }
-        _ => None,
+        _ => false,
     }
 }
 
 unsafe fn drop_parked_shell(ptr: usize, kind: u8) {
     match kind {
-        CYCLE_KIND_CLOSURE => {
+        child_kind::CLOSURE => {
             // SAFETY: `ptr` is a fully destructed closure shell parked in the graveyard.
             unsafe { crate::runtime_core::cycle_drop_closure_shell(ptr) }
         }
-        CYCLE_KIND_LIST => {
+        child_kind::LIST => {
             // SAFETY: `ptr` is a fully destructed list shell parked in the graveyard.
             unsafe { crate::collections::list::cycle_drop_list_shell(ptr) }
         }
-        CYCLE_KIND_CHANNEL => {
+        child_kind::CHANNEL => {
             // SAFETY: `ptr` is a fully destructed channel shell parked in the graveyard.
             unsafe { crate::concurrency::channel::cycle_drop_channel_shell(ptr) }
         }
@@ -584,11 +577,11 @@ pub(crate) unsafe fn collect() {
     let mut root_struct_weaks: Vec<i64> = Vec::new();
     for (ptr, kind) in drained {
         // SAFETY: World is stopped and `drained` holds buffer-invariant entries.
-        if let Some((child_kind, is_struct)) = unsafe { validate_suspect(ptr, kind) } {
-            if is_struct {
+        if unsafe { validate_suspect(ptr, kind) } {
+            if kind == child_kind::STRUCT {
                 root_struct_weaks.push(ptr as i64);
             }
-            roots.push((ptr, child_kind));
+            roots.push((ptr, kind));
         }
     }
     CYCLE_ROOTS_EXAMINED.fetch_add(roots.len() as u64, Ordering::Relaxed);

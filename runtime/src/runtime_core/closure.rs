@@ -460,7 +460,7 @@ unsafe fn retire_closure_shell(handle: i64, buffered: bool) {
     // SAFETY: Sole owner after last release; no `&PithClosure` borrow is live.
     unsafe { (handle as *mut u32).write(0) };
     if buffered && crate::cycle::cycle_gc_enabled() {
-        crate::cycle::graveyard_defer(handle as usize, crate::cycle::CYCLE_KIND_CLOSURE);
+        crate::cycle::graveyard_defer(handle as usize, CLOSURE_TAG_CLOSURE);
         return;
     }
     // SAFETY: Sole owner and not deferred to graveyard; recycle or deallocate shell.
@@ -484,7 +484,7 @@ fn maybe_suspect_closure(closure: &PithClosure) {
     // SAFETY: Caller holds a strong count on this live `PithClosure` and just set its
     // buffered bit; its address is the closure handle.
     let handle = closure as *const PithClosure as usize;
-    unsafe { crate::cycle::cycle_suspect(handle, crate::cycle::CYCLE_KIND_CLOSURE) };
+    unsafe { crate::cycle::cycle_suspect(handle, CLOSURE_TAG_CLOSURE) };
 }
 
 /// Drop a closure's buffered mark (overflow, or a collector drain). Magic-

@@ -6,14 +6,13 @@ import std.text as text
 from std.bytes import ByteBuffer
 
 MAX_WORKERS := 64
-DEFAULT_WORKERS := 1
 STREAM_CHUNK_BYTES := 524288
 MAX_LONG_LINE_TAIL := 16777216
 TAIL_READ_CHUNK_BYTES := 67108864
 # How much is scanned for punctuation at a time, so that it and the positions fit in the cache.
 WINDOW_BYTES := 16384
 
-pub enum CmpOp:
+enum CmpOp:
     Eq
     Ne
     Gt
@@ -21,23 +20,20 @@ pub enum CmpOp:
     Lt
     Le
 
-pub enum LitKind:
-    IntLit
-    StrLit
-    BoolLit
-    NullLit
+enum Literal[T]:
+    Number(Int)
+    Text(T)
+    Truth(Bool)
+    Null
 
-pub struct Predicate:
-    pub field: String
-    pub field_bytes: Bytes
-    pub op: CmpOp
-    pub kind: LitKind
-    pub int_val: Int
-    pub str_val: String
-    pub str_bytes: Bytes
-    pub bool_val: Bool
+# A test in `select(...)`.
+struct Predicate:
+    field: String
+    op: CmpOp
+    literal: Literal[String]
 
-pub enum OutputKind:
+# What the query prints for the records that match.
+enum Output:
     Whole
     Field
     Project
@@ -45,22 +41,24 @@ pub enum OutputKind:
     Sum
     Stats
 
+impl Output:
+    fn is_summary() -> Bool:
+        return match self:
+            Output.Count | Output.Sum | Output.Stats => true
+            _ => false
+
 pub struct JqConfig:
-    pub filter_expr: String
-    pub files: List[String]
-    pub predicates: List[Predicate]
-    pub output_kind: OutputKind
-    pub target_field: String
-    pub target_field_bytes: Bytes
-    pub project_fields: List[String]
-    pub project_field_bytes: List[Bytes]
-    pub project_key_prefixes: List[String]
-    pub project_key_prefix_bytes: List[Bytes]
-    pub raw_output: Bool
-    pub compact: Bool
-    pub workers: Int
-    pub fast_eligible: Bool
-    pub iterate_array: Bool
+    files: List[String] = []
+    predicates: List[Predicate] = []
+    output: Output = Output.Whole
+    # the fields to print, or the one to add up
+    fields: List[String] = []
+    raw_output: Bool = false
+    workers: Int = 1
+    # whether every field is a name in the record itself. Only the parser finds the others.
+    is_flat: Bool = true
+    # whether the records are the elements of an array, as `.[]` says
+    iterate_array: Bool = false
 
 # `output` is bytes because a record can be passed through as it was read, and
 # the input need not be UTF-8. `error` says why the input could not be read to
@@ -115,25 +113,6 @@ struct Run:
 
 fn new_run() -> Run:
     return Run(bytes.buffer(), 0, Sum(0, false), "")
-
-fn default_config() -> JqConfig:
-    return JqConfig(
-        ".",
-        [],
-        [],
-        OutputKind.Whole,
-        "",
-        bytes.empty(),
-        [],
-        [],
-        [],
-        [],
-        false,
-        true,
-        DEFAULT_WORKERS,
-        true,
-        false,
-    )
 
 fn is_ws(b: Int) -> Bool:
     return b == 32 or b == 9 or b == 13 or b == 10
@@ -211,14 +190,11 @@ enum Verdict:
 struct Condition:
     member: Member
     op: CmpOp
-    kind: LitKind
-    number: Int
-    text: Bytes
-    truth: Bool
+    literal: Literal[Bytes]
 
 # What the query needs of a flat record.
 struct FlatQuery:
-    output: OutputKind
+    output: Output
     raw_output: Bool
     members: List[Member] = []
     conditions: List[Condition] = []
@@ -234,12 +210,13 @@ struct FlatQuery:
 
 impl FlatQuery:
     # The member with the key `name`, which the scan looks out for from now on.
-    fn want(name: Bytes) -> Member:
+    fn want(name: String) -> Member:
+        key := bytes.from_string_utf8(name)
         for member in self.members:
-            if member.key == name:
+            if member.key == key:
                 return member
-        self.first_bytes = bit_or(self.first_bytes, first_byte_bit(name, 0, name.len()))
-        member := Member(name, name.len(), key_word(name, 0, name.len()))
+        self.first_bytes = bit_or(self.first_bytes, first_byte_bit(key, 0, key.len()))
+        member := Member(key, key.len(), key_word(key, 0, key.len()))
         self.members.push(member)
         return member
 
@@ -268,58 +245,59 @@ impl FlatQuery:
             op := condition.op
             first := data[member.start]
             mut fits := false
-            match condition.kind:
-                LitKind.IntLit => fits = member.is_int and compare_int(member.number, op, condition.number)
-                LitKind.StrLit => fits = member.is_text and compare_str_span(data, member.start + 1, member.end - 1, op, condition.text)
-                LitKind.BoolLit => fits = (first == 116 or first == 102) and is_or_not(op, (first == 116) == condition.truth)
-                LitKind.NullLit => fits = is_or_not(op, first == 110)
+            match condition.literal:
+                Literal.Number(number) => fits = member.is_int and compare(member.number, op, number)
+                Literal.Text(text) => fits = member.is_text and compare_text(data, member.start + 1, member.end - 1, op, text)
+                Literal.Truth(truth) => fits = (first == 116 or first == 102) and is_or_not(op, (first == 116) == truth)
+                Literal.Null => fits = is_or_not(op, first == 110)
             if not fits:
                 return Verdict.Differs
         return Verdict.Matches
 
 fn new_flat_query(cfg: JqConfig) -> FlatQuery:
-    query := FlatQuery(output: cfg.output_kind, raw_output: cfg.raw_output)
+    query := FlatQuery(output: cfg.output, raw_output: cfg.raw_output)
     for predicate in cfg.predicates:
-        member := query.want(predicate.field_bytes)
-        member.is_compared = member.is_compared or predicate.kind == LitKind.IntLit
-        query.conditions.push(Condition(member, predicate.op, predicate.kind, predicate.int_val, predicate.str_bytes, predicate.bool_val))
-    match cfg.output_kind:
-        OutputKind.Whole | OutputKind.Count => return query
-        OutputKind.Field | OutputKind.Sum | OutputKind.Stats => query.columns.push(query.want(cfg.target_field_bytes))
-        OutputKind.Project =>
-            query.labels = cfg.project_key_prefix_bytes.copy()
-            for name in cfg.project_field_bytes:
-                query.columns.push(query.want(name))
+        member := query.want(predicate.field)
+        match predicate.literal:
+            Literal.Number(_) => member.is_compared = true
+            _ => 0
+        query.conditions.push(Condition(member, predicate.op, with_bytes(predicate.literal)))
+    for field, i in cfg.fields:
+        query.columns.push(query.want(field))
+        query.labels.push(bytes.from_string_utf8((if i == 0: "\"" else: ",\"") + field + "\":"))
     return query
 
-# What `==` or `!=` gives for two values that are the same or not. No other operator fits
-# values without an order.
+# The same literal with its text as bytes, like the text of a flat record.
+fn with_bytes(literal: Literal[String]) -> Literal[Bytes]:
+    return match literal:
+        Literal.Number(number) => Literal.Number(number)
+        Literal.Text(text) => Literal.Text(bytes.from_string_utf8(text))
+        Literal.Truth(truth) => Literal.Truth(truth)
+        Literal.Null => Literal.Null
+
+fn compare[T](left: T, op: CmpOp, right: T) -> Bool:
+    return match op:
+        CmpOp.Eq => left == right
+        CmpOp.Ne => left != right
+        CmpOp.Gt => left > right
+        CmpOp.Ge => left >= right
+        CmpOp.Lt => left < right
+        CmpOp.Le => left <= right
+
+# The same for values without an order, which are the same or not.
 fn is_or_not(op: CmpOp, is_same: Bool) -> Bool:
     return if op == CmpOp.Eq: is_same else: op == CmpOp.Ne and not is_same
 
-fn compare_int(lhs: Int, op: CmpOp, rhs: Int) -> Bool:
-    return match op:
-        CmpOp.Eq => lhs == rhs
-        CmpOp.Ne => lhs != rhs
-        CmpOp.Gt => lhs > rhs
-        CmpOp.Ge => lhs >= rhs
-        CmpOp.Lt => lhs < rhs
-        CmpOp.Le => lhs <= rhs
-
-# Below, at or above zero as the text in `[start, end)` sorts before, with or after `target`.
-# It compares bytes, because the text need not be UTF-8.
-fn text_order(data: Bytes, start: Int, end: Int, target: Bytes) -> Int:
+# Compare the text in `[start, end)` with `target`, byte by byte because it need not be UTF-8.
+fn compare_text(data: Bytes, start: Int, end: Int, op: CmpOp, target: Bytes) -> Bool:
+    if op == CmpOp.Eq or op == CmpOp.Ne:
+        return is_or_not(op, bytes_eq_slice(data, start, end, target))
     length := end - start
     for i in 0..min(length, target.len()):
         difference := data[start + i] - target[i]
         if difference != 0:
-            return difference
-    return length - target.len()
-
-fn compare_str_span(data: Bytes, start: Int, end: Int, op: CmpOp, target: Bytes) -> Bool:
-    if op == CmpOp.Eq or op == CmpOp.Ne:
-        return bytes_eq_slice(data, start, end, target) == (op == CmpOp.Eq)
-    return compare_int(text_order(data, start, end, target), op, 0)
+            return compare(difference, op, 0)
+    return compare(length, op, target.len())
 
 fn is_valid_json_number(data: Bytes, start: Int, end: Int) -> Bool:
     if start >= end:
@@ -366,15 +344,15 @@ fn is_valid_json_scalar(data: Bytes, start: Int, end: Int) -> Bool:
 # Print what the query wants of the record at `[start, end)`, or add it to the sum.
 fn emit_flat_match(data: Bytes, start: Int, end: Int, query: FlatQuery, sum: Sum, out: ByteBuffer):
     match query.output:
-        OutputKind.Count => return
-        OutputKind.Sum | OutputKind.Stats =>
+        Output.Count => return
+        Output.Sum | Output.Stats =>
             member := query.columns[0]
             if member.start > start and member.is_int:
                 sum.add(member.number)
             return
-        OutputKind.Whole => out.write_range(data, start, end - start)
-        OutputKind.Field => write_member(data, start, query.columns[0], query.raw_output, out)
-        OutputKind.Project =>
+        Output.Whole => out.write_range(data, start, end - start)
+        Output.Field => write_member(data, start, query.columns[0], query.raw_output, out)
+        Output.Project =>
             out.write_word(123, 1)
             for member, i in query.columns:
                 out.write(query.labels[i]) catch 0
@@ -579,91 +557,45 @@ fn dom_navigate(root: Int, dotted: String) -> Int:
             return -1
     return cur
 
-fn dom_eval_predicates(root: Int, preds: List[Predicate]) -> Bool:
-    for pred in preds:
-        node := dom_navigate(root, pred.field)
-        if node < 0:
-            return false
-        t := json.type_of(node)
-        match pred.kind:
-            LitKind.IntLit =>
-                if t != "int":
-                    return false
-                if not compare_int(json.get_int(node), pred.op, pred.int_val):
-                    return false
-            LitKind.StrLit =>
-                if t != "string":
-                    return false
-                v := json.get_string(node)
-                ok := match pred.op:
-                    CmpOp.Eq => v == pred.str_val
-                    CmpOp.Ne => v != pred.str_val
-                    CmpOp.Gt => v > pred.str_val
-                    CmpOp.Ge => v >= pred.str_val
-                    CmpOp.Lt => v < pred.str_val
-                    CmpOp.Le => v <= pred.str_val
-                if not ok:
-                    return false
-            LitKind.BoolLit =>
-                if t != "bool":
-                    return false
-                v := json.get_bool(node)
-                match pred.op:
-                    CmpOp.Eq =>
-                        if v != pred.bool_val:
-                            return false
-                    CmpOp.Ne =>
-                        if v == pred.bool_val:
-                            return false
-                    _ =>
-                        return false
-            LitKind.NullLit =>
-                is_n := (t == "null")
-                match pred.op:
-                    CmpOp.Eq =>
-                        if not is_n:
-                            return false
-                    CmpOp.Ne =>
-                        if is_n:
-                            return false
-                    _ =>
-                        return false
-    return true
-
-fn dom_emit_node(node: Int, raw_output: Bool, out: ByteBuffer):
+fn dom_fits(root: Int, predicate: Predicate) -> Bool:
+    node := dom_navigate(root, predicate.field)
     if node < 0:
-        _w0 := out.write_string_utf8("null") catch 0
+        return false
+    kind := json.type_of(node)
+    return match predicate.literal:
+        Literal.Number(number) => kind == "int" and compare(json.get_int(node), predicate.op, number)
+        Literal.Text(content) => kind == "string" and compare(json.get_string(node), predicate.op, content)
+        Literal.Truth(truth) => kind == "bool" and is_or_not(predicate.op, json.get_bool(node) == truth)
+        Literal.Null => is_or_not(predicate.op, kind == "null")
+
+fn dom_write_node(node: Int, raw_output: Bool, out: ByteBuffer):
+    if node < 0:
+        out.write_string_utf8("null") catch 0
     elif raw_output and json.type_of(node) == "string":
-        _w1 := out.write_string_utf8(json.get_string(node)) catch 0
+        out.write_string_utf8(json.get_string(node)) catch 0
     else:
-        _w2 := json.write_bytes_to(out, node) catch 0
-    _wn := out.write_word(10, 1)
+        json.write_bytes_to(out, node) catch 0
+    out.write_word(10, 1)
 
 fn eval_dom_record(root: Int, cfg: JqConfig, run: Run):
-    if not dom_eval_predicates(root, cfg.predicates):
-        return
+    for predicate in cfg.predicates:
+        if not dom_fits(root, predicate):
+            return
     run.matched += 1
-    match cfg.output_kind:
-        OutputKind.Count =>
-            mut _counted := 1
-        OutputKind.Sum =>
-            dom_add_target(root, cfg, run)
-        OutputKind.Stats =>
-            dom_add_target(root, cfg, run)
-        OutputKind.Whole =>
-            dom_emit_node(root, cfg.raw_output, run.out)
-        OutputKind.Field =>
-            node := dom_navigate(root, cfg.target_field)
-            dom_emit_node(node, cfg.raw_output, run.out)
-        OutputKind.Project =>
-            obj := json.make_object()
-            for f in cfg.project_fields:
-                v := dom_navigate(root, f)
-                if v >= 0:
-                    json.object_set(obj, f, v)
-                else:
-                    json.object_set(obj, f, json.make_null())
-            dom_emit_node(obj, false, run.out)
+    match cfg.output:
+        Output.Count => return
+        Output.Whole => dom_write_node(root, cfg.raw_output, run.out)
+        Output.Field => dom_write_node(dom_navigate(root, cfg.fields[0]), cfg.raw_output, run.out)
+        Output.Sum | Output.Stats =>
+            node := dom_navigate(root, cfg.fields[0])
+            if node >= 0 and json.type_of(node) == "int":
+                run.sum.add(json.get_int(node))
+        Output.Project =>
+            projection := json.make_object()
+            for field in cfg.fields:
+                node := dom_navigate(root, field)
+                json.object_set(projection, field, if node >= 0: node else: json.make_null())
+            dom_write_node(projection, false, run.out)
 
 # Run the query on the bytes `[start, end)`, read as one JSON value. False when
 # they are not one. A blank range is no value at all, which is fine.
@@ -697,11 +629,6 @@ fn repaired_text(data: Bytes, start: Int, end: Int) -> String:
     raw := bytes.buffer_with_capacity(end - start)
     raw.write_range(data, start, end - start)
     return text.sanitize(raw.string())
-
-fn dom_add_target(root: Int, cfg: JqConfig, run: Run):
-    node := dom_navigate(root, cfg.target_field)
-    if node >= 0 and json.type_of(node) == "int":
-        run.sum.add(json.get_int(node))
 
 # The end of the JSON value that starts at `start`, or -1 when it has none: a
 # bracket or a string that is never closed. This only finds where the value
@@ -820,63 +747,22 @@ fn starts_multi_line(data: Bytes) -> Bool:
 
 fn finish_run(run: Run, cfg: JqConfig) -> JqResult:
     sum := run.sum.value
-    mut error := run.error
-    mut output := bytes.empty()
-    match cfg.output_kind:
-        OutputKind.Count => output = bytes.from_string_utf8("{run.matched}\n")
-        OutputKind.Sum => output = bytes.from_string_utf8("{sum}\n")
-        OutputKind.Stats => output = bytes.from_string_utf8("{run.matched} {sum}\n")
-        _ => output = run.out.take_bytes()
     if run.sum.overflow:
-        output = bytes.empty()
-        error = "the sum of .{cfg.target_field} does not fit in 64 bits"
-    return JqResult(run.matched, sum, output, error)
+        return JqResult(run.matched, sum, bytes.empty(), "the sum of .{cfg.fields[0]} does not fit in 64 bits")
+    output := match cfg.output:
+        Output.Count => bytes.from_string_utf8("{run.matched}\n")
+        Output.Sum => bytes.from_string_utf8("{sum}\n")
+        Output.Stats => bytes.from_string_utf8("{run.matched} {sum}\n")
+        _ => run.out.take_bytes()
+    return JqResult(run.matched, sum, output, run.error)
 
-fn clone_jq_config(cfg: JqConfig) -> JqConfig:
-    # Mint fresh per-worker Bytes handles so parallel workers never bounce a
-    # shared PithBytes refcount cache line during tight scanning loops.
-    mut preds: List[Predicate] := []
-    for p in cfg.predicates:
-        preds.push(Predicate(
-            p.field,
-            bytes.from_string_utf8(p.field),
-            p.op,
-            p.kind,
-            p.int_val,
-            p.str_val,
-            bytes.from_string_utf8(p.str_val),
-            p.bool_val,
-        ))
-    mut proj: List[String] := []
-    mut proj_bytes: List[Bytes] := []
-    mut proj_prefixes: List[String] := []
-    mut proj_prefix_bytes: List[Bytes] := []
-    for f in cfg.project_fields:
-        proj.push(f)
-        proj_bytes.push(bytes.from_string_utf8(f))
-        pref := if proj_prefixes.len() == 0: "\"" + f + "\":" else: ",\"" + f + "\":"
-        proj_prefixes.push(pref)
-        proj_prefix_bytes.push(bytes.from_string_utf8(pref))
-    mut t_bytes := bytes.empty()
-    if cfg.target_field.len() > 0:
-        t_bytes = bytes.from_string_utf8(cfg.target_field)
-    return JqConfig(
-        cfg.filter_expr,
-        [],
-        preds,
-        cfg.output_kind,
-        cfg.target_field,
-        t_bytes,
-        proj,
-        proj_bytes,
-        proj_prefixes,
-        proj_prefix_bytes,
-        cfg.raw_output,
-        cfg.compact,
-        cfg.workers,
-        cfg.fast_eligible,
-        cfg.iterate_array,
-    )
+# What a worker needs of the config. It builds its query itself, because the references of a
+# value that was handed to a task are counted in a slower way.
+fn copy_config(cfg: JqConfig) -> JqConfig:
+    copy := JqConfig(output: cfg.output, fields: cfg.fields.copy(), raw_output: cfg.raw_output)
+    for predicate in cfg.predicates:
+        copy.predicates.push(Predicate(predicate.field, predicate.op, predicate.literal))
+    return copy
 
 # Add a chunk's result to the run, in the order of its lines. False when a line
 # that needed the parser is not one JSON value.
@@ -916,7 +802,7 @@ fn run_array(data: Bytes, cfg: JqConfig, run: Run) -> Bool:
     if at == close:
         return true
     while at < close:
-        if cfg.fast_eligible and at >= window_end:
+        if cfg.is_flat and at >= window_end:
             if backslash < at:
                 backslash = backslash_from(data, at)
             window_end = if at < single_until: at else: last_object_end(data, at, min(at + WINDOW_BYTES, min(close, backslash)))
@@ -1017,7 +903,7 @@ pub fn run_jq_bytes(data: Bytes, cfg: JqConfig) -> JqResult:
             return finish_run(run, cfg)
         return finish_run(run_values(data, cfg), cfg)
     # nested paths need the parser for every record
-    if cfg.fast_eligible and not starts_multi_line(data):
+    if cfg.is_flat and not starts_multi_line(data):
         run := new_run()
         if run_ndjson(data, cfg, run):
             return finish_run(run, cfg)
@@ -1041,8 +927,8 @@ fn run_ndjson(data: Bytes, cfg: JqConfig, run: Run) -> Bool:
             end = line_end_from(data, start + chunk_size)
             if end < n:
                 end += 1
-        wcfg := clone_jq_config(cfg)
-        handles.push(spawn process_ndjson_chunk(data, start, end, wcfg))
+        copy := copy_config(cfg)
+        handles.push(spawn process_ndjson_chunk(data, start, end, copy))
         start = end
     mut all_lines := true
     for h in handles:
@@ -1139,24 +1025,25 @@ fn parse_single_predicate(raw: String) -> Predicate!:
     elif found_op == "<":
         op = CmpOp.Lt
 
-    if rhs.len() >= 2 and rhs.starts_with("\"") and rhs.ends_with("\""):
-        val := rhs.substring(1, rhs.len() - 1)
-        return Predicate(field, bytes.from_string_utf8(field), op, LitKind.StrLit, 0, val, bytes.from_string_utf8(val), false)
-    if rhs == "true":
-        return Predicate(field, bytes.from_string_utf8(field), op, LitKind.BoolLit, 0, "", bytes.empty(), true)
-    if rhs == "false":
-        return Predicate(field, bytes.from_string_utf8(field), op, LitKind.BoolLit, 0, "", bytes.empty(), false)
-    if rhs == "null":
-        return Predicate(field, bytes.from_string_utf8(field), op, LitKind.NullLit, 0, "", bytes.empty(), false)
-    num := parse_int(rhs) catch:
-        fail "unsupported predicate literal: " + rhs
-    return Predicate(field, bytes.from_string_utf8(field), op, LitKind.IntLit, num, "", bytes.empty(), false)
+    return Predicate(field, op, parse_literal(rhs)!)
+
+fn parse_literal(source: String) -> Literal[String]!:
+    if source.len() >= 2 and source.starts_with("\"") and source.ends_with("\""):
+        return Literal.Text(source.substring(1, source.len() - 1))
+    if source == "true" or source == "false":
+        return Literal.Truth(source == "true")
+    if source == "null":
+        return Literal.Null
+    number := parse_int(source) catch:
+        fail "unsupported predicate literal: " + source
+    return Literal.Number(number)
 
 fn parse_filter_into(expr: String, cfg: JqConfig) -> Bool!:
     trimmed := expr.trim()
     if trimmed.len() == 0 or trimmed == ".":
         return true
     mut stages := split_outside_quotes(trimmed, "|")
+    mut projected: List[String] := []
     mut first_stage := true
     for raw_stage in stages:
         mut stage := raw_stage.trim()
@@ -1177,29 +1064,25 @@ fn parse_filter_into(expr: String, cfg: JqConfig) -> Bool!:
             for part in parts:
                 pred := parse_single_predicate(part)!
                 if pred.field.contains("."):
-                    cfg.fast_eligible = false
+                    cfg.is_flat = false
                 cfg.predicates.push(pred)
         elif stage.starts_with("{{") and stage.ends_with("}}"):
             inner := stage.substring(1, stage.len() - 1).trim()
-            cfg.output_kind = OutputKind.Project
             for item in inner.split(","):
                 name := item.trim()
                 if name.len() > 0:
                     if name.contains(".") or name.contains("\"") or name.contains("\\"):
-                        cfg.fast_eligible = false
-                    cfg.project_fields.push(name)
-                    cfg.project_field_bytes.push(bytes.from_string_utf8(name))
-                    pref := if cfg.project_key_prefixes.len() == 0: "\"" + name + "\":" else: ",\"" + name + "\":"
-                    cfg.project_key_prefixes.push(pref)
-                    cfg.project_key_prefix_bytes.push(bytes.from_string_utf8(pref))
+                        cfg.is_flat = false
+                    projected.push(name)
+            cfg.output = Output.Project
+            cfg.fields = projected.copy()
         elif stage.starts_with("."):
             field := stage.substring(1, stage.len()).trim()
             if field.len() > 0:
-                cfg.target_field = field
-                cfg.target_field_bytes = bytes.from_string_utf8(field)
-                cfg.output_kind = OutputKind.Field
+                cfg.output = Output.Field
+                cfg.fields = [field]
                 if field.contains("."):
-                    cfg.fast_eligible = false
+                    cfg.is_flat = false
         else:
             fail "unsupported filter stage: " + stage
     return true
@@ -1231,11 +1114,12 @@ fn usage_text() -> String:
 
 # Parse command-line arguments into a `JqConfig`.
 pub fn parse_args(argv: List[String]) -> JqConfig!:
-    mut cfg := default_config()
+    cfg := JqConfig()
     mut positional: List[String] := []
     mut after_dd := false
-    mut override_mode := 0
-    mut override_field := ""
+    # what an option prints in place of what the filter says
+    mut summary := Output.Whole
+    mut summed: List[String] := []
     mut i := 1
     while i < argv.len():
         arg := argv[i]
@@ -1248,7 +1132,6 @@ pub fn parse_args(argv: List[String]) -> JqConfig!:
             i += 1
             continue
         if arg == "-c" or arg == "--compact":
-            cfg.compact = true
             i += 1
             continue
         if arg == "-r" or arg == "--raw-output":
@@ -1256,21 +1139,22 @@ pub fn parse_args(argv: List[String]) -> JqConfig!:
             i += 1
             continue
         if arg == "--count":
-            override_mode = 1
+            summary = Output.Count
+            summed = []
             i += 1
             continue
         if arg == "--sum":
             if i + 1 >= argv.len():
                 fail "missing field name for --sum"
-            override_mode = 2
-            override_field = argv[i + 1]
+            summary = Output.Sum
+            summed = [argv[i + 1]]
             i += 2
             continue
         if arg == "--stats":
             if i + 1 >= argv.len():
                 fail "missing field name for --stats"
-            override_mode = 3
-            override_field = argv[i + 1]
+            summary = Output.Stats
+            summed = [argv[i + 1]]
             i += 2
             continue
         if arg == "-w" or arg == "--workers":
@@ -1289,25 +1173,15 @@ pub fn parse_args(argv: List[String]) -> JqConfig!:
         i += 1
 
     if positional.len() > 0:
-        cfg.filter_expr = positional[0]
+        parse_filter_into(positional[0], cfg)!
         for j in 1..positional.len():
             cfg.files.push(positional[j])
-    parse_filter_into(cfg.filter_expr, cfg)!
 
-    if override_mode == 1:
-        cfg.output_kind = OutputKind.Count
-    elif override_mode == 2:
-        cfg.output_kind = OutputKind.Sum
-        cfg.target_field = override_field
-        cfg.target_field_bytes = bytes.from_string_utf8(override_field)
-        if override_field.contains("."):
-            cfg.fast_eligible = false
-    elif override_mode == 3:
-        cfg.output_kind = OutputKind.Stats
-        cfg.target_field = override_field
-        cfg.target_field_bytes = bytes.from_string_utf8(override_field)
-        if override_field.contains("."):
-            cfg.fast_eligible = false
+    if summary.is_summary():
+        cfg.output = summary
+        cfg.fields = summed
+        if summed.len() > 0 and summed[0].contains("."):
+            cfg.is_flat = false
 
     return cfg
 
@@ -1374,11 +1248,7 @@ fn run_ndjson_file_stream(rf: fs.ReadFile, file_path: String, fsize: Int, cfg: J
             io.write_stderr("pjq: cannot read {file_path}: {e}\n") catch 0
             return 2
         return emit_file_result(file_path, run_jq_bytes(data, cfg))
-    emit_rows := match cfg.output_kind:
-        OutputKind.Count => false
-        OutputKind.Sum => false
-        OutputKind.Stats => false
-        _ => true
+    emit_rows := not cfg.output.is_summary()
     mut matched := 0
     sum := Sum(0, false)
     mut error := ""
@@ -1445,17 +1315,12 @@ fn run_ndjson_file_stream(rf: fs.ReadFile, file_path: String, fsize: Int, cfg: J
             io.write_stderr("pjq: cannot read {file_path}: {e}\n") catch 0
             return 2
     if not emit_rows and not sum.overflow:
-        match cfg.output_kind:
-            OutputKind.Count =>
-                io.write_stdout("{matched}\n") catch 0
-            OutputKind.Sum =>
-                io.write_stdout("{sum.value}\n") catch 0
-            OutputKind.Stats =>
-                io.write_stdout("{matched} {sum.value}\n") catch 0
-            _ =>
-                mut _done := 0
+        match cfg.output:
+            Output.Count => io.write_stdout("{matched}\n") catch 0
+            Output.Sum => io.write_stdout("{sum.value}\n") catch 0
+            _ => io.write_stdout("{matched} {sum.value}\n") catch 0
     if sum.overflow:
-        error = "the sum of .{cfg.target_field} does not fit in 64 bits"
+        error = "the sum of .{cfg.fields[0]} does not fit in 64 bits"
     if error != "":
         io.write_stderr("pjq: {file_path}: {error}\n") catch 0
         return 2
@@ -1477,7 +1342,7 @@ fn main() -> Int:
 
     mut status := 0
     for file_path in if cfg.files.len() == 0: ["-"] else: cfg.files:
-        if file_path != "-" and cfg.workers <= 1 and cfg.fast_eligible and not cfg.iterate_array:
+        if file_path != "-" and cfg.workers <= 1 and cfg.is_flat and not cfg.iterate_array:
             rf := fs.open_read(file_path) catch:
                 data := fs.read_bytes(file_path) catch e:
                     io.write_stderr("pjq: cannot read {file_path}: {e}\n") catch 0

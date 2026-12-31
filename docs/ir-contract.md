@@ -911,14 +911,19 @@ globals which std changes too.
 The library is compiled with the usual settings. These builds compile the modules from
 source, because they need other code or the whole IR: `PITH_QUARANTINE`, `PITH_SANITIZE`,
 `PITH_CPU`, `PITH_INLINE=0`, `PITH_GREEN_PREEMPT=0`, `PITH_CHECK_COUNTS` and
-`PITH_DUMP_IR`.
+`PITH_DUMP_IR`. Separately, `PITH_INLINE_MAPS=0` disables inline struct storage in maps
+for user programs (keeping every struct value boxed) and `PITH_INLINE_MAPS=trace` prints
+which structs the classifier approved; the prebuilt library ships both paths.
 
 ## Consumer fast paths
 
 Some code-generation choices belong in the back end. The LLVM back end makes its own
 (see [its README](../backend/llvm/README.md)). On x86-64 Linux it also takes a struct's
 block from the thread's freelist in place (`pith.struct_new` in `prelude.ll`) and calls
-`pith_struct_alloc_unset` only when the list is empty. The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
+`pith_struct_alloc_unset` only when the list is empty, routes `pith_cstring_{retain,release}`
+and `pith_struct_{retain,release}` extern calls through inline prelude fast paths when
+`PITH_QUARANTINE` is off, and marks read-only map lookup builtins with header-preserving
+TBAA metadata. The Cranelift one inlines `bytes_get`, `bytes_get_strict`, `bytes_len`,
 `bytes_read_word`, Cranelift `v128` 16-byte SIMD masks (`bytes_mask_eq16`,
 `bytes_mask_any4_16`, `bytes_mask_lt16`), `pith_bytes_data_ptr`, raw load/store
 helpers (`pith_load_u*`, `pith_store_u*`),

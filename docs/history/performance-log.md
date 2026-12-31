@@ -7,6 +7,56 @@ machine and commit. Later work has changed many of them, so read
 
 ## Sweeps and tuning, newest first
 
+### 2026-12-30 Inline struct values in maps
+
+Maps whose values are small, immutable, non-`Drop`, non-weak, identity-free structs
+(`1..8` word-sized fields, with no field mutations, no `==`/`!=` identity checks, no
+interface coercion, and no generic/extern/decoder escape) now store each struct's
+fields inline inside the map instead of heap-allocating one box per entry
+(`compiler/ir_inline_maps.pith`, `std/runtime/table.pith`, `std/runtime/maps.pith`).
+
+Inline tables split into a 5-byte/slot Swiss hash index (`UInt32` dense indices plus
+control bytes, keeping the probed index in L2) and a contiguous `realloc`-grown dense
+entries array (`[key | field_0 .. field_{k-1}]`). Direct constructor inserts write
+through a stack buffer without heap struct allocation, fused `if let v = m.get(k):`
+updates overwrite in place after a single lookup, read-only `if let` bindings and
+`m[k].field` reads load directly from the entry slot, and `for _, v in m:` walks the
+dense array linearly. Expressions that need a standalone struct value box a copy on
+demand. On the LLVM backend, `pith_cstring_{retain,release}` and
+`pith_struct_{retain,release}` extern calls also route through the inline prelude fast
+paths when `PITH_QUARANTINE` is off, read-only map lookups carry header-preserving
+TBAA metadata, and inline growth/general helpers are marked cold. Regular maps and
+ineligible structs keep the boxed layout (`PITH_INLINE_MAPS=0` disables the pass, and
+`PITH_INLINE_MAPS=trace` prints approved structs).
+
+Cachegrind counts (`--I1=32768,8,64 --D1=32768,8,64 --LL=1048576,16,64`, 4 rounds,
+load-independent) on `bench/map_churn.pith` against Blood 0.0.25:
+
+| Row | Build | I refs | D refs | LLd misses |
+|---|---|---:|---:|---:|
+| `int_struct 100000 4` | Cranelift (`inline=0` to `inline=1`) | 725.5M to 492.5M (-32%) | 265.2M to 197.4M | 4.55M to 2.52M (-45%) |
+| `int_struct 100000 4` | LLVM (`inline=0` to `inline=1`) | 501.7M to 317.8M (-37%) | 165.0M to 101.6M | 4.56M to 2.52M (-45%) |
+| `int_struct 100000 4` | Blood 0.0.25 | 325.1M | 132.8M | 4.55M |
+| `string_struct 60000 4` | Cranelift (`inline=0` to `inline=1`) | 642.5M to 496.3M (-23%) | 227.9M to 190.4M | 4.82M to 3.81M (-21%) |
+| `string_struct 60000 4` | LLVM (`inline=0` to `inline=1`) | 468.7M to 347.6M (-26%) | 153.8M to 116.8M | 4.81M to 3.81M (-21%) |
+| `string_struct 60000 4` | Blood 0.0.25 | 390.7M | 150.8M | 2.82M |
+
+Interleaved wall-time comparison on the Ryzen 9 9950X (`taskset -c 0-7,16-23`, fresh
+`/tmp` copy per run, rotating arm order, 7 rounds; host was under heavy background
+load so compare ratios within the run rather than absolute ms against idle sweeps):
+
+| Row | Cranelift (`inline=0` to `1`) | LLVM (`inline=0` to `1`) | Blood | LLVM / Blood |
+|---|---:|---:|---:|---:|
+| `map_churn/int_struct` (`100000 20`) | 343.6 to 128.2 ms | 170.8 to 88.0 ms | 83.4 ms | 1.06x |
+| `map_churn/string_struct` (`60000 16`) | 261.6 to 88.9 ms | 183.6 to 57.4 ms | 65.2 ms | 0.88x |
+
+On an earlier 9-round interleaved run (`string_struct 60000 20` and `int_struct 100000 20`),
+peak RSS dropped from 14.9 MB to 8.9 MB on `int_struct` (vs 14.4 MB for Blood) and from
+22.0 MB to 14.1 MB on `string_struct`, while minor page faults fell from 23,378 to 2,851
+and 34,497 to 4,245. Spot checks on non-inline map benchmarks (`map_update`,
+`search_index`, `event_ledger`, `json_decode_shapes`) stayed within 0.94x to 1.01x of
+`PITH_INLINE_MAPS=0`.
+
 ### 2026-12-29 Cheaper structs and variants
 
 Two changes. The fields of an enum variant are computed before the variant is

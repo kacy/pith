@@ -1,7 +1,7 @@
 //! Module-level IR compilation driver: Pass 1/2 orchestration and `main`
 //! startup prologue.
 
-use super::externs::declare_c_functions;
+use super::externs::{declare_c_functions, CFunctions};
 use super::fast_paths::string_lit_addr;
 #[cfg(test)]
 pub(super) use super::inliner::is_inline_candidate;
@@ -14,7 +14,7 @@ use super::post_passes::loop_hoist::{HoistCallSets, LASTING_FLAGS};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
 use crate::{CodeGen, CompileError};
 use cranelift::prelude::*;
-use cranelift_module::{DataId, FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use pith_backend_shared::ir::{decode_string_literal, ir_functions, parse_i64_operand};
 use pith_backend_shared::ir_symbols::{
     registers_tracers, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX, LIBRARY_START,
@@ -47,16 +47,6 @@ pub fn compile_from_ir_with_options(
     let func_names: HashSet<&str> = functions.iter().map(|f| f.name).collect();
 
     let c_functions = declare_c_functions(codegen, &lines)?;
-    let extern_symbols: HashSet<&str> = c_functions.externs.values().map(|(_, function)| function.symbol()).collect();
-    let mut declared_funcs: HashMap<String, FuncId> = HashMap::new();
-    let mut exports: HashSet<&str> = HashSet::new();
-    let mut string_data: Vec<(String, String)> = Vec::new();
-    let mut ir_files: HashMap<u32, String> = HashMap::new();
-    let mut func_meta: HashMap<String, (u32, u32, String)> = HashMap::new();
-    // the struct names (and aliases) the IR declares: a load of one is a zero
-    let mut struct_names: HashSet<String> = HashSet::new();
-    let mut global_data: HashMap<String, Global> = HashMap::new();
-    let mut str_globals: Vec<(String, String)> = Vec::new(); // (global_name, string_id)
 
     let declare_data_if = |codegen: &mut CodeGen,
                            cond: bool,
@@ -124,184 +114,16 @@ pub fn compile_from_ir_with_options(
         Linkage::Local,
     )?;
 
-    // Pass 1: collect string data and declare globals & functions
-    let mut in_func = false;
-    for line in &lines {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
-        if in_func {
-            if parts[0] == "endfunc" {
-                in_func = false;
-            }
-            continue;
-        }
-        match parts[0] {
-            "runtime_abi" | "extern" | "callback" | "link" => {}
-            tok if tok.starts_with(';') || tok.starts_with('#') || tok.starts_with("//") => {}
-            "export" if parts.len() == 2 => {
-                exports.insert(parts[1]);
-            }
-            "import" if parts.len() == 4 => {
-                let nparam = parameter_count(parts[2], parts[1])?;
-                let sig = c_functions.signature(codegen, parts[1], nparam, parts[3])?;
-                let func_id = codegen
-                    .module
-                    .declare_function(&library_symbol(parts[1]), Linkage::Import, &sig)
-                    .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-                declared_funcs.insert(parts[1].to_string(), func_id);
-            }
-            "file" if parts.len() >= 3 => {
-                if let Ok(file_id) = parts[1].parse::<u32>() {
-                    if file_id > 0 {
-                        ir_files
-                            .entry(file_id)
-                            .or_insert_with(|| decode_string_literal(line));
-                    }
-                }
-            }
-            "func_meta" if parts.len() >= 5 => {
-                let sym = parts[1];
-                let file_id = parts[2].parse::<u32>().unwrap_or(0);
-                let def_line = parts[3].parse::<u32>().unwrap_or(0);
-                let display_name = decode_string_literal(line);
-                func_meta
-                    .entry(sym.to_string())
-                    .or_insert((file_id, def_line, display_name));
-            }
-            "string" if parts.len() >= 3 => {
-                string_data.push((parts[1].to_string(), decode_string_literal(line)));
-            }
-            "struct" if parts.len() >= 2 => {
-                struct_names.insert(parts[1].to_string());
-            }
-            "global" if parts.len() >= 3 => {
-                let gname = parts[1].to_string();
-                if !global_data.contains_key(&gname) {
-                    let init_kind = parts[2];
-                    use cranelift_module::DataDescription;
-                    // Rename global if it conflicts with a function name or existing symbol
-                    let data_name = if func_names.contains(gname.as_str())
-                        || codegen.module.get_name(&gname).is_some()
-                    {
-                        format!("{GLOBAL_SHADOW_PREFIX}{gname}")
-                    } else {
-                        gname.clone()
-                    };
-                    let array = init_kind.strip_prefix("array:");
-                    let lasts = parts.get(3) == Some(&"lasts");
-                    // An array that starts with elements and lasts is never written.
-                    let writable = !lasts || !array.is_some_and(|text| text.contains(':'));
-                    let data_id = codegen
-                        .module
-                        .declare_data(&data_name, Linkage::Local, writable, false)
-                        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-                    let mut desc = DataDescription::new();
-                    desc.set_align(8);
-                    let init_val: i64 = if array.is_some()
-                        || init_kind == "list"
-                        || init_kind == "map"
-                        || init_kind == "set"
-                        || init_kind == "set_int"
-                    {
-                        0
-                    } else if init_kind.starts_with("str:") {
-                        0 // will be patched in __init_globals
-                    } else {
-                        parse_i64_operand(init_kind, "global initializer", line, &gname)?
-                    };
-                    match array {
-                        Some(text) => define_global_array(&mut desc, text)
-                            .ok_or_else(|| CompileError::ModuleError(format!("IR consumer: a bad array: {line}")))?,
-                        None => desc.define(init_val.to_le_bytes().to_vec().into_boxed_slice()),
-                    }
-                    codegen
-                        .module
-                        .define_data(data_id, &desc)
-                        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-                    let flags = if lasts { LASTING_FLAGS } else { MemFlags::new() };
-                    global_data.insert(gname.clone(), Global { data: data_id, flags });
-                    if init_kind.starts_with("str:") {
-                        let str_id = &init_kind[4..]; // e.g., "m0s0"
-                        str_globals.push((gname, str_id.to_string()));
-                    }
-                }
-            }
-            "struct_alias" if parts.len() >= 3 => {
-                if struct_names.contains(parts[2]) {
-                    struct_names.insert(parts[1].to_string());
-                }
-            }
-            "func" if parts.len() >= 4 => {
-                in_func = true;
-                let name = parts[1];
-                if !declared_funcs.contains_key(name) {
-                    let nparam = parameter_count(parts[2], name)?;
-                    let sig = c_functions.signature(codegen, name, nparam, parts[3])?;
-                    let linkage = if name == "main" || exports.contains(name) {
-                        Linkage::Export
-                    } else {
-                        Linkage::Local
-                    };
-                    let symbol = if exports.contains(name) {
-                        library_symbol(name)
-                    } else if extern_symbols.contains(name) {
-                        format!("{GLOBAL_SHADOW_PREFIX}{name}")
-                    } else {
-                        name.to_string()
-                    };
-                    if codegen.module.get_name(&symbol).is_some() {
-                        return Err(CompileError::ModuleError(format!(
-                            "function '{name}' has the name of a runtime symbol; rename it"
-                        )));
-                    }
-                    let func_id = codegen
-                        .module
-                        .declare_function(&symbol, linkage, &sig)
-                        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
-                    declared_funcs.insert(name.to_string(), func_id);
-                }
-            }
-            other => {
-                return Err(CompileError::ModuleError(format!(
-                    "IR consumer: unknown or malformed top-level directive '{other}': {line}"
-                )));
-            }
-        }
-    }
-
-    // Declare string literal data, deduplicating identical static `.rodata`
-    // payloads across modules (literals are immutable with static magic).
-    let mut string_lits: HashMap<String, DataId> = HashMap::new();
-    let mut content_to_data: HashMap<&str, DataId> = HashMap::new();
-    for (idx, content) in &string_data {
-        if !string_lits.contains_key(idx) {
-            if let Some(&existing_id) = content_to_data.get(content.as_str()) {
-                string_lits.insert(idx.clone(), existing_id);
-            } else {
-                let name = format!("__irstr_{}", idx);
-                let data_id = crate::declare_string_data(&mut codegen.module, &name, content)
-                    .map_err(|e| CompileError::ModuleError(format!("string data: {:?}", e)))?;
-                let mut bytes = content.bytes();
-                codegen.literal_prefixes.insert(
-                    data_id,
-                    [bytes.next().unwrap_or(0), bytes.next().unwrap_or(0)],
-                );
-                content_to_data.insert(content.as_str(), data_id);
-                string_lits.insert(idx.clone(), data_id);
-            }
-        }
-    }
-
+    let declared = Declarations::read(codegen, &lines, &func_names, &c_functions)?;
+    let string_lits = declare_strings(codegen, &declared.string_data)?;
     let module_ctx = ModuleCtx {
         runtime_funcs,
-        declared_funcs: &declared_funcs,
+        declared_funcs: &declared.funcs,
         c_functions: &c_functions,
         string_lits: &string_lits,
-        struct_names: &struct_names,
-        global_data: &global_data,
-        str_globals: &str_globals,
+        struct_names: &declared.struct_names,
+        global_data: &declared.globals,
+        str_globals: &declared.str_globals,
         preempt_flag,
         runtime_switches,
         invalid_sentinel,
@@ -313,13 +135,13 @@ pub fn compile_from_ir_with_options(
     };
 
     let (live_files, ir_to_dense_file) =
-        build_dense_file_table(&func_meta, &declared_funcs, &ir_files);
+        build_dense_file_table(&declared.func_meta, &declared.funcs, &declared.files);
 
-    // Pass 2: compile function bodies (first definition wins for duplicates)
-    let mut compiled_funcs: HashSet<&str> = HashSet::with_capacity(declared_funcs.len());
-    let mut built: Vec<BuiltFunc> = Vec::with_capacity(declared_funcs.len());
+    // compile the bodies of the functions. of two with one name, the first one counts
+    let mut compiled_funcs: HashSet<&str> = HashSet::with_capacity(declared.funcs.len());
+    let mut built: Vec<BuiltFunc> = Vec::with_capacity(declared.funcs.len());
     for function in &functions {
-        let Some(&func_id) = declared_funcs.get(function.name) else {
+        let Some(&func_id) = declared.funcs.get(function.name) else {
             continue;
         };
         if !compiled_funcs.insert(function.name) {
@@ -336,7 +158,7 @@ pub fn compile_from_ir_with_options(
             }
         }
         let param_names = &function.params;
-        let (dense_file_id, def_line, display_name) = match func_meta.get(function.name) {
+        let (dense_file_id, def_line, display_name) = match declared.func_meta.get(function.name) {
             Some((ir_fid, ln, disp)) => (
                 ir_to_dense_file.get(ir_fid).copied().unwrap_or(0),
                 *ln,
@@ -425,7 +247,213 @@ pub fn compile_from_ir_with_options(
     if let Some(desc_id) = symtab_desc_data {
         emit_symtab_data(codegen, desc_id, &compiled_meta.syms, &live_files)?;
     }
-    Ok(declared_funcs)
+    Ok(declared.funcs)
+}
+
+/// What the lines outside the functions declare.
+#[derive(Default)]
+struct Declarations {
+    /// The functions of the program, and those of the library that it calls.
+    funcs: HashMap<String, FuncId>,
+    globals: HashMap<String, Global>,
+    /// Each global that starts with a literal, and the literal's number.
+    str_globals: Vec<(String, String)>,
+    /// The number and the text of each literal.
+    string_data: Vec<(String, String)>,
+    /// The structs and their aliases. A load of one is a zero.
+    struct_names: HashSet<String>,
+    /// The source files by number.
+    files: HashMap<u32, String>,
+    /// The file, the line and the name of a function in a stack trace.
+    func_meta: HashMap<String, (u32, u32, String)>,
+}
+
+impl Declarations {
+    /// Read the declarations, and declare the functions and the globals to Cranelift.
+    fn read(
+        codegen: &mut CodeGen,
+        lines: &[&str],
+        func_names: &HashSet<&str>,
+        c_functions: &CFunctions<'_>,
+    ) -> Result<Self, CompileError> {
+        let mut declared = Self::default();
+        let extern_symbols: HashSet<&str> =
+            c_functions.externs.values().map(|(_, function)| function.symbol()).collect();
+        let mut exports: HashSet<&str> = HashSet::new();
+        let mut in_func = false;
+        for line in lines {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let Some(&directive) = parts.first() else {
+                continue;
+            };
+            if in_func {
+                in_func = directive != "endfunc";
+                continue;
+            }
+            match directive {
+                "runtime_abi" | "extern" | "callback" | "link" => {}
+                _ if [";", "#", "//"].iter().any(|comment| directive.starts_with(comment)) => {}
+                "export" if parts.len() == 2 => {
+                    exports.insert(parts[1]);
+                }
+                "import" if parts.len() == 4 => {
+                    let nparam = parameter_count(parts[2], parts[1])?;
+                    let sig = c_functions.signature(codegen, parts[1], nparam, parts[3])?;
+                    let func_id = codegen
+                        .module
+                        .declare_function(&library_symbol(parts[1]), Linkage::Import, &sig)
+                        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+                    declared.funcs.insert(parts[1].to_string(), func_id);
+                }
+                "file" if parts.len() >= 3 => {
+                    if let Some(file_id) = parts[1].parse::<u32>().ok().filter(|&id| id > 0) {
+                        declared.files.entry(file_id).or_insert_with(|| decode_string_literal(line));
+                    }
+                }
+                "func_meta" if parts.len() >= 5 => {
+                    let file_id = parts[2].parse().unwrap_or(0);
+                    let def_line = parts[3].parse().unwrap_or(0);
+                    let place = (file_id, def_line, decode_string_literal(line));
+                    declared.func_meta.entry(parts[1].to_string()).or_insert(place);
+                }
+                "string" if parts.len() >= 3 => {
+                    declared.string_data.push((parts[1].to_string(), decode_string_literal(line)));
+                }
+                "struct" if parts.len() >= 2 => {
+                    declared.struct_names.insert(parts[1].to_string());
+                }
+                "struct_alias" if parts.len() >= 3 => {
+                    if declared.struct_names.contains(parts[2]) {
+                        declared.struct_names.insert(parts[1].to_string());
+                    }
+                }
+                "global" if parts.len() >= 3 => declared.add_global(codegen, &parts, line, func_names)?,
+                "func" if parts.len() >= 4 => {
+                    in_func = true;
+                    let is_export = exports.contains(parts[1]);
+                    declared.add_function(codegen, &parts, c_functions, &extern_symbols, is_export)?;
+                }
+                other => {
+                    return Err(CompileError::ModuleError(format!(
+                        "IR consumer: unknown or malformed top-level directive '{other}': {line}"
+                    )));
+                }
+            }
+        }
+        Ok(declared)
+    }
+
+    /// `global NAME VALUE [lasts]`. VALUE is a number, `str:N` for a literal, `array:...`, or
+    /// what kind of container the start of the program puts there.
+    fn add_global(
+        &mut self,
+        codegen: &mut CodeGen,
+        parts: &[&str],
+        line: &str,
+        func_names: &HashSet<&str>,
+    ) -> Result<(), CompileError> {
+        let (name, value) = (parts[1], parts[2]);
+        if self.globals.contains_key(name) {
+            return Ok(());
+        }
+        // a function or another symbol can have the name already
+        let is_taken = func_names.contains(name) || codegen.module.get_name(name).is_some();
+        let symbol = if is_taken { format!("{GLOBAL_SHADOW_PREFIX}{name}") } else { name.to_string() };
+        let array = value.strip_prefix("array:");
+        let lasts = parts.get(3) == Some(&"lasts");
+        // An array that starts with elements and lasts is never written.
+        let writable = !lasts || !array.is_some_and(|text| text.contains(':'));
+        let data_id = codegen
+            .module
+            .declare_data(&symbol, Linkage::Local, writable, false)
+            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+        let mut desc = DataDescription::new();
+        desc.set_align(8);
+        if let Some(text) = array {
+            define_global_array(&mut desc, text)
+                .ok_or_else(|| CompileError::ModuleError(format!("IR consumer: a bad array: {line}")))?;
+        } else {
+            // the start of the program fills in a container or a literal
+            let is_set_later = matches!(value, "list" | "map" | "set" | "set_int") || value.starts_with("str:");
+            let word = if is_set_later { 0 } else { parse_i64_operand(value, "global initializer", line, name)? };
+            desc.define(word.to_le_bytes().into());
+        }
+        codegen
+            .module
+            .define_data(data_id, &desc)
+            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+        let flags = if lasts { LASTING_FLAGS } else { MemFlags::new() };
+        self.globals.insert(name.to_string(), Global { data: data_id, flags });
+        if let Some(literal) = value.strip_prefix("str:") {
+            self.str_globals.push((name.to_string(), literal.to_string()));
+        }
+        Ok(())
+    }
+
+    /// `func NAME PARAMS RESULT`. The first one of a name counts.
+    fn add_function(
+        &mut self,
+        codegen: &mut CodeGen,
+        parts: &[&str],
+        c_functions: &CFunctions<'_>,
+        extern_symbols: &HashSet<&str>,
+        is_export: bool,
+    ) -> Result<(), CompileError> {
+        let name = parts[1];
+        if self.funcs.contains_key(name) {
+            return Ok(());
+        }
+        let nparam = parameter_count(parts[2], name)?;
+        let sig = c_functions.signature(codegen, name, nparam, parts[3])?;
+        let linkage = if name == "main" || is_export { Linkage::Export } else { Linkage::Local };
+        let symbol = if is_export {
+            library_symbol(name)
+        } else if extern_symbols.contains(name) {
+            format!("{GLOBAL_SHADOW_PREFIX}{name}")
+        } else {
+            name.to_string()
+        };
+        if codegen.module.get_name(&symbol).is_some() {
+            return Err(CompileError::ModuleError(format!(
+                "function '{name}' has the name of a runtime symbol; rename it"
+            )));
+        }
+        let func_id = codegen
+            .module
+            .declare_function(&symbol, linkage, &sig)
+            .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+        self.funcs.insert(name.to_string(), func_id);
+        Ok(())
+    }
+}
+
+/// Declare the data of the literals. Two with one text share it, since a literal never
+/// changes.
+fn declare_strings(
+    codegen: &mut CodeGen,
+    string_data: &[(String, String)],
+) -> Result<HashMap<String, DataId>, CompileError> {
+    let mut string_lits: HashMap<String, DataId> = HashMap::new();
+    let mut data_of_text: HashMap<&str, DataId> = HashMap::new();
+    for (number, text) in string_data {
+        if string_lits.contains_key(number) {
+            continue;
+        }
+        let data_id = match data_of_text.get(text.as_str()) {
+            Some(&data_id) => data_id,
+            None => {
+                let data_id = crate::declare_string_data(&mut codegen.module, &format!("__irstr_{number}"), text)
+                    .map_err(|e| CompileError::ModuleError(format!("string data: {e:?}")))?;
+                let mut bytes = text.bytes();
+                let prefix = [bytes.next().unwrap_or(0), bytes.next().unwrap_or(0)];
+                codegen.literal_prefixes.insert(data_id, prefix);
+                data_of_text.insert(text, data_id);
+                data_id
+            }
+        };
+        string_lits.insert(number.clone(), data_id);
+    }
+    Ok(string_lits)
 }
 
 fn parameter_count(text: &str, name: &str) -> Result<usize, CompileError> {

@@ -166,15 +166,6 @@ pub(super) fn compile_ir_function_with_loc(
     func_file_id: u32,
     func_def_line: u32,
 ) -> Result<Function, CompileError> {
-    const MAX_IR_PARAMS: usize = 256;
-    if param_names.len() > MAX_IR_PARAMS {
-        return Err(CompileError::ModuleError(format!(
-            "ir consumer: parameter count {} exceeds limit {} in {}",
-            param_names.len(),
-            MAX_IR_PARAMS,
-            func_name
-        )));
-    }
     let mut ctx = codegen.module.make_context();
 
     let callback = mctx.c_functions.callbacks.get(func_name);

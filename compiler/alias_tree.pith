@@ -1,0 +1,271 @@
+# alias_tree.pith - where a function uses a value
+#
+# This module finds the uses of a local, and whether one of them runs after the value was handed
+# over. It reads the syntax tree of the function and never the solved groups.
+
+from ast import get_node, node_kind, node_value
+from program_graph import callback_builtin, builtin_calls, lambda_results, arg_value, collect_subtree
+from alias_state import AliasEvent, AliasBody, AliasFlow
+from alias_types import node_may_share
+
+# the kinds that are done with a part when the next one runs. an interpolated string makes the text
+# of each part in turn, and the first side of a `catch` has no value when the other one runs. the rest
+# are statements and choices: what a pattern keeps of a value has a name of its own. every other kind
+# still has the values of all its parts when the last one is there.
+KINDS_DONE_WITH_A_PART := ",block,body,then,else,if_stmt,if_expr,if_let,if_let_expr,elif_let_branch,match_expr,select_expr,catch_expr,catch_block,string_interp,"
+
+# whether the node `place` is in the block or the expression `block`
+pub fn inside_block(af: AliasFlow, block: Int, place: Int) -> Bool:
+    # a call that a builtin makes is where the builtin is
+    idx := af.fns.made_at.get_default(place, place)
+    if not af.block_nodes.contains_key(block):
+        mut nodes: Map[Int, Bool] := {}
+        collect_subtree(block, nodes)
+        af.block_nodes.insert(block, nodes)
+    return af.block_nodes[block].contains_key(idx)
+
+# whether a group of locals is used again once `value` is handed over
+pub fn used_again(af: AliasFlow, body: AliasBody, members: List[Int], value: Int) -> Bool:
+    return is_used_after(af, body, members, value, [])
+
+# whether a group of locals is used again once `value` is handed over, apart from the uses `ignored`
+pub fn is_used_after(af: AliasFlow, body: AliasBody, members: List[Int], value: Int, ignored: List[Int]) -> Bool:
+    if body.parents.is_empty():
+        note_parents(body.decl, body.parents)
+    # a loop or a closure around the value that does not hold a member's
+    # declaration hands that member over more than once. on the way up, note
+    # which child of each ancestor leads to the value, and the innermost
+    # ancestor that returns after it: nothing outside that one runs after
+    # the value.
+    mut path: Map[Int, Int] := {}
+    mut limit := -1
+    mut at := value
+    while body.parents.contains_key(at):
+        parent := body.parents[at]
+        path.insert(parent, at)
+        if limit < 0 and returns_after(parent, at):
+            limit = parent
+        kind := get_node(parent).kind
+        if kind == "for_stmt" or kind == "while_stmt" or kind == "while_let" or kind == "lambda":
+            for m in members:
+                if not inside_block(af, parent, m):
+                    return true
+        at = parent
+    node := get_node(value)
+    for u in uses_outside(af, body, members, value):
+        if ignored.contains(u):
+            continue
+        # a use inside a closure the value is not in may run at any time
+        if runs_later(af, body, u, value):
+            return true
+        un := get_node(u)
+        after_in_source := un.line > node.line or (un.line == node.line and un.col > node.col)
+        if after_in_source or used_in_same_enclosing_expr(af, body, path, u):
+            if (limit < 0 or inside_block(af, limit, u)) and not exclusive_branches(body, path, u):
+                return true
+    return false
+
+# whether `u` sits in an earlier sibling operand of an expression enclosing
+# `value` (such as `xs.push(hand_off(xs))`, `xs[0] = hand_off(xs)`, or
+# `(xs, 1) == (hand_off(xs), 1)`) whose buffer stays live and is operated on AFTER
+# `value` is handed over. pure reads that return non-shared values (such as
+# `use(xs.len(), hand_off(xs))`) finish before `value` and stay allowed.
+fn used_in_same_enclosing_expr(af: AliasFlow, body: AliasBody, path: Map[Int, Int], u: Int) -> Bool:
+    mut at := u
+    while body.parents.contains_key(at):
+        parent := body.parents[at]
+        if path.contains_key(parent):
+            if path[parent] == at:
+                return false
+            pn := get_node(parent)
+            if pn.kind == "assignment" and pn.children.len() > 0 and pn.children[0] == at:
+                return true
+            # when a guard says no, the next pattern looks at the subject again
+            is_matched_again := pn.kind == "match_expr" and path.contains_key(path[parent]) and node_kind(path[path[parent]]) == "guard"
+            is_done := KINDS_DONE_WITH_A_PART.contains(",{pn.kind},") and not is_matched_again
+            return not is_done and node_may_share(af, arg_value(at))
+        at = parent
+    return false
+
+# whether a call of the function never runs both stores: they are in two branches of a choice, or the
+# function returns between them. a loop around both is judged by itself.
+pub fn is_instead_of(af: AliasFlow, body: AliasBody, one: AliasEvent?, other: AliasEvent?) -> Bool:
+    if let first = one:
+        if let second = other:
+            if first.site == second.site:
+                return false
+            to_first := path_to(body, first.site)
+            to_second := path_to(body, second.site)
+            if to_first.is_empty() or to_second.is_empty():
+                return false
+            if exclusive_branches(body, to_first, second.site) and exclusive_branches(body, to_second, first.site):
+                return true
+            return returns_before(af, body, first.site, second.site) or returns_before(af, body, second.site, first.site)
+    return false
+
+# the child that leads to `node`, by each node above it. it is empty for a node in a closure or a
+# `defer`, which runs at another time.
+fn path_to(body: AliasBody, node: Int) -> Map[Int, Int]:
+    if not body.paths.contains_key(node):
+        body.paths.insert(node, new_path_to(body, node))
+    return body.paths[node]
+
+fn new_path_to(body: AliasBody, node: Int) -> Map[Int, Int]:
+    mut path: Map[Int, Int] := {}
+    mut at := node
+    while at != body.decl:
+        if ",lambda,defer,errdefer,".contains(",{node_kind(at)},"):
+            return {}
+        parent := parent_of(body, at)
+        path.insert(parent, at)
+        at = parent
+    return path
+
+# whether the function has returned after `node` when it would get to `later`
+fn returns_before(af: AliasFlow, body: AliasBody, node: Int, later: Int) -> Bool:
+    if get_node(later).line <= get_node(node).line:
+        return false
+    mut at := node
+    while at != body.decl:
+        parent := parent_of(body, at)
+        if returns_after(parent, at):
+            return not inside_block(af, parent, later)
+        at = parent
+    return false
+
+# whether a statement after `child` among `parent`'s children returns or fails
+fn returns_after(parent: Int, child: Int) -> Bool:
+    mut seen := false
+    for c in get_node(parent).children:
+        if seen:
+            kind := get_node(c).kind
+            if kind == "return" or kind == "fail":
+                return true
+        if c == child:
+            seen = true
+    return false
+
+# whether `use` sits in another branch of an `if` or a `match` than the
+# value whose path up the tree `path` records. a condition (`if` / `elif`
+# test), a `match` subject, or a `match` arm guard runs before the branches
+# that follow it, so it is never mutually exclusive with them.
+fn exclusive_branches(body: AliasBody, path: Map[Int, Int], use: Int) -> Bool:
+    mut at := use
+    while body.parents.contains_key(at):
+        parent := body.parents[at]
+        if path.contains_key(parent):
+            pn := get_node(parent)
+            kind := pn.kind
+            is_let := kind == "if_let" or kind == "if_let_expr"
+            branching := kind == "if_stmt" or kind == "if_expr" or is_let or kind == "match" or kind == "match_expr"
+            if not branching or path[parent] == at:
+                return false
+            val_branch := path[parent]
+            if pn.children.len() > 0 and val_branch == pn.children[0]:
+                return false
+            if is_let and pn.children.len() > 1 and val_branch == pn.children[1]:
+                return false
+            vbn := get_node(val_branch)
+            if (vbn.kind == "elif" or vbn.kind == "elif_branch") and vbn.children.len() > 0 and path.contains_key(val_branch) and path[val_branch] == vbn.children[0]:
+                return false
+            if vbn.kind == "elif_let_branch" and vbn.children.len() > 1 and path.contains_key(val_branch) and (path[val_branch] == vbn.children[0] or path[val_branch] == vbn.children[1]):
+                return false
+            if (kind == "match" or kind == "match_expr") and path.contains_key(val_branch) and get_node(path[val_branch]).kind == "guard":
+                return false
+            return true
+        at = parent
+    return false
+
+# note the parent of each node under `idx`
+pub fn note_parents(idx: Int, parents: Map[Int, Int]):
+    for child in get_node(idx).children:
+        parents.insert(child, idx)
+        note_parents(child, parents)
+
+# the places that name one of the locals `members`, without those in the value `value`
+pub fn uses_outside(af: AliasFlow, body: AliasBody, members: List[Int], value: Int) -> List[Int]:
+    mut inside: Map[Int, Bool] := {}
+    collect_subtree(value, inside)
+    mut found: List[Int] := []
+    for l in members:
+        found.extend(uses_of(af, body, l).filter(fn(use: Int) => not inside.contains_key(use)))
+    return found
+
+# whether the use `use` is in a closure, a `defer` or an `errdefer` that doesn't hold `value`: those run
+# later than they stand there
+fn runs_later(af: AliasFlow, body: AliasBody, use: Int, value: Int) -> Bool:
+    mut at := use
+    while at != body.decl:
+        if ",lambda,defer,errdefer,".contains(",{node_kind(at)},"):
+            return not inside_block(af, at, value)
+        at = parent_of(body, at)
+    return false
+
+# the parent of a node in the body, or the declaration when it has none
+pub fn parent_of(body: AliasBody, idx: Int) -> Int:
+    if body.parents.is_empty():
+        note_parents(body.decl, body.parents)
+    return body.parents.get_default(idx, body.decl)
+
+# what the parameter `param` of a closure can be, or can be a part of. nothing for any other local.
+pub fn given_to(af: AliasFlow, body: AliasBody, param: Int) -> List[Int]:
+    lam := parent_of(body, param)
+    mut given: List[Int] := []
+    for use in uses_of_closure(af, body, param):
+        call := call_around(body, use)
+        if callback_builtin(af.defs, call) != "":
+            if let place = get_node(lam).children.index_of(param):
+                for made in builtin_calls(call, af.fns).calls:
+                    arg := get_node(made).children[place + 1]
+                    if af.fns.made_at.contains_key(arg) and node_kind(arg) == "call":
+                        given.extend(lambda_results(lam))
+                    else:
+                        given.push(arg)
+        else:
+            given.extend(get_node(call).children.map(arg_value).filter(fn(arg: Int) => arg != use))
+    return given
+
+# where a call gets the closure with the parameter `param`, or calls it by its name
+pub fn uses_of_closure(af: AliasFlow, body: AliasBody, param: Int) -> List[Int]:
+    lam := parent_of(body, param)
+    if node_kind(param) != "param" or node_kind(lam) != "lambda":
+        return []
+    mut uses := [lam]
+    if node_kind(parent_of(body, lam)) == "binding":
+        uses.extend(uses_of(af, body, parent_of(body, lam)))
+    return uses.filter(fn(use: Int) => ",call,method_call,".contains(",{node_kind(call_around(body, use))},"))
+
+# the node that has `idx` as a child or as an argument
+pub fn call_around(body: AliasBody, idx: Int) -> Int:
+    parent := parent_of(body, idx)
+    return if node_kind(parent) == "arg": parent_of(body, parent) else: parent
+
+# the places in a body that name the local `decl`
+pub fn uses_of(af: AliasFlow, body: AliasBody, decl: Int) -> List[Int]:
+    if body.uses.is_empty():
+        note_uses(af, body.decl, body.uses)
+    return body.uses.get_default(decl, [])
+
+fn note_uses(af: AliasFlow, idx: Int, uses: Map[Int, List[Int]]):
+    if node_kind(idx) == "ident" or node_kind(idx) == "self":
+        if af.defs.contains_key(idx):
+            uses.get_or_insert(af.defs[idx], []).push(idx)
+        return
+    for child in get_node(idx).children:
+        note_uses(af, child, uses)
+
+# whether `param` is a parameter, which never changes, of a closure that only builtins and calls by
+# its name run, so that `given_to` has all that the parameter can be
+pub fn is_called_here_only(af: AliasFlow, body: AliasBody, param: Int) -> Bool:
+    lam := parent_of(body, param)
+    if node_kind(param) != "param" or node_kind(lam) != "lambda" or node_value(param).ends_with(" mut"):
+        return false
+    mut uses := [lam]
+    if node_kind(parent_of(body, lam)) == "binding":
+        uses = uses_of(af, body, parent_of(body, lam))
+    for use in uses:
+        call := call_around(body, use)
+        is_callee := node_kind(call) == "call" and get_node(call).children[0] == use
+        if not is_callee and callback_builtin(af.defs, call) == "":
+            return false
+    return true

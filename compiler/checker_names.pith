@@ -11,8 +11,8 @@ from scope import binding_module_of_decl, lookup_binding_decl_node_in_module, lo
 from ast import Node, binding_name, get_node, node_child, node_kind, node_value, parse_import_spec, from_import_alias_of, from_import_alias_receiver
 from checker_modules import module_generic_target_name, module_import_target_name, split_qualified_name
 from checker_tables import record_definition, register_generic_decl_module, declaration_module
-from checker_diagnostics import report_error_at, report_error_with_fix_at, report_error_with_fix_at_name, checker_note_alias_module
 from checker_guards import guard_of_value
+from checker_diagnostics import report_error_at, report_error_with_fix_at, report_error_with_fix_at_name, checker_note_alias_module
 from checker_state import program, walk
 
 # ---------------------------------------------------------------
@@ -148,22 +148,6 @@ pub fn module_member_binding(module_path: String, name: String) -> Int:
             return prefixed_idx
     idx := lookup_module_member(name, module_path)
     return if binding_decl_node_at(idx) >= 0: idx else: -1
-
-# report each part of `decl` of one kind that has the name of a part ahead of it. a `guard`
-# block in a struct declares a field too, for its lock, and it comes after the others.
-pub fn refuse_repeated_names(decl: Node, kind: String):
-    mut parts: Map[String, Int] := {}
-    for child in decl.children:
-        part := get_node(child)
-        if part.kind != kind:
-            continue
-        name := binding_name(part.value)
-        if let first = parts.get(name):
-            guarded := decl.children.filter(fn(field: Int) => guard_of_value(node_value(field)) == name)
-            fix := if guarded.is_empty(): "" else: "take out the other `{name}`: `guard {name}:` declares the lock itself"
-            report_error_with_fix_at_name(child, "E203", "duplicate definition of '{name}', which line {get_node(first).name_line} defines too", fix)
-        else:
-            parts.insert(name, child)
 
 # ---------------------------------------------------------------
 # where a bare name comes from
@@ -341,3 +325,19 @@ pub fn refuse_foreign_type(at: Int, name: String) -> Bool:
         return false
     report_not_imported(at, name)
     return true
+
+# report each part of `decl` of one kind that has the name of a part ahead of it. a `guard`
+# block in a struct declares a field too, for its lock, and it comes after the others.
+pub fn refuse_repeated_names(decl: Node, kind: String):
+    mut parts: Map[String, Int] := {}
+    for child in decl.children:
+        part := get_node(child)
+        if part.kind != kind:
+            continue
+        name := binding_name(part.value)
+        if let first = parts.get(name):
+            guarded := decl.children.filter(fn(field: Int) => guard_of_value(node_value(field)) == name)
+            fix := if guarded.is_empty(): "" else: "take out the other `{name}`: `guard {name}:` declares the lock itself"
+            report_error_with_fix_at_name(child, "E203", "duplicate definition of '{name}', which line {get_node(first).name_line} defines too", fix)
+        else:
+            parts.insert(name, child)

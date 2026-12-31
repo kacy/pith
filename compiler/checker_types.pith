@@ -39,25 +39,20 @@ pub fn refuse_interface_value_type(type_idx: Int):
         refuse_interface_value_type(child)
 
 # report E316 at the node, and return true, when the name means an interface that can't be a value
-# type
+# type. the type decides, since the name can be an alias or have a module in front, and another
+# module can have a struct of the same name: Reader is an interface in std.io and a struct in
+# std.binary.
 pub fn refuse_interface_name(node_idx: Int, name: String) -> Bool:
-    if not names_an_interface(name):
+    mut tid := resolve_type_name_module_scoped(name)
+    if tid < 0:
+        tid = lookup_type_id(resolve_imported_type_name(name))
+    if not is_interface_type(tid):
         return false
-    blocker := interface_value_blocker(name)
+    blocker := interface_value_blocker(get_type_info(tid).name)
     if blocker == "":
         return false
     report_error_with_fix_at(node_idx, "E316", "interface '" + name + "' cannot be used as a value type: " + blocker, "take a type parameter bounded by it, as in `fn f[T: " + name + "](x: T)`")
     return true
-
-# whether the name means an interface here. another module can have a struct of the same name:
-# Reader is an interface in std.io and a struct in std.binary.
-fn names_an_interface(name: String) -> Bool:
-    if not has_interface_declaration(name):
-        return false
-    mut tid := resolve_type_name_module_scoped(name)
-    if tid < 0:
-        tid = lookup_type_id(resolve_imported_type_name(name))
-    return is_interface_type(tid)
 
 # resolve a type expression node to its type id. an active generic
 # substitution (active_subst_params) applies through resolve_named_type.

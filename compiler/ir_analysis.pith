@@ -6,7 +6,7 @@ from lexer import int_literal_value
 from checker import c_argument_widens_to_optional, c_get_expr_type, c_is_interface_value_type, get_definition_of
 from checker_names import has_generic_declaration
 from checker_builtins import is_builtin_function
-from checker_tables import c_has_expr_type, called_declaration, is_runtime_buffer_type
+from checker_tables import c_has_expr_type, called_declaration, is_constructor_name, is_runtime_buffer_type
 from types import get_type_info, get_type_name, is_error_type, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
 from pith_builtins import makes_text
@@ -17,7 +17,7 @@ from ir_types import ir_checked_index_type, ir_drop_runs_code, ir_is_declared_ca
 from ir_symbols import ir_capture_blocked_names, ir_function_symbol, ir_has_generic_params, ir_ident_callee, ir_is_fn_decl_kind, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local, ir_resolve_storage_name
-from ir_type_infer import ir_extract_param_type, ir_extract_return_type, ir_fused_add_declines, ir_impl_type_name, ir_impl_interface_base, ir_infer_type, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_node_contains_lambda_or_spawn, ir_result_reg_enabled, ir_result_reg_ok_kind_fits, ir_tuple_elem_code, ir_type_is_scalar_word, ir_variant_receiver_enum_name
+from ir_type_infer import ir_extract_param_type, ir_extract_return_type, ir_fused_add_declines, ir_impl_type_name, ir_impl_interface_base, ir_infer_type, ir_is_sync_primitive_name, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_node_contains_lambda_or_spawn, ir_result_reg_enabled, ir_result_reg_ok_kind_fits, ir_tuple_elem_code, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 
 # --- lambda capture analysis ---
 
@@ -971,6 +971,12 @@ pub fn ir_subtree_keeps_storage(idx: Int, bound: Set[String]?) -> Bool:
         elif ir_is_declared_callable(resolved.name):
             if not ir_is_storage_keeper(resolved.name):
                 return false
+        elif bound == none and ir_is_plain_struct_ctor_call(idx):
+            sinfo := get_type_info(c_get_expr_type(idx))
+            for fname in sinfo.fields:
+                d_idx := ir_struct_field_default_node(sinfo.name, fname)
+                if d_idx >= 0 and not ir_subtree_keeps_storage(d_idx, none):
+                    return false
         elif not ir_is_pure_builtin(callee.value):
             return false
         if ir_node_type_may_drop(idx):
@@ -1066,12 +1072,40 @@ fn ir_add_bound_names(idx: Int, names: Set[String]):
     for child in node.children:
         ir_add_bound_names(child, names)
 
+# true when `idx` is a direct bare struct constructor `S(...)` (never a regular,
+# generic, closure, or extern function that happens to return a struct).
+pub fn ir_is_plain_struct_ctor_call(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind != "call" or node.children.len() == 0:
+        return false
+    callee := get_node(node.children[0])
+    if callee.kind != "ident" or not is_constructor_name(node.children[0]):
+        return false
+    if has_generic_declaration(callee.value) or ir_is_sync_primitive_name(callee.value):
+        return false
+    if ir_lookup_name_type(callee.value) == "closure":
+        return false
+    if ir_is_declared_callable(ir_resolve_static_callee(node.children[0]).name):
+        return false
+    decl := called_declaration(idx)
+    if decl >= 0:
+        dn := get_node(decl)
+        if (dn.kind != "struct_decl" and dn.kind != "struct") or extern_library(dn) != "":
+            return false
+    callee_tid := c_get_expr_type(node.children[0])
+    if callee_tid >= 0 and not is_error_type(callee_tid) and get_type_info(callee_tid).kind == "function":
+        return false
+    etid := c_get_expr_type(idx)
+    return etid >= 0 and not is_error_type(etid) and get_type_info(etid).kind == "struct"
+
 # subtree binds name.
 pub fn ir_subtree_binds_name(idx: Int, name: String) -> Bool:
     node := get_node(idx)
     if node.kind == "lambda" or node.kind == "spawn":
         return false
     if ir_is_binding_kind(node.kind) and ir_collect_bind_parts(node).name == name:
+        return true
+    if (node.kind == "pat_binding" or node.kind == "loop_var") and node.value == name:
         return true
     for child in node.children:
         if ir_subtree_binds_name(child, name):

@@ -372,6 +372,24 @@ variants), and the map records it with `learn_kind`. All values of a map
 have one type, so every store gives the same kind. A map without a
 recorded kind holds plain words and releases nothing.
 
+When a struct type is value-safe across the whole program (`1..8` word-sized
+fields, no `mut`, `weak`, or guarded fields, no sync or channel handles, no
+`Drop` impl, no identity `==`/`!=`, no interface coercion, no generic, extern,
+or decoder escape, and at least one direct-constructor store plus one zero-box
+read so read-heavy handle caches stay boxed; classified by
+`compiler/ir_inline_maps.pith`), a `Map[K, S]` uses `map_new_inline` instead
+of boxing one heap struct per entry. Its `Table.layout`
+word packs the per-field element-tag codes, field count, RC mode, and whether
+any field is traceable. The map owns one count on each RC field directly inside
+its dense entries array (retained on copy stores, transferred on direct
+constructor stores, released on overwrite/remove/drop, and visited by
+`trace_inline_table` on cross-thread sharing or cycle collection). Operations
+that produce a standalone `S` value materialize a fresh heap struct with its
+destructor attached (`map_box_inline`, `map_opt_box_inline`, `take_inline_slot`),
+while `m[k].field`, read-only `if let v = m.get(k):`, fused single-lookup
+updates, and `for _, v in m:` read fields directly from the entry slot without
+allocating a struct.
+
 A list store carries the element's kind too (`pith_list_push_value_kind`,
 `pith_list_set_value_kind_strict`, and `ListImpl::adopt_element_tag`), but it fixes the opposite error. A list
 was tagged correctly nearly always, so the runtime store already

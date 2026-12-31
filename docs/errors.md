@@ -883,6 +883,12 @@ A value may cross only when nothing else holds what it holds:
   of that type. A closure counts the same way: if `hooks.steps` is the list in a
   `threadlocal`, a function that stores `fn() => count(rows)` in `hooks.steps` keeps
   `rows` there. Store a copy.
+- A call that puts one value in two parts of its argument ties those parts together.
+  If `split(rows, Halves(small, large))` pushes the same row into both lists, `small`
+  can't cross while the scope uses `large`. The checker doesn't follow which row goes
+  where, so `small` can't cross either if `split` pushes each row into only one of the
+  lists. Push `row.copy()`. If the scope doesn't use `large` again, `small` can cross,
+  unless something in `large` has a `drop` that uses the row.
 - A store counts under every name. After `all := stash` with a `threadlocal` named
   `stash`, `all.push(rows)` puts `rows` into `stash`, so `rows` can't cross after a
   call to a function that does this. The same goes for a list that a function value
@@ -930,11 +936,11 @@ A value may cross only when nothing else holds what it holds:
   can't send the part, start a task with it, or store it under a lock, in a
   `threadlocal`, in a `frozen` field or in another part of the value. Other code can
   have that part too, and the source doesn't show when the `drop` runs. For the same
-  reason, it can't store a `threadlocal` in a part of its value. A copy, a new
-  value, a `String` and a part that is already `frozen` can go. So can a part that the
-  `drop` takes out of the value's own guard. A closure is checked where it captures
-  something, so the `drop` can hand it over. [Hand something over in a
-  `drop`](ownership.md#hand-something-over-in-a-drop) has two examples.
+  reason, it can't store a `threadlocal` in a part of its value, or one value in two
+  parts. A copy, a new value, a `String` and a part that is already `frozen` can go.
+  So can a part that the `drop` takes out of the value's own guard. A closure is
+  checked where it captures something, so the `drop` can hand it over. [Hand something
+  over in a `drop`](ownership.md#hand-something-over-in-a-drop) has two examples.
 - The name of a `for` loop, or one of several names in a pattern, can be moved
   if the value it comes from can't hold one buffer twice. `twice(job)`, which
   returns `[job, job]`, can, so a loop over it can't send each element. A

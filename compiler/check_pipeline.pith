@@ -1,9 +1,8 @@
-# check_pipeline.pith — the reusable front-end pipeline
+# check_pipeline.pith: lexes, parses and checks a program with its imports
 #
-# lex → parse → resolve imports → check, with nothing printed and no
-# exit() on any path. cmd_check and cmd_lint render its outcome for the
-# terminal; a long-lived tool holding editor buffers runs it repeatedly
-# through the driver's source overlays and reads the outcome directly.
+# nothing here prints, and nothing ends the process. `pith check` and `pith lint` print
+# the outcome. the language server runs a pipeline again after each change, on the texts
+# that the driver has as source overlays.
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
@@ -16,58 +15,44 @@ from sharing_lint import add_sharing_errors
 from type_names import separate_entry_types, separate_import_types, type_name_in
 import std.time as time
 
-# where the last run's wall time went, in milliseconds per phase. the
-# clock reads cost nothing next to the phases they bracket, so the split
-# is collected unconditionally; the lsp server logs it on request and
-# every other caller ignores it.
-mut timing_lex_ms := 0
-mut timing_parse_ms := 0
-mut timing_imports_ms := 0
-mut timing_check_ms := 0
-mut timing_module_count := 0
-mut timing_parse_only_ms := 0
-# what the closure cache did on the last run: "off" when the cache is not
-# enabled, "hit" when the imports were reused, "miss" when they were
-# walked and checked again. the snapshot figure is what copying the state
-# in or out cost.
-mut timing_cache := "off"
-mut timing_snapshot_ms := 0
+# where the time of a run went. the language server logs it on request. the clock costs
+# nothing next to what it measures, so every run fills this in.
+struct Timings:
+    lex_ms: Int
+    parse_ms: Int
+    # reading, lexing and parsing the imports
+    imports_ms: Int = 0
+    check_ms: Int = 0
+    module_count: Int = 1
+    # "hit" when the imports of the last run were used, "miss" when they were not, and "off"
+    # without a closure cache
+    cache: String = "off"
+    # copying the state of the driver and the checker into the cache or out of it
+    snapshot_ms: Int = 0
+    # the files in the order in which they were checked, with the microseconds for each
+    checked: List[(String, Int)]
 
-# how long the checker spent on each module of the last run, in
-# microseconds, in the order it checked them — imports first, entry
-# file last.
-mut timing_check_files: List[String] := []
-mut timing_check_us: List[Int] := []
+mut timings := Timings(lex_ms: 0, parse_ms: 0, checked: [])
+mut parse_only_ms := 0
 
-# the last pipeline run's phase split, rendered for a log line:
-# reading and lexing the entry file, parsing it, resolving (which
-# lexes, parses, and reads every import), and checking the closure.
+# the times of the last run, for a log line.
 pub fn last_timing_line() -> String:
-    total := timing_lex_ms + timing_parse_ms + timing_imports_ms + timing_check_ms
-    return "total={total}ms lex={timing_lex_ms}ms parse={timing_parse_ms}ms imports={timing_imports_ms}ms check={timing_check_ms}ms modules={timing_module_count} cache={timing_cache} snapshot={timing_snapshot_ms}ms"
+    t := timings
+    total := t.lex_ms + t.parse_ms + t.imports_ms + t.check_ms
+    return "total={total}ms lex={t.lex_ms}ms parse={t.parse_ms}ms imports={t.imports_ms}ms check={t.check_ms}ms modules={t.module_count} cache={t.cache} snapshot={t.snapshot_ms}ms"
 
-# the last run broken down one line per module: an "import" line per
-# file the walk read (locating, reading, lexing, and parsing it) and a
-# "check" line per module the checker ran over, both in microseconds.
-# the leading line splits the import phase by activity, so a closure
-# that spends its time probing the filesystem is told apart from one
-# that spends it parsing.
+# the times of the last run for each module, in microseconds: a line for what the imports took
+# altogether, an "import" line for each file that was read, and a "check" line for each module.
 pub fn last_module_timing_lines() -> List[String]:
-    mut lines: List[String] := []
-    lines.push("imports " + import_timing_line())
+    mut lines := ["imports " + import_timing_line()]
     for entry in import_module_timings():
         lines.push("import " + entry)
-    mut i := 0
-    while i < timing_check_files.len():
-        lines.push("check {timing_check_files[i]} {timing_check_us[i]}us")
-        i += 1
+    for checked in timings.checked:
+        lines.push("check {checked.0} {checked.1}us")
     return lines
 
-# one front-end run's result. a parse failure carries the parser's
-# diagnostics with parse_ok false; an unresolvable or unparsable
-# import carries the driver's diagnostics with import_ok false; only
-# when both flags are true did the checker run, and diags holds what
-# it reported (possibly nothing).
+# what a run found. `diags` are the errors of the parser when `parse_ok` is false, and those of the
+# imports when `import_ok` is. the checker ran only when both are true.
 pub struct CheckOutcome:
     pub parse_ok: Bool
     pub import_ok: Bool
@@ -75,21 +60,14 @@ pub struct CheckOutcome:
     pub root: Int
     pub import_roots: List[Int]
 
-# how long the last run_parse_only call took, in milliseconds.
+# how long the last run_parse_only took.
 pub fn last_parse_only_ms() -> Int:
-    return timing_parse_only_ms
+    return parse_only_ms
 
-# lex and parse one file and hand back only what the parser found.
-# no imports are resolved and the checker never runs, so this costs
-# what one file costs to parse rather than what its whole closure
-# costs to check — the difference between tens of milliseconds and
-# seconds on a large closure.
+# the errors of the parser in one file. this takes as long as that file does, and a check takes as
+# long as all of its imports.
 #
-# the node arena is restored to exactly what it held on entry, so this
-# can run against an arena a completed analysis is still being read
-# from: the type cache, the definition map and the module ranges all
-# still describe the same nodes afterwards. sources are read through
-# the driver's overlays like every other entry point.
+# the arena is the same afterwards, so what an earlier run found about its nodes still holds.
 pub fn run_parse_only(path: String) -> List[Diagnostic]!:
     started := time.mono_millis()
     source := dr_read_source(path)!
@@ -100,82 +78,83 @@ pub fn run_parse_only(path: String) -> List[Diagnostic]!:
     if parser_has_errors():
         diags = parser_diagnostics()
     truncate_arena(mark)
-    timing_parse_only_ms = time.mono_millis() - started
+    parse_only_ms = time.mono_millis() - started
     return diags
 
 # ---------------------------------------------------------------
 # the closure cache
 # ---------------------------------------------------------------
 #
-# a long-lived tool runs the pipeline on the same entry file over and
-# over, and nearly every run finds the import closure exactly as it was:
-# the edit was in the entry file. the cache keeps what the imports
-# produced, so such a run reads, lexes, parses and checks the entry file
-# alone.
+# the language server checks a program again after each change, and nearly every change is in the
+# entry file. so it keeps what came out of the imports, and reads and checks only the entry file
+# as long as these stay the same.
 #
-# what it keeps: the imports' nodes, left in place at the front of the
-# arena; the driver's state after the walk; and the checker's whole
-# state after the imports were checked, copied out. what it keys on:
-# the entry path, the entry's import list in order, and the walk itself
-# validated edge by edge and file by file (walk_is_unchanged), so an
-# edited module, an edited overlay, a file that appeared or vanished on
-# a resolution path, all miss.
+# the nodes of the imports stay at the front of the arena, and the state of the driver and the
+# checker after the imports is copied. both name nodes by their index, so an import has to have
+# the same indices each time. run_plain_pipeline puts the entry file at index 0, and its imports
+# after it. here the entry file is parsed to see what it imports, its nodes are taken out
+# (take_nodes_from), the imports are read, and then its nodes go to the end.
 #
-# the arena order is the trick that makes the node indices stable. the
-# plain pipeline parses the entry file first, at index 0, so an import's
-# nodes shift whenever the entry file changes length. here the entry
-# file is parsed, its imports are read off its nodes, and its nodes are
-# lifted out (take_nodes_from) so the walk parses the imports from index
-# 0; then the entry's nodes go back at the end, child indices shifted.
-# a later run truncates the arena to the imports' end and parses the new
-# entry text there. every index the checker's tables hold for an import
-# is the same index it was.
-#
-# one entry at a time: the arena is one global list, so a snapshot for
-# a second entry file would need its own arena. switching documents
-# misses and rebuilds.
+# there is one arena, and so the imports of one entry file. walk_is_unchanged says whether they
+# are still the same.
 
-mut closure_cache_enabled := false
-mut closure_cache_ready := false
-mut cache_entry_path := ""
-mut cache_imports: List[String] := []
-mut cache_prefix_end := 0
-mut cache_import_roots: List[Int] := []
-# one-element lists rather than optionals: replacing the list releases
-# the snapshot it held.
-mut cache_driver: List[DriverSnapshot] := []
-mut cache_checker: List[CheckerSnapshot] := []
+# the imports of the last program that was checked.
+struct ClosureCache:
+    entry_path: String
+    # what the entry file imports, in order
+    imports: List[String]
+    # how many nodes the imported modules have, at the front of the arena
+    node_count: Int
+    import_roots: List[Int]
+    driver: DriverSnapshot
+    checker: CheckerSnapshot
 
-# turn the closure cache on for every run_check_pipeline from here on.
-# the language server calls this once; `pith check` never does, so a
-# one-shot compile keeps the plain pipeline and the entry-first arena.
+mut closure_cache: ClosureCache? := none
+mut uses_closure_cache := false
+
+# keep the imports from now on. `pith check` doesn't, since it checks one program.
 pub fn enable_closure_cache():
-    closure_cache_enabled = true
+    uses_closure_cache = true
 
-# drop whatever the cache holds. the next run walks the closure again.
+# forget the imports, so that the next run reads them again.
 pub fn clear_closure_cache():
-    closure_cache_ready = false
-    cache_driver = []
-    cache_checker = []
-    cache_imports = []
-    cache_import_roots = []
+    closure_cache = none
 
-# the module files the last run's closure covered, in walk order — what
-# a change to any of those files invalidates.
+# the files that the last run read for imports. a change to one of them can change its outcome.
 pub fn last_closure_files() -> List[String]:
     return walk_module_files()
 
-fn same_imports(imports: List[String]) -> Bool:
-    if imports.len() != cache_imports.len():
+fn is_same_list(texts: List[String], others: List[String]) -> Bool:
+    if texts.len() != others.len():
         return false
-    for imp, i in imports:
-        if imp != cache_imports[i]:
+    for text, i in texts:
+        if text != others[i]:
             return false
     return true
 
-# check every imported module root in dependency order, recording per-module
-# check timings. shared by the cached pipeline, plain pipeline, and ir_driver.
-pub fn check_import_roots(import_roots: List[Int]):
+# start a run: lex and parse the entry file, and put its nodes after the first `kept` nodes of
+# the arena.
+fn parse_entry(path: String, kept: Int) -> Int!:
+    started := time.mono_millis()
+    tokens := lex_all(dr_read_source(path)!)
+    lexed := time.mono_millis()
+    if kept == 0:
+        reset_arena()
+    else:
+        truncate_arena(kept)
+    root := parse_with_file(tokens, path)
+    timings = Timings(lex_ms: lexed - started, parse_ms: time.mono_millis() - lexed, checked: [])
+    return root
+
+# note the time since `started` as that of the imports. returns the time now.
+fn end_of_imports(started: Int, import_roots: List[Int]) -> Int:
+    now := time.mono_millis()
+    timings.imports_ms = now - started
+    timings.module_count = import_roots.len() + 1
+    return now
+
+# check the imported modules in the order of their imports, and note the time for each.
+fn check_import_roots(import_roots: List[Int]):
     separate_import_types(import_roots, import_roots.map(fn(root: Int) => get_resolved_module_path(root)))
     for imp_root in import_roots:
         module_file := get_resolved_module_file(imp_root)
@@ -183,12 +162,10 @@ pub fn check_import_roots(import_roots: List[Int]):
         set_checker_file_path(module_file)
         module_started := time.mono_nanos()
         c_run_module(imp_root)
-        timing_check_files.push(module_file)
-        timing_check_us.push((time.mono_nanos() - module_started) / 1000)
+        timings.checked.push((module_file, (time.mono_nanos() - module_started) / 1000))
 
-# check the entry file at `root` after the imports, whichever way the
-# imports got there, and finish the outcome.
-fn check_entry(path: String, root: Int, import_roots: List[Int], resolved: Int, run_sharing: Bool) -> CheckOutcome:
+# check the entry file at `root` after its imports, whose check began at `started`.
+fn check_entry(path: String, root: Int, import_roots: List[Int], started: Int, run_sharing: Bool) -> CheckOutcome:
     set_checker_module_path("")
     set_checker_file_path(path)
     entry_started := time.mono_nanos()
@@ -196,130 +173,90 @@ fn check_entry(path: String, root: Int, import_roots: List[Int], resolved: Int, 
     mut diags := c_run_module(root)
     if run_sharing:
         diags = add_sharing_errors(diags, root, path, import_roots)
-    timing_check_files.push(path)
-    timing_check_us.push((time.mono_nanos() - entry_started) / 1000)
-    timing_check_ms = time.mono_millis() - resolved
+    timings.checked.push((path, (time.mono_nanos() - entry_started) / 1000))
+    timings.check_ms = time.mono_millis() - started
     return CheckOutcome(true, true, diags, root, import_roots)
 
+# how many nodes at the front of the arena are of imports that a run on `path` may use again. the
+# cache of another program is dropped, and the arena is then free.
+fn cached_node_count(path: String) -> Int:
+    if let cached = closure_cache:
+        if cached.entry_path == path:
+            return cached.node_count
+    clear_closure_cache()
+    return 0
+
+# go back to the state after the last check of the imports, and return their roots, when these
+# imports are still the same. the entry file is the module at `root`.
+fn restore_imports(path: String, root: Int, imports: List[String]) -> List[Int]?:
+    if let cached = closure_cache:
+        if is_same_list(imports, cached.imports) and walk_is_unchanged(cached.driver):
+            started := time.mono_millis()
+            restore_driver_snapshot(cached.driver)
+            respell_imports(root, path)
+            record_entry_node_range(cached.node_count, node_count(), path)
+            restore_checker_snapshot(cached.checker)
+            timings.snapshot_ms = time.mono_millis() - started
+            timings.cache = "hit"
+            return cached.import_roots.copy()
+    return none
+
 fn run_cached_pipeline(path: String) -> CheckOutcome!:
-    started := time.mono_millis()
-    source := dr_read_source(path)!
-    tokens := lex_all(source)
-    lexed := time.mono_millis()
-    timing_lex_ms = lexed - started
-    timing_snapshot_ms = 0
-    # the imports' nodes stay where they are; only the entry file is
-    # parsed again, after them
-    mut entry_start := 0
-    if closure_cache_ready and cache_entry_path == path:
-        truncate_arena(cache_prefix_end)
-        entry_start = cache_prefix_end
-    else:
-        clear_closure_cache()
-        reset_arena()
-    mut root := parse_with_file(tokens, path)
-    parsed := time.mono_millis()
-    timing_parse_ms = parsed - lexed
-    timing_imports_ms = 0
-    timing_check_ms = 0
-    timing_module_count = 1
-    timing_check_files = []
-    timing_check_us = []
-    timing_cache = "miss"
-
+    kept := cached_node_count(path)
+    mut root := parse_entry(path, kept)!
+    timings.cache = "miss"
     if parser_has_errors():
-        mut no_imports: List[Int] := []
-        return CheckOutcome(false, false, parser_diagnostics(), root, no_imports)
+        return CheckOutcome(false, false, parser_diagnostics(), root, [])
 
+    parsed := time.mono_millis()
     imports := find_imports(root)
-    if closure_cache_ready and same_imports(imports) and walk_is_unchanged(cache_driver[0]):
-        restore_started := time.mono_millis()
-        restore_driver_snapshot(cache_driver[0])
-        respell_imports(root, path)
-        record_entry_node_range(entry_start, node_count(), path)
-        restore_checker_snapshot(cache_checker[0])
-        timing_snapshot_ms = time.mono_millis() - restore_started
-        import_roots := cache_import_roots.copy()
-        resolved := time.mono_millis()
-        timing_imports_ms = resolved - parsed
-        timing_module_count = import_roots.len() + 1
-        timing_cache = "hit"
-        return check_entry(path, root, import_roots, resolved, true)
+    if let import_roots = restore_imports(path, root, imports):
+        return check_entry(path, root, import_roots, end_of_imports(parsed, import_roots), true)
 
-    # a miss: walk the closure from index 0 with the entry's nodes lifted
-    # out, then put them back after the imports. the arena no longer holds
-    # the cached closure from here on, so the cache is dropped first: a walk
-    # that stops at an import it cannot find returns before a new one is
-    # taken, and the next run must not truncate the arena to the old prefix
+    # the imports are not the same. their nodes leave the arena now, so the cache has to go even if
+    # the walk then stops at an import that it can't find.
     positions := import_positions(root, imports)
-    taken := take_nodes_from(entry_start)
+    taken := take_nodes_from(kept)
     clear_closure_cache()
     reset_arena()
     begin_driver(path, true)
     import_roots := resolve_import_list(imports, positions.0, positions.1, path)!
-    root = root + append_relocated_nodes(taken, entry_start)
+    imported_nodes := node_count()
+    root = root + append_relocated_nodes(taken, kept)
     respell_imports(root, path)
-    resolved := time.mono_millis()
-    timing_imports_ms = resolved - parsed
-    timing_module_count = import_roots.len() + 1
+    resolved := end_of_imports(parsed, import_roots)
     if driver_has_parse_errors():
         return CheckOutcome(true, false, get_driver_parse_diagnostics(), root, import_roots)
-    prefix_end := node_count() - taken.len()
-    record_entry_node_range(prefix_end, node_count(), path)
+    record_entry_node_range(imported_nodes, node_count(), path)
 
     initialize_checker(path)
     check_import_roots(import_roots)
     snapshot_started := time.mono_millis()
-    cache_driver = [take_driver_snapshot()]
-    cache_checker = [take_checker_snapshot()]
-    cache_entry_path = path
-    cache_imports = imports.copy()
-    cache_prefix_end = prefix_end
-    cache_import_roots = import_roots.copy()
-    closure_cache_ready = true
-    timing_snapshot_ms = time.mono_millis() - snapshot_started
+    closure_cache = ClosureCache(path, imports, imported_nodes, import_roots.copy(), take_driver_snapshot(), take_checker_snapshot())
+    timings.snapshot_ms = time.mono_millis() - snapshot_started
     return check_entry(path, root, import_roots, resolved, true)
 
 # run the whole front end for one entry file. sources are read through
 # the driver's overlays, so a caller can check unsaved buffers.
 pub fn run_check_pipeline(path: String) -> CheckOutcome!:
-    if closure_cache_enabled:
+    if uses_closure_cache:
         return run_cached_pipeline(path)!
     return run_plain_pipeline(path, true)!
 
-# run lex → parse → resolve imports → type check without the whole-program
-# sharing soundness pass. `pith lint` uses this because it runs `lint_module`,
-# `lint_shared_globals`, and `lint_lock_order` directly on the typed AST.
+# the same without the rules for what tasks share. `pith lint` checks these itself, with
+# `lint_shared_globals` and `lint_lock_order`.
 pub fn run_check_pipeline_without_sharing(path: String) -> CheckOutcome!:
     return run_plain_pipeline(path, false)!
 
 fn run_plain_pipeline(path: String, run_sharing: Bool) -> CheckOutcome!:
-    timing_cache = "off"
-    timing_snapshot_ms = 0
-    started := time.mono_millis()
-    source := dr_read_source(path)!
-    tokens := lex_all(source)
-    lexed := time.mono_millis()
-    timing_lex_ms = lexed - started
-    reset_arena()
-    root := parse_with_file(tokens, path)
-    parsed := time.mono_millis()
-    timing_parse_ms = parsed - lexed
-    timing_imports_ms = 0
-    timing_check_ms = 0
-    timing_module_count = 1
-    timing_check_files = []
-    timing_check_us = []
-
+    root := parse_entry(path, 0)!
     if parser_has_errors():
-        mut no_imports: List[Int] := []
-        return CheckOutcome(false, false, parser_diagnostics(), root, no_imports)
+        return CheckOutcome(false, false, parser_diagnostics(), root, [])
 
+    parsed := time.mono_millis()
     init_driver(path)
     import_roots := resolve_imports(root, path)!
-    resolved := time.mono_millis()
-    timing_imports_ms = resolved - parsed
-    timing_module_count = import_roots.len() + 1
+    resolved := end_of_imports(parsed, import_roots)
     if driver_has_parse_errors():
         return CheckOutcome(true, false, get_driver_parse_diagnostics(), root, import_roots)
 

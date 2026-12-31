@@ -37,33 +37,35 @@ pub struct ModuleNames:
     pub aliases: Map[String, Int] = {}
     pub imported: Map[String, Int] = {}
 
-# the program's functions, for the spawn search and sharing passes. `nodes[k]`
-# is a function's declaration node and `modules[k]` the index of its module in
-# the roots list. a free function is found by module and name (`names` has the names of each
-# module), a method by its declaration node, which the checker hands back for a typed receiver,
-# or by name alone when the receiver's type does not say whose method it is.
-# `implicit` holds the calls the lowering makes at a node without the source
-# spelling them (see implicit_calls), and `implicit_nodes` marks the nodes
-# built for them. `in_runtime` marks the modules under std.runtime, and
-# `builtins` has the module of each builtin that is written in Pith.
-# `builtin_calls` holds what builtins do with the functions they get, and `made_at` has the call
-# of the builtin for each node made for that.
+# the program's functions. a free function is found by module and name, a method by its declaration
+# node, which the checker hands back for a typed receiver, or by name alone when the receiver's type
+# doesn't say whose method it is.
 pub struct ProgramFns:
-    pub nodes: List[Int]
-    pub modules: List[Int]
+    # what each module of the roots list calls functions by, and whether it is one of std.runtime
     pub names: List[ModuleNames]
-    pub methods_by_name: Map[String, List[Int]]
-    pub module_of: Map[Int, Int]
-    pub defs: Map[Int, Int]
-    pub implicit: Map[Int, List[Int]]
-    pub implicit_nodes: Map[Int, Bool]
-    pub iface_decl_methods: Set[Int]
-    pub live: Set[Int]
-    pub pruned: Bool
     pub in_runtime: List[Bool]
-    pub builtins: Map[String, Int]
-    pub builtin_calls: Map[Int, BuiltinCalls]
-    pub made_at: Map[Int, Int]
+    # the checker's declaration for each name and call
+    pub defs: Map[Int, Int]
+    # the declaration of each function, method and test, and the index of its module beside it
+    pub nodes: List[Int] = []
+    pub modules: List[Int] = []
+    pub module_of: Map[Int, Int] = {}
+    pub methods_by_name: Map[String, List[Int]] = {}
+    # the methods in interfaces, with a body or without one
+    pub iface_decl_methods: Set[Int] = {}
+    # the module of each builtin that is written in Pith
+    pub builtins: Map[String, Int] = {}
+    # the calls that the lowering makes at a node without the source spelling them (see
+    # implicit_calls), and the nodes built for them
+    pub implicit: Map[Int, List[Int]] = {}
+    pub implicit_nodes: Map[Int, Bool] = {}
+    # what builtins do with the functions they get, and the call of the builtin for each node made
+    # for that
+    pub builtin_calls: Map[Int, BuiltinCalls] = {}
+    pub made_at: Map[Int, Int] = {}
+    # what the program can run, once prune_dead_std has found it out
+    pub live: Set[Int] = {}
+    pub pruned: Bool = false
 
 # what a builtin does with the function that it gets. the calls, and the elements that they pass, are
 # nodes that aren't in the source, so that every rule for calls and values covers them as well.
@@ -75,7 +77,7 @@ pub struct BuiltinCalls:
 
 # build the whole-program function, method, and import index once for `roots`.
 pub fn build_program_fns(roots: List[Int]) -> ProgramFns:
-    fns := ProgramFns(nodes: [], modules: [], names: roots.map(fn(_: Int) => ModuleNames()), methods_by_name: {}, module_of: {}, defs: get_definition_of(), implicit: {}, implicit_nodes: {}, iface_decl_methods: {}, live: {}, pruned: false, in_runtime: roots.map(is_runtime_module), builtins: {}, builtin_calls: {}, made_at: {})
+    fns := ProgramFns(names: roots.map(fn(_: Int) => ModuleNames()), in_runtime: roots.map(is_runtime_module), defs: get_definition_of())
     for r, i in roots:
         collect_functions(r, i, false, fns)
     record_imports(roots, fns)
@@ -172,7 +174,7 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     if node.value == "to_string":
         # `r.to_string()` on a result renders its payload through show(), whatever the same call
         # runs for another type
-        mut seen: Map[Int, Bool] := {}
+        mut seen: Set[Int] := {}
         for t in node_typings(receiver_idx):
             if get_type_info(t).kind == "result":
                 push_show_for_type(t, true, fns, seen, out)
@@ -235,7 +237,7 @@ fn implicit_receivers(node: Node) -> List[Int]:
 pub fn typed_targets(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
     node := get_node(idx)
     mut out: List[Int] := []
-    mut shown: Map[Int, Bool] := {}
+    mut shown: Set[Int] := {}
     implicit := implicit_method(node)
     for receiver_idx in if implicit == "": [] else: implicit_receivers(node):
         for tid in node_typings(receiver_idx):
@@ -304,17 +306,17 @@ fn resolve_implicit_call(node: Node, fns: ProgramFns, out: List[Int]):
         return
     if typings.is_empty():
         push_methods_named("show", fns, out)
-    mut seen: Map[Int, Bool] := {}
+    mut seen: Set[Int] := {}
     for t in typings:
         push_show_for_type(t, true, fns, seen, out)
 
 # the show() functions that the text of a value of type `tid` can call: a struct's own,
 # or those of the values inside a struct, a container, an optional, a result or a tuple.
 # an untyped value may call any, which `by_name` adds. `seen` has the types already looked at.
-fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Map[Int, Bool], out: List[Int]):
-    if tid < 0 or seen.contains_key(tid):
+fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Set[Int], out: List[Int]):
+    if tid < 0 or seen.contains(tid):
         return
-    seen.insert(tid, true)
+    seen.add(tid)
     if is_error_type(tid):
         if by_name:
             push_methods_named("show", fns, out)

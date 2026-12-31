@@ -14,6 +14,7 @@ extern "c":
     fn chdir(path: String) -> Int32
     fn fchmod(file: Int32, permissions: UInt32) -> Int32
     fn fchown(file: Int32, owner: UInt32, group: UInt32) -> Int32
+    fn futimens(file: Int32, times: Pointer) -> Int32
     fn free(memory: Pointer)
     fn getcwd(into: Pointer, room: Int) -> Pointer
     fn mkdir(path: String, permissions: UInt32) -> Int32
@@ -22,6 +23,7 @@ extern "c":
 extern "pith":
     blocking fn pith_file_open(parent: Int, path: String, purpose: Int, permissions: Int) -> Int
     fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
+    fn pith_file_stat(file: Int, path: Pointer, follow: Int, out: Pointer) -> Int
     fn pith_file_lstat(path: Pointer, out: Pointer) -> Int
 
 # error codes, which are the same on every system
@@ -70,14 +72,18 @@ pub READ_NO_LINK := 5
 pub WRITE_NO_LINK := 6
 
 # what to ask about a file: its kind and permissions, ...
-MODE := 0
+pub MODE := 0
 # ... how many bytes it has, ...
 pub SIZE := 1
-# ... when it last changed, in nanoseconds since the start of 1970, ...
+# ... when its content last changed, in nanoseconds since the start of 1970, ...
 pub MODIFIED := 2
-# ... and which user and which group it belongs to
-OWNER := 3
-GROUP := 4
+# ... which user and which group it belongs to, ...
+pub OWNER := 3
+pub GROUP := 4
+# ... its own number on the disk, ...
+pub INODE := 5
+# ... or when anything about it last changed. no program can set this time.
+pub CHANGED := 6
 
 # a file's kind is in these bits of its mode
 KIND_BITS := 61440
@@ -122,6 +128,35 @@ pub fn chunk_size(max_bytes: Int) -> Int:
 # something about the file that a path leads to, or -1 when it can't be looked up.
 pub fn path_info(path: String, what: Int) -> Int:
     return if c.has_nul(path): -1 else: unsafe pith_file_info(-1, path.pointer(), what)
+
+# metadata of a path or open file from a single stat, lstat, or fstat call.
+pub struct FileStat:
+    pub is_dir: Bool
+    pub size: Int
+    pub mode: Int
+    pub owner: Int
+    pub inode: Int
+    pub modified_nanos: Int
+    pub changed_nanos: Int
+
+fn read_stat(file: Int, path: Pointer, follow: Int) -> FileStat!:
+    raw := c.buffer(48)!
+    if (unsafe pith_file_stat(file, path, follow, raw.pointer())) != 0:
+        fail error_text(c.errno())
+    unsafe:
+        mode := raw.pointer().load[Int](0)
+        size := raw.pointer().load[Int](8)
+        owner := raw.pointer().load[Int](16)
+        inode := raw.pointer().load[Int](24)
+        modified := raw.pointer().load[Int](32)
+        changed := raw.pointer().load[Int](40)
+        return FileStat(is_kind(mode, KIND_DIRECTORY), size, mode, owner, inode, modified, changed)
+
+# look up metadata of `path` with one stat(2) or lstat(2) call.
+pub fn path_stat(path: String, follow: Bool) -> FileStat!:
+    if c.has_nul(path):
+        fail error_text(EINVAL)
+    return read_stat(-1, path.pointer(), if follow: 1 else: 0)
 
 # mode, owner, and group of a path from one lstat(2) call (without following symlinks).
 pub struct LinkInfo:
@@ -267,6 +302,14 @@ impl OpenFile:
     # something about the file, or -1 when it can't be looked up.
     fn info(what: Int) -> Int:
         return unsafe pith_file_info(self.number, Pointer(0), what)
+
+    # metadata of the open file from a single fstat(2) call.
+    fn stat() -> FileStat!:
+        return read_stat(self.number, Pointer(0), 1)
+
+    # update access and modification times of the open file to now. returns 0, or the error code.
+    fn touch() -> Int:
+        return if (unsafe futimens(Int32(self.number), Pointer(0))) == 0: 0 else: c.errno()
 
     # whether it's a file on a disk, and not a pipe, a device or a directory.
     fn is_regular() -> Bool:

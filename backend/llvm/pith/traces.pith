@@ -104,6 +104,32 @@ fn elf() -> Format:
 fn mach_o() -> Format:
     return Format(label: "L", global_prefix: "_", hidden: ".private_extern", addresses: "__DATA,__const", constants: "__TEXT,__const")
 
+# whether a `!` after this byte can start a number of metadata. it is a part of a name otherwise.
+fn is_before_metadata(byte: Int) -> Bool:
+    return byte == 32 or byte == 10 or byte == 40 or byte == 123
+
+# the text of a module with the metadata numbers of this file counted from 0 on. their real
+# values change with every other module of the program.
+pub fn with_own_numbers(text: String) -> String:
+    data := bytes.from_string_utf8(text)
+    out := bytes.buffer_with_capacity(data.len())
+    mut numbers: Map[Int, Int] := {}
+    mut copied := 0
+    mut at := bytes.index_of_byte_from(data, 33, 0)
+    while at >= 0:
+        mut end := at + 1
+        while end < data.len() and is_digit(data[end]):
+            end += 1
+        number := number(text.substring(at + 1, end)).unwrap_or(0)
+        # the prelude's own numbers always mean the same
+        if number >= UNIT and (at == 0 or is_before_metadata(data[at - 1])):
+            out.write_range(data, copied, at + 1 - copied)
+            out.write_string_utf8("#{numbers.get_or_insert(number, numbers.len())}")
+            copied = end
+        at = bytes.index_of_byte_from(data, 33, end)
+    out.write_range(data, copied, data.len() - copied)
+    return out.string()
+
 # the format of some assembly, which its first section shows. a module without functions can
 # have no section, and then only a mac's has the version of the system in it.
 fn format_of(assembly: String) -> Format:
@@ -136,8 +162,9 @@ impl Sources:
         self.loops += 1
         return LOOPS + self.loops
 
-    # the debug info for the functions in one module.
-    pub fn metadata(functions: List[Int]) -> String:
+    # the debug info for the functions in one module, and the functions that it names. in there,
+    # each goes by its place in that list.
+    pub fn metadata(functions: List[Int]) -> (String, List[Int]):
         text := bytes.buffer()
         text.write_string_utf8("!llvm.dbg.cu = !{{!{UNIT}}}\n!llvm.module.flags = !{{!{UNIT + 1}, !{UNIT + 2}}}\n")
         text.write_string_utf8("!{UNIT} = distinct !DICompileUnit(language: DW_LANG_C, file: !DIFile(filename: \"pith\", directory: \"\"), emissionKind: LineTablesOnly)\n")
@@ -149,6 +176,7 @@ impl Sources:
             mine.push(false)
         for function in functions:
             mine[function] = true
+        mut named: List[Int] := []
         # whether each place is in one of these functions, or inlined there
         mut is_here: List[Bool] := []
         scopes := mine.copy()
@@ -159,22 +187,24 @@ impl Sources:
                 scopes[place.function] = true
         for function, number in self.functions:
             if scopes[number]:
-                text.write_string_utf8("!{self.scope(number)} = distinct !DISubprogram(name: \"{number}\", file: !DIFile(filename: \"{number}\", directory: \"\"), line: {function.line}, scopeLine: {function.line}, type: !{UNIT + 3}, spFlags: DISPFlagDefinition, unit: !{UNIT})\n")
+                name := named.len()
+                named.push(number)
+                text.write_string_utf8("!{self.scope(number)} = distinct !DISubprogram(name: \"{name}\", file: !DIFile(filename: \"{name}\", directory: \"\"), line: {function.line}, scopeLine: {function.line}, type: !{UNIT + 3}, spFlags: DISPFlagDefinition, unit: !{UNIT})\n")
         for place, number in self.places.all:
             if is_here[number]:
                 inlined := if place.caller == 0: "" else: ", inlinedAt: !{place.caller}"
                 text.write_string_utf8("!{first + number} = !DILocation(line: {place.line}, scope: !{self.scope(place.function)}{inlined})\n")
-        return text.string()
+        return (text.string(), named)
 
     # the assembly of a module, with trace tables in place of debug info. the tables name every
     # function of the module, and the linker keeps what they name: so the library has none, and
-    # a program gets only the functions it calls.
-    pub fn tables(assembly: String, module: Int, modules: Int) -> String:
+    # a program gets only the functions it calls. `named` is from `metadata`.
+    pub fn tables(assembly: String, module: Int, modules: Int, named: List[Int]) -> String:
         out := bytes.buffer_with_capacity(assembly.len())
         format := format_of(assembly)
         begins := "{format.label}func_begin"
         ends := "{format.label}func_end"
-        tables := Tables(sources: self, format: format)
+        tables := Tables(sources: self, format: format, own: named)
         # the comment of the last `.loc`, until some code needs it
         mut pending: String? := none
         mut is_debug := false
@@ -206,6 +236,12 @@ impl Sources:
         if not self.is_library:
             tables.write(out, module, modules)
         return out.string()
+
+    # all that `tables` uses besides the assembly.
+    pub fn facts(module: Int, modules: Int, named: List[Int]) -> String:
+        functions := named.map(fn(number: Int) => self.functions[number])
+        lines := functions.map(fn(function: SourceFunction) => "{function.name}\n{function.file} {function.line}\n")
+        return "{module} {module + 1 < modules} {self.is_library} {self.files.len()}\n{self.files.join("\n")}\n{lines.join("")}"
 
 # the comment at the end of a line.
 fn comment_in(code: String) -> String?:
@@ -292,6 +328,8 @@ struct Named:
 struct Tables:
     sources: Sources
     format: Format
+    # the functions that the debug info names, by the number that they have there
+    own: List[Int]
     symbols: List[Symbol] = []
     # the function that the code read last is in
     current: Symbol? = none
@@ -322,7 +360,7 @@ impl Tables:
             mut chain: List[Place] := []
             for part in comment.split_exact("@["):
                 if let place = place_in(part):
-                    chain.push(place)
+                    chain.push(Place(self.own[place.function], place.line, 0))
                 else:
                     return none
             chain.reverse()
@@ -428,7 +466,7 @@ test "trace tables take the place of debug info":
         "\t.section\t.debug_line,\"\",@progbits\n\t.long\t99",
         note
     ].join("\n")
-    text := sources.tables(assembly, 0, 2)
+    text := sources.tables(assembly, 0, 2, [0, 1, 2, 3])
     code := [
         "{start}\tpushq\t%rbp\n\tmovl\t$1, %edi",
         ".Lpith_at0:\n\tcallq\tone\n\tcallq\ttwo",
@@ -453,7 +491,7 @@ test "trace tables for a mac use its object format":
     sources.functions.push(SourceFunction(name: "main", file: 1, line: 1))
     code := "\t.build_version macos, 13, 0\n\t.section\t__TEXT,__text,regular,pure_instructions\n_main:                                  ; @main\nLfunc_begin0:\n"
     debug := "Lfunc_end0:\n\t.section\t__DWARF,__debug_info,regular,debug\n\t.long\t99\n.subsections_via_symbols\n\t.section\t__DWARF,__debug_line,regular,debug\n\t.long\t99\n"
-    text := sources.tables("{code}\t.loc\t1 7 0 prologue_end              ; 0:7\n\tbl\t_one\n{debug}", 0, 1)
+    text := sources.tables("{code}\t.loc\t1 7 0 prologue_end              ; 0:7\n\tbl\t_one\n{debug}", 0, 1, [0])
     expected := [
         "{code}Lpith_at0:\n\tbl\t_one\nLfunc_end0:\n.subsections_via_symbols",
         "\t.section\t__DATA,__const\n\t.p2align\t3\nLpith_symbols:",
@@ -468,10 +506,10 @@ test "trace tables for a mac use its object format":
     assert_eq(text, expected)
 
 test "a module without functions has the format of its system":
-    mac := new_sources().tables("\t.build_version macos, 13, 0\n.subsections_via_symbols\n", 1, 2)
+    mac := new_sources().tables("\t.build_version macos, 13, 0\n.subsections_via_symbols\n", 1, 2, [])
     assert(mac.contains("\t.section\t__DATA,__const\n"))
     assert(mac.contains("\t.private_extern\t\"_pith.traces.1\"\n"))
-    linux := new_sources().tables("\t.file\t\"one.ll\"\n\t.section\t\".note.GNU-stack\",\"\",@progbits\n", 1, 2)
+    linux := new_sources().tables("\t.file\t\"one.ll\"\n\t.section\t\".note.GNU-stack\",\"\",@progbits\n", 1, 2, [])
     assert(linux.contains("\t.section\t.data.rel.ro,\"aw\",@progbits\n"))
     assert(linux.contains("\t.hidden\t\"pith.traces.1\"\n"))
 
@@ -480,5 +518,13 @@ test "the library has no trace tables":
     sources.functions.push(SourceFunction(name: "map_len", file: 0, line: 0))
     sources.is_library = true
     start := "\t.text\n\"p.map_len\":\n.Lfunc_begin0:\n"
-    text := sources.tables("{start}\t.loc\t1 7 0                          # 0:7\n\tcallq\tone\n.Lfunc_end0:\n", 0, 1)
+    text := sources.tables("{start}\t.loc\t1 7 0                          # 0:7\n\tcallq\tone\n.Lfunc_end0:\n", 0, 1, [0])
     assert_eq(text, "{start}.Lpith_at0:\n\tcallq\tone\n.Lfunc_end0:\n")
+
+test "a module's text is the same whatever number its metadata starts from":
+    text := fn(first: Int) => "br !llvm.loop !{first + 9}, !dbg !{first}, !tbaa !21\n!{first} = !{{!{first + 9}, !\"a!\"}}"
+    assert_eq(with_own_numbers(text(1004)), "br !llvm.loop !#0, !dbg !#1, !tbaa !21\n!#1 = !{{!#0, !\"a!\"}}")
+    assert_eq(with_own_numbers(text(1004)), with_own_numbers(text(71204)))
+    # the numbers of the prelude each have a meaning, and so do names
+    for texts in [("!tbaa !21", "!tbaa !27"), ("@\"p.a!1004\"", "@\"p.a!1005\"")]:
+        assert(with_own_numbers(texts.0) != with_own_numbers(texts.1))

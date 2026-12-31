@@ -15,6 +15,7 @@ This directory is for regression and negative test fixtures.
 - `count_marks/` contains the golden IR count-mark fixture and an IR file with every kind of count checker finding, both checked by `make count-marks-check-only`
 - `pending/` holds reproducers for known-failing compiler defects (not globbed by CI gates)
 - `testrunner/` contains `pith test` runner output, tag, filter, and JSON goldens (`make test-runner-goldens`)
+- `objectcache/` contains the program that `tooling/object_cache_check.sh` changes and builds with and without the object cache of the LLVM backend
 - `green/` contains green-runtime scheduling and preemption tests
 - `lsp/` contains language-server transcript cases and their expected frames
 - `markdown/` contains the CommonMark and GitHub Flavored Markdown specification fixtures

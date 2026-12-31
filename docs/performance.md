@@ -141,6 +141,50 @@ export PATH="$PWD/$name/bin:$PATH"
 The LLVM backend is newer than the default one. If a program behaves differently
 with `--release`, that is a bug, and a report is welcome.
 
+### Reusing parts of an earlier build
+
+A release build compiles a program in several parts. It can keep the compiled parts and
+use them again in the next build if they are the same. This is off by default. To turn it
+on, set `PITH_OBJECT_CACHE`:
+
+| Setting | Effect |
+|---|---|
+| `PITH_OBJECT_CACHE=on` | Keep the parts in `$XDG_CACHE_HOME/pith/objects`, or in `~/.cache/pith/objects` |
+| `PITH_OBJECT_CACHE=<absolute path>` | Keep them in this directory, which has to be new, empty or an earlier cache |
+| `PITH_OBJECT_CACHE=off` | Keep nothing. This is the same as no setting |
+| `PITH_OBJECT_CACHE_MB=<number>` | How many MB the directory may hold, 512 by default. Over the limit, the parts that were used least recently are removed |
+
+`1`, `yes` and `true` mean `on`, and `0`, `no` and `false` mean `off`. A relative path is an
+error.
+
+The program is the same with and without the cache, byte for byte. To empty the cache,
+delete the directory.
+
+Build times on an AMD desktop with 16 threads, in milliseconds:
+
+| Program | Without the cache | No change | One changed function | A new function |
+|---|---|---|---|---|
+| `tools/purl` | 3,082 | 1,093 | 1,380 | 1,696 |
+| `examples/http_api.pith` | 2,423 | 817 | 995 | 987 |
+| `bench/http_server.pith` | 789 | 382 | 665 | 703 |
+| `bench/event_ledger.pith` | 585 | 180 | 440 | 499 |
+| `bench/json_encode.pith` | 363 | 96 | 365 | 370 |
+
+Large programs gain most. The parts are compiled at the same time, and one part of
+`http_server` takes 0.2 to 0.4 seconds, so a build after a change takes at least that long.
+`json_encode` has only two parts and gains nothing after a change. On 4 cores, `http_server`
+takes 1,168 ms without the cache and 674 ms with it after one changed function. When a
+program imports another module of the standard library for the first time, it is divided in
+another way, and the next build reuses nothing.
+
+A build does not use the cache in these cases:
+
+- Other users can write to the directory, it belongs to another user, or the path itself is a symlink.
+- The directory has files that are not from a cache. A build does not change them.
+- `PITH_LLVM_FLAGS` is set, or `clang` has a configuration file.
+
+It then compiles every part and prints no message.
+
 ## Which CPUs a build runs on
 
 `pith build` compiles for any CPU of the machine's architecture, so a program

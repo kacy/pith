@@ -31,12 +31,22 @@ SLAB_KIND_DIR := 68
 SLAB_KIND_HARDLINK := 72
 SLAB_KIND_LINK := 76
 
-# Basic metadata for a path.
+# Metadata for a path or an open file.
 pub struct Info:
     pub path: String
     pub exists: Bool
     pub is_dir: Bool
     pub size: Int
+    # file type and permission bits from stat
+    pub mode: Int = 0
+    # numeric owner user id
+    pub owner: Int = -1
+    # filesystem inode number
+    pub inode: Int = 0
+    # status change time in nanoseconds since the unix epoch
+    pub changed_nanos: Int = 0
+    # content modification time in nanoseconds since the unix epoch
+    pub modified_nanos: Int = 0
 
 # one directory entry with a few common metadata fields.
 pub struct Entry:
@@ -53,6 +63,7 @@ pub struct Entry:
 pub struct ReadFile:
     file: fd.SharedFile
     pub size: Int
+    path: String
 
 impl ReadFile:
     # read up to `max_len` bytes that start at `offset`.
@@ -68,6 +79,23 @@ impl ReadFile:
             fail "pread failed: {reason}"
         return files.read_part(data, file, self.size, offset, max_len) catch reason:
             fail "pread failed: {reason}"
+
+    # return current metadata for this open file without looking up its path again.
+    fn info() -> Info!:
+        file := self.file.get() catch reason:
+            fail "info failed: {reason}"
+        st := file.stat() catch reason:
+            fail "info failed: {reason}"
+        return info_from_stat(self.path, st)
+
+    # update the access and modification times of this open file to the current time.
+    fn touch() -> Bool!:
+        file := self.file.get() catch reason:
+            fail "touch failed: {reason}"
+        code := file.touch()
+        if code != 0:
+            fail "touch failed: {fd.error_text(code)}"
+        return true
 
     # close the file, as soon as no task is reading it. a second time does nothing.
     fn close():
@@ -276,10 +304,14 @@ pub fn read_bytes_batch(paths: List[String]) -> List[Bytes]:
 pub fn read_bytes_range(path: String, offset: Int, max_len: Int) -> Bytes!:
     return read_file_bytes_range(path, offset, max_len)
 
+fn info_from_stat(path: String, st: fd.FileStat) -> Info:
+    size := if st.is_dir: 0 else: st.size
+    return Info(path, true, st.is_dir, size, st.mode, st.owner, st.inode, st.changed_nanos, st.modified_nanos)
+
 fn open_read_as(path: String, purpose: Int) -> ReadFile!:
     file := fd.open_regular(path, purpose) catch reason:
         fail "open_read failed: {path}: {reason}"
-    return ReadFile(fd.share(file), file.info(fd.SIZE))
+    return ReadFile(fd.share(file), file.info(fd.SIZE), path)
 
 # open a file on a disk, for reading at any place in it. this fails for a pipe or a
 # device, and doesn't wait for one.
@@ -518,14 +550,17 @@ pub fn copy_tree(from_path: String, to_path: String) -> Bool!:
 pub fn real_path(path: String) -> String!:
     return files.real_path(path)
 
-# return basic metadata for a path.
+# return metadata for a path, following symlinks.
 pub fn info(path: String) -> Info!:
-    if is_dir(path):
-        return Info(path, true, true, 0)
-    size := files.file_size(path)
-    if size >= 0:
-        return Info(path, true, false, size)
-    fail "path does not exist: " + path
+    st := fd.path_stat(path, true) catch:
+        fail "path does not exist: " + path
+    return info_from_stat(path, st)
+
+# return metadata for a path without following a symlink at the final component.
+pub fn info_nofollow(path: String) -> Info!:
+    st := fd.path_stat(path, false) catch:
+        fail "path does not exist: " + path
+    return info_from_stat(path, st)
 
 # return basic metadata for a path.
 pub fn metadata(path: String) -> Info!:
@@ -967,3 +1002,72 @@ test "remove_tree handles deep trees and write_bytes_atomic does not copy symlin
     assert_eq(read(target)!, "original")
     assert_eq(read(link_path)!, "secret")
     assert_eq(fd.path_permissions(link_path), 0o600)
+
+test "fs info, info_nofollow, ReadFile.info, and ReadFile.touch":
+    dir := make_temp_dir("pith-std-fs-info-")!
+    defer remove_tree(dir)
+    f := path.join(dir, "item.txt")
+    assert(write(f, "hello")!)
+    _ch := exec_output("chmod 640 {f}")
+
+    dir_info := info(dir)!
+    assert(dir_info.exists and dir_info.is_dir)
+    assert_eq(dir_info.size, 0)
+    assert_eq(bit_and(dir_info.mode, 0o777), 0o700)
+    assert(dir_info.owner >= 0)
+    assert(dir_info.inode != 0)
+    assert(dir_info.changed_nanos > 0)
+
+    file_info := info(f)!
+    assert(file_info.exists and not file_info.is_dir)
+    assert_eq(file_info.size, 5)
+    assert_eq(bit_and(file_info.mode, 0o777), 0o640)
+    assert_eq(file_info.owner, dir_info.owner)
+    assert(file_info.inode != dir_info.inode)
+    assert_eq(file_info.modified_nanos, modified_nanos(f)!)
+    assert(file_info.changed_nanos > 0)
+
+    # symlink metadata differs between info (follows) and info_nofollow (lstat)
+    link_path := path.join(dir, "link.txt")
+    _ln := exec_output("ln -s {f} {link_path}")
+    followed := info(link_path)!
+    assert_eq(followed.inode, file_info.inode)
+    assert_eq(followed.size, 5)
+    link_meta := info_nofollow(link_path)!
+    assert(not link_meta.is_dir)
+    assert(link_meta.inode != file_info.inode)
+    # S_IFLNK is 0o120000
+    assert_eq(bit_and(link_meta.mode, 0o170000), 0o120000)
+
+    dir_link := path.join(dir, "dir_link")
+    _dl := exec_output("ln -s {dir} {dir_link}")
+    assert(info(dir_link)!.is_dir)
+    assert(not info_nofollow(dir_link)!.is_dir)
+    assert(info_nofollow(path.join(dir, "missing")).is_err)
+
+    # ReadFile.info queries the open descriptor even after replacement, and ReadFile.touch advances mtime
+    rf := open_read_nofollow(f)!
+    open_info := rf.info()!
+    assert_eq(open_info.path, f)
+    assert_eq(open_info.size, 5)
+    assert_eq(open_info.mode, file_info.mode)
+    assert_eq(open_info.owner, file_info.owner)
+    assert_eq(open_info.inode, file_info.inode)
+    assert_eq(open_info.changed_nanos, file_info.changed_nanos)
+    assert_eq(open_info.modified_nanos, file_info.modified_nanos)
+
+    sleep(20)
+    assert(rf.touch()!)
+    touched_info := rf.info()!
+    assert(touched_info.modified_nanos > open_info.modified_nanos)
+
+    replacement := path.join(dir, "other.txt")
+    assert(write(replacement, "longer content")!)
+    assert(rename(replacement, f))
+    still_open := rf.info()!
+    assert_eq(still_open.inode, file_info.inode)
+    assert_eq(still_open.size, 5)
+
+    rf.close()
+    assert(rf.info().is_err)
+    assert(rf.touch().is_err)

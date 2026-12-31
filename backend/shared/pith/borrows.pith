@@ -225,10 +225,10 @@ struct Walk:
     known: KnownFunction
     # the registers that hold a number or a literal
     plain: Set[String] = {}
-    # the registers and slots with a copy that only this function can reach. each has
-    # the register of the map whose counts the copy goes by, or none when the copy has
-    # counts itself.
-    private: Map[String, String?]
+    # the registers and slots with a copy that only this function can reach, plus the
+    # maps whose unretained elements any borrowed-copy list holds.
+    private: Set[String]
+    map_owners: Map[String, List[String]]
     # the last instruction that reads each register, where that is in the block that
     # makes it
     last_reads: Map[String, Int] = {}
@@ -239,7 +239,8 @@ struct Walk:
     found: List[Late] = []
 
 fn new_walk(module: Module, known: KnownFunction) -> Walk:
-    walk := Walk(module: module, known: known, private: private_copies(module, known.function))
+    local := local_copies(module, known.function)
+    walk := Walk(module: module, known: known, private: local.private, map_owners: local.map_owners)
     for instruction in known.function.body:
         if module.is_plain(known.function, instruction):
             # a flag comes before the value
@@ -301,8 +302,8 @@ impl Walk:
             for instruction in block.dead:
                 for register in reads(instruction):
                     crossing.add(register)
-        for _, owner in self.private:
-            if let map = owner:
+        for _, owners in self.map_owners:
+            for map in owners:
                 crossing.add(map)
         for register in crossing:
             self.last_reads.remove(register)
@@ -379,7 +380,7 @@ impl Walk:
     # writes to a tuple or to the payload of an enum.
     fn place_of_fields(register: String) -> Int:
         kind := self.known.kinds.get(register).unwrap_or("")
-        is_fixed := kind == "tuple" or self.module.enums.contains(kind) or self.private.contains_key(register)
+        is_fixed := kind == "tuple" or self.module.enums.contains(kind) or self.private.contains(register)
         return if is_fixed: 0 else: FIELD
 
     fn store(slot: String, register: String):
@@ -476,11 +477,11 @@ impl Walk:
 
     # a value that a runtime call reads out of the one in a register.
     fn borrowed_from(register: String, callee: String) -> View:
-        is_fixed := self.private.contains_key(register) or callee == "second" or callee == "pith_closure_get_env"
-        view := self.inside(register, if is_fixed: 0 elif callee.contains("list_"): LIST else: MAP)
-        if let owner = self.private.get(register):
-            if let map = owner:
-                return view.joined(self.inside(map, MAP))
+        is_fixed := self.private.contains(register) or callee == "second" or callee == "pith_closure_get_env"
+        mut view := self.inside(register, if is_fixed: 0 elif callee.contains("list_"): LIST else: MAP)
+        if let owners = self.map_owners.get(register):
+            for map in owners:
+                view = view.joined(self.inside(map, MAP))
         return view
 
     # give up a count of the value in a register.
@@ -551,52 +552,161 @@ fn arrive(start: Map[String, View], end: Map[String, View]) -> Bool:
             has_changed = true
     return has_changed
 
+# the lists and entry structs that stay private to a function, plus the maps whose
+# unretained elements any borrowed-copy list holds.
+struct LocalCopies:
+    private: Set[String] = {}
+    map_owners: Map[String, List[String]] = {}
+
 # the registers and slots with a copy or a freshly built counted list that stays inside
 # this function: the function builds, reads and releases it, and nothing else can evict from it.
-fn private_copies(module: Module, function: Function) -> Map[String, String?]:
+fn local_copies(module: Module, function: Function) -> LocalCopies:
     facts := module.facts
-    mut copies: Map[String, String?] := {}
+    mut copies: Set[String] := {}
+    # names whose list is guaranteed to have a counted element tag at runtime, so appending
+    # retains or consumes elements instead of storing untagged words.
+    mut counted: Set[String] := {}
+    mut not_counted: Set[String] := {}
     mut empty_lists: Set[String] := {}
+    # names whose elements may lack counts of their own (borrowed map copies or untagged lists).
+    mut untagged: Set[String] := {}
+    # maps whose unretained elements a name may hold.
+    mut map_owners: Map[String, List[String]] := {}
+    # names that had elements appended by push or by a non-initial list_extend.
+    mut appended: Set[String] := {}
+    # (dst, src) pairs where list_extend filled an empty untagged list.
+    mut fills: List[(String, String)] := []
+    # all (dst, src) pairs from list_extend, so non-counted targets inherit map owners.
+    mut extends: List[(String, String)] := []
+    # parameters come from the caller and may be aliased outside this function.
     mut shared: Set[String] := {}
+    for name in function.params:
+        shared.add(name)
+        not_counted.add(name)
     mut same: List[(String, String)] := []
+    mut has_unknown := false
     for instruction in function.body:
         match instruction:
             Instruction.CallFunction(call) if call.callee == EMPTY_LIST and not call.arguments.is_empty() =>
                 if let tag = function.constants.get(call.arguments[0]):
                     if tag == "0":
                         empty_lists.add(call.result)
+                        untagged.add(call.result)
+                        not_counted.add(call.result)
                     elif COUNTED_LIST_TAGS.contains(tag):
-                        copies[call.result] = none
-            Instruction.CallFunction(call) if not call.arguments.is_empty() and not module.writes.is_defined(call.callee) =>
+                        copies.add(call.result)
+                        counted.add(call.result)
+                    else:
+                        untagged.add(call.result)
+                        not_counted.add(call.result)
+                else:
+                    untagged.add(call.result)
+                    not_counted.add(call.result)
+                    shared.add(call.arguments[0])
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) if not call.arguments.is_empty() and not module.writes.is_defined(call.callee) =>
                 if call.callee == LIST_LITERAL:
                     if let tag = function.constants.get(call.arguments[0]):
                         if COUNTED_LIST_TAGS.contains(tag):
-                            copies[call.result] = none
+                            copies.add(call.result)
+                            counted.add(call.result)
+                        else:
+                            untagged.add(call.result)
+                            not_counted.add(call.result)
+                    else:
+                        untagged.add(call.result)
+                        not_counted.add(call.result)
                 elif is_copying(call.callee):
-                    copies[call.result] = if call.callee.ends_with("_borrowed"): call.arguments[0] else: none
-                elif call.callee == FILL_LIST and empty_lists.contains(call.arguments[0]):
-                    copies[call.arguments[0]] = none
+                    copies.add(call.result)
+                    not_counted.add(call.result)
+                    if call.callee.ends_with("_borrowed"):
+                        add_owners(map_owners, call.result, [call.arguments[0]])
+                        untagged.add(call.result)
+                elif call.callee == FILL_LIST and call.arguments.len() > 1:
+                    dst := call.arguments[0]
+                    src := call.arguments[1]
+                    extends.push((dst, src))
+                    if empty_lists.contains(dst) and not copies.contains(dst):
+                        copies.add(dst)
+                        not_counted.add(dst)
+                        fills.push((dst, src))
+                    else:
+                        appended.add(dst)
                 if not facts.role(call.callee).is_release():
-                    share_arguments(shared, call)
+                    share_arguments(shared, appended, call)
             Instruction.Load(to, source) =>
-                if copies.contains_key(source):
-                    copies[to] = copies[source]
+                if copies.contains(source):
+                    copies.add(to)
+                if counted.contains(source):
+                    counted.add(to)
+                if not_counted.contains(source):
+                    not_counted.add(to)
                 same.push((to, source))
-            Instruction.Store(to, source) if copies.contains_key(source) =>
-                copies[to] = copies[source]
+            Instruction.Store(to, source) if copies.contains(source) =>
+                copies.add(to)
+                if counted.contains(source):
+                    counted.add(to)
+                if not_counted.contains(source):
+                    not_counted.add(to)
                 same.push((to, source))
-            Instruction.ReadField(field) if copies.contains_key(field.object) =>
-                copies[field.result] = copies[field.object]
+            Instruction.ReadField(field) if copies.contains(field.object) and not counted.contains(field.object) =>
+                copies.add(field.result)
+                not_counted.add(field.result)
                 same.push((field.result, field.object))
             Instruction.ReadField(_) => continue
-            Instruction.Store(slot, _) => shared.add(slot)
+            Instruction.Store(slot, source) =>
+                shared.add(slot)
+                not_counted.add(slot)
+                same.push((slot, source))
+            Instruction.Parameter(_) => continue
+            Instruction.Unknown(_) => has_unknown = true
             _ =>
                 for register in reads(instruction):
                     shared.add(register)
-    if copies.is_empty():
-        return copies
-    # a name that shares its value shares it for the others
+    if copies.is_empty() and map_owners.is_empty():
+        return LocalCopies()
+    # propagate `not_counted` through aliases so mixing a counted list and a non-counted
+    # copy in one slot disqualifies appends on that slot.
     mut has_changed := true
+    while has_changed:
+        before := not_counted.len()
+        for pair in same:
+            if not_counted.contains(pair.0) or not_counted.contains(pair.1):
+                not_counted.add(pair.0)
+                not_counted.add(pair.1)
+        has_changed = not_counted.len() != before
+    # propagate map owners along value flow and non-counted list_extend targets.
+    has_changed = not map_owners.is_empty()
+    while has_changed:
+        has_changed = false
+        for pair in same:
+            if let owners = map_owners.get(pair.1):
+                if add_owners(map_owners, pair.0, owners):
+                    has_changed = true
+        for pair in extends:
+            if not counted.contains(pair.0) or not_counted.contains(pair.0):
+                if let owners = map_owners.get(pair.1):
+                    if add_owners(map_owners, pair.0, owners):
+                        has_changed = true
+    if has_unknown:
+        return LocalCopies(map_owners: map_owners)
+    # appending is only sound on lists guaranteed to hold a counted element tag.
+    for name in appended:
+        if not counted.contains(name) or not_counted.contains(name):
+            shared.add(name)
+    # propagate untagged sources along value flow so list_extend cannot copy unretained words
+    # from a borrowed or untagged list into an empty list and mark it self-owning.
+    has_changed = true
+    while has_changed:
+        before := untagged.len()
+        for pair in same:
+            if untagged.contains(pair.1):
+                untagged.add(pair.0)
+        has_changed = untagged.len() != before
+    for fill in fills:
+        if untagged.contains(fill.1):
+            shared.add(fill.0)
+    # a name that shares its value shares it for the others
+    has_changed = true
     while has_changed:
         before := shared.len()
         for pair in same:
@@ -606,13 +716,30 @@ fn private_copies(module: Module, function: Function) -> Map[String, String?]:
         has_changed = shared.len() != before
     for name in shared:
         copies.remove(name)
-    return copies
+    return LocalCopies(private: copies, map_owners: map_owners)
+
+# add `more` map owners to `name`, returning whether any new owner was added.
+fn add_owners(map_owners: Map[String, List[String]], name: String, more: List[String]) -> Bool:
+    known := map_owners.get(name).unwrap_or([])
+    merged := with_all(known, more)
+    if merged.len() == known.len():
+        return false
+    map_owners[name] = merged
+    return true
 
 # add the arguments that a runtime call may keep, alias or evict from.
-fn share_arguments(shared: Set[String], call: Call):
+fn share_arguments(shared: Set[String], appended: Set[String], call: Call):
     if PRIVATE_LIST_READS.contains(call.callee):
         return
+    if call.callee == FILL_LIST and call.arguments.len() > 1:
+        mut index := 2
+        while index < call.arguments.len():
+            shared.add(call.arguments[index])
+            index += 1
+        return
     if PRIVATE_LIST_APPENDS.contains(call.callee):
+        if let target = call.arguments.first():
+            appended.add(target)
         mut index := 1
         while index < call.arguments.len():
             shared.add(call.arguments[index])

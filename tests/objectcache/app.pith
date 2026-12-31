@@ -1,0 +1,47 @@
+# a program for tooling/object_cache_check.sh, which changes a copy of it. it reads words, counts
+# them and prints a table.
+
+from parts import Row, parse_row, widest
+
+struct Report:
+    rows: List[Row]
+    total: Int
+
+impl Report:
+    fn line(row: Row) -> String:
+        share := row.count * 100 / max(self.total, 1)
+        return "{row.name.pad_right(widest(self.rows), " ")} {row.count} {share}%"
+
+fn report_of(text: String) -> Report!:
+    mut rows: List[Row] := []
+    mut total := 0
+    for line in text.split(";"):
+        row := parse_row(line)!
+        total += row.count
+        rows.push(row)
+    return Report(rows, total)
+
+fn count_words(text: String) -> Map[String, Int]:
+    mut counts: Map[String, Int] := {}
+    for word in text.split(" "):
+        counts[word] = counts.get(word).unwrap_or(0) + 1
+    return counts
+
+fn sum_of_squares(limit: Int) -> Int:
+    mut sum := 0
+    for i in 0..limit:
+        sum += i * i
+    return sum
+
+fn main() -> Int!:
+    report := report_of("apples=3;pears=4;plums=13")!
+    for row in report.rows:
+        print(report.line(row))
+    counts := count_words("one two two three three three")
+    for name in counts.keys().sort():
+        print("{name}: {counts[name]}")
+    print("squares: {sum_of_squares(1000)}")
+    print("not metadata: !1004 !2004")
+    if report_of("no number").is_ok:
+        fail "a row without a number was read"
+    return 0

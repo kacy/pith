@@ -1,12 +1,15 @@
 # tools.pith - llvm modules to one object, with the llvm tools
 
 import std.fs as fs
+import std.hash as hash
 import std.os as os
 import std.os.process as process
 from std.concurrent import Context, background, group_limited
-from find_llvm import LLVM, check_version, llvm_in
+from find_llvm import LLVM, check_version, files_of, llvm_in
 from modules import ModuleWriter
+from object_cache import ObjectCache, chosen_directory, identity, open_cache
 from runtime_info import RuntimeInfo
+from traces import with_own_numbers
 
 # the passes that do the most for a function too large for the usual ones
 CHEAP_PASSES := "always-inline,function(sroa,early-cse,simplifycfg,dce)"
@@ -15,6 +18,12 @@ CHEAP_PASSES := "always-inline,function(sroa,early-cse,simplifycfg,dce)"
 # the stack. a recursive function soon uses up a task's stack that way, so it gets the
 # usual allocator, which takes twice as long.
 SMALL_FRAME := "-optimize-regalloc"
+
+# the usual values of `Tools.level`
+LEVELS := ["-O0", "-O1", "-O2", "-O3", "-Os", "-Oz"]
+
+# how much the cache may hold, in MB, unless PITH_OBJECT_CACHE_MB says so
+CACHE_LIMIT := 512
 
 # one command. it reads the file that the one before it wrote, and writes one with this
 # extension.
@@ -55,10 +64,41 @@ pub fn tools_of(llvm: LLVM, runtime: RuntimeInfo) -> Tools!:
     tuning := if runtime.is_on("x86_64"): "-falign-loops=32 -mllvm -x86-cmov-converter=false" else: ""
     return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", tuning, runtime.is_on("address"))
 
-# a module and the file with its assembly, or none for one that failed.
+# the file of this program. on linux, the link names the one that runs, even when another has
+# taken its place.
+fn own_program() -> String:
+    return if fs.exists("/proc/self/exe"): "/proc/self/exe" else: args()[0]
+
+# what clang prints before the path of a configuration file that it reads
+CONFIGURATION := "\nConfiguration file: "
+
+# where the cache is, and what the objects of a build depend on besides their modules.
+pub struct Makers:
+    directory: String
+    # the files of the llvm, as they were at the start of the build
+    files: String
+    # all of it, with these files
+    common: String
+    # how many MB the cache may hold
+    limit: Int
+
+# a module to compile.
+struct Work:
+    module: Int
+    # the path of its files, without an extension
+    base: String
+    is_cheap: Bool
+    is_recursive: Bool
+    # what its trace tables are made of
+    facts: String
+
+# a module and the file with its assembly, or none for one that failed or whose object is there
+# already.
 struct Compiled:
     module: Int
     assembly: String?
+    # its key in the cache
+    key: String = ""
 
 # run some steps on some files, and return the last file they wrote. they are all
 # named `base` plus an extension. no command starts once `ctx` is cancelled.
@@ -90,20 +130,102 @@ impl Tools:
         options := "-S -fPIC -Wno-override-module {self.level} {self.target} {self.compile_only} {checks}"
         return [Step("s", self.llvm.tool("clang"), options)]
 
-    fn compile(ctx: Context, base: String, module: Int, is_cheap: Bool, is_recursive: Bool, done: Channel[Compiled]) -> Int!:
-        assembly := run_steps(ctx, self.to_assembly(is_cheap, is_recursive), ["{base}.ll"], base) catch err:
-            done.send(Compiled(module, none))
-            fail err
-        done.send(Compiled(module, assembly))
-        return 0
-
     # an arm assembler refuses instructions that its cpu lacks, so it gets the target too.
-    fn assemble(ctx: Context, assembly: String, base: String) -> Int!:
-        run_steps(ctx, [Step("o", self.llvm.tool("clang"), "-c {self.target}")], [assembly], base)!
+    fn to_object() -> Step:
+        return Step("o", self.llvm.tool("clang"), "-c {self.target}")
+
+    # the same tools for a build that keeps its objects. such a build starts only when clang has no
+    # configuration file, and with this option one that comes later changes nothing either.
+    fn without_configuration() -> Tools:
+        return Tools(self.llvm, self.jobs, self.level, "--no-default-config {self.target}", self.compile_only, self.has_checks)
+
+    # what clang says that it is and does with these options: its version, the target, the cpu
+    # with its features, the assembler step, and the configuration files that it reads.
+    fn description() -> String!:
+        raw := self.to_assembly(false, false)[0].options
+        compile := raw.strip_prefix("-S ").unwrap_or(raw)
+        options := "-### -c {compile} -fmessage-length=0 -ffile-compilation-dir=/ -x ir /dev/null -x assembler /dev/null"
+        said := process.command(self.llvm.tool("clang")).args(options.split(" ")).output()!
+        if said.failed():
+            fail said.stderr
+        return said.stderr
+
+    # the files of the llvm, as they are now.
+    fn identities() -> String:
+        return files_of(self.llvm).map(fn(file: String) => identity(file) catch "").join("")
+
+    # what makes the objects of this build, or none when it goes without the cache. an object
+    # depends on
+    # - the text of its module, which has all that the settings, the runtime's layout and the
+    #   other modules change, and on which passes it gets: `key_of` adds these
+    # - the functions and files that its trace tables name, and its number: `Sources.facts`
+    # - this program, which writes those tables
+    # - llvm: its files, and what `description` says
+    # - the options. some name a file, and nobody knows whether that changed since an earlier
+    #   build, so a build with any but the usual ones goes without the cache. so does one whose
+    #   clang has a configuration file, which can hold such options
+    pub fn makers() -> Makers?!:
+        limit := count_setting("PITH_OBJECT_CACHE_MB", CACHE_LIMIT)!
+        directory := chosen_directory()!
+        if directory == "" or env("PITH_LLVM_FLAGS") != "" or env("CCC_OVERRIDE_OPTIONS") != "" or not LEVELS.contains(self.level):
+            return none
+        files := self.identities()
+        program := fs.read_bytes(own_program()) catch:
+            return none
+        description := self.description() catch:
+            return none
+        if description.contains(CONFIGURATION):
+            return none
+        return Makers(directory, files, "{hash.sha256_hex(program)}\n{files.len()}\n{files}{description}", limit)
+
+    # the key of a module's object, or "" when it can't be read. `start` is how long the part of
+    # the text is that all modules have.
+    fn key_of(work: Work, steps: List[Step], start: Int, cache: ObjectCache) -> String:
+        text := fs.read("{work.base}.ll") catch:
+            return ""
+        commands := steps.map(fn(step: Step) => "{step.program} {step.options}\n").join("")
+        return cache.key([commands, work.facts, with_own_numbers(text.substring(start, text.len()))])
+
+    fn compile(ctx: Context, work: Work, start: Int, cache: ObjectCache?, done: Channel[Compiled]) -> Int!:
+        steps := self.to_assembly(work.is_cheap, work.is_recursive)
+        mut key := ""
+        if let kept = cache:
+            key = self.key_of(work, steps, start, kept)
+            if let object = kept.find(key):
+                if fs.write_bytes("{work.base}.o", object) catch false:
+                    done.send(Compiled(work.module, none, key))
+                    return 0
+        assembly := run_steps(ctx, steps, ["{work.base}.ll"], work.base) catch err:
+            done.send(Compiled(work.module, none))
+            fail err
+        done.send(Compiled(work.module, assembly, key))
         return 0
 
-    # compile the modules in a directory, and leave the program in `all.o` there.
-    pub fn build(writer: ModuleWriter, directory: String) -> Int!:
+    fn assemble(ctx: Context, assembly: String, base: String) -> Int!:
+        run_steps(ctx, [self.to_object()], [assembly], base)!
+        return 0
+
+    # keep the objects that this build made. `made` has the key for each module. a tool that was
+    # replaced in the meantime may have made some of them, and then their keys are wrong.
+    fn keep(cache: ObjectCache, made: Map[Int, String], files: String, directory: String) -> Int!:
+        if made.is_empty() or self.identities() != files:
+            return 0
+        for module, key in made:
+            if key != "":
+                cache.keep(key, fs.read_bytes("{directory}/{module}.o")!)
+        cache.clean_up()
+        return made.len()
+
+    # compile the modules in a directory, and leave the program in `all.o` there. returns how
+    # many of them an earlier build had compiled, or none without a cache.
+    pub fn build(writer: ModuleWriter, directory: String, makers: Makers?) -> Int?!:
+        mut cache: ObjectCache? := none
+        mut files := ""
+        if let known = makers:
+            files = known.files
+            cache = open_cache(known.directory, "{known.common.len()}\n{known.common}{writer.start}", known.limit)
+        tools := if cache == none: self else: self.without_configuration()
+        start := writer.start.len()
         count := writer.modules.len()
         group := group_limited(background(), self.jobs)
         ctx := group.ctx
@@ -111,18 +233,21 @@ impl Tools:
         for module, at in writer.modules:
             base := "{directory}/{at}"
             fs.write("{base}.ll", writer.text(at))!
-            is_cheap := module.is_cheap
-            is_recursive := module.is_recursive
-            group.go(fn() => self.compile(ctx, base, at, is_cheap, is_recursive, done))
+            work := Work(at, base, module.is_cheap, module.is_recursive, writer.table_facts(at))
+            group.go(fn() => tools.compile(ctx, work, start, cache, done))
         # the tables need the whole program, so this task writes them all, as the
         # assembly comes in
+        mut made: Map[Int, String] := {}
         for _ in 0..count:
             if let compiled = done.recv():
                 if let assembly = compiled.assembly:
                     fs.write(assembly, writer.trace_tables(fs.read(assembly)!, compiled.module))!
                     base := "{directory}/{compiled.module}"
-                    group.go(fn() => self.assemble(ctx, assembly, base))
+                    made[compiled.module] = compiled.key
+                    group.go(fn() => tools.assemble(ctx, assembly, base))
         group.wait()!
+        if let kept = cache:
+            tools.keep(kept, made, files, directory)!
         mut objects: List[String] := []
         for _, at in writer.modules:
             objects.push("{directory}/{at}.o")
@@ -133,7 +258,9 @@ impl Tools:
                 fail "cannot rename {objects[0]}"
         else:
             run_steps(ctx, [Step("o", "ld", "-r")], objects, "{directory}/all")!
-        return 0
+        if cache == none:
+            return none
+        return count - made.len()
 
 test "every command of llvm is from the directory that was found":
     tools := Tools(llvm_in("/opt/my llvm/bin"), 1, "-O2", " -march=native", "", false)
@@ -151,3 +278,38 @@ test "a huge function that calls itself gets a small stack frame":
     tools := Tools(llvm_in("/opt/llvm/bin"), 1, "-O2", "", "", false)
     assert(tools.to_assembly(true, true)[1].options.contains("-O0 -optimize-regalloc"))
     assert(not tools.to_assembly(true, false)[1].options.contains("-optimize-regalloc"))
+
+test "an object's key has the passes, the text and the facts of its module":
+    directory := fs.make_temp_dir("pith-tools-")!
+    defer fs.remove_tree(directory)
+    tools := Tools(llvm_in("/opt/llvm/bin"), 1, "-O2", "", "", false)
+    if let cache = open_cache("{directory}/objects", "", 1):
+        base := "{directory}/0"
+        fs.write("{base}.ll", "start\nthe module !1007")!
+        key_of := fn(work: Work, tools: Tools) => tools.key_of(work, tools.to_assembly(work.is_cheap, work.is_recursive), 6, cache)
+        work := Work(0, base, true, false, "app.pith")
+        mut keys := [
+            key_of(work, tools),
+            key_of(Work(0, base, false, false, "app.pith"), tools),
+            key_of(Work(0, base, true, true, "app.pith"), tools),
+            key_of(Work(0, base, true, false, "other.pith"), tools),
+            key_of(work, Tools(llvm_in("/opt/llvm-22/bin"), 1, "-O2", "", "", false)),
+            key_of(Work(0, "{directory}/1", true, false, "app.pith"), tools)
+        ]
+        # the start is a part of `open_cache`, and the numbers of metadata mean nothing
+        fs.write("{base}.ll", "START\nthe module !2007")!
+        assert_eq(key_of(work, tools), keys[0])
+        fs.write("{base}.ll", "start\nanother module !1007")!
+        keys.push(key_of(work, tools))
+        for key, i in keys:
+            assert_eq(keys.index_of(key).unwrap_or(-1), i)
+        # a text that can't be read has no key
+        assert_eq(keys[5], "")
+    else:
+        assert(false)
+
+test "a build that keeps its objects reads no configuration file":
+    tools := Tools(llvm_in("/opt/llvm/bin"), 1, "-O2", " -march=native", "", false).without_configuration()
+    for step in [tools.to_assembly(false, false)[0], tools.to_object()]:
+        assert(step.options.split(" ").contains("--no-default-config"))
+        assert(step.options.split(" ").contains("-march=native"))

@@ -1,0 +1,43 @@
+# a function stores one list in two of its arguments, and in one of them inside an item with a `drop`.
+# those items can go away while a task has the other argument, so the `drop` races with it (E248).
+struct Item:
+    pub mut row: List[Int]
+
+impl Drop for Item:
+    fn drop():
+        self.row.clear()
+
+fn put(rows: List[List[Int]], items: List[Item], row: List[Int]):
+    rows.push(row)
+    items.push(Item(row))
+
+fn grow(rows: List[List[Int]]) -> Int:
+    for row in rows:
+        row.push(1)
+    return rows.len()
+
+# `items` goes away when the function returns
+fn at_the_end() -> Task[Int]:
+    given: List[List[Int]] := []
+    items: List[Item] := []
+    put(given, items, [1])
+    return spawn grow(given)
+
+fn cleared() -> Int:
+    given: List[List[Int]] := []
+    items: List[Item] := []
+    put(given, items, [1])
+    task := spawn grow(given)
+    items.clear()
+    return await task
+
+fn replaced() -> Int:
+    given: List[List[Int]] := []
+    mut items: List[Item] := []
+    put(given, items, [1])
+    task := spawn grow(given)
+    items = []
+    return await task
+
+fn main():
+    print("{await at_the_end() + cleared() + replaced()}")

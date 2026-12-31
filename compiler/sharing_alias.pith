@@ -3673,7 +3673,7 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
                     return "{name}, which {holder_name(g.members.get_default(hroot, [h]), h)} also holds"
         owner := owner_left(af, body, st, members, r, frozen_only)
         if owner >= 0:
-            return "{name}, which {holder_name(members, owner)} also holds"
+            return if st.built_with.contains_key(owner): "{name}, which {holder_name(members, owner)} also holds" else: "{name}, whose `drop` uses it"
         if used_again(af, body, members, value):
             if not frozen_only:
                 used := members.filter(fn(m: Int) => used_again(af, body, [m], value))
@@ -3702,13 +3702,19 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
 # one of the locals `members` that stays behind when a value with the roots `r` goes to somebody else,
 # and whose `drop` uses what the value has, or changes it when `only_changes` is set. or -1.
 fn owner_left(af: AliasFlow, body: AliasBody, st: AliasSolve, members: List[Int], r: Roots, only_changes: Bool) -> Int:
+    # a call can store one value in two lists, and items of the other one can have a `drop`
+    is_other := r.locals.filter(fn(l: Int) => uf_find(st, l) == uf_find(st, members[0])).is_empty()
+    mut carried := r.locals.copy()
+    carried.extend(r.held_locals)
     for m in members:
-        tid := st.built_with.get_default(m, -1)
-        if tid < 0 or (only_changes and not can_change_parts(af, tid)):
-            continue
-        goes_along := r.locals.filter(fn(l: Int) => l == m or (can_have_type(af, body, l, tid) and not is_recursive(tid)))
-        if goes_along.is_empty():
-            return m
+        built := st.built_with.get_default(m, -1)
+        owners := if built >= 0: [built] elif is_other: body.types.get_default(m, node_typings(m)).filter(fn(tid: Int) => uses_parts(af, tid)) else: []
+        for tid in owners:
+            if only_changes and not can_change_parts(af, tid):
+                continue
+            goes_along := carried.filter(fn(l: Int) => l == m or (can_have_type(af, body, l, tid) and not is_recursive(tid)))
+            if goes_along.is_empty():
+                return m
     return -1
 
 # where a store into a part of a value can have put the group `held` into one of `groups`, or ""

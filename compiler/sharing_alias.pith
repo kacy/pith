@@ -159,6 +159,8 @@ struct Made:
 #   `block`; "guarded_init": `b` sets the guarded field or global `what` when
 #   it is built. a "store" or a "guarded" of a called function has the source `what` in place of `b`
 #   (-1) when the function doesn't get the value from its caller
+# - "twice": a called function stores one value, which can be one of its own, in two places of `a`.
+#   it goes wherever a "store" into `a` does
 # - "put": the list `a` takes the closures of the list `b`
 # - "drop": the call or the literal `a` makes a value whose `drop()` is `b`. it runs at some time
 #   after that, wherever the value has got to
@@ -291,8 +293,6 @@ struct AliasSolve:
     part_edges: List[PartEdge] = []
     # whether a local has room for the value of a node, by the node
     room_for: Map[Int, Map[Int, Bool]] = {}
-    # what is passed to a function that can put one buffer into a part of it twice
-    part_doubles: List[Int] = []
     # what the locals have that comes from outside. it is collected once a store needs it.
     outside: List[Outside] = []
     mut has_outside: Bool = false
@@ -1961,6 +1961,8 @@ fn is_whole_value(idx: Int) -> Bool:
 
 # what `store` stores goes into `into`
 fn store_into(af: AliasFlow, st: AliasSolve, store: AliasEvent, into: Roots):
+    if store.kind == "twice":
+        return
     if store.b >= 0:
         apply_store(st, into, alias_roots(af, st, store.b), store)
         return
@@ -2010,6 +2012,8 @@ fn note_store_outside(af: AliasFlow, st: AliasSolve, store: AliasEvent):
 
 # add what in the value of `store` comes from outside of the function's locals, for the local `l`
 fn note_stored_outside(af: AliasFlow, st: AliasSolve, l: Int, store: AliasEvent, into: List[Outside]):
+    if store.kind == "twice":
+        return
     if store.b < 0:
         into.push(Outside(l, -1, store.what))
     else:
@@ -2153,14 +2157,27 @@ fn store_outside(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEve
         if not is_guard_source(found.source):
             store_into(af, st, store, Roots([], [found.source], [], [], false))
         elif found.node >= 0:
-            store_under_lock(st, store, found.node)
+            store_under_lock(af, st, store, found.node)
 
 # `store` stores into what a lock guards, which `named` names
-fn store_under_lock(st: AliasSolve, store: AliasEvent, named: Int):
+fn store_under_lock(af: AliasFlow, st: AliasSolve, store: AliasEvent, named: Int):
+    if store.kind == "twice":
+        note_aliasing(af, named)
+        return
     for known in st.guarded_stores:
         if known.b == store.b and known.site == store.site and known.what == store.what and guarded_lock_key(known.a) == guarded_lock_key(named):
             return
     st.guarded_stores.push(AliasEvent(kind: "guarded", a: named, b: store.b, site: store.site, block: store.block, what: store.what, loop_node: store.loop_node))
+
+# note that the guard which `idx` names can have one value twice. for the result of a call, it is
+# the one that an argument names.
+fn note_aliasing(af: AliasFlow, idx: Int):
+    tkey := guarded_type_key(idx, true)
+    if tkey != "":
+        af.aliasing_guards.insert(tkey, true)
+        return
+    for child in get_node(idx).children:
+        note_aliasing(af, arg_value(child))
 
 # an expression that names the source `src`, which the value of the node `value` can be, or -1
 fn node_that_names(af: AliasFlow, body: AliasBody, st: AliasSolve, value: Int, src: String) -> Int:
@@ -2234,7 +2251,7 @@ fn store_by_other_names(af: AliasFlow, body: AliasBody, st: AliasSolve):
             elif node_may_share(af, store.b):
                 named := node_that_names(af, body, st, store.a, src)
                 if named >= 0:
-                    store_under_lock(st, store, named)
+                    store_under_lock(af, st, store, named)
 
 # whether the local `l`, where it only has the source `src` because it takes a part of a value, can be
 # something from that source that `store` can go into
@@ -2523,15 +2540,8 @@ fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent, re
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
                 continue
-            if stores_in_guard(af, body, st, s, key, arg):
-                tkey := guarded_type_key(arg)
-                if tkey != "":
-                    af.aliasing_guards.insert(tkey, true)
-            else:
-                for h in alias_roots(af, st, arg).locals:
-                    st.multi_stored.insert(uf_find(st, h), true)
-                if s.deep.contains(key):
-                    st.part_doubles.push(arg)
+            twice := AliasEvent(kind: "twice", a: arg, b: -1, site: ev.site, block: ev.block, what: "", loop_node: ev.loop_node)
+            note_store(af, st, twice, s.deep.contains(key))
         for key in s.stores.keys().sort():
             arg := call_arg(af, call, t, key)
             if arg < 0 or content_safe(af, arg):
@@ -2877,7 +2887,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                                     add_local_source(st.from_parts, ev.a, s)
                                     changed = true
         changed = store_in_arguments(af, body, st) or changed
-        if not st.part_stores.is_empty() or not st.part_doubles.is_empty():
+        if not st.part_stores.is_empty():
             note_all_outside(af, body, st)
         for store in st.part_stores:
             if store_in_parts(af, body, st, store):
@@ -2890,7 +2900,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
     # A store inside a loop whose value originates outside the loop can place
     # the exact same buffer into the container on multiple iterations.
     for ev in st.stores:
-        if ev.loop_node >= 0 and value_escapes_loop_scope(af, body, st, groups, stored_roots(af, st, ev), ev.loop_node):
+        if ev.kind == "twice" or (ev.loop_node >= 0 and value_escapes_loop_scope(af, body, st, groups, stored_roots(af, st, ev), ev.loop_node)):
             for h in alias_roots(af, st, ev.a).locals:
                 st.multi_stored.insert(uf_find(st, h), true)
     # Detect duplicate stores of the same alias group into a container (or
@@ -2912,15 +2922,9 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
             for h in alias_roots(af, st, ev.a).locals:
                 st.multi_stored.insert(uf_find(st, h), true)
     for store in st.part_stores:
-        if expr_has_internal_alias(af, st, store.b) or (store.loop_node >= 0 and value_escapes_loop_scope(af, body, st, groups, stored_roots(af, st, store), store.loop_node)):
+        if store.kind == "twice" or expr_has_internal_alias(af, st, store.b) or (store.loop_node >= 0 and value_escapes_loop_scope(af, body, st, groups, stored_roots(af, st, store), store.loop_node)):
             for l in part_holders(af, body, st, store):
                 st.multi_stored.insert(uf_find(st, l), true)
-    for arg in st.part_doubles:
-        for l in locals_inside(st, alias_roots(af, st, arg), none):
-            st.multi_stored.insert(uf_find(st, l), true)
-        for found in outside_of(af, st, arg):
-            if found.node >= 0 and is_guard_source(found.source):
-                af.aliasing_guards.insert(guarded_type_key(found.node), true)
     mut ms_changed := true
     while ms_changed:
         ms_changed = false

@@ -469,11 +469,9 @@ fn is_no_dest_ir_op(op: &str) -> bool {
         || op.starts_with("//")
 }
 
-/// Compute provable signed `[lo, hi]` bounds for local variables in a function
-/// body using forward abstract interpretation with widening. Every non-param
-/// local starts at `0` (matching `FuncLowerer`'s zero-init prologue) and joins
-/// all stored values; after two updates to a variable, growing bounds widen to
-/// `0`/`i64::MIN` or `i64::MAX` so loop accumulators converge in O(V) steps.
+/// What each variable of a function body can hold. Parameters, globals and variables that can
+/// hold anything are left out. From the third change of a variable on, a bound that still grows
+/// goes to `i64::MIN` or `i64::MAX`, so the sums of a loop settle after a few rounds.
 pub(crate) fn var_ranges(
     tokenized: &[Vec<&str>],
     param_names: &[String],

@@ -237,11 +237,6 @@ pub fn run_find(cfg: FindConfig) -> FindResult!:
 
     return FindResult(found.count, if cfg.count_only: "{found.count}\n" else: found.out.string())
 
-fn normalize_ext(ext: String) -> String:
-    if ext.starts_with("."):
-        return ext
-    return "." + ext
-
 fn usage_text() -> String:
     lines := [
         "usage: pfd [options] [pattern] [path...]",
@@ -262,125 +257,86 @@ fn usage_text() -> String:
     ]
     return lines.join("\n") + "\n"
 
+fn takes_value(option: String) -> Bool:
+    return match option:
+        "-e" | "--extension" | "-t" | "--type" | "-d" | "--max-depth" | "-E" | "--exclude" | "-w" | "--workers" => true
+        _ => false
+
+fn parse_workers(text: String) -> Int!:
+    count := parse_int(text) catch:
+        fail "invalid worker count: " + text
+    if count < 1 or count > MAX_WORKERS:
+        fail "worker count must be between 1 and {MAX_WORKERS}"
+    return count
+
 # Parse command-line arguments into a `FindConfig`.
 pub fn parse_args(argv: List[String]) -> FindConfig!:
     cfg := FindConfig()
-    mut positional: List[String] := []
-    mut after_dd := false
+    mut words: List[String] := []
     mut i := 1
     while i < argv.len():
         arg := argv[i]
-        if after_dd:
-            positional.push(arg)
-            i += 1
-            continue
-        if arg == "--":
-            after_dd = true
-            i += 1
-            continue
-        if arg == "-e" or arg == "--extension":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.extensions.push(normalize_ext(argv[i + 1]))
-            i += 2
-            continue
-        if arg == "-t" or arg == "--type":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            val := argv[i + 1]
-            if val == "f" or val == "file":
-                cfg.type_filter = TypeFilter.FileOnly
-            elif val == "d" or val == "dir" or val == "directory":
-                cfg.type_filter = TypeFilter.DirOnly
-            else:
-                fail "invalid type filter: " + val
-            i += 2
-            continue
-        if arg == "-d" or arg == "--max-depth":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            d := parse_int(argv[i + 1]) catch:
-                fail "invalid max depth: " + argv[i + 1]
-            if d < 1:
-                fail "max depth must be at least 1"
-            cfg.max_depth = d
-            i += 2
-            continue
-        if arg == "-H" or arg == "--hidden":
-            cfg.include_hidden = true
-            i += 1
-            continue
-        if arg == "-I" or arg == "--no-ignore":
-            cfg.use_default_ignores = false
-            i += 1
-            continue
-        if arg == "-E" or arg == "--exclude":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            cfg.excludes.push(argv[i + 1])
-            i += 2
-            continue
-        if arg == "-c" or arg == "--count":
-            cfg.count_only = true
-            i += 1
-            continue
-        if arg == "-w" or arg == "--workers":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            w := parse_int(argv[i + 1]) catch:
-                fail "invalid worker count: " + argv[i + 1]
-            if w < 1 or w > MAX_WORKERS:
-                fail "worker count must be between 1 and {MAX_WORKERS}"
-            cfg.workers = w
-            i += 2
-            continue
-        if arg.starts_with("-") and arg.len() > 1:
-            fail "unknown option: " + arg
-        positional.push(arg)
         i += 1
+        if arg == "--":
+            words.extend(argv.slice(i, argv.len()))
+            break
+        mut value := ""
+        if takes_value(arg):
+            if i == argv.len():
+                fail "missing value for " + arg
+            value = argv[i]
+            i += 1
+        match arg:
+            "-e" | "--extension" => cfg.extensions.push(if value.starts_with("."): value else: "." + value)
+            "-t" | "--type" =>
+                match value:
+                    "f" | "file" => cfg.type_filter = TypeFilter.FileOnly
+                    "d" | "dir" | "directory" => cfg.type_filter = TypeFilter.DirOnly
+                    _ => fail "invalid type filter: " + value
+            "-d" | "--max-depth" =>
+                cfg.max_depth = parse_int(value) catch:
+                    fail "invalid max depth: " + value
+                if cfg.max_depth < 1:
+                    fail "max depth must be at least 1"
+            "-H" | "--hidden" => cfg.include_hidden = true
+            "-I" | "--no-ignore" => cfg.use_default_ignores = false
+            "-E" | "--exclude" => cfg.excludes.push(value)
+            "-c" | "--count" => cfg.count_only = true
+            "-w" | "--workers" => cfg.workers = parse_workers(value)!
+            _ =>
+                if arg.starts_with("-") and arg.len() > 1:
+                    fail "unknown option: " + arg
+                words.push(arg)
 
-    if positional.len() == 1:
-        # When -e or -t is given and a single positional is a directory or path-like
+    if words.len() == 1:
+        # When -e or -t is given and a single words is a directory or path-like
         # argument (contains `/`, `.`, or `..`), treat it as the search path.
-        p0 := positional[0]
+        p0 := words[0]
         is_path_arg := fs.is_dir(p0) or p0.contains("/") or p0 == "." or p0 == ".."
         if (cfg.extensions.len() > 0 or cfg.type_filter != TypeFilter.Any) and is_path_arg:
             cfg.paths.push(p0)
         else:
             cfg.pattern = p0
-    elif positional.len() >= 2:
-        cfg.pattern = positional[0]
-        for j in 1..positional.len():
-            cfg.paths.push(positional[j])
+    elif words.len() >= 2:
+        cfg.pattern = words[0]
+        cfg.paths = words.slice(1, words.len())
     return cfg
 
-fn pfd_flag_takes_value(arg: String) -> Bool:
-    return arg == "-e" or arg == "--extension" or arg == "-t" or arg == "--type" or arg == "-d" or arg == "--max-depth" or arg == "-E" or arg == "--exclude" or arg == "-w" or arg == "--workers"
-
-fn check_help_or_version(argv: List[String]) -> Int:
+# What `--help` or `--version` prints, or "". They come before any error in the arguments.
+fn info_text(argv: List[String]) -> String:
     mut i := 1
-    while i < argv.len():
-        a := argv[i]
-        if a == "--":
-            break
-        if pfd_flag_takes_value(a):
-            i += 2
-            continue
-        if a == "-h" or a == "--help":
-            return 1
-        if a == "-V" or a == "--version":
-            return 2
-        i += 1
-    return 0
+    while i < argv.len() and argv[i] != "--":
+        match argv[i]:
+            "-h" | "--help" => return usage_text()
+            "-V" | "--version" => return "pfd 0.1.0\n"
+            _ => i += if takes_value(argv[i]): 2 else: 1
+    return ""
 
 fn main() -> Int:
     argv := args()
-    hv := check_help_or_version(argv)
-    if hv == 1:
-        io.write_stdout(usage_text()) catch 0
-        return 0
-    if hv == 2:
-        print("pfd 0.1.0")
+    info := info_text(argv)
+    if info != "":
+        io.write_stdout(info) catch 0
         return 0
 
     cfg := parse_args(argv) catch e:

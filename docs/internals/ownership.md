@@ -554,12 +554,9 @@ gaps are all bounded leaks rather than dangling pointers:
   and reports whether it ran. `std.concurrent.gc_stats()` prints the
   collector's counters. `Channel[T]` holds counted edges by `payload_tag`
   (including detached unbuffered values), buffers itself as a suspect
-  on non-zero release, and traces buffered payloads
-  alongside `List[Channel]`, `Map[K, Channel]`, and closure captures. Some
+  on non-zero release, and traces buffered payloads. Some
   shapes stay uncollectable even with the flag on and degrade to the leak
-  they always were: a cycle whose only edge to a `Channel` lives in a
-  compiler-generated struct, enum, tuple, or optional tracer (those tracers
-  do not yet emit channel visits), a cycle through a task handle, a cycle
+  they always were: a cycle through a task handle, a cycle
   through an untagged container that never learned its element kind, and any
   cycle running through or transitively reaching a `Drop` struct. With the
   flag off (the default), the only cost is one predicted branch per release,

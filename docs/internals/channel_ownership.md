@@ -103,12 +103,9 @@ channel.
 ## Limits
 
 - Under `PITH_CYCLE_GC=1`, `Channel[T]` buffers itself as a cycle suspect
-  on non-zero release and traces the values in its
-  buffer alongside `List[Channel]`, `Map[K, Channel]`, and closure captures. The
-  value of a sender that waits belongs to the sender, whose count keeps it alive.
-  A cycle whose only edge to a `Channel` lives in a compiler-generated struct,
-  enum, tuple, or optional tracer remains uncollectable and degrades to a leak
-  (see [ownership.md](ownership.md)).
+  on non-zero release and traces the values in its buffer. The value of a sender
+  that waits belongs to the sender, whose count keeps it alive.
+  [ownership.md](ownership.md) lists the cycles that the collector can't free.
 - Whether 256 is the right client inbox capacity has not been measured. A
   smaller inbox costs less per stream. The reader task never waits for a full
   inbox. It joins the data that follows into one buffer (`Inbox` in

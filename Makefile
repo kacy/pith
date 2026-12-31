@@ -2523,6 +2523,11 @@ ir-contract-regressions-only:
 	else \
 		echo "FAIL map upsert fuses in result-returning fn (#1130)"; fail=$$((fail+1)); \
 	fi; \
+	if timeout 60 ./compiler/ir_driver std/runtime/library.pith > "$$http_ir" && grep -q '^func ' "$$http_ir" && timeout 60 ./compiler/ir_driver --combined std/runtime/library.pith | cmp -s - "$$http_ir"; then \
+		pass=$$((pass+1)); echo "ok   a file without a mode is a whole program"; \
+	else \
+		echo "FAIL a file without a mode is a whole program"; fail=$$((fail+1)); \
+	fi; \
 	echo "$$pass passed, $$fail failed"; \
 	if [ $$fail -gt 0 ]; then exit 1; fi; \
 	echo "all combined ir contract checks passed"

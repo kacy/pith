@@ -3,7 +3,7 @@ from parser import drop_deferred_bodies, parse_with_file, parser_diagnostics, pa
 from pith_builtins import LIBRARY, LIBRARY_MODULES, TESTING, builtins_of, is_in_library, library_builtins
 from ast import reset_arena, get_node, unwrap_pub
 from ir_metadata import ir_builtin_result_ok_kind, ir_is_opt_pair_builtin_name, ir_is_pair_builtin_name
-from ir_emitter import add_startup_call, begin_combined_strings, clear_reachable_nodes, emit_ir, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
+from ir_emitter import add_startup_call, begin_combined_strings, clear_reachable_nodes, emit_ir_lines, end_combined_strings, reset_startup_init_funcs, set_import_roots, set_all_module_roots, set_all_module_files, set_entry_root, set_startup_order, set_current_module_path, set_current_source_file, set_reachable_nodes, set_test_mode, set_test_source_file, set_count_marks
 from driver import init_driver, is_std_file, set_defers_std_bodies, resolve_builtin_modules, resolve_imports, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, find_imports, import_timing_line, startup_order
 from checker import set_checker_module_path, set_checker_file_path, c_run_module
 from checker_state import initialize_checker
@@ -24,7 +24,6 @@ import std.time as time
 struct CliArgs:
     path: String
     emit_tests: Bool
-    emit_combined: Bool
     validate_combined: Bool
     # leave out what the program can't run, ahead of a backend
     is_finished: Bool
@@ -172,7 +171,6 @@ fn parse_args() -> CliArgs:
 
     mut path := ""
     mut emit_tests := false
-    mut emit_combined := false
     mut validate_combined := false
     mut is_finished := false
     mut has_direct_closures := false
@@ -188,7 +186,8 @@ fn parse_args() -> CliArgs:
         match arg:
             "--output" => continue
             "--tests" => emit_tests = true
-            "--combined" => emit_combined = true
+            # the build passes it, and it has no other meaning than the default
+            "--combined" => ()
             "--validate" => validate_combined = true
             "--live" => is_finished = true
             "--with-library" => has_library = true
@@ -205,7 +204,7 @@ fn parse_args() -> CliArgs:
         usage()
         exit(1)
 
-    return CliArgs(path, emit_tests, emit_combined, validate_combined, is_finished, has_direct_closures, has_library, is_library, output)
+    return CliArgs(path, emit_tests, validate_combined, is_finished, has_direct_closures, has_library, is_library, output)
 
 # `linked` are the modules that are in the library, and `called` the builtins that something calls
 # which isn't in the source.
@@ -399,18 +398,6 @@ fn emit_module_ir_lines(root: Int, import_roots: List[Int], module_path: String,
     set_current_source_file(normalize_ir_source_file(source_file, module_path))
     return emit_ir_lines(root)
 
-fn emit_single_file(path: String, emit_tests: Bool) -> String!:
-    parsed := parse_and_check(path, emit_tests, [], [])!
-    reset_startup_init_funcs()
-    set_test_source_file(if emit_tests: path else: "")
-    configure_all_module_roots(parsed.import_roots)
-    configure_emitter(parsed.import_roots, emit_tests)
-    set_current_module_path("")
-    set_current_source_file(normalize_ir_source_file(path, ""))
-    ir := emit_ir(parsed.root)
-    print(ir)
-    return ""
-
 # true when the module declares a top-level fn main, pub or not.
 fn module_declares_main(root: Int) -> Bool:
     for child in get_node(root).children:
@@ -448,7 +435,7 @@ fn as_library(lines: List[String]) -> List[String]:
     return out
 
 # the ir of a whole program, ready for a backend when `args` says so.
-fn emit_combined_file(args: CliArgs) -> String!:
+fn emit_program(args: CliArgs) -> String!:
     path := args.path
     emit_tests := args.emit_tests
     show_timings := env("PITH_TIMINGS") == "1"
@@ -535,9 +522,7 @@ fn main() -> Int:
 fn emit(args: CliArgs) -> String!:
     if args.path.ends_with(".ir"):
         return finish_ir_file(args)!
-    if args.emit_combined or args.is_finished:
-        return emit_combined_file(args)!
-    return emit_single_file(args.path, args.emit_tests)!
+    return emit_program(args)!
 
 # finish ir that an earlier run wrote. a build that checks counts needs the marks
 # first and the finished ir after that.

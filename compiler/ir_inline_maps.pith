@@ -617,12 +617,19 @@ pub fn ir_inline_map_info(expr_idx: Int) -> IrInlineMapInfo?:
 pub fn ir_is_inline_map_expr(expr_idx: Int) -> Bool:
     return ir_inline_map_info(expr_idx) != none
 
-# true when every mention of `var_name` inside `root_idx` is exclusively the receiver of a
-# direct `field_access` (`var_name.field`), with no rebinding, lambda capture, or whole-struct escape.
+# the kinds of node that can carry the name of a variable without binding it.
+NAME_READERS := {"ident", "field_access", "method_call", "arg"}
+
+# true when `var_name` is only used inside `root_idx` as the receiver of a direct
+# `field_access` (`var_name.field`), and nothing in there binds the name again.
 pub fn ir_var_only_field_reads(root_idx: Int, var_name: String) -> Bool:
     if root_idx < 0 or var_name.len() == 0:
         return false
     return check_only_field_reads(root_idx, var_name, false)
+
+# whether the first word of `text` is `word`. a binding has its modifiers after the name.
+fn starts_with_word(text: String, word: String) -> Bool:
+    return text.starts_with(word) and (text.len() == word.len() or text.substring(word.len(), word.len() + 1) == " ")
 
 fn check_only_field_reads(idx: Int, var_name: String, as_field_recv: Bool) -> Bool:
     node := get_node(idx)
@@ -630,28 +637,14 @@ fn check_only_field_reads(idx: Int, var_name: String, as_field_recv: Bool) -> Bo
     # do not keep a raw inline pointer across a closure or spawned task
     if k == "lambda" or k == "spawn":
         return not subtree_mentions_var(idx, var_name)
-    # a bare identifier is allowed ONLY as the immediate receiver of field_access
-    if k == "ident":
-        if node.value == var_name:
-            return as_field_recv
-        return true
-    if k == "field_access":
-        if node.children.len() > 0:
-            if not check_only_field_reads(node.children[0], var_name, true):
-                return false
-        return true
-    # rebinding or assigning the same name in a nested scope is rejected conservatively
-    if k == "assign" or k == "assignment":
-        if node.children.len() > 0 and get_node(node.children[0]).kind == "ident" and get_node(node.children[0]).value == var_name:
-            return false
-    if k == "bind" or k == "binding":
-        bname := node.value.split(" ")[0]
-        if bname == var_name:
-            return false
-    if k == "pat_binding" and node.value == var_name:
+    # a loop, a pattern, a `catch` and more can bind the name to another value, so any kind
+    # of node that is not known to read it counts as a binding
+    if not NAME_READERS.contains(k) and starts_with_word(node.value, var_name):
         return false
+    if k == "ident":
+        return node.value != var_name or as_field_recv
     for ch in node.children:
-        if not check_only_field_reads(ch, var_name, false):
+        if not check_only_field_reads(ch, var_name, k == "field_access"):
             return false
     return true
 

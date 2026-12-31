@@ -24,6 +24,7 @@ use cranelift::codegen::traversals::Dfs;
 use cranelift::codegen::{CodegenError, Context};
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module, ModuleReloc};
+use pith_backend_shared::options::CompileOptions;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, PoisonError};
 
@@ -157,8 +158,8 @@ impl Optimized {
     }
 }
 
-/// How many functions a module needs before it is worth to start threads for them.
-const MIN_PARALLEL_FUNCS: usize = 16;
+/// How many functions a module needs for each thread that compiles them.
+const FUNCS_PER_THREAD: usize = 8;
 
 /// Most threads that compile the functions of a module.
 const MAX_THREADS: usize = 16;
@@ -178,11 +179,11 @@ pub(super) fn define_with_inlining(
     hoist_calls: &loop_hoist::HoistCallSets<'_>,
     preempt_yield_id: Option<FuncId>,
     atomic_calls: &HashMap<u32, Atomic>,
-    enabled: bool,
+    options: &CompileOptions,
 ) -> Result<CompiledMetadata, CompileError> {
     let user_keep_calls = collect_header_preserving_user_funcs(&built, hoist_calls);
     let pipeline = Pipeline {
-        bodies: if enabled { collect_inline_bodies(codegen, &built) } else { HashMap::new() },
+        bodies: if options.inline_small_fns { collect_inline_bodies(codegen, &built) } else { HashMap::new() },
         hoist_calls: loop_hoist::HoistCallSets {
             extra_keep_calls: (!user_keep_calls.is_empty()).then_some(&user_keep_calls),
             ..*hoist_calls
@@ -190,16 +191,16 @@ pub(super) fn define_with_inlining(
         atomic_calls,
         preempt_yield_id,
     };
-    let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let threads = cores.min(MAX_THREADS).min(built.len() / 8);
+    let most_threads = MAX_THREADS.min(built.len() / FUNCS_PER_THREAD);
+    let threads = most_threads.min(options.cores);
 
-    // the threads can't declare the stub, so it is there before them. a small module has it
-    // only when a loop calls it.
+    // threads can't declare the stub, so a module that is large enough for them always has it,
+    // also on one core. a small module has it only when a loop calls it.
     let mut yield_stub = None;
-    let compiled = if built.len() >= MIN_PARALLEL_FUNCS && threads > 1 {
-        if preempt_yield_id.is_some() {
-            yield_stub = Some(declare_preempt_yield_stub(codegen)?);
-        }
+    if most_threads > 1 && preempt_yield_id.is_some() {
+        yield_stub = Some(declare_preempt_yield_stub(codegen)?);
+    }
+    let compiled = if threads > 1 {
         let stub = || yield_stub.ok_or_else(|| CompileError::ModuleError("IR consumer: no stub to yield with".into()));
         let isa = codegen.module.isa();
         in_parallel(built, threads, |function| pipeline.optimize(function, stub)?.compile(isa))?

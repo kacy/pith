@@ -19,6 +19,8 @@ pub struct CompileOptions {
     pub sanitize_hooks: Option<(&'static str, &'static str)>,
     /// Run post-lowering small-function inlining (`PITH_INLINE`, default `true`).
     pub inline_small_fns: bool,
+    /// How many cores the compiler can use. The object is the same for any number.
+    pub cores: usize,
 }
 
 impl CompileOptions {
@@ -31,11 +33,13 @@ impl CompileOptions {
         let sanitize_hooks = sanitize_hook_names(std::env::var("PITH_SANITIZE").ok().as_deref())
             .map_err(CompileError::ModuleError)?;
         let inline_small_fns = std::env::var("PITH_INLINE").map_or(true, |v| v != "0");
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
         Ok(Self {
             green_preempt,
             quarantine,
             sanitize_hooks,
             inline_small_fns,
+            cores,
         })
     }
 

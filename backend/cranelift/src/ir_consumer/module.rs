@@ -239,7 +239,7 @@ pub fn compile_from_ir_with_options(
         &hoist_calls,
         preempt_yield_id,
         &atomic_calls,
-        options.inline_small_fns,
+        options,
     )?;
     if let Some((table_id, len_id)) = overflow_traps_data {
         emit_overflow_trap_table(codegen, table_id, len_id, &compiled_meta.overflow_traps)?;

@@ -659,6 +659,31 @@ else
     bad "pith check from src/ subdirectory discovers parent pith.toml and pith.lock" "$out"
 fi
 
+# the overrides stay in use beside the vendored copy, which has another directory
+write_package "$over/twice" main.pith twice 'left = { path = "../left" }' 'right = { path = "../right" }' <<'EOF'
+import left
+import right
+
+fn main():
+    print((left.bonus() + right.bonus()).to_string())
+EOF
+cat >> "$over/twice/pith.toml" <<'EOF'
+
+[overrides]
+left = { path = "../ov_helper" }
+right = { path = "../ov_helper" }
+EOF
+quietly pith_in "$over/twice" package vendor
+sums=$(for seed in 1 2 3 4 5 6 7 8; do
+    (cd "$over/twice" && PITH_HASH_SEED=$seed "$PITH_IR_DRIVER" main.pith | cksum)
+done | sort -u)
+if gives 22 pith_in "$over/twice" run && [ "$(echo "$sums" | wc -l)" -eq 1 ]; then
+    ok "two [overrides] to one directory compile to the same program each time"
+else
+    bad "two [overrides] to one directory compile to the same program each time" "$out
+$sums"
+fi
+
 repo="$TMPDIR/branch_repo"
 write_package "$repo" lib.pith brpkg <<'EOF'
 pub fn which() -> String:

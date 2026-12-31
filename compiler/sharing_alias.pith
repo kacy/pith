@@ -2931,15 +2931,42 @@ fn judge_drop(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, s:
     owner := body.types.get_default(body.decl, []).filter(fn(tid: Int) => drop_method(tid) == body.decl)
     if owner.is_empty():
         return
-    mut at := st.given_at.get_default("s", -1)
+    name := get_type_name(owner[0])
+    mut at := outside_stored_in_part(af, body, st, g)
+    if at >= 0:
+        refuse_in_drop(af, body, at, "the `drop` of `{name}` can't store something from outside of its value in a part of it, because other code can still have that part", "store a copy")
+        return
+    at = st.given_at.get_default("s", -1)
     mut how := given_away(s.consumed.get_default("s", ""))
     if at < 0:
         at = place_stored(af, body, st, g, s)
         how = "is stored where it outlives the value"
     if at >= 0:
-        name := get_type_name(owner[0])
-        node := get_node(at)
-        af.out.push(Diagnostic("error", "E248", "the `drop` of `{name}` can't hand over a part of its value that can still be changed, and this {how}", af.files[body.module], node.line, node.col, "hand over a copy, or keep the part under a guard of `{name}` and take it out of there"))
+        refuse_in_drop(af, body, at, "the `drop` of `{name}` can't hand over a part of its value that can still be changed, and this {how}", "hand over a copy, or keep the part under a guard of `{name}` and take it out of there")
+
+fn refuse_in_drop(af: AliasFlow, body: AliasBody, at: Int, message: String, fix: String):
+    node := get_node(at)
+    af.out.push(Diagnostic("error", "E248", message, af.files[body.module], node.line, node.col, fix))
+
+# where a `drop()` stores something that it doesn't have from its value, such as a `threadlocal`, in a
+# part of the value, or -1. a field of the value itself can have it, because that goes away.
+fn outside_stored_in_part(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups) -> Int:
+    for ev in body.events:
+        if (ev.kind == "store" or ev.kind == "put") and node_kind(ev.a) != "self" and sources_in(af, body, st, g, ev.a).contains("s"):
+            if not sources_in(af, body, st, g, ev.b).filter(fn(src: String) => not is_param_source(src)).is_empty():
+                return ev.site
+    return -1
+
+# the sources of all that the value of a node has in it, also in a closure
+fn sources_in(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int) -> List[String]:
+    r := empty_roots()
+    merge_roots(r, alias_roots(af, st, value), false)
+    add_given(af, body, st, g, r)
+    held := HeldSources({}, [])
+    add_kept(af, body, st, g, value, held)
+    for l in held.locals:
+        push_local(r.held_locals, l)
+    return all_sources(st, g, r)
 
 fn given_away(code: String) -> String:
     return if code == "E276": "is stored under a lock" elif code == "E248f": "goes into a frozen field" else: "goes to another task"

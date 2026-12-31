@@ -2368,3 +2368,17 @@ fn an_object_is_the_same_for_any_number_of_cores() {
         }
     }
 }
+
+#[test]
+fn work_on_threads_keeps_the_order_and_the_message_of_a_panic() {
+    let items: Vec<usize> = (0..100).collect();
+    for threads in [2, 7] {
+        let done = super::inliner::in_parallel(items.clone(), threads, |item| item * 2);
+        assert!(done.into_iter().eq((0..100).map(|item| item * 2)));
+
+        let panic = std::panic::catch_unwind(|| {
+            super::inliner::in_parallel(items.clone(), threads, |item| assert!(item != 60, "item {item} went wrong"))
+        });
+        assert_eq!(panic.unwrap_err().downcast_ref::<String>().unwrap(), "item 60 went wrong");
+    }
+}

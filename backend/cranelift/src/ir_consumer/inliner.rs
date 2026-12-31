@@ -26,6 +26,7 @@ use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module, ModuleReloc};
 use pith_backend_shared::options::CompileOptions;
 use std::collections::{HashMap, HashSet};
+use std::panic::resume_unwind;
 use std::sync::{Mutex, PoisonError};
 
 /// Callees with more hot (non-cold) instructions than this keep their call.
@@ -203,7 +204,7 @@ pub(super) fn define_with_inlining(
     let compiled = if threads > 1 {
         let stub = || yield_stub.ok_or_else(|| CompileError::ModuleError("IR consumer: no stub to yield with".into()));
         let isa = codegen.module.isa();
-        in_parallel(built, threads, |function| pipeline.optimize(function, stub)?.compile(isa))?
+        in_parallel(built, threads, |function| pipeline.optimize(function, stub)?.compile(isa))
     } else {
         let mut compiled = Vec::with_capacity(built.len());
         for function in built {
@@ -233,12 +234,9 @@ pub(super) fn define_with_inlining(
     Ok(CompiledMetadata { overflow_traps, syms })
 }
 
-/// Do `work` for every item on several threads. The results are in the order of the items.
-fn in_parallel<T: Send, R: Send>(
-    items: Vec<T>,
-    threads: usize,
-    work: impl Fn(T) -> R + Sync,
-) -> Result<Vec<R>, CompileError> {
+/// Do `work` for every item on several threads. The results are in the order of the items. A
+/// panic in `work` goes on in the caller, with its own message.
+pub(super) fn in_parallel<T: Send, R: Send>(items: Vec<T>, threads: usize, work: impl Fn(T) -> R + Sync) -> Vec<R> {
     let queue = Mutex::new(items.into_iter().enumerate());
     let take_turns = || {
         let mut done = Vec::new();
@@ -251,14 +249,12 @@ fn in_parallel<T: Send, R: Send>(
             done.extend(turn.into_iter().map(|(at, item)| (at, work(item))));
         }
     };
-    let done = std::thread::scope(|scope| {
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
         let running: Vec<_> = (0..threads).map(|_| scope.spawn(take_turns)).collect();
-        running.into_iter().map(|thread| thread.join()).collect::<Result<Vec<_>, _>>()
+        running.into_iter().flat_map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic))).collect()
     });
-    let done = done.map_err(|_| CompileError::ModuleError("IR consumer: a thread that compiles functions panicked".into()))?;
-    let mut done: Vec<(usize, R)> = done.into_iter().flatten().collect();
     done.sort_unstable_by_key(|&(at, _)| at);
-    Ok(done.into_iter().map(|(_, result)| result).collect())
+    done.into_iter().map(|(_, result)| result).collect()
 }
 
 /// Upgrade `pith_green_maybe_yield` calls to the `CallConv::PreserveAll`

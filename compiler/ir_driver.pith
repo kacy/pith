@@ -8,7 +8,8 @@ from driver import init_driver, is_std_file, set_defers_std_bodies, resolve_buil
 from checker import set_checker_module_path, set_checker_file_path, c_run_module
 from checker_state import initialize_checker
 from checker_diagnostics import checker_get_diagnostics
-from program_graph import build_program_fns, prune_dead_std, reachable_fn_nodes
+from program_graph import build_program_fns
+from reachable import prune_dead_std, reachable_fn_nodes
 from sharing_lint import add_sharing_errors_with_graph
 from type_aliases import expand_type_aliases
 from type_names import separate_entry_types, separate_import_types
@@ -40,7 +41,7 @@ struct ParsedModule:
     root: Int
     import_roots: List[Int]
     # the functions that the program can run
-    reached: Map[Int, Bool]
+    reached: Set[Int]
 
 fn usage():
     print("usage: ir_driver [--combined] [--tests] [--validate] [--live | --optimize] [--output <out.ir>] <file.pith>")
@@ -245,7 +246,7 @@ fn parse_and_check(path: String, emit_tests: Bool, linked: List[String], called:
     mut diags := c_run_module(root)
     t_rch0 := time.mono_millis()
     mut t_shr0 := t_rch0
-    mut reached: Map[Int, Bool] := {}
+    mut reached: Set[Int] := {}
     if not has_errors(diags):
         mut all_roots: List[Int] := [root]
         all_roots.extend(import_roots)
@@ -294,7 +295,7 @@ fn direct_module_roots(root: Int, roots_by_path: Map[String, Int]) -> List[Int]:
 
 # the modules without those of the library that nothing in the program uses. a source that may
 # have a Set brings in the module for sets, and whether it does isn't known before the types are.
-fn without_unused_builtins(root: Int, import_roots: List[Int], reached: Map[Int, Bool]) -> List[Int]:
+fn without_unused_builtins(root: Int, import_roots: List[Int], reached: Set[Int]) -> List[Int]:
     mut kept := import_roots
     for module in LIBRARY_MODULES:
         users := kept.filter(fn(user: Int) => find_imports(user).contains(module))
@@ -302,9 +303,9 @@ fn without_unused_builtins(root: Int, import_roots: List[Int], reached: Map[Int,
             kept = kept.filter(fn(each: Int) => get_resolved_module_path(each) != module or has_reached_fn(each, reached))
     return kept
 
-fn has_reached_fn(root: Int, reached: Map[Int, Bool]) -> Bool:
+fn has_reached_fn(root: Int, reached: Set[Int]) -> Bool:
     for child in get_node(root).children:
-        if reached.contains_key(unwrap_pub(child)):
+        if reached.contains(unwrap_pub(child)):
             return true
     return false
 
@@ -415,7 +416,7 @@ fn library_functions() -> List[String]:
 
 # fail for a module with functions in the library that the front end of other programs doesn't
 # know of (has_deferrable_bodies).
-fn check_library_modules(import_roots: List[Int], reached: Map[Int, Bool]) -> Bool!:
+fn check_library_modules(import_roots: List[Int], reached: Set[Int]) -> Bool!:
     for root in import_roots:
         module := get_resolved_module_path(root)
         if has_reached_fn(root, reached) and not is_in_library(module):

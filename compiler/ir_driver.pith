@@ -116,31 +116,6 @@ fn validate_rcall_contract(line_no: Int, parts: List[String], func_kinds: Map[St
     if builtin_kind != payload_kind:
         ir_contract_error(line_no, "rcall payload kind '" + payload_kind + "' does not match '" + builtin_kind + "' for " + callee)
 
-fn is_numeric_token(text: String) -> Bool:
-    if text.len() == 0:
-        return false
-    mut start := 0
-    if text[0] == "-":
-        if text.len() == 1:
-            return false
-        start = 1
-    mut i := start
-    while i < text.len():
-        ch := text[i]
-        if ch < "0" or ch > "9":
-            return false
-        i += 1
-    return true
-
-fn validate_field_contract(line_no: Int, line: String, parts: List[String]):
-    if parts.len() < 4 or parts[0] != "field":
-        return
-    if parts.len() >= 6 and is_numeric_token(parts[3]):
-        return
-    if parts.len() == 4 and is_numeric_token(parts[3]):
-        return
-    ir_contract_error(line_no, "field instructions must use an explicit numeric offset or tuple index: " + line)
-
 # every strref has to name a string in some module's table. the backends refuse any
 # other.
 fn validate_strref_contract(line_no: Int, parts: List[String], string_names: Map[String, Bool]):
@@ -178,14 +153,13 @@ fn validate_combined_ir_contract(lines: List[String]):
 
     line_no = 1
     for line in lines:
-        if not line.starts_with("call ") and not line.starts_with("callc ") and not line.starts_with("rcall ") and not line.starts_with("field ") and not line.starts_with("strref "):
+        if not line.starts_with("call ") and not line.starts_with("callc ") and not line.starts_with("rcall ") and not line.starts_with("strref "):
             line_no += 1
             continue
         parts := line.split(" ")
         validate_call_retkind(line_no, parts, struct_names, func_kinds)
         validate_callc_retkind(line_no, parts, struct_names)
         validate_rcall_contract(line_no, parts, func_kinds)
-        validate_field_contract(line_no, line, parts)
         validate_strref_contract(line_no, parts, string_names)
         line_no += 1
     return

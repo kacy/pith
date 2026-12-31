@@ -66,6 +66,28 @@ fn by_a_threadlocal(rows: List[String]):
     rack := Rack([], own_shelf)
     rack.shelf.rows = rows
 
+# the closure's parameter is the part, and the caller has it
+fn by_a_closure(shelf: Shelf, rows: List[String]):
+    put_there := fn(one: Shelf) -> Int:
+        rack := Rack([], one)
+        rack.shelf.rows = rows
+        return 1
+    [shelf].map(put_there)
+
+fn add_own(shelves: List[Shelf]):
+    shelves.push(own_shelf)
+
+# only the call tells that `own_shelf` is in `shelves`
+fn by_a_called_function(rows: List[String]):
+    shelves: List[Shelf] := []
+    add_own(shelves)
+    shelf := shelves[0]
+    shelf.rows = rows
+
+fn by_a_function_value(shelf: Shelf, source: fn() -> List[String]):
+    rack := Rack([], shelf)
+    rack.shelf.rows = source()
+
 fn under_a_lock(rows: List[String]):
     locked mu:
         rack := Rack([], held)
@@ -80,6 +102,16 @@ fn shelf_twice(rows: List[String]) -> List[List[String]]:
     rack := Rack([], Shelf([], all))
     for _ in 0..2:
         rack.shelf.all.push(rows)
+    return all
+
+fn fill_twice(rack: Rack):
+    rows := ["a"]
+    rack.shelf.all.push(rows)
+    rack.shelf.all.push(rows)
+
+fn filled_twice() -> List[List[String]]:
+    all: List[List[String]] := []
+    fill_twice(Rack([], Shelf([], all)))
     return all
 
 fn refused():
@@ -122,6 +154,19 @@ fn refused():
     by_a_threadlocal(rows_h)
     task_h := spawn grow(rows_h)
     print("{await task_h}")
+    i := Shelf()
+    rows_i := ["i"]
+    by_a_closure(i, rows_i)
+    task_i := spawn count(i)
+    print("{grow(rows_i)} {await task_i}")
+    rows_j := ["j"]
+    by_a_called_function(rows_j)
+    print("{await spawn grow(rows_j)}")
+    k := Shelf()
+    rows_k := ["k"]
+    by_a_function_value(k, fn() => rows_k)
+    task_k := spawn count(k)
+    print("{grow(rows_k)} {await task_k}")
 
 # the message names the shelf, because nothing in this function does
 fn refused_here():
@@ -133,6 +178,8 @@ fn refused_here():
 
 fn refused_in_a_loop():
     for rows in shelf_twice(["a"]):
+        print("{await spawn grow(rows)}")
+    for rows in filled_twice():
         print("{await spawn grow(rows)}")
 
 fn main():

@@ -187,6 +187,8 @@ struct AliasBody:
     has_closures: Bool = false
     # for each local, how closures can get into it. noted when that is first asked.
     ways: Map[Int, ClosureWays] = {}
+    # for each local, the places that name it. noted when that is first asked.
+    uses: Map[Int, List[Int]] = {}
 
 # the nodes through which closures get into a local
 struct ClosureWays:
@@ -2592,7 +2594,7 @@ fn has_new_value_each_time(af: AliasFlow, body: AliasBody, st: AliasSolve, name:
         return false
     mut takes: Map[Int, Int] := {}
     mut renews := [name]
-    for use in uses_of(af, body.decl, name):
+    for use in uses_of(af, body, name):
         parent := parent_of(body, use)
         if is_run_elsewhere(body, use):
             return false
@@ -3840,7 +3842,7 @@ fn summarize_cuts(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups
             found := FoundCuts({}, {}, [])
             add_cuts_held(af, body, st, g, uf_find(st, l), found)
             mut tids: List[Int] := []
-            for use in (if found.cuts.is_empty(): [] else: uses_of(af, body.decl, l)):
+            for use in (if found.cuts.is_empty(): [] else: uses_of(af, body, l)):
                 tids.extend(node_typings(use))
             for cut in found.cuts:
                 if can_have_cut(af, tids, cut.tid):
@@ -3882,7 +3884,7 @@ fn can_return(af: AliasFlow, value: Int, tid: Int) -> Bool:
 # calls the closure that it gets.
 fn is_captured(af: AliasFlow, body: AliasBody, g: AliasGroups, root: Int) -> Bool:
     for m in g.members.get_default(root, [root]):
-        for use in uses_of(af, body.decl, m):
+        for use in uses_of(af, body, m):
             mut at := use
             while at != body.decl:
                 lam := at
@@ -3960,8 +3962,8 @@ fn closure_that_holds(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGr
         name := "a closure in '{local_name(l)}' holds"
         if is_param_source(body.initial.get_default(l, "")):
             return "{name} that the caller can still use"
-        unused := uses_of(af, body.decl, l).filter(fn(use: Int) => not is_closure_use(af, body, use))
-        if unused.len() < uses_of(af, body.decl, l).len() and is_used_after(af, body, [l], value, unused):
+        unused := uses_of(af, body, l).filter(fn(use: Int) => not is_closure_use(af, body, use))
+        if unused.len() < uses_of(af, body, l).len() and is_used_after(af, body, [l], value, unused):
             return "{name} that this scope uses again"
         is_dropped := captured_by(af, body, st, g, l).has(af, root, value, true) or drop_runs_closure(af, body, l)
         if is_dropped and inside_block(af, parent_of(body, l), value):
@@ -4522,7 +4524,7 @@ fn is_made_by(af: AliasFlow, body: AliasBody, value: Int, made: Int, is_kept: Bo
         elif kept and (kind == "call" or kind == "method_call") and not is_struct_literal(at):
             kept = false
         elif kept and kind == "binding":
-            for use in uses_of(af, body.decl, at):
+            for use in uses_of(af, body, at):
                 if is_made_by(af, body, value, use, true):
                     return true
     return at == value and not kept
@@ -4602,7 +4604,7 @@ fn uses_of_closure(af: AliasFlow, body: AliasBody, param: Int) -> List[Int]:
         return []
     mut uses := [lam]
     if node_kind(parent_of(body, lam)) == "binding":
-        uses.extend(uses_of(af, body.decl, parent_of(body, lam)))
+        uses.extend(uses_of(af, body, parent_of(body, lam)))
     return uses.filter(fn(use: Int) => ",call,method_call,".contains(",{node_kind(call_around(body, use))},"))
 
 # the node that has `idx` as a child or as an argument
@@ -4610,14 +4612,19 @@ fn call_around(body: AliasBody, idx: Int) -> Int:
     parent := parent_of(body, idx)
     return if node_kind(parent) == "arg": parent_of(body, parent) else: parent
 
-# the places under a node that name the local `decl`
-fn uses_of(af: AliasFlow, idx: Int, decl: Int) -> List[Int]:
+# the places in a body that name the local `decl`
+fn uses_of(af: AliasFlow, body: AliasBody, decl: Int) -> List[Int]:
+    if body.uses.is_empty():
+        note_uses(af, body.decl, body.uses)
+    return body.uses.get_default(decl, [])
+
+fn note_uses(af: AliasFlow, idx: Int, uses: Map[Int, List[Int]]):
     if node_kind(idx) == "ident" or node_kind(idx) == "self":
-        return if af.defs.get_default(idx, -1) == decl: [idx] else: []
-    mut uses: List[Int] := []
+        if af.defs.contains_key(idx):
+            uses.get_or_insert(af.defs[idx], []).push(idx)
+        return
     for child in get_node(idx).children:
-        uses.extend(uses_of(af, child, decl))
-    return uses
+        note_uses(af, child, uses)
 
 # used_roots without the parameters of a closure
 fn literal_roots(af: AliasFlow, st: AliasSolve, made: AliasEvent) -> Roots:
@@ -5174,7 +5181,7 @@ fn is_called_here_only(af: AliasFlow, body: AliasBody, param: Int) -> Bool:
         return false
     mut uses := [lam]
     if node_kind(parent_of(body, lam)) == "binding":
-        uses = uses_of(af, body.decl, parent_of(body, lam))
+        uses = uses_of(af, body, parent_of(body, lam))
     for use in uses:
         call := call_around(body, use)
         is_callee := node_kind(call) == "call" and get_node(call).children[0] == use

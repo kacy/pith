@@ -5,7 +5,7 @@
 # literal_targets holds. a name bound to an empty literal or to `none` stays open until its
 # uses say what it holds. checker.pith decides when to ask, since it checks the expressions.
 
-from types import ti_function, ti_optional, ti_tuple, add_type_info, get_type_info, get_type_name, is_array_type, is_integer_type, is_error_type, is_none_type, TID_ERR, type_text
+from types import TypeKind, ti_function, ti_optional, ti_tuple, add_type_info, get_type_info, get_type_name, is_array_type, is_integer_type, is_error_type, is_none_type, TID_ERR, type_text
 from scope import lookup_binding_index
 from ast import Node, get_node, node_kind, node_value, strip_generic_params, branch_ends, unwrap_arm_expr
 from checker_modules import module_generic_target_name, split_qualified_name
@@ -86,25 +86,25 @@ pub fn infer_generic_subst_from_type_node(type_idx: Int, actual_tid: Int, generi
             if normalized_gp == trim_type_text(node.value):
                 return bind_inferred_generic_type(normalized_gp, actual_tid)
         if node.value == "List":
-            if actual_info.kind == "list" and node.children.len() > 0:
+            if actual_info.kind == TypeKind.List and node.children.len() > 0:
                 return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
             return true
         if node.value == "Array":
-            return actual_info.kind != "array" or infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
+            return actual_info.kind != TypeKind.Array or infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
         if node.value == "Set":
-            if actual_info.kind == "set" and node.children.len() > 0:
+            if actual_info.kind == TypeKind.Set and node.children.len() > 0:
                 return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
             return true
         if node.value == "Task":
-            if actual_info.kind == "task" and node.children.len() > 0:
+            if actual_info.kind == TypeKind.Task and node.children.len() > 0:
                 return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
             return true
         if node.value == "Channel":
-            if actual_info.kind == "channel" and node.children.len() > 0:
+            if actual_info.kind == TypeKind.Channel and node.children.len() > 0:
                 return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
             return true
         if node.value == "Map":
-            if actual_info.kind == "map" and node.children.len() > 1:
+            if actual_info.kind == TypeKind.Map and node.children.len() > 1:
                 if infer_generic_subst_from_type_node(node.children[0], actual_info.key_type, generic_params) == false:
                     return false
                 return infer_generic_subst_from_type_node(node.children[1], actual_info.value_type, generic_params)
@@ -128,12 +128,12 @@ pub fn infer_generic_subst_from_type_node(type_idx: Int, actual_tid: Int, generi
         return true
 
     if node.kind == "optional_type":
-        if actual_info.kind == "optional" and node.children.len() > 0:
+        if actual_info.kind == TypeKind.Optional and node.children.len() > 0:
             return infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params)
         return true
 
     if node.kind == "result_type":
-        if actual_info.kind == "result" and node.children.len() > 0:
+        if actual_info.kind == TypeKind.Result and node.children.len() > 0:
             if infer_generic_subst_from_type_node(node.children[0], actual_info.inner, generic_params) == false:
                 return false
             if node.children.len() > 1 and actual_info.value_type >= 0:
@@ -141,7 +141,7 @@ pub fn infer_generic_subst_from_type_node(type_idx: Int, actual_tid: Int, generi
         return true
 
     if node.kind == "tuple_type":
-        if actual_info.kind == "tuple":
+        if actual_info.kind == TypeKind.Tuple:
             for child, i in node.children:
                 if i < actual_info.elements.len():
                     if infer_generic_subst_from_type_node(child, actual_info.elements[i], generic_params) == false:
@@ -149,7 +149,7 @@ pub fn infer_generic_subst_from_type_node(type_idx: Int, actual_tid: Int, generi
         return true
 
     if node.kind == "fn_type":
-        if actual_info.kind == "function":
+        if actual_info.kind == TypeKind.Function:
             for child, i in node.children:
                 cn := get_node(child)
                 if cn.kind == "param":
@@ -177,27 +177,27 @@ fn infer_generic_subst_from_type_text(type_name: String, actual_tid: Int, generi
 
     if let body = trimmed.strip_suffix("]"):
         if let inner_text = body.strip_prefix("List["):
-            if actual_info.kind != "list":
+            if actual_info.kind != TypeKind.List:
                 return true
             return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
 
         if let inner_text = body.strip_prefix("Set["):
-            if actual_info.kind != "set":
+            if actual_info.kind != TypeKind.Set:
                 return true
             return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
 
         if let inner_text = body.strip_prefix("Task["):
-            if actual_info.kind != "task":
+            if actual_info.kind != TypeKind.Task:
                 return true
             return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
 
         if let inner_text = body.strip_prefix("Channel["):
-            if actual_info.kind != "channel":
+            if actual_info.kind != TypeKind.Channel:
                 return true
             return infer_generic_subst_from_type_text(inner_text, actual_info.inner, generic_params)
 
         if let map_args_text = body.strip_prefix("Map["):
-            if actual_info.kind != "map":
+            if actual_info.kind != TypeKind.Map:
                 return true
             args := split_top_level_type_args(map_args_text)
             if args.len() > 0:
@@ -393,7 +393,7 @@ pub fn is_integer_literal(node: Node) -> Bool:
 # can be the payload of an optional or a result. it is an Int anywhere else.
 pub fn note_integer_literal(idx: Int, target_tid: Int):
     info := get_type_info(target_tid)
-    if (info.kind == "optional" or info.kind == "result") and info.inner >= 0:
+    if (info.kind == TypeKind.Optional or info.kind == TypeKind.Result) and info.inner >= 0:
         note_integer_literal(idx, info.inner)
     elif is_integer_type(target_tid):
         program.literal_targets.insert(idx, target_tid)
@@ -433,7 +433,7 @@ pub fn note_literal_target(value_idx: Int, target_tid: Int, takes: Takes = Takes
             return
         parts := get_node(value_idx).children
         returns := parts.filter(fn(part: Int) => node_kind(part) == "returns")
-        if target.kind == "function" and returns.is_empty() and parts.len() > 0:
+        if target.kind == TypeKind.Function and returns.is_empty() and parts.len() > 0:
             note_literal_target(unwrap_arm_expr(parts[parts.len() - 1]), target.return_type, Takes.ForResult)
         return
     # a literal's elements are stored into the target's element positions
@@ -441,15 +441,15 @@ pub fn note_literal_target(value_idx: Int, target_tid: Int, takes: Takes = Takes
     if kind == "list" or kind == "map" or kind == "tuple":
         program.literal_targets.insert(value_idx, target_tid)
     node := get_node(value_idx)
-    if (kind == "list" or kind == "set") and (info.kind == "list" or info.kind == "array" or info.kind == "set"):
+    if (kind == "list" or kind == "set") and (info.kind == TypeKind.List or info.kind == TypeKind.Array or info.kind == TypeKind.Set):
         for child in node.children:
             note_literal_target(child, info.inner)
-    elif kind == "map" and info.kind == "map":
+    elif kind == "map" and info.kind == TypeKind.Map:
         for entry_idx in node.children:
             entry := get_node(entry_idx)
             if entry.kind == "entry" and entry.children.len() >= 2:
                 note_literal_target(entry.children[1], info.value_type)
-    elif kind == "tuple" and info.kind == "tuple":
+    elif kind == "tuple" and info.kind == TypeKind.Tuple:
         for child, i in node.children:
             if i < info.elements.len():
                 note_literal_target(child, info.elements[i])
@@ -458,9 +458,9 @@ pub fn note_literal_target(value_idx: Int, target_tid: Int, takes: Takes = Takes
 # stored into one
 pub fn wrapped_type(tid: Int) -> Int:
     mut inner := tid
-    if inner >= 0 and get_type_info(inner).kind == "result":
+    if inner >= 0 and get_type_info(inner).kind == TypeKind.Result:
         inner = get_type_info(inner).inner
-    if inner >= 0 and get_type_info(inner).kind == "optional":
+    if inner >= 0 and get_type_info(inner).kind == TypeKind.Optional:
         inner = get_type_info(inner).inner
     return inner
 
@@ -500,10 +500,10 @@ pub fn has_unknown_part(tid: Int) -> Bool:
         return true
     info := get_type_info(tid)
     return match info.kind:
-        "list" | "optional" => has_unknown_part(info.inner)
-        "map" => has_unknown_part(info.value_type)
-        "tuple" => not info.elements.filter(has_unknown_part).is_empty()
-        "function" => has_unknown_part(info.return_type)
+        TypeKind.List | TypeKind.Optional => has_unknown_part(info.inner)
+        TypeKind.Map => has_unknown_part(info.value_type)
+        TypeKind.Tuple => not info.elements.filter(has_unknown_part).is_empty()
+        TypeKind.Function => has_unknown_part(info.return_type)
         _ => false
 
 # `tid`, with the parts of `other` where `tid` does not know its own. the two have the same
@@ -517,7 +517,7 @@ pub fn with_known_parts(tid: Int, other: Int) -> Int:
     info := get_type_info(tid)
     other_info := get_type_info(other)
     match info.kind:
-        "tuple" =>
+        TypeKind.Tuple =>
             mut elements: List[Int] := []
             mut changed := false
             for element, i in info.elements:
@@ -525,15 +525,15 @@ pub fn with_known_parts(tid: Int, other: Int) -> Int:
                 changed = changed or known != element
                 elements.push(known)
             return if changed: add_type_info(ti_tuple(elements)) else: tid
-        "list" =>
+        TypeKind.List =>
             element := with_known_parts(info.inner, other_info.inner)
             return if element == info.inner: tid else: intern_list_type(element)
-        "map" =>
+        TypeKind.Map =>
             value := with_known_parts(info.value_type, other_info.value_type)
             return if value == info.value_type: tid else: intern_map_type(info.key_type, value)
-        "optional" =>
+        TypeKind.Optional =>
             return with_known_inner(tid, other_info.inner)
-        "function" =>
+        TypeKind.Function =>
             returns := with_known_parts(info.return_type, other_info.return_type)
             return if returns == info.return_type: tid else: add_type_info(ti_function(info.param_types, returns))
         _ => return tid

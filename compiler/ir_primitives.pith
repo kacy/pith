@@ -7,7 +7,7 @@
 from ast import Node, get_node
 from checker import c_get_expr_type
 from lexer import int_literal_value
-from types import get_type_info
+from types import TypeKind, get_type_info
 from ir_builder import ir_emit, ir_load_slot, ir_reg, ir_str, ir_label, ir_new_temp_name, ir_zero_reg
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_map_call, ir_runtime_call_name, ir_set_call
@@ -272,7 +272,7 @@ pub fn ir_emit_tuple_field_access(result_reg: Int, obj_r: Int, recv_idx: Int, fi
     if recv_tid < 0:
         return false
     recv_info := get_type_info(recv_tid)
-    if recv_info.kind != "tuple":
+    if recv_info.kind != TypeKind.Tuple:
         return false
     field_index := ir_parse_field_index(field_name)
     if field_index < 0 or field_index >= recv_info.elements.len():
@@ -405,7 +405,7 @@ pub fn ir_optional_flag_field(obj_r: Int) -> Int:
 # load the payload of an optional shell using `opt_tid`'s inner kind.
 pub fn ir_optional_value_field(obj_r: Int, opt_tid: Int) -> Int:
     info := get_type_info(opt_tid)
-    if info.kind != "optional" or info.inner < 0:
+    if info.kind != TypeKind.Optional or info.inner < 0:
         return ir_zero_reg()
     return ir_optional_value_as(obj_r, ir_type_from_tid(info.inner))
 
@@ -763,21 +763,21 @@ pub fn ir_emit_value_eq_for_tid(tid: Int, a_r: Int, b_r: Int) -> Int:
     if tid < 0:
         return ir_emit_plain_eq(a_r, b_r)
     info := get_type_info(tid)
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         out_r := ir_reg()
         ir_emit_optional_optional_compare(out_r, "eq", a_r, b_r, tid)
         return out_r
-    if info.kind == "tuple" and info.elements.len() > 0:
+    if info.kind == TypeKind.Tuple and info.elements.len() > 0:
         return ir_emit_tuple_value_eq(info.elements, a_r, b_r)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         return ir_emit_result_value_eq(info.inner, info.value_type, a_r, b_r)
-    if info.kind == "list":
+    if info.kind == TypeKind.List:
         return ir_emit_list_value_eq(info.inner, a_r, b_r)
-    if info.kind == "set":
+    if info.kind == TypeKind.Set:
         same_r := ir_reg()
         ir_emit_call2(same_r, ir_set_call("set_equal", ir_type_from_tid(tid)), "bool", a_r, b_r)
         return same_r
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         return ir_emit_map_value_eq(info.key_type, info.value_type, a_r, b_r)
     return ir_emit_inner_value_eq(tid, a_r, b_r)
 
@@ -990,7 +990,7 @@ pub fn ir_result_field_kind(obj_tid: Int, fname: String) -> String:
             return "bool"
         return "unknown"
     obj_info := get_type_info(obj_tid)
-    if obj_info.kind != "result":
+    if obj_info.kind != TypeKind.Result:
         if fname == "is_ok" or fname == "is_err":
             return "bool"
         return "unknown"

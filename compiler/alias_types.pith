@@ -5,14 +5,11 @@
 # recorded and from the declarations. They hold for the whole program, and `AliasFlow` keeps them.
 
 from ast import get_node, node_kind
-from types import get_type_info, is_error_type, is_none_type
+from types import TypeKind, get_type_info, is_error_type, is_none_type
 from checker_guards import reassigned_field_of, holds_shared_buffer_type
 from checker_tables import interface_value_implementers, is_interface_type, writes_through_pointer, parse_integer_string
 from program_graph import resolve_call, arg_value, param_for_arg, node_typings, types_fit, fn_value_callee_tids, drop_method, types_in, types_within
 from alias_state import UNKNOWN_TYPE, AliasEvent, AliasBody, AliasFlow, AliasSolve, add_to
-
-# the kinds of types whose values have only what the types in them say
-PLAIN_KINDS := ",primitive,list,set,map,array,tuple,optional,result,struct,task,channel,"
 
 # the `drop()` of each type that a value of type `tid` can have in it.
 pub fn drops_within(af: AliasFlow, tid: Int) -> List[Int]:
@@ -83,7 +80,7 @@ pub fn can_have_cut(af: AliasFlow, tids: List[Int], owner: Int) -> Bool:
         if tid < 0 or seen.contains_key(tid):
             continue
         seen.insert(tid, true)
-        if is_error_type(tid) or get_type_info(tid).kind == "function" or (dropped.contains_key(tid) and type_shares(af, tid)):
+        if is_error_type(tid) or get_type_info(tid).kind == TypeKind.Function or (dropped.contains_key(tid) and type_shares(af, tid)):
             return true
         if tid != owner:
             left.extend(types_in(tid))
@@ -101,11 +98,15 @@ pub fn hides_parts(af: AliasFlow, idx: Int) -> Bool:
 # hides_parts for a type
 pub fn type_hides_parts(af: AliasFlow, tid: Int) -> Bool:
     if not af.hides.contains_key(tid):
-        af.hides.insert(tid, parts_of_type(tid).filter(fn(part: Int) => is_error_type(part) or get_type_info(part).kind == "function").len() > 0)
+        af.hides.insert(tid, parts_of_type(tid).filter(fn(part: Int) => is_error_type(part) or get_type_info(part).kind == TypeKind.Function).len() > 0)
     return af.hides[tid]
 
 fn is_plain_type(tid: Int) -> Bool:
-    return not is_error_type(tid) and not is_interface_type(tid) and PLAIN_KINDS.contains(",{get_type_info(tid).kind},")
+    if is_error_type(tid) or is_interface_type(tid):
+        return false
+    return match get_type_info(tid).kind:
+        TypeKind.Primitive | TypeKind.List | TypeKind.Set | TypeKind.Map | TypeKind.Array | TypeKind.Tuple | TypeKind.Optional | TypeKind.Result | TypeKind.Struct | TypeKind.Task | TypeKind.Channel => true
+        TypeKind.Enum | TypeKind.Function | TypeKind.Error => false
 
 # whether the values of two nodes can have a buffer in common, by their types. an enum or an interface
 # value can have any buffer, and so can a closure in `idx`. what only a closure in `other` has doesn't
@@ -118,7 +119,7 @@ pub fn can_share_with(af: AliasFlow, idx: Int, other: Int) -> Bool:
         return true
     for tid in node_typings(other):
         for part in parts_of_type(tid):
-            if get_type_info(part).kind == "function":
+            if get_type_info(part).kind == TypeKind.Function:
                 continue
             if not is_plain_type(part) or type_shares(af, part) and not parts.filter(fn(mine: Int) => types_fit(mine, part)).is_empty():
                 return true
@@ -175,16 +176,16 @@ fn functions_that_fit(af: AliasFlow, callee_tids: List[Int], nargs: Int) -> List
 pub fn event_targets(af: AliasFlow, ev: AliasEvent) -> List[Int]:
     return if ev.kind == "fv_call": af.fv_targets[ev.a] else: af.targets[ev.a]
 
-# the kind of type a node has in every typing the check gave it, or "" when
+# the kind of type a node has in every typing the check gave it, or TypeKind.Error when
 # it has none or they differ
-pub fn receiver_kind(idx: Int) -> String:
+pub fn receiver_kind(idx: Int) -> TypeKind:
     tids := node_typings(idx)
     if tids.len() == 0:
-        return ""
+        return TypeKind.Error
     kind := get_type_info(tids[0]).kind
     for t in tids:
         if get_type_info(t).kind != kind:
-            return ""
+            return TypeKind.Error
     return kind
 
 # whether the call makes a variant of a generic enum. the `Opt` of `Opt.Some(x)` has no type, and
@@ -227,7 +228,7 @@ pub fn has_no_parts(idx: Int) -> Bool:
     tids := node_typings(idx)
     for tid in tids:
         info := get_type_info(tid)
-        if info.kind != "primitive" or info.name == "Pointer" or is_error_type(tid):
+        if info.kind != TypeKind.Primitive or info.name == "Pointer" or is_error_type(tid):
             return false
     return not tids.is_empty()
 
@@ -239,13 +240,13 @@ pub fn content_safe(af: AliasFlow, idx: Int) -> Bool:
         return false
     for t in tids:
         info := get_type_info(t)
-        if info.kind == "list" or info.kind == "set" or info.kind == "optional":
+        if info.kind == TypeKind.List or info.kind == TypeKind.Set or info.kind == TypeKind.Optional:
             if info.inner >= 0 and type_shares(af, info.inner):
                 return false
-        elif info.kind == "result":
+        elif info.kind == TypeKind.Result:
             if (info.inner >= 0 and type_shares(af, info.inner)) or (info.value_type >= 0 and type_shares(af, info.value_type)):
                 return false
-        elif info.kind == "map":
+        elif info.kind == TypeKind.Map:
             if type_shares(af, info.key_type) or type_shares(af, info.value_type):
                 return false
         elif type_shares(af, t):

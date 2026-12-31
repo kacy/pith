@@ -10,7 +10,7 @@ from checker_diagnostics import checker_current_file_path, checker_is_reporting,
 from checker_tables import c_get_expr_type, called_declaration, definition_of_contains, definition_of_get, field_write_key, interface_implementer_tids, is_interface_value_type, is_constructor_name, is_runtime_buffer_type, parse_integer_string, struct_default_of, struct_instance_decl_of, type_implements_drop, writes_through_pointer
 from errors import Diagnostic
 from scope import get_scope_return_type, binding_module_of_decl, lookup_binding_decl_node_in_module
-from types import get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
+from types import TypeKind, get_type_info, get_type_name, is_error_type, is_none_type, shown_type, TID_BYTES, TID_STRING
 
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
@@ -29,7 +29,10 @@ KINDS_THAT_GO_ON := ",ident,self,lit,interp_spec,int_lit,float_lit,string_lit,bo
 KINDS_THAT_CAN_FAIL := ",unary,binary,index,range,for_stmt,loop_var,loop_index,while_stmt,while_let,guard,catch_block,caught_error,"
 
 # the types whose builtin methods can fail and do nothing else outside of the value and its parts
-TYPES_THAT_CAN_FAIL := ",list,map,set,optional,result,tuple,primitive,channel,"
+fn kind_can_fail(kind: TypeKind) -> Bool:
+    return match kind:
+        TypeKind.List | TypeKind.Map | TypeKind.Set | TypeKind.Optional | TypeKind.Result | TypeKind.Tuple | TypeKind.Primitive | TypeKind.Channel => true
+        TypeKind.Struct | TypeKind.Enum | TypeKind.Function | TypeKind.Task | TypeKind.Array | TypeKind.Error => false
 
 # the mutex paths held at the statement being checked: the function's
 # `holding` paths first, then the `locked` blocks around the statement,
@@ -400,11 +403,11 @@ pub fn buffer_path(tid: Int, seen: Map[Int, Bool]) -> String:
     if tid < 0 or is_error_type(tid):
         return ""
     info := get_type_info(tid)
-    if info.kind == "list" or info.kind == "map" or info.kind == "set":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Map or info.kind == TypeKind.Set:
         return "."
-    if info.kind == "optional" and info.inner >= 0:
+    if info.kind == TypeKind.Optional and info.inner >= 0:
         return buffer_path(info.inner, seen)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         if info.inner >= 0:
             ok_inner := buffer_path(info.inner, seen)
             if ok_inner != "":
@@ -414,18 +417,18 @@ pub fn buffer_path(tid: Int, seen: Map[Int, Bool]) -> String:
             if err_inner != "":
                 return err_inner
         return ""
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         for elem, i in info.elements:
             inner := buffer_path(elem, seen)
             if inner != "":
                 return join_buffer_path(i.to_string(), inner)
         return ""
-    if info.kind == "struct" and writes_through_pointer(tid):
+    if info.kind == TypeKind.Struct and writes_through_pointer(tid):
         return "."
-    if (info.kind != "struct" and info.kind != "enum") or seen.contains_key(tid):
+    if (info.kind != TypeKind.Struct and info.kind != TypeKind.Enum) or seen.contains_key(tid):
         return ""
     seen.insert(tid, true)
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         for payload, i in info.variant_types:
             for ptid in payload:
                 inner := buffer_path(ptid, seen)
@@ -530,7 +533,7 @@ pub fn note_locked_path_fields(mutex_idx: Int, path: String, is_read_again: Bool
         if node.kind == "field_access" and node.children.len() >= 1:
             base := node.children[0]
             tid := c_get_expr_type(base)
-            if tid >= 0 and not is_error_type(tid) and get_type_info(tid).kind == "struct":
+            if tid >= 0 and not is_error_type(tid) and get_type_info(tid).kind == TypeKind.Struct:
                 key := "{mutex_idx}:{tid}:{node.value}"
                 if not locked_path_field_site_seen.contains_key(key):
                     locked_path_field_site_seen.insert(key, true)
@@ -543,7 +546,7 @@ pub fn note_locked_path_fields(mutex_idx: Int, path: String, is_read_again: Bool
 
 # record the first post-init write site for struct field `fname` on `receiver_tid`.
 pub fn note_field_write(receiver_tid: Int, fname: String, at: Int):
-    if receiver_tid < 0 or is_error_type(receiver_tid) or get_type_info(receiver_tid).kind != "struct":
+    if receiver_tid < 0 or is_error_type(receiver_tid) or get_type_info(receiver_tid).kind != TypeKind.Struct:
         return
     key := field_write_key(receiver_tid, fname)
     if not struct_field_writes.contains_key(key):
@@ -572,7 +575,7 @@ pub fn note_shared_field_site(at: Int, code: String, lead: String):
     if tid < 0 or is_error_type(tid):
         return
     kind := get_type_info(tid).kind
-    if kind != "struct" and kind != "optional" and kind != "result" and kind != "enum" and kind != "tuple":
+    if kind != TypeKind.Struct and kind != TypeKind.Optional and kind != TypeKind.Result and kind != TypeKind.Enum and kind != TypeKind.Tuple:
         return
     key := "{at}:{tid}:{code}"
     if shared_field_site_seen.contains_key(key):
@@ -588,11 +591,11 @@ pub fn is_counted_type(tid: Int) -> Bool:
     if tid < 0 or is_error_type(tid) or is_none_type(tid):
         return false
     info := get_type_info(tid)
-    if info.kind == "primitive":
+    if info.kind == TypeKind.Primitive:
         return tid == TID_STRING or tid == TID_BYTES
-    if info.kind == "array":
+    if info.kind == TypeKind.Array:
         return false
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         for payload in info.variant_types:
             if payload.len() > 0:
                 return true
@@ -608,9 +611,9 @@ fn reassigned_counted_field(tid: Int, seen: Map[Int, Bool]) -> (String, String):
     if tid < 0 or is_error_type(tid):
         return none_found
     info := get_type_info(tid)
-    if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
+    if (info.kind == TypeKind.Optional or info.kind == TypeKind.List or info.kind == TypeKind.Set) and info.inner >= 0:
         return reassigned_counted_field(info.inner, seen)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         if info.inner >= 0:
             ok_found := reassigned_counted_field(info.inner, seen)
             if ok_found.0 != "":
@@ -620,20 +623,20 @@ fn reassigned_counted_field(tid: Int, seen: Map[Int, Bool]) -> (String, String):
             if err_found.0 != "":
                 return err_found
         return none_found
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         return reassigned_counted_field(info.value_type, seen)
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         for elem, i in info.elements:
             found := reassigned_counted_field(elem, seen)
             if found.0 != "":
                 return (i.to_string() + "." + found.0, found.1)
         return none_found
-    if info.kind != "enum" and info.kind != "struct":
+    if info.kind != TypeKind.Enum and info.kind != TypeKind.Struct:
         return none_found
     if seen.contains_key(tid):
         return none_found
     seen.insert(tid, true)
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         for payload, i in info.variant_types:
             for ptid in payload:
                 found := reassigned_counted_field(ptid, seen)
@@ -681,8 +684,8 @@ pub fn capture_refusal(tid: Int) -> String:
     if tid < 0 or is_error_type(tid):
         return ""
     kind := get_type_info(tid).kind
-    if kind == "list" or kind == "map" or kind == "set":
-        return "a " + kind
+    if kind == TypeKind.List or kind == TypeKind.Map or kind == TypeKind.Set:
+        return "a " + kind.name()
     mut seen: Map[Int, Bool] := {}
     path := buffer_path(tid, seen)
     if path == ".":
@@ -1113,7 +1116,7 @@ fn note_guarded_alias_at(idx: Int, node: Node, block: Int):
             record_guarded_alias(node.children[2], name, node.children[0])
             if node.children.len() >= 4:
                 iter_tid := c_get_expr_type(node.children[0])
-                if iter_tid >= 0 and get_type_info(iter_tid).kind == "map":
+                if iter_tid >= 0 and get_type_info(iter_tid).kind == TypeKind.Map:
                     record_guarded_alias(node.children[3], name, node.children[0])
     elif (node.kind == "if_let" or node.kind == "while_let" or node.kind == "if_let_expr" or node.kind == "elif_let_branch") and node.children.len() >= 2:
         name := guarded_segment(node.children[1])
@@ -1272,10 +1275,10 @@ fn is_only_called_in(binding: Int, block: Int) -> Bool:
     if node.kind != "binding" or node.children.is_empty() or node_kind(node.children[node.children.len() - 1]) != "lambda":
         return false
     tid := c_get_expr_type(node.children[node.children.len() - 1])
-    if is_error_type(tid) or get_type_info(tid).kind != "function":
+    if is_error_type(tid) or get_type_info(tid).kind != TypeKind.Function:
         return false
     result := get_type_info(get_type_info(tid).return_type).kind
-    return (result == "primitive" or result == "void") and only_calls(block, binding, false)
+    return result == TypeKind.Primitive and only_calls(block, binding, false)
 
 # whether each use of the local `decl` under a node calls it at once. in a closure or a task, a call
 # can run after the block.
@@ -1440,7 +1443,7 @@ fn is_plain(idx: Int) -> Bool:
     tid := c_get_expr_type(idx)
     info := get_type_info(tid)
     # the parts of an interpolated string between the values have no type
-    return node_kind(idx) == "lit" or not is_error_type(tid) and info.kind == "primitive" and info.name != "Pointer"
+    return node_kind(idx) == "lit" or not is_error_type(tid) and info.kind == TypeKind.Primitive and info.name != "Pointer"
 
 # whether a value can hold what the guarded path `read_idx` reads. what another lock guards can't.
 fn expr_mentions_guarded_or_tainted(idx: Int, read_idx: Int, tainted: Map[Int, Bool], but: Int = -1) -> Bool:
@@ -1483,18 +1486,18 @@ fn type_is_immutable_scalar_inner(tid: Int, seen: Map[Int, Bool]) -> Bool:
     if seen.contains_key(tid):
         return false
     info := get_type_info(tid)
-    if info.kind == "primitive":
+    if info.kind == TypeKind.Primitive:
         return true
     seen.insert(tid, true)
-    if info.kind == "optional" and info.inner >= 0:
+    if info.kind == TypeKind.Optional and info.inner >= 0:
         return type_is_immutable_scalar_inner(info.inner, seen)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         if info.inner >= 0 and not type_is_immutable_scalar_inner(info.inner, seen):
             return false
         if info.value_type >= 0 and not type_is_immutable_scalar_inner(info.value_type, seen):
             return false
         return true
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         for elem in info.elements:
             if not type_is_immutable_scalar_inner(elem, seen):
                 return false
@@ -1666,7 +1669,7 @@ fn always_goes_on(idx: Int, take: Take) -> Bool:
 # whether a loop over a value runs no `next` of the program
 fn runs_builtin_next(value: Int) -> Bool:
     tid := c_get_expr_type(value)
-    return node_kind(value) == "range" or not is_error_type(tid) and TYPES_THAT_CAN_FAIL.contains(",{get_type_info(tid).kind},")
+    return node_kind(value) == "range" or not is_error_type(tid) and kind_can_fail(get_type_info(tid).kind)
 
 # whether an operator goes on: a comparison of plain values, or one of Bools. any other one can fail.
 fn operator_goes_on(node: Node) -> Bool:
@@ -1716,10 +1719,10 @@ fn call_goes_on(idx: Int, node: Node, take: Take) -> Bool:
         return false
     return match get_type_info(tid).kind:
         # the name of an enum has the type itself, as in `State.Busy(rows)`
-        "enum" => made == tid and can_drop(made, take)
-        "list" => ",push,copy,len,is_empty,".contains(",{node.value},")
-        "map" => ",insert,copy,len,is_empty,contains_key,".contains(",{node.value},") and (node.value != "insert" or can_drop(tid, take))
-        "set" => ",add,copy,len,is_empty,contains,".contains(",{node.value},")
+        TypeKind.Enum => made == tid and can_drop(made, take)
+        TypeKind.List => ",push,copy,len,is_empty,".contains(",{node.value},")
+        TypeKind.Map => ",insert,copy,len,is_empty,contains_key,".contains(",{node.value},") and (node.value != "insert" or can_drop(tid, take))
+        TypeKind.Set => ",add,copy,len,is_empty,contains,".contains(",{node.value},")
         _ => false
 
 # whether a call runs a builtin that can only fail, or change what doesn't matter for the path of
@@ -1729,7 +1732,7 @@ fn builtin_can_fail(node: Node, tid: Int, take: Take) -> Bool:
         # any other name has a declaration
         if node_kind(node.children[0]) != "ident" or definition_of_contains(node.children[0]):
             return false
-    elif is_error_type(tid) or not (TYPES_THAT_CAN_FAIL.contains(",{get_type_info(tid).kind},") or is_counter(tid)):
+    elif is_error_type(tid) or not (kind_can_fail(get_type_info(tid).kind) or is_counter(tid)):
         return false
     elif COLLECTION_MUTATORS.contains(",{node.value},") and not (can_drop(tid, take) and (take.is_whole or not take.on_path.contains(tid))):
         return false
@@ -1759,7 +1762,7 @@ fn makes_value(idx: Int, node: Node, decl: Int) -> Bool:
     made := c_get_expr_type(idx)
     if makes_struct(idx, node, decl, made):
         return true
-    return node.kind == "method_call" and decl < 0 and not is_error_type(made) and get_type_info(made).kind == "enum" and c_get_expr_type(node.children[0]) == made
+    return node.kind == "method_call" and decl < 0 and not is_error_type(made) and get_type_info(made).kind == TypeKind.Enum and c_get_expr_type(node.children[0]) == made
 
 # whether a call names a struct, to make a value of it. `decl` is what the checker found for the
 # call, and `made` is its type. a generic struct without its types written out has no entry of its own.
@@ -1788,7 +1791,7 @@ fn has_drop_within(tid: Int, seen: Map[Int, Bool]) -> Bool:
         return false
     seen.insert(tid, true)
     info := get_type_info(tid)
-    if info.kind == "function" or type_implements_drop(tid):
+    if info.kind == TypeKind.Function or type_implements_drop(tid):
         return true
     mut parts := [info.inner, info.key_type, info.value_type]
     parts.extend(info.elements)

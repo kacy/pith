@@ -5,7 +5,7 @@
 # the solved groups.
 
 from ast import get_node, node_kind
-from types import get_type_info, is_error_type
+from types import TypeKind, get_type_info, is_error_type
 from checker_guards import HIGHER_ORDER_METHODS, guarded_segment, key_of_lock
 from program_graph import may_run_builtin, callback_builtin, called_method, builtin_calls, lambda_results, NAMED_DECLS, arg_value, calls_function_value, struct_literal_tids, collect_subtree, node_typings, drop_method
 from alias_state import CLOSURES_OF, DROPPED, NO_GROUP, SAME_RESULT, GLOBAL_OWNER, Roots, AliasSummary, AliasEvent, AliasBody, ClosureWays, AliasFlow, AliasSolve, PART_ACCESSORS, push_local, push_source, sorted_keys, merge_roots, uf_find, AliasGroups, is_param_source, local_name, reachable_groups, HeldGroups, guarded_source, is_guard_source, all_sources
@@ -112,7 +112,8 @@ fn is_closure_use(af: AliasFlow, body: AliasBody, use: Int) -> Bool:
     if at == use and node_kind(parent) == "assignment" and get_node(parent).children[0] == at:
         return get_node(parent).value != "="
     if node_kind(parent) == "method_call" and not af.targets.contains_key(parent) and not HIGHER_ORDER_METHODS.contains(",{get_node(parent).value},"):
-        if ",list,map,set,".contains(",{receiver_kind(at)},") and get_node(parent).children[0] == at:
+        rk := receiver_kind(at)
+        if (rk == TypeKind.List or rk == TypeKind.Map or rk == TypeKind.Set) and get_node(parent).children[0] == at:
             at = parent
     return hides_parts(af, at) or node_may_share(af, at)
 
@@ -399,7 +400,7 @@ fn note_value_of(af: AliasFlow, body: AliasBody, l: Int, value: Int):
 
 # whether a closure can be put into the value of a node later, so that each name of it has that
 pub fn is_shared_holder(af: AliasFlow, idx: Int) -> Bool:
-    return hides_parts(af, idx) and receiver_kind(idx) != "function"
+    return hides_parts(af, idx) and receiver_kind(idx) != TypeKind.Function
 
 # the locals that the value of a node can be a part of, or that can be a part of it, so that a
 # closure put into the value gets into them. GLOBAL_OWNER is there for a module global. `named` is a
@@ -430,8 +431,8 @@ pub fn is_new_list_of_closures(af: AliasFlow, idx: Int) -> Bool:
         return false
     for tid in node_typings(idx):
         info := get_type_info(tid)
-        inner := if info.kind == "map": info.value_type else: info.inner
-        if inner < 0 or is_error_type(inner) or get_type_info(inner).kind != "function":
+        inner := if info.kind == TypeKind.Map: info.value_type else: info.inner
+        if inner < 0 or is_error_type(inner) or get_type_info(inner).kind != TypeKind.Function:
             return false
     return node_typings(idx).len() > 0
 

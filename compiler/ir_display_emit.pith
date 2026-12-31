@@ -4,7 +4,7 @@
 # display formatting, and owned `to_string` rendering for Result and Optional
 # values.
 
-from types import TID_STRING, get_type_info, get_type_name, is_array_type, type_text
+from types import TypeKind, TID_STRING, get_type_info, get_type_name, is_array_type, type_text
 from type_names import written_names
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str
 from ir_collections_ops import ir_for_iter_conversion_call
@@ -222,7 +222,7 @@ fn ir_emit_call_text_fn(value_r: Int, tid: Int) -> Int:
     if not ir_text_fns.contains_key(tid):
         ir_text_fns.insert(tid, true)
         ir_text_fn_queue.push(tid)
-    return ir_emit_held_call(ir_text_fn_name(tid), value_r, if get_type_info(tid).kind == "tuple": "tuple" else: "struct")
+    return ir_emit_held_call(ir_text_fn_name(tid), value_r, if get_type_info(tid).kind == TypeKind.Tuple: "tuple" else: "struct")
 
 fn ir_text_fn_name(tid: Int) -> String:
     return "__text_{ir_type_from_tid(tid)}_{tid}"
@@ -235,7 +235,7 @@ fn ir_text_reaches(tid: Int, target: Int, seen: Map[Int, Bool]) -> Bool:
         return false
     seen.insert(tid, true)
     info := get_type_info(tid)
-    if info.kind != "struct":
+    if info.kind != TypeKind.Struct:
         for inner in [info.inner, info.value_type]:
             if ir_text_reaches(inner, target, seen):
                 return true
@@ -336,7 +336,7 @@ pub fn ir_emit_result_value_to_string(recv_r: Int, recv_tid: Int) -> Int:
     mut err_tid := -1
     if recv_tid >= 0:
         recv_info := get_type_info(recv_tid)
-        if recv_info.kind == "result":
+        if recv_info.kind == TypeKind.Result:
             ok_tid = recv_info.inner
             err_tid = recv_info.value_type
     cond_r := ir_emit_result_flag_field(recv_r, "is_ok")
@@ -368,7 +368,7 @@ pub fn ir_emit_optional_value_to_string(value_r: Int, value_tid: Int) -> Int:
     mut inner_tid := -1
     if value_tid >= 0:
         value_info := get_type_info(value_tid)
-        if value_info.kind == "optional":
+        if value_info.kind == TypeKind.Optional:
             inner_tid = value_info.inner
     cond_r := ir_reg()
     ir_emit_optional_none_compare(cond_r, "neq", value_r)
@@ -430,21 +430,21 @@ pub fn ir_emit_stringify_value(value_r: Int, value_tid: Int) -> Int:
         return out_r
     if value_tid >= 0:
         value_info := get_type_info(value_tid)
-        if value_info.kind == "result":
+        if value_info.kind == TypeKind.Result:
             return ir_emit_result_value_to_string(value_r, value_tid)
-        if value_info.kind == "optional":
+        if value_info.kind == TypeKind.Optional:
             return ir_emit_optional_value_to_string(value_r, value_tid)
         # a payload under an optional or a result renders the way the same
         # value does as an interpolation part. handing the value itself back
         # made `"{xs.get(0)}"` on a struct element release the struct as if it
         # were the string
-        if value_info.kind == "list":
+        if value_info.kind == TypeKind.List:
             return ir_emit_display_list(value_r, value_info.inner)
-        if value_info.kind == "map":
+        if value_info.kind == TypeKind.Map:
             return ir_emit_display_map(value_r, value_info.key_type, value_info.value_type)
-        if value_info.kind == "set":
+        if value_info.kind == TypeKind.Set:
             return ir_emit_display_set(value_r, value_tid, value_info.inner)
-        if value_info.kind == "tuple":
+        if value_info.kind == TypeKind.Tuple:
             return ir_emit_call_text_fn(value_r, value_tid)
     if ir_displayable_struct_name(value_type).len() > 0:
         return ir_emit_display_struct(value_r, value_tid)

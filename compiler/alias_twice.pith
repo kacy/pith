@@ -13,6 +13,7 @@ from alias_tree import is_instead_of, parent_of, uses_of
 from alias_sources import alias_roots, is_callback_expr, collect_callback_return_roots, summary_of, only_uses
 from alias_guards import guard_has_multiple_buffer_slots, guarded_init_type_key, is_taken_out, has_all_doubles, note_doubles
 from alias_stores import part_holders, stored_roots
+from types import TypeKind
 
 fn loop_nodes_of(af: AliasFlow, loop_node: Int) -> Map[Int, Bool]:
     if not af.block_nodes.contains_key(loop_node):
@@ -116,7 +117,7 @@ pub fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
     if kind == "ident" or kind == "self":
         return af.defs.contains_key(idx) and st.multi_stored.contains_key(uf_find(st, af.defs[idx]))
     is_call := kind == "call" or kind == "method_call"
-    if kind == "await" or (kind == "method_call" and receiver_kind(node.children[0]) == "channel"):
+    if kind == "await" or (kind == "method_call" and receiver_kind(node.children[0]) == TypeKind.Channel):
         # whoever sent it may have put one buffer into it twice
         return true
     if kind == "lambda" or kind == "spawn":

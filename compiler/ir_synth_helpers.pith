@@ -9,7 +9,7 @@
 from ast import Node, get_node, node_child, node_kind
 from checker import c_argument_widens, c_get_expr_type
 from checker_equality import types_structurally_equal
-from types import TID_NONE, get_type_info
+from types import TypeKind, TID_NONE, get_type_info
 from ir_common import IrForBindingNames
 from ir_metadata import ir_builtin_result_ok_kind
 from ir_builder import ir_builder_append_lines, ir_emit, ir_label, ir_load_slot, ir_new_temp_name, ir_reg, ir_zero_reg
@@ -42,10 +42,10 @@ pub fn ir_emit_some_over(value_r: Int, val_idx: Int, retain_borrowed: Bool) -> I
     # inner shell is the payload, and the outer shell owns it the way it owns
     # a tuple payload. only the checker's record tells the two apart: by the
     # kind test above the inner shell is already the outer one.
-    if actual_tid >= 0 and get_type_info(actual_tid).kind == "optional":
+    if actual_tid >= 0 and get_type_info(actual_tid).kind == TypeKind.Optional:
         ir_optional_tuple_dtor_needed = true
         return ir_emit_owned_some_taking(value_r, val_idx, "tuple", "tuple", retain_borrowed)
-    if actual_tid >= 0 and get_type_info(actual_tid).kind == "result":
+    if actual_tid >= 0 and get_type_info(actual_tid).kind == TypeKind.Result:
         ir_optional_tuple_dtor_needed = true
         ir_attach_result_box_dtor_for_tid(value_r, actual_tid)
         return ir_emit_owned_some_taking(value_r, val_idx, "tuple", "tuple", retain_borrowed)
@@ -145,7 +145,7 @@ fn ir_emit_value_equality(node: Node, r: Int, left_r: Int, right_r: Int):
         ir_emit_call2(same_r, "bytes_eq", "bool", left_r, right_r)
     elif enum_eq.len() > 0:
         ir_emit_call2(same_r, enum_eq, "bool", left_r, right_r)
-    elif left_kind == "tuple" or left_kind == "result":
+    elif left_kind == TypeKind.Tuple or left_kind == TypeKind.Result:
         same_r = ir_emit_value_eq_for_tid(left_tid, left_r, right_r)
     else:
         ir_emit_simple_binary(r, node.value, left_r, right_r)
@@ -182,17 +182,17 @@ pub fn ir_binary_is_optional_compare(node: Node) -> Bool:
     right_info := get_type_info(right_tid)
     left_node := get_node(node.children[0])
     right_node := get_node(node.children[1])
-    left_holds_shell := left_info.kind == "optional" or (left_tid == TID_NONE and left_node.kind != "none_lit")
-    right_holds_shell := right_info.kind == "optional" or (right_tid == TID_NONE and right_node.kind != "none_lit")
+    left_holds_shell := left_info.kind == TypeKind.Optional or (left_tid == TID_NONE and left_node.kind != "none_lit")
+    right_holds_shell := right_info.kind == TypeKind.Optional or (right_tid == TID_NONE and right_node.kind != "none_lit")
     if left_node.kind == "none_lit" and right_holds_shell:
         return true
     if right_node.kind == "none_lit" and left_holds_shell:
         return true
-    if left_info.kind == "optional" and right_info.kind == "optional" and left_info.inner >= 0 and right_info.inner >= 0 and (left_info.inner == right_info.inner or types_structurally_equal(left_info.inner, right_info.inner)):
+    if left_info.kind == TypeKind.Optional and right_info.kind == TypeKind.Optional and left_info.inner >= 0 and right_info.inner >= 0 and (left_info.inner == right_info.inner or types_structurally_equal(left_info.inner, right_info.inner)):
         return true
-    if left_info.kind == "optional" and left_info.inner >= 0 and ir_plain_compare_operand_ok(right_tid, right_info):
+    if left_info.kind == TypeKind.Optional and left_info.inner >= 0 and ir_plain_compare_operand_ok(right_tid, right_info):
         return true
-    if right_info.kind == "optional" and right_info.inner >= 0 and ir_plain_compare_operand_ok(left_tid, left_info):
+    if right_info.kind == TypeKind.Optional and right_info.inner >= 0 and ir_plain_compare_operand_ok(left_tid, left_info):
         return true
     return false
 
@@ -216,8 +216,8 @@ pub fn ir_emit_optional_binary_compare(node: Node, r: Int, left_r: Int, right_r:
     # `b == none` answered false for a binding that held nothing. the literal
     # itself is excluded, leaving `none == none` on the path that already
     # handles it.
-    left_holds_shell := left_info.kind == "optional" or (left_tid == TID_NONE and left_node.kind != "none_lit")
-    right_holds_shell := right_info.kind == "optional" or (right_tid == TID_NONE and right_node.kind != "none_lit")
+    left_holds_shell := left_info.kind == TypeKind.Optional or (left_tid == TID_NONE and left_node.kind != "none_lit")
+    right_holds_shell := right_info.kind == TypeKind.Optional or (right_tid == TID_NONE and right_node.kind != "none_lit")
     if op == "eq" or op == "neq":
         if left_node.kind == "none_lit" and right_holds_shell:
             ir_emit_optional_none_compare(r, op, right_r)
@@ -232,7 +232,7 @@ pub fn ir_emit_optional_binary_compare(node: Node, r: Int, left_r: Int, right_r:
         # assert_eq or a generic container without silently getting identity.
         # Optional type ids are not interned (add_type_info doesn't dedupe),
         # so match by inner type rather than by tid.
-        if left_info.kind == "optional" and right_info.kind == "optional" and left_info.inner >= 0 and right_info.inner >= 0 and (left_info.inner == right_info.inner or types_structurally_equal(left_info.inner, right_info.inner)):
+        if left_info.kind == TypeKind.Optional and right_info.kind == TypeKind.Optional and left_info.inner >= 0 and right_info.inner >= 0 and (left_info.inner == right_info.inner or types_structurally_equal(left_info.inner, right_info.inner)):
             ir_emit_optional_optional_compare(r, op, left_r, right_r, left_tid)
             ir_release_owned_optional_operand(node.children[0], left_r)
             ir_release_owned_optional_operand(node.children[1], right_r)
@@ -242,12 +242,12 @@ pub fn ir_emit_optional_binary_compare(node: Node, r: Int, left_r: Int, right_r:
         # both-sides-optional recovery above must get first refusal. a fresh
         # string on the plain side dies with the compare, the same rule the
         # value operator applies to its operands.
-        if left_info.kind == "optional" and left_info.inner >= 0 and ir_plain_compare_operand_ok(right_tid, right_info):
+        if left_info.kind == TypeKind.Optional and left_info.inner >= 0 and ir_plain_compare_operand_ok(right_tid, right_info):
             ir_emit_optional_plain_compare(r, op, left_r, right_r, left_tid)
             ir_release_fresh_operand(node.children[1], right_r)
             ir_release_owned_optional_operand(node.children[0], left_r)
             return r
-        if right_info.kind == "optional" and right_info.inner >= 0 and ir_plain_compare_operand_ok(left_tid, left_info):
+        if right_info.kind == TypeKind.Optional and right_info.inner >= 0 and ir_plain_compare_operand_ok(left_tid, left_info):
             ir_emit_optional_plain_compare(r, op, right_r, left_r, right_tid)
             ir_release_fresh_operand(node.children[0], left_r)
             ir_release_owned_optional_operand(node.children[1], right_r)
@@ -346,7 +346,7 @@ pub fn ir_push_channel_ctor_args(call_idx: Int, arg_regs: List[Int]):
         ir_emit("iconst {zero_r} 0")
         arg_regs.push(zero_r)
     made := get_type_info(c_get_expr_type(call_idx))
-    if made.kind != "channel":
+    if made.kind != TypeKind.Channel:
         ir_internal_error("a channel of an unknown type")
     arg_regs.push(ir_emit_element_tag_const(ir_rc_kind(ir_type_from_tid(made.inner))))
 
@@ -556,7 +556,7 @@ pub fn ir_emit_result_field_access(idx: Int, obj_r: Int, fname: String) -> Int:
     obj_tid := c_get_expr_type(node_child(idx, 0))
     if obj_tid >= 0:
         obj_info := get_type_info(obj_tid)
-        if obj_info.kind == "result":
+        if obj_info.kind == TypeKind.Result:
             if fname == "ok":
                 return ir_emit_result_value_field(obj_r, obj_tid, "ok")
             if fname == "err":
@@ -689,13 +689,13 @@ pub fn ir_named_function_value_wrapper(idx: Int, target_name: String) -> String:
 
     saved := ir_enter_nested_func()
     mut param_count := 1
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         param_count = info.param_types.len() + 1
     ir_emit_func_header(wrapper_name, param_count, ret_type)
     ir_emit_lambda_hidden_param()
 
     mut arg_names: List[String] := []
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         for i in 0..info.param_types.len():
             arg_name := "__arg_{i}"
             arg_names.push(arg_name)
@@ -859,7 +859,7 @@ pub fn ir_emit_let_bindings(pat_idx: Int, subj_r: Int, subj_idx: Int):
         ir_var_regs.insert(pat.value, val_r)
         if subj_tid >= 0:
             info := get_type_info(subj_tid)
-            if info.kind == "optional" and info.inner >= 0:
+            if info.kind == TypeKind.Optional and info.inner >= 0:
                 inner_kind := ir_type_from_tid(info.inner)
                 if inner_kind.len() > 0:
                     ir_var_types.insert(pat.value, inner_kind)

@@ -4,7 +4,7 @@
 
 from ast import Node, branch_ends, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target, c_argument_widens
-from types import TID_NONE, TID_VOID, get_type_info, is_array_type, is_error_type, stored_bytes, type_text
+from types import TypeKind, TID_NONE, TID_VOID, get_type_info, is_array_type, is_error_type, stored_bytes, type_text
 from ir_count_marks import ir_count_mark_family, ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index, IrBindParts
 from ir_ast_helpers import ir_is_binding_kind
@@ -67,13 +67,13 @@ fn ir_emit_branch_value(expr_idx: Int) -> Int:
 # address of an optional.
 fn ir_check_branches(idx: Int, node: Node):
     whole := c_get_expr_type(idx)
-    if whole < 0 or get_type_info(whole).kind != "optional":
+    if whole < 0 or get_type_info(whole).kind != TypeKind.Optional:
         return
     for end in if node.kind == "catch_expr": [node.children[1]] else: branch_ends(idx):
         if end < 0 or node_kind(end) == "block" or c_argument_widens(end):
             continue
         given := c_get_expr_type(end)
-        if given >= 0 and not is_error_type(given) and given != TID_NONE and given != TID_VOID and get_type_info(given).kind != "optional":
+        if given >= 0 and not is_error_type(given) and given != TID_NONE and given != TID_VOID and get_type_info(given).kind != TypeKind.Optional:
             ir_internal_error("a branch gives {type_text(given)} for {type_text(whole)}")
 
 fn ir_emit_owned_branch_value(expr_idx: Int) -> Int:
@@ -461,7 +461,7 @@ fn ir_emit_binary_operand(idx: Int, op: String, allow_opt_pair: Bool, later_drop
         ir_getter_consumed_idx = if later_drops: -1 else: idx
         if allow_opt_pair:
             tid := c_get_expr_type(idx)
-            if tid >= 0 and get_type_info(tid).kind == "optional":
+            if tid >= 0 and get_type_info(tid).kind == TypeKind.Optional:
                 saved_opt := ir_opt_pair_consumed_idx
                 ir_opt_pair_consumed_idx = idx
                 r := ir_expr(idx)
@@ -1172,7 +1172,7 @@ fn ir_emit_optional_value_check(obj_r: Int, owns_shell: Bool):
 # struct, an enum, a closure or an interface value.
 fn ir_emit_result_slot_check(recv_idx: Int, box_r: Int, fname: String):
     recv_tid := c_get_expr_type(recv_idx)
-    if recv_tid < 0 or get_type_info(recv_tid).kind != "result":
+    if recv_tid < 0 or get_type_info(recv_tid).kind != TypeKind.Result:
         return
     has_ok_r := ir_emit_result_flag_field(box_r, "is_ok")
     filled_l := ir_label()
@@ -1667,7 +1667,7 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
             # way a call would and wrap it into a closure value, the same as a bare
             # function name.
             expr_tid := c_get_expr_type(idx)
-            if expr_tid >= 0 and get_type_info(expr_tid).kind == "function":
+            if expr_tid >= 0 and get_type_info(expr_tid).kind == TypeKind.Function:
                 callee := ir_resolve_static_callee(idx)
                 if callee.name.len() > 0:
                     r := ir_reg()
@@ -1736,7 +1736,7 @@ fn ir_emit_catch_expr(idx: Int, node: Node) -> Int:
         return ir_emit_catch_pair(idx, node, ir_rcall_flag_reg, ir_rcall_val_reg)
     result_tid := c_get_expr_type(node.children[0])
     ok_tid := if result_tid >= 0: get_type_info(result_tid).inner else: -1
-    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == "result"
+    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == TypeKind.Result
     operand_class := ir_extraction_operand_class(node.children[0])
     mut box_r := result_r
     if operand_class != "borrowed":
@@ -1793,8 +1793,8 @@ fn ir_emit_catch_block_pair(node: Node, flag_r: Int, val_r: Int) -> Int:
     result_tid := c_get_expr_type(node.children[0])
     ok_tid := if result_tid >= 0: get_type_info(result_tid).inner else: -1
     err_tid := if result_tid >= 0: get_type_info(result_tid).value_type else: -1
-    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == "result"
-    err_is_res := err_tid >= 0 and get_type_info(err_tid).kind == "result"
+    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == TypeKind.Result
+    err_is_res := err_tid >= 0 and get_type_info(err_tid).kind == TypeKind.Result
     temp_name := ir_new_temp_name("catch_block")
     ok_l := ir_label()
     err_l := ir_label()
@@ -1850,7 +1850,7 @@ fn ir_emit_catch_block(node: Node) -> Int:
         return ir_emit_catch_block_pair(node, ir_rcall_flag_reg, ir_rcall_val_reg)
     result_tid := c_get_expr_type(node.children[0])
     ok_tid := if result_tid >= 0: get_type_info(result_tid).inner else: -1
-    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == "result"
+    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == TypeKind.Result
     operand_class := ir_extraction_operand_class(node.children[0])
     mut box_r := result_r
     if operand_class != "borrowed":
@@ -1909,7 +1909,7 @@ fn ir_match_pattern_ok_for_opt_pair(pat_idx: Int, subj_tid: Int) -> Bool:
         mut pat_tid := c_pattern_type(pat_idx)
         if pat_tid < 0:
             pat_tid = subj_tid
-        return pat_tid >= 0 and get_type_info(pat_tid).kind == "optional"
+        return pat_tid >= 0 and get_type_info(pat_tid).kind == TypeKind.Optional
     if pat.kind == "pat_or":
         for child in pat.children:
             if not ir_match_pattern_ok_for_opt_pair(child, subj_tid):
@@ -1921,7 +1921,7 @@ fn ir_match_can_use_opt_pair(node: Node, subj_owned: Bool, pin_kind: String) -> 
     if node.children.len() < 2 or pin_kind.len() > 0:
         return false
     subj_tid := c_get_expr_type(node.children[0])
-    if subj_tid < 0 or get_type_info(subj_tid).kind != "optional":
+    if subj_tid < 0 or get_type_info(subj_tid).kind != TypeKind.Optional:
         return false
     if ir_match_alias_release(node, subj_owned).len() > 0:
         return false
@@ -2188,7 +2188,7 @@ fn ir_emit_return_value(expr_child: Int):
     # not as the box, so a borrowed box takes its count on the payload
     # instead of on the shell (see ir_emit_return_box_as_pair).
     pair_forward := ir_current_func_return_kind == "result_reg" and result_kind == "tuple" and not widened_payload and not wraps_nested_result
-    mut expr_kind := if expr_tid >= 0: get_type_info(expr_tid).kind else: ""
+    mut expr_kind := if expr_tid >= 0: get_type_info(expr_tid).kind else: TypeKind.Error
     # the same under the box abi. a result returned whole can be an error, which
     # leaves the function as `fail` does.
     box_forward := ir_current_func_return_kind == "tuple" and ir_current_func_returns_result and not widened_payload and not wraps_nested_result and expr_node.kind != "none_lit" and ir_return_forwards_result(expr_kind, result_kind)
@@ -2230,10 +2230,10 @@ fn ir_emit_return_value(expr_child: Int):
         # it widening into the ok type, so the Some goes inside the ok box.
         # the value is owned by now (see `exclude` and the retain above).
         r = ir_emit_some_over(r, expr_child, false)
-        expr_kind = "optional"
+        expr_kind = TypeKind.Optional
     # a caller takes the box of a call for its own (ir_builds_its_own_box), so a box
     # that someone else may hold too leaves as a copy, whatever the return type says
-    box_may_share := expr_kind == "result" and not ir_builds_its_own_box(expr_child)
+    box_may_share := expr_kind == TypeKind.Result and not ir_builds_its_own_box(expr_child)
     if ir_current_func_optional_inner_kind.len() > 0:
         # is the returned expression already an optional (so forward it),
         # or the inner value (so wrap in Some)? the checker knows in the
@@ -2254,7 +2254,7 @@ fn ir_emit_return_value(expr_child: Int):
         # a function declared `-> ((Int, String)?)?` is already optional, but it
         # needs a second shell.
         widened := c_argument_widens_to_optional(expr_child)
-        already_optional := (not widened) and (expr_kind == "optional" or expr_tid == TID_NONE or ((result_kind == "tuple" or ident_tuple_local) and ir_current_func_optional_inner_kind != "tuple"))
+        already_optional := (not widened) and (expr_kind == TypeKind.Optional or expr_tid == TID_NONE or ((result_kind == "tuple" or ident_tuple_local) and ir_current_func_optional_inner_kind != "tuple"))
         if expr_node.kind == "none_lit":
             r = ir_emit_optional_none_value()
         elif already_optional == false:
@@ -2291,7 +2291,7 @@ fn ir_emit_return_value(expr_child: Int):
         if expr_node.kind == "none_lit":
             r = ir_emit_ok_result_tuple(ir_emit_optional_none_value())
         elif not box_forward:
-            if expr_kind == "result":
+            if expr_kind == TypeKind.Result:
                 if box_may_share:
                     r = ir_emit_result_box_unshare(r, expr_tid)
                 ir_attach_result_box_dtor_for_tid(r, expr_tid)
@@ -2306,7 +2306,7 @@ fn ir_emit_return_value(expr_child: Int):
             ir_return_moved_names = {}
             ir_last_was_ret = true
             return
-        if wraps_nested_result and expr_kind == "result":
+        if wraps_nested_result and expr_kind == TypeKind.Result:
             if box_may_share:
                 r = ir_emit_result_box_unshare(r, expr_tid)
             ir_attach_result_box_dtor_for_tid(r, expr_tid)
@@ -2378,8 +2378,8 @@ fn ir_emit_catch_pair(idx: Int, node: Node, flag_r: Int, val_r: Int) -> Int:
     result_tid := c_get_expr_type(node.children[0])
     ok_tid := if result_tid >= 0: get_type_info(result_tid).inner else: -1
     err_tid := if result_tid >= 0: get_type_info(result_tid).value_type else: -1
-    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == "result"
-    err_is_res := err_tid >= 0 and get_type_info(err_tid).kind == "result"
+    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == TypeKind.Result
+    err_is_res := err_tid >= 0 and get_type_info(err_tid).kind == TypeKind.Result
     temp_name := ir_new_temp_name("catch")
     ok_l := ir_label()
     fallback_l := ir_label()
@@ -2800,7 +2800,7 @@ fn ir_require_field_layout(target_idx: Int):
     if recv_tid < 0:
         return
     recv_info := get_type_info(recv_tid)
-    if recv_info.kind != "struct":
+    if recv_info.kind != TypeKind.Struct:
         return
     ir_internal_error("no layout for field `{target.value}` of struct `{recv_info.name}`")
 
@@ -2983,7 +2983,7 @@ fn ir_stmt(idx: Int):
         # to free it, and drop whichever payload the flag says it holds.
         if (kind == "call" or kind == "method_call") and ir_stmt_discards_owned_value(kind):
             stmt_tid := c_get_expr_type(idx)
-            if stmt_tid >= 0 and get_type_info(stmt_tid).kind == "result":
+            if stmt_tid >= 0 and get_type_info(stmt_tid).kind == TypeKind.Result:
                 saved_defer := ir_rcall_defer_idx
                 ir_rcall_defer_idx = idx
                 ir_rcall_pair_ready = false
@@ -3025,7 +3025,7 @@ fn ir_stmt(idx: Int):
             # callee that hands its parameter back (`forward(r)` with `r` a live
             # local) leaves two owners on one box, and the payload is still the
             # local's.
-            if stmt_tid >= 0 and get_type_info(stmt_tid).kind == "result":
+            if stmt_tid >= 0 and get_type_info(stmt_tid).kind == TypeKind.Result:
                 if not ir_expr_is_borrowed(subject):
                     ir_emit_result_box_release(r, stmt_tid)
                 return
@@ -3035,7 +3035,7 @@ fn ir_stmt(idx: Int):
             # one. so the shell goes back here, and what it owns through its
             # destructor goes with it. a shell without a destructor doesn't own
             # its payload.
-            if stmt_tid >= 0 and get_type_info(stmt_tid).kind == "optional" and ir_optional_subject_is_owned(subject):
+            if stmt_tid >= 0 and get_type_info(stmt_tid).kind == TypeKind.Optional and ir_optional_subject_is_owned(subject):
                 ir_emit_call1(ir_reg(), "pith_struct_release", "void", r)
                 return
             # a discarded heap result is a count nobody will ever release. a
@@ -3138,12 +3138,12 @@ fn ir_emit_let_subject_check(pat_idx: Int, subj_idx: Int, body_idx: Int) -> IrLe
     # a tuple or an optional inside the subject binds as a view of it, so a
     # body that can drop the subject's owner needs the subject to hold a count
     mut needs_count := false
-    if subj_tid >= 0 and get_type_info(subj_tid).kind == "optional":
+    if subj_tid >= 0 and get_type_info(subj_tid).kind == TypeKind.Optional:
         inner_tid := get_type_info(subj_tid).inner
         binds_view := inner_tid >= 0 and (ir_rc_kind(ir_type_from_tid(inner_tid)) == "tuple" or pat_kind == "pat_tuple")
         needs_count = binds_view and ir_match_arm_part_may_drop(body_idx, subj_idx)
     ir_getter_consumed_idx = if needs_count: -1 else: subj_idx
-    if subj_tid >= 0 and get_type_info(subj_tid).kind == "optional" and (pat_kind == "pat_binding" or pat_kind == "pat_wildcard" or pat_kind == "pat_variant" or pat_kind == "pat_struct"):
+    if subj_tid >= 0 and get_type_info(subj_tid).kind == TypeKind.Optional and (pat_kind == "pat_binding" or pat_kind == "pat_wildcard" or pat_kind == "pat_variant" or pat_kind == "pat_struct"):
         ir_opt_pair_consumed_idx = subj_idx
     subj_r := ir_expr(subj_idx)
     ir_opt_pair_consumed_idx = saved_opt
@@ -3352,7 +3352,7 @@ fn ir_match_map_lookup(node: Node) -> IrMapLookup?:
     map_idx := subject.children[0]
     key_idx := ir_method_call_arg_expr(subject, 0)
     map_tid := c_get_expr_type(map_idx)
-    if key_idx < 0 or map_tid < 0 or get_type_info(map_tid).kind != "map" or not ir_expr_is_borrowed(map_idx):
+    if key_idx < 0 or map_tid < 0 or get_type_info(map_tid).kind != TypeKind.Map or not ir_expr_is_borrowed(map_idx):
         return none
     return IrMapLookup(node, pattern.value, map_idx, key_idx)
 
@@ -3929,7 +3929,7 @@ fn ir_emit_for_map_stmt(node: Node, names: IrForBindingNames, iter_type: String)
     ir_emit_held_release(held)
 
 fn ir_for_map_key_type(map_tid: Int, keyed_type: String) -> String:
-    if map_tid >= 0 and get_type_info(map_tid).kind == "map" and get_type_info(map_tid).key_type >= 0:
+    if map_tid >= 0 and get_type_info(map_tid).kind == TypeKind.Map and get_type_info(map_tid).key_type >= 0:
         checked := ir_substitute_type_name(ir_type_from_tid(get_type_info(map_tid).key_type))
         if checked.len() > 0:
             return checked
@@ -3938,7 +3938,7 @@ fn ir_for_map_key_type(map_tid: Int, keyed_type: String) -> String:
 fn ir_for_map_value_type(node: Node) -> String:
     map_tid := c_get_expr_type(node.children[0])
     mut value_type := ""
-    if map_tid >= 0 and get_type_info(map_tid).kind == "map" and get_type_info(map_tid).value_type >= 0:
+    if map_tid >= 0 and get_type_info(map_tid).kind == TypeKind.Map and get_type_info(map_tid).value_type >= 0:
         value_type = ir_substitute_type_name(ir_type_from_tid(get_type_info(map_tid).value_type))
     if value_type.len() == 0 and node.children.len() >= 4:
         value_type = ir_substitute_type_name(ir_checked_type(node.children[3]))

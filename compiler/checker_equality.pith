@@ -4,7 +4,7 @@
 
 from checker_guards import is_frozen_field, is_guarded_field, is_weak_field
 from checker_tables import struct_instance_decl_of, enum_instance_decl_of, is_interface_type
-from types import get_type_info, is_error_type, is_none_type
+from types import TypeKind, get_type_info, is_error_type, is_none_type
 
 # active (a, b) type-id pairs inside types_structurally_equal so cyclic
 # self-referential or mutually recursive structs/enums terminate.
@@ -28,9 +28,9 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
         return true
     # `none` goes with an optional and with nothing else, so `takes_int(none)` is an error
     if is_none_type(a):
-        return b >= 0 and get_type_info(b).kind == "optional"
+        return b >= 0 and get_type_info(b).kind == TypeKind.Optional
     if is_none_type(b):
-        return a >= 0 and get_type_info(a).kind == "optional"
+        return a >= 0 and get_type_info(a).kind == TypeKind.Optional
     if a < 0:
         return false
     if b < 0:
@@ -40,7 +40,7 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
     if ai.kind != bi.kind:
         return false
     match ai.kind:
-        "function" =>
+        TypeKind.Function =>
             if ai.param_types.len() != bi.param_types.len():
                 return false
             for ap, i in ai.param_types:
@@ -48,7 +48,7 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
                     if not types_structurally_equal(ap, bi.param_types[i]):
                         return false
             return types_structurally_equal(ai.return_type, bi.return_type)
-        "tuple" =>
+        TypeKind.Tuple =>
             if ai.elements.len() != bi.elements.len():
                 return false
             for ae, i in ai.elements:
@@ -56,17 +56,17 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
                     if not types_structurally_equal(ae, bi.elements[i]):
                         return false
             return true
-        "result" =>
+        TypeKind.Result =>
             if not types_structurally_equal(ai.inner, bi.inner):
                 return false
             return types_structurally_equal(ai.value_type, bi.value_type)
-        "optional" | "list" | "set" | "task" | "channel" =>
+        TypeKind.Optional | TypeKind.List | TypeKind.Set | TypeKind.Task | TypeKind.Channel =>
             return types_structurally_equal(ai.inner, bi.inner)
-        "map" =>
+        TypeKind.Map =>
             if not types_structurally_equal(ai.key_type, bi.key_type):
                 return false
             return types_structurally_equal(ai.value_type, bi.value_type)
-        "struct" =>
+        TypeKind.Struct =>
             da := struct_instance_decl_of(a)
             db := struct_instance_decl_of(b)
             if da >= 0 and db >= 0:
@@ -97,7 +97,7 @@ pub fn types_structurally_equal(a: Int, b: Int) -> Bool:
                 if not types_structurally_equal(ai.field_types[i], bi.field_types[i]):
                     return false
             return true
-        "enum" =>
+        TypeKind.Enum =>
             da := enum_instance_decl_of(a)
             db := enum_instance_decl_of(b)
             if da >= 0 and db >= 0:
@@ -137,12 +137,12 @@ pub fn is_same_type(a: Int, b: Int) -> Bool:
     if ai.kind != bi.kind:
         return false
     return match ai.kind:
-        "optional" | "list" | "set" | "task" | "channel" => is_same_type(ai.inner, bi.inner)
-        "array" => ai.length == bi.length and is_same_type(ai.inner, bi.inner)
-        "map" => is_same_type(ai.key_type, bi.key_type) and is_same_type(ai.value_type, bi.value_type)
-        "result" => is_same_type(ai.inner, bi.inner) and is_same_type(ai.value_type, bi.value_type)
-        "tuple" => are_same_types(ai.elements, bi.elements)
-        "function" => are_same_types(ai.param_types, bi.param_types) and is_same_type(ai.return_type, bi.return_type)
+        TypeKind.Optional | TypeKind.List | TypeKind.Set | TypeKind.Task | TypeKind.Channel => is_same_type(ai.inner, bi.inner)
+        TypeKind.Array => ai.length == bi.length and is_same_type(ai.inner, bi.inner)
+        TypeKind.Map => is_same_type(ai.key_type, bi.key_type) and is_same_type(ai.value_type, bi.value_type)
+        TypeKind.Result => is_same_type(ai.inner, bi.inner) and is_same_type(ai.value_type, bi.value_type)
+        TypeKind.Tuple => are_same_types(ai.elements, bi.elements)
+        TypeKind.Function => are_same_types(ai.param_types, bi.param_types) and is_same_type(ai.return_type, bi.return_type)
         _ => false
 
 fn are_same_types(a: List[Int], b: List[Int]) -> Bool:

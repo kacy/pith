@@ -6,7 +6,7 @@
 from ast import Node, get_node, strip_generic_params
 from checker_diagnostics import report_error, report_error_with_fix
 from checker_modules import split_variant_pattern_name
-from types import TypeInfo, get_type_info, TID_BOOL
+from types import TypeKind, TypeInfo, get_type_info, TID_BOOL
 
 # the name of an optional's empty constructor, and the one that stands for every
 # constructor. no variant can have either name.
@@ -63,14 +63,14 @@ pub fn check_match_exhaustiveness(subject_type: Int, arm_values: List[String], a
         check_bool_exhaustiveness(arm_values)
         return
     subj_info := get_type_info(subject_type)
-    if subj_info.kind == "enum":
+    if subj_info.kind == TypeKind.Enum:
         if check_enum_exhaustiveness(subj_info, arm_values):
             check_nested_exhaustiveness(subject_type, arm_patterns)
         return
-    if subj_info.kind == "tuple" or subj_info.kind == "struct":
+    if subj_info.kind == TypeKind.Tuple or subj_info.kind == TypeKind.Struct:
         check_nested_exhaustiveness(subject_type, arm_patterns)
         return
-    if subj_info.kind == "optional":
+    if subj_info.kind == TypeKind.Optional:
         # Optional needs both Some (or patterns that cover an inner enum or struct) and None
         # patterns, or a wildcard.
         mut has_some := false
@@ -82,7 +82,7 @@ pub fn check_match_exhaustiveness(subject_type: Int, arm_values: List[String], a
                 has_none = true
         if is_taken_apart(subj_info.inner):
             inner_info := get_type_info(subj_info.inner)
-            missed := not has_some and inner_info.kind == "enum" and not check_enum_exhaustiveness(inner_info, arm_values)
+            missed := not has_some and inner_info.kind == TypeKind.Enum and not check_enum_exhaustiveness(inner_info, arm_values)
             if not has_none:
                 report_error("E204", "non-exhaustive match on Optional: add 'None' case or wildcard (_)")
             elif not missed:
@@ -209,15 +209,15 @@ fn constructors_of(tid: Int) -> List[Constructor]:
         return []
     info := get_type_info(tid)
     shown := strip_generic_params(info.name)
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         return [Constructor("", info.elements)]
-    if info.kind == "struct":
+    if info.kind == TypeKind.Struct:
         return [Constructor("", info.field_types, shown, info.fields)]
     mut out: List[Constructor] := []
-    if info.kind == "optional" and is_taken_apart(info.inner):
+    if info.kind == TypeKind.Optional and is_taken_apart(info.inner):
         out.push(Constructor(NO_VALUE, [], NO_VALUE))
         out.extend(constructors_of(info.inner))
-    elif info.kind == "enum":
+    elif info.kind == TypeKind.Enum:
         for variant, i in info.variants:
             types := if i < info.variant_types.len(): info.variant_types[i] else: []
             out.push(Constructor(variant, types, shown + "." + variant))
@@ -228,7 +228,7 @@ fn is_taken_apart(tid: Int) -> Bool:
     if tid < 0:
         return false
     kind := get_type_info(tid).kind
-    return kind == "enum" or kind == "struct"
+    return kind == TypeKind.Enum or kind == TypeKind.Struct
 
 # whether some row's first pattern tests a constructor rather than matching
 # every value

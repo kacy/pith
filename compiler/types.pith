@@ -37,13 +37,44 @@ pub TID_POINTER := 17
 pub TID_FIRST_USER := 18
 
 # ---------------------------------------------------------------
-# type info — flat struct with string kind tag
+# type info - flat struct with enum kind tag
 # ---------------------------------------------------------------
-#
-# kind values: "primitive", "struct", "enum", "function", "optional",
-#   "result", "tuple", "task", "channel", "list", "array", "map", "set"
-#
-# unused fields default to empty/0/-1 depending on kind.
+
+# Tag identifying which shape of type a TypeInfo record describes.
+pub enum TypeKind:
+    Primitive
+    Struct
+    Enum
+    Function
+    Optional
+    Result
+    Tuple
+    Task
+    Channel
+    List
+    Array
+    Map
+    Set
+    Error
+
+impl TypeKind:
+    # Lowercase text name matching the original string kind tags.
+    pub fn name() -> String:
+        return match self:
+            TypeKind.Primitive => "primitive"
+            TypeKind.Struct => "struct"
+            TypeKind.Enum => "enum"
+            TypeKind.Function => "function"
+            TypeKind.Optional => "optional"
+            TypeKind.Result => "result"
+            TypeKind.Tuple => "tuple"
+            TypeKind.Task => "task"
+            TypeKind.Channel => "channel"
+            TypeKind.List => "list"
+            TypeKind.Array => "array"
+            TypeKind.Map => "map"
+            TypeKind.Set => "set"
+            TypeKind.Error => "<error>"
 
 # everything known about one type. this is a single record used for
 # every kind of type, so `kind` decides which of the remaining fields
@@ -63,7 +94,7 @@ pub TID_FIRST_USER := 18
 # through the `ti_*` constructors, which set the right fields for each
 # kind and leave the others empty.
 pub struct TypeInfo:
-    pub kind: String
+    pub kind: TypeKind
     pub name: String = ""
     # struct fields
     pub fields: List[String] = []
@@ -95,7 +126,7 @@ pub struct TypeInfo:
 # the "<error>" and "none" sentinels), so a caller outside this file
 # has no reason to.
 pub fn ti_primitive(name: String) -> TypeInfo:
-    return TypeInfo(kind: "primitive", name: name)
+    return TypeInfo(kind: TypeKind.Primitive, name: name)
 
 # a named record. the four field lists are parallel and positional:
 # fields[i] has type field_types[i] and its `pub`/`mut` flags at the
@@ -105,14 +136,14 @@ pub fn ti_primitive(name: String) -> TypeInfo:
 # field types, so a field can name the struct's own type. interfaces
 # are also registered this way, as a struct with zero fields.
 pub fn ti_struct(name: String, fields: List[String], field_types: List[Int], field_pub: List[Bool], field_mut: List[Bool]) -> TypeInfo:
-    return TypeInfo(kind: "struct", name: name, fields: fields.copy(), field_types: field_types.copy(), field_pub: field_pub.copy(), field_mut: field_mut.copy())
+    return TypeInfo(kind: TypeKind.Struct, name: name, fields: fields.copy(), field_types: field_types.copy(), field_pub: field_pub.copy(), field_mut: field_mut.copy())
 
 # a named sum type. variants and variant_types are parallel: variant i
 # carries the payload types listed in variant_types[i], which is empty
 # for a variant declared without a payload. unlike ti_struct, neither
 # list is copied; the TypeInfo holds the caller's lists.
 pub fn ti_enum(name: String, variants: List[String], variant_types: List[List[Int]]) -> TypeInfo:
-    return TypeInfo(kind: "enum", name: name, variants: variants, variant_types: variant_types)
+    return TypeInfo(kind: TypeKind.Enum, name: name, variants: variants, variant_types: variant_types)
 
 # an anonymous callable signature: an `fn(...)` annotation, a declared
 # function's own type, or a struct's synthesized constructor.
@@ -121,7 +152,7 @@ pub fn ti_enum(name: String, variants: List[String], variant_types: List[List[In
 # identical signatures resolved separately land on different ids and
 # must be compared structurally, never by id.
 pub fn ti_function(param_types: List[Int], return_type: Int) -> TypeInfo:
-    return TypeInfo(kind: "function", param_types: param_types.copy(), return_type: return_type)
+    return TypeInfo(kind: TypeKind.Function, param_types: param_types.copy(), return_type: return_type)
 
 # `T?`, with T in the `inner` field. a bare `none` is not this type;
 # it is TID_NONE, a separate sentinel that is accepted only where an
@@ -129,21 +160,21 @@ pub fn ti_function(param_types: List[Int], return_type: Int) -> TypeInfo:
 # are not interned: two `Int?` annotations resolve to two ids, so
 # compare them structurally.
 pub fn ti_optional(inner: Int) -> TypeInfo:
-    return TypeInfo(kind: "optional", inner: inner)
+    return TypeInfo(kind: TypeKind.Optional, inner: inner)
 
 # `T!E`. mind the field placement, because there is no dedicated pair:
 # the ok type is stored in `inner` and the error type in `value_type`.
 # a `T!` annotation with no error type written gets String, filled in
 # by the checker before it calls this. not interned.
 pub fn ti_result(ok_type: Int, err_type: Int) -> TypeInfo:
-    return TypeInfo(kind: "result", inner: ok_type, value_type: err_type)
+    return TypeInfo(kind: TypeKind.Result, inner: ok_type, value_type: err_type)
 
 # `(A, B, ...)`. `elements` holds the member types in declaration order
 # and is stored without copying. tuples are the only kind that uses
 # that field; every single-parameter composite uses `inner` instead.
 # not interned.
 pub fn ti_tuple(elements: List[Int]) -> TypeInfo:
-    return TypeInfo(kind: "tuple", elements: elements)
+    return TypeInfo(kind: TypeKind.Tuple, elements: elements)
 
 # `List[element]`, with the element type in `inner` (not `elements`,
 # which belongs to tuples). prefer intern_list_type over calling this
@@ -151,7 +182,7 @@ pub fn ti_tuple(elements: List[Int]) -> TypeInfo:
 # type exactly one id, so `List[Int]` written in two modules compares
 # equal by id alone.
 pub fn ti_list(element: Int) -> TypeInfo:
-    return TypeInfo(kind: "list", inner: element)
+    return TypeInfo(kind: TypeKind.List, inner: element)
 
 # the most bytes of an array, which is kept in the frame of a function.
 pub MAX_ARRAY_BYTES := 65536
@@ -170,30 +201,30 @@ pub fn program_has_arrays() -> Bool:
 # each element type and length.
 pub fn ti_array(element: Int, length: Int) -> TypeInfo:
     made_array_type = true
-    return TypeInfo(kind: "array", inner: element, length: length)
+    return TypeInfo(kind: TypeKind.Array, inner: element, length: length)
 
 # `Map[key_type, val_type]`, the only kind that fills both `key_type`
 # and `value_type`. prefer intern_map_type, which hands back one shared
 # id per distinct key/value pair.
 pub fn ti_map(key_type: Int, val_type: Int) -> TypeInfo:
-    return TypeInfo(kind: "map", key_type: key_type, value_type: val_type)
+    return TypeInfo(kind: TypeKind.Map, key_type: key_type, value_type: val_type)
 
 # `Set[element]`, with the element type in `inner`. prefer
 # intern_set_type, which reuses one id per distinct element type.
 pub fn ti_set(element: Int) -> TypeInfo:
-    return TypeInfo(kind: "set", inner: element)
+    return TypeInfo(kind: TypeKind.Set, inner: element)
 
 # `Task[inner]`: what `spawn f()` evaluates to, where inner is f's
 # return type and awaiting the task unwraps back to it. prefer
 # intern_task_type, which reuses one id per distinct inner type.
 pub fn ti_task(inner: Int) -> TypeInfo:
-    return TypeInfo(kind: "task", inner: inner)
+    return TypeInfo(kind: TypeKind.Task, inner: inner)
 
 # `Channel[inner]`, where inner is the type of the values sent over it.
 # prefer intern_channel_type, which reuses one id per distinct payload
 # type.
 pub fn ti_channel(inner: Int) -> TypeInfo:
-    return TypeInfo(kind: "channel", inner: inner)
+    return TypeInfo(kind: TypeKind.Channel, inner: inner)
 
 # ---------------------------------------------------------------
 # type table — global flat list + name map
@@ -269,9 +300,9 @@ pub fn get_type_count() -> Int:
 # get type info by id
 pub fn get_type_info(tid: Int) -> TypeInfo:
     if tid < 0:
-        return TypeInfo("<error>", "", [], [], [], [], [], -1, -1, -1, -1, [], [], [])
+        return TypeInfo(kind: TypeKind.Error)
     if tid >= tt_types.len():
-        return TypeInfo("<error>", "", [], [], [], [], [], -1, -1, -1, -1, [], [], [])
+        return TypeInfo(kind: TypeKind.Error)
     return tt_types[tid]
 
 # get the human-readable name for a type id
@@ -317,33 +348,19 @@ pub fn get_type_name(tid: Int) -> String:
     if tid >= tt_types.len():
         return "<unknown>"
     info := tt_types[tid]
-    if info.kind == "struct":
-        return info.name
-    if info.kind == "enum":
-        return info.name
-    if info.kind == "primitive":
-        return info.name
-    if info.kind == "function":
-        return "fn"
-    if info.kind == "optional":
-        return "optional"
-    if info.kind == "result":
-        return "result"
-    if info.kind == "tuple":
-        return "tuple"
-    if info.kind == "task":
-        return "Task"
-    if info.kind == "channel":
-        return "Channel"
-    if info.kind == "list":
-        return "List"
-    if info.kind == "array":
-        return "Array"
-    if info.kind == "map":
-        return "Map"
-    if info.kind == "set":
-        return "Set"
-    return "<unknown>"
+    return match info.kind:
+        TypeKind.Struct | TypeKind.Enum | TypeKind.Primitive => info.name
+        TypeKind.Function => "fn"
+        TypeKind.Optional => "optional"
+        TypeKind.Result => "result"
+        TypeKind.Tuple => "tuple"
+        TypeKind.Task => "Task"
+        TypeKind.Channel => "Channel"
+        TypeKind.List => "List"
+        TypeKind.Array => "Array"
+        TypeKind.Map => "Map"
+        TypeKind.Set => "Set"
+        TypeKind.Error => "<unknown>"
 
 # type_text for text a person reads that isn't an error message. a report
 # spells the names of renamed types itself; see told_apart.
@@ -355,29 +372,29 @@ pub fn shown_type(tid: Int) -> String:
 # answers "List" for every list, and `expected List, got List` helps nobody.
 pub fn type_text(tid: Int) -> String:
     info := get_type_info(tid)
-    if info.kind == "list":
+    if info.kind == TypeKind.List:
         return "List[" + type_text(info.inner) + "]"
-    if info.kind == "array":
+    if info.kind == TypeKind.Array:
         return "Array[{type_text(info.inner)}, {info.length}]"
-    if info.kind == "set":
+    if info.kind == TypeKind.Set:
         return "Set[" + type_text(info.inner) + "]"
-    if info.kind == "task":
+    if info.kind == TypeKind.Task:
         return "Task[" + type_text(info.inner) + "]"
-    if info.kind == "channel":
+    if info.kind == TypeKind.Channel:
         return "Channel[" + type_text(info.inner) + "]"
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         return "Map[" + type_text(info.key_type) + ", " + type_text(info.value_type) + "]"
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         # an element of `[none]`, of which no more is known
         if is_error_type(info.inner):
             return "none"
         return wrapped_type_text(info.inner) + "?"
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         failure := if info.value_type < 0 or info.value_type == TID_STRING: "" else: type_text(info.value_type)
         return wrapped_type_text(info.inner) + "!" + failure
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         return "(" + type_list_text(info.elements) + ")"
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         returns := if info.return_type == TID_VOID: "" else: " -> " + type_text(info.return_type)
         return "fn(" + type_list_text(info.param_types) + ")" + returns
     return get_type_name(tid)
@@ -386,7 +403,7 @@ pub fn type_text(tid: Int) -> String:
 # belong to what it returns.
 fn wrapped_type_text(tid: Int) -> String:
     text := type_text(tid)
-    if get_type_info(tid).kind == "function":
+    if get_type_info(tid).kind == TypeKind.Function:
         return "(" + text + ")"
     return text
 
@@ -415,13 +432,13 @@ pub fn is_integer_type(tid: Int) -> Bool:
 
 # true for `Array[T, N]`.
 pub fn is_array_type(tid: Int) -> Bool:
-    return tid >= 0 and get_type_info(tid).kind == "array"
+    return tid >= 0 and get_type_info(tid).kind == TypeKind.Array
 
 # the bytes that a value of `tid` takes in an array: its width for a number, one for a
 # Bool, and all the elements for an array.
 pub fn stored_bytes(tid: Int) -> Int:
     info := get_type_info(tid)
-    if info.kind == "array":
+    if info.kind == TypeKind.Array:
         return info.length * stored_bytes(info.inner)
     if tid == TID_BOOL or tid == TID_INT8 or tid == TID_UINT8:
         return 1

@@ -8,7 +8,7 @@
 
 from ast import Node, get_node, node_kind, unwrap_arm_expr, unwrap_tail_match
 from checker import c_get_expr_type, c_pattern_range_const, c_pattern_type, optional_inner_or_self
-from types import get_type_info, get_type_name, is_array_type, stored_bytes
+from types import TypeKind, get_type_info, get_type_name, is_array_type, stored_bytes
 from ir_storage_emit import ir_array_address, ir_copy_array, ir_declare_array, ir_struct_array
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg
 from ir_state import IrEmitHooks, ir_var_regs, ir_var_types, ir_current_func_return_kind, ir_untracked_rc_binds, ir_borrowed_pat_binds, ir_last_was_ret, ir_boxed_enums, ir_enum_payload_kinds, ir_is_decl_tparam, ir_struct_field_index_lookup, ir_struct_names, ir_match_subject_tid, ir_match_pin_slot, ir_match_pin_slot_kind, ir_match_enter, ir_match_leave, ir_match_hoisted_tag_subj, ir_match_hoisted_tag_reg, ir_rc_local_kind
@@ -29,7 +29,7 @@ fn ir_match_arm_is_unconditional(arm: IrMatchArm) -> Bool:
     if pk == "pat_wildcard":
         return true
     if pk == "pat_binding":
-        if ir_match_subject_tid >= 0 and get_type_info(ir_match_subject_tid).kind == "optional":
+        if ir_match_subject_tid >= 0 and get_type_info(ir_match_subject_tid).kind == TypeKind.Optional:
             return false
         return true
     return false
@@ -37,7 +37,7 @@ fn ir_match_arm_is_unconditional(arm: IrMatchArm) -> Bool:
 fn ir_match_hoist_boxed_enum_tag(subj_r: Int) -> Int:
     if ir_match_subject_tid >= 0:
         info := get_type_info(ir_match_subject_tid)
-        if info.kind == "enum" and ir_boxed_enums.contains_key(ir_struct_base_name(info.name)):
+        if info.kind == TypeKind.Enum and ir_boxed_enums.contains_key(ir_struct_base_name(info.name)):
             tag_r := ir_reg()
             ir_emit("field {tag_r} {subj_r} 0 int __enum_tag")
             return tag_r
@@ -242,14 +242,14 @@ pub fn ir_variant_pattern_key(value: String) -> String:
 # whether a variant or a struct pattern matches the value inside an optional.
 fn ir_pattern_unwraps(pat_idx: Int) -> Bool:
     tid := ir_pattern_tid(pat_idx, ir_match_subject_tid)
-    return tid >= 0 and get_type_info(tid).kind == "optional"
+    return tid >= 0 and get_type_info(tid).kind == TypeKind.Optional
 
 # unwrap one layer of optional around an enum tid so variant pattern lookup
 # and payload-kind resolution work identically on `Shape` and `Shape?`.
 fn ir_unwrap_optional_enum_tid(tid: Int) -> Int:
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == "enum":
+        if info.kind == TypeKind.Optional and info.inner >= 0 and get_type_info(info.inner).kind == TypeKind.Enum:
             return info.inner
     return tid
 
@@ -259,7 +259,7 @@ fn ir_unwrap_optional_enum_tid(tid: Int) -> Int:
 fn ir_variant_pattern_key_for(pat_idx: Int, fallback_tid: Int) -> String:
     key := ir_variant_pattern_key(get_node(pat_idx).value)
     tid := ir_unwrap_optional_enum_tid(ir_pattern_tid(pat_idx, fallback_tid))
-    if tid >= 0 and get_type_info(tid).kind == "enum":
+    if tid >= 0 and get_type_info(tid).kind == TypeKind.Enum:
         written := ir_variant_enum_name(key)
         base := ir_struct_base_name(get_type_info(tid).name)
         typed := base + "." + ir_variant_pattern_variant_name(key)
@@ -288,7 +288,7 @@ fn ir_pattern_slot_kinds(pat_idx: Int) -> List[String]:
 # field typed by a type parameter has no kind of its own.
 fn ir_struct_pattern_kinds(tid: Int) -> List[String]:
     info := get_type_info(tid)
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         return ir_struct_pattern_kinds(info.inner)
     return info.field_types.map(fn(field: Int) => ir_type_from_tid(field)).map(fn(kind: String) => if kind == "": "unknown" else: kind)
 
@@ -314,9 +314,9 @@ fn ir_match_subject_release_kind(node: Node, subj_type: String, subj_owned: Bool
     if ir_match_subject_tid < 0:
         return ""
     info := get_type_info(ir_match_subject_tid)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         return ""
-    subj_is_optional := info.kind == "optional"
+    subj_is_optional := info.kind == TypeKind.Optional
     mut i := 1
     while i < node.children.len():
         arm := get_node(node.children[i])
@@ -424,7 +424,7 @@ pub fn ir_emit_match_cond(pat_idx: Int, subj_r: Int) -> Int:
         # on an optional subject a top-level binding matches only the some case
         # (the none arm is spelled `none`); anywhere else it always matches
         pat_tid := ir_pattern_tid(pat_idx, ir_match_subject_tid)
-        if pat_tid >= 0 and get_type_info(pat_tid).kind == "optional":
+        if pat_tid >= 0 and get_type_info(pat_tid).kind == TypeKind.Optional:
             return ir_optional_flag_field(subj_r)
         r := ir_reg()
         ir_emit("iconst {r} 1")
@@ -535,7 +535,7 @@ pub fn ir_match_tuple_element_kinds(pat_idx: Int, count: Int) -> List[String]:
     mut out: List[String] := []
     info := get_type_info(ir_pattern_tid(pat_idx, ir_match_subject_tid))
     for i in 0..count:
-        if info.kind == "tuple" and i < info.elements.len():
+        if info.kind == TypeKind.Tuple and i < info.elements.len():
             out.push(ir_tuple_element_kind(info.elements[i]))
         else:
             out.push("unknown")
@@ -594,7 +594,7 @@ fn ir_variant_kinds_from_tid(tid: Int, variant_name: String) -> List[String]:
     if tid < 0:
         return out
     info := get_type_info(tid)
-    if info.kind != "enum":
+    if info.kind != TypeKind.Enum:
         return out
     mut vi := 0
     for v in info.variants:
@@ -732,7 +732,7 @@ fn ir_emit_pattern_bindings(pat_idx: Int, subj_r: Int, subj_type: String, counte
         return
     if pat.kind == "pat_binding":
         pat_tid := ir_pattern_tid(pat_idx, ir_match_subject_tid)
-        if not counted and pat_tid >= 0 and get_type_info(pat_tid).kind == "optional":
+        if not counted and pat_tid >= 0 and get_type_info(pat_tid).kind == TypeKind.Optional:
             subj_info := get_type_info(pat_tid)
             # the binding is the unwrapped inner value, mirroring if let
             inner_r := ir_optional_value_field(subj_r, pat_tid)

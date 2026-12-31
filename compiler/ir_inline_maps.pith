@@ -16,7 +16,7 @@ from ir_symbols import ir_plain_method_name
 from ir_type_infer import ir_is_sync_primitive_name, ir_is_unsigned_word
 from pith_builtins import for_key, is_in_library
 from std.collections import any
-from types import TID_BYTES, TID_ERR, TID_NONE, TID_STRING, TID_VOID, TypeInfo, get_type_count, get_type_info, is_array_type, is_error_type, is_integer_type
+from types import TypeKind, TID_BYTES, TID_ERR, TID_NONE, TID_STRING, TID_VOID, TypeInfo, get_type_count, get_type_info, is_array_type, is_error_type, is_integer_type
 
 # layout bit positions matching std/runtime/table.pith.
 INLINE_VAL_WORDS_BIT := 32
@@ -97,20 +97,20 @@ fn inline_field_kind(ftid: Int) -> String?:
     if ftid == TID_VOID or ftid == TID_NONE or ftid == TID_ERR:
         return none
     info := get_type_info(ftid)
-    if info.kind == "primitive":
+    if info.kind == TypeKind.Primitive:
         return ""
-    if info.kind == "list" or info.kind == "channel":
-        return info.kind
-    if info.kind == "map" or info.kind == "set" or info.kind == "optional" or info.kind == "result" or info.kind == "tuple":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Channel:
+        return info.kind.name()
+    if info.kind == TypeKind.Map or info.kind == TypeKind.Set or info.kind == TypeKind.Optional or info.kind == TypeKind.Result or info.kind == TypeKind.Tuple:
         return "struct"
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         return "closure"
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         for vlist in info.variant_types:
             if vlist.len() > 0:
                 return "struct"
         return ""
-    if info.kind == "struct":
+    if info.kind == TypeKind.Struct:
         if is_interface_type(ftid) or is_interface_value_type(ftid) or extern_struct_declaration(ftid) >= 0:
             return none
         if ir_is_sync_primitive_name(info.name):
@@ -152,17 +152,17 @@ pub fn ir_inline_layout_word(struct_tid: Int, key_words: Int) -> Int:
 # the types that a type is made of.
 fn types_inside(info: TypeInfo) -> List[Int]:
     match info.kind:
-        "struct" => return info.field_types
-        "optional" | "list" | "set" | "task" | "channel" | "array" => return [info.inner]
-        "map" => return [info.key_type, info.value_type]
-        "result" => return [info.inner, info.value_type]
-        "tuple" => return info.elements
-        "enum" =>
+        TypeKind.Struct => return info.field_types
+        TypeKind.Optional | TypeKind.List | TypeKind.Set | TypeKind.Task | TypeKind.Channel | TypeKind.Array => return [info.inner]
+        TypeKind.Map => return [info.key_type, info.value_type]
+        TypeKind.Result => return [info.inner, info.value_type]
+        TypeKind.Tuple => return info.elements
+        TypeKind.Enum =>
             mut payloads: List[Int] := []
             for payload in info.variant_types:
                 payloads.extend(payload)
             return payloads
-        "function" =>
+        TypeKind.Function =>
             mut types := info.param_types.copy()
             types.push(info.return_type)
             return types
@@ -174,7 +174,7 @@ fn add_structs_in(tid: Int, structs: Set[Int], seen: Set[Int]):
         return
     seen.add(tid)
     info := get_type_info(tid)
-    if info.kind == "struct":
+    if info.kind == TypeKind.Struct:
         structs.add(tid)
     for inside in types_inside(info):
         add_structs_in(inside, structs, seen)
@@ -189,9 +189,9 @@ fn holds_sync_handle(tid: Int, seen: Set[Int]) -> Bool:
         return false
     seen.add(tid)
     info := get_type_info(tid)
-    if info.kind == "channel" or (info.kind == "struct" and ir_is_sync_primitive_name(info.name)):
+    if info.kind == TypeKind.Channel or (info.kind == TypeKind.Struct and ir_is_sync_primitive_name(info.name)):
         return true
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         return false
     return any(types_inside(info), fn(inside: Int) => holds_sync_handle(inside, seen))
 
@@ -208,7 +208,7 @@ fn unwrap_arg_expr(idx: Int) -> Int:
     return if n.kind == "arg" and n.children.len() > 0: n.children[0] else: idx
 
 fn is_map_type(tid: Int) -> Bool:
-    return is_valid_tid(tid) and get_type_info(tid).kind == "map"
+    return is_valid_tid(tid) and get_type_info(tid).kind == TypeKind.Map
 
 # find the structs that a map can store without a box, for the whole program.
 #
@@ -250,7 +250,7 @@ fn structs_in_maps() -> Set[Int]:
     mut structs: Set[Int] := {}
     for tid in 0..get_type_count():
         info := get_type_info(tid)
-        if info.kind == "map" and info.value_type >= 0 and get_type_info(info.value_type).kind == "struct":
+        if info.kind == TypeKind.Map and info.value_type >= 0 and get_type_info(info.value_type).kind == TypeKind.Struct:
             structs.add(info.value_type)
     return structs
 
@@ -267,9 +267,9 @@ fn structs_that_need_boxes() -> Set[Int]:
     mut by_name: Map[String, Int] := {}
     for tid in 0..get_type_count():
         info := get_type_info(tid)
-        if info.kind == "map" and info.value_type >= 0 and inline_key_words_for_tid(info.key_type) == 0:
+        if info.kind == TypeKind.Map and info.value_type >= 0 and inline_key_words_for_tid(info.key_type) == 0:
             boxed.add(info.value_type)
-        if info.kind != "struct":
+        if info.kind != TypeKind.Struct:
             continue
         # other parts of the compiler find a struct by its name, so that has to be the only one
         if let other = by_name.get(info.name):
@@ -353,7 +353,7 @@ pub fn ir_inline_map_info_for_tid(map_tid: Int) -> IrInlineMapInfo?:
     if map_tid < 0 or ir_inline_struct_tids.is_empty():
         return none
     info := get_type_info(map_tid)
-    if info.kind != "map" or info.value_type < 0 or info.key_type < 0:
+    if info.kind != TypeKind.Map or info.value_type < 0 or info.key_type < 0:
         return none
     if not ir_inline_struct_tids.contains(info.value_type):
         return none

@@ -12,7 +12,7 @@ from driver import get_resolved_module_file
 from errors import Diagnostic
 from program_graph import LIST_MUTATOR_BUILTINS, build_program_fns, called_builtin
 from reachable import program_has_spawn, reached_spawn_with_graph
-from types import get_type_info, get_type_name, is_error_type, is_none_type
+from types import TypeKind, get_type_info, get_type_name, is_error_type, is_none_type
 
 # builtin values that synchronize themselves, or hold no shared buffer
 SELF_SYNCHRONIZED := ",AtomicInt,Mutex,WaitGroup,Semaphore,Channel,Task,"
@@ -195,11 +195,11 @@ fn shared_global_kind(idx: Int) -> String:
     if is_none_type(tid):
         return "value"
     info := get_type_info(tid)
-    if info.kind == "list" or info.kind == "map" or info.kind == "set":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Map or info.kind == TypeKind.Set:
         return "buffer"
-    if info.kind == "channel" or info.kind == "task":
+    if info.kind == TypeKind.Channel or info.kind == TypeKind.Task:
         return "handle"
-    if info.kind == "struct":
+    if info.kind == TypeKind.Struct:
         bare := strip_generic_params(get_type_name(tid))
         if SELF_SYNCHRONIZED.contains("," + bare + ","):
             return "handle"

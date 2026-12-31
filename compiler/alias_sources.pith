@@ -5,7 +5,7 @@
 # it can't follow has the source "x" and counts as shared.
 
 from ast import get_node, node_kind
-from types import get_type_info, is_error_type
+from types import TypeKind, get_type_info, is_error_type
 from checker_guards import COLLECTION_MUTATORS, BUFFER_MUTATORS, guarded_lock_key, shard_of, guarded_type_key, is_frozen_field, is_guarded_field
 from checker_tables import parse_integer_string
 from program_graph import builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_builtin, called_method, builtin_args, builtin_calls, lambda_results, known_value, function_meant, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, node_typings, used_defaults, made_with_drop, drop_method, holds_type, holds_itself
@@ -82,7 +82,7 @@ pub fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
             return
         base := node.children[0]
         for t in node_typings(base):
-            if get_type_info(t).kind == "struct":
+            if get_type_info(t).kind == TypeKind.Struct:
                 if is_frozen_field(t, node.value):
                     push_source(r.sources, "z" + t.to_string() + "." + node.value)
                     return
@@ -195,7 +195,7 @@ pub fn is_callback_expr(idx: Int) -> Bool:
     if get_node(idx).kind == "lambda":
         return true
     for t in node_typings(idx):
-        if not is_error_type(t) and get_type_info(t).kind == "function":
+        if not is_error_type(t) and get_type_info(t).kind == TypeKind.Function:
             return true
     return false
 
@@ -288,7 +288,7 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
     if method != "" and not is_struct_literal(idx) and node.children.len() > 0:
         receiver := builtin_args(idx)[0]
         rkind := receiver_kind(receiver)
-        if rkind == "channel" and (method == "recv" or method == "try_recv"):
+        if rkind == TypeKind.Channel and (method == "recv" or method == "try_recv"):
             return
         if PART_ACCESSORS.contains(",{method},"):
             # a value taken out of a guarded collection is no longer in it,
@@ -299,7 +299,7 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
             for arg in builtin_args(idx):
                 part_roots(af, arg, r)
             return
-        if rkind == "" and not makes_variant(af, idx):
+        if rkind == TypeKind.Error and not makes_variant(af, idx):
             push_source(r.sources, "x")
             return
         if content_safe(af, idx):
@@ -475,7 +475,7 @@ fn callback_returns_shared(af: AliasFlow, cb: Int) -> Bool:
         return true
     for t in tids:
         info := get_type_info(t)
-        if info.kind != "function" or type_shares(af, info.return_type):
+        if info.kind != TypeKind.Function or type_shares(af, info.return_type):
             return true
     return false
 

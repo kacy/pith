@@ -10,7 +10,7 @@
 from checker import c_get_expr_type, c_result_widening_target
 from checker_names import has_generic_declaration
 from checker_tables import struct_instance_base_name
-from types import array_field_word, get_type_info, get_type_name, is_array_type, lookup_type_id, program_has_arrays, stored_bytes
+from types import TypeKind, array_field_word, get_type_info, get_type_name, is_array_type, lookup_type_id, program_has_arrays, stored_bytes
 from pith_builtins import TABLE_TRACE
 from ir_count_marks import ir_emit_drop_mark
 from ir_builder import ir_emit, ir_label, ir_reg, ir_zero_reg
@@ -37,8 +37,8 @@ fn ir_emit_share_result_for_tid(r: Int, tid: Int, attach_inner_dtor: Bool):
     info := get_type_info(tid)
     ok_tid := info.inner
     err_tid := info.value_type
-    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == "result"
-    err_is_res := err_tid >= 0 and get_type_info(err_tid).kind == "result"
+    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == TypeKind.Result
+    err_is_res := err_tid >= 0 and get_type_info(err_tid).kind == TypeKind.Result
     ok_kind := ir_rc_kind(ir_result_field_kind(tid, "ok"))
     err_kind := ir_rc_kind(ir_result_field_kind(tid, "err"))
     zero_r := ir_reg()
@@ -97,15 +97,15 @@ fn ir_emit_share_result_for_tid(r: Int, tid: Int, attach_inner_dtor: Bool):
 # its payload is marked recursively before marking the outer box shared.
 pub fn ir_emit_share_expr(r: Int, expr_idx: Int):
     widened_res_tid := c_result_widening_target(expr_idx)
-    if widened_res_tid >= 0 and get_type_info(widened_res_tid).kind == "result":
+    if widened_res_tid >= 0 and get_type_info(widened_res_tid).kind == TypeKind.Result:
         ir_emit_share_result_for_tid(r, widened_res_tid, false)
         return
     tid := c_get_expr_type(expr_idx)
-    if tid >= 0 and get_type_info(tid).kind == "result":
+    if tid >= 0 and get_type_info(tid).kind == TypeKind.Result:
         ir_emit_share_result_for_tid(r, tid, false)
         return
     # a function value is a closure handle, whose type has no rc kind
-    if tid >= 0 and get_type_info(tid).kind == "function":
+    if tid >= 0 and get_type_info(tid).kind == TypeKind.Function:
         ir_emit_share_reg(r, "closure")
         return
     # the checked type: the syntactic guess reads an empty `{}` as a map
@@ -993,7 +993,7 @@ pub fn ir_emit_all_enum_eq_fns():
             mut enum_tid := -1
             if not has_generic_declaration(ename):
                 cand := lookup_type_id(ename)
-                if cand >= 0 and get_type_info(cand).kind == "enum":
+                if cand >= 0 and get_type_info(cand).kind == TypeKind.Enum:
                     enum_tid = cand
             ir_emit_enum_eq_body(ir_local_sym("__enum_eq_" + ename), ename, enum_tid)
         for sym in ir_generic_enum_eq_tids.keys().sort():

@@ -2290,10 +2290,15 @@ fn fn_is_readonly(af: AliasFlow, decl: Int) -> Bool:
         return fn_summary_is_readonly(s)
     return false
 
+# the kinds of nodes that change nothing by themselves. a call is judged by what it runs. an
+# assignment, a `spawn`, an `await` and a closure are left out.
+KINDS_THAT_ONLY_READ := ",ident,self,int_lit,float_lit,string_lit,bool_lit,none_lit,string_interp,interp_spec,lit,unary,binary,range,field_access,index,call,method_call,struct_init,arg,list,map,set,tuple,entry,unwrap,try,catch_expr,catch_block,caught_error,binding,block,body,then,else,if_stmt,if_expr,if_let,if_let_expr,elif,elif_branch,elif_let_branch,match_expr,arm,guard,for_stmt,loop_var,loop_index,while_stmt,while_let,select_expr,select_recv_arm,select_send_arm,select_timeout_arm,select_default_arm,locked_stmt,defer,errdefer,return,fail,break,continue,"
+
 fn lambda_body_is_readonly(af: AliasFlow, idx: Int) -> Bool:
     node := get_node(idx)
     kind := node.kind
-    if kind == "assignment" or kind == "spawn" or kind == "await" or kind == "lambda" or drop_changes_what_it_gets(af, idx):
+    is_type_or_pattern := kind.starts_with("pat_") or kind.ends_with("_type")
+    if not is_type_or_pattern and not KINDS_THAT_ONLY_READ.contains(",{kind},") or drop_changes_what_it_gets(af, idx):
         return false
     if kind == "call" or kind == "method_call":
         if calls_function_value(af.defs, idx):

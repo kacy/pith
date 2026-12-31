@@ -243,12 +243,13 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
     elif node.kind == "method_call" and node.children.len() > 0:
         if not push_module_call(module, node.children[0], node.value, fns, out):
             push_method(node.children[0], node.value, fns, out)
-            if node.value == "to_string":
-                # `r.to_string()` on a result renders its payload through show()
-                mut seen: Map[Int, Bool] := {}
-                for t in node_typings(node.children[0]):
-                    if get_type_info(t).kind == "result":
-                        push_show_for_type(t, true, fns, seen, out)
+    if node.kind == "method_call" and node.value == "to_string":
+        # `r.to_string()` on a result renders its payload through show(). in a generic function the
+        # same call can be a method of the program for another type
+        mut seen: Map[Int, Bool] := {}
+        for t in node_typings(node.children[0]):
+            if get_type_info(t).kind == "result":
+                push_show_for_type(t, true, fns, seen, out)
 
 # the calls the lowering makes at `idx` that the source does not spell: the
 # `next()` a `for` loop over an iterator runs on each pass, and the `show()`

@@ -1,9 +1,9 @@
-# lsp_server.pith — the pith language server: loop, routing, lifecycle
+# lsp_server.pith: the pith language server: loop, routing, lifecycle
 #
 # a single-task server speaking the language server protocol over
 # stdio. one loop reads frames from fd 0, handles each message
-# synchronously, and writes every response frame straight to fd 1 —
-# no spawned tasks, so nothing can interleave with the protocol
+# synchronously, and writes every response frame straight to fd 1.
+# it spawns no tasks, so nothing can interleave with the protocol
 # stream. a document change is answered in two lanes: once the batch
 # of input is drained the fast lane parses the changed document alone
 # and publishes its parse errors, and the full front end runs over the
@@ -50,6 +50,13 @@ fn write_body(body: String):
 fn write_bodies(bodies: List[String]):
     for body in bodies:
         write_body(body)
+
+# answer a request with a json value, or with null for -1.
+fn answer(m: Message, result: Int):
+    write_body(response_body(m.id, m.id_text, m.id_is_text, result))
+
+fn refuse(m: Message, code: Int, reason: String):
+    write_body(error_body(m.id, m.id_text, m.id_is_text, code, reason))
 
 # ---------------------------------------------------------------
 # initialize
@@ -126,7 +133,7 @@ fn handle_initialize(m: Message):
     json.object_set(result, "capabilities", caps)
     json.object_set(result, "serverInfo", info)
     server_initialized = true
-    write_body(response_body(m.id, m.id_text, m.id_is_text, result))
+    answer(m, result)
 
 # ---------------------------------------------------------------
 # requests
@@ -161,161 +168,88 @@ fn params_position_at(obj: Int, key: String) -> PositionOut:
         character = json.object_get_int_or(position, "character", 0)
     return PositionOut(line, character)
 
-fn handle_hover(m: Message):
+# answer a request with what `result_of` makes of the document that it names and its params, or
+# with null when the document is not open.
+fn answer_for_document(m: Message, result_of: fn(String, Int) -> Int):
     uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_bodies(ensure_analyzed(uri))
-    at := params_position(m.params)
-    write_body(response_body(m.id, m.id_text, m.id_is_text, hover_result(uri, at.line, at.character)))
+    answer(m, if document_is_open(uri): result_of(uri, m.params) else: -1)
 
-fn handle_definition(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_bodies(ensure_analyzed(uri))
-    at := params_position(m.params)
-    write_body(response_body(m.id, m.id_text, m.id_is_text, definition_location(uri, at.line, at.character)))
+# the same for a request that needs the analysis of the text as it is now.
+fn answer_from_analysis(m: Message, result_of: fn(String, Int) -> Int):
+    answer_for_document(m, fn(uri: String, params: Int):
+        write_bodies(ensure_analyzed(uri))
+        return result_of(uri, params))
 
-fn handle_references(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_bodies(ensure_analyzed(uri))
-    at := params_position(m.params)
-    mut include_decl := false
-    context := json.object_get(m.params, "context")
-    if context >= 0:
-        include_decl = json.object_get_bool_or(context, "includeDeclaration", false)
-    write_body(response_body(m.id, m.id_text, m.id_is_text, references_locations(uri, at.line, at.character, include_decl)))
+fn hover(uri: String, params: Int) -> Int:
+    at := params_position(params)
+    return hover_result(uri, at.line, at.character)
 
-# completion reads the last analysis on purpose: the text at the cursor
-# is usually mid-edit and would not parse, so no ensure_analyzed here.
-fn handle_completion(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    at := params_position(m.params)
-    write_body(response_body(m.id, m.id_text, m.id_is_text, completion_items(uri, at.line, at.character)))
+fn definition(uri: String, params: Int) -> Int:
+    at := params_position(params)
+    return definition_location(uri, at.line, at.character)
 
-fn handle_document_symbol(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_bodies(ensure_analyzed(uri))
-    write_body(response_body(m.id, m.id_text, m.id_is_text, document_symbols(uri)))
+fn references(uri: String, params: Int) -> Int:
+    at := params_position(params)
+    context := json.object_get(params, "context")
+    with_declaration := context >= 0 and json.object_get_bool_or(context, "includeDeclaration", false)
+    return references_locations(uri, at.line, at.character, with_declaration)
 
-fn handle_formatting(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_body(response_body(m.id, m.id_text, m.id_is_text, formatting_edits(uri)))
+fn completion(uri: String, params: Int) -> Int:
+    at := params_position(params)
+    return completion_items(uri, at.line, at.character)
 
-# semantic tokens are lexer-based: no analysis needed, the overlay
-# text is re-lexed as it stands.
-fn handle_semantic_tokens(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_body(response_body(m.id, m.id_text, m.id_is_text, semantic_tokens_full(uri)))
+fn signature(uri: String, params: Int) -> Int:
+    at := params_position(params)
+    return signature_help(uri, at.line, at.character)
 
-# signature help reads the last analysis like completion does: the
-# cursor usually just gained a "(" and the text would not parse.
-fn handle_signature_help(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    at := params_position(m.params)
-    write_body(response_body(m.id, m.id_text, m.id_is_text, signature_help(uri, at.line, at.character)))
+fn hints(uri: String, params: Int) -> Int:
+    range := json.object_get(params, "range")
+    if range < 0:
+        return inlay_hints(uri, 0, 0)
+    return inlay_hints(uri, params_position_at(range, "start").line, params_position_at(range, "end").line)
 
-fn handle_inlay_hint(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_bodies(ensure_analyzed(uri))
-    mut start_line := 0
-    mut end_line := 0
-    range := json.object_get(m.params, "range")
-    if range >= 0:
-        start := json.object_get(range, "start")
-        if start >= 0:
-            start_line = json.object_get_int_or(start, "line", 0)
-        end := json.object_get(range, "end")
-        if end >= 0:
-            end_line = json.object_get_int_or(end, "line", 0)
-    write_body(response_body(m.id, m.id_text, m.id_is_text, inlay_hints(uri, start_line, end_line)))
+fn rename_range(uri: String, params: Int) -> Int:
+    at := params_position(params)
+    return prepare_rename_range(uri, at.line, at.character)
 
-fn handle_prepare_rename(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_bodies(ensure_analyzed(uri))
-    at := params_position(m.params)
-    write_body(response_body(m.id, m.id_text, m.id_is_text, prepare_rename_range(uri, at.line, at.character)))
-
-fn handle_rename(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_bodies(ensure_analyzed(uri))
-    at := params_position(m.params)
-    new_name := json.object_get_string_or(m.params, "newName", "")
-    write_body(response_body(m.id, m.id_text, m.id_is_text, rename_workspace_edit(uri, at.line, at.character, new_name)))
-
-# code actions match the request's diagnostics against the last run's,
-# so the analysis must describe this document first.
-fn handle_code_action(m: Message):
-    uri := params_uri(m.params)
-    if not document_is_open(uri):
-        write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        return
-    write_bodies(ensure_analyzed(uri))
-    write_body(response_body(m.id, m.id_text, m.id_is_text, code_actions(uri, m.params)))
+fn rename(uri: String, params: Int) -> Int:
+    at := params_position(params)
+    return rename_workspace_edit(uri, at.line, at.character, json.object_get_string_or(params, "newName", ""))
 
 # workspace/symbol names no document, so it reads whatever the last
 # analysis walked as-is; before any analysis the list is empty.
 fn handle_workspace_symbol(m: Message):
-    mut query := ""
-    if m.params >= 0:
-        query = json.object_get_string_or(m.params, "query", "")
-    write_body(response_body(m.id, m.id_text, m.id_is_text, workspace_symbols(query)))
+    query := if m.params >= 0: json.object_get_string_or(m.params, "query", "") else: ""
+    answer(m, workspace_symbols(query))
 
 fn handle_request(m: Message):
     if m.method == "initialize":
         handle_initialize(m)
         return
     if not server_initialized:
-        write_body(error_body(m.id, m.id_text, m.id_is_text, SERVER_NOT_INITIALIZED, "server not initialized"))
+        refuse(m, SERVER_NOT_INITIALIZED, "server not initialized")
         return
     match m.method:
         "shutdown" =>
             shutdown_seen = true
-            write_body(response_body(m.id, m.id_text, m.id_is_text, -1))
-        "textDocument/hover" => handle_hover(m)
-        "textDocument/documentSymbol" => handle_document_symbol(m)
-        "textDocument/formatting" => handle_formatting(m)
-        "textDocument/definition" => handle_definition(m)
-        "textDocument/references" => handle_references(m)
-        "textDocument/completion" => handle_completion(m)
-        "textDocument/semanticTokens/full" => handle_semantic_tokens(m)
-        "textDocument/signatureHelp" => handle_signature_help(m)
-        "textDocument/inlayHint" => handle_inlay_hint(m)
-        "textDocument/prepareRename" => handle_prepare_rename(m)
-        "textDocument/rename" => handle_rename(m)
-        "textDocument/codeAction" => handle_code_action(m)
+            answer(m, -1)
+        "textDocument/hover" => answer_from_analysis(m, hover)
+        "textDocument/documentSymbol" => answer_from_analysis(m, fn(uri: String, _params: Int) => document_symbols(uri))
+        "textDocument/definition" => answer_from_analysis(m, definition)
+        "textDocument/references" => answer_from_analysis(m, references)
+        "textDocument/inlayHint" => answer_from_analysis(m, hints)
+        "textDocument/prepareRename" => answer_from_analysis(m, rename_range)
+        "textDocument/rename" => answer_from_analysis(m, rename)
+        "textDocument/codeAction" => answer_from_analysis(m, code_actions)
+        # these two read the last analysis: the text at the cursor was often just typed, and does
+        # not parse yet
+        "textDocument/completion" => answer_for_document(m, completion)
+        "textDocument/signatureHelp" => answer_for_document(m, signature)
+        # these two read the text only
+        "textDocument/formatting" => answer_for_document(m, fn(uri: String, _params: Int) => formatting_edits(uri))
+        "textDocument/semanticTokens/full" => answer_for_document(m, fn(uri: String, _params: Int) => semantic_tokens_full(uri))
         "workspace/symbol" => handle_workspace_symbol(m)
-        _ => write_body(error_body(m.id, m.id_text, m.id_is_text, METHOD_NOT_FOUND, "unknown method: {m.method}"))
+        _ => refuse(m, METHOD_NOT_FOUND, "unknown method: {m.method}")
 
 # ---------------------------------------------------------------
 # notifications
@@ -414,36 +348,26 @@ fn handle_did_save(params: Int):
     lsp_save_document(uri, text, has_text)
     note_changed(uri)
 
+fn handle_did_close(uri: String):
+    forget_syntax_cost(uri)
+    lsp_close_document(uri)
+
 fn handle_notification(m: Message):
     if m.method == "exit":
         exit_requested = true
-        exit_code = 1
-        if shutdown_seen:
-            exit_code = 0
+        exit_code = if shutdown_seen: 0 else: 1
         return
-    if m.method == "initialized":
-        return
-    if m.method == "$/cancelRequest":
-        # v1 handles every request synchronously; nothing is ever queued
-        return
+    # the protocol drops the others until the client has sent initialize
     if not server_initialized:
-        # the spec drops notifications received before initialize
         return
-    if m.method == "textDocument/didOpen":
-        handle_did_open(m.params)
-        return
-    if m.method == "textDocument/didChange":
-        handle_did_change(m.params)
-        return
-    if m.method == "textDocument/didSave":
-        handle_did_save(m.params)
-        return
-    if m.method == "textDocument/didClose":
-        closed := params_uri(m.params)
-        forget_syntax_cost(closed)
-        lsp_close_document(closed)
-        return
-    # unknown notifications are ignored by design
+    match m.method:
+        "textDocument/didOpen" => handle_did_open(m.params)
+        "textDocument/didChange" => handle_did_change(m.params)
+        "textDocument/didSave" => handle_did_save(m.params)
+        "textDocument/didClose" => handle_did_close(params_uri(m.params))
+        # any other is ignored, "$/cancelRequest" too: each request is answered before the next
+        # message is read
+        _ => ()
 
 # ---------------------------------------------------------------
 # the loop

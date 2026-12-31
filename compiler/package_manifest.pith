@@ -5,6 +5,7 @@
 # editing, validation, and lockfile writing live in package_manifest_edit.pith.
 
 import std.os as os
+import std.os.path as paths
 
 # Package metadata parsed from the `[package]` table of `pith.toml`.
 pub struct PackageMetadata:
@@ -103,6 +104,17 @@ pub fn pm_abs_path(raw: String) -> String:
     if raw.starts_with("/"):
         return pm_normalize_path(raw)
     return pm_abs_path_with_cwd(raw, os.cwd())
+
+# The nearest directory at or above `start` that `has_it` accepts, or "" when there is none.
+# A relative path goes on above the working directory.
+pub fn pm_directory_above(start: String, has_it: fn(String) -> Bool) -> String:
+    mut directory := start
+    while not has_it(directory):
+        parent := paths.dir(if directory == ".": os.cwd() else: directory)
+        if parent == directory:
+            return ""
+        directory = parent
+    return directory
 
 # Return true if `text` contains any ASCII control character (< 0x20 or 0x7f).
 pub fn pm_has_control_char(text: String) -> Bool:

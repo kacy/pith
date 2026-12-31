@@ -8,8 +8,8 @@
 from types import lookup_type_id, TID_ERR
 from type_names import module_of_type, type_parameter_names, written_name
 from scope import binding_module_of_decl, lookup_binding_decl_node_in_module, lookup_module_member, lookup_binding_index_preferring, binding_decl_node_at, module_declared_top_level
-from ast import Node, binding_name, get_node, node_kind, node_value, from_import_names, from_import_name_aliases, from_import_alias_of, from_import_alias_receiver
-from checker_modules import module_generic_target_name, module_default_alias, module_import_target_name, split_qualified_name
+from ast import Node, binding_name, get_node, node_child, node_kind, node_value, parse_import_spec, from_import_alias_of, from_import_alias_receiver
+from checker_modules import module_generic_target_name, split_qualified_name
 from checker_tables import record_definition, register_generic_decl_module, declaration_module
 from checker_guards import guard_of_value
 from checker_diagnostics import report_error_at, report_error_with_fix_at, report_error_with_fix_at_name, checker_note_alias_module
@@ -18,21 +18,6 @@ from checker_state import program, walk
 # ---------------------------------------------------------------
 # imports
 # ---------------------------------------------------------------
-
-# Register an import alias for module namespace resolution
-fn register_import_alias(alias: String, module_path: String):
-    walk.module_aliases.insert(alias, module_path)
-
-# the node of the `pi`th name a from-import lists, for a diagnostic about
-# that name. `import_idx` is the import or the `pub` wrapping it; an import
-# node without name leaves answers with itself.
-fn from_import_name_node(import_idx: Int, pi: Int) -> Int:
-    mut node := get_node(import_idx)
-    if node.kind == "pub" and node.children.len() > 0:
-        node = get_node(node.children[0])
-    if pi < node.children.len():
-        return node.children[pi]
-    return import_idx
 
 # a from-import's name is a use of the function or the global that it names
 fn note_imported_name(use_idx: Int, name: String, module_path: String):
@@ -44,80 +29,50 @@ fn note_imported_name(use_idx: Int, name: String, module_path: String):
         if kind == "fn_decl" or kind == "binding":
             record_definition(use_idx, decl_idx)
 
-# Process import declarations from AST and register aliases
-pub fn process_import_aliases(root_idx: Int):
-    root := get_node(root_idx)
-    # the module that each name imported by name comes from
-    mut first_sources: Map[String, String] := {}
-    for child in root.children:
-        node := get_node(child)
-        mut kind := node.kind
-        mut value := node.value
-        if kind == "pub":
-            if node.children.len() > 0:
-                inner := get_node(node.children[0])
-                kind = inner.kind
-                value = inner.value
-        if kind == "import":
-            # the node's value is "path" or "path as alias"
-            if let parts = value.split_once(" as "):
-                register_import_alias(parts.1, parts.0)
-            else:
-                register_import_alias(module_default_alias(value), value)
-        elif kind == "from_import":
-            # the node's value is "path name1 name2 ..." or "path *"
-            mut parts: List[String] := []
-            mut part_start := 0
-            mut i := 0
-            while i <= value.len():
-                mut at_boundary := false
-                if i == value.len():
-                    at_boundary = true
-                elif ord(value[i]) == 32:
-                    at_boundary = true
-                if at_boundary:
-                    if part_start < i:
-                        parts.push(value.substring(part_start, i))
-                    part_start = i + 1
-                i += 1
+# read the imports of a module: the modules behind its aliases, and the modules that its bare
+# names can come from. gives back what each name that is imported by name means here.
+pub fn process_import_aliases(root_idx: Int) -> Map[String, String]:
+    mut modules: Map[String, String] := {}
+    mut names: Map[String, String] := {}
+    for child in get_node(root_idx).children:
+        spec := parse_import_spec(child)
+        if spec.kind == "":
+            # the declarations start here
+            break
+        if spec.kind == "import" and gets_one_meaning(child, spec.alias, spec.module_path, modules):
+            walk.module_aliases.insert(spec.alias, spec.module_path)
+        elif spec.is_wildcard:
+            program.all_wildcard_import_sources.get_or_insert(walk.current_checker_module_path, []).push(spec.module_path)
+        for name, i in spec.names:
+            import_name(node_child(child, i), name, spec.name_aliases[i], spec.module_path, names)
+    return names
 
-            if parts.len() > 0:
-                mod_path := parts[0]
-                if parts.len() > 1:
-                    if parts[1] == "*":
-                        program.all_wildcard_import_sources.get_or_insert(walk.current_checker_module_path, []).push(mod_path)
-                    else:
-                        import_aliases := from_import_name_aliases(value)
-                        for listed_name, pi in from_import_names(value):
-                            imported_name := listed_name
-                            if imported_name.len() > 0:
-                                is_renamed := pi < import_aliases.len() and import_aliases[pi].len() > 0
-                                if not is_renamed:
-                                    # type_names.pith can have renamed a type
-                                    written := written_name(imported_name)
-                                    first_source := first_sources.get_or_insert(written, mod_path)
-                                    if first_source != mod_path:
-                                        report_error_with_fix_at(from_import_name_node(child, pi), "E203", "duplicate import of '{written}', which module '{first_source}' gives too", "give one of them another name: `{written} as other`")
-                                        continue
-                                # a phantom import (a name the source module never
-                                # declares) otherwise sails through and dies much
-                                # later as a silent unknown call in the backend.
-                                # only enforced for modules this run has actually
-                                # registered, so single-file checks stay quiet.
-                                if program.checked_module_paths.contains_key(mod_path):
-                                    if not module_name_is_visible(mod_path, imported_name):
-                                        report_private_import(from_import_name_node(child, pi), imported_name, mod_path)
-                                    elif not module_declares(mod_path, imported_name):
-                                        report_error_with_fix_at(from_import_name_node(child, pi), "E246", "'" + imported_name + "' is not declared by module '" + mod_path + "'", "import it from the module that defines it")
-                                    note_imported_name(from_import_name_node(child, pi), imported_name, mod_path)
-                                if is_renamed:
-                                    # reached through a module alias, see
-                                    # from_import_alias_receiver
-                                    receiver := from_import_alias_receiver(import_aliases[pi])
-                                    register_import_alias(receiver, mod_path)
-                                    checker_note_alias_module(receiver, mod_path)
-                                    continue
-                                program.all_named_import_first_source.get_or_insert(walk.current_checker_module_path + "\t" + imported_name, mod_path)
+# give `name` the meaning `target`, or report that an import ahead of this one gives it another.
+fn gets_one_meaning(at: Int, name: String, target: String, meanings: Map[String, String]) -> Bool:
+    first := meanings.get_or_insert(name, target)
+    if first != target:
+        report_error_with_fix_at(at, "E203", "duplicate import of '{name}', which already means '{first}'", "give one of them another name with `as`")
+    return first == target
+
+# one name of a from-import. `at` is its node, and `alias` is what `as` calls it here, or "".
+fn import_name(at: Int, name: String, alias: String, module_path: String, names: Map[String, String]):
+    # type_names.pith can have renamed a type
+    written := written_name(name)
+    if not gets_one_meaning(at, if alias == "": written else: alias, module_path + "." + written, names):
+        return
+    # single-file mode registers no other module, and it can't tell what one declares
+    if program.checked_module_paths.contains_key(module_path):
+        if not module_name_is_visible(module_path, name):
+            report_private_import(at, name, module_path)
+        elif not module_declares(module_path, name):
+            report_error_with_fix_at(at, "E246", "'{name}' is not declared by module '{module_path}'", "import it from the module that defines it")
+        note_imported_name(at, name, module_path)
+    if alias == "":
+        program.all_named_import_first_source.get_or_insert(walk.current_checker_module_path + "\t" + name, module_path)
+    else:
+        receiver := from_import_alias_receiver(alias)
+        walk.module_aliases.insert(receiver, module_path)
+        checker_note_alias_module(receiver, module_path)
 
 # ---------------------------------------------------------------
 # what a module declares, and for whom
@@ -179,18 +134,12 @@ pub fn report_not_imported(node_idx: Int, name: String) -> Int:
     return TID_ERR
 
 # the binding that `alias.name` means in the aliased module, or -1. a function has its qualified
-# name, and those of some modules are builtins with a prefix (`json.parse` is `json_parse`). a
-# builtin of the bare name doesn't count: `os.args()` would mean the builtin `args()`, and std.os
-# has no such function to call.
+# name. a builtin of the bare name doesn't count: `os.args()` would mean the builtin `args()`, and
+# std.os has no such function to call.
 pub fn module_member_binding(module_path: String, name: String) -> Int:
     function_idx := lookup_module_member(module_generic_target_name(module_path, name), module_path)
     if function_idx >= 0:
         return function_idx
-    prefixed := module_import_target_name(module_path, name)
-    if prefixed != name:
-        prefixed_idx := lookup_module_member(prefixed, module_path)
-        if prefixed_idx >= 0:
-            return prefixed_idx
     idx := lookup_module_member(name, module_path)
     return if binding_decl_node_at(idx) >= 0: idx else: -1
 

@@ -1,24 +1,13 @@
-# errors.pith — human-readable error rendering for pith diagnostics
-#
-# renders diagnostics with source context, underlines, and fix
-# suggestions.
+# errors.pith: what a diagnostic is, and how it is shown with its source line and its fix
 
 import std.json as json
 from std.strings import lines_keep_empty
 
-# one problem to report, from any stage — the lexer, parser, checker or
-# linter all build these, and they are rendered together.
+# a problem that the lexer, the parser, the checker or the linter found.
 #
-# `severity` is "error" or "warning" as a plain string, and only an
-# error fails a build; a warning is printed and otherwise ignored.
-# `code` is the E-number the docs and the tests key on, so it is the
-# stable part of the diagnostic — the message is free to be reworded,
-# the code is not.
-#
-# `fix` carries a suggested replacement when the reporter can offer
-# one, and "" when it cannot. the language server turns a non-empty fix
-# into a quickfix, so anything put here is something a user may apply
-# with one keystroke and without reading it closely.
+# `severity` is "error" or "warning", and only an error fails a build. `code` is the E-number,
+# which stays the same when the message is written anew: the docs and the tests go by it. `fix` says
+# what to do about it, or is "".
 pub struct Diagnostic:
     pub severity: String
     pub code: String
@@ -56,18 +45,8 @@ pub fn render_diagnostics(diags: List[Diagnostic], source: String) -> String:
     return render_diagnostic_list(printed_diagnostics(diags), source) + omitted_diagnostics_note(diags)
 
 fn render_diagnostic_list(diags: List[Diagnostic], source: String) -> String:
-    # split the file once for the whole batch and join the rendered
-    # diagnostics once at the end. doing either per diagnostic made
-    # rendering cost the square of the count, and a file that fails to
-    # check tends to fail in a lot of places at once: 4000 diagnostics
-    # took over half a minute to print.
-    #
-    # split() would drop empty segments, so every blank line in the file
-    # would shift the snippet up by one: a diagnostic reported at line 8
-    # of a file with three blank lines above it printed line 11 instead,
-    # and anything past the last non-empty segment printed no snippet at
-    # all. the line number in the header was right the whole time — only
-    # the source line under it was wrong, which is worse than no snippet.
+    # split() leaves out empty lines, so the number of a line would not find it. the file is split
+    # once, since a file with an error often has thousands.
     source_lines := lines_keep_empty(source)
     mut rendered: List[String] := []
     for d in diags:
@@ -78,7 +57,7 @@ fn render_diagnostic_list(diags: List[Diagnostic], source: String) -> String:
 # diagnostics from one file is rendered against that file's source, so a
 # snippet always quotes the file named in its header. a diagnostic with
 # no file belongs to the primary path.
-pub fn render_diagnostics_for_path(diags: List[Diagnostic], primary_path: String, primary_source: String) -> String!:
+pub fn render_diagnostics_for_path(diags: List[Diagnostic], primary_path: String, primary_source: String) -> String:
     mut output := ""
     mut current_file := ""
     mut group: List[Diagnostic] := []
@@ -87,17 +66,17 @@ pub fn render_diagnostics_for_path(diags: List[Diagnostic], primary_path: String
         if diag_file == "":
             diag_file = primary_path
         if group.len() > 0 and diag_file != current_file:
-            output = output + render_diagnostic_list(group, source_for_path(current_file, primary_path, primary_source)!)
+            output = output + render_diagnostic_list(group, source_for_path(current_file, primary_path, primary_source))
             group = []
         current_file = diag_file
         group.push(d)
     if group.len() > 0:
-        output = output + render_diagnostic_list(group, source_for_path(current_file, primary_path, primary_source)!)
+        output = output + render_diagnostic_list(group, source_for_path(current_file, primary_path, primary_source))
     return output + omitted_diagnostics_note(diags)
 
 # a file that cannot be read renders its diagnostics without snippets,
 # which is how an import that is not valid utf-8 reports itself.
-fn source_for_path(path: String, primary_path: String, primary_source: String) -> String!:
+fn source_for_path(path: String, primary_path: String, primary_source: String) -> String:
     if path == primary_path:
         return primary_source
     return read_file(path) catch ""

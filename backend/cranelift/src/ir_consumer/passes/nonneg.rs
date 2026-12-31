@@ -145,7 +145,7 @@ impl IntRange {
             return Self::ANY;
         }
         if shift.lo >= 1 {
-            let min_s = (shift.lo as u32).min(63);
+            let min_s = shift.lo.min(63) as u32;
             let hi = if self.lo >= 0 {
                 ((self.hi as u64) >> min_s) as i64
             } else {
@@ -827,6 +827,12 @@ mod tests {
         );
         assert_eq!(r.get("ctr"), Some(&IntRange::NONNEG));
         assert_eq!(r.get("wrap"), None);
+    }
+
+    #[test]
+    fn a_shift_by_a_huge_count_keeps_its_bounds_in_order() {
+        let huge = IntRange { lo: 1 << 32, hi: i64::MAX };
+        assert_eq!(IntRange::ANY.ushr(huge), IntRange { lo: 0, hi: 1 });
     }
 
     #[test]

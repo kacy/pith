@@ -11,6 +11,17 @@ test "pgrep counts matching lines without double-counting multiple hits per line
     assert_eq(first, 0)
     assert_eq(pgrep.count_matching_lines(data, needle, first), 3)
 
+test "pgrep counts the lines that it prints when a pattern has a line break":
+    root := fs.make_temp_dir("pith-pgrep-break-")!
+    defer fs.remove_tree(root)
+    file := path.join(root, "a.txt")
+    fs.write(file, "a\n\nb\n\n\nc a\nb\n")!
+    for pattern in ["\n", "\n\n", "a\n", "a\nb"]:
+        lines := pgrep.run_grep(pgrep.parse_args(["pgrep", "-F", pattern, file])!)!
+        count := pgrep.run_grep(pgrep.parse_args(["pgrep", "-F", "-c", pattern, file])!)!
+        assert_eq(count.matches, lines.matches)
+        assert_eq(bytes.count_byte(bytes.from_string_utf8(lines.output), 10), lines.matches)
+
 test "pgrep walks directories, skips binaries and ignored dirs, and prints line numbers":
     root := fs.make_temp_dir("pith-pgrep-test-")!
     defer fs.remove_tree(root)

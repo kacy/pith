@@ -566,6 +566,45 @@ fn test_names_bound_again():
     assert_eq(in_an_update(numbers, texts), 52)
     print("names_bound_again=ok")
 
+fn filled(count: Int) -> Map[Int, Number]:
+    mut numbers: Map[Int, Number] := {}
+    for i in 0..count:
+        numbers[i] = Number(i * 10)
+    return numbers
+
+# the body changes the key, the map or the entry before it stores, so the store has to look the
+# key up again.
+fn test_updates_after_a_change():
+    mut numbers := filled(3)
+    mut key := 1
+    if let v = numbers.get(key):
+        key = 2
+        numbers[key] = Number(v.id + 1)
+    assert_eq("{numbers[1].id} {numbers[2].id}", "10 11")
+
+    mut other := filled(3)
+    before := other
+    if let v = other.get(1):
+        other = filled(2)
+        other[1] = Number(v.id + 2)
+    assert_eq("{before[1].id} {other[1].id} {other.len()}", "10 12 2")
+
+    mut grown := filled(3)
+    first := 0
+    if let v = grown.get(first):
+        for i in 3..200:
+            grown[i] = Number(i)
+        grown[first] = Number(v.id + 3)
+    assert_eq("{grown[0].id} {grown[199].id} {grown.len()}", "3 199 200")
+
+    mut emptied := filled(3)
+    last := 2
+    if let v = emptied.get(last):
+        emptied.remove(last)
+        emptied[last] = Number(v.id + 4)
+    assert_eq("{emptied[2].id} {emptied.len()}", "24 3")
+    print("updates_after_a_change=ok")
+
 fn main():
     test_scalar_and_float()
     test_rec4_all_ops()
@@ -574,3 +613,4 @@ fn main():
     test_disqualifiers()
     test_security_and_memory_edges()
     test_names_bound_again()
+    test_updates_after_a_change()

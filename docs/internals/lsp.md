@@ -237,7 +237,10 @@ with one quiet run's absolute figures for scale:
 |--------------------------------|---------|--------|-----------|---------|-------|
 | tests/lsp/fixtures/clean.pith  |       1 |   1 ms |      0 ms |    0 ms |  1 ms |
 | compiler/lsp_state.pith        |      23 | 360 ms |      3 ms |  224 ms | 129 ms|
-| self-host/ir_emitter_core.pith *(pre-#1525 10k-line file)* |      50 |1300 ms |    137 ms |  299 ms | 864 ms|
+| a compiler module of 10,128 lines |      50 |1300 ms |    137 ms |  299 ms | 864 ms|
+
+The compiler no longer has a module that long: #1525 split the one in the
+last row into the `compiler/ir_*.pith` files.
 
 What the split says:
 
@@ -283,8 +286,8 @@ work in front of a full run that parses the same text again, which
 delays the real diagnostics by however long the file takes to parse.
 The server measures the cost instead of estimating it from file size:
 the first change to a document runs the lane and records what it cost.
-`lsp_state.pith` parses in 3 ms and stays in the lane; the 10,000-line
-`ir_emitter_core.pith` parses in about 460 ms and leaves the lane
+`lsp_state.pith` parses in 3 ms and stays in the lane. The module of
+10,128 lines from the table above took about 460 ms and left the lane
 after one measurement.
 
 Keystroke to first diagnostic, interleaved A/B against the same server
@@ -296,8 +299,8 @@ time:
 | compiler/lsp_state.pith | Syntax error |  409 ms |   18 ms |
 | compiler/lsp_state.pith | Valid edit   | 1746 ms | 1711 ms |
 
-`ir_emitter_core.pith` is not in the table because it leaves the lane
-after its first parse, so neither kind of edit there changes. That is
+The module of 10,128 lines is not in the table because it left the lane
+after its first parse, so neither kind of edit there changed. That is
 what the budget is for.
 
 The arena makes this safe: `run_parse_only` records the node count on

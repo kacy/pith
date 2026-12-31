@@ -16,9 +16,9 @@
 # top 8 bits. only this last word is negative. an entry of a map ends with one more word, its
 # value.
 
+from std.runtime.memory import allocate
+
 extern "c":
-    fn malloc(size: Int) -> Pointer
-    fn calloc(count: Int, size: Int) -> Pointer
     fn free(memory: Pointer)
     fn madvise(memory: Pointer, size: Int, advice: Int32) -> Int32
     fn memcmp(one: Pointer, other: Pointer, count: Int) -> Int32
@@ -30,7 +30,6 @@ extern "pith":
     fn pith_hash_text(start: Pointer, count: Int) -> Int
     fn pith_mask_eq16(start: Pointer, byte: Int) -> Int
     fn pith_prefetch(address: Pointer)
-    fn pith_runtime_error(code: Int) -> Int
     fn pith_string_new(length: Int) -> Pointer
     fn pith_number_list(words: Pointer, count: Int) -> List[Int]
     fn pith_text_list(words: Pointer, count: Int) -> List[String]
@@ -60,9 +59,6 @@ LONG := -72057594037927936
 # the bytes of slots without an entry. `EMPTY` is the first of the two bytes of a "ü".
 EMPTY := 195
 REMOVED := 128
-
-# the code of a runtime error
-ALLOCATION_FAILED := 3
 
 # the top bit in each byte of a word
 TOP_BITS := -9187201950435737472
@@ -679,22 +675,6 @@ LARGE := 4194304
 MADV_HUGEPAGE := 14
 # a multiple of each page size that linux has
 PAGE := 65536
-
-# new memory of `size` bytes. for 0 bytes it is null, so that nobody has to free it: a list
-# without elements ignores the address it is made of.
-pub fn allocate(size: Int) -> Pointer:
-    if size == 0:
-        return Pointer(0)
-    return checked(unsafe malloc(size))
-
-# new memory of `size` bytes that are 0. at least one is needed.
-pub fn allocate_zeros(size: Int) -> Pointer:
-    return checked(unsafe calloc(1, size))
-
-fn checked(memory: Pointer) -> Pointer:
-    if memory.is_null():
-        unsafe pith_runtime_error(ALLOCATION_FAILED)
-    return memory
 
 # new memory, as the address of the slots
 fn new_slots(count: Int, size: Int) -> Pointer:

@@ -47,6 +47,25 @@ impl Lowering:
 
     # a struct that comes back in parts goes to the address that the first value has
     fn call_extern(result: String, function: ExternFunction, given: List[String]):
+        if not self.runtime.is_on("quarantine") and function.parts.is_empty() and given.len() == 1 and function.params.len() == 1 and function.result.name == "void":
+            match function.symbol:
+                "pith_cstring_release" =>
+                    self.statement("call void @pith.str_release(i64 {given[0]})")
+                    self.set(result, "0")
+                    return
+                "pith_cstring_retain" =>
+                    self.statement("call void @pith.str_retain(i64 {given[0]})")
+                    self.set(result, "0")
+                    return
+                "pith_struct_release" =>
+                    self.statement("call void @pith.struct_release(i64 {given[0]})")
+                    self.set(result, "0")
+                    return
+                "pith_struct_retain" =>
+                    self.statement("call void @pith.struct_retain(i64 {given[0]})")
+                    self.set(result, "0")
+                    return
+                _ => ()
         first := if function.parts.is_empty(): 0 else: 1
         values := given.slice(first, given.len())
         if function.params.len() != values.len():

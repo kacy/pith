@@ -26,7 +26,8 @@ from ir_analysis import ir_callee_runs_user_code, ir_later_operands_drop, ir_sel
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_release_fresh_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand, ir_attach_result_box_dtor_for_tid, ir_builds_its_own_box
 from ir_display_emit import ir_emit_stringify_value, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
 from ir_arrays import ir_array_until_use, ir_is_array, ir_is_array_constructor
-from ir_dtors_tracers import ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_share_expr, ir_emit_share_reg, ir_emit_variant_of
+from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into_inline_fields, ir_emit_share_into_inline_struct, ir_emit_share_reg, ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_variant_of
+from ir_inline_maps import IrInlineMapInfo, ir_inline_map_info_for_tid
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id, IrSelectParts
 
 # lower a weak field's incoming value to the bare target pointer it should
@@ -524,6 +525,8 @@ fn ir_emit_inline_default(sname: String, tid: Int, field_name: String, default_i
                 key_info := get_type_info(info.key_type)
                 if key_info.kind == "primitive" and key_info.name == "Bytes":
                     target = "map_bytes"
+            if let inline_info = ir_inline_map_info_for_tid(field_tid):
+                return ir_emit_inline_map_new(inline_info, ir_normalize_collection_target(target))
             ctor := ir_empty_collection_init_call_name("map", 0, target)
             if ctor.len() > 0:
                 r := ir_reg()
@@ -559,8 +562,18 @@ fn ir_try_claim_return_move(value_idx: Int, field_kind: String) -> Bool:
     ir_return_moved_names.add(name)
     return true
 
-# layout unambiguously across same-named structs.
-fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> Int:
+# emit an empty inline map of `inline_info` with IR return kind `map_kind`.
+pub fn ir_emit_inline_map_new(inline_info: IrInlineMapInfo, map_kind: String) -> Int:
+    size_r := ir_reg()
+    ir_emit("iconst {size_r} {inline_info.entry_size}")
+    layout_r := ir_reg()
+    ir_emit("iconst {layout_r} {inline_info.layout}")
+    map_r := ir_reg()
+    ir_emit_call2(map_r, "map_new_inline", map_kind, size_r, layout_r)
+    return map_r
+
+# evaluate all field registers for a named struct construction without allocating the struct.
+fn ir_emit_struct_named_fields(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> List[Int]:
     total_fields := ir_ctor_field_count(sname, tid)
     mut field_regs: List[Int] := []
     mut field_idx := 0
@@ -574,8 +587,6 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
             if an.kind == "arg" and an.value == field_name and an.children.len() > 0:
                 value_node = an.children[0]
         if ir_struct_field_is_weak(sname, field_name):
-            # a weak field stores the bare target pointer (0 = none), not an
-            # owning tuple, so it never keeps the target alive.
             if value_node >= 0:
                 field_regs.push(ir_emit_weak_payload_with(value_node, hooks))
             else:
@@ -585,8 +596,6 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
             if ir_is_array(value_node):
                 fr = ir_array_until_use(value_node, fr, arg_nodes)
             named_field_kind := ir_rc_kind(field_type)
-            # tuple-typed (optional) field values arrive already owned from
-            # ir_emit_value_for_target_with, so they must not be retained again.
             if named_field_kind.len() > 0 and named_field_kind != "tuple" and ir_expr_is_borrowed(value_node):
                 if not ir_try_claim_return_move(value_node, named_field_kind):
                     ir_rc_retain_reg(fr, named_field_kind)
@@ -603,13 +612,16 @@ fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hook
                 field_regs.push(ir_zero_reg())
         field_idx += 1
     ir_inflight_pop_n(inflight)
+    return field_regs
 
-    return ir_emit_struct_of(sname, tid, field_regs)
+# layout unambiguously across same-named structs.
+fn ir_emit_struct_named_init(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> Int:
+    return ir_emit_struct_of(sname, tid, ir_emit_struct_named_fields(sname, arg_nodes, tid, hooks))
 
-# lower struct positional init.
-pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> Int:
+# evaluate all field registers for a positional or named struct construction without allocating.
+fn ir_emit_struct_init_fields(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> List[Int]:
     if ir_struct_args_have_names(arg_nodes):
-        return ir_emit_struct_named_init(sname, arg_nodes, tid, hooks)
+        return ir_emit_struct_named_fields(sname, arg_nodes, tid, hooks)
     mut field_regs: List[Int] := []
     mut field_idx := 0
     mut inflight := 0
@@ -631,7 +643,6 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
         if ir_is_array(value_idx):
             fr = ir_array_until_use(value_idx, fr, arg_nodes)
         pos_field_kind := ir_rc_kind(ftype)
-        # tuple-typed (optional) field values arrive already owned; don't retain.
         if pos_field_kind.len() > 0 and pos_field_kind != "tuple" and ir_expr_is_borrowed(value_idx):
             if not ir_try_claim_return_move(value_idx, pos_field_kind):
                 ir_rc_retain_reg(fr, pos_field_kind)
@@ -645,13 +656,66 @@ pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: 
         if ir_struct_field_is_weak(sname, field_name):
             field_regs.push(ir_emit_weak_default(sname, tid, field_name, hooks))
         elif default_idx >= 0:
-            field_regs.push(ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks))
+            dr := ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
+            def_field_kind := ir_rc_kind(ir_ctor_field_type_name(sname, tid, field_name))
+            inflight = inflight + ir_inflight_field_value(dr, def_field_kind)
+            field_regs.push(dr)
         else:
             field_regs.push(ir_zero_reg())
         field_idx += 1
     ir_inflight_pop_n(inflight)
+    return field_regs
 
-    return ir_emit_struct_of(sname, tid, field_regs)
+# lower struct positional init.
+pub fn ir_emit_struct_positional_init(sname: String, arg_nodes: List[Int], tid: Int, hooks: IrEmitHooks) -> Int:
+    return ir_emit_struct_of(sname, tid, ir_emit_struct_init_fields(sname, arg_nodes, tid, hooks))
+
+# extract constructor argument nodes if `val_idx` directly constructs `struct_tid`, or none.
+fn ir_direct_struct_ctor_args(val_idx: Int, struct_tid: Int) -> List[Int]?:
+    if c_get_expr_type(val_idx) != struct_tid:
+        return none
+    vn := get_node(val_idx)
+    if vn.kind == "struct_init":
+        return vn.children
+    if vn.kind == "call" and vn.children.len() > 0:
+        callee := get_node(vn.children[0])
+        if callee.kind != "ident":
+            return none
+        cname := callee.value
+        if ir_is_declared_callable(cname) or ir_is_sync_primitive_name(cname) or ir_lookup_name_type(cname) == "closure":
+            return none
+        callee_tid := c_get_expr_type(vn.children[0])
+        if callee_tid >= 0 and get_type_info(callee_tid).kind == "function":
+            return none
+        return vn.children.slice(1, vn.children.len())
+    return none
+
+# store `val_idx` into an inline struct map: either by key (`is_put == false`) or directly
+# into an existing value pointer `place_r` (`is_put == true`). Direct struct constructors
+# write straight into a stack buffer with zero heap struct allocation.
+pub fn ir_emit_inline_map_store_with(map_r: Int, key_r: Int, val_idx: Int, minfo: IrInlineMapInfo, is_put: Bool, place_r: Int, hooks: IrEmitHooks):
+    if let ctor_args = ir_direct_struct_ctor_args(val_idx, minfo.struct_tid):
+        field_regs := ir_emit_struct_init_fields(minfo.struct_name, ctor_args, minfo.struct_tid, hooks)
+        ir_emit_share_into_inline_fields(map_r, minfo.struct_tid, field_regs)
+        buf_r := ir_reg()
+        ir_emit("tuple_stack {buf_r} {minfo.val_words}")
+        for fr, i in field_regs:
+            off_r := ir_reg()
+            ir_emit("iconst {off_r} {i * 8}")
+            ir_emit_call3(ir_reg(), "pith_store_u64", "void", buf_r, off_r, fr)
+        if is_put:
+            ir_emit_call3(ir_reg(), "map_put_inline_owned", "void", map_r, place_r, buf_r)
+        else:
+            ir_emit_call3(ir_reg(), "map_insert{minfo.key_suffix}_inline_owned", "void", map_r, key_r, buf_r)
+        return
+    val_r := ir_emit_holder_value_with(val_idx, "struct:" + minfo.struct_name, "", hooks)
+    ir_emit_share_into_inline_struct(map_r, minfo.struct_tid, val_r)
+    if is_put:
+        ir_emit_call3(ir_reg(), "map_put_inline_copy", "void", map_r, place_r, val_r)
+    else:
+        ir_emit_call3(ir_reg(), "map_insert{minfo.key_suffix}_inline_copy", "void", map_r, key_r, val_r)
+    if not ir_expr_is_borrowed(val_idx):
+        ir_rc_release_reg(val_r, "struct")
 
 # lower struct init.
 pub fn ir_emit_struct_init(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
@@ -773,6 +837,24 @@ fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tar
 
 # lower map literal.
 pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
+    tid := c_get_expr_type(idx)
+    if let inline_info = ir_inline_map_info_for_tid(tid):
+        map_kind := if inline_info.key_words == 1: "map_int" else: "map"
+        map_r := ir_emit_inline_map_new(inline_info, map_kind)
+        ir_inflight_push(map_r, "struct")
+        for child in node.children:
+            entry := get_node(child)
+            if entry.kind == "entry" and entry.children.len() >= 2:
+                k_r := hooks.emit_expr(entry.children[0])
+                k_pin := ir_pin_operand(entry.children[0], k_r, not ir_subtree_keeps_storage(entry.children[1], none))
+                key_inflight := ir_inflight_operand(entry.children[0], k_r, k_pin)
+                ir_emit_inline_map_store_with(map_r, k_r, entry.children[1], inline_info, false, -1, hooks)
+                if key_inflight:
+                    ir_inflight_drop(k_r)
+                ir_release_owned_index_key(entry.children[0], k_r)
+                ir_unpin_operand(k_r, k_pin)
+        ir_inflight_drop(map_r)
+        return map_r
     map_r := ir_reg()
     # the syntactic probe only recognizes an int *literal* key, so a literal
     # whose key is any other int expression ({i: 1}) looked string-keyed and
@@ -783,7 +865,6 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     has_int_keys := ir_map_uses_int_keys(node) or ir_checked_type(idx) == "map_int"
     mut val_target := ""
     mut val_inner := ""
-    tid := c_get_expr_type(idx)
     if tid >= 0:
         info := get_type_info(tid)
         if info.kind == "map" and info.value_type >= 0:

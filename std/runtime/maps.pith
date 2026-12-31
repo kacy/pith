@@ -6,11 +6,12 @@
 # takes a count of it before the map can change. a store that has a `kind` gets a value that is
 # counted. the map takes a count of it, or in an `owned` store, takes the caller's.
 
-from std.runtime.table import SHORT, TEXT_PAIR, WORD, WORD_PAIR, Table, allocate, clear_table, copy_number_pairs, copy_table, copy_text_pairs, drop_value, learn_kind, list_of_values, new_table, numbers_of, place_of_number, place_of_text, release_value, retain_value, take_value, texts_of, values_of
+from std.runtime.table import SHORT, TEXT_PAIR, WORD, WORD_PAIR, Table, allocate, box_inline_value, clear_table, copy_number_inline_pairs, copy_number_pairs, copy_table, copy_text_inline_pairs, copy_text_pairs, drop_value, find_number_inline, find_text_inline, inline_entries_ptr, insert_number_inline_copy, insert_number_inline_owned, insert_slot_inline, insert_text_inline_copy, insert_text_inline_owned, learn_kind, list_of_values, new_inline_table, new_table, numbers_of, place_of_number, place_of_text, put_inline, release_value, remove_inline_place, remove_inline_slot, remove_number_inline, remove_text_inline, retain_value, seek_number_inline, seek_text_inline, slot_count_of, slots_of, take_inline_slot, take_value, texts_of, values_inline_of, values_of
 
 extern "pith":
     fn pith_number_list(words: Pointer, count: Int) -> List[Int]
     fn pith_text_list(words: Pointer, count: Int) -> List[String]
+    fn pith_value_list(words: Pointer, count: Int, kind: Int) -> List[Int]
     fn pith_map_has_no_number(key: Int)
     fn pith_map_has_no_unsigned(key: Int)
     fn pith_map_has_no_text(key: Pointer)
@@ -529,3 +530,260 @@ pub fn map_entries_bkey(map: Table) -> Entries[Bytes]:
 # the same for a loop that can't drop any of the values.
 pub fn map_entries_bkey_borrowed(map: Table) -> Entries[Bytes]:
     return Entries(map_keys_bkey(map), values_of(map, false))
+
+# ---------------------------------------------------------------
+# direct slot access and fused updates
+# ---------------------------------------------------------------
+
+# where the slot control bytes start, for a borrowing loop over the map.
+pub fn map_find_slots(map: Table) -> Pointer:
+    return slots_of(map)
+
+# where the dense entry array starts for an inline map, for a borrowing loop.
+pub fn map_find_inline_entries(map: Table) -> Pointer:
+    return inline_entries_ptr(map)
+
+# how many slots the map currently has (0, 4, 8, 16, ...).
+pub fn map_slot_count(map: Table) -> Int:
+    return slot_count_of(map)
+
+# overwrite an existing entry at `place` for a value without a count.
+pub fn map_put(place: Pointer, value: Int):
+    unsafe place.store[Int](value)
+
+# overwrite an existing entry at `place`, taking the caller's count of `value`.
+pub fn map_put_owned_kind(map: Table, place: Pointer, value: Int, kind: Int):
+    learn_kind(map, kind)
+    put(place, value, kind)
+
+# overwrite an existing entry at `place`, taking a count of `value`.
+pub fn map_put_kind(map: Table, place: Pointer, value: Int, kind: Int):
+    retain_value(value, kind)
+    map_put_owned_kind(map, place, value, kind)
+
+# ---------------------------------------------------------------
+# inline struct-valued maps
+# ---------------------------------------------------------------
+
+STRUCT_LIST_KIND := 4
+
+# a map that stores struct value fields inline in its slot array.
+pub fn map_new_inline(size: Int, layout: Int) -> Table:
+    return new_inline_table(size, layout)
+
+# where the inline value of a String key is, or null.
+pub fn map_find_inline(map: Table, key: Pointer) -> Pointer:
+    return find_text_inline(map, key, unsafe pith_cstring_len(key))
+
+# where the inline value of a number key is, or null.
+pub fn map_find_ikey_inline(map: Table, key: Int) -> Pointer:
+    return find_number_inline(map, key)
+
+# where the inline value of a Bytes key is, or null.
+pub fn map_find_bkey_inline(map: Table, key: Bytes) -> Pointer:
+    return find_text_inline(map, unsafe key.pointer(), key.len())
+
+# where the inline value of `text.substring(from, to)` is, or null.
+pub fn map_find_substring_inline(map: Table, text: Pointer, from_byte: Int, to: Int) -> Pointer:
+    count := unsafe pith_cstring_len(text)
+    start := min(max(from_byte, 0), count)
+    end := max(min(to, count), start)
+    if is_inside(text, start, count) or is_inside(text, end, count):
+        part := unsafe pith_cstring_substring(text, from_byte, to)
+        place := map_find_inline(map, part)
+        unsafe pith_cstring_release(part)
+        return place
+    return find_text_inline(map, text.offset(start), end - start)
+
+# where the inline value of a span of bytes is, or null.
+pub fn map_find_span_inline(map: Table, start: Pointer, count: Int) -> Pointer:
+    return find_text_inline(map, start, count)
+
+# where the inline value of `data.slice(from, to)` is, or null.
+pub fn map_find_slice_inline(map: Table, data: Bytes, from_byte: Int, to: Int) -> Pointer:
+    start := min(max(from_byte, 0), data.len())
+    end := min(max(to, start), data.len())
+    return find_text_inline(map, (unsafe data.pointer()).offset(start), end - start)
+
+# `map.contains_key(text)` for an inline map.
+pub fn map_contains_key_inline(map: Table, key: Pointer) -> Bool:
+    return not map_find_inline(map, key).is_null()
+
+# `map.contains_key(number)` for an inline map.
+pub fn map_contains_ikey_inline(map: Table, key: Int) -> Bool:
+    return not map_find_ikey_inline(map, key).is_null()
+
+# `map.contains_key(bytes)` for an inline map.
+pub fn map_contains_bkey_inline(map: Table, key: Bytes) -> Bool:
+    return not map_find_bkey_inline(map, key).is_null()
+
+# `map[text]` address for an inline map; aborts on missing key.
+pub fn map_find_strict_inline(map: Table, key: Pointer) -> Pointer:
+    place := map_find_inline(map, key)
+    if place.is_null():
+        unsafe pith_map_has_no_text(key)
+    return place
+
+# `map[number]` address for an inline map; aborts on missing key.
+pub fn map_find_ikey_strict_inline(map: Table, key: Int) -> Pointer:
+    place := map_find_ikey_inline(map, key)
+    if place.is_null():
+        unsafe pith_map_has_no_number(key)
+    return place
+
+# `map[unsigned]` address for an inline map; aborts on missing key.
+pub fn map_find_ukey_strict_inline(map: Table, key: Int) -> Pointer:
+    place := map_find_ikey_inline(map, key)
+    if place.is_null():
+        unsafe pith_map_has_no_unsigned(key)
+    return place
+
+# `map[bytes]` address for an inline map; aborts on missing key.
+pub fn map_find_bkey_strict_inline(map: Table, key: Bytes) -> Pointer:
+    place := map_find_bkey_inline(map, key)
+    if place.is_null():
+        unsafe pith_map_has_no_bytes(key.pointer(), key.len())
+    return place
+
+fn slot_for_part_inline(map: Table, start: Pointer, count: Int) -> Int:
+    if count <= SHORT:
+        return unsafe seek_text_inline(map, start, count, true)
+    slot := unsafe seek_text_inline(map, start, count, false)
+    if slot >= 0:
+        return slot
+    text := unsafe pith_string_copy(start, count)
+    added := unsafe seek_text_inline(map, text, count, true)
+    unsafe pith_cstring_release(text)
+    return added
+
+# insert freshly built inline fields from `buf` (counts already transferred by caller).
+pub fn map_insert_inline_owned(map: Table, key: Pointer, buf: Pointer):
+    unsafe insert_text_inline_owned(map, key, pith_cstring_len(key), buf)
+
+pub fn map_insert_ikey_inline_owned(map: Table, key: Int, buf: Pointer):
+    insert_number_inline_owned(map, key, buf)
+
+pub fn map_insert_bkey_inline_owned(map: Table, key: Bytes, buf: Pointer):
+    slot := slot_for_part_inline(map, unsafe key.pointer(), key.len())
+    insert_slot_inline(map, slot, buf, false)
+
+# insert by copying fields from an existing boxed struct `src`, retaining RC fields.
+pub fn map_insert_inline_copy(map: Table, key: Pointer, src: Pointer):
+    unsafe insert_text_inline_copy(map, key, pith_cstring_len(key), src)
+
+pub fn map_insert_ikey_inline_copy(map: Table, key: Int, src: Pointer):
+    insert_number_inline_copy(map, key, src)
+
+pub fn map_insert_bkey_inline_copy(map: Table, key: Bytes, src: Pointer):
+    slot := slot_for_part_inline(map, unsafe key.pointer(), key.len())
+    insert_slot_inline(map, slot, src, true)
+
+# overwrite an existing inline entry at `place` with freshly built words in `buf`.
+pub fn map_put_inline_owned(map: Table, place: Pointer, buf: Pointer):
+    put_inline(map, place, buf, false)
+
+# overwrite an existing inline entry at `place` by copying fields from `src`.
+pub fn map_put_inline_copy(map: Table, place: Pointer, src: Pointer):
+    put_inline(map, place, src, true)
+
+# remove an inline entry by key.
+pub fn map_remove_inline(map: Table, key: Pointer):
+    unsafe remove_text_inline(map, key, pith_cstring_len(key))
+
+pub fn map_remove_ikey_inline(map: Table, key: Int):
+    remove_number_inline(map, key)
+
+pub fn map_remove_bkey_inline(map: Table, key: Bytes):
+    remove_inline_slot(map, unsafe seek_text_inline(map, key.pointer(), key.len(), false))
+
+# remove an inline entry by value pointer (for zero-copy slice/substring remove).
+pub fn map_drop_inline(map: Table, place: Pointer):
+    remove_inline_place(map, place)
+
+# materialize a borrowed inline value pointer into an owned heap struct.
+pub fn map_box_inline(map: Table, place: Pointer, dtor: Int) -> Int:
+    return box_inline_value(map, place, dtor)
+
+# materialize a borrowed inline value pointer into an owning optional heap struct, or none.
+pub fn map_opt_box_inline(map: Table, place: Pointer, dtor: Int) -> Int?:
+    if place.is_null():
+        return none
+    return box_inline_value(map, place, dtor)
+
+# `map.take(key)` for an inline map: removes entry and returns owned heap struct, or 0.
+pub fn map_take_inline(map: Table, key: Pointer, dtor: Int) -> Int:
+    slot := unsafe seek_text_inline(map, key, pith_cstring_len(key), false)
+    return if slot < 0: 0 else: take_inline_slot(map, slot, dtor)
+
+pub fn map_take_ikey_inline(map: Table, key: Int, dtor: Int) -> Int:
+    slot := seek_number_inline(map, key, false)
+    return if slot < 0: 0 else: take_inline_slot(map, slot, dtor)
+
+pub fn map_take_bkey_inline(map: Table, key: Bytes, dtor: Int) -> Int:
+    slot := unsafe seek_text_inline(map, key.pointer(), key.len(), false)
+    return if slot < 0: 0 else: take_inline_slot(map, slot, dtor)
+
+# `map.pop(key)` for an inline map.
+pub fn map_pop_opt_inline(map: Table, key: Pointer, dtor: Int) -> Int?:
+    slot := unsafe seek_text_inline(map, key, pith_cstring_len(key), false)
+    if slot < 0:
+        return none
+    return take_inline_slot(map, slot, dtor)
+
+pub fn map_pop_ikey_opt_inline(map: Table, key: Int, dtor: Int) -> Int?:
+    slot := seek_number_inline(map, key, false)
+    if slot < 0:
+        return none
+    return take_inline_slot(map, slot, dtor)
+
+pub fn map_pop_bkey_opt_inline(map: Table, key: Bytes, dtor: Int) -> Int?:
+    slot := unsafe seek_text_inline(map, key.pointer(), key.len(), false)
+    if slot < 0:
+        return none
+    return take_inline_slot(map, slot, dtor)
+
+# `map.values()` for an inline map.
+pub fn map_values_inline(map: Table, dtor: Int) -> List[Int]:
+    return values_inline_of(map, dtor)
+
+# boxed values for `keys`, used by map formatting.
+pub fn map_values_for_inline(map: Table, keys: List[String], dtor: Int) -> List[Int]:
+    if map.len == 0:
+        return []
+    words := allocate(map.len * WORD)
+    mut i := 0
+    while i < keys.len():
+        key := keys[i]
+        unsafe words.store[Int](box_inline_value(map, map_find_inline(map, key.pointer()), dtor), i * WORD)
+        i = i + 1
+    return unsafe pith_value_list(words, map.len, STRUCT_LIST_KIND)
+
+pub fn map_values_for_ikey_inline(map: Table, keys: List[Int], dtor: Int) -> List[Int]:
+    if map.len == 0:
+        return []
+    words := allocate(map.len * WORD)
+    mut i := 0
+    while i < keys.len():
+        unsafe words.store[Int](box_inline_value(map, map_find_ikey_inline(map, keys[i]), dtor), i * WORD)
+        i = i + 1
+    return unsafe pith_value_list(words, map.len, STRUCT_LIST_KIND)
+
+# entries for an inline map.
+pub fn map_entries_inline(map: Table, dtor: Int) -> Entries[String]:
+    if map.len == 0:
+        return Entries([], [])
+    keys := allocate(map.len * WORD)
+    values := allocate(map.len * WORD)
+    unsafe copy_text_inline_pairs(map, keys, values, dtor)
+    return Entries(unsafe pith_text_list(keys, map.len), unsafe pith_value_list(values, map.len, STRUCT_LIST_KIND))
+
+pub fn map_entries_ikey_inline(map: Table, dtor: Int) -> Entries[Int]:
+    if map.len == 0:
+        return Entries([], [])
+    keys := allocate(map.len * WORD)
+    values := allocate(map.len * WORD)
+    unsafe copy_number_inline_pairs(map, keys, values, dtor)
+    return Entries(unsafe pith_number_list(keys, map.len), unsafe pith_value_list(values, map.len, STRUCT_LIST_KIND))
+
+pub fn map_entries_bkey_inline(map: Table, dtor: Int) -> Entries[Bytes]:
+    return Entries(map_keys_bkey(map), values_inline_of(map, dtor))

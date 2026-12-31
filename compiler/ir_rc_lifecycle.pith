@@ -17,6 +17,7 @@ from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_ke
 from ir_storage_emit import ir_begin_func_local_names, ir_begin_func_local_names_nodes, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_tls_key, ir_emit_array_prologue
 from ir_type_infer import ir_call_returns_pair, ir_callee_uses_result_abi, ir_expr_result_kind, ir_generic_name_unresolved, ir_infer_type, ir_interface_coercion, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_string_lit_single_byte, ir_struct_field_is_weak, ir_substitute_type_name, ir_variant_receiver_enum_name
 from ir_analysis import IrBodyNameStats, ir_bound_names, ir_collect_body_name_stats, ir_collect_lambda_parts, ir_count_name_nodes, ir_ident_is_function_value, ir_index_stores_plain_word, ir_is_storage_keeper, ir_lambda_reads_uncounted, ir_node_type_may_drop, ir_reads_mutable_global, ir_result_arg_release_helper_name, ir_result_unshare_helper_name, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_binds_name, ir_subtree_keeps_storage, ir_tuple_cascade_helper_name, ir_tuple_cascade_signature, ir_tuple_local_has_rc_payload, ir_tuple_stack_cascade_helper_name, ir_tuple_tids_same_shape, ir_tuple_uses_all_safe, ir_type_name_may_drop, ir_value_mentions_name
+from ir_inline_maps import ir_is_inline_map_expr
 
 # the functions of std.runtime.maps that give a value, by what happens to its count. a getter
 # leaves it with the map. so does a read with a fallback, which can also give the fallback
@@ -173,6 +174,9 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
         # s[i] on a string mints a fresh char (char_at); container indexing
         # borrows the element. mirrors ir_emit_index_expr's dispatch.
         if ir_expr_is_fresh_string_index(idx):
+            return false
+        # a read off an inline struct map materializes an owned boxed struct
+        if ir_is_inline_map_expr(node.children[0]):
             return false
         # a read off a temporary container (`s.split(",")[0]`) retains its
         # element before the container goes (ir_emit_index_expr), so the
@@ -340,7 +344,7 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
     # a field read off an owned temporary receiver hands back a retained value
     # (ir_release_owned_field_receiver), so it is owned, but only when the
     # field has a kind to retain; a plain-value field is not rc either way.
-    if node.kind == "field_access" and node.children.len() > 0 and ir_field_receiver_is_owned_temp(node.children[0]):
+    if node.kind == "field_access" and node.children.len() > 0 and ir_field_access_owns_result(node.children[0]):
         return false
     if ir_is_branching_expr_kind(node.kind):
         return not ir_branch_values_are_owned(idx)
@@ -602,7 +606,7 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
 # through `__opt_dtor_tuple` drops the element's count exactly as the
 # channel's own drain does for the elements nobody received.
 pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_type: String) -> String:
-    if emit_name == "pith_list_pop_opt" or MAP_POPS.contains(emit_name):
+    if emit_name == "pith_list_pop_opt" or MAP_POPS.contains(emit_name) or emit_name == "map_opt_box_inline" or emit_name == "map_pop_opt_inline" or emit_name == "map_pop_ikey_opt_inline" or emit_name == "map_pop_bkey_opt_inline":
         if idx >= 0:
             opt_tid := c_get_expr_type(idx)
             if opt_tid >= 0 and get_type_info(opt_tid).kind == "optional" and get_type_info(opt_tid).inner >= 0:
@@ -1222,37 +1226,44 @@ pub fn ir_untrack_rc_locals(names: List[String]):
 # or a task takes a count of its own on what it captures.
 fn ir_borrowed_element_binds(body_idx: Int, stats: IrBodyNameStats) -> List[String]:
     mut names: List[String] := []
+    mut covered: Map[String, Int] := {}
     if body_idx >= 0:
-        ir_collect_borrowed_element_binds(body_idx, stats, names)
+        ir_collect_borrowed_element_binds(body_idx, stats, covered)
+    for name, count in covered:
+        if count == stats.name_counts.get_default(name, 0):
+            names.push(name)
     return names
 
-fn ir_collect_borrowed_element_binds(idx: Int, stats: IrBodyNameStats, names: List[String]):
+fn ir_collect_borrowed_element_binds(idx: Int, stats: IrBodyNameStats, covered: Map[String, Int]):
     node := get_node(idx)
     if node.kind == "lambda" or node.kind == "spawn":
         return
     for i in 0..node.children.len():
         child := node.children[i]
-        if ir_bind_can_borrow_element(node, i, stats):
-            names.push(ir_collect_bind_parts(get_node(child)).name)
-        ir_collect_borrowed_element_binds(child, stats, names)
+        count := ir_bind_borrow_element_count(node, i, stats)
+        if count > 0:
+            name := ir_collect_bind_parts(get_node(child)).name
+            covered[name] = covered.get_default(name, 0) + count
+        ir_collect_borrowed_element_binds(child, stats, covered)
 
-# true when the binding at `block.children[pos]` qualifies under the rules
-# listed at ir_borrowed_element_binds. the closing count is what proves the
-# name is used only in its own block's later statements: every mention of it
-# in the body is either the binding itself or inside that range.
-fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> Bool:
+# number of mentions of the bound name covered when `block.children[pos]` qualifies
+# under the rules listed at ir_borrowed_element_binds, or -1 if it does not qualify.
+# when multiple disjoint blocks bind the same name (such as `k := keys[i]` in separate
+# loops), their covered counts sum to `stats.name_counts[name]` only if every binding
+# and every use of the name is safely borrowed.
+fn ir_bind_borrow_element_count(block: Node, pos: Int, stats: IrBodyNameStats) -> Int:
     bind := get_node(block.children[pos])
     if not ir_is_binding_kind(bind.kind) or bind.value.contains(" "):
-        return false
+        return -1
     parts := ir_collect_bind_parts(bind)
     name := parts.name
     local_kind := ir_rc_local_kind(name)
     is_field_borrow_kind := local_kind == "string" or local_kind == "bytes" or local_kind == "list" or local_kind == "struct"
     if parts.val_idx < 0 or not is_field_borrow_kind:
-        return false
+        return -1
     # `v: Shape := h.square` builds a new interface value around the field
     if ir_interface_coercion(parts.val_idx) >= 0:
-        return false
+        return -1
     val := get_node(parts.val_idx)
     mut src := ""
     mut loops_ok := false
@@ -1276,11 +1287,11 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
         elif base.kind == "ident" and not ir_ident_names_module(val.children[0]) and not ir_name_is_weak_read(base.value):
             src = base.value
         else:
-            return false
+            return -1
         if ir_loop_var_slot(src).len() > 0:
-            return false
+            return -1
         if ir_rc_local_kind(src).len() == 0 and not ir_var_regs.contains_key(src):
-            return false
+            return -1
         loops_ok = true
         lasts = get_type_info(c_get_expr_type(val.children[0])).kind == "struct" and ir_field_lasts_the_call(src, val.value)
         # a generic body is lowered once for each set of types, so the answer
@@ -1291,30 +1302,34 @@ fn ir_bind_can_borrow_element(block: Node, pos: Int, stats: IrBodyNameStats) -> 
             ir_lasting_field_receivers.remove(val.children[0])
     else:
         if val.kind != "index" or val.children.len() < 2 or ir_expr_is_fresh_string_index(parts.val_idx):
-            return false
+            return -1
         base := get_node(val.children[0])
         if base.kind != "ident" or not ir_infer_type(val.children[0]).starts_with("list"):
-            return false
+            return -1
         src = base.value
         if ir_loop_var_slot(src).len() > 0:
-            return false
+            return -1
         if ir_rc_local_kind(src).len() == 0 and not ir_var_regs.contains_key(src):
-            return false
+            return -1
     # the field in `data := self.data` shares the name without reading it
     reads_itself := if val.kind == "field_access": src == name else: ir_count_name_nodes(parts.val_idx, name) > 0
     if reads_itself:
-        return false
+        return -1
     if not lasts and stats.assigned.contains_key(name):
-        return false
+        return -1
     mut in_range := 0
     mut j := pos + 1
     while j < block.children.len():
         later := block.children[j]
-        if not lasts and not ir_borrow_range_is_safe(later, src, loops_ok):
-            return false
+        if not lasts:
+            if ir_subtree_binds_name(later, name) or not ir_borrow_range_is_safe(later, src, loops_ok):
+                return -1
         in_range = in_range + ir_count_name_nodes(later, name)
         j += 1
-    return stats.name_counts.get_default(name, 0) == ir_count_name_nodes(block.children[pos], name) + in_range
+    total := ir_count_name_nodes(block.children[pos], name) + in_range
+    if lasts and total != stats.name_counts.get_default(name, 0):
+        return -1
+    return total
 
 # true when `name` is a global that keeps its first value: a threadlocal one has
 # a value for each task, which lives until the task ends.
@@ -1353,6 +1368,12 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
         if ir_is_declared_callable(resolved):
             if not ir_is_storage_keeper(resolved):
                 return false
+        elif c_get_expr_type(idx) >= 0 and get_type_info(c_get_expr_type(idx)).kind == "struct" and ir_lookup_name_type(callee.value) != "closure":
+            sinfo := get_type_info(c_get_expr_type(idx))
+            for fname in sinfo.fields:
+                d_idx := ir_struct_field_default_node(sinfo.name, fname)
+                if d_idx >= 0 and not ir_borrow_range_is_safe(d_idx, src, loops_ok):
+                    return false
         elif not ["print", "ord", "chr", "bit_and", "bit_or", "bit_xor", "bit_not", "bit_shl", "bit_shr"].contains(callee.value):
             return false
         if ir_node_type_may_drop(idx):
@@ -1393,6 +1414,11 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             d_idx := ir_struct_field_default_node(sinfo.name, fname)
             if d_idx >= 0 and not ir_borrow_range_is_safe(d_idx, src, loops_ok):
                 return false
+    elif kind == "if_let" or kind == "if_let_expr" or kind == "elif_let_branch":
+        if node.children.len() < 2 or ir_node_type_may_drop(node.children[1]):
+            return false
+        if get_node(node.children[0]).children.len() != 0 or ir_subtree_binds_name(node.children[0], src):
+            return false
     elif not ["binary", "unary", "index", "field_access", "arg", "field_init", "if_stmt", "then", "elif", "else", "block", "return", "if_expr", "elif_branch"].contains(kind):
         if not loops_ok or not ["while", "while_stmt", "break", "continue"].contains(kind):
             return false
@@ -2561,6 +2587,16 @@ pub fn ir_field_receiver_is_owned_temp(recv_idx: Int) -> Bool:
     recv_kind := ir_rc_kind(ir_infer_type(recv_idx))
     return recv_kind == "struct" or recv_kind == "tuple"
 
+# true when a `field_access` expression returns an owned count from its
+# receiver. for `m[k].field` on an inline map, the direct field read bypasses
+# `map_box_inline` and only takes a count when `m` itself is an owned temporary
+# or pinned across the key.
+fn ir_field_access_owns_result(recv_idx: Int) -> Bool:
+    recv := get_node(recv_idx)
+    if recv.kind == "index" and recv.children.len() >= 2 and ir_is_inline_map_expr(recv.children[0]):
+        return ir_index_reads_owned_element(recv_idx)
+    return ir_field_receiver_is_owned_temp(recv_idx)
+
 # result locals whose box can be a stack slot of the frame instead of a heap
 # block: `r := f(...)` where f returns its result in registers, so the box is
 # built right here, and the local
@@ -2916,7 +2952,7 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
     if kind == "field_access":
         if ir_field_access_is_bare_variant(idx):
             return true
-        if node.children.len() > 0 and ir_field_receiver_is_owned_temp(node.children[0]):
+        if node.children.len() > 0 and ir_field_access_owns_result(node.children[0]):
             return ir_rc_kind(ir_infer_type(idx)).len() > 0
         return false
     # a character of a string is a new one, and an element read off a temporary

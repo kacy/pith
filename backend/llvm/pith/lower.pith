@@ -15,7 +15,7 @@ from ir.reach import LIBRARY_START
 from jumps import Span
 from loops import Counted
 from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, parameter_types, return_type
-from program import APPENDS, NUMBER_APPEND, Program
+from program import APPENDS, COLD_TABLE_HELPERS, NUMBER_APPEND, Program
 from sizes import Access, new_sizes
 
 # a loop that can leave early makes checked passes until its counter reaches a
@@ -45,7 +45,7 @@ impl Lowering:
             # some machines leave anything above a narrow argument, so nothing is said of it
             for param, i in callback.params:
                 parameters[i] = "{param.name} %a{i}"
-        inlining := if APPENDS.contains(name): " alwaysinline" elif name == NUMBER_APPEND: " noinline" else: ""
+        inlining := if APPENDS.contains(name): " alwaysinline" elif name == NUMBER_APPEND: " noinline" elif COLD_TABLE_HELPERS.contains(name): " noinline cold" else: ""
         head := "{returns} {self.program.symbol_of(name)}({parameters.join(", ")}) #0{inlining} align 64 !dbg !{self.program.sources.scope(self.number)}"
         return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n{self.notes.string()}\n"
 

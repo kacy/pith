@@ -971,6 +971,12 @@ pub fn ir_subtree_keeps_storage(idx: Int, bound: Set[String]?) -> Bool:
         elif ir_is_declared_callable(resolved.name):
             if not ir_is_storage_keeper(resolved.name):
                 return false
+        elif bound == none and c_get_expr_type(idx) >= 0 and get_type_info(c_get_expr_type(idx)).kind == "struct" and ir_lookup_name_type(callee.value) != "closure":
+            sinfo := get_type_info(c_get_expr_type(idx))
+            for fname in sinfo.fields:
+                d_idx := ir_struct_field_default_node(sinfo.name, fname)
+                if d_idx >= 0 and not ir_subtree_keeps_storage(d_idx, none):
+                    return false
         elif not ir_is_pure_builtin(callee.value):
             return false
         if ir_node_type_may_drop(idx):

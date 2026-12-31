@@ -41,36 +41,38 @@ or context lines, one worker reads the whole file.
 
 ## Benchmarks
 
-These are medians of 51 runs in milliseconds from 2026-12-30 (`95fce2e1`) on a
-Ryzen 9 9950X, start of the process included. The searches are those of
-`bench/tools_bench.py`. The programs ran in random order, each time from a new
-copy of the file, and wrote to a pipe. Their output was the same.
+These are medians of 7 runs in milliseconds from 2026-12-31 (`aaf78d35`) on a
+Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
+programs in turns, writes their output to a pipe, and checks that it matches.
 "LLVM" is the tool built with `pith build --release`. The other programs
-are `bgrep` 0.1.9 from Blood, ripgrep 16.0.0 and GNU grep 3.12. All of them
-search hidden and ignored files too, and the log has 100 MB.
+are `bgrep` 0.1.9 from Blood 0.0.25, ripgrep 16.0.0 and GNU grep 3.12. All of
+them search hidden and ignored files too, and the log has 100 MB.
 
 | workload | Cranelift | LLVM | bgrep | rg | grep |
 |---|---:|---:|---:|---:|---:|
-| std/ literal -l | 1.55 | 1.54 | 1.14 | 3.32 | 2.38 |
-| std/ literal -n | 1.55 | 1.54 | 1.22 | 3.24 | 3.78 |
-| /usr/include literal -l | 26.53 | 26.49 | 17.69 | 26.14 | 176.12 |
-| /usr/include literal -i -l | 26.84 | 26.73 | 17.78 | 29.03 | 196.22 |
-| /usr/include regex -l | 29.43 | 29.01 | 19.36 | 26.45 | 334.30 |
-| log literal -c (1 worker) | 7.99 | 8.03 | 8.37 | 8.58 | 23.95 |
-| log literal -c | 3.61 | 3.57 | 3.75 | 9.41 | 24.07 |
-| log literal lines | 3.65 | 3.68 | 4.27 | 9.08 | 24.19 |
-| log literal -i -c | 3.59 | 3.55 | 3.80 | 13.51 | 25.88 |
-| log regex -c, ERROR\|WARN | 4.61 | 4.58 | 4.93 | 23.46 | 20.78 |
-| log regex -c, ERROR.*500 | 6.91 | 6.28 | 6.60 | 22.56 | 36.87 |
+| std/ literal -l | 2.20 | 2.14 | 1.25 | 4.47 | 2.44 |
+| std/ literal -n | 2.22 | 2.11 | 1.47 | 3.43 | 3.98 |
+| /usr/include literal -l | 32.62 | 31.91 | 24.64 | 31.32 | 169.45 |
+| /usr/include literal -i -l | 31.39 | 31.11 | 24.56 | 30.46 | 189.11 |
+| /usr/include regex -l | 31.01 | 31.52 | 23.73 | 28.76 | 324.00 |
+| log literal -c (1 worker) | 7.76 | 7.59 | 7.44 | 8.48 | 23.66 |
+| log literal -c | 3.75 | 3.64 | 3.62 | 8.32 | 23.52 |
+| log literal lines | 3.98 | 4.00 | 4.21 | 8.62 | 23.74 |
+| log literal -i -c | 3.85 | 3.72 | 3.68 | 11.80 | 25.40 |
+| log regex -c, ERROR\|WARN | 4.75 | 4.72 | 4.91 | 21.68 | 20.19 |
+| log regex -c, ERROR.*500 | 7.03 | 6.71 | 6.66 | 20.92 | 36.17 |
 
-`pgrep` takes about the same time as `rg` in `/usr/include` and about half its
-time in `std/`. With several workers, it is 2.5 to 5.1 times as fast as `rg` on
-the log. It is 6.6 to 11.5 times as fast as GNU grep in `/usr/include`.
+`pgrep` takes about the same time as `rg` in `/usr/include` and roughly half
+its time in `std/`. With several workers, it is 2.2 to 4.6 times as fast as
+`rg` on the 100 MB log. It is 5.3 to 10.3 times as fast as GNU grep in
+`/usr/include`.
 
-`bgrep` is 1.3 to 1.5 times as fast as `pgrep` in the two directories. On the
-log, the LLVM build of `pgrep` is 4 to 16% faster than `bgrep`. `pgrep` reads
-files with `pread(2)` and does not map them into memory, because a mapped file
-that another program cuts short ends the process with `SIGBUS`.
+`bgrep` is 1.3 to 1.7 times as fast as `pgrep` in the two directories. On the
+100 MB log, the LLVM build of `pgrep` matches or beats `bgrep` across all
+multi-worker rows (3.64 vs 3.62 ms on literal `-c`, 4.00 vs 4.21 ms on literal
+lines, 4.72 vs 4.91 ms on `ERROR|WARN`). `pgrep` reads files with `pread(2)`
+and does not map them into memory, because a mapped file that another program
+cuts short ends the process with `SIGBUS`.
 
 ## Testing
 

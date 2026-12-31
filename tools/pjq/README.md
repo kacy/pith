@@ -35,27 +35,28 @@ cat config.json | ./tools/pjq/pjq -r '.server.host'
 
 ## Benchmarks
 
-These are medians of 9 runs in milliseconds from 2026-12-27 (`81b37144`) on a
+These are medians of 7 runs in milliseconds from 2026-12-31 (`aaf78d35`) on a
 Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
 programs in turns, writes their output to a pipe, and checks that it matches.
 "LLVM" is the tool built with `pith build --release`. The other programs
-are Blood 0.0.23's `bjq` and jq 1.8.2. The input is an NDJSON file with 500,000
+are Blood 0.0.25's `bjq` and jq 1.8.2. The input is an NDJSON file with 500,000
 events, and an array with 100,000 for the last row. `jq` and `bjq` add up with
 a streaming `reduce (inputs | select(...))`.
 
 | workload | Cranelift | LLVM | bjq | jq |
 |---|---:|---:|---:|---:|
-| extract -r | 70.63 | 49.56 | 44.72 | 521.11 |
-| project -c | 94.55 | 69.59 | 55.85 | 723.82 |
-| count | 64.29 | 45.71 | 275.64 | 519.14 |
-| sum | 70.65 | 48.35 | 302.72 | 552.94 |
-| sum (8 workers) | 25.99 | 23.03 | 299.86 | 552.90 |
-| array extract -r | 17.47 | 11.77 | 10.38 | 129.85 |
+| extract -r | 60.00 | 43.93 | 42.41 | 516.04 |
+| project -c | 81.32 | 57.92 | 53.09 | 720.08 |
+| count | 54.25 | 39.42 | 264.42 | 517.19 |
+| sum | 61.04 | 43.79 | 307.31 | 552.78 |
+| sum (8 workers) | 24.06 | 21.97 | 309.01 | 552.22 |
+| array extract -r | 14.78 | 11.60 | 9.97 | 125.17 |
 
 `pjq` covers filters, projections and totals, and the other two are whole
-languages. It is 7.4 to 21.3 times as fast as `jq`. Against `bjq` it is 4.3
-times as fast on totals with one worker, and takes 1.6 to 1.7 times as long
-when it prints records (1.1 to 1.25 with LLVM).
+languages. It is 8.5 to 23.0 times as fast as `jq` (10.8 to 25.1 with LLVM).
+Against `bjq`, it is 4.9 to 5.0 times as fast on totals with one worker (6.7 to
+7.0 with LLVM, 14.1 with 8 workers), and takes 1.4 to 1.5 times as long when it
+prints records (1.04 to 1.16 with LLVM).
 
 ## Testing
 

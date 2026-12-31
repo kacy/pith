@@ -693,6 +693,25 @@ fn string_end(data: Bytes, start: Int, limit: Int) -> Int:
         at += if byte == BACKSLASH: 2 else: 1
     return -1
 
+# The brackets from `start` on that are never closed, up to the end or to a string without an
+# end. No value starts at one of them.
+fn unclosed_brackets(data: Bytes, start: Int) -> Set[Int]:
+    mut open: List[Int] := []
+    mut at := start
+    while at >= 0 and at < data.len():
+        byte := data[at]
+        at += 1
+        if byte == QUOTE:
+            at = string_end(data, at, data.len())
+        elif byte == OPEN_BRACE or byte == OPEN_BRACKET:
+            open.push(at - 1)
+        elif (byte == CLOSE_BRACE or byte == CLOSE_BRACKET) and open.len() > 0:
+            open.pop()
+    mut unclosed: Set[Int] := {}
+    for bracket in open:
+        unclosed.add(bracket)
+    return unclosed
+
 fn line_end_from(data: Bytes, pos: Int) -> Int:
     nl := bytes.index_of_byte_from(data, NEWLINE, pos)
     return if nl < 0: data.len() else: nl
@@ -716,6 +735,8 @@ fn run_values_at(data: Bytes, cfg: JqConfig, base_line_no: Int) -> Run:
     n := data.len()
     mut pos := 0
     mut line_end := -1
+    # known from the last value without an end, so that each of them is found out only once
+    mut unclosed: Set[Int] := {}
     while true:
         while pos < n and is_ws(data[pos]):
             pos += 1
@@ -727,12 +748,14 @@ fn run_values_at(data: Bytes, cfg: JqConfig, base_line_no: Int) -> Run:
             if eval_value(data, pos, line_end, cfg, run):
                 pos = line_end
                 continue
-        end := value_end(data, pos, n, false)
+        end := if unclosed.contains(pos): -1 else: value_end(data, pos, n, false)
         if end >= 0 and eval_value(data, pos, end, cfg, run):
             pos = end
             continue
         if run.error == "":
             run.error = "line {base_line_no + count_newlines(data, pos)} is not valid JSON"
+        if end < 0 and not unclosed.contains(pos):
+            unclosed = unclosed_brackets(data, pos)
         pos = if end >= 0: end else: next_record(data, pos)
     return run
 

@@ -1,4 +1,5 @@
 import std.bytes as bytes
+import std.time as time
 import pjq as pjq
 
 test "pjq filters flat NDJSON records via zero-alloc scanner and sums fields":
@@ -276,3 +277,27 @@ test "pjq handles i64::MIN (-9223372036854775808) in select predicates and --sum
     assert_eq(res_smin.error, "")
     assert_eq(res_smin.matched, 1)
     assert_eq(res_smin.output.to_string_utf8()!, "-9223372036854775808\n")
+
+# The shortest of a few runs over `data`, `times` in a row.
+fn shortest_time(data: Bytes, cfg: pjq.JqConfig, times: Int) -> Int:
+    mut shortest := 0
+    for run in 0..5:
+        started := time.mono_nanos()
+        for _ in 0..times:
+            pjq.run_jq_bytes(data, cfg)
+        elapsed := time.mono_nanos() - started
+        if run == 0 or elapsed < shortest:
+            shortest = elapsed
+    return shortest
+
+test "pjq reads records that are cut off without searching the rest for each of them":
+    rows := "\{\"id\":1,\"tags\":[1,2\n".repeat(200)
+    cfg := pjq.parse_args(["pjq", "--count", "."])!
+    result := query(rows + "\{\"id\":2}\n" + rows, ["--count", "."])!
+    # a whole record between them is still found
+    assert_eq(result.matched, 1)
+    assert_eq(result.error, "line 1 is not valid JSON")
+    # the same bytes in one piece take about as long as in 32, where a search to the end for
+    # each record takes 32 times as long
+    in_pieces := shortest_time(bytes.from_string_utf8(rows), cfg, 32)
+    assert(shortest_time(bytes.from_string_utf8(rows.repeat(32)), cfg, 1) < in_pieces * 6)

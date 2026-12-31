@@ -373,12 +373,23 @@ have one type, so every store gives the same kind. A map without a
 recorded kind holds plain words and releases nothing.
 
 When a struct type is value-safe across the whole program (`1..8` word-sized
-fields, no `mut`, `weak`, or guarded fields, no sync or channel handles, no
-`Drop` impl, no identity `==`/`!=`, no interface coercion, no generic, extern,
-or decoder escape, and at least one direct-constructor store plus one zero-box
+fields, no `mut`, `weak`, guarded, or assigned fields, no sync or channel
+handles, no `Drop` impl, no identity test such as `==` or `contains`, no weak
+local, no interface coercion, no use as a type argument or in the signature of
+a generic function, and at least one direct-constructor store plus one zero-box
 read so read-heavy handle caches stay boxed; classified by
 `compiler/ir_inline_maps.pith`), a `Map[K, S]` uses `map_new_inline` instead
-of boxing one heap struct per entry. Its `Table.layout`
+of boxing one heap struct per entry.
+
+The checker records the types of these uses as it checks them, in `boxed_types`
+(`checker_state.pith`) and in the written fields of `checker_guards.pith`. It
+checks a generic body, and a default method of an interface with associated
+types, once for each set of types, and the table of expression types keeps only
+the last check. The record keeps every check. The classifier therefore takes its
+reasons to refuse a struct from the record, and searches the syntax tree only
+for the stores and reads that make the inline form worthwhile.
+
+The map's `Table.layout`
 word packs the per-field element-tag codes, field count, RC mode, and whether
 any field is traceable. The map owns one count on each RC field directly inside
 its dense entries array (retained on copy stores, transferred on direct
@@ -445,9 +456,8 @@ holding, so the push transfers: the loop stops tracking the result
 there and the list keeps the count the mapper returned. A filter keeps
 the source list's own elements, so its push retains, which is what lets
 the result outlive the list it was filtered from. Boxed enums, optionals,
-results, and tuples all allocate struct-tagged lists (`pith_list_new_struct`);
-only an untyped or unknown element kind still falls through to an untagged
-`pith_list_new_default`.
+results, and tuples all allocate struct-tagged lists; only an untyped or
+unknown element kind still falls through to an untagged list, whose code is 0.
 
 A generic body is typed against each set of concrete types just before it
 is emitted (docs/generics.md), so the checked types pick the flavor there
@@ -491,12 +501,11 @@ keys are strings, and `map.values()` when the values are heap values.
   relinquishes its own count into the result (map `take`) is
   `ir_method_result_transfers_count`.
 - The element tags: `ListTypeTag` in `runtime/src/collections/list/mod.rs`
-  (documented and re-exported in `runtime/src/abi.rs`), the
-  `pith_list_new_*` constructors in `runtime/src/collections/list/ctor.rs`,
-  the entries for them in `runtime/abi/runtime_functions.txt`,
-  the name mapping in `compiler/ir_metadata.pith`, and the
-  kind-to-constructor table `ir_list_ctor_for_elem_kind` in
-  `compiler/ir_type_infer.pith`. Adding a tag means updating all five.
+  (documented and re-exported in `runtime/src/abi.rs`), the matches over it and
+  `element_tag_from_code` in `runtime/src/collections/list/elements.rs`, and
+  `ir_element_tag_code` in `compiler/ir_storage_emit.pith`, which gives a kind the
+  code that `pith_list_new`, `pith_list_of` and the stores take. Adding a tag means
+  updating all of them.
 - The kind of a map's values: `learn_kind`, `retain_value` and
   `release_value` in `std/runtime/table.pith`. For kinds other than strings
   and structs, the last two call `pith_retain_value` and

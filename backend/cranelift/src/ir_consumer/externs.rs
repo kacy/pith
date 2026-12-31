@@ -1,12 +1,12 @@
 //! Imports of the C functions that a program calls, and its own functions that C calls.
 
 use super::ir_values::push_return_types;
+use crate::ir::externs::{c_functions, ExternFunction, MachineType};
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::binemit::Reloc;
 use cranelift::codegen::ir::ArgumentPurpose;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, FuncOrDataId, Linkage, Module, ModuleReloc, ModuleRelocTarget, ModuleResult};
-use pith_backend_shared::externs::{c_functions, ExternFunction, MachineType};
 use std::collections::HashMap;
 
 const WORD: MachineType = MachineType::Int { bits: 64, signed: true };

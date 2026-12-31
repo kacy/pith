@@ -59,76 +59,8 @@ mod tests {
     #[test]
     fn float_abi_queries_match_runtime_functions_txt() {
         assert_eq!(runtime_decl("pith_int_to_float").map(|d| d.returns), Some(&[AbiType::F64][..]));
-        assert_eq!(runtime_decl("pith_int_to_float").map(|d| d.returns), Some(&[AbiType::F64][..]));
         assert_eq!(runtime_decl("pow").map(|d| d.params), Some(&[AbiType::F64, AbiType::F64][..]));
         assert_eq!(runtime_decl("fmt_float").map(|d| d.params.get(0).copied()), Some(Some(AbiType::F64)));
         assert_ne!(runtime_decl("fmt_float").map(|d| d.params.get(1).copied()), Some(Some(AbiType::F64)));
-    }
-
-    /// Every hardcoded runtime-key list in this crate must reference real
-    /// keys in `runtime/abi/runtime_functions.txt`, preventing silent
-    /// drift like stale C-symbol names or deleted keys.
-    #[test]
-    fn hardcoded_key_lists_exist_in_abi_table() {
-        let groups: &[(&str, &[&str])] = &[
-            ("loop_calls::LOOP_KEEP_CALLS", crate::loop_calls::LOOP_KEEP_CALLS),
-            (
-                "loop_calls::LOOP_ALLOC_LIST_CALLS",
-                crate::loop_calls::LOOP_ALLOC_LIST_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_ALLOC_BYTES_CALLS",
-                crate::loop_calls::LOOP_ALLOC_BYTES_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_ALLOC_CSTRING_CALLS",
-                crate::loop_calls::LOOP_ALLOC_CSTRING_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_RETAIN_LIST_CALLS",
-                crate::loop_calls::LOOP_RETAIN_LIST_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_RETAIN_BYTES_CALLS",
-                crate::loop_calls::LOOP_RETAIN_BYTES_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_RETAIN_CSTRING_CALLS",
-                crate::loop_calls::LOOP_RETAIN_CSTRING_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_RELEASE_LIST_CALLS",
-                crate::loop_calls::LOOP_RELEASE_LIST_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_RELEASE_BYTES_CALLS",
-                crate::loop_calls::LOOP_RELEASE_BYTES_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_RELEASE_CSTRING_CALLS",
-                crate::loop_calls::LOOP_RELEASE_CSTRING_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_RELEASE_OTHER_CALLS",
-                crate::loop_calls::LOOP_RELEASE_OTHER_CALLS,
-            ),
-            (
-                "loop_calls::LOOP_PRESERVE_LIVE_CALLS",
-                crate::loop_calls::LOOP_PRESERVE_LIVE_CALLS,
-            ),
-        ];
-        let mut missing = Vec::new();
-        for &(group, keys) in groups {
-            for &key in keys {
-                if runtime_decl(key).is_none() {
-                    missing.push(format!("{group}: `{key}`"));
-                }
-            }
-        }
-        assert!(
-            missing.is_empty(),
-            "hardcoded runtime keys absent from runtime_functions.txt:\n  {}",
-            missing.join("\n  ")
-        );
     }
 }

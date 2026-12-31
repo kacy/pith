@@ -1,194 +1,84 @@
-# driver.pith - module path helpers, import resolution, and source overlays
+# driver.pith: reads the modules that a program imports
 #
-# provides path helpers, manifest/lock dependency lookup, DFS import
-# resolution, source overlays, and arena node-range attribution for
-# check_pipeline.pith, pith_main.pith, and ir_driver.pith.
+# this module finds the file of each import, parses it, and goes on with the imports in
+# there. it knows which file each node came from. a source overlay is a text that it reads
+# in place of a file. package_graph.pith knows the packages that a program depends on.
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors, set_defers_bodies, take_deferred_names
 from ast import get_node, node_count, node_kind, node_value, set_node_value, unwrap_pub, parse_import_spec
-from checker_modules import module_default_alias
 from errors import Diagnostic, unreadable_source_diagnostic
-from package_manifest import pm_join_path, pm_normalize_path, pm_abs_path_with_cwd, pm_safe_rel_path, pm_canonical_module_prefix, pm_resolve_locked_package_dir, pm_read_manifest, pm_read_lockfile
+from package_graph import PackageGraph, absolute_path, dependency_module_file, load_packages, missing_dependency_reason, module_path_below, name_in_package, package_of, restore_packages, save_packages
+from package_manifest import pm_directory_above, pm_join_path, pm_normalize_path, pm_safe_rel_path
 from pith_builtins import TABLE, TESTING, builtin_modules_named, builtin_modules_of, is_in_library
-import std.bytes as bytes
+from test_blocks import without_tests
 import std.fs as fs
 import std.os as os
+import std.os.path as paths
 import std.time as time
 
-fn dr_is_test_header(src: String, start: Int, end: Int) -> Bool:
-    if end - start < 6:
-        return false
-    return ord(src[start]) == 116 and ord(src[start + 1]) == 101 and ord(src[start + 2]) == 115 and ord(src[start + 3]) == 116 and ord(src[start + 4]) == 32 and ord(src[start + 5]) == 34
+# the nodes of one file, from `start` to the one before `end`.
+struct FileNodes:
+    file: String
+    start: Int
+    end: Int
 
-fn dr_update_bracket_depth(src: String, start: Int, end: Int, depth_in: Int) -> Int:
-    mut depth := depth_in
-    mut in_str := false
-    mut interp_depths: List[Int] := []
-    mut i := start
-    while i < end:
-        if in_str:
-            hit := pith_cstring_index_of_any_from(src, "\\\"\{\n", i)
-            if hit < 0 or hit >= end:
-                break
-            b := ord(src[hit])
-            if b == 92:
-                i = hit + 2
-                continue
-            if b == 34:
-                in_str = false
-                i = hit + 1
-            elif b == 123:
-                if hit + 1 < end and ord(src[hit + 1]) == 123:
-                    i = hit + 2
-                    continue
-                interp_depths.push(1)
-                in_str = false
-                i = hit + 1
-            else:
-                break
-        elif interp_depths.len() > 0:
-            hit := pith_cstring_index_of_any_from(src, "\\\"\{\}\n", i)
-            if hit < 0 or hit >= end:
-                break
-            b := ord(src[hit])
-            if b == 92:
-                i = hit + 2
-                continue
-            if b == 34:
-                in_str = true
-                i = hit + 1
-            elif b == 123:
-                top := interp_depths.len() - 1
-                interp_depths[top] = interp_depths[top] + 1
-                i = hit + 1
-            elif b == 125:
-                top := interp_depths.len() - 1
-                next_d := interp_depths[top] - 1
-                if next_d == 0:
-                    interp_depths.pop()
-                    in_str = true
-                else:
-                    interp_depths[top] = next_d
-                i = hit + 1
-            else:
-                break
-        else:
-            hit := pith_cstring_index_of_any_from(src, "\"#()[]\n", i)
-            if hit < 0 or hit >= end:
-                break
-            b := ord(src[hit])
-            if b == 35:
-                break
-            if b == 34:
-                in_str = true
-            elif b == 40 or b == 91:
-                depth += 1
-            elif b == 41 or b == 93:
-                if depth > 0:
-                    depth -= 1
-            i = hit + 1
-    return depth
+# an import: `path` in the file `source` means the module in `file`.
+struct ImportEdge:
+    source: String
+    path: String
+    file: String
 
-# Strip top-level `test "..."` blocks from imported modules before lexing.
-# Imported modules' colocated tests are never run or emitted when building or
-# checking the importing file (`keeps_tests_of` says who else needs them);
-# replacing their lines with blank newlines keeps every remaining declaration's
-# line number unchanged.
-fn dr_strip_imported_tests(src: String) -> String:
-    if not src.starts_with("test \"") and src.index_of("\ntest \"") < 0:
-        return src
-    n := src.len()
-    buf := bytes.buffer_with_capacity(n)
-    mut in_test := false
-    mut depth := 0
-    mut copy_start := 0
-    mut pos := 0
-    while pos < n:
-        nl := pith_cstring_index_of_from(src, "\n", pos)
-        line_end := if nl < 0: n else: nl
-        next_pos := if line_end < n: line_end + 1 else: n
-        if not in_test:
-            if dr_is_test_header(src, pos, line_end):
-                if pos > copy_start:
-                    _w := buf.write_string_utf8(src.substring(copy_start, pos))
-                if line_end < n:
-                    _nl := buf.write_byte(10)
-                in_test = true
-                depth = dr_update_bracket_depth(src, pos, line_end, 0)
-            else:
-                next_test := pith_cstring_index_of_from(src, "\ntest \"", line_end)
-                if next_test < 0:
-                    break
-                pos = next_test + 1
-                continue
-        else:
-            mut exit_test := false
-            if depth == 0 and pos < line_end:
-                first := ord(src[pos])
-                if first != 32 and first != 9 and first != 13 and first != 35:
-                    if not dr_is_test_header(src, pos, line_end):
-                        exit_test = true
-            if exit_test:
-                in_test = false
-                copy_start = pos
-            else:
-                depth = dr_update_bracket_depth(src, pos, line_end, depth)
-                if line_end < n:
-                    _nl := buf.write_byte(10)
-        pos = next_pos
-    if not in_test and copy_start < n:
-        _w := buf.write_string_utf8(src.substring(copy_start, n))
-    return buf.string()
+struct ReadFile:
+    path: String
+    text: String
 
-# extract directory from a file path.
-# "foo/bar/baz.pith" -> "foo/bar", "baz.pith" -> "."
-pub fn get_directory(path: String) -> String:
-    mut last_slash := -1
-    for ch, i in path:
-        if ch == "/":
-            last_slash = i
-    if last_slash < 0:
-        return "."
-    if last_slash == 0:
-        return "/"
-    return path.substring(0, last_slash)
+# what the last walk over the imports of a program found.
+struct ImportWalk:
+    # the directory that has the `std` of the program, or ""
+    stdlib_root: String = ""
+    # the directory of the entry file
+    entry_directory: String = ""
+    # the files that were read, by their absolute paths
+    visited: Set[String] = {}
+    # why the walk stopped, if it did
+    errors: List[Diagnostic] = []
+    # the name and the file of each module, by its root
+    module_paths: Map[Int, String] = {}
+    module_files: Map[Int, String] = {}
+    # in the order of the nodes
+    ranges: List[FileNodes] = []
+    # every import, also one of a file that was read before
+    edges: List[ImportEdge] = []
+    read_files: List[ReadFile] = []
+    # one file can be imported under several spellings: `import config` beside it, and
+    # `import gateway.config` from the directory above. one spelling can also stand for several
+    # files, since each file finds the files beside it. so each file has one name that no other
+    # file has, and `respellings` has it for each import that spells it in another way.
+    names: Map[String, String] = {}
+    respellings: Map[String, String] = {}
 
-# the line and column of the import declaration for a module path, so
-# a resolution error points at the offending line. falls back to the
-# file start if the node can't be matched.
-fn dr_import_position(root_idx: Int, mod_path: String) -> (Int, Int):
-    root := get_node(root_idx)
-    for child in root.children:
-        node := get_node(unwrap_pub(child))
-        if node.kind == "import" or node.kind == "from_import":
-            if node.value == mod_path or node.value.starts_with(mod_path + " "):
-                return (node.line, node.col)
-    return (1, 1)
+impl ImportWalk:
+    fn copy() -> ImportWalk:
+        return ImportWalk(self.stdlib_root, self.entry_directory, self.visited.copy(), self.errors.copy(), self.module_paths.copy(), self.module_files.copy(), self.ranges.copy(), self.edges.copy(), self.read_files.copy(), self.names.copy(), self.respellings.copy())
 
-# the dotted module paths this root imports directly, in source order.
-# only the root's own children are scanned, so this is one level of the
-# import graph, not the transitive closure — resolve_imports recurses to
-# get the rest. the `pub` wrapper, a `from x import a, b` name list and
-# an `import x as y` alias are all stripped, leaving just "x".
-# duplicates are not removed; a caller that cares dedups (ir_driver
-# does).
-pub fn find_imports(root_idx: Int) -> List[String]:
-    root := get_node(root_idx)
+mut walk := ImportWalk()
+
+# the files that the walk is in the middle of, each imported by the one before it
+mut unfinished_files: List[String] := []
+
+# the paths of the modules that the module `root` imports, in the order of its imports. a path is
+# there twice when two imports name it.
+pub fn find_imports(root: Int) -> List[String]:
     mut imports: List[String] := []
-    for child in root.children:
+    for child in get_node(root).children:
         spec := parse_import_spec(child)
-        if spec.kind != "" and spec.module_path.len() > 0:
+        if spec.kind == "":
+            # the declarations start here
+            break
+        if spec.module_path != "":
             imports.push(spec.module_path)
     return imports
-
-# one file can be imported under several spellings: `import config` beside it,
-# `import gateway.config` from the directory above. one spelling can also stand for
-# several files, since each file finds the files beside it. so each file has one name,
-# which no other file has. these record the name of each file that was imported, and which
-# (importing file, spelling) pairs have to change to it.
-mut module_names: Map[String, String] := {}
-mut import_respellings: Map[String, String] := {}
 
 fn import_respelling_key(source_path: String, mod_path: String) -> String:
     return source_path + "\t" + mod_path
@@ -196,41 +86,18 @@ fn import_respelling_key(source_path: String, mod_path: String) -> String:
 # give every import in `root` the name of the file that it reads, so
 # the checker and the emitter see one name for one module. `root` is the file at
 # `source_path`.
-pub fn respell_imports(root_idx: Int, source_path: String):
-    if import_respellings.len() == 0:
+pub fn respell_imports(root: Int, source_path: String):
+    if walk.respellings.is_empty():
         return
-    for child in get_node(root_idx).children:
-        mut idx := child
-        node := get_node(child)
-        if node.kind == "pub" and node.children.len() > 0:
-            idx = node.children[0]
-        inner := get_node(idx)
-        if inner.kind == "import":
-            as_pos := inner.value.index_of(" as ")
-            mut spelled := inner.value
-            if as_pos >= 0:
-                spelled = inner.value.substring(0, as_pos)
-            key := import_respelling_key(source_path, spelled)
-            if import_respellings.contains_key(key):
-                # the name it is used by in this file stays what it was
-                mut alias := module_default_alias(spelled)
-                if as_pos >= 0:
-                    alias = inner.value.substring(as_pos + 4, inner.value.len())
-                set_node_value(idx, import_respellings[key] + " as " + alias)
-        elif inner.kind == "from_import":
-            space_pos := inner.value.index_of(" ")
-            if space_pos >= 0:
-                key := import_respelling_key(source_path, inner.value.substring(0, space_pos))
-                if import_respellings.contains_key(key):
-                    set_node_value(idx, import_respellings[key] + inner.value.substring(space_pos, inner.value.len()))
-
-# global visited map for diamond import dedup.
-# keep it global so the recursive import walk can mutate one shared map.
-mut visited_files: Map[String, Bool] := {}
-
-# global checking map for cycle detection.
-# tracks files currently being processed to detect circular imports.
-mut files_being_checked: Map[String, Bool] := {}
+    for child in get_node(root).children:
+        spec := parse_import_spec(child)
+        if spec.kind == "":
+            # the declarations start here
+            break
+        if let name = walk.respellings.get(import_respelling_key(source_path, spec.module_path)):
+            # the module goes by the same name in this file as before
+            rest := if spec.kind == "import": " as " + spec.alias else: node_value(child).strip_prefix(spec.module_path).unwrap_or("")
+            set_node_value(child, name + rest)
 
 # whether each file that an import has named is a module of std.runtime, since a look at the links
 # of a path takes time
@@ -239,8 +106,6 @@ mut runtime_files: Map[String, Bool] := {}
 # whether the walk keeps the tests of imported files, and of the standard library's
 mut keeps_tests := false
 mut keeps_std_tests := false
-# stdlib root - set before resolving imports
-mut stdlib_root_directory: String := ""
 # whether the bodies of the standard library's functions are left for later
 mut defers_std_bodies := false
 
@@ -248,38 +113,13 @@ mut defers_std_bodies := false
 # parse_deferred_body, or stop doing so. that is for the library of the toolchain only: one that
 # was found beside the program is the program's own.
 pub fn set_defers_std_bodies(on: Bool):
-    defers_std_bodies = on and stdlib_root_directory == dr_trusted_stdlib_root()
+    defers_std_bodies = on and walk.stdlib_root == dr_trusted_stdlib_root()
 
-# the stdlib root never moves while a process lives, and finding it
-# walks up to twenty parent directories with dir_exists probes — a
-# long-lived tool re-running the pipeline per keystroke avoids repeating
-# those filesystem checks by caching the first result.
-mut cached_stdlib_root := ""
-mut stdlib_root_known := false
-mut driver_parse_diagnostics: List[Diagnostic] := []
-mut resolved_module_paths: Map[Int, String] := {}
-mut resolved_module_files: Map[Int, String] := {}
-mut package_dependency_loaded: Map[String, Bool] := {}
-mut package_dependency_roots: Map[String, String] := {}
-mut driver_cwd: String := ""
-mut entry_directory: String := ""
-mut root_package_dir: String := ""
-mut root_has_v1_lock := false
-mut package_id_by_abs_dir: Map[String, String] := {}
-mut package_dir_by_id: Map[String, String] := {}
-mut package_abs_dir_by_id: Map[String, String] := {}
-mut package_dep_id_by_owner: Map[String, String] := {}
-mut package_missing_cache_hint: Map[String, String] := {}
-mut package_overrides_by_name: Map[String, String] := {}
-mut package_root_file_by_dir: Map[String, String] := {}
-mut package_unlocked_seq := 0
-mut walk_config_files: List[String] := []
-mut walk_config_contents: List[String] := []
+# the root that begin_driver found first, since the toolchain stays where it is
+mut found_stdlib_root: String? := none
 
-# in-memory replacements for on-disk sources. a tool holding unsaved
-# editor buffers points the front end at them here; a path with no
-# overlay reads from disk as before. overlays survive init_driver on
-# purpose — they describe the caller's world, not one run's state.
+# the texts to read in place of files, by path, such as the unsaved buffers of an editor. they
+# stay from one program to the next.
 mut source_overlays: Map[String, String] := {}
 
 # replace what the compiler reads for `path` without touching disk.
@@ -294,7 +134,7 @@ pub fn clear_source_overlay(path: String):
 pub fn clear_source_overlays():
     source_overlays.clear()
 
-# read a source file, honouring overlays.
+# the text of a file, or of its overlay.
 pub fn dr_read_source(path: String) -> String!:
     if source_overlays.contains_key(path):
         return source_overlays[path]
@@ -306,698 +146,161 @@ fn dr_source_exists(path: String) -> Bool:
         return true
     return file_exists(path)
 
-# which file each contiguous slice of the node arena came from. every
-# parse appends contiguously, so (start, end, file) triples recorded
-# around each parse attribute any node index to its source file —
-# something a Node cannot say for itself.
-mut module_range_starts: List[Int] := []
-mut module_range_ends: List[Int] := []
-mut module_range_files: List[String] := []
+# where the time of the walk went. the clock is read a few times for each module, which is nothing
+# next to the work on it.
+struct WalkTimings:
+    # finding, reading, lexing and parsing the files, in microseconds
+    resolve_us: Int = 0
+    read_us: Int = 0
+    lex_us: Int = 0
+    parse_us: Int = 0
+    # each file that was read, with the microseconds for all of that
+    files: List[(String, Int)] = []
 
-# where the import walk's time went, in microseconds, split by what it
-# was doing rather than by module: locating each import's file on disk,
-# reading it, lexing it, and parsing it. a per-module list runs alongside
-# so a slow closure can name the module that costs the most. the clock
-# reads are a handful per module against work measured in milliseconds,
-# so this is collected unconditionally and read only when asked for.
-mut import_resolve_us := 0
-mut import_read_us := 0
-mut import_lex_us := 0
-mut import_parse_us := 0
-mut import_timed_files: List[String] := []
-mut import_timed_us: List[Int] := []
+mut import_timings := WalkTimings()
 
-fn reset_import_timings():
-    import_resolve_us = 0
-    import_read_us = 0
-    import_lex_us = 0
-    import_parse_us = 0
-    import_timed_files = []
-    import_timed_us = []
-
-# the import walk's phase split from the last resolve_imports call,
-# rendered for a log line with microsecond figures.
+# the times of the last walk, for a log line.
 pub fn import_timing_line() -> String:
-    return "resolve={import_resolve_us}us read={import_read_us}us lex={import_lex_us}us parse={import_parse_us}us"
+    t := import_timings
+    return "resolve={t.resolve_us}us read={t.read_us}us lex={t.lex_us}us parse={t.parse_us}us"
 
-# one "<file> <n>us" entry per module the last import walk read, in
-# the order the walk reached them, covering the whole of locating,
-# reading, lexing and parsing that module. an already-visited module
-# contributes nothing, so each file appears at most once.
+# one "<file> <n>us" for each file that the last walk read, in that order.
 pub fn import_module_timings() -> List[String]:
-    mut lines: List[String] := []
-    mut i := 0
-    while i < import_timed_files.len():
-        lines.push("{import_timed_files[i]} {import_timed_us[i]}us")
-        i += 1
-    return lines
-
-# what the last walk did, in the order it did it: every import edge it
-# resolved, as (module path, the file that imported it, the file it
-# resolved to), diamond edges to an already-read file included; and
-# every module file it read, with the content it read. a cache over the
-# closure validates against these before trusting a previous walk: the
-# edges are resolved again and the files are read again, and if every
-# one answers the same the closure is what it was.
-mut walk_edge_paths: List[String] := []
-mut walk_edge_sources: List[String] := []
-mut walk_edge_files: List[String] := []
-mut walk_read_files: List[String] := []
-mut walk_contents: List[String] := []
+    return import_timings.files.map(fn(timed: (String, Int)) => "{timed.0} {timed.1}us")
 
 # every module file the last walk read, in walk order.
 pub fn walk_module_files() -> List[String]:
-    return walk_read_files.copy()
+    return walk.read_files.map(fn(read: ReadFile) => read.path)
 
 # the file that an import in `source` reads for `module_path`, or "" when the last walk
 # saw no such import. a module that two files spell in different ways is in the tree
 # under its first spelling, so an edge from another file also answers.
 pub fn imported_file(source: String, module_path: String) -> String:
     mut found := ""
-    for path, i in walk_edge_paths:
-        if path == module_path:
-            if walk_edge_sources[i] == source:
-                return walk_edge_files[i]
-            found = walk_edge_files[i]
+    for edge in walk.edges:
+        if edge.path == module_path:
+            if edge.source == source:
+                return edge.file
+            found = edge.file
     return found
 
-# the driver's state after a walk, copied out so a later run can resume
-# from it without walking again. package dependency tables are included
-# because the walk fills them lazily and the E247 resolution of a later
-# import reads them.
+# what is known after a walk. a later run that finds the same files doesn't walk again. it needs the
+# packages too, since the walk looks at one only when an import names it.
 pub struct DriverSnapshot:
-    pub stdlib_root: String
-    pub visited: Map[String, Bool]
-    pub parse_diagnostics: List[Diagnostic]
-    pub module_paths: Map[Int, String]
-    pub module_files: Map[Int, String]
-    pub dependency_loaded: Map[String, Bool]
-    pub dependency_roots: Map[String, String]
-    pub root_pkg_dir: String
-    pub has_v1_lock: Bool
-    pub cwd: String
-    pub id_by_abs_dir: Map[String, String]
-    pub dir_by_id: Map[String, String]
-    pub abs_dir_by_id: Map[String, String]
-    pub dep_id_by_owner: Map[String, String]
-    pub missing_cache_hint: Map[String, String]
-    pub overrides_by_name: Map[String, String]
-    pub root_file_by_dir: Map[String, String]
-    pub config_files: List[String]
-    pub config_contents: List[String]
-    pub range_starts: List[Int]
-    pub range_ends: List[Int]
-    pub range_files: List[String]
-    pub edge_paths: List[String]
-    pub edge_sources: List[String]
-    pub edge_files: List[String]
-    pub read_files: List[String]
-    pub contents: List[String]
-    pub module_names: Map[String, String]
-    pub entry_directory: String
-    pub respellings: Map[String, String]
+    walk: ImportWalk
+    packages: PackageGraph
 
-# copy the driver's post-walk state out.
+# a copy of what the last walk found, for restore_driver_snapshot.
 pub fn take_driver_snapshot() -> DriverSnapshot:
-    return DriverSnapshot(
-        stdlib_root: stdlib_root_directory,
-        visited: visited_files.copy(),
-        parse_diagnostics: driver_parse_diagnostics.copy(),
-        module_paths: resolved_module_paths.copy(),
-        module_files: resolved_module_files.copy(),
-        dependency_loaded: package_dependency_loaded.copy(),
-        dependency_roots: package_dependency_roots.copy(),
-        root_pkg_dir: root_package_dir,
-        has_v1_lock: root_has_v1_lock,
-        cwd: driver_cwd,
-        id_by_abs_dir: package_id_by_abs_dir.copy(),
-        dir_by_id: package_dir_by_id.copy(),
-        abs_dir_by_id: package_abs_dir_by_id.copy(),
-        dep_id_by_owner: package_dep_id_by_owner.copy(),
-        missing_cache_hint: package_missing_cache_hint.copy(),
-        overrides_by_name: package_overrides_by_name.copy(),
-        root_file_by_dir: package_root_file_by_dir.copy(),
-        config_files: walk_config_files.copy(),
-        config_contents: walk_config_contents.copy(),
-        range_starts: module_range_starts.copy(),
-        range_ends: module_range_ends.copy(),
-        range_files: module_range_files.copy(),
-        edge_paths: walk_edge_paths.copy(),
-        edge_sources: walk_edge_sources.copy(),
-        edge_files: walk_edge_files.copy(),
-        read_files: walk_read_files.copy(),
-        contents: walk_contents.copy(),
-        module_names: module_names.copy(),
-        entry_directory: entry_directory,
-        respellings: import_respellings.copy())
+    return DriverSnapshot(walk.copy(), save_packages())
 
-# make the driver's state a copy of the snapshot: what a walk over the
-# same closure would have left, timings aside. the snapshot is left as
-# it was.
-pub fn restore_driver_snapshot(s: DriverSnapshot):
-    stdlib_root_directory = s.stdlib_root
-    visited_files = s.visited.copy()
-    files_being_checked = {}
-    driver_parse_diagnostics = s.parse_diagnostics.copy()
-    resolved_module_paths = s.module_paths.copy()
-    resolved_module_files = s.module_files.copy()
-    package_dependency_loaded = s.dependency_loaded.copy()
-    package_dependency_roots = s.dependency_roots.copy()
-    root_package_dir = s.root_pkg_dir
-    root_has_v1_lock = s.has_v1_lock
-    driver_cwd = s.cwd
-    package_id_by_abs_dir = s.id_by_abs_dir.copy()
-    package_dir_by_id = s.dir_by_id.copy()
-    package_abs_dir_by_id = s.abs_dir_by_id.copy()
-    package_dep_id_by_owner = s.dep_id_by_owner.copy()
-    package_missing_cache_hint = s.missing_cache_hint.copy()
-    package_overrides_by_name = s.overrides_by_name.copy()
-    package_root_file_by_dir = s.root_file_by_dir.copy()
-    walk_config_files = s.config_files.copy()
-    walk_config_contents = s.config_contents.copy()
-    module_range_starts = s.range_starts.copy()
-    module_range_ends = s.range_ends.copy()
-    module_range_files = s.range_files.copy()
-    walk_edge_paths = s.edge_paths.copy()
-    walk_edge_sources = s.edge_sources.copy()
-    walk_edge_files = s.edge_files.copy()
-    walk_read_files = s.read_files.copy()
-    walk_contents = s.contents.copy()
-    module_names = s.module_names.copy()
-    entry_directory = s.entry_directory
-    import_respellings = s.respellings.copy()
-    reset_import_timings()
+# go back to what was known after an earlier walk. the snapshot stays as it is.
+pub fn restore_driver_snapshot(snapshot: DriverSnapshot):
+    walk = snapshot.walk.copy()
+    restore_packages(snapshot.packages)
+    unfinished_files = []
+    import_timings = WalkTimings()
 
-fn dr_config_snapshot_value(path: String) -> String:
-    if not file_exists(path):
-        return "__MISSING__"
-    return read_file(path).unwrap_or("__UNREADABLE__")
-
-fn dr_record_config_file(path: String):
-    for existing in walk_config_files:
-        if existing == path:
-            return
-    walk_config_files.push(path)
-    walk_config_contents.push(dr_config_snapshot_value(path))
-
-# true when walking the closure again would read exactly what the
-# recorded walk read: every consulted manifest/lockfile is unchanged,
-# every import edge resolves to the same file and every file's content,
-# read through the overlays as always, is the same.
-pub fn walk_is_unchanged(s: DriverSnapshot) -> Bool:
-    for cfg, i in s.config_files:
-        if dr_config_snapshot_value(cfg) != s.config_contents[i]:
+# whether another walk would find the same: each manifest and lockfile and each file has the text
+# that it had, and each import means the same file.
+pub fn walk_is_unchanged(snapshot: DriverSnapshot) -> Bool:
+    if not snapshot.packages.is_up_to_date():
+        return false
+    for edge in snapshot.walk.edges:
+        if dr_resolve_module_file(edge.path, edge.source) != edge.file:
             return false
-    for mod_path, i in s.edge_paths:
-        if dr_resolve_module_file(mod_path, s.edge_sources[i]) != s.edge_files[i]:
+    for read in snapshot.walk.read_files:
+        text := dr_read_source(read.path) catch:
             return false
-    for file, i in s.read_files:
-        current := dr_read_source(file) catch:
-            return false
-        if current != s.contents[i]:
+        if text != read.text:
             return false
     return true
 
-fn record_module_node_range(start: Int, end: Int, file: String):
+# note that the nodes from `start` to the one before `end` are from `file`. the last file that
+# was noted can be noted again when its nodes were made anew.
+fn note_file_nodes(start: Int, end: Int, file: String):
     if end <= start:
         return
-    if module_range_starts.len() > 0:
-        last := module_range_starts.len() - 1
-        if module_range_starts[last] == start and module_range_files[last] == file:
-            module_range_ends[last] = end
-            return
-    module_range_starts.push(start)
-    module_range_ends.push(end)
-    module_range_files.push(file)
+    if let last = walk.ranges.last():
+        if last.start == start and last.file == file:
+            walk.ranges.pop()
+    walk.ranges.push(FileNodes(file, start, end))
 
-# the file whose parse produced this node, or "" when the node falls
-# outside every recorded range. range starts ascend in parse order,
-# so a binary search finds the candidate range.
+# the file that a node is from, or "" for a node that no parse of the walk made.
 pub fn file_for_node(idx: Int) -> String:
-    mut lo := 0
-    mut hi := module_range_starts.len() - 1
-    mut found := -1
-    while lo <= hi:
-        mid := (lo + hi) / 2
-        if module_range_starts[mid] <= idx:
-            found = mid
-            lo = mid + 1
+    # the last range that starts at the node or ahead of it
+    mut low := 0
+    mut high := walk.ranges.len()
+    while low < high:
+        middle := (low + high) / 2
+        if walk.ranges[middle].start <= idx:
+            low = middle + 1
         else:
-            hi = mid - 1
-    if found < 0:
+            high = middle
+    if low == 0 or idx >= walk.ranges[low - 1].end:
         return ""
-    if idx < module_range_ends[found]:
-        return module_range_files[found]
-    return ""
+    return walk.ranges[low - 1].file
 
-# the half-open arena node index range [start, end) parsed from `file`,
-# or (0, 0) when `file` has no recorded range. callers that walk one
-# file's nodes use this to avoid scanning every imported module's arena.
+# the first node of a file and the one after its last, or (0, 0) when the walk has not read it.
 pub fn node_range_for_file(file: String) -> (Int, Int):
-    total := node_count()
-    mut i := module_range_files.len() - 1
-    while i >= 0:
-        if module_range_files[i] == file:
-            start := module_range_starts[i]
-            mut end := module_range_ends[i]
-            if end > total:
-                end = total
-            if start < end:
-                return (start, end)
-            return (0, 0)
-        i -= 1
-    return (0, 0)
+    mut found := (0, 0)
+    for range in walk.ranges:
+        if range.file == file and range.start < node_count():
+            found = (range.start, min(range.end, node_count()))
+    return found
 
-# join a child path onto a base directory (empty/`.` base returns `child`).
-pub fn join_path(base: String, child: String) -> String:
-    return pm_join_path(base, child)
-
-fn dr_join_path(base: String, child: String) -> String:
-    return pm_join_path(base, child)
-
-fn dr_manifest_path(package_root: String) -> String:
-    return pm_join_path(package_root, "pith.toml")
-
-fn dr_lock_path(package_root: String) -> String:
-    return pm_join_path(package_root, "pith.lock")
-
-fn dr_abs_path(raw: String) -> String:
-    if driver_cwd.len() == 0:
-        driver_cwd = os.cwd()
-    return pm_abs_path_with_cwd(raw, driver_cwd)
-
-# the same with every link resolved. an editor can ask about a file that isn't there yet, whose
-# path stays as it is.
+# `raw` from the root of the file system on, with every link resolved. an editor can ask about a
+# file that isn't there yet, whose links stay.
 fn dr_real_path(raw: String) -> String:
-    return fs.real_path(raw) catch dr_abs_path(raw)
-
-# locate the nearest directory at or above `source_path` containing `pith.toml`,
-# walking past `.` via the current working directory if needed.
-pub fn dr_find_package_root(source_path: String) -> String:
-    mut dir := get_directory(source_path)
-    mut depth := 0
-    while depth < 256:
-        if file_exists(dr_manifest_path(dir)):
-            return dir
-        parent := get_directory(dir)
-        if parent == dir:
-            if dir == ".":
-                cwd := if driver_cwd.len() > 0: driver_cwd else: os.cwd()
-                if cwd != "" and cwd != ".":
-                    cwd_parent := get_directory(cwd)
-                    if cwd_parent != cwd:
-                        dir = cwd_parent
-                        depth += 1
-                        continue
-            break
-        dir = parent
-        depth += 1
-    return ""
-
-fn dr_root_file_for_package(package_root: String) -> String:
-    norm := pm_normalize_path(package_root)
-    if package_root_file_by_dir.contains_key(norm):
-        return package_root_file_by_dir[norm]
-    manifest_path := dr_manifest_path(norm)
-    mut resolved := pm_join_path(norm, "lib.pith")
-    if file_exists(manifest_path):
-        dr_record_config_file(manifest_path)
-        parsed := pm_read_manifest(manifest_path)
-        if not parsed.is_err and parsed.ok.meta.root.len() > 0 and pm_safe_rel_path(parsed.ok.meta.root):
-            resolved = pm_join_path(norm, parsed.ok.meta.root)
-    package_root_file_by_dir.insert(norm, resolved)
-    return resolved
-
-fn dr_dependency_key(package_root: String, dep_name: String) -> String:
-    return package_root + "|" + dep_name
-
-fn dr_register_package_node(pkg_id: String, pkg_dir: String):
-    norm := pm_normalize_path(pkg_dir)
-    abs_dir := dr_abs_path(norm)
-    package_dir_by_id.insert(pkg_id, norm)
-    package_abs_dir_by_id.insert(pkg_id, abs_dir)
-    package_id_by_abs_dir.insert(abs_dir, pkg_id)
-
-fn dr_next_unlocked_pkg_id(dep_name: String) -> String:
-    base := dep_name + "@path"
-    if not package_dir_by_id.contains_key(base):
-        return base
-    package_unlocked_seq += 1
-    return dep_name + "@path" + package_unlocked_seq.to_string()
-
-fn dr_find_owner_package_id(source_path: String) -> String:
-    if package_id_by_abs_dir.len() == 0:
-        return ""
-    src_dir := dr_abs_path(get_directory(source_path))
-    mut dir := src_dir
-    mut depth := 0
-    while depth < 256:
-        if package_id_by_abs_dir.contains_key(dir):
-            return package_id_by_abs_dir[dir]
-        parent := get_directory(dir)
-        if parent == dir:
-            break
-        dir = parent
-        depth += 1
-    # Belt-and-suspenders longest-prefix match so arbitrary directory nesting
-    # can never evade package ownership and isolation rules.
-    mut best_len := -1
-    mut best_id := ""
-    for pkg_abs in package_id_by_abs_dir.keys():
-        if src_dir == pkg_abs or src_dir.starts_with(pkg_abs + "/"):
-            if pkg_abs.len() > best_len:
-                best_len = pkg_abs.len()
-                best_id = package_id_by_abs_dir[pkg_abs]
-    return best_id
+    return fs.real_path(raw) catch absolute_path(raw)
 
 # the name of the module in the file at `file_abs`, which some file imports as `mod_path`:
 # where the file is in its package, or below the entry file. a file in neither place keeps
 # the spelling that reached it first.
 fn dr_module_name(mod_path: String, file_abs: String) -> String:
-    if let name = module_names.get(file_abs):
+    if let name = walk.names.get(file_abs):
         return name
     mut name := mod_path
-    owner := dr_find_owner_package_id(file_abs)
-    if mod_path.starts_with("std.") or mod_path == "std":
-        name = mod_path
-    elif owner.len() > 0:
-        prefix := pm_canonical_module_prefix(owner)
-        is_root := file_abs == dr_abs_path(dr_root_file_for_package(package_dir_by_id[owner]))
-        name = if is_root: prefix else: prefix + "." + dr_module_path_below(package_abs_dir_by_id[owner], file_abs).unwrap_or(mod_path)
-    elif let below = dr_module_path_below(entry_directory, file_abs):
-        name = below
-    while module_names.values().contains(name):
+    if not is_std_path(mod_path):
+        if let packaged = name_in_package(file_abs):
+            name = packaged
+        elif let below = module_path_below(walk.entry_directory, file_abs):
+            name = below
+    while walk.names.values().contains(name):
         name = name + "_"
-    module_names.insert(file_abs, name)
+    walk.names.insert(file_abs, name)
     return name
 
-# the module path of a file in the directory `dir`, `a.b` for `a/b.pith`.
-fn dr_module_path_below(dir: String, file_abs: String) -> String?:
-    if let rel = file_abs.strip_prefix(dir + "/"):
-        return rel.strip_suffix(".pith").unwrap_or(rel).replace("/", ".")
-    return none
+fn is_std_path(mod_path: String) -> Bool:
+    return mod_path == "std" or mod_path.starts_with("std.")
 
-fn dr_register_locked_edge(owner_id: String, owner_label: String, owner_dir: String, dep_alias: String, target_id: String):
-    if package_overrides_by_name.contains_key(dep_alias):
-        ov_dir := package_overrides_by_name[dep_alias]
-        ov_abs := dr_abs_path(ov_dir)
-        # If the lockfile already resolved this edge to the exact same directory,
-        # keep target_id so its locked transitive deps remain wired up.
-        locked_abs := package_abs_dir_by_id.get_default(target_id, "")
-        if locked_abs == ov_abs and target_id.len() > 0:
-            package_dep_id_by_owner.insert(owner_id + "|" + dep_alias, target_id)
-            if owner_dir.len() > 0:
-                package_dependency_roots.insert(dr_dependency_key(owner_dir, dep_alias), ov_dir)
-            return
-        # Guard against an override pointing at itself
-        if owner_dir.len() == 0 or dr_abs_path(owner_dir) != ov_abs:
-            ov_id := dep_alias + "@override"
-            dr_register_package_node(ov_id, ov_dir)
-            package_dep_id_by_owner.insert(owner_id + "|" + dep_alias, ov_id)
-            if owner_dir.len() > 0:
-                package_dependency_roots.insert(dr_dependency_key(owner_dir, dep_alias), ov_dir)
-            return
+# the file of `mod_path` below a directory, `a/b.pith` for `a.b`.
+fn module_file(directory: String, mod_path: String) -> String:
+    file := mod_path.replace(".", "/") + ".pith"
+    return if directory == ".": file else: directory + "/" + file
 
-    package_dep_id_by_owner.insert(owner_id + "|" + dep_alias, target_id)
-    tdir := package_dir_by_id.get_default(target_id, "")
-    if tdir.len() > 0 and owner_dir.len() > 0:
-        package_dependency_roots.insert(dr_dependency_key(owner_dir, dep_alias), tdir)
-    if tdir.len() > 0 and not dir_exists(tdir):
-        req_by := if owner_label.len() > 0: " required by '" + owner_label + "'" else: ""
-        package_missing_cache_hint.insert(owner_id + "|" + dep_alias, "dependency '" + dep_alias + "' (" + target_id + ")" + req_by + " is not fetched at '" + tdir + "'; run 'pith package fetch'")
-
-fn dr_load_root_package_graph(source_path: String):
-    root_dir := dr_find_package_root(source_path)
-    if root_dir.len() == 0:
-        return
-    root_package_dir = pm_normalize_path(root_dir)
-    package_id_by_abs_dir.insert(dr_abs_path(root_package_dir), "")
-
-    manifest_path := dr_manifest_path(root_package_dir)
-    dr_record_config_file(manifest_path)
-    mut declared_root_deps: List[String] := []
-    if file_exists(manifest_path):
-        parsed_m := pm_read_manifest(manifest_path)
-        if not parsed_m.is_err:
-            for dep in parsed_m.ok.deps:
-                declared_root_deps.push(dep.name)
-            for ov in parsed_m.ok.overrides:
-                if ov.path.len() > 0:
-                    ov_dir := pm_normalize_path(pm_join_path(root_package_dir, ov.path))
-                    package_overrides_by_name.insert(ov.name, ov_dir)
-
-    lock_path := dr_lock_path(root_package_dir)
-    dr_record_config_file(lock_path)
-    if not file_exists(lock_path):
-        return
-    parsed_lock := pm_read_lockfile(lock_path)
-    if parsed_lock.is_err or parsed_lock.ok.lock_version != 1:
-        return
-    lock := parsed_lock.ok
-
-    root_has_v1_lock = true
-    for pkg in lock.packages:
-        dir := pm_resolve_locked_package_dir(root_package_dir, pkg)
-        if dir.len() > 0:
-            dr_register_package_node(pkg.id, dir)
-
-    for dep_alias in lock.root_deps.keys():
-        dr_register_locked_edge("", "", root_package_dir, dep_alias, lock.root_deps[dep_alias])
-
-    for dep_name in declared_root_deps:
-        if not lock.root_deps.contains_key(dep_name):
-            package_missing_cache_hint.insert("|" + dep_name, "dependency '" + dep_name + "' is in pith.toml but missing from pith.lock; run 'pith package lock'")
-
-    for pkg in lock.packages:
-        owner_dir := package_dir_by_id.get_default(pkg.id, "")
-        for dep_alias in pkg.deps.keys():
-            dr_register_locked_edge(pkg.id, pkg.name, owner_dir, dep_alias, pkg.deps[dep_alias])
-
-    package_dependency_loaded.insert(root_package_dir, true)
-
-fn dr_load_package_dependencies(package_root: String):
-    if package_root == "":
-        return
-    norm_root := pm_normalize_path(package_root)
-    if package_dependency_loaded.contains_key(norm_root):
-        return
-    package_dependency_loaded.insert(norm_root, true)
-    norm_abs := dr_abs_path(norm_root)
-    if not package_id_by_abs_dir.contains_key(norm_abs):
-        package_id_by_abs_dir.insert(norm_abs, "")
-
-    # Load local [overrides] from package manifest if present
-    manifest_path := dr_manifest_path(norm_root)
-    dr_record_config_file(manifest_path)
-    mut local_overrides: Map[String, String] := {}
-    if file_exists(manifest_path):
-        parsed_ov := pm_read_manifest(manifest_path)
-        if not parsed_ov.is_err:
-            for ov in parsed_ov.ok.overrides:
-                if ov.path.len() > 0:
-                    local_overrides.insert(ov.name, pm_normalize_path(pm_join_path(norm_root, ov.path)))
-
-    lock_path := dr_lock_path(norm_root)
-    dr_record_config_file(lock_path)
-    if file_exists(lock_path):
-        parsed_lock := pm_read_lockfile(lock_path)
-        if not parsed_lock.is_err:
-            lock := parsed_lock.ok
-            for pkg in lock.packages:
-                dir := pm_resolve_locked_package_dir(norm_root, pkg)
-                if dir.len() > 0:
-                    dr_register_package_node(pkg.id, dir)
-            for dep_name in lock.root_deps.keys():
-                if local_overrides.contains_key(dep_name):
-                    package_dependency_roots.insert(dr_dependency_key(norm_root, dep_name), local_overrides[dep_name])
-                else:
-                    target_id := lock.root_deps[dep_name]
-                    dir := package_dir_by_id.get_default(target_id, "")
-                    if dir.len() > 0:
-                        package_dependency_roots.insert(dr_dependency_key(norm_root, dep_name), dir)
-            return
-
-    if not file_exists(manifest_path):
-        return
-    parsed_m := pm_read_manifest(manifest_path)
-    if parsed_m.is_err:
-        return
-    for dep in parsed_m.ok.deps:
-        if local_overrides.contains_key(dep.name):
-            ov_dir := local_overrides[dep.name]
-            package_dependency_roots.insert(dr_dependency_key(norm_root, dep.name), ov_dir)
-            if not package_id_by_abs_dir.contains_key(dr_abs_path(ov_dir)):
-                dr_register_package_node(dr_next_unlocked_pkg_id(dep.name), ov_dir)
-        elif dep.path.len() > 0:
-            dep_dir := pm_normalize_path(pm_join_path(norm_root, dep.path))
-            package_dependency_roots.insert(dr_dependency_key(norm_root, dep.name), dep_dir)
-            if not package_id_by_abs_dir.contains_key(dr_abs_path(dep_dir)):
-                dr_register_package_node(dr_next_unlocked_pkg_id(dep.name), dep_dir)
-        elif dep.git.len() > 0 or dep.url.len() > 0:
-            owner_id := package_id_by_abs_dir.get_default(norm_abs, "")
-            package_missing_cache_hint.insert(owner_id + "|" + dep.name, "remote dependency '" + dep.name + "' is not locked yet; run 'pith package lock' or 'pith package fetch'")
-
-fn dr_first_module_segment(mod_path: String) -> String:
-    dot := mod_path.index_of(".")
-    if dot < 0:
-        return mod_path
-    return mod_path.substring(0, dot)
-
-# whether `id` stands for a package the root manifest overrides with a local
-# directory. the directory has to match: an id is a name and a version, both from
-# the package's own manifest, so a downloaded one that calls its version
-# "override" has an id that looks the same, and must not have its own lockfile
-# read in place of the root's.
-fn dr_is_override_id(id: String) -> Bool:
-    if let name = id.strip_suffix("@override"):
-        if let dir = package_overrides_by_name.get(name):
-            return dr_abs_path(dir) == package_abs_dir_by_id.get_default(id, "")
-    return false
-
-fn dr_dependency_root_for(source_path: String, dep_name: String) -> String:
-    if root_has_v1_lock:
-        owner_id := dr_find_owner_package_id(source_path)
-        key := owner_id + "|" + dep_name
-        if package_dep_id_by_owner.contains_key(key):
-            target_id := package_dep_id_by_owner[key]
-            return package_dir_by_id.get_default(target_id, "")
-        # Un-locked local [overrides] package may declare its own path deps
-        if dr_is_override_id(owner_id):
-            ov_dir := package_dir_by_id.get_default(owner_id, "")
-            if ov_dir.len() > 0:
-                dr_load_package_dependencies(ov_dir)
-                return package_dependency_roots.get_default(dr_dependency_key(ov_dir, dep_name), "")
-        return ""
-
-    if package_overrides_by_name.contains_key(dep_name):
-        ov_dir := package_overrides_by_name[dep_name]
-        if dr_abs_path(get_directory(source_path)) != dr_abs_path(ov_dir):
-            if not package_id_by_abs_dir.contains_key(dr_abs_path(ov_dir)):
-                dr_register_package_node(dep_name + "@override", ov_dir)
-            return ov_dir
-
-    package_root := dr_find_package_root(source_path)
-    if package_root == "":
-        return ""
-    norm_root := pm_normalize_path(package_root)
-    dr_load_package_dependencies(norm_root)
-    key := dr_dependency_key(norm_root, dep_name)
-    return package_dependency_roots.get_default(key, "")
-
-fn dr_missing_dep_hint(mod_path: String, source_path: String) -> String:
-    dep_name := dr_first_module_segment(mod_path)
-    owner_id := dr_find_owner_package_id(source_path)
-    key := owner_id + "|" + dep_name
-    if package_missing_cache_hint.contains_key(key):
-        return package_missing_cache_hint[key]
-    return ""
-
-fn dr_dependency_module_file(mod_path: String, source_path: String) -> String:
-    dep_name := dr_first_module_segment(mod_path)
-    dep_root := dr_dependency_root_for(source_path, dep_name)
-    if dep_root == "":
-        return ""
-    if mod_path == dep_name:
-        return pm_normalize_path(dr_root_file_for_package(dep_root))
-    rest := mod_path.substring(dep_name.len() + 1, mod_path.len())
-    rel := dots_to_slashes(rest) + ".pith"
-    if not pm_safe_rel_path(rel):
-        return ""
-    return pm_normalize_path(dr_join_path(dep_root, rel))
-
-fn dr_local_module_file(mod_path: String, source_path: String) -> String:
-    rel_path := dots_to_slashes(mod_path)
-    dir := get_directory(source_path)
-    if dir == ".":
-        return rel_path + ".pith"
-    return dir + "/" + rel_path + ".pith"
-
-fn dr_std_module_file(mod_path: String, source_path: String) -> String:
-    rel_path := dots_to_slashes(mod_path)
-    dir := get_directory(source_path)
-    if stdlib_root_directory != "":
-        return stdlib_root_directory + "/" + rel_path + ".pith"
-    if dir == ".":
-        return rel_path + ".pith"
-    return dir + "/" + rel_path + ".pith"
-
+# the file that `mod_path` means in the file at `source_path`. a file beside that one comes ahead
+# of a dependency. the path may be one of no file, or "" when a dependency would leave its
+# package.
 fn dr_resolve_module_file(mod_path: String, source_path: String) -> String:
-    if mod_path.starts_with("std.") or mod_path == "std":
-        return dr_std_module_file(mod_path, source_path)
+    beside := module_file(paths.dir(source_path), mod_path)
+    if is_std_path(mod_path):
+        return if walk.stdlib_root == "": beside else: walk.stdlib_root + "/" + module_file(".", mod_path)
 
-    owner_id := dr_find_owner_package_id(source_path)
-    rel_local := dots_to_slashes(mod_path) + ".pith"
-    if owner_id.len() == 0 or pm_safe_rel_path(rel_local):
-        local_file := dr_local_module_file(mod_path, source_path)
-        if dr_source_exists(local_file):
-            return local_file
+    can_be_beside := package_of(source_path) == "" or pm_safe_rel_path(module_file(".", mod_path))
+    if can_be_beside and dr_source_exists(beside):
+        return beside
+    dependency := dependency_module_file(mod_path, source_path)
+    if dependency != "":
+        return dependency
+    return if can_be_beside: beside else: ""
 
-    dep_file := dr_dependency_module_file(mod_path, source_path)
-    if dep_file.len() > 0:
-        return dep_file
-
-    if owner_id.len() > 0 and not pm_safe_rel_path(rel_local):
-        return ""
-    return dr_local_module_file(mod_path, source_path)
-
-# the entry source file of the package rooted at this directory: the
-# `root = "..."` key in its pith.toml, joined onto package_root. a
-# directory with no manifest, or a manifest with no root key, answers
-# <package_root>/lib.pith — the path is always non-empty and is not
-# checked for existence.
-pub fn package_root_file(package_root: String) -> String:
-    return dr_root_file_for_package(package_root)
-
-# where dep_name's own package root lives, relative paths already joined
-# onto package_root. returns "" when this package declares no dependency
-# by that name. the dependency table is read on first call for a given
-# package_root and cached until init_driver: pith.lock wins outright when
-# it exists, and pith.toml is consulted only in its absence.
-pub fn package_dependency_root(package_root: String, dep_name: String) -> String:
-    norm_root := pm_normalize_path(package_root)
-    dr_load_package_dependencies(norm_root)
-    key := dr_dependency_key(norm_root, dep_name)
-    return package_dependency_roots.get_default(key, "")
-
-# the names of every dependency this package declares, as they appear on
-# the left of `=` in the table package_dependency_root reads. only
-# entries that resolved to a path are listed, so a dependency with no
-# path is silently absent. the order is the dependency map's iteration
-# order, not manifest order — sort it if you are printing.
-pub fn package_dependency_names(package_root: String) -> List[String]:
-    norm_root := pm_normalize_path(package_root)
-    dr_load_package_dependencies(norm_root)
-    mut names: List[String] := []
-    prefix := norm_root + "|"
-    for key in package_dependency_roots.keys():
-        if let rest = key.strip_prefix(prefix):
-            names.push(rest)
-    return names
-
-# convert a dotted module path to a file path segment.
-# "std.math" -> "std/math", "foo" -> "foo"
-fn dots_to_slashes(mod_path: String) -> String:
-    return mod_path.replace(".", "/")
-
-fn dr_own_dir() -> String:
-    a := args()
-    if a.len() == 0:
-        return ""
-    mut exe := a[0]
-    if not exe.contains("/"):
-        path_env := env("PATH")
-        mut found := ""
-        for entry in path_env.split(":"):
-            if entry.len() == 0:
-                continue
-            cand := pm_join_path(entry, exe)
-            if file_exists(cand):
-                found = cand
-                break
-        exe = found
-    if exe.len() == 0:
-        return ""
-    return get_directory(exe)
+# the directory of this executable: that of the path it was started by, or the entry of PATH
+# that has it. "" when neither has a file.
+pub fn own_directory() -> String:
+    exe := args().first().unwrap_or("")
+    file := if exe.contains("/"): exe else: os.which(exe)
+    return if file == "": "" else: paths.dir(file)
 
 # the trusted toolchain root whose `std/` comes from `PITH_HOME` or paths
 # relative to the running compiler binary (`own_dir/std`, `own_dir/../std`,
@@ -1006,16 +309,12 @@ pub fn dr_trusted_stdlib_root() -> String:
     home := env("PITH_HOME")
     if home.len() > 0 and dir_exists(home + "/std"):
         return home
-    dir := dr_own_dir()
-    if dir.len() > 0:
-        if dir_exists(pm_join_path(dir, "std")):
-            return pm_normalize_path(dir)
-        parent := pm_normalize_path(pm_join_path(dir, ".."))
-        if dir_exists(pm_join_path(parent, "std")):
-            return parent
-        grand := pm_normalize_path(pm_join_path(dir, "../.."))
-        if dir_exists(pm_join_path(grand, "std")):
-            return grand
+    dir := own_directory()
+    if dir != "":
+        for above in ["", "..", "../.."]:
+            root := pm_normalize_path(pm_join_path(dir, above))
+            if dir_exists(pm_join_path(root, "std")):
+                return root
     return ""
 
 # whether a file belongs to the standard library that the program being compiled imports.
@@ -1026,11 +325,11 @@ pub fn is_std_file(file_path: String) -> Bool:
 
 # whether a file is below this directory of the toolchain, by paths that `written` has changed
 fn is_toolchain_file(file_path: String, directory: String, written: fn(String) -> String) -> Bool:
-    if file_path == "" or stdlib_root_directory == "":
+    if file_path == "" or walk.stdlib_root == "":
         return false
-    top := pm_join_path(stdlib_root_directory, directory)
+    top := pm_join_path(walk.stdlib_root, directory)
     in_top := fn(path: String, top_path: String) => written(path).starts_with(written(top_path) + "/")
-    return in_top(dr_abs_path(file_path), dr_abs_path(top)) or in_top(dr_real_path(file_path), dr_real_path(top))
+    return in_top(absolute_path(file_path), absolute_path(top)) or in_top(dr_real_path(file_path), dr_real_path(top))
 
 # whether a file is a module of `std.runtime`. the functions there trust their arguments, so
 # only the standard library can import it. a file system may take capital letters for small ones.
@@ -1045,61 +344,38 @@ fn is_runtime_file(file_path: String) -> Bool:
 pub fn can_import(source_path: String, file_path: String) -> Bool:
     return not is_runtime_file(file_path) or is_std_file(source_path)
 
-# the toolchain root whose std/ is used: the trusted toolchain root first
-# (`PITH_HOME` or compiler-binary-relative), falling back to walking upward
-# from `start_dir` only when no trusted toolchain root is available.
-pub fn dr_find_stdlib_root_from_dir(start_dir: String) -> String:
+# the toolchain root whose `std/` is used for a program in `directory`: the trusted one, or
+# without that the nearest directory at or above this one that has a `std/`.
+pub fn stdlib_root_from(directory: String) -> String:
     trusted := dr_trusted_stdlib_root()
-    if trusted.len() > 0:
+    if trusted != "":
         return trusted
-    mut dir := start_dir
-    if dir == "":
-        dir = "."
-    mut depth := 0
-    while depth < 20:
-        test_path := dir + "/std"
-        if dir_exists(test_path):
-            return dir
-        parent := get_directory(dir)
-        if parent == dir:
-            if dir == ".":
-                cwd := os.cwd()
-                if cwd != "" and cwd != ".":
-                    cwd_parent := get_directory(cwd)
-                    if cwd_parent != cwd:
-                        dir = cwd_parent
-                        depth += 1
-                        continue
-            break
-        dir = parent
-        depth += 1
-    return ""
+    return pm_directory_above(directory, fn(each: String) => dir_exists(each + "/std"))
 
 # the toolchain root whose std/ a file at `source_path` imports from.
 pub fn dr_find_stdlib_root(source_path: String) -> String:
-    return dr_find_stdlib_root_from_dir(get_directory(source_path))
+    return stdlib_root_from(paths.dir(source_path))
 
-# the line and column of each import declaration in `imports`, as two
-# parallel lists, for the E247 report resolve_import_list makes when one
-# of them resolves to no file.
-pub fn import_positions(root_idx: Int, imports: List[String]) -> (List[Int], List[Int]):
-    mut lines: List[Int] := []
-    mut cols: List[Int] := []
-    for mod_path in imports:
-        pos := dr_import_position(root_idx, mod_path)
-        lines.push(pos.0)
-        cols.push(pos.1)
-    return (lines, cols)
+# where the module `root` imports each of `imports`, as lines and columns: the first import of a
+# module that two of them name.
+pub fn import_positions(root: Int, imports: List[String]) -> List[(Int, Int)]:
+    mut found: Map[String, (Int, Int)] := {}
+    for child in get_node(root).children:
+        spec := parse_import_spec(child)
+        if spec.kind == "":
+            break
+        node := get_node(unwrap_pub(child))
+        _first := found.get_or_insert(spec.module_path, (node.line, node.col))
+    return imports.map(fn(path: String) => found[path])
 
 # resolve imports recursively via DFS.
 # returns module roots in dependency order (leaves first).
 pub fn resolve_imports(root_idx: Int, source_path: String) -> List[Int]!:
     mut roots: List[Int] := []
-    if driver_parse_diagnostics.len() > 0:
+    if not walk.errors.is_empty():
         return roots
     imports := find_imports(root_idx)
-    positions := import_positions(root_idx, imports)
-    resolved := resolve_import_list(imports, positions.0, positions.1, source_path)!
+    resolved := resolve_import_list(imports, import_positions(root_idx, imports), source_path)!
     respell_imports(root_idx, source_path)
     return resolved
 
@@ -1108,9 +384,8 @@ pub fn resolve_imports(root_idx: Int, source_path: String) -> List[Int]!:
 # these modules need, and then the program has it as a module too. `linked` are the modules
 # whose builtins the program gets from the library.
 pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool, linked: List[String]) -> List[Int]!:
-    entry := dr_abs_path(source_path)
-    files_being_checked.remove(entry)
-    visited_files.remove(entry)
+    unfinished_files.clear()
+    walk.visited.remove(absolute_path(source_path))
     mut roots: List[Int] := []
     mut wanted: List[String] := if emit_tests: [TESTING] else: []
     # these modules have imports, and call builtins too
@@ -1126,8 +401,8 @@ pub fn resolve_builtin_modules(source_path: String, emit_tests: Bool, linked: Li
         next = node_count()
         # the order of a set varies
         wanted = wanted.sort()
-        nowhere := wanted.map(fn(_module: String) => 0)
-        roots.extend(walk_imports(wanted, nowhere, nowhere, source_path, true)!)
+        nowhere := wanted.map(fn(_module: String) => (0, 0))
+        roots.extend(walk_imports(wanted, nowhere, source_path, true)!)
         wanted.clear()
     return roots
 
@@ -1171,187 +446,124 @@ pub fn startup_order(import_roots: List[Int]) -> List[Int]:
     order.extend(import_roots.filter(fn(root: Int) => not is_first.contains(root)))
     return order
 
-# the import walk from a list of module paths rather than a root node,
-# with the line and column of each import declaration alongside for the
-# E247 report. this is what lets a caller parse the entry file, take its
-# imports, and walk them before the entry file's nodes exist in the
-# arena — the language server does that so the imports' nodes come
-# first and keep their indices from one analysis to the next.
-pub fn resolve_import_list(imports: List[String], lines: List[Int], cols: List[Int], source_path: String) -> List[Int]!:
-    return walk_imports(imports, lines, cols, source_path, false)!
+# resolve_imports for a list of module paths, with the place of each import for the errors. the
+# language server reads the entry file first, takes its nodes out of the arena and walks its
+# imports, so that these come first and keep their nodes from one analysis to the next.
+pub fn resolve_import_list(imports: List[String], positions: List[(Int, Int)], source_path: String) -> List[Int]!:
+    return walk_imports(imports, positions, source_path, false)!
 
 # `for_builtins` is set when the compiler itself asks for the modules, and not the file
-fn walk_imports(imports: List[String], lines: List[Int], cols: List[Int], source_path: String, for_builtins: Bool) -> List[Int]!:
+fn walk_imports(imports: List[String], positions: List[(Int, Int)], source_path: String, for_builtins: Bool) -> List[Int]!:
     mut roots: List[Int] := []
-    if driver_parse_diagnostics.len() > 0:
+    if not walk.errors.is_empty():
         return roots
-    for mod_path, position in imports:
+    for mod_path, i in imports:
+        (line, col) := positions[i]
         resolve_started := time.mono_nanos()
         file_path := dr_resolve_module_file(mod_path, source_path)
-        import_resolve_us = import_resolve_us + (time.mono_nanos() - resolve_started) / 1000
-        # an unresolvable import used to fail silently: read_file below
-        # would return an error result that vanished on the way out, so
-        # `import fs` (should be `std.fs`) checked clean and emitted
-        # nothing. report it here as a proper diagnostic instead.
+        import_timings.resolve_us += (time.mono_nanos() - resolve_started) / 1000
         if not dr_source_exists(file_path):
-            mut hint := dr_missing_dep_hint(mod_path, source_path)
-            if hint.len() == 0:
+            mut hint := missing_dependency_reason(mod_path, source_path)
+            if hint == "":
                 hint = "check the module path; standard modules are imported as std.<name>"
-            driver_parse_diagnostics = [Diagnostic("error", "E247", "cannot find module '" + mod_path + "'", source_path, lines[position], cols[position], hint)]
+            walk.errors = [Diagnostic("error", "E247", "cannot find module '" + mod_path + "'", source_path, line, col, hint)]
             return roots
         # the place of the file counts, since a link or a package gives it another module path
         if not for_builtins and not can_import(source_path, file_path):
-            driver_parse_diagnostics = [Diagnostic("error", "E333", "only the standard library can import '" + mod_path + "', which is a part of Pith's runtime", source_path, lines[position], cols[position], "use a builtin or another module of std that has what you need")]
+            walk.errors = [Diagnostic("error", "E333", "only the standard library can import '" + mod_path + "', which is a part of Pith's runtime", source_path, line, col, "use a builtin or another module of std that has what you need")]
             return roots
-        walk_edge_paths.push(mod_path)
-        walk_edge_sources.push(source_path)
-        walk_edge_files.push(file_path)
-        visit_key := dr_abs_path(file_path)
+        walk.edges.push(ImportEdge(source_path, mod_path, file_path))
+        visit_key := absolute_path(file_path)
         canon_path := dr_module_name(mod_path, visit_key)
         if canon_path != mod_path:
-            import_respellings.insert(import_respelling_key(source_path, mod_path), canon_path)
-        # check for import cycles before skipping already-visited files:
-        # a file still in files_being_checked is currently on the active DFS
-        # stack, so reaching it again means a circular dependency.
-        if files_being_checked.contains_key(visit_key):
-            mut cycle_msg := "import cycle detected: " + file_path
-            for checking_path in files_being_checked.keys():
-                cycle_msg = cycle_msg + " -> " + checking_path
-            driver_parse_diagnostics = [Diagnostic("error", "E235", cycle_msg, source_path, lines[position], cols[position], "break the circular import by extracting shared declarations into a separate module")]
+            walk.respellings.insert(import_respelling_key(source_path, mod_path), canon_path)
+        # a file that is not finished imports this one, by itself or through others
+        if let first = unfinished_files.index_of(visit_key):
+            mut cycle := unfinished_files.slice(first, unfinished_files.len())
+            cycle.push(visit_key)
+            walk.errors = [Diagnostic("error", "E235", "import cycle detected: " + cycle.join(" -> "), source_path, line, col, "break the circular import by extracting shared declarations into a separate module")]
             return roots
-        if visited_files.contains_key(visit_key):
+        if walk.visited.contains(visit_key):
             continue
-        files_being_checked.insert(visit_key, true)
-        visited_files.insert(visit_key, true)
+        unfinished_files.push(visit_key)
+        walk.visited.add(visit_key)
         read_started := time.mono_nanos()
         content := dr_read_source(file_path) catch:
-            driver_parse_diagnostics = [unreadable_source_diagnostic(file_path)]
+            walk.errors = [unreadable_source_diagnostic(file_path)]
             return roots
-        walk_read_files.push(file_path)
-        walk_contents.push(content)
+        walk.read_files.push(ReadFile(file_path, content))
         lex_started := time.mono_nanos()
-        tokens := lex_all(if keeps_tests_of(canon_path): content else: dr_strip_imported_tests(content))
+        tokens := lex_all(if keeps_tests_of(canon_path): content else: without_tests(content))
         range_start := node_count()
         parse_started := time.mono_nanos()
         set_defers_bodies(defers_std_bodies and has_deferrable_bodies(canon_path, file_path))
         mod_root := parse_with_file(tokens, file_path)
         set_defers_bodies(false)
         parse_ended := time.mono_nanos()
-        import_read_us = import_read_us + (lex_started - read_started) / 1000
-        import_lex_us = import_lex_us + (parse_started - lex_started) / 1000
-        import_parse_us = import_parse_us + (parse_ended - parse_started) / 1000
-        import_timed_files.push(file_path)
-        import_timed_us.push((parse_ended - read_started) / 1000)
+        import_timings.read_us += (lex_started - read_started) / 1000
+        import_timings.lex_us += (parse_started - lex_started) / 1000
+        import_timings.parse_us += (parse_ended - parse_started) / 1000
+        import_timings.files.push((file_path, (parse_ended - read_started) / 1000))
         if parser_has_errors():
-            driver_parse_diagnostics = parser_diagnostics()
+            walk.errors = parser_diagnostics()
             return roots
-        record_module_node_range(range_start, node_count(), file_path)
-        resolved_module_paths.insert(mod_root, canon_path)
-        resolved_module_files.insert(mod_root, file_path)
+        note_file_nodes(range_start, node_count(), file_path)
+        walk.module_paths.insert(mod_root, canon_path)
+        walk.module_files.insert(mod_root, file_path)
         sub_roots := resolve_imports(mod_root, file_path)!
-        if driver_parse_diagnostics.len() > 0:
+        if not walk.errors.is_empty():
             return roots
-        files_being_checked.remove(visit_key)
+        unfinished_files.pop()
         roots.extend(sub_roots)
         roots.push(mod_root)
     return roots
 
-# initialize driver state for import resolution.
-# sets up stdlib root and resets the visited and checking maps.
+# forget the last program, ahead of resolve_imports. the arena holds the nodes of the entry file
+# at `source_path` and no others.
 pub fn init_driver(source_path: String):
     begin_driver(source_path, false)
-    # every caller parses the entry file before calling init_driver, so
-    # the arena's current contents are exactly the root module's nodes
-    record_module_node_range(0, node_count(), source_path)
+    note_file_nodes(0, node_count(), source_path)
 
-# init_driver without the entry file's node range: for a caller that
-# parses the entry file after the walk rather than before it, and records
-# the range itself with record_entry_node_range once the nodes exist.
+# the same for a caller that puts the nodes of the entry file into the arena after the walk, and
+# calls record_entry_node_range then.
 #
 # `with_tests` keeps the tests of the imported files, which the language server needs: they
 # use names too, so a rename changes them. the standard library's tests take time to check
 # and matter only to who edits that library.
 pub fn begin_driver(source_path: String, with_tests: Bool):
-    if not stdlib_root_known:
-        cached_stdlib_root = dr_find_stdlib_root(source_path)
-        stdlib_root_known = true
-    stdlib_root_directory = cached_stdlib_root
-    driver_cwd = os.cwd()
+    if found_stdlib_root == none:
+        found_stdlib_root = dr_find_stdlib_root(source_path)
+    load_packages(source_path)
+    entry := absolute_path(source_path)
+    walk = ImportWalk(stdlib_root: found_stdlib_root.unwrap_or(""), entry_directory: paths.dir(entry), visited: {entry})
+    unfinished_files = [entry]
+    import_timings = WalkTimings()
+    runtime_files.clear()
     keeps_tests = with_tests
     keeps_std_tests = is_std_file(source_path)
-    runtime_files.clear()
-    visited_files.clear()
-    files_being_checked.clear()
-    driver_parse_diagnostics.clear()
-    resolved_module_paths.clear()
-    resolved_module_files.clear()
-    package_dependency_loaded.clear()
-    package_dependency_roots.clear()
-    root_package_dir = ""
-    root_has_v1_lock = false
-    package_id_by_abs_dir.clear()
-    package_dir_by_id.clear()
-    package_abs_dir_by_id.clear()
-    package_dep_id_by_owner.clear()
-    package_missing_cache_hint.clear()
-    package_overrides_by_name.clear()
-    package_root_file_by_dir.clear()
-    package_unlocked_seq = 0
-    walk_config_files.clear()
-    walk_config_contents.clear()
-    reset_import_timings()
-    module_range_starts.clear()
-    module_range_ends.clear()
-    module_range_files.clear()
-    walk_edge_paths.clear()
-    module_names.clear()
-    import_respellings.clear()
-    walk_edge_sources.clear()
-    walk_edge_files.clear()
-    walk_read_files.clear()
-    walk_contents.clear()
-    dr_load_root_package_graph(source_path)
-    entry_abs := dr_abs_path(source_path)
-    entry_directory = get_directory(entry_abs)
-    files_being_checked.insert(entry_abs, true)
-    visited_files.insert(entry_abs, true)
 
-# attribute the arena slice [start, end) to the entry file. the slice
-# has to come after every range recorded by the walk, because
-# file_for_node searches the ranges in ascending order of their starts.
+# note that the nodes from `start` to the one before `end` are from the entry file. they have to
+# come after those of the imports, because file_for_node looks for a node in that order.
 pub fn record_entry_node_range(start: Int, end: Int, source_path: String):
-    record_module_node_range(start, end, source_path)
+    note_file_nodes(start, end, source_path)
 
-# whatever went wrong during the import walk: an E247 for a module path
-# that resolves to no file, or the parser's own diagnostics for an
-# imported file that failed to parse. the entry file's parse errors are
-# not in here — the caller parses that itself before calling init_driver.
-# init_driver clears the list, so read it after resolve_imports and
-# before starting the next compile.
+# why the walk stopped: an import of a module that is nowhere, or the errors of the parser in an
+# imported file. those of the entry file are not here, since its caller parses it.
 pub fn get_driver_parse_diagnostics() -> List[Diagnostic]:
-    return driver_parse_diagnostics
+    return walk.errors
 
-# true when the import walk gave up. resolve_imports returns the roots
-# it had managed to collect so far rather than an error, so check this
-# before running the checker over that list — otherwise you check a
-# truncated build and report follow-on errors instead of the real one.
+# whether the walk stopped. resolve_imports then returns the modules that it had read so far, which
+# are not for the checker.
 pub fn driver_has_parse_errors() -> Bool:
-    return driver_parse_diagnostics.len() > 0
+    return not walk.errors.is_empty()
 
-# the dotted path ("std.fs") the import walk used to reach this module
-# root, or "" for a root the walk did not produce — including the entry
-# file's own root, which is never recorded. callers push this into
-# set_checker_module_path before checking the module so its declarations
-# get qualified names.
+# the name of the module at `root`, such as "std.fs", or "" for the entry file.
 pub fn get_resolved_module_path(root_idx: Int) -> String:
-    return resolved_module_paths.get_default(root_idx, "")
+    return walk.module_paths.get_default(root_idx, "")
 
-# the file the import walk parsed to produce this module root, or "" for
-# a root it did not produce (the entry file's root included). this is
-# what a diagnostic raised while checking the module should name, so
-# callers set it via set_checker_file_path alongside the module path.
+# the file of the module at `root`, or "" for the entry file.
 pub fn get_resolved_module_file(root_idx: Int) -> String:
-    return resolved_module_files.get_default(root_idx, "")
+    return walk.module_files.get_default(root_idx, "")
 
 fn modules_for(source: String) -> String:
     start := node_count()

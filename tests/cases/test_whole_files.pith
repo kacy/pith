@@ -179,11 +179,15 @@ fn text_that_grows(dir: String) -> Bool!:
     assert(read_file(path)! == text)
     return (await writer)!
 
+# each round has a new file. if one that was cut off gets longer again during a read, linux
+# can give zeros that nobody wrote.
 fn cut_off(path: String, text: String, is_done: AtomicInt) -> Bool!:
+    whole := path + ".new"
     for _i in 0..30:
-        write_file(path, text)!
+        write_file(whole, text)!
+        assert(rename_file(whole, path))
         sleep(1)
-        write_file(path, "a line\n")!
+        write_file(path, "")!
     is_done.store(1)
     return true
 

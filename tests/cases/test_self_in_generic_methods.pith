@@ -1,0 +1,90 @@
+# `self` as a value in a method that has type parameters of its own: matched on, compared, passed
+# on, returned, kept, printed and used in a closure.
+
+struct Tag:
+    name: String
+
+impl Tag:
+    fn show() -> String:
+        return "<{self.name}>"
+
+    fn printed[T](value: T) -> String:
+        return "{self} {value}"
+
+    fn passed[T](value: T) -> Int:
+        return name_length(self)
+
+    fn returned[T](value: T) -> Tag:
+        return self
+
+    fn bound[T](value: T) -> String:
+        kept := self
+        return kept.name
+
+    fn listed[T](value: T, times: Int) -> List[Tag]:
+        mut tags := [self]
+        for _ in 1..times:
+            tags.push(self)
+        return tags
+
+    fn paired[T](value: T) -> (Tag, T):
+        return (self, value)
+
+    fn captured[T](value: T) -> fn() -> String:
+        return fn() => "{name_length(self)} {value}"
+
+    fn chosen[T](value: T, is_self: Bool) -> Tag:
+        return if is_self: self else: Tag("other")
+
+struct Box[T]:
+    item: T
+
+impl Box[T]:
+    fn with[U](other: U) -> (Box[T], U):
+        return (self, other)
+
+fn name_length(tag: Tag) -> Int:
+    return tag.name.len()
+
+enum Compare:
+    Less
+    Same
+    Near(Int)
+
+impl Compare:
+    fn fits[T](left: T, right: T, distance: fn(T, T) -> Int) -> Bool:
+        return match self:
+            Compare.Less => distance(left, right) < 0
+            Compare.Same => distance(left, right) == 0
+            Compare.Near(most) => abs(distance(left, right)) <= most
+
+    fn is_same[T](value: T) -> Bool:
+        if self == Compare.Same:
+            return true
+        return false
+
+    fn asked[T](value: T) -> String:
+        return describe(self)
+
+fn describe(compare: Compare) -> String:
+    return match compare:
+        Compare.Less => "less"
+        Compare.Same => "same"
+        Compare.Near(most) => "near {most}"
+
+fn between(left: Int, right: Int) -> Int:
+    return left - right
+
+fn lengths(left: String, right: String) -> Int:
+    return left.len() - right.len()
+
+fn main():
+    for round in 0..3:
+        tag := Tag("tag {round}")
+        print("{tag.printed(1)} {tag.printed("text")} {tag.passed(2.5)} {tag.returned(1)} {tag.bound("a")}")
+        print("{tag.listed("x", 3).len()} {tag.listed(1, 2)[1]} {tag.paired("kept {round}").1} {tag.paired(4).0}")
+        print("{tag.captured("in {round}")()} {tag.chosen(1, true)} {tag.chosen("", false)}")
+        pair := Box("item {round}").with([round])
+        print("{pair.0.item} {pair.1.len()}")
+    for compare in [Compare.Less, Compare.Same, Compare.Near(2)]:
+        print("{compare.fits(1, 3, between)} {compare.fits("abc", "xyz", lengths)} {compare.is_same(1)} {compare.asked("")}")

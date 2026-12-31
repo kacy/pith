@@ -1,5 +1,5 @@
-; inline fast paths, the llvm twins of ir_consumer/fast_paths. every one is
-; alwaysinline and falls back to the runtime function it stands in for.
+; inline fast paths, the llvm twins of backend/cranelift/src/ir_consumer/fast_paths. every
+; one is alwaysinline and falls back to the runtime function it stands in for.
 
 @PITH_PREEMPT_REQUESTED = external hidden global i32, align 4
 @PITH_RUNTIME_SWITCHES = external hidden global i8, align 1

@@ -1,21 +1,19 @@
-//! Which named variables of a function never hold a negative Int.
+//! What the named variables of a function can hold: an interval for each.
 //!
-//! A checked `+`, `-` or `*` needs less of a check when an operand is known
-//! to be at least zero (see `emit_checked_int_arith`): `a - b` of two such
-//! operands cannot overflow, `x * 3` can only overflow upward, and `a + b`
-//! with `b >= 0` overflows exactly when the wrapped sum comes out below `a`.
-//! These operands are mostly loads of loop counters, indexes, lengths and the
-//! sums built from them, so the analysis works on variables.
+//! A checked `+`, `-` or `*` needs less of a check when its operands are known to be in
+//! some range (see `emit_checked_int_arith`): `a - b` of two that are at least zero can't
+//! overflow, `x * 3` can only overflow upward, and `a + b` with `b >= 0` overflows exactly
+//! when the wrapped sum comes out below `a`. These operands are mostly loads of loop
+//! counters, indexes, lengths and the sums built from them, so the analysis works on
+//! variables.
 //!
-//! A variable is written only by `store` (and a parameter on entry), so it is
-//! never negative when every value stored to it is not: a constant of at
-//! least zero, a length, a load of a variable that is never negative, or a
-//! checked or exact sum or product of two such values. A checked op that
-//! would leave the range stops the program instead, and an exact op
-//! (`addnsw`) is one the front end proved stays in range. Variables that
-//! feed one another are settled together: start from every variable, drop
-//! each one with a store not shown to be non-negative, and repeat until
-//! nothing drops.
+//! A variable is written only by `store` (and a parameter on entry), so its interval is the
+//! smallest one with every value that is stored in it. `Source` says what a value is made
+//! of, and so what it can be, from the intervals of its operands. A checked op that would
+//! leave the range of an Int stops the program instead, and an exact op (`addnsw`) is one
+//! the front end proved stays in it. Variables that feed one another are settled together:
+//! start from the zero that each has at first, and join in what is stored until nothing
+//! grows. A bound that keeps growing goes all the way out.
 
 use std::collections::{HashMap, HashSet};
 
@@ -147,7 +145,7 @@ impl IntRange {
             return Self::ANY;
         }
         if shift.lo >= 1 {
-            let min_s = (shift.lo as u32).min(63);
+            let min_s = shift.lo.min(63) as u32;
             let hi = if self.lo >= 0 {
                 ((self.hi as u64) >> min_s) as i64
             } else {
@@ -287,140 +285,179 @@ impl IntRange {
         IntRange { lo, hi }
     }
 
-    /// Fixed result range of an unshadowed runtime builtin call, when known.
+    const fn new(lo: i64, hi: i64) -> Self {
+        Self { lo, hi }
+    }
+
+    /// How to get the range of an operation's result from those of its operands.
+    fn operation(op: &str) -> Option<fn(Self, Self) -> Self> {
+        Some(match op {
+            "band" => Self::band,
+            "bor" | "bxor" => Self::bor_or_bxor,
+            "shr" => Self::ushr,
+            "shl" => Self::shl,
+            "rotl32" | "rotr32" => |_, _| Self::new(0, u32::MAX as i64),
+            "addc" | "addnsw" => |a, b| a.add(b, true),
+            "add" => |a, b| a.add(b, false),
+            "subc" => |a, b| a.sub(b, true),
+            "sub" => |a, b| a.sub(b, false),
+            "mulc" => |a, b| a.mul(b, true),
+            "mul" => |a, b| a.mul(b, false),
+            "div" => Self::sdiv,
+            "mod" => Self::srem,
+            "urem" => Self::urem,
+            _ => return None,
+        })
+    }
+
+    /// The range of a runtime call's result, when `CALL_RESULTS` has it.
     pub(crate) fn call_result(fname: &str) -> Option<Self> {
-        if LENGTH_CALLS.contains(&fname) {
-            return Some(Self::NONNEG);
-        }
-        match fname {
-            "bytes_get"
-            | "bytes_get_strict"
-            | "pith_load_u8"
-            | "UInt8"
-            | "pith_wrapping_uint8" => Some(Self {
-                lo: 0,
-                hi: u8::MAX as i64,
-            }),
-            "pith_load_u16"
-            | "UInt16"
-            | "pith_wrapping_uint16"
-            | "bytes_mask_eq16"
-            | "pith_mask_eq16"
-            | "pith_json_mask16"
-            | "bytes_mask_any4_16"
-            | "bytes_mask_lt16" => Some(Self {
-                lo: 0,
-                hi: u16::MAX as i64,
-            }),
-            "pith_int_trailing_zeros" | "pith_int_leading_zeros" => Some(Self { lo: 0, hi: 64 }),
-            "pith_load_u32"
-            | "UInt32"
-            | "pith_wrapping_uint32" => Some(Self {
-                lo: 0,
-                hi: u32::MAX as i64,
-            }),
-            "Int8" | "pith_wrapping_int8" => Some(Self {
-                lo: i8::MIN as i64,
-                hi: i8::MAX as i64,
-            }),
-            "Int16" | "pith_wrapping_int16" => Some(Self {
-                lo: i16::MIN as i64,
-                hi: i16::MAX as i64,
-            }),
-            "Int32" | "pith_wrapping_int32" => Some(Self {
-                lo: i32::MIN as i64,
-                hi: i32::MAX as i64,
-            }),
-            "UInt" | "UInt64" => Some(Self::NONNEG),
-            // `pith_cstring_byte_at` returns -1 on out-of-bounds, 0..=255 in bounds.
-            "pith_cstring_byte_at" => Some(Self { lo: -1, hi: 255 }),
-            "pith_cstring_byte_at_strict" => Some(Self { lo: 0, hi: 255 }),
-            _ => None,
-        }
+        let found = CALL_RESULTS.iter().find(|(_, names)| names.contains(&fname));
+        found.map(|&(range, _)| range)
     }
 }
 
-/// Runtime calls whose result is a length or a count, never below zero.
-/// Every entry must be a real key in `runtime/abi/runtime_functions.txt`.
-pub(crate) const LENGTH_CALLS: &[&str] = &[
-    "pith_cstring_len",
-    "pith_list_len",
-    "bytes_len",
+/// What the results of runtime calls can be, for the calls that can't give every word.
+const CALL_RESULTS: &[(IntRange, &[&str])] = &[
+    (IntRange::NONNEG, &["pith_cstring_len", "pith_list_len", "bytes_len", "UInt", "UInt64"]),
+    (IntRange::new(0, 64), &["pith_int_trailing_zeros", "pith_int_leading_zeros"]),
+    (
+        IntRange::new(0, u8::MAX as i64),
+        &[
+            "bytes_get",
+            "bytes_get_strict",
+            "pith_cstring_byte_at_strict",
+            "pith_load_u8",
+            "UInt8",
+            "pith_wrapping_uint8",
+        ],
+    ),
+    // -1 is for an index that no byte has
+    (IntRange::new(-1, u8::MAX as i64), &["pith_cstring_byte_at"]),
+    (
+        IntRange::new(0, u16::MAX as i64),
+        &[
+            "bytes_mask_eq16",
+            "bytes_mask_any4_16",
+            "bytes_mask_lt16",
+            "pith_mask_eq16",
+            "pith_json_mask16",
+            "pith_load_u16",
+            "UInt16",
+            "pith_wrapping_uint16",
+        ],
+    ),
+    (IntRange::new(0, u32::MAX as i64), &["pith_load_u32", "UInt32", "pith_wrapping_uint32"]),
+    (IntRange::new(i8::MIN as i64, i8::MAX as i64), &["Int8", "pith_wrapping_int8"]),
+    (IntRange::new(i16::MIN as i64, i16::MAX as i64), &["Int16", "pith_wrapping_int16"]),
+    (IntRange::new(i32::MIN as i64, i32::MAX as i64), &["Int32", "pith_wrapping_int32"]),
 ];
 
 fn reg_of(token: &str) -> Option<usize> {
     token.parse::<usize>().ok()
 }
 
+/// Where the value in a register comes from, as far as it says what the value can be.
 #[derive(Clone, Copy)]
-enum RangeDef<'a> {
-    Const(i64),
-    Bounded(IntRange),
-    Load(&'a str),
-    Band(usize, usize),
-    BorOrBxor(usize, usize),
-    Shr(usize, usize),
-    Shl(usize, usize),
-    Add(usize, usize, bool),
-    Sub(usize, usize, bool),
-    Mul(usize, usize, bool),
-    SDiv(usize, usize),
-    SRem(usize, usize),
-    URem(usize, usize),
-    Unknown,
+pub(crate) enum Source<'a> {
+    Known(IntRange),
+    Variable(&'a str),
+    /// What an operation makes of the values in two registers.
+    Operation(fn(IntRange, IntRange) -> IntRange, usize, usize),
+}
+
+impl<'a> Source<'a> {
+    const UNKNOWN: Self = Source::Known(IntRange::ANY);
+
+    /// The source of the result of an instruction.
+    pub(crate) fn of(parts: &[&'a str], is_user_function: impl Fn(&str) -> bool) -> Self {
+        let known = match parts[..] {
+            ["iconst", _, value, ..] => value.parse().ok().map(IntRange::exact),
+            ["load", _, name, ..] => return Source::Variable(name),
+            ["call", _, name, _, ..] if !is_user_function(name) => IntRange::call_result(name),
+            ["array_load", _, kind, ..] => Some(IntRange::of_element(kind)),
+            [op, _, a, b, ..] => match (IntRange::operation(op), reg_of(a), reg_of(b)) {
+                (Some(operation), Some(a), Some(b)) => return Source::Operation(operation, a, b),
+                _ => None,
+            },
+            _ => None,
+        };
+        known.map_or(Self::UNKNOWN, Source::Known)
+    }
+
+    /// What the value can be, from what the registers and the variables can hold.
+    pub(crate) fn range(
+        self,
+        mut register: impl FnMut(usize) -> IntRange,
+        variable: impl Fn(&str) -> Option<IntRange>,
+    ) -> IntRange {
+        match self {
+            Source::Known(range) => range,
+            Source::Variable(name) => variable(name).unwrap_or(IntRange::ANY),
+            Source::Operation(operation, a, b) => {
+                let a = register(a);
+                operation(a, register(b))
+            }
+        }
+    }
 }
 
 fn is_single_dest_ir_op(op: &str) -> bool {
-    matches!(
-        op,
-        "fconst"
-            | "strref"
-            | "bnot"
-            | "rotl64"
-            | "rotr64"
-            | "and"
-            | "or"
-            | "fadd"
-            | "fsub"
-            | "fmul"
-            | "fdiv"
-            | "feq"
-            | "fneq"
-            | "flt"
-            | "fgt"
-            | "flte"
-            | "fgte"
-            | "uaddc"
-            | "usubc"
-            | "umulc"
-            | "udiv"
-            | "eq"
-            | "neq"
-            | "lt"
-            | "gt"
-            | "lte"
-            | "gte"
-            | "ult"
-            | "ugt"
-            | "ulte"
-            | "ugte"
-            | "concat"
-            | "concatn"
-            | "appendn"
-            | "callc"
-            | "calli"
-            | "salloc"
-            | "optflag"
-            | "optval"
-            | "field"
-            | "funcref"
-            | "closure_ref"
-            | "closure_stack"
-            | "tuple_stack"
-            | "array_addr"
-            | "array_field"
-            | "array_at"
-    )
+    IntRange::operation(op).is_some()
+        || matches!(
+            op,
+            "iconst"
+                | "load"
+                | "call"
+                | "array_load"
+                | "fconst"
+                | "strref"
+                | "bnot"
+                | "rotl64"
+                | "rotr64"
+                | "and"
+                | "or"
+                | "fadd"
+                | "fsub"
+                | "fmul"
+                | "fdiv"
+                | "feq"
+                | "fneq"
+                | "flt"
+                | "fgt"
+                | "flte"
+                | "fgte"
+                | "uaddc"
+                | "usubc"
+                | "umulc"
+                | "udiv"
+                | "eq"
+                | "neq"
+                | "lt"
+                | "gt"
+                | "lte"
+                | "gte"
+                | "ult"
+                | "ugt"
+                | "ulte"
+                | "ugte"
+                | "concat"
+                | "concatn"
+                | "appendn"
+                | "callc"
+                | "calli"
+                | "salloc"
+                | "optflag"
+                | "optval"
+                | "field"
+                | "funcref"
+                | "closure_ref"
+                | "closure_stack"
+                | "tuple_stack"
+                | "array_addr"
+                | "array_field"
+                | "array_at"
+        )
 }
 
 fn is_no_dest_ir_op(op: &str) -> bool {
@@ -432,21 +469,19 @@ fn is_no_dest_ir_op(op: &str) -> bool {
         || op.starts_with("//")
 }
 
-/// Compute provable signed `[lo, hi]` bounds for local variables in a function
-/// body using forward abstract interpretation with widening. Every non-param
-/// local starts at `0` (matching `FuncLowerer`'s zero-init prologue) and joins
-/// all stored values; after two updates to a variable, growing bounds widen to
-/// `0`/`i64::MIN` or `i64::MAX` so loop accumulators converge in O(V) steps.
+/// What each variable of a function body can hold. Parameters, globals and variables that can
+/// hold anything are left out. From the third change of a variable on, a bound that still grows
+/// goes to `i64::MIN` or `i64::MAX`, so the sums of a loop settle after a few rounds.
 pub(crate) fn var_ranges(
     tokenized: &[Vec<&str>],
     param_names: &[String],
     is_global: impl Fn(&str) -> bool,
     is_user_function: impl Fn(&str) -> bool,
 ) -> HashMap<String, IntRange> {
-    let mut defs: HashMap<usize, Vec<RangeDef>> = HashMap::new();
+    let mut sources: HashMap<usize, Vec<Source>> = HashMap::new();
     let mut stores: Vec<(&str, Option<usize>)> = Vec::new();
-    for i in 0..param_names.len() {
-        defs.entry(i).or_default().push(RangeDef::Unknown);
+    for param in 0..param_names.len() {
+        sources.insert(param, vec![Source::UNKNOWN]);
     }
 
     for parts in tokenized {
@@ -455,99 +490,16 @@ pub(crate) fn var_ranges(
             stores.push((parts[1], reg_of(parts[2])));
             continue;
         }
-        if is_no_dest_ir_op(op) {
-            continue;
-        }
-        if op == "rcall" {
-            for idx in [1usize, 2usize] {
-                if let Some(reg) = parts.get(idx).and_then(|t| reg_of(t)) {
-                    defs.entry(reg).or_default().push(RangeDef::Unknown);
-                }
-            }
-            continue;
-        }
-        let first = parts.get(1).and_then(|t| reg_of(t));
-        let def = match op {
-            "iconst" if parts.len() >= 3 => match parts[2].parse::<i64>() {
-                Ok(v) => RangeDef::Const(v),
-                Err(_) => RangeDef::Unknown,
-            },
-            "load" if parts.len() >= 3 => RangeDef::Load(parts[2]),
-            "band" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Band(a, b),
-                _ => RangeDef::Unknown,
-            },
-            "bor" | "bxor" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::BorOrBxor(a, b),
-                _ => RangeDef::Unknown,
-            },
-            "shr" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Shr(a, b),
-                _ => RangeDef::Unknown,
-            },
-            "shl" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Shl(a, b),
-                _ => RangeDef::Unknown,
-            },
-            "rotl32" | "rotr32" if parts.len() >= 4 => RangeDef::Bounded(IntRange {
-                lo: 0,
-                hi: u32::MAX as i64,
-            }),
-            "addc" | "addnsw" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Add(a, b, true),
-                _ => RangeDef::Unknown,
-            },
-            "add" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Add(a, b, false),
-                _ => RangeDef::Unknown,
-            },
-            "subc" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Sub(a, b, true),
-                _ => RangeDef::Unknown,
-            },
-            "sub" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Sub(a, b, false),
-                _ => RangeDef::Unknown,
-            },
-            "mulc" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Mul(a, b, true),
-                _ => RangeDef::Unknown,
-            },
-            "mul" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::Mul(a, b, false),
-                _ => RangeDef::Unknown,
-            },
-            "div" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::SDiv(a, b),
-                _ => RangeDef::Unknown,
-            },
-            "mod" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::SRem(a, b),
-                _ => RangeDef::Unknown,
-            },
-            "urem" if parts.len() >= 4 => match (reg_of(parts[2]), reg_of(parts[3])) {
-                (Some(a), Some(b)) => RangeDef::URem(a, b),
-                _ => RangeDef::Unknown,
-            },
-            "call" if parts.len() >= 4 => {
-                let fname = parts[2];
-                if is_user_function(fname) {
-                    RangeDef::Unknown
-                } else {
-                    IntRange::call_result(fname).map_or(RangeDef::Unknown, RangeDef::Bounded)
-                }
-            }
-            "array_load" if parts.len() >= 3 => RangeDef::Bounded(IntRange::of_element(parts[2])),
-            op if is_single_dest_ir_op(op) => RangeDef::Unknown,
-            _ => {
-                for reg in parts[1..].iter().filter_map(|t| reg_of(t)) {
-                    defs.entry(reg).or_default().push(RangeDef::Unknown);
-                }
-                continue;
-            }
+        let results = match op {
+            _ if is_no_dest_ir_op(op) => continue,
+            "rcall" => parts.get(1..3),
+            _ if is_single_dest_ir_op(op) => parts.get(1..2),
+            // any register in the line can be a result of an op that isn't known here
+            _ => parts.get(1..),
         };
-        if let Some(reg) = first {
-            defs.entry(reg).or_default().push(def);
+        let source = Source::of(parts, &is_user_function);
+        for reg in results.unwrap_or_default().iter().filter_map(|token| reg_of(token)) {
+            sources.entry(reg).or_default().push(source);
         }
     }
 
@@ -569,7 +521,7 @@ pub(crate) fn var_ranges(
             let rhs = match reg {
                 Some(r) => {
                     visiting.clear();
-                    eval_range(r, &defs, &state, &mut visiting)
+                    eval_range(r, &sources, &state, &mut visiting)
                 }
                 None => IntRange::ANY,
             };
@@ -608,88 +560,27 @@ pub(crate) fn var_ranges(
 
 fn eval_range(
     reg: usize,
-    defs: &HashMap<usize, Vec<RangeDef>>,
+    sources: &HashMap<usize, Vec<Source>>,
     state: &HashMap<&str, IntRange>,
     visiting: &mut HashSet<usize>,
 ) -> IntRange {
     if !visiting.insert(reg) {
         return IntRange::ANY;
     }
-    let result = match defs.get(&reg) {
-        None => IntRange::ANY,
-        Some(list) if list.is_empty() => IntRange::ANY,
-        Some(list) => {
-            let mut acc: Option<IntRange> = None;
-            for &def in list {
-                let r = match def {
-                    RangeDef::Const(c) => IntRange::exact(c),
-                    RangeDef::Bounded(b) => b,
-                    RangeDef::Load(name) => state.get(name).copied().unwrap_or(IntRange::ANY),
-                    RangeDef::Band(a, b) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.band(rb)
-                    }
-                    RangeDef::BorOrBxor(a, b) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.bor_or_bxor(rb)
-                    }
-                    RangeDef::Shr(a, b) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.ushr(rb)
-                    }
-                    RangeDef::Shl(a, b) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.shl(rb)
-                    }
-                    RangeDef::Add(a, b, traps) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.add(rb, traps)
-                    }
-                    RangeDef::Sub(a, b, traps) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.sub(rb, traps)
-                    }
-                    RangeDef::Mul(a, b, traps) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.mul(rb, traps)
-                    }
-                    RangeDef::SDiv(a, b) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.sdiv(rb)
-                    }
-                    RangeDef::SRem(a, b) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.srem(rb)
-                    }
-                    RangeDef::URem(a, b) => {
-                        let ra = eval_range(a, defs, state, visiting);
-                        let rb = eval_range(b, defs, state, visiting);
-                        ra.urem(rb)
-                    }
-                    RangeDef::Unknown => IntRange::ANY,
-                };
-                acc = Some(match acc {
-                    Some(prev) => prev.join(r),
-                    None => r,
-                });
-                if acc == Some(IntRange::ANY) {
-                    break;
-                }
-            }
-            acc.unwrap_or(IntRange::ANY)
+    let mut found: Option<IntRange> = None;
+    for source in sources.get(&reg).into_iter().flatten() {
+        let range = source.range(
+            |operand| eval_range(operand, sources, state, visiting),
+            |name| state.get(name).copied(),
+        );
+        let joined = found.map_or(range, |before| before.join(range));
+        found = Some(joined);
+        if joined.is_any() {
+            break;
         }
-    };
+    }
     visiting.remove(&reg);
-    result
+    found.unwrap_or(IntRange::ANY)
 }
 
 #[cfg(test)]
@@ -697,8 +588,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn length_calls_exist_in_the_runtime_table() {
-        for key in LENGTH_CALLS {
+    fn calls_with_a_known_range_are_in_the_runtime_table() {
+        for key in CALL_RESULTS.iter().flat_map(|(_, names)| *names) {
             assert!(pith_backend_shared::runtime_table::runtime_decl(key).is_some(), "{key}");
         }
     }
@@ -934,6 +825,12 @@ mod tests {
         );
         assert_eq!(r.get("ctr"), Some(&IntRange::NONNEG));
         assert_eq!(r.get("wrap"), None);
+    }
+
+    #[test]
+    fn a_shift_by_a_huge_count_keeps_its_bounds_in_order() {
+        let huge = IntRange { lo: 1 << 32, hi: i64::MAX };
+        assert_eq!(IntRange::ANY.ushr(huge), IntRange { lo: 0, hi: 1 });
     }
 
     #[test]

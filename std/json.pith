@@ -556,27 +556,6 @@ fn handle_has_type_in(pool: JsonPool, handle: Int, kind: JsonKind) -> Bool:
     slot := node_slot_in(pool, handle)
     return slot >= 0 and pool.node_kinds[slot] == kind
 
-fn json_scan_object_string(input: String, key: String) -> String:
-    data := bytes.from_string_utf8(input)
-    found := json_byte_find_field_value(data, key)
-    if not found.ok or not found.found:
-        return ""
-    value := json_byte_read_string(data, found.pos)
-    if not value.ok:
-        return ""
-    return value.value
-
-fn json_scan_object_int_or(input: String, key: String, default_value: Int) -> Int:
-    data := bytes.from_string_utf8(input)
-    found := json_byte_find_field_value(data, key)
-    if not found.ok or not found.found:
-        return default_value
-    end := json_byte_number_end(data, found.pos)
-    value := json_byte_read_int(data, found.pos)
-    if not value.ok or value.next_pos != end:
-        return default_value
-    return value.value
-
 fn json_scalar_object(ok: Bool) -> JsonScalarObject:
     mut string_values_map: Map[String, String] := {}
     mut int_values_map: Map[String, Int] := {}
@@ -904,99 +883,6 @@ fn json_scalar_clear_key(result: JsonScalarObject, key: String):
     if let at = result.others.index_of(key):
         result.others.remove(at)
 
-fn json_scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
-    result := json_scalar_object(true)
-    mut pos := json_byte_skip_whitespace(input, 0)
-    if pos >= input.len() or input[pos] != 123:
-        return json_scalar_object(false)
-    pos = json_byte_skip_whitespace(input, pos + 1)
-    if pos < input.len() and input[pos] == 125:
-        pos = json_byte_skip_whitespace(input, pos + 1)
-        if pos == input.len():
-            return result
-        return json_scalar_object(false)
-
-    while pos < input.len():
-        key := json_byte_read_string(input, pos)
-        if not key.ok:
-            return json_scalar_object(false)
-        pos = json_byte_skip_whitespace(input, key.next_pos)
-        if pos >= input.len() or input[pos] != 58:
-            return json_scalar_object(false)
-        pos = json_byte_skip_whitespace(input, pos + 1)
-        if pos >= input.len():
-            return json_scalar_object(false)
-
-        b := input[pos]
-        mut handled := false
-        if b == 34:
-            value := json_byte_read_string(input, pos)
-            if not value.ok:
-                return json_scalar_object(false)
-            json_scalar_clear_key(result, key.value)
-            result.strings.insert(key.value, value.value)
-            pos = value.next_pos
-            handled = true
-        if not handled and (b == 45 or json_byte_is_digit(b)):
-            # a fraction or an exponent makes the number a float, digits
-            # alone an int.
-            end := json_byte_number_end(input, pos)
-            if end < 0:
-                return json_scalar_object(false)
-            text := bytes.substring_utf8(input, pos, end)
-            if text.is_err:
-                return json_scalar_object(false)
-            if json_number_text_is_float(text.ok):
-                value := json_float_of_text(text.ok)
-                if not value.ok:
-                    return json_scalar_object(false)
-                json_scalar_clear_key(result, key.value)
-                result.floats.insert(key.value, value.value)
-            else:
-                value := json_byte_read_int(input, pos)
-                if not value.ok or value.next_pos != end:
-                    return json_scalar_object(false)
-                json_scalar_clear_key(result, key.value)
-                result.ints.insert(key.value, value.value)
-            pos = end
-            handled = true
-        if not handled and json_byte_match_literal(input, pos, "true"):
-            json_scalar_clear_key(result, key.value)
-            result.bools.insert(key.value, true)
-            pos = pos + 4
-            handled = true
-        if not handled and json_byte_match_literal(input, pos, "false"):
-            json_scalar_clear_key(result, key.value)
-            result.bools.insert(key.value, false)
-            pos = pos + 5
-            handled = true
-        if not handled and json_byte_match_literal(input, pos, "null"):
-            json_scalar_clear_key(result, key.value)
-            pos = pos + 4
-            handled = true
-        if not handled and (b == 123 or b == 91):
-            # a nested value under a key no scalar field reads: walked
-            # past, and its key kept.
-            skipped := read_past(input, pos, 2)
-            if skipped < 0:
-                return json_scalar_object(false)
-            json_scalar_clear_key(result, key.value)
-            result.others.push(key.value)
-            pos = skipped
-            handled = true
-        if not handled:
-            return json_scalar_object(false)
-
-        pos = json_byte_skip_whitespace(input, pos)
-        if pos < input.len() and input[pos] == 44:
-            pos = json_byte_skip_whitespace(input, pos + 1)
-            continue
-        if pos < input.len() and input[pos] == 125:
-            pos = json_byte_skip_whitespace(input, pos + 1)
-            return JsonScalarObject(pos == input.len(), result.strings, result.ints, result.bools, result.floats, result.others)
-        return json_scalar_object(false)
-    return json_scalar_object(false)
-
 fn skip_ws_from(input: String, n: Int, start: Int) -> Int:
     mut pos := start
     while pos < n:
@@ -1092,9 +978,7 @@ fn parse_string_raw_in(pool: JsonPool, input: String, n: Int) -> String:
     pool.parser_position = pos + 1
     if not had_escape:
         return val
-    # the raw slice kept the backslashes; hand back the decoded text. this
-    # once returned the escaped span as-is, so any string with a quote,
-    # backslash or \u in it survived encode but came back wrong from parse.
+    # the raw slice still has its escapes
     decoded := json_unescape_text(val)
     if decoded == "":
         pool.parser_error = true
@@ -1205,11 +1089,7 @@ fn parse_value_in(pool: JsonPool, input: String, n: Int, depth: Int) -> Int:
         return -1
     c := ord(input[pos])
 
-    # string. the decoded text has its own name on purpose: `val` below is
-    # an Int (a child node handle) in the array and object branches, and a
-    # name bound to different kinds in sibling branches is one the emitter
-    # cannot release at exit (ir_prepass_track_or_poison), so a `val` here
-    # stranded every string value the parser ever read (#1108).
+    # string
     if c == 34:
         text := parse_string_raw_in(pool, input, n)
         return new_string_node_in(pool, text)
@@ -1779,14 +1659,6 @@ fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int
 # Parses a JSON string and returns a handle to the root node.
 # Returns -1 on parse error. Use type_of() to inspect the result.
 pub fn parse(input: String) -> Int:
-    return json_parse(input)
-
-# Parses UTF-8 JSON bytes directly without copying the document to a String.
-# Returns -1 on parse or UTF-8 error. Use type_of() to inspect the result.
-pub fn parse_bytes(input: Bytes) -> Int:
-    return json_parse_bytes(input)
-
-fn json_parse(input: String) -> Int:
     pool := json_pool
     pool.parser_position = 0
     pool.parser_error = false
@@ -1812,7 +1684,9 @@ fn json_parse(input: String) -> Int:
         return -1
     return result
 
-fn json_parse_bytes(input: Bytes) -> Int:
+# Parses UTF-8 JSON bytes directly without copying the document to a String.
+# Returns -1 on parse or UTF-8 error. Use type_of() to inspect the result.
+pub fn parse_bytes(input: Bytes) -> Int:
     pool := json_pool
     pool.parser_position = 0
     pool.parser_error = false
@@ -1838,17 +1712,17 @@ fn json_parse_bytes(input: Bytes) -> Int:
 
  # parses json from a file directly from bytes.
 pub fn parse_file(path: String) -> Int:
-    return json_parse_file(path)
-
-fn json_parse_file(path: String) -> Int:
     data_result := json_read_file_bytes_chunked(path, 65536)
     if data_result.is_err:
         return -1
-    return json_parse_bytes(data_result.ok)
+    return parse_bytes(data_result.ok)
 
  # parses json from a file with an explicit chunk size via positional pread(2).
 pub fn parse_file_chunked(path: String, chunk_size: Int) -> Int:
-    return json_parse_file_chunked(path, chunk_size)
+    data_result := json_read_file_bytes_chunked(path, chunk_size)
+    if data_result.is_err:
+        return -1
+    return parse_bytes(data_result.ok)
 
 fn json_read_file_bytes_chunked(path: String, chunk_size: Int) -> Bytes!:
     rf := fs.open_read(path)!
@@ -1878,27 +1752,126 @@ fn json_read_file_bytes_chunked(path: String, chunk_size: Int) -> Bytes!:
         off += chunk.len()
     return buf.take_bytes()
 
-fn json_parse_file_chunked(path: String, chunk_size: Int) -> Int:
-    data_result := json_read_file_bytes_chunked(path, chunk_size)
-    if data_result.is_err:
-        return -1
-    return json_parse_bytes(data_result.ok)
-
  # scans a small object string for one string field.
 pub fn scan_object_string(input: String, key: String) -> String:
-    return json_scan_object_string(input, key)
+    data := bytes.from_string_utf8(input)
+    found := json_byte_find_field_value(data, key)
+    if not found.ok or not found.found:
+        return ""
+    value := json_byte_read_string(data, found.pos)
+    if not value.ok:
+        return ""
+    return value.value
 
  # scans a small object string for one int field with a fallback.
 pub fn scan_object_int_or(input: String, key: String, default_value: Int) -> Int:
-    return json_scan_object_int_or(input, key, default_value)
+    data := bytes.from_string_utf8(input)
+    found := json_byte_find_field_value(data, key)
+    if not found.ok or not found.found:
+        return default_value
+    end := json_byte_number_end(data, found.pos)
+    value := json_byte_read_int(data, found.pos)
+    if not value.ok or value.next_pos != end:
+        return default_value
+    return value.value
 
  # scans a shallow object of scalar fields from bytes in one pass.
 pub fn scan_object_scalars_bytes(input: Bytes) -> JsonScalarObject:
-    return json_scan_object_scalars_bytes(input)
+    result := json_scalar_object(true)
+    mut pos := json_byte_skip_whitespace(input, 0)
+    if pos >= input.len() or input[pos] != 123:
+        return json_scalar_object(false)
+    pos = json_byte_skip_whitespace(input, pos + 1)
+    if pos < input.len() and input[pos] == 125:
+        pos = json_byte_skip_whitespace(input, pos + 1)
+        if pos == input.len():
+            return result
+        return json_scalar_object(false)
+
+    while pos < input.len():
+        key := json_byte_read_string(input, pos)
+        if not key.ok:
+            return json_scalar_object(false)
+        pos = json_byte_skip_whitespace(input, key.next_pos)
+        if pos >= input.len() or input[pos] != 58:
+            return json_scalar_object(false)
+        pos = json_byte_skip_whitespace(input, pos + 1)
+        if pos >= input.len():
+            return json_scalar_object(false)
+
+        b := input[pos]
+        mut handled := false
+        if b == 34:
+            value := json_byte_read_string(input, pos)
+            if not value.ok:
+                return json_scalar_object(false)
+            json_scalar_clear_key(result, key.value)
+            result.strings.insert(key.value, value.value)
+            pos = value.next_pos
+            handled = true
+        if not handled and (b == 45 or json_byte_is_digit(b)):
+            # a fraction or an exponent makes the number a float, digits
+            # alone an int.
+            end := json_byte_number_end(input, pos)
+            if end < 0:
+                return json_scalar_object(false)
+            text := bytes.substring_utf8(input, pos, end)
+            if text.is_err:
+                return json_scalar_object(false)
+            if json_number_text_is_float(text.ok):
+                value := json_float_of_text(text.ok)
+                if not value.ok:
+                    return json_scalar_object(false)
+                json_scalar_clear_key(result, key.value)
+                result.floats.insert(key.value, value.value)
+            else:
+                value := json_byte_read_int(input, pos)
+                if not value.ok or value.next_pos != end:
+                    return json_scalar_object(false)
+                json_scalar_clear_key(result, key.value)
+                result.ints.insert(key.value, value.value)
+            pos = end
+            handled = true
+        if not handled and json_byte_match_literal(input, pos, "true"):
+            json_scalar_clear_key(result, key.value)
+            result.bools.insert(key.value, true)
+            pos = pos + 4
+            handled = true
+        if not handled and json_byte_match_literal(input, pos, "false"):
+            json_scalar_clear_key(result, key.value)
+            result.bools.insert(key.value, false)
+            pos = pos + 5
+            handled = true
+        if not handled and json_byte_match_literal(input, pos, "null"):
+            json_scalar_clear_key(result, key.value)
+            pos = pos + 4
+            handled = true
+        if not handled and (b == 123 or b == 91):
+            # a nested value under a key no scalar field reads: walked
+            # past, and its key kept.
+            skipped := read_past(input, pos, 2)
+            if skipped < 0:
+                return json_scalar_object(false)
+            json_scalar_clear_key(result, key.value)
+            result.others.push(key.value)
+            pos = skipped
+            handled = true
+        if not handled:
+            return json_scalar_object(false)
+
+        pos = json_byte_skip_whitespace(input, pos)
+        if pos < input.len() and input[pos] == 44:
+            pos = json_byte_skip_whitespace(input, pos + 1)
+            continue
+        if pos < input.len() and input[pos] == 125:
+            pos = json_byte_skip_whitespace(input, pos + 1)
+            return JsonScalarObject(pos == input.len(), result.strings, result.ints, result.bools, result.floats, result.others)
+        return json_scalar_object(false)
+    return json_scalar_object(false)
 
  # scans a shallow object of scalar fields from text in one pass.
 pub fn scan_object_scalars(input: String) -> JsonScalarObject:
-    return json_scan_object_scalars_bytes(bytes.from_string_utf8(input))
+    return scan_object_scalars_bytes(bytes.from_string_utf8(input))
 
  # gets a string from a scanned scalar object with a fallback.
 pub fn scalar_string_or(object: JsonScalarObject, key: String, default_value: String) -> String:
@@ -2225,7 +2198,7 @@ pub fn decode_text[T](input: String) -> T!JsonDecodeError:
 
 # Parse JSON bytes and fail if the input is invalid.
 pub fn parse_bytes_required(input: Bytes) -> Int!JsonDecodeError:
-    root := json_parse_bytes(input)
+    root := parse_bytes(input)
     if root < 0:
         if bytes.decode_utf8(input).is_err:
             fail JsonDecodeError("invalid json: the text is not utf-8")
@@ -2310,16 +2283,10 @@ pub fn pool_live_nodes() -> Int:
 
  # captures the current parser state.
 pub fn checkpoint() -> JsonCheckpoint:
-    return json_checkpoint()
-
-fn json_checkpoint() -> JsonCheckpoint:
     return JsonCheckpoint(json_pool.next_node_id)
 
  # restores parser state captured by checkpoint().
 pub fn restore(mark: JsonCheckpoint):
-    json_restore(mark)
-
-fn json_restore(mark: JsonCheckpoint):
     json_restore_to_in(json_pool, mark.next_node_id)
 
 # reclaims every node allocated since the mark. this is
@@ -2462,9 +2429,6 @@ pub fn pool_restore(node_id_mark: Int):
 # Returns the type of a node as a string: "null", "bool", "int", "float",
 # "string", "array", or "object". Returns "invalid" for invalid handles.
 pub fn type_of(handle: Int) -> String:
-    return json_type_of(handle)
-
-fn json_type_of(handle: Int) -> String:
     pool := json_pool
     slot := node_slot_in(pool, handle)
     if slot < 0:
@@ -2473,9 +2437,6 @@ fn json_type_of(handle: Int) -> String:
 
 # Returns the boolean value from a node. Returns false if not a boolean.
 pub fn get_bool(handle: Int) -> Bool:
-    return json_get_bool(handle)
-
-fn json_get_bool(handle: Int) -> Bool:
     pool := json_pool
     slot := node_slot_in(pool, handle)
     if slot < 0 or pool.node_kinds[slot] != JsonKind.Bool:
@@ -2484,9 +2445,6 @@ fn json_get_bool(handle: Int) -> Bool:
 
 # Returns the integer value from a node. Returns 0 if not an integer.
 pub fn get_int(handle: Int) -> Int:
-    return json_get_int(handle)
-
-fn json_get_int(handle: Int) -> Int:
     pool := json_pool
     slot := node_slot_in(pool, handle)
     if slot >= 0 and pool.node_kinds[slot] == JsonKind.Int:
@@ -2495,9 +2453,6 @@ fn json_get_int(handle: Int) -> Int:
 
 # Returns the float value from a node. Returns 0.0 if not a float.
 pub fn get_float(handle: Int) -> Float:
-    return json_get_float(handle)
-
-fn json_get_float(handle: Int) -> Float:
     pool := json_pool
     slot := node_slot_in(pool, handle)
     if slot < 0 or pool.node_kinds[slot] != JsonKind.Float:
@@ -2506,9 +2461,6 @@ fn json_get_float(handle: Int) -> Float:
 
 # Returns the string value from a node. Returns empty string if not a string.
 pub fn get_string(handle: Int) -> String:
-    return json_get_string(handle)
-
-fn json_get_string(handle: Int) -> String:
     pool := json_pool
     slot := node_slot_in(pool, handle)
     if slot < 0 or pool.node_kinds[slot] != JsonKind.String:
@@ -2521,7 +2473,7 @@ fn json_get_string(handle: Int) -> String:
 
 # Returns the number of elements in an array node. Returns 0 for non-arrays.
 pub fn array_len(handle: Int) -> Int:
-    return json_array_len(handle)
+    return json_array_len_in(json_pool, handle)
 
 fn json_array_len_in(pool: JsonPool, handle: Int) -> Int:
     slot := node_slot_in(pool, handle)
@@ -2532,9 +2484,6 @@ fn json_array_len_in(pool: JsonPool, handle: Int) -> Int:
     if start >= 0:
         return pool.array_lens[index]
     return pool.dyn_arrays[-1 - start].len()
-
-fn json_array_len(handle: Int) -> Int:
-    return json_array_len_in(json_pool, handle)
 
 # Returns the handle of an array element by index. Returns -1 if out of bounds.
 pub fn array_get(handle: Int, index: Int) -> Int:
@@ -2603,7 +2552,7 @@ pub fn object_has_value(handle: Int, key: String) -> Bool:
 pub fn require_object_handle(handle: Int) -> Int!JsonDecodeError:
     if handle_has_type_in(json_pool, handle, JsonKind.Object):
         return handle
-    kind := json_type_of(handle)
+    kind := type_of(handle)
     if kind == "invalid":
         fail json_invalid_object_error()
     fail JsonDecodeError("expected a json object, got " + kind)
@@ -2872,9 +2821,6 @@ pub fn object_entries(handle: Int) -> Map[String, Int]:
 
 # Returns the list of keys in an object (deduplicated, insertion order).
 pub fn object_keys(handle: Int) -> List[String]:
-    return json_object_keys(handle)
-
-fn json_object_keys(handle: Int) -> List[String]:
     mut result: List[String] := []
     pool := json_pool
     slot := node_slot_in(pool, handle)
@@ -2982,7 +2928,7 @@ FALSE_WORD := 0x65736C6166
 fn json_encode_result(handle: Int) -> String!:
     out := bytes.buffer_with_capacity(256)
     defer out.free()
-    json_write_bytes(out, handle)!
+    write_bytes_to(out, handle)!
     return out.string()
 
 # a decimal integer straight into a ByteBuffer: the compiler turns the text of
@@ -3105,28 +3051,6 @@ fn write_object(pool: JsonPool, out: ByteBuffer, index: Int, depth: Int) -> Bool
     out.write_word(125, 1)
     return true
 
-# writes a document after what the buffer holds. one that nests too deep adds nothing.
-fn json_write_bytes(out: ByteBuffer, handle: Int) -> Int!:
-    start := out.len()
-    pool := json_pool
-    if not write_node(pool, out, node_slot_in(pool, handle), 0):
-        out.write_range(out.take_bytes(), 0, start)
-        fail "json: maximum encoding depth exceeded"
-    if out.len() <= start:
-        fail "invalid buffer handle"
-    return out.len() - start
-
-fn json_encode_bytes_result(handle: Int) -> Bytes!:
-    mut est := json_pool.node_kinds.len() * 16
-    if est < 256:
-        est = 256
-    elif est > 65536:
-        est = 65536
-    out := bytes.buffer_with_capacity(est)
-    errdefer out.free()
-    json_write_bytes(out, handle)!
-    return out.take_bytes()
-
 # the json text of a struct: `json.encode_value(user)!`. it is what `decode_text[T]` reads,
 # and takes the same types: a struct whose public fields are Int, String, Bool, Float,
 # optionals of those, other structs, lists, and maps with String keys. any other type is an
@@ -3200,22 +3124,34 @@ fn put_map[T](out: ByteBuffer, items: Map[String, T], depth: Int) -> Bool:
 # Serializes a node tree to a JSON string.
 # Returns "null" for invalid handles.
 pub fn encode(handle: Int) -> String:
-    return json_encode(handle)
-
-fn json_encode(handle: Int) -> String:
     return json_encode_result(handle) catch "null"
 
 # writes a json value into a string buffer. a failure leaves the buffer as it was.
 pub fn write_to(out: StringBuffer, handle: Int) -> Int!:
-    return json_write_bytes(string_buffer_storage(out)!, handle)
+    return write_bytes_to(string_buffer_storage(out)!, handle)
 
 # encodes a json value straight into bytes.
 pub fn encode_bytes(handle: Int) -> Bytes!:
-    return json_encode_bytes_result(handle)
+    mut est := json_pool.node_kinds.len() * 16
+    if est < 256:
+        est = 256
+    elif est > 65536:
+        est = 65536
+    out := bytes.buffer_with_capacity(est)
+    errdefer out.free()
+    write_bytes_to(out, handle)!
+    return out.take_bytes()
 
 # writes a json value into a byte buffer. a failure leaves the buffer as it was.
 pub fn write_bytes_to(out: ByteBuffer, handle: Int) -> Int!:
-    return json_write_bytes(out, handle)
+    start := out.len()
+    pool := json_pool
+    if not write_node(pool, out, node_slot_in(pool, handle), 0):
+        out.write_range(out.take_bytes(), 0, start)
+        fail "json: maximum encoding depth exceeded"
+    if out.len() <= start:
+        fail "invalid buffer handle"
+    return out.len() - start
 
 # writes `{` to a string buffer.
 pub fn write_object_start(out: StringBuffer) -> Int!:
@@ -3377,14 +3313,14 @@ pub fn write_object_int_array_field_bytes(out: ByteBuffer, is_first: Bool, key: 
 
 # encodes a json value and saves it to a file.
 pub fn save(path: String, handle: Int) -> Int:
-    return json_save(path, handle)
-
-fn json_save(path: String, handle: Int) -> Int:
-    return json_save_chunked(path, handle, JSON_FILE_CHUNK_SIZE)
+    return save_chunked(path, handle, JSON_FILE_CHUNK_SIZE)
 
 # encodes a json value and saves it with an explicit chunk size.
 pub fn save_chunked(path: String, handle: Int, chunk_size: Int) -> Int:
-    return json_save_chunked(path, handle, chunk_size)
+    write_result := io.write_file_text_chunked(path, encode(handle), chunk_size)
+    if write_result.is_err:
+        return -1
+    return write_result.ok
 
 test "json parses object fields":
     dq := "\""
@@ -3679,12 +3615,6 @@ test "json decodes files into typed structs":
     assert_eq(decoded.ok.host, "localhost")
     assert_eq(decoded.ok.port, 8080)
     assert(fs.remove_tree(root))
-
-fn json_save_chunked(path: String, handle: Int, chunk_size: Int) -> Int:
-    write_result := io.write_file_text_chunked(path, json_encode(handle), chunk_size)
-    if write_result.is_err:
-        return -1
-    return write_result.ok
 
 test "parse decodes string escapes":
     # encode → parse must round trip text that needs escaping. parse once

@@ -1,0 +1,225 @@
+# a refused request ends its reader: where the next one starts is unknown then, so the
+# bytes behind it must never be taken for a request. the socket stays open for an answer.
+# a deadline that passes before or inside a head refuses nothing.
+import std.bytes as bytes
+import std.io as io
+import std.net.http as http
+import std.net.tcp as tcp
+
+struct Arrivals:
+    pieces: List[String]
+    mut next: Int
+
+# one piece per read. "-" is a read that fails, as at a passed deadline.
+impl io.BytesReader for Arrivals:
+    fn read_bytes(max_bytes: Int) -> Bytes!:
+        if self.next >= self.pieces.len():
+            return bytes.empty()
+        self.next += 1
+        piece := self.pieces[self.next - 1]
+        if piece == "-":
+            fail "it timed out"
+        return bytes.from_string_utf8(piece)
+
+fn arriving(pieces: List[String]) -> Arrivals:
+    return Arrivals(pieces, 0)
+
+NEXT := "GET /next HTTP/1.1\r\nHost: n\r\n\r\n"
+GOOD := "POST /good HTTP/1.1\r\nHost: g\r\nContent-Length: 5\r\n\r\nhello"
+PLAIN := "HTTP/1.1\r\nHost: x\r\n"
+
+fn broken() -> List[(String, String)]:
+    return [("spaces in the request line", "GET  / {PLAIN}\r\n"), ("space before a colon", "GET / {PLAIN}X : 1\r\n\r\n"), ("folded field", "GET / {PLAIN}X: a\r\n b\r\n\r\n"), ("bare CR", "GET / {PLAIN}X: a\rY: b\r\n\r\n"), ("two lengths", "POST / {PLAIN}Content-Length: 5\r\nContent-Length: 6\r\n\r\nhello"), ("length and coding", "POST / {PLAIN}Content-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"), ("length over the limit", "POST / {PLAIN}Content-Length: 10485761\r\n\r\n"), ("coding that isn't chunked", "POST / {PLAIN}Transfer-Encoding: gzip\r\n\r\n")]
+
+# a body the plain reader refuses only after its head was accepted.
+fn broken_bodies() -> List[(String, String)]:
+    return [("chunk size", "POST / {PLAIN}Transfer-Encoding: chunked\r\n\r\nzz\r\nhello\r\n0\r\n\r\n"), ("chunk without its end", "POST / {PLAIN}Transfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n"), ("trailer", "POST / {PLAIN}Transfer-Encoding: chunked\r\n\r\n0\r\nX : 1\r\n\r\n")]
+
+fn told(got: http.HttpRequestBytes) -> String:
+    if got.head.is_empty():
+        return "end"
+    return got.method_text + " " + got.path_text
+
+fn read_plain(reader: io.BufferedBytesReader) -> String:
+    got := http.read_request_buffered_bytes(reader) catch:
+        return "refused"
+    return told(got)
+
+fn read_into(reader: io.BufferedBytesReader) -> String:
+    writer := io.memory_writer().buffered_chunked(64)
+    defer writer.free()
+    got := http.read_request_buffered_bytes_into(reader, writer) catch:
+        return "refused"
+    return told(got.req)
+
+fn read_text(reader: io.BufferedReader) -> String:
+    got := http.read_request_buffered(reader) catch:
+        return "refused"
+    if http.method(got) == "":
+        return "end"
+    return http.method(got) + " " + http.path(got)
+
+fn serve(reader: io.BufferedBytesReader) -> String:
+    writer := io.memory_writer().buffered_chunked(4096)
+    defer writer.free()
+    served := http.serve_one(reader, writer, fn(req: http.HttpRequestBytes) => http.text(200, "served")) catch:
+        return "refused"
+    return if served == 0: "end" else: "served"
+
+# read three times, then see what the reader's other methods still find.
+fn thrice(reader: io.BufferedBytesReader, read: fn(io.BufferedBytesReader) -> String) -> String:
+    mut said: List[String] := []
+    for _ in 0..3:
+        said.push(read(reader))
+    said.push(reader.cached_len().to_string())
+    said.push((reader.read_bytes(8) catch bytes.empty()).len().to_string())
+    said.push((reader.read_exact_bytes(1) catch bytes.empty()).len().to_string())
+    said.push((reader.read_until_bytes(bytes.from_string_utf8("\n")) catch bytes.empty()).len().to_string())
+    return said.join(" ")
+
+# `raw` and a good request behind it, split at every point of `raw`.
+fn at_every_split(raw: String, read: fn(io.BufferedBytesReader) -> String, frees: Bool) -> String:
+    mut seen: List[String] := []
+    whole := raw + NEXT
+    for split in 1..raw.len() + 1:
+        reader := io.buffered_bytes_reader(arriving([whole.substring(0, split), whole.substring(split, whole.len())]), 4096)
+        said := thrice(reader, read)
+        if frees:
+            reader.free()
+        if not seen.contains(said):
+            seen.push(said)
+    return seen.join(" | ")
+
+fn text_at_every_split(raw: String) -> String:
+    mut seen: List[String] := []
+    whole := raw + NEXT
+    for split in 1..raw.len() + 1:
+        reader := io.buffered_reader(arriving([whole.substring(0, split), whole.substring(split, whole.len())]), 4096)
+        said := [read_text(reader), read_text(reader), read_text(reader), (reader.read_line() catch "?"), (reader.read(8) catch "?")].join(" ")
+        if not seen.contains(said):
+            seen.push(said)
+    return seen.join(" | ")
+
+fn refused_requests():
+    for one in broken():
+        print("{one.0}: {at_every_split(one.1, read_plain, true)}")
+        print("  into: {at_every_split(one.1, read_into, false)}")
+        print("  server: {at_every_split(one.1, serve, true)}")
+        print("  text: {text_at_every_split(one.1)}")
+    for one in broken_bodies():
+        print("{one.0}: {at_every_split(one.1, read_plain, false)}")
+        print("  into: {at_every_split(one.1, read_into, true)}")
+        print("  server: {at_every_split(one.1, serve, false)}")
+
+# a head over the limit, with something that looks like a request inside it.
+fn over_the_limit():
+    long := "GET / {PLAIN}X: " + "a".repeat(66000) + "\r\n" + NEXT
+    empties := "\r\n".repeat(33000)
+    mut seen: List[String] := []
+    for chunk in [100, 4096, 65536, 100000]:
+        for raw in [long, empties + NEXT]:
+            for read in [read_plain, read_into, serve]:
+                said := thrice(io.buffered_bytes_reader(io.bytes_reader(bytes.from_string_utf8(raw)), chunk), read)
+                if not seen.contains(said):
+                    seen.push(said)
+        text := io.string_reader(long).buffered_chunked(chunk)
+        print("over the limit, as text: {read_text(text)} {read_text(text)} {read_text(text)}")
+    print("over the limit: {seen.join(" | ")}")
+
+# the text reader fails before the first character here, but not at a deadline.
+fn not_text():
+    raw := bytes.buffer()
+    raw.write(bytes.from_string_utf8("GET /")) catch 0
+    raw.write_byte(255) catch 0
+    raw.write(bytes.from_string_utf8(" HTTP/1.1\r\n\r\n" + NEXT)) catch 0
+    reader := io.buffered_reader(io.bytes_reader(raw.take_bytes()), 19)
+    print("bytes that aren't text: {read_text(reader)} {read_text(reader)} {read_text(reader)}")
+
+# the source fails once at every point of a good request.
+fn passed_deadlines():
+    mut resumed := 0
+    mut ended := 0
+    head_end := GOOD.len() - 5
+    for read in [read_plain, read_into]:
+        for split in 0..GOOD.len():
+            pieces := if split == 0: ["-", GOOD + NEXT] else: [GOOD.substring(0, split), "-", GOOD.substring(split, GOOD.len()) + NEXT]
+            said := thrice(io.buffered_bytes_reader(arriving(pieces), 4096), read)
+            if split < head_end and said == "refused POST /good GET /next 0 0 0 0":
+                resumed += 1
+            elif split >= head_end and said == "refused end end 0 0 0 0":
+                ended += 1
+            else:
+                print("deadline at {split}: {said}")
+    print("deadline before the body: {resumed} heads were read again")
+    print("deadline in the body: {ended} readers ended")
+    idle := io.buffered_reader(arriving(["-", GOOD + NEXT]), 4096)
+    print("text, idle: {read_text(idle)} {read_text(idle)} {read_text(idle)} {read_text(idle)}")
+    inside := io.buffered_reader(arriving(["GET / HT", "-", "TP/1.1\r\n\r\n" + NEXT]), 4096)
+    print("text, inside a line: {read_text(inside)} {read_text(inside)} {read_text(inside)}")
+    between := io.buffered_reader(arriving(["GET / HTTP/1.1\r\n", "-", "\r\n" + NEXT]), 4096)
+    print("text, between lines: {read_text(between)} {read_text(between)} {read_text(between)}")
+
+fn everything(fd: Int) -> String:
+    tcp.set_read_deadline(fd, 5000)
+    mut said := ""
+    while true:
+        got := tcp_read(fd, 4096) catch:
+            break
+        if got == "":
+            break
+        said += got
+    return said
+
+# the caller answers a refused request itself, after a wait that ran out.
+fn answers(listener: Int) -> String!:
+    fd := tcp.accept(listener)!
+    defer tcp.close(fd)
+    reader := io.from_fd(fd).buffered_bytes_reader()
+    tcp.set_timeout(fd, 20)
+    idle := read_plain(reader)
+    tcp.write_all(fd, "ready")!
+    tcp.set_timeout(fd, 5000)
+    refused := read_plain(reader)
+    again := read_plain(reader)
+    http.send(fd, http.text(400, "no"))!
+    return "{idle}, {refused}, {again}"
+
+fn answer_count(said: String) -> String:
+    lines := said.split("\r\n").filter(fn(line: String) => line.contains("HTTP/1.1 "))
+    return lines.join(", ")
+
+# a listener on the first free port from `start` on, and the port.
+fn listen_from(start: Int) -> (Int, Int)!:
+    for port in start..start + 200:
+        listener := tcp.listen("127.0.0.1", port) catch:
+            continue
+        return (listener, port)
+    fail "no free port"
+
+fn on_a_socket() -> Int!:
+    listening := listen_from(25010)!
+    listener := listening.0
+    port := listening.1
+    defer tcp.close(listener)
+    refusing := spawn answers(listener)
+    client := tcp.connect("127.0.0.1", port)!
+    ready := tcp_read(client, 5)!
+    tcp.write_all(client, "GET  / {PLAIN}\r\n" + NEXT)!
+    print("{ready}: {answer_count(everything(client))}")
+    tcp.close(client)
+    print("the caller saw: {(await refusing)!}")
+
+    serving := spawn http.serve_listener_connection(listener, fn(req: http.HttpRequestBytes) => http.text(200, "served"))
+    other := tcp.connect("127.0.0.1", port)!
+    tcp.write_all(other, NEXT + "GET / {PLAIN}X : 1\r\n\r\n" + NEXT + NEXT)!
+    print("the server answered: {answer_count(everything(other))}")
+    tcp.close(other)
+    await serving
+    return 0
+
+fn main() -> Int!:
+    refused_requests()
+    over_the_limit()
+    not_text()
+    passed_deadlines()
+    return on_a_socket()!

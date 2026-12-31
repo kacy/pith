@@ -1,9 +1,9 @@
 //! IR registers, labels and return kinds as Cranelift values.
 
+use crate::ir::result_abi_payload_type;
 use crate::runtime_imports::clif_type;
 use crate::CompileError;
 use cranelift::prelude::*;
-use pith_backend_shared::ir::result_abi_payload_type;
 use std::collections::HashMap;
 
 /// Push the return AbiParams for a function's retkind: two values for the

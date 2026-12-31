@@ -1,6 +1,6 @@
 //! Function-level IR lowering into Cranelift IR via `ModuleCtx` and `FuncLowerer`.
 //!
-//! Each function body is tokenized once in [`compile_ir_function`], scanned by
+//! Each function body is tokenized once in [`compile_ir_function_with_loc`], scanned by
 //! `create_label_blocks`, `scan_known_closures`, and `var_ranges`, and then
 //! lowered linearly into Cranelift SSA blocks.
 
@@ -20,14 +20,14 @@ use super::fast_paths::string_lit_addr;
 use super::instrumentation::{coerce_word, emit_preempt_safepoint, SanitizeHooks};
 use super::ir_values::{get_label, get_reg};
 use super::module::emit_main_prologue;
-use super::passes::nonneg::{var_ranges, IntRange};
+use super::passes::nonneg::{var_ranges, IntRange, Source};
 use super::passes::scans::scan_known_closures;
+use crate::ir::symbols::LIBRARY_START;
+use crate::ir::{parse_i64_operand, parse_reg, result_abi_payload_type};
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
-use pith_backend_shared::ir::{parse_i64_operand, parse_reg, result_abi_payload_type};
-use pith_backend_shared::ir_symbols::LIBRARY_START;
 use pith_backend_shared::runtime_table::AbiType;
 use std::collections::{HashMap, HashSet};
 
@@ -166,15 +166,6 @@ pub(super) fn compile_ir_function_with_loc(
     func_file_id: u32,
     func_def_line: u32,
 ) -> Result<Function, CompileError> {
-    const MAX_IR_PARAMS: usize = 256;
-    if param_names.len() > MAX_IR_PARAMS {
-        return Err(CompileError::ModuleError(format!(
-            "ir consumer: parameter count {} exceeds limit {} in {}",
-            param_names.len(),
-            MAX_IR_PARAMS,
-            func_name
-        )));
-    }
     let mut ctx = codegen.module.make_context();
 
     let callback = mctx.c_functions.callbacks.get(func_name);
@@ -302,12 +293,8 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
         }
     }
 
-    fn range_of_token(&self, token: &str) -> IntRange {
-        token
-            .parse::<usize>()
-            .ok()
-            .and_then(|r| self.regs.get(&r))
-            .map_or(IntRange::ANY, |&v| self.range_of_value(v))
+    fn range_of_reg(&self, reg: usize) -> IntRange {
+        self.regs.get(&reg).map_or(IntRange::ANY, |&v| self.range_of_value(v))
     }
 
     fn lower_body(&mut self, local_ranges: &HashMap<String, IntRange>) -> Result<(), CompileError> {
@@ -327,55 +314,8 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 }
                 continue;
             }
-            let operands_range = (
-                parts
-                    .get(2)
-                    .map_or(IntRange::ANY, |t| self.range_of_token(t)),
-                parts
-                    .get(3)
-                    .map_or(IntRange::ANY, |t| self.range_of_token(t)),
-            );
-            let result_range = match parts[0] {
-                "iconst" => parts
-                    .get(2)
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .map_or(IntRange::ANY, IntRange::exact),
-                "load" => parts
-                    .get(2)
-                    .and_then(|name| local_ranges.get(*name).copied())
-                    .unwrap_or(IntRange::ANY),
-                "band" if parts.len() >= 4 => operands_range.0.band(operands_range.1),
-                "bor" | "bxor" if parts.len() >= 4 => {
-                    operands_range.0.bor_or_bxor(operands_range.1)
-                }
-                "shr" if parts.len() >= 4 => operands_range.0.ushr(operands_range.1),
-                "shl" if parts.len() >= 4 => operands_range.0.shl(operands_range.1),
-                "rotl32" | "rotr32" if parts.len() >= 4 => IntRange {
-                    lo: 0,
-                    hi: u32::MAX as i64,
-                },
-                "addc" | "addnsw" if parts.len() >= 4 => {
-                    operands_range.0.add(operands_range.1, true)
-                }
-                "add" if parts.len() >= 4 => operands_range.0.add(operands_range.1, false),
-                "subc" if parts.len() >= 4 => operands_range.0.sub(operands_range.1, true),
-                "sub" if parts.len() >= 4 => operands_range.0.sub(operands_range.1, false),
-                "mulc" if parts.len() >= 4 => operands_range.0.mul(operands_range.1, true),
-                "mul" if parts.len() >= 4 => operands_range.0.mul(operands_range.1, false),
-                "div" if parts.len() >= 4 => operands_range.0.sdiv(operands_range.1),
-                "mod" if parts.len() >= 4 => operands_range.0.srem(operands_range.1),
-                "urem" if parts.len() >= 4 => operands_range.0.urem(operands_range.1),
-                "call" if parts.len() >= 4 => {
-                    let fname = parts[2];
-                    if self.mctx.declared_funcs.contains_key(fname) {
-                        IntRange::ANY
-                    } else {
-                        IntRange::call_result(fname).unwrap_or(IntRange::ANY)
-                    }
-                }
-                "array_load" if parts.len() >= 3 => IntRange::of_element(parts[2]),
-                _ => IntRange::ANY,
-            };
+            let result_range = Source::of(parts, |name| self.mctx.declared_funcs.contains_key(name))
+                .range(|reg| self.range_of_reg(reg), |name| local_ranges.get(name).copied());
 
             if parts[0] == "label" && parts.len() >= 2 {
                 if parts.len() > 3 || parts.get(2).is_some_and(|flag| *flag != "cold") {
@@ -406,7 +346,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 None
             };
 
-            self.lower_inst(line_idx, line, parts, operands_range)?;
+            self.lower_inst(line_idx, line, parts)?;
             if matches!(parts[0], "call" | "rcall" | "callc" | "calli") {
                 self.tested_closures.clear();
             }
@@ -427,7 +367,6 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
         line_idx: usize,
         line: &str,
         parts: &[&'ir str],
-        operands_range: (IntRange, IntRange),
     ) -> Result<(), CompileError> {
         match parts[0] {
             "iconst" if parts.len() >= 3 => {
@@ -478,7 +417,8 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 let reg = parse_reg(parts[1], line, self.func_name)?;
                 let a = get_reg(&self.regs, parts[2])?;
                 let b = get_reg(&self.regs, parts[3])?;
-                let v = emit_bits_op(&mut self.builder, parts[0], a, b, operands_range.1);
+                let b_range = self.range_of_value(b);
+                let v = emit_bits_op(&mut self.builder, parts[0], a, b, b_range);
                 self.regs.insert(reg, v);
             }
 
@@ -532,7 +472,7 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
             | "usubc" | "umulc" | "addnsw"
                 if parts.len() >= 4 =>
             {
-                self.lower_arith(line, parts, operands_range)?;
+                self.lower_arith(line, parts)?;
             }
 
             "udiv" | "urem" if parts.len() >= 4 => {
@@ -716,23 +656,19 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
         Ok(())
     }
 
-    fn lower_arith(
-        &mut self,
-        line: &str,
-        parts: &[&str],
-        operands_range: (IntRange, IntRange),
-    ) -> Result<(), CompileError> {
+    fn lower_arith(&mut self, line: &str, parts: &[&str]) -> Result<(), CompileError> {
         let reg = parse_reg(parts[1], line, self.func_name)?;
         let a = get_reg(&self.regs, parts[2])?;
         let b = get_reg(&self.regs, parts[3])?;
+        let (a_range, b_range) = (self.range_of_value(a), self.range_of_value(b));
         let v = match parts[0] {
             "addc" | "subc" | "mulc" | "uaddc" | "usubc" | "umulc" => emit_checked_int_arith(
                 &mut self.builder,
                 parts[0],
                 a,
                 b,
-                operands_range.0,
-                operands_range.1,
+                a_range,
+                b_range,
             )?,
             "add" | "addnsw" => self.builder.ins().iadd(a, b),
             "sub" => self.builder.ins().isub(a, b),
@@ -745,8 +681,8 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 parts[0],
                 a,
                 b,
-                operands_range.0.is_nonneg(),
-                operands_range.1.is_nonneg(),
+                a_range.is_nonneg(),
+                b_range.is_nonneg(),
             )?,
             _ => {
                 return Err(CompileError::ModuleError(format!(

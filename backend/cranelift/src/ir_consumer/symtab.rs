@@ -2,11 +2,11 @@
 //!
 //! Layout matches `pith_runtime::backtrace::{SymEntry, LineEntry, PlaceEntry, FileEntry, SymtabDesc}`.
 
+use crate::ir::symbols::has_frame;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::SourceLoc;
 use cranelift::codegen::CompiledCode;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
-use pith_backend_shared::ir_symbols::has_frame;
 use pith_runtime::backtrace::{LOC_LINE_MASK, LOC_PLACE};
 use std::collections::HashMap;
 

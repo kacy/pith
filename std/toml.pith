@@ -86,8 +86,7 @@ enum TomlOrigin:
 # the pool keeps nodes in parallel lists, one slot per live node in id order,
 # the way std.json does. a node is its kind and one Int payload: the value of an
 # int, 0 or 1 for a bool, the bits of a float, or for a string, table or array
-# the index of its entry in the side lists below. a node used to take an entry
-# in seven maps, and each table key a string-keyed index entry besides.
+# the index of its entry in the side lists below.
 #
 # a table's children live in lists of its own rather than in one flat list: a
 # table gains keys after it is created, and a later header can reopen it, so
@@ -351,12 +350,12 @@ fn get_char_at(i: Int) -> String:
 # the comparison is byte by byte rather than against a slice. len() counts
 # bytes and substring() takes byte offsets, so slicing `word.len()` bytes out
 # of the input to compare them would cut through whatever character happens to
-# straddle that offset, and a cut through a character stops the process outright
-# — no catch can intercept it. the literal probes below run on any value
+# straddle that offset, and a cut through a character stops the process outright:
+# no catch can intercept it. the literal probes below run on any value
 # position, before anything has established that the bytes there are ascii, so
-# a document with a multi-byte character in the wrong place used to end the
-# process instead of failing to parse. indexing reads one byte and never cuts
-# anything, so it is safe wherever a slice is not.
+# with a slice a document with a multi-byte character in the wrong place would
+# end the process instead of failing to parse. indexing reads one byte and never
+# cuts anything.
 fn literal_at(at: Int, word: String) -> Bool:
     if at + word.len() > parser_input.len():
         return false
@@ -711,11 +710,6 @@ fn parse_value_node() -> Int:
     c := get_char_at(parser_position)
 
     if c == "\"" or c == "'":
-        # its own name on purpose: `val` below is an Int (a child node handle)
-        # in the array and table branches, and a name bound to different
-        # kinds in sibling branches is one the emitter cannot release at exit
-        # (ir_prepass_track_or_poison), so a `val` here stranded every string
-        # value the parser read (the toml twin of json's #1108).
         text := parse_string(true)
         if parser_error:
             return -1

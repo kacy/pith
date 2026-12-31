@@ -1,0 +1,308 @@
+# package_graph.pith: the packages around the file being compiled
+#
+# a package is a directory with a `pith.toml`, and its dependencies are other packages. this
+# module finds the directory that a dependency is in: from the `pith.lock` of the root package
+# when it has one, and from the manifest of each package otherwise. driver.pith asks for it at an
+# import that is neither of `std` nor a file beside the one that imports it.
+#
+# a package has an id: `name@version` in a lockfile, "name@path" without one, and "" for the root.
+
+from package_manifest import Lockfile, PackageManifest, pm_abs_path_with_cwd, pm_canonical_module_prefix, pm_directory_above, pm_join_path, pm_normalize_path, pm_read_lockfile, pm_read_manifest, pm_resolve_locked_package_dir, pm_safe_rel_path
+import std.os as os
+import std.os.path as paths
+
+# what is known about the packages. a dependency is stored under the package that declares it
+# and the name that it has there: see dependency_key.
+pub struct PackageGraph:
+    # the working directory, where relative paths start
+    cwd: String
+    # whether the root package has a lockfile. it then says what every other package depends on.
+    is_locked: Bool
+    # the directory of each package, by its id
+    directories: Map[String, String]
+    # the id of each package, by the absolute path of its directory
+    ids: Map[String, String]
+    # what the root package puts in place of a dependency, wherever its name comes up
+    overrides: Map[String, String]
+    # the id of a dependency, by the id of the package that declares it
+    locked_dependencies: Map[String, String]
+    # the directory of a dependency, by the directory of the package that declares it
+    dependency_directories: Map[String, String]
+    # the directories whose dependencies are in there
+    loaded: Set[String]
+    # why there is no directory for a dependency, by the id of the package that declares it
+    problems: Map[String, String]
+    # the entry file of each package, by its directory
+    entry_files: Map[String, String]
+    # the manifests and lockfiles that were looked at, with what they held
+    config_files: Map[String, String]
+    # how many ids unlocked_id has made that needed a number
+    numbered_ids: Int
+
+mut packages := empty_graph(os.cwd())
+
+fn empty_graph(cwd: String) -> PackageGraph:
+    return PackageGraph(cwd, false, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0)
+
+impl PackageGraph:
+    fn copy() -> PackageGraph:
+        return PackageGraph(self.cwd, self.is_locked, self.directories.copy(), self.ids.copy(), self.overrides.copy(), self.locked_dependencies.copy(), self.dependency_directories.copy(), self.loaded.copy(), self.problems.copy(), self.entry_files.copy(), self.config_files.copy(), self.numbered_ids)
+
+    # whether each manifest and lockfile still holds what it held.
+    pub fn is_up_to_date() -> Bool:
+        for path, text in self.config_files:
+            if config_text(path) != text:
+                return false
+        return true
+
+# a copy of what is known, for restore_packages.
+pub fn save_packages() -> PackageGraph:
+    return packages.copy()
+
+# go back to what was known when save_packages made `saved`, which stays as it is.
+pub fn restore_packages(saved: PackageGraph):
+    packages = saved.copy()
+
+fn config_text(path: String) -> String:
+    return read_file(path).unwrap_or(if file_exists(path): "__UNREADABLE__" else: "__MISSING__")
+
+fn note_config_file(path: String):
+    if not packages.config_files.contains_key(path):
+        packages.config_files.insert(path, config_text(path))
+
+# the manifest of the package in `directory`, or none when it has none that can be read.
+fn manifest_in(directory: String) -> PackageManifest?:
+    path := pm_join_path(directory, "pith.toml")
+    note_config_file(path)
+    if not file_exists(path):
+        return none
+    return pm_read_manifest(path) catch:
+        return none
+
+fn lockfile_in(directory: String) -> Lockfile?:
+    path := pm_join_path(directory, "pith.lock")
+    note_config_file(path)
+    if not file_exists(path):
+        return none
+    return pm_read_lockfile(path) catch:
+        return none
+
+# `raw` from the root of the file system on, without `.` and `..`.
+pub fn absolute_path(raw: String) -> String:
+    return pm_abs_path_with_cwd(raw, packages.cwd)
+
+# the nearest directory at or above that of a file with a `pith.toml`, or "" when there is none.
+pub fn package_directory(source_path: String) -> String:
+    return pm_directory_above(paths.dir(source_path), fn(directory: String) => file_exists(pm_join_path(directory, "pith.toml")))
+
+fn dependency_key(owner: String, name: String) -> String:
+    return owner + "|" + name
+
+fn add_package(id: String, directory: String):
+    packages.directories.insert(id, directory)
+    packages.ids.insert(absolute_path(directory), id)
+
+fn add_locked_packages(root: String, lock: Lockfile):
+    for package in lock.packages:
+        directory := pm_resolve_locked_package_dir(root, package)
+        if directory != "":
+            add_package(package.id, pm_normalize_path(directory))
+
+# an id for the dependency `name` that no lockfile has.
+fn unlocked_id(name: String) -> String:
+    if not packages.directories.contains_key(name + "@path"):
+        return name + "@path"
+    packages.numbered_ids += 1
+    return "{name}@path{packages.numbered_ids}"
+
+# the directories that a manifest puts in place of dependencies, by the names of these.
+fn overrides_in(root: String, manifest: PackageManifest) -> Map[String, String]:
+    mut directories: Map[String, String] := {}
+    for override in manifest.overrides:
+        if override.path != "":
+            directories.insert(override.name, pm_normalize_path(pm_join_path(root, override.path)))
+    return directories
+
+# forget the packages of an earlier program, and read the lockfile of the one that `source_path`
+# belongs to.
+pub fn load_packages(source_path: String):
+    packages = empty_graph(os.cwd())
+    found := package_directory(source_path)
+    if found == "":
+        return
+    root := pm_normalize_path(found)
+    packages.ids.insert(absolute_path(root), "")
+    manifest := manifest_in(root)
+    if let declared = manifest:
+        packages.overrides = overrides_in(root, declared)
+    if let lock = lockfile_in(root):
+        if lock.lock_version == 1:
+            packages.is_locked = true
+            packages.loaded.add(root)
+            add_locked_packages(root, lock)
+            add_locked_dependencies("", root, lock.root_deps, "")
+            for package in lock.packages:
+                needed_by := if package.name == "": "" else: " required by '{package.name}'"
+                add_locked_dependencies(package.id, packages.directories.get_default(package.id, ""), package.deps, needed_by)
+            if let declared = manifest:
+                for dependency in declared.deps:
+                    if not lock.root_deps.contains_key(dependency.name):
+                        packages.problems.insert(dependency_key("", dependency.name), "dependency '{dependency.name}' is in pith.toml but missing from pith.lock; run 'pith package lock'")
+
+# the dependencies that the lockfile has for the package `owner` in `owner_directory`: the id of
+# each by its name. `needed_by` is for the message about one that has no directory.
+fn add_locked_dependencies(owner: String, owner_directory: String, dependencies: Map[String, String], needed_by: String):
+    for name, locked_id in dependencies:
+        mut id := locked_id
+        mut directory := packages.directories.get_default(locked_id, "")
+        override := packages.overrides.get_default(name, "")
+        # a package doesn't override itself
+        if override != "" and (owner_directory == "" or absolute_path(owner_directory) != absolute_path(override)):
+            # the id in the lockfile leads to the dependencies that are locked for this package,
+            # so it stays when it has the same directory
+            if directory == "" or absolute_path(directory) != absolute_path(override):
+                id = name + "@override"
+                add_package(id, override)
+            directory = override
+        elif directory != "" and not dir_exists(directory):
+            packages.problems.insert(dependency_key(owner, name), "dependency '{name}' ({id}){needed_by} is not fetched at '{directory}'; run 'pith package fetch'")
+        packages.locked_dependencies.insert(dependency_key(owner, name), id)
+        if directory != "" and owner_directory != "":
+            packages.dependency_directories.insert(dependency_key(owner_directory, name), directory)
+
+# find the directories of what the package in `root` depends on, without the lockfile of the
+# root package.
+fn load_dependencies(root: String):
+    if packages.loaded.contains(root):
+        return
+    packages.loaded.add(root)
+    if not packages.ids.contains_key(absolute_path(root)):
+        packages.ids.insert(absolute_path(root), "")
+    manifest := manifest_in(root)
+    mut overrides: Map[String, String] := {}
+    if let declared = manifest:
+        overrides = overrides_in(root, declared)
+
+    if let lock = lockfile_in(root):
+        add_locked_packages(root, lock)
+        for name, id in lock.root_deps:
+            directory := overrides.get_default(name, packages.directories.get_default(id, ""))
+            if directory != "":
+                packages.dependency_directories.insert(dependency_key(root, name), directory)
+        return
+
+    if let declared = manifest:
+        for dependency in declared.deps:
+            name := dependency.name
+            if overrides.contains_key(name) or dependency.path != "":
+                directory := overrides.get_default(name, pm_normalize_path(pm_join_path(root, dependency.path)))
+                packages.dependency_directories.insert(dependency_key(root, name), directory)
+                if not packages.ids.contains_key(absolute_path(directory)):
+                    add_package(unlocked_id(name), directory)
+            elif dependency.git != "" or dependency.url != "":
+                owner := packages.ids[absolute_path(root)]
+                packages.problems.insert(dependency_key(owner, name), "remote dependency '{name}' is not locked yet; run 'pith package lock' or 'pith package fetch'")
+
+# the entry file of the package in `package_root`: the `root` of its manifest, or `lib.pith`. it
+# may not exist.
+pub fn package_root_file(package_root: String) -> String:
+    directory := pm_normalize_path(package_root)
+    if let known = packages.entry_files.get(directory):
+        return known
+    mut entry := "lib.pith"
+    if let manifest = manifest_in(directory):
+        if pm_safe_rel_path(manifest.meta.root):
+            entry = manifest.meta.root
+    file := pm_join_path(directory, entry)
+    packages.entry_files.insert(directory, file)
+    return file
+
+# the directory of what the package in `package_root` calls `name`, or "" when it has no such
+# dependency.
+pub fn package_dependency_root(package_root: String, name: String) -> String:
+    root := pm_normalize_path(package_root)
+    load_dependencies(root)
+    return packages.dependency_directories.get_default(dependency_key(root, name), "")
+
+# the names of the dependencies of the package in `package_root` that have a directory, in no
+# particular order.
+pub fn package_dependency_names(package_root: String) -> List[String]:
+    root := pm_normalize_path(package_root)
+    load_dependencies(root)
+    mut names: List[String] := []
+    for key in packages.dependency_directories.keys():
+        if let name = key.strip_prefix(dependency_key(root, "")):
+            names.push(name)
+    return names
+
+# the id of the package that a file is in. it is "" for the root package and for a file that is
+# in no package.
+pub fn package_of(source_path: String) -> String:
+    if packages.ids.is_empty():
+        return ""
+    directory := pm_directory_above(paths.dir(absolute_path(source_path)), fn(each: String) => packages.ids.contains_key(each))
+    return packages.ids.get_default(directory, "")
+
+# whether the package `id` is an override of the root package. the directory has to match: an id
+# is a name and a version, both from the package's own manifest, so a downloaded package that
+# calls its version "override" has an id that looks the same, and must not have its own lockfile
+# read in place of the root's.
+fn is_override(id: String) -> Bool:
+    if let name = id.strip_suffix("@override"):
+        if let directory = packages.overrides.get(name):
+            return absolute_path(directory) == absolute_path(packages.directories.get_default(id, ""))
+    return false
+
+# the directory of what the file at `source_path` calls the package `name`, or "".
+fn dependency_directory(source_path: String, name: String) -> String:
+    if packages.is_locked:
+        owner := package_of(source_path)
+        if let id = packages.locked_dependencies.get(dependency_key(owner, name)):
+            return packages.directories.get_default(id, "")
+        # the lockfile doesn't have what an override depends on
+        return if is_override(owner): package_dependency_root(packages.directories[owner], name) else: ""
+
+    if let override = packages.overrides.get(name):
+        if absolute_path(paths.dir(source_path)) != absolute_path(override):
+            if not packages.ids.contains_key(absolute_path(override)):
+                add_package(name + "@override", override)
+            return override
+
+    root := package_directory(source_path)
+    return if root == "": "" else: package_dependency_root(root, name)
+
+# the file of the module `path` when its first word names a dependency, or "".
+pub fn dependency_module_file(path: String, source_path: String) -> String:
+    name := path.split(".")[0]
+    directory := dependency_directory(source_path, name)
+    if directory == "":
+        return ""
+    if path == name:
+        return pm_normalize_path(package_root_file(directory))
+    file := path.substring(name.len() + 1, path.len()).replace(".", "/") + ".pith"
+    return if pm_safe_rel_path(file): pm_normalize_path(pm_join_path(directory, file)) else: ""
+
+# why the first word of the module `path` names no dependency that can be read, or "" when
+# nothing is known about it.
+pub fn missing_dependency_reason(path: String, source_path: String) -> String:
+    return packages.problems.get_default(dependency_key(package_of(source_path), path.split(".")[0]), "")
+
+# the name of the module in `file`, an absolute path, when that is in a package other than the
+# root: the id of the package and the path below its directory.
+pub fn name_in_package(file: String) -> String?:
+    id := package_of(file)
+    if id == "":
+        return none
+    directory := packages.directories[id]
+    prefix := pm_canonical_module_prefix(id)
+    if file == absolute_path(package_root_file(directory)):
+        return prefix
+    if let below = module_path_below(absolute_path(directory), file):
+        return prefix + "." + below
+    return none
+
+# the module path of a file in the directory `dir`, `a.b` for `a/b.pith`.
+pub fn module_path_below(dir: String, file: String) -> String?:
+    if let relative = file.strip_prefix(dir + "/"):
+        return relative.strip_suffix(".pith").unwrap_or(relative).replace("/", ".")
+    return none

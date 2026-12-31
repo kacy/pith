@@ -3,7 +3,8 @@
 
 /// The machine type of a C function's parameter or result. The IR hands
 /// over every value as a word, so a backend cuts an argument to a narrower type and
-/// widens a narrower result.
+/// widens a narrower result. `MACHINE_TYPES` in `backend/ir/check.pith` has every name, and the
+/// one in `backend/llvm/pith/externs.pith` says the same for LLVM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MachineType {
     Bool,

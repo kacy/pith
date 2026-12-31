@@ -2816,7 +2816,7 @@ endfunc
         let runtime_funcs =
             crate::runtime_imports::declare_runtime_functions(&mut codegen.module).expect("rt");
         let lines: Vec<&str> = ir.lines().collect();
-        let funcs = pith_backend_shared::ir::ir_functions(&lines);
+        let funcs = crate::ir::ir_functions(&lines);
         let mut declared = HashMap::new();
         let sig = {
             let mut s = codegen.module.make_signature();
@@ -2913,7 +2913,7 @@ endfunc
         let runtime_funcs =
             crate::runtime_imports::declare_runtime_functions(&mut codegen.module).expect("rt");
         let lines: Vec<&str> = ir.lines().collect();
-        let funcs = pith_backend_shared::ir::ir_functions(&lines);
+        let funcs = crate::ir::ir_functions(&lines);
         let mut declared = HashMap::new();
         for f in &funcs {
             let mut sig = codegen.module.make_signature();
@@ -3032,7 +3032,8 @@ endfunc
 func proven_live_ok 2 int
 param n word
 param flag word
-call 1 pith_list_new_default list 0
+iconst 91 0
+call 1 pith_list_new list 1 91
 store xs 1
 iconst 2 0
 store i 2
@@ -3077,7 +3078,8 @@ endfunc
 func proven_live_released 2 int
 param n word
 param flag word
-call 1 pith_list_new_default list 0
+iconst 91 0
+call 1 pith_list_new list 1 91
 store xs 1
 call 20 pith_list_release_handle void 1 1
 iconst 2 0
@@ -3173,9 +3175,11 @@ endfunc
 func balanced_swap 2 int
 param passes word
 param n word
-call 1 pith_list_new_default list 0
+iconst 91 0
+call 1 pith_list_new list 1 91
 store a 1
-call 2 pith_list_new_default list 0
+iconst 92 0
+call 2 pith_list_new list 1 92
 store b 2
 iconst 3 0
 store p 3
@@ -3254,7 +3258,8 @@ endfunc
         let unbalanced_ir = "\
 func unbalanced_release 1 int
 param n word
-call 1 pith_list_new_default list 0
+iconst 91 0
+call 1 pith_list_new list 1 91
 store a 1
 iconst 2 0
 store i 2

@@ -39,21 +39,15 @@ pub fn fmt_source(source: String) -> String:
             continue
         consecutive_blank = 0
 
-        # detect if line is a comment (after indentation)
-        trimmed := trim_left(line)
-        if trimmed.len() > 0:
-            if trimmed[0] == "#":
-                # preserve indentation, normalize comment spacing
-                indent_len := line.len() - trimmed.len()
-                formatted_lines.push(line.substring(0, indent_len) + format_comment(trimmed))
-                continue
-
-        # for code lines, normalize spacing. the spacing pass appends a space
-        # after an operator without knowing whether anything follows it on the
-        # line, so a line that ends in one — a multi-line match arm's `=>`, a
-        # trailing binary operator — comes back with a space hanging off the
-        # end. trim again here so rule 4 holds for code lines too.
-        formatted_lines.push(trim_right(format_code_line(line)))
+        # the indentation stays as it was written. in brackets a line can go on with the expression
+        # of the one before it, and the first thing on it can be anything: an argument, an
+        # operator, the dot of a call or a closing bracket.
+        code := trim_left(line)
+        indent := line.substring(0, line.len() - code.len())
+        # the spacing pass appends a space after an operator without knowing whether anything
+        # follows it on the line, so a line that ends in one, such as a match arm of several
+        # lines with its `=>`, is trimmed again.
+        formatted_lines.push(indent + if code[0] == "#": format_comment(code) else: trim_right(format_code(code)))
 
     # every slot is a line that ends in a newline, so the join needs one
     # more after the last slot.
@@ -101,27 +95,14 @@ fn format_comment(comment: String) -> String:
             return "# " + comment.substring(1, comment.len())
     return comment
 
-# format a code line by normalizing operator spacing.
+# format a line of code, without its indentation, by normalizing operator spacing.
 # preserves string contents exactly.
-fn format_code_line(line: String) -> String:
+fn format_code(line: String) -> String:
     mut output := ""
     mut i := 0
     mut in_string := false
     mut brace_depth := 0
     mut interp_quote := ""
-
-    # preserve leading whitespace (indentation)
-    while i < line.len():
-        if line[i] == " " or line[i] == "\t":
-            output = output + line[i]
-            i += 1
-        else:
-            break
-    # a closing delimiter trims the space before it, but never into the
-    # indentation: a line that starts with `)` (the end of a multi-line call)
-    # used to lose its indentation and land in column 0. the text after the
-    # indentation starts with a non-space, so trimming stops there.
-    indent_len := output.len()
 
     while i < line.len():
         ch := line[i]
@@ -322,12 +303,9 @@ fn format_code_line(line: String) -> String:
                         output = output + " "
             continue
 
-        # comma: no space before, space after. like a closing delimiter it
-        # never trims into the indentation: a line can start with the comma
-        # that follows a block lambda argument.
+        # comma: no space before, space after
         if ch == ",":
-            if output.len() > indent_len:
-                output = trim_trailing_spaces(output)
+            output = trim_trailing_spaces(output)
             output = output + ","
             i += 1
             i = skip_leading_spaces(line, i)
@@ -359,8 +337,7 @@ fn format_code_line(line: String) -> String:
         # closing delimiters — no space before
         RB := chr(125)
         if ch == ")" or ch == "]" or ch == RB:
-            if output.len() > indent_len:
-                output = trim_trailing_spaces(output)
+            output = trim_trailing_spaces(output)
             output = output + ch
             i += 1
             continue
@@ -585,6 +562,67 @@ test "a line that starts with a comma keeps its indentation":
     out := fmt_source(call)
     assert(out.contains(nl + "    , 3)" + nl))
     assert(fmt_source("fn h() -> Int:" + nl + "    return g(1 , 2)" + nl).contains("g(1, 2)"))
+
+test "a line that starts with a dot keeps its indentation":
+    chain := [
+        "fn main():",
+        "    print(names",
+        "        .sort()",
+        "        .join(\",\"))",
+    ].join("\n") + "\n"
+    assert_eq(fmt_source(chain), chain)
+    # the spacing after the indentation still changes, and comments between the lines stay in place
+    written := [
+        "fn main():",
+        "    print(names # as given",
+        "        #by name",
+        "        . sort( )",
+        "",
+        "        # one line",
+        "        .join( \",\" ))",
+    ].join("\n") + "\n"
+    wanted := [
+        "fn main():",
+        "    print(names # as given",
+        "        # by name",
+        "        .sort()",
+        "",
+        "        # one line",
+        "        .join(\",\"))",
+    ].join("\n") + "\n"
+    assert_eq(fmt_source(written), wanted)
+    assert_eq(fmt_source(wanted), wanted)
+
+test "a chain in a call in a list keeps its indentation":
+    nested := [
+        "fn main():",
+        "    rows := [",
+        "        join(names",
+        "            .filter(fn(name: String) => name != \"\")",
+        "            .map(fn(name: String) => name",
+        "                .trim()",
+        "                .to_upper()), \",\"),",
+        "        \"end\",",
+        "    ]",
+    ].join("\n") + "\n"
+    assert_eq(fmt_source(nested), nested)
+
+test "odd indentation of a line that goes on with an expression stays as it was written":
+    # the formatter moves no argument, operator or chain. the lexer refuses the tabs later on.
+    odd := [
+        "fn main():",
+        "    f(names",
+        "  .sort()",
+        "             .len()",
+        ".to_string(),",
+        "  1",
+        "       + 2,",
+        "\t\t.5,",
+        "\t+ 3, Point(x",
+        "          : 1)",
+        "    )",
+    ].join("\n") + "\n"
+    assert_eq(fmt_source(odd), odd)
 
 test "a line ending in an operator keeps no trailing space":
     # the spacing pass puts a space after an operator before it knows whether

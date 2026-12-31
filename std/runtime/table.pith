@@ -16,10 +16,9 @@
 # top 8 bits. only this last word is negative. an entry of a map ends with one more word, its
 # value.
 
+from std.runtime.memory import allocate, allocation_failed, resize
+
 extern "c":
-    fn malloc(size: Int) -> Pointer
-    fn calloc(count: Int, size: Int) -> Pointer
-    fn realloc(memory: Pointer, size: Int) -> Pointer
     fn free(memory: Pointer)
     fn madvise(memory: Pointer, size: Int, advice: Int32) -> Int32
     fn memcmp(one: Pointer, other: Pointer, count: Int) -> Int32
@@ -31,9 +30,7 @@ extern "pith":
     fn pith_hash_text(start: Pointer, count: Int) -> Int
     fn pith_mask_eq16(start: Pointer, byte: Int) -> Int
     fn pith_prefetch(address: Pointer)
-    fn pith_runtime_error(code: Int) -> Int
     fn pith_string_new(length: Int) -> Pointer
-    fn pith_number_list(words: Pointer, count: Int) -> List[Int]
     fn pith_text_list(words: Pointer, count: Int) -> List[String]
     fn pith_cstring_retain(text: Pointer)
     fn pith_cstring_release(text: Pointer)
@@ -63,9 +60,6 @@ LONG := -72057594037927936
 # the bytes of slots without an entry. `EMPTY` is the first of the two bytes of a "ü".
 EMPTY := 195
 REMOVED := 128
-
-# the code of a runtime error
-ALLOCATION_FAILED := 3
 
 # the top bit in each byte of a word
 TOP_BITS := -9187201950435737472
@@ -168,7 +162,7 @@ pub fn new_inline_table(size: Int, layout: Int) -> Table:
     bad_size := size != (kw + words) * WORD
     bad_str := mode == RC_SINGLE_STRING and single_str_word_of(layout) >= words
     if bad_words or bad_key or bad_size or bad_str:
-        unsafe pith_runtime_error(ALLOCATION_FAILED)
+        allocation_failed()
     return Table(NO_SLOTS, bit_shl(size, SIZE_BIT), 0, layout)
 
 impl Drop for Table:
@@ -749,22 +743,6 @@ MADV_HUGEPAGE := 14
 # a multiple of each page size that linux has
 PAGE := 65536
 
-# new memory of `size` bytes. for 0 bytes it is null, so that nobody has to free it: a list
-# without elements ignores the address it is made of.
-pub fn allocate(size: Int) -> Pointer:
-    if size == 0:
-        return Pointer(0)
-    return checked(unsafe malloc(size))
-
-# new memory of `size` bytes that are 0. at least one is needed.
-pub fn allocate_zeros(size: Int) -> Pointer:
-    return checked(unsafe calloc(1, size))
-
-fn checked(memory: Pointer) -> Pointer:
-    if memory.is_null():
-        unsafe pith_runtime_error(ALLOCATION_FAILED)
-    return memory
-
 # new memory, as the address of the slots
 fn new_slots(count: Int, size: Int) -> Pointer:
     wanted := memory_for(count, size)
@@ -908,7 +886,7 @@ pub fn numbers_of(table: Table) -> List[Int]:
         return []
     if table.layout != 0:
         return inline_numbers_of(table)
-    return unsafe pith_number_list(words_at(table, 0), table.len)
+    return unsafe pith_value_list(words_at(table, 0), table.len, 0)
 
 # 4 slots are followed by copies of their bytes. this has a bit for each slot in a group of 8.
 fn seen_slots(count: Int) -> Int:
@@ -1226,10 +1204,10 @@ fn grow_inline(mut table: Table):
     mask := count - 1
     new_cap := limit(count)
     if new_cap > 0x7fffffff:
-        unsafe pith_runtime_error(ALLOCATION_FAILED)
+        allocation_failed()
     old_entries := if before == 0: Pointer(0) else: inline_entries_of(table)
     slots := new_inline_slots(count)
-    entries := if before == 0: allocate(new_cap * size) elif count != before: checked(unsafe realloc(old_entries, new_cap * size)) else: old_entries
+    entries := if before == 0: allocate(new_cap * size) elif count != before: resize(old_entries, new_cap * size) else: old_entries
     unsafe:
         slots.store[Pointer](entries, -16)
         slots.store[Int](new_cap, -8)
@@ -1287,7 +1265,7 @@ fn inline_numbers_of(table: Table) -> List[Int]:
         cur = cur.offset(size)
         next = next.offset(8)
         i = i.wrapping_add(1)
-    return unsafe pith_number_list(words, len)
+    return unsafe pith_value_list(words, len, 0)
 
 fn inline_texts_of(table: Table) -> List[String]:
     len := table.len

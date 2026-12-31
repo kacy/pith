@@ -4,7 +4,7 @@
 use super::{release_list, ListTypeTag};
 
 /// Decode the wire form of an element tag. The codes are part of the ir
-/// contract: the emitter writes them into `pith_list_of` and into the
+/// contract: the emitter writes them into `pith_list_new`, `pith_list_of` and the
 /// kind-carrying map stores, so they must not be renumbered.
 pub(crate) fn element_tag_from_code(code: i32) -> ListTypeTag {
     match code {

@@ -802,13 +802,15 @@ IR/runtime boundary for different purposes:
 | `9` | `Sync` | `CHANNEL` (cycle collector `CYCLE_KIND_CHANNEL` and closure environments) |
 | `10` | - | `SYNC` (closure environments) |
 
-**Synthesized `__*` symbol conventions.** Shared magic prefix/name agreements
-between the self-hosted emitter, the back ends, and the count checker
-are centralized in `backend/shared/src/ir_symbols.rs` (`__g_`,
-`__cc_register_tracers`, `__init_globals`, `__init_globals_`,
-`__tuple_cascade_`, `__tuple_stack_cascade_`, `__result_arg_release_`,
-`__result_unshare_`, `__jf_`, `__loopvar_`,
-`__for_idx_`).
+**Synthesized `__*` symbol conventions.** The functions and globals that the
+compiler makes up have names that start with `__`. These files know some of
+the names:
+
+- `backend/ir/reach.pith` and, for Cranelift, `backend/cranelift/src/ir/symbols.rs`:
+  `__init_globals`, `__init_globals_` and `__cc_register_tracers`
+- `backend/cranelift/src/ir/symbols.rs` and `backend/ir/copies.pith`: `__g_`
+- `backend/shared/pith/facts.pith`: `__tuple_cascade_`, `__tuple_stack_cascade_`,
+  `__result_arg_release_` and `__result_unshare_`
 
 A function that a program declares never has such a symbol. If its name starts
 with two underscores, it gets the prefix `fn.` (`<mod>$fn.__lambda_0`), and in
@@ -930,7 +932,7 @@ helpers (`pith_load_u*`, `pith_store_u*`),
 `pith_mask_eq16` (which of 16 bytes at an address have a given value),
 `pith_json_mask16` (which of the 16 bytes in two words JSON escapes),
 `pith_known_length` (always -1),
-`pith_cstring_byte_at`, `pith_cstring_len`, `pith_list_len`, `pith_list_get_value(_unchecked)`,
+`pith_cstring_byte_at`, `pith_cstring_len`, `pith_list_len`, `pith_list_get_value`,
 `pith_list_get_value_strict`, `pith_list_set_{value,scalar}_{strict,checked}`,
 `rcall ... pith_list_get_opt_pair`, struct/weak/closure handle helpers
 (`pith_struct_{retain,release,set_dtor}`, weak field ops, `pith_share_into`,
@@ -1017,11 +1019,11 @@ be. They are the targets for tightening, not settled behavior:
 |---------|------|
 | Producing the IR | `compiler/ir_module_emit.pith`, `compiler/ir_lower.pith`, and the `compiler/ir_*.pith` DAG |
 | Combining & validating IR | `compiler/ir_driver.pith` |
-| Parsing the IR | `backend/shared/src/ir.rs` and, in Pith, `backend/ir/ir.pith` |
+| Parsing the IR | `backend/ir/ir.pith` and, for Cranelift, `backend/cranelift/src/ir/` |
 | Lowering the IR to Cranelift | `backend/cranelift/src/ir_consumer/` |
 | Lowering the IR to LLVM | `backend/llvm/pith/` |
 | Static RC count verification | `backend/shared/pith/` |
-| Shared `__*` IR symbol conventions | `backend/shared/src/ir_symbols.rs` |
+| `__*` names that the backends and the count checker know | `backend/ir/reach.pith`, `backend/shared/pith/facts.pith` and `backend/cranelift/src/ir/symbols.rs` |
 | Runtime struct/tag ABI layouts | `runtime/src/abi.rs` & `runtime/src/child_kind.rs` |
 | Runtime function signatures | `runtime/abi/runtime_functions.txt` → `build.rs` |
 | What runtime functions do with counts | `runtime/abi/runtime_ownership.txt` → `build.rs` |

@@ -12,7 +12,7 @@ from checker_tables import c_get_expr_type, enum_instance_tids, extern_struct_de
 from ir_common import ir_for_binding_names
 from ir_symbols import ir_plain_method_name
 from ir_type_infer import ir_is_sync_primitive_name
-from pith_builtins import is_in_library
+from pith_builtins import for_key, is_in_library
 from types import TID_BYTES, TID_ERR, TID_NONE, TID_STRING, TID_VOID, TypeInfo, get_type_count, get_type_info, is_array_type, is_error_type, is_integer_type
 
 # layout bit positions matching std/runtime/table.pith.
@@ -42,6 +42,16 @@ pub struct IrInlineMapInfo:
     pub entry_size: Int
     pub layout: Int
     pub is_unsigned_key: Bool
+
+impl IrInlineMapInfo:
+    # the function of std.runtime.maps that does `name` for the keys of this map. `name` is the
+    # one for String keys.
+    pub fn call(name: String) -> String:
+        return for_key(name, self.key_suffix)
+
+    # the search that stops the program for a missing key, whose message shows the key.
+    pub fn strict_search() -> String:
+        return if self.is_unsigned_key: for_key("map_find_strict_inline", "_ukey") else: self.call("map_find_strict_inline")
 
 # reset whole-program inline map analysis state.
 pub fn ir_reset_inline_maps():

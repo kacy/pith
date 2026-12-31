@@ -13,10 +13,10 @@ from checker_tables import struct_instance_base_name
 from types import array_field_word, get_type_info, get_type_name, is_array_type, lookup_type_id, program_has_arrays, stored_bytes
 from pith_builtins import TABLE_TRACE
 from ir_count_marks import ir_emit_drop_mark
-from ir_builder import ir_emit, ir_label, ir_reg
+from ir_builder import ir_emit, ir_label, ir_reg, ir_zero_reg
 from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, startup_init_calls, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
 from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_is_map, ir_struct_needs_dtor, ir_type_from_tid
-from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_label, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
+from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_label, ir_emit_struct_dtor_of, ir_join_arg_regs, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_rc_release_reg, ir_rc_retain_reg, ir_rc_visit_reg, ir_result_field_kind
 from ir_match_emit import ir_payload_kind_is_unresolved, ir_resolved_variant_kinds_for_tid
 from ir_type_infer import ir_ctor_field_count, ir_ctor_field_name_at, ir_ctor_field_type_name, ir_struct_field_is_weak, ir_tuple_dtor_code_kind, ir_tuple_dtor_name, ir_tuple_dtor_signature, ir_tuple_sig_has_rc, ir_tuple_tracer_name
 from ir_storage_emit import ir_copy_array, ir_element_tag_code, ir_emit_func_header, ir_emit_zero_ret_endfunc, ir_struct_array
@@ -141,36 +141,29 @@ pub fn ir_emit_share_into_map(store: String, map_r: Int, value_r: Int, kind: Str
     if store.starts_with("map_"):
         ir_emit_share_into(map_r, value_r, kind)
 
-# mark any traceable field values shared when storing them into an inline map.
+# the same for a store of a whole struct into a map that keeps its fields: these are in
+# `field_regs`.
 pub fn ir_emit_share_into_inline_fields(map_r: Int, struct_tid: Int, field_regs: List[Int]):
-    info := get_type_info(struct_tid)
-    for ftid, i in info.field_types:
-        if i >= field_regs.len():
-            break
-        fk := ir_rc_kind(ir_type_from_tid(ftid))
-        if ir_kind_reaches_structs(fk):
-            ir_emit_share_into(map_r, field_regs[i], fk)
+    for field_tid, i in get_type_info(struct_tid).field_types:
+        ir_emit_share_into(map_r, field_regs[i], ir_rc_kind(ir_type_from_tid(field_tid)))
 
-# mark any traceable fields of a boxed struct shared when copying them into an inline map.
+# the same when the fields are in the box `struct_r`.
 pub fn ir_emit_share_into_inline_struct(map_r: Int, struct_tid: Int, struct_r: Int):
     info := get_type_info(struct_tid)
-    for ftid, i in info.field_types:
-        fk := ir_rc_kind(ir_type_from_tid(ftid))
-        if ir_kind_reaches_structs(fk):
-            fr := ir_reg()
-            ir_emit("field {fr} {struct_r} {i * 8} {fk} {info.fields[i]}")
-            ir_emit_share_into(map_r, fr, fk)
+    for field_tid, i in info.field_types:
+        kind := ir_rc_kind(ir_type_from_tid(field_tid))
+        if ir_kind_reaches_structs(kind):
+            field_r := ir_reg()
+            ir_emit("field {field_r} {struct_r} {i * 8} {kind} {info.fields[i]}")
+            ir_emit_share_into(map_r, field_r, kind)
 
-# emit the destructor function pointer for a non-generic struct, or 0 if it needs none.
-pub fn ir_emit_struct_dtor_reg(struct_tid: Int) -> Int:
-    sname := ir_struct_base_name(get_type_info(struct_tid).name)
-    if not ir_struct_needs_dtor(sname) or not ir_struct_names.contains_key(sname):
-        zero_r := ir_reg()
-        ir_emit("iconst {zero_r} 0")
-        return zero_r
-    ir_used_struct_dtors.insert(sname, true)
+# call a function of std.runtime.maps that makes boxes for the fields in a map. its last argument
+# is the destructor of the struct, or 0 if it has none.
+pub fn ir_emit_boxing_call(name: String, kind: String, args: List[Int], struct_tid: Int) -> Int:
+    struct_name := get_type_info(struct_tid).name
+    dtor_r := if ir_struct_needs_dtor(struct_name): ir_emit_struct_dtor_of(ir_struct_base_name(struct_name)) else: ir_zero_reg()
     r := ir_reg()
-    ir_emit("funcref {r} {ir_local_sym("__dtor_" + sname)}")
+    ir_emit_call_text(r, name, kind, args.len() + 1, "{ir_join_arg_regs(args)} {dtor_r}")
     return r
 
 fn ir_kind_reaches_structs(kind: String) -> Bool:

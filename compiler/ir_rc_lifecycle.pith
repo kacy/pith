@@ -1430,10 +1430,10 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             return false
     return true
 
-# a builtin method that cannot drop a list element: any method on a set or a
-# string, the methods of a list that only read or append, and map methods
-# (excluding evicting `insert`/`remove` when the map's value type can run a
-# re-entrant `Drop`).
+# a builtin method that cannot drop a list element: the methods of a set, the ones of a
+# string and a list that only read or append, and map methods (excluding evicting
+# `insert`/`remove` when the map's value type can run a re-entrant `Drop`). a program can add
+# methods to a string that do more, but none with the name of a builtin one.
 fn ir_borrow_method_is_safe(idx: Int) -> Bool:
     node := get_node(idx)
     if node.children.len() == 0 or ir_resolve_module_alias_method_call_name(idx).len() > 0:
@@ -1443,8 +1443,10 @@ fn ir_borrow_method_is_safe(idx: Int) -> Bool:
         if (node.value == "insert" or node.value == "remove") and ir_node_type_may_drop(node.children[0]):
             return false
         return ["contains_key", "contains", "insert", "get", "remove", "len", "is_empty"].contains(node.value)
-    if recv_type.starts_with("set") or recv_type == "string":
-        return ["contains", "len", "add", "starts_with", "ends_with", "index_of", "is_empty"].contains(node.value)
+    if recv_type.starts_with("set"):
+        return ["contains", "len", "add", "is_empty"].contains(node.value)
+    if recv_type == "string":
+        return ["contains", "len", "starts_with", "ends_with", "index_of", "is_empty"].contains(node.value)
     if recv_type == "bytes":
         return ["len", "is_empty"].contains(node.value)
     if recv_type.starts_with("list"):

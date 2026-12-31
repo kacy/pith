@@ -280,103 +280,77 @@ fn usage_text() -> String:
     ]
     return lines.join("\n") + "\n"
 
+fn takes_value(option: String) -> Bool:
+    return match option:
+        "-d" | "--max-depth" | "-w" | "--workers" => true
+        _ => false
+
+fn parse_workers(text: String) -> Int!:
+    count := parse_int(text) catch:
+        fail "invalid worker count: " + text
+    if count < 1 or count > MAX_WORKERS:
+        fail "worker count must be between 1 and {MAX_WORKERS}"
+    return count
+
 # Parse command-line arguments into a `DuConfig`.
 pub fn parse_args(argv: List[String]) -> DuConfig!:
     cfg := DuConfig()
-    mut after_dd := false
     mut i := 1
     while i < argv.len():
         arg := argv[i]
-        if after_dd:
-            cfg.paths.push(arg)
-            i += 1
-            continue
-        if arg == "--":
-            after_dd = true
-            i += 1
-            continue
-        if arg == "-s" or arg == "--summarize":
-            cfg.summarize = true
-            i += 1
-            continue
-        if arg == "-b" or arg == "--bytes":
-            cfg.bytes_mode = true
-            cfg.human_readable = false
-            i += 1
-            continue
-        if arg == "-k" or arg == "--kilobytes":
-            cfg.bytes_mode = false
-            cfg.human_readable = false
-            i += 1
-            continue
-        if arg == "-h" or arg == "--human-readable":
-            cfg.human_readable = true
-            i += 1
-            continue
-        if arg == "-sb" or arg == "-bs":
-            cfg.summarize = true
-            cfg.bytes_mode = true
-            cfg.human_readable = false
-            i += 1
-            continue
-        if arg == "-sh" or arg == "-hs":
-            cfg.summarize = true
-            cfg.human_readable = true
-            i += 1
-            continue
-        if arg == "-d" or arg == "--max-depth":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            d := parse_int(argv[i + 1]) catch:
-                fail "invalid max depth: " + argv[i + 1]
-            if d < 0:
-                fail "max depth must be non-negative"
-            cfg.max_depth = d
-            i += 2
-            continue
-        if arg == "-w" or arg == "--workers":
-            if i + 1 >= argv.len():
-                fail "missing value for " + arg
-            w := parse_int(argv[i + 1]) catch:
-                fail "invalid worker count: " + argv[i + 1]
-            if w < 1 or w > MAX_WORKERS:
-                fail "worker count must be between 1 and {MAX_WORKERS}"
-            cfg.workers = w
-            i += 2
-            continue
-        if arg.starts_with("-") and arg.len() > 1:
-            fail "unknown option: " + arg
-        cfg.paths.push(arg)
         i += 1
+        if arg == "--":
+            cfg.paths.extend(argv.slice(i, argv.len()))
+            break
+        mut value := ""
+        if takes_value(arg):
+            if i == argv.len():
+                fail "missing value for " + arg
+            value = argv[i]
+            i += 1
+        match arg:
+            "-s" | "--summarize" => cfg.summarize = true
+            "-b" | "--bytes" =>
+                cfg.bytes_mode = true
+                cfg.human_readable = false
+            "-k" | "--kilobytes" =>
+                cfg.bytes_mode = false
+                cfg.human_readable = false
+            "-h" | "--human-readable" => cfg.human_readable = true
+            "-sb" | "-bs" =>
+                cfg.summarize = true
+                cfg.bytes_mode = true
+                cfg.human_readable = false
+            "-sh" | "-hs" =>
+                cfg.summarize = true
+                cfg.human_readable = true
+            "-d" | "--max-depth" =>
+                cfg.max_depth = parse_int(value) catch:
+                    fail "invalid max depth: " + value
+                if cfg.max_depth < 0:
+                    fail "max depth must be non-negative"
+            "-w" | "--workers" => cfg.workers = parse_workers(value)!
+            _ =>
+                if arg.starts_with("-") and arg.len() > 1:
+                    fail "unknown option: " + arg
+                cfg.paths.push(arg)
     return cfg
 
-fn pdu_flag_takes_value(arg: String) -> Bool:
-    return arg == "-d" or arg == "--max-depth" or arg == "-w" or arg == "--workers"
-
-fn check_help_or_version(argv: List[String]) -> Int:
+# What `--help` or `--version` prints, or "". They come before any error in the arguments.
+fn info_text(argv: List[String]) -> String:
     mut i := 1
-    while i < argv.len():
-        a := argv[i]
-        if a == "--":
-            break
-        if pdu_flag_takes_value(a):
-            i += 2
-            continue
-        if a == "--help":
-            return 1
-        if a == "-V" or a == "--version":
-            return 2
-        i += 1
-    return 0
+    while i < argv.len() and argv[i] != "--":
+        match argv[i]:
+            "--help" => return usage_text()
+            "-V" | "--version" => return "pdu 0.1.0\n"
+            _ => i += if takes_value(argv[i]): 2 else: 1
+    return ""
 
 fn main() -> Int:
     argv := args()
-    hv := check_help_or_version(argv)
-    if hv == 1:
-        io.write_stdout(usage_text()) catch 0
-        return 0
-    if hv == 2:
-        print("pdu 0.1.0")
+    info := info_text(argv)
+    if info != "":
+        io.write_stdout(info) catch 0
         return 0
 
     cfg := parse_args(argv) catch e:

@@ -215,3 +215,17 @@ test "pawk reads the whole line as column 0 when no other column is used":
             argv.extend(args)
             argv.extend(case.0)
             assert_eq(pawk.run_awk_bytes(data, pawk.parse_args(argv)!).output.to_string_utf8()!, case.1)
+
+test "pawk finds the end of a line of any length":
+    data := bytes.buffer()
+    for length in 0..300:
+        data.write(bytes.from_string_utf8("7 " + "x".repeat(length) + "\n")) catch 0
+    data.write(bytes.from_string_utf8("7 end")) catch 0
+    rows := data.take_bytes()
+    for separator in [["-F", " "], []]:
+        for query, i in [["--sum", "$1"], ["--sum", "$1", "--where", "$1 == 7"], ["--count"], ["--count", "--where", "$2 == end"]]:
+            args := ["pawk"]
+            args.extend(separator)
+            args.extend(query)
+            result := pawk.run_awk_bytes(rows, pawk.parse_args(args)!)
+            assert_eq(result.output.to_string_utf8()!, ["2107\n", "2107\n", "301\n", "1\n"][i])

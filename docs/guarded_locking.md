@@ -173,11 +173,13 @@ fn main():
 0 left
 ```
 
-Put the new value in right after you read the old one. Something that can fail,
-such as a call, may be between the two only while nothing has used `taken` yet.
-`inbox = load_unread()` is fine there, unless `load_unread` is a `holding`
-function. When you take an element, as in `taken := lists[0]`, the function can't
-get `lists` either, since it could reorder the list.
+Put the new value in soon after you read the old one. Something that can fail,
+such as a call, may run between the two while only local variables have the old
+value: `inbox = load_unread()` is fine, and so is `count := size(taken)` before
+`inbox = []`. Storing `taken` anywhere else, a `return` and a `!` have to wait
+until the new value is in. So does a call of a `holding` function, a function
+value or an interface method. When you take an element, as in `taken := lists[0]`,
+a function can't get `lists` in between, since it could reorder the list.
 
 To take one entry out of a guarded map, use `m.take(key)`, or read `m[key]` and
 then call `m.remove(key)` in the same block. That stops working if you change the
@@ -314,6 +316,11 @@ go of halfway through. The function that unlocks must have locked it itself, on
 every way that leads to the `unlock()`. Otherwise it could release a lock that its
 caller still counts on, and that's E272. Touching guarded data between the two is
 still E271, so wrap the access in `locked`, or move it to a `holding` helper.
+
+A mutex that guards nothing can be unlocked in another function, which is how you
+write a read-write lock or a turnstile. That only works while no code passes the
+mutex of a guard around, as `free(store.mu)` does, because the checker can't tell
+the two kinds apart then.
 
 ## What it doesn't catch
 

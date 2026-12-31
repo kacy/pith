@@ -1458,6 +1458,11 @@ field that is never reassigned, since `locks[0]` can be another mutex by then. T
 hold every mutex of a list, use `locked locks[i]:` in a function that calls
 itself for `i + 1` in the block.
 
+A mutex that guards nothing can be locked in one function and unlocked in
+another. The checker can only tell it from the mutex of a guard as long as the
+program never uses the mutex of a guard as a value, as `free(store.mu)` or
+`Store([], m)` do. A program that does has the rule for every mutex.
+
 ```
 error[E272]: locked needs a Mutex, got Int
 error[E272]: a locked block needs a variable, a field or an indexed element that holds a Mutex
@@ -1602,19 +1607,20 @@ A block that moves the value out and gives the field a new one, `out =
 self.items` then `self.items = []`, is a take and is allowed, since the guard
 no longer reaches the old buffer. So is reading an element and removing it
 in the same block (`v = xs[k]` then `xs.remove(k)`), and `take` on a guarded
-map. Nothing that can fail may run between the read and the new value. An error
-there ends the block with the old value both in the guard and outside of it. A
-call and an index count as something that can fail. Constructors, comparisons,
-`push`, `len`, `is_empty` and `copy` don't, nor does `insert` on a map. In
-`taken := self.items`, no other code has the value until the block uses `taken`,
-so an index, arithmetic and a call are allowed up to that point: `self.items =
-load() catch []` is fine, and two elements can be swapped. A call of a `holding`
-function is refused there, because it can change what the lock guards, and so is a
-call of a function value or an interface method. The path also has to name the
-same place both times: with `rows := lists[i]`, `i` can't change before
-`lists[i] = []`, and no function may get `lists`, since it could reorder it. A
-value with a `drop` runs code when it goes away. It can't be made or replaced in
-between, except when the block takes all of `self.items` and hasn't used it yet.
+map. Something that can fail, such as a call or an index, may run between the
+read and the new value while only local variables of the function have the old
+value. An error ends the function, and then only the guard still has it. So
+`taken := self.items`, `n := size(taken)`, `self.items = []` is fine, and two
+elements can be swapped. If something can fail after it, the block can't give the
+old value to anything that outlives the function before the new value is in
+place: a global, a closure, a `defer`, or a function that stores it. It can't put
+a value from elsewhere into the old one there either, because the guard would
+have that value too. A `return`, `fail`, `!`, `?`, `break` or `continue` that
+leaves the block has to come after the new value. So does a call of a function
+value, an interface method or a `holding` function, which can change what the
+lock guards. The path also has to name the same place both times: with
+`rows := lists[i]`, `i` can't change before `lists[i] = []`, and no function may
+get `lists`, since it could reorder it.
 Those `take` and read-plus-remove exemptions do not apply if the container is
 mutated or reordered between the read and `remove(k)`, if the read runs inside a
 loop with replacement outside, or if the guard aliases another buffer or holds

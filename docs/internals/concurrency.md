@@ -419,9 +419,10 @@ which proves all `N` shards are held in the `else` branch.
 
 `rooms_mu.lock()` and `rooms_mu.unlock()` are still there for a lock that
 has to be released partway through. An `unlock()` needs a `lock()` before it in
-the same function (E272), so a function can't release its caller's lock. `locked`
-is a keyword only at the head of a block, so a variable named `locked` still
-works.
+the same function (E272), so a function can't release its caller's lock. A mutex
+that guards nothing is exempt, unless the program uses the mutex of a guard as a
+value. `locked` is a keyword only at the head of a block, so a variable named
+`locked` still works.
 
 `examples/room_registry.pith` works through this: a registry several
 tasks read and write, a counter, a capped flush, and a group over the rooms.

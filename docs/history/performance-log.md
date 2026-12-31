@@ -10,10 +10,12 @@ machine and commit. Later work has changed many of them, so read
 ### 2026-12-30 Inline struct values in maps
 
 Maps whose values are small, immutable, non-`Drop`, non-weak, identity-free structs
-(`1..8` word-sized fields, with no field mutations, no `==`/`!=` identity checks, no
-interface coercion, and no generic/extern/decoder escape) now store each struct's
-fields inline inside the map instead of heap-allocating one box per entry
-(`compiler/ir_inline_maps.pith`, `std/runtime/table.pith`, `std/runtime/maps.pith`).
+(`1..8` word-sized fields, no sync or channel handles, no field mutations, no
+`==`/`!=` identity checks, no interface coercion, no generic/extern/decoder escape,
+and at least one direct-constructor store plus one zero-box read so read-heavy
+handle caches stay boxed) now store each struct's fields inline inside the map
+instead of heap-allocating one box per entry (`compiler/ir_inline_maps.pith`,
+`std/runtime/table.pith`, `std/runtime/maps.pith`).
 
 Inline tables split into a 5-byte/slot Swiss hash index (`UInt32` dense indices plus
 control bytes, keeping the probed index in L2) and a contiguous `realloc`-grown dense

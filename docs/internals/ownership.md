@@ -373,10 +373,12 @@ have one type, so every store gives the same kind. A map without a
 recorded kind holds plain words and releases nothing.
 
 When a struct type is value-safe across the whole program (`1..8` word-sized
-fields, no `mut`, `weak`, or guarded fields, no `Drop` impl, no identity
-`==`/`!=`, no interface coercion, and no generic, extern, or decoder escape;
-classified by `compiler/ir_inline_maps.pith`), a `Map[K, S]` uses
-`map_new_inline` instead of boxing one heap struct per entry. Its `Table.layout`
+fields, no `mut`, `weak`, or guarded fields, no sync or channel handles, no
+`Drop` impl, no identity `==`/`!=`, no interface coercion, no generic, extern,
+or decoder escape, and at least one direct-constructor store plus one zero-box
+read so read-heavy handle caches stay boxed; classified by
+`compiler/ir_inline_maps.pith`), a `Map[K, S]` uses `map_new_inline` instead
+of boxing one heap struct per entry. Its `Table.layout`
 word packs the per-field element-tag codes, field count, RC mode, and whether
 any field is traceable. The map owns one count on each RC field directly inside
 its dense entries array (retained on copy stores, transferred on direct

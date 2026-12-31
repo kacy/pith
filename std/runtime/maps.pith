@@ -660,9 +660,11 @@ fn slot_for_part_inline(map: Table, start: Pointer, count: Int) -> Int:
 pub fn map_insert_inline_owned(map: Table, key: Pointer, buf: Pointer):
     unsafe insert_text_inline_owned(map, key, pith_cstring_len(key), buf)
 
+# insert freshly built inline fields from `buf` under an integer key.
 pub fn map_insert_ikey_inline_owned(map: Table, key: Int, buf: Pointer):
     insert_number_inline_owned(map, key, buf)
 
+# insert freshly built inline fields from `buf` under a Bytes key.
 pub fn map_insert_bkey_inline_owned(map: Table, key: Bytes, buf: Pointer):
     slot := slot_for_part_inline(map, unsafe key.pointer(), key.len())
     insert_slot_inline(map, slot, buf, false)
@@ -671,9 +673,11 @@ pub fn map_insert_bkey_inline_owned(map: Table, key: Bytes, buf: Pointer):
 pub fn map_insert_inline_copy(map: Table, key: Pointer, src: Pointer):
     unsafe insert_text_inline_copy(map, key, pith_cstring_len(key), src)
 
+# insert by copying fields from `src` under an integer key, retaining RC fields.
 pub fn map_insert_ikey_inline_copy(map: Table, key: Int, src: Pointer):
     insert_number_inline_copy(map, key, src)
 
+# insert by copying fields from `src` under a Bytes key, retaining RC fields.
 pub fn map_insert_bkey_inline_copy(map: Table, key: Bytes, src: Pointer):
     slot := slot_for_part_inline(map, unsafe key.pointer(), key.len())
     insert_slot_inline(map, slot, src, true)
@@ -686,13 +690,15 @@ pub fn map_put_inline_owned(map: Table, place: Pointer, buf: Pointer):
 pub fn map_put_inline_copy(map: Table, place: Pointer, src: Pointer):
     put_inline(map, place, src, true)
 
-# remove an inline entry by key.
+# remove an inline entry by text key.
 pub fn map_remove_inline(map: Table, key: Pointer):
     unsafe remove_text_inline(map, key, pith_cstring_len(key))
 
+# remove an inline entry by integer key.
 pub fn map_remove_ikey_inline(map: Table, key: Int):
     remove_number_inline(map, key)
 
+# remove an inline entry by Bytes key.
 pub fn map_remove_bkey_inline(map: Table, key: Bytes):
     remove_inline_slot(map, unsafe seek_text_inline(map, key.pointer(), key.len(), false))
 
@@ -715,10 +721,12 @@ pub fn map_take_inline(map: Table, key: Pointer, dtor: Int) -> Int:
     slot := unsafe seek_text_inline(map, key, pith_cstring_len(key), false)
     return if slot < 0: 0 else: take_inline_slot(map, slot, dtor)
 
+# `map.take(key)` for an integer-keyed inline map.
 pub fn map_take_ikey_inline(map: Table, key: Int, dtor: Int) -> Int:
     slot := seek_number_inline(map, key, false)
     return if slot < 0: 0 else: take_inline_slot(map, slot, dtor)
 
+# `map.take(key)` for a Bytes-keyed inline map.
 pub fn map_take_bkey_inline(map: Table, key: Bytes, dtor: Int) -> Int:
     slot := unsafe seek_text_inline(map, key.pointer(), key.len(), false)
     return if slot < 0: 0 else: take_inline_slot(map, slot, dtor)
@@ -730,12 +738,14 @@ pub fn map_pop_opt_inline(map: Table, key: Pointer, dtor: Int) -> Int?:
         return none
     return take_inline_slot(map, slot, dtor)
 
+# `map.pop(key)` for an integer-keyed inline map.
 pub fn map_pop_ikey_opt_inline(map: Table, key: Int, dtor: Int) -> Int?:
     slot := seek_number_inline(map, key, false)
     if slot < 0:
         return none
     return take_inline_slot(map, slot, dtor)
 
+# `map.pop(key)` for a Bytes-keyed inline map.
 pub fn map_pop_bkey_opt_inline(map: Table, key: Bytes, dtor: Int) -> Int?:
     slot := unsafe seek_text_inline(map, key.pointer(), key.len(), false)
     if slot < 0:
@@ -767,6 +777,7 @@ pub fn map_values_for_inline(map: Table, keys: List[String], dtor: Int) -> List[
         i = i + 1
     return unsafe pith_value_list(words, count, STRUCT_LIST_KIND)
 
+# boxed values for integer `keys`, used by map formatting.
 pub fn map_values_for_ikey_inline(map: Table, keys: List[Int], dtor: Int) -> List[Int]:
     count := keys.len()
     if count == 0:
@@ -796,6 +807,7 @@ pub fn map_entries_inline(map: Table, dtor: Int) -> Entries[String]:
     unsafe copy_text_inline_pairs(map, keys, values, dtor)
     return Entries(unsafe pith_text_list(keys, map.len), unsafe pith_value_list(values, map.len, STRUCT_LIST_KIND))
 
+# entries for an integer-keyed inline map.
 pub fn map_entries_ikey_inline(map: Table, dtor: Int) -> Entries[Int]:
     if map.len == 0:
         return Entries([], [])
@@ -804,5 +816,6 @@ pub fn map_entries_ikey_inline(map: Table, dtor: Int) -> Entries[Int]:
     unsafe copy_number_inline_pairs(map, keys, values, dtor)
     return Entries(unsafe pith_number_list(keys, map.len), unsafe pith_value_list(values, map.len, STRUCT_LIST_KIND))
 
+# entries for a Bytes-keyed inline map.
 pub fn map_entries_bkey_inline(map: Table, dtor: Int) -> Entries[Bytes]:
     return Entries(map_keys_bkey(map), values_inline_of(map, dtor))

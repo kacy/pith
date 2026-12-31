@@ -1,0 +1,177 @@
+# a function stores one list in two parts of its argument. the caller has a name for each part, so
+# both names reach that list, and a task that gets one of them shares it with the other (E248, E276).
+struct Pair:
+    pub mut a: List[List[Int]]
+    pub mut b: List[List[Int]]
+
+struct Pick[T]:
+    pub mut one: List[T]
+    pub mut two: List[T]
+
+interface Filler:
+    fn fill(pair: Pair)
+
+struct Plain:
+    pub n: Int
+
+struct Late:
+    pub mut a: List[List[Int]]
+    pub mut b: List[List[Int]]
+
+fn into(pair: Pair, row: List[Int]):
+    pair.a.push(row)
+    pair.b.push(row)
+
+impl Pair:
+    # the caller never sees the list
+    fn start():
+        row := [1]
+        self.a.push(row)
+        self.b.push(row)
+
+impl Filler for Plain:
+    fn fill(pair: Pair):
+        into(pair, [self.n])
+
+impl Drop for Late:
+    fn drop():
+        row := [1]
+        self.a.push(row)
+        self.b.push(row)
+
+fn put_both[T](pick: Pick[T], item: T):
+    pick.one.push(item)
+    pick.two.push(item)
+
+fn write(pair: Pair) -> Int:
+    row := [1]
+    pair.a.push(row)
+    pair.b.push(row)
+    return 1
+
+fn write_below(pair: Pair) -> Int:
+    into(pair, [1])
+    return 1
+
+fn is_written(pair: Pair) -> Bool:
+    into(pair, [1])
+    return true
+
+fn add(sum: Int, pair: Pair) -> Int:
+    into(pair, [1])
+    return sum + 1
+
+fn write_parts(a: List[List[Int]], b: List[List[Int]]):
+    print("{[Pair(a, b)].map(write).len()}")
+
+# the checker doesn't follow which row goes where
+fn sort(rows: List[List[Int]], pair: Pair):
+    for row in rows:
+        if row.len() > 1:
+            pair.a.push(row)
+        else:
+            pair.b.push(row)
+
+fn read_rows() -> List[List[Int]]:
+    return [[1], [2, 3]]
+
+fn grow(rows: List[List[Int]]) -> Int:
+    for row in rows:
+        row.push(1)
+    return rows.len()
+
+guard mu:
+    mut held: List[List[List[Int]]] := [[]]
+
+fn by_function() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    into(Pair(given, outer), [1])
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_method() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    Pair(given, outer).start()
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_interface(filler: Filler) -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    filler.fill(Pair(given, outer))
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_generic() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    put_both(Pick(given, outer), [1])
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_map() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    print("{[Pair(given, outer)].map(write).len()}")
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_map_below() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    print("{[Pair(given, outer)].map(write_below).len()}")
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_map_elsewhere() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    write_parts(given, outer)
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_filter() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    print("{[Pair(given, outer)].filter(is_written).len()}")
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_reduce() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    print("{[Pair(given, outer)].reduce(0, add)}")
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+fn by_rows() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    sort(read_rows(), Pair(given, outer))
+    task := spawn grow(given)
+    return grow(outer) + await task
+
+# nothing uses `outer` by its name, but `all` has it
+fn still_held() -> Int:
+    given: List[List[Int]] := []
+    outer: List[List[Int]] := []
+    all := [outer]
+    into(Pair(given, outer), [1])
+    task := spawn grow(given)
+    return grow(all[0]) + await task
+
+fn under_a_lock() -> Int:
+    outer: List[List[Int]] := []
+    locked mu:
+        into(Pair(held[0], outer), [1])
+    return grow(outer)
+
+fn main():
+    task := spawn under_a_lock()
+    mut n := by_function() + by_method() + by_interface(Plain(1)) + by_generic() + by_rows()
+    n += by_map() + by_map_below() + by_map_elsewhere() + by_filter() + by_reduce()
+    n += still_held() + await task
+    late := Late([], [])
+    print("{n + late.a.len()}")

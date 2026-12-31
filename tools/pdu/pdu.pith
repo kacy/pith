@@ -4,15 +4,15 @@ import std.io as io
 
 MAX_WALK_DEPTH := 128
 MAX_WORKERS := 64
-DEFAULT_WORKERS := 16
 
 pub struct DuConfig:
-    pub paths: List[String]
-    pub summarize: Bool
-    pub human_readable: Bool
-    pub bytes_mode: Bool
-    pub max_depth: Int
-    pub workers: Int
+    pub paths: List[String] = []
+    pub summarize: Bool = false
+    pub human_readable: Bool = false
+    pub bytes_mode: Bool = true
+    # -1 is no limit
+    pub max_depth: Int = -1
+    pub workers: Int = 16
 
 # A size of -1 stands for a total that does not fit in 64 bits. Sparse files can
 # claim far more than the disk holds, so a few of them are enough.
@@ -24,9 +24,6 @@ pub struct DuResult:
     pub total_bytes: Int
     pub entries: List[DuEntry]
     pub output: String
-
-fn default_config() -> DuConfig:
-    return DuConfig([], false, false, true, -1, DEFAULT_WORKERS)
 
 # The sum of two sizes, or -1 when either is -1 or it does not fit.
 pub fn add_size(a: Int, b: Int) -> Int:
@@ -70,302 +67,188 @@ fn dir_prefix(dir_path: String) -> String:
     base := if end == dir_path.len(): dir_path else: dir_path.substring(0, end)
     return base + "/"
 
+# A folder to add up, and the bucket that its files belong to.
 struct DuTask:
-    pub path: String
-    pub depth: Int
-    pub bucket: Int
+    path: String
+    depth: Int
+    bucket: Int
 
-struct BucketWorkResult:
-    pub totals: List[Int]
-    pub hardlinks: List[Int]
+# A file with several names, which counts only once.
+struct HardLink:
+    bucket: Int
+    device: Int
+    inode: Int
+    size: Int
 
-# Decode one `fs.dir_slab(dir_path, 9)` packed slab (`with_size | with_hardlinks`):
-#   'D' (68): [kind:u8][nlen:u16 LE][size:u64 LE][name]
-#   'F' (70): [kind:u8][nlen:u16 LE][size:u64 LE][name]
-#   'L' (76): [kind:u8][nlen:u16 LE][size:u64 LE][name]
-#   'H' (72): [kind:u8][nlen:u16 LE][size:u64 LE][dev:u64 LE][ino:u64 LE][name]
-# Adds unique file/symlink sizes to `totals[bucket]`, appends hardlinked entries
-# as packed 4-tuples `(bucket, dev, ino, size)` to `hardlinks`, and appends child
-# directories to `child_dirs` while `depth < MAX_WALK_DEPTH`.
-fn scan_dir_slab(dir_path: String, slab: Bytes, depth: Int, bucket: Int, totals: List[Int], hardlinks: List[Int], child_dirs: List[DuTask]):
-    mut prefix := ""
-    mut pos := 0
-    slen := slab.len()
-    while pos + 11 <= slen:
-        kind := slab[pos]
-        nlen := slab[pos + 1] + slab[pos + 2] * 256
-        sz := bytes.read_word(slab, pos + 3, 8)
-        if kind == 72:
-            if pos + 27 > slen:
-                break
-            dev := bytes.read_word(slab, pos + 11, 8)
-            ino := bytes.read_word(slab, pos + 19, 8)
-            name_off := pos + 27
-            pos = name_off + nlen
-            if pos > slen:
-                break
-            hardlinks.push(bucket)
-            hardlinks.push(dev)
-            hardlinks.push(ino)
-            hardlinks.push(sz)
-            continue
-        name_off := pos + 11
-        pos = name_off + nlen
-        if pos > slen:
-            break
-        if kind == 68:
-            if depth < MAX_WALK_DEPTH:
-                if prefix.len() == 0:
-                    prefix = dir_prefix(dir_path)
-                name := bytes.substring_utf8(slab, name_off, name_off + nlen) catch ""
-                if name.len() > 0:
-                    child_dirs.push(DuTask(prefix + name, depth + 1, bucket))
-        else:
-            totals[bucket] = add_size(totals[bucket], sz)
+# The files of one part of the tree.
+struct Bucket:
+    index: Int = 0
+    total: Int = 0
+    hard_links: List[HardLink] = []
 
-# Decode a `fs.tree_usage_dedup` slab:
-#   bytes 0..8: `unique_total: i64 LE` (-1 on signed overflow)
-#   remaining 24-byte records: `[dev: u64 LE][ino: u64 LE][size: u64 LE]`
-fn decode_tree_usage_dedup(blob: Bytes, bucket: Int, totals: List[Int], hardlinks: List[Int]):
-    blen := blob.len()
-    if blen < 8:
-        return
-    uniq := bytes.read_word(blob, 0, 8)
-    totals[bucket] = add_size(totals[bucket], uniq)
-    mut off := 8
-    while off + 24 <= blen:
-        dev := bytes.read_word(blob, off, 8)
-        ino := bytes.read_word(blob, off + 8, 8)
-        sz := bytes.read_word(blob, off + 16, 8)
-        hardlinks.push(bucket)
-        hardlinks.push(dev)
-        hardlinks.push(ino)
-        hardlinks.push(sz)
-        off += 24
+impl Bucket:
+    fn add(size: Int):
+        self.total = add_size(self.total, size)
 
-fn walk_subtree_dedup(dir_path: String, depth: Int, bucket: Int, totals: List[Int], hardlinks: List[Int]):
-    if depth > MAX_WALK_DEPTH:
-        return
-    blob := fs.tree_usage_dedup(dir_path, MAX_WALK_DEPTH - depth) catch:
-        return
-    decode_tree_usage_dedup(blob, bucket, totals, hardlinks)
+    # Add a folder with everything below it. One that can't be read adds nothing.
+    fn add_tree(path: String, depth: Int):
+        self.add_tree_slab(fs.tree_usage_dedup(path, MAX_WALK_DEPTH - depth) catch bytes.empty())
 
-# Deduplicate collected `(bucket, dev, ino, size)` hardlink records once across
-# `seen`, adding each unique inode's size once to its owning bucket total.
-fn apply_hardlinks(hardlinks: List[Int], nbuckets: Int, totals: List[Int], seen: Set[String]):
-    n := hardlinks.len()
-    if n < 4:
-        return
-    if nbuckets <= 1:
-        mut i := 0
-        while i + 4 <= n:
-            b := hardlinks[i]
-            dev := hardlinks[i + 1]
-            ino := hardlinks[i + 2]
-            sz := hardlinks[i + 3]
-            key := "{dev}:{ino}"
+    # The answer of `fs.tree_usage_dedup`: the total of the files with one name, then device,
+    # inode and size of each other file, in 8 bytes each.
+    fn add_tree_slab(slab: Bytes):
+        if slab.len() < 8:
+            return
+        self.add(bytes.read_word(slab, 0, 8))
+        for i in 0..(slab.len() - 8) / 24:
+            self.add_hard_link(slab, 8 + i * 24, bytes.read_word(slab, 24 + i * 24, 8))
+
+    # Note a hard link whose device and inode are at `at`.
+    fn add_hard_link(slab: Bytes, at: Int, size: Int):
+        self.hard_links.push(HardLink(self.index, bytes.read_word(slab, at, 8), bytes.read_word(slab, at + 8, 8), size))
+
+    # Add the hard links that aren't in `seen` yet, and return the total.
+    fn finish(seen: Set[String]) -> Int:
+        for link in self.hard_links:
+            key := "{link.device}:{link.inode}"
             if not seen.contains(key):
                 seen.add(key)
-                totals[b] = add_size(totals[b], sz)
-            i += 4
-        return
-    # Group by bucket so sibling directories get deterministic hardlink
-    # attribution independent of worker scheduling order.
-    mut by_bucket: Map[Int, List[Int]] := {}
-    mut i := 0
-    while i + 4 <= n:
-        b := hardlinks[i]
-        if not by_bucket.contains_key(b):
-            mut entry: List[Int] := []
-            by_bucket[b] = entry
-        lst := by_bucket[b]
-        lst.push(hardlinks[i + 1])
-        lst.push(hardlinks[i + 2])
-        lst.push(hardlinks[i + 3])
-        i += 4
-    for b in 0..nbuckets:
-        if by_bucket.contains_key(b):
-            lst := by_bucket[b]
-            mut j := 0
-            while j + 3 <= lst.len():
-                dev := lst[j]
-                ino := lst[j + 1]
-                sz := lst[j + 2]
-                key := "{dev}:{ino}"
-                if not seen.contains(key):
-                    seen.add(key)
-                    totals[b] = add_size(totals[b], sz)
-                j += 3
+                self.add(link.size)
+        return self.total
 
-# Fan out shallow subdirectories through the shared work queue while queued
-# work is low so unbalanced trees saturate all workers; delegate deeper
-# subtrees to native `tree_usage_dedup` and return unique totals plus rare
-# hardlink records for lock-free deduplication at join time.
-fn bucket_worker(jobs: Channel[DuTask], pending: AtomicInt, nbuckets: Int, workers: Int) -> BucketWorkResult:
+# Add the files of a folder to `into`, and its folders to `child_dirs`. `slab` is the answer of
+# `fs.dir_slab(path, 9)`. An entry has a letter for its kind, the length of its name in 2 bytes,
+# its size in 8 bytes and its name. A file with several names (H) has its device and its inode
+# before the name, and D is a folder.
+fn scan_dir_slab(path: String, slab: Bytes, depth: Int, into: Bucket, child_dirs: List[DuTask]):
+    mut prefix := ""
+    mut pos := 0
+    while pos + 11 <= slab.len():
+        kind := slab[pos]
+        size := bytes.read_word(slab, pos + 3, 8)
+        name := pos + (if kind == 72: 27 else: 11)
+        next := name + slab[pos + 1] + slab[pos + 2] * 256
+        if next > slab.len():
+            return
+        if kind == 72:
+            into.add_hard_link(slab, pos + 11, size)
+        elif kind != 68:
+            into.add(size)
+        elif depth < MAX_WALK_DEPTH and next > name:
+            if prefix == "":
+                prefix = dir_prefix(path)
+            child := bytes.substring_utf8(slab, name, next) catch ""
+            if child != "":
+                child_dirs.push(DuTask(prefix + child, depth + 1, into.index))
+        pos = next
+
+# Take folders out of the queue until none is pending. Folders near the top go back into the
+# queue one by one, which keeps every worker busy when one of them holds most of the files. What
+# is deeper is added up at once. The result has the total of each bucket and all hard links.
+fn bucket_worker(jobs: Channel[DuTask], pending: AtomicInt, bucket_count: Int, workers: Int) -> (List[Int], List[HardLink]):
     mut totals: List[Int] := []
-    for _i in 0..nbuckets:
+    for _ in 0..bucket_count:
         totals.push(0)
-    mut hardlinks: List[Int] := []
+    bucket := Bucket()
     mut child_dirs: List[DuTask] := []
-    fanout_target := workers * 4
     while let task = jobs.recv():
-        b := task.bucket
-        if task.depth <= MAX_WALK_DEPTH:
-            if task.depth < 3 or (task.depth < 5 and pending.load() < fanout_target):
-                slab := fs.dir_slab(task.path, 9) catch bytes.empty()
-                child_dirs.clear()
-                scan_dir_slab(task.path, slab, task.depth, b, totals, hardlinks, child_dirs)
-                for child in child_dirs:
-                    pending.fetch_add(1)
-                    if not jobs.try_send(DuTask(child.path, child.depth, child.bucket)):
-                        pending.fetch_sub(1)
-                        walk_subtree_dedup(child.path, child.depth, b, totals, hardlinks)
-            else:
-                walk_subtree_dedup(task.path, task.depth, b, totals, hardlinks)
+        bucket.index = task.bucket
+        bucket.total = totals[task.bucket]
+        if task.depth < 3 or (task.depth < 5 and pending.load() < workers * 4):
+            slab := fs.dir_slab(task.path, 9) catch bytes.empty()
+            child_dirs.clear()
+            scan_dir_slab(task.path, slab, task.depth, bucket, child_dirs)
+            for child in child_dirs:
+                pending.fetch_add(1)
+                if not jobs.try_send(DuTask(child.path, child.depth, child.bucket)):
+                    pending.fetch_sub(1)
+                    bucket.add_tree(child.path, child.depth)
+        else:
+            bucket.add_tree(task.path, task.depth)
+        totals[task.bucket] = bucket.total
         if pending.fetch_sub(1) == 1:
             jobs.close()
-    return BucketWorkResult(totals, hardlinks)
+    return (totals, bucket.hard_links)
 
-fn sum_dir_parallel(root: String, start_depth: Int, workers: Int, seen: Set[String]) -> Int!:
-    mut totals: List[Int] := [0]
-    mut hardlinks: List[Int] := []
+# Add up the folders from `tasks[first]` on with a pool of workers, each in its bucket.
+fn run_pool(tasks: List[DuTask], first: Int, buckets: List[Bucket], workers: Int):
+    if first >= tasks.len():
+        return
+    jobs := Channel[DuTask](16384)
+    pending := AtomicInt(tasks.len() - first)
+    for i in first..tasks.len():
+        task := tasks[i]
+        if not jobs.try_send(DuTask(task.path, task.depth, task.bucket)):
+            pending.fetch_sub(1)
+            buckets[task.bucket].add_tree(task.path, task.depth)
+    bucket_count := buckets.len()
+    mut handles: List[Task[(List[Int], List[HardLink])]] := []
+    for _ in 0..workers:
+        handles.push(spawn bucket_worker(jobs, pending, bucket_count, workers))
+    for handle in handles:
+        (totals, hard_links) := await handle
+        for total, i in totals:
+            buckets[i].add(total)
+        for link in hard_links:
+            buckets[link.bucket].hard_links.push(link)
+
+fn sum_tree(root: String, depth: Int, workers: Int) -> Bucket!:
+    bucket := Bucket()
     if workers <= 1:
-        blob := fs.tree_usage_dedup(root, MAX_WALK_DEPTH - start_depth)!
-        decode_tree_usage_dedup(blob, 0, totals, hardlinks)
-        apply_hardlinks(hardlinks, 1, totals, seen)
-        return totals[0]
+        bucket.add_tree_slab(fs.tree_usage_dedup(root, MAX_WALK_DEPTH - depth)!)
+        return bucket
+    # read folders here until there are enough to start the workers with
+    mut dirs: List[DuTask] := []
+    scan_dir_slab(root, fs.dir_slab(root, 9)!, depth, bucket, dirs)
+    mut first := 0
+    while first < dirs.len() and dirs.len() - first < workers * 2:
+        dir := dirs[first]
+        first += 1
+        scan_dir_slab(dir.path, fs.dir_slab(dir.path, 9) catch bytes.empty(), dir.depth, bucket, dirs)
+    run_pool(dirs, first, [bucket], workers)
+    return bucket
 
-    # Seed the queue via packed binary slabs so workers start immediately, then
-    # let workers fan out unbalanced shallow levels and hand deeper subtrees to
-    # native `fs.tree_usage_dedup`.
-    root_slab := fs.dir_slab(root, 9)!
-    mut seed_dirs: List[DuTask] := []
-    scan_dir_slab(root, root_slab, start_depth, 0, totals, hardlinks, seed_dirs)
-
-    target_seeds := workers * 2
-    mut head := 0
-    while head < seed_dirs.len() and (seed_dirs.len() - head) < target_seeds:
-        task := seed_dirs[head]
-        head += 1
-        if task.depth > MAX_WALK_DEPTH:
-            continue
-        slab := fs.dir_slab(task.path, 9) catch bytes.empty()
-        scan_dir_slab(task.path, slab, task.depth, 0, totals, hardlinks, seed_dirs)
-
-    remaining := seed_dirs.len() - head
-    if remaining > 0:
-        jobs := Channel[DuTask](16384)
-        pending := AtomicInt(remaining)
-        for si in head..seed_dirs.len():
-            if not jobs.try_send(DuTask(seed_dirs[si].path, seed_dirs[si].depth, 0)):
-                pending.fetch_sub(1)
-                walk_subtree_dedup(seed_dirs[si].path, seed_dirs[si].depth, 0, totals, hardlinks)
-        if pending.load() == 0:
-            jobs.close()
-        else:
-            mut handles: List[Task[BucketWorkResult]] := []
-            for _i in 0..workers:
-                handles.push(spawn bucket_worker(jobs, pending, 1, workers))
-            for h in handles:
-                part := await h
-                totals[0] = add_size(totals[0], part.totals[0])
-                hardlinks.extend(part.hardlinks)
-
-    apply_hardlinks(hardlinks, 1, totals, seen)
-    return totals[0]
-
-fn walk_collect(dir_path: String, depth: Int, max_depth: Int, workers: Int, out: List[DuEntry], seen: Set[String]) -> Int!:
-    if depth > MAX_WALK_DEPTH:
-        return 0
-    if max_depth >= 0 and depth >= max_depth:
-        mut sz := 0
-        if depth == 0:
-            sz = sum_dir_parallel(dir_path, 0, workers, seen)!
-        else:
-            sz = sum_dir_parallel(dir_path, depth, workers, seen) catch 0
-        out.push(DuEntry(sz, dir_path))
-        return sz
-
-    mut slab := bytes.empty()
-    if depth == 0:
-        slab = fs.dir_slab(dir_path, 9)!
+# Add up a folder and push it to `out` after the folders below it, down to `max_depth`. Only a
+# root that can't be read is an error.
+fn walk_collect(path: String, depth: Int, max_depth: Int, workers: Int, out: List[DuEntry], seen: Set[String]) -> Int!:
+    mut own := Bucket()
+    if depth == max_depth:
+        own = if depth == 0: sum_tree(path, depth, workers)! else: sum_tree(path, depth, workers) catch Bucket()
     else:
-        slab = fs.dir_slab(dir_path, 9) catch bytes.empty()
-
-    mut dir_totals: List[Int] := [0]
-    mut dir_hardlinks: List[Int] := []
-    mut child_tasks: List[DuTask] := []
-    scan_dir_slab(dir_path, slab, depth, 0, dir_totals, dir_hardlinks, child_tasks)
-    mut total := dir_totals[0]
-
-    # When children sit at max_depth (e.g. `pdu -d 1`), sum all child subtrees
-    # concurrently in one shared worker pool using native `fs.tree_usage_dedup`.
-    nbuckets := child_tasks.len()
-    if max_depth >= 0 and depth + 1 == max_depth and workers > 1 and nbuckets > 0:
-        jobs := Channel[DuTask](16384)
-        pending := AtomicInt(nbuckets)
-        mut bucket_totals: List[Int] := []
-        for _i in 0..nbuckets:
-            bucket_totals.push(0)
-        mut all_hardlinks: List[Int] := []
-        for b in 0..nbuckets:
-            ct := child_tasks[b]
-            if not jobs.try_send(DuTask(ct.path, ct.depth, b)):
-                pending.fetch_sub(1)
-                walk_subtree_dedup(ct.path, ct.depth, b, bucket_totals, all_hardlinks)
-        if pending.load() == 0:
-            jobs.close()
+        slab := if depth == 0: fs.dir_slab(path, 9)! else: fs.dir_slab(path, 9) catch bytes.empty()
+        mut children: List[DuTask] := []
+        scan_dir_slab(path, slab, depth, own, children)
+        if depth + 1 == max_depth and workers > 1:
+            # the folders that are printed last share one pool, with a bucket for each
+            mut buckets: List[Bucket] := []
+            for child, i in children:
+                child.bucket = i
+                buckets.push(Bucket(index: i))
+            run_pool(children, 0, buckets, workers)
+            for child, i in children:
+                total := buckets[i].finish(seen)
+                out.push(DuEntry(total, child.path))
+                own.add(total)
         else:
-            mut handles: List[Task[BucketWorkResult]] := []
-            for _w in 0..workers:
-                handles.push(spawn bucket_worker(jobs, pending, nbuckets, workers))
-            for h in handles:
-                part := await h
-                for b in 0..nbuckets:
-                    bucket_totals[b] = add_size(bucket_totals[b], part.totals[b])
-                all_hardlinks.extend(part.hardlinks)
-        apply_hardlinks(all_hardlinks, nbuckets, bucket_totals, seen)
-        for b in 0..nbuckets:
-            sz := bucket_totals[b]
-            out.push(DuEntry(sz, child_tasks[b].path))
-            total = add_size(total, sz)
-        mut own_hl_tot: List[Int] := [total]
-        apply_hardlinks(dir_hardlinks, 1, own_hl_tot, seen)
-        total = own_hl_tot[0]
-        out.push(DuEntry(total, dir_path))
-        return total
-
-    for ct in child_tasks:
-        sub := walk_collect(ct.path, ct.depth, max_depth, workers, out, seen)!
-        total = add_size(total, sub)
-    mut own_hl_tot: List[Int] := [total]
-    apply_hardlinks(dir_hardlinks, 1, own_hl_tot, seen)
-    total = own_hl_tot[0]
-    out.push(DuEntry(total, dir_path))
+            for child in children:
+                own.add(walk_collect(child.path, child.depth, max_depth, workers, out, seen)!)
+    total := own.finish(seen)
+    out.push(DuEntry(total, path))
     return total
 
 # Traverse configured paths in parallel and return disk-usage totals.
 pub fn run_du(cfg: DuConfig) -> DuResult!:
-    mut roots := cfg.paths
-    if roots.len() == 0:
-        roots = ["."]
-
     mut collected: List[DuEntry] := []
     mut seen: Set[String] := {}
     mut grand_total := 0
-    for root in roots:
+    for root in if cfg.paths.len() == 0: ["."] else: cfg.paths:
         if fs.is_dir(root):
-            if cfg.summarize or cfg.max_depth == 0:
-                sz := sum_dir_parallel(root, 0, cfg.workers, seen)!
-                collected.push(DuEntry(sz, root))
-                grand_total = add_size(grand_total, sz)
-            else:
-                sz := walk_collect(root, 0, cfg.max_depth, cfg.workers, collected, seen)!
-                grand_total = add_size(grand_total, sz)
+            max_depth := if cfg.summarize: 0 else: cfg.max_depth
+            grand_total = add_size(grand_total, walk_collect(root, 0, max_depth, cfg.workers, collected, seen)!)
         elif fs.exists(root):
-            sz := fs.size(root)!
-            collected.push(DuEntry(sz, root))
-            grand_total = add_size(grand_total, sz)
+            size := fs.size(root)!
+            collected.push(DuEntry(size, root))
+            grand_total = add_size(grand_total, size)
         else:
             fail "path does not exist: " + root
 
@@ -399,7 +282,7 @@ fn usage_text() -> String:
 
 # Parse command-line arguments into a `DuConfig`.
 pub fn parse_args(argv: List[String]) -> DuConfig!:
-    mut cfg := default_config()
+    cfg := DuConfig()
     mut after_dd := false
     mut i := 1
     while i < argv.len():

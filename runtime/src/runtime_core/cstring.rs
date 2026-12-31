@@ -70,7 +70,7 @@ pub(super) static CSTRING_EMPTY: StaticChar = StaticChar {
 /// The allocation size for a string of `data_len` bytes: the header, the
 /// data and its NUL, rounded up to a size class. The size is a function of
 /// the length alone, so a free recomputes it from the header, and an append
-/// that stays inside the class writes in place (`pith_cstring_append_many`).
+/// that stays inside the class writes in place (`pith_string_grow_unique`).
 /// Up to 136 bytes the classes are 16k + 8, the usable sizes of glibc's
 /// smallest chunks, so a short string wastes nothing the allocator would not
 /// already round away. Past that there are four classes per power of two,

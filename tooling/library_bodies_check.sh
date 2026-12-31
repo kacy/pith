@@ -61,7 +61,31 @@ compare "modules that only an unread body needs" needs "${needs%
 compare "check of a library module" check_wrong "$("$pith" check "$work/std/late/wrong.pith" 2>&1)"
 compare "check of a program that imports it" check_unread_errors "$("$pith" check unread_errors.pith 2>&1)"
 compare "check of a program without tasks" check_unused_spawn "$("$pith" check unused_spawn.pith 2>&1)"
+# tests of a library module
 compare "tests of a library module" test_wrong "$("$pith" test "$work/std/late/wrong.pith" 2>&1)"
+
+# join and integer formatting helpers in the prebuilt library must never recurse through
+# concat/concatn/appendn or format_int/format_uint.
+lib_ir="$work/library.ir"
+"$PITH_IR_DRIVER" "$work/std/runtime/library.pith" > "$lib_ir"
+bad_rec=$(awk '
+    /^func / {
+        fn = $2
+        watch = (fn ~ /^text_(join|append)_/ || fn ~ /^(int|uint)_text_len$/ || fn ~ /^write_(int|uint)_text$/ || fn == "format_int" || fn == "format_uint" || fn ~ /__(len_of|checked_add|copy_bytes|is_int_part)$/)
+        next
+    }
+    /^endfunc/ { watch = 0; next }
+    watch && ($1 == "concat" || $1 == "concatn" || $1 == "appendn" || ($1 == "call" && ($3 == "format_int" || $3 == "format_uint"))) {
+        print fn ": " $0
+    }
+' "$lib_ir")
+if [ -n "$bad_rec" ]; then
+    echo "FAIL library join/format helpers emitted recursive string ops:"
+    echo "$bad_rec"
+    fail=1
+else
+    echo "ok   library join and format helpers have no recursive string ops"
+fi
 
 if [ "$fail" -ne 0 ]; then
     exit 1

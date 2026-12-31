@@ -1,5 +1,77 @@
-# std.runtime.numbers: the builtins that read numbers from text. the compiler adds this
-# module to a program that calls one of them.
+# std.runtime.numbers: builtins that parse and format integers. the compiler adds this
+# module to a program that calls one of them, or links it from the prebuilt library.
+
+extern "pith":
+    fn pith_string_new(length: Int) -> String
+
+POWERS_10: Array[Int, 19] := [
+    0, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000,
+    10000000000, 100000000000, 1000000000000, 10000000000000, 100000000000000,
+    1000000000000000, 10000000000000000, 100000000000000000, 1000000000000000000
+]
+DIGIT_PAIRS := "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+# number of decimal bytes for a signed Int (`1..=20`).
+pub fn int_text_len(n: Int) -> Int:
+    # i64::MIN has the same 19 digits as -i64::MAX
+    value := if n >= 0: n else: 0.wrapping_sub(max(n, -9223372036854775807))
+    guess := bit_shr(64.wrapping_sub(bit_or(value, 1).leading_zeros()).wrapping_mul(1233), 12)
+    digits := if guess < 19 and value >= POWERS_10[guess]: guess.wrapping_add(1) else: guess
+    return max(digits, 1).wrapping_add(if n < 0: 1 else: 0)
+
+# write `n` in decimal into `target[0..size]`, where `size == int_text_len(n)`.
+pub unsafe fn write_int_text(target: Pointer, n: Int, size: Int):
+    if n >= 0 and n < 10:
+        target.store[UInt8]((48.wrapping_add(n)).wrapping_uint8())
+        return
+    mut at := size
+    # count down from zero so i64::MIN needs no separate branch
+    mut rest := if n < 0: n else: 0.wrapping_sub(n)
+    pairs := DIGIT_PAIRS.pointer()
+    while rest <= -100:
+        next := rest / 100
+        at = at.wrapping_sub(2)
+        pair := bit_shl(next.wrapping_mul(100).wrapping_sub(rest), 1)
+        target.store[UInt16](pairs.load[UInt16](pair), at)
+        rest = next
+    if rest <= -10:
+        pair := bit_shl(0.wrapping_sub(rest), 1)
+        target.store[UInt16](pairs.load[UInt16](pair), at.wrapping_sub(2))
+    else:
+        target.store[UInt8]((48.wrapping_sub(rest)).wrapping_uint8(), at.wrapping_sub(1))
+    if n < 0:
+        target.store[UInt8](UInt8(45))
+
+# number of decimal bytes for an unsigned 64-bit integer (`1..=20`).
+pub fn uint_text_len(bits: Int) -> Int:
+    if bits >= 0:
+        return int_text_len(bits)
+    return if bits.wrapping_uint() >= UInt(1000000000000000000) * UInt(10): 20 else: 19
+
+# write unsigned 64-bit integer `bits` into `target[0..size]`, where `size == uint_text_len(bits)`.
+pub unsafe fn write_uint_text(target: Pointer, bits: Int, size: Int):
+    if bits >= 0:
+        write_int_text(target, bits, size)
+        return
+    u := bits.wrapping_uint()
+    top := (u / UInt(100)).to_int()
+    tail := (u % UInt(100)).to_int()
+    write_int_text(target, top, size - 2)
+    target.store[UInt16](DIGIT_PAIRS.pointer().load[UInt16](tail * 2), size - 2)
+
+# format a signed Int in decimal.
+pub fn format_int(n: Int) -> String:
+    size := int_text_len(n)
+    out := unsafe pith_string_new(size)
+    unsafe write_int_text(out.pointer(), n, size)
+    return out
+
+# format an unsigned 64-bit integer in decimal.
+pub fn format_uint(bits: Int) -> String:
+    size := uint_text_len(bits)
+    out := unsafe pith_string_new(size)
+    unsafe write_uint_text(out.pointer(), bits, size)
+    return out
 
 # space, tab, newline, form feed and carriage return
 fn is_space(byte: Int) -> Bool:
@@ -86,3 +158,20 @@ test "parse_int reads back what a number prints as":
             value := bit_shr(n, shift)
             assert_eq(parse_int("{value}")!, value)
             assert_eq(parse_int(" {value} ")!, value)
+
+test "format_int and format_uint cover zero, powers of ten, and extremes":
+    assert_eq(format_int(0), "0")
+    assert_eq(format_int(-1), "-1")
+    assert_eq(format_int(9), "9")
+    assert_eq(format_int(10), "10")
+    assert_eq(format_int(99), "99")
+    assert_eq(format_int(100), "100")
+    assert_eq(format_int(9223372036854775807), "9223372036854775807")
+    assert_eq(format_int(-9223372036854775807 - 1), "-9223372036854775808")
+    assert_eq(format_uint(0), "0")
+    assert_eq(format_uint(9223372036854775807), "9223372036854775807")
+    assert_eq(format_uint(-9223372036854775807 - 1), "9223372036854775808")
+    assert_eq(format_uint(-1), "18446744073709551615")
+    ten19 := -8446744073709551616
+    assert_eq(format_uint(ten19 - 1), "9999999999999999999")
+    assert_eq(format_uint(ten19), "10000000000000000000")

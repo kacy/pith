@@ -73,9 +73,9 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             self.mctx.fast_paths,
         )
     }
-    /// Join two strings with `pith_concat_cstr`.
+    /// Join two strings with `text_join_2`.
     pub(super) fn emit_concat_cstr(&mut self, a: Value, b: Value) -> Value {
-        if let Some(&concat_id) = self.mctx.runtime_funcs.get("pith_concat_cstr") {
+        if let Some(&concat_id) = self.mctx.declared_funcs.get("text_join_2") {
             let concat_ref = cached_func_ref(
                 self.codegen,
                 &mut self.builder,
@@ -97,13 +97,45 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         for t in &parts[3..] {
             values.push(get_reg(&self.regs, t)?);
         }
-        let many = runtime_func_ref(
+        if values.len() <= CONCAT_MANY_MAX {
+            let mask = ((ints as u64) >> pith_runtime::JOIN_INT_SHIFT) & ((1u64 << values.len()) - 1);
+            let specialized = match (values.len(), mask) {
+                (2, 0) => Some("text_join_2"),
+                (2, 1) => Some("text_join_int_str"),
+                (2, 2) => Some("text_join_str_int"),
+                (3, 0) => Some("text_join_3"),
+                (3, 2) => Some("text_join_str_int_str"),
+                (4, 0) => Some("text_join_4"),
+                (4, 2) => Some("text_join_str_int_str_str"),
+                _ => None,
+            };
+            if let Some(name) = specialized {
+                if let Some(&func_id) = self.mctx.declared_funcs.get(name) {
+                    let func_ref = cached_func_ref(
+                        self.codegen,
+                        &mut self.builder,
+                        &mut self.func_ref_cache,
+                        func_id,
+                    );
+                    let call = self.builder.ins().call(func_ref, &values);
+                    let joined = self.builder.func.dfg.first_result(call);
+                    self.regs.insert(reg, joined);
+                    return Ok(());
+                }
+            }
+        }
+        let &many_id = self.mctx.declared_funcs.get("text_join_many").ok_or_else(|| {
+            CompileError::ModuleError(format!(
+                "ir consumer: missing text_join_many in {}",
+                self.func_name
+            ))
+        })?;
+        let many = cached_func_ref(
             self.codegen,
             &mut self.builder,
             &mut self.func_ref_cache,
-            self.mctx.runtime_funcs,
-            "pith_concat_cstr_many",
-        )?;
+            many_id,
+        );
         let release = runtime_func_ref(
             self.codegen,
             &mut self.builder,
@@ -148,13 +180,45 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
         for t in &parts[4..] {
             values.push(get_reg(&self.regs, t)?);
         }
-        let append = runtime_func_ref(
+        if values.len() <= APPEND_MANY_MAX {
+            let mask = ((ints as u64) >> pith_runtime::JOIN_INT_SHIFT) & ((1u64 << values.len()) - 1);
+            let specialized = match (values.len(), mask) {
+                (1, 0) => Some("text_append_1"),
+                (2, 0) => Some("text_append_2"),
+                (3, 0) => Some("text_append_3"),
+                (3, 2) => Some("text_append_str_int_str"),
+                _ => None,
+            };
+            if let Some(name) = specialized {
+                if let Some(&func_id) = self.mctx.declared_funcs.get(name) {
+                    let func_ref = cached_func_ref(
+                        self.codegen,
+                        &mut self.builder,
+                        &mut self.func_ref_cache,
+                        func_id,
+                    );
+                    let mut args = Vec::with_capacity(values.len() + 1);
+                    args.push(acc);
+                    args.extend_from_slice(&values);
+                    let call = self.builder.ins().call(func_ref, &args);
+                    let joined = self.builder.func.dfg.first_result(call);
+                    self.regs.insert(reg, joined);
+                    return Ok(());
+                }
+            }
+        }
+        let &append_id = self.mctx.declared_funcs.get("text_append_many").ok_or_else(|| {
+            CompileError::ModuleError(format!(
+                "ir consumer: missing text_append_many in {}",
+                self.func_name
+            ))
+        })?;
+        let append = cached_func_ref(
             self.codegen,
             &mut self.builder,
             &mut self.func_ref_cache,
-            self.mctx.runtime_funcs,
-            "pith_cstring_append_many",
-        )?;
+            append_id,
+        );
         let max = APPEND_MANY_MAX;
         for group in values.chunks(max) {
             let count = self.builder.ins().iconst(types::I64, group.len() as i64 | ints);

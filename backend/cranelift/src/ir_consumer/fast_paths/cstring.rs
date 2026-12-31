@@ -18,7 +18,7 @@ const _: () = assert!(CSTRING_STATIC_MAGIC == CSTRING_MAGIC | 1);
 /// Mirrors `runtime_core::cstring::cstring_header_len`. Uses the zeroed `.rodata`
 /// sentinel (`PITH_INVALID_HANDLE_SENTINEL + CSTRING_HEADER_SIZE`) as the
 /// stand-in and `loop_hoist::HEADER_FLAGS` (NOT `readonly`, since
-/// `pith_cstring_append_many` mutates `data_len` in place and `pith_cstring_release`
+/// `pith_string_grow_unique` mutates `data_len` in place and `pith_cstring_release`
 /// scrubs `magic` and recycles the block).
 fn cstring_header(
     codegen: &mut CodeGen,

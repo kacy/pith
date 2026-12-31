@@ -138,7 +138,20 @@ impl Reach:
                 self.mention(words[2])
                 self.closure_users.add(user)
             "callc" => self.closure_users.add(user)
+            "concat" => self.follow_join(user, "text_join_2", "2")
+            "concatn" =>
+                (callee, arity) := concatn_target(parse_int(words[2]) catch 0, words.len() - 3)
+                self.follow_join(user, callee, arity)
+            "appendn" =>
+                (callee, arity) := appendn_target(parse_int(words[2]) catch 0, words.len() - 4)
+                self.follow_join(user, callee, arity)
             _ => return
+
+    fn follow_join(user: String, callee: String, arity: String):
+        self.mention(callee)
+        self.call_linked(callee, arity, "int")
+        if self.texts.contains_key(callee):
+            self.calls.get_or_insert(user, []).push(callee)
 
     fn call_linked(name: String, count: String, kind: String):
         if self.linked.contains(name) and not self.texts.contains_key(name):
@@ -226,6 +239,44 @@ impl Reach:
 
 # what a program can run: what `main` and its exports reach. everything is live in one
 # without either. `linked` are functions that the linker can add.
+fn concatn_target(word: Int, part_count: Int) -> (String, String):
+    if part_count > 8:
+        return ("text_join_many", "9")
+    ints := bit_and(bit_shr(word, 8), bit_shl(1, part_count) - 1)
+    if part_count == 2:
+        if ints == 0:
+            return ("text_join_2", "2")
+        if ints == 1:
+            return ("text_join_int_str", "2")
+        if ints == 2:
+            return ("text_join_str_int", "2")
+    elif part_count == 3:
+        if ints == 0:
+            return ("text_join_3", "3")
+        if ints == 2:
+            return ("text_join_str_int_str", "3")
+    elif part_count == 4:
+        if ints == 0:
+            return ("text_join_4", "4")
+        if ints == 2:
+            return ("text_join_str_int_str_str", "4")
+    return ("text_join_many", "9")
+
+fn appendn_target(word: Int, part_count: Int) -> (String, String):
+    if part_count > 7:
+        return ("text_append_many", "9")
+    ints := bit_and(bit_shr(word, 8), bit_shl(1, part_count) - 1)
+    if part_count == 1 and ints == 0:
+        return ("text_append_1", "2")
+    if part_count == 2 and ints == 0:
+        return ("text_append_2", "3")
+    if part_count == 3:
+        if ints == 0:
+            return ("text_append_3", "4")
+        if ints == 2:
+            return ("text_append_str_int_str", "4")
+    return ("text_append_many", "9")
+
 pub fn find_reach(program: ProgramText, linked: List[String]) -> Reach:
     reach := Reach()
     for name in linked:

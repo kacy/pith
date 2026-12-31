@@ -1300,7 +1300,7 @@ endfunc
         "param `x` and `s` must shadow globals instead of loading/storing global_value:\n{shadowed_clif}"
     );
     assert!(
-        !shadowed_clif.contains("pith_concat_cstr"),
+        !shadowed_clif.contains("text_join_2"),
         "word param `s` shadowing string global must not tag load as string:\n{shadowed_clif}"
     );
 

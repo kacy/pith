@@ -12,7 +12,7 @@ from ast import get_node, node_kind, node_value, strip_generic_params, unwrap_pu
 from checker import c_check_deferred_body, c_take_walked
 from checker_methods import declaration_that_runs
 from driver import get_resolved_module_path
-from pith_builtins import ASSERTIONS, CHANNEL, LISTS, SHOWS_VALUES, TABLE_TRACE, builtins_of, builtins_of_map, builtins_of_set
+from pith_builtins import ASSERTIONS, CHANNEL, JOIN_BUILTINS, LISTS, SHOWS_VALUES, TABLE_TRACE, builtins_of, builtins_of_map, builtins_of_set
 from program_graph import ProgramFns, forget_implicit_calls, is_live_fn, is_runtime_module, node_typings, push_builtins, push_node_targets, types_in
 from types import TypeKind, get_type_info, get_type_name, is_error_type, is_integer_type
 
@@ -156,7 +156,10 @@ impl Reach:
         if node.kind == "ident" and (node.value == "assert" or node.value == "assert_eq" or node.value == "assert_ne"):
             self.add_builtins(builtins_of(ASSERTIONS))
         if node.kind == "string_interp" or SHOWS_VALUES.contains(node.value):
-            self.add_builtins(["bool_to_string"])
+            self.add_builtins(["bool_to_string", "format_int", "format_uint"])
+            self.add_builtins(JOIN_BUILTINS)
+        if (node.kind == "binary" and node.value == "add") or (node.kind == "assignment" and node.value == "+="):
+            self.add_builtins(JOIN_BUILTINS)
         if node.kind == "index":
             self.add_builtins(["string_char_at_strict"])
         elif node.kind == "for_stmt":
@@ -165,6 +168,8 @@ impl Reach:
             self.add_builtins(["string_lt", "string_lte"])
         elif node.kind == "ident" and node.value == "ord":
             self.add_builtins(["string_ord"])
+        elif node.kind == "ident" and (node.value == "int_to_string" or node.value == "uint_to_string"):
+            self.add_builtins(["format_int", "format_uint"])
         if node.kind == "interp_spec":
             self.add_builtins(["format_pad"])
         # one with only a time limit has no channel

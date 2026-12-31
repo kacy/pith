@@ -7,7 +7,7 @@ use pith_runtime::collections::list::{
     pith_list_get_value, pith_list_len, pith_list_new, pith_list_push_value_owned,
     pith_list_release_handle, PithList,
 };
-use pith_runtime_fuzz::{cstr_vec, fuzz_target, take_cstr, Input, PStr};
+use pith_runtime_fuzz::{cstr_vec, fuzz_target, Input, PStr};
 
 fn find_from(h: &[u8], n: &[u8], start: usize) -> Option<usize> {
     if start > h.len() {
@@ -76,9 +76,6 @@ fuzz_target!(|data| {
                 let a = PStr::new(input.chunk(), kind);
                 let b = PStr::new(input.rest(), kind >> 2);
                 let (ac, bc) = (a.content(), b.content());
-                let mut joined = ac.clone();
-                joined.extend_from_slice(&bc);
-                assert_eq!(take_cstr(pith_runtime::pith_concat_cstr(a.ptr(), b.ptr())), Some(joined));
                 assert_eq!(pith_runtime::pith_cstring_eq(a.ptr(), b.ptr()), (ac == bc) as i64);
             }
             _ => {

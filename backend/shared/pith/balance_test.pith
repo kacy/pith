@@ -118,7 +118,7 @@ test "a received shell is released where it came":
 # register that reads `x` crosses the second join
 IF_VALUE_ACROSS_JOIN := text_of([
     "func pick 1 string; param p; iconst 1 1; brif 1 L1 L2",
-    "label L1; call 3 int_to_string string 1 1; store __ifexpr_1 3; jmp L3",
+    "label L1; call 3 format_int string 1 1; store __ifexpr_1 3; jmp L3",
     "label L2; load 4 p; call 5 pith_cstring_retain void 1 4; store __ifexpr_1 4",
     "label L3; load 6 __ifexpr_1; iconst 7 1; brif 7 L4 L5",
     "label L4; jmp L6",
@@ -164,7 +164,7 @@ test "a retained optional payload is released once":
 # payload from before a later block holds no count
 DTOR_AFTER_STORE := text_of([
     "func pick 1 int; param flag; load 1 flag; brif 1 L1 L2",
-    "label L1; call 2 int_to_string string 1 1; iconst 3 2; call 4 pith_struct_alloc struct:tuple 1 3; sstore 4 1 2",
+    "label L1; call 2 format_int string 1 1; iconst 3 2; call 4 pith_struct_alloc struct:tuple 1 3; sstore 4 1 2",
     "funcref 5 dtor; call 6 pith_struct_set_dtor void 2 4 5; store picked 4; jmp L3",
     "label L2; iconst 7 0; iconst 8 2; call 9 pith_struct_alloc struct:tuple 1 8; sstore 9 1 7; store picked 9",
     "label L3; load 10 picked; field 11 10 8 string 1; iconst 12 0; brif 12 L4 L5",
@@ -229,7 +229,7 @@ test "a struct field named ok is not a result box":
 
 # a checked store keeps the value only when it succeeds. the other arm releases it
 CHECKED_OWNED_STORE := text_of([
-    "func put 2 result_reg; param xs; param i; call 1 int_to_string string 1 i; load 2 xs; load 3 i",
+    "func put 2 result_reg; param xs; param i; call 1 format_int string 1 i; load 2 xs; load 3 i",
     "call 4 pith_list_set_value_owned_checked int 3 2 3 1; brif 4 L1 L2",
     "label L2; call 5 pith_cstring_release void 1 1; strref 6 m1s1; iconst 7 0; ret2 7 6",
     "label L1; iconst 8 1; iconst 9 0; ret2 8 9; mark kind xs list; endfunc"
@@ -251,7 +251,7 @@ test "a sized integer is not counted":
 
 # an owned local that only one path of a branch releases
 BRANCH_RELEASE := text_of([
-    "func pick 1 int; param n; iconst 1 0; store s 1; load 2 s; call 3 int_to_string string 1 2",
+    "func pick 1 int; param n; iconst 1 0; store s 1; load 2 s; call 3 format_int string 1 2",
     "call 4 pith_cstring_release void 1 2; store s 3; load 5 n; brif 5 L1 L2",
     "label L1; load 6 s; call 7 pith_cstring_retain void 1 6; call 8 pith_cstring_release void 1 6; jmp L3",
     "label L2; jmp L3",
@@ -506,7 +506,7 @@ test "a weak field store hands over no strong count":
 # `x := o.unwrap_or(fb)`: the temp holds one count on each path. on the second one it
 # shares the value with `fb`, which holds its own
 UNWRAP_OR_TEMP := text_of([
-    "func pick 1 int; param o word; iconst 1 0; store fb 1; load 2 fb; call 3 int_to_string string 1 2; store fb 3",
+    "func pick 1 int; param o word; iconst 1 0; store fb 1; load 2 fb; call 3 format_int string 1 2; store fb 3",
     "load 4 o; optflag 5 4; brif 5 L1 L2",
     "label L1; optval 6 4 string value; call 7 pith_cstring_retain void 1 6; store __unwrap_or_1 6; jmp L3",
     "label L2; load 8 fb; call 9 pith_cstring_retain void 1 8; store __unwrap_or_1 8",
@@ -563,7 +563,7 @@ test "a release too many is reported when a later join can't be settled":
 test "a struct field released twice is reported":
     ir := text_of([
         "func bad 1 void; param b word; load 1 b; field 2 1 0 string name; call 3 pith_cstring_release void 1 2",
-        "load 4 b; field 5 4 0 string name; call 6 pith_cstring_release void 1 5; call 7 int_to_string string 1 4",
+        "load 4 b; field 5 4 0 string name; call 6 pith_cstring_release void 1 5; call 7 format_int string 1 4",
         "sstore 1 0 7; iconst 99 0; ret 99; mark kind b Box; endfunc"
     ])
     assert_eq(outcome(ir)!, "1 unbalanced")
@@ -590,14 +590,14 @@ test "an error that is a plain number has no count to give up":
 test "a shell hands an owned field to one reader":
     # nothing reads the field, so freeing the shell leaks it
     unread := text_of([
-        "func leak_shell 0 void; iconst 1 1; call 2 int_to_string string 1 1; iconst 3 2",
+        "func leak_shell 0 void; iconst 1 1; call 2 format_int string 1 1; iconst 3 2",
         "call 4 pith_struct_alloc struct:tuple 1 3; sstore 4 1 2; call 5 pith_struct_release void 1 4; iconst 99 0",
         "ret 99; mark kind x int; endfunc"
     ])
     assert_eq(outcome(unread)!, "1 unbalanced")
     # two reads of the field can't both have its count
     read_twice := text_of([
-        "func dup_shell 0 void; iconst 1 1; call 2 int_to_string string 1 1; iconst 3 2",
+        "func dup_shell 0 void; iconst 1 1; call 2 format_int string 1 1; iconst 3 2",
         "call 4 pith_struct_alloc struct:tuple 1 3; sstore 4 1 2; field 5 4 8 string value; field 6 4 8 string value",
         "call 7 pith_struct_release void 1 4; call 8 pith_cstring_release void 1 5",
         "call 9 pith_cstring_release void 1 6; iconst 99 0; ret 99; mark kind x int; endfunc"
@@ -615,7 +615,7 @@ test "a counted capture in a stack closure is reported":
 
 test "appendn takes over its first string":
     ir := text_of([
-        "func bad_append 0 string; iconst 1 7; call 2 int_to_string string 1 1; strref 3 m0s0; appendn 4 2 2 3",
+        "func bad_append 0 string; iconst 1 7; call 2 format_int string 1 1; strref 3 m0s0; appendn 4 2 2 3",
         "call 5 pith_cstring_release void 1 2; ret 4; mark kind x int; endfunc"
     ])
     assert_eq(outcome(ir)!, "1 unbalanced")
@@ -689,19 +689,19 @@ test "the ok field of a borrowed result box holds no count":
 
 test "the owned fields of a tuple on the stack are released once":
     at_return := text_of([
-        "func leak_stack_tuple 0 void; mark kind x int; tuple_stack 1 2; iconst 2 42; call 3 int_to_string string 1 2",
+        "func leak_stack_tuple 0 void; mark kind x int; tuple_stack 1 2; iconst 2 42; call 3 format_int string 1 2",
         "sstore 1 1 3; iconst 99 0; ret 99; endfunc"
     ])
     assert_eq(outcome(at_return)!, "1 unbalanced")
     # the tuple is dropped where the block ends
     at_block_end := text_of([
         "func leak_stack_tuple_canon 0 void; mark kind x int; tuple_stack 1 2; iconst 2 42",
-        "call 3 int_to_string string 1 2; sstore 1 1 3; iconst 1 0; jmp L1",
+        "call 3 format_int string 1 2; sstore 1 1 3; iconst 1 0; jmp L1",
         "label L1; iconst 99 0; ret 99; endfunc"
     ])
     assert_eq(outcome(at_block_end)!, "1 unbalanced")
     released := text_of([
-        "func ok_stack_tuple 0 void; mark kind x int; tuple_stack 1 2; iconst 2 42; call 3 int_to_string string 1 2",
+        "func ok_stack_tuple 0 void; mark kind x int; tuple_stack 1 2; iconst 2 42; call 3 format_int string 1 2",
         "sstore 1 1 3; call 4 __tuple_stack_cascade_0s void 1 1; iconst 99 0; ret 99; endfunc"
     ])
     assert_eq(outcome(released)!, "1 balanced")
@@ -722,13 +722,13 @@ test "a cascade over a borrowed field is reported":
 test "code after a jump does not run":
     # it does not make the block fall through to the next label either
     leak := text_of([
-        "func dead_after_jmp 0 void; mark kind x int; iconst 1 1; call 2 int_to_string string 1 1; jmp L2; iconst 9 0",
+        "func dead_after_jmp 0 void; mark kind x int; iconst 1 1; call 2 format_int string 1 1; jmp L2; iconst 9 0",
         "label L1; call 3 pith_cstring_release void 1 2; iconst 99 0; ret 99",
         "label L2; iconst 99 0; ret 99; endfunc"
     ])
     assert_eq(outcome(leak)!, "1 unbalanced")
     release_too_many := text_of([
-        "func dead_release_after_jmp 0 void; mark kind x int; iconst 1 1; call 2 int_to_string string 1 1; jmp L2",
+        "func dead_release_after_jmp 0 void; mark kind x int; iconst 1 1; call 2 format_int string 1 1; jmp L2",
         "call 9 pith_cstring_release void 1 2; jmp L1",
         "label L1; iconst 99 0; ret 99",
         "label L2; call 3 pith_cstring_release void 1 2; iconst 99 0; ret 99; endfunc"
@@ -761,7 +761,7 @@ test "a temp that nothing reads again owns no count":
     assert_eq(outcome(in_register)!, "1 balanced")
     leaked := text_of([
         "func leaked_temp 1 void; param flag word; mark kind flag int; load 1 flag",
-        "call 2 int_to_string string 1 1; store __ifexpr_1_3 2; jmp L1",
+        "call 2 format_int string 1 1; store __ifexpr_1_3 2; jmp L1",
         "label L1; iconst 99 0; ret 99; endfunc"
     ])
     assert_eq(outcome(leaked)!, "1 unbalanced")

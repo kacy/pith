@@ -76,8 +76,17 @@ pub const LOOP_ALLOC_CSTRING_CALLS: &[&str] = &[
     "string_substring",
     "bytes_to_string_utf8",
     "bytes_substring_utf8",
-    "int_to_string",
+    "format_int",
+    "format_uint",
     "float_to_string",
+    "text_join_2",
+    "text_join_3",
+    "text_join_4",
+    "text_join_int_str",
+    "text_join_str_int",
+    "text_join_str_int_str",
+    "text_join_str_int_str_str",
+    "text_join_many",
 ];
 
 /// Runtime retain calls that validate/dereference their `List` handle argument
@@ -179,6 +188,8 @@ mod tests {
         let lists = include_str!("../../../std/runtime/lists.pith");
         let text = include_str!("../../../std/runtime/text.pith");
         let new_text = include_str!("../../../std/runtime/new_text.pith");
+        let numbers = include_str!("../../../std/runtime/numbers.pith");
+        let joins = include_str!("../../../std/runtime/joins.pith");
         let bytes = include_str!("../../../std/bytes.pith");
         let is_known = |name: &str| match name.strip_prefix("c.") {
             Some(symbol) => {
@@ -190,6 +201,8 @@ mod tests {
                 runtime_decl(name).is_some()
                     || lists.contains(&decl)
                     || new_text.contains(&decl)
+                    || numbers.contains(&decl)
+                    || joins.contains(&decl)
             }
         };
         let others = [

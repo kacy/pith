@@ -31,6 +31,7 @@ MAX_IGNORE_RULES := 4096
 # the most lines, and bytes of them, that a block passes on for a match in the next one
 MAX_CARRIED_LINES := 4096
 MAX_CARRIED_BYTES := 4194304
+MAX_QUEUED_JOBS := 16384
 
 pub enum OutputMode:
     Lines
@@ -65,20 +66,22 @@ pub struct GrepResult:
     pub files_matched: Int
     pub output: String
 
+# A rule of a .gitignore.
 struct IgnoreRule:
     pattern: String
     negated: Bool
     dir_only: Bool
+    # the pattern is for the path from `base_dir` on, and otherwise for the name alone
     has_slash: Bool
-    has_wild: Bool
     base_dir: String
-    rel_prefix: String
-    # Fast path for single-`*` rules with no `?` or `**`: `fast_star = true`
-    # matches `s.starts_with(fast_pre)` and `s.ends_with(fast_suf)` with no `/`
-    # in the wildcard gap (zero allocations, avoids `glob.matches`).
-    fast_star: Bool
-    fast_pre: String
-    fast_suf: String
+    # what goes before that path when the .gitignore is in a folder above `base_dir`
+    above: String
+    has_wildcard: Bool
+    # the pattern is `head`, one `*` and `tail`. This is so common that it doesn't go through
+    # glob.matches
+    has_one_star: Bool
+    head: String
+    tail: String
 
 # How the lines that match are found.
 enum Method:
@@ -101,21 +104,29 @@ impl SearchPlan:
     fn needs_text() -> Bool:
         return self.method == Method.WholeText or self.method == Method.EachLine
 
-enum WorkItem:
-    Dir(String, Int, List[IgnoreRule])
-    DirFileBatch(String, List[String])
+# A folder to search, with the ignore rules that hold in it.
+struct DirTask:
+    path: String
+    depth: Int
+    rules: List[IgnoreRule]
 
-struct ParsedGitignoreLine:
-    valid: Bool
+# What a folder has to search.
+struct ScannedDir:
+    dirs: List[DirTask] = []
+    files: List[String] = []
+
+enum Job:
+    Dir(DirTask)
+    # the path of a folder, and names of files in it
+    DirFiles(String, List[String])
+    Files(List[String])
+
+# A line of a .gitignore.
+struct IgnoreLine:
     pattern: String
     negated: Bool
     dir_only: Bool
     has_slash: Bool
-
-struct ScannedDir:
-    active_rules: List[IgnoreRule]
-    child_dirs: List[String]
-    file_names: List[String]
 
 # What the context lines of a file need to know from one match or block to the next.
 struct Context:
@@ -147,41 +158,8 @@ impl Context:
             lines.push(line)
         self.carried = lines
 
-fn is_default_ignored(name: String) -> Bool:
-    return name == ".git" or name == "target" or name == "node_modules"
-
-fn is_default_ignored_span(slab: Bytes, off: Int, nlen: Int) -> Bool:
-    if nlen == 4:
-        return slab[off] == 46 and slab[off + 1] == 103 and slab[off + 2] == 105 and slab[off + 3] == 116
-    if nlen == 6:
-        return slab[off] == 116 and slab[off + 1] == 97 and slab[off + 2] == 114 and slab[off + 3] == 103 and slab[off + 4] == 101 and slab[off + 5] == 116
-    if nlen == 12:
-        return slab[off] == 110 and slab[off + 1] == 111 and slab[off + 2] == 100 and slab[off + 3] == 101 and slab[off + 4] == 95 and slab[off + 5] == 109 and slab[off + 6] == 111 and slab[off + 7] == 100 and slab[off + 8] == 117 and slab[off + 9] == 108 and slab[off + 10] == 101 and slab[off + 11] == 115
-    return false
-
-fn slab_has_gitignore(slab: Bytes) -> Bool:
-    mut pos := 0
-    slen := slab.len()
-    while pos + 3 <= slen:
-        kind := slab[pos]
-        nlen := slab[pos + 1] + slab[pos + 2] * 256
-        name_off := pos + 3
-        pos = name_off + nlen
-        if pos > slen:
-            break
-        if kind == 70 and nlen == 10:
-            if slab[name_off] == 46 and slab[name_off + 1] == 103 and slab[name_off + 2] == 105 and slab[name_off + 3] == 116 and slab[name_off + 4] == 105 and slab[name_off + 5] == 103 and slab[name_off + 6] == 110 and slab[name_off + 7] == 111 and slab[name_off + 8] == 114 and slab[name_off + 9] == 101:
-                return true
-    return false
-
-fn has_glob_wild(s: String) -> Bool:
-    mut i := 0
-    while i < s.len():
-        c := ord(s[i])
-        if c == 42 or c == 63:
-            return true
-        i += 1
-    return false
+fn has_wildcard(pattern: String) -> Bool:
+    return pattern.contains("*") or pattern.contains("?")
 
 fn has_regex_meta(s: String) -> Bool:
     mut i := 0
@@ -348,36 +326,43 @@ fn build_search_plan(cfg: GrepConfig) -> SearchPlan!:
 fn as_bytes(texts: List[String]) -> List[Bytes]:
     return texts.map(fn(text: String) => bytes.from_string_utf8(text))
 
-fn make_ignore_rule(pattern: String, negated: Bool, dir_only: Bool, has_slash: Bool, base_dir: String, rel_prefix: String) -> IgnoreRule:
-    wild := has_glob_wild(pattern)
-    if not wild:
-        return IgnoreRule(pattern, negated, dir_only, has_slash, false, base_dir, rel_prefix, false, "", "")
-    # Pre-classify single-`*` patterns with no `?` so hot `.gitignore` rules
-    # (`*.o`, `cases/*`, `!cases/*.pith`, `core.*`) match with zero allocations.
-    mut star_idx := -1
-    mut star_count := 0
-    mut has_q := false
-    mut i := 0
-    while i < pattern.len():
-        c := ord(pattern[i])
-        if c == 42:
-            star_idx = i
-            star_count += 1
-        elif c == 63:
-            has_q = true
-            break
-        i += 1
-    if not has_q and star_count == 1:
-        pre := pattern.substring(0, star_idx)
-        suf := pattern.substring(star_idx + 1, pattern.len())
-        return IgnoreRule(pattern, negated, dir_only, has_slash, true, base_dir, rel_prefix, true, pre, suf)
-    return IgnoreRule(pattern, negated, dir_only, has_slash, true, base_dir, rel_prefix, false, "", "")
+fn new_rule(line: IgnoreLine, pattern: String, base_dir: String, above: String) -> IgnoreRule:
+    star := pattern.index_of("*")
+    head := if star >= 0: pattern.substring(0, star) else: ""
+    tail := if star >= 0: pattern.substring(star + 1, pattern.len()) else: ""
+    return IgnoreRule(
+        pattern: pattern,
+        negated: line.negated,
+        dir_only: line.dir_only,
+        has_slash: line.has_slash,
+        base_dir: base_dir,
+        above: above,
+        has_wildcard: has_wildcard(pattern),
+        has_one_star: star >= 0 and not has_wildcard(head + tail),
+        head: head,
+        tail: tail,
+    )
 
-fn clone_rules(src: List[IgnoreRule]) -> List[IgnoreRule]:
-    mut out: List[IgnoreRule] := []
-    for r in src:
-        out.push(IgnoreRule(r.pattern, r.negated, r.dir_only, r.has_slash, r.has_wild, r.base_dir, r.rel_prefix, r.fast_star, r.fast_pre, r.fast_suf))
-    return out
+fn copy_rule(rule: IgnoreRule) -> IgnoreRule:
+    return IgnoreRule(
+        pattern: rule.pattern,
+        negated: rule.negated,
+        dir_only: rule.dir_only,
+        has_slash: rule.has_slash,
+        base_dir: rule.base_dir,
+        above: rule.above,
+        has_wildcard: rule.has_wildcard,
+        has_one_star: rule.has_one_star,
+        head: rule.head,
+        tail: rule.tail,
+    )
+
+# A copy for another task, which shares nothing with this one.
+fn copy_job(job: Job) -> Job:
+    match job:
+        Job.Dir(dir) => return Job.Dir(DirTask(dir.path, dir.depth, dir.rules.map(fn(rule: IgnoreRule) => copy_rule(rule))))
+        Job.DirFiles(dir_path, names) => return Job.DirFiles(dir_path, names.copy())
+        Job.Files(paths) => return Job.Files(paths.copy())
 
 # A copy for another task, which shares nothing with this one.
 fn copy_config(cfg: GrepConfig) -> GrepConfig:
@@ -399,104 +384,63 @@ fn copy_config(cfg: GrepConfig) -> GrepConfig:
         stream_stdout: cfg.stream_stdout,
     )
 
-fn parse_gitignore_line(raw_line: String) -> ParsedGitignoreLine:
-    mut line := raw_line
-    if line.ends_with("\r"):
-        line = line.substring(0, line.len() - 1)
-    line = line.trim()
-    if line.len() == 0 or line.starts_with("#"):
-        return ParsedGitignoreLine(false, "", false, false, false)
-    mut negated := false
-    if line.starts_with("!"):
-        negated = true
-        line = line.substring(1, line.len())
-        if line.len() == 0:
-            return ParsedGitignoreLine(false, "", false, false, false)
-    mut dir_only := false
-    if line.ends_with("/"):
-        dir_only = true
-        line = line.substring(0, line.len() - 1)
-        if line.len() == 0:
-            return ParsedGitignoreLine(false, "", false, false, false)
-    mut anchored := false
-    if line.starts_with("/"):
-        anchored = true
-        line = line.substring(1, line.len())
-        if line.len() == 0:
-            return ParsedGitignoreLine(false, "", false, false, false)
-    has_slash := anchored or line.contains("/")
-    return ParsedGitignoreLine(true, line, negated, dir_only, has_slash)
+fn parse_ignore_line(raw_line: String) -> IgnoreLine?:
+    mut pattern := raw_line.trim()
+    if pattern.starts_with("#"):
+        return none
+    negated := pattern.starts_with("!")
+    if negated:
+        pattern = pattern.substring(1, pattern.len())
+    dir_only := pattern.ends_with("/")
+    if dir_only:
+        pattern = pattern.substring(0, pattern.len() - 1)
+    is_anchored := pattern.starts_with("/")
+    if is_anchored:
+        pattern = pattern.substring(1, pattern.len())
+    if pattern == "":
+        return none
+    return IgnoreLine(pattern: pattern, negated: negated, dir_only: dir_only, has_slash: is_anchored or pattern.contains("/"))
 
-# Parse a .gitignore file located in `base_dir` and append its rules to `rules`
-# (bounded by MAX_IGNORE_RULES so crafted ignore files cannot exhaust memory).
-fn append_gitignore_rules(base_dir: String, text: String, rules: List[IgnoreRule]):
+# Add the rules of a .gitignore for what is below `base_dir`, up to MAX_IGNORE_RULES, so that
+# the file can't take all memory. `below` is the path from its folder to `base_dir`, and empty
+# when they are the same.
+fn add_ignore_rules(text: String, base_dir: String, below: String, rules: List[IgnoreRule]):
     for raw_line in text.split("\n"):
         if rules.len() >= MAX_IGNORE_RULES:
-            break
-        p := parse_gitignore_line(raw_line)
-        if not p.valid:
-            continue
-        rules.push(make_ignore_rule(p.pattern, p.negated, p.dir_only, p.has_slash, base_dir, ""))
+            return
+        if let line = parse_ignore_line(raw_line):
+            pattern := line.pattern
+            if below == "" or not line.has_slash:
+                rules.push(new_rule(line, pattern, base_dir, ""))
+            elif pattern.starts_with(below + "/"):
+                rest := pattern.substring(below.len() + 1, pattern.len())
+                if rest != "":
+                    rules.push(new_rule(line, rest, base_dir, ""))
+            elif has_wildcard(pattern.substring(0, pattern.index_of("/"))):
+                # it can match `below` all the same
+                rules.push(new_rule(line, pattern, base_dir, below + "/"))
 
-# Parse an ancestor `.gitignore` whose directory sits `sub_prefix` above `root_dir`,
-# rebasing slash-containing rules onto `root_dir` and discarding rules that cannot
-# match any path beneath `root_dir`.
-fn append_ancestor_gitignore_rules(root_dir: String, sub_prefix: String, text: String, rules: List[IgnoreRule]):
-    sub_slash := sub_prefix + "/"
-    for raw_line in text.split("\n"):
-        if rules.len() >= MAX_IGNORE_RULES:
-            break
-        p := parse_gitignore_line(raw_line)
-        if not p.valid:
-            continue
-        if not p.has_slash:
-            rules.push(make_ignore_rule(p.pattern, p.negated, p.dir_only, false, root_dir, ""))
-        elif p.pattern.starts_with(sub_slash):
-            rebased := p.pattern.substring(sub_slash.len(), p.pattern.len())
-            if rebased.len() > 0:
-                rules.push(make_ignore_rule(rebased, p.negated, p.dir_only, true, root_dir, ""))
-        else:
-            slash := p.pattern.index_of("/")
-            head := if slash >= 0: p.pattern.substring(0, slash) else: p.pattern
-            if has_glob_wild(head):
-                rules.push(make_ignore_rule(p.pattern, p.negated, p.dir_only, true, root_dir, sub_slash))
-
-# When searching a subdirectory inside a git repository, load `.gitignore` files
-# from the repository root down to the parent of `root_dir`. Stops at `.git` and
-# loads nothing if no ancestor contains `.git`.
-fn load_ancestor_gitignore_rules(root_dir: String) -> List[IgnoreRule]:
+# The rules for `root_dir` that come from the folders above it, up to the one that has a .git.
+# There are none outside of a repository.
+fn rules_from_above(root_dir: String) -> List[IgnoreRule]:
     mut rules: List[IgnoreRule] := []
-    abs_root := fs.real_path(root_dir) catch ""
-    if abs_root.len() == 0:
+    root := fs.real_path(root_dir) catch:
         return rules
-    mut ancestors: List[String] := []
-    mut cur := path.dir(abs_root)
-    mut prev := abs_root
-    mut found_git := false
-    mut steps := 0
-    while cur.len() > 0 and cur != prev and steps < 32:
-        ancestors.push(cur)
-        if fs.exists(path.join(cur, ".git")):
-            found_git = true
+    mut folders: List[String] := []
+    mut folder := root
+    while folder != "/" and folders.len() < 32:
+        folder = path.dir(folder)
+        folders.push(folder)
+        if fs.exists(path.join(folder, ".git")):
+            # what a folder further down says comes later, and wins
+            for i in 0..folders.len():
+                above := folders[folders.len() - 1 - i]
+                below := root.substring(dir_prefix(above).len(), root.len())
+                add_ignore_rules(read_gitignore(path.join(above, ".gitignore")), root_dir, below, rules)
             break
-        prev = cur
-        cur = path.dir(cur)
-        steps += 1
-    if not found_git:
-        return rules
-    mut idx := ancestors.len() - 1
-    while idx >= 0:
-        anc := ancestors[idx]
-        gi_path := path.join(anc, ".gitignore")
-        if fs.exists(gi_path):
-            gi_text := read_gitignore_bounded(gi_path)
-            if gi_text.len() > 0:
-                sub_prefix := if anc == "/": abs_root.substring(1, abs_root.len()) elif abs_root.starts_with(anc + "/"): abs_root.substring(anc.len() + 1, abs_root.len()) else: ""
-                if sub_prefix.len() > 0:
-                    append_ancestor_gitignore_rules(root_dir, sub_prefix, gi_text, rules)
-        idx -= 1
     return rules
 
+# The path of a folder with the `/` that comes before a name in it.
 fn dir_prefix(dir_path: String) -> String:
     if dir_path.len() == 0:
         return ""
@@ -518,110 +462,66 @@ fn relative_to_dir(full_path: String, base_dir: String) -> String:
         return full_path.substring(prefix.len(), full_path.len())
     return full_path
 
-fn match_fast_star(text: String, pre: String, suf: String) -> Bool:
-    plen := pre.len()
-    slen := suf.len()
-    tlen := text.len()
-    if tlen < plen + slen:
+# Whether `text` is `head`, something without a `/`, and `tail`.
+fn matches_one_star(text: String, head: String, tail: String) -> Bool:
+    end := text.len() - tail.len()
+    if end < head.len() or not text.ends_with(tail) or not text.starts_with(head):
         return false
-    if plen > 0 and not text.starts_with(pre):
-        return false
-    if slen > 0 and not text.ends_with(suf):
-        return false
-    # Single `*` matches within one path segment (cannot cross '/').
-    mut i := plen
-    limit := tlen - slen
-    while i < limit:
+    for i in head.len()..end:
         if ord(text[i]) == 47:
             return false
-        i += 1
     return true
 
-fn is_gitignored(name: String, full_path: String, is_dir: Bool, rules: List[IgnoreRule]) -> Bool:
-    if rules.len() == 0:
-        return false
+fn matches_rule(text: String, rule: IgnoreRule) -> Bool:
+    if rule.has_one_star:
+        return matches_one_star(text, rule.head, rule.tail)
+    return if rule.has_wildcard: glob.matches(rule.pattern, text) else: text == rule.pattern
+
+# Whether the last rule that matches an entry of the folder `prefix` leaves it out.
+fn is_ignored(prefix: String, name: String, is_dir: Bool, rules: List[IgnoreRule]) -> Bool:
     mut ignored := false
-    mut cached_base := ""
-    mut cached_rel := ""
-    mut has_cached_rel := false
-    for r in rules:
-        if r.dir_only and not is_dir:
+    # the path from `base` on
+    mut base := ""
+    mut relative := ""
+    for rule in rules:
+        if rule.dir_only and not is_dir:
             continue
-        mut matched := false
-        if not r.has_slash:
-            if not r.has_wild:
-                matched = name == r.pattern
-            elif r.fast_star:
-                matched = match_fast_star(name, r.fast_pre, r.fast_suf)
-            else:
-                matched = glob.matches(r.pattern, name)
-        else:
-            mut rel := ""
-            if has_cached_rel and r.base_dir == cached_base:
-                rel = cached_rel
-            else:
-                rel = relative_to_dir(full_path, r.base_dir)
-                cached_base = r.base_dir
-                cached_rel = rel
-                has_cached_rel = true
-            target := if r.rel_prefix.len() > 0: r.rel_prefix + rel else: rel
-            if not r.has_wild:
-                matched = target == r.pattern
-            elif r.fast_star:
-                matched = match_fast_star(target, r.fast_pre, r.fast_suf)
-            else:
-                matched = glob.matches(r.pattern, target)
-        if matched:
-            ignored = not r.negated
+        mut text := name
+        if rule.has_slash:
+            if relative == "" or rule.base_dir != base:
+                base = rule.base_dir
+                relative = relative_to_dir(prefix + name, base)
+            text = if rule.above == "": relative else: rule.above + relative
+        if matches_rule(text, rule):
+            ignored = not rule.negated
     return ignored
 
-fn matches_user_globs(name: String, full_path: String, is_dir: Bool, cfg: GrepConfig) -> Bool:
-    if cfg.globs.len() == 0:
-        return true
+# Whether `-g` lets an entry of the folder `prefix` through: no `!glob` matches it, and a file
+# matches one of the others if there are any.
+fn matches_globs(prefix: String, name: String, is_dir: Bool, globs: List[String]) -> Bool:
     mut has_include := false
-    mut included := false
-    for g in cfg.globs:
-        if g.starts_with("!"):
-            pat := g.substring(1, g.len())
-            if pat.len() == 0:
-                continue
-            mut hit := false
-            if pat.contains("/"):
-                hit = glob.matches(pat, full_path)
-            else:
-                hit = glob.matches(pat, name)
-            if hit:
-                return false
-        else:
+    mut is_included := false
+    for item in globs:
+        is_exclude := item.starts_with("!")
+        if not is_exclude:
             has_include = true
-            if not is_dir:
-                mut hit := false
-                if g.contains("/"):
-                    hit = glob.matches(g, full_path)
-                else:
-                    hit = glob.matches(g, name)
-                if hit:
-                    included = true
-    if is_dir:
-        return true
-    if has_include:
-        return included
-    return true
+            if is_dir:
+                continue
+        pattern := if is_exclude: item.substring(1, item.len()) else: item
+        if glob.matches(pattern, if pattern.contains("/"): prefix + name else: name):
+            if is_exclude:
+                return false
+            is_included = true
+    return is_dir or is_included or not has_include
 
-fn should_skip_entry(name: String, full_path: String, is_dir: Bool, cfg: GrepConfig, rules: List[IgnoreRule]) -> Bool:
-    if not cfg.include_hidden and name.starts_with("."):
+fn is_skipped(prefix: String, name: String, is_dir: Bool, cfg: GrepConfig, rules: List[IgnoreRule]) -> Bool:
+    if cfg.use_default_ignores and (name == ".git" or name == "target" or name == "node_modules"):
         return true
-    if cfg.use_default_ignores and is_default_ignored(name):
+    if cfg.excludes.len() > 0 and cfg.excludes.contains(name):
         return true
-    for ex in cfg.excludes:
-        if name == ex:
-            return true
-    if cfg.use_default_ignores and rules.len() > 0:
-        if is_gitignored(name, full_path, is_dir, rules):
-            return true
-    if not matches_user_globs(name, full_path, is_dir, cfg):
+    if rules.len() > 0 and is_ignored(prefix, name, is_dir, rules):
         return true
-    return false
+    return cfg.globs.len() > 0 and not matches_globs(prefix, name, is_dir, cfg.globs)
 
 fn looks_binary(data: Bytes) -> Bool:
     return bytes.count_byte_range(data, 0, 0, BINARY_PROBE_LIMIT) > 0
@@ -701,6 +601,7 @@ fn without_return(data: Bytes, start: Int, end: Int) -> Int:
 
 # How many lines of data[0, end) match, from the one that has the match `hit` on.
 fn count_lines(plan: SearchPlan, data: Bytes, text: String, first_hit: Int, end: Int) -> Int:
+    is_literal := plan.method == Method.Literals
     mut count := 0
     mut hit := first_hit
     while hit >= 0:
@@ -708,7 +609,8 @@ fn count_lines(plan: SearchPlan, data: Bytes, text: String, first_hit: Int, end:
         newline := bytes.index_of_byte_from(data, 10, hit)
         if newline < 0 or newline + 1 >= end:
             break
-        hit = next_match(plan, data, text, newline + 1, end)
+        # to go through next_match here costs 5 % when every third line matches
+        hit = if is_literal: find_literal(plan, data, newline + 1, end) else: next_match(plan, data, text, newline + 1, end)
     return count
 
 # What a task searches with, and what it has found.
@@ -915,7 +817,84 @@ impl Searcher:
         if self.cfg.search_binary or not starts_binary(rf):
             self.end_file(path, self.search_part(path, rf, 0, rf.size, block_bytes))
 
-fn read_gitignore_bounded(file_path: String) -> String:
+    fn search_files(paths: List[String]):
+        if paths.len() == 1:
+            self.search_file(paths[0], fs.open_read(paths[0]))
+            return
+        for data, i in fs.read_bytes_batch(paths):
+            if data.len() > 0:
+                self.search_data("", paths[i], data)
+            else:
+                # it is empty, or too large to be read with the others
+                self.search_file(paths[i], fs.open_read(paths[i]))
+        self.flush(STREAM_FLUSH_BYTES)
+
+    # Search files of a folder. A name that has become a link since the folder was read isn't
+    # followed, because it can lead out of the folder.
+    fn search_dir_files(dir_path: String, names: List[String]):
+        prefix := dir_prefix(dir_path)
+        for data, i in fs.read_dir_files(dir_path, names):
+            if data.len() > 0:
+                self.search_data(prefix, names[i], data)
+            else:
+                path := prefix + names[i]
+                self.search_file(path, fs.open_read_nofollow(path))
+        self.flush(STREAM_FLUSH_BYTES)
+
+    # Read a folder, whose own .gitignore adds to the rules. An entry has a letter for its kind
+    # (D for a folder, F for a file), the length of its name in 2 bytes and the name.
+    fn scan_dir(dir: DirTask) -> ScannedDir:
+        cfg := self.cfg
+        slab := fs.dir_slab(dir.path, 0) catch bytes.empty()
+        prefix := dir_prefix(dir.path)
+        mut rules := dir.rules
+        if cfg.use_default_ignores and bytes.index_of(slab, bytes.from_string_utf8("F\n\0.gitignore")) >= 0:
+            rules = dir.rules.copy()
+            add_ignore_rules(read_gitignore(prefix + ".gitignore"), dir.path, "", rules)
+        scanned := ScannedDir()
+        mut next := 0
+        while next + 3 <= slab.len():
+            kind := slab[next]
+            start := next + 3
+            next = start + slab[next + 1] + slab[next + 2] * 256
+            if next > slab.len():
+                break
+            if (kind != 68 and kind != 70) or start == next or (slab[start] == 46 and not cfg.include_hidden):
+                continue
+            name := bytes.substring_utf8(slab, start, next) catch ""
+            if name == "" or is_skipped(prefix, name, kind == 68, cfg, rules):
+                continue
+            if kind == 70:
+                scanned.files.push(name)
+            elif dir.depth < MAX_WALK_DEPTH:
+                scanned.dirs.push(DirTask(prefix + name, dir.depth + 1, rules))
+        return scanned
+
+    # Do a job, and all that it leads to.
+    fn run(job: Job):
+        match job:
+            Job.Dir(dir) => self.walk(dir)
+            Job.DirFiles(dir_path, names) => self.search_dir_files(dir_path, names)
+            Job.Files(paths) => self.search_files(paths)
+
+    fn walk(dir: DirTask):
+        scanned := self.scan_dir(dir)
+        for batch in in_batches(scanned.files):
+            self.search_dir_files(dir.path, batch)
+        for child in scanned.dirs:
+            self.walk(child)
+
+    # What was found, with the output that isn't on stdout yet.
+    fn finish() -> GrepResult:
+        self.flush(1)
+        return GrepResult(self.matches, self.files_matched, self.out.string())
+
+    fn add(part: GrepResult):
+        self.matches += part.matches
+        self.files_matched += part.files_matched
+        self.out.write_string_utf8(part.output) catch 0
+
+fn read_gitignore(file_path: String) -> String:
     raw := fs.read_bytes_range(file_path, 0, MAX_GITIGNORE_BYTES) catch:
         return ""
     return raw.to_string_utf8() catch ""
@@ -945,164 +924,76 @@ pub fn search_file_chunked(file_path: String, cfg: GrepConfig, show_filename: Bo
     searcher.search_blocks(file_path, rf, chunk_bytes)
     return GrepResult(searcher.matches, searcher.files_matched, searcher.out.string())
 
-fn search_files(searcher: Searcher, paths: List[String]):
-    if paths.len() == 1:
-        searcher.search_file(paths[0], fs.open_read(paths[0]))
-        return
-    for data, i in fs.read_bytes_batch(paths):
-        if data.len() > 0:
-            searcher.search_data("", paths[i], data)
-        else:
-            # it is empty, or too large to be read with the others
-            searcher.search_file(paths[i], fs.open_read(paths[i]))
-    searcher.flush(STREAM_FLUSH_BYTES)
+fn in_batches(names: List[String]) -> List[List[String]]:
+    mut batches: List[List[String]] := []
+    mut start := 0
+    while start < names.len():
+        end := min(start + FILE_BATCH_SIZE, names.len())
+        batches.push(names.slice(start, end))
+        start = end
+    return batches
 
-fn rules_need_full_path(rules: List[IgnoreRule]) -> Bool:
-    for r in rules:
-        if r.has_slash:
-            return true
-    return false
+# Give a job to the workers, or do it here when their queue is full.
+fn hand_over(searcher: Searcher, jobs: Channel[Job], pending: AtomicInt, job: Job):
+    pending.fetch_add(1)
+    if not jobs.try_send(copy_job(job)):
+        pending.fetch_sub(1)
+        searcher.run(job)
 
-# Search files of a folder. A name that has become a link since the folder was read isn't
-# followed, because it can lead out of the folder.
-fn search_dir_files(searcher: Searcher, dir_path: String, names: List[String]):
-    if names.len() == 0:
-        return
-    prefix := dir_prefix(dir_path)
-    for data, i in fs.read_dir_files(dir_path, names):
-        if data.len() > 0:
-            searcher.search_data(prefix, names[i], data)
-        else:
-            path := prefix + names[i]
-            searcher.search_file(path, fs.open_read_nofollow(path))
-    searcher.flush(STREAM_FLUSH_BYTES)
-
-fn scan_dir_entries(dir_path: String, depth: Int, rules: List[IgnoreRule], cfg: GrepConfig) -> ScannedDir:
-    slab := fs.dir_slab(dir_path, 0) catch:
-        return ScannedDir(rules, [], [])
-    mut prefix := ""
-    mut active_rules := rules
-    if cfg.use_default_ignores and slab_has_gitignore(slab):
-        prefix = dir_prefix(dir_path)
-        gi_text := read_gitignore_bounded(prefix + ".gitignore")
-        if gi_text.len() > 0:
-            active_rules = clone_rules(rules)
-            append_gitignore_rules(dir_path, gi_text, active_rules)
-    need_path_for_filter := (cfg.use_default_ignores and rules_need_full_path(active_rules)) or cfg.globs.len() > 0
-    mut child_dirs: List[String] := []
-    mut file_names: List[String] := []
-    mut pos := 0
-    slen := slab.len()
-    while pos + 3 <= slen:
-        kind := slab[pos]
-        nlen := slab[pos + 1] + slab[pos + 2] * 256
-        name_off := pos + 3
-        pos = name_off + nlen
-        if pos > slen:
-            break
-        if (kind != 68 and kind != 70) or nlen == 0:
-            continue
-        is_dir := kind == 68
-        if not cfg.include_hidden and slab[name_off] == 46:
-            continue
-        if cfg.use_default_ignores and is_default_ignored_span(slab, name_off, nlen):
-            continue
-        name := bytes.substring_utf8(slab, name_off, name_off + nlen) catch ""
-        if name.len() == 0:
-            continue
-        mut full_path := ""
-        if not need_path_for_filter:
-            if should_skip_entry(name, "", is_dir, cfg, active_rules):
-                continue
-        else:
-            if prefix.len() == 0:
-                prefix = dir_prefix(dir_path)
-            full_path = prefix + name
-            if should_skip_entry(name, full_path, is_dir, cfg, active_rules):
-                continue
-        if is_dir:
-            if depth < MAX_WALK_DEPTH:
-                if full_path.len() == 0:
-                    if prefix.len() == 0:
-                        prefix = dir_prefix(dir_path)
-                    full_path = prefix + name
-                child_dirs.push(full_path)
-        else:
-            file_names.push(name)
-    return ScannedDir(active_rules, child_dirs, file_names)
-
-fn walk_and_search(searcher: Searcher, dir_path: String, depth: Int, rules: List[IgnoreRule]):
-    if depth > MAX_WALK_DEPTH:
-        return
-    scanned := scan_dir_entries(dir_path, depth, rules, searcher.cfg)
-    files := scanned.file_names
-    if files.len() <= FILE_BATCH_SIZE:
-        search_dir_files(searcher, dir_path, files)
-    else:
-        mut off := 0
-        while off < files.len():
-            mut end := off + FILE_BATCH_SIZE
-            if end > files.len():
-                end = files.len()
-            search_dir_files(searcher, dir_path, files.slice(off, end))
-            off = end
-    for child_dir in scanned.child_dirs:
-        walk_and_search(searcher, child_dir, depth + 1, scanned.active_rules)
-
-# What a task has found, with the output that isn't on stdout yet.
-fn finish(searcher: Searcher) -> GrepResult:
-    searcher.flush(1)
-    return GrepResult(searcher.matches, searcher.files_matched, searcher.out.string())
-
-fn add_result(searcher: Searcher, part: GrepResult):
-    searcher.matches += part.matches
-    searcher.files_matched += part.files_matched
-    searcher.out.write_string_utf8(part.output) catch 0
-
-fn dir_worker(jobs: Channel[WorkItem], pending: AtomicInt, cfg: GrepConfig, out_mu: Mutex) -> GrepResult:
-    searcher := new_searcher(cfg, true, out_mu) catch:
-        return GrepResult(0, 0, "")
-    while let task = jobs.recv():
-        match task:
-            WorkItem.Dir(dir_path, depth, rules) =>
-                if depth <= MAX_WALK_DEPTH:
-                    scanned := scan_dir_entries(dir_path, depth, rules, cfg)
-                    for child_dir in scanned.child_dirs:
-                        pending.fetch_add(1)
-                        child_rules := clone_rules(scanned.active_rules)
-                        if not jobs.try_send(WorkItem.Dir(child_dir, depth + 1, child_rules)):
-                            pending.fetch_sub(1)
-                            walk_and_search(searcher, child_dir, depth + 1, scanned.active_rules)
-                    local_files := scanned.file_names
-                    nfiles := local_files.len()
-                    if nfiles <= FILE_BATCH_SIZE:
-                        search_dir_files(searcher, dir_path, local_files)
-                    else:
-                        mut off := FILE_BATCH_SIZE
-                        while off < nfiles:
-                            mut end := off + FILE_BATCH_SIZE
-                            if end > nfiles:
-                                end = nfiles
-                            pending.fetch_add(1)
-                            if not jobs.try_send(WorkItem.DirFileBatch(dir_path, local_files.slice(off, end))):
-                                pending.fetch_sub(1)
-                                search_dir_files(searcher, dir_path, local_files.slice(off, end))
-                            off = end
-                        search_dir_files(searcher, dir_path, local_files.slice(0, FILE_BATCH_SIZE))
-            WorkItem.DirFileBatch(dir_path, batch_names) =>
-                search_dir_files(searcher, dir_path, batch_names)
-        if pending.fetch_sub(1) == 1:
-            jobs.close()
-    return finish(searcher)
-
-fn file_batch_worker(jobs: Channel[List[String]], cfg: GrepConfig, show_filename: Bool, out_mu: Mutex) -> GrepResult:
+# Do jobs until none is pending. The folders in a folder, and its files after the first batch,
+# become jobs of their own.
+fn worker(jobs: Channel[Job], pending: AtomicInt, cfg: GrepConfig, show_filename: Bool, out_mu: Mutex) -> GrepResult:
     searcher := new_searcher(cfg, show_filename, out_mu) catch:
         return GrepResult(0, 0, "")
-    while let batch = jobs.recv():
-        search_files(searcher, batch)
-    return finish(searcher)
+    while let job = jobs.recv():
+        match job:
+            Job.Dir(dir) =>
+                scanned := searcher.scan_dir(dir)
+                for child in scanned.dirs:
+                    hand_over(searcher, jobs, pending, Job.Dir(child))
+                batches := in_batches(scanned.files)
+                for i in 1..batches.len():
+                    hand_over(searcher, jobs, pending, Job.DirFiles(dir.path, batches[i]))
+                if batches.len() > 0:
+                    searcher.search_dir_files(dir.path, batches[0])
+            _ => searcher.run(job)
+        if pending.fetch_sub(1) == 1:
+            jobs.close()
+    return searcher.finish()
 
-# the matching lines of one part of a file, in file order.
+# Do the pending jobs with `count` workers.
+fn run_workers(searcher: Searcher, jobs: Channel[Job], pending: AtomicInt, count: Int):
+    if pending.load() == 0:
+        return
+    show_filename := searcher.show_filename
+    out_mu := searcher.out_mu
+    mut workers: List[Task[GrepResult]] := []
+    for _ in 0..count:
+        cfg := copy_config(searcher.cfg)
+        workers.push(spawn worker(jobs, pending, cfg, show_filename, out_mu))
+    for task in workers:
+        searcher.add(await task)
+
+# Search folders with workers. Folders are read here until every worker has something to start
+# with.
+fn search_dirs(searcher: Searcher, roots: List[DirTask]):
+    jobs := Channel[Job](MAX_QUEUED_JOBS)
+    pending := AtomicInt(0)
+    workers := searcher.cfg.workers
+    mut dirs := roots
+    mut next := 0
+    while next < dirs.len() and dirs.len() - next + pending.load() < workers * 2:
+        dir := dirs[next]
+        next += 1
+        scanned := searcher.scan_dir(dir)
+        dirs.extend(scanned.dirs)
+        for batch in in_batches(scanned.files):
+            hand_over(searcher, jobs, pending, Job.DirFiles(dir.path, batch))
+    for i in next..dirs.len():
+        hand_over(searcher, jobs, pending, Job.Dir(dirs[i]))
+    run_workers(searcher, jobs, pending, workers)
+
+# The matching lines of one part of a file, in file order.
 struct PartLines:
     matches: Int
     output: Bytes
@@ -1180,130 +1071,43 @@ fn write_parts(searcher: Searcher, path: String, rf: fs.ReadFile, workers: Int) 
         first += workers
     return total
 
-# Walk configured paths and search files in parallel for configured patterns.
+# Search the files and folders of `cfg` for its patterns.
 pub fn run_grep(cfg: GrepConfig) -> GrepResult!:
     searcher := new_searcher(cfg, false, Mutex())!
-    mut roots := cfg.paths
-    if roots.len() == 0:
-        roots = ["."]
-
-    mut work_dirs: List[String] := []
-    mut direct_files: List[String] := []
-    mut searched_any_dir := false
-
-    for root in roots:
-        if fs.is_dir(root):
-            searched_any_dir = true
-            work_dirs.push(root)
-        elif fs.exists(root):
-            direct_files.push(root)
+    mut dirs: List[String] := []
+    mut files: List[String] := []
+    for item in if cfg.paths.len() == 0: ["."] else: cfg.paths:
+        if fs.is_dir(item):
+            dirs.push(item)
+        elif fs.exists(item):
+            files.push(item)
         else:
-            fail "path does not exist: " + root
+            fail "path does not exist: " + item
+    searcher.show_filename = dirs.len() > 0 or files.len() > 1
 
-    show_filename := searched_any_dir or direct_files.len() > 1
-    searcher.show_filename = show_filename
-    out_mu := searcher.out_mu
+    batches := in_batches(files)
+    # the number of a line and its context need the lines before it
+    can_split := cfg.workers > 1 and not cfg.line_numbers and cfg.before_context == 0 and cfg.after_context == 0
+    if can_split and files.len() == 1 and (fs.size(files[0]) catch 0) >= LARGE_FILE_CHUNK_THRESHOLD:
+        search_large_file(searcher, files[0])
+    elif cfg.workers > 1 and batches.len() > 1:
+        jobs := Channel[Job](MAX_QUEUED_JOBS)
+        pending := AtomicInt(0)
+        for batch in batches:
+            hand_over(searcher, jobs, pending, Job.Files(batch))
+        run_workers(searcher, jobs, pending, min(cfg.workers, batches.len()))
+    else:
+        for batch in batches:
+            searcher.search_files(batch)
 
-    # Handle direct files: parallel chunking for a single large file, batched
-    # workers for many direct files, or inline for small sets.
-    if direct_files.len() == 1 and cfg.workers > 1 and not cfg.line_numbers and cfg.before_context == 0 and cfg.after_context == 0 and (fs.size(direct_files[0]) catch -1) >= LARGE_FILE_CHUNK_THRESHOLD:
-        search_large_file(searcher, direct_files[0])
-    elif direct_files.len() >= 16 and cfg.workers > 1:
-        mut fw := cfg.workers
-        if fw > direct_files.len():
-            fw = direct_files.len()
-        fjobs := Channel[List[String]]((direct_files.len() / FILE_BATCH_SIZE) + 4)
-        mut fhandles: List[Task[GrepResult]] := []
-        for i in 0..fw:
-            wcfg := copy_config(cfg)
-            fhandles.push(spawn file_batch_worker(fjobs, wcfg, show_filename, out_mu))
-        mut off := 0
-        while off < direct_files.len():
-            mut end := off + FILE_BATCH_SIZE
-            if end > direct_files.len():
-                end = direct_files.len()
-            mut batch: List[String] := []
-            for k in off..end:
-                batch.push(direct_files[k])
-            fjobs.send(batch)
-            off = end
-        fjobs.close()
-        for h in fhandles:
-            r := await h
-            add_result(searcher, r)
-    elif direct_files.len() > 0:
-        if direct_files.len() <= FILE_BATCH_SIZE:
-            search_files(searcher, direct_files)
-        else:
-            mut off := 0
-            while off < direct_files.len():
-                mut end := off + FILE_BATCH_SIZE
-                if end > direct_files.len():
-                    end = direct_files.len()
-                search_files(searcher, direct_files.slice(off, end))
-                off = end
+    roots := dirs.map(fn(item: String) => DirTask(item, 0, if cfg.use_default_ignores: rules_from_above(item) else: []))
+    if cfg.workers > 1:
+        search_dirs(searcher, roots)
+    else:
+        for root in roots:
+            searcher.walk(root)
 
-    # Handle directories with dynamic work-stealing across workers.
-    if work_dirs.len() > 0:
-        if cfg.workers <= 1:
-            for dp in work_dirs:
-                init_rules := if cfg.use_default_ignores: load_ancestor_gitignore_rules(dp) else: []
-                walk_and_search(searcher, dp, 0, init_rules)
-        else:
-            djobs := Channel[WorkItem](16384)
-            pending := AtomicInt(0)
-            # Seed top-level directory(ies) synchronously so all workers immediately
-            # have subdirectories or file batches to process in parallel.
-            mut seed_dirs: List[String] := []
-            mut seed_depths: List[Int] := []
-            mut seed_rules: List[List[IgnoreRule]] := []
-            for dp in work_dirs:
-                seed_dirs.push(dp)
-                seed_depths.push(0)
-                seed_rules.push(if cfg.use_default_ignores: load_ancestor_gitignore_rules(dp) else: [])
-            target_seeds := cfg.workers * 2
-            mut head := 0
-            mut queued_batches := 0
-            while head < seed_dirs.len() and ((seed_dirs.len() - head) + queued_batches) < target_seeds:
-                dp := seed_dirs[head]
-                depth := seed_depths[head]
-                rules := seed_rules[head]
-                head += 1
-                if depth > MAX_WALK_DEPTH:
-                    continue
-                scanned := scan_dir_entries(dp, depth, rules, cfg)
-                for child_dir in scanned.child_dirs:
-                    seed_dirs.push(child_dir)
-                    seed_depths.push(depth + 1)
-                    seed_rules.push(clone_rules(scanned.active_rules))
-                local_files := scanned.file_names
-                mut off := 0
-                while off < local_files.len():
-                    mut end := off + FILE_BATCH_SIZE
-                    if end > local_files.len():
-                        end = local_files.len()
-                    pending.fetch_add(1)
-                    if not djobs.try_send(WorkItem.DirFileBatch(dp, local_files.slice(off, end))):
-                        pending.fetch_sub(1)
-                        search_dir_files(searcher, dp, local_files.slice(off, end))
-                    else:
-                        queued_batches += 1
-                    off = end
-            for si in head..seed_dirs.len():
-                pending.fetch_add(1)
-                if not djobs.try_send(WorkItem.Dir(seed_dirs[si], seed_depths[si], clone_rules(seed_rules[si]))):
-                    pending.fetch_sub(1)
-                    walk_and_search(searcher, seed_dirs[si], seed_depths[si], seed_rules[si])
-            if pending.load() > 0:
-                mut dhandles: List[Task[GrepResult]] := []
-                for i in 0..cfg.workers:
-                    wcfg := copy_config(cfg)
-                    dhandles.push(spawn dir_worker(djobs, pending, wcfg, out_mu))
-                for h in dhandles:
-                    r := await h
-                    add_result(searcher, r)
-
-    result := finish(searcher)
+    result := searcher.finish()
     if cfg.mode == OutputMode.SummaryTotal:
         result.output = "{result.matches}\n"
     return result

@@ -1,6 +1,6 @@
 //! Function-level IR lowering into Cranelift IR via `ModuleCtx` and `FuncLowerer`.
 //!
-//! Each function body is tokenized once in [`compile_ir_function`], scanned by
+//! Each function body is tokenized once in [`compile_ir_function_with_loc`], scanned by
 //! `create_label_blocks`, `scan_known_closures`, and `var_ranges`, and then
 //! lowered linearly into Cranelift SSA blocks.
 

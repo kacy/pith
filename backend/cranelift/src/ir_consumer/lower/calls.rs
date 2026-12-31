@@ -73,8 +73,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             self.mctx.fast_paths,
         )
     }
-    /// Shared helper for `pith_concat_cstr(a, b)` used by both `concat` and
-    /// legacy string-typed `add`.
+    /// Join two strings with `pith_concat_cstr`.
     pub(super) fn emit_concat_cstr(&mut self, a: Value, b: Value) -> Value {
         if let Some(&concat_id) = self.mctx.runtime_funcs.get("pith_concat_cstr") {
             let concat_ref = cached_func_ref(

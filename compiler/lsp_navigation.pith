@@ -24,7 +24,7 @@ from driver import can_import, file_for_node, node_range_for_file, dr_read_sourc
 from types import get_type_name, get_type_info, TID_ERR
 from ast import Node, get_node, node_count, binding_name, parse_import_spec, strip_generic_params
 from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line, is_ident_byte, word_at
-from lsp_features import analysis_is_checked, find_decl_position, token_length_at, bare_symbol_name, word_starts_at, word_col_in_line
+from lsp_features import analysis_is_checked, named_use_at, find_decl_position, token_length_at, bare_symbol_name, word_starts_at, word_col_in_line
 import std.json as json
 
 # completion responses stop growing past this many items.
@@ -156,38 +156,16 @@ fn decl_site(decl_idx: Int) -> Site:
     path := file_for_node(decl_idx)
     return decl_site_with_text(decl_idx, path, file_text(path))
 
-# the definition_of key under the cursor: the use node on the cursor's
-# line, in the cursor's file, whose column is nearest at or before the
-# cursor. call-node entries participate like any other key — a call
-# node sits at its first token, so the cursor resolves a call from the
-# callee or the receiver onward. -1 when the line holds no use.
+# the definition_of key for the cursor: a use on its line of the name that is under it, or else the
+# use that starts closest before it, so that the cursor resolves a call from its brackets and its
+# arguments too. -1 when the line has neither.
 fn use_node_at(path: String, pos: PithPos, word: String) -> Int:
-    defs := get_definition_of()
-    # first choice: a same-line entry whose target declaration is named
-    # exactly what the cursor sits on. this is what makes the cursor on
-    # a method name resolve the method — its use-def entry is keyed on
-    # the call node, which starts at the receiver rather than at the
-    # method name, so the column comparison below cannot tell the two
-    # apart on its own.
-    if word != "":
-        mut exact := -1
-        mut named := -1
-        for use_idx, val in defs:
-            node := get_node(use_idx)
-            if node.line == pos.line and file_for_node(use_idx) == path:
-                if bare_symbol_name(get_node(val).value) == word:
-                    if exact < 0 and node.col <= pos.col and pos.col < node.col + word.len():
-                        exact = use_idx
-                    if named < 0:
-                        named = use_idx
-        if exact >= 0:
-            return exact
-        if named >= 0:
-            return named
-    # fallback: the entry starting closest before the cursor on its line
+    named := named_use_at(path, pos, word)
+    if named >= 0:
+        return named
     mut best := -1
     mut best_col := -1
-    for use_idx in defs.keys():
+    for use_idx in get_definition_of().keys():
         node := get_node(use_idx)
         if node.line == pos.line and node.col <= pos.col and file_for_node(use_idx) == path:
             if node.col > best_col or (node.col == best_col and use_idx < best):

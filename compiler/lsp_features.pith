@@ -449,6 +449,26 @@ fn hover_body(value: String) -> Int:
     json.object_set(result, "contents", contents)
     return result
 
+# the use of `word` on the cursor's line that is closest to the cursor, as the node that has its
+# declaration, or -1. a call of a method, or of a function in another module, starts at what stands
+# before the dot, and two of them on one line can have the same name, so the place of the name
+# decides. the cursor can also be beside every use, such as on the parameter in `fn(x: Int) => x`.
+pub fn named_use_at(path: String, pos: PithPos, word: String) -> Int:
+    if word == "":
+        return -1
+    mut found := -1
+    mut found_gap := 0
+    for use_idx, decl_idx in get_definition_of():
+        node := get_node(use_idx)
+        if node.name_line != pos.line or file_for_node(use_idx) != path or bare_symbol_name(get_node(decl_idx).value) != word:
+            continue
+        gap := max(0, max(node.name_col - pos.col, pos.col - node.name_col - word.len() + 1))
+        # a call `f(x)` and its `f` are at one place, and have one declaration
+        if found < 0 or gap < found_gap or gap == found_gap and use_idx < found:
+            found = use_idx
+            found_gap = gap
+    return found
+
 # the json handle for a textDocument/hover result, or -1 when there is
 # nothing to show — response_body encodes a negative handle as a null
 # result, which is what the protocol wants for "no hover". line0 and
@@ -493,18 +513,10 @@ pub fn hover_result(uri: String, line0: Int, character: Int) -> Int:
         defs := get_definition_of()
         if defs.contains_key(best_idx):
             decl_idx = defs[best_idx]
-        if decl_idx < 0 and word != "":
-            # a qualified call's use-def entry is keyed on the call
-            # node, which sits at the closing token — not under the
-            # cursor. accept a same-line entry only when its target
-            # declaration is named exactly what the cursor sits on.
-            for use_idx, val in defs:
-                if decl_idx < 0:
-                    use_node := get_node(use_idx)
-                    if use_node.line == pos.line and file_for_node(use_idx) == path:
-                        candidate := val
-                        if bare_symbol_name(get_node(candidate).value) == word:
-                            decl_idx = candidate
+        if decl_idx < 0:
+            use_idx := named_use_at(path, pos, word)
+            if use_idx >= 0:
+                decl_idx = defs[use_idx]
     # the expression walk misses the commonest hover there is — a name
     # on its declaration line, whose binding node sits at the line's
     # last token — and answers "Void" for statement-level punctuation.

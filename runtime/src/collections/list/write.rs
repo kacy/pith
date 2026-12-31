@@ -71,7 +71,7 @@ unsafe fn store(
 /// has a count taken for it, which is a leak and no element that dangles.
 #[inline(always)]
 fn kind_barrier(list: &mut ListImpl, kind: i64) -> StoreBarrier {
-    let tag = element_tag_from_code(kind as i32);
+    let tag = element_tag_from_code(kind as u8);
     list.adopt_element_tag(tag);
     StoreBarrier { tag, is_shared: list.is_shared(), takes_caller_count: false }
 }

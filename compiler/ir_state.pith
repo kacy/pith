@@ -433,10 +433,16 @@ pub mut ir_current_arc_func := ""
 
 # current function map variable name -> value emission kind.
 pub mut ir_map_value_types: Map[String, String] := {}
-# inline-map borrowed place bindings: var name -> slot spec ("__inline_place_N" or "slots_slot|off_slot").
-pub mut ir_inline_place_slots: Map[String, String] := {}
-# inline-map borrowed place bindings: var name -> concrete struct TypeId.
-pub mut ir_inline_place_tids: Map[String, Int] := {}
+# where the fields of a struct are that a map keeps without a box.
+pub struct IrInlinePlace:
+    pub struct_tid: Int
+    # the slot with the address of the first field, or of the entries of the map
+    pub address_slot: String
+    # the slot with the distance from there to the first field, or "" for none
+    pub offset_slot: String = ""
+
+# the names that stand for such a struct, in the statements that only read its fields.
+pub mut ir_inline_places: Map[String, IrInlinePlace] := {}
 # current function closure parameter name -> declared return kind.
 pub mut ir_closure_return_kinds: Map[String, String] := {}
 # non-mut locals bound once to a lambda -> lambda symbol (devirtualization).
@@ -611,8 +617,7 @@ pub struct IrFuncFrame:
     pub emitting_main_body: Bool
     pub current_arc_func: String
     pub map_value_types: Map[String, String]
-    pub inline_place_slots: Map[String, String]
-    pub inline_place_tids: Map[String, Int]
+    pub inline_places: Map[String, IrInlinePlace]
     pub closure_return_kinds: Map[String, String]
     pub local_lambda_targets: Map[String, String]
     pub rc_locals: List[String]
@@ -690,8 +695,7 @@ fn ir_reset_func_body_globals():
     ir_emitting_main_body = false
     ir_current_arc_func = ""
     ir_map_value_types = {}
-    ir_inline_place_slots = {}
-    ir_inline_place_tids = {}
+    ir_inline_places = {}
     ir_closure_return_kinds = {}
     ir_local_lambda_targets = {}
     ir_rc_locals = []
@@ -770,8 +774,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_emitting_main_body,
         ir_current_arc_func,
         ir_map_value_types,
-        ir_inline_place_slots,
-        ir_inline_place_tids,
+        ir_inline_places,
         ir_closure_return_kinds,
         ir_local_lambda_targets,
         ir_rc_locals,
@@ -860,8 +863,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_emitting_main_body = saved.emitting_main_body
     ir_current_arc_func = saved.current_arc_func
     ir_map_value_types = saved.map_value_types
-    ir_inline_place_slots = saved.inline_place_slots
-    ir_inline_place_tids = saved.inline_place_tids
+    ir_inline_places = saved.inline_places
     ir_closure_return_kinds = saved.closure_return_kinds
     ir_local_lambda_targets = saved.local_lambda_targets
     ir_rc_locals = saved.rc_locals

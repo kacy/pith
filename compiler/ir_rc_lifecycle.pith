@@ -10,7 +10,7 @@ from ir_common import IrBindParts, ir_collect_bind_parts
 from ir_metadata import ir_is_string_returning_method, ir_is_void_method, ir_map_calls, ir_method_emit_name
 from ir_builder import ir_builder_clear_emitted_stores, ir_builder_has_emitted_store, ir_builder_mark_emitted_store, ir_emit, ir_label, ir_load_slot, ir_reg
 from ir_state import IrHeldSlot, IR_DEFER_RELEASE, ir_active_fn_bindings, ir_assigned_field_names, ir_borrowed_pat_binds, ir_boxed_enums, ir_break_stack, ir_current_func_returns_result, ir_defer_is_err, ir_defer_nodes, ir_emitting_main_body, ir_fn_arg_lambda_symbols, ir_func_result_ok_kinds, ir_func_returns, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_kinds, ir_inflight_loop_base_stack, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, ir_lasting_field_receivers, ir_loop_head_depth, ir_loop_held, ir_loop_var_slot, ir_locals_may_drop, ir_module_aliases, ir_prepass_subject_tids, ir_rc_local_kinds, ir_rc_locals, ir_rc_prologue_captures, ir_result_arg_release_sigs, ir_result_unshare_sigs, ir_return_moved_names, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_task_owner_locals, ir_threadlocal_kinds, ir_tuple_cascade_names, ir_tuple_cascade_sigs, ir_tuple_local_tid, ir_tuple_stack_cascade_sigs, ir_untracked_rc_binds, ir_var_regs, ir_weak_capture_names, ir_result_reg_funcs, GenericInstance, ir_generic_instances, ir_rc_local_kind, ir_internal_error
-from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_struct_field_default_node, ir_type_from_tid
+from ir_types import ir_checked_type, ir_is_declared_callable, ir_lookup_name_type, ir_rc_kind, ir_resolve_type_hint, ir_field_default_nodes, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_ident_callee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node, ir_add_generic_instance
 from ir_primitives import ir_call_arg_expr_index, ir_emit_call1, ir_emit_call2, ir_emit_label, ir_emit_opt_shell_release, ir_emit_result_value_field, ir_kind_is_struct_header, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg
 from ir_match_emit import ir_match_pattern_allows_owned_pin, ir_match_pattern_keeps_subject_free, ir_match_tuple_element_kinds, ir_pattern_slot_kinds_for
@@ -606,7 +606,7 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
 # through `__opt_dtor_tuple` drops the element's count exactly as the
 # channel's own drain does for the elements nobody received.
 pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_type: String) -> String:
-    if emit_name == "pith_list_pop_opt" or MAP_POPS.contains(emit_name) or emit_name == "map_opt_box_inline" or emit_name == "map_pop_opt_inline" or emit_name == "map_pop_ikey_opt_inline" or emit_name == "map_pop_bkey_opt_inline":
+    if emit_name == "pith_list_pop_opt" or MAP_POPS.contains(emit_name):
         if idx >= 0:
             opt_tid := c_get_expr_type(idx)
             if opt_tid >= 0 and get_type_info(opt_tid).kind == "optional" and get_type_info(opt_tid).inner >= 0:
@@ -1372,10 +1372,8 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
             if not ir_is_storage_keeper(resolved):
                 return false
         elif ir_is_plain_struct_ctor_call(idx):
-            sinfo := get_type_info(c_get_expr_type(idx))
-            for fname in sinfo.fields:
-                d_idx := ir_struct_field_default_node(sinfo.name, fname)
-                if d_idx >= 0 and not ir_borrow_range_is_safe(d_idx, src, loops_ok):
+            for default_idx in ir_field_default_nodes(c_get_expr_type(idx)):
+                if not ir_borrow_range_is_safe(default_idx, src, loops_ok):
                     return false
         elif not ["print", "ord", "chr", "bit_and", "bit_or", "bit_xor", "bit_not", "bit_shl", "bit_shr"].contains(callee.value):
             return false
@@ -1412,10 +1410,8 @@ fn ir_borrow_range_is_safe(idx: Int, src: String, loops_ok: Bool) -> Bool:
         stid := c_get_expr_type(idx)
         if stid < 0:
             return false
-        sinfo := get_type_info(stid)
-        for fname in sinfo.fields:
-            d_idx := ir_struct_field_default_node(sinfo.name, fname)
-            if d_idx >= 0 and not ir_borrow_range_is_safe(d_idx, src, loops_ok):
+        for default_idx in ir_field_default_nodes(stid):
+            if not ir_borrow_range_is_safe(default_idx, src, loops_ok):
                 return false
     elif kind == "if_let" or kind == "if_let_expr" or kind == "elif_let_branch":
         if node.children.len() < 2 or ir_node_type_may_drop(node.children[1]):

@@ -99,7 +99,7 @@ pub(crate) const MAX_TLS_TEARDOWN_PASSES: usize = 16;
 /// cannot skip remaining slots or prevent task completion from publishing.
 pub(crate) fn release_finished_tls(values: Vec<(i64, u8)>) {
     for (value, tag) in values {
-        let tag = crate::collections::list::element_tag_from_code(tag as i32);
+        let tag = crate::collections::list::element_tag_from_code(tag);
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: Task/thread is finishing; mark value shared and drop the
             // slot's owned refcount.

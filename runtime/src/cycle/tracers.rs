@@ -72,10 +72,9 @@ pub(crate) fn install_visit_hook(hook: usize) {
     VISIT_HOOK.store(hook, Ordering::Release);
 }
 
-/// The callback a tracer invokes once per rc child. `kind` uses the closure
-/// env tag codes (1=string 2=list 3=map 5=bytes 6=struct 7=closure);
-/// tracers only ever pass rc kinds. A null child (an optional holding none,
-/// an unset field slot) is not a child and returns immediately.
+/// The callback a tracer invokes once per rc child, with its `child_kind`. A
+/// null child (an optional holding none, an unset field slot) is not a child
+/// and returns immediately.
 #[no_mangle]
 pub extern "C" fn pith_cc_visit(child: i64, kind: i64) {
     if child == 0 {
@@ -112,7 +111,7 @@ pub(super) unsafe fn invoke_tracer(tracer: usize, ptr: i64) {
     unsafe { trace(ptr) };
 }
 
-/// The children a struct's tracer reports, weak fields included (kind 8), for
+/// The children a struct's tracer reports, weak fields included, for
 /// the shared-marking walk. A struct without a tracer reports none.
 pub(crate) unsafe fn struct_children(ptr: i64, f: &mut dyn FnMut(i64, u8)) {
     // Never invoke a tracer on a dead or mid-destructor struct whose fields

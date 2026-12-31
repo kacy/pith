@@ -1,10 +1,10 @@
 //! List reference-counting lifecycle, teardown, sharing, and cycle-GC hooks.
 
 use super::{
-    release_buffer, with_list_mut_handle, with_list_ref_handle, ListImpl, ListTypeTag, PithList,
+    release_buffer, with_list_mut_handle, with_list_ref_handle, ListImpl, PithList,
 };
 use crate::child_kind;
-use crate::cycle::{cycle_gc_enabled, cycle_suspect, graveyard_defer, CYCLE_KIND_LIST};
+use crate::cycle::{cycle_gc_enabled, cycle_suspect, graveyard_defer};
 use crate::handle::magic_ok_for;
 use crate::quarantine;
 use std::sync::atomic::Ordering;
@@ -16,7 +16,7 @@ use std::sync::atomic::Ordering;
 unsafe fn suspect_cycle(list: &ListImpl, ptr: usize) {
     if list.cycle_flags.fetch_or(1, Ordering::Relaxed) & 1 == 0 {
         // SAFETY: Caller still holds a strong count on `ptr` across `cycle_suspect`.
-        unsafe { cycle_suspect(ptr, CYCLE_KIND_LIST) };
+        unsafe { cycle_suspect(ptr, child_kind::LIST) };
     }
 }
 
@@ -70,7 +70,7 @@ pub(crate) unsafe fn pith_list_release(list: PithList) {
     };
     crate::perf_count(&crate::PERF_LIST_FREES, 1);
     if buffered {
-        graveyard_defer(list.ptr as usize, CYCLE_KIND_LIST);
+        graveyard_defer(list.ptr as usize, child_kind::LIST);
     } else {
         // SAFETY: Last owner, magic scrubbed, not deferred to graveyard.
         unsafe { drop_list_shell(list.ptr as *mut ListImpl) };
@@ -100,21 +100,6 @@ pub(crate) unsafe fn list_mark_shared(handle: i64) -> bool {
     unsafe { with_list_ref_handle(handle, mark) }.unwrap_or(false)
 }
 
-/// The `pith_cc_visit` child code for an element kind, or `None` when the
-/// elements are not graph nodes: primitives carry no counts, and strings and
-/// bytes are leaves the free-time cascade releases (they cannot sit in a
-/// cycle). The codes are the closure env tag codes, the one child-kind
-/// numbering the collector speaks.
-pub(crate) fn cycle_child_code(tag: ListTypeTag) -> Option<u8> {
-    match tag {
-        ListTypeTag::List => Some(child_kind::LIST),
-        ListTypeTag::Struct => Some(child_kind::STRUCT),
-        ListTypeTag::Closure => Some(child_kind::CLOSURE),
-        ListTypeTag::Channel => Some(child_kind::CHANNEL),
-        _ => None,
-    }
-}
-
 /// The list's current reference count, or `None` when the handle no longer
 /// validates (the list died into the graveyard).
 pub(crate) unsafe fn cycle_list_strong_count(handle: i64) -> Option<u32> {
@@ -129,19 +114,20 @@ pub(crate) unsafe fn cycle_list_guard_strong(handle: i64, delta: u32) {
 }
 
 fn visit_list_children(impl_ref: &ListImpl, f: &mut dyn FnMut(i64, u8)) {
-    let Some(code) = cycle_child_code(impl_ref.type_tag) else {
+    let kind = impl_ref.type_tag as u8;
+    if !child_kind::can_be_in_cycle(kind) {
         return;
-    };
+    }
     for i in 0..impl_ref.len() {
         if let Some(raw) = impl_ref.get_value(i) {
             if raw != 0 {
-                f(raw, code);
+                f(raw, kind);
             }
         }
     }
 }
 
-/// Report every element the list owns a count on, as (value, child code).
+/// Report every element the list owns a count on, with its kind.
 pub(crate) unsafe fn cycle_list_children(handle: i64, f: &mut dyn FnMut(i64, u8)) {
     // SAFETY: `with_list_ref_handle` validates `handle` before iterating its elements.
     unsafe { with_list_ref_handle(handle, |impl_ref| visit_list_children(impl_ref, f)) };
@@ -172,7 +158,7 @@ pub(crate) unsafe fn cycle_list_free_dead(handle: i64) {
     unsafe { (*(handle as *mut ListImpl)).magic = 0 };
     crate::perf_count(&crate::PERF_LIST_FREES, 1);
     if buffered && cycle_gc_enabled() {
-        graveyard_defer(handle as usize, CYCLE_KIND_LIST);
+        graveyard_defer(handle as usize, child_kind::LIST);
         return;
     }
     // SAFETY: Magic scrubbed and not deferred to graveyard.

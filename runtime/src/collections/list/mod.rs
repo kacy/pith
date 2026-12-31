@@ -3,6 +3,7 @@
 //! The storage is a buffer of words behind a `#[repr(C)]` header whose field
 //! offsets the codegen reads directly for its inlined fast paths.
 
+use crate::child_kind;
 use crate::runtime_core::VecParts;
 use crate::handle;
 
@@ -57,19 +58,19 @@ pub struct ListImpl {
 pub const LIST_MAGIC: u32 = 0x464F5247;
 
 /// Type tag for a list's elements, and for the values of a map in
-/// `std/runtime/maps.pith`, which is a struct itself. Each value is its code in
-/// the IR (`element_tag_from_code`).
+/// `std/runtime/maps.pith`, which is a struct itself. The numbers are those of
+/// `child_kind`.
 #[repr(i64)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ListTypeTag {
-    Primitive, // Int, Float, Bool - stored by value
-    String,    // PithString - needs retain/release
-    List,      // Nested list - needs retain/release
-    Struct = 4, // struct handle - needs retain/release (rc-counted, magic-checked)
-    Bytes,     // Bytes handle - needs retain/release
-    Closure,   // closure handle - needs retain/release
-    Channel = 8, // channel handle - needs retain/release
-    Sync = 9,  // Mutex, WaitGroup, Semaphore or AtomicInt handle - needs retain/release
+    Primitive = 0, // Int, Float, Bool - stored by value, and never retained or released
+    String = child_kind::STRING as i64,
+    List = child_kind::LIST as i64,
+    Struct = child_kind::STRUCT as i64,
+    Bytes = child_kind::BYTES as i64,
+    Closure = child_kind::CLOSURE as i64,
+    Channel = child_kind::CHANNEL as i64,
+    Sync = child_kind::SYNC as i64,
 }
 
 pub const LIST_IMPL_VALUES_PTR_OFFSET: i32 = std::mem::offset_of!(ListImpl, values.ptr) as i32;

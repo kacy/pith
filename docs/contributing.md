@@ -63,10 +63,10 @@ make bootstrap
 
 ## Code in the docs
 
-Every ```` ```pith ```` block in `README.md`, `docs/*.md`, and `docs/book/*.md`
-is type checked by `make doc-examples-check`, which CI runs. `pith doc --check
-file.md` checks one file and reports each error at the Markdown file's line and
-column.
+Every ```` ```pith ```` block in `README.md`, `docs/*.md`, `docs/book/*.md`, and
+`skills/pith/SKILL.md` is type checked by `make doc-examples-check`, which CI runs.
+`pith doc --check file.md` checks one file and reports each error at the Markdown
+file's line and column.
 
 The check reads a block the way a person reads it, so most blocks need no
 markup:

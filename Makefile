@@ -750,7 +750,7 @@ docsite-check:
 	echo "docsite output matches golden files"
 
 # --- doc examples check ---
-# type checks every ```pith block in README.md, docs/*.md and docs/book/*.md
+# type checks every ```pith block in README.md, docs/*.md, docs/book/*.md and skills/pith/SKILL.md
 # with the self-hosted compiler, so a renamed function or a changed signature fails
 # here rather than in a reader's editor. compiler/doc_examples.pith says how
 # a fragment is read; a block marked ```pith no-check is skipped. the book's
@@ -758,7 +758,7 @@ docsite-check:
 
 doc-examples-check:
 	@echo "--- doc examples check ---"
-	@./compiler/pith_main doc --check README.md docs/*.md docs/book/*.md
+	@./compiler/pith_main doc --check README.md docs/*.md docs/book/*.md skills/pith/SKILL.md
 	@./target/release/pith test examples/lookout/sites.pith
 	@./target/release/pith test examples/lookout/checks.pith
 	@./compiler/pith_main check examples/lookout/main.pith

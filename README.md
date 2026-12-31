@@ -215,6 +215,13 @@ Pith. After that, everything rebuilds from source.
 | `pith new <dir>` | Create a package |
 | `pith package <cmd>` | Add, lock, fetch, build and test dependencies |
 
+## For coding agents
+
+[skills/pith/SKILL.md](skills/pith/SKILL.md) is a lightweight agent skill covering
+Pith syntax, pitfalls, everyday `std` signatures, and the `--json` / `doc --check`
+CLI workflow. Point a coding agent at it or copy it into your skills directory so
+it does not have to re-learn the language on every task.
+
 ## History
 
 For more than twelve years of writing Go, I kept a running list of what I'd

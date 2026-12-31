@@ -21,29 +21,23 @@ pub COPIED_LINES := 40
 # then short enough to be a part of its caller, where the key is known.
 pub NUMBER_APPEND := "std$bytes$write_number"
 
-# cold slow paths of std.runtime.table that stay out of line so the first-group fast path
-# keeps its frame small and shrink-wraps cleanly.
+TABLE := "std$runtime$table$"
+# the functions of std.runtime.table that a search, a store or a removal seldom needs. they stay
+# functions of their own, so that the common path needs no room on the stack for them.
 pub COLD_TABLE_HELPERS := {
-    "std$runtime$table$seek_groups", "std$runtime$table$seek_words",
-    "std$runtime$table$seek_long", "std$runtime$table$seek_alike",
-    "std$runtime$table$seek_hashed", "std$runtime$table$seek_groups_inline",
-    "std$runtime$table$seek_words_inline", "std$runtime$table$seek_long_inline",
-    "std$runtime$table$make_place", "std$runtime$table$grow",
-    "std$runtime$table$grow_inline", "std$runtime$table$seek_alike_inline",
-    "std$runtime$table$seek_hashed_inline", "std$runtime$table$release_inline_texts",
-    "std$runtime$table$release_texts", "std$runtime$table$drop_values",
-    "std$runtime$table$drop_inline_values", "std$runtime$table$put_inline_general",
-    "std$runtime$table$remove_inline_general"
+    "seek_groups", "seek_words", "seek_long", "seek_alike", "seek_hashed",
+    "seek_groups_inline", "seek_words_inline", "seek_long_inline", "seek_alike_inline", "seek_hashed_inline",
+    "make_place", "grow", "grow_inline", "release_texts", "release_inline_texts",
+    "drop_values", "drop_inline_values", "put_inline_general", "remove_inline_general"
 }
 
-# read-only map library functions that never allocate, free, or mutate list/bytes/string headers.
-PURE_MAP_READERS := {
+# the functions of std.runtime.maps that only read: they make, free and count nothing.
+pub PURE_MAP_READERS := {
     "map_len", "map_is_empty", "map_slot_count", "map_find_slots", "map_find_inline_entries",
     "map_find", "map_find_ikey", "map_find_bkey", "map_find_span", "map_find_slice",
     "map_contains_key", "map_contains_ikey", "map_contains_bkey",
     "map_find_inline", "map_find_ikey_inline", "map_find_bkey_inline",
-    "map_find_span_inline", "map_find_slice_inline",
-    "map_contains_key_inline", "map_contains_ikey_inline", "map_contains_bkey_inline"
+    "map_find_span_inline", "map_find_slice_inline"
 }
 
 # the appends to a ByteBuffer, and what they call, that are a part of each function that calls
@@ -53,6 +47,17 @@ pub APPENDS := {
     "std$bytes$ByteBuffer.write_json_text",
     "std$bytes$four_digits", "std$bytes$write_literal", "std$bytes$copy_plain"
 }
+
+# the attribute that says whether llvm inlines a function, or "" where it decides.
+pub fn inlining_of(name: String) -> String:
+    if APPENDS.contains(name):
+        return " alwaysinline"
+    if name == NUMBER_APPEND:
+        return " noinline"
+    if not name.starts_with(TABLE):
+        return ""
+    helper := name.substring(TABLE.len(), name.len())
+    return if COLD_TABLE_HELPERS.contains(helper): " noinline cold" else: ""
 
 pub struct IrFunction:
     pub name: String

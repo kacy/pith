@@ -1,5 +1,5 @@
 //! The names and prefixes that `compiler/ir_*.pith` gives the functions and globals
-//! it makes, as the Rust side of the backends knows them.
+//! it makes, as this crate knows them.
 
 /// Prefix prepended to a module global's linker symbol when its source name
 /// collides with a function name in the same binary.

@@ -22,12 +22,12 @@ use super::ir_values::{get_label, get_reg};
 use super::module::emit_main_prologue;
 use super::passes::nonneg::{var_ranges, IntRange, Source};
 use super::passes::scans::scan_known_closures;
+use crate::ir::symbols::LIBRARY_START;
+use crate::ir::{parse_i64_operand, parse_reg, result_abi_payload_type};
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue};
 use cranelift::prelude::*;
 use cranelift_module::{DataId, FuncId, Module};
-use pith_backend_shared::ir::{parse_i64_operand, parse_reg, result_abi_payload_type};
-use pith_backend_shared::ir_symbols::LIBRARY_START;
 use pith_backend_shared::runtime_table::AbiType;
 use std::collections::{HashMap, HashSet};
 

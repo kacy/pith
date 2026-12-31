@@ -9,7 +9,7 @@ use super::post_passes::{
     select_fold, stack_slot_elim,
 };
 use super::symtab::{collect_compiled_sym, CompiledSym, InlinedLine};
-use pith_backend_shared::ir_symbols::INIT_GLOBALS;
+use crate::ir::symbols::INIT_GLOBALS;
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::control::ControlPlane;
 use cranelift::codegen::dominator_tree::DominatorTree;

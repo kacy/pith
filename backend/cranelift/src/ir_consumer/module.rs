@@ -12,13 +12,13 @@ use super::lower::{compile_ir_function_with_loc, Global, ModuleCtx};
 use super::post_passes::atomics::Atomic;
 use super::post_passes::loop_hoist::{HoistCallSets, LASTING_FLAGS};
 use super::symtab::{build_dense_file_table, emit_overflow_trap_table, emit_symtab_data};
+use crate::ir::symbols::{
+    registers_tracers, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX, LIBRARY_START,
+};
+use crate::ir::{decode_string_literal, ir_functions, parse_i64_operand};
 use crate::{CodeGen, CompileError};
 use cranelift::prelude::*;
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
-use pith_backend_shared::ir::{decode_string_literal, ir_functions, parse_i64_operand};
-use pith_backend_shared::ir_symbols::{
-    registers_tracers, GLOBAL_SHADOW_PREFIX, INIT_GLOBALS, INIT_GLOBALS_PREFIX, LIBRARY_START,
-};
 use pith_backend_shared::loop_calls::*;
 use pith_backend_shared::options::CompileOptions;
 use std::collections::{HashMap, HashSet};

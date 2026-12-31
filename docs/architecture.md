@@ -10,7 +10,7 @@ and produces faster code. `pith build --release` uses LLVM.
 |---|---|---|
 | `compiler/` | Pith | the command line, frontend, tools, import resolution, type checker, concurrency analyses, IR emitter, and the steps from a source to an executable |
 | `backend/ir/` | Pith | the package for work on the IR: reading its instructions, dead code removal and the closure passes. `ir_driver`, the count checker and the LLVM backend use it |
-| `backend/shared/src/` | Rust | what does not depend on a code generator: IR parsing, build options, and the table of runtime functions |
+| `backend/shared/src/` | Rust | what does not depend on a code generator: the build options and the table of runtime functions |
 | `backend/shared/pith/` | Pith | the static count checker that `PITH_CHECK_COUNTS` runs |
 | `backend/cranelift/` | Rust | Cranelift code generation and its passes |
 | `backend/llvm/pith/` | Pith | the LLVM backend: it writes LLVM modules as text, finds the LLVM tools and runs them |
@@ -117,7 +117,8 @@ lower layer needs to invoke expression lowering:
 
 ### 3. Backends & CLI (`backend/shared/`, `backend/cranelift/`, `backend/llvm/`, `cli/`)
 
-- **Shared contract modules (`backend/shared/src/`)**: `ir.rs` (text IR parser), `ir_symbols.rs` (all `__*` IR naming conventions), `options.rs` (centralized `PITH_*` env knobs), `runtime_table.rs` (generated from `runtime/abi/runtime_functions.txt`, with O(log N) binary lookup), `count_facts.rs` (`runtime_ownership.txt` as the count checker reads it), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
+- **Shared contract modules (`backend/shared/src/`)**: `options.rs` (centralized `PITH_*` env knobs), `runtime_table.rs` (generated from `runtime/abi/runtime_functions.txt`, with O(log N) binary lookup), `count_facts.rs` (`runtime_ownership.txt` as the count checker reads it), `loop_calls.rs` (what the runtime calls in a loop do to its handles)
+- **IR reader of the Cranelift backend (`backend/cranelift/src/ir/`)**: `mod.rs` (text IR parser), `externs.rs` (the C functions of a program), `symbols.rs` (names that the compiler makes up)
 - **Cranelift lowering (`backend/cranelift/src/ir_consumer/`)**: `module.rs` (data/func declarations, startup prologue), `inliner.rs` (inlining & parallel Cranelift compilation), `symtab.rs`, `lower/{mod,calls,memory}.rs`, `arith.rs`, `ir_values.rs`, `fast_paths/{mod,bytes,cfg,closure,cstring,list,structs}.rs`, `passes/{mod,nonneg,scans}.rs`, `post_passes/{mod,counted_loop,float_regs,handle_checks,loop_bce,loop_hoist,loop_overflow,loop_poll,range_check,select_fold,stack_slot_elim}.rs`, `instrumentation.rs`
 - **LLVM lowering (`backend/llvm/`)**: `pith/`, which `backend/llvm/README.md` describes file by file. In `src/`, `handoff.rs` & `runtime_info.rs` write the runtime's layout and function table to files for it, and `prelude.ll` holds the runtime fast paths as LLVM IR
 - **IR package in Pith (`backend/ir/`)**: `ir.pith` (the `Instruction` enum, its reader, and which registers each instruction reads and writes), `functions.pith` (a program's text, cut into functions and declarations), `check.pith` (whether every line has the operands that its form needs), and the passes that `ir_driver` runs last: `finish.pith` with `reach` (dead code removal), `closures`, `copies` and `flow` (the closure passes)

@@ -1,9 +1,8 @@
 //! IR consumer: translates Pith text IR to Cranelift native code.
 //!
-//! Pipeline: Pith text IR → DCE and closure optimization
-//! (`pith_backend_shared`) → static scans (`passes`) → function lowering
-//! (`lower`, `fast_paths`, `arith`, `instrumentation`) → post-lowering inlining
-//! & loop header hoisting (`module`, `post_passes`) → native object code.
+//! Pipeline: finished text IR (`crate::ir`) → static scans (`passes`) → function
+//! lowering (`lower`, `fast_paths`, `arith`, `instrumentation`) → inlining and the
+//! passes over Cranelift's IR (`inliner`, `post_passes`) → native object code.
 //!
 //! The IR grammar, type/retkind vocabulary, and ABI conventions are specified
 //! in `docs/ir-contract.md`.

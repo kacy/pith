@@ -2816,7 +2816,7 @@ endfunc
         let runtime_funcs =
             crate::runtime_imports::declare_runtime_functions(&mut codegen.module).expect("rt");
         let lines: Vec<&str> = ir.lines().collect();
-        let funcs = pith_backend_shared::ir::ir_functions(&lines);
+        let funcs = crate::ir::ir_functions(&lines);
         let mut declared = HashMap::new();
         let sig = {
             let mut s = codegen.module.make_signature();
@@ -2913,7 +2913,7 @@ endfunc
         let runtime_funcs =
             crate::runtime_imports::declare_runtime_functions(&mut codegen.module).expect("rt");
         let lines: Vec<&str> = ir.lines().collect();
-        let funcs = pith_backend_shared::ir::ir_functions(&lines);
+        let funcs = crate::ir::ir_functions(&lines);
         let mut declared = HashMap::new();
         for f in &funcs {
             let mut sig = codegen.module.make_signature();

@@ -2007,6 +2007,11 @@ cli-regressions-only:
 	set -e; \
 	case "$$tree_out" in *'"code":"E306"'*) echo "FAIL lint tree exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint tree exempt";; esac; \
 	case "$$back_out" in *'"code":"E306"'*'"line":5'*) pass=$$((pass+1)); echo "ok   lint back edge through a list";; *) echo "FAIL lint back edge through a list"; fail=$$((fail+1));; esac; \
+	{ for i in 1 2 3 4 5 6; do printf 'struct Shelf%s:\n    books: List[Book%s]\n\nstruct Book%s:\n    shelf: Shelf%s?\n\n' $$i $$i $$i $$i; done; printf 'fn main():\n    return\n'; } > "$$tmpdir/lint_order.pith"; \
+	set +e; \
+	order_out=$$(for seed in 1 2 3 4; do PITH_HASH_SEED=$$seed ./target/release/pith lint --json "$$tmpdir/lint_order.pith" 2>/dev/null | cksum; done | sort -u | wc -l); \
+	set -e; \
+	if [ "$$order_out" -eq 1 ]; then pass=$$((pass+1)); echo "ok   lint order of the warnings"; else echo "FAIL lint order of the warnings"; fail=$$((fail+1)); fi; \
 	case "$$cyc_out" in *'"code":"E306"'*) pass=$$((pass+1)); echo "ok   lint strong cycle";; *) echo "FAIL lint strong cycle"; fail=$$((fail+1));; esac; \
 	case "$$weak_out" in *'"code":"E306"'*) echo "FAIL lint weak edge exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint weak edge exempt";; esac; \
 	printf 'pub fn top() -> Int:\n    return 1\n' > "$$tmpdir/lint_first_line.pith"; \

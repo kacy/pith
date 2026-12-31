@@ -206,3 +206,12 @@ test "pawk searches a long field without reading the rows after it":
         # to the end of the piece takes 32 times as long
         in_pieces := shortest_time(bytes.from_string_utf8(rows), cfg, 32)
         assert(shortest_time(once, cfg, 1) < in_pieces * 6)
+
+test "pawk reads the whole line as column 0 when no other column is used":
+    data := bytes.from_string_utf8("a b\nc item\n")
+    for args in [["-F", " "], []]:
+        for case in [(["--print", "0"], "a b\nc item\n"), (["--where", "$0 ~ item"], "c item\n"), (["--where", "$0 == \"a b\"", "--count"], "1\n"), (["--gsub", "0:item:x", "--stats"], "2 0 6\n")]:
+            mut argv := ["pawk"]
+            argv.extend(args)
+            argv.extend(case.0)
+            assert_eq(pawk.run_awk_bytes(data, pawk.parse_args(argv)!).output.to_string_utf8()!, case.1)

@@ -5,7 +5,7 @@
 # type arguments. a generic struct or enum gets an instance for its type arguments here, and
 # the bounds of its type parameters are checked. checker_names.pith says what a name means.
 
-from types import ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_error_type, TID_FLOAT, TID_STRING, TID_VOID, TID_ERR
+from types import TypeKind, ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_error_type, TID_FLOAT, TID_STRING, TID_VOID, TID_ERR
 from type_names import is_builtin_type_name
 from scope import define_binding_at, set_defining_module
 from ast import Node, get_node, node_child, binding_name, strip_generic_params
@@ -218,7 +218,7 @@ pub fn settle_waiting_alias(name: String):
     if walk.waiting_aliases.contains_key(name):
         register_module_type_name(name, target)
         # an alias of an enum names its variants too, and the enum's name is a binding
-        if get_type_info(target).kind == "enum":
+        if get_type_info(target).kind == TypeKind.Enum:
             define_binding_at(program.current_scope, name, target, false, alias_idx)
         walk.waiting_aliases.remove(name)
 
@@ -432,25 +432,25 @@ fn unhashable_component_phrase(tid: Int) -> String:
     if tid < 0:
         return ""
     info := get_type_info(tid)
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         return "an optional"
-    if info.kind == "list" or info.kind == "map" or info.kind == "set":
-        return "a " + info.kind
-    if info.kind == "struct":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Map or info.kind == TypeKind.Set:
+        return "a " + info.kind.name()
+    if info.kind == TypeKind.Struct:
         return "a struct"
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         return "an enum"
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         return "a function value"
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         return "a tuple"
-    if info.kind == "task":
+    if info.kind == TypeKind.Task:
         return "a task"
-    if info.kind == "channel":
+    if info.kind == TypeKind.Channel:
         return "a channel"
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         return "a result"
-    if info.kind == "primitive":
+    if info.kind == TypeKind.Primitive:
         if info.name == "Float":
             return "Float"
         if info.name == "Bool":
@@ -465,7 +465,7 @@ pub fn reject_unhashable_component(node_idx: Int, tid: Int, position: String) ->
     if phrase.len() == 0:
         return false
     mut msg := phrase + " cannot be " + position + "; a set element and a map key hash int, string and bytes flavors only"
-    if get_type_info(tid).kind == "optional":
+    if get_type_info(tid).kind == TypeKind.Optional:
         msg = "an optional cannot be " + position + "; store List[T?] or key by the payload instead"
     if node_idx >= 0:
         report_error_at(node_idx, "E254", msg)
@@ -631,7 +631,7 @@ pub fn check_weak_field(fname: String, ftid: Int):
     if is_error_type(ftid):
         return
     info := get_type_info(ftid)
-    if info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == "struct":
+    if info.kind == TypeKind.Optional and info.inner >= 0 and get_type_info(info.inner).kind == TypeKind.Struct:
         return
     report_error("E249", "weak field '" + fname + "' must be an optional struct type (T?)")
 

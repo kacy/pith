@@ -21,7 +21,7 @@ from checker_methods import all_method_keys
 from checker_tables import struct_declared_module
 from scope import all_binding_names, all_binding_types, all_binding_decl_nodes
 from driver import can_import, file_for_node, node_range_for_file, dr_read_source, imported_file, walk_module_files
-from types import get_type_name, get_type_info, TID_ERR
+from types import TypeKind, get_type_name, get_type_info, TID_ERR
 from ast import Node, get_node, node_count, binding_name, parse_import_spec, strip_generic_params
 from lsp_state import PithPos, uri_to_path, path_to_uri, document_text, get_position_encoding, line_col_to_lsp_pos, lsp_pos_to_line_col, text_line, is_ident_byte, word_at
 from lsp_features import analysis_is_checked, named_use_at, find_decl_position, token_length_at, bare_symbol_name, word_starts_at, word_col_in_line
@@ -637,7 +637,7 @@ fn member_entries(path: String, line1: Int, line_text: String, dot_off: Int) -> 
     if best >= 0:
         tid := c_get_expr_type(best)
         info := get_type_info(tid)
-        if info.kind == "struct":
+        if info.kind == TypeKind.Struct:
             of_this_file := struct_declared_module(tid) == ""
             for field, i in info.fields:
                 if not of_this_file and i < info.field_pub.len() and not info.field_pub[i]:
@@ -665,7 +665,7 @@ fn identifier_entries(path: String) -> List[String]:
     tids := all_binding_types()
     decls := all_binding_decl_nodes()
     for name, i in names:
-        kind := if i < tids.len() and get_type_info(tids[i]).kind == "function": 3 else: 6
+        kind := if i < tids.len() and get_type_info(tids[i]).kind == TypeKind.Function: 3 else: 6
         mut rank := RANK_BUILTIN
         if i < decls.len() and decls[i] >= 0:
             rank = RANK_THIS_FILE

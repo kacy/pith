@@ -9,7 +9,7 @@ from ir_builder import ir_emit
 from ir_state import ir_count_marks, ir_count_marks_seeded, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
 from ir_types import ir_dropped_kinds, ir_held_kinds, ir_rc_kind, ir_type_from_tid, ir_unboxed_enum_hint
 from ir_storage_emit import ir_name_is_func_local
-from types import TID_NONE, get_type_info
+from types import TypeKind, TID_NONE, get_type_info
 
 # a name as the one token loads and stores use. a `mut` parameter is
 # recorded as "items mut", the way its `param` line spells it.
@@ -56,7 +56,7 @@ fn ir_emit_element_mark(reg: Int, tid: Int):
     if tid < 0:
         return
     info := get_type_info(tid)
-    if info.kind == "list" or info.kind == "channel":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Channel:
         family := ir_count_mark_family(ir_payload_mark_kind(info.inner))
         if family != "int":
             ir_emit("mark element {reg} {family}")
@@ -77,9 +77,9 @@ pub fn ir_emit_payload_mark(reg: Int, tid: Int):
     if not ir_count_marks or tid < 0:
         return
     info := get_type_info(tid)
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         ir_emit("mark payload {reg} {ir_payload_mark_kind(info.inner)}")
-    elif info.kind == "result":
+    elif info.kind == TypeKind.Result:
         ir_emit("mark payload {reg} {ir_payload_mark_kind(info.inner)} {ir_payload_mark_kind(info.value_type)}")
 
 # the mark for a register with a value of type `tid`, for an instruction that has no kind.

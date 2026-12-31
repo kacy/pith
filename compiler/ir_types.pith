@@ -4,7 +4,7 @@
 from ast import get_node, Node, strip_generic_params, node_value
 from checker import c_get_expr_type, c_is_interface_value_type
 from lexer import int_literal_value
-from types import get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, stored_bytes, TID_NONE
+from types import TypeKind, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, stored_bytes, TID_NONE
 from ir_common import ir_import_impl_method_name
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_list_type, ir_is_map_type, ir_is_set_type, ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
@@ -73,7 +73,7 @@ pub fn ir_retkind(type_name: String) -> String:
     if ir_struct_names.contains_key(resolved):
         return "struct:" + resolved
     tid := lookup_declared_type_id(resolved)
-    if tid >= 0 and get_type_info(tid).kind == "struct":
+    if tid >= 0 and get_type_info(tid).kind == TypeKind.Struct:
         return "struct:" + resolved
     return resolved
 
@@ -113,9 +113,9 @@ pub fn ir_type_from_tid(tid: Int) -> String:
     if tid < 0:
         return ""
     mut info := get_type_info(tid)
-    if info.kind == "result" or info.kind == "optional" or info.kind == "tuple":
+    if info.kind == TypeKind.Result or info.kind == TypeKind.Optional or info.kind == TypeKind.Tuple:
         return "tuple"
-    if info.kind == "primitive":
+    if info.kind == TypeKind.Primitive:
         if ir_is_int_primitive_name(info.name):
             return "int"
         if info.name == "Float":
@@ -127,37 +127,37 @@ pub fn ir_type_from_tid(tid: Int) -> String:
         if info.name == "Bytes":
             return "bytes"
         return ""
-    if info.kind == "list":
+    if info.kind == TypeKind.List:
         elem_info := get_type_info(info.inner)
-        if elem_info.kind == "primitive" and elem_info.name == "String":
+        if elem_info.kind == TypeKind.Primitive and elem_info.name == "String":
             return "list_string"
         return "list"
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         key_info := get_type_info(info.key_type)
-        if key_info.kind == "primitive" and ir_is_int_primitive_name(key_info.name):
+        if key_info.kind == TypeKind.Primitive and ir_is_int_primitive_name(key_info.name):
             return "map_int"
         return "map"
-    if info.kind == "set":
+    if info.kind == TypeKind.Set:
         elem_info := get_type_info(info.inner)
-        if elem_info.kind == "primitive" and ir_is_int_primitive_name(elem_info.name):
+        if elem_info.kind == TypeKind.Primitive and ir_is_int_primitive_name(elem_info.name):
             return "set_int"
         return "set"
-    if info.kind == "array":
+    if info.kind == TypeKind.Array:
         return "array:{stored_bytes(tid)}"
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         for vi in 0..info.variant_types.len():
             if info.variant_types[vi].len() > 0:
                 return ir_known_type_name(info.name)
         return "int"
-    if info.kind == "struct":
+    if info.kind == TypeKind.Struct:
         if c_is_interface_value_type(tid):
             return "struct:" + info.name
         return ir_known_type_name(info.name)
-    if info.kind == "channel":
+    if info.kind == TypeKind.Channel:
         return "channel"
-    if info.kind == "task":
+    if info.kind == TypeKind.Task:
         return "task"
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         return "closure"
     return ""
 
@@ -185,14 +185,14 @@ pub fn ir_bytes_keyed_type(expr_idx: Int, obj_type: String) -> String:
         return obj_type
     info := get_type_info(tid)
     mut key_tid := -1
-    if info.kind == "set":
+    if info.kind == TypeKind.Set:
         key_tid = info.inner
-    elif info.kind == "map":
+    elif info.kind == TypeKind.Map:
         key_tid = info.key_type
     if key_tid < 0:
         return obj_type
     key_info := get_type_info(key_tid)
-    if key_info.kind == "primitive" and key_info.name == "Bytes":
+    if key_info.kind == TypeKind.Primitive and key_info.name == "Bytes":
         return obj_type + "_bytes"
     return obj_type
 
@@ -201,7 +201,7 @@ pub fn ir_list_element_kind(expr_idx: Int) -> String:
     tid := c_get_expr_type(expr_idx)
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == "list":
+        if info.kind == TypeKind.List:
             kind := ir_type_from_tid(info.inner)
             if kind.len() > 0:
                 return kind
@@ -213,7 +213,7 @@ pub fn ir_list_element_tid(expr_idx: Int) -> Int:
     if tid < 0:
         return -1
     info := get_type_info(tid)
-    if info.kind != "list":
+    if info.kind != TypeKind.List:
         return -1
     return info.inner
 
@@ -222,7 +222,7 @@ pub fn ir_function_return_kind(expr_idx: Int) -> String:
     tid := c_get_expr_type(expr_idx)
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == "function":
+        if info.kind == TypeKind.Function:
             kind := ir_type_from_tid(info.return_type)
             if kind.len() > 0:
                 return kind
@@ -238,7 +238,7 @@ pub fn ir_checked_result_kind(idx: Int) -> String:
     if tid < 0:
         return ""
     info := get_type_info(tid)
-    if info.kind != "result":
+    if info.kind != TypeKind.Result:
         return ""
     return "tuple"
 
@@ -251,13 +251,13 @@ pub fn ir_checked_index_type(idx: Int) -> String:
     if coll_tid < 0:
         return ir_checked_type(idx)
     mut coll_info := get_type_info(coll_tid)
-    if coll_info.kind == "optional" or coll_info.kind == "result":
+    if coll_info.kind == TypeKind.Optional or coll_info.kind == TypeKind.Result:
         if coll_info.inner < 0:
             return ir_checked_type(idx)
         coll_info = get_type_info(coll_info.inner)
-    if coll_info.kind == "map" and coll_info.value_type >= 0:
+    if coll_info.kind == TypeKind.Map and coll_info.value_type >= 0:
         return ir_type_from_tid(coll_info.value_type)
-    if coll_info.kind == "list" and coll_info.inner >= 0:
+    if coll_info.kind == TypeKind.List and coll_info.inner >= 0:
         return ir_type_from_tid(coll_info.inner)
     return ir_checked_type(idx)
 
@@ -386,7 +386,7 @@ pub fn ir_struct_field_name_at(struct_name: String, field_index: Int) -> String:
     struct_tid := lookup_type_id(struct_name)
     if struct_tid >= 0:
         struct_info := get_type_info(struct_tid)
-        if struct_info.kind == "struct" and field_index >= 0 and field_index < struct_info.fields.len():
+        if struct_info.kind == TypeKind.Struct and field_index >= 0 and field_index < struct_info.fields.len():
             candidate := struct_info.fields[field_index]
             if ir_struct_field_index_lookup.get_default(prefix + candidate, "") == want:
                 return candidate
@@ -459,21 +459,21 @@ pub fn ir_dropped_kinds(tid: Int) -> List[String]:
     mut kinds: List[String] := []
     return if ir_collect_held_kinds(tid, kinds): kinds else: []
 
-fn ir_is_holder_kind(kind: String) -> Bool:
-    return kind == "list" or kind == "map" or kind == "tuple" or kind == "optional" or kind == "result"
+fn ir_is_holder_kind(kind: TypeKind) -> Bool:
+    return kind == TypeKind.List or kind == TypeKind.Map or kind == TypeKind.Tuple or kind == TypeKind.Optional or kind == TypeKind.Result
 
 # add the kinds inside `tid` to `kinds`. false when one of them isn't known.
 fn ir_collect_held_kinds(tid: Int, kinds: List[String]) -> Bool:
     if tid < 0:
         return false
     info := get_type_info(tid)
-    if info.kind == "list" or info.kind == "optional":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Optional:
         return ir_collect_held_kinds(info.inner, kinds)
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         return ir_collect_held_kinds(info.key_type, kinds) and ir_collect_held_kinds(info.value_type, kinds)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         return ir_collect_held_kinds(info.inner, kinds) and ir_collect_held_kinds(info.value_type, kinds)
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         for element in info.elements:
             if not ir_collect_held_kinds(element, kinds):
                 return false
@@ -555,10 +555,10 @@ pub fn ir_rc_kind(type_hint: String) -> String:
         if ir_struct_names.contains_key(bare):
             return "struct"
     tid := lookup_declared_type_id(bare)
-    if tid >= 0 and get_type_info(tid).kind == "struct":
+    if tid >= 0 and get_type_info(tid).kind == TypeKind.Struct:
         return "struct"
     inst_tid := lookup_type_id(type_hint)
-    if inst_tid >= 0 and get_type_info(inst_tid).kind == "struct":
+    if inst_tid >= 0 and get_type_info(inst_tid).kind == TypeKind.Struct:
         return "struct"
     return ""
 

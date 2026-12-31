@@ -26,7 +26,7 @@
 # the code for a value exists once for each kind of field, with the field's slot in a
 # variable. a copy per field made structs with twenty fields 38% slower.
 
-from types import TypeInfo, get_type_info
+from types import TypeKind, TypeInfo, get_type_info
 from ir_builder import ir_emit, ir_reg, ir_label
 from ir_state import ir_active_generic_module_path, ir_var_types
 from ir_types import ir_struct_drop_symbol, ir_struct_field_default_node, ir_type_from_tid
@@ -462,7 +462,7 @@ impl Reader:
     fn read_value(tid: Int, optional: Bool, place: Place):
         info := get_type_info(tid)
         kind := value_kind(info)
-        if info.kind == "primitive":
+        if info.kind == TypeKind.Primitive:
             match info.name:
                 "String" => self.read_string()
                 "Bool" => self.read_bool()
@@ -625,16 +625,16 @@ impl Reader:
 
 # the kind of a value that a list, map or optional owns, or "" for one that is a word.
 fn value_kind(info: TypeInfo) -> String:
-    if info.kind == "primitive":
+    if info.kind == TypeKind.Primitive:
         return if info.name == "String": "string" else: ""
-    return if info.kind == "map": "struct" else: info.kind
+    return if info.kind == TypeKind.Map: "struct" else: info.kind.name()
 
 # an empty list, map or struct of the type `tid`.
 fn ir_emit_empty(tid: Int) -> Int:
     info := get_type_info(tid)
-    if info.kind == "struct":
+    if info.kind == TypeKind.Struct:
         return ir_emit_empty_struct(info.name, info.fields.len())
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         made := ir_reg()
         ir_emit_call0(made, "map_new", "map")
         return made
@@ -645,10 +645,10 @@ fn ir_emit_read_call(tid: Int, target: Int, pos: Int, depth: Int) -> Int:
     info := get_type_info(tid)
     mut name := "read_object"
     mut read_tid := tid
-    if info.kind == "list":
+    if info.kind == TypeKind.List:
         name = "read_array"
         read_tid = info.inner
-    elif info.kind == "map":
+    elif info.kind == TypeKind.Map:
         name = "read_members"
         read_tid = info.value_type
     end := ir_reg()
@@ -661,7 +661,7 @@ fn read_fields(info: TypeInfo) -> List[ReadField]:
     for name, i in info.fields:
         default_node := ir_struct_field_default_node(info.name, name)
         declared := get_type_info(info.field_types[i])
-        optional := declared.kind == "optional"
+        optional := declared.kind == TypeKind.Optional
         tid := if optional: declared.inner else: info.field_types[i]
         fields.push(ReadField(name, tid, optional, optional or default_node >= 0, default_node, i / FLAGS_PER_WORD, bit_shl(1, i % FLAGS_PER_WORD)))
     return fields
@@ -797,10 +797,10 @@ pub fn ir_emit_read_members_body(tid: Int):
 fn is_readable(tid: Int, visited: Map[Int, Bool]) -> Bool:
     info := get_type_info(tid)
     match info.kind:
-        "primitive" => return true
-        "map" => return is_readable(info.value_type, visited)
-        "optional" => return is_readable(info.inner, visited)
-        "list" => return is_readable(info.inner, visited)
+        TypeKind.Primitive => return true
+        TypeKind.Map => return is_readable(info.value_type, visited)
+        TypeKind.Optional => return is_readable(info.inner, visited)
+        TypeKind.List => return is_readable(info.inner, visited)
         _ =>
             if visited.contains_key(tid):
                 return true

@@ -1,0 +1,616 @@
+# alias_state.pith - the records of the buffer-alias pass
+#
+# `Roots` describes a value, `AliasSummary` a function as its callers see it, `AliasSolve` the
+# function that is being solved, and `AliasFlow` the program. The functions here only read and add to
+# these records, so this module uses no other module of the pass.
+
+from ast import get_node, binding_name
+from errors import Diagnostic
+from checker_guards import global_guard_key_of, GivenTo
+from checker_tables import parse_integer_string
+from program_graph import ProgramFns, slot_field_name
+
+# how often a summary can change before it keeps every fact that it had
+pub MAX_SUMMARY_CHANGES := 12
+
+# comes before a parameter in a source, for the closures that are in it. a closure that is read out
+# of a guard has nothing that the lock guards: that is judged where the closure is stored.
+pub CLOSURES_OF := "c"
+
+# comes before a source that a `drop()` uses when the closures go away, since they have the last
+# reference to a value with a destructor
+pub DROPPED := "d"
+
+# stands for a value that no name has
+pub NO_GROUP := -1
+
+# stands for the result of a call, whose closures hold something that the result has as well
+pub SAME_RESULT := "r"
+
+# stands for a module global among the owners of a value
+pub GLOBAL_OWNER := -1
+
+# stands for a type that the checker doesn't know
+pub UNKNOWN_TYPE := -1
+
+# where an expression's buffers come from. `locals` and `sources` it is or is
+# a part of; `held_locals` and `held_sources` it only holds as elements or
+# fields. `part` is set when the value may be a part of what the locals hold
+# rather than the locals' own buffer. a source is "p<k>" (the k-th
+# parameter, in a summary), "s" (self, in a summary), "g<decl>" (a module
+# global), "t<decl>" (a guarded or threadlocal global, with "[0]" behind it for a
+# shard), "z<type>.<field>" (a frozen field), "q" (a guarded field) or "x" (a
+# value the pass cannot follow).
+pub struct Roots:
+    pub locals: List[Int] = []
+    pub sources: List[String] = []
+    pub held_locals: List[Int] = []
+    pub held_sources: List[String] = []
+    pub part: Bool = false
+    # what a `drop()` uses as well, though it isn't one of the value itself
+    pub cuts: List[Cut] = []
+
+# a part of a struct whose `drop()` uses it, where the part has a way of its own to somebody: it was
+# taken out of the struct, or put into it by a name. the `drop` is one more use of the part, and no
+# place in the source says when it runs.
+pub struct Cut:
+    # the type of the struct
+    pub tid: Int
+    # the locals that can have the struct
+    pub locals: List[Int]
+    # where else it can be, as sources: "x" is a place that the function doesn't see
+    pub sources: List[String]
+
+# a function's effect on its parameters ("p<k>" and "s") and the sources of
+# its result: `direct` the result is or is a part of, `content` the result
+# only holds. a `mutated` parameter is changed in place, and with `deep` maybe
+# something that it holds is as well. `consumed` maps a parameter the function hands to another task
+# or stores under a lock to the error a caller gets for passing a shared one.
+pub struct AliasSummary:
+    pub direct: List[String] = []
+    pub content: List[String] = []
+    pub mutated: List[String] = []
+    pub deep: List[String] = []
+    pub escaped: List[String] = []
+    pub stores: Map[String, List[String]] = {}
+    # the types of what the function stores into, if that can be in a parameter
+    pub changed: List[Int] = []
+    # the parameters that get one value in two places, with the types of that value
+    pub multi_stores: Map[String, List[Int]] = {}
+    pub param_calls: Map[String, List[String]] = {}
+    pub consumed: Map[String, String] = {}
+    pub returns_aliased: Bool = false
+    # by the `drop()` of a value that the function makes, what that is built with
+    pub made: Map[Int, List[String]] = {}
+    # what the closures in the result hold. CLOSURES_OF and a parameter stand for what the closures
+    # hold that the parameter already has. DROPPED and SAME_RESULT can be there as well.
+    pub kept: List[String] = []
+    # what the closures hold that the function puts into a parameter, or under "x" somewhere else
+    pub puts: Map[String, List[String]] = {}
+    # the cuts in the result, under "r", and in what the function stores into a parameter. each is
+    # a source that has the struct, ">", and the type of the struct.
+    pub cuts: Map[String, List[String]] = {}
+    pub sig: String = ""
+
+# a value with a `drop` that the literal or the call `at` makes. `uses` is what it is built with, as
+# far as its `drop()`, which is `method`, uses it.
+pub struct Made:
+    pub method: Int
+    pub at: Int
+    pub uses: Roots
+
+# one thing a function body does with a value. `a` and `b` are nodes:
+# - "alias": a local `a` takes `b`; "part": a local `a` takes a part of `b`, and when `what` is
+#   "inside", it can be anything that `b` holds. a `what` such as "z12.rows" is the frozen field that
+#   a pattern reads;
+#   "take": a local `a` takes `b` out of a guard that no longer holds it
+# - "split": the names of the pattern `a` take parts of `b`, on each pass when `what` is "loop"
+#   or "next". for "next", `b` is the call of the iterator's `next()`
+# - "store": the container `a` takes `b`; "mutate": `a` is changed in place;
+#   "escape": `b` goes where the pass cannot follow
+# - "call": `a` is a call to functions with summaries; "fv_call": `a` is a
+#   call through a function value that may run named functions taken as
+#   values, whose summaries say which arguments they hand off; "return": `b` is
+#   returned; "task_result": `a` is a spawned call whose result the awaiting
+#   task takes
+# - "given": a builtin calls the closure `b` with `a`. what the closure does with it is judged in
+#   its body, where it is a value that the pass can't follow.
+# - "handoff": `b` crosses to another task, `what` starting the message;
+#   "task_read": the part `a` of a spawned call reads the local `b` on the new
+#   task
+# - "guarded": `b` is stored into the guarded `a` inside the `locked` block
+#   `block`; "guarded_init": `b` sets the guarded field or global `what` when
+#   it is built. a "store" or a "guarded" of a called function has the source `what` in place of `b`
+#   (-1) when the function doesn't get the value from its caller
+# - "twice": a called function stores one value, which can be one of its own, in two places of `a`.
+#   it goes wherever a "store" into `a` does. `what` is "stored" when a store of the function does
+#   that. the node `site` then stands for the value, as a local that each of the places holds.
+# - "put": the list `a` takes the closures of the list `b`
+# - "drop": the call or the literal `a` makes a value whose `drop()` is `b`. it runs at some time
+#   after that, wherever the value has got to
+pub struct AliasEvent:
+    pub kind: String
+    pub a: Int = -1
+    pub b: Int = -1
+    # the node where it happens. `block` is the innermost block with a lock that it is in, `loop_node`
+    # the innermost loop, or -1.
+    pub site: Int
+    pub block: Int = -1
+    pub what: String = ""
+    pub loop_node: Int = -1
+
+# the collected events and cached tree information of one function or module initializer body
+pub struct AliasBody:
+    pub decl: Int
+    pub module: Int
+    pub events: List[AliasEvent] = []
+    pub initial: Map[Int, String] = {}
+    # the locals that an event gives a value. any other one that isn't in `initial` is unknown.
+    pub given: Map[Int, Bool] = {}
+    pub parents: Map[Int, Int] = {}
+    # the types of the locals and the parameters
+    pub types: Map[Int, List[Int]] = {}
+    # whether the body names or makes a value that can have one with a destructor in it
+    pub has_drops: Bool = false
+    # whether the body has a value that can have a closure in it
+    pub has_closures: Bool = false
+    # for each local, how closures can get into it. noted when that is first asked.
+    pub ways: Map[Int, ClosureWays] = {}
+    # for each local, the places that name it. noted when that is first asked.
+    pub uses: Map[Int, List[Int]] = {}
+    # for a node, the way that leads to it. noted when that is first asked.
+    pub paths: Map[Int, Map[Int, Int]] = {}
+
+# the nodes through which closures get into a local
+pub struct ClosureWays:
+    # the values that it is, or is a part of
+    pub values: List[Int] = []
+    # what is stored into it or into a part of it
+    pub stored: List[Int] = []
+    # the calls that get it or a part of it as an argument
+    pub calls: List[Int] = []
+    # the locals that are it or a part of it
+    pub parts: List[Int] = []
+
+# whole-program state of the buffer-alias pass: globals, bodies, summaries, caches, and diagnostics
+pub struct AliasFlow:
+    pub fns: ProgramFns
+    pub files: List[String]
+    pub defs: Map[Int, Int]
+    pub globals: Map[Int, String] = {}
+    pub global_file: Map[Int, String] = {}
+    pub opaque: Map[Int, String] = {}
+    pub skip_globals: Map[Int, Bool]
+    pub bodies: List[AliasBody] = []
+    pub summaries: Map[Int, AliasSummary] = {}
+    # the summary of a function that does nothing
+    pub nothing: AliasSummary
+    pub targets: Map[Int, List[Int]] = {}
+    pub fn_values: Map[Int, List[Int]] = {}
+    pub fv_targets: Map[Int, List[Int]] = {}
+    pub params_of: Map[Int, List[Int]] = {}
+    # the functions that the bodies call or pass on
+    pub called: Map[Int, Bool] = {}
+    # the bodies whose summaries used the summary of a function, by that function
+    pub readers: Map[Int, List[Int]] = {}
+    pub shares: Map[Int, Bool] = {}
+    # the `drop()` of each type that a value of a type can have in it
+    pub drops: Map[Int, List[Int]] = {}
+    # whether a value of a type can have something in it that the type doesn't tell
+    pub hides: Map[Int, Bool] = {}
+    pub shared_parts: Map[Int, List[Int]] = {}
+    # by a type, whether its values can be one of another type or have one in them
+    pub holds_type: Map[Int, Map[Int, Bool]] = {}
+    # where a `drop()` changes something that the value was built with, or was given since
+    pub drop_sites: Map[Int, Bool] = {}
+    # the fields of its value that each `drop()` uses
+    pub drop_uses: Map[Int, List[String]] = {}
+    # the types of what the `drop()` of a struct uses, by the type of the struct
+    pub dropped_types: Map[Int, Map[Int, Bool]] = {}
+    pub block_nodes: Map[Int, Map[Int, Bool]] = {}
+    pub reported: Map[String, Bool] = {}
+    # what gets a value that a block takes out of a guard before the guard has a new one, by the read
+    pub given_in_takes: Map[Int, List[GivenTo]] = {}
+    pub aliasing_guards: Map[String, Bool] = {}
+    pub cross_aliasing_guards: Map[String, Bool] = {}
+    pub guard_buffer_slots: Map[String, Int] = {}
+    pub body_guard_peeks: Map[String, Bool] = {}
+    # the call that `has_result_of` looks for, or -1
+    pub mut looked_for: Int = -1
+    # the body being solved, as an index into `bodies`
+    pub current: Int = -1
+    # whether the errors are being reported, and not the summaries made. a call that a generic
+    # body decodes a type with isn't in the summary, since the caller knows the type.
+    pub reporting: Bool = false
+    pub out: List[Diagnostic] = []
+
+# something in the value of a local that comes from outside of the function's locals: the source, and
+# the expression that names it, or -1 when a called function put it there
+pub struct Outside:
+    pub holder: Int
+    pub node: Int
+    pub source: String
+
+# the store `store` can put the local `held` into the local `holder`, which its container was built with
+pub struct PartEdge:
+    pub store: AliasEvent
+    pub holder: Int
+    pub held: Int
+
+# the state of one function's solve: the groups as a union-find over
+# declaration nodes, and what each local was found to hold and do
+pub struct AliasSolve:
+    pub parent: Map[Int, Int] = {}
+    pub roots: Map[Int, Roots] = {}
+    pub srcs: Map[Int, List[String]] = {}
+    pub held_srcs: Map[Int, List[String]] = {}
+    # the sources of a local that it only has because it takes a part of a value that has them in it
+    pub from_parts: Map[Int, List[String]] = {}
+    # the parameters that get another value in the body
+    pub reassigned: Map[Int, Bool] = {}
+    pub holders: List[Int] = []
+    pub held: List[Int] = []
+    # the store that puts each of `held` there, or none for what the holder is built with
+    pub put_by: List[AliasEvent?] = []
+    pub muts: Map[Int, Int] = {}
+    pub deep_muts: Map[Int, Int] = {}
+    # the locals that took a part of something, so their group has more in it than one value
+    pub parts: List[Int] = []
+    pub escs: Map[Int, Int] = {}
+    pub direct_mut: Map[String, Int] = {}
+    pub direct_esc: Map[String, Int] = {}
+    pub param_calls: List[AliasEvent] = []
+    pub guarded_stores: List[AliasEvent] = []
+    pub stores: List[AliasEvent] = []
+    # the stores into a part of a value, and what they put into something that the value was built with
+    pub part_stores: List[AliasEvent] = []
+    pub part_edges: List[PartEdge] = []
+    # whether a local has room for the value of a node, by the node. a "twice" has the negative of its
+    # node.
+    pub room_for: Map[Int, Map[Int, Bool]] = {}
+    # what the locals have that comes from outside. it is collected once a store needs it.
+    pub outside: List[Outside] = []
+    pub mut has_outside: Bool = false
+    # the stores into the parameter of a closure that are known as stores into what it is called with
+    pub in_arguments: Set[String] = {}
+    # the groups that can have one value in two places, with the types of that value
+    pub multi_stored: Map[Int, List[Int]] = {}
+    # the locals that can be built with what their group has, with the type that has the `drop`.
+    # their types don't tell whether they are a part of it instead.
+    pub built_with: Map[Int, Int] = {}
+    # the groups of the names that took parts of a value which can have one buffer in it twice
+    # with the loop that does so on each pass, or -1
+    pub split: Map[Int, Int] = {}
+    pub frozen_roots: Map[Int, String] = {}
+    # whether there can be a cut in a value of the body
+    pub has_cuts: Bool = false
+    # whether each value of the names in a group is taken once at most, by the root of the group
+    pub taken_once: Map[Int, Bool] = {}
+    # the parameters that the body gives away, by their sources: the error that a caller gets for
+    # passing a shared value, and where the body gives it away
+    pub consumed: Map[String, String] = {}
+    pub given_at: Map[String, Int] = {}
+    # for each local that is asked for, what its closures hold something of
+    pub captured: Map[Int, HeldGroups] = {}
+
+# how a value gets into something that the source doesn't name with it
+pub STORED_IN_A_PART := "(a store can put it into"
+
+# how a message says that a called function stores one value twice
+pub IN_TWO_PLACES := "in two places"
+
+# how a value leaves a lock through a function that the pass doesn't know
+pub NOT_FOLLOWED := "this hands it where the checker cannot follow it"
+
+# the builtin methods that take their result out of the receiver
+pub REMOVING_METHODS := ",remove,take,pop,pop_front,remove_at,"
+
+# the builtin methods whose result is a part of their receiver or an argument
+pub PART_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,or_else,get_default,get_or_insert,remove,take,reduce,pop,pop_front,remove_at,"
+
+# the solved groups, by their root: each one's own sources, the sources of
+# everything it holds as well, and where it was changed in place, changed
+# through a part, or let escape
+pub struct AliasGroups:
+    pub own: Map[Int, List[String]] = {}
+    pub all: Map[Int, List[String]] = {}
+    pub mutated: Map[Int, Int] = {}
+    pub deep: Map[Int, Bool] = {}
+    pub escaped: Map[Int, Int] = {}
+    pub param_escaped: Map[Int, Int] = {}
+    pub members: Map[Int, List[Int]] = {}
+
+# the groups that closures hold something of
+pub struct HeldGroups:
+    pub all: List[Int]
+    # those that a `drop()` uses when the closures go away
+    pub dropped: List[Int]
+    # the calls whose results have something that the closures hold, as in HeldSources
+    pub results: Map[Int, Bool]
+
+# the initial value of the threadlocal at `decl`, or -1.
+pub fn threadlocal_value(decl: Int) -> Int:
+    node := get_node(decl)
+    if node.kind == "threadlocal" and node.children.len() > 0:
+        return threadlocal_value(node.children[0])
+    if node.kind == "binding" and node.children.len() > 0:
+        return node.children[node.children.len() - 1]
+    return -1
+
+# add the local `l`, if it isn't there
+pub fn push_local(list: List[Int], l: Int):
+    if not list.contains(l):
+        list.push(l)
+
+# add the source `s`, if it isn't there
+pub fn push_source(list: List[String], s: String):
+    if not list.contains(s):
+        list.push(s)
+
+# add the types that `known` doesn't have. both can be the same list.
+pub fn add_to(known: List[Int], tids: List[Int]):
+    for tid in tids.copy():
+        push_local(known, tid)
+
+# add the types `tids` to the list under `key` in `into`
+pub fn add_types(into: Map[String, List[Int]], key: String, tids: List[Int]):
+    add_to(into.get_or_insert(key, []), tids)
+
+# the keys of `m` in order. most summaries have nothing in most of their maps.
+pub fn sorted_keys[T](m: Map[String, T]) -> List[String]:
+    return if m.is_empty(): [] else: m.keys().sort()
+
+# add `other` to `into`, all of it held when `held` is set
+pub fn merge_roots(into: Roots, other: Roots, held: Bool):
+    for l in other.locals:
+        if held:
+            push_local(into.held_locals, l)
+        else:
+            push_local(into.locals, l)
+    for s in other.sources:
+        if held:
+            push_source(into.held_sources, s)
+        else:
+            push_source(into.sources, s)
+    for l in other.held_locals:
+        push_local(into.held_locals, l)
+    for s in other.held_sources:
+        push_source(into.held_sources, s)
+    if other.part and not held:
+        into.part = true
+    merge_cuts(into.cuts, other.cuts)
+
+# add the cuts of `other` that `into` doesn't have
+pub fn merge_cuts(into: List[Cut], other: List[Cut]):
+    for cut in other:
+        if not into.map(cut_name).contains(cut_name(cut)):
+            into.push(cut)
+
+fn cut_name(cut: Cut) -> String:
+    return "{cut.tid}:{cut.locals.map(fn(l: Int) => l.to_string()).join(",")}:{cut.sources.join(",")}"
+
+# the root of the group that the local `l` is in
+pub fn uf_find(st: AliasSolve, l: Int) -> Int:
+    parent := st.parent.get_default(l, NO_GROUP)
+    if parent == NO_GROUP:
+        st.parent.insert(l, l)
+        return l
+    if parent == l:
+        return l
+    root := uf_find(st, parent)
+    if root != parent:
+        st.parent.insert(l, root)
+    return root
+
+# join two groups; true when they were apart
+pub fn uf_union(st: AliasSolve, a: Int, b: Int) -> Bool:
+    ra := uf_find(st, a)
+    rb := uf_find(st, b)
+    if ra == rb:
+        return false
+    st.parent.insert(rb, ra)
+    return true
+
+# `holder` has `l` in it, which the store `by` puts there, or none when `holder` is built with it
+pub fn add_edge(st: AliasSolve, holder: Int, l: Int, by: AliasEvent?):
+    st.holders.push(holder)
+    st.held.push(l)
+    st.put_by.push(by)
+
+# note that the local `l` has the source `src`
+pub fn add_local_source(table: Map[Int, List[String]], l: Int, src: String):
+    push_source(table.get_or_insert(l, []), src)
+
+# note the first place that is found where something happens to the local `l`
+pub fn mark_site(table: Map[Int, Int], l: Int, site: Int):
+    if not table.contains_key(l):
+        table.insert(l, site)
+
+# keep the place that comes first in the source, whatever the order of the calls
+pub fn mark_first_site(table: Map[Int, Int], l: Int, site: Int):
+    if table.get_default(l, site) >= site:
+        table.insert(l, site)
+
+# mark_site for a source
+pub fn mark_source_site(table: Map[String, Int], src: String, site: Int):
+    if not table.contains_key(src):
+        table.insert(src, site)
+
+# the sources that a table has for `key`
+pub fn list_of(table: Map[Int, List[String]], key: Int) -> List[String]:
+    if table.contains_key(key):
+        return table[key]
+    mut none_found: List[String] := []
+    return none_found
+
+# whether a source is `self` or a parameter
+pub fn is_param_source(src: String) -> Bool:
+    return src == "s" or src.starts_with("p")
+
+# the summary of a function that does nothing
+pub fn empty_summary() -> AliasSummary:
+    s := AliasSummary()
+    s.sig = summary_sig(s)
+    return s
+
+# add the facts of an earlier summary of the same function. each fact can only refuse more.
+pub fn keep_facts(s: AliasSummary, earlier: AliasSummary):
+    add_sources(s.direct, earlier.direct)
+    add_sources(s.content, earlier.content)
+    add_sources(s.mutated, earlier.mutated)
+    add_sources(s.deep, earlier.deep)
+    add_sources(s.escaped, earlier.escaped)
+    for key, tids in earlier.multi_stores:
+        add_types(s.multi_stores, key, tids)
+    add_sources(s.kept, earlier.kept)
+    for tid in earlier.changed:
+        push_local(s.changed, tid)
+    add_sources_by_key(s.stores, earlier.stores)
+    add_sources_by_key(s.param_calls, earlier.param_calls)
+    add_sources_by_key(s.puts, earlier.puts)
+    add_sources_by_key(s.cuts, earlier.cuts)
+    add_sources_by_key(s.made, earlier.made)
+    # E248f, for a frozen field, is the only code that another one can take the place of
+    for key, code in earlier.consumed:
+        if code != "E248f" or not s.consumed.contains_key(key):
+            s.consumed.insert(key, code)
+    s.returns_aliased = s.returns_aliased or earlier.returns_aliased
+    s.sig = summary_sig(s)
+
+# add the sources that `into` doesn't have
+pub fn add_sources(into: List[String], sources: List[String]):
+    for src in sources:
+        push_source(into, src)
+
+fn add_sources_by_key[K](into: Map[K, List[String]], sources: Map[K, List[String]]):
+    for key, found in sources:
+        add_sources(into.get_or_insert(key, []), found)
+
+# a text that is the same for two summaries that say the same.
+pub fn summary_sig(s: AliasSummary) -> String:
+    mut keys: List[String] := []
+    for k in s.stores.keys():
+        keys.push(k + "=" + s.stores[k].sort().join(","))
+    for k in s.param_calls.keys():
+        keys.push(k + "(" + s.param_calls[k].sort().join(",") + ")")
+    for k, val in s.consumed:
+        keys.push(k + ":" + val)
+    for method in s.made.keys():
+        keys.push("{method}!" + s.made[method].sort().join(","))
+    for k in s.puts.keys():
+        keys.push(k + "<" + s.puts[k].sort().join(","))
+    keys.push("kept " + s.kept.sort().join(","))
+    keys.push("changed {s.changed.sort()}")
+    for k in s.cuts.keys():
+        keys.push("{k} cut " + s.cuts[k].sort().join(","))
+    ra_tag := if s.returns_aliased: "1" else: "0"
+    return s.direct.sort().join(",") + ";" + s.content.sort().join(",") + ";" + s.mutated.sort().join(",") + ";" + s.deep.sort().join(",") + ";" + s.escaped.sort().join(",") + ";" + s.multi_stores.keys().sort().map(fn(key: String) => "{key}:{s.multi_stores[key].sort()}").join(",") + ";" + ra_tag + ";" + keys.sort().join(" ")
+
+# the name of a local in a message
+pub fn local_name(d: Int) -> String:
+    node := get_node(d)
+    if node.kind == "fn_decl":
+        return "self"
+    if node.kind == "binding" or node.kind == "param":
+        return binding_name(node.value)
+    return node.value
+
+# the declaration of the global that a "g", "t" or "h" source names. a "t" source can say which
+# shard it is, as in "t12[0]".
+fn source_global(src: String) -> Int:
+    shard := src.index_of("[")
+    return parse_integer_string(src.substring(1, if shard < 0: src.len() else: shard))
+
+# the name of the global a "g", "t" or "h" source names
+fn source_global_name(src: String) -> String:
+    mut node := get_node(source_global(src))
+    if node.kind == "threadlocal" and node.children.len() > 0:
+        node = get_node(node.children[0])
+    return binding_name(node.value)
+
+# whether a value may hold a source and still count as fresh: the guard it is
+# stored back under, or with `guard` "*", a module global or a frozen field,
+# which a task may read since no name changes them
+pub fn allowed_source(src: String, guard: String) -> Bool:
+    if guard == "*":
+        return src.starts_with("g") or src.starts_with("z")
+    return source_of_guard(src, guard)
+
+# whether a source is the buffer under the same guard lock `guard_key`
+pub fn source_of_guard(src: String, guard_key: String) -> Bool:
+    return guard_key != "" and lock_of_source(src) == guard_key
+
+# the lock that guards the buffer of a source, or "" when none does or it isn't known
+pub fn lock_of_source(src: String) -> String:
+    if let rest = src.strip_prefix("q"):
+        return rest.substring(0, max(rest.index_of("\t"), 0))
+    if not src.starts_with("t"):
+        return ""
+    key := global_guard_key_of(source_global(src))
+    shard := src.index_of("[")
+    return if key == "" or shard < 0: key else: key + src.substring(shard, src.len())
+
+# report the error `code` at the node `at`
+pub fn report_error(af: AliasFlow, body: AliasBody, at: Int, code: String, message: String, fix: String):
+    node := get_node(at)
+    af.out.push(Diagnostic("error", code, message, af.files[body.module], node.line, node.col, fix))
+
+# the name of a source in a message
+pub fn describe_source(af: AliasFlow, src: String) -> String:
+    if src.starts_with("t"):
+        return "the guarded global '" + source_global_name(src) + "'"
+    if src.starts_with("g") or src.starts_with("h"):
+        return "the module global '" + source_global_name(src) + "'"
+    if src.starts_with("z"):
+        return "the frozen field '{slot_field_name(src)}'"
+    if let rest = src.strip_prefix("q"):
+        tab := rest.index_of("\t")
+        fname := if tab >= 0: rest.substring(tab + 1, rest.len()) else: rest
+        return "the guarded field '" + fname + "'"
+    return "a value the checker cannot follow (from a call through a function value, an awaited task, or a closure's argument)"
+
+# every union-find group reachable from `r`'s direct and held locals, closed
+# transitively over `st.holders` / `st.held`.
+pub fn reachable_groups(st: AliasSolve, r: Roots) -> List[Int]:
+    mut groups: List[Int] := []
+    for l in r.locals:
+        push_local(groups, uf_find(st, l))
+    for l in r.held_locals:
+        push_local(groups, uf_find(st, l))
+    mut at := 0
+    while at < groups.len():
+        for h, i in st.holders:
+            if uf_find(st, h) == groups[at]:
+                push_local(groups, uf_find(st, st.held[i]))
+        at += 1
+    return groups
+
+# the first guarded buffer a value holds, as a source, or "". `held` has the keys of locks that
+# don't count.
+pub fn guarded_source(st: AliasSolve, g: AliasGroups, r: Roots, held: List[String]) -> String:
+    for src in all_sources(st, g, r):
+        if is_guard_source(src) and held.filter(fn(key: String) => source_of_guard(src, key)).is_empty():
+            return src
+    return ""
+
+# whether a lock guards the source
+pub fn is_guard_source(src: String) -> Bool:
+    return src.starts_with("q") or src.starts_with("t")
+
+# let the group `holder` have the sources of the group `held`. false when it has them all.
+pub fn take_sources(g: AliasGroups, holder: Int, held: Int) -> Bool:
+    known := g.all.get_or_insert(holder, [])
+    before := known.len()
+    add_sources(known, list_of(g.all, held))
+    return known.len() > before
+
+# every source that a value is from or holds
+pub fn all_sources(st: AliasSolve, g: AliasGroups, r: Roots) -> List[String]:
+    mut found: List[String] := []
+    found.extend(r.sources)
+    found.extend(r.held_sources)
+    for l in r.locals:
+        found.extend(list_of(g.all, uf_find(st, l)))
+    for l in r.held_locals:
+        found.extend(list_of(g.all, uf_find(st, l)))
+    return found

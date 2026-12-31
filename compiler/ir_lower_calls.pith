@@ -7,7 +7,7 @@
 from ast import Node, extern_library, get_node, node_kind, node_value
 from checker import c_argument_widens, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
 from checker_tables import c_has_expr_type, called_declaration
-from types import TID_BYTES, TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, is_integer_type, lookup_type_id
+from types import TypeKind, TID_BYTES, TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, is_integer_type, lookup_type_id
 from ir_common import ir_import_target_name, ir_method_symbol, ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_list_type, ir_is_void_method, ir_method_emit_name, ir_obj_type_is_primitive, ir_opt_getter_pair_name, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_load_slot, ir_new_temp_name, ir_reg, ir_zero_reg
@@ -173,7 +173,7 @@ fn ir_try_emit_opt_pair_call(idx: Int, recv_idx: Int, call_name: String, pair_na
     if opt_tid < 0:
         return -1
     opt_info := get_type_info(opt_tid)
-    if opt_info.kind != "optional" or opt_info.inner < 0:
+    if opt_info.kind != TypeKind.Optional or opt_info.inner < 0:
         return -1
     pay_kind := ir_opt_pair_payload_kind(ir_type_from_tid(opt_info.inner))
     if pay_kind.len() == 0:
@@ -467,13 +467,13 @@ fn ir_emit_list_map_lowering(idx: Int, list_idx: Int, mapper_idx: Int, hooks: Ir
     mut mapped_dtor_sym := ""
     mut mapped_elem_tid := -1
     call_tid := c_get_expr_type(idx)
-    if call_tid >= 0 and get_type_info(call_tid).kind == "list":
+    if call_tid >= 0 and get_type_info(call_tid).kind == TypeKind.List:
         mapped_elem_tid = get_type_info(call_tid).inner
     if mapped_elem_tid < 0:
         mapper_tid := c_get_expr_type(mapper_idx)
-        if mapper_tid >= 0 and get_type_info(mapper_tid).kind == "function":
+        if mapper_tid >= 0 and get_type_info(mapper_tid).kind == TypeKind.Function:
             mapped_elem_tid = get_type_info(mapper_tid).return_type
-    if mapped_elem_tid >= 0 and get_type_info(mapped_elem_tid).kind == "result":
+    if mapped_elem_tid >= 0 and get_type_info(mapped_elem_tid).kind == TypeKind.Result:
         sig := ir_tuple_cascade_signature(mapped_elem_tid)
         if sig != "00":
             if not ir_tuple_stack_cascade_sigs.contains(sig):
@@ -538,7 +538,7 @@ fn ir_emit_list_reduce_lowering(idx: Int, list_idx: Int, init_idx: Int, reducer_
     mut acc_tid := c_get_expr_type(idx)
     if acc_tid < 0:
         acc_tid = c_get_expr_type(init_idx)
-    acc_is_result := acc_tid >= 0 and get_type_info(acc_tid).kind == "result"
+    acc_is_result := acc_tid >= 0 and get_type_info(acc_tid).kind == TypeKind.Result
     # the accumulator owns one count of its value (including Tuple, Optional,
     # and Result accumulators): a borrowed initial value takes one count here
     # (unsharing a borrowed Result box so an empty-list return owns a distinct
@@ -666,8 +666,8 @@ fn ir_emit_unwrap_or_pair(idx: Int, node: Node, flag_r: Int, val_r: Int, hooks: 
     recv_tid := c_get_expr_type(node.children[0])
     ok_tid := if recv_tid >= 0: get_type_info(recv_tid).inner else: -1
     err_tid := if recv_tid >= 0: get_type_info(recv_tid).value_type else: -1
-    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == "result"
-    err_is_res := err_tid >= 0 and get_type_info(err_tid).kind == "result"
+    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == TypeKind.Result
+    err_is_res := err_tid >= 0 and get_type_info(err_tid).kind == TypeKind.Result
     temp_name := ir_new_temp_name("unwrap_or")
     arg_idx := ir_method_call_arg_expr(node, 0)
     ok_l := ir_label()
@@ -712,7 +712,7 @@ fn ir_emit_result_unwrap_or(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         return ir_emit_unwrap_or_pair(idx, node, ir_rcall_flag_reg, ir_rcall_val_reg, hooks)
     recv_tid := c_get_expr_type(node.children[0])
     ok_tid := if recv_tid >= 0: get_type_info(recv_tid).inner else: -1
-    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == "result"
+    ok_is_res := ok_tid >= 0 and get_type_info(ok_tid).kind == TypeKind.Result
     operand_class := ir_extraction_operand_class(node.children[0])
     mut box_r := recv_r
     if operand_class != "borrowed":
@@ -1139,7 +1139,7 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
         recv_tid := c_get_expr_type(node.children[0])
         if recv_tid >= 0:
             recv_info := get_type_info(recv_tid)
-            if recv_info.kind == "array":
+            if recv_info.kind == TypeKind.Array:
                 # the checker lets through `len()` and `to_list()`
                 in_use := ir_use_struct_of(node.children[0], [], hooks)
                 array_r := hooks.emit_expr(node.children[0])
@@ -1219,20 +1219,20 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 out_r := ir_reg()
                 ir_emit_call1(out_r, "pith_int_leading_zeros", "int", val_r)
                 return out_r
-            if recv_info.kind == "primitive" and mname == "to_string":
+            if recv_info.kind == TypeKind.Primitive and mname == "to_string":
                 if recv_info.name == "UInt" or recv_info.name == "UInt8" or recv_info.name == "UInt16" or recv_info.name == "UInt32" or recv_info.name == "UInt64":
                     obj_r := hooks.emit_expr(node.children[0])
                     out_r := ir_reg()
                     ir_emit_call1(out_r, "uint_to_string", "string", obj_r)
                     return out_r
-            if recv_info.kind == "result":
+            if recv_info.kind == TypeKind.Result:
                 if mname == "unwrap_or":
                     return ir_emit_result_unwrap_or(idx, node, hooks)
                 if mname == "or_else":
                     return ir_emit_result_or_else(idx, node, hooks)
                 if mname == "to_string":
                     return ir_emit_result_to_string(node, hooks)
-            if recv_info.kind == "optional" and mname == "value":
+            if recv_info.kind == TypeKind.Optional and mname == "value":
                 # extraction of the inner value, for a caller that has checked
                 # the optional is Some; used by iterator adapters in std.iter.
                 # counted on exactly the terms the unwrap_or arm below uses:
@@ -1254,7 +1254,7 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 if owns_subject:
                     ir_emit_opt_shell_release(obj_r)
                 return val_r
-            if recv_info.kind == "optional" and mname == "unwrap_or":
+            if recv_info.kind == TypeKind.Optional and mname == "unwrap_or":
                 # some(v) -> v, none -> the default argument
                 ir_getter_consumed_idx = node.children[0]
                 saved_opt := ir_opt_pair_consumed_idx
@@ -1321,7 +1321,7 @@ fn ir_emit_module_alias_method(idx: Int, hooks: IrEmitHooks) -> Int:
         alias_expr_tid := c_get_expr_type(idx)
         if alias_expr_tid >= 0:
             alias_expr_info := get_type_info(alias_expr_tid)
-            if alias_expr_info.kind == "struct" and ir_struct_base_name(alias_expr_info.name) == call_name:
+            if alias_expr_info.kind == TypeKind.Struct and ir_struct_base_name(alias_expr_info.name) == call_name:
                 mut ctor_args: List[Int] := []
                 for child, ci in node.children:
                     if ci == 0:

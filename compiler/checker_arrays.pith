@@ -8,7 +8,7 @@ from ast import get_node, node_kind, node_value
 from checker_diagnostics import checker_reported_at, report_error_at, report_error_with_fix_at
 from checker_type_intern import intern_array_type, intern_list_type
 from lexer import int_literal_magnitude
-from types import MAX_ARRAY_BYTES, TID_BOOL, TID_ERR, get_type_info, is_array_type, is_error_type, is_numeric_type, program_has_arrays, stored_bytes, type_text
+from types import TypeKind, MAX_ARRAY_BYTES, TID_BOOL, TID_ERR, get_type_info, is_array_type, is_error_type, is_numeric_type, program_has_arrays, stored_bytes, type_text
 
 WAY_OUT := "use a list, which `to_list()` makes from an array, or a struct that holds the array"
 
@@ -47,7 +47,7 @@ pub fn make_array_type(at_idx: Int, parts: List[Int], elem: Int, params: List[St
 pub fn refuse_misplaced_array(at_idx: Int, tid: Int) -> Bool:
     if not program_has_arrays() or not misplaces_array(tid):
         return false
-    if get_type_info(tid).kind == "function":
+    if get_type_info(tid).kind == TypeKind.Function:
         report_error_with_fix_at(at_idx, "E331", "a function that takes or returns an array can't be a value, and this is {type_text(tid)}", "call the function by its name, or {WAY_OUT}")
     else:
         report_error_with_fix_at(at_idx, "E331", "only a variable, a field or another array can hold an array, and this is {type_text(tid)}", WAY_OUT)
@@ -76,11 +76,11 @@ fn misplaces_array(tid: Int) -> Bool:
         return false
     info := get_type_info(tid)
     return match info.kind:
-        "list" | "set" | "optional" | "task" | "channel" => is_misplaced_part(info.inner)
-        "map" => is_misplaced_part(info.key_type) or is_misplaced_part(info.value_type)
-        "result" => is_misplaced_part(info.inner) or is_misplaced_part(info.value_type)
-        "tuple" => not info.elements.filter(is_misplaced_part).is_empty()
-        "function" => is_misplaced_part(info.return_type) or not info.param_types.filter(is_misplaced_part).is_empty()
+        TypeKind.List | TypeKind.Set | TypeKind.Optional | TypeKind.Task | TypeKind.Channel => is_misplaced_part(info.inner)
+        TypeKind.Map => is_misplaced_part(info.key_type) or is_misplaced_part(info.value_type)
+        TypeKind.Result => is_misplaced_part(info.inner) or is_misplaced_part(info.value_type)
+        TypeKind.Tuple => not info.elements.filter(is_misplaced_part).is_empty()
+        TypeKind.Function => is_misplaced_part(info.return_type) or not info.param_types.filter(is_misplaced_part).is_empty()
         _ => false
 
 fn is_misplaced_part(tid: Int) -> Bool:

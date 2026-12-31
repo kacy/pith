@@ -1,0 +1,518 @@
+# alias_events.pith - what a function does with its values, as a list of events
+#
+# Each body is read once. An `AliasEvent` stands for each place where a local takes a value, or where
+# a value is stored, returned or handed to a task. The groups are solved from these events: the pass
+# doesn't see a form of the language that makes none here.
+
+from ast import get_node, node_kind, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name
+from types import TypeKind, get_type_info
+from checker import c_check_deferred_body
+from checker_guards import COLLECTION_MUTATORS, BUFFER_MUTATORS, guarded_segment, global_guard_key_of, is_frozen_field, is_guarded_field, taken_out
+from program_graph import builtin_method_types, is_builtin_method, callback_builtin, called_builtin, builtin_args, builtin_calls, returns_child, function_meant, STORING_METHODS, LIST_MUTATOR_BUILTINS, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, collect_subtree, node_typings, used_defaults, made_with_drop, drop_method
+from alias_state import AliasEvent, AliasBody, AliasFlow, threadlocal_value, push_local
+from alias_types import drops_within, has_drop_within, hides_parts, note_call_targets, note_targets, fn_value_targets, receiver_kind, makes_variant, receiver_writes_through_pointer, node_may_share, content_safe
+from alias_tree import note_parents
+
+# the module's globals: those holding a buffer, outside a guard block and not
+# threadlocal, are followed as "g" sources; guarded and threadlocal ones as
+# "t" sources, which no task shares but which are not fresh either
+pub fn note_alias_globals(af: AliasFlow, root: Int, module: Int):
+    for child in get_node(root).children:
+        idx := unwrap_pub(child)
+        node := get_node(idx)
+        if node.kind == "threadlocal":
+            af.opaque.insert(idx, "h")
+            for inner in node.children:
+                af.opaque.insert(inner, "h")
+        elif node.kind == "binding" and node.children.len() > 0:
+            if node.value.contains(" guard:"):
+                af.opaque.insert(idx, "t")
+                if node_may_share(af, idx) or node_may_share(af, node.children[node.children.len() - 1]):
+                    gk := global_guard_key_of(idx)
+                    if gk != "":
+                        af.guard_buffer_slots.insert(gk, af.guard_buffer_slots.get_default(gk, 0) + 1)
+            elif node_may_share(af, idx) or node_may_share(af, node.children[node.children.len() - 1]):
+                af.globals.insert(idx, binding_name(node.value))
+                af.global_file.insert(idx, af.files[module])
+
+# add the body of a function with what its parameters start with
+pub fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
+    # the backstop can get to a function that prune_dead_std hasn't
+    c_check_deferred_body(idx)
+    node := get_node(idx)
+    body := AliasBody(decl: idx, module: module)
+    body.initial.insert(idx, "s")
+    mut has_holding := false
+    for child in node.children:
+        if get_node(child).kind == "holding":
+            has_holding = true
+    mut k := 0
+    for child in node.children:
+        cn := get_node(child)
+        if cn.kind == "param":
+            body.initial.insert(child, "p" + k.to_string())
+            k += 1
+        elif cn.kind == "body" or cn.kind == "block":
+            init_block := if has_holding: child else: -1
+            alias_collect(af, body, child, false, init_block, -1)
+            alias_collect_tail_return(body, child, false, init_block)
+    add_body(af, body)
+
+# a module's global initializers run once, and each value they build is held
+# by a global every task reaches
+pub fn add_global_inits(af: AliasFlow, root: Int, module: Int):
+    body := AliasBody(decl: root, module: module)
+    for child in get_node(root).children:
+        idx := unwrap_pub(child)
+        node := get_node(idx)
+        if node.kind == "binding" and node.children.len() > 0:
+            value := node.children[node.children.len() - 1]
+            alias_collect(af, body, value, false, -1, -1)
+            if node.value.contains(" guard:"):
+                add_event(body, AliasEvent(kind: "guarded_global_init", a: idx, b: value, site: value, what: binding_name(node.value)))
+            else:
+                add_event(body, AliasEvent(kind: "escape", b: value, site: value))
+        elif node.kind == "threadlocal" and node.children.len() > 0:
+            if threadlocal_value(idx) >= 0:
+                add_value_body(af, threadlocal_value(idx), module)
+        elif node.kind == "struct_decl":
+            for fchild in node.children:
+                fnode := get_node(fchild)
+                if fnode.kind == "field" and fnode.children.len() > 1:
+                    add_value_body(af, fnode.children[1], module)
+    add_body(af, body)
+
+# the default of a field runs in each place that uses it, and the initial value of a threadlocal
+# in each task. so it is a body of its own, like a function without parameters, and has a
+# summary like one.
+fn add_value_body(af: AliasFlow, value: Int, module: Int):
+    body := AliasBody(decl: value, module: module)
+    alias_collect(af, body, value, false, -1, -1)
+    add_event(body, AliasEvent(kind: "return", b: value, site: value))
+    add_body(af, body)
+
+# add a body whose events are complete. each local that takes a value has an event for that, also
+# when nothing uses its name, and so has each part of a pattern: `if let Pair(n, _) = value` keeps
+# the value to the end of the block.
+fn add_body(af: AliasFlow, body: AliasBody):
+    for ev in body.events:
+        if ev.kind == "alias" or ev.kind == "part" or ev.kind == "take":
+            # a weak name has no type of its own
+            note_types(af, body, ev.a, if node_typings(ev.a).is_empty(): ev.b else: ev.a)
+    af.bodies.push(body)
+
+# note the types of the local `decl`, which are those of the node `typed`
+fn note_types(af: AliasFlow, body: AliasBody, decl: Int, typed: Int):
+    for tid in node_typings(typed):
+        push_local(body.types.get_or_insert(decl, []), tid)
+        body.has_drops = body.has_drops or not drops_within(af, tid).is_empty()
+
+fn add_event(body: AliasBody, ev: AliasEvent):
+    body.events.push(ev)
+    if ev.kind == "alias" or ev.kind == "part" or ev.kind == "take":
+        body.given.insert(ev.a, true)
+
+fn push_guarded_store(body: AliasBody, target: Int, value: Int, site: Int, block: Int, loop_node: Int):
+    add_event(body, AliasEvent(kind: "guarded", a: target, b: value, site: site, block: block, loop_node: loop_node))
+    # the lock allows a change of what it guards. the value can also be one that it doesn't guard:
+    # a frozen list in a guarded struct, or what a local took elsewhere.
+    node := get_node(target)
+    if node.kind == "ident" or node.kind == "self" or get_node(site).kind != "assignment":
+        add_event(body, AliasEvent(kind: "mutate", a: target, site: site, block: block))
+    elif is_guarded_write(body, node.children[0]):
+        add_event(body, AliasEvent(kind: "mutate", a: node.children[0], site: site, block: block))
+
+# a value handed to another task. it is refused unless nothing else holds
+# what it holds, so the handoff needs no escape of its own.
+fn push_handoff(body: AliasBody, value: Int, block: Int, what: String):
+    add_event(body, AliasEvent(kind: "handoff", b: value, site: value, block: block, what: what))
+
+# each local a part of a spawned call reads, outside a closure (which the closure
+# rule judges), except direct lambda arguments to synchronous higher-order
+# builtins (such as `[0].map(fn(x) => xs.len())`), which run during argument
+# evaluation on the spawned task.
+fn push_task_reads(af: AliasFlow, body: AliasBody, arg: Int, idx: Int, block: Int):
+    mut empty_skip: Map[Int, Bool] := {}
+    push_task_reads_with_skip(af, body, arg, idx, block, empty_skip)
+
+fn push_task_reads_with_skip(af: AliasFlow, body: AliasBody, arg: Int, idx: Int, block: Int, skip_decls: Map[Int, Bool]):
+    node := get_node(idx)
+    if node.kind == "lambda":
+        return
+    if (node.kind == "ident" or node.kind == "self") and af.defs.contains_key(idx) and not names_global(af, idx):
+        if not skip_decls.contains_key(af.defs[idx]):
+            add_event(body, AliasEvent(kind: "task_read", a: arg, b: idx, site: idx, block: block))
+    if callback_builtin(af.defs, idx) != "":
+        for av in builtin_args(idx):
+            if node_kind(av) != "lambda":
+                push_task_reads_with_skip(af, body, arg, av, block, skip_decls)
+                continue
+            mut inner_skip := skip_decls.copy()
+            collect_subtree(av, inner_skip)
+            for lchild in get_node(av).children:
+                if not ",param,returns,".contains(",{node_kind(lchild)},"):
+                    push_task_reads_with_skip(af, body, arg, lchild, block, inner_skip)
+        return
+    for child in node.children:
+        push_task_reads_with_skip(af, body, arg, child, block, skip_decls)
+
+# every node under a pattern takes a part of the subject. what a struct pattern reads out of a frozen
+# field has that field as its source, as `page.rows` does.
+fn alias_pattern(body: AliasBody, pat: Int, subject: Int, block: Int, what: String = "inside"):
+    add_event(body, AliasEvent(kind: "part", a: pat, b: subject, site: pat, block: block, what: what))
+    for child, i in get_node(pat).children:
+        frozen := frozen_pattern_source(pat, i)
+        alias_pattern(body, child, subject, block, if frozen == "": what else: frozen)
+
+# the source of the field that the child `i` of a pattern reads, when that is a frozen one, or "".
+# the checker has put the children of a struct pattern in the order of the fields.
+fn frozen_pattern_source(pat: Int, i: Int) -> String:
+    if node_kind(pat) != "pat_struct":
+        return ""
+    for tid in node_typings(pat):
+        info := get_type_info(tid)
+        struct_tid := if info.kind == TypeKind.Optional: info.inner else: tid
+        fields := get_type_info(struct_tid).fields
+        if i < fields.len() and is_frozen_field(struct_tid, fields[i]):
+            return "z{struct_tid}.{fields[i]}"
+    return ""
+
+fn split_pattern(body: AliasBody, pat: Int, subject: Int, block: Int, what: String):
+    alias_pattern(body, pat, subject, block)
+    add_event(body, AliasEvent(kind: "split", a: pat, b: subject, site: pat, block: block, what: what))
+
+# whether an ident names a module global, guarded, threadlocal or followed
+pub fn names_global(af: AliasFlow, idx: Int) -> Bool:
+    if not af.defs.contains_key(idx):
+        return false
+    d := af.defs[idx]
+    return af.globals.contains_key(d) or af.opaque.contains_key(d)
+
+# whether an assignment changes what a lock guards. the first value of a global does not.
+pub fn is_guarded_write(body: AliasBody, target: Int) -> Bool:
+    return get_node(body.decl).kind != "program" and guarded_segment(target) != ""
+
+# what an assignment to `target` changes: `rack` for `rack.rows = rows`
+pub fn changed_by_assignment(af: AliasFlow, target: Int) -> Int:
+    node := get_node(target)
+    is_part := node.kind == "index" or (node.kind == "field_access" and not af.defs.contains_key(target))
+    return if is_part and not node.children.is_empty(): node.children[0] else: target
+
+fn node_has_kind(idx: Int, kind: TypeKind) -> Bool:
+    for t in node_typings(idx):
+        if get_type_info(t).kind == kind:
+            return true
+    return false
+
+fn alias_collect_tail_match(body: AliasBody, match_idx: Int, in_lambda: Bool, block: Int):
+    ev_kind := if in_lambda: "escape" else: "return"
+    mut exprs: List[Int] := []
+    collect_tail_match_exprs(match_idx, exprs)
+    for expr_idx in exprs:
+        add_event(body, AliasEvent(kind: ev_kind, b: expr_idx, site: expr_idx, block: block))
+
+# record implicit return events for a function/lambda body ending in a bare
+# `match_expr` (or an arrow lambda's `body` expression), mirroring the emitter.
+fn alias_collect_tail_return(body: AliasBody, body_idx: Int, in_lambda: Bool, block: Int):
+    node := get_node(body_idx)
+    if node.children.len() == 0:
+        return
+    if in_lambda and node.kind == "body":
+        expr_idx := node.children[0]
+        if get_node(expr_idx).kind == "match_expr":
+            alias_collect_tail_match(body, expr_idx, true, block)
+        else:
+            add_event(body, AliasEvent(kind: "escape", b: expr_idx, site: body_idx, block: block))
+        return
+    tm := unwrap_tail_match(body_idx)
+    if tm >= 0:
+        alias_collect_tail_match(body, tm, in_lambda, block)
+
+fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, block: Int, loop_node: Int):
+    node := get_node(idx)
+    kind := node.kind
+    if ",ident,self,call,method_call,struct_init,lambda,".contains(",{kind},") and not body.has_closures:
+        body.has_closures = hides_parts(af, idx)
+    if kind == "lambda":
+        # a closure's parameters take whatever it is called with
+        for child in node.children:
+            cn := get_node(child)
+            if cn.kind == "param":
+                body.initial.insert(child, "x")
+            alias_collect(af, body, child, true, block, -1)
+            if cn.kind == "body" or cn.kind == "block":
+                alias_collect_tail_return(body, child, true, block)
+        return
+    if kind == "locked_stmt" and node.children.len() == 4:
+        for child, i in node.children:
+            if i == 3:
+                alias_collect(af, body, child, in_lambda, child, loop_node)
+            else:
+                alias_collect(af, body, child, in_lambda, block, loop_node)
+        return
+    if kind == "spawn" and node.children.len() >= 1:
+        add_spawn_events(af, body, idx, block, loop_node)
+        call := get_node(node.children[0])
+        for child, i in call.children:
+            if i == 0 and call.kind == "call" and get_node(child).kind == "ident":
+                continue
+            alias_collect(af, body, child, in_lambda, block, loop_node)
+        return
+    if kind == "binding" and node.children.len() > 0:
+        value := node.children[node.children.len() - 1]
+        # the catch block gives the name of its error a value
+        if node_kind(value) != "caught_error":
+            add_event(body, AliasEvent(kind: local_take_kind(af, value, block), a: idx, b: value, site: idx, block: block))
+    elif kind == "assignment" and node.children.len() >= 2:
+        add_assignment_events(af, body, idx, block, loop_node)
+    elif returns_child(node):
+        if in_lambda:
+            add_event(body, AliasEvent(kind: "escape", b: node.children[0], site: idx, block: block))
+        else:
+            add_event(body, AliasEvent(kind: "return", b: node.children[0], site: idx, block: block))
+    elif kind == "catch_block" and node.value != "":
+        # the block starts with the binding of `catch err:`, which takes what the call can fail with
+        add_event(body, AliasEvent(kind: "part", a: get_node(node.children[1]).children[0], b: node.children[0], site: idx, block: block))
+    elif kind == "select_recv_arm":
+        # whoever sent the value has given it away
+        body.given.insert(idx, true)
+    elif kind == "for_stmt" and node.children.len() >= 3:
+        split_pattern(body, node.children[2], node.children[0], block, "loop")
+        if node.children.len() >= 4 and node_has_kind(node.children[0], TypeKind.Map):
+            split_pattern(body, node.children[3], node.children[0], block, "loop")
+    elif (kind == "if_let" or kind == "while_let" or kind == "if_let_expr" or kind == "elif_let_branch") and node.children.len() >= 2:
+        split_pattern(body, node.children[0], node.children[1], block, "")
+    elif (kind == "match" or kind == "match_expr") and node.children.len() >= 1:
+        for arm in node.children:
+            an := get_node(arm)
+            if an.kind == "arm" and an.children.len() > 0:
+                split_pattern(body, an.children[0], node.children[0], block, "")
+    elif kind == "call" or kind == "method_call" or kind == "struct_init":
+        body.has_drops = body.has_drops or has_drop_within(af, idx)
+        alias_call_events(af, body, idx, block, loop_node)
+    elif (kind == "ident" or kind == "self") and body.initial.contains_key(af.defs.get_default(idx, -1)):
+        # the declaration of a parameter has no type, its uses do
+        note_types(af, body, af.defs[idx], idx)
+    # the next() a loop runs on each pass, and the show() an interpolated part
+    # runs, are judged like the calls they lower to. the loop's binding also
+    # takes what next() returns.
+    for call in implicit_calls(idx, af.fns):
+        if kind == "for_stmt":
+            alias_call_events(af, body, call, block, idx)
+            if node.children.len() >= 3:
+                split_pattern(body, node.children[2], call, block, "next")
+        else:
+            alias_call_events(af, body, call, block, loop_node)
+    is_loop := kind == "for_stmt" or kind == "while_stmt" or kind == "while_let"
+    for child, i in node.children:
+        if i == 0 and kind == "call" and get_node(child).kind == "ident":
+            continue
+        child_loop := if is_loop and not (kind == "for_stmt" and i == 0): idx else: loop_node
+        alias_collect(af, body, child, in_lambda, block, child_loop)
+
+# what a `spawn` hands to the task, and what the task can do with it
+fn add_spawn_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_node: Int):
+    spawned := get_node(idx).children[0]
+    call := get_node(spawned)
+    for child, i in call.children:
+        value := arg_value(child)
+        # what a task calls isn't a value that it gets
+        if i > 0 or call.kind != "call":
+            push_handoff(body, value, block, "a spawned task cannot take")
+        # the task evaluates the call itself, so whatever a part of it
+        # reads, it reads on the new task
+        if get_node(value).kind != "ident" and get_node(value).kind != "self":
+            push_task_reads(af, body, value, value, block)
+    # the task's result reaches the task that awaits it, and the spawned
+    # callee's mutations/escapes still apply to any passed arguments
+    if note_call_targets(af, body, spawned):
+        add_event(body, AliasEvent(kind: "task_result", a: spawned, site: idx, block: block, loop_node: loop_node))
+        push_made_events(body, spawned, af.targets[spawned], block)
+    elif calls_function_value(af.defs, spawned):
+        for child, i in call.children:
+            if i >= 1:
+                add_event(body, AliasEvent(kind: "escape", b: arg_value(child), site: idx, block: block))
+
+# where an assignment puts its value: into a local, a guard, or something that a name holds
+fn add_assignment_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_node: Int):
+    target := get_node(idx).children[0]
+    value := get_node(idx).children[1]
+    tn := get_node(target)
+    if tn.kind == "ident" and af.defs.contains_key(target) and not names_global(af, target):
+        add_event(body, AliasEvent(kind: local_take_kind(af, value, block), a: af.defs[target], b: value, site: idx, block: block))
+    elif is_guarded_write(body, target):
+        push_guarded_store(body, target, value, idx, block, loop_node)
+    else:
+        add_event(body, AliasEvent(kind: "store", a: changed_by_assignment(af, target), b: value, site: idx, block: block, loop_node: loop_node))
+
+# how a local takes a value: "take" for a guarded path its `locked` block
+# then empties, else as alias_kind_of says
+pub fn local_take_kind(af: AliasFlow, value: Int, block: Int) -> String:
+    if block >= 0 and guarded_segment(value) != "":
+        if let given = taken_out(block, value):
+            af.given_in_takes.insert(value, given)
+            return "take"
+    return alias_kind_of(value)
+
+# a local bound to a name takes that name's buffer whole; bound to anything
+# else, it may take a part of it
+fn alias_kind_of(value: Int) -> String:
+    kind := get_node(value).kind
+    if kind == "ident" or kind == "self":
+        return "alias"
+    return "part"
+
+fn alias_call_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_node: Int):
+    node := get_node(idx)
+    if node.children.len() == 0 and node.kind != "struct_init":
+        return
+    if node.kind == "struct_init":
+        alias_struct_literal_events(body, idx, block)
+        return
+    if calls_function_value(af.defs, idx):
+        # calling a parameter callback is tracked separately so higher-order
+        # callers passing a provably read-only callback (e.g. `sort_by_key`
+        # with `fn(p) => p.name`) don't falsely fail E309/E275/E276 while
+        # opaque or mutating callbacks still escape.
+        mut cb_def := -1
+        mut cb_param := ""
+        if node.kind == "call" and get_node(node.children[0]).kind == "ident" and af.defs.contains_key(node.children[0]):
+            cd := af.defs[node.children[0]]
+            if body.initial.contains_key(cd) and body.initial[cd].starts_with("p"):
+                cb_def = cd
+                cb_param = body.initial[cd]
+        for child, i in node.children:
+            if i >= 1:
+                if cb_param != "":
+                    add_event(body, AliasEvent(kind: "param_call", a: cb_def, b: arg_value(child), site: idx, block: block, what: cb_param))
+                else:
+                    add_event(body, AliasEvent(kind: "escape", b: arg_value(child), site: idx, block: block))
+        targets := fn_value_targets(af, idx)
+        if note_targets(af, af.fv_targets, body, idx, targets):
+            add_event(body, AliasEvent(kind: "fv_call", a: idx, site: idx, block: block, loop_node: loop_node))
+        elif af.fns.pruned:
+            af.fv_targets.insert(idx, [])
+            add_event(body, AliasEvent(kind: "fv_call", a: idx, site: idx, block: block, loop_node: loop_node))
+        return
+    if callback_builtin(af.defs, idx) != "":
+        record_builtin_calls(af, body, idx, block, loop_node)
+    if node.kind == "method_call":
+        if BUFFER_MUTATORS.contains(",{node.value},") and receiver_writes_through_pointer(node.children[0]):
+            add_event(body, AliasEvent(kind: "mutate", a: node.children[0], site: idx, block: block))
+        record_builtin_method_events(af, body, idx, block, loop_node)
+        # a list has a builtin `show()`, which calls the one of each element
+        if is_builtin_method(node) and not af.fns.implicit_nodes.contains_key(idx):
+            return
+    builtin := called_builtin(af.defs, idx)
+    if builtin != "" and LIST_MUTATOR_BUILTINS.contains(",{builtin},"):
+        mut_child := if builtin == "bytes_scan_json_structural": 4 else: 1
+        if node.children.len() > mut_child:
+            add_event(body, AliasEvent(kind: "mutate", a: arg_value(node.children[mut_child]), site: idx, block: block))
+        return
+    if note_call_targets(af, body, idx):
+        for child, i in node.children:
+            if i >= 1:
+                note_callback(af, arg_value(child))
+        add_event(body, AliasEvent(kind: "call", a: idx, site: idx, block: block, loop_node: loop_node))
+        push_made_events(body, idx, af.targets[idx], block)
+        return
+    # a struct literal keeps nothing, but a guarded or frozen field it sets
+    # must respect its guard/freeze boundary
+    if is_struct_literal(idx):
+        alias_struct_literal_events(body, idx, block)
+        return
+    # an enum variant or a builtin function keeps nothing. a method on a
+    # value whose type names no declaration may keep its receiver and
+    # arguments.
+    if node.kind == "method_call" and receiver_kind(node.children[0]) == TypeKind.Error and not makes_variant(af, idx):
+        for child in node.children:
+            add_event(body, AliasEvent(kind: "escape", b: arg_value(child), site: idx, block: block))
+
+# what a method call does where it runs a builtin method: a channel hands on what is sent, and a
+# collection keeps what is stored
+fn record_builtin_method_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_node: Int):
+    node := get_node(idx)
+    receiver := node.children[0]
+    is_sent := node.value == "send" or node.value == "try_send"
+    if not is_sent and not STORING_METHODS.contains(",{node.value},") and not COLLECTION_MUTATORS.contains(",{node.value},"):
+        return
+    kinds := builtin_method_types(node).map(fn(tid: Int) => get_type_info(tid).kind)
+    args := builtin_args(idx).slice(1, node.children.len())
+    if kinds.contains(TypeKind.Channel) and is_sent:
+        for arg in args:
+            push_handoff(body, arg, block, "a channel send cannot hand over")
+    if not kinds.contains(TypeKind.List) and not kinds.contains(TypeKind.Map) and not kinds.contains(TypeKind.Set):
+        return
+    is_extend := node.value == "extend"
+    if is_extend or not STORING_METHODS.contains(",{node.value},"):
+        if COLLECTION_MUTATORS.contains(",{node.value},"):
+            add_event(body, AliasEvent(kind: "mutate", a: receiver, site: idx, block: block))
+        if not is_extend:
+            return
+    for arg in args:
+        if is_extend and content_safe(af, arg):
+            if hides_parts(af, arg):
+                add_event(body, AliasEvent(kind: "put", a: receiver, b: arg, site: idx, block: block))
+        elif is_guarded_write(body, receiver):
+            push_guarded_store(body, receiver, arg, idx, block, loop_node)
+        else:
+            add_event(body, AliasEvent(kind: "store", a: receiver, b: arg, site: idx, block: block, loop_node: loop_node))
+
+# note a function that a call passes on by its name.
+fn note_callback(af: AliasFlow, value: Int):
+    decl := function_meant(af.defs, value)
+    if decl >= 0:
+        af.called.insert(decl, true)
+
+# record the calls that a builtin makes of the function it gets
+fn record_builtin_calls(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_node: Int):
+    if body.parents.is_empty():
+        note_parents(body.decl, body.parents)
+    for call in builtin_calls(idx, af.fns).calls:
+        body.parents.insert(call, idx)
+        children := get_node(call).children
+        for arg in children.slice(1, children.len()):
+            if af.fns.made_at.contains_key(arg):
+                body.parents.insert(arg, idx)
+            if node_kind(children[0]) == "lambda":
+                add_event(body, AliasEvent(kind: "given", a: arg, b: children[0], site: call, block: block))
+        if node_kind(children[0]) != "lambda":
+            alias_call_events(af, body, call, block, loop_node)
+
+# the values that a literal gives the fields of the struct `tid`, each with the name of its field, or ""
+pub fn literal_values(idx: Int, tid: Int) -> List[(String, Int)]:
+    node := get_node(idx)
+    first_arg := if node.kind == "struct_init": 0 else: 1
+    mut values: List[(String, Int)] := []
+    for child, i in node.children:
+        if i >= first_arg:
+            values.push((literal_field(tid, child, i - first_arg), arg_value(child)))
+    return values
+
+fn alias_struct_literal_events(body: AliasBody, idx: Int, block: Int):
+    for tid in struct_literal_tids(idx):
+        for set_field in literal_values(idx, tid):
+            add_field_init(body, idx, block, tid, set_field.0, set_field.1)
+    push_made_events(body, idx, [], block)
+
+# add the event for the first value of a guarded or a frozen field
+fn add_field_init(body: AliasBody, idx: Int, block: Int, tid: Int, field: String, value: Int):
+    kind := if is_guarded_field(tid, field): "guarded_init" else: "frozen_init"
+    if kind == "guarded_init" or is_frozen_field(tid, field):
+        add_event(body, AliasEvent(kind: kind, a: tid, b: value, site: idx, block: block, what: field))
+
+# the field of the struct `tid` that the argument `arg`, the `place`-th of a literal, sets, or ""
+pub fn literal_field(tid: Int, arg: Int, place: Int) -> String:
+    node := get_node(arg)
+    fields := get_type_info(tid).fields
+    if node.kind == "arg" and node.value != "":
+        return node.value
+    return if place >= 0 and place < fields.len(): fields[place] else: ""
+
+# what comes with the structs that a call or a literal makes: the defaults that it uses for
+# guarded and frozen fields, and the destructors.
+fn push_made_events(body: AliasBody, idx: Int, targets: List[Int], block: Int):
+    for tid in made_with_drop(idx, targets, true):
+        add_event(body, AliasEvent(kind: "drop", a: idx, b: drop_method(tid), site: idx, block: block))
+    for used in used_defaults(idx, targets, true):
+        add_field_init(body, idx, block, used.tid, used.field, used.node)

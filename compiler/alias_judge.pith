@@ -1,0 +1,442 @@
+# alias_judge.pith - whether a value may go to a task, into a guard or into a frozen field
+#
+# Such a value must be one that nothing else can change. `judge_sinks` goes through the places in a
+# body that hand a value over (E248, E275, E276). `value_refusal` says what speaks against one,
+# by what its `Sink` needs. It relies on the solved groups, and on alias_held and alias_drops for
+# closures and destructors.
+
+from ast import get_node, node_kind, node_value
+from checker_guards import is_one_lock_in, guarded_segment, guarded_lock_key, key_of_lock, guarded_type_key
+from program_graph import is_builtin_method, callback_builtin, builtin_args, builtin_calls, node_typings
+from alias_state import NO_GROUP, Roots, Cut, AliasEvent, AliasBody, AliasFlow, AliasSolve, STORED_IN_A_PART, IN_TWO_PLACES, push_source, sorted_keys, uf_find, AliasGroups, list_of, local_name, allowed_source, describe_source, reachable_groups, is_guard_source, report_error
+from alias_types import uses_parts, hides_parts, event_targets, node_may_share, call_arg, is_recursive, types_of_local, can_have_type
+from alias_tree import inside_block, used_again, parent_of, uses_outside
+from alias_events import names_global
+from alias_sources import alias_roots, add_call_cut, summary_of, can_change_parts
+from alias_guards import is_taken_out
+from alias_twice import expr_has_internal_alias
+from alias_held import closure_that_holds
+from alias_drops import cut_refusal, describe_cuts, report_late_drops
+from alias_locks import report_lock_leaks, has_known_values
+
+# where a value goes when the function hands it over
+struct Sink:
+    # the error that a caller gets when the value is a shared one of its own. "E248f" is a frozen
+    # field, which may hold what others only read. every other sink must have the value alone.
+    code: String
+    # the lock whose buffers the value may have. with "*", it may have those of a global or a frozen
+    # field, since a task only reads it.
+    guard: String = ""
+    # the call through a function value that hands the value over, or -1. what the value escapes to
+    # there is this sink.
+    site: Int = -1
+    # whether the sink gets the elements of the value one after the other
+    each: Bool = false
+    # the groups that only the lock of a guarded store reaches. they are no second holder.
+    under_lock: List[Int] = []
+
+# why the value of a node can't go to the sink `to`, or "". a sink that needs the value alone refuses
+# one that is used again or that something else holds. a frozen field refuses only what is changed or
+# goes where the pass can't follow it. when nothing speaks against it, the parameters that the value
+# has go to the callers with the code of the sink.
+fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, to: Sink) -> String:
+    frozen_only := to.code == "E248f"
+    guard := if frozen_only: "*" else: to.guard
+    r := alias_roots(af, st, value)
+    for src in r.sources:
+        if not allowed_source(src, guard):
+            return describe_source(af, src)
+    for src in r.held_sources:
+        if not allowed_source(src, guard):
+            return describe_source(af, src)
+    groups := reachable_groups(st, r)
+    mut moved: List[String] := []
+    # the groups that are only here because a call puts one value there too, with the call
+    mut tied: Map[Int, Int] := {}
+    mut at := 0
+    while at < groups.len():
+        root := groups[at]
+        at += 1
+        mut members: List[Int] := [root]
+        if g.members.contains_key(root):
+            members = g.members[root]
+        note := if tied.contains_key(root): call_note(tied[root]) else: store_note(st, g, root, groups)
+        name := holder_name(members, members[0]) + note
+        mut own_params: List[String] := []
+        for m in members:
+            if body.initial.contains_key(m):
+                if body.initial[m] == "x":
+                    if frozen_only:
+                        return "'" + local_name(m) + "', a closure's argument, which its caller may still change"
+                    return "'" + local_name(m) + "', a closure's argument, which its caller still holds"
+                push_source(own_params, body.initial[m])
+        for src in list_of(g.all, root):
+            if not own_params.contains(src) and not allowed_source(src, guard):
+                return describe_source(af, src)
+        if not frozen_only and guard != "*" and st.frozen_roots.contains_key(root):
+            return describe_source(af, st.frozen_roots[root])
+        # a group has the site of one name only
+        elsewhere := members.filter(fn(m: Int) => st.escs.get_default(m, to.site) != to.site)
+        if not elsewhere.is_empty() or (g.escaped.contains_key(root) and g.escaped[root] != to.site) or (g.param_escaped.contains_key(root) and g.param_escaped[root] != to.site):
+            return name + ", which is also stored where the checker cannot follow it"
+        for h, i in st.holders:
+            hroot := uf_find(st, h)
+            if uf_find(st, st.held[i]) == root and not groups.contains(hroot) and not to.under_lock.contains(hroot):
+                # a call has put its own value there too, so that place is judged like the value
+                calls := members.filter(fn(m: Int) => is_put_in_two(m))
+                if calls.len() > 0:
+                    for other in reachable_groups(st, Roots(locals: [h])):
+                        if not groups.contains(other):
+                            groups.push(other)
+                            tied.insert(other, calls[0])
+                    continue
+                if not frozen_only or g.mutated.contains_key(hroot) or g.escaped.contains_key(hroot):
+                    return "{name}, which {holder_name(g.members.get_default(hroot, [h]), h)} also holds"
+        owner := owner_left(af, body, st, members, r, frozen_only)
+        if owner >= 0:
+            return if st.built_with.contains_key(owner): "{name}, which {holder_name(members, owner)} also holds" else: "{holder_name(members, owner)}{note}, whose `drop` uses it"
+        if used_again(af, body, members, value):
+            if not frozen_only:
+                used := members.filter(fn(m: Int) => used_again(af, body, [m], value))
+                why := if note == "": tie_note(st, root, groups) else: note
+                return "{holder_name(members, if used.is_empty(): members[0] else: used[0])}{why}, which this scope uses again"
+            if g.mutated.contains_key(root):
+                return name + ", which this scope still changes in place"
+        if not frozen_only or g.mutated.contains_key(root):
+            holder := closure_that_holds(af, body, st, g, root, members, value)
+            if holder != "":
+                return "{name}, which {holder}"
+        if not frozen_only and st.split.contains_key(root) and not each_goes_to(af, body, guard, st.split[root], members, value):
+            return "another part of what " + name + " was taken from"
+        for src in own_params:
+            push_source(moved, src)
+    if node_kind(value) != "ident":
+        holder := closure_that_holds(af, body, st, g, NO_GROUP, [], value)
+        if holder != "":
+            return "the result of a call, which {holder}"
+    cut := cut_refusal(af, body, st, g, value, frozen_only)
+    if cut != "":
+        return cut
+    if to.each and not frozen_only and (not moved.is_empty() or expr_has_internal_alias(af, st, value)):
+        return "another element, because one buffer can be in it twice"
+    for src in moved:
+        if not st.consumed.contains_key(src):
+            st.consumed.insert(src, to.code)
+            st.given_at.insert(src, value)
+    return ""
+
+# one of the locals `members` that stays behind when a value with the roots `r` goes to somebody else,
+# and whose `drop` uses what the value has, or changes it when `only_changes` is set. or -1.
+fn owner_left(af: AliasFlow, body: AliasBody, st: AliasSolve, members: List[Int], r: Roots, only_changes: Bool) -> Int:
+    # a call can store one value in two lists, and items of the other one can have a `drop`
+    is_other := r.locals.filter(fn(l: Int) => uf_find(st, l) == uf_find(st, members[0])).is_empty()
+    mut carried := r.locals.copy()
+    carried.extend(r.held_locals)
+    for m in members:
+        built := st.built_with.get_default(m, -1)
+        owners := if built >= 0: [built] elif is_other: types_of_local(body, m).filter(fn(tid: Int) => uses_parts(af, tid)) else: []
+        for tid in owners:
+            if only_changes and not can_change_parts(af, tid):
+                continue
+            goes_along := carried.filter(fn(l: Int) => l == m or (can_have_type(af, body, l, tid) and not is_recursive(tid)))
+            if goes_along.is_empty():
+                return m
+    return -1
+
+# where a store into a part of a value can have put the group `held` into one of `groups`, or ""
+fn store_note(st: AliasSolve, g: AliasGroups, held: Int, groups: List[Int]) -> String:
+    for edge in st.part_edges:
+        root := uf_find(st, edge.holder)
+        if uf_find(st, edge.held) == held and root != held and groups.contains(root):
+            return " {STORED_IN_A_PART} {holder_name(g.members.get_default(root, []), edge.holder)}, in line {get_node(edge.store.site).line})"
+    return ""
+
+# the call that made the group `root` and one of `groups` hold each other, or ""
+fn tie_note(st: AliasSolve, root: Int, groups: List[Int]) -> String:
+    others := groups.filter(fn(other: Int) => other != root)
+    mut calls: List[Int] := []
+    for h, i in st.holders:
+        if let by = st.put_by[i]:
+            if uf_find(st, h) == root and others.contains(uf_find(st, st.held[i])) and is_put_in_two(by.site):
+                calls.push(by.site)
+    for h, i in st.holders:
+        if let by = st.put_by[i]:
+            if calls.contains(by.site) and uf_find(st, st.held[i]) == root and others.contains(uf_find(st, h)):
+                return call_note(by.site)
+    return ""
+
+# how a message says which call has put one value in two places
+fn call_note(call: Int) -> String:
+    return " ('{called_name(call)}' puts one value {IN_TWO_PLACES}, in line {get_node(call).line})"
+
+# the name of the function that a node calls or starts as a task
+fn called_name(idx: Int) -> String:
+    return if ",call,spawn,".contains(",{node_kind(idx)},"): called_name(get_node(idx).children[0]) else: node_value(idx)
+
+# whether the local `l` stands for a value that a call puts in two places
+fn is_put_in_two(l: Int) -> Bool:
+    return ",call,method_call,spawn,".contains(",{node_kind(l)},")
+
+# how to name the local `h`, which is one of the group `members`. a pattern and the hidden local of
+# `(a, b) := value` have no name in the source, and a call can stand for a value that it puts in two
+# places.
+fn holder_name(members: List[Int], h: Int) -> String:
+    if is_put_in_two(h):
+        for m in members.filter(fn(m: Int) => not is_put_in_two(m)):
+            return holder_name(members, m)
+        return "a value that '{called_name(h)}' puts {IN_TWO_PLACES}"
+    if node_kind(h).starts_with("pat_") and node_kind(h) != "pat_binding":
+        return "the value that `{local_name(h)}` matches"
+    if local_name(h).starts_with("__"):
+        for m in members:
+            if not local_name(m).starts_with("__"):
+                return "'{local_name(m)}'"
+        return "a tuple"
+    return "'{local_name(h)}'"
+
+# whether a value of `idx` can have one in it whose `drop()` changes a part
+fn drop_may_change_parts(af: AliasFlow, idx: Int) -> Bool:
+    for tid in node_typings(idx):
+        if can_change_parts(af, tid):
+            return true
+    return false
+
+# whether every pass of the loop `loop_node` does nothing with its part but store it, as `value`,
+# under the lock `guard`, which is the same one each time. then only that lock has the buffer,
+# however often.
+fn each_goes_to(af: AliasFlow, body: AliasBody, guard: String, loop_node: Int, members: List[Int], value: Int) -> Bool:
+    if guard == "" or guard == "*" or loop_node < 0:
+        return false
+    # a lock that is taken outside of the loop is held for all passes
+    mut at := parent_of(body, value)
+    while at != body.decl and at != loop_node:
+        node := get_node(at)
+        if node.kind == "locked_stmt" and key_of_lock(node.children[0]) == guard and not is_one_lock_in(body.decl, loop_node, node.children[0]):
+            return false
+        at = parent_of(body, at)
+    return uses_outside(af, body, members, value).is_empty()
+
+# why a value stored into a guarded collection is shared, or "". a value read
+# under the same guard lock stays there, when note_aliasing_guards saw it.
+fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> String:
+    tkey := guarded_type_key(ev.a, true)
+    mut guard := ""
+    if tkey != "" and af.aliasing_guards.contains_key(tkey):
+        guard = guarded_lock_key(ev.a)
+    if ev.kind == "twice":
+        return if ev.what == "": "" else: other_place(af, body, st, g, ev, guard)
+    if ev.b < 0:
+        return if allowed_source(ev.what, guard): "" else: describe_source(af, ev.what)
+    return value_refusal(af, body, st, g, ev.b, Sink(code: "E276", guard: guard, under_lock: groups_under_lock(af, body, st, g, ev)))
+
+# what else has the value that a called function puts in the guard of `ev` and in a second place, or ""
+fn other_place(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, guard: String) -> String:
+    root := uf_find(st, ev.site)
+    for src in list_of(g.all, root):
+        if not allowed_source(src, guard):
+            return describe_source(af, src)
+    for other in st.guarded_stores:
+        if other.kind == "twice" and other.site == ev.site and guarded_lock_key(other.a) != guarded_lock_key(ev.a):
+            return "'{guarded_segment(other.a)}', which another lock guards"
+    under_lock := groups_under_lock(af, body, st, g, ev)
+    for h, i in st.holders:
+        holder := uf_find(st, h)
+        if uf_find(st, st.held[i]) == root and not under_lock.contains(holder):
+            return "{holder_name([], ev.site)}, which {holder_name(g.members.get_default(holder, []), h)} also holds"
+    return ""
+
+# the groups that only the lock of the guarded store `ev` reaches, such as the one of `s` after
+# `s := sessions[0]`. what goes into `s` is under the lock then, and `s` is no second holder. all
+# names of such a group are in the block and have nothing from elsewhere, and what the lock guards
+# can't leave the block. a function can put one value into two guarded fields, and one of them can be
+# taken out later, so a group with more than one field counts only for a store into one place.
+fn groups_under_lock(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> List[Int]:
+    mut found: List[Int] := []
+    lock := guarded_lock_key(ev.a)
+    if lock == "" or ev.block < 0:
+        return found
+    one_place := stores_in_one_place(body, ev)
+    for h in st.holders:
+        root := uf_find(st, h)
+        if found.contains(root):
+            continue
+        fields := list_of(g.all, root).filter(is_guard_source)
+        if fields.is_empty() or (fields.len() > 1 and not one_place):
+            continue
+        names := g.members.get_default(root, [root])
+        if names.filter(fn(l: Int) => not inside_block(af, ev.block, l) or not has_known_values(af, body, st, l, true, lock)).is_empty():
+            found.push(root)
+    return found
+
+# whether the store `ev` is an assignment or a builtin method that runs once each time the block does
+fn stores_in_one_place(body: AliasBody, ev: AliasEvent) -> Bool:
+    if node_kind(ev.site) != "assignment" and not is_builtin_method(get_node(ev.site)):
+        return false
+    mut at := ev.site
+    while at != ev.block and at != body.decl:
+        if node_kind(at) == "lambda":
+            return false
+        at = parent_of(body, at)
+    return true
+
+# how to fix a refusal because of `what`. a value that isn't used again is no help against a `drop`.
+fn fix_for(what: String, usual: String) -> String:
+    if what.contains(IN_TWO_PLACES):
+        return "store a `.copy()` in one of the two places, or " + usual
+    if what.contains(STORED_IN_A_PART):
+        return "store a copy there, or " + usual
+    return if what.contains(", whose `drop` "): "use a copy, or the whole value that this is a part of" else: usual
+
+# how to fix a handover that is refused because of `what`
+fn hand_over_fix(what: String) -> String:
+    if what.ends_with("a closure's argument, which its caller still holds"):
+        return "hand over a copy, or do this in a function with a name, as in `parts.map(start)`: each call of one is checked by what it gets"
+    return "hand over a value nothing else holds: build it in the call, or move a local the scope does not use again"
+
+# judge each value that the body hands to another task, stores into a guarded collection or a frozen
+# field, or passes to a parameter that its callee keeps that way. `st.consumed` has the parameters of
+# this body that go there afterwards.
+pub fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups):
+    mut refused: Map[Int, Bool] := {}
+    for ev in body.events:
+        if ev.kind == "handoff":
+            # a field or an element is judged by the checker, by its type, and
+            # so is a module global
+            if ",field_access,index,lambda,".contains(",{node_kind(ev.b)},") or names_global(af, ev.b) or not node_may_share(af, ev.b):
+                continue
+            what := value_refusal(af, body, st, g, ev.b, Sink("E248"))
+            if what != "":
+                refused.insert(ev.b, true)
+                if af.reporting:
+                    report_error(af, body, ev.b, "E248", "{ev.what} this value: it shares a buffer with {what}, and both tasks would reach it", fix_for(what, hand_over_fix(what)))
+        elif ev.kind == "task_read" and not refused.contains_key(ev.a) and node_may_share(af, ev.b):
+            # what the task reads must be moved, or be a value nothing
+            # changes, which both tasks may read at once
+            what := value_refusal(af, body, st, g, ev.b, Sink(code: "E248", guard: "*"))
+            if what != "" and af.reporting and (not read_only_local(st, g, alias_roots(af, st, ev.b), body) or cut_refusal(af, body, st, g, ev.b, true) != "" or is_given_away(af, body, st, ev)):
+                refused.insert(ev.a, true)
+                report_error(af, body, ev.b, "E248", "a spawned task evaluates the call itself, so this part of it reads a buffer it shares with {what}, while this scope may still change it", fix_for(what, "compute the argument before the spawn, such as `n := rows.len()` and then `spawn show(n)`, or move a local the scope does not use again"))
+        elif ev.kind == "task_result" and af.reporting:
+            r := Roots()
+            for t in af.targets[ev.a]:
+                for cut in summary_of(af, t).unwrap_or(af.nothing).cuts.get_default("r", []):
+                    add_call_cut(af, ev.a, t, cut, r)
+            what := describe_cuts(af, body, r.cuts.filter(fn(cut: Cut) => not cut.locals.is_empty()), false)
+            if what != "":
+                report_error(af, body, ev.a, "E248", "a spawned task returns a part of {what}, while this scope still has that value", "return a copy, or build the value in the call")
+        elif (ev.kind == "guarded_init" or ev.kind == "guarded_global_init") and node_may_share(af, ev.b):
+            what := value_refusal(af, body, st, g, ev.b, Sink("E276"))
+            if what != "" and af.reporting:
+                report_error(af, body, init_place(af, ev), "E276", "'{ev.what}' is guarded, and the value this builds it with shares a buffer with {what}, so the buffer is reached outside the lock", fix_for(what, "build the value in the call, or store a copy"))
+        elif ev.kind == "frozen_init" and node_may_share(af, ev.b):
+            if drop_may_change_parts(af, ev.b):
+                if af.reporting:
+                    report_error(af, body, init_place(af, ev), "E275", "'{ev.what}' is frozen, and a `drop` in its value changes a part in place, while another task may still be reading it", "keep the part that `drop` changes in a `guard` block, or drop `frozen` and put the field in a `guard` block")
+            else:
+                what := value_refusal(af, body, st, g, ev.b, Sink("E248f"))
+                if what != "" and af.reporting:
+                    report_error(af, body, init_place(af, ev), "E248", "'{ev.what}' is frozen, and the value this builds it with shares a buffer with {what}, so this scope could still change what a task reads", fix_for(what, "build the value in the call, move a local the scope does not use again, or pass a copy"))
+        elif ev.kind == "call" or ev.kind == "fv_call":
+            site := if ev.kind == "fv_call": ev.a else: -1
+            for t in event_targets(af, ev):
+                taken := summary_of(af, t).unwrap_or(af.nothing).consumed
+                for key in sorted_keys(taken):
+                    if af.fns.made_at.contains_key(ev.a):
+                        judge_given(af, body, st, g, ev.a, t, key, taken[key])
+                    else:
+                        judge_argument(af, body, st, g, call_arg(af, ev.a, t, key), t, Sink(code: taken[key], site: site))
+    if af.reporting:
+        report_lock_leaks(af, body, st, g)
+        report_late_drops(af, body, st, g)
+    for ev in st.guarded_stores:
+        # a value that the block takes out of another guard was fresh when it was stored there
+        if node_may_share(af, ev.b) and not is_taken_out(af, ev):
+            why := guarded_store_refusal(af, body, st, g, ev)
+            if why != "" and af.reporting:
+                report_error(af, body, if ev.b < 0: ev.site else: ev.b, "E276", "'{guarded_segment(ev.a)}' is guarded, and this stores a value that shares a buffer with {why}, so the buffer is reached outside the lock", fix_for(why, "store a copy, or build the value inside the block"))
+
+# judge the argument `key` of `call`, which a builtin makes of a function that hands the argument on. it
+# calls the function with one element after the other, and its result can have what the function got.
+fn judge_given(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, target: Int, key: String, code: String):
+    site := af.fns.made_at[call]
+    if call != builtin_calls(site, af.fns).calls[0]:
+        # the first call passes the same
+        return
+    builtin := callback_builtin(af.defs, site)
+    if builtin == "reduce" and key == "p0":
+        judge_argument(af, body, st, g, builtin_args(site)[1], target, Sink(code: code, site: site))
+        returned := alias_roots(af, st, call)
+        if hides_parts(af, call) or not reachable_groups(st, returned).is_empty() or not returned.sources.is_empty() or not returned.held_sources.is_empty():
+            refuse_argument(af, body, call, target, code, "what it returns, which its next call gets")
+    elif builtin == "filter":
+        refuse_argument(af, body, builtin_args(site)[0], target, code, "what `filter` returns")
+    else:
+        judge_argument(af, body, st, g, builtin_args(site)[0], target, Sink(code: code, site: site, each: true))
+
+# judge the value `arg` that the function `target` hands to the sink `to`
+fn judge_argument(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, arg: Int, target: Int, to: Sink):
+    if arg >= 0 and node_may_share(af, arg):
+        what := value_refusal(af, body, st, g, arg, to)
+        if what != "":
+            refuse_argument(af, body, arg, target, to.code, what)
+
+fn refuse_argument(af: AliasFlow, body: AliasBody, arg: Int, target: Int, code: String, what: String):
+    if not af.reporting:
+        return
+    where := if code == "E248f": "stores it in a frozen field" elif code == "E276": "stores it under a lock" else: "hands it to another task"
+    report_error(af, body, arg, if code == "E248f": "E248" else: code, "'{node_value(target)}' {where}, so it must hold no buffer anything else reaches, and this argument shares one with {what}", fix_for(what, "pass a value nothing else holds, or a copy"))
+
+# where an error about the value of a guarded or a frozen field belongs: at the value, or for
+# a default, which can be in another file, at the call or the literal that uses it.
+fn init_place(af: AliasFlow, ev: AliasEvent) -> Int:
+    return if inside_block(af, ev.site, ev.b): ev.b else: ev.site
+
+# whether a value reaches only locals of this function that nothing changes
+# in place, lets escape, or holds from outside: two tasks may read such a
+# value at once
+fn read_only_local(st: AliasSolve, g: AliasGroups, r: Roots, body: AliasBody) -> Bool:
+    if r.sources.len() > 0 or r.held_sources.len() > 0:
+        return false
+    groups := reachable_groups(st, r)
+    for root in groups:
+        if g.mutated.contains_key(root) or g.escaped.contains_key(root) or g.param_escaped.contains_key(root):
+            return false
+        for src in list_of(g.all, root):
+            if not src.starts_with("g") and not src.starts_with("z"):
+                return false
+        if g.members.contains_key(root):
+            for m in g.members[root]:
+                if body.initial.contains_key(m):
+                    return false
+        for h, i in st.holders:
+            if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)):
+                return false
+    return true
+
+# whether the function gives what a task reads to somebody who can change it while the task still
+# reads: it returns the value, or lets another task or a lock have it.
+fn is_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve, read: AliasEvent) -> Bool:
+    mut spawned := read.a
+    while node_kind(spawned) != "spawn":
+        spawned = parent_of(body, spawned)
+    groups := reachable_groups(st, alias_roots(af, st, read.b))
+    for value in values_given_away(af, body, st):
+        if inside_block(af, spawned, value) or not node_may_share(af, value):
+            continue
+        for root in reachable_groups(st, alias_roots(af, st, value)):
+            if groups.contains(root):
+                return true
+    return false
+
+fn values_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve) -> List[Int]:
+    mut values := st.guarded_stores.map(fn(ev: AliasEvent) => ev.b).filter(fn(value: Int) => value >= 0)
+    for ev in body.events:
+        if ",return,handoff,guarded_init,guarded_global_init,".contains(",{ev.kind},"):
+            values.push(ev.b)
+        elif ev.kind == "call" or ev.kind == "fv_call":
+            for t in event_targets(af, ev):
+                for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
+                    arg := call_arg(af, ev.a, t, key)
+                    if code != "E248f" and arg >= 0:
+                        values.push(arg)
+    return values

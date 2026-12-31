@@ -334,6 +334,10 @@ error[E275]: 'routes' is frozen, so it cannot be changed in place
   fix: build a new value with the change, or drop `frozen` and keep the field in a guard block
 ```
 
+A frozen field cannot hold a value whose `drop` changes one of its parts in place (E275), because
+another task may still be reading that part when the last reference to the struct goes away. Keep
+the part that `drop` changes under a `guard`, or drop `frozen` and guard the field.
+
 ## If you suspect a memory bug
 
 You shouldn't be able to cause a use after free from Pith code. If you think you've

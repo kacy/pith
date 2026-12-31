@@ -15,7 +15,7 @@
 # put_value[T] writes an element of a list or a map, or what an optional holds.
 
 from ast import get_node
-from types import TypeInfo, get_type_info
+from types import TypeKind, TypeInfo, get_type_info
 from ir_common import ir_base_decl_name
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name
 from ir_state import ir_active_generic_module_path, ir_assigned_field_names, ir_current_source_file, ir_result_reg_funcs, ir_var_types
@@ -84,14 +84,14 @@ fn own_arguments(decl_idx: Int) -> Arguments:
 # the function of a group for a value of the type `tid`, such as field_int or put_list[T].
 fn value_function(group: String, tid: Int, returns: String) -> String:
     info := get_type_info(tid)
-    if info.kind == "primitive":
+    if info.kind == TypeKind.Primitive:
         return ir_resolve_generic_module_call_name(ir_active_generic_module_path, "{group}_{info.name.to_lower()}")
     inner := match info.kind:
-        "list" => info.inner
-        "map" => info.value_type
-        "optional" => info.inner
+        TypeKind.List => info.inner
+        TypeKind.Map => info.value_type
+        TypeKind.Optional => info.inner
         _ => tid
-    name := ir_resolve_generic_module_call_name(ir_active_generic_module_path, "{group}_{info.kind}")
+    name := ir_resolve_generic_module_call_name(ir_active_generic_module_path, "{group}_{info.kind.name()}")
     return ir_queue_specialization(name, [inner], returns)
 
 # the body of node_value[T]: a call of the function that reads a T.
@@ -136,7 +136,7 @@ fn ir_emit_decode_fields_body(decl_idx: Int, tid: Int):
 # type gets `none`.
 fn ir_emit_field(struct_tid: Int, name: String, tid: Int, arguments: Arguments, error_name: String, failed_l: String) -> Int:
     info := get_type_info(tid)
-    optional := info.kind == "optional"
+    optional := info.kind == TypeKind.Optional
     value_tid := if optional: info.inner else: tid
     default_node := ir_struct_field_default_node(get_type_info(struct_tid).name, name)
     if not optional and default_node < 0:
@@ -246,7 +246,7 @@ fn ir_emit_put_struct_body(tid: Int):
         ir_rc_retain_reg(value, counted)
         put := ir_emit_put(value_tid, Arguments().with(out).with(value).with(inside))
         ir_rc_release_reg(value, counted)
-        if get_type_info(value_tid).kind != "primitive":
+        if get_type_info(value_tid).kind != TypeKind.Primitive:
             next_l := ir_label()
             ir_branch(put, next_l, deep_l)
             ir_emit_label(next_l)

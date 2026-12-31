@@ -1,0 +1,324 @@
+# alias_twice.pith - whether one buffer is in a value twice
+#
+# This module finds the expressions, loops and stores that put one buffer in two places. It relies on
+# the solved groups. What it finds about a guard goes to the notes of alias_guards.
+
+from ast import get_node, node_kind
+from taken_values import is_taken_twice
+from program_graph import may_run_builtin, callback_builtin, lambda_results, known_value, function_meant, implicit_calls, arg_value, calls_function_value, is_struct_literal, collect_subtree
+from checker_guards import guarded_lock_key, guarded_segment, guarded_type_key
+from alias_state import Roots, AliasBody, AliasFlow, AliasSolve, add_to, uf_find, AliasGroups, list_of, is_param_source, reachable_groups, AliasEvent, all_sources, source_of_guard, push_source
+from alias_types import receiver_kind, node_may_share, content_safe, call_arg, note_doubled
+from alias_tree import is_instead_of, parent_of, uses_of
+from alias_sources import alias_roots, is_callback_expr, collect_callback_return_roots, summary_of, only_uses
+from alias_guards import guard_has_multiple_buffer_slots, guarded_init_type_key, is_taken_out, has_all_doubles, note_doubles
+from alias_stores import part_holders, stored_roots
+from types import TypeKind
+
+fn loop_nodes_of(af: AliasFlow, loop_node: Int) -> Map[Int, Bool]:
+    if not af.block_nodes.contains_key(loop_node):
+        mut nodes: Map[Int, Bool] := {}
+        collect_subtree(loop_node, nodes)
+        af.block_nodes.insert(loop_node, nodes)
+    return af.block_nodes[loop_node]
+
+# whether each pass of a loop can store the same buffer, when it stores a value with the roots `rv`
+fn value_escapes_loop_scope(af: AliasFlow, body: AliasBody, st: AliasSolve, groups: AliasGroups, rv: Roots, loop_node: Int) -> Bool:
+    if rv.sources.len() > 0 or rv.held_sources.len() > 0:
+        return true
+    in_loop := loop_nodes_of(af, loop_node)
+    for rg in reachable_groups(st, rv):
+        if list_of(groups.all, rg).len() > 0:
+            return true
+        if groups.members.contains_key(rg):
+            for member in groups.members[rg]:
+                if not in_loop.contains_key(member) and not is_taken_once(af, body, st, groups, rg):
+                    return true
+    return false
+
+# whether each value of the names in the group `root` goes to one place at most. that is known when
+# one name has them all, a local or a parameter of the function, and gets a new value between any two
+# of its uses that take one.
+fn is_taken_once(af: AliasFlow, body: AliasBody, st: AliasSolve, groups: AliasGroups, root: Int) -> Bool:
+    if not st.taken_once.contains_key(root):
+        names := groups.members.get_default(root, []).filter(fn(l: Int) => node_may_share(af, l))
+        st.taken_once.insert(root, names.len() == 1 and has_new_value_each_time(af, body, st, names[0]))
+    return st.taken_once[root]
+
+fn has_new_value_each_time(af: AliasFlow, body: AliasBody, st: AliasSolve, name: Int) -> Bool:
+    value := get_node(name).children
+    # a parameter has one value to start with in each call
+    is_param := node_kind(name) == "param" and parent_of(body, name) == body.decl
+    if not is_param and (node_kind(name) != "binding" or value.is_empty() or not is_new_value(af, st, value[value.len() - 1])):
+        return false
+    mut takes: Map[Int, Int] := {}
+    mut renews := [name]
+    for use in uses_of(af, body, name):
+        parent := parent_of(body, use)
+        if is_run_elsewhere(body, use):
+            return false
+        if node_kind(parent) == "assignment" and get_node(parent).children[0] == use:
+            if get_node(parent).value != "=" or not is_new_value(af, st, get_node(parent).children[1]):
+                return false
+            renews.push(parent)
+        else:
+            taker := taker_of(af, body, st, name, use)
+            if taker >= 0:
+                takes.insert(taker, takes.get_default(taker, 0) + 1)
+    return not is_taken_twice(body.decl, takes, renews)
+
+# whether nothing else can have a buffer that the value of a node has
+fn is_new_value(af: AliasFlow, st: AliasSolve, value: Int) -> Bool:
+    r := alias_roots(af, st, value)
+    return r.locals.is_empty() and r.sources.is_empty() and r.held_locals.is_empty() and r.held_sources.is_empty() and r.cuts.is_empty() and not expr_has_internal_alias(af, st, value)
+
+# whether a node is in something that doesn't run where it stands
+fn is_run_elsewhere(body: AliasBody, idx: Int) -> Bool:
+    mut at := idx
+    while at != body.decl:
+        at = parent_of(body, at)
+        if ",lambda,defer,errdefer,blocking,".contains(",{node_kind(at)},"):
+            return true
+    return false
+
+# the node that gives the value of `name`, or a part of it, to something else at the use `use`, or
+# -1. what only reads or changes the value in place doesn't.
+fn taker_of(af: AliasFlow, body: AliasBody, st: AliasSolve, name: Int, use: Int) -> Int:
+    mut at := use
+    mut parent := parent_of(body, at)
+    while (node_kind(parent) == "field_access" or node_kind(parent) == "index") and get_node(parent).children[0] == at:
+        at = parent
+        parent = parent_of(body, at)
+    kind := node_kind(parent)
+    if not node_may_share(af, at) or (kind == "assignment" and get_node(parent).children[0] == at):
+        return -1
+    if kind == "binary" and not node_may_share(af, parent):
+        return -1
+    # a loop over a builtin collection gets its elements, and a text only shows the value
+    if (kind == "for_stmt" and content_safe(af, at)) or kind == "string_interp":
+        if implicit_calls(parent, af.fns).is_empty():
+            return -1
+    if kind == "arg":
+        parent = parent_of(body, parent)
+    is_task := node_kind(parent_of(body, parent)) == "spawn"
+    if ",call,method_call,".contains(",{node_kind(parent)},") and not is_task and only_uses(af, parent, at):
+        r := alias_roots(af, st, parent)
+        if not r.locals.contains(name) and not r.held_locals.contains(name):
+            return -1
+    return parent
+
+# whether the value of `idx` can have one buffer in it twice, as `[v, v]`, `dup_list()`,
+# `make_pair(v, v)`, `[0, 1].map(fn(x) => v)` or what an unknown function returns can
+pub fn expr_has_internal_alias(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
+    if idx < 0 or not node_may_share(af, idx):
+        return false
+    node := get_node(idx)
+    kind := node.kind
+    if kind == "ident" or kind == "self":
+        return af.defs.contains_key(idx) and st.multi_stored.contains_key(uf_find(st, af.defs[idx]))
+    is_call := kind == "call" or kind == "method_call"
+    if kind == "await" or (kind == "method_call" and receiver_kind(node.children[0]) == TypeKind.Channel):
+        # whoever sent it may have put one buffer into it twice
+        return true
+    if kind == "lambda" or kind == "spawn":
+        return false
+    # a variant of an enum and what a builtin returns can have every argument in them, as a literal
+    is_made_here := is_struct_literal(idx) or (is_call and may_run_builtin(af.targets, idx) and not calls_function_value(af.defs, idx))
+    if kind == "list" or kind == "map" or kind == "set" or kind == "tuple" or kind == "struct_init" or is_made_here:
+        if puts_one_in_twice(af, st, idx):
+            return true
+        if not af.targets.contains_key(idx):
+            return false
+    if is_call:
+        if calls_function_value(af.defs, idx):
+            return true
+        for t in af.targets.get_default(idx, []):
+            if returns_one_twice(af, st, idx, t):
+                return true
+        return false
+    if kind == "block" and node.children.len() > 0:
+        return expr_has_internal_alias(af, st, node.children[node.children.len() - 1])
+    # the subject of a `match` and a pattern are no part of the value
+    first := if kind == "match_expr" or kind == "arm" or kind == "if_let_expr": 1 else: 0
+    for child, i in node.children:
+        if i >= first and expr_has_internal_alias(af, st, child):
+            return true
+    return false
+
+# whether a literal, or a builtin with what it gets, puts one buffer into its value twice
+fn puts_one_in_twice(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
+    node := get_node(idx)
+    first_arg := if node.kind == "call" or (node.kind == "method_call" and is_struct_literal(idx)): 1 else: 0
+    mut values := node.children.slice(first_arg, node.children.len()).map(arg_value)
+    if node.kind == "map":
+        values = values.map(fn(entry: Int) => if node_kind(entry) == "entry" and get_node(entry).children.len() >= 2: get_node(entry).children[1] else: entry)
+    for value in values.filter(is_callback_expr):
+        if callback_has_internal_alias(af, st, value):
+            return true
+        if callback_builtin(af.defs, idx) == "map":
+            # each element is what the callback returns
+            result := Roots()
+            collect_callback_return_roots(af, value, result)
+            if result.locals.len() + result.held_locals.len() + result.sources.len() + result.held_sources.len() > 0:
+                return true
+    return have_one_twice(af, st, values)
+
+# whether the function `target`, called by `call`, returns a value with one buffer in it twice: one that
+# it makes so, or one with two parameters in it that get the same buffer here, as in `make_pair(v, v)`
+fn returns_one_twice(af: AliasFlow, st: AliasSolve, call: Int, target: Int) -> Bool:
+    s := summary_of(af, target).unwrap_or(af.nothing)
+    mut params: List[String] := []
+    for sources in [s.direct, s.content]:
+        for src in sources.filter(is_param_source):
+            push_source(params, src)
+    return s.returns_aliased or have_one_twice(af, st, params.map(fn(key: String) => call_arg(af, call, target, key)))
+
+# whether one of the values has a buffer in it twice, or two of them have the same one
+fn have_one_twice(af: AliasFlow, st: AliasSolve, values: List[Int]) -> Bool:
+    mut seen: Map[Int, Bool] := {}
+    for value in values:
+        if expr_has_internal_alias(af, st, value):
+            return true
+        groups := if value < 0: [] else: reachable_groups(st, alias_roots(af, st, value))
+        for root in groups:
+            if seen.contains_key(root):
+                return true
+        for root in groups:
+            seen.insert(root, true)
+    return false
+
+# whether a callback of a builtin can return a value with one buffer in it twice. what an unknown
+# function returns is a value that the pass can't follow, which is refused anyway.
+fn callback_has_internal_alias(af: AliasFlow, st: AliasSolve, cb: Int) -> Bool:
+    if node_kind(cb) == "lambda":
+        return lambda_results(cb).filter(fn(result: Int) => expr_has_internal_alias(af, st, result)).len() > 0
+    return summary_of(af, function_meant(af.defs, known_value(af.defs, cb))).unwrap_or(af.nothing).returns_aliased
+
+# whether the store `store` can put one buffer into its container twice: a called function does, or each
+# pass of a loop
+fn stores_twice(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, store: AliasEvent) -> Bool:
+    return store.kind == "twice" or (store.loop_node >= 0 and value_escapes_loop_scope(af, body, st, g, stored_roots(af, st, store), store.loop_node))
+
+# note the groups whose values can have one buffer in them twice: by a store that repeats, by two
+# stores of one group, by a value that has it twice already, or because they hold such a group
+pub fn note_multi_stored(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups):
+    for store in st.stores:
+        if stores_twice(af, body, st, g, store):
+            for h in alias_roots(af, st, store.a).locals:
+                note_doubled(body, st, uf_find(st, h), store)
+    mut seen_edges: Map[String, List[AliasEvent?]] := {}
+    for h, i in st.holders:
+        hr := uf_find(st, h)
+        dr := uf_find(st, st.held[i])
+        edge_key := "{hr}:{dr}"
+        by := st.put_by[i]
+        others := seen_edges.get_or_insert(edge_key, [])
+        firsts := others.filter(fn(other: AliasEvent?) => not is_instead_of(af, body, other, by))
+        others.push(by)
+        if hr == dr or (firsts.len() > 0 and not is_taken_once(af, body, st, g, dr)):
+            note_doubled(body, st, hr, by)
+            for first in firsts:
+                note_doubled(body, st, hr, first)
+    for ev in body.events:
+        if (ev.kind == "alias" or ev.kind == "part" or ev.kind == "take") and expr_has_internal_alias(af, st, ev.b):
+            note_doubled(body, st, uf_find(st, ev.a), none)
+        elif ev.kind == "store" and expr_has_internal_alias(af, st, ev.b):
+            for h in alias_roots(af, st, ev.a).locals:
+                note_doubled(body, st, uf_find(st, h), none)
+    for store in st.part_stores:
+        repeats := stores_twice(af, body, st, g, store)
+        if repeats or expr_has_internal_alias(af, st, store.b):
+            for l in part_holders(af, body, st, store):
+                note_doubled(body, st, uf_find(st, l), if repeats: store else: none)
+    mut ms_changed := true
+    while ms_changed:
+        ms_changed = false
+        for h, i in st.holders:
+            hr := uf_find(st, h)
+            dr := uf_find(st, st.held[i])
+            if hr != dr and st.multi_stored.contains_key(dr):
+                is_new := not st.multi_stored.contains_key(hr)
+                known := st.multi_stored.get_or_insert(hr, [])
+                before := known.len()
+                add_to(known, st.multi_stored[dr])
+                ms_changed = ms_changed or is_new or known.len() > before
+
+# note the guards that can have one value twice because of what the body stores in them, or builds them
+# with. `across` means that it can be in two fields or globals of the same lock.
+pub fn note_guards_with_doubles(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups):
+    # for each guard, the groups that went into it, with the events that stored each
+    mut stored: Map[String, Map[Int, List[AliasEvent]]] := {}
+    for ev in st.guarded_stores:
+        if not node_may_share(af, ev.b):
+            continue
+        tkey := guarded_type_key(ev.a, true)
+        if tkey == "" or has_all_doubles(af, tkey):
+            continue
+        lock := guarded_lock_key(ev.a)
+        slot := guarded_segment(ev.a)
+        value := stored_roots(af, st, ev)
+        # each pass takes another value out of a place that the block fills again
+        in_loop := ev.loop_node >= 0 and not is_taken_out(af, ev) and value_escapes_loop_scope(af, body, st, g, value, ev.loop_node)
+        mut twice := in_loop or expr_has_internal_alias(af, st, ev.b)
+        mut across := in_loop and guard_has_multiple_buffer_slots(af, ev.a)
+        seen_groups := stored.get_or_insert(tkey, {})
+        for root in reachable_groups(st, value):
+            others := seen_groups.get_or_insert(root, [])
+            firsts := others.filter(fn(other: AliasEvent) => not is_instead_of(af, body, other, ev))
+            others.push(ev)
+            if firsts.len() > 0 and not is_taken_once(af, body, st, g, root):
+                twice = true
+                across = across or firsts.filter(fn(first: AliasEvent) => guarded_segment(first.a) != slot).len() > 0
+            if st.multi_stored.contains_key(root):
+                twice = true
+        # what the same lock guards is in there already
+        if all_sources(st, g, value).filter(fn(src: String) => source_of_guard(src, lock)).len() > 0:
+            twice = true
+            across = true
+        note_doubles(af, tkey, twice, across)
+    mut built: Map[String, Map[Int, String]] := {}
+    for ev in body.events:
+        if (ev.kind != "guarded_init" and ev.kind != "guarded_global_init") or not node_may_share(af, ev.b):
+            continue
+        tkey := guarded_init_type_key(ev)
+        if tkey == "" or has_all_doubles(af, tkey):
+            continue
+        mut twice := expr_has_internal_alias(af, st, ev.b)
+        mut across := false
+        slots := built.get_or_insert(if ev.kind == "guarded_init": "{ev.site}:{tkey}" else: tkey, {})
+        for root in reachable_groups(st, alias_roots(af, st, ev.b)):
+            if slots.contains_key(root):
+                twice = true
+                across = across or slots[root] != ev.what
+            else:
+                slots.insert(root, ev.what)
+            if st.multi_stored.contains_key(root):
+                twice = true
+        note_doubles(af, tkey, twice, across)
+
+# note the names that take parts of a value which can have one buffer in it twice. each of them
+# can share its value with another one, or with the same name on another pass of the loop.
+pub fn note_splits(af: AliasFlow, body: AliasBody, st: AliasSolve):
+    for ev in body.events:
+        if ev.kind != "split":
+            continue
+        names := pattern_names(af, ev.a)
+        if ev.what == "" and names.len() < 2:
+            continue
+        if expr_has_internal_alias(af, st, ev.b) or (ev.what == "next" and returns_what_it_keeps(af, ev.b)):
+            for name in names:
+                st.split.insert(uf_find(st, name), if ev.what == "": -1 else: parent_of(body, ev.a))
+
+# the names of a pattern that can share a value
+fn pattern_names(af: AliasFlow, pat: Int) -> List[Int]:
+    node := get_node(pat)
+    if node.children.is_empty():
+        return if node_may_share(af, pat): [pat] else: []
+    mut names: List[Int] := []
+    for child in node.children:
+        names.extend(pattern_names(af, child))
+    return names
+
+# whether a `next()` returns a value that its iterator still has, so the next pass can get it too
+fn returns_what_it_keeps(af: AliasFlow, call: Int) -> Bool:
+    return af.targets.get_default(call, []).filter(fn(t: Int) => summary_of(af, t).unwrap_or(af.nothing).direct.contains("s")).len() > 0

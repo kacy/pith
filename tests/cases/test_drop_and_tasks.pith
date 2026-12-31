@@ -41,7 +41,19 @@ impl Drop for Tally:
         print("dropped with {total(self.names)} and {show(shown)}")
 
 struct Page:
-    frozen batch: Batch
+    frozen report: Report
+
+struct GuardedBatch:
+    guard mu:
+        mut names: List[Int]
+
+impl Drop for GuardedBatch:
+    fn drop():
+        locked self.mu:
+            self.names.clear()
+
+struct GuardedPage:
+    frozen batch: GuardedBatch
 
 fn total(names: List[Int]) -> Int:
     mut sum := 0
@@ -68,7 +80,11 @@ fn shown_of(names: List[Int]) -> Shown:
     return Shown(names)
 
 fn read_page(page: Page) -> Int:
-    return total(page.batch.names)
+    return total(page.report.names)
+
+fn read_guarded_page(page: GuardedPage) -> Int:
+    locked page.batch.mu:
+        return total(page.batch.names)
 
 fn make_list() -> List[Int]:
     batch := Batch([1, 2, 3], [])
@@ -125,10 +141,15 @@ fn read_by_all() -> Task[Int]:
     names := report.names
     return spawn show(Shown(names))
 
-# the last of the two tasks drops the batch
+# the last of the two tasks drops the report, whose `drop` only reads it
 fn frozen_page() -> List[Task[Int]]:
-    page := Page(Batch([1, 2, 3], []))
+    page := Page(Report([1, 2, 3]))
     return [spawn read_page(page), spawn read_page(page)]
+
+# a `drop` that changes a guarded field is safe inside a frozen field
+fn frozen_guarded_page() -> List[Task[Int]]:
+    page := GuardedPage(GuardedBatch([1, 2, 3]))
+    return [spawn read_guarded_page(page), spawn read_guarded_page(page)]
 
 fn dropped_by_a_task(tally: Tally) -> Int:
     return total(tally.names)
@@ -153,6 +174,8 @@ fn main():
     print("read by all {await read_by_all()}")
     for task in frozen_page():
         print("frozen page {await task}")
+    for task in frozen_guarded_page():
+        print("frozen guarded page {await task}")
     print("dropped by a task {await spawn dropped_by_a_task(Tally([1, 2]))}")
     print("sent {sent()}")
     list := await spawn make_list()

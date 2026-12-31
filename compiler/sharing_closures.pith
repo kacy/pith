@@ -2,7 +2,7 @@
 
 from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collect_tail_match_exprs, binding_name, branch_ends
 from errors import Diagnostic
-from types import get_type_info, get_type_name, is_error_type, is_none_type
+from types import TypeKind, get_type_info, get_type_name, is_error_type, is_none_type
 from checker import METHOD_RECEIVER, c_check_deferred_body, c_generic_node_tids
 from checker_guards import capture_refusal
 from checker_tables import c_get_expr_type, field_write_key, interface_value_implementers, parse_integer_string
@@ -253,7 +253,7 @@ fn path_slots(flow: TaskFlow, idx: Int) -> List[String]:
         return ["n{flow.defs[idx]}"]
     if node.kind == "field_access" and node.children.len() >= 1:
         for tid in node_typings(node.children[0]):
-            if not is_error_type(tid) and get_type_info(tid).kind == "struct":
+            if not is_error_type(tid) and get_type_info(tid).kind == TypeKind.Struct:
                 slot := "f" + field_write_key(tid, node.value)
                 if not out.contains(slot):
                     out.push(slot)
@@ -374,10 +374,10 @@ fn flow_walk(flow: TaskFlow, idx: Int, module: Int, ret_slot: String):
             mut is_map := false
             iter_tid := c_get_expr_type(node.children[0])
             if not is_error_type(iter_tid):
-                is_map = get_type_info(iter_tid).kind == "map"
+                is_map = get_type_info(iter_tid).kind == TypeKind.Map
             else:
                 for t in c_generic_node_tids(node.children[0]):
-                    if get_type_info(t).kind == "map":
+                    if get_type_info(t).kind == TypeKind.Map:
                         is_map = true
             if is_map:
                 add_flow(flow, "n{node.children[3]}", node.children[0])
@@ -460,12 +460,12 @@ fn flow_call(flow: TaskFlow, idx: Int, module: Int):
     is_stored := STORING_METHODS.contains(",{node.value},")
     if node.kind == "method_call" and (is_sent or is_stored):
         kinds := builtin_method_types(node).map(fn(tid: Int) => get_type_info(tid).kind)
-        if kinds.contains("channel") and is_sent and node.children.len() >= 2:
+        if kinds.contains(TypeKind.Channel) and is_sent and node.children.len() >= 2:
             flow.roots.push(arg_value(node.children[1]))
             flow.root_why.push("a channel send at {flow.files[module]}:{node.line}")
             if is_builtin_method(node):
                 return
-        if (kinds.contains("list") or kinds.contains("map") or kinds.contains("set")) and is_stored:
+        if (kinds.contains(TypeKind.List) or kinds.contains(TypeKind.Map) or kinds.contains(TypeKind.Set)) and is_stored:
             for child, i in node.children:
                 if i >= 1:
                     add_store(flow, node.children[0], arg_value(child), true)
@@ -683,26 +683,26 @@ fn mark_type(flow: TaskFlow, tid: Int, why: String):
     if tid < 0 or is_error_type(tid) or is_none_type(tid):
         return
     info := get_type_info(tid)
-    if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
+    if (info.kind == TypeKind.Optional or info.kind == TypeKind.List or info.kind == TypeKind.Set) and info.inner >= 0:
         mark_type(flow, info.inner, why)
         return
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         if info.inner >= 0:
             mark_type(flow, info.inner, why)
         if info.value_type >= 0:
             mark_type(flow, info.value_type, why)
         return
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         mark_type(flow, info.value_type, why)
         return
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         for elem in info.elements:
             mark_type(flow, elem, why)
         return
-    if (info.kind != "struct" and info.kind != "enum") or flow.crossing.contains_key(tid):
+    if (info.kind != TypeKind.Struct and info.kind != TypeKind.Enum) or flow.crossing.contains_key(tid):
         return
     flow.crossing.insert(tid, true)
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         for payload in info.variant_types:
             for ptid in payload:
                 mark_type(flow, ptid, why)
@@ -834,7 +834,7 @@ fn is_harmless_part(flow: TaskFlow, idx: Int) -> Bool:
     tid := c_get_expr_type(idx)
     if is_error_type(tid):
         return false
-    if get_type_info(tid).kind == "function":
+    if get_type_info(tid).kind == TypeKind.Function:
         # a method as a value has the receiver in it
         return node_kind(idx) != "field_access" or is_function_field(idx)
     return not reaches_function_type(flow, tid)
@@ -850,7 +850,10 @@ fn is_target(flow: TaskFlow, idx: Int) -> Bool:
 
 fn is_container(idx: Int) -> Bool:
     tid := c_get_expr_type(idx)
-    return not is_error_type(tid) and ",list,map,set,".contains(",{get_type_info(tid).kind},")
+    if is_error_type(tid):
+        return false
+    kind := get_type_info(tid).kind
+    return kind == TypeKind.List or kind == TypeKind.Map or kind == TypeKind.Set
 
 # whether a call does nothing with its receiver or its argument `idx` but harmless things
 fn argument_stays(flow: TaskFlow, call: Int, idx: Int, seen: Map[Int, Bool]) -> Bool:
@@ -885,20 +888,20 @@ fn holds_function_type_seen(tid: Int, seen: Map[Int, Bool]) -> Bool:
     if tid < 0 or is_error_type(tid):
         return false
     info := get_type_info(tid)
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         return true
-    if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
+    if (info.kind == TypeKind.Optional or info.kind == TypeKind.List or info.kind == TypeKind.Set) and info.inner >= 0:
         return holds_function_type_seen(info.inner, seen)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         return (info.inner >= 0 and holds_function_type_seen(info.inner, seen)) or (info.value_type >= 0 and holds_function_type_seen(info.value_type, seen))
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         return holds_function_type_seen(info.value_type, seen)
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         for elem in info.elements:
             if holds_function_type_seen(elem, seen):
                 return true
         return false
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         if seen.contains_key(tid):
             return false
         seen.insert(tid, true)
@@ -915,9 +918,9 @@ fn reaches_function_type(flow: TaskFlow, tid: Int) -> Bool:
     if tid < 0 or is_error_type(tid):
         return false
     info := get_type_info(tid)
-    if info.kind == "primitive" or info.kind == "void" or info.kind == "none":
+    if info.kind == TypeKind.Primitive:
         return false
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         return true
     if flow.reaches_fn_cache.contains_key(tid):
         return flow.reaches_fn_cache[tid]
@@ -930,20 +933,20 @@ fn reaches_function_type_seen(tid: Int, seen: Map[Int, Bool]) -> Bool:
     if tid < 0 or is_error_type(tid):
         return false
     info := get_type_info(tid)
-    if info.kind == "function":
+    if info.kind == TypeKind.Function:
         return true
-    if (info.kind == "optional" or info.kind == "list" or info.kind == "set") and info.inner >= 0:
+    if (info.kind == TypeKind.Optional or info.kind == TypeKind.List or info.kind == TypeKind.Set) and info.inner >= 0:
         return reaches_function_type_seen(info.inner, seen)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         return (info.inner >= 0 and reaches_function_type_seen(info.inner, seen)) or (info.value_type >= 0 and reaches_function_type_seen(info.value_type, seen))
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         return reaches_function_type_seen(info.value_type, seen)
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         for elem in info.elements:
             if reaches_function_type_seen(elem, seen):
                 return true
         return false
-    if info.kind == "enum":
+    if info.kind == TypeKind.Enum:
         if seen.contains_key(tid):
             return false
         seen.insert(tid, true)
@@ -952,7 +955,7 @@ fn reaches_function_type_seen(tid: Int, seen: Map[Int, Bool]) -> Bool:
                 if reaches_function_type_seen(ptid, seen):
                     return true
         return false
-    if info.kind == "struct" or info.kind == "interface":
+    if info.kind == TypeKind.Struct:
         if seen.contains_key(tid):
             return false
         seen.insert(tid, true)

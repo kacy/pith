@@ -11,11 +11,7 @@ from checker_tables import c_get_expr_type, called_declaration, get_definition_o
 from checker_methods import declaration_that_runs, get_method_declaration_index, has_method_declaration, method_tid_key
 from driver import get_resolved_module_path
 from pith_builtins import TYPES_WITH_METHODS, builtin_method, pith_builtins
-from types import TID_STRING, TypeInfo, get_type_info, get_type_name, is_error_type
-
-# the kinds of type with builtin methods. ask `is_builtin_method` whether a call runs one, since a
-# program can add methods to a primitive type
-BUILTIN_RECEIVER_KINDS := ",channel,list,map,optional,primitive,result,set,task,tuple,function,"
+from types import TypeKind, TID_STRING, TypeInfo, get_type_info, get_type_name, is_error_type
 
 # the methods that store an argument into the collection they are called on
 pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,get_or_insert,"
@@ -25,9 +21,6 @@ pub LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,bytes_scan_json_struc
 
 # the declaration kinds a name can resolve to that hold no value of their own
 pub NAMED_DECLS := ",fn_decl,struct_decl,enum_decl,interface_decl,test_decl,"
-
-# the kinds of type types_fit compares
-FITTED_KINDS := ",function,list,set,task,channel,optional,map,result,tuple,struct,enum,primitive,"
 
 # the names in a module that can stand for a function
 pub struct ModuleNames:
@@ -176,7 +169,7 @@ pub fn resolve_call(idx: Int, module: Int, fns: ProgramFns, out: List[Int]):
         # runs for another type
         mut seen: Set[Int] := {}
         for t in node_typings(receiver_idx):
-            if get_type_info(t).kind == "result":
+            if get_type_info(t).kind == TypeKind.Result:
                 push_show_for_type(t, true, fns, seen, out)
 
 # the calls the lowering makes at `idx` that the source does not spell: the
@@ -263,7 +256,7 @@ pub fn typed_targets(idx: Int, module: Int, fns: ProgramFns) -> List[Int]:
         return out
     for tid in node_typings(receiver_idx):
         push_typed_method(tid, node.value, fns, out)
-        if node.value == "to_string" and get_type_info(tid).kind == "result":
+        if node.value == "to_string" and get_type_info(tid).kind == TypeKind.Result:
             push_show_for_type(tid, false, fns, shown, out)
     return out
 
@@ -322,13 +315,13 @@ fn push_show_for_type(tid: Int, by_name: Bool, fns: ProgramFns, seen: Set[Int], 
             push_methods_named("show", fns, out)
         return
     info := get_type_info(tid)
-    if info.kind == "optional" or info.kind == "result" or info.kind == "list" or info.kind == "set":
+    if info.kind == TypeKind.Optional or info.kind == TypeKind.Result or info.kind == TypeKind.List or info.kind == TypeKind.Set:
         push_show_for_type(info.inner, by_name, fns, seen, out)
-    if info.kind == "result" or info.kind == "map":
+    if info.kind == TypeKind.Result or info.kind == TypeKind.Map:
         push_show_for_type(info.value_type, by_name, fns, seen, out)
     for element in info.elements:
         push_show_for_type(element, by_name, fns, seen, out)
-    if info.kind != "struct":
+    if info.kind != TypeKind.Struct:
         return
     show_idx := c_text_method(tid)
     if show_idx >= 0:
@@ -365,7 +358,7 @@ fn resolve_function_name(idx: Int, module: Int, fns: ProgramFns, out: List[Int])
             push_method(node.children[0], node.value, fns, out)
 
 fn has_function(tids: List[Int]) -> Bool:
-    return not tids.filter(fn(tid: Int) => get_type_info(tid).kind == "function").is_empty()
+    return not tids.filter(fn(tid: Int) => get_type_info(tid).kind == TypeKind.Function).is_empty()
 
 # the named functions a subtree in `module` takes as values rather than calls
 # by name: a plain name, an imported module's member, or a method of a typed
@@ -478,8 +471,12 @@ fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int])
 fn push_methods_named(name: String, fns: ProgramFns, out: List[Int]):
     out.extend(fns.methods_by_name.get_default(name, []))
 
+# the kinds of type with builtin methods. ask `is_builtin_method` whether a call runs one, since a
+# program can add methods to a primitive type
 fn has_builtin_kind(tid: Int) -> Bool:
-    return BUILTIN_RECEIVER_KINDS.contains(",{get_type_info(tid).kind},")
+    return match get_type_info(tid).kind:
+        TypeKind.Channel | TypeKind.List | TypeKind.Map | TypeKind.Optional | TypeKind.Primitive | TypeKind.Result | TypeKind.Set | TypeKind.Task | TypeKind.Tuple | TypeKind.Function => true
+        TypeKind.Struct | TypeKind.Enum | TypeKind.Array | TypeKind.Error => false
 
 # the expression an argument node carries.
 pub fn arg_value(idx: Int) -> Int:
@@ -513,11 +510,16 @@ pub fn fn_value_callee_tids(idx: Int) -> List[Int]:
     mut out: List[Int] := []
     for t in node_typings(node.children[0]):
         info := get_type_info(t)
-        if info.kind == "struct":
+        if info.kind == TypeKind.Struct:
             for fname, fi in info.fields:
                 if fname == node.value and fi < info.field_types.len():
                     out.push(info.field_types[fi])
     return out
+
+fn is_fitted_kind(kind: TypeKind) -> Bool:
+    return match kind:
+        TypeKind.Function | TypeKind.List | TypeKind.Set | TypeKind.Task | TypeKind.Channel | TypeKind.Optional | TypeKind.Map | TypeKind.Result | TypeKind.Tuple | TypeKind.Struct | TypeKind.Enum | TypeKind.Primitive => true
+        TypeKind.Array | TypeKind.Error => false
 
 # whether two types may be the same type. an unknown kind, such as a type
 # parameter, fits anything.
@@ -526,24 +528,24 @@ pub fn types_fit(a: Int, b: Int) -> Bool:
         return true
     ia := get_type_info(a)
     ib := get_type_info(b)
-    if not FITTED_KINDS.contains("," + ia.kind + ",") or not FITTED_KINDS.contains("," + ib.kind + ","):
+    if not is_fitted_kind(ia.kind) or not is_fitted_kind(ib.kind):
         return true
     if ia.kind != ib.kind:
         return false
-    if ia.kind == "function":
+    if ia.kind == TypeKind.Function:
         if ia.param_types.len() != ib.param_types.len():
             return false
         for p, i in ia.param_types:
             if not types_fit(p, ib.param_types[i]):
                 return false
         return types_fit(ia.return_type, ib.return_type)
-    if ia.kind == "list" or ia.kind == "set" or ia.kind == "task" or ia.kind == "channel" or ia.kind == "optional":
+    if ia.kind == TypeKind.List or ia.kind == TypeKind.Set or ia.kind == TypeKind.Task or ia.kind == TypeKind.Channel or ia.kind == TypeKind.Optional:
         return types_fit(ia.inner, ib.inner)
-    if ia.kind == "map":
+    if ia.kind == TypeKind.Map:
         return types_fit(ia.key_type, ib.key_type) and types_fit(ia.value_type, ib.value_type)
-    if ia.kind == "result":
+    if ia.kind == TypeKind.Result:
         return types_fit(ia.value_type, ib.value_type) and types_fit(ia.inner, ib.inner)
-    if ia.kind == "tuple":
+    if ia.kind == TypeKind.Tuple:
         if ia.elements.len() != ib.elements.len():
             return false
         for e, i in ia.elements:
@@ -555,7 +557,7 @@ pub fn types_fit(a: Int, b: Int) -> Bool:
 # the method that the program declares and that `name` runs on a value of type `tid`, or -1. a
 # String, a number and their like keep the builtin methods that they have.
 fn declared_method(tid: Int, name: String) -> Int:
-    if get_type_info(tid).kind == "primitive" and not c_impl_adds_method(tid, name):
+    if get_type_info(tid).kind == TypeKind.Primitive and not c_impl_adds_method(tid, name):
         return -1
     return c_user_method(tid, name)
 
@@ -620,7 +622,7 @@ fn make_builtin_calls(idx: Int, fns: ProgramFns) -> BuiltinCalls:
     # it stands for any element, or for the error that `or_else` passes
     element := add_node("index", "", [args[0], add_node("ident", "_", [], at.line, at.col)], at.line, at.col)
     fns.made_at.insert(element, idx)
-    c_set_node_types(element, receivers.filter(fn(info: TypeInfo) => info.kind == "list" or info.kind == "result").map(fn(info: TypeInfo) => if info.kind == "list": info.inner else: info.value_type))
+    c_set_node_types(element, receivers.filter(fn(info: TypeInfo) => info.kind == TypeKind.List or info.kind == TypeKind.Result).map(fn(info: TypeInfo) => if info.kind == TypeKind.List: info.inner else: info.value_type))
     first := made_call(idx, callback, if name == "reduce": [args[1], element] else: [element], fns)
     if name == "map":
         return BuiltinCalls([first], [], [first])
@@ -638,7 +640,7 @@ fn made_call(idx: Int, callback: Int, args: List[Int], fns: ProgramFns) -> Int:
     children.extend(args)
     call := add_node("call", "", children, at.line, at.col)
     fns.made_at.insert(call, idx)
-    c_set_node_types(call, node_typings(callback).map(get_type_info).filter(fn(info: TypeInfo) => info.kind == "function").map(fn(info: TypeInfo) => info.return_type))
+    c_set_node_types(call, node_typings(callback).map(get_type_info).filter(fn(info: TypeInfo) => info.kind == TypeKind.Function).map(fn(info: TypeInfo) => info.return_type))
     return call
 
 # the expressions that a closure can return, also as an error
@@ -672,8 +674,8 @@ pub fn returns_child(node: Node) -> Bool:
         return not node.children.is_empty()
     if node.kind != "try":
         return false
-    failures := node_typings(node.children[0]).map(get_type_info).filter(fn(info: TypeInfo) => info.kind == "result")
-    return not failures.filter(fn(info: TypeInfo) => get_type_info(info.value_type).kind != "primitive").is_empty()
+    failures := node_typings(node.children[0]).map(get_type_info).filter(fn(info: TypeInfo) => info.kind == TypeKind.Result)
+    return not failures.filter(fn(info: TypeInfo) => get_type_info(info.value_type).kind != TypeKind.Primitive).is_empty()
 
 # the expression that gives a name its value, when that can't change: the closure for `step` after
 # `step := fn(n: Int) => n + 1`. any other expression is its own.
@@ -698,7 +700,7 @@ pub fn struct_literal_tids(idx: Int) -> List[Int]:
     mut structs: List[Int] := []
     if node.kind == "struct_init" or node.kind == "call" or node.kind == "method_call":
         for tid in node_typings(idx):
-            if get_type_info(tid).kind == "struct" and not structs.contains(tid) and builds_struct(idx, tid):
+            if get_type_info(tid).kind == TypeKind.Struct and not structs.contains(tid) and builds_struct(idx, tid):
                 structs.push(tid)
     return structs
 
@@ -713,7 +715,7 @@ fn builds_struct(idx: Int, tid: Int) -> Bool:
     mut callee := get_node(node.children[0])
     if callee.kind == "index":
         # `Pair[Int, Int](...)` builds one, and `makers[0](...)` calls a function
-        if get_type_info(c_get_expr_type(node.children[0])).kind == "function":
+        if get_type_info(c_get_expr_type(node.children[0])).kind == TypeKind.Function:
             return false
         callee = get_node(callee.children[0])
     return is_constructor_name(node.children[0]) or is_type_called(tid, callee.value)
@@ -833,11 +835,11 @@ fn gives_field(literal: Node, name: String, at: Int) -> Bool:
 # add `tid` and every struct inside it to `structs`: those that a decoder of a `tid` makes.
 fn add_structs(tid: Int, structs: List[Int]):
     info := get_type_info(tid)
-    if info.kind == "optional" or info.kind == "list":
+    if info.kind == TypeKind.Optional or info.kind == TypeKind.List:
         add_structs(info.inner, structs)
-    elif info.kind == "map":
+    elif info.kind == TypeKind.Map:
         add_structs(info.value_type, structs)
-    elif info.kind == "struct" and not structs.contains(tid):
+    elif info.kind == TypeKind.Struct and not structs.contains(tid):
         structs.push(tid)
         for field in info.field_types:
             add_structs(field, structs)

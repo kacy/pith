@@ -7,7 +7,7 @@ from checker import c_argument_widens_to_optional, c_get_expr_type, c_is_interfa
 from checker_names import has_generic_declaration
 from checker_builtins import is_builtin_function
 from checker_tables import c_has_expr_type, called_declaration, is_constructor_name, is_runtime_buffer_type
-from types import get_type_info, get_type_name, is_error_type, lookup_type_id
+from types import TypeKind, get_type_info, get_type_name, is_error_type, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
 from pith_builtins import makes_text
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_import_impl_method_name, ir_method_symbol, ir_root_items
@@ -490,7 +490,7 @@ fn ir_tuple_method_call_symbol(idx: Int, node: Node) -> String:
     if recv_tid < 0:
         return ""
     kind := get_type_info(recv_tid).kind
-    if kind != "struct" and kind != "enum":
+    if kind != TypeKind.Struct and kind != TypeKind.Enum:
         return ""
     mname := ir_plain_method_name(node.value)
     obj_type := ir_method_receiver_type(node)
@@ -800,33 +800,33 @@ fn ir_tid_may_drop_walk(tid: Int, visited: Set[Int]) -> Bool:
         return false
     info := get_type_info(tid)
     k := info.kind
-    if k == "primitive" or k == "none" or k == "void" or k == "set":
+    if k == TypeKind.Primitive or k == TypeKind.Set:
         return false
-    # an interface value, closure, or unresolved type parameter can hide a
-    # Drop-implementing concrete type defined in another module.
-    if k == "interface" or k == "function" or k == "type_param" or c_is_interface_value_type(tid):
+    # an interface value or closure can hide a Drop-implementing concrete type
+    # defined in another module.
+    if k == TypeKind.Function or c_is_interface_value_type(tid):
         return true
     visited.add(tid)
-    if k == "struct":
+    if k == TypeKind.Struct:
         if ir_struct_drop_symbol(info.name).len() > 0:
             return true
         for ftid in info.field_types:
             if ir_tid_may_drop_walk(ftid, visited):
                 return true
         return false
-    if k == "enum":
+    if k == TypeKind.Enum:
         for vlist in info.variant_types:
             for vtid in vlist:
                 if ir_tid_may_drop_walk(vtid, visited):
                     return true
         return false
-    if k == "optional" or k == "list" or k == "channel" or k == "task":
+    if k == TypeKind.Optional or k == TypeKind.List or k == TypeKind.Channel or k == TypeKind.Task:
         return ir_tid_may_drop_walk(info.inner, visited)
-    if k == "map":
+    if k == TypeKind.Map:
         return ir_tid_may_drop_walk(info.value_type, visited) or ir_tid_may_drop_walk(info.key_type, visited)
-    if k == "result":
+    if k == TypeKind.Result:
         return ir_tid_may_drop_walk(info.inner, visited) or ir_tid_may_drop_walk(info.value_type, visited)
-    if k == "tuple":
+    if k == TypeKind.Tuple:
         for etid in info.elements:
             if ir_tid_may_drop_walk(etid, visited):
                 return true
@@ -994,8 +994,8 @@ pub fn ir_subtree_keeps_storage(idx: Int, bound: Set[String]?) -> Bool:
 # whether a value of this kind can have a method the program wrote and the
 # compiler calls by itself: show() to interpolate it, next() to loop over it. no
 # call node stands for those calls.
-fn ir_kind_has_own_code(kind: String) -> Bool:
-    return kind == "struct" or kind == "enum" or kind == "interface" or kind == "type_param" or kind == "optional" or kind == "result" or kind == "tuple"
+fn ir_kind_has_own_code(kind: TypeKind) -> Bool:
+    return kind == TypeKind.Struct or kind == TypeKind.Enum or kind == TypeKind.Optional or kind == TypeKind.Result or kind == TypeKind.Tuple
 
 # whether making the text of a value of type `tid` can run a show(): its own, or
 # that of a value inside a container.
@@ -1003,9 +1003,9 @@ fn ir_show_may_run(tid: Int) -> Bool:
     if tid < 0:
         return false
     info := get_type_info(tid)
-    if info.kind == "list" or info.kind == "set":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Set:
         return ir_show_may_run(info.inner)
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         return ir_show_may_run(info.value_type)
     return ir_kind_has_own_code(info.kind)
 
@@ -1027,7 +1027,7 @@ fn ir_method_keeps_storage(idx: Int) -> Bool:
     recv_tid := c_get_expr_type(node.children[0])
     if recv_tid >= 0:
         rk := get_type_info(recv_tid).kind
-        if rk == "enum" or rk == "struct" or rk == "interface" or rk == "type_param" or c_is_interface_value_type(recv_tid):
+        if rk == TypeKind.Enum or rk == TypeKind.Struct or c_is_interface_value_type(recv_tid):
             return false
     if recv_type == "string" or recv_type == "int" or recv_type == "float" or recv_type == "bool":
         return true
@@ -1089,10 +1089,10 @@ pub fn ir_is_plain_struct_ctor_call(idx: Int) -> Bool:
         if (dn.kind != "struct_decl" and dn.kind != "struct") or extern_library(dn) != "":
             return false
     callee_tid := c_get_expr_type(node.children[0])
-    if callee_tid >= 0 and not is_error_type(callee_tid) and get_type_info(callee_tid).kind == "function":
+    if callee_tid >= 0 and not is_error_type(callee_tid) and get_type_info(callee_tid).kind == TypeKind.Function:
         return false
     etid := c_get_expr_type(idx)
-    return etid >= 0 and not is_error_type(etid) and get_type_info(etid).kind == "struct"
+    return etid >= 0 and not is_error_type(etid) and get_type_info(etid).kind == TypeKind.Struct
 
 # subtree binds name.
 pub fn ir_subtree_binds_name(idx: Int, name: String) -> Bool:
@@ -1334,7 +1334,7 @@ pub fn ir_tuple_uses_all_safe(idx: Int, name: String, is_result: Bool) -> Bool:
 # stays on the cheaper shell-only path.
 pub fn ir_tuple_local_has_rc_payload(tid: Int) -> Bool:
     info := get_type_info(tid)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         if ir_rc_kind(ir_result_field_kind(tid, "ok")).len() > 0:
             return true
         return ir_rc_kind(ir_result_field_kind(tid, "err")).len() > 0
@@ -1344,7 +1344,7 @@ pub fn ir_tuple_local_has_rc_payload(tid: Int) -> Bool:
 # local's cascade must release, packed as two ir_tuple_elem_code chars.
 pub fn ir_tuple_cascade_signature(tid: Int) -> String:
     info := get_type_info(tid)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         ok_code := ir_tuple_elem_code(ir_rc_kind(ir_result_field_kind(tid, "ok")))
         err_code := ir_tuple_elem_code(ir_rc_kind(ir_result_field_kind(tid, "err")))
         return ok_code + err_code
@@ -1366,7 +1366,7 @@ pub fn ir_tuple_cascade_signature(tid: Int) -> String:
 pub fn ir_optional_tuple_payload_kind(tid: Int) -> String:
     if tid < 0:
         return ""
-    if get_type_info(tid).kind != "tuple":
+    if get_type_info(tid).kind != TypeKind.Tuple:
         return ""
     ir_optional_tuple_dtor_needed = true
     return "tuple"
@@ -1501,8 +1501,7 @@ fn ir_subtree_reads_uncounted(idx: Int, params: List[String]) -> Bool:
         tid := c_get_expr_type(idx)
         if tid < 0:
             return false
-        tinfo := get_type_info(tid)
-        if tinfo.kind == "none" or tinfo.kind == "type_param" or ir_rc_kind(ir_type_from_tid(tid)).len() > 0:
+        if ir_rc_kind(ir_type_from_tid(tid)).len() > 0:
             return false
     for i in 0..node.children.len():
         # skip only free-function callees; a local or param callee is a captured
@@ -1871,7 +1870,7 @@ fn ir_is_length_bound(idx: Int) -> Bool:
             return false
         recv_info := get_type_info(recv_tid)
         recv_name := get_type_name(recv_tid)
-        return recv_info.kind == "list" or recv_info.kind == "map" or recv_info.kind == "set" or recv_name == "String" or recv_name == "Bytes" or is_runtime_buffer_type(recv_tid)
+        return recv_info.kind == TypeKind.List or recv_info.kind == TypeKind.Map or recv_info.kind == TypeKind.Set or recv_name == "String" or recv_name == "Bytes" or is_runtime_buffer_type(recv_tid)
     if n.kind != "ident":
         return false
     defs := get_definition_of()
@@ -2233,6 +2232,6 @@ pub fn ir_index_offset_unchecked(idx: Int) -> Bool:
     target_tid := c_get_expr_type(ir_index_offset_targets[idx])
     target_name := get_type_name(target_tid)
     target_kind := get_type_info(target_tid).kind
-    if target_kind != "list" and target_kind != "array" and target_name != "Bytes":
+    if target_kind != TypeKind.List and target_kind != TypeKind.Array and target_name != "Bytes":
         return false
     return get_type_name(c_get_expr_type(node_child(idx, 0))) == "Int"

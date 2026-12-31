@@ -1,0 +1,289 @@
+# alias_guards.pith - which guards can have one value in two places
+#
+# A value that a block takes out of a guard may leave the lock when the guard has no other way to it.
+# This module notes the guards that can have one value twice. `take_is_blocked` relies on the notes, so
+# a store that they miss lets a race through.
+
+from ast import get_node, node_kind
+from types import get_type_info, is_error_type
+from checker_guards import guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, GivenTo
+from checker_tables import c_get_expr_type, field_write_key
+from program_graph import is_builtin_method, callback_builtin, called_method, builtin_args, implicit_calls, arg_value, is_struct_literal, node_typings, types_fit
+from alias_state import AliasEvent, AliasFlow, REMOVING_METHODS
+from alias_types import type_hides_parts, node_may_share, call_arg, shared_parts
+from alias_events import local_take_kind
+from alias_sources import summary_of, callback_only_reads, only_uses
+
+# a value stored into a guarded collection may be one read under the same
+# guard, which stays there. that may leave the guard holding one buffer twice,
+# so a value taken out of such a guard is not fresh. a guard is noted when a
+# value stored into it reads it, directly or through a local assigned from
+# it; a store that reads it some other way, such as through a call, is
+# refused.
+fn collect_non_removing_guard_peeks(af: AliasFlow, idx: Int):
+    if idx < 0 or not node_may_share(af, idx):
+        return
+    node := get_node(idx)
+    if node.kind == "method_call" and node.children.len() > 0:
+        if REMOVING_METHODS.contains("," + node.value + ",") and is_builtin_method(node):
+            return
+        t := guarded_type_key(node.children[0])
+        if t != "":
+            af.body_guard_peeks.insert(t, true)
+    elif node.kind == "index" and node.children.len() > 0:
+        t := guarded_type_key(node.children[0])
+        if t != "":
+            af.body_guard_peeks.insert(t, true)
+    else:
+        t := guarded_type_key(idx)
+        if t != "":
+            af.body_guard_peeks.insert(t, true)
+    for child, i in node.children:
+        if i == 0 and node.kind == "call" and get_node(child).kind == "ident":
+            continue
+        collect_non_removing_guard_peeks(af, arg_value(child))
+
+# the guard type of the field or global that a "guarded_init" event gives its first value, or ""
+pub fn guarded_init_type_key(ev: AliasEvent) -> String:
+    if ev.kind == "guarded_global_init" and ev.a >= 0:
+        return global_guard_key_of(ev.a)
+    if ev.kind == "guarded_init" and ev.a >= 0:
+        guard := struct_field_guard_of(ev.a, ev.what)
+        if guard != "":
+            return "f:" + field_write_key(ev.a, guard)
+    return ""
+
+fn is_whole_guarded_take(af: AliasFlow, expr: Int) -> Bool:
+    if expr < 0:
+        return false
+    node := get_node(expr)
+    if node.kind == "ident":
+        return af.defs.contains_key(expr) and global_guard_key_of(af.defs[expr]) != ""
+    if node.kind == "field_access" and node.children.len() > 0:
+        if af.defs.contains_key(expr) and global_guard_key_of(af.defs[expr]) != "":
+            return true
+        tid := c_get_expr_type(node.children[0])
+        return not is_error_type(tid) and struct_field_guard_of(tid, node.value) != ""
+    return false
+
+# whether what a block takes out of a guard can still be somewhere else in it, or has got somewhere
+# else before the guard has a new value. nothing is known about a path without a key.
+pub fn take_is_blocked(af: AliasFlow, expr: Int) -> Bool:
+    tkey := guarded_type_key(expr, true)
+    if tkey == "" or af.cross_aliasing_guards.contains_key(tkey):
+        return true
+    is_whole := is_whole_guarded_take(af, expr)
+    if not is_whole and af.aliasing_guards.contains_key(tkey):
+        return true
+    given := af.given_in_takes.get_default(expr, [])
+    if given.is_empty():
+        return false
+    may_change := is_whole or not can_lead_back(af, expr)
+    return given.filter(fn(one: GivenTo) => can_keep(af, one, may_change)).len() > 0
+
+# whether what a path reads can have something in it that the path goes through, so that a change of
+# the value could give the path another meaning
+fn can_lead_back(af: AliasFlow, path: Int) -> Bool:
+    tids := node_typings(path)
+    mut at := path
+    while node_kind(at) == "index" or node_kind(at) == "field_access":
+        at = get_node(at).children[0]
+        on_path := node_typings(at)
+        for tid in tids:
+            if type_hides_parts(af, tid) or shared_parts(af, tid).filter(fn(part: Int) => on_path.filter(fn(t: Int) => types_fit(part, t)).len() > 0).len() > 0:
+                return true
+        if on_path.is_empty():
+            return true
+    return tids.is_empty()
+
+# whether the code that `given` names can keep the value that it gets, pass it on, or put something
+# into it that isn't new. unless `may_change`, it can't change it at all.
+fn can_keep(af: AliasFlow, given: GivenTo, may_change: Bool) -> Bool:
+    if callback_builtin(af.defs, given.at) != "":
+        return not callback_only_reads(af, given.value)
+    is_call := node_kind(given.at) == "call" or node_kind(given.at) == "method_call"
+    for call in if is_call: [given.at] else: implicit_calls(given.at, af.fns):
+        if not only_uses(af, call, given.value) or gets_shared(af, call, given.value, may_change):
+            return true
+    return false
+
+# whether a call puts something into the argument `value` that something else has as well, or, unless
+# `may_change`, changes it in any way
+fn gets_shared(af: AliasFlow, call: Int, value: Int, may_change: Bool) -> Bool:
+    for t in af.targets.get_default(call, []):
+        s := summary_of(af, t).unwrap_or(af.nothing)
+        mut keys := s.stores.keys()
+        keys.extend(s.multi_stores.keys())
+        keys.extend(s.puts.keys())
+        if not may_change:
+            keys.extend(s.mutated)
+        for key in keys:
+            if call_arg(af, call, t, key) == value:
+                return true
+    return false
+
+# whether the lock that guards `expr` can guard a second value with a buffer
+pub fn guard_has_multiple_buffer_slots(af: AliasFlow, expr: Int) -> Bool:
+    mut cur := expr
+    while cur >= 0:
+        node := get_node(cur)
+        if node.kind == "field_access" and node.children.len() > 0:
+            if not (af.defs.contains_key(cur) and global_guard_key_of(af.defs[cur]) != ""):
+                tid := c_get_expr_type(node.children[0])
+                if not is_error_type(tid):
+                    guard := struct_field_guard_of(tid, node.value)
+                    if guard != "":
+                        ti := get_type_info(tid)
+                        mut count := 0
+                        for fname, fi in ti.fields:
+                            if struct_field_guard_of(tid, fname) == guard and fi < ti.field_types.len() and holds_shared_buffer_type(ti.field_types[fi]):
+                                count += 1
+                        return count > 1
+            cur = node.children[0]
+            continue
+        if (node.kind == "index" or called_method(af.defs, cur) != "") and node.children.len() > 0:
+            cur = builtin_args(cur)[0]
+            continue
+        break
+    tkey := guarded_type_key(expr)
+    return af.guard_buffer_slots.get_default(tkey, 2) > 1
+
+# whether both facts about a guard are known already
+pub fn has_all_doubles(af: AliasFlow, tkey: String) -> Bool:
+    return af.aliasing_guards.contains_key(tkey) and af.cross_aliasing_guards.contains_key(tkey)
+
+# note that a guard can have one value twice, and with `across` that it can be in two fields or globals
+pub fn note_doubles(af: AliasFlow, tkey: String, twice: Bool, across: Bool):
+    if twice:
+        af.aliasing_guards.insert(tkey, true)
+    if across:
+        af.cross_aliasing_guards.insert(tkey, true)
+
+# note the guards that can have one value twice, as far as the names in a single body show it
+pub fn note_aliasing_guards(af: AliasFlow):
+    for body in af.bodies:
+        mut assigned: Map[Int, List[Int]] := {}
+        # the locals that each local had stored in it, and those that had one of them stored twice
+        mut stored: Map[Int, Map[Int, Bool]] := {}
+        mut internal_alias: Map[Int, Bool] := {}
+        for ev in body.events:
+            if ev.kind == "alias" or ev.kind == "part" or ev.kind == "take":
+                assigned.get_or_insert(ev.a, []).push(ev.b)
+            if ev.kind == "alias" or ev.kind == "part" or ev.kind == "store" or ev.kind == "return" or ev.kind == "escape":
+                collect_non_removing_guard_peeks(af, ev.b)
+            if ev.kind == "store" and node_kind(ev.a) == "ident" and af.defs.contains_key(ev.a):
+                container := af.defs[ev.a]
+                known := stored.get_or_insert(container, {})
+                for d in shared_defs(af, ev.b, assigned):
+                    if known.contains_key(d):
+                        internal_alias.insert(container, true)
+                    known.insert(d, true)
+        # for each guard, the locals that went into it, with the field or global of each
+        mut guarded: Map[String, Map[Int, String]] := {}
+        for ev in body.events:
+            is_store := ev.kind == "guarded"
+            if not (is_store or ev.kind == "guarded_init" or ev.kind == "guarded_global_init") or not node_may_share(af, ev.b):
+                continue
+            tkey := if is_store: guarded_type_key(ev.a) else: guarded_init_type_key(ev)
+            if tkey == "":
+                continue
+            lock := if is_store: guarded_lock_key(ev.a) else: ""
+            reads_it := lock != "" and reads_guard(af, ev.b, lock, assigned, {})
+            mut twice := reads_it or has_internal_alias(af, ev.b, assigned, internal_alias, {})
+            mut across := reads_it
+            slot := if is_store: guarded_segment(ev.a) else: ev.what
+            # each literal builds a guard of its own
+            slots := guarded.get_or_insert("{if ev.kind == "guarded_init": ev.site.to_string() else: ev.kind}:{tkey}", {})
+            for d in shared_defs(af, ev.b, assigned):
+                # reads_guard judges a second read of what a guard holds
+                if is_store and af.opaque.get_default(d, "") == "t":
+                    continue
+                if slots.contains_key(d):
+                    twice = true
+                    across = across or slots[d] != slot
+                else:
+                    slots.insert(d, slot)
+            note_doubles(af, tkey, twice, across)
+
+# the locals that a value names, also by way of what they are assigned
+fn shared_defs(af: AliasFlow, idx: Int, assigned: Map[Int, List[Int]]) -> List[Int]:
+    mut found: List[Int] := []
+    collect_shared_defs(af, idx, assigned, found)
+    return found
+
+fn collect_shared_defs(af: AliasFlow, idx: Int, assigned: Map[Int, List[Int]], found: List[Int]):
+    if idx < 0 or not node_may_share(af, idx):
+        return
+    if node_kind(idx) == "ident" and af.defs.contains_key(idx):
+        d := af.defs[idx]
+        if not found.contains(d):
+            found.push(d)
+            for value in assigned.get_default(d, []):
+                collect_shared_defs(af, value, assigned, found)
+        return
+    for child in get_node(idx).children:
+        collect_shared_defs(af, arg_value(child), assigned, found)
+
+# whether an expression puts one buffer into its value twice, by the names in it. `seen` has the locals
+# that have been looked at.
+fn has_internal_alias(af: AliasFlow, idx: Int, assigned: Map[Int, List[Int]], internal_alias: Map[Int, Bool], seen: Map[Int, Bool]) -> Bool:
+    if idx < 0:
+        return false
+    node := get_node(idx)
+    if node.kind == "ident" and af.defs.contains_key(idx):
+        d := af.defs[idx]
+        if internal_alias.contains_key(d):
+            return true
+        if assigned.contains_key(d) and not seen.contains_key(d):
+            seen.insert(d, true)
+            for v in assigned[d]:
+                if has_internal_alias(af, v, assigned, internal_alias, seen):
+                    return true
+        return false
+    if ",list,map,set,tuple,struct_init,".contains(",{node.kind},") or is_struct_literal(idx):
+        mut elem_defs: Map[Int, Bool] := {}
+        for child, i in node.children:
+            if i == 0 and (node.kind == "call" or node.kind == "method_call"):
+                continue
+            val := arg_value(child)
+            if has_internal_alias(af, val, assigned, internal_alias, seen):
+                return true
+            defs := shared_defs(af, val, assigned)
+            for d in defs:
+                if elem_defs.contains_key(d):
+                    return true
+            for d in defs:
+                elem_defs.insert(d, true)
+        return false
+    return false
+
+# whether an expression reads something that the lock `guard_key` guards, also by way of a local
+fn reads_guard(af: AliasFlow, idx: Int, guard_key: String, assigned: Map[Int, List[Int]], seen: Map[Int, Bool]) -> Bool:
+    node := get_node(idx)
+    if (node.kind == "field_access" or node.kind == "ident" or node.kind == "index") and guarded_lock_key(idx) == guard_key:
+        return true
+    if node.kind == "ident" and af.defs.contains_key(idx):
+        d := af.defs[idx]
+        if assigned.contains_key(d) and not seen.contains_key(d):
+            seen.insert(d, true)
+            for v in assigned[d]:
+                if reads_guard(af, v, guard_key, assigned, seen):
+                    return true
+    for child in node.children:
+        if reads_guard(af, child, guard_key, assigned, seen):
+            return true
+    return false
+
+# whether the block takes the value of a store out of a guard, which has nothing of it afterwards
+pub fn is_taken_out(af: AliasFlow, store: AliasEvent) -> Bool:
+    return store.b >= 0 and local_take_kind(af, store.b, store.block) == "take" and not take_is_blocked(af, store.b)
+
+# note that the guard which `idx` names can have one value twice. for the result of a call, it is
+# the one that an argument names.
+pub fn note_aliasing(af: AliasFlow, idx: Int):
+    tkey := guarded_type_key(idx, true)
+    if tkey != "":
+        af.aliasing_guards.insert(tkey, true)
+        return
+    for child in get_node(idx).children:
+        note_aliasing(af, arg_value(child))

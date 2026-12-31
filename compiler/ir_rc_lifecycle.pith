@@ -3,7 +3,7 @@
 
 from ast import Node, branch_ends, extern_library, get_node, node_child, node_child_count, node_kind, node_value
 from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_ident_is_shadowed_alias, c_is_interface_value_type, c_result_widening_target, called_declaration
-from types import get_type_info
+from types import TypeKind, get_type_info
 from return_paths import statement_always_diverges
 from ir_ast_helpers import ir_is_binding_kind
 from ir_common import IrBindParts, ir_collect_bind_parts
@@ -70,9 +70,9 @@ pub fn ir_match_alias_release(node: Node, subj_owned: Bool) -> String:
     if kind.len() == 0:
         return ""
     info := get_type_info(tid)
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         return ""
-    is_result := info.kind == "result"
+    is_result := info.kind == TypeKind.Result
     mut has_bare := false
     mut i := 1
     while i < node.children.len():
@@ -315,12 +315,12 @@ pub fn ir_expr_is_borrowed(idx: Int) -> Bool:
         # fallback arm transfers a fresh fallback (or retains a borrowed one).
         if mname == "unwrap_or" and node.children.len() > 0:
             result_tid := c_get_expr_type(node.children[0])
-            if result_tid >= 0 and get_type_info(result_tid).kind == "result":
+            if result_tid >= 0 and get_type_info(result_tid).kind == TypeKind.Result:
                 if ir_rc_kind(ir_result_field_kind(result_tid, "ok")).len() > 0:
                     return false
         if (mname == "unwrap_or" or mname == "value") and node.children.len() > 0:
             extract_recv_tid := c_get_expr_type(node.children[0])
-            if extract_recv_tid >= 0 and get_type_info(extract_recv_tid).kind == "optional":
+            if extract_recv_tid >= 0 and get_type_info(extract_recv_tid).kind == TypeKind.Optional:
                 if ir_rc_kind(ir_type_from_tid(get_type_info(extract_recv_tid).inner)).len() > 0:
                     return false
         # `to_string` on a String lowers to the receiver itself, with no
@@ -429,7 +429,7 @@ fn ir_branch_retain_kind(idx: Int) -> String:
         tid := c_get_expr_type(idx)
         if tid >= 0:
             whole := get_type_info(tid).kind
-            if whole == "tuple" or whole == "optional" or whole == "result":
+            if whole == TypeKind.Tuple or whole == TypeKind.Optional or whole == TypeKind.Result:
                 return "tuple"
     return ""
 
@@ -481,7 +481,7 @@ fn ir_expr_is_string_receiver(idx: Int) -> Bool:
     if tid < 0:
         return false
     info := get_type_info(tid)
-    return info.kind == "primitive" and info.name == "String"
+    return info.kind == TypeKind.Primitive and info.name == "String"
 
 # whether idx is `s.to_string()` on a String, which lowers to `s` itself
 fn ir_is_string_to_string(idx: Int) -> Bool:
@@ -537,7 +537,7 @@ fn ir_tuple_record_tid(name: String, val_idx: Int):
     if tid < 0:
         return
     mut recorded := tid
-    if get_type_info(tid).kind == "optional" or c_argument_widens_to_optional(val_idx):
+    if get_type_info(tid).kind == TypeKind.Optional or c_argument_widens_to_optional(val_idx):
         recorded = -1
     elif not widened_res and not ir_builds_its_own_box(val_idx):
         recorded = -1
@@ -584,7 +584,7 @@ pub fn ir_owned_receiver_getter_payload_kind(idx: Int, emit_name: String) -> Str
     if idx == ir_getter_consumed_idx and ir_expr_is_borrowed(recv_idx) and not ir_read_pins_container(idx):
         return ""
     opt_tid := c_get_expr_type(idx)
-    if opt_tid < 0 or get_type_info(opt_tid).kind != "optional":
+    if opt_tid < 0 or get_type_info(opt_tid).kind != TypeKind.Optional:
         return ""
     inner_tid := get_type_info(opt_tid).inner
     if inner_tid < 0:
@@ -609,7 +609,7 @@ pub fn ir_runtime_opt_producer_payload_kind(idx: Int, emit_name: String, obj_typ
     if emit_name == "pith_list_pop_opt" or MAP_POPS.contains(emit_name):
         if idx >= 0:
             opt_tid := c_get_expr_type(idx)
-            if opt_tid >= 0 and get_type_info(opt_tid).kind == "optional" and get_type_info(opt_tid).inner >= 0:
+            if opt_tid >= 0 and get_type_info(opt_tid).kind == TypeKind.Optional and get_type_info(opt_tid).inner >= 0:
                 return ir_rc_kind(ir_type_from_tid(get_type_info(opt_tid).inner))
         if obj_type == "list_string":
             return "string"
@@ -646,12 +646,12 @@ fn ir_shares_its_box(idx: Int) -> Bool:
 # a built-in method can hand out what its receiver holds, `boxes.take(key)`
 fn ir_method_builds_its_own_box(idx: Int, node: Node) -> Bool:
     recv_tid := c_get_expr_type(node.children[0])
-    recv_kind := if recv_tid >= 0: get_type_info(recv_tid).kind else: ""
-    return match recv_kind:
-        "list" if ir_plain_method_name(node.value) == "reduce" => not ir_shares_its_box(ir_method_call_arg_expr(node, 0))
-        "list" | "map" | "set" | "optional" | "channel" | "task" | "tuple" => false
-        "result" => ir_plain_method_name(node.value) != "unwrap_or" or not ir_shares_its_box(ir_method_call_arg_expr(node, 0))
-        "" => ir_resolve_module_alias_method_call_name(idx).len() > 0
+    if recv_tid < 0:
+        return ir_resolve_module_alias_method_call_name(idx).len() > 0
+    return match get_type_info(recv_tid).kind:
+        TypeKind.List if ir_plain_method_name(node.value) == "reduce" => not ir_shares_its_box(ir_method_call_arg_expr(node, 0))
+        TypeKind.List | TypeKind.Map | TypeKind.Set | TypeKind.Optional | TypeKind.Channel | TypeKind.Task | TypeKind.Tuple => false
+        TypeKind.Result => ir_plain_method_name(node.value) != "unwrap_or" or not ir_shares_its_box(ir_method_call_arg_expr(node, 0))
         _ => true
 
 # after prologue tracking is finalized, decide which tuple locals may cascade:
@@ -695,7 +695,7 @@ fn ir_tuple_cascade_scan(body_idx: Int):
 pub fn ir_rc_release_local(r: Int, kind: String, name: String):
     if kind == "tuple" and ir_tuple_cascade_names.contains(name):
         tid := ir_tuple_local_tid[name]
-        if get_type_info(tid).kind == "result":
+        if get_type_info(tid).kind == TypeKind.Result:
             sig := ir_tuple_cascade_signature(tid)
             if ir_stack_tuple_names.contains(name):
                 if not ir_tuple_stack_cascade_sigs.contains(sig):
@@ -958,7 +958,7 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], uncounted: List[String]
     # pattern; a binding nested under pat_or is not tracked here.
     if node.kind == "match_expr" and node.children.len() > 1:
         subj_tid := c_get_expr_type(node.children[0])
-        if subj_tid >= 0 and get_type_info(subj_tid).kind == "optional":
+        if subj_tid >= 0 and get_type_info(subj_tid).kind == TypeKind.Optional:
             payload_kind := ir_rc_kind(ir_type_from_tid(get_type_info(subj_tid).inner))
             mut ai := 1
             while ai < node.children.len():
@@ -991,7 +991,7 @@ fn ir_collect_rc_binds_at(idx: Int, names: List[String], uncounted: List[String]
         let_pat := get_node(node.children[0])
         if let_pat.kind == "pat_binding":
             let_tid := c_get_expr_type(node.children[1])
-            if let_tid >= 0 and get_type_info(let_tid).kind == "optional":
+            if let_tid >= 0 and get_type_info(let_tid).kind == TypeKind.Optional:
                 let_kind := ir_rc_kind(ir_type_from_tid(get_type_info(let_tid).inner))
                 # a tuple payload is an inner optional shell whose count stays
                 # with its owner (a container element, an outer shell).
@@ -1061,7 +1061,7 @@ fn ir_match_pin_kind(match_idx: Int) -> String:
     tid := c_get_expr_type(subj_idx)
     if tid < 0:
         return ""
-    is_optional := get_type_info(tid).kind == "optional"
+    is_optional := get_type_info(tid).kind == TypeKind.Optional
     kind := ir_rc_kind(ir_type_from_tid(tid))
     if kind.len() == 0 or node_kind(subj_idx) == "self":
         return ""
@@ -1101,7 +1101,7 @@ pub fn ir_match_subject_is_owned(idx: Int) -> Bool:
 fn ir_match_owned_subject_needs_pin(node: Node) -> Bool:
     subj_idx := node.children[0]
     info := get_type_info(c_get_expr_type(subj_idx))
-    if info.kind == "optional" or info.kind == "result" or not ir_match_subject_is_owned(subj_idx):
+    if info.kind == TypeKind.Optional or info.kind == TypeKind.Result or not ir_match_subject_is_owned(subj_idx):
         return false
     mut binds_view := false
     for i in 1..node.children.len():
@@ -1293,7 +1293,7 @@ fn ir_bind_borrow_element_count(block: Node, pos: Int, stats: IrBodyNameStats) -
         if ir_rc_local_kind(src).len() == 0 and not ir_var_regs.contains_key(src):
             return -1
         loops_ok = true
-        lasts = get_type_info(c_get_expr_type(val.children[0])).kind == "struct" and ir_field_lasts_the_call(src, val.value)
+        lasts = get_type_info(c_get_expr_type(val.children[0])).kind == TypeKind.Struct and ir_field_lasts_the_call(src, val.value)
         # a generic body is lowered once for each set of types, so the answer
         # from the last time does not stand
         if lasts:
@@ -1550,7 +1550,7 @@ fn ir_collect_pat_variant_borrow_info(idx: Int, in_safe_match: Bool, safe_cands:
                 stid := c_get_expr_type(n.children[0])
                 if stid >= 0:
                     sinfo := get_type_info(stid)
-                    if sinfo.kind == "enum" and ir_boxed_enums.contains_key(sinfo.name):
+                    if sinfo.kind == TypeKind.Enum and ir_boxed_enums.contains_key(sinfo.name):
                         subj_safe = true
         ir_collect_pat_variant_borrow_info(n.children[0], false, safe_cands, unsafe_binds, lambda_mentions, false)
         mut ai := 1
@@ -1946,7 +1946,7 @@ pub fn ir_release_owned_args(node: Node, start_idx: Int, arg_regs: List[Int]):
 # fresh shell, not the box, and is left alone.
 # attach the cascade destructor to a Result box register for a known Result `tid`.
 pub fn ir_attach_result_box_dtor_for_tid(box_r: Int, tid: Int):
-    if tid < 0 or get_type_info(tid).kind != "result":
+    if tid < 0 or get_type_info(tid).kind != TypeKind.Result:
         return
     sig := ir_tuple_cascade_signature(tid)
     if sig == "00":
@@ -1994,7 +1994,7 @@ pub fn ir_node_is_weak_field_read(idx: Int) -> Bool:
     if recv_tid < 0:
         return false
     recv_info := get_type_info(recv_tid)
-    if recv_info.kind != "struct":
+    if recv_info.kind != TypeKind.Struct:
         return false
     return ir_struct_field_is_weak(recv_info.name, node_value(idx))
 
@@ -2190,7 +2190,7 @@ fn ir_release_fresh_optional_arg(expr_idx: Int, reg: Int):
 # takes a count, so this frame's count is the last one to drop. the release
 # goes through the tuple's destructor, which drops its members.
 fn ir_expr_is_fresh_tuple(expr_idx: Int) -> Bool:
-    return expr_idx >= 0 and ir_read_hands_over_a(expr_idx, "tuple")
+    return expr_idx >= 0 and ir_read_hands_over_a(expr_idx, TypeKind.Tuple)
 
 # a fresh result box written straight into a call argument (`take(r())`
 # against `fn take(x: Int!)`) dies with the call it fed on the same terms as
@@ -2273,7 +2273,7 @@ pub fn ir_emit_result_box_release(reg: Int, tid: Int):
 # emitter could not count hands back an inner box it took no count on and
 # stays out, exactly as it does for the optional predicate.
 fn ir_expr_is_fresh_result_box(expr_idx: Int) -> Bool:
-    return expr_idx >= 0 and ir_read_hands_over_a(expr_idx, "result")
+    return expr_idx >= 0 and ir_read_hands_over_a(expr_idx, TypeKind.Result)
 
 # --- the four "is this a fresh temporary?" predicates -----------------------
 #
@@ -2496,13 +2496,13 @@ pub fn ir_expr_is_fresh_optional_shell(expr_idx: Int) -> Bool:
     # count the upgrade took (ir_emit_weak_read)
     if ir_node_is_weak_field_read(expr_idx):
         return true
-    return ir_read_hands_over_a(expr_idx, "optional")
+    return ir_read_hands_over_a(expr_idx, TypeKind.Optional)
 
 # whether reading `expr_idx`, whose type is of kind `kind`, leaves this frame with
 # a count of the value: a callee or a task hands one over, a branch takes one, and
 # a field or an element of an owned temporary, `show(load().name)`, takes one as the
 # temporary goes.
-fn ir_read_hands_over_a(expr_idx: Int, kind: String) -> Bool:
+fn ir_read_hands_over_a(expr_idx: Int, kind: TypeKind) -> Bool:
     # a value that is wrapped on its way belongs to the wrapper, and the frame has that
     if c_argument_widens(expr_idx):
         return false
@@ -2736,7 +2736,7 @@ fn ir_expr_is_named_function_value(idx: Int) -> Bool:
         if not ir_ident_names_module(node.children[0]):
             return false
         expr_tid := c_get_expr_type(idx)
-        if expr_tid < 0 or get_type_info(expr_tid).kind != "function":
+        if expr_tid < 0 or get_type_info(expr_tid).kind != TypeKind.Function:
             return false
         name := ir_resolve_static_callee(idx).name
         return name.len() > 0 and ir_imported_closure_slot_kind(name).len() == 0
@@ -2830,10 +2830,10 @@ pub fn ir_main_returns_exit_code() -> Bool:
 # result, as in `return maybe()` with `maybe() -> String?` in a `(String?)!`
 # function. the checker's type decides whenever it names one of the three; a
 # type parameter or an unrecorded expression keeps the kind test.
-pub fn ir_return_forwards_result(expr_kind: String, result_kind: String) -> Bool:
-    if expr_kind == "result":
+pub fn ir_return_forwards_result(expr_kind: TypeKind, result_kind: String) -> Bool:
+    if expr_kind == TypeKind.Result:
         return true
-    if expr_kind == "optional" or expr_kind == "tuple":
+    if expr_kind == TypeKind.Optional or expr_kind == TypeKind.Tuple:
         return false
     return result_kind == "tuple"
 
@@ -2919,7 +2919,7 @@ pub fn ir_let_unwraps_payload(pat_idx: Int, subj_idx: Int) -> Bool:
     if kind != "pat_variant" and kind != "pat_struct":
         return false
     tid := c_get_expr_type(subj_idx)
-    return tid >= 0 and get_type_info(tid).kind == "optional"
+    return tid >= 0 and get_type_info(tid).kind == TypeKind.Optional
 
 # true when an optional subject is a fresh shell the consumer owns and must
 # release after use. a call or method-call result mints one (map.get(k), f()),
@@ -2983,7 +2983,7 @@ pub fn ir_optional_subject_is_owned(idx: Int) -> Bool:
 # the merge.
 pub fn ir_let_subject_releases_early(subj_idx: Int) -> Bool:
     tid := c_get_expr_type(subj_idx)
-    if tid < 0 or get_type_info(tid).kind != "optional":
+    if tid < 0 or get_type_info(tid).kind != TypeKind.Optional:
         return false
     inner_tid := get_type_info(tid).inner
     if inner_tid < 0:

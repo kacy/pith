@@ -8,7 +8,7 @@ from checker import c_argument_widens_to_optional, c_declared_return_type, c_gen
 from checker_types import collect_generic_parameter_names
 from checker_names import get_generic_declaration_index, has_generic_declaration
 from checker_tables import c_has_expr_type, decode_tid_list, enum_instance_base_name, enum_instance_tids, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args
-from types import TID_ERR, TID_NONE, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_type_id
+from types import TypeKind, TID_ERR, TID_NONE, TID_VOID, TypeInfo, get_type_info, get_type_name, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_child, ir_unwrap_pub_node
 from ir_common import ir_base_decl_name
 from ir_metadata import ir_builtin_result_ok_kind, ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_list_type, ir_is_map_type, ir_is_pair_builtin_name, ir_map_call, ir_map_calls, ir_method_emit_name, ir_obj_type_is_primitive
@@ -536,7 +536,7 @@ pub fn ir_checked_struct_field_index(recv_idx: Int, field_name: String) -> Int:
     if recv_tid < 0:
         return -1
     recv_info := get_type_info(recv_tid)
-    if recv_info.kind != "struct":
+    if recv_info.kind != TypeKind.Struct:
         return -1
     for name, i in recv_info.fields:
         if name == field_name and i < recv_info.field_types.len():
@@ -551,7 +551,7 @@ pub fn ir_checked_struct_field_type(recv_idx: Int, field_name: String) -> String
     if recv_tid < 0:
         return ""
     recv_info := get_type_info(recv_tid)
-    if recv_info.kind != "struct":
+    if recv_info.kind != TypeKind.Struct:
         return ""
     for name, i in recv_info.fields:
         if name == field_name and i < recv_info.field_types.len():
@@ -568,13 +568,13 @@ fn ir_field_expr_type(node: Node) -> String:
         obj_tid := c_get_expr_type(node.children[0])
         if obj_tid >= 0:
             obj_info := get_type_info(obj_tid)
-            if obj_info.kind == "result":
+            if obj_info.kind == TypeKind.Result:
                 return ir_type_from_tid(obj_info.inner)
     if fname == "err":
         obj_tid := c_get_expr_type(node.children[0])
         if obj_tid >= 0:
             obj_info := get_type_info(obj_tid)
-            if obj_info.kind == "result":
+            if obj_info.kind == TypeKind.Result:
                 return ir_type_from_tid(obj_info.value_type)
     concrete_field_type := ir_checked_struct_field_type(node.children[0], fname)
     if concrete_field_type.len() > 0:
@@ -657,13 +657,13 @@ pub fn ir_kind_is_owned_optional_payload(kind: String) -> Bool:
 pub fn ir_value_is_already_the_optional(val_idx: Int, actual_info: TypeInfo, target_inner: String) -> Bool:
     if c_argument_widens_to_optional(val_idx):
         return false
-    if actual_info.kind == "optional" or actual_info.kind == "result":
+    if actual_info.kind == TypeKind.Optional or actual_info.kind == TypeKind.Result:
         return true
     # a name bound to `none`, or an `if` whose branches all are, holds the
     # empty shell already
     if c_get_expr_type(val_idx) == TID_NONE:
         return true
-    return actual_info.kind == "tuple" and target_inner != "tuple"
+    return actual_info.kind == TypeKind.Tuple and target_inner != "tuple"
 
 # true when val_idx is an empty collection literal the checker gave a
 # collection type, so its own emission picks the tagged constructor.
@@ -708,14 +708,14 @@ pub fn ir_method_receiver_type(node: Node) -> String:
     recv_tid := c_get_expr_type(node.children[0])
     if recv_tid >= 0:
         recv_info := get_type_info(recv_tid)
-        if recv_info.kind == "channel" and recv_info.inner >= 0:
+        if recv_info.kind == TypeKind.Channel and recv_info.inner >= 0:
             return "channel:" + ir_type_from_tid(recv_info.inner)
-        if recv_info.kind == "task" and recv_info.inner >= 0:
+        if recv_info.kind == TypeKind.Task and recv_info.inner >= 0:
             return "task:" + ir_type_from_tid(recv_info.inner)
         # a tag-only enum is an integer to the emitter, so its type name is
         # lost in the conversion below and a method from its impl block would
         # be emitted as a call to the bare method name.
-        if recv_info.kind == "enum" and ir_type_from_tid(recv_tid) == "int":
+        if recv_info.kind == TypeKind.Enum and ir_type_from_tid(recv_tid) == "int":
             if ir_lookup_impl_method_name(recv_info.name, ir_plain_method_name(node.value)).len() > 0:
                 return recv_info.name
         # a bytes-keyed set or map dispatches to its own runtime entry
@@ -750,7 +750,7 @@ pub fn ir_optional_payload_rc_kind(opt_tid: Int) -> String:
     if opt_tid < 0:
         return ""
     info := get_type_info(opt_tid)
-    if info.kind != "optional" or info.inner < 0:
+    if info.kind != TypeKind.Optional or info.inner < 0:
         return ""
     return ir_rc_kind(ir_type_from_tid(info.inner))
 
@@ -847,7 +847,7 @@ pub fn ir_string_lit_single_byte(raw: String) -> Int:
 # primitives with tids >= 0, so they are named rather than caught by the
 # sign check.
 pub fn ir_plain_compare_operand_ok(tid: Int, info: TypeInfo) -> Bool:
-    return tid >= 0 and tid != TID_ERR and tid != TID_NONE and info.kind != "optional"
+    return tid >= 0 and tid != TID_ERR and tid != TID_NONE and info.kind != TypeKind.Optional
 
 # the scalar / string / bytes value operators: float arithmetic, string concat
 # and ordered comparison (which call the runtime rather than compare pointers),
@@ -921,7 +921,7 @@ pub fn ir_callee_is_function_expr(callee_idx: Int, callee_node: Node) -> Bool:
     callee_tid := c_get_expr_type(callee_idx)
     if callee_tid < 0:
         return false
-    return get_type_info(callee_tid).kind == "function"
+    return get_type_info(callee_tid).kind == TypeKind.Function
 
 # whether a value of this type is a plain machine word with no count: an
 # Int, a Float or a Bool. this names the types outright rather than taking
@@ -1237,7 +1237,7 @@ pub fn ir_variant_receiver_enum_name(recv_idx: Int) -> String:
             if get_node(get_generic_declaration_index(node.value)).kind != "enum_decl":
                 return ""
             tid := c_get_expr_type(recv_idx)
-            if tid >= 0 and get_type_info(tid).kind == "enum":
+            if tid >= 0 and get_type_info(tid).kind == TypeKind.Enum:
                 base := ir_strip_type_args(get_type_name(tid))
                 if ir_enum_variant_lists.contains_key(base):
                     return base
@@ -1307,7 +1307,7 @@ pub fn ir_struct_args_have_names(arg_nodes: List[Int]) -> Bool:
 pub fn ir_ctor_field_count(sname: String, tid: Int) -> Int:
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == "struct":
+        if info.kind == TypeKind.Struct:
             return info.fields.len()
     return ir_struct_field_count(sname)
 
@@ -1315,7 +1315,7 @@ pub fn ir_ctor_field_count(sname: String, tid: Int) -> Int:
 pub fn ir_ctor_field_name_at(sname: String, tid: Int, field_index: Int) -> String:
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == "struct" and field_index >= 0 and field_index < info.fields.len():
+        if info.kind == TypeKind.Struct and field_index >= 0 and field_index < info.fields.len():
             return info.fields[field_index]
     return ir_struct_field_name_at(sname, field_index)
 
@@ -1324,7 +1324,7 @@ pub fn ir_ctor_field_name_at(sname: String, tid: Int, field_index: Int) -> Strin
 pub fn ir_ctor_field_inner_type_name(sname: String, tid: Int, field_name: String) -> String:
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == "struct":
+        if info.kind == TypeKind.Struct:
             for name, i in info.fields:
                 if name == field_name and i < info.field_types.len():
                     return ir_optional_inner_type_of_tid(info.field_types[i])
@@ -1334,7 +1334,7 @@ pub fn ir_ctor_field_inner_type_name(sname: String, tid: Int, field_name: String
 pub fn ir_ctor_field_tid(sname: String, tid: Int, field_name: String) -> Int:
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == "struct":
+        if info.kind == TypeKind.Struct:
             for name, i in info.fields:
                 if name == field_name and i < info.field_types.len():
                     return info.field_types[i]
@@ -1344,7 +1344,7 @@ pub fn ir_ctor_field_tid(sname: String, tid: Int, field_name: String) -> Int:
 pub fn ir_ctor_field_type_name(sname: String, tid: Int, field_name: String) -> String:
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == "struct":
+        if info.kind == TypeKind.Struct:
             for name, i in info.fields:
                 if name == field_name and i < info.field_types.len():
                     return ir_type_from_tid(info.field_types[i])
@@ -1368,7 +1368,7 @@ pub fn ir_await_retkind(idx: Int) -> String:
     tid := c_get_expr_type(idx)
     if tid < 0:
         return "unknown"
-    if get_type_info(tid).kind == "result":
+    if get_type_info(tid).kind == TypeKind.Result:
         return "tuple"
     name := ir_type_from_tid(tid)
     return if ir_rc_kind(name).len() > 0: ir_retkind(name) else: "unknown"
@@ -1378,7 +1378,7 @@ pub fn ir_await_retkind(idx: Int) -> String:
 # function's own ok kind (a forwarded result has the function's type) and to
 # a String error.
 pub fn ir_result_payload_rc_kind(box_tid: Int, slot: String) -> String:
-    if box_tid >= 0 and get_type_info(box_tid).kind == "result":
+    if box_tid >= 0 and get_type_info(box_tid).kind == TypeKind.Result:
         return ir_rc_kind(ir_result_field_kind(box_tid, slot))
     if slot == "err":
         return "string"
@@ -1471,7 +1471,7 @@ pub fn ir_optional_inner_type_of_tid(tid: Int) -> String:
     if tid < 0:
         return ""
     info := get_type_info(tid)
-    if info.kind == "optional" and info.inner >= 0:
+    if info.kind == TypeKind.Optional and info.inner >= 0:
         return ir_type_from_tid(info.inner)
     return ""
 
@@ -1496,7 +1496,7 @@ pub fn ir_enter_return_type(decl_idx: Int):
     tid := c_declared_return_type(decl_idx)
     ir_current_func_result_depth = ir_tid_result_depth(tid)
     ir_current_func_returns_result = ir_current_func_result_depth > 0
-    is_optional := tid >= 0 and get_type_info(tid).kind == "optional"
+    is_optional := tid >= 0 and get_type_info(tid).kind == TypeKind.Optional
     ir_current_func_optional_inner_kind = if is_optional: ir_kind_or_unknown(get_type_info(tid).inner) else: ""
     ir_current_func_miss_fails = ir_fn_miss_fails(decl_idx)
 
@@ -1517,7 +1517,7 @@ pub fn ir_fn_miss_fails(fn_idx: Int) -> Bool:
 pub fn ir_tid_result_depth(tid: Int) -> Int:
     mut depth := 0
     mut cur := tid
-    while cur >= 0 and get_type_info(cur).kind == "result":
+    while cur >= 0 and get_type_info(cur).kind == TypeKind.Result:
         depth += 1
         cur = get_type_info(cur).inner
     return depth
@@ -1557,12 +1557,12 @@ fn ir_checked_receiver_tid(recv_idx: Int, type_name: String) -> Int:
     if tid < 0:
         return -1
     mut info := get_type_info(tid)
-    if info.kind == "optional" or info.kind == "result":
+    if info.kind == TypeKind.Optional or info.kind == TypeKind.Result:
         if info.inner < 0:
             return -1
         tid = info.inner
         info = get_type_info(tid)
-    if info.kind != "struct" and info.kind != "enum":
+    if info.kind != TypeKind.Struct and info.kind != TypeKind.Enum:
         return -1
     if info.name != type_name:
         return -1

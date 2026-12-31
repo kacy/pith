@@ -1,0 +1,65 @@
+# safe counterparts to frozen_drop_changes_part and guarded_callback_escape:
+# a frozen field may hold a value whose `drop` only reads its parts or mutates under its own guard,
+# and a callback inside `locked` may collect copies of guarded elements into a local that a closure
+# takes out of the block.
+guard mu:
+    mut held: List[List[Int]] := [[1, 2], [3]]
+
+struct ReadOnlyDrop:
+    pub lines: List[String]
+
+impl Drop for ReadOnlyDrop:
+    fn drop():
+        if self.lines.is_empty():
+            print("empty")
+
+struct GuardedDrop:
+    guard lock:
+        mut lines: List[String]
+
+impl Drop for GuardedDrop:
+    fn drop():
+        locked self.lock:
+            self.lines.clear()
+
+struct FrozenRead:
+    pub frozen item: ReadOnlyDrop
+
+struct FrozenGuarded:
+    pub frozen item: GuardedDrop
+
+fn read_item(x: FrozenRead) -> Int:
+    return x.item.lines.len()
+
+fn read_guarded(x: FrozenGuarded) -> Int:
+    locked x.item.lock:
+        return x.item.lines.len()
+
+fn put(into: List[List[Int]], r: List[Int]) -> Int:
+    into.push(r)
+    return 1
+
+fn sum_rows(rows: List[List[Int]]) -> Int:
+    mut total := 0
+    for r in rows:
+        for v in r:
+            total += v
+    return total
+
+fn main():
+    fr := FrozenRead(ReadOnlyDrop(["a", "b"]))
+    fg := FrozenGuarded(GuardedDrop(["c", "d", "e"]))
+    a := spawn read_item(fr)
+    b := spawn read_item(fr)
+    c := spawn read_guarded(fg)
+    d := spawn read_guarded(fg)
+
+    mut job := fn() => 0
+    locked mu:
+        out: List[List[Int]] := []
+        n := held.map(fn(r: List[Int]) => put(out, r.copy()))
+        job = fn() => sum_rows(out)
+
+    print("frozen read {await a} {await b}")
+    print("frozen guarded {await c} {await d}")
+    print("copied callback {job()}")

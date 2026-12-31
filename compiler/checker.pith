@@ -12,7 +12,7 @@
 # what the modules of the checker share is in checker_state.pith, and what the later passes read
 # as well is in checker_tables.pith. the `c_` at the start of some names has no meaning.
 
-from types import TypeInfo, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, lookup_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
+from types import TypeKind, TypeInfo, ti_function, ti_optional, ti_result, ti_tuple, ti_task, add_type_info, lookup_type_id, get_type_info, get_type_name, is_array_type, is_numeric_type, is_integer_type, is_error_type, is_none_type, TID_INT, TID_FLOAT, TID_BOOL, TID_STRING, TID_BYTES, TID_VOID, TID_ERR, TID_NONE, TID_POINTER, type_text
 from type_names import is_builtin_type_name, module_of_type, rename_late_body, written_name
 from parser import is_deferred_body, parse_deferred_body, parser_diagnostics, parser_has_errors
 from scope import create_scope, binding_is_captured_past, define_binding, define_binding_at, lookup_binding, lookup_binding_index, lookup_binding_decl_node, binding_module_of_decl, lookup_binding_decl_node_in_module, binding_is_module_level, binding_is_local, set_binding_type_at, lookup_binding_index_preferring, binding_type_at, binding_decl_node_at, set_defining_module, binding_mutable_at, get_scope_return_type, is_in_loop_scope, create_function_scope, create_loop_scope
@@ -401,7 +401,7 @@ fn check_function_declaration(node: Node):
     if fn_tid < 0:
         return
     fn_info := get_type_info(fn_tid)
-    if fn_info.kind == "function":
+    if fn_info.kind == TypeKind.Function:
         check_function_with(node, fn_info.param_types, fn_info.return_type)
 
 # check a function's body against the types of its signature.
@@ -496,7 +496,7 @@ fn check_impl_header(target_idx: Int, interface_idx: Int) -> Bool:
             report_error_with_fix_at(target_idx, "E327", "an `impl` for {name} needs an interface", "write `impl SomeInterface for {name}:`, or a function with a parameter of type {name}")
         return interface_idx >= 0
     kind := get_type_info(tid).kind
-    if kind != "struct" and kind != "enum":
+    if kind != TypeKind.Struct and kind != TypeKind.Enum:
         report_error_with_fix_at(target_idx, "E327", "{name} can't have an `impl`", "put the value in a struct, or write a function with a parameter of type {name}")
         return false
     return true
@@ -690,7 +690,7 @@ fn check_drop_implementation(node: Node, concrete_name: String, method_start: In
         tid := lookup_type_id(concrete_name)
         if tid < 0:
             return
-        is_struct = get_type_info(tid).kind == "struct"
+        is_struct = get_type_info(tid).kind == TypeKind.Struct
     if not is_struct:
         report_error("E268", prefix + "only a struct can implement Drop")
         return
@@ -1106,7 +1106,7 @@ fn check_sorted_copy_is_used(node_idx: Int, node: Node):
     if node.kind != "method_call" or node.value != "sort" or node.children.len() == 0:
         return
     receiver := c_get_expr_type(node.children[0])
-    if receiver >= 0 and get_type_info(receiver).kind == "list":
+    if receiver >= 0 and get_type_info(receiver).kind == TypeKind.List:
         report_error_with_fix_at(node_idx, "E322", "sort returns a sorted copy, and nothing uses it here", "assign it, as in `xs = xs.sort()`")
 
 # ---------------------------------------------------------------
@@ -1132,7 +1132,7 @@ fn check_errdefer_statement(node: Node, scope_id: Int):
     if ret_type < 0:
         report_error("E260", "errdefer is only allowed inside a function")
         return
-    if get_type_info(ret_type).kind != "result":
+    if get_type_info(ret_type).kind != TypeKind.Result:
         report_error_with_fix("E260", "errdefer is only meaningful in a function returning a result (`T!`)", "use `defer` for cleanup that must always run, or give the function a `T!` return type")
         return
     check_defer_body(node, scope_id)
@@ -1300,7 +1300,7 @@ fn is_mutex_or_mutex_list(t: Int) -> Bool:
     if get_type_name(t) == "Mutex":
         return true
     info := get_type_info(t)
-    return info.kind == "list" and get_type_name(info.inner) == "Mutex"
+    return info.kind == TypeKind.List and get_type_name(info.inner) == "Mutex"
 
 # ---------------------------------------------------------------
 # parameters, their defaults and labels
@@ -1372,7 +1372,7 @@ fn check_parameter_defaults(decl_node: Node, param_types: List[Int], scope_id: I
             elif param_idx < param_types.len() and not is_error_type(param_types[param_idx]):
                 param_tid := param_types[param_idx]
                 if node_kind(expr) == "none_lit":
-                    if get_type_info(param_tid).kind != "optional":
+                    if get_type_info(param_tid).kind != TypeKind.Optional:
                         report_error_at(expr, "E219", "the default of parameter '" + pname + "' is none, but its type " + type_text(param_tid) + " is not optional")
                 else:
                     default_tid := c_check_expr(expr, scope_id)
@@ -1383,7 +1383,7 @@ fn check_parameter_defaults(decl_node: Node, param_types: List[Int], scope_id: I
 # the type in an optional, or the type itself.
 pub fn optional_inner_or_self(tid: Int) -> Int:
     info := get_type_info(tid)
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         return info.inner
     return tid
 
@@ -1396,7 +1396,7 @@ fn is_constant_default(expr: Int) -> Bool:
         return inner == "int_lit" or inner == "float_lit"
     if kind == "field_access" and node_child_count(expr) == 1 and node_kind(node_child(expr, 0)) == "ident":
         tid := lookup_type_id(node_value(node_child(expr, 0)))
-        if tid >= 0 and get_type_info(tid).kind == "enum":
+        if tid >= 0 and get_type_info(tid).kind == TypeKind.Enum:
             return true
     return false
 
@@ -1584,7 +1584,7 @@ fn types_compare(a: Int, b: Int) -> Bool:
     if a == b or optional_plain_comparison(a, b):
         return true
     kind := get_type_info(a).kind
-    has_shape := kind == "optional" or kind == "tuple" or kind == "result"
+    has_shape := kind == TypeKind.Optional or kind == TypeKind.Tuple or kind == TypeKind.Result
     return has_shape and get_type_info(b).kind == kind and types_structurally_equal(a, b)
 
 # `x == 5` with `x: Int?`: one side is an optional, and the other a plain value of its inner type.
@@ -1605,9 +1605,9 @@ fn optional_plain_comparison(a: Int, b: Int) -> Bool:
 # which layers its own guards and the recording side effect on top.
 fn optional_accepts_plain(opt_tid: Int, plain_tid: Int) -> Bool:
     opt_info := get_type_info(opt_tid)
-    if opt_info.kind != "optional" or opt_info.inner < 0:
+    if opt_info.kind != TypeKind.Optional or opt_info.inner < 0:
         return false
-    if get_type_info(plain_tid).kind == "optional":
+    if get_type_info(plain_tid).kind == TypeKind.Optional:
         return false
     if opt_info.inner == plain_tid:
         return true
@@ -1617,7 +1617,7 @@ fn value_matches_optional_target(value_idx: Int, actual_tid: Int, expected_tid: 
     if expected_tid < 0:
         return false
     expected_info := get_type_info(expected_tid)
-    if expected_info.kind != "optional":
+    if expected_info.kind != TypeKind.Optional:
         return false
     value_node := get_node(value_idx)
     if value_node.kind == "none_lit":
@@ -1656,7 +1656,7 @@ fn argument_widens_to_optional(expr_idx: Int, actual_tid: Int, expected_tid: Int
     if types_structurally_equal(actual_tid, expected_tid):
         return false
     expected_info := get_type_info(expected_tid)
-    if expected_info.kind != "optional" or expected_info.inner < 0:
+    if expected_info.kind != TypeKind.Optional or expected_info.inner < 0:
         return false
     if actual_tid != expected_info.inner and types_structurally_equal(actual_tid, expected_info.inner) == false:
         # a concrete value into an optional interface converts, then wraps
@@ -1690,21 +1690,21 @@ fn result_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: In
     if is_error_type(actual_tid) or is_error_type(expected_tid):
         return false
     expected_info := get_type_info(expected_tid)
-    if expected_info.kind != "result" or expected_info.inner < 0:
+    if expected_info.kind != TypeKind.Result or expected_info.inner < 0:
         return false
     # a result is the ok value of a deeper one, as a `T` is of a `T!` where T is `Int!`
     if types_structurally_equal(actual_tid, expected_tid):
         return false
     ok_tid := expected_info.inner
     if is_none_type(actual_tid):
-        if get_type_info(ok_tid).kind == "optional":
+        if get_type_info(ok_tid).kind == TypeKind.Optional:
             program.result_widened_arguments.insert(value_idx, expected_tid)
             return true
         return false
     if actual_tid == ok_tid or types_structurally_equal(actual_tid, ok_tid):
         program.result_widened_arguments.insert(value_idx, expected_tid)
         return true
-    if get_type_info(ok_tid).kind == "optional" and argument_widens_to_optional(value_idx, actual_tid, ok_tid):
+    if get_type_info(ok_tid).kind == TypeKind.Optional and argument_widens_to_optional(value_idx, actual_tid, ok_tid):
         program.result_widened_arguments.insert(value_idx, expected_tid)
         return true
     if interface_value_accepts(value_idx, actual_tid, ok_tid):
@@ -1721,7 +1721,7 @@ fn optional_target_accepts_value(value_idx: Int, actual_tid: Int, expected_tid: 
         return true
     if value_matches_optional_target(value_idx, actual_tid, expected_tid) == false:
         # a concrete value into an optional interface converts, then wraps
-        if expected_tid >= 0 and get_type_info(expected_tid).kind == "optional":
+        if expected_tid >= 0 and get_type_info(expected_tid).kind == TypeKind.Optional:
             if interface_value_accepts(value_idx, actual_tid, get_type_info(expected_tid).inner):
                 program.optional_widened_arguments.insert(value_idx, true)
                 return true
@@ -1758,10 +1758,10 @@ fn container_for_empty_literal(literal_idx: Int, target_tid: Int) -> Int:
     if target_tid < 0 or is_error_type(target_tid):
         return TID_ERR
     info := get_type_info(target_tid)
-    if info.kind == "optional" or info.kind == "result":
+    if info.kind == TypeKind.Optional or info.kind == TypeKind.Result:
         return container_for_empty_literal(literal_idx, info.inner)
     kind := node_kind(literal_idx)
-    if info.kind == kind or (kind == "map" and info.kind == "set"):
+    if info.kind.name() == kind or (kind == "map" and info.kind == TypeKind.Set):
         return target_tid
     return TID_ERR
 
@@ -1870,15 +1870,15 @@ fn untyped_literal_misfit(literal_idx: Int, expected_tid: Int) -> (Int, Int):
     if node.kind != "list" and node.kind != "map" and node.kind != "set":
         return (-1, -1)
     info := get_type_info(expected_tid)
-    if info.kind == "optional" or info.kind == "result":
+    if info.kind == TypeKind.Optional or info.kind == TypeKind.Result:
         return untyped_literal_misfit(literal_idx, info.inner)
-    if (node.kind == "list" and info.kind == "list") or (node.kind == "set" and info.kind == "set"):
+    if (node.kind == "list" and info.kind == TypeKind.List) or (node.kind == "set" and info.kind == TypeKind.Set):
         for child in node.children:
             misfit := untyped_literal_misfit(child, info.inner)
             if misfit.0 >= 0:
                 return misfit
         return (-1, -1)
-    if node.kind == "map" and info.kind == "map":
+    if node.kind == "map" and info.kind == TypeKind.Map:
         for entry_idx in node.children:
             entry := get_node(entry_idx)
             if entry.kind == "entry" and entry.children.len() >= 2:
@@ -1889,7 +1889,7 @@ fn untyped_literal_misfit(literal_idx: Int, expected_tid: Int) -> (Int, Int):
                 if value_misfit.0 >= 0:
                     return value_misfit
         return (-1, -1)
-    if node.kind == "map" and info.kind == "set" and node.children.len() == 0:
+    if node.kind == "map" and info.kind == TypeKind.Set and node.children.len() == 0:
         return (-1, -1)
     return (literal_idx, expected_tid)
 
@@ -1934,29 +1934,29 @@ fn propagate_expected_collection_type(literal_idx: Int, expected_tid: Int):
     # and the emitter wraps it in the Some. without the inner type `{}` for a
     # Map[String, String]? field built a map that owned none of its strings,
     # and for a Set[String]? field it built a map.
-    if expected_info.kind == "optional" and expected_info.inner >= 0:
+    if expected_info.kind == TypeKind.Optional and expected_info.inner >= 0:
         if is_collection_literal(node.kind):
             propagate_expected_collection_type(literal_idx, expected_info.inner)
         return
-    if node.kind == "list" and expected_info.kind == "list":
+    if node.kind == "list" and expected_info.kind == TypeKind.List:
         c_set_expr_type(literal_idx, expected_tid)
         for child in node.children:
             propagate_expected_collection_type(child, expected_info.inner)
-    elif node.kind == "set" and expected_info.kind == "set":
+    elif node.kind == "set" and expected_info.kind == TypeKind.Set:
         c_set_expr_type(literal_idx, expected_tid)
         for child in node.children:
             propagate_expected_collection_type(child, expected_info.inner)
-    elif node.kind == "map" and expected_info.kind == "map":
+    elif node.kind == "map" and expected_info.kind == TypeKind.Map:
         c_set_expr_type(literal_idx, expected_tid)
         for entry_idx in node.children:
             entry := get_node(entry_idx)
             if entry.kind == "entry" and entry.children.len() >= 2:
                 propagate_expected_collection_type(entry.children[1], expected_info.value_type)
-    elif node.kind == "tuple" and expected_info.kind == "tuple" and node.children.len() == expected_info.elements.len():
+    elif node.kind == "tuple" and expected_info.kind == TypeKind.Tuple and node.children.len() == expected_info.elements.len():
         c_set_expr_type(literal_idx, expected_tid)
         for child, i in node.children:
             propagate_expected_collection_type(child, expected_info.elements[i])
-    elif node.kind == "map" and expected_info.kind == "set" and node.children.len() == 0:
+    elif node.kind == "map" and expected_info.kind == TypeKind.Set and node.children.len() == 0:
         # `{}` is also how an empty set is written, and it parses as a map. the emitter reads the
         # type that is recorded here to build a set. every `add` to a map in its place would be
         # lost.
@@ -2003,7 +2003,7 @@ fn literal_element_coerces(value_idx: Int, expected_tid: Int, scope_id: Int) -> 
     if is_collection_literal(node.kind):
         return collection_literal_coerces(value_idx, expected_tid, scope_id)
     expected_info := get_type_info(expected_tid)
-    if expected_info.kind == "optional":
+    if expected_info.kind == TypeKind.Optional:
         if node.kind == "none_lit":
             return true
         inner_type := checked_element_type(value_idx, scope_id)
@@ -2033,9 +2033,9 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
     # an optional of a container takes the literal of the container, and the emitter puts the Some
     # around it: `{"a": [1, 2]}` for a `Map[String, List[Int]?]`, or `[1]` for a `List[Int?]?`,
     # where the elements have to be wrapped as well
-    if target_info.kind == "optional" and target_info.inner >= 0:
+    if target_info.kind == TypeKind.Optional and target_info.inner >= 0:
         inner_info := get_type_info(target_info.inner)
-        if not ["list", "map", "set", "tuple"].contains(inner_info.kind):
+        if inner_info.kind != TypeKind.List and inner_info.kind != TypeKind.Map and inner_info.kind != TypeKind.Set and inner_info.kind != TypeKind.Tuple:
             return false
         if collection_literal_coerces(value_idx, target_info.inner, scope_id) == false:
             return false
@@ -2043,22 +2043,22 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
         # around it is the emitter's to build, which is what this records.
         program.optional_widened_arguments.insert(value_idx, true)
         return true
-    if node.kind == "list" and target_info.kind == "array":
+    if node.kind == "list" and target_info.kind == TypeKind.Array:
         note_literal_target(value_idx, target_tid)
         return c_get_expr_type(value_idx) == target_tid or c_check_expr(value_idx, scope_id) == target_tid
-    if node.kind == "list" and target_info.kind == "list":
+    if node.kind == "list" and target_info.kind == TypeKind.List:
         for child in node.children:
             if literal_element_coerces(child, target_info.inner, scope_id) == false:
                 return false
         propagate_expected_collection_type(value_idx, target_tid)
         return true
-    if node.kind == "set" and target_info.kind == "set":
+    if node.kind == "set" and target_info.kind == TypeKind.Set:
         for child in node.children:
             if literal_element_coerces(child, target_info.inner, scope_id) == false:
                 return false
         propagate_expected_collection_type(value_idx, target_tid)
         return true
-    if node.kind == "map" and target_info.kind == "map":
+    if node.kind == "map" and target_info.kind == TypeKind.Map:
         for entry_idx in node.children:
             entry := get_node(entry_idx)
             if entry.kind == "entry" and entry.children.len() >= 2:
@@ -2068,7 +2068,7 @@ fn collection_literal_coerces(value_idx: Int, target_tid: Int, scope_id: Int) ->
                     return false
         propagate_expected_collection_type(value_idx, target_tid)
         return true
-    if node.kind == "tuple" and target_info.kind == "tuple" and node.children.len() == target_info.elements.len():
+    if node.kind == "tuple" and target_info.kind == TypeKind.Tuple and node.children.len() == target_info.elements.len():
         for child, i in node.children:
             if not literal_element_coerces(child, target_info.elements[i], scope_id):
                 return false
@@ -2188,7 +2188,7 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
                 gbase := generic_enum_construction_base(val_node)
                 if gbase != "":
                     ainfo := get_type_info(annotated)
-                    if ainfo.kind == "enum" and strip_generic_params(ainfo.name) == gbase:
+                    if ainfo.kind == TypeKind.Enum and strip_generic_params(ainfo.name) == gbase:
                         c_set_expr_type(node.children[1], annotated)
                         val_type = annotated
             if optional_target_accepts_value(node.children[1], val_type, annotated):
@@ -2241,7 +2241,7 @@ fn check_tuple_binding(node_idx: Int, scope_id: Int):
     mut val_type := c_check_expr(node.children[0], scope_id)
     if is_error_type(val_type) == false:
         info := get_type_info(val_type)
-        if info.kind != "tuple":
+        if info.kind != TypeKind.Tuple:
             report_error("E228", "a binding of {count} names in parentheses needs a tuple, got " + type_text(val_type))
             val_type = TID_ERR
         elif info.elements.len().to_string() != count:
@@ -2275,7 +2275,7 @@ fn check_weak_binding(node_idx: Int, scope_id: Int, name: String):
     if is_error_type(val_type):
         define_binding_at(scope_id, name, val_type, false, node_idx)
         return
-    if get_type_info(val_type).kind != "struct":
+    if get_type_info(val_type).kind != TypeKind.Struct:
         report_error_at(val_idx, "E261", "a weak binding must hold a struct value, got " + type_text(val_type))
         define_binding_at(scope_id, name, TID_ERR, false, node_idx)
         return
@@ -2409,15 +2409,15 @@ fn check_assignment(node_idx: Int, scope_id: Int):
     # a tuple and a result are values, and nothing stores into a part of one
     if is_field:
         whole_tid := c_get_expr_type(target_node.children[0])
-        whole_kind := if whole_tid >= 0: get_type_info(whole_tid).kind else: ""
-        if whole_kind == "tuple":
+        whole_kind := if whole_tid >= 0: get_type_info(whole_tid).kind else: TypeKind.Error
+        if whole_kind == TypeKind.Tuple:
             report_error_with_fix("E313", "cannot assign to element " + target_node.value + " of a tuple: the value is immutable", "build a new tuple, or use a struct for fields that change")
             return
-        if whole_kind == "result":
+        if whole_kind == TypeKind.Result:
             report_error_with_fix("E313", "cannot assign to '" + target_node.value + "' of a result: the value is immutable", "assign a new result to the variable")
             return
         # a method or a variant is reached with a dot as well, and holds no value
-        if not is_error_type(target_type) and not (whole_kind == "struct" and get_type_info(whole_tid).fields.contains(target_node.value)):
+        if not is_error_type(target_type) and not (whole_kind == TypeKind.Struct and get_type_info(whole_tid).fields.contains(target_node.value)):
             report_error_with_fix_at(target_idx, "E328", "cannot assign to '{target_node.value}', which is not a field", "assign to a variable, a field or an element")
             return
     # a String and a Bytes value are immutable, and nothing in the runtime stores into one
@@ -2438,14 +2438,14 @@ fn check_assignment(node_idx: Int, scope_id: Int):
             if slot >= 0:
                 val_info := get_type_info(val_type)
                 mut promoted := -1
-                if val_info.kind == "optional":
+                if val_info.kind == TypeKind.Optional:
                     # already an optional: adopt it rather than wrap it again.
                     # the emitter aliases the value's own shell here, so
                     # recording an optional-of-optional described something
                     # nobody built and the second unwrap read the payload as a
                     # shell address.
                     promoted = val_type
-                elif val_type != TID_VOID and val_info.kind != "result":
+                elif val_type != TID_VOID and val_info.kind != TypeKind.Result:
                     promoted = add_type_info(ti_optional(val_type))
                 # a void call and a result have no optional to be: leaving
                 # promoted unset falls through to the ordinary check, which
@@ -2519,14 +2519,14 @@ fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_i
     actual_node := get_node(expr_idx)
     exp_info := get_type_info(expected)
     if actual_node.kind == "none_lit":
-        if exp_info.kind == "optional":
+        if exp_info.kind == TypeKind.Optional:
             return
     # a literal with elements takes the declared type through every nested
     # literal, as it does under an annotated binding. `return [{}]` from a
     # `-> List[Map[String, String]]` otherwise built an inner map that took
     # no count of the strings stored into it.
     if actual_node.kind == "list" or actual_node.kind == "map" or actual_node.kind == "set":
-        literal_target := if exp_info.kind == "result": exp_info.inner else: expected
+        literal_target := if exp_info.kind == TypeKind.Result: exp_info.inner else: expected
         if collection_literal_coerces(expr_idx, literal_target, scope_id):
             return
     if is_error_type(actual):
@@ -2536,7 +2536,7 @@ fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_i
     # allow returning inner type from result-returning function. the
     # structural check covers a tuple inner ((Int, Int)!), whose tid is
     # not interned to a single value the way named types are.
-    if exp_info.kind == "result":
+    if exp_info.kind == TypeKind.Result:
         if actual == exp_info.inner:
             return
         if types_structurally_equal(actual, exp_info.inner):
@@ -2544,12 +2544,12 @@ fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_i
         # a plain value as the payload of a `T?!` return widens into the
         # optional first, recorded like any other widening so the emitter
         # builds the some inside the ok box
-        if get_type_info(exp_info.inner).kind == "optional" and argument_widens_to_optional(expr_idx, actual, exp_info.inner):
+        if get_type_info(exp_info.inner).kind == TypeKind.Optional and argument_widens_to_optional(expr_idx, actual, exp_info.inner):
             return
     # a plain value goes into an optional that the function returns. the emitter needs the record,
     # since it can't tell from the kind alone: `return inner` with `inner: (Int, String)?` from a
     # function that returns `((Int, String)?)?` still needs its second Some.
-    if exp_info.kind == "optional":
+    if exp_info.kind == TypeKind.Optional:
         if actual == exp_info.inner or types_structurally_equal(actual, exp_info.inner):
             argument_widens_to_optional(expr_idx, actual, expected)
             return
@@ -2557,9 +2557,9 @@ fn check_return_value_against(expr_idx: Int, actual: Int, expected: Int, scope_i
     # a result's payload
     if interface_value_accepts(expr_idx, actual, expected):
         return
-    if exp_info.kind == "optional" and argument_widens_to_optional(expr_idx, actual, expected):
+    if exp_info.kind == TypeKind.Optional and argument_widens_to_optional(expr_idx, actual, expected):
         return
-    if exp_info.kind == "result" and interface_value_accepts(expr_idx, actual, exp_info.inner):
+    if exp_info.kind == TypeKind.Result and interface_value_accepts(expr_idx, actual, exp_info.inner):
         return
     # check structural equality (tuples)
     if types_structurally_equal(actual, expected):
@@ -2581,7 +2581,7 @@ fn check_fail_statement(node: Node, scope_id: Int):
         report_error("E231", "fail outside of function")
         return
     ret_info := get_type_info(ret_type)
-    if ret_info.kind != "result":
+    if ret_info.kind != TypeKind.Result:
         report_error("E234", "fail requires function to return a result type")
         return
     if node.children.len() < 1:
@@ -2819,7 +2819,7 @@ fn match_let_pattern(pat_idx: Int, subj_idx: Int, branch_scope: Int, outer_scope
         note_nested_binding_name(pat.value, pat_idx, branch_scope)
         reject_variant_named_binding(pat_idx, pat.value, subj_type)
         info := get_type_info(subj_type)
-        if info.kind == "optional":
+        if info.kind == TypeKind.Optional:
             define_binding_at(branch_scope, pat.value, info.inner, false, pat_idx)
             return
         report_error("E245", form + " with a bare binding needs an optional subject, got " + type_text(subj_type))
@@ -2862,7 +2862,7 @@ fn check_while_let_statement(node: Node, scope_id: Int):
 # type with substitution.
 fn iterator_element_type(iter_type: Int) -> Int:
     info := get_type_info(iter_type)
-    if info.kind != "struct":
+    if info.kind != TypeKind.Struct:
         return -1
     type_name := get_type_name(iter_type)
     # the receiver's tid names the exact declaration; the name-keyed
@@ -2903,7 +2903,7 @@ fn iterator_element_type(iter_type: Int) -> Int:
     ret_tid := collect_function_return_type_with_subst(method_node, struct_params, struct_args)
     leave_signature_scope(signature_scope)
     ret_info := get_type_info(ret_tid)
-    if ret_info.kind != "optional":
+    if ret_info.kind != TypeKind.Optional:
         return -1
     return ret_info.inner
 
@@ -2934,12 +2934,12 @@ fn check_for_statement(node: Node, scope_id: Int):
         iter_info := get_type_info(iter_type)
         if iter_type == TID_STRING:
             elem_type = TID_STRING
-        elif iter_info.kind == "list" or iter_info.kind == "array":
+        elif iter_info.kind == TypeKind.List or iter_info.kind == TypeKind.Array:
             elem_type = iter_info.inner
-        elif iter_info.kind == "map":
+        elif iter_info.kind == TypeKind.Map:
             elem_type = iter_info.key_type
             second_type = iter_info.value_type
-        elif iter_info.kind == "set":
+        elif iter_info.kind == TypeKind.Set:
             elem_type = iter_info.inner
         else:
             # iterator protocol: a struct with a `next() -> T?` method is iterable,
@@ -3218,7 +3218,7 @@ fn queue_text_methods(tid: Int, seen: Map[Int, Bool]):
 # the `show() -> String` that makes the text of a value of type `tid`, or -1. a method of
 # that name with another signature is like any other method.
 pub fn c_text_method(tid: Int) -> Int:
-    if tid < 0 or get_type_info(tid).kind != "struct":
+    if tid < 0 or get_type_info(tid).kind != TypeKind.Struct:
         return -1
     decl_idx := c_user_method(tid, "show")
     if decl_idx < 0:
@@ -3246,28 +3246,28 @@ fn type_has_text(tid: Int, seen: Map[Int, Bool]) -> Bool:
         return true
     seen.insert(tid, true)
     info := get_type_info(tid)
-    if info.kind == "primitive":
+    if info.kind == TypeKind.Primitive:
         return info.name == "String" or info.name == "Int" or info.name == "UInt" or info.name == "Int8" or info.name == "Int16" or info.name == "Int32" or info.name == "Int64" or info.name == "UInt8" or info.name == "UInt16" or info.name == "UInt32" or info.name == "UInt64" or info.name == "Float" or info.name == "Bool"
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         return type_has_text(info.inner, seen) and type_has_text(info.value_type, seen)
     # containers render as "[a, b]" / "{k: v}"; structs render through a
     # show() impl or a synthesized "Name(field: value)" form
-    if info.kind == "list" or info.kind == "set" or info.kind == "array":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Set or info.kind == TypeKind.Array:
         return type_has_text(info.inner, seen)
-    if info.kind == "map":
+    if info.kind == TypeKind.Map:
         return type_has_text(info.key_type, seen) and type_has_text(info.value_type, seen)
-    if info.kind == "struct":
+    if info.kind == TypeKind.Struct:
         if is_interface_type(tid) or is_builtin_type_name(info.name):
             return false
         return true
-    if info.kind == "tuple":
+    if info.kind == TypeKind.Tuple:
         for element in info.elements:
             if not type_has_text(element, seen):
                 return false
         return true
     # an optional renders as "none" or as its payload's own text, so it is
     # stringifiable exactly when the payload is
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         return type_has_text(info.inner, seen)
     return false
 
@@ -3310,7 +3310,7 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
                 return TID_ERR
             if decl_idx >= 0:
                 check_module_binding_access(node_idx, name, decl_idx, scope_id)
-            elif node_idx != walk.checking_direct_callee_idx and is_builtin_binding(name, owned_idx) and get_type_info(binding_type_at(owned_idx)).kind == "function":
+            elif node_idx != walk.checking_direct_callee_idx and is_builtin_binding(name, owned_idx) and get_type_info(binding_type_at(owned_idx)).kind == TypeKind.Function:
                 # the emitter has no function to point at: a builtin is a call
                 # into the runtime, or code written in place of the call
                 report_error_with_fix_at(node_idx, "E323", "'" + name + "' is a builtin, and only a call can name it", "wrap it in a closure that calls '" + name + "'")
@@ -3407,23 +3407,23 @@ fn refuse_member_of_type(receiver_idx: Int, member: String) -> Bool:
     report_error_with_fix("E209", "{name} is a type, and only a value of it has '{member}'", "write '{member}' after a value of type {name}")
     return true
 
-# "list", "map" or "set" when == on a value of this type would compare
-# collection handles, including through an optional, and "" otherwise. a
+# List, Map or Set when == on a value of this type would compare
+# collection handles, including through an optional, and Error otherwise. a
 # comparison with `none` never gets here.
-fn equality_collection_kind(tid: Int) -> String:
+fn equality_collection_kind(tid: Int) -> TypeKind:
     if tid < 0:
-        return ""
+        return TypeKind.Error
     mut info := get_type_info(tid)
-    if info.kind == "optional" and info.inner >= 0:
+    if info.kind == TypeKind.Optional and info.inner >= 0:
         info = get_type_info(info.inner)
-    if info.kind == "list" or info.kind == "map" or info.kind == "set":
+    if info.kind == TypeKind.List or info.kind == TypeKind.Map or info.kind == TypeKind.Set:
         return info.kind
-    return ""
+    return TypeKind.Error
 
-fn equality_collection_fix(kind: String) -> String:
-    if kind == "list":
+fn equality_collection_fix(kind: TypeKind) -> String:
+    if kind == TypeKind.List:
         return "compare the contents with `lists_equal(a, b)` from std.collections, or `assert_eq(a, b)` in a test"
-    if kind == "set":
+    if kind == TypeKind.Set:
         return "compare the contents with `sets_equal(a, b)` from std.collections"
     return "compare the lengths, then look up each key of one map in the other"
 
@@ -3467,9 +3467,9 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
     if op == "eq" or op == "neq":
         left_is_none := left_node.kind == "none_lit" or is_none_type(left)
         right_is_none := right_node.kind == "none_lit" or is_none_type(right)
-        if left_is_none and (right_is_none or get_type_info(right).kind == "optional"):
+        if left_is_none and (right_is_none or get_type_info(right).kind == TypeKind.Optional):
             return TID_BOOL
-        if right_is_none and get_type_info(left).kind == "optional":
+        if right_is_none and get_type_info(left).kind == TypeKind.Optional:
             return TID_BOOL
         note_boxed(left)
         note_boxed(right)
@@ -3493,10 +3493,10 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
             return if left == right: left else: refuse_operands(op, left, right)
         "eq" | "neq" =>
             mut coll := equality_collection_kind(left)
-            if coll == "":
+            if coll == TypeKind.Error:
                 coll = equality_collection_kind(right)
-            if coll != "":
-                report_error_with_fix("E217", "operator " + operator_text(op) + " is not defined on a " + coll + ": it would compare identity, not contents", equality_collection_fix(coll))
+            if coll != TypeKind.Error:
+                report_error_with_fix("E217", "operator " + operator_text(op) + " is not defined on a " + coll.name() + ": it would compare identity, not contents", equality_collection_fix(coll))
                 return TID_ERR
             return if types_compare(left, right): TID_BOOL else: refuse_operands(op, left, right)
         "lt" | "gt" | "lte" | "gte" =>
@@ -3676,7 +3676,7 @@ fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
     writes := called == "json.encode_value"
     if not writes:
         note_decoded_type(checker_current_node_index(), target)
-    if get_type_info(target).kind != "struct" or has_no_known_fields(target):
+    if get_type_info(target).kind != TypeKind.Struct or has_no_known_fields(target):
         report_error("E219", "{called} {if writes: "writes" else: "makes"} a struct, not {type_text(target)}")
         return false
     visited: Map[Int, Bool] := {}
@@ -3700,11 +3700,11 @@ fn has_no_known_fields(tid: Int) -> Bool:
 fn undecodable(tid: Int, in_json: Bool, path: String, holders: List[Int], visited: Map[Int, Bool]) -> String:
     info := get_type_info(tid)
     match info.kind:
-        "primitive" if ["String", "Int", "Bool"].contains(info.name) or in_json and info.name == "Float" => return ""
-        "optional" if get_type_info(info.inner).kind != "optional" => return undecodable(info.inner, in_json, path, [], visited)
-        "list" if in_json and get_type_info(info.inner).kind != "optional" => return undecodable(info.inner, in_json, path, [], visited)
-        "map" if in_json and info.key_type == TID_STRING and get_type_info(info.value_type).kind != "optional" => return undecodable(info.value_type, in_json, path, [], visited)
-        "struct" if not has_no_known_fields(tid) =>
+        TypeKind.Primitive if ["String", "Int", "Bool"].contains(info.name) or in_json and info.name == "Float" => return ""
+        TypeKind.Optional if get_type_info(info.inner).kind != TypeKind.Optional => return undecodable(info.inner, in_json, path, [], visited)
+        TypeKind.List if in_json and get_type_info(info.inner).kind != TypeKind.Optional => return undecodable(info.inner, in_json, path, [], visited)
+        TypeKind.Map if in_json and info.key_type == TID_STRING and get_type_info(info.value_type).kind != TypeKind.Optional => return undecodable(info.value_type, in_json, path, [], visited)
+        TypeKind.Struct if not has_no_known_fields(tid) =>
             if holders.contains(tid):
                 return "'{path}' is in another {type_text(tid)}, and so on without an end"
             if visited.contains_key(tid):
@@ -3968,7 +3968,7 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         # a generic function has no binding, so the one that is found is of the builtin
         is_builtin := visible >= 0 and not is_variable and binding_decl_node_at(visible) < 0
         is_own_generic := (visible < 0 or is_builtin) and is_program_generic(name)
-        is_function := visible >= 0 and not is_own_generic and get_type_info(binding_type_at(visible)).kind == "function"
+        is_function := visible >= 0 and not is_own_generic and get_type_info(binding_type_at(visible)).kind == TypeKind.Function
         # check if it's a struct constructor, of the type that this module means by the
         # name. a variable hides any type. a type of that name in another module, or a builtin
         # one, is not meant when the program has a function here: `fn Mutex(x: Int, y: Int)`
@@ -3986,7 +3986,7 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
             if is_error_type(struct_tid):
                 return TID_ERR
             info := get_type_info(struct_tid)
-            if info.kind == "struct":
+            if info.kind == TypeKind.Struct:
                 is_lock := is_builtin_type_name(info.name)
                 # an interface has no fields and no constructor, so the name is a variable's
                 if info.fields.len() == 0 and arg_indices.len() > 0 and not is_lock:
@@ -3996,7 +3996,7 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
                 if is_lock:
                     return check_lock_constructor(name, struct_tid, arg_indices, scope_id)
                 return check_struct_constructor(name, struct_tid, info, arg_indices, [], scope_id)
-            if info.kind == "enum":
+            if info.kind == TypeKind.Enum:
                 # the name of an enum is no function
                 return check_function_call_expression(callee_idx, arg_indices, scope_id)
             if not is_function and check_alias_constructor(callee_idx, name, struct_tid, arg_indices, scope_id):
@@ -4050,7 +4050,7 @@ MADE_FROM_INT := {"UInt", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", 
 # callee, or the whole call in `work.Jobs(4)`, is at `idx`.
 fn check_alias_constructor(idx: Int, name: String, tid: Int, arg_indices: List[Int], scope_id: Int) -> Bool:
     info := get_type_info(tid)
-    if info.kind == "channel":
+    if info.kind == TypeKind.Channel:
         check_channel_capacity(name, arg_indices, scope_id)
     elif is_array_type(tid):
         expect_one_typed_argument(name, arg_indices, info.inner, scope_id)
@@ -4113,7 +4113,7 @@ fn check_function_call_expression(callee_idx: Int, arg_indices: List[Int], scope
 
 fn check_callable_type_with_args(callee_type: Int, arg_indices: List[Int], scope_id: Int) -> Int:
     fn_info := get_type_info(callee_type)
-    if fn_info.kind != "function":
+    if fn_info.kind != TypeKind.Function:
         report_error("E208", "expression is not callable")
         return TID_ERR
     call_idx := checker_current_node_index()
@@ -4224,7 +4224,7 @@ fn fits_without_target(actual: Int, expected: Int) -> Bool:
     if actual < 0 or is_error_type(actual):
         return false
     info := get_type_info(expected)
-    return is_same_type(actual, expected) or (info.kind == "optional" and is_same_type(actual, info.inner))
+    return is_same_type(actual, expected) or (info.kind == TypeKind.Optional and is_same_type(actual, info.inner))
 
 fn check_struct_constructor(name: String, struct_tid: Int, info: TypeInfo, arg_indices: List[Int], known: List[Int], scope_id: Int) -> Int:
     if struct_args_are_named(arg_indices):
@@ -4263,28 +4263,28 @@ fn unify_field_type_against_arg(field_node_idx: Int, arg_tid: Int, generic_param
     arg_info := get_type_info(arg_tid)
     if fnode.kind == "generic_type":
         if fnode.value == "List":
-            if arg_info.kind == "list":
+            if arg_info.kind == TypeKind.List:
                 if fnode.children.len() == 1:
                     unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
             return
         if fnode.value == "Set":
-            if arg_info.kind == "set":
+            if arg_info.kind == TypeKind.Set:
                 if fnode.children.len() == 1:
                     unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
             return
         if fnode.value == "Map":
-            if arg_info.kind == "map":
+            if arg_info.kind == TypeKind.Map:
                 if fnode.children.len() == 2:
                     unify_field_type_against_arg(fnode.children[0], arg_info.key_type, generic_params, subst_map)
                     unify_field_type_against_arg(fnode.children[1], arg_info.value_type, generic_params, subst_map)
             return
         if fnode.value == "Task":
-            if arg_info.kind == "task":
+            if arg_info.kind == TypeKind.Task:
                 if fnode.children.len() == 1:
                     unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
             return
         if fnode.value == "Channel":
-            if arg_info.kind == "channel":
+            if arg_info.kind == TypeKind.Channel:
                 if fnode.children.len() == 1:
                     unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
             return
@@ -4304,12 +4304,12 @@ fn unify_field_type_against_arg(field_node_idx: Int, arg_tid: Int, generic_param
                         unify_field_type_against_arg(c, inst_args[ci], generic_params, subst_map)
         return
     if fnode.kind == "optional_type":
-        if arg_info.kind == "optional":
+        if arg_info.kind == TypeKind.Optional:
             if fnode.children.len() >= 1:
                 unify_field_type_against_arg(fnode.children[0], arg_info.inner, generic_params, subst_map)
         return
     if fnode.kind == "tuple_type":
-        if arg_info.kind == "tuple":
+        if arg_info.kind == TypeKind.Tuple:
             mut i := 0
             for c in fnode.children:
                 if i < arg_info.elements.len():
@@ -4461,7 +4461,7 @@ fn check_isolate_call(arg_indices: List[Int], scope_id: Int) -> Int:
     note_literal_target(work_idx, add_type_info(ti_function([], TID_VOID)))
     work_tid := c_check_expr(work_idx, scope_id)
     work := get_type_info(work_tid)
-    is_accepted := work.kind == "function" and work.param_types.is_empty() and (work.return_type == TID_VOID or work.return_type == TID_INT)
+    is_accepted := work.kind == TypeKind.Function and work.param_types.is_empty() and (work.return_type == TID_VOID or work.return_type == TID_INT)
     if not is_error_type(work_tid) and not is_accepted:
         report_error_at(work_idx, "E219", "argument type mismatch: expected fn(), got " + type_text(work_tid))
     return TID_STRING
@@ -4476,7 +4476,7 @@ fn names_function(expr_idx: Int, scope_id: Int) -> Bool:
         "ident" => lookup_binding(scope_id, node.value)
         "field_access" => c_check_expr(expr_idx, scope_id)
         _ => TID_ERR
-    return tid >= 0 and get_type_info(tid).kind == "function"
+    return tid >= 0 and get_type_info(tid).kind == TypeKind.Function
 
 # `Pointer(f)` is the address of a function, in the form that C calls.
 fn check_function_pointer(name_idx: Int, scope_id: Int) -> Int:
@@ -4507,7 +4507,7 @@ fn check_list_walk_builtin(name: String, args: List[Int], scope_id: Int) -> Int:
     if is_error_type(list_tid) or is_error_type(fn_tid):
         return TID_ERR
     list_info := get_type_info(list_tid)
-    if list_info.kind != "list":
+    if list_info.kind != TypeKind.List:
         report_error("E219", name + " expects a List as the first argument, got " + type_text(list_tid))
         return TID_ERR
     return list_walk_type(name, list_info.inner, fn_tid, "a function as the second argument")
@@ -4516,7 +4516,7 @@ fn check_list_walk_builtin(name: String, args: List[Int], scope_id: Int) -> Int:
 # `wanted` names the callback in a message.
 fn list_walk_type(name: String, elem: Int, fn_tid: Int, wanted: String) -> Int:
     callback := get_type_info(fn_tid)
-    if callback.kind != "function":
+    if callback.kind != TypeKind.Function:
         report_error("E208", name + " expects " + wanted)
         return TID_ERR
     if callback.param_types.len() != 1:
@@ -4541,7 +4541,7 @@ fn check_list_reduce_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
     if is_error_type(list_tid):
         return TID_ERR
     list_info := get_type_info(list_tid)
-    if list_info.kind != "list":
+    if list_info.kind != TypeKind.List:
         report_error("E219", "reduce expects a List as the first argument, got " + type_text(list_tid))
         return TID_ERR
     return check_reduce_arguments(list_info.inner, arg_indices[1], arg_indices[2], "third", scope_id)
@@ -4554,12 +4554,12 @@ fn check_reduce_arguments(elem: Int, init_arg: Int, fn_arg: Int, fn_position: St
     fn_tid := c_check_expr(argument_expression_index(fn_arg), scope_id)
     fn_info := get_type_info(fn_tid)
     init_idx := argument_expression_index(init_arg)
-    if fn_info.kind == "function" and fn_info.param_types.len() == 2:
+    if fn_info.kind == TypeKind.Function and fn_info.param_types.len() == 2:
         note_literal_target(init_idx, fn_info.param_types[0])
     mut init_tid := c_check_expr(init_idx, scope_id)
     if is_error_type(fn_tid):
         return TID_ERR
-    if fn_info.kind != "function":
+    if fn_info.kind != TypeKind.Function:
         report_error("E208", "reduce expects a function as the " + fn_position + " argument")
         return TID_ERR
     if fn_info.param_types.len() != 2:
@@ -4800,7 +4800,12 @@ fn type_open_receiver(recv_idx: Int, method: String, args: List[Int], scope_id: 
     if method == "len" or method == "is_empty" or method == "clear":
         walk.unsettled_receivers.insert(recv_idx, literal_idx)
         return TID_ERR
-    tid := container_from_store(node_kind(literal_idx), method, args, scope_id)
+    open_kind := match node_kind(literal_idx):
+        "list" => TypeKind.List
+        "map" => TypeKind.Map
+        "set" => TypeKind.Set
+        _ => TypeKind.Error
+    tid := container_from_store(open_kind, method, args, scope_id)
     if is_error_type(tid) == false:
         settle_open_binding(binding_index, tid)
         c_set_expr_type(recv_idx, tid)
@@ -4808,16 +4813,16 @@ fn type_open_receiver(recv_idx: Int, method: String, args: List[Int], scope_id: 
 
 # the container that has this method for these arguments, when the arguments
 # name every type it needs, or TID_ERR.
-fn container_from_store(literal_kind: String, method: String, args: List[Int], scope_id: Int) -> Int:
+fn container_from_store(literal_kind: TypeKind, method: String, args: List[Int], scope_id: Int) -> Int:
     if args.len() == 0 or args.len() > 2:
         return TID_ERR
     first := argument_expression_index(args[0])
     if args.len() == 1:
-        if literal_kind == "list":
+        if literal_kind == TypeKind.List:
             if method == "push" or method == "contains" or method == "index_of":
                 return list_holding(c_check_expr(first, scope_id))
             if method == "extend":
-                return container_of_kind("list", c_check_expr(first, scope_id))
+                return container_of_kind(TypeKind.List, c_check_expr(first, scope_id))
         elif method == "add" or method == "contains":
             elem := c_check_expr(first, scope_id)
             if is_error_type(elem) or reject_unhashable_component(first, elem, "a set element type"):
@@ -4825,13 +4830,13 @@ fn container_from_store(literal_kind: String, method: String, args: List[Int], s
             return intern_set_type(elem)
         return TID_ERR
     second := argument_expression_index(args[1])
-    if literal_kind == "list" and method == "insert":
+    if literal_kind == TypeKind.List and method == "insert":
         return list_holding(c_check_expr(second, scope_id))
-    if literal_kind == "map" and (method == "insert" or method == "get_default" or method == "get_or_insert"):
+    if literal_kind == TypeKind.Map and (method == "insert" or method == "get_default" or method == "get_or_insert"):
         return map_holding(first, c_check_expr(first, scope_id), c_check_expr(second, scope_id))
     return TID_ERR
 
-fn container_of_kind(kind: String, tid: Int) -> Int:
+fn container_of_kind(kind: TypeKind, tid: Int) -> Int:
     if is_error_type(tid) or get_type_info(tid).kind != kind:
         return TID_ERR
     return tid
@@ -4900,7 +4905,7 @@ fn generic_enum_param_binding(payload_idx: Int, param: String, arg_tid: Int) -> 
         inner_n := get_node(tn.children[0])
         if inner_n.kind == "type" and inner_n.value == param:
             ainfo := get_type_info(arg_tid)
-            if ainfo.kind == "optional":
+            if ainfo.kind == TypeKind.Optional:
                 return ainfo.inner
             return arg_tid
     return -1
@@ -5235,10 +5240,10 @@ fn method_parameter_types(receiver_tid: Int, name: String, expected: Int) -> Met
     if key.len() > 0:
         return signature_parameters(get_method_declaration_index(key), receiver_type_arguments(receiver_tid))
     receiver := get_type_info(receiver_tid)
-    if receiver.kind == "struct" or receiver.kind == "enum":
+    if receiver.kind == TypeKind.Struct or receiver.kind == TypeKind.Enum:
         return MethodParameters(is_error: true)
     info := get_type_info(expected)
-    if expected < 0 or info.kind != "function":
+    if expected < 0 or info.kind != TypeKind.Function:
         return MethodParameters(is_error: true, may_be_method: true)
     return MethodParameters(info.param_types)
 
@@ -5288,14 +5293,15 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     if is_error_type(receiver_type):
         refuse_member_of_type(recv_idx, method_name)
         return TID_ERR
-    if ["list", "map"].contains(get_type_info(receiver_type).kind) and has_unknown_part(receiver_type):
-        stored := container_from_store(get_type_info(receiver_type).kind, method_name, args, scope_id)
+    recv_kind := get_type_info(receiver_type).kind
+    if (recv_kind == TypeKind.List or recv_kind == TypeKind.Map) and has_unknown_part(receiver_type):
+        stored := container_from_store(recv_kind, method_name, args, scope_id)
         if not is_error_type(stored):
             receiver_type = settle_held_type(recv_idx, held_type(stored), scope_id)
     recv_info := get_type_info(receiver_type)
-    if recv_info.kind == "optional":
+    if recv_info.kind == TypeKind.Optional:
         return check_optional_method_call(method_name, receiver_type, recv_info.inner, args, scope_id)
-    if recv_info.kind == "result":
+    if recv_info.kind == TypeKind.Result:
         return check_result_method_call(method_name, receiver_type, recv_info, args, scope_id)
 
     # E320: the destructor of a Drop type runs once, when the last reference
@@ -5306,7 +5312,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     if method_name == "drop" and type_implements_drop(receiver_type):
         report_error_with_fix("E320", type_text(receiver_type) + ".drop() runs automatically when the last reference is released; it cannot be called directly", "let the value go out of scope, or give the type a close method that releases the resource and leaves the value safe to drop")
         return TID_ERR
-    if recv_info.kind != "enum" and refuse_member_of_type(recv_idx, method_name):
+    if recv_info.kind != TypeKind.Enum and refuse_member_of_type(recv_idx, method_name):
         return TID_ERR
 
     if receiver_type == TID_POINTER:
@@ -5326,7 +5332,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
     if method_table_answered(found):
         return found
     # `Shape.Circle(2.5)`: the receiver is the enum itself, and the payload has the arguments
-    if recv_info.variants.contains(method_name) and recv_info.kind == "enum":
+    if recv_info.variants.contains(method_name) and recv_info.kind == TypeKind.Enum:
         return check_concrete_enum_variant_args(receiver_type, recv_info, method_name, args, scope_id)
     if is_interface_value_type(receiver_type):
         return check_interface_method_call(receiver_type, method_name, args, scope_id)
@@ -5336,10 +5342,10 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
             return TID_ERR
         return check_user_method_call(call_idx, receiver_type, method_name, get_method_declaration_index(method_key), written, args, scope_id)
     # `h.shut(x)` where `shut: fn(C)` is a field
-    if recv_info.kind == "struct":
+    if recv_info.kind == TypeKind.Struct:
         if let field_idx = recv_info.fields.index_of(method_name):
             field_type := recv_info.field_types[field_idx]
-            if get_type_info(field_type).kind == "function":
+            if get_type_info(field_type).kind == TypeKind.Function:
                 check_field_visible(call_idx, receiver_type, recv_info, field_idx)
                 field_guard := struct_field_guard_of(receiver_type, method_name)
                 if field_guard != "":
@@ -5347,7 +5353,7 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
                 return check_callable_type_with_args(field_type, args, scope_id)
     # the table of a container may have reported something about this method already
     if not checker_reported_at_current() and not is_refused_interface(receiver_type):
-        if recv_info.kind == "enum":
+        if recv_info.kind == TypeKind.Enum:
             # `Local.Nope(1)` reads as a variant constructor, so name both
             report_error_at_name(call_idx, "E212", type_text(receiver_type) + " has no variant or method '" + method_name + "'")
         else:
@@ -5371,7 +5377,7 @@ fn check_module_call(call_idx: Int, alias: String, name: String, args: List[Int]
     if tid >= 0:
         info := get_type_info(tid)
         is_lock := is_builtin_type_name(info.name)
-        if info.kind != "struct":
+        if info.kind != TypeKind.Struct:
             if check_alias_constructor(call_idx, name, tid, args, scope_id):
                 return tid
         # an interface has no fields and no constructor
@@ -5468,13 +5474,13 @@ fn check_scalar_method_call(tid: Int, method: String, args: List[Int], scope_id:
 # or the error type where it has none of this name (see method_table_answered).
 fn check_container_method_call(tid: Int, info: TypeInfo, method: String, args: List[Int], scope_id: Int) -> Int:
     match info.kind:
-        "list" => return check_list_method_call(method, info, args, scope_id)
-        "map" => return check_map_method_call(method, info, args, scope_id)
-        "set" => return check_set_method_call(method, info, args, scope_id)
-        "channel" => return check_channel_method_call(method, info, args, scope_id)
-        "task" => return check_task_method_call(method, info, args, scope_id)
-        "struct" => return check_sync_primitive_method_call(info.name, method, args, scope_id)
-        "array" =>
+        TypeKind.List => return check_list_method_call(method, info, args, scope_id)
+        TypeKind.Map => return check_map_method_call(method, info, args, scope_id)
+        TypeKind.Set => return check_set_method_call(method, info, args, scope_id)
+        TypeKind.Channel => return check_channel_method_call(method, info, args, scope_id)
+        TypeKind.Task => return check_task_method_call(method, info, args, scope_id)
+        TypeKind.Struct => return check_sync_primitive_method_call(info.name, method, args, scope_id)
+        TypeKind.Array =>
             if method == "len" or method == "to_list":
                 expect_no_arguments(method, args)
                 return if method == "len": TID_INT else: array_as_list_type(tid)
@@ -5690,7 +5696,7 @@ fn check_result_method_call(method: String, tid: Int, info: TypeInfo, args: List
         if is_error_type(handler_type):
             return TID_ERR
         handler_info := get_type_info(handler_type)
-        if handler_info.kind != "function":
+        if handler_info.kind != TypeKind.Function:
             report_error("E219", "or_else expects a function, got " + type_text(handler_type))
             return TID_ERR
         if handler_info.param_types.len() != 1:
@@ -5700,7 +5706,7 @@ fn check_result_method_call(method: String, tid: Int, info: TypeInfo, args: List
             report_error("E219", "or_else handler must accept " + type_text(info.value_type) + ", got " + type_text(handler_info.param_types[0]))
             return TID_ERR
         ret_info := get_type_info(handler_info.return_type)
-        if ret_info.kind != "result":
+        if ret_info.kind != TypeKind.Result:
             report_error("E219", "or_else handler must return a result type")
             return TID_ERR
         if types_compatible(ret_info.inner, info.inner) == false:
@@ -6236,7 +6242,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
         return TID_ERR
     if is_error_type(obj_type):
         return TID_ERR
-    if obj_info.kind == "struct":
+    if obj_info.kind == TypeKind.Struct:
         for fidx in 0..obj_info.fields.len():
             if obj_info.fields[fidx] == field_name:
                 check_field_visible(node_idx, obj_type, obj_info, fidx)
@@ -6247,7 +6253,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
                     return obj_info.field_types[fidx]
                 return TID_ERR
         return check_method_value(node_idx, obj_type, field_name, scope_id)
-    if obj_info.kind == "tuple":
+    if obj_info.kind == TypeKind.Tuple:
         # parse field name as integer index
         idx := parse_integer_string(field_name)
         if idx < 0:
@@ -6257,7 +6263,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             report_error("E209", "tuple index " + field_name + " out of bounds (tuple has " + obj_info.elements.len().to_string() + " elements)")
             return TID_ERR
         return obj_info.elements[idx]
-    if obj_info.kind == "result":
+    if obj_info.kind == TypeKind.Result:
         if field_name == "is_ok" or field_name == "is_err":
             return TID_BOOL
         if field_name == "ok":
@@ -6266,7 +6272,7 @@ fn check_field_access_expression(node_idx: Int, node: Node, scope_id: Int) -> In
             return obj_info.value_type
         report_error("E209", "result has no field '" + field_name + "'")
         return TID_ERR
-    if obj_info.kind == "enum" and names_type(obj_node_idx):
+    if obj_info.kind == TypeKind.Enum and names_type(obj_node_idx):
         return check_bare_variant(node_idx, obj_type, field_name)
     return check_method_value(node_idx, obj_type, field_name, scope_id)
 
@@ -6343,10 +6349,10 @@ fn check_index_expression(node: Node, scope_id: Int) -> Int:
     if is_error_type(idx_type):
         return TID_ERR
     obj_info := get_type_info(obj_type)
-    if obj_info.kind == "optional":
+    if obj_info.kind == TypeKind.Optional:
         report_error_with_fix("E217", "cannot index optional type " + type_text(obj_type) + " directly", "unwrap the optional first with `?`, `if let`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
-    elif obj_info.kind == "result":
+    elif obj_info.kind == TypeKind.Result:
         report_error_with_fix("E217", "cannot index result type " + type_text(obj_type) + " directly", "unwrap the result first with `!`, `catch`, `match`, or `.unwrap_or(...)`")
         return TID_ERR
     # string indexing
@@ -6360,17 +6366,17 @@ fn check_index_expression(node: Node, scope_id: Int) -> Int:
             report_error("E217", "bytes index must be integer, got " + type_text(idx_type))
             return TID_ERR
         return TID_INT
-    if obj_info.kind == "list":
+    if obj_info.kind == TypeKind.List:
         if is_integer_type(idx_type) == false:
             report_error("E217", "list index must be integer, got " + type_text(idx_type))
             return TID_ERR
         return obj_info.inner
-    if obj_info.kind == "array":
+    if obj_info.kind == TypeKind.Array:
         if not is_integer_type(idx_type):
             report_error("E217", "array index must be integer, got " + type_text(idx_type))
             return TID_ERR
         return if check_array_index(node.children[1], obj_type): obj_info.inner else: TID_ERR
-    if obj_info.kind == "map":
+    if obj_info.kind == TypeKind.Map:
         if idx_type != obj_info.key_type:
             report_error("E217", "map key type mismatch: expected " + type_text(obj_info.key_type) + ", got " + type_text(idx_type))
             return TID_ERR
@@ -6389,7 +6395,7 @@ fn enclosing_result(scope_id: Int, code: String, operator: String, in_closure: S
     if ret == TID_LAMBDA_INFER:
         report_error_with_fix(code, operator + " in a closure leaves the closure, not the function around it, and this closure does not return a result", in_closure)
         return -1
-    if ret < 0 or get_type_info(ret).kind != "result":
+    if ret < 0 or get_type_info(ret).kind != TypeKind.Result:
         report_error_with_fix(code, operator + " can only be used in functions that return a result type", elsewhere)
         return -1
     return ret
@@ -6401,7 +6407,7 @@ fn check_unwrap_expression(node: Node, scope_id: Int) -> Int:
     if is_error_type(inner):
         return TID_ERR
     info := get_type_info(inner)
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         if walk.checking_test_decl:
             return info.inner
         # `?` leaves the function with an error when there is no value, so the function has to
@@ -6414,7 +6420,7 @@ fn check_unwrap_expression(node: Node, scope_id: Int) -> Int:
             report_error_with_fix("E238", "unwrap (?) produces a String error, which cannot propagate from a function returning " + type_text(ret), "match the optional and `fail` with a " + type_text(ret_info.value_type) + ", or change the return type to " + type_text(ret_info.inner) + "!")
             return TID_ERR
         return info.inner
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         report_error_with_fix("E224", "unwrap (?) requires an optional type, got " + type_text(inner), "use ! to propagate a result error")
     else:
         report_error_with_fix("E224", "unwrap (?) requires an optional type, got " + type_text(inner), "wrap the producer return in T? so ? has something to unwrap")
@@ -6431,7 +6437,7 @@ fn check_try_expression(node: Node, scope_id: Int) -> Int:
     if is_error_type(inner):
         return TID_ERR
     info := get_type_info(inner)
-    if info.kind == "result":
+    if info.kind == TypeKind.Result:
         if walk.checking_test_decl:
             return info.inner
         ret := enclosing_result(scope_id, "E239", "try (!)", "handle the failure here with `catch`, or loop with `for`, where `!` leaves the function", "")
@@ -6441,7 +6447,7 @@ fn check_try_expression(node: Node, scope_id: Int) -> Int:
             report_error("E239", "try (!) error type mismatch: cannot propagate " + type_text(info.value_type) + " from function returning " + type_text(ret))
             return TID_ERR
         return info.inner
-    if info.kind == "optional":
+    if info.kind == TypeKind.Optional:
         report_error_with_fix("E224", "try (!) requires a result type, got " + type_text(inner), "use ? to unwrap an optional value")
     else:
         report_error_with_fix("E224", "try (!) requires a result type, got " + type_text(inner), "wrap the producer return in T! so ! can propagate the error")
@@ -6454,7 +6460,7 @@ fn check_catch_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     if is_error_type(result_type):
         return TID_ERR
     result_info := get_type_info(result_type)
-    if result_info.kind != "result":
+    if result_info.kind != TypeKind.Result:
         report_error("E224", "catch requires a result type, got " + type_text(result_type))
         return TID_ERR
     declared := declared_type(node_idx)
@@ -6498,7 +6504,7 @@ fn check_catch_block(node: Node, scope_id: Int) -> Int:
     if is_error_type(result_type):
         return TID_ERR
     result_info := get_type_info(result_type)
-    if result_info.kind != "result":
+    if result_info.kind != TypeKind.Result:
         report_error("E224", "catch requires a result type, got " + type_text(result_type))
         return TID_ERR
 
@@ -6552,11 +6558,11 @@ fn unify_branch_types(result_type: Int, arm_type: Int) -> Int:
     if types_structurally_equal(arm_type, result_type):
         return with_known_parts(result_type, arm_type)
     rinfo := get_type_info(result_type)
-    if rinfo.kind == "optional":
+    if rinfo.kind == TypeKind.Optional:
         if types_structurally_equal(rinfo.inner, arm_type):
             return with_known_inner(result_type, arm_type)
     ainfo := get_type_info(arm_type)
-    if ainfo.kind == "optional":
+    if ainfo.kind == TypeKind.Optional:
         if types_structurally_equal(ainfo.inner, result_type):
             return with_known_inner(arm_type, result_type)
     return -1
@@ -6569,7 +6575,7 @@ fn settle_known_parts(value_idx: Int, tid: Int, scope_id: Int):
         return
     kind := get_type_info(actual).kind
     mut target := tid
-    while get_type_info(target).kind != kind and ["optional", "result"].contains(get_type_info(target).kind):
+    while get_type_info(target).kind != kind and (get_type_info(target).kind == TypeKind.Optional or get_type_info(target).kind == TypeKind.Result):
         target = get_type_info(target).inner
     if not types_structurally_equal(actual, target):
         return
@@ -6596,7 +6602,8 @@ fn settle_known_parts(value_idx: Int, tid: Int, scope_id: Int):
                 settle_open_binding(binding_index, known)
         "index" =>
             base := c_get_expr_type(node.children[0])
-            if ["list", "map"].contains(get_type_info(base).kind):
+            base_kind := get_type_info(base).kind
+            if base_kind == TypeKind.List or base_kind == TypeKind.Map:
                 settle_known_parts(node.children[0], container_with(base, known), scope_id)
         "catch_expr" => settle_known_parts(node.children[1], known, scope_id)
         _ =>
@@ -6606,12 +6613,12 @@ fn settle_known_parts(value_idx: Int, tid: Int, scope_id: Int):
 # what a list or a map holds
 fn held_type(container: Int) -> Int:
     info := get_type_info(container)
-    return if info.kind == "map": info.value_type else: info.inner
+    return if info.kind == TypeKind.Map: info.value_type else: info.inner
 
 # the type of the list or map `container` when it holds `held`
 fn container_with(container: Int, held: Int) -> Int:
     info := get_type_info(container)
-    return if info.kind == "map": intern_map_type(info.key_type, held) else: intern_list_type(held)
+    return if info.kind == TypeKind.Map: intern_map_type(info.key_type, held) else: intern_list_type(held)
 
 # give the list or the map at `container_idx`, whose elements have a type with unknown parts,
 # those that `held` knows, where a value of that type is stored into it or looked for. the
@@ -6626,7 +6633,7 @@ fn settle_held_type(container_idx: Int, held: Int, scope_id: Int) -> Int:
 
 # `tid` as an optional: itself when it already is one.
 fn optional_over(tid: Int) -> Int:
-    if get_type_info(tid).kind == "optional":
+    if get_type_info(tid).kind == TypeKind.Optional:
         return tid
     return add_type_info(ti_optional(tid))
 
@@ -6704,7 +6711,7 @@ fn type_for_literals(ends: List[Int], types: List[Int], scope_id: Int) -> Int:
 fn literal_fits(value_idx: Int, wanted: Int, scope_id: Int) -> Bool:
     actual := branch_type(value_idx)
     info := get_type_info(wanted)
-    is_held := info.kind == "optional" and (is_none_type(actual) or is_same_type(actual, info.inner))
+    is_held := info.kind == TypeKind.Optional and (is_none_type(actual) or is_same_type(actual, info.inner))
     if actual == TID_DIVERGE or is_error_type(actual) or is_held or is_same_type(actual, wanted):
         return true
     return is_collection_literal(node_kind(value_idx)) and collection_literal_coerces(value_idx, wanted, scope_id)
@@ -6717,18 +6724,18 @@ fn with_optionals_of(tid: Int, other: Int) -> Int:
         return common
     info := get_type_info(tid)
     other_info := get_type_info(other)
-    if info.kind == "optional" or other_info.kind == "optional":
-        inner := with_optionals_of(if info.kind == "optional": info.inner else: tid, if other_info.kind == "optional": other_info.inner else: other)
+    if info.kind == TypeKind.Optional or other_info.kind == TypeKind.Optional:
+        inner := with_optionals_of(if info.kind == TypeKind.Optional: info.inner else: tid, if other_info.kind == TypeKind.Optional: other_info.inner else: other)
         return if inner < 0: -1 else: optional_over(inner)
     if info.kind != other_info.kind:
         return -1
     match info.kind:
-        "list" | "map" =>
-            if info.kind == "map" and not is_same_type(info.key_type, other_info.key_type):
+        TypeKind.List | TypeKind.Map =>
+            if info.kind == TypeKind.Map and not is_same_type(info.key_type, other_info.key_type):
                 return -1
             held := with_optionals_of(held_type(tid), held_type(other))
             return if held < 0: -1 else: container_with(tid, held)
-        "tuple" if info.elements.len() == other_info.elements.len() =>
+        TypeKind.Tuple if info.elements.len() == other_info.elements.len() =>
             mut elements: List[Int] := []
             for element, i in info.elements:
                 held := with_optionals_of(element, other_info.elements[i])
@@ -6847,15 +6854,15 @@ fn report_different_branches(what: String, first: Int, second: Int):
 fn named_beside(tid: Int, other: Int) -> Int:
     info := get_type_info(tid)
     other_info := get_type_info(other)
-    if info.kind == "optional" and is_error_type(info.inner) and not has_unknown_part(other):
+    if info.kind == TypeKind.Optional and is_error_type(info.inner) and not has_unknown_part(other):
         return optional_over(other)
     if info.kind != other_info.kind:
         return tid
     match info.kind:
-        "list" | "map" =>
+        TypeKind.List | TypeKind.Map =>
             held := named_beside(held_type(tid), held_type(other))
             return if held == held_type(tid): tid else: container_with(tid, held)
-        "tuple" if info.elements.len() == other_info.elements.len() =>
+        TypeKind.Tuple if info.elements.len() == other_info.elements.len() =>
             mut elements: List[Int] := []
             mut changed := false
             for element, i in info.elements:
@@ -6879,7 +6886,7 @@ fn common_type(types: List[Int]) -> Int:
 # record the values that have to be wrapped to have the type `result_type`, which can be an
 # optional
 fn note_wrapped_values(exprs: List[Int], types: List[Int], result_type: Int):
-    if get_type_info(result_type).kind != "optional":
+    if get_type_info(result_type).kind != TypeKind.Optional:
         return
     for e, i in exprs:
         t := types[i]
@@ -7012,7 +7019,7 @@ fn check_match_expression(node_idx: Int, scope_id: Int) -> Int:
     mut arm_values: List[String] := []
     # the pattern of every unguarded arm, for the nested exhaustiveness check
     mut arm_patterns: List[Int] := []
-    subject_is_optional := get_type_info(subject_type).kind == "optional"
+    subject_is_optional := get_type_info(subject_type).kind == TypeKind.Optional
     mut catch_all_seen := false
     mut skip_subj := 1
     for child in node.children:
@@ -7211,7 +7218,7 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
         reject_variant_named_binding(pat_idx, pat.value, expected_type)
         # a binding on an optional subject unwraps, mirroring if let
         info := get_type_info(expected_type)
-        if info.kind == "optional":
+        if info.kind == TypeKind.Optional:
             define_binding_at(scope_id, pat.value, info.inner, false, pat_idx)
             return
         define_binding_at(scope_id, pat.value, expected_type, false, pat_idx)
@@ -7258,7 +7265,7 @@ fn check_pattern_match(pat_idx: Int, expected_type: Int, scope_id: Int):
     if pat.kind == "pat_none":
         # the emitter tests an optional's flag, which a value of any other
         # type does not have
-        if expected_type >= 0 and not is_error_type(expected_type) and get_type_info(expected_type).kind != "optional":
+        if expected_type >= 0 and not is_error_type(expected_type) and get_type_info(expected_type).kind != TypeKind.Optional:
             report_error_at(pat_idx, "E228", "none pattern cannot match " + type_text(expected_type))
         return
     if pat.kind == "pat_variant":
@@ -7283,10 +7290,10 @@ fn reject_variant_named_binding(pat_idx: Int, name: String, subject_type: Int):
         return
     mut tid := subject_type
     outer := get_type_info(tid)
-    if outer.kind == "optional":
+    if outer.kind == TypeKind.Optional:
         tid = outer.inner
     info := get_type_info(tid)
-    if info.kind != "enum" or not info.variants.contains(name):
+    if info.kind != TypeKind.Enum or not info.variants.contains(name):
         return
     enum_name := strip_generic_params(info.name)
     walk.pattern_rejected = true
@@ -7395,8 +7402,8 @@ fn pattern_subject_type(pat_kind: String, tid: Int) -> Int:
     if tid < 0:
         return tid
     info := get_type_info(tid)
-    wanted := if pat_kind == "pat_struct": "struct" else: "enum"
-    if info.kind == "optional" and info.inner >= 0 and get_type_info(info.inner).kind == wanted:
+    wanted := if pat_kind == "pat_struct": TypeKind.Struct else: TypeKind.Enum
+    if info.kind == TypeKind.Optional and info.inner >= 0 and get_type_info(info.inner).kind == wanted:
         return info.inner
     return tid
 
@@ -7415,7 +7422,7 @@ fn pattern_named_type(type_name: String, target_type: Int) -> Int:
     # names are equal. a pattern with another name is looked up, and the caller refuses it.
     if target_type >= 0:
         info := get_type_info(target_type)
-        if (info.kind == "enum" or info.kind == "struct") and pattern_names_generic(type_name, strip_generic_params(info.name)):
+        if (info.kind == TypeKind.Enum or info.kind == TypeKind.Struct) and pattern_names_generic(type_name, strip_generic_params(info.name)):
             return target_type
     tid := resolve_type_name_module_scoped(type_name)
     return if tid >= 0 or type_name.contains("."): tid else: lookup_type_id(type_name)
@@ -7442,7 +7449,7 @@ fn check_variant_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scop
         report_error_at(pat_idx, "E228", "variant pattern type " + type_name + " does not match expected type " + type_text(expected_type))
         return
     enum_info := get_type_info(enum_tid)
-    if enum_info.kind != "enum":
+    if enum_info.kind != TypeKind.Enum:
         report_error_at(pat_idx, "E228", type_name + " is not an enum")
         return
     # find the variant
@@ -7480,8 +7487,8 @@ fn check_struct_pattern_match(pat_idx: Int, pat: Node, expected_type: Int, scope
         report_error_at(pat_idx, "E202", "unknown type: " + type_name)
         return
     info := get_type_info(struct_tid)
-    if info.kind != "struct":
-        fix := if info.kind == "enum": "name a variant, as in {type_name}.{info.variants.first().unwrap_or("Variant")}" else: "match the value itself"
+    if info.kind != TypeKind.Struct:
+        fix := if info.kind == TypeKind.Enum: "name a variant, as in {type_name}.{info.variants.first().unwrap_or("Variant")}" else: "match the value itself"
         report_error_with_fix_at(pat_idx, "E228", type_name + " is not a struct", fix)
         return
     if struct_tid != target_type:
@@ -7534,7 +7541,7 @@ fn check_pattern_field(at: Int, struct_tid: Int, info: TypeInfo, i: Int):
 
 fn check_tuple_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
     info := get_type_info(expected_type)
-    if info.kind != "tuple":
+    if info.kind != TypeKind.Tuple:
         report_error("E228", "tuple pattern cannot match " + type_text(expected_type))
         return
     if pat.children.len() != info.elements.len():
@@ -7651,21 +7658,21 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
                     # statement's literal does
                     if not matched and (val_node.kind == "list" or val_node.kind == "map" or val_node.kind == "set"):
                         mut literal_target := declared_return
-                        if exp_info.kind == "result":
+                        if exp_info.kind == TypeKind.Result:
                             literal_target = exp_info.inner
                         matched = collection_literal_coerces(value_idx, literal_target, block_scope)
-                    if not matched and val_node.kind == "none_lit" and exp_info.kind == "optional":
+                    if not matched and val_node.kind == "none_lit" and exp_info.kind == TypeKind.Optional:
                         matched = true
                     if not matched and (is_error_type(ret_type) or ret_type == declared_return or types_structurally_equal(ret_type, declared_return)):
                         matched = true
-                    if not matched and exp_info.kind == "result":
+                    if not matched and exp_info.kind == TypeKind.Result:
                         if ret_type == exp_info.inner or types_structurally_equal(ret_type, exp_info.inner):
                             matched = true
-                        elif get_type_info(exp_info.inner).kind == "optional" and argument_widens_to_optional(value_idx, ret_type, exp_info.inner):
+                        elif get_type_info(exp_info.inner).kind == TypeKind.Optional and argument_widens_to_optional(value_idx, ret_type, exp_info.inner):
                             matched = true
                         elif interface_value_accepts(value_idx, ret_type, exp_info.inner):
                             matched = true
-                    if not matched and exp_info.kind == "optional":
+                    if not matched and exp_info.kind == TypeKind.Optional:
                         if ret_type == exp_info.inner or types_structurally_equal(ret_type, exp_info.inner):
                             argument_widens_to_optional(value_idx, ret_type, declared_return)
                             matched = true
@@ -7716,7 +7723,7 @@ fn check_lambda_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
 fn element_type_with_none(elem_type: Int) -> Int:
     if elem_type < 0:
         return elem_type
-    if get_type_info(elem_type).kind == "optional":
+    if get_type_info(elem_type).kind == TypeKind.Optional:
         return elem_type
     return add_type_info(ti_optional(elem_type))
 
@@ -7755,12 +7762,12 @@ fn check_interface_collection_literal(literal_idx: Int, target_tid: Int, scope_i
     if node.children.len() == 0:
         return -1
     info := get_type_info(target_tid)
-    if node.kind == "list" and info.kind == "list" and is_interface_value_type(info.inner):
+    if node.kind == "list" and info.kind == TypeKind.List and is_interface_value_type(info.inner):
         for child in node.children:
             check_interface_element(child, info.inner, scope_id)
         c_set_expr_type(literal_idx, target_tid)
         return target_tid
-    if node.kind == "map" and info.kind == "map" and is_interface_value_type(info.value_type):
+    if node.kind == "map" and info.kind == TypeKind.Map and is_interface_value_type(info.value_type):
         for entry_idx in node.children:
             entry := get_node(entry_idx)
             if entry.kind == "entry" and entry.children.len() >= 2:
@@ -7846,7 +7853,7 @@ fn check_list_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
         # each element can go into the list that is wanted on its own, as it would with `push`
         wanted := wrapped_type(program.literal_targets.get_default(node_idx, TID_ERR))
         info := get_type_info(wanted)
-        if info.kind == "list" and first_refused(node.children, types, info.inner, Takes.ForOptional, scope_id) < 0:
+        if info.kind == TypeKind.List and first_refused(node.children, types, info.inner, Takes.ForOptional, scope_id) < 0:
             return wanted
         for i in others:
             report_error_at(node.children[i], "E223", "list elements must be the same type: expected " + type_text(elem_type) + ", got " + type_text(types[i]))
@@ -7904,7 +7911,7 @@ fn check_map_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
         # each value can go into the map that is wanted on its own, as in a list
         wanted := wrapped_type(program.literal_targets.get_default(node_idx, TID_ERR))
         info := get_type_info(wanted)
-        if info.kind == "map" and is_same_type(key_type, info.key_type) and first_refused(values, value_types, info.value_type, Takes.ForOptional, scope_id) < 0:
+        if info.kind == TypeKind.Map and is_same_type(key_type, info.key_type) and first_refused(values, value_types, info.value_type, Takes.ForOptional, scope_id) < 0:
             return wanted
         for value_idx in others:
             report_error_at(value_idx, "E223", "map values must be the same type")
@@ -7958,7 +7965,7 @@ fn check_set_expression(node: Node, scope_id: Int) -> Int:
 # map where the optional's shell belongs.
 fn tuple_element_into_target(child: Int, elem: Int, target: Int, scope_id: Int) -> Int:
     kind := node_kind(child)
-    optional := get_type_info(target).kind == "optional"
+    optional := get_type_info(target).kind == TypeKind.Optional
     if kind == "list" or kind == "map" or kind == "set":
         if not is_same_type(elem, target) and collection_literal_coerces(child, target, scope_id):
             if optional:
@@ -7974,7 +7981,7 @@ fn check_tuple_expression(node_idx: Int, node: Node, scope_id: Int) -> Int:
     mut target_elems: List[Int] := []
     if program.literal_targets.contains_key(node_idx):
         info := get_type_info(wrapped_type(program.literal_targets[node_idx]))
-        if info.kind == "tuple":
+        if info.kind == TypeKind.Tuple:
             target_elems = info.elements
     mut elems: List[Int] := []
     for child, i in node.children:
@@ -7997,7 +8004,7 @@ fn check_struct_initialization(node: Node, scope_id: Int) -> Int:
 
     # get struct info
     info := get_type_info(struct_tid)
-    if info.kind != "struct":
+    if info.kind != TypeKind.Struct:
         report_error("E202", struct_name + " is not a struct type")
         return TID_ERR
 
@@ -8103,11 +8110,11 @@ fn report_shared_handoff(expr_idx: Int, refused: String, scope_id: Int):
     # the global, since nothing in the function looks like it holds it.
     if node.kind == "ident":
         what := "the module global '" + node.value + "'"
-        if kind == "list" or kind == "map" or kind == "set":
-            report_error_with_fix_at(expr_idx, "E248", refused + " " + what + ", a " + kind + " every task can reach; both would mutate the same buffer", "let the task read the global itself, and keep a global that tasks write in a `guard` block")
+        if kind == TypeKind.List or kind == TypeKind.Map or kind == TypeKind.Set:
+            report_error_with_fix_at(expr_idx, "E248", refused + " " + what + ", a " + kind.name() + " every task can reach; both would mutate the same buffer", "let the task read the global itself, and keep a global that tasks write in a `guard` block")
             return
-    if kind == "list" or kind == "map" or kind == "set":
-        report_error_with_fix_at(expr_idx, "E248", refused + " a " + kind + " this scope still holds; both threads would mutate the same buffer", "pass a copy (copy_" + kind + "), or build the value in the call")
+    if kind == TypeKind.List or kind == TypeKind.Map or kind == TypeKind.Set:
+        report_error_with_fix_at(expr_idx, "E248", refused + " a " + kind.name() + " this scope still holds; both threads would mutate the same buffer", "pass a copy (copy_" + kind.name() + "), or build the value in the call")
         return
     mut seen: Map[Int, Bool] := {}
     path := buffer_path(tid, seen)
@@ -8143,7 +8150,7 @@ fn check_await_expression(node: Node, scope_id: Int) -> Int:
     if is_error_type(inner):
         return TID_ERR
     info := get_type_info(inner)
-    if info.kind == "task":
+    if info.kind == TypeKind.Task:
         return info.inner
     report_error("E232", "await requires a Task type, got " + type_text(inner))
     return TID_ERR

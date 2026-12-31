@@ -1,0 +1,393 @@
+# alias_types.pith - what types and declarations tell the alias pass
+#
+# This module says whether a value of a type can share a buffer, hide one, or have a `drop()` that
+# uses one, and which functions a call can run. The answers come from the types that the checker
+# recorded and from the declarations. They hold for the whole program, and `AliasFlow` keeps them.
+
+from ast import get_node, node_kind
+from types import TypeKind, get_type_info, is_error_type, is_none_type
+from checker_guards import reassigned_field_of, holds_shared_buffer_type
+from checker_tables import interface_value_implementers, is_interface_type, writes_through_pointer, parse_integer_string
+from program_graph import resolve_call, arg_value, param_for_arg, node_typings, types_fit, fn_value_callee_tids, drop_method, types_in, types_within
+from alias_state import UNKNOWN_TYPE, AliasEvent, AliasBody, AliasFlow, AliasSolve, add_to
+
+# the `drop()` of each type that a value of type `tid` can have in it.
+pub fn drops_within(af: AliasFlow, tid: Int) -> List[Int]:
+    if not af.drops.contains_key(tid):
+        mut methods: List[Int] := []
+        for part in parts_of_type(tid):
+            if drop_method(part) >= 0:
+                methods.push(drop_method(part))
+        af.drops.insert(tid, methods)
+    return af.drops[tid]
+
+# the type `tid` and every type that a value of it can have in it, with the types that an
+# interface value can hold.
+pub fn parts_of_type(tid: Int) -> List[Int]:
+    mut parts: List[Int] := []
+    mut left := [tid]
+    while let whole = left.pop():
+        for part in types_within(whole):
+            if not parts.contains(part):
+                parts.push(part)
+                left.extend(interface_value_implementers(part))
+    return parts
+
+# whether the `drop()` that is `method` can run for the value of a node
+pub fn can_have_drop(af: AliasFlow, idx: Int, method: Int) -> Bool:
+    for tid in node_typings(idx):
+        if drops_within(af, tid).contains(method):
+            return true
+    return hides_parts(af, idx)
+
+# whether a value of type `tid` can have one in it whose `drop()` uses a part of it
+pub fn uses_parts(af: AliasFlow, tid: Int) -> Bool:
+    return drops_within(af, tid).filter(fn(method: Int) => not drop_uses(af, method).is_empty()).len() > 0
+
+# whether a value of a type that the node has can have one with a destructor in it
+pub fn has_drop_within(af: AliasFlow, idx: Int) -> Bool:
+    for tid in node_typings(idx):
+        if not drops_within(af, tid).is_empty():
+            return true
+    return false
+
+# whether `tid` is a struct with a `drop()` that uses a buffer in its field `field`
+pub fn is_dropped_field(af: AliasFlow, tid: Int, field: String) -> Bool:
+    if drops_within(af, tid).is_empty() or drop_method(tid) < 0:
+        return false
+    fields := drop_uses(af, drop_method(tid))
+    return fields.contains(field) or fields.contains("*")
+
+# the types of what the `drop()` of the struct type `tid` can use
+fn types_dropped(af: AliasFlow, tid: Int) -> Map[Int, Bool]:
+    if not af.dropped_types.contains_key(tid):
+        mut found: Map[Int, Bool] := {}
+        info := get_type_info(tid)
+        for field, i in info.fields:
+            if is_dropped_field(af, tid, field):
+                for part in parts_of_type(info.field_types[i]):
+                    found.insert(part, true)
+        af.dropped_types.insert(tid, found)
+    return af.dropped_types[tid]
+
+# whether a value of one of the types `tids` can have, outside of a struct of type `owner`, something
+# that the `drop()` of that struct uses
+pub fn can_have_cut(af: AliasFlow, tids: List[Int], owner: Int) -> Bool:
+    dropped := types_dropped(af, owner)
+    mut left := tids.copy()
+    mut seen: Map[Int, Bool] := {}
+    while let tid = left.pop():
+        if tid < 0 or seen.contains_key(tid):
+            continue
+        seen.insert(tid, true)
+        if is_error_type(tid) or get_type_info(tid).kind == TypeKind.Function or (dropped.contains_key(tid) and type_shares(af, tid)):
+            return true
+        if tid != owner:
+            left.extend(types_in(tid))
+            left.extend(interface_value_implementers(tid))
+    return tids.is_empty()
+
+# whether the type of a node doesn't say what its value can have in it: the type of a closure says
+# nothing about what that has captured.
+pub fn hides_parts(af: AliasFlow, idx: Int) -> Bool:
+    for tid in node_typings(idx):
+        if type_hides_parts(af, tid):
+            return true
+    return node_typings(idx).is_empty()
+
+# hides_parts for a type
+pub fn type_hides_parts(af: AliasFlow, tid: Int) -> Bool:
+    if not af.hides.contains_key(tid):
+        af.hides.insert(tid, parts_of_type(tid).filter(fn(part: Int) => is_error_type(part) or get_type_info(part).kind == TypeKind.Function).len() > 0)
+    return af.hides[tid]
+
+fn is_plain_type(tid: Int) -> Bool:
+    if is_error_type(tid) or is_interface_type(tid):
+        return false
+    return match get_type_info(tid).kind:
+        TypeKind.Primitive | TypeKind.List | TypeKind.Set | TypeKind.Map | TypeKind.Array | TypeKind.Tuple | TypeKind.Optional | TypeKind.Result | TypeKind.Struct | TypeKind.Task | TypeKind.Channel => true
+        TypeKind.Enum | TypeKind.Function | TypeKind.Error => false
+
+# whether the values of two nodes can have a buffer in common, by their types. an enum or an interface
+# value can have any buffer, and so can a closure in `idx`. what only a closure in `other` has doesn't
+# count.
+pub fn can_share_with(af: AliasFlow, idx: Int, other: Int) -> Bool:
+    mut parts: List[Int] := []
+    for tid in node_typings(idx):
+        parts.extend(parts_of_type(tid))
+    if parts.is_empty() or node_typings(other).is_empty() or not parts.filter(fn(part: Int) => not is_plain_type(part)).is_empty():
+        return true
+    for tid in node_typings(other):
+        for part in parts_of_type(tid):
+            if get_type_info(part).kind == TypeKind.Function:
+                continue
+            if not is_plain_type(part) or type_shares(af, part) and not parts.filter(fn(mine: Int) => types_fit(mine, part)).is_empty():
+                return true
+    return false
+
+# resolve the functions a call may run; false when it runs none the program declares
+pub fn note_call_targets(af: AliasFlow, body: AliasBody, idx: Int) -> Bool:
+    mut targets: List[Int] := []
+    resolve_call(idx, body.module, af.fns, targets)
+    return note_targets(af, af.targets, body, idx, targets)
+
+# note the functions that the call `idx` can run. false when there are none.
+pub fn note_targets(af: AliasFlow, into: Map[Int, List[Int]], body: AliasBody, idx: Int, targets: List[Int]) -> Bool:
+    if targets.len() == 0:
+        return false
+    into.insert(idx, targets)
+    for t in targets:
+        params_of_fn(af, t)
+        af.called.insert(t, true)
+    return true
+
+# the parameters of a function, without `self`
+pub fn params_of_fn(af: AliasFlow, t: Int) -> List[Int]:
+    if not af.params_of.contains_key(t):
+        mut params: List[Int] := []
+        for child in get_node(t).children:
+            if get_node(child).kind == "param":
+                params.push(child)
+        af.params_of.insert(t, params)
+    return af.params_of[t]
+
+# the named functions a call through a function value may run: each one the
+# program takes as a value that takes this many arguments and whose type fits
+# the callee's. a function value that reaches the call through a local, a
+# field or a parameter cannot be followed, so any of them may.
+pub fn fn_value_targets(af: AliasFlow, idx: Int) -> List[Int]:
+    return functions_that_fit(af, fn_value_callee_tids(idx), get_node(idx).children.len() - 1)
+
+fn functions_that_fit(af: AliasFlow, callee_tids: List[Int], nargs: Int) -> List[Int]:
+    mut out: List[Int] := []
+    for d, sites in af.fn_values:
+        if nargs > params_of_fn(af, d).len():
+            continue
+        mut fits := callee_tids.len() == 0 or sites.len() == 0
+        for ct in callee_tids:
+            for st in sites:
+                if types_fit(ct, st):
+                    fits = true
+        if fits:
+            out.push(d)
+    return out
+
+# the functions a "call" or an "fv_call" event may run
+pub fn event_targets(af: AliasFlow, ev: AliasEvent) -> List[Int]:
+    return if ev.kind == "fv_call": af.fv_targets[ev.a] else: af.targets[ev.a]
+
+# the kind of type a node has in every typing the check gave it, or TypeKind.Error when
+# it has none or they differ
+pub fn receiver_kind(idx: Int) -> TypeKind:
+    tids := node_typings(idx)
+    if tids.len() == 0:
+        return TypeKind.Error
+    kind := get_type_info(tids[0]).kind
+    for t in tids:
+        if get_type_info(t).kind != kind:
+            return TypeKind.Error
+    return kind
+
+# whether the call makes a variant of a generic enum. the `Opt` of `Opt.Some(x)` has no type, and
+# the checker records the enum for the call.
+pub fn makes_variant(af: AliasFlow, call: Int) -> Bool:
+    return af.defs.contains_key(call) and node_kind(af.defs[call]) == "enum_decl"
+
+# whether a node is a pointer, at any type it took, that a store writes through
+pub fn receiver_writes_through_pointer(idx: Int) -> Bool:
+    for t in node_typings(idx):
+        if writes_through_pointer(t):
+            return true
+    return false
+
+# whether a value of this type can hold a buffer another name reaches: a
+# collection, a value reaching one outside a guard block, or a value reaching
+# a counted field some code reassigns
+pub fn type_shares(af: AliasFlow, tid: Int) -> Bool:
+    if tid < 0 or is_error_type(tid) or is_none_type(tid):
+        return false
+    if af.shares.contains_key(tid):
+        return af.shares[tid]
+    found := holds_shared_buffer_type(tid) or reassigned_field_of(tid) != ""
+    af.shares.insert(tid, found)
+    return found
+
+# whether an expression may hold such a buffer: an untyped one may
+pub fn node_may_share(af: AliasFlow, idx: Int) -> Bool:
+    tids := node_typings(idx)
+    if tids.len() == 0:
+        return true
+    for t in tids:
+        if type_shares(af, t):
+            return true
+    return false
+
+# whether a node is a number, a text or bytes at every type it took. a pointer isn't one of them, and
+# neither is a value without a known type.
+pub fn has_no_parts(idx: Int) -> Bool:
+    tids := node_typings(idx)
+    for tid in tids:
+        info := get_type_info(tid)
+        if info.kind != TypeKind.Primitive or info.name == "Pointer" or is_error_type(tid):
+            return false
+    return not tids.is_empty()
+
+# whether a container's elements hold no buffer at every type the node took,
+# so whatever it holds is a plain value
+pub fn content_safe(af: AliasFlow, idx: Int) -> Bool:
+    tids := node_typings(idx)
+    if tids.len() == 0:
+        return false
+    for t in tids:
+        info := get_type_info(t)
+        if info.kind == TypeKind.List or info.kind == TypeKind.Set or info.kind == TypeKind.Optional:
+            if info.inner >= 0 and type_shares(af, info.inner):
+                return false
+        elif info.kind == TypeKind.Result:
+            if (info.inner >= 0 and type_shares(af, info.inner)) or (info.value_type >= 0 and type_shares(af, info.value_type)):
+                return false
+        elif info.kind == TypeKind.Map:
+            if type_shares(af, info.key_type) or type_shares(af, info.value_type):
+                return false
+        elif type_shares(af, t):
+            return false
+    return true
+
+# the argument a call passes for a callee's parameter "p<k>" or its receiver
+# "s", or -1
+pub fn call_arg(af: AliasFlow, call: Int, target: Int, key: String) -> Int:
+    node := get_node(call)
+    if key == "s":
+        if node.kind == "method_call" and node.children.len() > 0:
+            return node.children[0]
+        return -1
+    k := parse_integer_string(key.substring(1, key.len()))
+    if not af.params_of.contains_key(target):
+        return -1
+    params := af.params_of[target]
+    if k >= params.len():
+        return -1
+    for child, i in node.children:
+        if i >= 1 and param_for_arg(params, child, i - 1) == params[k]:
+            return arg_value(child)
+    return -1
+
+# whether a value of type `tid` can have another one of that type in it
+pub fn is_recursive(tid: Int) -> Bool:
+    return types_directly_in(tid).filter(fn(part: Int) => parts_of_type(part).contains(tid)).len() > 0
+
+# the types that a value of type `tid` is made of. an interface value is made of one that implements
+# the interface.
+pub fn types_directly_in(tid: Int) -> List[Int]:
+    mut inside := types_in(tid)
+    inside.extend(interface_value_implementers(tid))
+    return inside.filter(fn(part: Int) => part >= 0)
+
+# whether the source names a value here
+pub fn is_name(idx: Int) -> Bool:
+    return node_kind(idx) == "ident" or node_kind(idx) == "self"
+
+# whether the source takes a part of a name: `rows`, `batch.rows` or `all[0]`
+pub fn is_path(idx: Int) -> Bool:
+    kind := node_kind(idx)
+    return is_name(idx) or ((kind == "field_access" or kind == "index") and is_path(get_node(idx).children[0]))
+
+# the types of the local `l`, or [] when they aren't known
+pub fn types_of_local(body: AliasBody, l: Int) -> List[Int]:
+    tids := body.types.get_default(l, node_typings(l))
+    return if tids.contains(UNKNOWN_TYPE): [] else: tids
+
+# the types of what `store` stores, or [] when they aren't known
+pub fn stored_types(body: AliasBody, store: AliasEvent) -> List[Int]:
+    if store.kind == "twice":
+        return types_of_local(body, store.site)
+    return if store.b < 0: [] else: node_typings(store.b)
+
+# the types of the value that `store` can put in a second place, or [] when no store does that: a value
+# can be built with one part in two places, and `r := if is_ready: given else: ready(given.rows)` has
+# `given` and a part of it.
+pub fn doubled_types(body: AliasBody, store: AliasEvent?) -> List[Int]:
+    if let by = store:
+        if by.a == by.b or (by.kind == "twice" and by.what == ""):
+            return []
+        tids := stored_types(body, by)
+        return if tids.is_empty(): [UNKNOWN_TYPE] else: tids
+    return []
+
+# note that the group `root` can have one value in two places, which `store` puts there
+pub fn note_doubled(body: AliasBody, st: AliasSolve, root: Int, store: AliasEvent?):
+    add_to(st.multi_stored.get_or_insert(root, []), doubled_types(body, store))
+
+# whether a value of type `tid` can be one of type `held` or have one in it
+pub fn can_hold_type(af: AliasFlow, tid: Int, held: Int) -> Bool:
+    known := af.holds_type.get_or_insert(tid, {})
+    if not known.contains_key(held):
+        known.insert(held, type_hides_parts(af, tid) or shared_parts(af, tid).filter(fn(part: Int) => types_fit(part, held)).len() > 0)
+    return known[held]
+
+# whether something in a value of one of the types `tids` can take a value of one of the types
+# `values`, or a part of it that can be changed
+pub fn has_room(af: AliasFlow, tids: List[Int], values: List[Int]) -> Bool:
+    if tids.is_empty() or values.is_empty():
+        return true
+    mut stored: List[Int] := []
+    for tid in values:
+        stored.extend(shared_parts(af, tid))
+    for tid in tids:
+        for inner in types_directly_in(tid):
+            for part in shared_parts(af, inner):
+                if stored.filter(fn(t: Int) => types_fit(part, t)).len() > 0:
+                    return true
+    return false
+
+# the types that a value of the type `tid` can have in it, itself included, whose values can have a
+# buffer or a closure
+pub fn shared_parts(af: AliasFlow, tid: Int) -> List[Int]:
+    if not af.shared_parts.contains_key(tid):
+        af.shared_parts.insert(tid, parts_of_type(tid).filter(fn(part: Int) => not is_plain_type(part) or type_shares(af, part)))
+    return af.shared_parts[tid]
+
+# whether the types of a local don't tell what its value can have in it
+pub fn hides_a_type(af: AliasFlow, body: AliasBody, l: Int) -> Bool:
+    return not body.types.contains_key(l) or body.types[l].filter(fn(t: Int) => type_hides_parts(af, t)).len() > 0
+
+# whether the value of a local can have one of type `tid` in it
+pub fn can_have_type(af: AliasFlow, body: AliasBody, l: Int, tid: Int) -> Bool:
+    return body.types.get_default(l, []).filter(fn(t: Int) => parts_of_type(t).contains(tid)).len() > 0
+
+# the fields of a value that its `drop()`, `method`, uses a buffer of. "*" is the whole value.
+pub fn drop_uses(af: AliasFlow, method: Int) -> List[String]:
+    if not af.drop_uses.contains_key(method):
+        mut fields: List[String] := []
+        add_fields_used(af, method, method, {}, fields)
+        af.drop_uses.insert(method, fields)
+    return af.drop_uses[method]
+
+# add the fields of the parameter `param` that the function `decl` uses, also in what it calls.
+# `self` is declared by the function.
+fn add_fields_used(af: AliasFlow, decl: Int, param: Int, seen: Map[Int, Bool], fields: List[String]):
+    if seen.contains_key(param):
+        return
+    seen.insert(param, true)
+    for child in get_node(decl).children:
+        add_fields_used_in(af, child, decl, param, seen, fields)
+
+fn add_fields_used_in(af: AliasFlow, idx: Int, parent: Int, param: Int, seen: Map[Int, Bool], fields: List[String]):
+    node := get_node(idx)
+    if (node.kind != "ident" and node.kind != "self") or af.defs.get_default(idx, -1) != param:
+        for child in node.children:
+            add_fields_used_in(af, child, if node.kind == "arg": parent else: idx, param, seen, fields)
+        return
+    if node_kind(parent) == "field_access":
+        if node_may_share(af, parent) or hides_parts(af, parent):
+            fields.push(get_node(parent).value)
+        return
+    targets := af.targets.get_default(parent, [])
+    if targets.is_empty():
+        fields.push("*")
+    for t in targets:
+        if call_arg(af, parent, t, "s") == idx:
+            add_fields_used(af, t, t, seen, fields)
+        for p, k in params_of_fn(af, t):
+            if call_arg(af, parent, t, "p{k}") == idx:
+                add_fields_used(af, t, p, seen, fields)

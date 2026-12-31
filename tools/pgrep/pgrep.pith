@@ -28,8 +28,9 @@ MAX_LONG_LINE_TAIL := 16777216
 MAX_SINGLE_READ_BYTES := 268435456
 MAX_GITIGNORE_BYTES := 1048576
 MAX_IGNORE_RULES := 4096
-MAX_CTX_CARRY_LINES := 4096
-MAX_CTX_CARRY_BYTES := 4194304
+# the most lines, and bytes of them, that a block passes on for a match in the next one
+MAX_CARRIED_LINES := 4096
+MAX_CARRIED_BYTES := 4194304
 
 pub enum OutputMode:
     Lines
@@ -116,12 +117,35 @@ struct ScannedDir:
     child_dirs: List[String]
     file_names: List[String]
 
-struct ContextState:
-    last_printed: Int
-    printed_any: Bool
-    after_remaining: Int
-    prev_lines: List[Bytes]
-    prev_line_nos: List[Int]
+# What the context lines of a file need to know from one match or block to the next.
+struct Context:
+    # how many of the next lines are to be written
+    due: Int = 0
+    # the number of the last line that was written, or 0
+    last_written: Int = 0
+    # the last lines of the blocks before, the newest one first
+    carried: List[Bytes] = []
+
+impl Context:
+    # Keep the last lines of data[0, end), a block that isn't the last one.
+    fn carry(data: Bytes, end: Int, most: Int):
+        mut lines: List[Bytes] := []
+        mut room := MAX_CARRIED_BYTES
+        # the end of a line, whose line break isn't part of it
+        mut line_end := if data[end - 1] == 10: end - 1 else: end
+        while lines.len() < most and line_end >= 0:
+            line_start := find_line_start(data, line_end, 0)
+            room -= line_end - line_start
+            if room < 0:
+                break
+            lines.push(data.slice(line_start, line_end))
+            line_end = line_start - 1
+        for line in self.carried:
+            room -= line.len()
+            if lines.len() >= most or room < 0:
+                break
+            lines.push(line)
+        self.carried = lines
 
 fn is_default_ignored(name: String) -> Bool:
     return name == ".git" or name == "target" or name == "node_modules"
@@ -605,6 +629,8 @@ fn looks_binary(data: Bytes) -> Bool:
 # The start of the line that has `pos`, which isn't before `floor`.
 fn find_line_start(data: Bytes, pos: Int, floor: Int) -> Int:
     mut start := pos
+    while start - 16 >= floor and bytes.mask_eq16(data, start - 16, 10) == 0:
+        start -= 16
     while start > floor and data[start - 1] != 10:
         start -= 1
     return start
@@ -673,233 +699,6 @@ fn next_match_of_expression(plan: SearchPlan, data: Bytes, text: String, start: 
 fn without_return(data: Bytes, start: Int, end: Int) -> Int:
     return if end > start and data[end - 1] == 13: end - 1 else: end
 
-fn emit_line_to_buf(buf: ByteBuffer, path: String, show_filename: Bool, show_line_no: Bool, line_no: Int, sep_byte: Int, data: Bytes, line_start: Int, line_end: Int):
-    mut trim_end := line_end
-    if trim_end > line_start and data[trim_end - 1] == 13:
-        trim_end -= 1
-    if show_filename:
-        _w1 := buf.write_string_utf8(path) catch 0
-        _w2 := buf.write_byte(sep_byte) catch 0
-    if show_line_no:
-        _w3 := buf.write_string_utf8(line_no.to_string()) catch 0
-        _w4 := buf.write_byte(sep_byte) catch 0
-    if trim_end > line_start:
-        _w5 := buf.write_range(data, line_start, trim_end - line_start)
-    _w6 := buf.write_byte(10) catch 0
-
-# Retain up to `min(before_context, MAX_CTX_CARRY_LINES)` trailing lines from
-# `data[start_off..end_off)` (bounded by `MAX_CTX_CARRY_BYTES`) so matches near
-# the start of a subsequent chunk still emit accurate `-B`/`-C` context.
-fn update_before_carry(data: Bytes, start_off: Int, end_off: Int, base_line_no: Int, total_lines: Int, before_context: Int, cs: ContextState):
-    if before_context <= 0 or start_off >= end_off or total_lines <= 0:
-        cs.prev_lines = []
-        cs.prev_line_nos = []
-        return
-    cap := if before_context > MAX_CTX_CARRY_LINES: MAX_CTX_CARRY_LINES else: before_context
-    mut pos := end_off
-    if pos > start_off and data[pos - 1] == 10:
-        pos -= 1
-    mut rev_starts: List[Int] := []
-    mut rev_ends: List[Int] := []
-    mut carried_bytes := 0
-    mut reached_start := false
-    while rev_starts.len() < cap:
-        ls := find_line_start(data, pos, start_off)
-        llen := pos - ls
-        if carried_bytes + llen > MAX_CTX_CARRY_BYTES:
-            break
-        rev_starts.push(ls)
-        rev_ends.push(pos)
-        carried_bytes += llen
-        if ls <= start_off:
-            reached_start = true
-            break
-        pos = ls - 1
-
-    mut new_lines: List[Bytes] := []
-    mut new_nos: List[Int] := []
-    if reached_start and rev_starts.len() < cap and cs.prev_line_nos.len() > 0:
-        old_n := cs.prev_line_nos.len()
-        if cs.prev_line_nos[old_n - 1] == base_line_no - 1:
-            need_old := cap - rev_starts.len()
-            mut keep_from := old_n
-            mut oi := old_n - 1
-            while oi >= 0 and (old_n - keep_from) < need_old:
-                olen := cs.prev_lines[oi].len()
-                if carried_bytes + olen > MAX_CTX_CARRY_BYTES:
-                    break
-                carried_bytes += olen
-                keep_from = oi
-                oi -= 1
-            for k in keep_from..old_n:
-                new_lines.push(cs.prev_lines[k])
-                new_nos.push(cs.prev_line_nos[k])
-
-    last_line_no := base_line_no + (total_lines - 1)
-    mut ri := rev_starts.len() - 1
-    while ri >= 0:
-        new_lines.push(data.slice(rev_starts[ri], rev_ends[ri]))
-        new_nos.push(last_line_no - ri)
-        ri -= 1
-    cs.prev_lines = new_lines
-    cs.prev_line_nos = new_nos
-
-# Advance rolling context state across a chunk with zero matches: emit any
-# pending `-A`/`-C` after-context lines from prior chunks, then capture tail
-# lines for `-B`/`-C` before-context on future chunks.
-fn flush_chunk_context_no_match(path: String, data: Bytes, start_off: Int, end_off: Int, base_line_no: Int, cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, cs: ContextState):
-    if start_off >= end_off:
-        return
-    if cs.after_remaining > 0:
-        mut pos := start_off
-        mut ln := base_line_no
-        while pos < end_off and cs.after_remaining > 0:
-            mut nl := bytes.index_of_byte_from(data, 10, pos)
-            if nl < 0 or nl > end_off:
-                nl = end_off
-            emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, ln, 45, data, pos, nl)
-            cs.last_printed = ln
-            cs.printed_any = true
-            cs.after_remaining -= 1
-            ln += 1
-            if nl >= end_off:
-                break
-            pos = nl + 1
-    if cfg.before_context > 0:
-        newlines := count_newlines(data, start_off, end_off)
-        total_lines := if data[end_off - 1] == 10: newlines else: newlines + 1
-        update_before_carry(data, start_off, end_off, base_line_no, total_lines, cfg.before_context, cs)
-
-# Emit matching lines with -A / -B / -C context from a pre-collected list of
-# matching line byte ranges `[start0, end0, start1, end1, ...]` and 1-based line numbers
-# inside `data[start_off..end_off)` starting at `base_line_no`.
-fn emit_lines_with_context(path: String, data: Bytes, start_off: Int, end_off: Int, base_line_no: Int, match_starts: List[Int], match_ends: List[Int], match_lines: List[Int], cfg: GrepConfig, show_filename: Bool, buf: ByteBuffer, ctx: ContextState?):
-    nmatches := match_starts.len()
-    if nmatches == 0 or start_off >= end_off:
-        return
-    # Walk the active slice once to map local line start offsets bounded by `end_off`.
-    mut line_starts: List[Int] := [start_off]
-    mut cur := start_off
-    while cur < end_off:
-        nl := bytes.index_of_byte_from(data, 10, cur)
-        if nl < 0 or nl >= end_off:
-            break
-        if nl + 1 < end_off:
-            line_starts.push(nl + 1)
-        cur = nl + 1
-    total_lines := line_starts.len()
-
-    mut last_printed := 0
-    mut printed_any := false
-    mut after_rem := 0
-    mut prev_lines: List[Bytes] := []
-    mut prev_line_nos: List[Int] := []
-    if let cs = ctx:
-        last_printed = cs.last_printed
-        printed_any = cs.printed_any
-        after_rem = cs.after_remaining
-        prev_lines = cs.prev_lines
-        prev_line_nos = cs.prev_line_nos
-
-    # Finish any pending after-context carried over from the preceding chunk
-    # without crossing into the first match of this chunk.
-    if after_rem > 0:
-        mut prev_after_limit := base_line_no + (total_lines - 1)
-        if match_lines[0] - 1 < prev_after_limit:
-            prev_after_limit = match_lines[0] - 1
-        if prev_after_limit >= base_line_no:
-            max_prev_after := (prev_after_limit - base_line_no) + 1
-            emit_count := if after_rem > max_prev_after: max_prev_after else: after_rem
-            mut paln := base_line_no
-            for _k in 0..emit_count:
-                local_ln := paln - base_line_no
-                ls := line_starts[local_ln]
-                mut le := end_off
-                if local_ln + 1 < total_lines:
-                    le = line_starts[local_ln + 1] - 1
-                elif le > ls and data[le - 1] == 10:
-                    le -= 1
-                emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, paln, 45, data, ls, le)
-                last_printed = paln
-                printed_any = true
-                paln += 1
-        after_rem = 0
-
-    first_avail := if prev_line_nos.len() > 0: prev_line_nos[0] else: base_line_no
-    mut mi := 0
-    while mi < nmatches:
-        mline := match_lines[mi]
-        local_mline := mline - base_line_no
-        if local_mline < 0 or local_mline >= total_lines:
-            mi += 1
-            continue
-        before_take := if cfg.before_context > mline - 1: mline - 1 else: cfg.before_context
-        mut before_lo := mline - before_take
-        if before_lo < first_avail:
-            before_lo = first_avail
-        if before_lo <= last_printed:
-            before_lo = last_printed + 1
-        if printed_any and before_lo > last_printed + 1:
-            _ws := buf.write_string_utf8("--\n") catch 0
-        # Before-context lines (carried lines before `base_line_no`, then in-chunk lines)
-        mut ln := before_lo
-        while ln < mline:
-            if ln < base_line_no:
-                if prev_line_nos.len() > 0:
-                    pidx := ln - prev_line_nos[0]
-                    if pidx >= 0 and pidx < prev_lines.len():
-                        pl := prev_lines[pidx]
-                        emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, ln, 45, pl, 0, pl.len())
-                        last_printed = ln
-                        printed_any = true
-            else:
-                local_ln := ln - base_line_no
-                ls := line_starts[local_ln]
-                mut le := end_off
-                if local_ln + 1 < total_lines:
-                    le = line_starts[local_ln + 1] - 1
-                elif le > ls and data[le - 1] == 10:
-                    le -= 1
-                emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, ln, 45, data, ls, le)
-                last_printed = ln
-                printed_any = true
-            ln += 1
-        # Matching line itself
-        emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, mline, 58, data, match_starts[mi], match_ends[mi])
-        last_printed = mline
-        printed_any = true
-        # After-context lines, clamped against remaining chunk lines (overflow-safe)
-        # and stopping before the next match line.
-        avail_after := (total_lines - 1) - local_mline
-        after_take := if cfg.after_context > avail_after: avail_after else: cfg.after_context
-        mut after_hi := mline + after_take
-        mut next_after_rem := cfg.after_context - after_take
-        if mi + 1 < nmatches:
-            if match_lines[mi + 1] <= after_hi:
-                after_hi = match_lines[mi + 1] - 1
-            next_after_rem = 0
-        mut aln := mline + 1
-        while aln <= after_hi:
-            local_ln := aln - base_line_no
-            ls := line_starts[local_ln]
-            mut le := end_off
-            if local_ln + 1 < total_lines:
-                le = line_starts[local_ln + 1] - 1
-            elif le > ls and data[le - 1] == 10:
-                le -= 1
-            emit_line_to_buf(buf, path, show_filename, cfg.line_numbers, aln, 45, data, ls, le)
-            last_printed = aln
-            aln += 1
-        if mi + 1 == nmatches:
-            after_rem = next_after_rem
-        mi += 1
-
-    if let cs = ctx:
-        cs.last_printed = last_printed
-        cs.printed_any = printed_any
-        cs.after_remaining = after_rem
-        update_before_carry(data, start_off, end_off, base_line_no, total_lines, cfg.before_context, cs)
-
 # How many lines of data[0, end) match, from the one that has the match `hit` on.
 fn count_lines(plan: SearchPlan, data: Bytes, text: String, first_hit: Int, end: Int) -> Int:
     mut count := 0
@@ -919,6 +718,7 @@ struct Searcher:
     show_filename: Bool
     out: ByteBuffer
     out_mu: Mutex
+    context: Context = Context()
     matches: Int = 0
     files_matched: Int = 0
 
@@ -939,21 +739,17 @@ impl Searcher:
 
     # The matching lines of data[0, end), of which `hit` is in the first one. A list of files
     # needs no more than that one.
-    fn report(path: String, data: Bytes, text: String, hit: Int, end: Int, number: Int, context: ContextState?) -> Int:
+    fn report(path: String, data: Bytes, text: String, hit: Int, end: Int, number: Int) -> Int:
         match self.cfg.mode:
-            OutputMode.Lines => return self.write_lines(path, data, text, hit, end, number, context)
+            OutputMode.Lines => return self.write_lines(path, data, text, hit, end, number)
             OutputMode.FilesWithMatches => return 1
             _ => return count_lines(self.plan, data, text, hit, end)
 
-    fn write_lines(path: String, data: Bytes, text: String, first_hit: Int, end: Int, first_number: Int, context: ContextState?) -> Int:
+    fn write_lines(path: String, data: Bytes, text: String, first_hit: Int, end: Int, first_number: Int) -> Int:
         plan := self.plan
-        cfg := self.cfg
-        out := self.out
-        has_context := cfg.has_context()
-        is_numbered := cfg.line_numbers or has_context
-        mut starts: List[Int] := []
-        mut ends: List[Int] := []
-        mut numbers: List[Int] := []
+        context := self.context
+        has_context := self.cfg.has_context()
+        is_numbered := self.cfg.line_numbers or has_context
         mut count := 0
         mut number := first_number
         mut next := 0
@@ -962,20 +758,66 @@ impl Searcher:
             count += 1
             line_start := find_line_start(data, hit, next)
             line_end := find_line_end(data, hit, end)
+            if has_context:
+                self.write_due(path, data, next, line_start, number)
             if is_numbered:
                 number += count_newlines(data, next, line_start)
             if has_context:
-                starts.push(line_start)
-                ends.push(line_end)
-                numbers.push(number)
-            else:
-                emit_line_to_buf(out, path, self.show_filename, cfg.line_numbers, number, 58, data, line_start, line_end)
+                self.write_before(path, data, line_start, number)
+                context.last_written = number
+                context.due = self.cfg.after_context
+            self.write_line(path, 58, number, data, line_start, line_end)
             next = line_end + 1
             number += 1
             hit = if next < end: next_match(plan, data, text, next, end) else: -1
         if has_context:
-            emit_lines_with_context(path, data, 0, end, first_number, starts, ends, numbers, cfg, self.show_filename, out, context)
+            self.write_due(path, data, next, end, number)
         return count
+
+    # Write as many lines of data[start, end) as are due for the context.
+    fn write_due(path: String, data: Bytes, start: Int, end: Int, first_number: Int):
+        context := self.context
+        mut number := first_number
+        mut line_start := start
+        while context.due > 0 and line_start < end:
+            line_end := find_line_end(data, line_start, end)
+            self.write_line(path, 45, number, data, line_start, line_end)
+            context.due -= 1
+            context.last_written = number
+            number += 1
+            line_start = line_end + 1
+
+    # Write the context lines before line `number`, which starts at `end`. A gap after what was
+    # written before gets a separator.
+    fn write_before(path: String, data: Bytes, end: Int, number: Int):
+        context := self.context
+        most := min(self.cfg.before_context, number - context.last_written - 1)
+        mut start := end
+        mut count := 0
+        while count < most and start > 0:
+            start = find_line_start(data, start - 1, 0)
+            count += 1
+        carried := min(most - count, context.carried.len())
+        first := number - count - carried
+        if context.last_written > 0 and first > context.last_written + 1:
+            self.out.write_string_utf8("--\n") catch 0
+        for i in 0..carried:
+            line := context.carried[carried - 1 - i]
+            self.write_line(path, 45, first + i, line, 0, line.len())
+        context.due = count
+        self.write_due(path, data, start, end, number - count)
+
+    # Write data[start, end) as one line. `mark` comes after the path and after the number.
+    fn write_line(path: String, mark: Int, number: Int, data: Bytes, start: Int, end: Int):
+        out := self.out
+        if self.show_filename:
+            out.write_string_utf8(path) catch 0
+            out.write_byte(mark) catch 0
+        if self.cfg.line_numbers:
+            out.write_string_utf8(number.to_string()) catch 0
+            out.write_byte(mark) catch 0
+        out.write_range(data, start, without_return(data, start, end) - start)
+        out.write_byte(10) catch 0
 
     # Note the matches of a file, and write its line of `-l` or `-c`.
     fn end_file(path: String, matches: Int):
@@ -1000,7 +842,8 @@ impl Searcher:
         hit := next_match(plan, data, text, 0, end)
         if hit >= 0 and not self.is_binary(data):
             path := prefix + name
-            self.end_file(path, self.report(path, data, text, hit, end, 1, none))
+            self.context = Context()
+            self.end_file(path, self.report(path, data, text, hit, end, 1))
 
     # Search the lines that start in [`start`, `end`) of a file, block by block. A line that is
     # longer than a block is read up to MAX_LONG_LINE_TAIL bytes, and what follows counts as
@@ -1010,8 +853,7 @@ impl Searcher:
         cfg := self.cfg
         size := rf.size
         has_context := cfg.has_context()
-        state := ContextState(0, false, 0, [], [])
-        context: ContextState? := if has_context: state else: none
+        self.context = Context()
         mut total := 0
         mut number := 1
         # the line that the byte before the part belongs to is the part before's
@@ -1044,15 +886,15 @@ impl Searcher:
                     usable = newline + 1
             text := if plan.needs_text(): text_of(data, 0, usable) else: ""
             hit := next_match(plan, data, text, 0, usable)
-            if hit >= 0:
-                total += self.report(path, data, text, hit, usable, number, context)
+            if hit >= 0 or has_context:
+                total += self.report(path, data, text, hit, usable, number)
                 if cfg.mode == OutputMode.FilesWithMatches:
                     return total
-            elif has_context:
-                flush_chunk_context_no_match(path, data, 0, usable, number, cfg, self.show_filename, self.out, state)
             self.flush(STREAM_FLUSH_BYTES)
             if cfg.line_numbers or has_context:
                 number += count_newlines(data, 0, usable)
+            if has_context and offset + usable < size:
+                self.context.carry(data, usable, min(cfg.before_context, MAX_CARRIED_LINES))
             is_line_start = data[usable - 1] == 10
             offset += usable
         return total

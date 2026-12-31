@@ -266,6 +266,8 @@ struct AliasSolve:
     roots: Map[Int, Roots]
     srcs: Map[Int, List[String]]
     held_srcs: Map[Int, List[String]]
+    # the sources of a local that it only has because it takes a part of a value that has them in it
+    from_parts: Map[Int, List[String]] = {}
     holders: List[Int]
     held: List[Int]
     muts: Map[Int, Int]
@@ -2029,14 +2031,14 @@ fn locals_inside(st: AliasSolve, r: Roots) -> List[Int]:
 # `store` stores into a part of a value. that part can be any local that the value was built with, or
 # be in it, if the type of the local has room for what is stored.
 fn part_holders(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEvent) -> List[Int]:
-    known := st.room_for.get_or_insert(store.b, {})
-    mut holders: List[Int] := []
-    for l in locals_inside(st, alias_roots(af, st, store.a)):
-        if not known.contains_key(l):
-            known.insert(l, has_room(af, body.types.get_default(l, node_typings(l)), store.b))
-        if known[l]:
-            holders.push(l)
-    return holders
+    return locals_inside(st, alias_roots(af, st, store.a)).filter(fn(l: Int) => local_has_room(af, body, st, l, store.b))
+
+# whether the type of the local `l` has room for the value of a node
+fn local_has_room(af: AliasFlow, body: AliasBody, st: AliasSolve, l: Int, value: Int) -> Bool:
+    known := st.room_for.get_or_insert(value, {})
+    if not known.contains_key(l):
+        known.insert(l, has_room(af, body.types.get_default(l, node_typings(l)), value))
+    return known[l]
 
 # let the locals that `store` can store into hold the value: after `own := Own(shelf)`,
 # `own.shelf.rows = rows` puts `rows` into `shelf`. false when nothing is new.
@@ -2128,6 +2130,9 @@ fn store_in_arguments(af: AliasFlow, body: AliasBody, st: AliasSolve) -> Bool:
 
 # `store` goes into the parameter `param` of a closure, or with `deep` maybe into a part of it
 fn store_in_argument(af: AliasFlow, body: AliasBody, st: AliasSolve, store: AliasEvent, param: Int, deep: Bool):
+    # the store can be into another local of the parameter's group
+    if not local_has_room(af, body, st, param, store.b):
+        return
     for arg in given_to(af, body, param):
         key := "{arg} {store.b} {store.what} {deep}"
         if st.in_arguments.contains(key):
@@ -2145,14 +2150,18 @@ fn store_in_argument(af: AliasFlow, body: AliasBody, st: AliasSolve, store: Alia
 # a store into a local that can be something from outside goes there: after `all := stash`,
 # `all.push(rows)` puts `rows` into `stash`. a store into a parameter is in the summary.
 fn store_by_other_names(af: AliasFlow, body: AliasBody, st: AliasSolve):
-    mut outside: Map[Int, List[String]] := {}
+    mut names: Map[Int, List[Int]] := {}
     for l in (if st.stores.is_empty(): [] else: st.srcs.keys().sort()):
-        add_sources(outside.get_or_insert(uf_find(st, l), []), sources_outside(af, body, st, l))
+        if not sources_outside(af, body, st, l).is_empty():
+            names.get_or_insert(uf_find(st, l), []).push(l)
     for store in st.stores:
         into := alias_roots(af, st, store.a)
         mut sources := into.sources.filter(fn(src: String) => not is_param_source(src))
         for l in into.locals:
-            add_sources(sources, outside.get_default(uf_find(st, l), []))
+            for name in names.get_default(uf_find(st, l), []):
+                # a group has the parts of a value in it too, and the store can't go into each of them
+                if local_has_room(af, body, st, name, store.b):
+                    add_sources(sources, sources_outside(af, body, st, name).filter(fn(src: String) => part_has_room(af, st, name, src, store.b)))
         for src in sources:
             if not is_guard_source(src):
                 store_into(af, st, store, Roots([], [src], [], [], false))
@@ -2160,6 +2169,15 @@ fn store_by_other_names(af: AliasFlow, body: AliasBody, st: AliasSolve):
                 named := node_that_names(af, body, st, store.a, src)
                 if named >= 0:
                     store_under_lock(st, store, named)
+
+# whether the local `l`, where it only has the source `src` because it takes a part of a value, can be
+# something from that source that has room for the value of a node
+fn part_has_room(af: AliasFlow, st: AliasSolve, l: Int, src: String, value: Int) -> Bool:
+    if not list_of(st.from_parts, l).contains(src):
+        return true
+    groups := reachable_groups(st, Roots([l], [], [], [], false))
+    found := st.outside.filter(fn(part: Outside) => part.source == src and groups.contains(uf_find(st, part.holder)))
+    return found.is_empty() or not found.filter(fn(part: Outside) => part.node < 0 or has_room(af, node_typings(part.node), value)).is_empty()
 
 # the sources of the local `l` that aren't a parameter. when every call of a closure is known, its
 # parameter is no source: it is what the calls pass.
@@ -2753,6 +2771,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, report: Bool) -> AliasSummary:
                             for s in hsrcs:
                                 if not list_of(st.srcs, ev.a).contains(s):
                                     add_local_source(st.srcs, ev.a, s)
+                                    add_local_source(st.from_parts, ev.a, s)
                                     changed = true
         changed = store_in_arguments(af, body, st) or changed
         if not st.part_stores.is_empty() or not st.part_doubles.is_empty():

@@ -257,7 +257,7 @@ fn a_kind_store_takes_exactly_one_count_on_a_tagged_list() {
 #[test]
 fn a_kind_store_adopts_into_an_empty_untagged_list() {
     unsafe {
-        let list = pith_list_new_default(); // ListTypeTag::Primitive
+        let list = new_list(ListTypeTag::Primitive);
         let s = crate::pith_copy_bytes_to_cstring(b"adopted");
         pith_list_push_value_kind(list, s as i64, 1);
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(2));
@@ -275,7 +275,7 @@ fn a_kind_store_that_cannot_adopt_leaks_rather_than_frees() {
     unsafe {
         // already holding a primitive, so the tag cannot change without
         // making the list release something it never counted
-        let list = pith_list_new_default();
+        let list = new_list(ListTypeTag::Primitive);
         pith_list_push_value(list, 41);
         let s = crate::pith_copy_bytes_to_cstring(b"stranded");
         pith_list_push_value_kind(list, s as i64, 1);

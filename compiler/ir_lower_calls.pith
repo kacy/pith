@@ -18,8 +18,8 @@ from ir_arrays import ir_array_until_use, ir_emit_array_list, ir_end_struct_use,
 from ir_primitives import ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call_text, ir_emit_callc_text, ir_emit_float_binary, ir_emit_label, ir_emit_opt_shell_release, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_emit_int_literal_text, ir_emit_call2, ir_emit_getter_pair, ir_emit_map_find, ir_emit_ok_result_tuple
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop
 from ir_extern import ir_emit_address_of, ir_emit_c_call, ir_emit_function_pointer, ir_emit_pointer_method
-from ir_storage_emit import ir_emit_element_tag_const, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
-from ir_type_infer import MAP_GET_OR_INSERTS, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_devirtualized_lambda_target, ir_infer_type, ir_is_map_insert, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_list_ctor_for_elem_kind, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_queue_generic_call, ir_specialize_static_callee, ir_store_of, ir_temp_name, ir_variant_receiver_enum_name, ir_wrap_to_tid
+from ir_storage_emit import ir_emit_element_tag_const, ir_emit_new_list, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
+from ir_type_infer import MAP_GET_OR_INSERTS, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_devirtualized_lambda_target, ir_infer_type, ir_is_map_insert, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_queue_generic_call, ir_specialize_static_callee, ir_store_of, ir_temp_name, ir_variant_receiver_enum_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_result_arg_release_helper_name, ir_subtree_keeps_storage, ir_tuple_cascade_signature, ir_tuple_stack_cascade_helper_name
 from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_generic_instance, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
 from ir_display_emit import ir_emit_result_value_to_string
@@ -456,16 +456,8 @@ fn ir_emit_list_map_lowering(idx: Int, list_idx: Int, mapper_idx: Int, hooks: Ir
     mapper_name := ir_temp_name("__map_fn")
     ir_emit("store {mapper_name} {mapper_r}")
 
-    mut result_kind := ir_checked_type(idx)
-    if result_kind.len() == 0:
-        result_kind = "list"
-    mut elem_kind := ir_list_element_kind(list_idx)
+    elem_kind := ir_list_element_kind(list_idx)
     mapped_kind := ir_function_return_kind(mapper_idx)
-
-    # the result's element type is what the mapper returns, and the checked
-    # type of the call carries it. an untagged result would own nothing, and
-    # the mapper's fresh values have no other owner.
-    ctor := ir_list_ctor_for_elem_kind(ir_rc_kind(ir_list_element_kind(idx)))
 
     mut mapped_dtor_sym := ""
     mut mapped_elem_tid := -1
@@ -483,7 +475,11 @@ fn ir_emit_list_map_lowering(idx: Int, list_idx: Int, mapper_idx: Int, hooks: Ir
                 ir_tuple_stack_cascade_sigs.push(sig)
             mapped_dtor_sym = ir_tuple_stack_cascade_helper_name(sig)
 
-    out_r := ir_emit_list_map_loop(list_r, ctor, mapper_name, ir_retkind(result_kind), ir_retkind(elem_kind), ir_retkind(mapped_kind), mapped_dtor_sym, ir_temp_name("__map_i"))
+    # the result's element type is what the mapper returns, and the checked
+    # type of the call carries it. an untagged result would own nothing, and
+    # the mapper's fresh values have no other owner.
+    out_r := ir_emit_new_list(ir_rc_kind(ir_list_element_kind(idx)))
+    ir_emit_list_map_loop(list_r, out_r, mapper_name, ir_retkind(elem_kind), ir_retkind(mapped_kind), mapped_dtor_sym, ir_temp_name("__map_i"))
     ir_higher_order_walk_done(list_idx, list_r, may_drop, mapper_idx, mapper_r, mapper_pin)
     return out_r
 
@@ -505,19 +501,12 @@ fn ir_emit_list_filter_lowering(idx: Int, list_idx: Int, keep_idx: Int, hooks: I
     keep_name := ir_temp_name("__filter_fn")
     ir_emit("store {keep_name} {keep_r}")
 
-    mut result_kind := ir_checked_type(idx)
-    if result_kind.len() == 0:
-        result_kind = ir_infer_type(list_idx)
-    if result_kind.len() == 0:
-        result_kind = "list"
-    mut elem_kind := ir_list_element_kind(list_idx)
-
     # filter keeps the source's own elements, so the result's element type is
     # the source's. tagging it is what lets the result outlive the list it
     # was filtered from: the push takes a count of its own.
-    ctor := ir_list_ctor_for_elem_kind(ir_rc_kind(elem_kind))
-
-    out_r := ir_emit_list_filter_loop(list_r, ctor, keep_name, ir_retkind(result_kind), ir_retkind(elem_kind), ir_temp_name("__filter_i"))
+    elem_kind := ir_list_element_kind(list_idx)
+    out_r := ir_emit_new_list(ir_rc_kind(elem_kind))
+    ir_emit_list_filter_loop(list_r, out_r, keep_name, ir_retkind(elem_kind), ir_temp_name("__filter_i"))
     ir_higher_order_walk_done(list_idx, list_r, may_drop, keep_idx, keep_r, keep_pin)
     return out_r
 

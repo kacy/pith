@@ -60,7 +60,7 @@ call 5 pith_list_get_value_strict string 2 3 4; call 6 rebinds void 0; call 7 pi
 
 == only the initializer stores to a global that lasts
 global __g_words list lasts
-func m$__init_globals_1 0 void; call 1 pith_list_new_default list 0; store __g_words 1; iconst 2 0; ret 2; endfunc
+func m$__init_globals_1 0 void; iconst 91 0; call 1 pith_list_new list 1 91; store __g_words 1; iconst 2 0; ret 2; endfunc
 func f 0 void; load 1 __g_words; store __g_words 1; iconst 2 0; ret 2; endfunc
 > f: `store __g_words 1` sets a global that is marked as keeping its first value
 
@@ -154,12 +154,12 @@ func f 1 void; param xs; load 1 xs; iconst 2 0; call 3 pith_list_get_value_stric
 call 7 pith_print_cstr void 1 6; iconst 99 0; ret 99; endfunc
 
 == an element goes with the count of its list
-func f 1 void; mark owns ys list; param n; load 1 n; call 2 pith_list_new_default list 0; store ys 2; load 3 ys; iconst 4 0; call 5 pith_list_get_value_strict string 2 3 4; load 6 ys
+func f 1 void; mark owns ys list; param n; load 1 n; iconst 92 0; call 2 pith_list_new list 1 92; store ys 2; load 3 ys; iconst 4 0; call 5 pith_list_get_value_strict string 2 3 4; load 6 ys
 iconst 7 0; store ys 7; call 8 pith_print_cstr void 1 5; call 9 pith_list_release_handle void 1 6; call 10 pith_print_cstr void 1 5; iconst 99 0; ret 99; endfunc
 > f: `call 10 pith_print_cstr void 1 5` uses 5, which `call 9 pith_list_release_handle void 1 6` can have dropped
 
 == a retained element that is returned after the release of its list
-func f 1 T; mark owns ys list; param n; load 1 n; call 2 pith_list_new_default list 0; store ys 2; load 3 ys; iconst 4 0; call 5 pith_list_get_value_strict T 2 3 4
+func f 1 T; mark owns ys list; param n; load 1 n; iconst 92 0; call 2 pith_list_new list 1 92; store ys 2; load 3 ys; iconst 4 0; call 5 pith_list_get_value_strict T 2 3 4
 call 6 pith_struct_retain void 1 5; load 7 ys; call 8 pith_list_release_handle void 1 7; ret2 4 5; endfunc
 
 # --- tuples, enums, closures and thread-locals
@@ -348,13 +348,13 @@ func load 0 tuple; iconst 1 3; call 2 pith_struct_alloc struct:tuple 1 1; mark r
 > f: `call 11 pith_print_cstr void 1 3` uses 3, which `call 9 __result_unshare_u0_m0 tuple 1 8` can have dropped
 
 == a loop over a copy of a list only needs the copy
-func f 2 void; param xs; param each; load 1 xs; call 2 pith_list_new_default list 0; call 3 list_extend void 2 2 1; load 4 each; call 5 pith_list_len int 1 2; iconst 6 0; store i 6; store __copy 2
+func f 2 void; param xs; param each; load 1 xs; iconst 92 0; call 2 pith_list_new list 1 92; call 3 list_extend void 2 2 1; load 4 each; call 5 pith_list_len int 1 2; iconst 6 0; store i 6; store __copy 2
 label L1; load 7 __copy; load 8 i; call 9 pith_list_get_value string 2 7 8; callc 10 4 int 1 9; call 11 pith_print_cstr void 1 9; brif 10 L1 L2
 label L2; load 12 __copy; call 13 pith_list_release_handle void 1 12; iconst 99 0; ret 99; endfunc
 
 == but not when others can reach the copy
 global __g_items list
-func f 2 void; param xs; param each; load 1 xs; call 2 pith_list_new_default list 0; call 3 list_extend void 2 2 1; store __g_items 2; load 4 each; call 5 pith_list_len int 1 2; iconst 6 0; store i 6; store __copy 2
+func f 2 void; param xs; param each; load 1 xs; iconst 92 0; call 2 pith_list_new list 1 92; call 3 list_extend void 2 2 1; store __g_items 2; load 4 each; call 5 pith_list_len int 1 2; iconst 6 0; store i 6; store __copy 2
 label L1; load 7 __copy; load 8 i; call 9 pith_list_get_value string 2 7 8; callc 10 4 int 1 9; call 11 pith_print_cstr void 1 9; brif 10 L1 L2
 label L2; load 12 __copy; call 13 pith_list_release_handle void 1 12; iconst 99 0; ret 99; endfunc
 > f: `callc 10 4 int 1 9` can drop 9 while it still uses it

@@ -427,9 +427,8 @@ holding, so the push transfers: the loop stops tracking the result
 there and the list keeps the count the mapper returned. A filter keeps
 the source list's own elements, so its push retains, which is what lets
 the result outlive the list it was filtered from. Boxed enums, optionals,
-results, and tuples all allocate struct-tagged lists (`pith_list_new_struct`);
-only an untyped or unknown element kind still falls through to an untagged
-`pith_list_new_default`.
+results, and tuples all allocate struct-tagged lists; only an untyped or
+unknown element kind still falls through to an untagged list, whose code is 0.
 
 A generic body is typed against each set of concrete types just before it
 is emitted (docs/generics.md), so the checked types pick the flavor there
@@ -473,12 +472,11 @@ keys are strings, and `map.values()` when the values are heap values.
   relinquishes its own count into the result (map `take`) is
   `ir_method_result_transfers_count`.
 - The element tags: `ListTypeTag` in `runtime/src/collections/list/mod.rs`
-  (documented and re-exported in `runtime/src/abi.rs`), the
-  `pith_list_new_*` constructors in `runtime/src/collections/list/ctor.rs`,
-  the entries for them in `runtime/abi/runtime_functions.txt`,
-  the name mapping in `compiler/ir_metadata.pith`, and the
-  kind-to-constructor table `ir_list_ctor_for_elem_kind` in
-  `compiler/ir_type_infer.pith`. Adding a tag means updating all five.
+  (documented and re-exported in `runtime/src/abi.rs`), the matches over it and
+  `element_tag_from_code` in `runtime/src/collections/list/elements.rs`, and
+  `ir_element_tag_code` in `compiler/ir_storage_emit.pith`, which gives a kind the
+  code that `pith_list_new`, `pith_list_of` and the stores take. Adding a tag means
+  updating all of them.
 - The kind of a map's values: `learn_kind`, `retain_value` and
   `release_value` in `std/runtime/table.pith`. For kinds other than strings
   and structs, the last two call `pith_retain_value` and

@@ -696,7 +696,7 @@ fn one_byte_string_ops_return_static_char_and_empty_slices_return_static_empty()
 #[test]
 fn central_pool_transfers_closures_and_lists_across_threads() {
     use crate::collections::list::{
-        pith_list_len, pith_list_new_default, pith_list_push_value, pith_list_release_handle,
+        new_list, pith_list_len, pith_list_push_value, pith_list_release_handle, ListTypeTag,
     };
 
     // Producer allocates closures and lists; a consumer thread releases them
@@ -706,7 +706,7 @@ fn central_pool_transfers_closures_and_lists_across_threads() {
     let closures: Vec<i64> = (0..N).map(|i| pith_closure_new(i as i64 + 1)).collect();
     let lists: Vec<i64> = (0..N)
         .map(|i| unsafe {
-            let l = pith_list_new_default();
+            let l = new_list(ListTypeTag::Primitive);
             pith_list_push_value(l, i as i64);
             l.ptr as i64
         })
@@ -728,7 +728,7 @@ fn central_pool_transfers_closures_and_lists_across_threads() {
             assert_eq!(pith_closure_get_fn(c), 1000 + i as i64);
             pith_closure_release(c);
 
-            let l = pith_list_new_default();
+            let l = new_list(ListTypeTag::Primitive);
             assert_eq!(pith_list_len(l), 0);
             pith_list_push_value(l, 42);
             assert_eq!(pith_list_len(l), 1);

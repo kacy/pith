@@ -61,17 +61,7 @@ pub const LOOP_KEEP_CALLS: &[&str] = &[
 
 /// Non-mutating runtime constructors that return a freshly allocated, live
 /// `List` handle (magic at offset 0) without freeing or modifying any other handle.
-pub const LOOP_ALLOC_LIST_CALLS: &[&str] = &[
-    "pith_list_new_default",
-    "pith_list_new_cstr",
-    "pith_list_new_nested_list",
-    "pith_list_new_struct",
-    "pith_list_new_bytes",
-    "pith_list_new_closure",
-    "pith_list_new_channel",
-    "pith_list_new_sync",
-    "pith_list_of",
-];
+pub const LOOP_ALLOC_LIST_CALLS: &[&str] = &["pith_list_new", "pith_list_of"];
 
 /// Non-mutating runtime constructors that return a freshly allocated, live
 /// `Bytes` handle (magic at `BYTES_MAGIC_OFFSET`) without freeing or modifying

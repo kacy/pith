@@ -52,6 +52,8 @@ pub struct Module:
     pub is_recursive: Bool = false
     # the functions it has copies of, in order
     copied: List[Int] = []
+    # the functions that its debug info names. there, each goes by its place in this list
+    named: List[Int] = []
 
 # a lowered function, and what its text names.
 struct Body:
@@ -61,6 +63,8 @@ struct Body:
     functions: List[Int] = []
     literals: Set[String] = {}
     globals: Set[String] = {}
+    # the C functions and those of the library
+    others: Set[String] = {}
     # the module that defines it, and whether another module names it
     home: Int = 0
     is_shared: Bool = false
@@ -72,37 +76,57 @@ pub struct ModuleWriter:
     # the functions, by number
     bodies: List[Body]
     # what starts each module
-    start: String
+    pub start: String
+    # the declaration of each C function and each function of the library, by its symbol. a
+    # module has those that it needs, so that its text doesn't change with the others.
+    others: Map[String, String]
     attributes: String
 
 fn is_main(body: Body) -> Bool:
     return body.function.name == "main"
 
+# where a name without quotes ends.
+fn end_of_name(data: Bytes, start: Int) -> Int:
+    mut at := start
+    while at < data.len():
+        match data[at]:
+            36 | 46 | 48..=57 | 65..=90 | 95 | 97..=122 => at += 1
+            _ => break
+    return at
+
 # lower a function and find the names in its text, which are spelled
-# `@"p.<function>"` or `@"l.<function>"`, `@"s.<literal>"` and `@"g.<global>"`.
-fn read_body(program: Program, numbers: Map[String, Int], number: Int) -> Body!:
+# `@"p.<function>"` or `@"l.<function>"`, `@"s.<literal>"` and `@"g.<global>"`, and without
+# quotes for a C function.
+fn read_body(program: Program, numbers: Map[String, Int], others: Map[String, String], number: Int) -> Body!:
     text := lower_function(program, number)!
     data := bytes.from_string_utf8(text)
-    mark := bytes.from_string_utf8("@\"")
     mut found: Set[Int] := {}
     body := Body(program.order[number], text)
     # the first line has the function's own name in it, which is no call
-    mut at := bytes.index_of_from(data, mark, bytes.index_of_byte_from(data, 10, 0))
-    while at >= 0:
-        start := at + 4
-        end := bytes.index_of_byte_from(data, 34, start)
-        at = bytes.index_of_from(data, mark, end)
-        name := text.substring(start, end)
-        match text.substring(start - 2, start):
-            "p." | "l." =>
-                # none for a function of the library
-                if let callee = numbers.get(name):
-                    if not found.contains(callee):
-                        found.add(callee)
-                        body.functions.push(callee)
-            "s." => body.literals.add(name)
-            "g." => body.globals.add(name)
-            _ => continue
+    mut at := bytes.index_of_byte_from(data, 64, bytes.index_of_byte_from(data, 10, 0))
+    while at >= 0 and at + 1 < data.len():
+        is_quoted := data[at + 1] == 34
+        end := if is_quoted: bytes.index_of_byte_from(data, 34, at + 2) else: end_of_name(data, at + 1)
+        if end < 0:
+            break
+        symbol := text.substring(at, if is_quoted: end + 1 else: end)
+        if others.contains_key(symbol):
+            body.others.add(symbol)
+        next := if is_quoted: end + 1 else: end
+        if is_quoted and end >= at + 4:
+            start := at + 4
+            name := text.substring(start, end)
+            match text.substring(start - 2, start):
+                "p." | "l." =>
+                    # none for a function of the library
+                    if let callee = numbers.get(name):
+                        if not found.contains(callee):
+                            found.add(callee)
+                            body.functions.push(callee)
+                "s." => body.literals.add(name)
+                "g." => body.globals.add(name)
+                _ => at = at
+        at = bytes.index_of_byte_from(data, 64, next)
     return body
 
 # cut the functions into runs of about equal size, in source order. a huge one
@@ -139,9 +163,6 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
     mut numbers: Map[String, Int] := {}
     for function, number in program.order:
         numbers[function.name] = number
-    mut bodies: List[Body] := []
-    for _, number in program.order:
-        bodies.push(read_body(program, numbers, number)!)
     mut start := program.runtime.prelude
     mut attributes := ATTRIBUTES
     if program.runtime.is_on("address"):
@@ -151,15 +172,17 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
     start = start + program.runtime.declarations
     # calls with other types share the declaration of a function. the ones of the runtime's
     # table are declared already.
-    mut declared: Set[String] := {}
+    mut others: Map[String, String] := {}
     for name in program.externs.keys().sort():
         function := program.externs[name]
-        if not declared.contains(function.symbol) and not start.contains(" @{function.symbol}("):
-            declared.add(function.symbol)
-            start = start + function.declaration()
+        if not start.contains(" @{function.symbol}("):
+            others.get_or_insert("@{function.symbol}", function.declaration())
     for function in program.imports:
-        start = start + declaration_of(program, function)
-    writer := ModuleWriter(program, plan_modules(program), bodies, start, attributes)
+        others[program.symbol_of(function.name)] = declaration_of(program, function)
+    mut bodies: List[Body] := []
+    for _, number in program.order:
+        bodies.push(read_body(program, numbers, others, number)!)
+    writer := ModuleWriter(program, plan_modules(program), bodies, start, others, attributes)
     writer.find_homes()
     writer.choose_copies()
     writer.find_shared()
@@ -299,20 +322,33 @@ impl ModuleWriter:
 
     # the assembly of a module, with trace tables in place of debug info.
     pub fn trace_tables(assembly: String, at: Int) -> String:
-        return self.program.sources.tables(assembly, at, self.modules.len())
+        return self.program.sources.tables(assembly, at, self.modules.len(), self.modules[at].named)
+
+    # what the trace tables of a module are made of, besides its assembly.
+    pub fn table_facts(at: Int) -> String:
+        return self.program.sources.facts(at, self.modules.len(), self.modules[at].named)
 
     # the text of a module.
     pub fn text(at: Int) -> String:
+        return self.start + self.own_text(at)
+
+    # the text of a module without `start`, which is the same for all.
+    fn own_text(at: Int) -> String:
         module := self.modules[at]
         functions := module.members.copy()
         functions.extend(module.copied)
         out := bytes.buffer()
-        out.write_string_utf8(self.start)
         if at == 0:
             self.write_data(out)
         else:
             self.declare_data(out, functions)
         self.declare_functions(out, functions, at)
+        mut others: Set[String] := {}
+        for number in functions:
+            for symbol in self.bodies[number].others:
+                others.add(symbol)
+        for symbol in sorted_names(others):
+            out.write_string_utf8(self.others[symbol])
         defined := module.members.map(fn(number: Int) => self.bodies[number])
         if any(defined, is_main):
             out.write_string_utf8("@{descriptor(0)} = external hidden constant i8\n")
@@ -323,6 +359,8 @@ impl ModuleWriter:
         for number in module.copied:
             out.write_string_utf8("define available_externally hidden ")
             out.write_string_utf8(self.bodies[number].text)
-        out.write_string_utf8(self.program.sources.metadata(functions))
+        metadata := self.program.sources.metadata(functions)
+        module.named = metadata.1
+        out.write_string_utf8(metadata.0)
         out.write_string_utf8(self.attributes)
         return out.string()

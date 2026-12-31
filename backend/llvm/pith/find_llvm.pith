@@ -75,6 +75,23 @@ fn find_tools(path: String, homes: List[String]) -> String:
                 found = bin
     return found
 
+# the files that an llvm is made of: the tools, and the libraries that may hold most of it.
+pub fn files_of(llvm: LLVM) -> List[String]:
+    mut found := LLVM_TOOLS.map(llvm.tool)
+    mut directories: List[String] := []
+    clang_real := fs.real_path(llvm.tool("clang")) catch ""
+    if clang_real != "":
+        home := paths.dir(paths.dir(clang_real))
+        directories.push(paths.join(home, "lib"))
+        directories.push(paths.join(home, "lib64"))
+    for setting in ["LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]:
+        directories.extend(env(setting).split(":"))
+    for directory in directories.filter(fs.is_dir):
+        for name in fs.list(directory).sort():
+            if name.starts_with("libLLVM") or name.starts_with("libclang-cpp"):
+                found.push(paths.join(directory, name))
+    return found
+
 # the llvm to build with, or an error that says how to install one.
 pub fn find_llvm(is_x86_64: Bool) -> LLVM!:
     bin := find_tools(env("PATH"), LLVM_HOMES)

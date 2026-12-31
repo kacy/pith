@@ -13,18 +13,17 @@ import std.time as time
 from find_llvm import find_llvm
 from modules import ModuleWriter, new_module_writer
 from program import read_program
-from runtime_info import read_runtime_info
+from runtime_info import RuntimeInfo, read_runtime_info
 from tools import count_setting, tools_of
 
-fn read_modules(directory: String) -> ModuleWriter!:
-    runtime := read_runtime_info(directory)!
+fn read_modules(directory: String, runtime: RuntimeInfo) -> ModuleWriter!:
     if runtime.is_on("thread"):
         fail "PITH_SANITIZE=thread needs the cranelift backend"
     runtime.shards = count_setting("PITH_LLVM_SHARDS", 0)!
     return new_module_writer(read_program(fs.read("{directory}/program.ir")!, runtime)!)!
 
 fn emit(directory: String) -> Int!:
-    writer := read_modules(directory)!
+    writer := read_modules(directory, read_runtime_info(directory)!)!
     mut plan: List[String] := []
     for module, at in writer.modules:
         fs.write("{directory}/{at}.ll", writer.text(at))!
@@ -34,15 +33,18 @@ fn emit(directory: String) -> Int!:
 
 fn build(directory: String, is_quiet: Bool) -> Int!:
     began := time.mono_millis()
-    writer := read_modules(directory)!
-    written := time.mono_millis()
-    runtime := writer.program.runtime
+    runtime := read_runtime_info(directory)!
     llvm := find_llvm(runtime.is_on("x86_64"))!
-    tools_of(llvm, runtime)!.build(writer, directory)!
+    tools := tools_of(llvm, runtime)!
+    # clang needs a while to say what it is
+    makers := spawn tools.makers()
+    writer := read_modules(directory, runtime)!
+    written := time.mono_millis()
+    reused := tools.build(writer, directory, (await makers)!)!
     fs.write("{directory}/llvm.txt", llvm.identity()!)!
     if env("PITH_LLVM_TIME") != "":
         done := time.mono_millis()
-        print_err("llvm: emit {written - began} ms, tools {done - written} ms, {writer.modules.len()} modules")
+        print_err("llvm: emit {written - began} ms, tools {done - written} ms, {writer.modules.len()} modules{if let count = reused: ", {count} reused" else: ""}")
     if not is_quiet:
         print_err("Compiled {writer.function_count()} functions")
     return 0

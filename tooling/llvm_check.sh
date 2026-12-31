@@ -5,8 +5,8 @@
 # these are the suites the default backend runs, with PITH_BACKEND=llvm: the
 # regression corpus with the default workers and with one, the abort goldens, the
 # green-thread tests and the leak check. after them come programs in several llvm
-# modules, and random loops, built with both backends and compared. it needs clang,
-# opt and llc.
+# modules, the object cache, and random loops, built with both backends and compared. it
+# needs clang, opt and llc.
 #
 # before llvm 21, a stack trace leaves out the callers of inlined functions, so the
 # cases that print one may fail with an older llvm.
@@ -149,6 +149,12 @@ mac_library() {
 if [ "$(uname -s)" = Linux ]; then
   echo "--- the library for a mac ---"
   mac_library || { echo "FAIL the library for a mac"; bad=1; }
+fi
+
+if [ "$(uname -s)" = Linux ]; then
+  echo "--- the object cache ---"
+  bash tooling/object_cache_check.sh >"$work/cache.log" 2>&1 || { grep -v '^ok ' "$work/cache.log"; bad=1; }
+  echo "$(grep -c '^ok ' "$work/cache.log") cases passed"
 fi
 
 echo "--- random loops, both backends ---"

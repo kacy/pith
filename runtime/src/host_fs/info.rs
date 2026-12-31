@@ -19,11 +19,29 @@ const FLAGS: [(&str, libc::c_int); 7] = [
 const MODE: i64 = 0;
 /// ... its size, ...
 const SIZE: i64 = 1;
-/// ... when it last changed, in nanoseconds since the start of 1970, ...
+/// ... when its content last changed, in nanoseconds since the start of 1970, ...
 const MODIFIED: i64 = 2;
-/// ... its owner, and its group.
+/// ... its owner, ...
 const OWNER: i64 = 3;
+/// ... its group, ...
 const GROUP: i64 = 4;
+/// ... its own number on the disk, ...
+const INODE: i64 = 5;
+/// ... and when anything about it last changed, which no program can set.
+const CHANGED: i64 = 6;
+
+fn nanos(seconds: i64, rest: i64) -> i64 {
+    seconds.saturating_mul(1_000_000_000).saturating_add(rest).max(-1)
+}
+
+fn stat_size(found: &libc::stat) -> i64 {
+    // macos gives a pipe the size of what is in it at the moment
+    if found.st_mode & libc::S_IFMT == libc::S_IFIFO {
+        0
+    } else {
+        found.st_size
+    }
+}
 
 /// Open a file for one of the reasons in `FLAGS`, where a path without a leading slash
 /// starts from `parent` (see `start_of`). Returns its number, or -1 with the reason in
@@ -79,20 +97,63 @@ pub unsafe extern "C" fn pith_file_info(file: i64, path: *const c_char, what: i6
     let found = unsafe { found.assume_init() };
     match what {
         MODE => found.st_mode.into(),
-        // macos gives a pipe the size of what is in it at the moment
-        SIZE if found.st_mode & libc::S_IFMT == libc::S_IFIFO => 0,
-        SIZE => found.st_size,
+        SIZE => stat_size(&found),
+        MODIFIED => nanos(found.st_mtime as i64, found.st_mtime_nsec as i64),
         OWNER => found.st_uid.into(),
         GROUP => found.st_gid.into(),
-        MODIFIED => (found.st_mtime as i64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(found.st_mtime_nsec as i64)
-            .max(-1),
+        // only for a comparison, so a number above the largest `i64` may be negative
+        INODE => found.st_ino as i64,
+        CHANGED => nanos(found.st_ctime as i64, found.st_ctime_nsec as i64),
         _ => {
             crate::fdio::set_errno(libc::EINVAL);
             -1
         }
     }
+}
+
+/// Read `st_mode`, `st_size`, `st_uid`, `st_ino`, modified time, and status-change time
+/// (both in nanoseconds since 1970) in a single `fstat(2)`, `stat(2)`, or `lstat(2)` call
+/// into `out[0..6]`. When `path` is null, queries the open file descriptor `file`; otherwise
+/// queries `path`, following symlinks when `follow != 0`. Returns 0, or -1 with errno set.
+///
+/// # Safety
+/// `path` must be null or a valid null-terminated C string, and `out` must point to 6 writable `i64`s.
+#[no_mangle]
+pub unsafe extern "C" fn pith_file_stat(
+    file: i64,
+    path: *const c_char,
+    follow: i64,
+    out: *mut i64,
+) -> i64 {
+    if out.is_null() {
+        crate::fdio::set_errno(libc::EINVAL);
+        return -1;
+    }
+    let mut found = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: Caller guarantees `path` and `found` is valid for writes.
+    let status = unsafe {
+        if path.is_null() {
+            libc::fstat(file as libc::c_int, found.as_mut_ptr())
+        } else if follow != 0 {
+            libc::stat(path, found.as_mut_ptr())
+        } else {
+            libc::lstat(path, found.as_mut_ptr())
+        }
+    };
+    if status != 0 {
+        return -1;
+    }
+    // SAFETY: C filled it in, and caller guarantees 6 writable `i64`s at `out`.
+    let found = unsafe { found.assume_init() };
+    unsafe {
+        *out = found.st_mode.into();
+        *out.add(1) = stat_size(&found);
+        *out.add(2) = found.st_uid.into();
+        *out.add(3) = found.st_ino as i64;
+        *out.add(4) = nanos(found.st_mtime as i64, found.st_mtime_nsec as i64);
+        *out.add(5) = nanos(found.st_ctime as i64, found.st_ctime_nsec as i64);
+    }
+    0
 }
 
 /// Read `st_mode`, `st_uid`, and `st_gid` of `path` with a single `lstat(2)` call
@@ -150,7 +211,15 @@ mod tests {
     fn std_has_the_same_numbers() {
         let source = include_str!("../../../std/runtime/fd.pith").replace("\npub ", "\n");
         let purposes = FLAGS.iter().zip(0..).map(|((name, _), number)| (*name, number));
-        let questions = [("MODE", MODE), ("SIZE", SIZE), ("MODIFIED", MODIFIED), ("OWNER", OWNER), ("GROUP", GROUP)];
+        let questions = [
+            ("MODE", MODE),
+            ("SIZE", SIZE),
+            ("MODIFIED", MODIFIED),
+            ("OWNER", OWNER),
+            ("GROUP", GROUP),
+            ("INODE", INODE),
+            ("CHANGED", CHANGED),
+        ];
         for (name, number) in purposes.chain(questions) {
             assert!(source.contains(&format!("\n{name} := {number}\n")), "{name} is {number}");
         }
@@ -161,7 +230,7 @@ mod tests {
         // SAFETY: the path ends with a zero.
         unsafe {
             assert!(pith_file_info(-1, c"/".as_ptr(), MODE) > 0);
-            for unknown in [-1, GROUP + 1] {
+            for unknown in [-1, CHANGED + 1] {
                 assert_eq!(pith_file_info(-1, c"/".as_ptr(), unknown), -1);
             }
             assert_eq!(pith_file_open(-1, c"/".as_ptr(), FLAGS.len() as i64, 0), -1);
@@ -216,6 +285,43 @@ mod tests {
         }
         assert_eq!((reg_out[0] as libc::mode_t) & libc::S_IFMT, libc::S_IFREG);
         assert_eq!((link_out[0] as libc::mode_t) & libc::S_IFMT, libc::S_IFLNK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pith_file_stat_and_inode_changed_match() {
+        let dir = std::env::temp_dir().join(format!("pith-stat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = dir.join("reg.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&reg, b"hello").unwrap();
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+
+        let reg_c = std::ffi::CString::new(reg.to_str().unwrap()).unwrap();
+        let link_c = std::ffi::CString::new(link.to_str().unwrap()).unwrap();
+        let mut reg_out = [0i64; 6];
+        let mut follow_out = [0i64; 6];
+        let mut nofollow_out = [0i64; 6];
+        let mut fd_out = [0i64; 6];
+        // SAFETY: valid C strings, valid open fd, and 6-element output arrays.
+        unsafe {
+            assert_eq!(pith_file_stat(-1, reg_c.as_ptr(), 1, reg_out.as_mut_ptr()), 0);
+            assert_eq!(pith_file_stat(-1, link_c.as_ptr(), 1, follow_out.as_mut_ptr()), 0);
+            assert_eq!(pith_file_stat(-1, link_c.as_ptr(), 0, nofollow_out.as_mut_ptr()), 0);
+            let fd = pith_file_open(-1, reg_c.as_ptr(), 0, 0);
+            assert!(fd >= 0);
+            assert_eq!(pith_file_stat(fd, std::ptr::null(), 1, fd_out.as_mut_ptr()), 0);
+            assert_eq!(pith_file_info(fd, std::ptr::null(), INODE), fd_out[3]);
+            assert_eq!(pith_file_info(fd, std::ptr::null(), CHANGED), fd_out[5]);
+            libc::close(fd as libc::c_int);
+        }
+        assert_eq!(reg_out, follow_out);
+        assert_eq!(reg_out, fd_out);
+        assert_eq!(reg_out[1], 5);
+        assert_eq!((reg_out[0] as libc::mode_t) & libc::S_IFMT, libc::S_IFREG);
+        assert_eq!((nofollow_out[0] as libc::mode_t) & libc::S_IFMT, libc::S_IFLNK);
+        assert!(reg_out[5] >= 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

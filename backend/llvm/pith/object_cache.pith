@@ -1,0 +1,473 @@
+# object_cache.pith - the objects of earlier builds
+#
+# most modules of a program are the same as in the build before. with this cache on, a build
+# keeps the object of each module in a directory and uses it again. the name of such a file is a
+# hash of all that the object depends on, which `Tools.makers` in tools.pith lists. whatever goes
+# wrong in here only means that a build compiles the module itself.
+
+import std.bytes as bytes
+import std.c as c
+import std.fs as fs
+import std.hash as hash
+import std.os as os
+import std.os.path as paths
+import std.time as time
+from ir import number
+from std.collections import sort_by_key
+
+extern "c":
+    fn geteuid() -> UInt32
+    fn mkdir(path: String, permissions: UInt32) -> Int32
+
+# goes into every key. another number leaves the objects of before unused.
+FORMAT := "pith object 1"
+
+# an object has such a name while it is written. one that is older than an hour is from a build
+# that was stopped.
+UNFINISHED := "unfinished-"
+UNFINISHED_END := ".pith"
+ABANDONED_AFTER := 3600
+
+# the file that says that a directory is a cache. nothing is written or removed in a directory
+# without it. after the first line come the sizes of the objects that builds added since the last
+# cleanup, one in a line.
+MARK := "pith-objects"
+MARK_LINE := "objects of earlier builds of pith. this directory can be deleted\n"
+
+# no disk holds more, and as a number of bytes it is a small one
+MOST_MEGABYTES := 1_000_000_000
+
+# the length of a hash, and the permissions for only this user
+HASH_LENGTH := 64
+ONLY_THE_OWNER := UInt32(448)
+
+# the permission bits of others to write (group write | world write = 0o022)
+OTHERS_WRITE := 18
+
+pub struct ObjectCache:
+    directory: String
+    # a hash of what every module's object depends on
+    common: String
+    # how many bytes it may hold
+    limit: Int
+
+# where PITH_OBJECT_CACHE says that the cache is, or "" for no cache.
+pub fn chosen_directory() -> String!:
+    chosen := env("PITH_OBJECT_CACHE")
+    match chosen.to_lower():
+        "" | "off" | "0" | "no" | "false" => return ""
+        "on" | "1" | "yes" | "true" => return usual_directory()
+        _ if paths.is_abs(chosen) => return chosen
+        _ => fail "PITH_OBJECT_CACHE is '{chosen}'; it has to be on, off or an absolute path"
+
+# where programs keep what they can make again, or "" when nothing says where that is.
+fn usual_directory() -> String:
+    if paths.is_abs(env("XDG_CACHE_HOME")):
+        return paths.join(env("XDG_CACHE_HOME"), "pith/objects")
+    return if paths.is_abs(env("HOME")): paths.join(env("HOME"), ".cache/pith/objects") else: ""
+
+# whether only this user can change a file with this mode and this owner. an object becomes a part
+# of programs, so one that somebody else could have written is not used.
+fn is_private(mode: Int, owner: Int) -> Bool:
+    user := unsafe geteuid()
+    return mode >= 0 and bit_and(mode, OTHERS_WRITE) == 0 and owner == user.to_int()
+
+# all that is in an open regular file.
+fn read_all(file: fs.ReadFile) -> Bytes!:
+    size := file.info()!.size
+    if size <= 0:
+        return bytes.empty()
+    content := bytes.buffer_with_capacity(size)
+    got := file.pread_into(content, 0, size)!
+    if got >= size:
+        return content.take_bytes()
+    chunk := bytes.buffer()
+    while content.len() < size:
+        more := file.pread_into(chunk, content.len(), size - content.len())!
+        if more <= 0:
+            break
+        content.write(chunk.bytes())
+    return content.take_bytes()
+
+# the content of the mark file if this user owns it and it starts with `MARK_LINE`.
+fn read_mark(directory: String) -> Bytes?:
+    file := fs.open_read_nofollow(paths.join(directory, MARK)) catch:
+        return none
+    defer file.close()
+    meta := file.info() catch:
+        return none
+    if meta.owner != (unsafe geteuid()).to_int():
+        return none
+    content := read_all(file) catch:
+        return none
+    line := bytes.from_string_utf8(MARK_LINE)
+    if content.len() < line.len() or content.slice(0, line.len()) != line:
+        return none
+    return content
+
+# whether the cache wrote the mark of this directory.
+fn is_marked(directory: String) -> Bool:
+    return read_mark(directory) != none
+
+# whether nothing is in a directory, or only a mark that a build had no time to write.
+fn is_unused(directory: String) -> Bool:
+    # `read_dir_nofollow` leaves out pipes and devices, and `list` doesn't say that it failed
+    files_there := fs.read_dir_nofollow(directory) catch:
+        return false
+    names := fs.list(directory)
+    if names.len() == 1 and names[0] == MARK:
+        return files_there.len() == 1 and not files_there[0].is_dir and not files_there[0].is_link and files_there[0].size == 0
+    return names.is_empty()
+
+# the cache in a directory for a build whose objects all depend on `common`, or none when the
+# directory can't be used. it may hold `megabytes`.
+pub fn open_cache(raw_directory: String, common: String, megabytes: Int) -> ObjectCache?:
+    if raw_directory == "":
+        return none
+    directory := paths.clean(raw_directory)
+    if not fs.is_dir(directory):
+        fs.make_dirs(paths.dir(directory))
+        unsafe mkdir(directory, ONLY_THE_OWNER)
+    meta := fs.info_nofollow(directory) catch:
+        return none
+    if not meta.is_dir or not is_private(meta.mode, meta.owner):
+        return none
+    # two builds can do this at once. the second line then counts as no size
+    if not is_marked(directory) and is_unused(directory):
+        fs.append(paths.join(directory, MARK), MARK_LINE) catch false
+    if not is_marked(directory):
+        return none
+    return ObjectCache(directory, hash.sha256_string("{FORMAT}\n{common}"), clamp(megabytes, 0, MOST_MEGABYTES) * 1048576)
+
+# a file as a part of `common`. a file that replaces it has another number on the disk, and one
+# that was written again has another time of change, whatever its size and its own time say. fails
+# for a file that isn't there.
+pub fn identity(path: String) -> String!:
+    real := fs.real_path(path)!
+    meta := fs.info(real)!
+    return "{real} {meta.size} {meta.modified_nanos} {meta.inode} {meta.changed_nanos}\n"
+
+# whether a string is a 64-character lowercase hexadecimal SHA-256 digest.
+fn is_hash(text: String) -> Bool:
+    if text.len() != HASH_LENGTH:
+        return false
+    letters := bytes.from_string_utf8(text)
+    for i in 0..HASH_LENGTH:
+        letter := letters[i]
+        if not (letter >= 48 and letter <= 57 or letter >= 97 and letter <= 102):
+            return false
+    return true
+
+# whether this is the name of an object in the cache, and not of a file that somebody put there.
+fn is_object(name: String) -> Bool:
+    return name.len() == HASH_LENGTH + 2 and name.ends_with(".o") and is_hash(name.substring(0, HASH_LENGTH))
+
+impl ObjectCache:
+    # the key of a module's object, from the texts that only it depends on.
+    pub fn key(texts: List[String]) -> String:
+        lengths := texts.map(fn(text: String) => "{text.len()} ").join("")
+        return hash.sha256_string("{self.common}\n{lengths}\n{texts.join("")}")
+
+    fn path_of(key: String) -> String:
+        return paths.join(self.directory, "{key}.o")
+
+    # the object that an earlier build made for this key, or none.
+    pub fn find(key: String) -> Bytes?:
+        if not is_hash(key):
+            return none
+        # another file can get this name at any moment, so all questions are about the open one
+        file := fs.open_read_nofollow(self.path_of(key)) catch:
+            return none
+        defer file.close()
+        meta := file.info() catch:
+            return none
+        if not is_private(meta.mode, meta.owner):
+            return none
+        entry := read_all(file) catch:
+            return none
+        # a disk can lose a part of a file, and people can change one
+        head := bytes.from_string_utf8("{key} ")
+        begin := head.len() + HASH_LENGTH + 1
+        if entry.len() < begin or entry[begin - 1] != 10 or entry.slice(0, head.len()) != head:
+            return none
+        object := entry.slice(begin, entry.len())
+        if entry.slice(head.len(), begin - 1) != bytes.from_string_utf8(hash.sha256_hex(object)):
+            return none
+        # the time says when it was last used
+        file.touch() catch false
+        return object
+
+    # write a file that gets its name when it is whole, so that no build finds half of one.
+    # returns its path until then, or none when that fails.
+    fn write_unfinished(content: Bytes) -> String?:
+        path := fs.make_temp_file_in(self.directory, UNFINISHED, UNFINISHED_END) catch:
+            return none
+        if fs.write_bytes(path, content) catch false:
+            return path
+        fs.remove(path)
+        return none
+
+    # keep an object for later builds. false when that fails.
+    pub fn keep(key: String, object: Bytes) -> Bool:
+        if not is_hash(key):
+            return false
+        # the mark goes when somebody empties the directory
+        if not is_marked(self.directory):
+            return false
+        entry := bytes.buffer_with_capacity(object.len() + 2 * HASH_LENGTH + 2)
+        entry.write_string_utf8("{key} {hash.sha256_hex(object)}\n")
+        entry.write(object)
+        size := entry.len()
+        if let unfinished = self.write_unfinished(entry.take_bytes()):
+            # it counts before it is there, or else the cache could grow without end. two builds
+            # can add their lines at once
+            is_counted := fs.append(paths.join(self.directory, MARK), "{size}\n") catch false
+            if is_counted and fs.rename(unfinished, self.path_of(key)):
+                return true
+            fs.remove(unfinished)
+        return false
+
+    # remove the objects that were not used for longest, if the cache holds too much.
+    pub fn clean_up() -> Bool:
+        mark_bytes := read_mark(self.directory)
+        if mark_bytes == none:
+            return false
+        mut added := 0
+        for line in bytes.to_string_lossy(mark_bytes.value()).split("\n"):
+            size := number(line).unwrap_or(0)
+            if size > 0 and added <= self.limit:
+                added += min(size, self.limit + 1)
+        return added > self.limit and self.shrink(self.limit * 3 / 4)
+
+    # remove the oldest objects until the others have `goal` bytes at most.
+    fn shrink(goal: Int) -> Bool:
+        mut held := 0
+        mut objects: List[(Int, Int, String)] := []
+        entries := fs.read_dir_nofollow(self.directory) catch:
+            return false
+        for entry in entries:
+            if entry.is_dir or entry.is_link:
+                continue
+            meta := fs.info_nofollow(entry.path) catch:
+                continue
+            if meta.is_dir:
+                continue
+            used := meta.modified_nanos
+            is_unfinished := entry.name.starts_with(UNFINISHED) and entry.name.ends_with(UNFINISHED_END)
+            if is_unfinished and used / 1_000_000_000 < time.unix() - ABANDONED_AFTER:
+                fs.remove(entry.path)
+            elif is_object(entry.name):
+                size := min(max(meta.size, 0), MOST_MEGABYTES * 1048576)
+                objects.push((used, size, entry.path))
+                held += size
+        for object in sort_by_key(objects, fn(object: (Int, Int, String)) => object.0):
+            if held <= goal:
+                break
+            # it may be gone already: another build can clean up at the same time
+            fs.remove(object.2)
+            held = max(held - object.1, 0)
+        if let mark = self.write_unfinished(bytes.from_string_utf8("{MARK_LINE}{held}\n")):
+            return fs.rename(mark, paths.join(self.directory, MARK))
+        return false
+
+extern "c":
+    fn chmod(path: String, permissions: UInt32) -> Int32
+    fn mkfifo(path: String, permissions: UInt32) -> Int32
+    fn symlink(target: String, path: String) -> Int32
+    fn utimes(path: String, times: Pointer) -> Int32
+
+# a cache in a directory, with room for 1 MB. the build with it depends on `common`.
+fn cache_for_test(directory: String, common: String) -> ObjectCache!:
+    if let cache = open_cache(directory, common, 1):
+        return cache
+    fail "no cache in {directory}"
+
+# where the cache is with this setting, or the error.
+fn chosen(setting: String) -> String:
+    os.set_env("PITH_OBJECT_CACHE", setting)
+    found := chosen_directory() catch err:
+        return err
+    return found
+
+test "the cache is where the settings say":
+    saved := ["PITH_OBJECT_CACHE", "XDG_CACHE_HOME", "HOME"].map(fn(name: String) => (name, env(name)))
+    os.set_env("HOME", "/home/me")
+    os.unset_env("XDG_CACHE_HOME")
+    os.unset_env("PITH_OBJECT_CACHE")
+    assert_eq(chosen_directory()!, "")
+    for off in ["", "off", "0", "no", "false", "OFF", "No"]:
+        assert_eq(chosen(off), "")
+    for on in ["on", "1", "yes", "true", "On", "TRUE"]:
+        assert_eq(chosen(on), "/home/me/.cache/pith/objects")
+    assert_eq(chosen("/tmp/mine"), "/tmp/mine")
+    for wrong in ["mine", "./mine", " on", "2", "~/mine"]:
+        assert_eq(chosen(wrong), "PITH_OBJECT_CACHE is '{wrong}'; it has to be on, off or an absolute path")
+    os.set_env("XDG_CACHE_HOME", "/var/me")
+    assert_eq(chosen("on"), "/var/me/pith/objects")
+    # the standard for this setting says that a relative path has no meaning
+    os.set_env("XDG_CACHE_HOME", "me")
+    assert_eq(chosen("on"), "/home/me/.cache/pith/objects")
+    os.unset_env("HOME")
+    assert_eq(chosen("on"), "")
+    for setting in saved:
+        os.set_env(setting.0, setting.1)
+
+test "an object comes back only whole and for its own key":
+    root := fs.make_temp_dir("pith-objects-")!
+    defer fs.remove_tree(root)
+    cache := cache_for_test(paths.join(root, "a/b"), "one compiler")!
+    object := bytes.from_string_utf8("the object")
+    key := cache.key(["module"])
+    assert(cache.find(key) == none)
+    assert(cache.keep(key, object))
+    assert_eq(cache.find(key).unwrap_or(bytes.empty()), object)
+    # another module, and the same one from another compiler
+    assert(cache.key(["module 2"]) != key)
+    assert(cache_for_test(cache.directory, "another compiler")!.key(["module"]) != key)
+    # path traversal or malformed keys are refused
+    assert(not cache.keep("../escape", object))
+    assert(cache.find("../escape") == none)
+    # nothing is left of the way there
+    assert_eq(fs.list(cache.directory).sort(), ["{key}.o", MARK])
+
+    path := cache.path_of(key)
+    whole := fs.read_bytes(path)!
+    other := cache.key(["module 2"])
+    fs.write_bytes(cache.path_of(other), whole)!
+    assert(cache.find(other) == none)
+    mut changed := bytes.buffer()
+    changed.write(whole.slice(0, whole.len() - 1))
+    changed.write_byte(whole[whole.len() - 1] + 1)
+    for damaged in [bytes.empty(), whole.slice(0, 40), whole.slice(0, whole.len() - 1), changed.take_bytes()]:
+        fs.write_bytes(path, damaged)!
+        assert(cache.find(key) == none)
+    # the build that found it damaged writes it again
+    assert(cache.keep(key, object))
+    assert(cache.find(key) != none)
+
+test "nobody else can put an object there":
+    root := fs.make_temp_dir("pith-objects-")!
+    defer fs.remove_tree(root)
+    cache := cache_for_test(paths.join(root, "objects"), "")!
+    key := cache.key(["module"])
+    assert(cache.keep(key, bytes.from_string_utf8("the object")))
+    unsafe chmod(cache.path_of(key), UInt32(438))
+    assert(cache.find(key) == none)
+    unsafe chmod(cache.path_of(key), UInt32(384))
+    assert(cache.find(key) != none)
+    # what a link leads to can change, even when it's the right object now
+    moved := paths.join(root, "moved")
+    assert(fs.rename(cache.path_of(key), moved))
+    assert_eq((unsafe symlink(moved, cache.path_of(key))).to_int(), 0)
+    assert(cache.find(key) == none)
+    fs.remove(cache.path_of(key))
+    # a pipe has no end while nobody writes to it
+    unsafe mkfifo(cache.path_of(key), UInt32(384))
+    assert(cache.find(key) == none)
+    # a symlink in place of the cache directory itself is refused
+    dir_link := paths.join(root, "objects-link")
+    assert_eq((unsafe symlink(cache.directory, dir_link)).to_int(), 0)
+    assert(open_cache(dir_link, "", 1) == none)
+    assert(open_cache("{dir_link}/", "", 1) == none)
+    unsafe chmod(cache.directory, UInt32(511))
+    assert(open_cache(cache.directory, "", 1) == none)
+    # a file owned by another user is refused, even with mode 0700
+    me := (unsafe geteuid()).to_int()
+    assert(is_private(448, me))
+    assert(not is_private(448, me + 1))
+    owner := fs.info("/usr")!.owner
+    assert(is_private(448, owner) == (owner == me))
+
+test "a file that takes the place of an open one is not read":
+    root := fs.make_temp_dir("pith-objects-")!
+    defer fs.remove_tree(root)
+    path := paths.join(root, "object")
+    fs.write(path, "mine")!
+    file := fs.open_read_nofollow(path)!
+    defer file.close()
+    fs.write(paths.join(root, "other"), "somebody else's")!
+    assert(fs.rename(paths.join(root, "other"), path))
+    assert_eq(read_all(file)!.to_string_utf8()!, "mine")
+
+test "a directory with other files stays as it is":
+    root := fs.make_temp_dir("pith-objects-")!
+    defer fs.remove_tree(root)
+    for name in ["sizes", "unfinished-novel.txt", ".hidden", MARK, "a pipe"]:
+        directory := paths.join(root, name.replace(" ", "-"))
+        fs.make_dir(directory)
+        unsafe chmod(directory, ONLY_THE_OWNER)
+        path := paths.join(directory, name)
+        if name == "a pipe":
+            unsafe mkfifo(path, UInt32(384))
+        else:
+            fs.write(path, "chapter one\n")!
+        assert(open_cache(directory, "", 0) == none)
+        assert_eq(fs.list(directory), [name])
+        if name != "a pipe":
+            assert_eq(fs.read(path)!, "chapter one\n")
+    # a pipe with the name of the mark
+    piped := paths.join(root, "piped")
+    fs.make_dir(piped)
+    unsafe chmod(piped, ONLY_THE_OWNER)
+    unsafe mkfifo(paths.join(piped, MARK), UInt32(384))
+    assert(open_cache(piped, "", 0) == none)
+    # an empty directory of the user, and one whose mark a build had no time to write
+    empty := paths.join(root, "empty")
+    fs.make_dir(empty)
+    unsafe chmod(empty, ONLY_THE_OWNER)
+    assert(open_cache(empty, "", 0) != none)
+    fs.write(paths.join(empty, MARK), "")!
+    cache := cache_for_test(empty, "")!
+    # without its mark, a cache is not written any more
+    fs.remove(paths.join(empty, MARK))
+    assert(not cache.keep(cache.key(["module"]), bytes.empty()))
+    assert(not cache.clean_up())
+    assert(fs.list(empty).is_empty())
+
+test "a file that was written again is another one, whatever its size and time say":
+    root := fs.make_temp_dir("pith-objects-")!
+    defer fs.remove_tree(root)
+    path := paths.join(root, "clang")
+    # two times of eight bytes for the seconds and eight for the rest, all 0: in 1970
+    long_ago := c.buffer(32)!
+    fs.write(path, "one")!
+    unsafe utimes(path, long_ago.pointer())
+    before := identity(path)!
+    assert_eq(identity(path)!, before)
+    sleep(20)
+    fs.write(path, "two")!
+    unsafe utimes(path, long_ago.pointer())
+    assert_eq(fs.modified_nanos(path)!, 0)
+    assert(identity(path)! != before)
+    assert_eq(identity(paths.join(root, "nothing")) catch "none", "none")
+
+test "the objects that were used last stay":
+    root := fs.make_temp_dir("pith-objects-")!
+    defer fs.remove_tree(root)
+    cache := cache_for_test(paths.join(root, "objects"), "")!
+    object := bytes.from_string_utf8("x".repeat(100_000))
+    keys := [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(fn(i: Int) => cache.key(["module {i}"]))
+    for key in keys:
+        assert(cache.keep(key, object))
+        sleep(2)
+    assert(not cache.clean_up())
+    # the first is used once more, and then there is too much
+    assert(cache.find(keys[0]) != none)
+    long_ago := c.buffer(32)!
+    by_user := ["notes.txt", "unfinished-novel.txt", "{"z".repeat(HASH_LENGTH)}.o"].map(fn(name: String) => paths.join(cache.directory, name))
+    for path in by_user:
+        fs.write(path, "mine")!
+        unsafe utimes(path, long_ago.pointer())
+    unfinished := fs.make_temp_file_in(cache.directory, UNFINISHED, UNFINISHED_END)!
+    abandoned := fs.make_temp_file_in(cache.directory, UNFINISHED, UNFINISHED_END)!
+    unsafe utimes(abandoned, long_ago.pointer())
+    assert(cache.keep(cache.key(["one more"]), object))
+    assert(cache.clean_up())
+    assert_eq(keys.map(fn(key: String) => fs.exists(cache.path_of(key))), [true, false, false, false, false, true, true, true, true, true])
+    assert_eq(by_user.filter(fs.exists), by_user)
+    assert(fs.exists(unfinished) and not fs.exists(abandoned))
+    # it counts from what is left
+    assert(not cache.clean_up())
+    # huge or negative numbers in the mark file cannot overflow or suppress cleanup
+    fs.append(paths.join(cache.directory, MARK), "-999999999\n5000000000000000000\n5000000000000000000\n")!
+    assert(cache.clean_up())

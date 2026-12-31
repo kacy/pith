@@ -1,0 +1,143 @@
+# a store into a part of a value reaches what the value was built with. after `rack := Rack(shelf)`,
+# `rack.shelf.rows = rows` puts `rows` into `shelf`, although the source doesn't name the two together.
+struct Shelf:
+    pub mut rows: List[String] = []
+    pub mut all: List[List[String]] = []
+
+struct Rack:
+    pub mut rows: List[String]
+    pub shelf: Shelf
+    pub mut lists: List[List[String]] = []
+
+threadlocal mut own_shelf: Shelf := Shelf()
+
+guard mu:
+    mut held: Shelf := Shelf()
+
+interface Takes:
+    fn take(rows: List[String])
+
+impl Takes for Shelf:
+    fn take(rows: List[String]):
+        self.rows = rows
+
+impl Rack:
+    fn move_rows():
+        self.shelf.rows = self.rows
+
+fn put(rack: Rack, rows: List[String]):
+    rack.shelf.all.push(rows)
+
+fn grow(rows: List[String]) -> Int:
+    rows.push("x")
+    return rows.len()
+
+fn count(shelf: Shelf) -> Int:
+    return shelf.rows.len() + shelf.all.len()
+
+fn by_a_field(shelf: Shelf, rows: List[String]):
+    rack := Rack([], shelf)
+    rack.shelf.rows = rows
+
+fn from_the_same_value(shelf: Shelf, rows: List[String]):
+    rack := Rack(rows, shelf)
+    rack.shelf.rows = rack.rows
+
+fn by_a_method(shelf: Shelf, rows: List[String]):
+    Rack(rows, shelf).move_rows()
+
+fn by_a_function(shelf: Shelf, rows: List[String]):
+    put(Rack([], shelf), rows)
+
+fn by_an_element(shelf: Shelf, rows: List[String]):
+    all := [shelf]
+    all[0].rows = rows
+
+fn by_a_map(shelf: Shelf, rows: List[String]):
+    shelves := {"a": shelf}
+    shelves["a"].all.push(rows)
+
+# the type of `shelf` doesn't say that it has a list
+fn by_an_interface(shelf: Takes, rows: List[String]):
+    all := [shelf]
+    all[0].take(rows)
+
+fn by_a_threadlocal(rows: List[String]):
+    rack := Rack([], own_shelf)
+    rack.shelf.rows = rows
+
+fn under_a_lock(rows: List[String]):
+    locked mu:
+        rack := Rack([], held)
+        rack.shelf.rows = rows
+
+fn out_of_a_lock(shelf: Shelf):
+    locked mu:
+        Rack(held.rows, shelf).move_rows()
+
+fn shelf_twice(rows: List[String]) -> List[List[String]]:
+    all: List[List[String]] := []
+    rack := Rack([], Shelf([], all))
+    for _ in 0..2:
+        rack.shelf.all.push(rows)
+    return all
+
+fn refused():
+    a := Shelf()
+    rows_a := ["a"]
+    by_a_field(a, rows_a)
+    task_a := spawn count(a)
+    print("{grow(rows_a)} {await task_a}")
+    b := Shelf()
+    rows_b := ["b"]
+    from_the_same_value(b, rows_b)
+    task_b := spawn count(b)
+    print("{grow(rows_b)} {await task_b}")
+    c := Shelf()
+    rows_c := ["c"]
+    by_a_method(c, rows_c)
+    task_c := spawn count(c)
+    print("{grow(rows_c)} {await task_c}")
+    d := Shelf()
+    rows_d := ["d"]
+    by_a_function(d, rows_d)
+    task_d := spawn count(d)
+    print("{grow(rows_d)} {await task_d}")
+    e := Shelf()
+    rows_e := ["e"]
+    by_an_element(e, rows_e)
+    task_e := spawn count(e)
+    print("{grow(rows_e)} {await task_e}")
+    f := Shelf()
+    rows_f := ["f"]
+    by_a_map(f, rows_f)
+    task_f := spawn count(f)
+    print("{grow(rows_f)} {await task_f}")
+    g := Shelf()
+    rows_g := ["g"]
+    by_an_interface(g, rows_g)
+    task_g := spawn count(g)
+    print("{grow(rows_g)} {await task_g}")
+    rows_h := ["h"]
+    by_a_threadlocal(rows_h)
+    task_h := spawn grow(rows_h)
+    print("{await task_h}")
+
+# the message names the shelf, because nothing in this function does
+fn refused_here():
+    shelf := Shelf()
+    rows := ["a"]
+    put(Rack([], shelf), rows)
+    task := spawn count(shelf)
+    print("{grow(rows)} {await task}")
+
+fn refused_in_a_loop():
+    for rows in shelf_twice(["a"]):
+        print("{await spawn grow(rows)}")
+
+fn main():
+    under_a_lock(["a"])
+    out_of_a_lock(Shelf())
+    refused()
+    refused_here()
+    refused_in_a_loop()

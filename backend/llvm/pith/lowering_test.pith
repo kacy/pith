@@ -10,9 +10,10 @@ from std.collections import all, any, count_where
 from ir.closures import CAPTURES
 from ir.finish import finished
 from loops import MAX_BATCHED_LINES
+from metadata import ARRAY_MARK, CLOSURE_MARK, COUNT_MARK, ELEMENT_MARK, FIELD_MARK, GLOBAL_MARK, Kept, MOSTLY, RARELY, STRUCT_HEADER_MARK, UNROLLED, UNTIL_BATCH_ENDS
 from modules import Module, ModuleWriter, new_module_writer
-from program import COPIED_LINES, NUMBER_APPEND, read_program
-from runtime_info import KEEPS_HEADERS, KEEPS_LISTS, RuntimeInfo, parse_runtime_info
+from program import COLD_TABLE_HELPERS, COPIED_LINES, NUMBER_APPEND, PURE_MAP_READERS, TABLE_PARTS, read_program
+from runtime_info import INLINE_CALLS, RuntimeInfo, parse_runtime_info
 from text import lines_of
 
 # `t = t + xs[i]`
@@ -146,7 +147,7 @@ fn polls(f: String) -> Bool:
             continue
         if not has_poll:
             labels := labels_in(last)
-            is_batched := last.ends_with(", !prof !24")
+            is_batched := last.ends_with(UNTIL_BATCH_ENDS)
             ways[label] = if is_batched: labels.slice(1, labels.len()) else: labels
         label = line.substring(0, line.len() - 1).replace("\"", "")
         has_poll = false
@@ -488,9 +489,9 @@ test "an append is a part of its caller and sees what a literal has":
 test "only a function that leaves headers alone is marked":
     # a name, what it does, and the mark on a call to it
     functions := [
-        ("reads", "load 1 a; load 2 b; call 3 pith_list_get_value_strict int 2 1 2; ret 3; ", KEEPS_HEADERS),
-        ("calls_reads", "load 1 a; call 2 reads int 2 1 1; ret 2; ", KEEPS_HEADERS),
-        ("drops_text", "load 1 a; call 2 pith_cstring_release void 1 1; ret 1; ", KEEPS_LISTS),
+        ("reads", "load 1 a; load 2 b; call 3 pith_list_get_value_strict int 2 1 2; ret 3; ", Kept.All.mark()),
+        ("calls_reads", "load 1 a; call 2 reads int 2 1 1; ret 2; ", Kept.All.mark()),
+        ("drops_text", "load 1 a; call 2 pith_cstring_release void 1 1; ret 1; ", Kept.Lists.mark()),
         ("grows", "load 1 a; call 2 pith_list_push_value void 2 1 1; ret 1; ", ""),
         ("calls_grows", "load 1 a; call 2 grows int 2 1 1; ret 2; ", ""),
         ("replaces", "load 1 a; load 2 b; call 3 pith_list_set_value_owned_strict void 3 1 2 2; ret 1; ", ""),
@@ -548,7 +549,7 @@ fn with_array(body: String, rest: String) -> String:
 test "an array's address is a pointer into the frame":
     f := lowered(with_array("array_load 52 f64 50 51 5 trap; store t 52", ""))!
     assert(has_line(f, ["%\"a.xs\" = alloca [40 x i8], align 16"]))
-    assert(has_line(f, ["load double, ptr %v", "align 8, !tbaa !33"]))
+    assert(has_line(f, ["load double, ptr %v", "align 8{ARRAY_MARK}"]))
     assert(not has_line(f, ["ptrtoint", "a.xs"]))
 
 test "an index is tested once, and only when the ir asks for it":
@@ -557,7 +558,7 @@ test "an index is tested once, and only when the ir asks for it":
     assert(has_line(trap, ["call void @pith_array_index_error(i64 3, i64 10) cold"]))
     assert(has_line(trap, ["store i32", "align 4"]))
     label := lowered(with_array("array_load 52 u8 50 51 40 done; store t 52", ""))!
-    assert(has_line(label, ["br i1", "label %\"L.done\", !prof !9"]))
+    assert(has_line(label, ["br i1", "label %\"L.done\"{MOSTLY}"]))
     assert(has_line(label, ["zext i8"]))
     assert(not label.contains("pith_array_index_error"))
     none_asked := lowered(with_array("array_at 53 8 50 51 5 -; array_load 52 i16 53 51 4 -; store t 52", ""))!
@@ -591,8 +592,8 @@ test "loops over a whole array are written out with the loops inside":
 test "an array in a struct is a field to llvm":
     f := lowered(with_array("load 55 ys; array_field 53 55 16 40; array_load 54 i64 53 51 5 -; array_copy 50 53 40; store t 54", ""))!
     assert(has_line(f, ["getelementptr inbounds i8, ptr %v", "i64 16"]))
-    assert(has_line(f, ["load i64, ptr %v", "!tbaa !3"]))
-    assert(not f.contains("!tbaa !33"))
+    assert(has_line(f, ["load i64, ptr %v", FIELD_MARK]))
+    assert(not f.contains(ARRAY_MARK))
 
 test "a function reads the arrays that it takes and writes the one it returns":
     ir := with_array("array ys 40; array_addr 55 ys; call 56 g void 2 50 55; array_addr 57 table; array_copy 57 55 40", "func g 2 void; param from array:40; param to result:40; array_addr 2 from; array_addr 3 to; array_copy 3 2 40; iconst 4 0; ret 4; endfunc")
@@ -728,5 +729,68 @@ test "a call that became its runtime call keeps both lines":
     read := place_of(text, f, "@pith.list_get_strict")!
     assert(read.1.starts_with("line: 4, ") and read.1.ends_with("inlinedAt: {own.0})"))
 
+test "every inline call is one of a function that the runtime has":
+    functions := runtime_with({})!.functions
+    mut unknown: List[String] := []
+    for name in INLINE_CALLS:
+        if not functions.contains_key(name):
+            unknown.push(name)
+    assert_eq(unknown.join(" "), "")
+
+# the names of the functions of a module of std.runtime.
+fn functions_of(module: String) -> Set[String]!:
+    mut names: Set[String] := {}
+    for line in lines_of(fs.read("std/runtime/{module}.pith")!):
+        for start in ["fn ", "pub fn ", "unsafe fn ", "pub unsafe fn "]:
+            if let function = line.strip_prefix(start):
+                names.add(function.split_once("(").unwrap_or((function, "")).0)
+    return names
+
+# the names that are not in `others`.
+fn missing(names: Set[String], others: Set[String]) -> String:
+    mut found: List[String] := []
+    for name in names:
+        if not others.contains(name):
+            found.push(name)
+    return found.sort().join(" ")
+
+test "the lists of map functions name functions that exist, and every search":
+    maps := functions_of("maps")!
+    assert_eq(missing(PURE_MAP_READERS, maps), "")
+    table := functions_of("table")!
+    assert_eq(missing(COLD_TABLE_HELPERS, table), "")
+    assert_eq(missing(TABLE_PARTS, table), "")
+    mut searches: Set[String] := {}
+    for name in maps:
+        # these make a text, or end the program when they find nothing
+        is_other := name.starts_with("map_find_substring") or name.ends_with("_strict_inline")
+        if (name.starts_with("map_find") or name.starts_with("map_contains")) and not is_other:
+            searches.add(name)
+    assert_eq(missing(searches, PURE_MAP_READERS), "")
+
 test "the closure passes know how much a closure holds":
     assert_eq(runtime_with({})!.number("CLOSURE_ENV_SLOTS"), CAPTURES)
+
+# an entry of the prelude's metadata, by its number.
+fn entry(prelude: List[String], number: String) -> String!:
+    for line in prelude:
+        if let text = line.strip_prefix("{number} = "):
+            return text
+    fail "the prelude has no {number}"
+
+test "the metadata is what the prelude says it is":
+    prelude := lines_of(runtime_with({})!.prelude)
+    marks := [
+        (ELEMENT_MARK, "element"), (FIELD_MARK, "field"), (STRUCT_HEADER_MARK, "struct header"), (COUNT_MARK, "count"),
+        (CLOSURE_MARK, "closure"), (GLOBAL_MARK, "global"), (ARRAY_MARK, "array"), (Kept.All.mark(), "not a header"),
+        (Kept.Lists.mark(), "not a list or bytes header")
+    ]
+    for pair in marks:
+        (mark, name) := pair
+        # an access names its kind twice, and the entry of that has the name
+        kind := ahead_of(entry(prelude, mark.substring(8, mark.len()))!.substring(2, 9), ",")
+        assert(entry(prelude, kind)!.contains("\"{name}\""))
+    for pair in [(RARELY, "i32 1, i32 1048575"), (MOSTLY, "i32 1048575, i32 1"), (UNTIL_BATCH_ENDS, "i32 511, i32 1")]:
+        (weights, ways) := pair
+        assert(entry(prelude, weights.substring(8, weights.len()))!.contains(ways))
+    assert(entry(prelude, UNROLLED)!.contains("llvm.loop.unroll.full"))

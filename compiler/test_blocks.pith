@@ -1,0 +1,91 @@
+# test_blocks.pith: takes the tests out of a source text
+#
+# the tests of an imported module are never run or emitted with the program that imports it, so
+# driver.pith leaves them out before it lexes the module (`keeps_tests_of` says who needs them).
+
+import std.bytes as bytes
+
+# `source` without its `test "...":` blocks. an empty line takes the place of each of their
+# lines, so the declarations after a test keep their line numbers.
+pub fn without_tests(source: String) -> String:
+    mut test_start := next_test(source, 0)
+    if test_start < 0:
+        return source
+    kept := bytes.buffer_with_capacity(source.len())
+    mut test_end := 0
+    while test_start >= 0:
+        kept.write_string_utf8(source.substring(test_end, test_start))
+        test_end = skip_test(source, test_start, kept)
+        test_start = next_test(source, test_end)
+    kept.write_string_utf8(source.substring(test_end, source.len()))
+    return kept.string()
+
+# where the first test at or after the line that starts at `line` is, or -1.
+fn next_test(source: String, line: Int) -> Int:
+    if line == 0 and source.starts_with("test \""):
+        return 0
+    line_break := pith_cstring_index_of_from(source, "\ntest \"", max(line - 1, 0))
+    return if line_break < 0: -1 else: line_break + 1
+
+# write the empty lines for the test that starts at `start`, and return where the next
+# declaration does.
+fn skip_test(source: String, start: Int, kept: bytes.ByteBuffer) -> Int:
+    mut depth := 0
+    mut line := start
+    while line < source.len():
+        line_break := pith_cstring_index_of_from(source, "\n", line)
+        line_end := if line_break < 0: source.len() else: line_break
+        # the next declaration isn't indented, but neither are some comments and some lines in
+        # brackets
+        if line > start and depth == 0 and line < line_end and not " \t\r#".contains(source[line]):
+            return line
+        depth = depth_after(source, line, line_end, depth)
+        if line_break >= 0:
+            kept.write_byte(10)
+        line = line_end + 1
+    return source.len()
+
+# how many `(` and `[` are open after the line from `start` to `end`, when `depth` were open
+# before it.
+fn depth_after(source: String, start: Int, end: Int, depth: Int) -> Int:
+    mut open := depth
+    mut in_text := false
+    # for each `{}` in a text that the line is in, how many braces are open there
+    mut braces: List[Int] := []
+    mut at := start
+    while true:
+        ends := if in_text: "\\\"\{\n" elif braces.is_empty(): "\"#()[]\n" else: "\\\"\{\}\n"
+        at = pith_cstring_index_of_any_from(source, ends, at)
+        if at < 0 or at >= end:
+            break
+        match source[at]:
+            "\"" => in_text = not in_text
+            "(" | "[" => open += 1
+            ")" | "]" => open = max(open - 1, 0)
+            "\\" => at += 1
+            "\{" =>
+                if not in_text:
+                    braces[braces.len() - 1] += 1
+                elif at + 1 < end and source[at + 1] == "\{":
+                    at += 1
+                else:
+                    braces.push(1)
+                    in_text = false
+            "\}" =>
+                braces[braces.len() - 1] -= 1
+                if braces[braces.len() - 1] == 0:
+                    braces.pop()
+                    in_text = true
+            _ => break
+        at += 1
+    return open
+
+test "a source without tests stays, and a test leaves its line numbers":
+    assert_eq(without_tests("fn f():\n    test \"a\"\n"), "fn f():\n    test \"a\"\n")
+    assert_eq(without_tests("test \"a\":\n    f()\n\n# next\ntest \"b\":\n    g()\nfn f():\n    g()\n"), "\n\n\n\n\n\nfn f():\n    g()\n")
+    assert_eq(without_tests("x := 1\ntest \"a\":\n    f()"), "x := 1\n\n")
+
+test "a line in brackets ends no test":
+    # the brackets in a text and in a comment don't count, and those in its `\{\}` are in pairs
+    for line in ["f([", "f([ # )]", "f([\")]\", \"\{g(1)\}\","]:
+        assert_eq(without_tests("test \"a\":\n    {line}\n1])\ny := 2\n"), "\n\n\ny := 2\n")

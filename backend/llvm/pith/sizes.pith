@@ -6,12 +6,12 @@
 #
 # lines here count from the loop's label.
 
-from std.collections import any, count_where
+from std.collections import all, count_where
 from ir import Call, Instruction, number
-from jumps import LoopCode
+from jumps import LoopCode, label_in
 from loops import Counted, UNKNOWN
 from program import Program
-from runtime_info import LIST, element_kind, is_list_store, is_releasing_store, length_kind
+from runtime_info import Container, element_kind, is_list_store, is_releasing_store, length_kind
 
 # most passes between two polls. after a pass that calls something there is always
 # one.
@@ -29,9 +29,8 @@ pub enum Size:
     Now(String)
     # the larger of the counter now and the batch's stop
     Counter
-    # the largest element this batch reads at counter + offset in a list
-    # variable, found by reading them all first
-    Scan(String, Int)
+    # the largest of what the batch reads as this element, found by reading it all first
+    Scan(Element)
     Add(Size, Size)
     Mul(Size, Size)
     Max(Size, Size)
@@ -47,7 +46,7 @@ pub struct Access:
     pub line: Int
     pub variable: String
     pub offset: Int
-    pub kind: Int
+    pub kind: Container
     pub is_store: Bool
 
 # two list variables that have to hold different lists.
@@ -87,10 +86,10 @@ pub fn new_sizes(program: Program, variables: Set[String], counted: Counted) -> 
 # the elements that a recipe reads.
 fn add_scans(size: Size, found: Map[String, Element]):
     match size:
-        Size.Scan(variable, offset) =>
+        Size.Scan(element) =>
             # the key sorts by variable, then by offset
-            place := "{offset + MAX_OFFSET}".pad_left(8, "0")
-            found["{variable} {place}"] = Element(variable, offset)
+            place := "{element.offset + MAX_OFFSET}".pad_left(8, "0")
+            found["{element.variable} {place}"] = element
         Size.Add(a, b) | Size.Mul(a, b) | Size.Max(a, b) =>
             add_scans(a, found)
             add_scans(b, found)
@@ -160,7 +159,7 @@ impl Sizes:
 
     fn call(call: Call) -> Size?:
         if let element = self.scans.get(call.result):
-            return Size.Scan(element.variable, element.offset)
+            return Size.Scan(element)
         if not self.program.is_builtin(call.callee):
             return none
         return match call.callee:
@@ -203,21 +202,15 @@ impl Sizes:
     fn is_on_every_pass(line: Int) -> Bool:
         if let stay = self.code.label(self.counted.stay):
             entry := if self.counted.exit == none: 0 else: stay
-            return line > entry and not any(self.code.lines.slice(entry + 1, line), is_label)
+            return line > entry and all(self.code.lines.slice(entry + 1, line), fn(line: Instruction) => label_in(line) == "")
         return false
 
-    # the variable that a register was loaded from, if the loop never stores to it.
-    fn fixed_variable(register: String) -> String?:
-        if let name = self.code.loaded(register):
-            if self.variables.contains(name) and self.code.stores(name).is_empty():
-                return name
-        return none
-
     # the access that a call makes, when one test per batch can cover it.
-    fn access(call: Call, kind: Int, line: Int) -> Access?:
-        if let variable = self.fixed_variable(call.arguments[0]):
-            if let offset = self.offset(call.arguments[1], line):
-                return Access(line, variable, offset, kind, is_list_store(call.callee))
+    fn access(call: Call, kind: Container, line: Int) -> Access?:
+        if let variable = self.code.loaded(call.arguments[0]):
+            if self.code.is_fixed(variable, self.variables):
+                if let offset = self.offset(call.arguments[1], line):
+                    return Access(line, variable, offset, kind, is_list_store(call.callee))
         return none
 
     # the accesses that one test per batch can cover.
@@ -258,7 +251,7 @@ impl Sizes:
         mut scans: Map[String, Element] := {}
         for access in accesses:
             if let Instruction.CallFunction(call) = self.code.lines[access.line]:
-                if access.kind == LIST and call.kind != "float" and not access.is_store:
+                if access.kind == Container.List and call.kind != "float" and not access.is_store:
                     reads.push(access)
                     scans[call.result] = Element(access.variable, access.offset)
         if reads.is_empty() or not self.is_simple(accesses) or not keep_values(reads, stores):
@@ -341,11 +334,6 @@ impl Sizes:
             if op == "addc" and self.code.loaded(right) == variable:
                 return left
         return none
-
-fn is_label(instruction: Instruction) -> Bool:
-    return match instruction:
-        Instruction.Label(_, _) => true
-        _ => false
 
 # whether each store to a list that is also read comes after the read, and to
 # the same element.

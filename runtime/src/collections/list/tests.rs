@@ -46,7 +46,7 @@ fn a_list_literal_call_takes_over_the_counts_on_its_values() {
         crate::pith_cstring_retain(s);
         crate::pith_cstring_retain(s);
         // the value past the count is not an element
-        let strings = pith_list_of(1, 2, s as i64, s as i64, 99, 0, 0, 0, 0, 0);
+        let strings = pith_list_of(ListTypeTag::String as i64, 2, s as i64, s as i64, 99, 0, 0, 0, 0, 0);
         assert_eq!(pith_list_len(strings), 2);
         assert_eq!(pith_list_get_value(strings, 1), s as i64);
         assert_eq!(count_of(s), Some(3));
@@ -242,7 +242,7 @@ fn a_kind_store_takes_exactly_one_count_on_a_tagged_list() {
     unsafe {
         let list = new_list(ListTypeTag::String);
         let s = crate::pith_copy_bytes_to_cstring(b"borrowed");
-        pith_list_push_value_kind(list, s as i64, 1);
+        pith_list_push_value_kind(list, s as i64, ListTypeTag::String as i64);
         // one count for the caller's local, one for the list, and no
         // third one from a compensating retain
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(2));
@@ -257,9 +257,9 @@ fn a_kind_store_takes_exactly_one_count_on_a_tagged_list() {
 #[test]
 fn a_kind_store_adopts_into_an_empty_untagged_list() {
     unsafe {
-        let list = pith_list_new_default(); // ListTypeTag::Primitive
+        let list = new_list(ListTypeTag::Primitive);
         let s = crate::pith_copy_bytes_to_cstring(b"adopted");
-        pith_list_push_value_kind(list, s as i64, 1);
+        pith_list_push_value_kind(list, s as i64, ListTypeTag::String as i64);
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(2));
 
         // the list learned the kind at the store, so its free-time
@@ -275,10 +275,10 @@ fn a_kind_store_that_cannot_adopt_leaks_rather_than_frees() {
     unsafe {
         // already holding a primitive, so the tag cannot change without
         // making the list release something it never counted
-        let list = pith_list_new_default();
+        let list = new_list(ListTypeTag::Primitive);
         pith_list_push_value(list, 41);
         let s = crate::pith_copy_bytes_to_cstring(b"stranded");
-        pith_list_push_value_kind(list, s as i64, 1);
+        pith_list_push_value_kind(list, s as i64, ListTypeTag::String as i64);
         // the compensating count the emitter used to add, added here
         assert_eq!(crate::cstring_refcount_for_tests(s), Some(2));
 
@@ -295,12 +295,12 @@ fn a_kind_push_and_overwrite_own_one_count_each() {
     unsafe {
         let list = new_list(ListTypeTag::String);
         let first = crate::pith_copy_bytes_to_cstring(b"first");
-        pith_list_push_value_kind(list, first as i64, 1);
+        pith_list_push_value_kind(list, first as i64, ListTypeTag::String as i64);
         assert_eq!(crate::cstring_refcount_for_tests(first), Some(2));
         crate::pith_cstring_release(first);
 
         let second = crate::pith_copy_bytes_to_cstring(b"second");
-        pith_list_set_value_kind_strict(list, 0, second as i64, 1);
+        pith_list_set_value_kind_strict(list, 0, second as i64, ListTypeTag::String as i64);
         // the displaced element loses the list's count, which was its last
         assert_eq!(crate::cstring_refcount_for_tests(first), None);
         assert_eq!(crate::cstring_refcount_for_tests(second), Some(2));
@@ -428,7 +428,6 @@ fn invalid_list_handles_return_safe_defaults() {
     unsafe {
         assert_eq!(pith_list_len(bogus_list()), 0);
         assert_eq!(pith_list_get_value(bogus_list(), 0), 0);
-        assert_eq!(pith_list_get_value_unchecked(bogus_list(), 0), 0);
         assert_eq!(pith_list_set_value_checked(bogus_list(), 0, 7), 0);
         pith_list_reverse_value(bogus_list());
         pith_list_release(bogus_list());

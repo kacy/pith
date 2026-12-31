@@ -20,61 +20,12 @@ pub(crate) fn new_list(tag: ListTypeTag) -> PithList {
     PithList { ptr: slot as *mut () }
 }
 
-/// Create a list of plain words: Int, Float or Bool.
+/// A new list without any elements yet. `kind` is the code of an element tag. The list has a
+/// count of each element of a counted kind: a push takes one, and the list's release gives
+/// all of them up.
 #[no_mangle]
-pub unsafe extern "C" fn pith_list_new_default() -> PithList {
-    new_list(ListTypeTag::Primitive)
-}
-
-/// Create a list that owns cstring elements: push/insert retain, remove and
-/// free release. The emitter uses this for List[String].
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_cstr() -> PithList {
-    new_list(ListTypeTag::String)
-}
-
-/// List of list handles (List[List[T]]): elements retain/release recursively.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_nested_list() -> PithList {
-    new_list(ListTypeTag::List)
-}
-
-/// List that owns struct-handle elements (List[SomeStruct]): push/insert
-/// retain, and the free-time cascade releases each element so the struct
-/// headers don't leak. rc-counted and magic-checked, so a struct shared with
-/// a variable or another list is not double-freed.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_struct() -> PithList {
-    new_list(ListTypeTag::Struct)
-}
-
-/// List that owns Bytes elements (List[Bytes]): push/insert retain, and the
-/// free-time cascade releases each element.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_bytes() -> PithList {
-    new_list(ListTypeTag::Bytes)
-}
-
-/// List that owns closure elements (List[fn(...) -> T]): push/insert retain,
-/// and the free-time cascade releases each element. A route table or a
-/// middleware chain is such a list.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_closure() -> PithList {
-    new_list(ListTypeTag::Closure)
-}
-
-/// List of channel handles: owns one count per element, like a list of any
-/// other counted handle.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_channel() -> PithList {
-    new_list(ListTypeTag::Channel)
-}
-
-/// a list of sync primitive handles (Mutex, WaitGroup, Semaphore, AtomicInt)
-/// owns one count per element, like a list of channels.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_new_sync() -> PithList {
-    new_list(ListTypeTag::Sync)
+pub extern "C" fn pith_list_new(kind: i64) -> PithList {
+    new_list(element_tag_from_code(kind as u8))
 }
 
 /// The most elements one `pith_list_of` call takes.
@@ -102,7 +53,7 @@ pub unsafe extern "C" fn pith_list_of(
     v7: i64,
 ) -> PithList {
     let count = (count.max(0) as usize).min(LIST_OF_MAX);
-    let list = new_list(element_tag_from_code(type_tag as i32));
+    let list = new_list(element_tag_from_code(type_tag as u8));
     crate::perf_stats!(PERF_LIST_PUSHES += count);
     let mut values: Vec<i64> = crate::runtime_core::pool::list_buf_pool_take(count);
     // one store per value, from the register it arrived in. gathering them

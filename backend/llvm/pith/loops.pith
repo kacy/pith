@@ -8,7 +8,7 @@ from std.collections import all, any, count_where
 from ir import Instruction, number
 from jumps import Jumps, LoopCode, Span, Stored, extend, label_in, read_loop
 from program import Program, is_opaque, joins_text
-from runtime_info import LIST, is_releasing_store, length_kind
+from runtime_info import Container, is_releasing_store, length_kind
 
 # longest loop worth another copy, in ir lines.
 pub MAX_BATCHED_LINES := 256
@@ -39,7 +39,7 @@ pub enum Bound:
     Variable(String)
     Constant(String)
     # the length of what a variable holds, by its kind, and a constant to add
-    Length(Int, String, Int)
+    Length(Container, String, Int)
 
 # a loop whose counter goes up by one on every pass, tested against a bound that
 # nothing in the loop changes.
@@ -128,10 +128,6 @@ struct LoopReader:
     has_calls: Bool
 
 impl LoopReader:
-    # whether this is a variable that nothing in the loop stores to.
-    fn is_fixed(name: String) -> Bool:
-        return self.variables.contains(name) and self.code.stores(name).is_empty()
-
     # whether a store in the loop could free the list being measured.
     fn has_release() -> Bool:
         return any(self.code.lines, frees_element)
@@ -141,13 +137,13 @@ impl LoopReader:
         if let Instruction.CallFunction(call) = self.code.definition(register):
             if let kind = length_kind(call.callee):
                 if let name = self.code.loaded(call.arguments[0]):
-                    if self.program.is_builtin(call.callee) and self.is_fixed(name) and not self.has_release():
+                    if self.program.is_builtin(call.callee) and self.code.is_fixed(name, self.variables) and not self.has_release():
                         return Bound.Length(kind, name, more)
         return none
 
     fn bound(register: String) -> Bound?:
         match self.code.definition(register):
-            Instruction.Load(_, name) => return if self.is_fixed(name): Bound.Variable(name) else: none
+            Instruction.Load(_, name) => return if self.code.is_fixed(name, self.variables): Bound.Variable(name) else: none
             Instruction.Integer(_, value) => return Bound.Constant(value)
             Instruction.Binary("subc" | "sub", _, whole, less) =>
                 # a length is never negative, so taking a little off can't overflow
@@ -158,7 +154,7 @@ impl LoopReader:
     # the variable a register was loaded from, if the loop also stores to it.
     fn counter(register: String) -> String?:
         if let name = self.code.loaded(register):
-            if self.variables.contains(name) and not self.is_fixed(name):
+            if self.variables.contains(name) and not self.code.is_fixed(name, self.variables):
                 return name
         return none
 
@@ -366,7 +362,7 @@ fn has_sum(bound: Bound) -> Bool:
 # whether a line calls something that is not a few inline instructions.
 pub fn calls_out(instruction: Instruction, program: Program) -> Bool:
     return match instruction:
-        Instruction.CallFunction(call) => not program.is_steady_call(call.callee)
+        Instruction.CallFunction(call) => not program.is_short_call(call.callee)
         Instruction.CallForPair(_, call) => call.callee != "pith_list_get_opt_pair" or not program.is_builtin(call.callee)
         _ => is_opaque(instruction) or joins_text(instruction)
 
@@ -521,7 +517,7 @@ pub fn small_loops(code: List[Instruction], jumps: Jumps, program: Program, vari
 
 fn is_list_length(bound: Bound) -> Bool:
     return match bound:
-        Bound.Length(kind, _, _) => kind == LIST
+        Bound.Length(Container.List, _, _) => true
         _ => false
 
 # whether a line inside one of these spans stores to a variable.

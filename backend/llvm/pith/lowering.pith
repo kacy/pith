@@ -1,30 +1,61 @@
 # lowering.pith - the state of lowering one function, and the helpers that write
 # its llvm text
 #
-# a variable is a stack slot named `x.<name>`, a register is the llvm value that
-# computed it, and a label `a` is the block `L.a`.
+# a register is the llvm value that computed it. a variable is a slot on the stack, and so is
+# what a loop keeps from one pass to the next. a name in the text says what it is for:
+#
+#   x.<variable>  its value
+#   w.<variable>  the view of the text or bytes that it holds
+#   a.<array>     an array in the frame
+#   n.<header>    where the batch of a counted loop stops
+#   c.<header>    whether a pass of the batch has called something
+#   b.<header>    whether reading the elements ahead of a batch is still worth it
+#   L.<label>     the code of a label. `Block` has its other blocks.
+#   p.<function>  a function of the program, and l.<function> one of its library
+#   g.<global>    a global
+#   s.<literal>   a literal
 
 import std.bytes as bytes
 from externs import MachineType
 from forks import Fork
 from ir import Instruction, number
 from loops import Counted, Small
+from metadata import GLOBAL_MARK
 from program import Forward, IrFunction, Program
-from runtime_info import RuntimeInfo, view_reader
+from runtime_info import Container, RuntimeInfo
 from std.bytes import ByteBuffer
 
-# marks an access to a global as one that no header shares.
-GLOBAL_MARK := ", !tbaa !25"
+# the blocks that a label of the ir can have.
+pub enum Block:
+    # the code itself, with all its checks
+    Code
+    # ahead of a loop: polls, and sizes the next batch
+    Outer
+    # tests whether the batch can do with fewer checks
+    Test
+    # decides whether reading the elements ahead of the batch is worth it, and reads them
+    Scan
+    Read
+    # a copy of the loop without the checks that the test covers, and one without any
+    Tested
+    Scanned
 
-# branch weights: the first way is rare, or the second is.
-pub RARELY := ", !prof !0"
-pub MOSTLY := ", !prof !9"
+impl Block:
+    # the name of this block of a label.
+    pub fn of(label: String) -> String:
+        letter := match self:
+            Block.Code => "L"
+            Block.Outer => "O"
+            Block.Test => "T"
+            Block.Scan => "S"
+            Block.Read => "R"
+            Block.Tested => "F"
+            Block.Scanned => "V"
+        return "\"{letter}.{label}\""
 
 # what a counted loop's unchecked copy may leave out.
 pub struct LoopCopy:
-    # what its labels start with: "F" when some operations keep their checks, "V"
-    # when a scan of the elements showed that none needs one
-    pub kind: String
+    pub block: Block
     pub labels: Set[String]
     # checked operations that fit, by result register
     pub fits: Set[String]
@@ -33,11 +64,11 @@ pub struct LoopCopy:
 
 # the address and count of the bytes or text that a value holds.
 pub struct View:
-    pub kind: Int
+    pub kind: Container
     pub value: String
 
 # what a register holds.
-pub struct Held:
+pub struct Register:
     pub value: String
     # the same as a double, for one that was computed as such
     pub float: String? = none
@@ -50,19 +81,14 @@ pub struct Lowering:
     pub function: IrFunction
     # the function's number in the sources
     pub number: Int
-    # the metadata number of the source line being lowered
-    pub place: Int
     pub code: List[Instruction]
+
+    # what function_facts.pith finds out ahead of the first line. nothing changes it afterwards.
+    #
     # the calls, by line, that became the runtime call they forward to
     pub forwarded: Map[Int, Forward] = {}
-    registers: Map[String, Held] = {}
     # the arrays in the frame and in the parameters, by name
     pub arrays: Map[String, String] = {}
-    # the registers with the address of an array, which is not a word and so not in
-    # `registers`
-    pub addresses: Map[String, String] = {}
-    # those of them whose array is in a struct
-    pub object_arrays: Set[String] = {}
     pub variables: Set[String] = {}
     # the lines that store to each variable. a parameter has one at line -1.
     pub stores: Map[String, List[Int]] = {}
@@ -71,16 +97,10 @@ pub struct Lowering:
     pub float_variables: Set[String] = {}
     # variables whose only value is a literal, and its first two bytes
     pub literal_variables: Map[String, Int] = {}
-    pub slots: ByteBuffer = bytes.buffer()
-    pub out: ByteBuffer = bytes.buffer()
-    # what follows the function: the metadata of its loops
-    pub notes: ByteBuffer = bytes.buffer()
-    next: Int = 0
-    # labels already passed: a jump to one of these goes back
-    pub seen: Set[String] = {}
+    # the variables with a view of their text or bytes kept next to them
+    pub views: Map[String, Container] = {}
     # labels on rare paths
     pub cold: Set[String] = {}
-    pub is_terminated: Bool = false
     # loops that poll once per batch, by header
     pub counted: Map[String, Counted] = {}
     # loops that are over before a poll is due, by header
@@ -89,20 +109,38 @@ pub struct Lowering:
     pub tests: Map[Int, Counted] = {}
     # the loops that have to know about the call on each line, by header
     pub noted: Map[Int, List[String]] = {}
-    # set while lowering an unchecked copy
-    pub loop_copy: LoopCopy? = none
-    # the line being lowered
-    pub line: Int = 0
-    # values that hold a live closure or a new struct for certain
-    pub vouched: Set[String] = {}
     # the branches to run both ways of, by line
     pub forks: Map[Int, Fork] = {}
     # the lists whose headers to read ahead of the loop that starts at each line
     pub touches: Map[Int, List[String]] = {}
-    # the variables with a view of their text or bytes kept next to them
-    pub views: Map[String, Int] = {}
-    # that view, for a value loaded from such a variable
+
+    # where the lowering is.
+    #
+    # the line being lowered, and the metadata number of its place in the source
+    pub line: Int = 0
+    pub place: Int
+    pub is_terminated: Bool = false
+    # labels already passed: a jump to one of these goes back
+    pub seen: Set[String] = {}
+    # set while lowering an unchecked copy
+    pub loop_copy: LoopCopy? = none
+    registers: Map[String, Register] = {}
+    # the registers with the address of an array, which is not a word and so not in
+    # `registers`
+    pub addresses: Map[String, String] = {}
+    # those of them whose array is in a struct
+    pub object_arrays: Set[String] = {}
+    # values that hold a live closure or a new struct for certain
+    pub vouched: Set[String] = {}
+    # the view kept with a variable, for a value loaded from it
     viewed: Map[String, View] = {}
+
+    # the text so far: the slots, the code, and what follows the function, which is the
+    # metadata of its loops
+    pub slots: ByteBuffer = bytes.buffer()
+    pub out: ByteBuffer = bytes.buffer()
+    pub notes: ByteBuffer = bytes.buffer()
+    next: Int = 0
     # the first thing that went wrong
     pub problem: String? = none
 
@@ -178,9 +216,10 @@ impl Lowering:
         self.next += 1
         return self.next - 1
 
-    # start the block of a label, of one kind.
-    pub fn block_label(kind: String, label: String):
-        self.out.write_string_utf8("\"{kind}.{label}\":\n")
+    # start the block with this name.
+    pub fn start_block(name: String):
+        self.out.write_string_utf8(name)
+        self.out.write_string_utf8(":\n")
 
     # make room for a value for as long as the function runs.
     pub fn reserve(name: String, kind: String, align: Int):
@@ -230,18 +269,18 @@ impl Lowering:
             _ => self.instruction("{kind.widen} {kind.name} {value} to i64")
 
     # note what a register holds from here on.
-    pub fn hold(register: String, held: Held):
+    pub fn hold(register: String, held: Register):
         if number(register).unwrap_or(-1) < 0:
             self.fail_with("bad register {register} in {self.function.name}")
         self.registers[register] = held
 
     # set a register to a value.
     pub fn set(register: String, value: String):
-        self.hold(register, Held(value))
+        self.hold(register, Register(value))
 
     # set a register to a double.
     pub fn set_double(register: String, value: String):
-        self.hold(register, Held(self.as_word(value), value))
+        self.hold(register, Register(self.as_word(value), value))
 
     # set a register to a truth value.
     pub fn set_bool(register: String, value: String):
@@ -253,11 +292,11 @@ impl Lowering:
         value := self.instruction("extractvalue \{i64, i1} {pair}, 0")
         return (value, self.instruction("extractvalue \{i64, i1} {pair}, 1"))
 
-    # what the labels of the code being lowered start with.
-    pub fn copy_kind() -> String:
+    # which block of a label the code being lowered goes to.
+    pub fn current_block() -> Block:
         if let copy = self.loop_copy:
-            return copy.kind
-        return "L"
+            return copy.block
+        return Block.Code
 
     # whether a label starts a small loop that polls once ahead.
     pub fn polls_ahead(header: String) -> Bool:
@@ -269,12 +308,14 @@ impl Lowering:
     pub fn block(label: String) -> String:
         if let copy = self.loop_copy:
             if copy.labels.contains(label):
-                return "\"{copy.kind}.{label}\""
+                return copy.block.of(label)
+        mut block := Block.Code
         if let loop = self.counted.get(label):
-            return if loop.is_early and not loop.lines.contains(self.line): "\"L.{label}\"" else: "\"O.{label}\""
-        if self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
-            return "\"O.{label}\""
-        return "\"L.{label}\""
+            if not loop.is_early or loop.lines.contains(self.line):
+                block = Block.Outer
+        elif self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
+            block = Block.Outer
+        return block.of(label)
 
     # whether a batch's test showed that an operation can't overflow.
     pub fn fits(result: String) -> Bool:
@@ -312,7 +353,7 @@ impl Lowering:
             value := self.load_variable(name)
             if name == "__closure" and self.vouched.contains("%a0"):
                 self.vouched.add(value)
-            self.hold(register, Held(value: value, prefix: self.literal_variables.get(name)))
+            self.hold(register, Register(value: value, prefix: self.literal_variables.get(name)))
         elif self.program.globals.contains_key(name):
             self.set(register, self.instruction("load i64, ptr {self.address(name)}, align 8{GLOBAL_MARK}"))
         elif self.program.structs.contains(name):
@@ -332,15 +373,15 @@ impl Lowering:
             self.keep_view(name, kind, value)
 
     # take a view of the value that a variable was just set to.
-    pub fn keep_view(name: String, kind: Int, value: String):
+    pub fn keep_view(name: String, kind: Container, value: String):
         view := self.new_view(kind, value)
         self.statement("store \{ptr, i64} {view}, ptr %\"w.{name}\", align 8")
 
-    fn new_view(kind: Int, value: String) -> String:
-        return self.instruction("call \{ptr, i64} @pith.{view_reader(kind)}(i64 {value})")
+    fn new_view(kind: Container, value: String) -> String:
+        return self.instruction("call \{ptr, i64} @pith.{kind.name()}_view(i64 {value})")
 
     # a view of a value: the one kept with the variable it came from, or a new one.
-    pub fn view(kind: Int, value: String) -> String:
+    pub fn view(kind: Container, value: String) -> String:
         if let known = self.viewed.get(value):
             if known.kind == kind:
                 return known.value

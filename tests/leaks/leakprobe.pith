@@ -12,19 +12,30 @@ import std.fs as fs
 pub fn rounds() -> Int:
     return env.int_or("PITH_LEAK_ROUNDS", 20000)
 
+# how often a case with cycles collects them, in rounds. the collector's own thread starts at
+# 4096 suspects, and the peak must not depend on which of the two is first.
+pub COLLECT_EVERY := 1024
+
+# a size in kilobytes from one of the lines `NAME:  123 kB` of a file in /proc, or 0.
+fn size_in(path: String, name: String) -> Int:
+    text := fs.read(path) catch ""
+    for line in text.split(chr(10)):
+        if line.starts_with(name):
+            return parse_int(line.replace(name, "").replace("kB", "").trim()) catch 0
+    return 0
+
 # the process high-water resident set in kilobytes. the high-water mark
 # rather than the current size because it never dips: a leak drives it up
 # monotonically, while a correct program parks it at its working set no
 # matter how long it runs.
 pub fn peak_kb() -> Int:
-    status := fs.read("/proc/self/status") catch ""
-    for line in status.split(chr(10)):
-        if line.starts_with("VmHWM:"):
-            digits := line.replace("VmHWM:", "").replace("kB", "").trim()
-            parsed := parse_int(digits)
-            if parsed.is_ok:
-                return parsed.ok
-    return 0
+    return size_in("/proc/self/status", "VmHWM:")
+
+# the resident set at this moment, for a case that starts programs. linux counts the pages
+# per core and takes the peak from an estimate of their sum. each start moves pages to other
+# cores, so the peak of a program that does nothing else grows by up to 2 mb in 25,000 starts.
+pub fn resident_kb() -> Int:
+    return size_in("/proc/self/smaps_rollup", "Rss:")
 
 # a fresh heap string built and returned across the module boundary — the
 # shape whose result the classifier once retained a second time (see

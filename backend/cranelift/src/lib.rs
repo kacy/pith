@@ -1,8 +1,9 @@
 //! Cranelift code generation for Pith.
 //!
 //! ```text
-//!   Pith text IR, parsed and pruned by `pith_backend_shared`
+//!   Pith text IR, which the passes of `backend/ir` have finished
 //!     │
+//!     ├──► `ir`                        reads its lines
 //!     ├──► `ir_consumer::passes`       known-closure scan and `nonneg` ranges
 //!     ├──► `ir_consumer::lower`        Cranelift lowering (`fast_paths`, `arith`, `instrumentation`)
 //!     └──► `ir_consumer::post_passes`  small-function inlining, jump-chain merging, stack-slot elimination & loop header hoisting
@@ -14,6 +15,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use pith_backend_shared::options::TargetCpu;
 use pith_runtime::abi::{CSTRING_ALIGN, CSTRING_HEADER_SIZE, CSTRING_STATIC_MAGIC};
 
+mod ir;
 pub mod ir_consumer;
 pub mod runtime_imports;
 

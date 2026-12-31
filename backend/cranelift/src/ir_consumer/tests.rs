@@ -2338,3 +2338,47 @@ fn no_word_can_be_an_array() {
         assert!(built.is_err(), "{line}");
     }
 }
+
+/// The object of a module with `count` functions besides `main`, made on this many cores.
+fn object_on_cores(function: &str, count: usize, cores: usize) -> Vec<u8> {
+    let functions: String = (0..count).map(|n| function.replace("NAME", &format!("f{n}"))).collect();
+    let ir = format!("{functions}func main 0 int\niconst 0 10\ncall 1 f0 int 1 0\nret 1\nendfunc\n");
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module).expect("runtime funcs");
+    let mut options = pith_backend_shared::options::CompileOptions::from_env().expect("options");
+    options.green_preempt = true;
+    options.cores = cores;
+    super::compile_from_ir_with_options(&mut codegen, &ir, &runtime_funcs, &options).expect("compile");
+    crate::finalize_module(codegen.module).expect("object")
+}
+
+#[test]
+fn an_object_is_the_same_for_any_number_of_cores() {
+    let line = "func NAME 1 int\nparam a\nload 1 a\niconst 2 3\nmulc 3 1 2\nret 3\nendfunc\n";
+    let with_a_loop = "func NAME 1 int\nparam n\niconst 1 0\nstore i 1\nlabel L1\nload 2 i\nload 3 n\nlt 4 2 3\n\
+                       brif 4 L2 L3\nlabel L2\nload 5 i\niconst 6 1\naddnsw 7 5 6\nstore i 7\njmp L1\nlabel L3\n\
+                       load 8 i\nret 8\nendfunc\n";
+    for function in [line, with_a_loop] {
+        // too few functions for threads, just enough for two, and enough for many
+        for count in [1, 14, 15, 100] {
+            let on_one = object_on_cores(function, count, 1);
+            for cores in [2, 3, 64] {
+                assert!(on_one == object_on_cores(function, count, cores), "{count} functions on {cores} cores");
+            }
+        }
+    }
+}
+
+#[test]
+fn work_on_threads_keeps_the_order_and_the_message_of_a_panic() {
+    let items: Vec<usize> = (0..100).collect();
+    for threads in [2, 7] {
+        let done = super::inliner::in_parallel(items.clone(), threads, |item| item * 2);
+        assert!(done.into_iter().eq((0..100).map(|item| item * 2)));
+
+        let panic = std::panic::catch_unwind(|| {
+            super::inliner::in_parallel(items.clone(), threads, |item| assert!(item != 60, "item {item} went wrong"))
+        });
+        assert_eq!(panic.unwrap_err().downcast_ref::<String>().unwrap(), "item 60 went wrong");
+    }
+}

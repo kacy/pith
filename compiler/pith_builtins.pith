@@ -2,6 +2,7 @@
 # std module that the compiler adds to a program that calls one of them. the function has
 # the builtin's name as its symbol, where it takes the place of the runtime's.
 
+import std.fs as fs
 from ast import Node, binding_name, get_node
 
 # the module with what an assertion calls where it fails, ...
@@ -32,7 +33,7 @@ pub CHANNEL := "std.runtime.channel"
 pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, FILES, STANDARD, ENVIRONMENT, LISTS]
 pub LIBRARY := "std.runtime.library"
 # the other modules with functions in the library
-LIBRARY_PARTS := ["std.bytes", "std.c", "std.os.path", "std.runtime.assertions", "std.runtime.fd", "std.runtime.sync", "std.runtime.text", "std.runtime.utf8"]
+LIBRARY_PARTS := ["std.bytes", "std.c", "std.os.path", "std.runtime.assertions", "std.runtime.fd", "std.runtime.memory", "std.runtime.sync", "std.runtime.text", "std.runtime.utf8"]
 
 # how the functions start that are methods of a builtin type: `text.trim()` is a call of
 # `string_trim`
@@ -190,10 +191,9 @@ MAP_KEY_BUILTINS := [
 
 # the builtin for a kind of key: `map_insert_kind` for a number is `map_insert_ikey_kind`
 pub fn for_key(name: String, key: String) -> String:
-    if name == "map_contains_key" and key != "":
-        return "map_contains" + key
-    if name == "map_contains_key_inline" and key != "":
-        return "map_contains" + key + "_inline"
+    if key != "":
+        if let end = name.strip_prefix("map_contains_key"):
+            return "map_contains" + key + end
     for end in ["_strict_inline", "_opt_inline", "_inline_owned", "_inline_copy", "_inline", "_strict", "_opt", "_owned_kind", "_kind", "_borrowed"]:
         if name.ends_with(end):
             return name.substring(0, name.len() - end.len()) + key + end
@@ -323,3 +323,10 @@ test "only a builtin's own module has the builtin":
         assert(not is_pith_builtin(path, "map_len"))
     for path in ["", "app", MAPS]:
         assert(not is_pith_builtin(path, "no_builtin"))
+
+test "the functions of std.runtime.maps are the builtins for a Map":
+    mut functions: List[String] := []
+    for line in fs.read("std/runtime/maps.pith")!.split("\n"):
+        if let function = line.strip_prefix("pub fn "):
+            functions.push(function.split_once("(").unwrap_or((function, "")).0)
+    assert_eq(functions.sort().join(" "), builtins_of(MAPS).sort().join(" "))

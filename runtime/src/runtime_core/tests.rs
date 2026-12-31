@@ -4,7 +4,7 @@ use super::cstring_ops::*;
 use super::struct_rc::*;
 use super::struct_weak::*;
 use super::*;
-use crate::child_kind::STRUCT as CLOSURE_TAG_STRUCT;
+use crate::child_kind;
 use crate::strings as string;
 use std::sync::atomic::Ordering;
 
@@ -628,7 +628,7 @@ fn spilled_rc_capture_is_released_with_the_closure() {
             handle,
             PITH_CLOSURE_ENV_SLOTS as i64 + 3,
             s,
-            CLOSURE_TAG_STRUCT as i64,
+            child_kind::STRUCT as i64,
         );
         pith_closure_release(handle);
         assert_eq!(struct_counts(s).0, 1, "spilled capture was not released");
@@ -648,7 +648,7 @@ fn recycled_closure_clears_tags_without_zeroing_env() {
 
         let first = pith_closure_new(11);
         pith_closure_set_env(first, 0, 100);
-        pith_closure_set_env_rc(first, 1, s, CLOSURE_TAG_STRUCT as i64);
+        pith_closure_set_env_rc(first, 1, s, child_kind::STRUCT as i64);
         pith_closure_release(first);
         assert_eq!(struct_counts(s).0, 1, "first closure released its capture");
 
@@ -696,7 +696,7 @@ fn one_byte_string_ops_return_static_char_and_empty_slices_return_static_empty()
 #[test]
 fn central_pool_transfers_closures_and_lists_across_threads() {
     use crate::collections::list::{
-        pith_list_len, pith_list_new_default, pith_list_push_value, pith_list_release_handle,
+        new_list, pith_list_len, pith_list_push_value, pith_list_release_handle, ListTypeTag,
     };
 
     // Producer allocates closures and lists; a consumer thread releases them
@@ -706,7 +706,7 @@ fn central_pool_transfers_closures_and_lists_across_threads() {
     let closures: Vec<i64> = (0..N).map(|i| pith_closure_new(i as i64 + 1)).collect();
     let lists: Vec<i64> = (0..N)
         .map(|i| unsafe {
-            let l = pith_list_new_default();
+            let l = new_list(ListTypeTag::Primitive);
             pith_list_push_value(l, i as i64);
             l.ptr as i64
         })
@@ -728,7 +728,7 @@ fn central_pool_transfers_closures_and_lists_across_threads() {
             assert_eq!(pith_closure_get_fn(c), 1000 + i as i64);
             pith_closure_release(c);
 
-            let l = pith_list_new_default();
+            let l = new_list(ListTypeTag::Primitive);
             assert_eq!(pith_list_len(l), 0);
             pith_list_push_value(l, 42);
             assert_eq!(pith_list_len(l), 1);
@@ -780,7 +780,7 @@ fn cstring_and_list_buf_pools_recycle_and_scrub_magic() {
 
         // `pith_list_of` with string elements recycles both the ListImpl shell and Vec<i64> buffer.
         for _ in 0..128 {
-            let l = pith_list_of(1, 2, s2 as i64, s2 as i64, 0, 0, 0, 0, 0, 0);
+            let l = pith_list_of(child_kind::STRING as i64, 2, s2 as i64, s2 as i64, 0, 0, 0, 0, 0, 0);
             pith_cstring_retain(s2);
             pith_cstring_retain(s2);
             assert_eq!(pith_list_len(l), 2);

@@ -100,10 +100,10 @@ string as the language, so the block is still highlighted as Pith.
 - Self-hosted implementation: `compiler/`
 - Dead code removal and the closure passes: `backend/ir/`. Run `make backend-tests` and
   `make self-host-ir-driver` after a change
-- IR parsing in Rust, and build options: `backend/shared/src/`
+- Build options and the table of runtime functions: `backend/shared/src/`
 - The count checker: `backend/shared/pith/`. Run `make backend-tests`,
   `make count-marks-check-only` and `make count-marks-check-result-box-only` after a change
-- Cranelift lowering and native code generation: `backend/cranelift/src/`
+- IR parsing in Rust, Cranelift lowering and native code generation: `backend/cranelift/src/`
 - The LLVM backend: `backend/llvm/pith/`. Run `make backend-tests` and `make llvm-check`
   after a change
 - What an IR instruction looks like to those two Pith programs: `backend/ir/ir.pith`.

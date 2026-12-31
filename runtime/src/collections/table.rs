@@ -62,15 +62,20 @@ pub extern "C" fn pith_prefetch(address: *const u8) {
     crate::runtime_core::pool::prefetch(address);
 }
 
-/// A list of the `count` numbers at `words`.
+/// A list of the `count` values at `words`. The counts that they have are for the list.
 ///
 /// # Safety
-/// `words` must be initialized memory of `count` words from `malloc`, which belongs to the list
-/// then. For no words it is ignored, and nothing is freed.
+/// `words` must be memory of `count` words from `malloc`, each of them 0 or a live value of the
+/// kind, or any number for the kind 0. The memory belongs to the list then. For no words it is
+/// ignored, and nothing is freed.
 #[no_mangle]
-pub unsafe extern "C" fn pith_number_list(words: *mut i64, count: i64) -> PithList {
-    // SAFETY: forwarded from the caller.
-    unsafe { pith_value_list(words, count, ListTypeTag::Primitive as i64) }
+pub unsafe extern "C" fn pith_value_list(words: *mut i64, count: i64, kind: i64) -> PithList {
+    let words = match count {
+        0 => Vec::new(),
+        // SAFETY: forwarded from the caller. Rust's allocator is `malloc`.
+        _ => unsafe { Vec::from_raw_parts(words, count as usize, count as usize) },
+    };
+    list_from_words(words, element_tag_from_code(kind as u8))
 }
 
 /// The same for strings.
@@ -83,20 +88,6 @@ pub unsafe extern "C" fn pith_text_list(words: *mut i64, count: i64) -> PithList
     unsafe { pith_value_list(words, count, ListTypeTag::String as i64) }
 }
 
-/// The same for values of any kind. The counts that they have are for the list.
-///
-/// # Safety
-/// As for `pith_number_list`, and each word must be 0 or a live value of the kind.
-#[no_mangle]
-pub unsafe extern "C" fn pith_value_list(words: *mut i64, count: i64, kind: i64) -> PithList {
-    let words = match count {
-        0 => Vec::new(),
-        // SAFETY: forwarded from the caller. Rust's allocator is `malloc`.
-        _ => unsafe { Vec::from_raw_parts(words, count as usize, count as usize) },
-    };
-    list_from_words(words, element_tag_from_code(kind as i32))
-}
-
 /// Take a count of each of the `count` values at `words`.
 ///
 /// # Safety
@@ -105,7 +96,7 @@ pub unsafe extern "C" fn pith_value_list(words: *mut i64, count: i64, kind: i64)
 pub unsafe extern "C" fn pith_retain_values(words: *const i64, count: i64, kind: i64) {
     // SAFETY: forwarded from the caller. The memory of an empty list has an address too.
     unsafe {
-        retain_elements(element_tag_from_code(kind as i32), std::slice::from_raw_parts(words, count as usize));
+        retain_elements(element_tag_from_code(kind as u8), std::slice::from_raw_parts(words, count as usize));
     }
 }
 
@@ -117,7 +108,7 @@ pub unsafe extern "C" fn pith_retain_values(words: *const i64, count: i64, kind:
 pub unsafe extern "C" fn pith_retain_value(value: i64, kind: i64) {
     if value != 0 {
         // SAFETY: forwarded from the caller.
-        unsafe { retain_element(element_tag_from_code(kind as i32), value) };
+        unsafe { retain_element(element_tag_from_code(kind as u8), value) };
     }
 }
 
@@ -129,20 +120,20 @@ pub unsafe extern "C" fn pith_retain_value(value: i64, kind: i64) {
 pub unsafe extern "C" fn pith_release_value(value: i64, kind: i64) {
     if value != 0 {
         // SAFETY: forwarded from the caller.
-        unsafe { release_element(element_tag_from_code(kind as i32), value) };
+        unsafe { release_element(element_tag_from_code(kind as u8), value) };
     }
 }
 
 /// Give up a count of each of the `count` values at `words`, in the order of their addresses.
 ///
 /// # Safety
-/// As for `pith_number_list`, and `pith_release_value` for each word. This frees the memory.
+/// As for `pith_value_list`, and `pith_release_value` for each word. This frees the memory.
 #[no_mangle]
 pub unsafe extern "C" fn pith_release_values(words: *mut i64, count: i64, kind: i64) {
     // SAFETY: forwarded from the caller.
     let words = unsafe { Vec::from_raw_parts(words, count as usize, count as usize) };
     // SAFETY: forwarded from the caller.
-    unsafe { release_elements(element_tag_from_code(kind as i32), &in_memory_order(words)) };
+    unsafe { release_elements(element_tag_from_code(kind as u8), &in_memory_order(words)) };
 }
 
 /// Put handles in memory order, highest first.

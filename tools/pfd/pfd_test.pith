@@ -54,6 +54,16 @@ test "pfd filters by extension, pattern, type, depth, and excludes":
     assert_eq(res_pat.count, 1)
     assert(res_pat.output.contains("leaf.h"))
 
+test "pfd finds the pattern inside one name only":
+    root := fs.make_temp_dir("pith-pfd-name-")!
+    defer fs.remove_tree(root)
+    # the folder is read as one block, in which an F comes before the name of each file
+    for name in ["abc", "bc", "cF", "Fcc", "bcFbc", "c"]:
+        fs.write(path.join(root, name), "x")!
+    patterns := ["c", "F", "cF", "Fb", "bc", "cc", "bcF", "abcd"]
+    for expected, i in [6, 3, 2, 1, 3, 1, 1, 0]:
+        assert_eq(pfd.run_find(pfd.parse_args(["pfd", "-w", "1", patterns[i], root])!)!.count, expected)
+
 test "pfd rejects invalid options and missing roots":
     assert(pfd.parse_args(["pfd", "--unknown"]).is_err)
     assert(pfd.parse_args(["pfd", "-t", "x"]).is_err)

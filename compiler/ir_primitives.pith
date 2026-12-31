@@ -1,7 +1,7 @@
 # ir_primitives.pith: low-level IR instruction emission primitives
 #
 # call/label emission, literals, operators, field loads,
-# RC retain/release/visit ops, optionals, weak reads, Result ABI
+# RC retain/release ops, optionals, weak reads, Result ABI
 # helpers, Result control-flow branches, and struct-result packing.
 
 from ast import Node, get_node
@@ -48,14 +48,6 @@ pub fn ir_emit_call3(result_reg: Int, fname: String, ret_type: String, arg0: Int
 pub fn ir_emit_call4(result_reg: Int, fname: String, ret_type: String, arg0: Int, arg1: Int, arg2: Int, arg3: Int):
     ir_emit_call_text(result_reg, fname, ret_type, 4, " {arg0} {arg1} {arg2} {arg3}")
 
-# emit a copy of a list, which has a count of each element. an empty list takes over the kind
-# of the elements that it gets.
-pub fn ir_emit_list_copy(list_r: Int) -> Int:
-    copy_r := ir_reg()
-    ir_emit_call0(copy_r, "pith_list_new_default", "list")
-    ir_emit_call2(ir_reg(), "list_extend", "void", copy_r, list_r)
-    return copy_r
-
 # emit an explicit closure call (`callc REG CLOSURE_REG RETKIND NARGS ARG...`).
 pub fn ir_emit_callc_text(result_reg: Int, closure_reg: Int, ret_type: String, arg_count: Int, arg_text: String):
     ir_emit_callc_text_raw(result_reg, closure_reg, ir_retkind(ret_type), arg_count, arg_text)
@@ -73,10 +65,6 @@ pub fn ir_emit_call_text_raw(result_reg: Int, fname: String, ret_kind: String, a
     if arg_text.len() > 0:
         call_line = call_line + arg_text
     ir_emit(call_line)
-
-# emit a raw zero-argument runtime call.
-pub fn ir_emit_call0_raw(result_reg: Int, fname: String, ret_kind: String):
-    ir_emit_call_text_raw(result_reg, fname, ret_kind, 0, "")
 
 # emit a raw one-argument runtime call.
 pub fn ir_emit_call1_raw(result_reg: Int, fname: String, ret_kind: String, arg0: Int):
@@ -316,6 +304,12 @@ pub fn ir_string_release_reg(r: Int):
 pub fn ir_kind_is_struct_header(kind: String) -> Bool:
     return kind == "struct" or kind == "tuple"
 
+# kinds a cycle tracer reports: children that can themselves hold
+# references. a string or bytes value is a leaf (it never points back),
+# and a weak field holds no strong count, so none of those are visited.
+pub fn ir_trace_kind_enabled(kind: String) -> Bool:
+    return ir_kind_is_struct_header(kind) or kind == "list" or kind == "closure" or kind == "channel"
+
 # true when `kind` names a reference-counted value.
 pub fn ir_rc_release_enabled(kind: String) -> Bool:
     return kind.len() > 0
@@ -338,31 +332,6 @@ pub fn ir_rc_retain_reg(r: Int, kind: String):
         ir_emit_call1(ir_reg(), "pith_sync_retain", "void", r)
     elif kind == "weak":
         ir_emit_call1(ir_reg(), "pith_struct_weak_retain", "void", r)
-
-# the code of `kind` in runtime/src/child_kind.rs: how a closure releases a captured slot, and
-# what the cycle collector visits. 0 is a plain value. ir_element_tag_code has the codes for
-# the elements of a container.
-pub fn ir_child_kind_code(kind: String) -> Int:
-    return match kind:
-        "string" => 1
-        "list" => 2
-        "bytes" => 5
-        # a tuple, an optional and a result have a struct's header, and a destructor of their own
-        "struct" | "tuple" => 6
-        "closure" => 7
-        "weak" => 8
-        "channel" => 9
-        "sync" => 10
-        _ => 0
-
-# report an RC child register to the cycle collector's visit callback.
-pub fn ir_rc_visit_reg(r: Int, kind: String):
-    code := ir_child_kind_code(kind)
-    if code == 0 or kind == "weak" or kind == "sync":
-        return
-    code_r := ir_reg()
-    ir_emit("iconst {code_r} {code}")
-    ir_emit_call2(ir_reg(), "pith_cc_visit", "void", r, code_r)
 
 # emit a release call for register `r` of RC `kind`.
 pub fn ir_rc_release_reg(r: Int, kind: String):
@@ -939,13 +908,17 @@ pub fn ir_emit_struct_shell(name: String, count: Int) -> Int:
     ir_emit_call1_raw(struct_r, "pith_struct_alloc", "struct:" + name, count_r)
     return struct_r
 
+# the address of the destructor of the struct `base`, which the program has from here on.
+pub fn ir_emit_struct_dtor_of(base: String) -> Int:
+    ir_used_struct_dtors.insert(base, true)
+    r := ir_reg()
+    ir_emit("funcref {r} {ir_local_sym("__dtor_" + base)}")
+    return r
+
 # give a struct its destructor, if it needs one.
 pub fn ir_emit_struct_attach_dtor(struct_r: Int, name: String):
     if ir_struct_needs_dtor(name):
-        base := ir_struct_base_name(name)
-        ir_used_struct_dtors.insert(base, true)
-        dtor_r := ir_reg()
-        ir_emit("funcref {dtor_r} {ir_local_sym("__dtor_" + base)}")
+        dtor_r := ir_emit_struct_dtor_of(ir_struct_base_name(name))
         ir_emit("call {ir_reg()} pith_struct_set_dtor void 2 {struct_r} {dtor_r}")
 
 # register pair `(flag_r, val_r)` returned by an `rcall` instruction.

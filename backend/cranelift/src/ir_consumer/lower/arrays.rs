@@ -5,6 +5,7 @@
 //! alone, so an instruction that takes a word can't use it.
 
 use super::FuncLowerer;
+use crate::ir::{parse_i64_operand, parse_reg};
 use crate::ir_consumer::instrumentation::{
     cached_data_gv, emit_sanitize_check, emit_struct_access_checks, runtime_func_ref,
 };
@@ -13,7 +14,6 @@ use crate::CompileError;
 use cranelift::codegen::ir::{StackSlot, TrapCode};
 use cranelift::prelude::*;
 use cranelift_module::{DataDescription, Module};
-use pith_backend_shared::ir::{parse_i64_operand, parse_reg};
 
 /// Where an array that a function can name is.
 #[derive(Clone, Copy)]

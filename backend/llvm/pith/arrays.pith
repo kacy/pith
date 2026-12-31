@@ -5,14 +5,8 @@
 
 import objects
 from ir import Element, Instruction
-from lowering import Lowering, MOSTLY
-
-# marks an access to an element as one that no header shares.
-ARRAY_MARK := ", !tbaa !33"
-
-# the mark of a struct's fields, for the arrays in it. a struct that takes the place of a
-# freed one can have a field where that one had an element.
-FIELD_MARK := ", !tbaa !3"
+from lowering import Lowering
+from metadata import ARRAY_MARK, FIELD_MARK, MOSTLY
 
 # llvm's type for an element in memory, and how it becomes a word.
 struct ElementType:
@@ -51,7 +45,8 @@ impl Lowering:
         self.addresses[result] = self.field_address(self.value(object), offset)
         self.object_arrays.add(result)
 
-    # how an access to an array is marked.
+    # how an access to an array is marked. one in a struct has the mark of the fields: a struct
+    # that takes the place of a freed one can have a field where that one had an element.
     fn mark_of(array: String) -> String:
         return if self.object_arrays.contains(array): FIELD_MARK else: ARRAY_MARK
 

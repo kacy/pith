@@ -2,19 +2,18 @@
 //! waits in it.
 
 use super::{release_list, ListTypeTag};
+use crate::child_kind;
 
-/// Decode the wire form of an element tag. The codes are part of the ir
-/// contract: the emitter writes them into `pith_list_of` and into the
-/// kind-carrying map stores, so they must not be renumbered.
-pub(crate) fn element_tag_from_code(code: i32) -> ListTypeTag {
+/// The tag for a number of `child_kind`, as the IR has it.
+pub(crate) fn element_tag_from_code(code: u8) -> ListTypeTag {
     match code {
-        1 => ListTypeTag::String,
-        2 => ListTypeTag::List,
-        4 => ListTypeTag::Struct,
-        5 => ListTypeTag::Bytes,
-        6 => ListTypeTag::Closure,
-        8 => ListTypeTag::Channel,
-        9 => ListTypeTag::Sync,
+        child_kind::STRING => ListTypeTag::String,
+        child_kind::LIST => ListTypeTag::List,
+        child_kind::STRUCT => ListTypeTag::Struct,
+        child_kind::BYTES => ListTypeTag::Bytes,
+        child_kind::CLOSURE => ListTypeTag::Closure,
+        child_kind::CHANNEL => ListTypeTag::Channel,
+        child_kind::SYNC => ListTypeTag::Sync,
         _ => ListTypeTag::Primitive,
     }
 }

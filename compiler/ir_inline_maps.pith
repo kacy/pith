@@ -1,20 +1,21 @@
 # ir_inline_maps.pith: whole-program value-safe struct analysis and inline map layout helpers.
 #
-# When a struct `S` has 1..8 word-sized fields, no custom Drop, no weak or guarded fields,
-# no field mutations, no identity comparisons, no interface coercions, and no Map[_, S]
-# flowing into generic or extern code, Map[K, S] stores `S`'s fields directly inline in the
-# hash table's slot array instead of heap-allocating one box per entry.
+# When a struct `S` has 1..8 word-sized fields, no custom Drop, no weak or guarded fields and no
+# field mutations, and the program never compares two by identity, holds one weakly or as an
+# interface, or gives one to a generic function, Map[K, S] stores `S`'s fields directly inline in
+# the hash table's slot array instead of heap-allocating one box per entry.
 
-from ast import Node, extern_library, get_node, node_count
-from checker import c_generic_call_subst, c_interface_coercion
-from checker_guards import is_weak_field, struct_field_guard_of
-from checker_instances import decoded_types
-from checker_names import has_generic_declaration
-from checker_tables import c_get_expr_type, called_declaration, enum_instance_tids, extern_struct_declaration, interface_implementer_tids, is_constructor_name, is_interface_type, is_interface_value_type, is_runtime_buffer_type, struct_declared_module, struct_instance_base_name, struct_instance_tids
-from checker_types import collect_generic_parameter_names
-from ir_ast_helpers import ir_is_binding_kind, ir_unwrap_pub_node
-from ir_common import ir_base_decl_name, ir_for_binding_names
-from ir_type_infer import ir_impl_interface_base, ir_impl_target_type, ir_is_sync_primitive_name
+from ast import Node, get_node, node_count
+from checker import c_boxed_types
+from checker_guards import is_weak_field, is_written_field, struct_field_guard_of
+from checker_tables import c_get_expr_type, enum_instance_tids, extern_struct_declaration, interface_implementer_tids, is_constructor_name, is_interface_type, is_interface_value_type, is_runtime_buffer_type, struct_declared_module, struct_instance_base_name, struct_instance_tids
+from ir_common import ir_for_binding_names
+from ir_primitives import ir_trace_kind_enabled
+from ir_storage_emit import ir_element_tag_code
+from ir_symbols import ir_plain_method_name
+from ir_type_infer import ir_is_sync_primitive_name, ir_is_unsigned_word
+from pith_builtins import for_key, is_in_library
+from std.collections import any
 from types import TID_BYTES, TID_ERR, TID_NONE, TID_STRING, TID_VOID, TypeInfo, get_type_count, get_type_info, is_array_type, is_error_type, is_integer_type
 
 # layout bit positions matching std/runtime/table.pith.
@@ -26,7 +27,6 @@ INLINE_KEY_WORDS_BIT := 44
 INLINE_RC_NONE := 0
 INLINE_RC_SINGLE_STRING := 1
 INLINE_RC_GENERAL := 2
-INLINE_TEXT_CODE := 1
 INLINE_WORD_BYTES := 8
 
 # concrete struct TypeIds approved for inline map storage in the active build.
@@ -44,6 +44,16 @@ pub struct IrInlineMapInfo:
     pub entry_size: Int
     pub layout: Int
     pub is_unsigned_key: Bool
+
+impl IrInlineMapInfo:
+    # the function of std.runtime.maps that does `name` for the keys of this map. `name` is the
+    # one for String keys.
+    pub fn call(name: String) -> String:
+        return for_key(name, self.key_suffix)
+
+    # the search that stops the program for a missing key, whose message shows the key.
+    pub fn strict_search() -> String:
+        return if self.is_unsigned_key: for_key("map_find_strict_inline", "_ukey") else: self.call("map_find_strict_inline")
 
 # reset whole-program inline map analysis state.
 pub fn ir_reset_inline_maps():
@@ -65,59 +75,48 @@ fn inline_key_suffix_for_tid(key_tid: Int) -> String:
         return "_bkey"
     return ""
 
-fn inline_is_unsigned_key_tid(key_tid: Int) -> Bool:
-    info := get_type_info(key_tid)
-    return info.kind == "primitive" and info.name.starts_with("UInt")
-
 fn inline_is_builtin_internal_struct(tid: Int, name: String) -> Bool:
     if is_runtime_buffer_type(tid):
         return true
-    if struct_declared_module(tid).starts_with("std.runtime."):
+    # the functions of the library are compiled without the program, and take every map with boxes
+    module := struct_declared_module(tid)
+    if module.starts_with("std.runtime.") or is_in_library(module):
         return true
     return ["Table", "Entries", "Mutex", "AtomicInt", "Semaphore", "WaitGroup", "ByteBuffer", "ByteArray", "Buffer"].contains(name)
 
-# map a concrete field TypeId directly to its runtime ListTypeTag code (or -1 if ineligible).
-# reads TypeInfo directly so classification never drifts across modules or same-named enums.
-fn inline_field_rc_code(ftid: Int) -> Int:
+# the kind that the value of a concrete field is counted as, "" for a plain one, or none if an
+# inline map can't store the field. reads TypeInfo directly so classification never drifts
+# across modules or same-named enums.
+fn inline_field_kind(ftid: Int) -> String?:
     if ftid < 0 or is_error_type(ftid) or is_array_type(ftid):
-        return -1
+        return none
     if ftid == TID_STRING:
-        return 1
+        return "string"
     if ftid == TID_BYTES:
-        return 5
+        return "bytes"
     if ftid == TID_VOID or ftid == TID_NONE or ftid == TID_ERR:
-        return -1
+        return none
     info := get_type_info(ftid)
     if info.kind == "primitive":
-        return 0
-    if info.kind == "list":
-        return 2
+        return ""
+    if info.kind == "list" or info.kind == "channel":
+        return info.kind
     if info.kind == "map" or info.kind == "set" or info.kind == "optional" or info.kind == "result" or info.kind == "tuple":
-        return 4
+        return "struct"
     if info.kind == "function":
-        return 6
-    if info.kind == "channel":
-        return 8
+        return "closure"
     if info.kind == "enum":
         for vlist in info.variant_types:
             if vlist.len() > 0:
-                return 4
-        return 0
+                return "struct"
+        return ""
     if info.kind == "struct":
         if is_interface_type(ftid) or is_interface_value_type(ftid) or extern_struct_declaration(ftid) >= 0:
-            return -1
+            return none
         if ir_is_sync_primitive_name(info.name):
-            return 9
-        return 4
-    return -1
-
-fn inline_visited_kind(code: Int) -> Int:
-    return match code:
-        2 => 2
-        4 => 6
-        6 => 7
-        8 => 9
-        _ => 0
+            return "sync"
+        return "struct"
+    return none
 
 # pack the Table.layout word for a concrete inline struct and key width (1 or 3 words).
 pub fn ir_inline_layout_word(struct_tid: Int, key_words: Int) -> Int:
@@ -129,15 +128,15 @@ pub fn ir_inline_layout_word(struct_tid: Int, key_words: Int) -> Int:
     mut only_str := true
     mut has_trace := false
     for ftid, i in info.field_types:
-        code := inline_field_rc_code(ftid)
-        layout = bit_or(layout, bit_shl(code, i * 4))
-        if code != 0:
+        kind := inline_field_kind(ftid).unwrap_or("")
+        layout = bit_or(layout, bit_shl(ir_element_tag_code(kind), i * 4))
+        if kind != "":
             rc_count += 1
-            if code == INLINE_TEXT_CODE:
+            if kind == "string":
                 str_word = i
             else:
                 only_str = false
-            if inline_visited_kind(code) != 0:
+            if ir_trace_kind_enabled(kind):
                 has_trace = true
     mut mode := INLINE_RC_NONE
     if rc_count == 1 and only_str:
@@ -150,125 +149,51 @@ pub fn ir_inline_layout_word(struct_tid: Int, key_words: Int) -> Int:
         layout = bit_or(layout, INLINE_HAS_TRACEABLE)
     return layout
 
-# exclude every struct TypeId reachable inside `tid`.
-fn exclude_structs_in_tid(tid: Int, excluded: Set[Int], seen: Set[Int]):
+# the types that a type is made of.
+fn types_inside(info: TypeInfo) -> List[Int]:
+    match info.kind:
+        "struct" => return info.field_types
+        "optional" | "list" | "set" | "task" | "channel" | "array" => return [info.inner]
+        "map" => return [info.key_type, info.value_type]
+        "result" => return [info.inner, info.value_type]
+        "tuple" => return info.elements
+        "enum" =>
+            mut payloads: List[Int] := []
+            for payload in info.variant_types:
+                payloads.extend(payload)
+            return payloads
+        "function" =>
+            mut types := info.param_types.copy()
+            types.push(info.return_type)
+            return types
+        _ => return []
+
+# add every struct in the type `tid` to `structs`.
+fn add_structs_in(tid: Int, structs: Set[Int], seen: Set[Int]):
     if tid < 0 or seen.contains(tid):
         return
     seen.add(tid)
     info := get_type_info(tid)
-    match info.kind:
-        "struct" =>
-            excluded.add(tid)
-            for ftid in info.field_types:
-                exclude_structs_in_tid(ftid, excluded, seen)
-        "optional" | "list" | "set" | "task" | "channel" | "array" =>
-            exclude_structs_in_tid(info.inner, excluded, seen)
-        "map" =>
-            exclude_structs_in_tid(info.key_type, excluded, seen)
-            exclude_structs_in_tid(info.value_type, excluded, seen)
-        "result" =>
-            exclude_structs_in_tid(info.inner, excluded, seen)
-            exclude_structs_in_tid(info.value_type, excluded, seen)
-        "tuple" =>
-            for etid in info.elements:
-                exclude_structs_in_tid(etid, excluded, seen)
-        "enum" =>
-            for vlist in info.variant_types:
-                for ptid in vlist:
-                    exclude_structs_in_tid(ptid, excluded, seen)
-        "function" =>
-            for ptid in info.param_types:
-                exclude_structs_in_tid(ptid, excluded, seen)
-            exclude_structs_in_tid(info.return_type, excluded, seen)
-        _ => return
-
-# exclude every struct `S` that appears as the value type of a `Map[_, S]` inside `tid`.
-fn exclude_map_values_in_tid(tid: Int, excluded: Set[Int], seen: Set[Int]):
-    if tid < 0 or seen.contains(tid):
-        return
-    seen.add(tid)
-    info := get_type_info(tid)
-    match info.kind:
-        "map" =>
-            if info.value_type >= 0 and get_type_info(info.value_type).kind == "struct":
-                excluded.add(info.value_type)
-            exclude_map_values_in_tid(info.key_type, excluded, seen)
-            exclude_map_values_in_tid(info.value_type, excluded, seen)
-        "struct" =>
-            for ftid in info.field_types:
-                exclude_map_values_in_tid(ftid, excluded, seen)
-        "optional" | "list" | "set" | "task" | "channel" | "array" =>
-            exclude_map_values_in_tid(info.inner, excluded, seen)
-        "result" =>
-            exclude_map_values_in_tid(info.inner, excluded, seen)
-            exclude_map_values_in_tid(info.value_type, excluded, seen)
-        "tuple" =>
-            for etid in info.elements:
-                exclude_map_values_in_tid(etid, excluded, seen)
-        "enum" =>
-            for vlist in info.variant_types:
-                for ptid in vlist:
-                    exclude_map_values_in_tid(ptid, excluded, seen)
-        "function" =>
-            for ptid in info.param_types:
-                exclude_map_values_in_tid(ptid, excluded, seen)
-            exclude_map_values_in_tid(info.return_type, excluded, seen)
-        _ => return
-
-fn exclude_by_name(name: String, by_name: Map[String, List[Int]], excluded: Set[Int]):
-    if let tids = by_name.get(name):
-        for tid in tids:
-            excluded.add(tid)
-
-fn bare_type_name(name: String) -> String:
-    base := ir_base_decl_name(name)
-    dot := base.last_index_of(".")
-    return if dot >= 0: base.substring(dot + 1, base.len()) else: base
-
-fn exclude_type_node_names(idx: Int, by_name: Map[String, List[Int]], excluded: Set[Int]):
-    node := get_node(idx)
-    if node.value.len() > 0:
-        exclude_by_name(bare_type_name(node.value), by_name, excluded)
-    for ch in node.children:
-        exclude_type_node_names(ch, by_name, excluded)
+    if info.kind == "struct":
+        structs.add(tid)
+    for inside in types_inside(info):
+        add_structs_in(inside, structs, seen)
 
 fn is_valid_tid(tid: Int) -> Bool:
     return tid >= 0 and not is_error_type(tid)
 
-# true when `tid` transitively holds a synchronization or channel handle (such structs are
-# cached and shared by pointer across threads; re-boxing them on map reads bounces atomics).
-fn type_contains_sync_handle(tid: Int, seen: Set[Int]) -> Bool:
+# whether a value of the type `tid` holds a lock, a channel or the like. such a struct is often one
+# that several threads read, and a box for each read of a map would count these handles each time.
+fn holds_sync_handle(tid: Int, seen: Set[Int]) -> Bool:
     if not is_valid_tid(tid) or seen.contains(tid):
         return false
     seen.add(tid)
     info := get_type_info(tid)
-    if info.kind == "channel":
+    if info.kind == "channel" or (info.kind == "struct" and ir_is_sync_primitive_name(info.name)):
         return true
-    if info.kind == "struct":
-        if ir_is_sync_primitive_name(info.name):
-            return true
-        for ftid in info.field_types:
-            if type_contains_sync_handle(ftid, seen):
-                return true
+    if info.kind == "function":
         return false
-    if info.kind == "list" or info.kind == "set" or info.kind == "optional" or info.kind == "array" or info.kind == "task":
-        return type_contains_sync_handle(info.inner, seen)
-    if info.kind == "map":
-        return type_contains_sync_handle(info.key_type, seen) or type_contains_sync_handle(info.value_type, seen)
-    if info.kind == "result":
-        return type_contains_sync_handle(info.inner, seen) or type_contains_sync_handle(info.value_type, seen)
-    if info.kind == "tuple":
-        for etid in info.elements:
-            if type_contains_sync_handle(etid, seen):
-                return true
-        return false
-    if info.kind == "enum":
-        for vlist in info.variant_types:
-            for ptid in vlist:
-                if type_contains_sync_handle(ptid, seen):
-                    return true
-        return false
-    return false
+    return any(types_inside(info), fn(inside: Int) => holds_sync_handle(inside, seen))
 
 fn is_direct_ctor_expr(val_idx: Int, expected_tid: Int) -> Bool:
     if val_idx < 0 or c_get_expr_type(val_idx) != expected_tid:
@@ -282,301 +207,142 @@ fn unwrap_arg_expr(idx: Int) -> Int:
     n := get_node(idx)
     return if n.kind == "arg" and n.children.len() > 0: n.children[0] else: idx
 
-fn call_has_type_args(node: Node) -> Bool:
-    if node.type_args >= 0:
-        return true
-    if node.children.len() > 0:
-        callee := get_node(node.children[0])
-        if callee.type_args >= 0 or callee.kind == "index":
-            return true
-    for child in node.children:
-        if get_node(child).kind == "type_args":
-            return true
-    return false
+fn is_map_type(tid: Int) -> Bool:
+    return is_valid_tid(tid) and get_type_info(tid).kind == "map"
 
-fn call_base_name(node: Node) -> String:
-    if node.kind == "method_call":
-        return node.value.strip_prefix(".").unwrap_or(node.value)
-    if node.children.len() > 0:
-        mut callee := get_node(node.children[0])
-        if callee.kind == "index" and callee.children.len() > 0:
-            callee = get_node(callee.children[0])
-        if callee.kind == "ident":
-            return callee.value
-        if callee.kind == "field_access":
-            return callee.value
-    return node.value
-
-fn is_builtin_map_method_name(mname: String) -> Bool:
-    return [
-        "get", "get_default", "get_or_insert", "insert", "remove", "pop", "take",
-        "contains_key", "keys", "values", "entries", "len", "is_empty", "clear", "copy", "to_string"
-    ].contains(mname)
-
-# classify all value-safe struct types eligible for inline map storage across the program.
+# find the structs that a map can store without a box, for the whole program.
+#
+# what a struct is used for comes from the checker's tables, which have every check of a body with
+# type parameters or associated types. the pass over the syntax tree reads the types of the last
+# check only, so it may decide what is worth it, and never what is safe.
 pub fn ir_analyze_inline_maps(is_library: Bool):
     ir_inline_struct_tids = {}
-    if is_library:
-        return
     mode := env("PITH_INLINE_MAPS")
-    if mode == "0":
+    if is_library or mode == "0":
         return
-    total_types := get_type_count()
-    mut candidates: Set[Int] := {}
-    mut excluded: Set[Int] := {}
-    mut name_counts: Map[String, Int] := {}
-    mut by_name: Map[String, List[Int]] := {}
-    for tid in 0..total_types:
-        info := get_type_info(tid)
-        if info.kind == "struct":
-            name_counts[info.name] = name_counts.get_default(info.name, 0) + 1
-            if not by_name.contains_key(info.name):
-                by_name[info.name] = []
-            by_name[info.name].push(tid)
-        elif info.kind == "map" and info.value_type >= 0:
-            val_info := get_type_info(info.value_type)
-            if val_info.kind == "struct":
-                candidates.add(info.value_type)
-                if inline_key_words_for_tid(info.key_type) == 0:
-                    excluded.add(info.value_type)
+    candidates := structs_in_maps()
     if candidates.is_empty():
         return
-    # exclude targets of weak or guarded fields on ANY struct in the program
-    for tid in 0..total_types:
-        info := get_type_info(tid)
-        if info.kind == "struct":
-            for fname, fi in info.fields:
-                if is_weak_field(tid, fname) or struct_field_guard_of(tid, fname).len() > 0:
-                    excluded.add(tid)
-                    if fi < info.field_types.len():
-                        mut seen: Set[Int] := {}
-                        exclude_structs_in_tid(info.field_types[fi], excluded, seen)
-    # exclude every struct implementing Drop (including module-qualified impls)
-    for drop_tid in interface_implementer_tids("Drop"):
-        excluded.add(drop_tid)
-    # structural checks on each candidate struct
-    for tid in candidates:
-        info := get_type_info(tid)
-        if name_counts.get_default(info.name, 0) != 1:
-            excluded.add(tid)
-            continue
-        if struct_instance_base_name.contains_key(tid):
-            excluded.add(tid)
-            continue
-        if extern_struct_declaration(tid) >= 0 or is_interface_type(tid) or is_interface_value_type(tid):
-            excluded.add(tid)
-            continue
-        if info.fields.len() < 1 or info.fields.len() > 8:
-            excluded.add(tid)
-            continue
-        if inline_is_builtin_internal_struct(tid, info.name):
-            excluded.add(tid)
-            continue
-        for is_mut in info.field_mut:
-            if is_mut:
-                excluded.add(tid)
-                break
-        for ftid in info.field_types:
-            if inline_field_rc_code(ftid) < 0:
-                excluded.add(tid)
-                break
-        mut sync_seen: Set[Int] := {}
-        if type_contains_sync_handle(tid, sync_seen):
-            excluded.add(tid)
-            continue
-    # exclude structs whose maps live inside generic struct or enum instances
-    for inst_tid in struct_instance_tids:
-        mut seen: Set[Int] := {}
-        exclude_map_values_in_tid(inst_tid, excluded, seen)
-    for inst_tid in enum_instance_tids:
-        mut seen: Set[Int] := {}
-        exclude_map_values_in_tid(inst_tid, excluded, seen)
-    # collect generic and extern function/struct declarations across the program
-    mut generic_fn_names: Set[String] := {}
-    mut extern_fn_names: Set[String] := {}
-    arena_n := node_count()
-    for idx in 0..arena_n:
+    boxed := structs_that_need_boxes()
+    # what is worth it: a struct that some place makes in a map, and that some place reads there
+    # without a box
+    mut stored: Set[Int] := {}
+    mut read_in_place: Set[Int] := {}
+    for idx in 0..node_count():
         node := get_node(idx)
-        k := node.kind
-        if k == "fn" or k == "fn_decl":
-            if collect_generic_parameter_names(node).len() > 0:
-                generic_fn_names.add(ir_base_decl_name(node.value))
-            if extern_library(node) != "":
-                extern_fn_names.add(ir_base_decl_name(node.value))
-        elif k == "struct_decl" or k == "struct":
-            if extern_library(node) != "":
-                exclude_by_name(ir_base_decl_name(node.value), by_name, excluded)
-    # single linear pass over the checked AST arena for semantic disqualifiers
-    # and profitability signals (at least one direct-ctor store and one zero-box read).
-    mut has_direct_ctor_store: Set[Int] := {}
-    mut has_zero_box_read: Set[Int] := {}
-    for idx in 0..arena_n:
-        node := get_node(idx)
-        k := node.kind
-        # profitability: direct map literal store `{k: S(...)}`
-        if k == "map":
-            mtid := c_get_expr_type(idx)
-            if is_valid_tid(mtid) and get_type_info(mtid).kind == "map":
-                vtid := get_type_info(mtid).value_type
-                for ch in node.children:
-                    en := get_node(ch)
-                    if en.kind == "entry" and en.children.len() >= 2 and is_direct_ctor_expr(en.children[1], vtid):
-                        has_direct_ctor_store.add(vtid)
-        # profitability: direct field read off map index `m[k].field`
-        elif k == "field_access" and node.children.len() > 0:
-            rnode := get_node(node.children[0])
-            if rnode.kind == "index" and rnode.children.len() >= 2:
-                mtid := c_get_expr_type(rnode.children[0])
-                if is_valid_tid(mtid) and get_type_info(mtid).kind == "map":
-                    has_zero_box_read.add(get_type_info(mtid).value_type)
-        # profitability: read-only / fused `if let v = m.get(k):`
-        elif k == "if_let" and node.children.len() >= 3:
-            pat := get_node(node.children[0])
-            subj := get_node(node.children[1])
-            if pat.kind == "pat_binding" and pat.value.len() > 0 and pat.value != "_" and subj.kind == "method_call" and call_base_name(subj) == "get" and subj.children.len() == 2:
-                mtid := c_get_expr_type(subj.children[0])
-                if is_valid_tid(mtid) and get_type_info(mtid).kind == "map" and ir_var_only_field_reads(node.children[2], pat.value):
-                    has_zero_box_read.add(get_type_info(mtid).value_type)
-        # profitability: direct value iteration `for _, v in m:`
-        elif k == "for_stmt" and node.children.len() >= 2:
-            mtid := c_get_expr_type(node.children[0])
-            if is_valid_tid(mtid) and get_type_info(mtid).kind == "map":
-                names := ir_for_binding_names(node)
-                if names.value_name == "_" and ir_var_only_field_reads(node.children[1], names.index_name):
-                    has_zero_box_read.add(get_type_info(mtid).value_type)
-        # interface coercion
-        if c_interface_coercion(idx) >= 0:
-            etid := c_get_expr_type(idx)
-            if is_valid_tid(etid):
-                mut seen: Set[Int] := {}
-                exclude_structs_in_tid(etid, excluded, seen)
-        # weak or guarded fields on struct declarations
-        if k == "struct_decl" or k == "struct":
-            sname := ir_base_decl_name(node.value)
-            for ch in node.children:
-                fn_node := ir_unwrap_pub_node(ch)
-                if fn_node.kind == "field":
-                    if fn_node.value.contains(" weak") or fn_node.value.contains(" guard:"):
-                        exclude_by_name(sname, by_name, excluded)
-                        for fch in fn_node.children:
-                            exclude_type_node_names(fch, by_name, excluded)
-        # custom Drop impl (handles module-qualified target and interface names)
-        elif k == "impl_decl":
-            iface := ir_impl_interface_base(node)
-            if iface == "Drop" or iface.ends_with(".Drop"):
-                exclude_by_name(bare_type_name(ir_impl_target_type(node)), by_name, excluded)
-        # any field assignment disqualifies the target struct; direct `m[k] = S(...)` records store profitability
-        elif k == "assign" or k == "assignment":
-            if node.children.len() > 0:
-                lhs := get_node(node.children[0])
-                if k == "assignment" and node.value == "=" and node.children.len() == 2 and lhs.kind == "index" and lhs.children.len() >= 2:
-                    mtid := c_get_expr_type(lhs.children[0])
-                    if is_valid_tid(mtid) and get_type_info(mtid).kind == "map":
-                        vtid := get_type_info(mtid).value_type
-                        if is_direct_ctor_expr(node.children[1], vtid):
-                            has_direct_ctor_store.add(vtid)
-                if lhs.kind == "field_access" and lhs.children.len() > 0:
-                    rtid := c_get_expr_type(lhs.children[0])
-                    if is_valid_tid(rtid):
-                        mut seen: Set[Int] := {}
-                        exclude_structs_in_tid(rtid, excluded, seen)
-                    else:
-                        # inside an unchecked generic body: conservatively exclude any candidate with this field
-                        fname := lhs.value
-                        for ctid in candidates:
-                            if get_type_info(ctid).fields.contains(fname):
-                                excluded.add(ctid)
-        # weak local binding (check binding type, initializer type, and written type annotation)
-        elif ir_is_binding_kind(k):
-            if node.value.contains(" weak"):
-                btid := c_get_expr_type(idx)
-                if is_valid_tid(btid):
-                    mut seen_b: Set[Int] := {}
-                    exclude_structs_in_tid(btid, excluded, seen_b)
-                for ch in node.children:
-                    ctid := c_get_expr_type(ch)
-                    if is_valid_tid(ctid):
-                        mut seen: Set[Int] := {}
-                        exclude_structs_in_tid(ctid, excluded, seen)
-                    else:
-                        exclude_type_node_names(ch, by_name, excluded)
-        # identity equality comparisons (except optional == none / != none)
-        elif k == "binary":
-            if (node.value == "eq" or node.value == "neq" or node.value == "==" or node.value == "!=") and node.children.len() >= 2:
-                lt := c_get_expr_type(node.children[0])
-                rt := c_get_expr_type(node.children[1])
-                if lt != TID_NONE and rt != TID_NONE:
-                    if is_valid_tid(lt):
-                        mut seen_l: Set[Int] := {}
-                        exclude_structs_in_tid(lt, excluded, seen_l)
-                    if is_valid_tid(rt):
-                        mut seen_r: Set[Int] := {}
-                        exclude_structs_in_tid(rt, excluded, seen_r)
-        # generic calls, extern calls, decoders, assert_eq/ne, and list contains/index_of
-        elif k == "call" or k == "method_call":
-            # any type decoded by std.json/toml/yaml/config (including through generic wrappers or aliases)
-            for dtid in decoded_types(idx, [], true):
-                if is_valid_tid(dtid):
-                    mut seen_d: Set[Int] := {}
-                    exclude_structs_in_tid(dtid, excluded, seen_d)
-            bname := call_base_name(node)
-            if bname == "assert_eq" or bname == "assert_ne" or bname == "contains" or bname == "index_of":
-                for ch in node.children:
-                    an := get_node(ch)
-                    etid := if an.kind == "arg" and an.children.len() > 0: c_get_expr_type(an.children[0]) else: c_get_expr_type(ch)
-                    if is_valid_tid(etid):
-                        mut seen: Set[Int] := {}
-                        exclude_structs_in_tid(etid, excluded, seen)
-            mut is_builtin_map := false
-            if k == "method_call" and is_builtin_map_method_name(bname) and node.children.len() > 0:
-                recv_tid := c_get_expr_type(node.children[0])
-                if is_valid_tid(recv_tid) and get_type_info(recv_tid).kind == "map":
-                    is_builtin_map = true
-                    if bname == "insert" and node.children.len() == 3:
-                        vtid := get_type_info(recv_tid).value_type
-                        if is_direct_ctor_expr(unwrap_arg_expr(node.children[2]), vtid):
-                            has_direct_ctor_store.add(vtid)
-            if not is_builtin_map:
-                subst := c_generic_call_subst(idx)
-                decl := called_declaration(idx)
-                mut decl_poly := false
-                if decl >= 0:
-                    dn := get_node(decl)
-                    dname := ir_base_decl_name(dn.value)
-                    if extern_library(dn) != "" or collect_generic_parameter_names(dn).len() > 0 or dname.starts_with("decode") or dname.starts_with("encode") or dname == "parse":
-                        decl_poly = true
-                is_poly := subst.len() > 0 or decl_poly or call_has_type_args(node) or generic_fn_names.contains(bname) or has_generic_declaration(bname) or extern_fn_names.contains(bname)
-                if is_poly or bname.starts_with("decode") or bname.starts_with("encode") or bname == "parse":
-                    for stid in subst:
-                        if is_valid_tid(stid):
-                            mut seen_s: Set[Int] := {}
-                            exclude_structs_in_tid(stid, excluded, seen_s)
-                    ret_tid := c_get_expr_type(idx)
-                    if is_valid_tid(ret_tid):
-                        mut seen_ret: Set[Int] := {}
-                        exclude_structs_in_tid(ret_tid, excluded, seen_ret)
-                    for ch in node.children:
-                        an := get_node(ch)
-                        etid := if an.kind == "arg" and an.children.len() > 0: c_get_expr_type(an.children[0]) else: c_get_expr_type(ch)
-                        if is_valid_tid(etid):
-                            mut seen_a: Set[Int] := {}
-                            exclude_structs_in_tid(etid, excluded, seen_a)
-                        if an.kind == "type_args":
-                            exclude_type_node_names(ch, by_name, excluded)
-                    if node.type_args >= 0:
-                        exclude_type_node_names(node.type_args, by_name, excluded)
-                    if node.children.len() > 0 and get_node(node.children[0]).kind == "index":
-                        idx_callee := get_node(node.children[0])
-                        for ti in 1..idx_callee.children.len():
-                            exclude_type_node_names(idx_callee.children[ti], by_name, excluded)
+        match node.kind:
+            "map" => note_literal_stores(node, c_get_expr_type(idx), stored)
+            "assignment" => note_index_store(node, stored)
+            "method_call" => note_insert(node, stored)
+            "field_access" | "if_let" | "for_stmt" => note_read_in_place(node, read_in_place)
+            _ => ()
     for tid in candidates:
-        if not excluded.contains(tid) and has_direct_ctor_store.contains(tid) and has_zero_box_read.contains(tid):
+        if is_inline_shape(tid) and not boxed.contains(tid) and stored.contains(tid) and read_in_place.contains(tid):
             ir_inline_struct_tids.add(tid)
     if mode == "trace":
         mut approved: List[String] := []
         for tid in ir_inline_struct_tids:
             approved.push(get_type_info(tid).name)
-        print_err("inline_maps: approved=[{approved.sort().join(", ")}] candidates={candidates.len()} excluded={excluded.len()}")
+        print_err("inline_maps: approved=[{approved.sort().join(", ")}] candidates={candidates.len()}")
+
+# the structs that are the values of some map.
+fn structs_in_maps() -> Set[Int]:
+    mut structs: Set[Int] := {}
+    for tid in 0..get_type_count():
+        info := get_type_info(tid)
+        if info.kind == "map" and info.value_type >= 0 and get_type_info(info.value_type).kind == "struct":
+            structs.add(info.value_type)
+    return structs
+
+# the structs that the program uses in a way that only works with a box.
+fn structs_that_need_boxes() -> Set[Int]:
+    mut boxed: Set[Int] := {}
+    mut seen: Set[Int] := {}
+    for tid in c_boxed_types():
+        add_structs_in(tid, boxed, seen)
+    # what a generic struct or enum was made for
+    for instances in [struct_instance_tids, enum_instance_tids]:
+        for tid in instances:
+            add_structs_in(tid, boxed, seen)
+    mut by_name: Map[String, Int] := {}
+    for tid in 0..get_type_count():
+        info := get_type_info(tid)
+        if info.kind == "map" and info.value_type >= 0 and inline_key_words_for_tid(info.key_type) == 0:
+            boxed.add(info.value_type)
+        if info.kind != "struct":
+            continue
+        # other parts of the compiler find a struct by its name, so that has to be the only one
+        if let other = by_name.get(info.name):
+            boxed.add(other)
+            boxed.add(tid)
+        by_name[info.name] = tid
+        for name, i in info.fields:
+            if is_written_field(tid, name):
+                add_structs_in(tid, boxed, seen)
+            if is_weak_field(tid, name) or struct_field_guard_of(tid, name).len() > 0:
+                boxed.add(tid)
+                add_structs_in(info.field_types[i], boxed, seen)
+    for tid in interface_implementer_tids("Drop"):
+        boxed.add(tid)
+    return boxed
+
+# whether a map can store the fields of this struct in place of a box, by its declaration.
+fn is_inline_shape(tid: Int) -> Bool:
+    info := get_type_info(tid)
+    if struct_instance_base_name.contains_key(tid) or extern_struct_declaration(tid) >= 0 or is_interface_type(tid):
+        return false
+    if info.fields.len() < 1 or info.fields.len() > 8 or inline_is_builtin_internal_struct(tid, info.name):
+        return false
+    for ftid, i in info.field_types:
+        if info.field_mut[i] or inline_field_kind(ftid) == none:
+            return false
+    return not holds_sync_handle(tid, {})
+
+# note the struct that a value made on the spot has, `S(...)`, where a map that has them takes it.
+fn note_store(map_tid: Int, value_idx: Int, stored: Set[Int]):
+    if is_map_type(map_tid):
+        value_type := get_type_info(map_tid).value_type
+        if is_direct_ctor_expr(value_idx, value_type):
+            stored.add(value_type)
+
+# `{k: S(...)}`
+fn note_literal_stores(node: Node, map_tid: Int, stored: Set[Int]):
+    for child in node.children:
+        entry := get_node(child)
+        if entry.kind == "entry" and entry.children.len() >= 2:
+            note_store(map_tid, entry.children[1], stored)
+
+# `m[k] = S(...)`
+fn note_index_store(node: Node, stored: Set[Int]):
+    if node.value == "=" and node.children.len() == 2:
+        target := get_node(node.children[0])
+        if target.kind == "index" and target.children.len() >= 2:
+            note_store(c_get_expr_type(target.children[0]), node.children[1], stored)
+
+# `m.insert(k, S(...))`
+fn note_insert(node: Node, stored: Set[Int]):
+    if ir_plain_method_name(node.value) == "insert" and node.children.len() == 3:
+        note_store(c_get_expr_type(node.children[0]), unwrap_arg_expr(node.children[2]), stored)
+
+# `m[k].field`, `if let v = m.get(k):` or `for _, v in m:` where the body only reads fields of `v`
+fn note_read_in_place(node: Node, read_in_place: Set[Int]):
+    if node.children.is_empty():
+        return
+    mut map_idx := -1
+    first := get_node(node.children[0])
+    if node.kind == "field_access":
+        if first.kind == "index" and first.children.len() >= 2:
+            map_idx = first.children[0]
+    elif node.kind == "for_stmt":
+        names := ir_for_binding_names(node)
+        if node.children.len() >= 2 and names.value_name == "_" and ir_var_only_field_reads(node.children[1], names.index_name):
+            map_idx = node.children[0]
+    elif node.children.len() >= 3 and first.kind == "pat_binding" and first.value != "_":
+        subject := get_node(node.children[1])
+        if subject.kind == "method_call" and ir_plain_method_name(subject.value) == "get" and subject.children.len() == 2 and ir_var_only_field_reads(node.children[2], first.value):
+            map_idx = subject.children[0]
+    if map_idx >= 0 and is_map_type(c_get_expr_type(map_idx)):
+        read_in_place.add(get_type_info(c_get_expr_type(map_idx)).value_type)
 
 # true when `struct_tid` is approved for inline map storage.
 pub fn ir_is_inline_struct_tid(struct_tid: Int) -> Bool:
@@ -604,7 +370,7 @@ pub fn ir_inline_map_info_for_tid(map_tid: Int) -> IrInlineMapInfo?:
         val_words: val_words,
         entry_size: (key_words + val_words) * INLINE_WORD_BYTES,
         layout: ir_inline_layout_word(info.value_type, key_words),
-        is_unsigned_key: inline_is_unsigned_key_tid(info.key_type)
+        is_unsigned_key: ir_is_unsigned_word(info.key_type)
     )
 
 # resolve inline map metadata for an AST expression, or none.
@@ -617,12 +383,19 @@ pub fn ir_inline_map_info(expr_idx: Int) -> IrInlineMapInfo?:
 pub fn ir_is_inline_map_expr(expr_idx: Int) -> Bool:
     return ir_inline_map_info(expr_idx) != none
 
-# true when every mention of `var_name` inside `root_idx` is exclusively the receiver of a
-# direct `field_access` (`var_name.field`), with no rebinding, lambda capture, or whole-struct escape.
+# the kinds of node that can carry the name of a variable without binding it.
+NAME_READERS := {"ident", "field_access", "method_call", "arg"}
+
+# true when `var_name` is only used inside `root_idx` as the receiver of a direct
+# `field_access` (`var_name.field`), and nothing in there binds the name again.
 pub fn ir_var_only_field_reads(root_idx: Int, var_name: String) -> Bool:
     if root_idx < 0 or var_name.len() == 0:
         return false
     return check_only_field_reads(root_idx, var_name, false)
+
+# whether the first word of `text` is `word`. a binding has its modifiers after the name.
+fn starts_with_word(text: String, word: String) -> Bool:
+    return text.starts_with(word) and (text.len() == word.len() or text.substring(word.len(), word.len() + 1) == " ")
 
 fn check_only_field_reads(idx: Int, var_name: String, as_field_recv: Bool) -> Bool:
     node := get_node(idx)
@@ -630,28 +403,14 @@ fn check_only_field_reads(idx: Int, var_name: String, as_field_recv: Bool) -> Bo
     # do not keep a raw inline pointer across a closure or spawned task
     if k == "lambda" or k == "spawn":
         return not subtree_mentions_var(idx, var_name)
-    # a bare identifier is allowed ONLY as the immediate receiver of field_access
-    if k == "ident":
-        if node.value == var_name:
-            return as_field_recv
-        return true
-    if k == "field_access":
-        if node.children.len() > 0:
-            if not check_only_field_reads(node.children[0], var_name, true):
-                return false
-        return true
-    # rebinding or assigning the same name in a nested scope is rejected conservatively
-    if k == "assign" or k == "assignment":
-        if node.children.len() > 0 and get_node(node.children[0]).kind == "ident" and get_node(node.children[0]).value == var_name:
-            return false
-    if k == "bind" or k == "binding":
-        bname := node.value.split(" ")[0]
-        if bname == var_name:
-            return false
-    if k == "pat_binding" and node.value == var_name:
+    # a loop, a pattern, a `catch` and more can bind the name to another value, so any kind
+    # of node that is not known to read it counts as a binding
+    if not NAME_READERS.contains(k) and starts_with_word(node.value, var_name):
         return false
+    if k == "ident":
+        return node.value != var_name or as_field_recv
     for ch in node.children:
-        if not check_only_field_reads(ch, var_name, false):
+        if not check_only_field_reads(ch, var_name, k == "field_access"):
             return false
     return true
 

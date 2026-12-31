@@ -415,12 +415,13 @@ other kinds of test, all wired through the `Makefile`:
   against `tests/expected/<name>.txt`. Good for end-to-end behavior. Run with
   `make run-regressions`. A failing case prints its exit status, a diff of the
   expected and actual stdout, and its stderr, each cut to 60 lines. A case that
-  listens on a socket uses a fixed port in the 20xxx range, outside Linux's
-  ephemeral range (32768-60999). The kernel assigns ephemeral ports to outgoing
-  connections, and a client socket that closes first holds its port in
-  TIME_WAIT for a minute; a listen on that number fails with EADDRINUSE until
-  it expires, even with SO_REUSEADDR set. `make check-test-ports` enforces the
-  rule.
+  listens on a socket uses a fixed port from 17000 to 32767 that no other test,
+  example or std file uses, since two programs can run at the same time.
+  The range is outside Linux's ephemeral range (32768-60999). The kernel assigns
+  ephemeral ports to outgoing connections, and a client socket that closes first
+  holds its port in TIME_WAIT for a minute; a listen on that number fails with
+  EADDRINUSE until it expires, even with SO_REUSEADDR set. `make check-test-ports`
+  enforces both rules.
 - **Rejected programs.** Files under `tests/invalid/` (run with
   `make check-invalid`) and `tests/invalid_parse/` (run with
   `make check-parse-invalid`) that must fail to compile, guarding error
@@ -614,6 +615,18 @@ for a run without any:
 
 Keep the round body allocation-heavy and free of anything that is supposed to grow: a
 collection that keeps filling up looks exactly like a leak.
+
+A case that starts programs prints `probe.resident_kb()`, its resident set at the end.
+Linux counts pages per core and takes the peak from an estimate of their sum. Each start
+moves pages between cores, so the peak rises by up to 2 MB in 25,000 starts even when the
+program allocates nothing.
+
+A case whose rounds are slow runs fewer of them, and the general limit would let a small
+leak pass. Such a case has a lower limit of its own:
+
+```pith
+# leak-limit-kb: 512
+```
 
 ## Sanitizers
 

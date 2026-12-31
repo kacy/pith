@@ -1,0 +1,60 @@
+# `self` in a method with type parameters of its own: returned, kept in a variable, put in a list
+# and a tuple, captured by a closure, matched on and handed to another function.
+
+import leakprobe as probe
+
+struct Tag:
+    name: String
+
+impl Tag:
+    fn returned[T](value: T) -> Tag:
+        return self
+
+    fn bound[T](value: T) -> String:
+        kept := self
+        return kept.name
+
+    fn listed[T](value: T) -> List[Tag]:
+        mut tags := [self]
+        tags.push(self)
+        return tags
+
+    fn paired[T](value: T) -> (Tag, T):
+        return (self, value)
+
+    fn captured[T](value: T) -> fn() -> String:
+        return fn() => "{length(self)} {value}"
+
+    fn chosen[T](value: T, is_self: Bool) -> Tag:
+        return if is_self: self else: Tag("other {self.name}")
+
+fn length(tag: Tag) -> Int:
+    return tag.name.len()
+
+enum Mark:
+    Plain
+    Named(String)
+
+impl Mark:
+    fn matched[T](value: T) -> String:
+        return match self:
+            Mark.Plain => "plain {value}"
+            Mark.Named(name) => name
+
+    fn returned[T](value: T) -> Mark:
+        return self
+
+fn main():
+    mut total := 0
+    for round in 0..probe.rounds():
+        tag := Tag("tag {round}")
+        text := "text {round}"
+        total += tag.returned(text).name.len() + tag.bound(text).len() + tag.listed(text).len()
+        total += tag.paired(text).0.name.len() + tag.captured(text)().len()
+        total += tag.chosen(text, true).name.len() + tag.chosen(text, false).name.len()
+        for mark in [Mark.Plain, Mark.Named("mark {round}")]:
+            total += mark.matched(text).len() + mark.returned(text).matched(round).len()
+    kb := probe.peak_kb()
+    if total == 0:
+        print("nothing was done")
+    print("{kb}")

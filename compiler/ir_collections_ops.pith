@@ -5,7 +5,7 @@ from ast import get_node, Node
 from ir_builder import ir_emit, ir_load_slot, ir_reg, ir_label, ir_zero_reg, ir_zero_slot
 from ir_metadata import ir_is_list_type, ir_is_map_type, ir_is_set_type, ir_map_call, ir_set_call
 from ir_state import ir_map_value_types
-from ir_primitives import ir_emit_callc_text_raw, ir_emit_call0_raw, ir_emit_call1_raw, ir_emit_call2_raw, ir_emit_value_eq_for_tid, ir_rc_release_reg
+from ir_primitives import ir_emit_callc_text_raw, ir_emit_call1_raw, ir_emit_call2_raw, ir_emit_value_eq_for_tid, ir_rc_release_reg
 
 # ===========================================================================
 # Collection literal, indexing, upsert, and for-loop dispatch names
@@ -47,11 +47,7 @@ pub fn ir_index_set_call_name(obj_type: String) -> String:
 
 # runtime element getter for a counted `for` loop.
 pub fn ir_for_loop_item_call_name(item_kind: String) -> String:
-    if item_kind == "char":
-        return "char_at"
-    if item_kind == "string" or item_kind == "int" or item_kind == "bytes":
-        return "pith_list_get_value_unchecked"
-    return "pith_list_get_value"
+    return if item_kind == "char": "char_at" else: "pith_list_get_value"
 
 # IR return kind for one element read in a counted `for` loop.
 pub fn ir_for_loop_item_return_kind(item_kind: String) -> String:
@@ -111,11 +107,6 @@ pub fn ir_empty_collection_init_call_name(literal_kind: String, child_count: Int
             return "map_new"
         if target_type == "map_int":
             return "map_new_int"
-    if literal_kind == "list":
-        if target_type == "list_string":
-            return "pith_list_new_cstr"
-        if target_type == "list":
-            return "pith_list_new_default"
     return ""
 
 # normalize composite empty-init targets back to their tracked container kind.
@@ -165,10 +156,8 @@ fn ir_emit_list_len(list_r: Int) -> Int:
     ir_emit_call1_raw(len_r, "pith_list_len", "int", list_r)
     return len_r
 
-# emit the loop behind `xs.map(f)`.
-pub fn ir_emit_list_map_loop(list_r: Int, ctor: String, mapper_name: String, result_kind: String, elem_kind: String, mapped_kind: String, mapped_dtor_sym: String, idx_name: String) -> Int:
-    result_r := ir_reg()
-    ir_emit_call0_raw(result_r, ctor, result_kind)
+# emit the loop behind `xs.map(f)`, which fills the empty list in `result_r`.
+pub fn ir_emit_list_map_loop(list_r: Int, result_r: Int, mapper_name: String, elem_kind: String, mapped_kind: String, mapped_dtor_sym: String, idx_name: String):
     len_r := ir_emit_list_len(list_r)
     ir_zero_slot(idx_name)
     loop := IrListLoop(idx_name, ir_label(), ir_label(), ir_label())
@@ -182,12 +171,9 @@ pub fn ir_emit_list_map_loop(list_r: Int, ctor: String, mapper_name: String, res
         ir_emit_call2_raw(ir_reg(), "pith_struct_set_dtor", "void", mapped_r, dtor_r)
     ir_emit_call2_raw(ir_reg(), "pith_list_push_value_owned", "void", result_r, mapped_r)
     ir_emit_list_loop_step(loop, index_r)
-    return result_r
 
-# emit the loop behind `xs.filter(keep)`.
-pub fn ir_emit_list_filter_loop(list_r: Int, ctor: String, keep_name: String, result_kind: String, elem_kind: String, idx_name: String) -> Int:
-    result_r := ir_reg()
-    ir_emit_call0_raw(result_r, ctor, result_kind)
+# emit the loop behind `xs.filter(keep)`, which fills the empty list in `result_r`.
+pub fn ir_emit_list_filter_loop(list_r: Int, result_r: Int, keep_name: String, elem_kind: String, idx_name: String):
     len_r := ir_emit_list_len(list_r)
     ir_zero_slot(idx_name)
     head_l := ir_label()
@@ -204,7 +190,6 @@ pub fn ir_emit_list_filter_loop(list_r: Int, ctor: String, keep_name: String, re
     ir_emit_call2_raw(ir_reg(), "pith_list_push_value", "void", result_r, item_r)
     ir_emit("label " + step_l)
     ir_emit_list_loop_step(loop, index_r)
-    return result_r
 
 # emit the loop behind `xs.reduce(init, f)`.
 pub fn ir_emit_list_reduce_loop(list_r: Int, reducer_name: String, acc_name: String, elem_kind: String, result_kind: String, acc_rc: String, acc_release_sym: String, idx_name: String) -> Int:

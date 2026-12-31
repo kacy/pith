@@ -1,5 +1,5 @@
 # ir_storage_emit.pith: function headers, local/global/TLS storage emission,
-# and ListTypeTag element-tag constants.
+# and the numbers of the kinds of values.
 #
 # sits at Layer 2 right above ir_primitives so ir_type_infer stays focused on
 # pure type/ABI queries while storage/TLS/header emission lives in one place.
@@ -13,7 +13,7 @@ from ir_state import ir_active_generic_module_path, ir_current_global_symbol, ir
 from ir_types import ir_rc_kind, ir_retkind
 from types import MAX_FRAME_BYTES, array_field_word, get_type_info, stored_bytes
 from ir_symbols import ir_import_global_name
-from ir_primitives import ir_emit_call1
+from ir_primitives import ir_emit_call1, ir_emit_call2
 
 # --- function headers & zero-return epilogues ------------------------------
 
@@ -120,11 +120,10 @@ pub fn ir_emit_zero_ret_endfunc():
     ir_emit("ret {end_r}")
     ir_emit("endfunc")
 
-# --- container / TLS / share element-tag codes (ListTypeTag ABI) -----------
+# --- the numbers of the kinds (runtime/src/child_kind.rs) ------------------
 
-# the element-tag code a heap kind is written as in the ir. these are the
-# codes `pith_list_of` / `pith_share` / `pith_tls_*` take and the
-# kind-carrying map/list stores carry; matches ListTypeTag in the runtime.
+# the number that the ir has for a kind of value: of the elements of a container, a capture,
+# a thread-local, a value to share, and a child that a tracer reports. 0 is a plain value.
 pub fn ir_element_tag_code(kind: String) -> Int:
     return match kind:
         "string" => 1
@@ -132,15 +131,30 @@ pub fn ir_element_tag_code(kind: String) -> Int:
         "struct" | "tuple" => 4
         "bytes" => 5
         "closure" => 6
+        "weak" => 7
         "channel" => 8
         "sync" => 9
         _ => 0
 
-# materialize an element-tag code into a register, for container/TLS stores.
+# put the number of a kind into a register.
 pub fn ir_emit_element_tag_const(kind: String) -> Int:
     tag_r := ir_reg()
     ir_emit("iconst {tag_r} {ir_element_tag_code(kind)}")
     return tag_r
+
+# emit an empty list of values of `elem_kind` (ir_rc_kind).
+pub fn ir_emit_new_list(elem_kind: String) -> Int:
+    tag_r := ir_emit_element_tag_const(elem_kind)
+    list_r := ir_reg()
+    ir_emit_call1(list_r, "pith_list_new", "list", tag_r)
+    return list_r
+
+# emit a copy of a list, which has a count of each element. an empty list takes over the kind
+# of the elements that it gets.
+pub fn ir_emit_list_copy(list_r: Int) -> Int:
+    copy_r := ir_emit_new_list("")
+    ir_emit_call2(ir_reg(), "list_extend", "void", copy_r, list_r)
+    return copy_r
 
 # --- function-local vs global vs threadlocal name resolution ---------------
 

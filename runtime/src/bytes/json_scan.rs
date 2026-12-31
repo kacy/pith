@@ -164,8 +164,8 @@ mod tests {
     use super::*;
     use crate::bytes::{pith_bytes_from_slice, pith_bytes_release};
     use crate::collections::list::{
-        pith_list_get_value, pith_list_len, pith_list_new_cstr, pith_list_new_default,
-        pith_list_push_value, pith_list_release_handle,
+        new_list, pith_list_get_value, pith_list_len, pith_list_push_value, pith_list_release_handle,
+        ListTypeTag,
     };
 
     /// The same result from a loop that looks at one byte after the other.
@@ -236,7 +236,7 @@ mod tests {
     fn the_export_checks_its_handles_and_replaces_what_was_in_the_list() {
         unsafe {
             let data = pith_bytes_from_slice(b"{\"a\":[1,2],\"b\":\"x\\\"y\"}");
-            let places = pith_list_new_default();
+            let places = new_list(ListTypeTag::Primitive);
             pith_list_push_value(places, 999);
             let expected = [0, 1, 3, 4, 5, 7, 9, 10, 11, 13, 14, 15, 20, 21];
             assert_eq!(pith_bytes_scan_json_structural(data, -5, 1000, places.ptr as i64), expected.len() as i64);
@@ -248,7 +248,7 @@ mod tests {
             assert_eq!(pith_bytes_scan_json_structural(without_end, 0, 3, places.ptr as i64), -1);
             assert_eq!(pith_list_len(places), 0);
 
-            let texts = pith_list_new_cstr();
+            let texts = new_list(ListTypeTag::String);
             assert_eq!(pith_bytes_scan_json_structural(0, 0, 10, places.ptr as i64), -2);
             assert_eq!(pith_bytes_scan_json_structural(data, 0, 10, 0), -2);
             assert_eq!(pith_bytes_scan_json_structural(data, 0, 10, texts.ptr as i64), -2);

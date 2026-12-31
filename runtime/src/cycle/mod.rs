@@ -68,11 +68,6 @@ pub use tracers::{
 };
 pub(crate) use tracers::struct_children;
 
-pub(crate) const CYCLE_KIND_STRUCT: u8 = 1;
-pub(crate) const CYCLE_KIND_CLOSURE: u8 = 2;
-pub(crate) const CYCLE_KIND_LIST: u8 = 3;
-pub(crate) const CYCLE_KIND_CHANNEL: u8 = 5;
-
 /// Hard cap on buffered suspects. A full buffer stops admitting new suspects
 /// until the collector drains it; the cycles those missed suspects rooted are
 /// leaked, not collected, which is the acceptable direction to fail in.

@@ -10,6 +10,9 @@ import std.net.websocket as websocket
 
 PORT := 18111
 
+# how long a client may take for its handshake.
+HANDSHAKE_MS := 5000
+
 fn echo_until_closed(ws: websocket.WebSocket) -> Int:
     defer ws.close_now()
     mut echoed := 0
@@ -31,9 +34,11 @@ fn serve_one_session(port: Int) -> Int!:
         fd := tcp.accept(listener)!
         # the readiness probe in main connects and hangs up without a
         # handshake, so a failed upgrade just moves on to the next client.
+        tcp.set_read_deadline(fd, HANDSHAKE_MS)
         ws := websocket.accept(fd) catch:
             tcp.close(fd)
             continue
+        tcp.set_read_deadline(fd, 0)
         return echo_until_closed(ws)
     return 0
 

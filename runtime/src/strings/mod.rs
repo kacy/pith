@@ -9,7 +9,7 @@ pub mod search;
 
 pub use search::*;
 
-use crate::collections::list::PithList;
+use crate::collections::list::{new_list, ListTypeTag, PithList};
 use crate::ffi_util::{with_cstr_bytes, with_cstr_bytes2};
 
 /// The byte length of a cstring: read from the 16-byte header when it has one,
@@ -245,20 +245,18 @@ pub unsafe extern "C" fn pith_string_copy(start: *const u8, length: i64) -> *mut
 }
 
 fn split_impl(s_slice: &[u8], delim_slice: &[u8], keep_empty: bool) -> PithList {
-    use crate::collections::list::{pith_list_new_cstr, pith_list_push_value_owned};
+    use crate::collections::list::pith_list_push_value_owned;
 
     let s_len = s_slice.len();
     let delim_len = delim_slice.len();
 
     if s_len == 0 && !keep_empty {
-        // SAFETY: Allocates a fresh string-tagged list.
-        return unsafe { pith_list_new_cstr() };
+        return new_list(ListTypeTag::String);
     }
 
     // string-tagged: the pushes retain and the free path cascades, so the
     // list is the sole owner of its parts
-    // SAFETY: Allocates a fresh string-tagged list.
-    let list = unsafe { pith_list_new_cstr() };
+    let list = new_list(ListTypeTag::String);
     let push_part = |part: &[u8]| {
         if !keep_empty && part.is_empty() {
             return;
@@ -296,8 +294,7 @@ fn split_impl(s_slice: &[u8], delim_slice: &[u8], keep_empty: bool) -> PithList 
 unsafe fn split_to_list_inner(s: *const i8, delim: *const i8, keep_empty: bool) -> PithList {
     // SAFETY: Caller guarantees `s` and `delim` are null or valid C strings.
     unsafe { with_cstr_bytes2(s, delim, |sb, db| split_impl(sb, db, keep_empty)) }
-        // SAFETY: Allocates a fresh empty string-tagged list on null input.
-        .unwrap_or_else(|| unsafe { crate::collections::list::pith_list_new_cstr() })
+        .unwrap_or_else(|| new_list(ListTypeTag::String))
 }
 
 /// Split string into a list of strings by delimiter, dropping empty parts.

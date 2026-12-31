@@ -2,6 +2,8 @@
 //! (`calli`), register-pair (`rcall`), and string-join lowering.
 
 use super::FuncLowerer;
+use crate::ir::externs::ExternFunction;
+use crate::ir::{parse_call_shape, parse_reg, retkind_expects_a_value};
 use crate::ir_consumer::externs::{variadic_padding, word_of};
 use crate::ir_consumer::fast_paths::{
     checked_store_branch, emit_closure_call, inline_cstring_eq_literal, inline_list_get_opt,
@@ -12,8 +14,6 @@ use crate::ir_consumer::ir_values::{get_label, get_reg};
 use crate::CompileError;
 use cranelift::prelude::*;
 use cranelift_module::{FuncId, Module};
-use pith_backend_shared::externs::ExternFunction;
-use pith_backend_shared::ir::{parse_call_shape, parse_reg, retkind_expects_a_value};
 use pith_runtime::abi::{APPEND_MANY_MAX, CONCAT_MANY_MAX};
 
 /// The Int bits of a `concatn` or `appendn` count word, already shifted into
@@ -73,8 +73,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             self.mctx.fast_paths,
         )
     }
-    /// Shared helper for `pith_concat_cstr(a, b)` used by both `concat` and
-    /// legacy string-typed `add`.
+    /// Join two strings with `pith_concat_cstr`.
     pub(super) fn emit_concat_cstr(&mut self, a: Value, b: Value) -> Value {
         if let Some(&concat_id) = self.mctx.runtime_funcs.get("pith_concat_cstr") {
             let concat_ref = cached_func_ref(

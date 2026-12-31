@@ -508,9 +508,9 @@ pub(super) fn inline_runtime_call(
             )?;
             inline_float_to_int(builder, args[0], fallback)
         }
-        ("min" | "pith_min", 2) => builder.ins().smin(args[0], args[1]),
-        ("max" | "pith_max", 2) => builder.ins().smax(args[0], args[1]),
-        ("clamp" | "pith_clamp", 3) => {
+        ("min", 2) => builder.ins().smin(args[0], args[1]),
+        ("max", 2) => builder.ins().smax(args[0], args[1]),
+        ("clamp", 3) => {
             // Preserve `pith_clamp`'s exact check order (`if n < lo { lo } else if n > hi { hi } else { n }`)
             // so degenerate `lo > hi` ranges stay bit-identical to the runtime.
             let (n, lo, hi) = (args[0], args[1], args[2]);
@@ -519,7 +519,7 @@ pub(super) fn inline_runtime_call(
             let upper = builder.ins().select(gt_max, hi, n);
             builder.ins().select(lt_min, lo, upper)
         }
-        ("abs" | "pith_abs", 1) => {
+        ("abs", 1) => {
             let fallback =
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "abs")?;
             inline_int_abs(builder, args[0], fallback)
@@ -564,19 +564,11 @@ pub(super) fn inline_runtime_call(
                 runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "pith_cstring_len")?;
             inline_cstring_len(codegen, builder, data_gv_cache, sentinel, args[0], fallback)
         }
-        ("pith_list_get_value" | "pith_list_get_value_unchecked", 2) => {
+        ("pith_list_get_value", 2) => {
             let Some(sentinel) = invalid_sentinel else {
                 return Ok(None);
             };
-            inline_list_get_value(
-                codegen,
-                builder,
-                data_gv_cache,
-                sentinel,
-                args[0],
-                args[1],
-                fname == "pith_list_get_value",
-            )
+            inline_list_get_value(codegen, builder, data_gv_cache, sentinel, args[0], args[1])
         }
         _ => return Ok(None),
     };

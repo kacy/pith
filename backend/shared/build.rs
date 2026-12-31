@@ -4,7 +4,8 @@
 //! The function table is emitted sorted by ABI key so `runtime_table::runtime_decl`
 //! can use binary search. The ownership table is a text that the count checker reads.
 //! `RUNTIME_ABI` hashes the raw non-comment lines of `runtime_functions.txt` in file
-//! order to detect stale `ir_driver` binaries and bootstrap seeds.
+//! order, and the numbers of `child_kind`, to detect stale `ir_driver` binaries and
+//! bootstrap seeds.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,19 +32,27 @@ fn generate_runtime_table() -> Result<(), String> {
     // each key's parameter count, and whether it returns the register pair.
     let mut shapes: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
     let mut symbol_sigs: BTreeMap<&str, (Vec<&str>, Vec<&str>)> = BTreeMap::new();
-    // FNV-1a over the entry lines, comments and blank lines left out. the
-    // bootstrap seed and a built ir_driver carry it, so the cli can tell
-    // when they were made against another table.
+    // FNV-1a over the entry lines, comments and blank lines left out, and over the
+    // constants of child_kind.rs, whose numbers are in the IR. the bootstrap seed and
+    // a built ir_driver carry it, so the cli can tell when they were made against
+    // another table.
     let mut abi_hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut hash_line = |line: &str| {
+        for byte in line.bytes().chain(std::iter::once(b'\n')) {
+            abi_hash = (abi_hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    let kinds_path = manifest_dir.join("../../runtime/src/child_kind.rs");
+    println!("cargo:rerun-if-changed={}", kinds_path.display());
+    let kinds = fs::read_to_string(&kinds_path).map_err(|e| format!("{}: {}", kinds_path.display(), e))?;
+    kinds.lines().filter(|line| line.starts_with("pub const ")).for_each(&mut hash_line);
     for (line_no, raw_line) in contents.lines().enumerate() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let at = |msg: &str| format!("{}:{}: {}", abi_path.display(), line_no + 1, msg);
-        for byte in line.bytes().chain(std::iter::once(b'\n')) {
-            abi_hash = (abi_hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
-        }
+        hash_line(line);
         let parts: Vec<&str> = line.split('|').collect();
         if parts.len() != 4 {
             return Err(at("expected 4 pipe-separated columns"));
@@ -90,7 +99,7 @@ fn generate_runtime_table() -> Result<(), String> {
     table.push_str("];\n");
     let out = format!(
         "{table}\n/// identifies the runtime function table this compiler was built\n\
-         /// against: a hash of runtime/abi/runtime_functions.txt.\n\
+         /// against: a hash of runtime/abi/runtime_functions.txt and child_kind.rs.\n\
          pub const RUNTIME_ABI: &str = \"{abi_hash:016x}\";\n"
     );
 

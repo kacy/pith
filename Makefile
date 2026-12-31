@@ -75,10 +75,10 @@ build:
 check-no-panics:
 	bash tooling/check_no_panics.sh
 
-# a regression case, live test or example must listen outside linux's
-# ephemeral port range, or a client socket some earlier program (or the ci
-# runner) dialed out from can hold its number in TIME_WAIT and turn its listen
-# into EADDRINUSE.
+# each test program and example must listen on a port of its own, outside linux's
+# ephemeral port range. a program that runs at the same time can have a shared one,
+# and a client socket some earlier program (or the ci runner) dialed out from can
+# hold an ephemeral one in TIME_WAIT. both turn the listen into EADDRINUSE.
 check-test-ports:
 	sh tooling/check_test_ports.sh
 
@@ -2000,6 +2000,8 @@ cli-regressions-only:
 	printf 'struct Shelf:\n    books: List[Book]\n\nstruct Book:\n    shelf: Shelf?\n\nfn main():\n    return\n' > "$$tmpdir/lint_back_edge.pith"; \
 	set +e; \
 	cyc_out=$$(./target/release/pith lint --json "$$tmpdir/lint_cycle.pith" 2>/dev/null); \
+	for n in 1 2 3 4 5 6 7 8; do printf 'struct A%s:\n    b: B%s?\n\nstruct B%s:\n    a: A%s?\n\n' $$n $$n $$n $$n; done > "$$tmpdir/lint_pairs.pith"; \
+	pairs_out=$$(./target/release/pith lint "$$tmpdir/lint_pairs.pith" 2>/dev/null); \
 	weak_out=$$(./target/release/pith lint --json "$$tmpdir/lint_weak.pith" 2>/dev/null); \
 	tree_out=$$(./target/release/pith lint --json "$$tmpdir/lint_tree.pith" 2>/dev/null); \
 	back_out=$$(./target/release/pith lint --json "$$tmpdir/lint_back_edge.pith" 2>/dev/null); \
@@ -2007,6 +2009,7 @@ cli-regressions-only:
 	case "$$tree_out" in *'"code":"E306"'*) echo "FAIL lint tree exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint tree exempt";; esac; \
 	case "$$back_out" in *'"code":"E306"'*'"line":5'*) pass=$$((pass+1)); echo "ok   lint back edge through a list";; *) echo "FAIL lint back edge through a list"; fail=$$((fail+1));; esac; \
 	case "$$cyc_out" in *'"code":"E306"'*) pass=$$((pass+1)); echo "ok   lint strong cycle";; *) echo "FAIL lint strong cycle"; fail=$$((fail+1));; esac; \
+	if [ "$$(printf '%s\n' "$$pairs_out" | grep -c "E306.*struct 'A")" -eq 8 ]; then pass=$$((pass+1)); echo "ok   lint names a pair by its first struct"; else echo "FAIL lint names a pair by its first struct"; echo "$$pairs_out"; fail=$$((fail+1)); fi; \
 	case "$$weak_out" in *'"code":"E306"'*) echo "FAIL lint weak edge exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint weak edge exempt";; esac; \
 	printf 'pub fn top() -> Int:\n    return 1\n' > "$$tmpdir/lint_first_line.pith"; \
 	set +e; \
@@ -2522,6 +2525,11 @@ ir-contract-regressions-only:
 		pass=$$((pass+1)); echo "ok   map upsert fuses in result-returning fn (#1130)"; \
 	else \
 		echo "FAIL map upsert fuses in result-returning fn (#1130)"; fail=$$((fail+1)); \
+	fi; \
+	if timeout 60 ./compiler/ir_driver std/runtime/library.pith > "$$http_ir" && grep -q '^func ' "$$http_ir" && timeout 60 ./compiler/ir_driver --combined std/runtime/library.pith | cmp -s - "$$http_ir"; then \
+		pass=$$((pass+1)); echo "ok   a file without a mode is a whole program"; \
+	else \
+		echo "FAIL a file without a mode is a whole program"; fail=$$((fail+1)); \
 	fi; \
 	echo "$$pass passed, $$fail failed"; \
 	if [ $$fail -gt 0 ]; then exit 1; fi; \

@@ -13,7 +13,7 @@ from pith_builtins import makes_text
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_import_impl_method_name, ir_method_symbol, ir_root_items
 from ir_metadata import ir_is_known_returning_func
 from ir_state import ir_assigned_field_names, ir_assigned_names, ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_is_node_reachable, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_nodes_scanned, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types, ir_changed_elements
-from ir_types import ir_checked_index_type, ir_drop_runs_code, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_struct_field_default_node, ir_type_from_tid
+from ir_types import ir_checked_index_type, ir_drop_runs_code, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_field_default_nodes, ir_type_from_tid
 from ir_symbols import ir_capture_blocked_names, ir_function_symbol, ir_has_generic_params, ir_ident_callee, ir_is_fn_decl_kind, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
 from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
 from ir_storage_emit import ir_name_is_func_local, ir_resolve_storage_name
@@ -916,10 +916,8 @@ pub fn ir_subtree_keeps_storage(idx: Int, bound: Set[String]?) -> Bool:
             stid := c_get_expr_type(idx)
             if stid < 0:
                 return false
-            sinfo := get_type_info(stid)
-            for fname in sinfo.fields:
-                d_idx := ir_struct_field_default_node(sinfo.name, fname)
-                if d_idx >= 0 and not ir_subtree_keeps_storage(d_idx, none):
+            for default_idx in ir_field_default_nodes(stid):
+                if not ir_subtree_keeps_storage(default_idx, none):
                     return false
     elif ir_is_binding_kind(kind):
         parts := ir_collect_bind_parts(node)
@@ -972,10 +970,8 @@ pub fn ir_subtree_keeps_storage(idx: Int, bound: Set[String]?) -> Bool:
             if not ir_is_storage_keeper(resolved.name):
                 return false
         elif bound == none and ir_is_plain_struct_ctor_call(idx):
-            sinfo := get_type_info(c_get_expr_type(idx))
-            for fname in sinfo.fields:
-                d_idx := ir_struct_field_default_node(sinfo.name, fname)
-                if d_idx >= 0 and not ir_subtree_keeps_storage(d_idx, none):
+            for default_idx in ir_field_default_nodes(c_get_expr_type(idx)):
+                if not ir_subtree_keeps_storage(default_idx, none):
                     return false
         elif not ir_is_pure_builtin(callee.value):
             return false
@@ -1105,7 +1101,7 @@ pub fn ir_subtree_binds_name(idx: Int, name: String) -> Bool:
         return false
     if ir_is_binding_kind(node.kind) and ir_collect_bind_parts(node).name == name:
         return true
-    if (node.kind == "pat_binding" or node.kind == "loop_var") and node.value == name:
+    if (node.kind == "pat_binding" or node.kind == "loop_var" or node.kind == "loop_index") and node.value == name:
         return true
     for child in node.children:
         if ir_subtree_binds_name(child, name):

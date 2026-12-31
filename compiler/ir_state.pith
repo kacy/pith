@@ -2,7 +2,7 @@
 #
 # all mutable state shared across the IR lowering layers lives here,
 # grouped into three explicit lifetime tiers:
-#   1. Build config & cross-module registries (persist across emit_ir calls)
+#   1. Build config & cross-module registries (persist across emit_ir_lines calls)
 #   2. Per-module registries (reset atomically by ir_reset_module_state)
 #   3. Per-function & transient expression state (reset by ir_reset_func_frame,
 #      saved and restored atomically via IrFuncFrame for nested lambdas,
@@ -52,11 +52,11 @@ pub struct GenericInstance:
 # Tier 1 — Build-level config & cross-module persistent registries
 # ===========================================================================
 
-# direct import AST roots for the module about to be emitted (consumed by emit_ir).
+# direct import AST roots for the module about to be emitted (consumed by emit_ir_lines).
 pub mut ir_preloaded_import_roots: List[Int] := []
 # resolved module paths parallel to ir_preloaded_import_roots.
 pub mut ir_preloaded_import_paths: List[String] := []
-# every module AST root in the build (persists across emit_ir calls).
+# every module AST root in the build (persists across emit_ir_lines calls).
 pub mut ir_all_module_roots: List[Int] := []
 # resolved module paths parallel to ir_all_module_roots.
 pub mut ir_all_module_paths: List[String] := []
@@ -79,7 +79,7 @@ pub mut ir_emit_tests := false
 pub mut ir_test_source_file := ""
 # when true, emit `mark` directives for the static count checker.
 pub mut ir_count_marks := false
-# monotonic counter bumped after each emit_ir call for module-unique symbols.
+# monotonic counter bumped after each emit_ir_lines call for module-unique symbols.
 pub mut ir_module_count := 0
 
 # arena high-water mark of ir_scan_new_nodes.
@@ -173,7 +173,7 @@ pub fn set_startup_order(paths: List[String]):
 pub fn startup_init_calls() -> List[String]:
     return ir_startup_order.filter(fn(path: String) => ir_startup_init_funcs.contains_key(path)).map(fn(path: String) => ir_startup_init_funcs[path])
 
-# declare the direct import roots and paths for the next emit_ir call.
+# declare the direct import roots and paths for the next emit_ir_lines call.
 pub fn set_import_roots(roots: List[Int], paths: List[String]):
     ir_preloaded_import_roots = roots
     ir_preloaded_import_paths = paths
@@ -191,7 +191,7 @@ pub fn set_entry_root(root: Int):
 pub fn set_current_module_path(path: String):
     ir_current_module_path = path
 
-# enable or disable test-mode lowering for the next emit_ir call.
+# enable or disable test-mode lowering for the next emit_ir_lines call.
 pub fn set_test_mode(enabled: Bool):
     ir_emit_tests = enabled
 
@@ -216,7 +216,7 @@ pub fn set_all_module_files(paths: List[String], files: List[String]):
         i += 1
 
 # ===========================================================================
-# Tier 2 — Per-module registries (reset at emit_ir entry)
+# Tier 2 — Per-module registries (reset at emit_ir_lines entry)
 # ===========================================================================
 
 # module global name -> emission kind ("int", "string", "list", ...); O(1) lookup.
@@ -433,10 +433,16 @@ pub mut ir_current_arc_func := ""
 
 # current function map variable name -> value emission kind.
 pub mut ir_map_value_types: Map[String, String] := {}
-# inline-map borrowed place bindings: var name -> slot spec ("__inline_place_N" or "slots_slot|off_slot").
-pub mut ir_inline_place_slots: Map[String, String] := {}
-# inline-map borrowed place bindings: var name -> concrete struct TypeId.
-pub mut ir_inline_place_tids: Map[String, Int] := {}
+# where the fields of a struct are that a map keeps without a box.
+pub struct IrInlinePlace:
+    pub struct_tid: Int
+    # the slot with the address of the first field, or of the entries of the map
+    pub address_slot: String
+    # the slot with the distance from there to the first field, or "" for none
+    pub offset_slot: String = ""
+
+# the names that stand for such a struct, in the statements that only read its fields.
+pub mut ir_inline_places: Map[String, IrInlinePlace] := {}
 # current function closure parameter name -> declared return kind.
 pub mut ir_closure_return_kinds: Map[String, String] := {}
 # non-mut locals bound once to a lambda -> lambda symbol (devirtualization).
@@ -611,8 +617,7 @@ pub struct IrFuncFrame:
     pub emitting_main_body: Bool
     pub current_arc_func: String
     pub map_value_types: Map[String, String]
-    pub inline_place_slots: Map[String, String]
-    pub inline_place_tids: Map[String, Int]
+    pub inline_places: Map[String, IrInlinePlace]
     pub closure_return_kinds: Map[String, String]
     pub local_lambda_targets: Map[String, String]
     pub rc_locals: List[String]
@@ -690,8 +695,7 @@ fn ir_reset_func_body_globals():
     ir_emitting_main_body = false
     ir_current_arc_func = ""
     ir_map_value_types = {}
-    ir_inline_place_slots = {}
-    ir_inline_place_tids = {}
+    ir_inline_places = {}
     ir_closure_return_kinds = {}
     ir_local_lambda_targets = {}
     ir_rc_locals = []
@@ -770,8 +774,7 @@ pub fn ir_enter_nested_func() -> IrFuncFrame:
         ir_emitting_main_body,
         ir_current_arc_func,
         ir_map_value_types,
-        ir_inline_place_slots,
-        ir_inline_place_tids,
+        ir_inline_places,
         ir_closure_return_kinds,
         ir_local_lambda_targets,
         ir_rc_locals,
@@ -860,8 +863,7 @@ pub fn ir_leave_nested_func(saved: IrFuncFrame):
     ir_emitting_main_body = saved.emitting_main_body
     ir_current_arc_func = saved.current_arc_func
     ir_map_value_types = saved.map_value_types
-    ir_inline_place_slots = saved.inline_place_slots
-    ir_inline_place_tids = saved.inline_place_tids
+    ir_inline_places = saved.inline_places
     ir_closure_return_kinds = saved.closure_return_kinds
     ir_local_lambda_targets = saved.local_lambda_targets
     ir_rc_locals = saved.rc_locals
@@ -983,7 +985,7 @@ pub fn ir_tls_key_in(module_path: String, name: String) -> String:
 pub fn ir_current_global_symbol(name: String) -> String:
     return ir_local_sym(ir_global_storage_symbol(name))
 
-# reset all per-module state at emit_ir entry, preserving Tier 1 build config.
+# reset all per-module state at emit_ir_lines entry, preserving Tier 1 build config.
 pub fn ir_reset_module_state():
     ir_builder_reset()
     ir_builder_set_string_module_count(ir_module_count)
@@ -1120,7 +1122,7 @@ pub fn ir_reset_generic_dtor_maps():
     ir_used_struct_dtors = {}
     ir_used_enum_eqs = {}
 
-# advance module ordinal and consume per-module driver flags at emit_ir exit.
+# advance module ordinal and consume per-module driver flags at emit_ir_lines exit.
 pub fn ir_finish_module_emit():
     ir_module_count += 1
     ir_preloaded_import_roots = []

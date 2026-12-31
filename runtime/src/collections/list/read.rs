@@ -111,11 +111,7 @@ pub unsafe extern "C" fn pith_list_get_value_strict(list: PithList, index: i64) 
 
 #[inline(always)]
 fn list_get_value_impl(impl_ref: &ListImpl, index: i64) -> i64 {
-    crate::perf_stats!(
-        PERF_LIST_GETS += 1,
-        PERF_LIST_GET_VALUE_CALLS += 1,
-        PERF_LIST_GET_VALUE_CHECKED_CALLS += 1,
-    );
+    crate::perf_stats!(PERF_LIST_GETS += 1, PERF_LIST_GET_VALUE_CALLS += 1);
 
     if index < 0 || index >= impl_ref.len() as i64 {
         return 0;
@@ -132,32 +128,3 @@ pub unsafe extern "C" fn pith_list_get_value(list: PithList, index: i64) -> i64 
     // SAFETY: `with_list_ref` validates `list` before reading from it.
     unsafe { with_list_ref(list, |impl_ref| list_get_value_impl(impl_ref, index)) }.unwrap_or(0)
 }
-
-#[inline(always)]
-fn list_get_value_unchecked_impl(impl_ref: &ListImpl, index: i64) -> i64 {
-    crate::perf_stats!(
-        PERF_LIST_GETS += 1,
-        PERF_LIST_GET_VALUE_CALLS += 1,
-        PERF_LIST_GET_VALUE_UNCHECKED_CALLS += 1,
-    );
-    if index >= impl_ref.len() as i64 {
-        return 0;
-    }
-
-    // SAFETY: `0 <= index < impl_ref.len()` checked by caller and above.
-    unsafe { impl_ref.get_value_unchecked(index as usize) }
-}
-
-/// Get element at index for pointer-sized elements without an upper-bound check.
-/// This is used only in compiler-generated loops that already guard the index.
-#[no_mangle]
-pub unsafe extern "C" fn pith_list_get_value_unchecked(list: PithList, index: i64) -> i64 {
-    if index < 0 {
-        return 0;
-    }
-
-    // SAFETY: `with_list_ref` validates `list` before reading from it.
-    unsafe { with_list_ref(list, |impl_ref| list_get_value_unchecked_impl(impl_ref, index)) }
-        .unwrap_or(0)
-}
-

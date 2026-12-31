@@ -6,6 +6,7 @@
 # the bounds of its type parameters are checked. checker_names.pith says what a name means.
 
 from types import ti_struct, ti_enum, ti_function, ti_optional, ti_result, ti_tuple, add_type_info, set_type_info, register_type_name, register_qualified_type_name, lookup_type_id, lookup_qualified_type_id, lookup_entry_type_id, get_type_info, get_type_name, is_error_type, TID_FLOAT, TID_STRING, TID_VOID, TID_ERR
+from type_names import is_builtin_type_name
 from scope import define_binding_at, set_defining_module
 from ast import Node, get_node, node_child, binding_name, strip_generic_params
 from checker_modules import module_generic_target_name, split_qualified_name
@@ -15,7 +16,7 @@ from checker_guards import register_struct_field_frozen, register_struct_field_w
 from checker_arrays import make_array_type, refuse_array, refuse_misplaced_array
 from checker_extern import C_FLOAT
 from checker_type_intern import instance_type_arg_name, intern_list_type, intern_set_type, intern_map_type, intern_task_type, intern_channel_type
-from checker_diagnostics import checker_set_file_path, checker_current_node_index, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, report_error_with_fix, checker_current_file_path, checker_set_message_suffix
+from checker_diagnostics import checker_set_file_path, checker_current_node_index, report_error_at, report_error_at_name, report_error, report_error_with_fix_at, checker_current_file_path, checker_set_message_suffix
 from checker_interfaces import has_interface_declaration
 from checker_state import program, walk
 from checker_names import bare_name_import_sources, check_declared_type_names, get_generic_declaration_index, has_generic_declaration, module_declares
@@ -43,6 +44,8 @@ pub fn refuse_interface_value_type(type_idx: Int):
 # module can have a struct of the same name: Reader is an interface in std.io and a struct in
 # std.binary.
 pub fn refuse_interface_name(node_idx: Int, name: String) -> Bool:
+    if is_builtin_type_name(name):
+        return false
     mut tid := resolve_type_name_module_scoped(name)
     if tid < 0:
         tid = lookup_type_id(resolve_imported_type_name(name))
@@ -289,12 +292,13 @@ pub fn resolve_generic_type(base: String, type_args: List[Int]) -> Int:
     report_unknown_type("unknown generic type: " + base)
     return TID_ERR
 
-# E202 at the type being resolved.
+# where to report what is wrong with a type: the written type that is being resolved, or else the
+# expression that needs the type.
+fn type_place() -> Int:
+    return if walk.resolving_type_node >= 0: walk.resolving_type_node else: checker_current_node_index()
+
 fn report_unknown_type(message: String):
-    if walk.resolving_type_node >= 0:
-        report_error_at(walk.resolving_type_node, "E202", message)
-    else:
-        report_error("E202", message)
+    report_error_at(type_place(), "E202", message)
 
 # ---------------------------------------------------------------
 # types with the type parameters replaced
@@ -639,13 +643,18 @@ pub fn request_instance(decl_idx: Int, type_arguments: String) -> Int:
     if request >= 0:
         return request
     if let refusal = instance_refusal(decl_idx):
-        file := checker_current_file_path()
-        checker_set_file_path(program.checker_module_files.get_default(declaration_module(refusal.decl_idx), file))
-        suffix := checker_set_message_suffix("")
-        report_error_at_name(refusal.decl_idx, "E267", refusal.reason)
-        checker_set_message_suffix(suffix)
-        checker_set_file_path(file)
+        report_error_in_declaration(refusal.decl_idx, refusal.decl_idx, "E267", refusal.reason)
     return request
+
+# report an error at a name in a declaration, which can be in another module than the one that is
+# being checked.
+fn report_error_in_declaration(decl_idx: Int, name_idx: Int, code: String, message: String):
+    file := checker_current_file_path()
+    checker_set_file_path(program.checker_module_files.get_default(declaration_module(decl_idx), file))
+    suffix := checker_set_message_suffix("")
+    report_error_at_name(name_idx, code, message)
+    checker_set_message_suffix(suffix)
+    checker_set_file_path(file)
 
 # the declaration that the type is an instance of, or -1.
 pub fn generic_instance_decl_of(tid: Int) -> Int:
@@ -686,7 +695,7 @@ pub fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, In
             param_name := cn.value
             if subst_map.contains_key(param_name):
                 inferred_tid := subst_map[param_name]
-                if refuse_array(checker_current_node_index(), inferred_tid, "the type parameter '{param_name}'"):
+                if refuse_array(type_place(), inferred_tid, "the type parameter '{param_name}'"):
                     return false
                 type_name := get_type_name(inferred_tid)
                 # walk bound children (each is a type node for an interface)
@@ -694,7 +703,7 @@ pub fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, In
                     bound_node := get_node(bound_idx)
                     iface_name := name_without_module(get_type_node_name_with_substitution(bound_node, subst_map))
                     if has_interface_declaration(iface_name) == false:
-                        report_error("E226", "unknown interface '" + iface_name + "' in bound for '" + param_name + "'")
+                        report_error_in_declaration(decl_node_idx, bound_idx, "E226", "unknown interface '" + iface_name + "' in bound for '" + param_name + "'")
                         ok = false
                     else:
                         # an interface value satisfies its own interface:
@@ -704,7 +713,7 @@ pub fn check_type_parameter_bounds(decl_node_idx: Int, subst_map: Map[String, In
                             # conformance is declared, never inferred from
                             # matching method names
                             fix := "add `impl " + strip_generic_params(iface_name) + " for " + strip_generic_params(type_name) + ":`. methods with the right names do not satisfy an interface on their own"
-                            report_error_with_fix("E226", "type '" + type_name + "' does not implement interface '" + iface_name + "'", fix)
+                            report_error_with_fix_at(type_place(), "E226", "type '" + type_name + "' does not implement interface '" + iface_name + "'", fix)
                             ok = false
     return ok
 

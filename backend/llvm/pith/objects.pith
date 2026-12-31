@@ -1,6 +1,7 @@
 # objects.pith - structs, tuples and closures in memory
 
 from lowering import Lowering, signed
+from metadata import CLOSURE_MARK, COUNT_MARK, FIELD_MARK, STRUCT_HEADER_MARK
 
 impl Lowering:
     # where a struct has a field.
@@ -17,7 +18,7 @@ impl Lowering:
     # read a field.
     pub fn load_field(result: String, object: String, offset: Int):
         at := self.field_address(self.value(object), offset)
-        self.set(result, self.instruction("load i64, ptr {at}, align 8, !tbaa !3"))
+        self.set(result, self.instruction("load i64, ptr {at}, align 8{FIELD_MARK}"))
 
     # set a field, by its number.
     pub fn store_field(object: String, field: Int, register: String):
@@ -26,7 +27,7 @@ impl Lowering:
         self.store_word(value, self.field_address(base, field * 8))
 
     fn store_word(value: String, at: String):
-        self.statement("store i64 {value}, ptr {at}, align 8, !tbaa !3")
+        self.statement("store i64 {value}, ptr {at}, align 8{FIELD_MARK}")
 
     # a new struct whose fields the caller stores next, all of them.
     pub fn new_struct(fields: Int) -> String:
@@ -51,21 +52,21 @@ impl Lowering:
         self.reserve(name, "[{size} x i8]", 8)
         return name
 
-    fn store_at(slot: String, offset: Int, value: String, mark: Int):
+    fn store_at(slot: String, offset: Int, value: String, mark: String):
         at := self.instruction("getelementptr inbounds i8, ptr {slot}, i64 {offset}")
-        self.statement("store {value}, ptr {at}, !tbaa !{mark}")
+        self.statement("store {value}, ptr {at}{mark}")
 
     # make a closure on the stack.
     pub fn stack_closure(result: String, function: String):
         layout := self.runtime
         slot := self.stack_slot(layout.number("CLOSURE_SIZE"))
-        self.store_at(slot, layout.number("CLOSURE_MAGIC_OFFSET"), "i32 {signed(layout.number("CLOSURE_MAGIC"), 32)}", 6)
-        self.store_at(slot, layout.number("CLOSURE_FUNC_PTR_OFFSET"), "ptr {self.function_named(function)}", 6)
-        self.store_at(slot, layout.number("CLOSURE_REF_COUNT_OFFSET"), "i64 1", 6)
-        self.store_at(slot, layout.number("CLOSURE_ENV_TAGS_OFFSET"), "i64 0", 6)
-        self.store_at(slot, layout.number("CLOSURE_ENV_TAGS_OFFSET") + 8, "i64 0", 6)
-        self.store_at(slot, layout.number("CLOSURE_CYCLE_FLAGS_OFFSET"), "i8 0", 6)
-        self.store_at(slot, layout.number("CLOSURE_OVERFLOW_OFFSET"), "i64 0", 6)
+        self.store_at(slot, layout.number("CLOSURE_MAGIC_OFFSET"), "i32 {signed(layout.number("CLOSURE_MAGIC"), 32)}", CLOSURE_MARK)
+        self.store_at(slot, layout.number("CLOSURE_FUNC_PTR_OFFSET"), "ptr {self.function_named(function)}", CLOSURE_MARK)
+        self.store_at(slot, layout.number("CLOSURE_REF_COUNT_OFFSET"), "i64 1", CLOSURE_MARK)
+        self.store_at(slot, layout.number("CLOSURE_ENV_TAGS_OFFSET"), "i64 0", CLOSURE_MARK)
+        self.store_at(slot, layout.number("CLOSURE_ENV_TAGS_OFFSET") + 8, "i64 0", CLOSURE_MARK)
+        self.store_at(slot, layout.number("CLOSURE_CYCLE_FLAGS_OFFSET"), "i8 0", CLOSURE_MARK)
+        self.store_at(slot, layout.number("CLOSURE_OVERFLOW_OFFSET"), "i64 0", CLOSURE_MARK)
         self.set(result, self.instruction("ptrtoint ptr {slot} to i64"))
 
     # make a struct on the stack, with fields that are not set yet.
@@ -73,11 +74,11 @@ impl Lowering:
         layout := self.runtime
         header := layout.number("STRUCT_HEADER")
         slot := self.stack_slot(header + fields * 8)
-        self.store_at(slot, 0, "i32 {layout.number("STRUCT_MAGIC")}", 4)
-        self.store_at(slot, layout.number("STRUCT_STRONG_OFFSET"), "i32 1", 5)
-        self.store_at(slot, layout.number("STRUCT_WEAK_OFFSET"), "i32 1", 4)
-        self.store_at(slot, layout.number("STRUCT_DEAD_OFFSET"), "i32 0", 4)
-        self.store_at(slot, layout.number("STRUCT_SIZE_OFFSET"), "i64 {fields * 8}", 4)
-        self.store_at(slot, layout.number("STRUCT_DTOR_OFFSET"), "i64 0", 4)
+        self.store_at(slot, 0, "i32 {layout.number("STRUCT_MAGIC")}", STRUCT_HEADER_MARK)
+        self.store_at(slot, layout.number("STRUCT_STRONG_OFFSET"), "i32 1", COUNT_MARK)
+        self.store_at(slot, layout.number("STRUCT_WEAK_OFFSET"), "i32 1", STRUCT_HEADER_MARK)
+        self.store_at(slot, layout.number("STRUCT_DEAD_OFFSET"), "i32 0", STRUCT_HEADER_MARK)
+        self.store_at(slot, layout.number("STRUCT_SIZE_OFFSET"), "i64 {fields * 8}", STRUCT_HEADER_MARK)
+        self.store_at(slot, layout.number("STRUCT_DTOR_OFFSET"), "i64 0", STRUCT_HEADER_MARK)
         data := self.instruction("getelementptr inbounds i8, ptr {slot}, i64 {header}")
         self.set(result, self.instruction("ptrtoint ptr {data} to i64"))

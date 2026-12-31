@@ -1,4 +1,4 @@
-# facts.pith - what the lowering finds out about a function ahead of its first line:
+# function_facts.pith - what the lowering finds out about a function ahead of its first line:
 # its variables, and what its loops may assume
 
 import arrays
@@ -9,12 +9,12 @@ from jumps import Jumps, Span, find_jumps, label_in, read_loop
 from loops import Counted, calls_out, counted_loops, small_loops
 from lowering import Lowering
 from program import is_opaque
-from runtime_info import LIST, read_kind
+from runtime_info import Container, read_kind
 
 # a list, bytes or string variable whose header a loop reads.
 struct HeaderRead:
     variable: String
-    kind: Int
+    kind: Container
 
 # the variables that every store gives a float. assume that all are, and drop one
 # at a store of anything else until no more go.
@@ -134,10 +134,10 @@ impl Lowering:
     # what they hold, taken when they are set, saves the loop from looking at the
     # header again after every call that could have written to memory.
     fn find_views(jumps: Jumps):
-        mut found: Map[String, Int] := {}
+        mut found: Map[String, Container] := {}
         for span in jumps.loops:
             for read in self.reads(span):
-                if read.kind != LIST and not self.is_set_in(span, read.variable):
+                if read.kind != Container.List and not self.is_set_in(span, read.variable):
                     found.get_or_insert(read.variable, read.kind)
         for name in found.keys().sort():
             self.reserve("%\"w.{name}\"", "\{ptr, i64}", 8)
@@ -160,11 +160,10 @@ impl Lowering:
                             found.push(HeaderRead(name, kind))
         return found
 
-    # whether an instruction can't change or free a header.
-    fn is_steady(instruction: Instruction) -> Bool:
+    # whether an instruction leaves the headers of all lists and bytes alone.
+    fn keeps_lists(instruction: Instruction) -> Bool:
         if let call = instruction.named_call():
-            name := call.callee
-            return self.program.is_builtin(name) and self.program.keeps_lists(name) or self.program.keeps(name) != ""
+            return self.program.keeps_lists(call.callee)
         return not is_opaque(instruction)
 
     # find the lists whose headers are worth reading ahead of each loop: those it
@@ -175,12 +174,12 @@ impl Lowering:
         for span in jumps.loops:
             if span.start < done or self.is_copied(label_in(self.code[span.start])):
                 continue
-            if not all(span.of(self.code), fn(line: Instruction) => self.is_steady(line)):
+            if not all(span.of(self.code), fn(line: Instruction) => self.keeps_lists(line)):
                 continue
             mut lists: List[String] := []
             for read in self.reads(span):
                 stores := self.stores[read.variable]
-                if read.kind == LIST and stores.len() == 1 and stores[0] < span.start:
+                if read.kind == Container.List and stores.len() == 1 and stores[0] < span.start:
                     lists.push(read.variable)
             done = span.end
             self.touches[span.start] = lists

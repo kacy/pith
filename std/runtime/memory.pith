@@ -1,0 +1,37 @@
+# std.runtime.memory: new memory for the other modules of the runtime. they free it with `free`,
+# or give it to something that does.
+
+extern "c":
+    fn malloc(size: Int) -> Pointer
+    fn calloc(count: Int, size: Int) -> Pointer
+    fn realloc(memory: Pointer, size: Int) -> Pointer
+
+extern "pith":
+    fn pith_runtime_error(code: Int) -> Int
+
+# the code of `pith_runtime_error` for memory that the system doesn't have
+ALLOCATION_FAILED := 3
+
+# new memory of `size` bytes. for 0 bytes it is null, so that nobody has to free it: a list
+# without elements ignores the address it is made of.
+pub fn allocate(size: Int) -> Pointer:
+    if size == 0:
+        return Pointer(0)
+    return checked(unsafe malloc(size))
+
+# new memory of `size` bytes that are 0. at least one is needed.
+pub fn allocate_zeros(size: Int) -> Pointer:
+    return checked(unsafe calloc(1, size))
+
+# `memory` with room for `size` bytes, at least one. it keeps what fits, and its address can change.
+pub fn resize(memory: Pointer, size: Int) -> Pointer:
+    return checked(unsafe realloc(memory, size))
+
+# end the program, because the system doesn't have the memory.
+pub fn allocation_failed():
+    unsafe pith_runtime_error(ALLOCATION_FAILED)
+
+fn checked(memory: Pointer) -> Pointer:
+    if memory.is_null():
+        allocation_failed()
+    return memory

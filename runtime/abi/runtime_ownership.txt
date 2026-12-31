@@ -29,8 +29,8 @@ pith_concat_cstr|b,b|own|runtime_core/cstring_ops.rs:13|fresh string (pith_strdu
 pith_concat_cstr_many|-,b,b,b,b,b,b,b,b|own|runtime_core/cstring_ops.rs:116|first param is the part count with one bit per Int part above it; string parts only read; fresh allocation, null when every part is a null string
 pith_cstring_append_many|-,c,b,b,b,b,b,b,b|own|runtime_core/cstring_ops.rs:160|base consumed: written in place (possibly realloc'd, old pointer invalid) when its count is 1, else a fresh concat is built and base is released (runtime_core/). Result carries the count. String parts only read, Int parts flagged in the first param; a part equal to base forces the copy path
 pith_cstring_retain|b|-|runtime_core/cstring.rs:300|retain: adds one count to a heap cstring; no-op for literals and null
-pith_list_retain_handle|b|-|collections/list/lifecycle.rs:214|retain: adds one count to arg 0 (no-op when the magic check fails)
-pith_list_release_handle|c|-|collections/list/lifecycle.rs:239|release: drops one count; at zero releases every owned element (collections/list/) and frees
+pith_list_retain_handle|b|-|collections/list/lifecycle.rs:200|retain: adds one count to arg 0 (no-op when the magic check fails)
+pith_list_release_handle|c|-|collections/list/lifecycle.rs:225|release: drops one count; at zero releases every owned element (collections/list/) and frees
 pith_cstring_release|c|-|runtime_core/cstring.rs:352|release: drops one count, frees on last; no-op for literals and null
 int_to_string|-|own|-|fresh
 uint_to_string|-|own|-|fresh
@@ -45,8 +45,8 @@ pith_closure_get_fn|b|-|-|returns the code pointer, not counted
 pith_closure_set_env|b,-,b|-|runtime_core/closure.rs:614|stores value into the slot without retaining and leaves the slot tag untouched (0 on a fresh closure), so the closure never releases it; the stored value holds no count of its own. Does not release a previous slot value
 pith_closure_set_env_rc|b,-,c,-|-|runtime_core/closure.rs:644|stores without retaining ("the caller has already retained the value into the closure") and tags the slot so the closure's last release drops that count (runtime_core/). Consumes only when tag is a counted kind (1-10; tag 8 is a weak count); tag 0 stores a plain value. Overwriting a slot does not release its old value
 pith_closure_get_env|b,-|borrow:0|runtime_core/closure.rs:674|returns the stored slot value without retaining; owned by the closure's capture count
-pith_closure_retain|b|-|runtime_core/closure.rs:361|retain: adds one count to the closure
-pith_closure_release|c|-|runtime_core/closure.rs:416|release: drops one count; last release releases every tagged capture then frees the shell
+pith_closure_retain|b|-|runtime_core/closure.rs:350|retain: adds one count to the closure
+pith_closure_release|c|-|runtime_core/closure.rs:443|release: drops one count; last release releases every tagged capture then frees the shell
 print_err|b|-|-|
 isolate_call|b|own|failure.rs:92|closure only called; returns the empty literal on success or a fresh string holding the failure message
 pith_call_blocking|-,-|-|concurrency/c_call.rs|makes a C call with words of the caller's stack frame, which stays while the task waits
@@ -79,15 +79,8 @@ pith_sqrt|-|-|-|
 floor|-|-|-|
 ceil|-|-|-|
 round|-|-|-|
-pith_list_new_default||own|-|fresh primitive list (collections/list/)
-pith_list_new_cstr||own|-|fresh String-tagged list
-pith_list_new_nested_list||own|-|fresh List-tagged list
-pith_list_new_struct||own|-|fresh Struct-tagged list
-pith_list_new_bytes||own|-|fresh Bytes-tagged list
-pith_list_new_closure||own|-|fresh Closure-tagged list
-pith_list_new_channel||own|-|fresh Channel-tagged list
-pith_list_new_sync||own|-|fresh Sync-tagged list
-pith_list_of|-,-,c,c,c,c,c,c,c,c|own|collections/list/ctor.rs:92|fresh list rc=1 holding the first `count` values; params are the tag code, the count and up to eight values. A counted element kind takes over the caller's count on each value, like pith_list_push_value_owned; a primitive list holds no counts
+pith_list_new|-|own|collections/list/ctor.rs:27|fresh list without elements; the param is the tag code
+pith_list_of|-,-,c,c,c,c,c,c,c,c|own|collections/list/ctor.rs:43|fresh list rc=1 holding the first `count` values; params are the tag code, the count and up to eight values. A counted element kind takes over the caller's count on each value, like pith_list_push_value_owned; a primitive list holds no counts
 pith_list_push_value|b,b|-|collections/list/write.rs:94|list retains the value with its element tag (collections/list/); primitive list retains nothing
 pith_list_push_value_owned|b,c|-|collections/list/write.rs:118|takes the caller's count only when the list is tagged; an untagged (Primitive) list takes nothing and the caller's count leaks (collections/list/); invalid handle returns without taking it (leak)
 list_push_kind|b,b,-|-|collections/list/write.rs:128|borrowed: retains with the kind in arg 2, which an empty list without a tag adopts. A list that can't own the kind doesn't release the count (leak, never a free)
@@ -98,9 +91,8 @@ list_set_kind_strict|b,-,b,-|-|collections/list/write.rs:233|borrowed: retains w
 pith_list_set_value_checked|b,-,b|-|collections/list/write.rs:261|returns 1 stored / 0 miss (int); borrowed either way
 pith_list_set_value_owned_checked|b,-,c|-|collections/list/write.rs:267|CONDITIONAL on result: returns 1 and consumes (tagged list) when in bounds; returns 0 and leaves the value with the caller on a miss or dead handle
 pith_list_set_scalar_checked|b,-,-|-|collections/list/write.rs:273|returns 1/0 (int); no counts
-pith_list_get_value|b,-|borrow:0|collections/list/read.rs:137|returns the stored word without retaining; 0 on miss
-pith_list_get_value_strict|b,-|borrow:0|collections/list/read.rs:113|stored word, no retain; exits on miss
-pith_list_get_value_unchecked|b,-|borrow:0|collections/list/read.rs:154|stored word, no retain; 0 on miss
+pith_list_get_value|b,-|borrow:0|collections/list/read.rs:127|returns the stored word without retaining; 0 on miss
+pith_list_get_value_strict|b,-|borrow:0|collections/list/read.rs:104|stored word, no retain; exits on miss
 pith_list_get_opt|b,-|shell:0|collections/list/read.rs:57|fresh 2-slot optional struct (pith_struct_alloc) or 0 for None; payload field is the stored element NOT retained (borrowed from arg 0, collections/list/)
 pith_list_get_opt_pair|b,-|pair:borrow:0|collections/list/read.rs:66|(1, stored element) or (0,0); element not retained
 pith_list_len|b|-|-|
@@ -109,8 +101,8 @@ pith_cstring_eq|b,b|-|-|
 pith_cstring_is_empty|b|-|-|
 bytes_from_string_utf8|b|own|-|copies the string's bytes into a fresh Bytes; a null string gives a fresh empty Bytes
 pith_struct_retain|b|-|runtime_core/struct_rc.rs:360|retain: adds one strong count; a dead struct gets no count
-pith_share|b,-|-|share.rs:46|marks value and everything reachable shared (flag bits only); no count change; tag is an element-tag code
-pith_share_into|b,b,-|-|share.rs:61|write barrier: marks value shared when holder struct is shared; no count change on either
+pith_share|b,-|-|share.rs:43|marks value and everything reachable shared (flag bits only); no count change; tag is an element-tag code
+pith_share_into|b,b,-|-|share.rs:58|write barrier: marks value shared when holder struct is shared; no count change on either
 pith_struct_release|c|-|runtime_core/struct_rc.rs:436|release: drops one strong count; last runs the destructor, marks dead, drops the implicit weak unit
 pith_struct_strong_count|b|-|-|reads the strong count
 pith_quarantine_check_struct|b|-|-|reads header flags only (runtime_core/); exits on a dead struct
@@ -122,7 +114,7 @@ pith_struct_weak_load_field|b,-|own|runtime_core/struct_weak.rs:164|reads the we
 pith_struct_weak_store_field|b,-,-|-|runtime_core/struct_weak.rs:189|swaps in a target the caller took a weak count on, under the field lock when the holder is shared, and drops the old target's weak count; strong counts untouched
 pith_cc_register_tracer|-,-|-|-|dtor and tracer are function addresses
 pith_cc_register_user_drop|-|-|-|dtor is a function address
-pith_cc_visit|b,-|-|cycle/tracers.rs:80|reports a child to the installed collector hook or the per-thread buffer; never retains or releases
+pith_cc_visit|b,-|-|cycle/tracers.rs:79|reports a child to the installed collector hook or the per-thread buffer; never retains or releases
 pith_cycle_gc_collect_now||-|-|returns 1/0
 pith_cycle_gc_stats||-|-|
 pith_bytes_retain|b|-|bytes/mod.rs:161|retain: the caller holds one more count after the call; magic check makes garbage a no-op

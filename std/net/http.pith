@@ -34,6 +34,7 @@ from std.concurrent import Context, BlockingError, as_blocking, blocking_failed
 from std.io import BufferedBytesReader, BufferedBytesWriter, BufferedReader, TcpStream, FileStream
 import std.io as io
 from std.bytes import ByteBuffer
+from std.runtime.handle import TIMED_OUT
 # ===============================================================
 # MIME Types
 # ===============================================================
@@ -387,6 +388,16 @@ fn download_file_response(response: HttpResponse, file_path: String, download_na
 
 fn output_file_writer(file: FileStream) -> BufferedBytesWriter:
     return file.buffered_bytes_writer_chunked(HTTP_FILE_STREAM_CHUNK_SIZE)
+
+# create the file and let `send` stream a response body into it.
+fn into_file(output_path: String, send: fn(BufferedBytesWriter) -> StreamedHttpResponse!) -> StreamedHttpResponse!:
+    file := fs.create(output_path)!
+    defer file.close()
+    writer := output_file_writer(file)
+    defer writer.free()
+    streamed := send(writer)!
+    writer.flush()!
+    return streamed
 
 fn trim_quotes(value: String) -> String:
     if value.len() >= 2 and value[0] == "\"" and value[value.len() - 1] == "\"":
@@ -1185,32 +1196,21 @@ fn headers_bytes(raw_head: Bytes) -> Bytes:
     if start >= end:
         return bytes.empty()
     return raw_head.slice(start, end)
-fn header_value_bounds(line: Bytes, line_start: Int, line_end: Int, name: String) -> List[Int]:
-    colon := find_byte(line, line_start, 58)
-    if colon <= line_start or colon >= line_end:
-        return []
-    if not header_name_matches(line, line_start, colon, name):
-        return []
-    value_start := trim_ascii_start(line, colon + 1, line_end)
-    value_end := trim_ascii_end(line, value_start, line_end)
-    return [value_start, value_end]
+# the LF that ends the header line at `start`, or `end` when no LF comes before.
+fn header_line_break(raw_head: Bytes, start: Int, end: Int) -> Int:
+    nl := find_byte(raw_head, start, 10)
+    return if nl < 0 or nl > end: end else: nl
 fn header_value_bytes(raw_head: Bytes, name: String) -> Bytes:
-    hdrs := headers_bytes(raw_head)
-    mut line_start := 0
-    mut pos := 0
-    while pos <= hdrs.len():
-        at_end := pos == hdrs.len()
-        mut at_nl := false
-        if not at_end:
-            at_nl = hdrs[pos] == 10
-        if at_end or at_nl:
-            line_end := trim_trailing_cr(hdrs, line_start, pos)
-            if line_end > line_start:
-                value_bounds := header_value_bounds(hdrs, line_start, line_end, name)
-                if value_bounds.len() == 2:
-                    return hdrs.slice(value_bounds[0], value_bounds[1])
-            line_start = pos + 1
-        pos += 1
+    mut line_start := headers_block_start(raw_head)
+    hend := headers_block_end(raw_head)
+    while line_start < hend:
+        nl := header_line_break(raw_head, line_start, hend)
+        line_end := trim_trailing_cr(raw_head, line_start, nl)
+        colon := find_byte(raw_head, line_start, 58)
+        if colon > line_start and colon < line_end and header_name_matches(raw_head, line_start, colon, name):
+            value_start := trim_ascii_start(raw_head, colon + 1, line_end)
+            return raw_head.slice(value_start, trim_ascii_end(raw_head, value_start, line_end))
+        line_start = nl + 1
     return bytes.empty()
 
 # the value of every `name` field in a request head, joined with ", " in the
@@ -1228,9 +1228,7 @@ fn head_header_value(raw_head: Bytes, name: String) -> String:
     mut combined := false
     nlen := name.len()
     while line_start < hend:
-        mut nl := find_byte(raw_head, line_start, 10)
-        if nl < 0 or nl > hend:
-            nl = hend
+        nl := header_line_break(raw_head, line_start, hend)
         line_end := trim_trailing_cr(raw_head, line_start, nl)
         colon := line_start + nlen
         if colon < line_end and raw_head[colon] == 58 and header_name_matches(raw_head, line_start, colon, name):
@@ -1259,9 +1257,7 @@ fn head_header_fields(raw_head: Bytes) -> Map[String, String]:
     mut line_start := headers_block_start(raw_head)
     hend := headers_block_end(raw_head)
     while line_start < hend:
-        mut nl := find_byte(raw_head, line_start, 10)
-        if nl < 0 or nl > hend:
-            nl = hend
+        nl := header_line_break(raw_head, line_start, hend)
         line_end := trim_trailing_cr(raw_head, line_start, nl)
         colon := find_byte(raw_head, line_start, 58)
         if colon > line_start and colon < line_end:
@@ -1374,6 +1370,10 @@ struct RequestHead:
     chunked: Bool
     expect: Expectation
     wants_close: Bool
+
+impl RequestHead:
+    fn has_body() -> Bool:
+        return self.chunked or self.content_length > 0
 
 # whether the comma-separated list in data[start..end] holds `token`, compared
 # case-insensitively (rfc 9110 5.6.1). empty elements are skipped.
@@ -1490,32 +1490,26 @@ fn bytes_equal_text(data: Bytes, start: Int, end: Int, text: String) -> Bool:
             return false
     return true
 
-# the offset past the empty lines at `start`, each one LF or CRLF.
-fn skip_empty_lines(data: Bytes, start: Int) -> Int:
-    n := data.len()
-    if start >= n:
-        return start
-    first := data[start]
-    if first != 10 and first != 13:
-        return start
-    mut pos := start
-    while pos < n:
-        if data[pos] == 10:
+# whether an empty line may come before the first line of `head`.
+fn starts_with_eol(head: Bytes) -> Bool:
+    return head.len() > 0 and (head[0] == 10 or head[0] == 13)
+
+# the length of the empty lines `head` starts with, each one LF or CRLF.
+fn empty_lines_len(head: Bytes) -> Int:
+    mut pos := 0
+    while pos < head.len():
+        if head[pos] == 10:
             pos += 1
-        elif data[pos] == 13 and pos + 1 < n and data[pos + 1] == 10:
-            pos = pos + 2
+        elif head[pos] == 13 and pos + 1 < head.len() and head[pos + 1] == 10:
+            pos += 2
         else:
-            return pos
+            break
     return pos
 
-# true when `head` holds nothing but empty lines.
-fn only_empty_lines(head: Bytes) -> Bool:
-    if head.is_empty():
-        return false
-    first := head[0]
-    if first != 10 and first != 13:
-        return false
-    return skip_empty_lines(head, 0) == head.len()
+# `head` from its first line, past the empty lines a peer may send before it
+# (rfc 9112 2.2).
+fn without_empty_lines(head: Bytes) -> Bytes:
+    return head.slice(empty_lines_len(head), head.len())
 
 # "HTTP/" DIGIT "." DIGIT at `pos` (rfc 9112 2.3).
 fn is_http_version(data: Bytes, pos: Int) -> Bool:
@@ -1565,16 +1559,19 @@ REQUEST_TARGET_LEN_MASK := 2147483647
 # and HTAB), stopping at the first CTL (other than HTAB), DEL (127), or `n`.
 fn scan_header_value_end(buf: Bytes, start: Int, n: Int) -> Int:
     mut pos := start
-    while pos + 16 <= n:
-        bad_m := bit_or(bytes.mask_lt16(buf, pos, 32), bytes.mask_eq16(buf, pos, 127))
-        if bad_m == 0:
-            pos += 16
+    while n >= 16 and pos < n:
+        # when fewer than 16 bytes are left, the window reaches back over
+        # bytes that are already done, and their bits are shifted out
+        window := if pos + 16 <= n: pos else: n - 16
+        controls := bit_or(bytes.mask_lt16(buf, window, 32), bytes.mask_eq16(buf, window, 127))
+        ahead := bit_shr(controls, pos - window)
+        if ahead == 0:
+            pos = window + 16
             continue
-        pos += bad_m.trailing_zeros()
-        if buf[pos] == 9:
-            pos += 1
-            continue
-        break
+        pos += ahead.trailing_zeros()
+        if buf[pos] != 9:
+            return pos
+        pos += 1
     while pos < n and (buf[pos] >= 32 or buf[pos] == 9) and buf[pos] != 127:
         pos += 1
     return pos
@@ -1626,6 +1623,7 @@ fn scan_request_target(buf: Bytes, start: Int, n: Int) -> Int:
 # stops before its empty line.
 fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
     n := head.len()
+    tchar := HTTP_TCHAR_TABLE
     mut pos := start
     mut content_length := -1
     mut host_count := 0
@@ -1651,7 +1649,6 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
         if b == 32 or b == 9:
             # obs-fold, or whitespace before the first field (rfc 9112 2.2, 5.2)
             fail bad_request("folded or indented header field")
-        tchar := HTTP_TCHAR_TABLE
         while pos < n and tchar[head[pos]] != 0:
             pos += 1
         name_end := pos
@@ -1723,19 +1720,14 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
     return FieldScan(content_length, host_count, host_valid, te_seen, te_last_chunked, te_chunked_count, te_other, expect, has_close, has_keep_alive)
 
 # check a request head in one pass and record where its parts are, following
-# rfc 9112 2-7 and rfc 9110 for the field checks. `raw` runs through the empty
-# line that ends the head. `server` adds the Host checks an origin server
-# makes (rfc 9112 3.2): a reader that only parses requests skips them, as
-# go's http.ReadRequest does.
+# rfc 9112 2-7 and rfc 9110 for the field checks. `head` runs from the request
+# line through the empty line that ends the head. `server` adds the Host checks
+# an origin server makes (rfc 9112 3.2): a reader that only parses requests
+# skips them, as go's http.ReadRequest does.
 #
 # a failure carries the status it should be answered with; see
 # request_error_status.
-fn parse_request_head(raw: Bytes, server: Bool) -> RequestHead!:
-    # rfc 9112 2.2: empty lines before the request line are ignored
-    skipped := skip_empty_lines(raw, 0)
-    mut head := raw
-    if skipped > 0:
-        head = raw.slice(skipped, raw.len())
+fn parse_request_head(head: Bytes, server: Bool) -> RequestHead!:
     n := head.len()
 
     # request-line = method SP request-target SP HTTP-version (rfc 9112 3)
@@ -2573,9 +2565,9 @@ fn response_failure(message: String) -> String:
     return message
 
 # check a response head (rfc 9112 4, 5) and work out how its body is framed
-# (rfc 9112 6.3). `raw` runs through the empty line that ends the head, and
-# `method` is the method of the request it answers, since the answer to HEAD
-# never has a body.
+# (rfc 9112 6.3). `head` runs from the status line through the empty line that
+# ends the head, and `method` is the method of the request it answers, since
+# the answer to HEAD never has a body.
 #
 # the status line is HTTP/1.x, a space, three digits, and an optional reason
 # after another space. the field lines get the checks a request's get. a
@@ -2583,11 +2575,7 @@ fn response_failure(message: String) -> String:
 # different Content-Length values, is refused: either is how one response is
 # made to read as two. a transfer coding other than chunked is refused as
 # net/http refuses it.
-fn parse_response_head(raw: Bytes, method: String) -> ResponseHead!:
-    skipped := skip_empty_lines(raw, 0)
-    mut head := raw
-    if skipped > 0:
-        head = raw.slice(skipped, raw.len())
+fn parse_response_head(head: Bytes, method: String) -> ResponseHead!:
     n := head.len()
     # a head always ends with its empty line; one that does not is what
     # arrived before the peer closed
@@ -2733,9 +2721,7 @@ fn parse_response_headers_all(raw_head: Bytes) -> ParsedResponseHeaders:
     mut line_start := headers_block_start(raw_head)
     hend := headers_block_end(raw_head)
     while line_start < hend:
-        mut nl := find_byte(raw_head, line_start, 10)
-        if nl < 0 or nl > hend:
-            nl = hend
+        nl := header_line_break(raw_head, line_start, hend)
         line_end := trim_trailing_cr(raw_head, line_start, nl)
         if line_end > line_start:
             colon := find_byte(raw_head, line_start, 58)
@@ -4064,357 +4050,74 @@ fn connection_value(wants_close: Bool, http10: Bool, resp: HttpResponse) -> Stri
 fn connection_value_for(req: HttpRequestBytes, resp: HttpResponse) -> String:
     return connection_value(request_prefers_close(req), req.version_text == "HTTP/1.0", resp)
 
-# one read through the end of a request head, with the reader's cap failure
-# reported as the head limit. the cap bounds an endless head (slowloris, memory
-# exhaustion). a head whose end sits inside the chunk that crossed the cap is
-# refused too.
+# a refused request ends its reader, and what the reader had cached is dropped.
+# where the next request starts is unknown then, so reading on could take bytes
+# that a client smuggled in for one. ending a reader leaves its source open, so
+# the caller can still answer. a failure of the source before or inside a head
+# refuses nothing, and the head can be read again.
+fn refuse_long_head(reader: BufferedBytesReader) -> String:
+    reader.free()
+    return HEADER_LIMIT_MESSAGE
+
+# why a head could not be read: it is over the reader's limit, or the source
+# failed, as at a dropped socket or a deadline.
+fn head_read_failure(reader: BufferedBytesReader, err: String) -> String:
+    return if io.is_read_until_limit_error(err): refuse_long_head(reader) else: err
+
+# one read through the end of a request head. the cap bounds an endless head
+# (slowloris, memory exhaustion). a head whose end sits inside the chunk that
+# crossed the cap is refused too.
 fn read_head_once(src: ByteSource, cap: Int) -> Bytes!:
-    head := source_read_head(src, cap)
-    if head.is_err:
-        # any other failure, a dropped socket or a deadline, passes through
-        if io.is_read_until_limit_error(head.err):
-            fail HEADER_LIMIT_MESSAGE
-        fail head.err
-    if head.ok.len() > cap:
-        fail HEADER_LIMIT_MESSAGE
-    return head.ok
+    head := source_read_head(src, cap) catch err:
+        fail head_read_failure(src.reader, err)
+    if head.len() > cap:
+        fail refuse_long_head(src.reader)
+    return head
+
+# the head that follows the empty lines `first` starts with. those that come
+# on their own count towards the cap, or a peer could send them forever.
+fn skip_to_head(first: Bytes, src: ByteSource, cap: Int) -> Bytes!:
+    mut head := first
+    mut skipped := 0
+    while head.len() > 0 and empty_lines_len(head) == head.len():
+        skipped += head.len()
+        if skipped > cap:
+            fail refuse_long_head(src.reader)
+        head = read_head_once(src, cap)!
+    return without_empty_lines(head)
 
 # the next message head, at most `cap` bytes: a request head on the server, a
-# response head when the client reads one. empty lines before it are
-
-# skipped (rfc 9112 2.2), up to the same cap; a head is read in one call
-# either way, since the readers find its end in what they already hold and
-# keep the rest for the body. an empty result means the peer closed with
-# nothing pending.
+# response head when the client reads one. it is read in one call, since the
+# readers find its end in what they already hold and keep the rest for the
+# body. an empty result means the peer closed with nothing pending.
 fn read_request_head(src: ByteSource, cap: Int) -> Bytes!:
-    mut head := read_head_once(src, cap)!
-    mut skipped := 0
-    while only_empty_lines(head):
-        skipped = skipped + head.len()
-        if skipped > cap:
-            fail HEADER_LIMIT_MESSAGE
-        head = read_head_once(src, cap)!
+    head := read_head_once(src, cap)!
+    if starts_with_eol(head):
+        return skip_to_head(head, src, cap)
     return head
-
-fn read_head_once_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
-    head := reader.read_head_bounded(cap) catch err:
-        if io.is_read_until_limit_error(err):
-            fail HEADER_LIMIT_MESSAGE
-        fail err
-    if head.len() > cap:
-        fail HEADER_LIMIT_MESSAGE
-    return head
-
-fn read_request_head_reader(reader: BufferedBytesReader, cap: Int) -> Bytes!:
-    mut head := read_head_once_reader(reader, cap)!
-    if head.is_empty():
-        return head
-    first := head[0]
-    if first != 10 and first != 13:
-        return head
-    mut skipped := 0
-    while only_empty_lines(head):
-        skipped = skipped + head.len()
-        if skipped > cap:
-            fail HEADER_LIMIT_MESSAGE
-        head = read_head_once_reader(reader, cap)!
-    return head
-
-# Read and parse one request directly from a buffered bytes reader via a single
-# fused RFC 9112 pass over the reader's inline cache, falling back to
-# `read_request_head_reader` only when a head spans chunk boundaries or starts
-# with leading empty lines.
-fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
-    tchar := HTTP_TCHAR_TABLE
-    mut pass := 0
-    while pass < 2:
-        direct := pass == 0
-        mut buf := bytes.empty()
-        mut start := 0
-        if direct:
-            avail := reader.fill_if_empty()!
-            if avail <= 0:
-                return empty_request()
-            buf = reader.cached_bytes()
-            start = reader.cached_cursor()
-            if buf[start] == 10 or buf[start] == 13:
-                pass = 1
-                continue
-        else:
-            raw := read_request_head_reader(reader, MAX_HEADER_BYTES)!
-            if raw.is_empty():
-                return empty_request()
-            skipped := skip_empty_lines(raw, 0)
-            if skipped > 0:
-                buf = raw.slice(skipped, raw.len())
-            else:
-                buf = raw
-            start = 0
-
-        n := buf.len()
-        mut pos := start
-        mut method_end := start
-        mut is_connect := false
-        mut method_text := ""
-        if pos + 5 <= n and bytes_read_word(buf, pos, 4) == 542393671:
-            method_end = pos + 3
-            method_text = "GET"
-            pos = pos + 4
-        else:
-            while pos < n and tchar[buf[pos]] != 0:
-                pos += 1
-            method_end = pos
-            if pos >= n:
-                if direct:
-                    pass = 1
-                    continue
-                fail bad_request("malformed request line")
-            if method_end == start or buf[pos] != 32:
-                fail bad_request("malformed request line")
-            pos += 1
-            is_connect = (method_end - start) == 7 and bytes_equal_text(buf, start, method_end, "CONNECT")
-
-        target_start := pos
-        target_scan := scan_request_target(buf, target_start, n)
-        pos = target_start + bit_and(target_scan, REQUEST_TARGET_LEN_MASK)
-        query_rel := bit_shr(target_scan, 31)
-        query_pos := if query_rel > 0: target_start + query_rel - 1 else: -1
-        target_end := pos
-        if target_end - target_start > MAX_REQUEST_TARGET_BYTES:
-            fail TARGET_LIMIT_MESSAGE
-        if pos >= n:
-            if direct:
-                pass = 1
-                continue
-            fail bad_request("malformed request line")
-        if target_end == target_start or buf[pos] != 32:
-            fail bad_request("malformed request line")
-        pos += 1
-
-        mut minor := 1
-        if pos + 10 <= n and bytes_read_word(buf, pos, 8) == 3543824036068086856 and buf[pos + 8] == 13 and buf[pos + 9] == 10:
-            pos = pos + 10
-        else:
-            if direct and pos + 10 > n:
-                pass = 1
-                continue
-            if not is_http_version(buf, pos):
-                fail bad_request("malformed http version")
-            major := buf[pos + 5] - 48
-            minor = buf[pos + 7] - 48
-            pos = pos + 8
-            if pos < n and buf[pos] == 13:
-                pos += 1
-            if pos >= n or buf[pos] != 10:
-                fail bad_request("malformed request line")
-            pos += 1
-            if major != 1:
-                fail VERSION_MESSAGE
-
-        mut path_start := target_start
-        mut path_end := target_end
-        mut authority_start := -1
-        mut authority_end := -1
-        mut query_start := -1
-        first := buf[target_start]
-        if is_connect:
-            if first == 47 or not valid_host(buf, target_start, target_end):
-                fail bad_request("CONNECT needs an authority-form target")
-            authority_start = target_start
-            authority_end = target_end
-            path_start = target_start
-            path_end = target_start
-        elif first == 47:
-            if query_pos >= 0:
-                path_end = query_pos
-                query_start = query_pos + 1
-        elif first == 42 and target_end == target_start + 1:
-            if not bytes_equal_text(buf, start, method_end, "OPTIONS"):
-                fail bad_request("only OPTIONS may use the asterisk-form target")
-        else:
-            mut i := target_start
-            while i < target_end and buf[i] != 58:
-                i += 1
-            scheme_matches := header_name_matches(buf, target_start, i, "http") or header_name_matches(buf, target_start, i, "https")
-            if not scheme_matches or i + 3 > target_end or buf[i + 1] != 47 or buf[i + 2] != 47:
-                fail bad_request("malformed request target")
-            authority_start = i + 3
-            mut j := authority_start
-            while j < target_end and buf[j] != 47 and buf[j] != 63:
-                j += 1
-            authority_end = j
-            if authority_end == authority_start or not valid_host(buf, authority_start, authority_end):
-                fail bad_request("malformed request target authority")
-            path_start = authority_end
-            if query_pos >= 0:
-                path_end = query_pos
-                query_start = query_pos + 1
-
-        # scan header fields directly without allocating FieldScan or RequestHead.
-        mut content_length := -1
-        mut te_seen := false
-        mut te_last_chunked := false
-        mut te_chunked_count := 0
-        mut te_other := false
-        mut need_fallback := false
-        mut head_end_pos := 0
-        while true:
-            if pos >= n:
-                if direct:
-                    need_fallback = true
-                    break
-                fail INCOMPLETE_HEAD_MESSAGE
-            if pos - start > MAX_HEADER_BYTES:
-                fail HEADER_LIMIT_MESSAGE
-            line_start := pos
-            b := buf[pos]
-            if b == 10:
-                head_end_pos = pos + 1
-                break
-            if b == 13:
-                if pos + 1 >= n:
-                    if direct:
-                        need_fallback = true
-                        break
-                    fail bad_request("bare CR in the head")
-                if buf[pos + 1] == 10:
-                    head_end_pos = pos + 2
-                    break
-                fail bad_request("bare CR in the head")
-            if b == 32 or b == 9:
-                fail bad_request("folded or indented header field")
-            while pos < n and tchar[buf[pos]] != 0:
-                pos += 1
-            name_end := pos
-            if pos >= n:
-                if direct:
-                    need_fallback = true
-                    break
-                fail bad_request("malformed header field")
-            if name_end == line_start or buf[pos] != 58:
-                fail bad_request("malformed header field")
-            pos += 1
-            while pos < n and (buf[pos] == 32 or buf[pos] == 9):
-                pos += 1
-            value_start := pos
-            pos = scan_header_value_end(buf, pos, n)
-            if pos >= n:
-                if direct:
-                    need_fallback = true
-                    break
-                fail INCOMPLETE_HEAD_MESSAGE
-            raw_value_end := pos
-            c := buf[pos]
-            if c == 13:
-                if pos + 1 >= n:
-                    if direct:
-                        need_fallback = true
-                        break
-                    fail bad_request("bare CR in a header field")
-                if buf[pos + 1] != 10:
-                    fail bad_request("bare CR in a header field")
-                pos = pos + 2
-            elif c == 10:
-                pos += 1
-            else:
-                fail bad_request("control character in a header field")
-
-            name_len := name_end - line_start
-            if name_len == 14 and is_content_length_name(buf, line_start):
-                mut value_end := raw_value_end
-                while value_end > value_start and (buf[value_end - 1] == 32 or buf[value_end - 1] == 9):
-                    value_end -= 1
-                length := parse_content_length(buf, value_start, value_end)!
-                if content_length >= 0 and length != content_length:
-                    fail bad_request("conflicting Content-Length")
-                content_length = length
-            elif name_len == 17 and header_name_matches(buf, line_start, name_end, "transfer-encoding"):
-                mut value_end := raw_value_end
-                while value_end > value_start and (buf[value_end - 1] == 32 or buf[value_end - 1] == 9):
-                    value_end -= 1
-                te_seen = true
-                mut item := value_start
-                while item <= value_end:
-                    mut item_end := item
-                    while item_end < value_end and buf[item_end] != 44:
-                        item_end += 1
-                    coding_start := trim_ascii_start(buf, item, item_end)
-                    coding_end := trim_ascii_end(buf, coding_start, item_end)
-                    if coding_end > coding_start:
-                        if header_name_matches(buf, coding_start, coding_end, "chunked"):
-                            te_chunked_count += 1
-                            te_last_chunked = true
-                        else:
-                            te_other = true
-                            te_last_chunked = false
-                    item = item_end + 1
-
-        if need_fallback:
-            pass = 1
-            continue
-
-        if head_end_pos - start > MAX_HEADER_BYTES:
-            fail HEADER_LIMIT_MESSAGE
-
-        mut head := buf
-        if direct:
-            reader.advance_cached(head_end_pos - start)
-            head = buf.slice(start, head_end_pos)
-
-        if te_seen:
-            if minor == 0:
-                fail bad_request("Transfer-Encoding on an http/1.0 request")
-            if content_length >= 0:
-                fail bad_request("both Transfer-Encoding and Content-Length")
-            if not te_last_chunked or te_chunked_count > 1:
-                fail bad_request("chunked must be the final transfer coding, applied once")
-            if te_other:
-                fail NOT_IMPLEMENTED_PREFIX + "unsupported transfer coding"
-        if content_length < 0:
-            content_length = 0
-
-        mut body := bytes.empty()
-        if te_seen:
-            body = read_chunked_from(buffered_source(reader), MAX_REQUEST_BODY)!
-        elif content_length > 0:
-            if content_length > MAX_REQUEST_BODY:
-                fail BODY_LIMIT_MESSAGE
-            body = reader.read_exact_bytes(content_length)!
-
-        if method_text == "":
-            method_text = method_text_of(head, method_end - start)!
-        mut path_text := ""
-        if path_start < path_end:
-            path_text = bytes.substring_utf8(buf, path_start, path_end) catch:
-                fail bad_request("request line is not utf-8")
-        if path_text == "" and authority_start >= 0 and path_start == authority_end:
-            path_text = "/"
-        mut query_text := ""
-        if query_start >= 0 and query_start < target_end:
-            query_text = bytes.substring_utf8(buf, query_start, target_end) catch:
-                fail bad_request("request line is not utf-8")
-        mut version_text := "HTTP/1.1"
-        if minor == 0:
-            version_text = "HTTP/1.0"
-        elif minor != 1:
-            version_text = "HTTP/1.{minor}"
-        mut overrides: Map[String, String]? := none
-        if authority_start >= 0:
-            mut host_map: Map[String, String] := {}
-            host_map.insert("Host", head_text(buf, authority_start, authority_end)!)
-            overrides = host_map
-        return HttpRequestBytes(head: head, body: body, method_text: method_text, path_text: path_text, query_text: query_text, version_text: version_text, headers_text: "", body_text_cache: "", header_map: overrides, query_map: none, path_parts_cache: none)
-    return empty_request()
 
 # read one request: the head, checked by parse_request_head, then the body it
-# frames. the stream is left at the start of the next request, so a keep-alive
-# loop never desyncs; on a failure the caller closes the connection.
-fn read_request_from(src: ByteSource) -> HttpRequestBytes!:
-    raw := read_request_head(src, MAX_HEADER_BYTES)!
-    if raw.is_empty():
+# frames. the reader is left at the start of the next request, so a keep-alive
+# loop never desyncs. a refused request ends the reader (see refuse_long_head).
+#
+# these are read_request_head and read_request_body without a ByteSource, which
+# would add about a tenth to the instructions of a small request.
+fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
+    mut head := reader.read_head_bounded(MAX_HEADER_BYTES) catch err:
+        fail head_read_failure(reader, err)
+    if starts_with_eol(head):
+        head = skip_to_head(head, buffered_source(reader), MAX_HEADER_BYTES)!
+    if head.len() == 0:
         return empty_request()
-    parsed := parse_request_head(raw, false)!
-    return request_from_head(parsed, read_request_body(src, parsed, MAX_REQUEST_BODY)!)
+    errdefer reader.free()
+    parsed := parse_request_head(head, false)!
+    mut body := bytes.empty()
+    if parsed.chunked:
+        body = read_chunked_from(buffered_source(reader), MAX_REQUEST_BODY)!
+    elif parsed.content_length > 0:
+        check_declared_length(parsed, MAX_REQUEST_BODY)!
+        body = reader.read_exact_bytes(parsed.content_length)!
+    return request_from_head(parsed, body)
 
 # refuse a declared length over `limit` before anything allocates for it, so
 # a hostile "Content-Length: 10000000000" cannot force a giant allocation.
@@ -4441,21 +4144,21 @@ struct ServerRequest:
 CONTINUE_RESPONSE := "HTTP/1.1 100 Continue\r\n\r\n"
 
 # read one request as the server does: the head, checked with the Host rules,
-# then its body, within the connection's limits. Fused to avoid allocating
-# intermediate FieldScan and RequestHead structs on every server request.
+# then its body, within the connection's limits.
 fn read_server_request(conn: ServerConn, body_due: Int, rearm: Bool) -> ServerRequest!:
     src := conn.src
     config := conn.config
     raw := read_request_head(src, config.max_header_bytes)!
     if raw.is_empty():
         return ServerRequest(empty_request(), true)
+    errdefer src.reader.free()
     parsed := parse_request_head(raw, true)!
 
     if not config.stream_request_bodies:
         check_declared_length(parsed, config.max_body_bytes)!
     if config.write_timeout_ms > 0:
         tcp_set_write_deadline(src.socket, config.write_timeout_ms)
-    has_body := parsed.chunked or parsed.content_length > 0
+    has_body := parsed.has_body()
     if parsed.minor >= 1 and parsed.expect != Expectation.Nothing:
         if parsed.expect != Expectation.Continue:
             fail EXPECTATION_MESSAGE
@@ -4480,13 +4183,14 @@ fn read_server_request(conn: ServerConn, body_due: Int, rearm: Bool) -> ServerRe
 
     return ServerRequest(request_from_head(parsed, body)!, parsed.wants_close)
 
-# like read_request_from, but the body goes to `writer` as it arrives, and the
-# returned request has an empty body. a declared length is held to
+# like read_request_from_reader, but the body goes to `writer` as it arrives,
+# and the returned request has an empty body. a declared length is held to
 # MAX_REQUEST_BODY; a chunked body has no cap.
 fn read_request_into(src: ByteSource, writer: BufferedBytesWriter) -> StreamedHttpRequest!:
     raw := read_request_head(src, MAX_HEADER_BYTES)!
     if raw.is_empty():
         return StreamedHttpRequest(empty_request(), 0)
+    errdefer src.reader.free()
     parsed := parse_request_head(raw, false)!
     check_declared_length(parsed, MAX_REQUEST_BODY)!
     mut body_size := 0
@@ -4505,11 +4209,17 @@ fn read_request_into(src: ByteSource, writer: BufferedBytesWriter) -> StreamedHt
 # instead of buffering forever, and the buffered reader's cursor makes the
 # per-character reads linear, not quadratic. end of stream returns what
 # arrived, and a CR before the newline is dropped, exactly like `read_line`.
+#
+# a failure ends the reader (see refuse_long_head), unless a deadline passed
+# before the first character of the line.
 fn read_head_line_bounded(reader: BufferedReader, cap: Int) -> String!:
     mut parts: List[String] := []
     mut pending := 0
     while true:
-        piece := reader.read(1)!
+        piece := reader.read(1) catch err:
+            if pending > 0 or err != TIMED_OUT:
+                reader.close()
+            fail err
         if piece == "":
             return parts.join("")
         # `ord(piece[0])` reads the first byte in place; a multi-byte character
@@ -4525,6 +4235,7 @@ fn read_head_line_bounded(reader: BufferedReader, cap: Int) -> String!:
         parts.push(piece)
         pending = pending + piece.len()
         if pending > cap:
+            reader.close()
             fail HEADER_LIMIT_MESSAGE
     return ""
 
@@ -4533,6 +4244,7 @@ fn read_request_from_buffered_string(reader: BufferedReader) -> HttpRequestBytes
     request_line := read_head_line_bounded(reader, MAX_HEADER_BYTES)!
     if request_line == "":
         return empty_request()
+    errdefer reader.close()
     raw := bytes.buffer_with_capacity(1024)
     defer raw.free()
     raw.write(bytes.from_string_utf8(request_line + crlf))!
@@ -5288,65 +5000,23 @@ pub fn send_response_bytes(fd: Int, response: Bytes) -> Int!:
 pub fn send_response(fd: Int, response: String) -> Int!:
     return send_response_bytes(fd, bytes.from_string_utf8(response))
 
-# the header fields of a response head as a map. a repeated name keeps its last
-# value.
-fn response_headers_map(raw_head: Bytes) -> Map[String, String]:
-    mut result: Map[String, String] := {}
-    # the names so far, to find a repeat in any case. the last one wins, under
-    # the spelling it arrived with.
-    mut names: List[String] := []
-    hdrs := headers_bytes(raw_head)
-    mut line_start := 0
-    mut pos := 0
-    while pos <= hdrs.len():
-        at_end := pos == hdrs.len()
-        mut at_nl := false
-        if not at_end:
-            at_nl = hdrs[pos] == 10
-        if at_end or at_nl:
-            line_end := trim_trailing_cr(hdrs, line_start, pos)
-            if line_end > line_start:
-                line_text := decode_utf8(hdrs.slice(line_start, line_end)) catch ""
-                colon := line_text.index_of(":")
-                if colon > 0:
-                    name := line_text.substring(0, colon).trim()
-                    mut i := 0
-                    while i < names.len() and not header_key_matches(names[i], name):
-                        i += 1
-                    if i < names.len():
-                        result.remove(names[i])
-                        names[i] = name
-                    else:
-                        names.push(name)
-                    result.insert(name, line_text.substring(colon + 1, line_text.len()).trim())
-            line_start = pos + 1
-        pos += 1
-    return result
-
 # every header field in a response or request head, in wire order, preserving
 # spelling and repeated names.
 fn head_raw_headers(raw_head: Bytes) -> List[HeaderField]:
     mut result: List[HeaderField] := []
-    hdrs := headers_bytes(raw_head)
-    mut line_start := 0
-    mut pos := 0
-    while pos <= hdrs.len():
-        at_end := pos == hdrs.len()
-        mut at_nl := false
-        if not at_end:
-            at_nl = hdrs[pos] == 10
-        if at_end or at_nl:
-            line_end := trim_trailing_cr(hdrs, line_start, pos)
-            if line_end > line_start:
-                colon := find_byte(hdrs, line_start, 58)
-                if colon > line_start and colon < line_end:
-                    name := (decode_utf8(hdrs.slice(line_start, colon)) catch "").trim()
-                    if name != "":
-                        value_start := trim_ascii_start(hdrs, colon + 1, line_end)
-                        value_end := trim_ascii_end(hdrs, value_start, line_end)
-                        result.push(HeaderField(name, decode_utf8(hdrs.slice(value_start, value_end)) catch ""))
-            line_start = pos + 1
-        pos += 1
+    mut line_start := headers_block_start(raw_head)
+    hend := headers_block_end(raw_head)
+    while line_start < hend:
+        nl := header_line_break(raw_head, line_start, hend)
+        line_end := trim_trailing_cr(raw_head, line_start, nl)
+        colon := find_byte(raw_head, line_start, 58)
+        if colon > line_start and colon < line_end:
+            name := (decode_utf8(raw_head.slice(line_start, colon)) catch "").trim()
+            if name != "":
+                value_start := trim_ascii_start(raw_head, colon + 1, line_end)
+                value_end := trim_ascii_end(raw_head, value_start, line_end)
+                result.push(HeaderField(name, decode_utf8(raw_head.slice(value_start, value_end)) catch ""))
+        line_start = nl + 1
     return result
 
 # parses a raw http response payload into a structured response. the head is
@@ -5524,25 +5194,13 @@ fn request_sends_chunked(req: ClientRequest) -> Bool:
     for item in req.extra_headers:
         if header_key_matches(item.name, "Transfer-Encoding"):
             te = item.value
-    return te.trim().to_lower() == "chunked"
+    return te != "" and te.trim().to_lower() == "chunked"
 
 # whether a request with an empty body still says Content-Length: 0. as in
 # net/http, only the methods that expect a body do.
 fn method_expects_body(method: String) -> Bool:
     return method == "POST" or method == "PUT" or method == "PATCH"
 
-# the head of `req` for the request-target `target`. the request's own fields
-# are written with CR, LF and NUL stripped, then Host when the request names
-# none, `connection` when it is not empty and the request names no
-# Connection, Accept-Encoding: gzip when `accept_gzip` is set and the request
-# names none, and the framing of the body. a Content-Length or
-# Transfer-Encoding the request names is replaced by the framing that matches
-# the body. an empty Host or Connection counts as not named and writes no line
-# of its own. an empty Accept-Encoding is kept, since it asks for no encoding
-# (rfc 9110 12.5.3). a field name that is not a token fails the request.
-# write the head of `req` for `target` directly into `out`. returns bit flags:
-# bit 0 = request body must be sent chunked, bit 1 = request's own Connection
-# header asks to close.
 # RFC 9112 §3.2: request-target is non-empty visible ASCII without whitespace or CTLs.
 fn is_valid_request_target(target: String) -> Bool:
     if target.len() == 0:
@@ -5559,107 +5217,83 @@ fn is_valid_authority_str(authority: String) -> Bool:
     b := bytes.from_string_utf8(authority)
     return valid_host(b, 0, b.len())
 
+# what the fields that a request names itself say about the rest of its head.
+OWN_HOST := 1
+OWN_CONNECTION := 2
+OWN_CLOSE := 4
+OWN_ACCEPT_ENCODING := 8
+
+# the OWN_ bits of one field. an empty Host or Connection counts as not named.
+# an empty Accept-Encoding does count, since it asks for no encoding (rfc 9110
+# 12.5.3).
+fn own_field_bits(name: String, value: String) -> Int!:
+    if not is_field_name(name):
+        fail "invalid header field name: " + strip_header_controls(name)
+    if header_key_matches(name, "Accept-Encoding"):
+        return OWN_ACCEPT_ENCODING
+    if value == "":
+        return 0
+    if header_key_matches(name, "Host"):
+        return OWN_HOST
+    if header_key_matches(name, "Connection"):
+        raw := bytes.from_string_utf8(value)
+        closes := list_has_token(raw, 0, raw.len(), "close")
+        return if closes: OWN_CONNECTION + OWN_CLOSE else: OWN_CONNECTION
+    return 0
+
+# write one of the request's own fields, with CR, LF and NUL stripped. framing
+# is left to write_request_head_into, and a field that counts as not named
+# writes no line.
+fn write_own_field(out: ByteBuffer, name: String, value: String):
+    if header_key_matches(name, "Content-Length") or header_key_matches(name, "Transfer-Encoding"):
+        return
+    if value == "" and (header_key_matches(name, "Host") or header_key_matches(name, "Connection")):
+        return
+    out.write_string_utf8(name) catch 0
+    out.write_word(8250, 2)
+    out.write_string_utf8(strip_header_controls(value)) catch 0
+    out.write_word(2573, 2)
+
+# write the head of `req` for the request-target `target` into `out`: Host when
+# the request names none, the request's own fields, `connection` when it is not
+# empty and the request names no Connection, Accept-Encoding: gzip when
+# `accept_gzip` is set and the request names none, and the framing that matches
+# the body, whatever Content-Length or Transfer-Encoding the request names. a
+# field name that is not a token fails the request.
+#
+# returns bit flags: bit 0 = the body must be sent chunked, bit 1 = the
+# request's own Connection header asks to close.
 fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Int!:
     if not is_field_name(req.method):
         fail "http: invalid request method"
     if not is_valid_request_target(target):
         fail "http: invalid request target"
-    mut has_host := false
-    mut has_connection := false
-    mut has_accept_encoding := false
-    mut req_wants_close := false
-    has_map := req.headers.len() > 0
-    if has_map:
-        names := req.headers.keys()
-        for key in names:
-            if not is_field_name(key):
-                fail "invalid header field name: " + strip_header_controls(key)
-            if header_key_matches(key, "Host"):
-                has_host = has_host or req.headers[key] != ""
-            elif header_key_matches(key, "Connection"):
-                cv := req.headers[key]
-                if cv != "":
-                    has_connection = true
-                    cb := bytes.from_string_utf8(cv)
-                    if list_has_token(cb, 0, cb.len(), "close"):
-                        req_wants_close = true
-            elif header_key_matches(key, "Accept-Encoding"):
-                has_accept_encoding = true
-        for item in req.extra_headers:
-            if not is_field_name(item.name):
-                fail "invalid header field name: " + strip_header_controls(item.name)
-            if header_key_matches(item.name, "Host"):
-                has_host = has_host or item.value != ""
-            elif header_key_matches(item.name, "Connection"):
-                if item.value != "":
-                    has_connection = true
-                    cb := bytes.from_string_utf8(item.value)
-                    if list_has_token(cb, 0, cb.len(), "close"):
-                        req_wants_close = true
-            elif header_key_matches(item.name, "Accept-Encoding"):
-                has_accept_encoding = true
-
-        out.write_string_utf8(req.method) catch 0
-        out.write_word(32, 1)
-        out.write_string_utf8(target) catch 0
-        out.write_string_utf8(" HTTP/1.1\r\n") catch 0
-        if not has_host:
-            host_val := host_header_value(req.host, req.port, req.use_tls)
-            if not is_valid_authority_str(host_val):
-                fail "http: invalid request host"
-            out.write_string_utf8("Host: ") catch 0
-            out.write_string_utf8(host_val) catch 0
-            out.write_word(2573, 2)
-        for key in names:
-            if header_key_matches(key, "Content-Length") or header_key_matches(key, "Transfer-Encoding"):
-                continue
-            val := req.headers[key]
-            if val == "" and (header_key_matches(key, "Host") or header_key_matches(key, "Connection")):
-                continue
-            out.write_string_utf8(key) catch 0
-            out.write_word(8250, 2)
-            out.write_string_utf8(strip_header_controls(val)) catch 0
-            out.write_word(2573, 2)
-    else:
-        for item in req.extra_headers:
-            if not is_field_name(item.name):
-                fail "invalid header field name: " + strip_header_controls(item.name)
-            if header_key_matches(item.name, "Host"):
-                has_host = has_host or item.value != ""
-            elif header_key_matches(item.name, "Connection"):
-                if item.value != "":
-                    has_connection = true
-                    cb := bytes.from_string_utf8(item.value)
-                    if list_has_token(cb, 0, cb.len(), "close"):
-                        req_wants_close = true
-            elif header_key_matches(item.name, "Accept-Encoding"):
-                has_accept_encoding = true
-
-        out.write_string_utf8(req.method) catch 0
-        out.write_word(32, 1)
-        out.write_string_utf8(target) catch 0
-        out.write_string_utf8(" HTTP/1.1\r\n") catch 0
-        if not has_host:
-            host_val := host_header_value(req.host, req.port, req.use_tls)
-            if not is_valid_authority_str(host_val):
-                fail "http: invalid request host"
-            out.write_string_utf8("Host: ") catch 0
-            out.write_string_utf8(host_val) catch 0
-            out.write_word(2573, 2)
+    mut own := 0
+    names := req.headers.keys()
+    for name in names:
+        own = bit_or(own, own_field_bits(name, req.headers[name])!)
     for item in req.extra_headers:
-        if header_key_matches(item.name, "Content-Length") or header_key_matches(item.name, "Transfer-Encoding"):
-            continue
-        if item.value == "" and (header_key_matches(item.name, "Host") or header_key_matches(item.name, "Connection")):
-            continue
-        out.write_string_utf8(item.name) catch 0
-        out.write_word(8250, 2)
-        out.write_string_utf8(strip_header_controls(item.value)) catch 0
+        own = bit_or(own, own_field_bits(item.name, item.value)!)
+    out.write_string_utf8(req.method) catch 0
+    out.write_word(32, 1)
+    out.write_string_utf8(target) catch 0
+    out.write_string_utf8(" HTTP/1.1\r\n") catch 0
+    if bit_and(own, OWN_HOST) == 0:
+        host_val := host_header_value(req.host, req.port, req.use_tls)
+        if not is_valid_authority_str(host_val):
+            fail "http: invalid request host"
+        out.write_string_utf8("Host: ") catch 0
+        out.write_string_utf8(host_val) catch 0
         out.write_word(2573, 2)
-    if connection != "" and not has_connection:
+    for name in names:
+        write_own_field(out, name, req.headers[name])
+    for item in req.extra_headers:
+        write_own_field(out, item.name, item.value)
+    if connection != "" and bit_and(own, OWN_CONNECTION) == 0:
         out.write_string_utf8("Connection: ") catch 0
         out.write_string_utf8(connection) catch 0
         out.write_word(2573, 2)
-    if accept_gzip and not has_accept_encoding:
+    if accept_gzip and bit_and(own, OWN_ACCEPT_ENCODING) == 0:
         out.write_string_utf8("Accept-Encoding: gzip\r\n") catch 0
     chunked := request_sends_chunked(req)
     if chunked:
@@ -5669,12 +5303,7 @@ fn write_request_head_into(out: ByteBuffer, req: ClientRequest, target: String, 
         out.write_string_utf8(req.body.len().to_string()) catch 0
         out.write_word(2573, 2)
     out.write_word(2573, 2)
-    mut flags := 0
-    if chunked:
-        flags = flags + 1
-    if req_wants_close:
-        flags = flags + 2
-    return flags
+    return (if chunked: 1 else: 0) + (if bit_and(own, OWN_CLOSE) != 0: 2 else: 0)
 
 fn request_head_bytes(req: ClientRequest, target: String, connection: String, accept_gzip: Bool) -> Bytes!:
     out := bytes.buffer_with_capacity(512)
@@ -6296,13 +5925,7 @@ impl ClientRequest:
         return send_request_wire_into(current, server_name, config, writer, false)
 
     fn send_to_file(output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_into(writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_into(writer))
 
     fn send_tls_to_file(output_path: String) -> StreamedHttpResponse!:
         config := tls.client_config()!
@@ -6310,13 +5933,7 @@ impl ClientRequest:
         return self.send_tls_to_file_with_config(self.host, config, output_path)
 
     fn send_tls_to_file_with_config(server_name: String, config: tls.Config, output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_tls_into_with_config(server_name, config, writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_tls_into_with_config(server_name, config, writer))
 
     fn send_bytes() -> Bytes!:
         return self.send()!.body_bytes()
@@ -6351,13 +5968,7 @@ impl ClientConn:
         return read_response_into_from(buffered_source(self.reader), req.method, writer)
 
     fn send_to_file(req: ClientRequest, output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_into(req, writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_into(req, writer))
 
 # the socket only: the reader's and writer's entries live in the registry of
 # the task that built them, and a drop can run on another task, where the same
@@ -6380,13 +5991,7 @@ impl TlsClientConn:
         return read_response_into_from(tls_source(self.conn), req.method, writer)
 
     fn send_to_file(req: ClientRequest, output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_into(req, writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_into(req, writer))
 
 # ===============================================================
 # Client
@@ -6796,7 +6401,7 @@ fn open_tunnel(stream: TcpStream, req: ClientRequest, proxy_auth: String) -> Int
         done = c == 10 and (prev == 10 or (prev == 13 and prev2 == 10))
         prev2 = prev
         prev = c
-    parsed := parse_response_head(buf.bytes(), "CONNECT")!
+    parsed := parse_response_head(without_empty_lines(buf.bytes()), "CONNECT")!
     if parsed.status < 200 or parsed.status >= 300:
         fail "http: proxy refused the tunnel with status {parsed.status}"
     return parsed.status
@@ -6921,13 +6526,7 @@ impl Client:
 
     # send `req` and write the body of the final response to a file.
     fn send_to_file(req: ClientRequest, output_path: String) -> StreamedHttpResponse!:
-        file := fs.create(output_path)!
-        defer file.close()
-        writer := output_file_writer(file)
-        defer writer.free()
-        streamed := self.send_into(req, writer)!
-        writer.flush()!
-        return streamed
+        return into_file(output_path, fn(writer: BufferedBytesWriter) => self.send_into(req, writer))
 
     fn get(raw_url: String) -> HttpResponse!:
         return self.send(new_request("GET", raw_url)!)
@@ -8783,7 +8382,7 @@ test "proxy_for follows net/http's NO_PROXY rules":
 test "response headers keep the last of a repeated name, in any case":
     crlf := "\r" + "\n"
     head := "HTTP/1.1 200 OK" + crlf + "Content-Length: 1" + crlf + "X-A: one" + crlf + "content-length: 2" + crlf + "x-a: two" + crlf + "X-A: three" + crlf + "X-B: b" + crlf + crlf
-    headers := response_headers_map(bytes.from_string_utf8(head))
+    headers := parse_response_headers_all(bytes.from_string_utf8(head)).headers
     assert_eq(headers.len(), 3)
     assert_eq(headers["content-length"], "2")
     assert_eq(headers["X-A"], "three")
@@ -9111,8 +8710,7 @@ fn serve_https_smuggle_test(listener: tls.Listener):
     while conn_num < 2:
         conn := tls.accept(listener) catch:
             return
-        req := read_request_from(tls_source(conn))
-        if req.is_ok:
+        if read_request_head(tls_source(conn), MAX_HEADER_BYTES).is_ok:
             if conn_num == 0:
                 # coalesce a valid first response and a smuggled trailing response in
                 # the same TLS record so the client's tls.Conn buffers the trailing

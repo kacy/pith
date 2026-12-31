@@ -137,10 +137,13 @@ error[E203]: duplicate definition of 'size', which line 1 defines too
          ^
 ```
 
-Importing one name from two modules is the same error, and
-`from shapes import area as shape_area` gives one of them another name. When two
-modules imported with `*` declare the same name, the first one wins. A declaration in
-the module itself wins over both, and so does an import by name.
+An import gives the module a name too, so it can't be one that another import or a
+declaration of the module has. `from shapes import area as shape_area` gives an import
+another name. The same goes for the names of modules: `import a.shapes` and
+`import b.shapes` need an `as` in one of them.
+
+`import *` leaves out the names that the module declares or imports by name. When two
+modules imported with `*` declare the same name, the first one wins.
 
 Two fields of a struct can't have the same name either, nor can two variants of an
 enum or two parameters of a function. A `guard` block declares its lock as a field,
@@ -152,6 +155,9 @@ error[E203]: duplicate definition of 'mu', which line 2 defines too
               ^
   fix: take out the other `mu`: `guard mu:` declares the lock itself
 ```
+
+A pattern can't give one name to two of its values, as in `Shape.Pair(x, x)`,
+`(x, x) := pair` or `for x, x in map`. Write `_` for a value that isn't needed.
 
 Inside a function, a second binding with the same name is accepted. One in a nested
 block has a slot of its own and hides the outer one until the block ends.
@@ -615,6 +621,8 @@ interface. Add the missing associated type binding inside the `impl` block.
 
 ```
 error[E229]: impl of Source for Shelf is missing associated type: Item
+  11 | impl Source for Shelf:
+            ^
 ```
 
 (Using `self` outside a method body reports `E201`, `undefined variable: self`.)

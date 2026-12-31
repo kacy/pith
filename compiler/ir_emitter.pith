@@ -1,18 +1,19 @@
 # ir_emitter.pith - public IR emitter entrypoint
 #
 # the driver's whole view of the emitter: the per-build and per-module
-# setters and emit_ir. the lowering itself lives in ir_module_emit and ir_lower and
+# setters and emit_ir_lines. the lowering itself lives in ir_module_emit and ir_lower and
 # its satellites, which can change shape without touching the driver.
 
 import ir_state as state
 import ir_builder as builder
+import ir_inline_maps as inline_maps
 import ir_module_emit as module_emit
 from ir_display_emit import ir_reset_text_fns
 
 # declare the modules this one imports directly, as parallel lists of
 # ast root index and resolved module path. their declarations become
 # resolvable names, so a call the checker accepted has a symbol to
-# lower to. emit_ir clears this, so set it again before every module.
+# lower to. emit_ir_lines clears this, so set it again before every module.
 pub fn set_import_roots(roots: List[Int], paths: List[String]):
     state.set_import_roots(roots, paths)
 
@@ -20,7 +21,7 @@ pub fn set_import_roots(roots: List[Int], paths: List[String]):
 # direct imports. impl-method collection needs the whole graph, since a
 # method can live in an impl block a module away from both the struct's
 # declaration and the call site. set once per build: unlike the import
-# roots, this survives emit_ir. when left empty, impl collection falls
+# roots, this survives emit_ir_lines. when left empty, impl collection falls
 # back to the direct import roots.
 pub fn set_all_module_roots(roots: List[Int], paths: List[String]):
     state.set_all_module_roots(roots, paths)
@@ -35,14 +36,14 @@ pub fn set_entry_root(root: Int):
 # the resolved path of the module about to be emitted; "" for the entry
 # file. it lets an impl target declared in this module win over another
 # module that registered the same name globally. it is not cleared by
-# emit_ir, so a caller emitting several modules must set it each time
+# emit_ir_lines, so a caller emitting several modules must set it each time
 # or the previous module's path leaks into the next.
 pub fn set_current_module_path(path: String):
     state.set_current_module_path(path)
 
-# switch the next emit_ir to a test build: `test` blocks are lowered to
+# switch the next emit_ir_lines to a test build: `test` blocks are lowered to
 # functions and a generated main runs them, while the module's own main
-# is skipped. off, `test` blocks emit nothing. emit_ir turns this back
+# is skipped. off, `test` blocks emit nothing. emit_ir_lines turns this back
 # off, so set it per module, and only for the module under test, which
 # is why imported modules are emitted with it false.
 pub fn set_test_mode(enabled: Bool):
@@ -57,7 +58,7 @@ pub fn set_count_marks(enabled: Bool):
 # for a program that isn't built for its tests. a test build reports it with
 # every result and as the file of a failing assertion's position, neither of
 # which the built binary could work out for itself. set once per build;
-# emit_ir does not clear it.
+# emit_ir_lines does not clear it.
 pub fn set_test_source_file(path: String):
     state.set_test_source_file(path)
 
@@ -82,7 +83,12 @@ pub fn set_startup_order(paths: List[String]):
 # clear what the emitter keeps over a whole program, before a combined build.
 pub fn reset_startup_init_funcs():
     state.reset_startup_init_funcs()
+    inline_maps.ir_reset_inline_maps()
     ir_reset_text_fns()
+
+# classify value-safe structs eligible for inline map storage across the program.
+pub fn analyze_inline_maps(is_library: Bool):
+    inline_maps.ir_analyze_inline_maps(is_library)
 
 # enable cross-module string table deduplication for a combined build.
 pub fn begin_combined_strings():
@@ -100,18 +106,11 @@ pub fn set_reachable_nodes(nodes: Map[Int, Bool]):
 pub fn clear_reachable_nodes():
     state.clear_reachable_nodes()
 
-# lower one checked module, given its ast root, to a list of IR lines.
+# lower one checked module, given its ast root, to the lines of its text ir. the module must
+# already have passed the checker (emission reads its recorded types), and the setters above have
+# to be applied first, because they are the only source of cross-module names. phases run in order:
+# collect import metadata, then declaration metadata, then emit globals and top-level items in
+# declaration order, and last the string table. a program is one call for each module: per-module
+# state is reset on entry, and the import roots and test mode are consumed on the way out.
 pub fn emit_ir_lines(root_idx: Int) -> List[String]:
     return module_emit.emit_ir_lines(root_idx)
-
-# lower one checked module, given its ast root, to text ir as
-# newline-joined lines. the module must already have passed the
-# checker (emission reads its recorded types) and the setters above
-# must be applied first, because they are the only source of
-# cross-module names. phases run in order: collect import metadata, then
-# declaration metadata, then emit globals and top-level items in
-# declaration order, and last the string table. emitting several modules means calling this once
-# per module; per-module state is reset on entry and the import roots
-# and test mode are consumed on the way out.
-pub fn emit_ir(root_idx: Int) -> String:
-    return module_emit.emit_ir(root_idx)

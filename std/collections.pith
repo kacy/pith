@@ -493,13 +493,11 @@ pub fn filter_entries[K, V](items: Map[K, V], keep: fn(K, V) -> Bool) -> Map[K, 
 #
 # it looks for the ascending and strictly descending runs the input already
 # has before it merges anything, so an input that is already ordered, or
-# exactly reversed, costs one linear scan instead of n log n comparisons. that
-# was the one shape the plain bottom-up merge lost on: the insertion sort it
-# replaced probed once per element on a reverse-sorted input and beat it below
-# ten thousand elements (#1096). the scan gives up early on an input with no
-# runs in it, so a shuffled input pays about eight comparisons for the attempt
-# and then sorts exactly as it did before. the answer is the same whichever
-# path it takes, since a stable sort has only one.
+# exactly reversed, costs one linear scan instead of n log n comparisons. the
+# scan gives up early on an input with no runs in it, so a shuffled input pays
+# about eight comparisons for the attempt before bottom_up_positions sorts it.
+# the answer is the same whichever path it takes, since a stable sort has only
+# one.
 #
 # sorting positions is what keeps the ownership cost down: a merge pass moves
 # nothing but an Int, so no element is retained or released while the sort
@@ -676,6 +674,7 @@ fn detect_runs[T](items: List[T], less: fn(T, T) -> Bool, n: Int) -> List[Int]:
 # the plain bottom-up merge: insertion-sort blocks of 16 first (eliminating the
 # first four merge passes), then double the run width each pass while carrying
 # the head element of each side so the unchanged side is never reloaded.
+# sorted_positions merges its runs itself, since one loop for both was slower here.
 fn bottom_up_positions[T](items: List[T], less: fn(T, T) -> Bool, positions: List[Int], n: Int) -> List[Int]:
     mut src := positions
     mut block := 0

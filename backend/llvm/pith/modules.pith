@@ -7,7 +7,7 @@
 import std.bytes as bytes
 from std.collections import any
 from declarations import Literal
-from lower import lower_function
+from lower_function import lower_function
 from lowering import parameter_types, return_type
 from program import APPENDS, COPIED_LINES, IrFunction, Program
 from text import sorted_names
@@ -160,7 +160,9 @@ pub fn new_module_writer(program: Program) -> ModuleWriter!:
     for function in program.imports:
         start = start + declaration_of(program, function)
     writer := ModuleWriter(program, plan_modules(program), bodies, start, attributes)
-    writer.share_functions()
+    writer.find_homes()
+    writer.choose_copies()
+    writer.find_shared()
     return writer
 
 # the line that declares a function of another module.
@@ -173,19 +175,26 @@ impl ModuleWriter:
     pub fn function_count() -> Int:
         return self.bodies.len()
 
-    # choose what each module gets a copy of, and find the functions that another
-    # module names. only the rest can be private.
-    fn share_functions():
-        for body in self.bodies:
-            body.is_shared = self.program.exports.contains(body.function.name)
+    # note the module of each function.
+    fn find_homes():
         for module, at in self.modules:
             for number in module.members:
                 self.bodies[number].home = at
+
+    # choose the functions that each module gets a copy of. one with a huge function gets
+    # none, but has to know whether that function is recursive.
+    fn choose_copies():
         for module, at in self.modules:
             if module.is_cheap:
                 module.is_recursive = self.is_recursive(module.members[0])
             else:
                 module.copied = self.copies_for(module, at)
+
+    # find the functions that another module names. only the rest can be private.
+    fn find_shared():
+        for body in self.bodies:
+            body.is_shared = self.program.exports.contains(body.function.name)
+        for module, at in self.modules:
             for list in [module.members, module.copied]:
                 for number in list:
                     for callee in self.bodies[number].functions:

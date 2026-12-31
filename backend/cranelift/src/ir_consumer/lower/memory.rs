@@ -5,6 +5,7 @@
 //! `funcref`/`closure_ref`, and stack-framed `closure_stack`/`tuple_stack`.
 
 use super::{FuncLowerer, Global};
+use crate::ir::parse_reg;
 use crate::ir_consumer::fast_paths::jump_with_i64_arg;
 use crate::ir_consumer::instrumentation::{
     cached_data_gv, cached_func_ref, emit_sanitize_check, emit_struct_access_checks,
@@ -13,7 +14,6 @@ use crate::ir_consumer::ir_values::get_reg;
 use crate::ir_consumer::post_passes::loop_hoist::LASTING_FLAGS;
 use crate::CompileError;
 use cranelift::prelude::*;
-use pith_backend_shared::ir::parse_reg;
 use pith_runtime::abi::{
     CLOSURE_CYCLE_FLAGS_OFFSET, CLOSURE_ENV_TAGS_OFFSET, CLOSURE_FUNC_PTR_OFFSET, CLOSURE_MAGIC,
     CLOSURE_MAGIC_OFFSET, CLOSURE_OVERFLOW_OFFSET, CLOSURE_REF_COUNT_OFFSET, CLOSURE_SIZE,

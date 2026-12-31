@@ -1,6 +1,6 @@
 # facts_test.pith - what the checker knows about the runtime's functions
 
-from facts import BUILTIN_FUNCTIONS, COPYING, EVICTING, LIST_STORES, MAP_STORES, NEVER_RETURN, ROLES, Facts, Ownership, ResultValue
+from facts import BUILTIN_FUNCTIONS, CONDITIONAL_TAKES, COPYING, EMPTY_LIST, EVICTING, FILL_LIST, LIST_STORES, MAP_STORES, NEVER_RETURN, OPTIONAL_RESULTS, ROLES, VALUE_READ, WORD_STORE, Facts, Ownership, ResultValue
 import std.fs as fs
 from std.collections import any
 from test_ir import test_facts
@@ -8,9 +8,10 @@ from test_ir import test_facts
 test "every function in a list is one that the runtime, the maps, the channels or the lists have":
     facts := test_facts()!
     mut unknown: List[String] := []
-    for name in NEVER_RETURN:
-        if facts.ownership(name) == none:
-            unknown.push(name)
+    for names in [NEVER_RETURN, CONDITIONAL_TAKES, OPTIONAL_RESULTS, {EMPTY_LIST, FILL_LIST, VALUE_READ, WORD_STORE}]:
+        for name in names:
+            if facts.ownership(name) == none:
+                unknown.push(name)
     for name, _ in ROLES:
         if facts.ownership(name) == none:
             unknown.push(name)

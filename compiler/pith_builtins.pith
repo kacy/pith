@@ -32,7 +32,7 @@ pub CHANNEL := "std.runtime.channel"
 pub LIBRARY_MODULES := [SETS, MAPS, TABLE, CHANNEL, NEW_TEXT, FILES, STANDARD, ENVIRONMENT, LISTS]
 pub LIBRARY := "std.runtime.library"
 # the other modules with functions in the library
-LIBRARY_PARTS := ["std.bytes", "std.c", "std.os.path", "std.runtime.assertions", "std.runtime.fd", "std.runtime.sync", "std.runtime.text", "std.runtime.utf8"]
+LIBRARY_PARTS := ["std.bytes", "std.c", "std.os.path", "std.runtime.assertions", "std.runtime.fd", "std.runtime.memory", "std.runtime.sync", "std.runtime.text", "std.runtime.utf8"]
 
 # how the functions start that are methods of a builtin type: `text.trim()` is a call of
 # `string_trim`
@@ -170,14 +170,31 @@ SHOWS_VALUES := {"to_string", "assert_eq", "assert_ne"}
 LIST_BUILTINS := ["list_join", "list_join_int", "list_join_uint", "list_join_float", "list_slice_copy", "list_copy", "list_move_last", "list_remove", "list_sort_copy", "list_sort_uints_copy", "list_sort_floats_copy", "list_sort_strings_copy", "entries_text", "entries_text_int", "entries_text_uint"]
 
 # what a program does with a Map. `_ikey` is for a number as the key, and `_bkey` for Bytes.
-MAP_BUILTINS := ["map_find_substring", "map_find_span", "map_find_slice", "map_value_opt", "map_drop", "map_insert_span", "map_new", "map_new_int", "map_len", "map_is_empty", "map_clear", "map_copy", "map_values", "map_values_borrowed", "map_values_for", "map_values_for_ikey"]
-MAP_KEY_BUILTINS := ["map_contains_key", "map_find", "map_get_strict", "map_get_opt", "map_get_default", "map_insert", "map_insert_kind", "map_insert_owned_kind", "map_get_or_insert", "map_get_or_insert_kind", "map_upsert_add", "map_try_upsert_add", "map_add_or_insert", "map_remove", "map_take", "map_pop_opt", "map_keys", "map_entries", "map_entries_borrowed"]
+MAP_BUILTINS := [
+    "map_find_substring", "map_find_span", "map_find_slice", "map_value_opt", "map_drop", "map_insert_span",
+    "map_new", "map_new_int", "map_len", "map_is_empty", "map_clear", "map_copy", "map_values", "map_values_borrowed",
+    "map_values_for", "map_values_for_ikey",
+    "map_find_slots", "map_find_inline_entries", "map_slot_count", "map_put", "map_put_kind", "map_put_owned_kind",
+    "map_new_inline", "map_find_substring_inline", "map_find_span_inline", "map_find_slice_inline",
+    "map_put_inline_owned", "map_put_inline_copy", "map_drop_inline",
+    "map_box_inline", "map_opt_box_inline", "map_values_inline", "map_values_for_inline", "map_values_for_ikey_inline"
+]
+MAP_KEY_BUILTINS := [
+    "map_contains_key", "map_find", "map_get_strict", "map_get_opt", "map_get_default", "map_insert",
+    "map_insert_kind", "map_insert_owned_kind", "map_get_or_insert", "map_get_or_insert_kind", "map_upsert_add",
+    "map_try_upsert_add", "map_add_or_insert", "map_remove", "map_take", "map_pop_opt", "map_keys", "map_entries",
+    "map_entries_borrowed",
+    "map_contains_key_inline", "map_find_inline", "map_find_strict_inline", "map_insert_inline_owned",
+    "map_insert_inline_copy", "map_remove_inline", "map_take_inline", "map_pop_opt_inline", "map_entries_inline"
+]
 
 # the builtin for a kind of key: `map_insert_kind` for a number is `map_insert_ikey_kind`
 pub fn for_key(name: String, key: String) -> String:
     if name == "map_contains_key" and key != "":
         return "map_contains" + key
-    for end in ["_strict", "_opt", "_owned_kind", "_kind", "_borrowed"]:
+    if name == "map_contains_key_inline" and key != "":
+        return "map_contains" + key + "_inline"
+    for end in ["_strict_inline", "_opt_inline", "_inline_owned", "_inline_copy", "_inline", "_strict", "_opt", "_owned_kind", "_kind", "_borrowed"]:
         if name.ends_with(end):
             return name.substring(0, name.len() - end.len()) + key + end
     return name + key
@@ -189,8 +206,8 @@ fn all_builtins() -> Map[String, String]:
     for name in MAP_KEY_BUILTINS:
         for key in ["", "_ikey", "_bkey"]:
             all[for_key(name, key)] = MAPS
-    # these two show a missing key, and one without a sign has another text
-    for name in ["map_get_strict", "map_upsert_add"]:
+    # these show a missing key, and one without a sign has another text
+    for name in ["map_get_strict", "map_find_strict_inline", "map_upsert_add"]:
         all[for_key(name, "_ukey")] = MAPS
     for name in LIST_BUILTINS:
         all[name] = LISTS

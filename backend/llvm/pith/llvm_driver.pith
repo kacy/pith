@@ -6,7 +6,7 @@
 # DIR holds what `pith build` puts there: `program.ir`, and `runtime.txt` and
 # `prelude.ll` from `pith runtime-facts`. `emit` writes the llvm modules next to them, as
 # `0.ll`, `1.ll` and so on, with `modules.txt`, which says how to compile each. `build`
-# compiles them to `all.o` as well.
+# compiles them to `all.o` as well, and writes which llvm did that to `llvm.txt`.
 
 import std.fs as fs
 import std.time as time
@@ -37,8 +37,9 @@ fn build(directory: String, is_quiet: Bool) -> Int!:
     writer := read_modules(directory)!
     written := time.mono_millis()
     runtime := writer.program.runtime
-    tools := tools_of(find_llvm(runtime.is_on("x86_64"))!, runtime)!
-    tools.build(writer, directory)!
+    llvm := find_llvm(runtime.is_on("x86_64"))!
+    tools_of(llvm, runtime)!.build(writer, directory)!
+    fs.write("{directory}/llvm.txt", llvm.identity()!)!
     if env("PITH_LLVM_TIME") != "":
         done := time.mono_millis()
         print_err("llvm: emit {written - began} ms, tools {done - written} ms, {writer.modules.len()} modules")

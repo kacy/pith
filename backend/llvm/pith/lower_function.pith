@@ -1,4 +1,4 @@
-# lower.pith - one function's ir as llvm text
+# lower_function.pith - one function's ir as llvm text
 #
 # each ir line becomes a few llvm instructions. this module goes through the lines
 # and does the jumps between them.
@@ -6,7 +6,7 @@
 import arithmetic
 import arrays
 import calls
-import facts
+import function_facts
 import objects
 from batches import Batch, access_key, is_short
 from forks import Fork, Way
@@ -14,8 +14,9 @@ from ir import Instruction
 from ir.reach import LIBRARY_START
 from jumps import Span
 from loops import Counted
-from lowering import Lowering, LoopCopy, MOSTLY, RARELY, new_lowering, parameter_types, return_type
-from program import APPENDS, NUMBER_APPEND, Program
+from lowering import Block, Lowering, LoopCopy, new_lowering, parameter_types, return_type
+from metadata import MOSTLY, RARELY, UNROLLED, UNTIL_BATCH_ENDS
+from program import APPENDS, COLD_TABLE_HELPERS, NUMBER_APPEND, Program
 from sizes import Access, new_sizes
 
 # a loop that can leave early makes checked passes until its counter reaches a
@@ -45,7 +46,7 @@ impl Lowering:
             # some machines leave anything above a narrow argument, so nothing is said of it
             for param, i in callback.params:
                 parameters[i] = "{param.name} %a{i}"
-        inlining := if APPENDS.contains(name): " alwaysinline" elif name == NUMBER_APPEND: " noinline" else: ""
+        inlining := if APPENDS.contains(name): " alwaysinline" elif name == NUMBER_APPEND: " noinline" elif COLD_TABLE_HELPERS.contains(name): " noinline cold" else: ""
         head := "{returns} {self.program.symbol_of(name)}({parameters.join(", ")}) #0{inlining} align 64 !dbg !{self.program.sources.scope(self.number)}"
         return "{head} \{\nentry:\n{self.slots.string()}{self.out.string()}}}\n{self.notes.string()}\n"
 
@@ -152,8 +153,8 @@ impl Lowering:
             self.outer_loop(loop)
         elif self.polls_ahead(header):
             if not self.is_terminated:
-                self.statement("br label %\"O.{header}\"")
-            self.block_label("O", header)
+                self.statement("br label %{Block.Outer.of(header)}")
+            self.start_block(Block.Outer.of(header))
             self.statement("call void @pith.safepoint()")
             self.is_terminated = false
 
@@ -163,32 +164,33 @@ impl Lowering:
         if not self.is_terminated:
             # most scans for the end of something find it at once, and a batch
             # takes longer to set up than a few passes take to run
-            self.statement("br label %\"{if loop.is_early: "L" else: "O"}.{loop.header}\"")
+            first := if loop.is_early: Block.Code else: Block.Outer
+            self.statement("br label %{first.of(loop.header)}")
         batch := self.open_batch(loop)
         self.is_terminated = true
         if not loop.is_copied:
-            self.start_batch("L", batch)
+            self.start_batch(Block.Code, batch)
             return
         sizes := new_sizes(self.program, self.variables, loop)
         covered := sizes.covered()
         accesses := sizes.accesses()
         apart := if is_short(loop.bound): none else: sizes.scan(accesses)
         if covered.registers.is_empty() and loop.steps.is_empty() and accesses.is_empty():
-            self.start_batch("L", batch)
+            self.start_batch(Block.Code, batch)
             return
-        self.start_batch("T", batch)
-        self.test_batch(batch, accesses, covered.sizes, if apart == none: "F" else: "S")
+        self.start_batch(Block.Test, batch)
+        self.test_batch(batch, accesses, covered.sizes, if apart == none: Block.Tested else: Block.Scan)
         if let pairs = apart:
             scanned := sizes.covered()
             self.scan_batch(batch, pairs, scanned.sizes)
-            self.lower_copy("F", batch, accesses, covered.registers)
-            self.lower_copy("V", batch, accesses, scanned.registers)
+            self.lower_copy(Block.Tested, batch, accesses, covered.registers)
+            self.lower_copy(Block.Scanned, batch, accesses, scanned.registers)
         else:
-            self.lower_copy("F", batch, accesses, covered.registers)
+            self.lower_copy(Block.Tested, batch, accesses, covered.registers)
         self.is_terminated = true
 
-    fn start_batch(first: String, batch: Batch):
-        way := "label %\"{first}.{batch.loop.header}\""
+    fn start_batch(first: Block, batch: Batch):
+        way := "label %{first.of(batch.loop.header)}"
         if let exit = batch.loop.exit:
             self.statement("br i1 {batch.goes_on}, {way}, label %{self.block(exit)}")
         else:
@@ -196,8 +198,8 @@ impl Lowering:
 
     # lower the loop once more, without the checks that the batch's test covers:
     # those of the accesses, and those of the operations that write `registers`.
-    fn lower_copy(kind: String, batch: Batch, accesses: List[Access], registers: List[String]):
-        copy := LoopCopy(kind: kind, labels: {}, fits: {}, inside: {})
+    fn lower_copy(block: Block, batch: Batch, accesses: List[Access], registers: List[String]):
+        copy := LoopCopy(block: block, labels: {}, fits: {}, inside: {})
         for instruction in batch.loop.code.lines:
             if let Instruction.Label(name, _) = instruction:
                 copy.labels.add(name)
@@ -229,10 +231,10 @@ impl Lowering:
             self.statement("call void @pith.safepoint()")
 
     fn label(name: String):
-        kind := self.copy_kind()
+        block := self.current_block().of(name)
         if not self.is_terminated:
-            self.statement("br label %\"{kind}.{name}\"")
-        self.block_label(kind, name)
+            self.statement("br label %{block}")
+        self.start_block(block)
         if self.loop_copy == none:
             self.seen.add(name)
         self.is_terminated = false
@@ -253,7 +255,7 @@ impl Lowering:
             self.statement("call void @pith.safepoint_if(i1 {self.instruction("icmp slt i64 {counter}, 0")})")
             if small.is_unrolled:
                 number := self.program.sources.new_loop()
-                self.notes.write_string_utf8("!{number} = distinct !\{!{number}, !34}\n")
+                self.notes.write_string_utf8("!{number} = distinct !\{!{number}, {UNROLLED}}\n")
                 mark = ", !llvm.loop !{number}"
         else:
             self.safepoint(label, label)
@@ -274,7 +276,7 @@ impl Lowering:
         else:
             stop := self.load_slot("n.{loop.header}")
             goes_on = self.instruction("icmp slt i64 {counter}, {stop}")
-        self.statement("br i1 {goes_on}, label %\"{self.copy_kind()}.{loop.header}\", label %\"O.{loop.header}\", !prof !24")
+        self.statement("br i1 {goes_on}, label %{self.current_block().of(loop.header)}, label %{Block.Outer.of(loop.header)}{UNTIL_BATCH_ENDS}")
         self.is_terminated = true
 
     fn branch(condition: String, taken: String, other: String):

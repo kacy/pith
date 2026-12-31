@@ -28,40 +28,14 @@ pub(super) fn inline_list_get_value(
     sentinel_data: DataId,
     list: Value,
     index: Value,
-    checked: bool,
 ) -> Value {
     let zero = builder.ins().iconst(types::I64, 0);
     let done = builder.create_block();
     builder.append_block_param(done, types::I64);
 
     let (live, base) = list_header(codegen, builder, data_gv_cache, sentinel_data, list);
-
-    let data_ptr = if checked {
-        let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
-        exit_unless(builder, in_bounds, done, [zero]);
-        data_ptr
-    } else {
-        let index_nonneg = builder
-            .ins()
-            .icmp_imm(IntCC::SignedGreaterThanOrEqual, index, 0);
-        let data_ptr = builder.ins().load(
-            types::I64,
-            loop_hoist::HEADER_FLAGS,
-            base,
-            LIST_IMPL_VALUES_PTR_OFFSET,
-        );
-        let len = builder.ins().load(
-            types::I64,
-            loop_hoist::HEADER_FLAGS,
-            base,
-            LIST_IMPL_VALUES_LEN_OFFSET,
-        );
-        let has_elements = builder.ins().icmp_imm(IntCC::NotEqual, len, 0);
-        let ok = builder.ins().band(live, index_nonneg);
-        let ok = builder.ins().band(ok, has_elements);
-        exit_unless(builder, ok, done, [zero]);
-        data_ptr
-    };
+    let (in_bounds, data_ptr) = list_index_in_bounds(builder, live, base, index);
+    exit_unless(builder, in_bounds, done, [zero]);
 
     let byte_offset = builder.ins().ishl_imm(index, 3);
     let elem_addr = builder.ins().iadd(data_ptr, byte_offset);

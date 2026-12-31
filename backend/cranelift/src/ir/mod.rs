@@ -1,7 +1,11 @@
-//! Text IR parsing, literal decoding and operand validation.
+//! Reading the text of the IR: its functions, its literals and the operands of its lines.
+//! `docs/ir-contract.md` describes the language.
 
-use crate::runtime_table::AbiType;
+pub mod externs;
+pub mod symbols;
+
 use crate::CompileError;
+use pith_backend_shared::runtime_table::AbiType;
 
 /// The text of a `string ID "..."` line: what lies between its first quote
 /// and the closing one, with the IR's escapes decoded. `{{` and `}}` stand

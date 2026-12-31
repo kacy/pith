@@ -31,9 +31,9 @@ from ir_builder import ir_emit, ir_reg, ir_label
 from ir_state import ir_active_generic_module_path, ir_var_types
 from ir_types import ir_struct_drop_symbol, ir_struct_field_default_node, ir_type_from_tid
 from ir_symbols import ir_resolve_generic_module_call_name
-from ir_type_infer import ir_list_ctor_for_elem_kind, ir_queue_specialization
+from ir_type_infer import ir_queue_specialization
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call_text, ir_emit_cold_label, ir_emit_empty_struct, ir_emit_label, ir_emit_optional_of, ir_emit_return_call, ir_emit_return_ok, ir_rc_release_reg
-from ir_storage_emit import ir_element_tag_code
+from ir_storage_emit import ir_element_tag_code, ir_emit_new_list
 from ir_lower import ir_emit_default
 
 # the fields that one word of flags covers. bit 63 is left out, so every mask is
@@ -634,12 +634,11 @@ fn ir_emit_empty(tid: Int) -> Int:
     info := get_type_info(tid)
     if info.kind == "struct":
         return ir_emit_empty_struct(info.name, info.fields.len())
-    made := ir_reg()
     if info.kind == "map":
+        made := ir_reg()
         ir_emit_call0(made, "map_new", "map")
         return made
-    ir_emit_call0(made, ir_list_ctor_for_elem_kind(value_kind(get_type_info(info.inner))), ir_type_from_tid(tid))
-    return made
+    return ir_emit_new_list(value_kind(get_type_info(info.inner)))
 
 # call the reader of the type `tid`: the index after what it read, or -1.
 fn ir_emit_read_call(tid: Int, target: Int, pos: Int, depth: Int) -> Int:

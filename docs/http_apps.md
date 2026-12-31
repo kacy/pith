@@ -742,6 +742,11 @@ The metrics start with the name you give: `http_api_requests_total`,
 `http.read_request_buffered_bytes_into(reader, writer)` sends the body straight
 to a writer and gives you the rest, with a `body_size`.
 
+A request that breaks the rules fails, and the reader ends with it: the next read
+finds nothing more, because nobody can tell where the next request would start.
+The connection stays open, so you can still send a 400. If a read deadline passes
+before the head is complete, nothing is lost and you can read again.
+
 You may also come across `text_response`, `html_response`, `json_response`,
 `not_found()` and `redirect(url)`. They return a whole response as a string, and
 they're kept for old code. Use the [response values](#build-a-response) instead.

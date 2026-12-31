@@ -16,9 +16,9 @@
 # top 8 bits. only this last word is negative. an entry of a map ends with one more word, its
 # value.
 
+from std.runtime.memory import allocate, allocation_failed, resize
+
 extern "c":
-    fn malloc(size: Int) -> Pointer
-    fn calloc(count: Int, size: Int) -> Pointer
     fn free(memory: Pointer)
     fn madvise(memory: Pointer, size: Int, advice: Int32) -> Int32
     fn memcmp(one: Pointer, other: Pointer, count: Int) -> Int32
@@ -30,12 +30,12 @@ extern "pith":
     fn pith_hash_text(start: Pointer, count: Int) -> Int
     fn pith_mask_eq16(start: Pointer, byte: Int) -> Int
     fn pith_prefetch(address: Pointer)
-    fn pith_runtime_error(code: Int) -> Int
     fn pith_string_new(length: Int) -> Pointer
-    fn pith_number_list(words: Pointer, count: Int) -> List[Int]
     fn pith_text_list(words: Pointer, count: Int) -> List[String]
     fn pith_cstring_retain(text: Pointer)
     fn pith_cstring_release(text: Pointer)
+    fn pith_struct_alloc(fields: Int) -> Int
+    fn pith_struct_set_dtor(ptr: Int, dtor: Int)
     fn pith_struct_retain(value: Int)
     fn pith_struct_release(value: Int)
     fn pith_retain_value(value: Int, kind: Int)
@@ -61,9 +61,6 @@ LONG := -72057594037927936
 EMPTY := 195
 REMOVED := 128
 
-# the code of a runtime error
-ALLOCATION_FAILED := 3
-
 # the top bit in each byte of a word
 TOP_BITS := -9187201950435737472
 
@@ -86,6 +83,11 @@ pub struct Table:
     shape: Int
     # how many entries it has.
     pub len: Int
+    # 0 for sets and one-word-value maps; nonzero packs inline struct value layout:
+    # bits 0..31: 8 x 4-bit field RC kind codes, bits 32..35: val_words (1..8),
+    # bits 36..39: rc_mode (0 scalar, 1 single string, 2 general), bits 40..42: string word,
+    # bit 43: has_traceable, bits 44..45: key_words (1 number, 3 text/bytes).
+    layout: Int
 
 MASK := 0xffffffffff
 # set in a table that may have entries with a count of a String
@@ -94,6 +96,13 @@ KEEPS := 0x10000000000
 KIND := 0x1e0000000000
 KIND_BIT := 41
 SIZE_BIT := 45
+VAL_WORDS_BIT := 32
+RC_MODE_BIT := 36
+STR_WORD_BIT := 40
+HAS_TRACEABLE := 0x80000000000
+KEY_WORDS_BIT := 44
+RC_NONE := 0
+RC_SINGLE_STRING := 1
 
 fn mask_of(table: Table) -> Int:
     return bit_and(table.shape, MASK)
@@ -105,16 +114,67 @@ fn count_of(table: Table) -> Int:
     mask := mask_of(table)
     return if mask == 0: 0 else: mask + 1
 
+# number of slots in the table's backing array, or 0 when empty.
+pub fn slot_count_of(table: Table) -> Int:
+    return count_of(table)
+
+# pointer to the table's control bytes and slot array.
+pub fn slots_of(table: Table) -> Pointer:
+    return table.slots
+
+fn val_words_of(layout: Int) -> Int:
+    return bit_and(bit_shr(layout, VAL_WORDS_BIT), 15)
+
+fn rc_mode_of(layout: Int) -> Int:
+    return bit_and(bit_shr(layout, RC_MODE_BIT), 15)
+
+fn single_str_word_of(layout: Int) -> Int:
+    return bit_and(bit_shr(layout, STR_WORD_BIT), 7)
+
+fn field_kind_at(layout: Int, field: Int) -> Int:
+    return bit_and(bit_shr(layout, field * 4), 15)
+
+fn is_text_key(table: Table) -> Bool:
+    if table.layout != 0:
+        return bit_and(bit_shr(table.layout, KEY_WORDS_BIT), 3) == 3
+    return size_of(table) >= TEXT
+
+fn key_size_of(table: Table) -> Int:
+    if table.layout != 0:
+        return bit_and(bit_shr(table.layout, KEY_WORDS_BIT), 3) * WORD
+    return if size_of(table) < TEXT: WORD else: TEXT
+
 # the slots of a table without memory: 16 bytes that no entry has, half of which are `EMPTY`,
 # and a 0 after them
 NO_SLOTS := unsafe "üüüüüüüü".pointer()
 
 # an empty table with entries of `size` bytes.
 pub fn new_table(size: Int) -> Table:
-    return Table(NO_SLOTS, bit_shl(size, SIZE_BIT), 0)
+    return Table(NO_SLOTS, bit_shl(size, SIZE_BIT), 0, 0)
+
+# an empty table whose entries store struct fields inline after the key.
+pub fn new_inline_table(size: Int, layout: Int) -> Table:
+    words := val_words_of(layout)
+    kw := bit_and(bit_shr(layout, KEY_WORDS_BIT), 3)
+    mode := rc_mode_of(layout)
+    bad_words := words < 1 or words > 8
+    bad_key := kw != 1 and kw != 3
+    bad_size := size != (kw + words) * WORD
+    bad_str := mode == RC_SINGLE_STRING and single_str_word_of(layout) >= words
+    if bad_words or bad_key or bad_size or bad_str:
+        allocation_failed()
+    return Table(NO_SLOTS, bit_shl(size, SIZE_BIT), 0, layout)
 
 impl Drop for Table:
     fn drop():
+        if self.layout != 0:
+            if bit_and(self.shape, KEEPS) != 0:
+                release_inline_texts(self)
+            if rc_mode_of(self.layout) != RC_NONE:
+                drop_inline_values(self)
+            if bit_and(self.shape, MASK) != 0:
+                free_inline_memory(self)
+            return
         if bit_and(self.shape, KEEPS) != 0:
             release_texts(self)
         if bit_and(self.shape, KIND) != 0:
@@ -588,6 +648,9 @@ fn visited_kind(kind: Int) -> Int:
 
 # show the values of a map to the runtime.
 pub fn trace_table(map: Table):
+    if map.layout != 0:
+        trace_inline_table(map)
+        return
     kind := visited_kind(kind_of(map))
     if kind == 0:
         return
@@ -680,22 +743,6 @@ MADV_HUGEPAGE := 14
 # a multiple of each page size that linux has
 PAGE := 65536
 
-# new memory of `size` bytes. for 0 bytes it is null, so that nobody has to free it: a list
-# without elements ignores the address it is made of.
-pub fn allocate(size: Int) -> Pointer:
-    if size == 0:
-        return Pointer(0)
-    return checked(unsafe malloc(size))
-
-# new memory of `size` bytes that are 0. at least one is needed.
-pub fn allocate_zeros(size: Int) -> Pointer:
-    return checked(unsafe calloc(1, size))
-
-fn checked(memory: Pointer) -> Pointer:
-    if memory.is_null():
-        unsafe pith_runtime_error(ALLOCATION_FAILED)
-    return memory
-
 # new memory, as the address of the slots
 fn new_slots(count: Int, size: Int) -> Pointer:
     wanted := memory_for(count, size)
@@ -734,6 +781,9 @@ unsafe fn move_entries(old: Pointer, count: Int, slots: Pointer, mask: Int, size
 # move the entries to new memory. it has twice as many slots, unless half of those in use
 # are only marked as removed.
 fn grow(mut table: Table):
+    if table.layout != 0:
+        grow_inline(table)
+        return
     before := count_of(table)
     size := size_of(table)
     count := if before == 0: (if size < TEXT: 8 else: 4) elif table.len > limit(before) / 2: before * 2 else: before
@@ -799,15 +849,18 @@ pub fn clear_table(mut table: Table):
     count := count_of(table)
     if count == 0:
         return
-    if bit_and(table.shape, KIND) != 0:
+    if bit_and(table.shape, KIND) != 0 or rc_mode_of(table.layout) != RC_NONE:
         # to give up the values can run code of the program, so the entries leave the table first
-        old := Table(table.slots, table.shape, table.len)
+        old := Table(table.slots, table.shape, table.len, table.layout)
         table.slots = NO_SLOTS
         table.shape = bit_and(table.shape, bit_not(bit_or(MASK, KEEPS)))
         table.len = 0
         return
     if bit_and(table.shape, KEEPS) != 0:
-        release_texts(table)
+        if table.layout != 0:
+            release_inline_texts(table)
+        else:
+            release_texts(table)
     table.shape = bit_and(table.shape, bit_not(KEEPS))
     table.len = 0
     unsafe:
@@ -829,7 +882,11 @@ fn next_entry(table: Table, start: Int) -> Int:
 
 # the numbers that are the keys of a table.
 pub fn numbers_of(table: Table) -> List[Int]:
-    return if table.len == 0: [] else: unsafe pith_number_list(words_at(table, 0), table.len)
+    if table.len == 0:
+        return []
+    if table.layout != 0:
+        return inline_numbers_of(table)
+    return unsafe pith_value_list(words_at(table, 0), table.len, 0)
 
 # 4 slots are followed by copies of their bytes. this has a bit for each slot in a group of 8.
 fn seen_slots(count: Int) -> Int:
@@ -858,6 +915,8 @@ fn words_at(table: Table, offset: Int) -> Pointer:
 pub fn texts_of(table: Table) -> List[String]:
     if table.len == 0:
         return []
+    if table.layout != 0:
+        return inline_texts_of(table)
     texts := allocate(table.len * WORD)
     unsafe:
         copy_texts(table, texts)
@@ -907,8 +966,10 @@ pub fn copy_table(table: Table) -> Table:
     size := size_of(table)
     count := count_of(table)
     if table.len == 0:
-        return new_table(size)
-    copy := Table(new_slots(count, size), table.shape, table.len)
+        return if table.layout != 0: new_inline_table(size, table.layout) else: new_table(size)
+    if table.layout != 0:
+        return copy_inline_table(table)
+    copy := Table(new_slots(count, size), table.shape, table.len, 0)
     unsafe memcpy(entry_at(copy, count - 1), entry_at(table, count - 1), memory_for(count, size))
     if bit_and(table.shape, KEEPS) != 0:
         mut slot := next_entry(copy, 0)
@@ -926,6 +987,986 @@ fn retain_text(entry: Pointer):
     unsafe:
         if entry.load[Int](16) < 0:
             pith_cstring_retain(entry.load[Pointer]())
+
+# ---------------------------------------------------------------
+# inline struct values (compact Swiss index + dense entries array)
+# ---------------------------------------------------------------
+#
+# inline tables split the 5-byte-per-slot hash index from the dense
+# entry array `[key_words | val_words]` so the hash index stays L2-resident
+# and inserts, updates, iterations, copies, and drops walk contiguous memory.
+#
+# index allocation layout relative to `table.slots`:
+#   [slots - count*4 - 16 .. slots - 16): `count` UInt32 dense indices
+#   [slots - 16 .. slots - 8):            dense `entries` base pointer
+#   [slots - 8 .. slots):                 dense `entries` capacity (`limit(count)`)
+#   [slots .. slots + count + copies):    Swiss control bytes (same as regular Table)
+#   [room_at(slots, mask) .. +8):         room word (same as regular Table)
+
+INDEX_HDR := 16
+
+fn index_memory_for(count: Int) -> Int:
+    return count * 5 + copies_of(count - 1) + INDEX_HDR + 8
+
+fn new_inline_slots(count: Int) -> Pointer:
+    memory := allocate(index_memory_for(count))
+    return memory.offset(count * 4 + INDEX_HDR)
+
+fn inline_entries_of(table: Table) -> Pointer:
+    return if bit_and(table.shape, MASK) == 0: Pointer(0) else: unsafe table.slots.load[Pointer](-16)
+
+# expose dense entry array base pointer for direct borrowing iteration.
+pub fn inline_entries_ptr(table: Table) -> Pointer:
+    return inline_entries_of(table)
+
+fn inline_slot_off(slot: Int) -> Int:
+    return bit_not(slot).wrapping_mul(4).wrapping_sub(INDEX_HDR)
+
+unsafe fn inline_slot_index(slots: Pointer, slot: Int) -> Int:
+    return slots.load[UInt32](inline_slot_off(slot)).to_int()
+
+unsafe fn set_inline_slot_index(slots: Pointer, slot: Int, idx: Int):
+    slots.store[UInt32](idx.wrapping_uint32(), inline_slot_off(slot))
+
+fn free_inline_slots(table: Table):
+    count := count_of(table)
+    unsafe free(table.slots.offset(-(count * 4 + INDEX_HDR)))
+
+fn free_inline_memory(table: Table):
+    entries := inline_entries_of(table)
+    if not entries.is_null():
+        unsafe free(entries)
+    free_inline_slots(table)
+
+# where the dense entry for `slot` starts.
+fn inline_entry_at(table: Table, slot: Int) -> Pointer:
+    idx := unsafe inline_slot_index(table.slots, slot)
+    return inline_entries_of(table).offset(idx.wrapping_mul(size_of(table)))
+
+# where the first word of an inline struct value is for `slot`.
+fn inline_value_at(table: Table, slot: Int) -> Pointer:
+    return inline_entry_at(table, slot).offset(key_size_of(table))
+
+# copy four consecutive 8-byte words at byte offset `off`.
+unsafe fn copy4_words(dst: Pointer, src: Pointer, off: Int):
+    dst.store[Int](src.load[Int](off), off)
+    dst.store[Int](src.load[Int](off.wrapping_add(8)), off.wrapping_add(8))
+    dst.store[Int](src.load[Int](off.wrapping_add(16)), off.wrapping_add(16))
+    dst.store[Int](src.load[Int](off.wrapping_add(24)), off.wrapping_add(24))
+
+# copy 1..11 8-byte words between non-overlapping regions without a loop or libc memcpy.
+unsafe fn copy_words(dst: Pointer, src: Pointer, words: Int):
+    if words == 4:
+        copy4_words(dst, src, 0)
+        return
+    if words > 4:
+        copy4_words(dst, src, 0)
+        if words > 8:
+            copy4_words(dst, src, 32)
+        copy4_words(dst, src, words.wrapping_sub(4).wrapping_mul(WORD))
+        return
+    if words >= 1:
+        dst.store[Int](src.load[Int](0), 0)
+        if words >= 2:
+            dst.store[Int](src.load[Int](8), 8)
+            if words == 3:
+                dst.store[Int](src.load[Int](16), 16)
+
+# retain all reference-counted fields stored inline at `val`.
+fn retain_inline_fields(val: Pointer, layout: Int):
+    mode := rc_mode_of(layout)
+    if mode == RC_NONE:
+        return
+    if mode == RC_SINGLE_STRING:
+        ptr := unsafe val.load[Pointer](single_str_word_of(layout).wrapping_mul(WORD))
+        if not ptr.is_null():
+            unsafe pith_cstring_retain(ptr)
+        return
+    words := val_words_of(layout)
+    mut i := 0
+    while i < words:
+        kind := field_kind_at(layout, i)
+        if kind != 0:
+            w := unsafe val.load[Int](i.wrapping_mul(WORD))
+            if w != 0:
+                retain_value(w, kind)
+        i = i.wrapping_add(1)
+
+# release all reference-counted fields stored inline at `val`.
+fn release_inline_fields(val: Pointer, layout: Int, words: Int):
+    mut i := 0
+    while i < words:
+        kind := field_kind_at(layout, i)
+        if kind != 0:
+            w := unsafe val.load[Int](i.wrapping_mul(WORD))
+            if w != 0:
+                release_value(w, kind)
+        i = i.wrapping_add(1)
+
+# release long text keys stored in the dense entry array.
+fn release_inline_texts(table: Table):
+    len := table.len
+    if len == 0:
+        return
+    size := size_of(table)
+    mut cur := inline_entries_of(table)
+    mut i := 0
+    while i < len:
+        release_text(cur)
+        cur = cur.offset(size)
+        i = i.wrapping_add(1)
+
+# give up the counts of all inline struct fields of a map that nothing else can use.
+fn drop_inline_values(table: Table):
+    len := table.len
+    if len == 0:
+        return
+    layout := table.layout
+    mode := rc_mode_of(layout)
+    if mode == RC_NONE:
+        return
+    size := size_of(table)
+    key_bytes := key_size_of(table)
+    entries := inline_entries_of(table)
+    if mode == RC_SINGLE_STRING:
+        mut cur := entries.offset(key_bytes.wrapping_add(single_str_word_of(layout).wrapping_mul(WORD)))
+        mut i := 0
+        while i < len:
+            ptr := unsafe cur.load[Pointer]()
+            if not ptr.is_null():
+                unsafe pith_cstring_release(ptr)
+            cur = cur.offset(size)
+            i = i.wrapping_add(1)
+        return
+    words := val_words_of(layout)
+    mut cur := entries.offset(key_bytes)
+    mut i := 0
+    while i < len:
+        release_inline_fields(cur, layout, words)
+        cur = cur.offset(size)
+        i = i.wrapping_add(1)
+
+# visit traceable fields of every inline struct entry for cycle collection and sharing.
+fn trace_inline_table(table: Table):
+    len := table.len
+    layout := table.layout
+    if len == 0 or bit_and(layout, HAS_TRACEABLE) == 0:
+        return
+    words := val_words_of(layout)
+    size := size_of(table)
+    mut cur := inline_entries_of(table).offset(key_size_of(table))
+    mut idx := 0
+    while idx < len:
+        mut i := 0
+        while i < words:
+            vk := visited_kind(field_kind_at(layout, i))
+            if vk != 0:
+                w := unsafe cur.load[Int](i.wrapping_mul(WORD))
+                if w != 0:
+                    unsafe pith_cc_visit(w, vk)
+            i = i.wrapping_add(1)
+        cur = cur.offset(size)
+        idx = idx.wrapping_add(1)
+
+# rehash dense number keys into a fresh index without moving entry payloads.
+unsafe fn reindex_number_entries(entries: Pointer, len: Int, slots: Pointer, mask: Int, size: Int):
+    mut cur := entries
+    mut idx := 0
+    while idx < len:
+        hash := hash_number(cur.load[Int]())
+        slot := spare_slot(slots, mask, hash)
+        mark(slots, mask, slot, tag_of(hash))
+        set_inline_slot_index(slots, slot, idx)
+        cur = cur.offset(size)
+        idx = idx.wrapping_add(1)
+
+# rehash dense text keys into a fresh index without moving entry payloads.
+unsafe fn reindex_text_entries(entries: Pointer, len: Int, slots: Pointer, mask: Int, size: Int):
+    mut cur := entries
+    mut idx := 0
+    while idx < len:
+        one := cur.load[Int]()
+        two := cur.load[Int](8)
+        three := cur.load[Int](16)
+        hash := if three < 0: bit_shl(three, 8) else: hash_words(one, two, three)
+        slot := spare_slot(slots, mask, hash)
+        mark(slots, mask, slot, tag_of(hash))
+        set_inline_slot_index(slots, slot, idx)
+        cur = cur.offset(size)
+        idx = idx.wrapping_add(1)
+
+# grow or rehash an inline table; reallocs the dense array in place when capacity doubles.
+fn grow_inline(mut table: Table):
+    before := count_of(table)
+    size := size_of(table)
+    is_text := is_text_key(table)
+    count := if before == 0: (if is_text: 4 else: 8) elif table.len > limit(before) - limit(before) / 4: before * 2 else: before
+    mask := count - 1
+    new_cap := limit(count)
+    if new_cap > 0x7fffffff:
+        allocation_failed()
+    old_entries := if before == 0: Pointer(0) else: inline_entries_of(table)
+    slots := new_inline_slots(count)
+    entries := if before == 0: allocate(new_cap * size) elif count != before: resize(old_entries, new_cap * size) else: old_entries
+    unsafe:
+        slots.store[Pointer](entries, -16)
+        slots.store[Int](new_cap, -8)
+        memset(slots, Int32(EMPTY), count + copies_of(mask))
+        room_at(slots, mask).store[Int](bit_not(new_cap - table.len))
+        if table.len > 0:
+            if is_text:
+                reindex_text_entries(entries, table.len, slots, mask, size)
+            else:
+                reindex_number_entries(entries, table.len, slots, mask, size)
+    if before != 0:
+        free_inline_slots(table)
+    table.slots = slots
+    table.shape = bit_or(bit_and(table.shape, bit_not(MASK)), mask)
+
+fn copy_inline_table(table: Table) -> Table:
+    count := count_of(table)
+    size := size_of(table)
+    cap := limit(count)
+    slots := new_inline_slots(count)
+    entries := allocate(cap * size)
+    unsafe:
+        span := count * 4 + INDEX_HDR
+        memcpy(slots.offset(-span), table.slots.offset(-span), index_memory_for(count))
+        slots.store[Pointer](entries, -16)
+        slots.store[Int](cap, -8)
+        memcpy(entries, inline_entries_of(table), table.len * size)
+    copy := Table(slots, table.shape, table.len, table.layout)
+    if bit_and(table.shape, KEEPS) != 0:
+        mut cur := entries
+        mut i := 0
+        while i < copy.len:
+            retain_text(cur)
+            cur = cur.offset(size)
+            i = i.wrapping_add(1)
+    if rc_mode_of(table.layout) != RC_NONE:
+        key_bytes := key_size_of(table)
+        mut cur := entries.offset(key_bytes)
+        mut i := 0
+        while i < copy.len:
+            retain_inline_fields(cur, copy.layout)
+            cur = cur.offset(size)
+            i = i.wrapping_add(1)
+    return copy
+
+fn inline_numbers_of(table: Table) -> List[Int]:
+    len := table.len
+    words := allocate(len * WORD)
+    size := size_of(table)
+    mut cur := inline_entries_of(table)
+    mut next := words
+    mut i := 0
+    while i < len:
+        unsafe next.store[Int](cur.load[Int]())
+        cur = cur.offset(size)
+        next = next.offset(8)
+        i = i.wrapping_add(1)
+    return unsafe pith_value_list(words, len, 0)
+
+fn inline_texts_of(table: Table) -> List[String]:
+    len := table.len
+    texts := allocate(len * WORD)
+    size := size_of(table)
+    mut cur := inline_entries_of(table)
+    mut next := texts
+    mut i := 0
+    while i < len:
+        unsafe next.store[Pointer](new_text(cur))
+        cur = cur.offset(size)
+        next = next.offset(8)
+        i = i.wrapping_add(1)
+    return unsafe pith_text_list(texts, len)
+
+unsafe fn entry_hash_inline(entry: Pointer, is_text: Bool) -> Int:
+    one := entry.load[Int]()
+    if not is_text:
+        return hash_number(one)
+    two := entry.load[Int](8)
+    three := entry.load[Int](16)
+    return if three < 0: bit_shl(three, 8) else: hash_words(one, two, three)
+
+# find the hash slot whose dense index equals `target_idx`, starting from `hash`.
+unsafe fn find_slot_by_index(slots: Pointer, mask: Int, hash: Int, target_idx: Int) -> Int:
+    tag := tag_of(hash)
+    mut at := bit_and(bit_shr(hash, 28), mask)
+    mut step := 0
+    while true:
+        mut same := pith_mask_eq16(slots.offset(at), tag)
+        while same != 0:
+            s := bit_and(at.wrapping_add(same.trailing_zeros()), mask)
+            if inline_slot_index(slots, s) == target_idx:
+                return s
+            same = without_first(same)
+        if pith_mask_eq16(slots.offset(at), EMPTY) != 0 or step > mask:
+            return -1
+        step = step.wrapping_add(16)
+        at = bit_and(at.wrapping_add(step), mask)
+    return -1
+
+# update the hash slot pointing at `old_idx` to point at `new_idx` after swap-remove.
+unsafe fn rebind_moved_slot(slots: Pointer, mask: Int, hash: Int, old_idx: Int, new_idx: Int):
+    tag := tag_of(hash)
+    mut at := bit_and(bit_shr(hash, 28), mask)
+    mut step := 0
+    while true:
+        mut same := pith_mask_eq16(slots.offset(at), tag)
+        while same != 0:
+            s := bit_and(at.wrapping_add(same.trailing_zeros()), mask)
+            idx_off := inline_slot_off(s)
+            if slots.load[UInt32](idx_off).to_int() == old_idx:
+                slots.store[UInt32](new_idx.wrapping_uint32(), idx_off)
+                return
+            same = without_first(same)
+        if pith_mask_eq16(slots.offset(at), EMPTY) != 0 or step > mask:
+            return
+        step = step.wrapping_add(16)
+        at = bit_and(at.wrapping_add(step), mask)
+
+# add a new entry key to an inline table without touching its value words; the caller writes them.
+fn add_entry_inline(mut table: Table, hash: Int, place: Int, one: Int, two: Int, three: Int, is_text: Bool) -> Int:
+    init_mask := mask_of(table)
+    mut slot := bit_and(place, init_mask)
+    if unsafe room_at(table.slots, init_mask).load[Int]() >= -1:
+        slot = make_place(table, hash)
+    slots := table.slots
+    mask := mask_of(table)
+    size := size_of(table)
+    idx := table.len
+    unsafe:
+        room := room_at(slots, mask)
+        room.store[Int](room.load[Int]().wrapping_add(bit_and(slots.load[UInt8](slot).to_int(), 1)))
+        mark(slots, mask, slot, tag_of(hash))
+        set_inline_slot_index(slots, slot, idx)
+        entry := slots.load[Pointer](-16).offset(idx.wrapping_mul(size))
+        entry.store[Int](one)
+        if is_text:
+            entry.store[Int](two, 8)
+            entry.store[Int](three, 16)
+        table.len = idx.wrapping_add(1)
+        if is_text and three < 0:
+            table.shape = bit_or(table.shape, KEEPS)
+            pith_cstring_retain(Pointer(one))
+    return slot
+
+# cold multi-group probe for an inline number-keyed table.
+fn seek_groups_inline(table: Table, hash: Int, key: Int, adds: Bool) -> Int:
+    slots := table.slots
+    shape := table.shape
+    size := bit_shr(shape, SIZE_BIT)
+    entries := inline_entries_of(table)
+    mut at := bit_and(bit_shr(hash, 28), shape)
+    mut step := 0
+    while true:
+        mut same := unsafe pith_mask_eq16(slots.offset(at), tag_of(hash))
+        while same != 0:
+            slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+            idx := unsafe inline_slot_index(slots, slot)
+            if unsafe entries.load[Int](idx.wrapping_mul(size)) == key:
+                return slot
+            same = without_first(same)
+        empty := unsafe pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            return if adds: bit_not(add_entry_inline(table, hash, at.wrapping_add(empty.trailing_zeros()), key, 0, 0, false)) else: -1
+        step = step.wrapping_add(16)
+        at = bit_and(at.wrapping_add(step), shape)
+    return -1
+
+# cold multi-group probe for a short text key in an inline table.
+unsafe fn seek_words_inline(table: Table, hash: Int, one: Int, two: Int, three: Int, adds: Bool) -> Int:
+    slots := table.slots
+    shape := table.shape
+    size := bit_shr(shape, SIZE_BIT)
+    entries := inline_entries_of(table)
+    mut at := bit_and(bit_shr(hash, 28), shape)
+    mut step := 0
+    while true:
+        mut same := pith_mask_eq16(slots.offset(at), tag_of(hash))
+        while same != 0:
+            slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+            entry := entries.offset(inline_slot_index(slots, slot).wrapping_mul(size))
+            if entry.load[Int]() == one and entry.load[Int](8) == two and entry.load[Int](16) == three:
+                return slot
+            same = without_first(same)
+        empty := pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            return if adds: bit_not(add_entry_inline(table, hash, at.wrapping_add(empty.trailing_zeros()), one, two, three, true)) else: -1
+        step = step.wrapping_add(16)
+        at = bit_and(at.wrapping_add(step), shape)
+    return -1
+
+unsafe fn has_bytes_inline(table: Table, slot: Int, start: Pointer, count: Int) -> Bool:
+    text := inline_entry_at(table, slot).load[Pointer]()
+    return text == start or memcmp(text, start, count) == Int32(0)
+
+unsafe fn seek_alike_inline(table: Table, hash: Int, count: Int, passed: Int) -> Int:
+    slots := table.slots
+    shape := table.shape
+    size := bit_shr(shape, SIZE_BIT)
+    entries := inline_entries_of(table)
+    mut left := passed
+    mut at := bit_and(bit_shr(hash, 28), shape)
+    mut step := 0
+    while true:
+        mut same := pith_mask_eq16(slots.offset(at), tag_of(hash))
+        while same != 0:
+            slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+            entry := entries.offset(inline_slot_index(slots, slot).wrapping_mul(size))
+            if entry.load[Int](16) == long_word(hash) and entry.load[Int](8) == count:
+                if left == 0:
+                    return slot
+                left = left.wrapping_sub(1)
+            same = without_first(same)
+        empty := pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            return bit_not(at.wrapping_add(empty.trailing_zeros()))
+        step = step.wrapping_add(16)
+        at = bit_and(at.wrapping_add(step), shape)
+    return -1
+
+unsafe fn seek_hashed_inline(table: Table, hash: Int, start: Pointer, count: Int) -> Int:
+    mut passed := 0
+    while true:
+        slot := seek_alike_inline(table, hash, count, passed)
+        if slot < 0 or has_bytes_inline(table, slot, start, count):
+            return slot
+        passed += 1
+    return -1
+
+# cold probe for a long text key in an inline table.
+unsafe fn seek_long_inline(table: Table, start: Pointer, count: Int, adds: Bool) -> Int:
+    hash := pith_hash_text(start, count)
+    mut slot := seek_alike_inline(table, hash, count, 0)
+    if slot >= 0 and not has_bytes_inline(table, slot, start, count):
+        slot = seek_hashed_inline(table, hash, start, count)
+    if slot < 0 and adds:
+        return bit_not(add_entry_inline(table, hash, bit_not(slot), start.address(), count, long_word(hash), true))
+    return slot
+
+# slot of a number key in an inline table: >= 0 if existing, ~new_slot if added, -1 if missing.
+pub fn seek_number_inline(table: Table, key: Int, adds: Bool) -> Int:
+    hash := hash_number(key)
+    slots := table.slots
+    shape := table.shape
+    size := bit_shr(shape, SIZE_BIT)
+    at := bit_and(bit_shr(hash, 28), shape)
+    same := unsafe pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+        idx := unsafe inline_slot_index(slots, slot)
+        if unsafe slots.load[Pointer](-16).load[Int](idx.wrapping_mul(size)) == key:
+            return slot
+    if without_first(same) == 0:
+        empty := unsafe pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            return if adds: bit_not(add_entry_inline(table, hash, at.wrapping_add(empty.trailing_zeros()), key, 0, 0, false)) else: -1
+    return seek_groups_inline(table, hash, key, adds)
+
+# slot of a text key in an inline table: >= 0 if existing, ~new_slot if added, -1 if missing.
+pub unsafe fn seek_text_inline(table: Table, start: Pointer, count: Int, adds: Bool) -> Int:
+    if count > SHORT:
+        return seek_long_inline(table, start, count, adds)
+    mut one := 0
+    mut two := 0
+    mut three := bit_shl(count, 48)
+    if count < 8:
+        one = few_bytes(start, count)
+    else:
+        one = start.load[Int]()
+        last := start.load[Int](count.wrapping_sub(8))
+        if count > 16:
+            two = start.load[Int](8)
+            three = bit_or(three, bit_shr(last, 16))
+        else:
+            two = last
+    hash := hash_words(one, two, three)
+    slots := table.slots
+    shape := table.shape
+    size := bit_shr(shape, SIZE_BIT)
+    at := bit_and(bit_shr(hash, 28), shape)
+    same := pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+        entry := slots.load[Pointer](-16).offset(inline_slot_index(slots, slot).wrapping_mul(size))
+        if entry.load[Int]() == one and entry.load[Int](8) == two and entry.load[Int](16) == three:
+            return slot
+    if without_first(same) == 0:
+        empty := pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            return if adds: bit_not(add_entry_inline(table, hash, at.wrapping_add(empty.trailing_zeros()), one, two, three, true)) else: -1
+    return seek_words_inline(table, hash, one, two, three, adds)
+
+# pointer to the inline struct value for a number key, or null when missing.
+pub fn find_number_inline(map: Table, key: Int) -> Pointer:
+    hash := hash_number(key)
+    slots := map.slots
+    shape := map.shape
+    size := bit_shr(shape, SIZE_BIT)
+    at := bit_and(bit_shr(hash, 28), shape)
+    same := unsafe pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+        idx := unsafe inline_slot_index(slots, slot)
+        entry := unsafe slots.load[Pointer](-16).offset(idx.wrapping_mul(size))
+        if unsafe entry.load[Int]() == key:
+            return entry.offset(WORD)
+    if without_first(same) == 0:
+        if unsafe pith_mask_eq16(slots.offset(at), EMPTY) != 0:
+            return Pointer(0)
+    slot := seek_groups_inline(map, hash, key, false)
+    return if slot >= 0: inline_entry_at(map, slot).offset(WORD) else: Pointer(0)
+
+# pointer to the inline struct value for a text key, or null when missing.
+pub fn find_text_inline(map: Table, start: Pointer, count: Int) -> Pointer:
+    if count > SHORT:
+        slot := unsafe seek_long_inline(map, start, count, false)
+        return if slot >= 0: inline_entry_at(map, slot).offset(TEXT) else: Pointer(0)
+    unsafe:
+        mut one := 0
+        mut two := 0
+        mut three := bit_shl(count, 48)
+        if count < 8:
+            one = few_bytes(start, count)
+        else:
+            one = start.load[Int]()
+            last := start.load[Int](count.wrapping_sub(8))
+            if count > 16:
+                two = start.load[Int](8)
+                three = bit_or(three, bit_shr(last, 16))
+            else:
+                two = last
+        hash := hash_words(one, two, three)
+        slots := map.slots
+        shape := map.shape
+        size := bit_shr(shape, SIZE_BIT)
+        at := bit_and(bit_shr(hash, 28), shape)
+        same := pith_mask_eq16(slots.offset(at), tag_of(hash))
+        if same != 0:
+            slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+            entry := slots.load[Pointer](-16).offset(inline_slot_index(slots, slot).wrapping_mul(size))
+            if entry.load[Int]() == one and entry.load[Int](8) == two and entry.load[Int](16) == three:
+                return entry.offset(TEXT)
+        if without_first(same) == 0:
+            if pith_mask_eq16(slots.offset(at), EMPTY) != 0:
+                return Pointer(0)
+        slot := seek_words_inline(map, hash, one, two, three, false)
+        return if slot >= 0: inline_entry_at(map, slot).offset(TEXT) else: Pointer(0)
+
+# cold multi-RC overwrite path kept out of hot stack frames.
+fn put_inline_general(place: Pointer, buf: Pointer, layout: Int, words: Int, retain_src: Bool):
+    if retain_src:
+        retain_inline_fields(buf, layout)
+    mut saved: Array[Int, 8] := [0, 0, 0, 0, 0, 0, 0, 0]
+    mut i := 0
+    while i < words:
+        off := i.wrapping_mul(WORD)
+        saved[i] = unsafe place.load[Int](off)
+        unsafe place.store[Int](buf.load[Int](off), off)
+        i = i.wrapping_add(1)
+    mut j := 0
+    while j < words:
+        kind := field_kind_at(layout, j)
+        if kind != 0 and saved[j] != 0:
+            release_value(saved[j], kind)
+        j = j.wrapping_add(1)
+
+# overwrite an existing inline value at `place` with the words at `buf`. old RC fields are
+# released after the new words are stored so a destructor sees a consistent table.
+pub fn put_inline(map: Table, place: Pointer, buf: Pointer, retain_src: Bool):
+    layout := map.layout
+    words := val_words_of(layout)
+    mode := rc_mode_of(layout)
+    if mode == RC_NONE:
+        unsafe copy_words(place, buf, words)
+        return
+    if mode == RC_SINGLE_STRING:
+        str_off := single_str_word_of(layout).wrapping_mul(WORD)
+        if retain_src:
+            new_ptr := unsafe buf.load[Pointer](str_off)
+            if not new_ptr.is_null():
+                unsafe pith_cstring_retain(new_ptr)
+        old_ptr := unsafe place.load[Pointer](str_off)
+        unsafe copy_words(place, buf, words)
+        if not old_ptr.is_null():
+            unsafe pith_cstring_release(old_ptr)
+        return
+    put_inline_general(place, buf, layout, words, retain_src)
+
+# insert or overwrite an owned inline struct value for a number key in one probe.
+# kept as a single-caller helper so LLVM inlines it directly into map_insert_ikey_inline_owned.
+pub fn insert_number_inline_owned(mut map: Table, key: Int, buf: Pointer):
+    hash := hash_number(key)
+    slots := map.slots
+    shape := map.shape
+    size := bit_shr(shape, SIZE_BIT)
+    at := bit_and(bit_shr(hash, 28), shape)
+    same := unsafe pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+        idx := unsafe inline_slot_index(slots, slot)
+        entry := unsafe slots.load[Pointer](-16).offset(idx.wrapping_mul(size))
+        if unsafe entry.load[Int]() == key:
+            put_inline(map, entry.offset(WORD), buf, false)
+            return
+    if without_first(same) == 0:
+        empty := unsafe pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            init_mask := mask_of(map)
+            mut slot := bit_and(at.wrapping_add(empty.trailing_zeros()), init_mask)
+            raw_room := unsafe room_at(slots, init_mask).load[Int]()
+            if raw_room >= -1:
+                if init_mask != 0:
+                    rem := unsafe pith_mask_eq16(slots.offset(at), REMOVED)
+                    if rem != 0:
+                        slot = bit_and(at.wrapping_add(rem.trailing_zeros()), init_mask)
+                    elif bit_or(raw_room, bit_shl(1, TOP_BIT)) >= -1:
+                        slot = make_place(map, hash)
+                else:
+                    slot = make_place(map, hash)
+            cur_slots := map.slots
+            mask := mask_of(map)
+            idx := map.len
+            unsafe:
+                room := room_at(cur_slots, mask)
+                room.store[Int](room.load[Int]().wrapping_add(bit_and(cur_slots.load[UInt8](slot).to_int(), 1)))
+                mark(cur_slots, mask, slot, tag_of(hash))
+                set_inline_slot_index(cur_slots, slot, idx)
+                entry := cur_slots.load[Pointer](-16).offset(idx.wrapping_mul(size))
+                entry.store[Int](key)
+                map.len = idx.wrapping_add(1)
+                copy_words(entry.offset(WORD), buf, val_words_of(map.layout))
+            return
+    slot := seek_groups_inline(map, hash, key, true)
+    if slot < 0:
+        place := inline_entries_of(map).offset(map.len.wrapping_sub(1).wrapping_mul(size).wrapping_add(WORD))
+        unsafe copy_words(place, buf, val_words_of(map.layout))
+        return
+    put_inline(map, inline_entry_at(map, slot).offset(WORD), buf, false)
+
+# insert or overwrite an inline struct value by copying from `src`, retaining RC fields.
+pub fn insert_number_inline_copy(mut map: Table, key: Int, src: Pointer):
+    slot := seek_number_inline(map, key, true)
+    insert_slot_inline(map, slot, src, true)
+
+# insert or overwrite an owned inline struct value for a text key in one probe.
+# `start` must be the data pointer of a String when `count > SHORT`.
+pub unsafe fn insert_text_inline_owned(mut map: Table, start: Pointer, count: Int, buf: Pointer):
+    if count > SHORT:
+        slot := seek_long_inline(map, start, count, true)
+        size := size_of(map)
+        if slot < 0:
+            copy_words(inline_entries_of(map).offset(map.len.wrapping_sub(1).wrapping_mul(size).wrapping_add(TEXT)), buf, val_words_of(map.layout))
+            return
+        put_inline(map, inline_entry_at(map, slot).offset(TEXT), buf, false)
+        return
+    mut one := 0
+    mut two := 0
+    mut three := bit_shl(count, 48)
+    if count < 8:
+        one = few_bytes(start, count)
+    else:
+        one = start.load[Int]()
+        last := start.load[Int](count.wrapping_sub(8))
+        if count > 16:
+            two = start.load[Int](8)
+            three = bit_or(three, bit_shr(last, 16))
+        else:
+            two = last
+    hash := hash_words(one, two, three)
+    slots := map.slots
+    shape := map.shape
+    size := bit_shr(shape, SIZE_BIT)
+    at := bit_and(bit_shr(hash, 28), shape)
+    same := pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+        entry := slots.load[Pointer](-16).offset(inline_slot_index(slots, slot).wrapping_mul(size))
+        if entry.load[Int]() == one and entry.load[Int](8) == two and entry.load[Int](16) == three:
+            put_inline(map, entry.offset(TEXT), buf, false)
+            return
+    if without_first(same) == 0:
+        empty := pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            init_mask := mask_of(map)
+            mut slot := bit_and(at.wrapping_add(empty.trailing_zeros()), init_mask)
+            raw_room := room_at(slots, init_mask).load[Int]()
+            if raw_room >= -1:
+                if init_mask != 0:
+                    rem := pith_mask_eq16(slots.offset(at), REMOVED)
+                    if rem != 0:
+                        slot = bit_and(at.wrapping_add(rem.trailing_zeros()), init_mask)
+                    elif bit_or(raw_room, bit_shl(1, TOP_BIT)) >= -1:
+                        slot = make_place(map, hash)
+                else:
+                    slot = make_place(map, hash)
+            cur_slots := map.slots
+            mask := mask_of(map)
+            idx := map.len
+            room := room_at(cur_slots, mask)
+            room.store[Int](room.load[Int]().wrapping_add(bit_and(cur_slots.load[UInt8](slot).to_int(), 1)))
+            mark(cur_slots, mask, slot, tag_of(hash))
+            set_inline_slot_index(cur_slots, slot, idx)
+            entry := cur_slots.load[Pointer](-16).offset(idx.wrapping_mul(size))
+            entry.store[Int](one)
+            entry.store[Int](two, 8)
+            entry.store[Int](three, 16)
+            map.len = idx.wrapping_add(1)
+            copy_words(entry.offset(TEXT), buf, val_words_of(map.layout))
+            return
+    slot := seek_words_inline(map, hash, one, two, three, true)
+    if slot < 0:
+        copy_words(inline_entries_of(map).offset(map.len.wrapping_sub(1).wrapping_mul(size).wrapping_add(TEXT)), buf, val_words_of(map.layout))
+        return
+    put_inline(map, inline_entry_at(map, slot).offset(TEXT), buf, false)
+
+# insert or overwrite a text-keyed inline struct value by copying from `src`, retaining RC fields.
+pub unsafe fn insert_text_inline_copy(mut map: Table, start: Pointer, count: Int, src: Pointer):
+    slot := seek_text_inline(map, start, count, true)
+    insert_slot_inline(map, slot, src, true)
+
+# store inline words into a slot returned by `seek_*_inline(..., true)`.
+pub fn insert_slot_inline(map: Table, slot: Int, buf: Pointer, retain_src: Bool):
+    if slot < 0:
+        place := inline_value_at(map, bit_not(slot))
+        layout := map.layout
+        unsafe copy_words(place, buf, val_words_of(layout))
+        if retain_src and rc_mode_of(layout) != RC_NONE:
+            retain_inline_fields(place, layout)
+        return
+    put_inline(map, inline_value_at(map, slot), buf, retain_src)
+
+# clear hash slot `slot` and swap-remove its dense entry for a number-keyed inline table.
+fn clear_inline_number_slot(mut map: Table, slot: Int):
+    slots := map.slots
+    mask := mask_of(map)
+    idx := unsafe inline_slot_index(slots, slot)
+    before := unsafe pith_mask_eq16(slots.offset(bit_and(slot.wrapping_sub(16), mask)), EMPTY)
+    after := unsafe pith_mask_eq16(slots.offset(slot), EMPTY)
+    full := before.leading_zeros().wrapping_sub(48).wrapping_add(after.trailing_zeros())
+    byte := if full >= 16: REMOVED else: EMPTY
+    mark(slots, mask, slot, byte)
+    emptied := bit_and(byte, 1)
+    room := room_at(slots, mask)
+    unsafe room.store[Int](bit_and(room.load[Int]().wrapping_sub(emptied), bit_not(bit_shl(bit_xor(emptied, 1), TOP_BIT))))
+    last := map.len.wrapping_sub(1)
+    map.len = last
+    if idx != last:
+        size := size_of(map)
+        entries := inline_entries_of(map)
+        dst := entries.offset(idx.wrapping_mul(size))
+        src := entries.offset(last.wrapping_mul(size))
+        unsafe:
+            copy_words(dst, src, bit_shr(size, 3))
+            rebind_moved_slot(slots, mask, hash_number(dst.load[Int]()), last, idx)
+
+# remove a number-keyed inline entry in one probe (sole caller: map_remove_ikey_inline).
+pub fn remove_number_inline(mut map: Table, key: Int):
+    slot := seek_number_inline(map, key, false)
+    if slot < 0:
+        return
+    layout := map.layout
+    mode := rc_mode_of(layout)
+    if mode == RC_NONE:
+        clear_inline_number_slot(map, slot)
+        return
+    place := inline_entry_at(map, slot).offset(WORD)
+    if mode == RC_SINGLE_STRING:
+        old_ptr := unsafe place.load[Pointer](single_str_word_of(layout).wrapping_mul(WORD))
+        clear_inline_number_slot(map, slot)
+        if not old_ptr.is_null():
+            unsafe pith_cstring_release(old_ptr)
+        return
+    remove_inline_general(map, slot, place, Pointer(0), layout)
+
+# remove a text-keyed inline entry in one probe (sole caller: map_remove_inline).
+pub unsafe fn remove_text_inline(mut map: Table, start: Pointer, count: Int):
+    slot := seek_text_inline(map, start, count, false)
+    if slot < 0:
+        return
+    entry := inline_entry_at(map, slot)
+    old_key := if bit_and(map.shape, KEEPS) != 0 and entry.load[Int](16) < 0: entry.load[Pointer]() else: Pointer(0)
+    layout := map.layout
+    mode := rc_mode_of(layout)
+    if mode == RC_NONE:
+        clear_inline_slot(map, slot)
+        if not old_key.is_null():
+            pith_cstring_release(old_key)
+        return
+    place := entry.offset(TEXT)
+    if mode == RC_SINGLE_STRING:
+        old_ptr := place.load[Pointer](single_str_word_of(layout).wrapping_mul(WORD))
+        clear_inline_slot(map, slot)
+        if not old_key.is_null():
+            pith_cstring_release(old_key)
+        if not old_ptr.is_null():
+            pith_cstring_release(old_ptr)
+        return
+    remove_inline_general(map, slot, place, old_key, layout)
+
+# clear hash slot `slot` and swap-remove its dense entry with the last dense entry.
+fn clear_inline_slot(mut map: Table, slot: Int):
+    slots := map.slots
+    mask := mask_of(map)
+    idx := unsafe inline_slot_index(slots, slot)
+    before := unsafe pith_mask_eq16(slots.offset(bit_and(slot.wrapping_sub(16), mask)), EMPTY)
+    after := unsafe pith_mask_eq16(slots.offset(slot), EMPTY)
+    full := before.leading_zeros().wrapping_sub(48).wrapping_add(after.trailing_zeros())
+    byte := if full >= 16: REMOVED else: EMPTY
+    mark(slots, mask, slot, byte)
+    emptied := bit_and(byte, 1)
+    room := room_at(slots, mask)
+    unsafe room.store[Int](bit_and(room.load[Int]().wrapping_sub(emptied), bit_not(bit_shl(bit_xor(emptied, 1), TOP_BIT))))
+    last := map.len.wrapping_sub(1)
+    map.len = last
+    if idx != last:
+        size := size_of(map)
+        entries := inline_entries_of(map)
+        dst := entries.offset(idx.wrapping_mul(size))
+        src := entries.offset(last.wrapping_mul(size))
+        unsafe:
+            copy_words(dst, src, bit_shr(size, 3))
+            hash := entry_hash_inline(dst, is_text_key(map))
+            rebind_moved_slot(slots, mask, hash, last, idx)
+
+# cold multi-RC removal path kept out of hot stack frames.
+fn remove_inline_general(mut map: Table, slot: Int, place: Pointer, old_key: Pointer, layout: Int):
+    words := val_words_of(layout)
+    mut saved: Array[Int, 8] := [0, 0, 0, 0, 0, 0, 0, 0]
+    mut i := 0
+    while i < words:
+        saved[i] = unsafe place.load[Int](i.wrapping_mul(WORD))
+        i = i.wrapping_add(1)
+    clear_inline_slot(map, slot)
+    if not old_key.is_null():
+        unsafe pith_cstring_release(old_key)
+    mut j := 0
+    while j < words:
+        kind := field_kind_at(layout, j)
+        if kind != 0 and saved[j] != 0:
+            release_value(saved[j], kind)
+        j = j.wrapping_add(1)
+
+# remove an inline entry by slot, releasing its key and RC fields after removal.
+pub fn remove_inline_slot(mut map: Table, slot: Int):
+    if slot < 0:
+        return
+    entry := inline_entry_at(map, slot)
+    old_key := if bit_and(map.shape, KEEPS) != 0: (unsafe if entry.load[Int](16) < 0: entry.load[Pointer]() else: Pointer(0)) else: Pointer(0)
+    layout := map.layout
+    mode := rc_mode_of(layout)
+    if mode == RC_NONE:
+        clear_inline_slot(map, slot)
+        if not old_key.is_null():
+            unsafe pith_cstring_release(old_key)
+        return
+    place := entry.offset(key_size_of(map))
+    if mode == RC_SINGLE_STRING:
+        old_ptr := unsafe place.load[Pointer](single_str_word_of(layout).wrapping_mul(WORD))
+        clear_inline_slot(map, slot)
+        if not old_key.is_null():
+            unsafe pith_cstring_release(old_key)
+        if not old_ptr.is_null():
+            unsafe pith_cstring_release(old_ptr)
+        return
+    remove_inline_general(map, slot, place, old_key, layout)
+
+# remove an inline entry by its value pointer (used for zero-copy slice/substring remove).
+pub fn remove_inline_place(mut map: Table, place: Pointer):
+    if place.is_null() or map.len == 0 or bit_and(map.shape, MASK) == 0:
+        return
+    entries := inline_entries_of(map)
+    size := size_of(map)
+    if entries.is_null() or size <= 0:
+        return
+    delta := place.address().wrapping_sub(entries.address()).wrapping_sub(key_size_of(map))
+    if delta < 0 or delta >= map.len * size or delta % size != 0:
+        return
+    idx := delta / size
+    entry := entries.offset(idx.wrapping_mul(size))
+    hash := unsafe entry_hash_inline(entry, is_text_key(map))
+    slot := unsafe find_slot_by_index(map.slots, mask_of(map), hash, idx)
+    if slot < 0:
+        return
+    remove_inline_slot(map, slot)
+
+# materialize an inline value as a heap struct with its destructor attached.
+pub fn box_inline_at(place: Pointer, layout: Int, dtor: Int, retain: Bool) -> Int:
+    if place.is_null():
+        return 0
+    words := val_words_of(layout)
+    obj := unsafe pith_struct_alloc(words)
+    if dtor != 0:
+        unsafe pith_struct_set_dtor(obj, dtor)
+    dst := Pointer(obj)
+    unsafe copy_words(dst, place, words)
+    if retain and rc_mode_of(layout) != RC_NONE:
+        retain_inline_fields(dst, layout)
+    return obj
+
+# materialize a borrowed inline value pointer into an owned heap struct.
+pub fn box_inline_value(table: Table, place: Pointer, dtor: Int) -> Int:
+    return box_inline_at(place, table.layout, dtor, true)
+
+# remove an inline entry by slot and transfer its field counts into a freshly boxed struct.
+pub fn take_inline_slot(mut map: Table, slot: Int, dtor: Int) -> Int:
+    entry := inline_entry_at(map, slot)
+    old_key := if bit_and(map.shape, KEEPS) != 0: (unsafe if entry.load[Int](16) < 0: entry.load[Pointer]() else: Pointer(0)) else: Pointer(0)
+    obj := box_inline_at(entry.offset(key_size_of(map)), map.layout, dtor, false)
+    clear_inline_slot(map, slot)
+    if not old_key.is_null():
+        unsafe pith_cstring_release(old_key)
+    return obj
+
+# build a List of freshly boxed structs for all values of an inline map.
+pub fn values_inline_of(map: Table, dtor: Int) -> List[Int]:
+    len := map.len
+    if len == 0:
+        return []
+    words := allocate(len * WORD)
+    size := size_of(map)
+    layout := map.layout
+    mut cur := inline_entries_of(map).offset(key_size_of(map))
+    mut next := words
+    mut i := 0
+    while i < len:
+        unsafe next.store[Int](box_inline_at(cur, layout, dtor, true))
+        cur = cur.offset(size)
+        next = next.offset(8)
+        i = i.wrapping_add(1)
+    return unsafe pith_value_list(words, len, STRUCTS)
+
+# copy number keys and boxed inline struct values in one pass.
+pub unsafe fn copy_number_inline_pairs(map: Table, keys: Pointer, values: Pointer, dtor: Int):
+    len := map.len
+    size := size_of(map)
+    layout := map.layout
+    mut cur := inline_entries_of(map)
+    mut next := 0
+    mut i := 0
+    while i < len:
+        keys.store[Int](cur.load[Int](), next)
+        values.store[Int](box_inline_at(cur.offset(WORD), layout, dtor, true), next)
+        cur = cur.offset(size)
+        next = next.wrapping_add(8)
+        i = i.wrapping_add(1)
+
+# copy text keys and boxed inline struct values in one pass.
+pub unsafe fn copy_text_inline_pairs(map: Table, keys: Pointer, values: Pointer, dtor: Int):
+    len := map.len
+    size := size_of(map)
+    layout := map.layout
+    mut cur := inline_entries_of(map)
+    mut next := 0
+    mut i := 0
+    while i < len:
+        keys.store[Pointer](new_text(cur), next)
+        values.store[Int](box_inline_at(cur.offset(TEXT), layout, dtor, true), next)
+        cur = cur.offset(size)
+        next = next.wrapping_add(8)
+        i = i.wrapping_add(1)
 
 # keys that a weak hash gives the same place: each one differs from the others in a few bits, or
 # is made so that what is added for one word is taken away again for the next
@@ -1093,3 +2134,155 @@ test "a copy grows like any other table":
                 assert(seek(copy, i, false) >= 0)
                 assert_eq(seek(table, i, false) >= 0, i < held)
             assert_sound(table)
+
+fn make_inline_layout(field_kinds: List[Int], key_words: Int) -> Int:
+    mut layout := bit_or(bit_shl(field_kinds.len(), VAL_WORDS_BIT), bit_shl(key_words, KEY_WORDS_BIT))
+    mut rc_count := 0
+    mut str_word := 0
+    mut only_str := true
+    mut has_trace := false
+    for kind, i in field_kinds:
+        layout = bit_or(layout, bit_shl(kind, i * 4))
+        if kind != 0:
+            rc_count += 1
+            if kind == TEXTS:
+                str_word = i
+            else:
+                only_str = false
+            if visited_kind(kind) != 0:
+                has_trace = true
+    mut mode := RC_NONE
+    if rc_count == 1 and only_str:
+        mode = RC_SINGLE_STRING
+        layout = bit_or(layout, bit_shl(str_word, STR_WORD_BIT))
+    elif rc_count > 0:
+        mode = 2
+    layout = bit_or(layout, bit_shl(mode, RC_MODE_BIT))
+    if has_trace:
+        layout = bit_or(layout, HAS_TRACEABLE)
+    return layout
+
+test "inline tables store, overwrite, grow, remove, copy, and clear soundly":
+    for key_words in [1, 3]:
+        for val_words in [1, 2, 4, 8]:
+            mut kinds: List[Int] := []
+            for _ in 0..val_words:
+                kinds.push(0)
+            layout := make_inline_layout(kinds, key_words)
+            table := new_inline_table((key_words + val_words) * WORD, layout)
+            buf := allocate(val_words * WORD)
+            for i in 0..200:
+                for w in 0..val_words:
+                    unsafe buf.store[Int](i * 100 + w, w * WORD)
+                mut slot := -1
+                if key_words == 1:
+                    slot = seek_number_inline(table, i, true)
+                else:
+                    k := if i % 5 == 0: "long-inline-table-key-exceeds-22-bytes-{i}" else: "k{i}"
+                    slot = unsafe seek_text_inline(table, k.pointer(), k.len(), true)
+                insert_slot_inline(table, slot, buf, false)
+            assert_eq(table.len, 200)
+            assert_sound(table)
+            # overwrite every other entry via put_inline and check reads
+            for i in 0..200:
+                mut place := Pointer(0)
+                if key_words == 1:
+                    place = find_number_inline(table, i)
+                else:
+                    k := if i % 5 == 0: "long-inline-table-key-exceeds-22-bytes-{i}" else: "k{i}"
+                    place = find_text_inline(table, k.pointer(), k.len())
+                assert(not place.is_null())
+                for w in 0..val_words:
+                    assert_eq(unsafe place.load[Int](w * WORD), i * 100 + w)
+                if i % 2 == 0:
+                    for w in 0..val_words:
+                        unsafe buf.store[Int](i * 1000 + w, w * WORD)
+                    put_inline(table, place, buf, false)
+            copy := copy_table(table)
+            assert_eq(copy.len, 200)
+            assert_sound(copy)
+            # remove odd keys from original, verify copy unaffected
+            for i in 0..200:
+                if i % 2 == 1:
+                    mut slot := -1
+                    if key_words == 1:
+                        slot = seek_number_inline(table, i, false)
+                    else:
+                        k := if i % 5 == 0: "long-inline-table-key-exceeds-22-bytes-{i}" else: "k{i}"
+                        slot = unsafe seek_text_inline(table, k.pointer(), k.len(), false)
+                    remove_inline_slot(table, slot)
+            assert_eq(table.len, 100)
+            assert_eq(copy.len, 200)
+            assert_sound(table)
+            for i in 0..200:
+                mut place := Pointer(0)
+                if key_words == 1:
+                    place = find_number_inline(table, i)
+                else:
+                    k := if i % 5 == 0: "long-inline-table-key-exceeds-22-bytes-{i}" else: "k{i}"
+                    place = find_text_inline(table, k.pointer(), k.len())
+                if i % 2 == 0:
+                    assert(not place.is_null())
+                    assert_eq(unsafe place.load[Int](0), i * 1000)
+                else:
+                    assert(place.is_null())
+            clear_table(table)
+            assert_eq(table.len, 0)
+            assert_sound(table)
+            unsafe free(buf)
+
+test "inline tables manage single-string and multi-rc fields cleanly":
+    # mode 1: single String field at word 3 (like Record)
+    layout1 := make_inline_layout([0, 0, 0, TEXTS], 1)
+    t1 := new_inline_table(5 * WORD, layout1)
+    buf1 := allocate(4 * WORD)
+    tags := ["alpha", "beta-longer-string-value", "gamma", "delta"]
+    for i in 0..150:
+        tag := tags[i % 4] + "-{i}"
+        unsafe:
+            buf1.store[Int](i, 0)
+            buf1.store[Int](i * 2, 8)
+            buf1.store[Int](i * 3, 16)
+            buf1.store[Pointer](tag.pointer(), 24)
+        insert_slot_inline(t1, seek_number_inline(t1, i, true), buf1, true)
+    assert_eq(t1.len, 150)
+    assert_sound(t1)
+    # overwrite, copy, remove half, clear
+    for i in 0..75:
+        tag := "updated-{i}"
+        unsafe:
+            buf1.store[Int](i, 0)
+            buf1.store[Int](i + 1, 8)
+            buf1.store[Int](i + 2, 16)
+            buf1.store[Pointer](tag.pointer(), 24)
+        put_inline(t1, find_number_inline(t1, i), buf1, true)
+    c1 := copy_table(t1)
+    assert_eq(c1.len, 150)
+    for i in 75..150:
+        remove_inline_slot(t1, seek_number_inline(t1, i, false))
+    assert_eq(t1.len, 75)
+    clear_table(t1)
+    assert_eq(t1.len, 0)
+    unsafe free(buf1)
+    # mode 2: two String fields at words 0 and 2
+    layout2 := make_inline_layout([TEXTS, 0, TEXTS], 3)
+    t2 := new_inline_table(6 * WORD, layout2)
+    buf2 := allocate(3 * WORD)
+    for i in 0..80:
+        a := "first-{i}"
+        b := "second-{i}"
+        k := "key-{i}"
+        unsafe:
+            buf2.store[Pointer](a.pointer(), 0)
+            buf2.store[Int](i, 8)
+            buf2.store[Pointer](b.pointer(), 16)
+            insert_slot_inline(t2, seek_text_inline(t2, k.pointer(), k.len(), true), buf2, true)
+    assert_eq(t2.len, 80)
+    assert_sound(t2)
+    for i in 0..40:
+        k := "key-{i}"
+        remove_inline_slot(t2, unsafe seek_text_inline(t2, k.pointer(), k.len(), false))
+    assert_eq(t2.len, 40)
+    clear_table(t2)
+    assert_eq(t2.len, 0)
+    unsafe free(buf2)

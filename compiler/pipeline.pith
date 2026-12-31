@@ -19,7 +19,7 @@ pub COMPILER_HASH_SEED := "compiler"
 # the settings that change what a build makes. they are for the user's program, so the
 # compiler's own programs are built without them.
 BUILD_SETTINGS := [
-    "PITH_BACKEND", "PITH_CPU", "PITH_INLINE", "PITH_GREEN_PREEMPT", "PITH_QUARANTINE", "PITH_SANITIZE", "PITH_CHECK_COUNTS",
+    "PITH_BACKEND", "PITH_CPU", "PITH_INLINE", "PITH_INLINE_MAPS", "PITH_GREEN_PREEMPT", "PITH_QUARANTINE", "PITH_SANITIZE", "PITH_CHECK_COUNTS",
     "PITH_DUMP_IR", "PITH_RESULT_REG", "PITH_KEEP_SYMBOLS", "PITH_RUNTIME_LIB", "PITH_LLVM_FLAGS", "PITH_LLVM_OPT",
     "PITH_LLVM_SHARDS"
 ]
@@ -175,8 +175,9 @@ fn find_library(job: Job, native: Native) -> String?!:
         return none
     return native.library(if job.is_llvm: "llvm" else: "cranelift")
 
-# the library to link. a checkout compiles it again when it is not a whole object, or is older
-# than the compiler or its sources.
+# the library to link. a checkout compiles it again when it is not a whole object, is older than
+# the compiler or its sources, or is from another llvm than the program. a file beside it says
+# which llvm made it.
 fn current_library(library: String, job: Job, native: Native) -> String!:
     root := native.checkout().unwrap_or("")
     source := paths.join(root, LIBRARY_SOURCE)
@@ -185,14 +186,22 @@ fn current_library(library: String, job: Job, native: Native) -> String!:
     inputs.push(native.path)
     if job.is_llvm:
         inputs.push(find_tool(LLVM_DRIVER, job, native)!)
-    if root == "" or (is_whole_object(library) and not is_older(library, inputs)):
+    # there is none for cranelift
+    llvm := fs.read("{job.work}/llvm.txt") catch ""
+    record := "{library}.llvm"
+    is_same_llvm := (fs.read(record) catch "") == llvm
+    if root == "" or (is_same_llvm and is_whole_object(library) and not is_older(library, inputs)):
         return library
     built := "{job.work}/library/library.o"
     build_part(built, "{job.work}/library", fn(work: String, output: String) => compile_library(root, work, output, job.is_llvm, native.path))!
-    # keep it for the next build, unless this user can't write there
+    # keep it for the next build, unless this user can't write there. there is no record while it
+    # changes, so a build that stops here never leaves that of another library.
     unfinished := "{library}.{paths.base(job.work)}"
+    fs.remove(record)
     if not ((fs.copy(built, unfinished) catch false) and fs.rename(unfinished, library)):
         fs.remove(unfinished)
+    elif llvm != "":
+        _recorded := fs.write(record, llvm) catch false
     return built
 
 # make the library of the checkout `root` with its own std, since `PITH_HOME` can name another one.

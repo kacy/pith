@@ -277,8 +277,16 @@ these 16 rows:
 
 These gaps have known causes:
 
-- `map_churn`: Blood keeps the struct in the map's own table, and Pith keeps a
-  pointer to a counted object.
+- `map_churn`: in the `f105715d` sweep above, Blood kept the struct in the map's
+  own table while Pith kept a pointer to a counted object. Inline struct values
+  in maps landed after that sweep (compact 5-byte/slot Swiss index plus a
+  contiguous `realloc`-grown entries array for eligible immutable structs; see
+  [docs/history/performance-log.md](../docs/history/performance-log.md#2026-12-30-inline-struct-values-in-maps)).
+  With LLVM, that cuts instructions by 37% on `int_struct` (317.8M vs Blood's
+  325.1M, with 45% fewer LLd misses) and 26% on `string_struct` (347.6M vs
+  Blood's 390.7M), putting `string_struct` ahead of Blood (~0.88x) and
+  `int_struct` within ~6% (~1.06x) in interleaved runs. The table above stays at
+  `f105715d` until the next quiet-host full sweep.
 - `binary_trees`: a node in Blood's program is a box with one owner and two
   optional boxes in it. In Pith it is a counted object: a tag and two pointers
   after a 32-byte header.

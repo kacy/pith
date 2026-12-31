@@ -1,0 +1,616 @@
+import std.bytes as bytes
+import std.json as json
+from std.json import decode_text as load_json_text
+
+# Inline-eligible structs across all RC modes and widths
+struct OneField:
+    x: Int
+
+struct Pt:
+    x: Float
+    y: Float
+
+struct Rec4:
+    id: Int
+    score: Int
+    count: Int
+    tag: String
+
+struct WithDefault:
+    name: String
+    weight: Int = 42
+    note: String = "default-note"
+
+struct Wide8:
+    a: Int
+    s1: String
+    b: Float
+    xs: List[Int]
+    s2: String
+    child: OneField
+    opt: String?
+    z: Int32
+
+struct Holder:
+    items: Map[Int, Rec4] = {}
+
+# Semantic disqualifiers that must remain boxed
+struct MutableVal:
+    v: Int
+
+struct IdentVal:
+    v: Int
+
+struct DropTracked:
+    id: Int
+    tag: String
+
+mut drop_counter := 0
+
+impl Drop for DropTracked:
+    fn drop():
+        drop_counter += 1
+
+struct GenericVal:
+    v: Int
+
+struct WeakTarget:
+    v: Int
+
+struct WeakFieldTarget:
+    v: Int
+
+struct WeakFieldHolder:
+    weak target: WeakFieldTarget? = none
+
+struct WeakLocalTarget:
+    v: Int
+
+struct GenericEqVal:
+    v: Int
+
+struct JsonWrapped:
+    pub n: Int
+
+struct JsonGenericDoc[T]:
+    pub items: Map[String, T]
+
+struct JsonAliased:
+    pub n: Int
+
+struct JsonAliasedDoc:
+    pub items: Map[String, JsonAliased]
+
+struct KeyCursor:
+    key: Int
+
+struct DummyRes:
+    x: Int
+
+threadlocal mut g_clear_map: Map[String, Rec4] := {}
+
+fn make_rec(id: Int, tag: String) -> Rec4:
+    return Rec4(id, id * 10, 1, tag)
+
+fn make_temp_map() -> Map[Int, Rec4]:
+    mut m: Map[Int, Rec4] := {}
+    m.insert(7, Rec4(7, 70, 1, "temp-owned-" + "7"))
+    return m
+
+fn insert_fallible(mut m: Map[Int, Rec4], k: Int, raw: String) -> Int!:
+    n := parse_int(raw)!
+    m.insert(k, Rec4(n, n * 2, 1, "ok-" + raw))
+    return n
+
+fn generic_has[V](m: Map[Int, V], k: Int) -> Bool:
+    return m.contains_key(k)
+
+fn generic_same[T](a: T, b: T) -> Bool:
+    return a == b
+
+fn clear_global_map_and_make[T](ignored: T) -> DummyRes:
+    g_clear_map.clear()
+    return DummyRes(1)
+
+fn clear_list_and_make[T](mut xs: List[String], ignored: T) -> DummyRes:
+    xs.clear()
+    return DummyRes(1)
+
+fn replace_first_map(mut maps: List[Map[String, Rec4]]) -> String:
+    mut empty: Map[String, Rec4] := {}
+    maps[0] = empty
+    return "alive"
+
+fn decode_map_has[T](doc: String, k: String) -> Bool:
+    r := json.decode_text[JsonGenericDoc[T]](doc)
+    if r.is_ok:
+        return r.ok.items.contains_key(k)
+    return false
+
+fn decode_aliased_n(doc: String) -> Int:
+    r := load_json_text[JsonAliasedDoc](doc)
+    if r.is_ok:
+        return r.ok.items["k"].n
+    return -1
+
+fn test_defer_in_fused_update(mut m: Map[Int, Rec4]) -> Int:
+    mut observed := 0
+    if let rec = m.get(1):
+        defer observed = rec.score
+        m.insert(1, Rec4(rec.id, rec.score + 50, rec.count + 1, "after"))
+    return observed
+
+fn test_scalar_and_float():
+    mut m1: Map[Int, OneField] := {1: OneField(10), 2: OneField(20)}
+    m1[3] = OneField(30)
+    assert_eq(m1[1].x + m1[2].x + m1[3].x, 60)
+    mut sum1 := 0
+    for _, v in m1:
+        sum1 += v.x
+    assert_eq(sum1, 60)
+
+    mut mp: Map[UInt, Pt] := {}
+    mp.insert(UInt(1), Pt(1.5, -2.25))
+    mp.insert(UInt(2), Pt(3.75, 4.5))
+    assert_eq(mp[UInt(1)].x, 1.5)
+    assert_eq(mp[UInt(1)].y, -2.25)
+    if let p = mp.get(UInt(2)):
+        mp.insert(UInt(2), Pt(p.x + 1.0, p.y * 2.0))
+    assert_eq(mp[UInt(2)].x, 4.75)
+    assert_eq(mp[UInt(2)].y, 9.0)
+    print("scalar_float=ok")
+
+fn test_rec4_all_ops():
+    # Struct field default = {}
+    h := Holder()
+    h.items.insert(1, Rec4(1, 10, 1, "alpha"))
+    assert_eq(h.items[1].tag, "alpha")
+
+    # Map literal + owned temp map[k].field
+    lit: Map[Int, Rec4] := {5: Rec4(5, 50, 2, "five")}
+    assert_eq(lit[5].score, 50)
+    assert_eq(make_temp_map()[7].tag, "temp-owned-7")
+
+    # Named args & defaults
+    mut wd: Map[String, WithDefault] := {}
+    wd.insert("k1", WithDefault(name: "first"))
+    wd.insert("long-key-exceeding-twenty-two-bytes-1", WithDefault(name: "second", weight: 99))
+    assert_eq(wd["k1"].weight, 42)
+    assert_eq(wd["k1"].note, "default-note")
+    assert_eq(wd["long-key-exceeding-twenty-two-bytes-1"].weight, 99)
+
+    # Full churn with grow, fused update, borrowed if-let, escaping if-let,
+    # remove, refill, pop, take, get_default, get_or_insert, copy, clear,
+    # values, entries, keys, direct iteration with break/continue
+    mut m: Map[Int, Rec4] := {}
+    for i in 0..80:
+        m.insert(i, Rec4(i, i * 3, 1, "tag-" + i.to_string()))
+    # Copy insert from existing boxed local and from helper return
+    existing := make_rec(80, "existing-80")
+    m.insert(80, existing)
+    m.insert(81, make_rec(81, "helper-81"))
+    assert_eq(existing.tag, "existing-80")
+    assert_eq(m.len(), 82)
+
+    # Fused update via m.insert and m[k] =
+    for i in 0..40:
+        if let rec = m.get(i):
+            m.insert(i, Rec4(rec.id, rec.score + 5, rec.count + 1, "upd-" + i.to_string()))
+    for i in 40..80:
+        if let rec = m.get(i):
+            m[i] = Rec4(rec.id, rec.score + 7, rec.count + 2, "idx-" + i.to_string())
+
+    # Borrowed read-only if-let
+    mut check_sum := 0
+    for i in 0..82:
+        if let rec = m.get(i):
+            check_sum += rec.score + rec.count
+    assert_eq(check_sum, 11772)
+
+    # Escaping if-let and standalone m.get / m[k]
+    mut escaped: List[Rec4] := []
+    if let r = m.get(10):
+        escaped.push(r)
+    got_opt := m.get(11)
+    assert(got_opt != none)
+    boxed_12 := m[12]
+    assert_eq(escaped[0].tag, "upd-10")
+    assert_eq(boxed_12.tag, "upd-12")
+
+    # Copy independence
+    cp := m.copy()
+    assert_eq(cp.len(), 82)
+
+    # Remove half, refill, pop, take
+    mut i := 0
+    while i < 80:
+        m.remove(i)
+        i += 2
+    assert_eq(m.len(), 42)
+    assert_eq(cp.len(), 82)
+    assert(not m.contains_key(0))
+    assert(m.contains_key(1))
+    m.remove(9999)
+
+    for j in 100..140:
+        m.insert(j, Rec4(j, j, 3, "refill-" + j.to_string()))
+    assert_eq(m.len(), 82)
+
+    popped := m.pop(101)
+    assert(popped != none)
+    assert_eq(popped.value().tag, "refill-101")
+    assert(m.pop(101) == none)
+
+    taken := m.take(102)
+    assert_eq(taken.tag, "refill-102")
+    assert(not m.contains_key(102))
+
+    # get_default and get_or_insert
+    gd_hit := m.get_default(103, Rec4(0, 0, 0, "fb"))
+    gd_miss := m.get_default(9999, Rec4(0, 0, 0, "fb"))
+    assert_eq(gd_hit.tag, "refill-103")
+    assert_eq(gd_miss.tag, "fb")
+
+    gi_hit := m.get_or_insert(103, Rec4(0, 0, 0, "new"))
+    gi_miss := m.get_or_insert(9998, Rec4(9998, 1, 1, "inserted"))
+    assert_eq(gi_hit.tag, "refill-103")
+    assert_eq(gi_miss.tag, "inserted")
+    assert_eq(m[9998].tag, "inserted")
+
+    # values(), entries(), keys()
+    assert_eq(m.values().len(), m.len())
+    assert_eq(m.keys().len(), m.len())
+    mut entry_count := 0
+    for k, v in m:
+        assert_eq(k, v.id)
+        entry_count += 1
+    assert_eq(entry_count, m.len())
+
+    # Direct iteration with break and continue, plus empty map iteration
+    mut seen := 0
+    for _, v in m:
+        if v.id % 2 == 0:
+            continue
+        seen += 1
+        if seen == 5:
+            break
+    assert_eq(seen, 5)
+
+    # Escaping for _, v in m
+    mut collected: List[Rec4] := []
+    for _, v in cp:
+        if v.id < 5:
+            collected.push(v)
+    assert_eq(collected.len(), 5)
+
+    # Fallible ? exit inside constructor argument
+    ok_res := insert_fallible(m, 500, "123")
+    err_res := insert_fallible(m, 501, "not-a-number")
+    assert(ok_res.is_ok)
+    assert(err_res.is_err)
+    assert_eq(m[500].id, 123)
+    assert(not m.contains_key(501))
+
+    # Clear and reuse
+    m.clear()
+    assert_eq(m.len(), 0)
+    mut empty_hits := 0
+    for _, _ in m:
+        empty_hits += 1
+    assert_eq(empty_hits, 0)
+    m.insert(1, Rec4(1, 2, 3, "after-clear"))
+    assert_eq(m[1].tag, "after-clear")
+    print("rec4=ok")
+
+fn test_string_and_bytes_keys():
+    mut sm: Map[String, Rec4] := {}
+    for i in 0..50:
+        k := if i % 3 == 0: "very-long-string-key-over-22-bytes-" + i.to_string() else: "sk-" + i.to_string()
+        sm.insert(k, Rec4(i, i * 2, 1, "v-" + i.to_string()))
+    assert_eq(sm.len(), 50)
+    # Zero-copy substring lookup, contains_key, and remove (both short and long)
+    buf_short := "xxsk-4yy"
+    assert(sm.contains_key(buf_short.substring(2, 6)))
+    assert_eq(sm.get(buf_short.substring(2, 6)).value().id, 4)
+    sm.remove(buf_short.substring(2, 6))
+    assert(not sm.contains_key("sk-4"))
+
+    buf_long := "[[very-long-string-key-over-22-bytes-6]]"
+    assert(sm.contains_key(buf_long.substring(2, buf_long.len() - 2)))
+    assert_eq(sm.get(buf_long.substring(2, buf_long.len() - 2)).value().id, 6)
+    sm.remove(buf_long.substring(2, buf_long.len() - 2))
+    assert(not sm.contains_key("very-long-string-key-over-22-bytes-6"))
+
+    # Copy, keys, entries, formatting
+    sm_copy := sm.copy()
+    assert_eq(sm_copy.len(), 48)
+    assert_eq(sm_copy.keys().len(), 48)
+    mut s_pairs := 0
+    for _, v in sm_copy:
+        s_pairs += v.count
+    assert_eq(s_pairs, 48)
+    mut tiny: Map[String, OneField] := {"a": OneField(1)}
+    assert("{tiny}".contains("a"))
+
+    # Bytes keys (short and long) + zero-copy slice lookup/remove
+    mut bm: Map[Bytes, Rec4] := {}
+    for i in 0..30:
+        bk := if i % 2 == 0: bytes.from_string_utf8("long-bytes-key-exceeding-22-bytes-" + i.to_string()) else: bytes.from_string_utf8("bk-" + i.to_string())
+        bm.insert(bk, Rec4(i, i * 4, 2, "bv-" + i.to_string()))
+    assert_eq(bm.len(), 30)
+    raw_short := bytes.from_string_utf8("__bk-3__")
+    assert(bm.contains_key(raw_short.slice(2, 6)))
+    assert_eq(bm.get(raw_short.slice(2, 6)).value().id, 3)
+    bm.remove(raw_short.slice(2, 6))
+    assert(not bm.contains_key(bytes.from_string_utf8("bk-3")))
+
+    raw_long := bytes.from_string_utf8("<<long-bytes-key-exceeding-22-bytes-4>>")
+    assert(bm.contains_key(raw_long.slice(2, raw_long.len() - 2)))
+    bm.remove(raw_long.slice(2, raw_long.len() - 2))
+    assert(not bm.contains_key(bytes.from_string_utf8("long-bytes-key-exceeding-22-bytes-4")))
+    mut b_pairs := 0
+    for bk, bv in bm:
+        assert(bk.len() > 0)
+        b_pairs += bv.count
+    assert_eq(b_pairs, 56)
+    print("string_bytes=ok")
+
+fn sum_shared_wide(got: Map[String, Wide8]) -> Int:
+    mut total := 0
+    for _, w in got:
+        total += w.a + w.child.x + w.xs.len()
+    return total
+
+fn test_wide8_general_rc_and_sharing():
+    mut wm: Map[String, Wide8] := {}
+    for i in 0..40:
+        k := if i % 4 == 0: "wide-long-key-beyond-22-bytes-" + i.to_string() else: "w-" + i.to_string()
+        opt_v: String? := if i % 2 == 0: "opt-" + i.to_string() else: none
+        wm.insert(k, Wide8(i, "s1-" + i.to_string(), i.to_float() + 0.5, [i, i + 1], "s2-" + i.to_string(), OneField(i * 10), opt_v, Int32(i)))
+    # Overwrite via fused update (tests RC_GENERAL save/release order)
+    for i in 0..20:
+        k := if i % 4 == 0: "wide-long-key-beyond-22-bytes-" + i.to_string() else: "w-" + i.to_string()
+        if let w = wm.get(k):
+            wm.insert(k, Wide8(w.a + 1, "u1-" + i.to_string(), w.b + 1.0, [i * 2], "u2-" + i.to_string(), OneField(w.child.x + 1), none, Int32(i + 1)))
+    # Remove half, copy, pop
+    for i in 20..30:
+        k := if i % 4 == 0: "wide-long-key-beyond-22-bytes-" + i.to_string() else: "w-" + i.to_string()
+        wm.remove(k)
+    assert_eq(wm.len(), 30)
+    assert_eq(wm["w-1"].s1, "u1-1")
+    assert_eq(wm["w-1"].s2, "u2-1")
+    assert_eq(wm["w-1"].child.x, 11)
+    assert_eq(wm["w-1"].xs[0], 2)
+    assert_eq(wm["w-1"].z, Int32(2))
+
+    mut local_total := 0
+    for _, w in wm:
+        local_total += w.a + w.child.x + w.xs.len()
+
+    # Cross-thread sharing via spawn (exercises trace_inline_table on Wide8!)
+    worker := spawn sum_shared_wide(wm)
+    shared_total := await worker
+    assert_eq(shared_total, local_total)
+    print("wide8_shared=ok")
+
+fn test_disqualifiers():
+    # Field mutation disqualifies MutableVal -> stays boxed -> aliasing works
+    mut mm: Map[Int, MutableVal] := {}
+    mv := MutableVal(10)
+    mm.insert(1, mv)
+    mv.v = 99
+    assert_eq(mm[1].v, 99)
+
+    # Identity == disqualifies IdentVal -> stays boxed -> same instance == true, distinct == false
+    mut im: Map[Int, IdentVal] := {}
+    iv := IdentVal(5)
+    im.insert(1, iv)
+    assert(im[1] == iv)
+    assert(im[1] != IdentVal(5))
+
+    # Custom Drop disqualifies DropTracked -> exact drop count preserved
+    drop_counter = 0
+    if true:
+        mut dm: Map[Int, DropTracked] := {}
+        dm.insert(1, DropTracked(1, "a"))
+        dm.insert(2, DropTracked(2, "b"))
+        dm.insert(1, DropTracked(1, "c"))
+        assert_eq(drop_counter, 1)
+        dm.remove(2)
+        assert_eq(drop_counter, 2)
+    assert_eq(drop_counter, 3)
+
+    # Generic Map[Int, V] parameter disqualifies GenericVal -> generic call works
+    mut gm: Map[Int, GenericVal] := {}
+    gm.insert(42, GenericVal(7))
+    assert(generic_has(gm, 42))
+    assert(not generic_has(gm, 43))
+
+    # Weak binding disqualifies WeakTarget -> stays boxed -> weak reference stays alive while in map
+    mut wm: Map[Int, WeakTarget] := {}
+    wt := WeakTarget(77)
+    weak wref := wt
+    wm.insert(1, wt)
+    assert(wref != none)
+    print("disqualifiers=ok")
+
+fn test_security_and_memory_edges():
+    # C1: key_expr replaces container holding the map -> must not UAF inside if let body
+    mut inner: Map[String, Rec4] := {}
+    inner.insert("alive", Rec4(1, 10, 1, "safe-" + "payload-long-heap-string"))
+    mut maps: List[Map[String, Rec4]] := [inner]
+    mut seen_tag := ""
+    if let rec = maps[0].get(replace_first_map(maps)):
+        seen_tag = rec.tag
+    assert_eq(seen_tag, "safe-payload-long-heap-string")
+
+    # C2: generic function returning struct is NOT a pure struct constructor (tested against live inline map!)
+    mut xs: List[String] := ["heap-key-" + "0123456789abcdef"]
+    k0 := xs[0]
+    clear_list_and_make(xs, 1)
+    assert_eq(k0, "heap-key-0123456789abcdef")
+
+    g_clear_map.insert("a", Rec4(1, 2, 3, "keep-" + "heap-string-data"))
+    mut after_clear := ""
+    if let rec = g_clear_map.get("a"):
+        clear_global_map_and_make(1)
+        after_clear = rec.tag
+    assert_eq(after_clear, "keep-heap-string-data")
+
+    g_clear_map.insert("b", Rec4(4, 5, 6, "loop-" + "heap-string-data"))
+    mut loop_seen := ""
+    for _, rec in g_clear_map:
+        clear_global_map_and_make(2)
+        loop_seen = rec.tag
+    assert_eq(loop_seen, "loop-heap-string-data")
+
+    # C3: generic wrapper around json.decode_text + aliased import
+    assert(decode_map_has[JsonWrapped]("{{\"items\":{{\"k\":{{\"n\":7}}}}}}", "k"))
+    assert_eq(decode_aliased_n("{{\"items\":{{\"k\":{{\"n\":9}}}}}}"), 9)
+
+    # H5: generic identity equality must disqualify GenericEqVal
+    mut eqm: Map[Int, GenericEqVal] := {}
+    gv := GenericEqVal(11)
+    eqm.insert(1, gv)
+    assert(generic_same(eqm[1], gv))
+    assert(not generic_same(eqm[1], GenericEqVal(11)))
+
+    # H6: weak struct field target (initialized via field assignment from map element)
+    mut wfm: Map[Int, WeakFieldTarget] := {}
+    wft := WeakFieldTarget(22)
+    wfm.insert(1, wft)
+    wfh := WeakFieldHolder()
+    wfh.target = wfm[1]
+    assert(wfh.target != none)
+
+    mut wlm: Map[Int, WeakLocalTarget] := {}
+    wlt := WeakLocalTarget(33)
+    wlm.insert(1, wlt)
+    weak wl := wlm[1]
+    assert(wl != none)
+
+    # H7: aliased struct field key mutated inside if let body must insert under new key
+    mut km: Map[Int, Rec4] := {}
+    km.insert(1, Rec4(1, 10, 1, "one"))
+    c := KeyCursor(1)
+    c2 := c
+    if let rec = km.get(c.key):
+        c2.key = 999
+        km.insert(c.key, Rec4(rec.id, rec.score + 5, rec.count + 1, "moved"))
+    assert_eq(km[1].score, 10)
+    assert_eq(km[999].score, 15)
+
+    # H8: defer inside fused if let must observe original bound record
+    mut dm: Map[Int, Rec4] := {}
+    dm.insert(1, Rec4(1, 40, 1, "before"))
+    assert_eq(test_defer_in_fused_update(dm), 40)
+    assert_eq(dm[1].score, 90)
+
+    # L15: fused index assignment `m[k] = Rec4(...)`
+    key1 := 1
+    if let rec = dm.get(key1):
+        dm[key1] = Rec4(rec.id, rec.score + 10, rec.count + 1, "indexed")
+    assert_eq(dm[1].score, 100)
+    assert_eq(dm[1].tag, "indexed")
+    print("security_edges=ok")
+
+struct Number:
+    id: Int
+
+struct Text:
+    id: String
+
+# the inner `v` is another value than the one from the map, and has another type. the bodies
+# change nothing, so the outer one is read from the map's own memory.
+fn after_a_loop(numbers: Map[Int, Number], texts: List[Text]) -> String:
+    mut seen := ""
+    if let v = numbers.get(1):
+        for v in texts:
+            seen = "{seen}{v.id} "
+        seen = "{seen}{v.id}"
+    return seen
+
+fn after_an_index(numbers: Map[Int, Number], texts: List[Text]) -> String:
+    mut seen := ""
+    if let v = numbers.get(1):
+        for text, v in texts:
+            seen = "{seen}{text.id}{v} "
+        seen = "{seen}{v.id}"
+    return seen
+
+fn in_a_loop(numbers: Map[Int, Number], texts: List[Text]) -> Int:
+    mut sum := 0
+    for _, v in numbers:
+        for v in texts:
+            sum += v.id.len()
+        sum += v.id
+    return sum
+
+fn in_an_update(numbers: Map[Int, Number], texts: List[Text]) -> Int:
+    mut sum := 0
+    if let v = numbers.get(1):
+        for v in texts:
+            sum += v.id.len()
+        numbers[1] = Number(v.id + sum)
+    return numbers[1].id
+
+fn test_names_bound_again():
+    mut numbers: Map[Int, Number] := {}
+    for i in 0..4:
+        numbers[i] = Number(i + 40)
+    assert_eq(numbers[1].id, 41)
+    texts := [Text("one"), Text("two"), Text("three")]
+    assert_eq(after_a_loop(numbers, texts), "one two three 41")
+    assert_eq(after_an_index(numbers, texts), "one0 two1 three2 41")
+    assert_eq(in_a_loop(numbers, texts), 4 * 11 + 166)
+    assert_eq(in_an_update(numbers, texts), 52)
+    print("names_bound_again=ok")
+
+fn filled(count: Int) -> Map[Int, Number]:
+    mut numbers: Map[Int, Number] := {}
+    for i in 0..count:
+        numbers[i] = Number(i * 10)
+    return numbers
+
+# the body changes the key, the map or the entry before it stores, so the store has to look the
+# key up again.
+fn test_updates_after_a_change():
+    mut numbers := filled(3)
+    mut key := 1
+    if let v = numbers.get(key):
+        key = 2
+        numbers[key] = Number(v.id + 1)
+    assert_eq("{numbers[1].id} {numbers[2].id}", "10 11")
+
+    mut other := filled(3)
+    before := other
+    if let v = other.get(1):
+        other = filled(2)
+        other[1] = Number(v.id + 2)
+    assert_eq("{before[1].id} {other[1].id} {other.len()}", "10 12 2")
+
+    mut grown := filled(3)
+    first := 0
+    if let v = grown.get(first):
+        for i in 3..200:
+            grown[i] = Number(i)
+        grown[first] = Number(v.id + 3)
+    assert_eq("{grown[0].id} {grown[199].id} {grown.len()}", "3 199 200")
+
+    mut emptied := filled(3)
+    last := 2
+    if let v = emptied.get(last):
+        emptied.remove(last)
+        emptied[last] = Number(v.id + 4)
+    assert_eq("{emptied[2].id} {emptied.len()}", "24 3")
+    print("updates_after_a_change=ok")
+
+fn main():
+    test_scalar_and_float()
+    test_rec4_all_ops()
+    test_string_and_bytes_keys()
+    test_wide8_general_rc_and_sharing()
+    test_disqualifiers()
+    test_security_and_memory_edges()
+    test_names_bound_again()
+    test_updates_after_a_change()

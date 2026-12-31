@@ -7,7 +7,7 @@
 # those that the `impl` leaves out. the second pass is in checker.pith.
 
 from types import TypeInfo, ti_struct, ti_enum, ti_function, add_type_info, set_type_info, register_type_name, lookup_type_id, lookup_qualified_type_id, TID_FLOAT, TID_BOOL, TID_BYTES, TID_VOID, TID_ERR, TID_POINTER
-from type_names import is_builtin_type_name, type_parameter_names
+from type_names import is_builtin_type_name, type_parameter_names, written_name
 from scope import define_binding_at
 from ast import Node, get_node, node_kind, node_value, node_child_count, node_child, replace_node, binding_name, extern_library, strip_generic_params, unwrap_pub
 from checker_modules import module_generic_target_name, split_qualified_name
@@ -24,12 +24,12 @@ from checker_types import build_interface_type_name, check_weak_field, collect_f
 
 # put the functions, structs, enums, interfaces, impls and type aliases of a module into scope, so
 # that they can use each other in any order. the global bindings and the test blocks are left to
-# c_check_all, which has to run after this.
-pub fn c_register_all(root_idx: Int):
+# c_check_all, which has to run after this. `imports` is what process_import_aliases gave back.
+pub fn c_register_all(root_idx: Int, imports: Map[String, String]):
     prev_reg := walk.registering_pass_active
     walk.registering_pass_active = true
     root := get_node(root_idx)
-    register_names(root)
+    register_names(root, imports)
     for child in root.children:
         # a global is checked with its value
         if node_kind(unwrap_pub(child)) != "binding":
@@ -46,9 +46,9 @@ pub fn c_register_all(root_idx: Int):
 # the declarations at the top of a module that give something a name.
 NAMING_KINDS := {"fn_decl", "struct_decl", "enum_decl", "interface_decl", "type_alias", "binding"}
 
-# each name at the top of a module belongs to one declaration, and its `pub` decides who
-# else can use it.
-fn register_names(root: Node):
+# each name at the top of a module belongs to one declaration or import, and the `pub` of a
+# declaration decides who else can use it.
+fn register_names(root: Node, imports: Map[String, String]):
     mut lines: Map[String, Int] := {}
     for child in root.children:
         mut idx := child
@@ -65,6 +65,10 @@ fn register_names(root: Node):
             report_error_at_name(idx, "E203", "duplicate definition of '{words[0]}', which line {line} defines too")
         else:
             lines.insert(words[0], node.name_line)
+            # type_names.pith can have renamed a type
+            written := written_name(words[0])
+            if let imported = imports.get(written):
+                report_error_with_fix_at_name(idx, "E203", "duplicate definition of '{written}', which already means '{imported}'", "give the import another name with `as`")
             program.name_visibility.insert(module_generic_target_name(walk.current_checker_module_path, words[0]), node_kind(child) == "pub")
             program.declaring_modules.get_or_insert(words[0], []).push(walk.current_checker_module_path)
 

@@ -5,7 +5,7 @@
 
 use pith_runtime::bytes::{pith_bytes_from_string_utf8, pith_bytes_substring_utf8, pith_bytes_to_string_utf8};
 use pith_runtime::collections::list::{
-    pith_list_get_value, pith_list_new_default, pith_list_push_value, pith_list_release_handle,
+    pith_list_get_value, pith_list_new, pith_list_push_value, pith_list_release_handle,
 };
 use pith_runtime::ffi_util::ResultPair;
 use pith_runtime::hash_blocks::pith_sha256_blocks;
@@ -34,7 +34,7 @@ unsafe fn sha256_by_blocks(content: &[u8]) -> Option<Vec<u8>> {
     padded.resize((padded.len() + 8).next_multiple_of(64) - 8, 0);
     padded.extend((content.len() as u64 * 8).to_be_bytes());
     let input = PBytes::new(&padded);
-    let state = pith_list_new_default();
+    let state = pith_list_new(0);
     for word in START {
         pith_list_push_value(state, word);
     }

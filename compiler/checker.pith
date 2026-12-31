@@ -142,6 +142,14 @@ fn check_top_level_declarations(node_idx: Int):
     else:
         check_declaration(node_idx)
 
+# note that a map can't store the structs in a `tid` without a box.
+fn note_boxed(tid: Int):
+    program.boxed_types.add(tid)
+
+# the types that note_boxed was given, for ir_inline_maps.pith.
+pub fn c_boxed_types() -> Set[Int]:
+    return program.boxed_types
+
 # ---------------------------------------------------------------
 # interface values
 # ---------------------------------------------------------------
@@ -228,6 +236,7 @@ fn interface_value_accepts(value_idx: Int, actual_tid: Int, expected_tid: Int) -
     elif type_implements_drop(actual_tid) and interface_method_declaration(expected_tid, "drop") >= 0:
         report_error_at(value_idx, "E320", type_text(actual_tid) + " cannot convert to " + get_type_info(expected_tid).name + ": Drop.drop() cannot be exposed through another interface")
     program.interface_coercions.insert(value_idx, expected_tid)
+    note_boxed(actual_tid)
     return true
 
 # whether a type implements an interface named by its bare name. an impl
@@ -291,7 +300,10 @@ fn check_type_annotation_bounds(type_idx: Int):
     for child in tn.children:
         type_args.push(resolve_type_implementation(child))
     checker_set_reporting(prev_rep)
+    outer_type_node := walk.resolving_type_node
+    walk.resolving_type_node = type_idx
     _tid := instantiate_checked_generic_type(decl_idx, type_args)
+    walk.resolving_type_node = outer_type_node
 
 fn check_declaration_type_bounds(node: Node):
     if declaration_has_generic_params(node):
@@ -530,7 +542,7 @@ fn check_implementation_declaration(node: Node):
             else:
                 walk.active_assoc_bindings.insert(cn.value, resolve_type_implementation(cn.children[0]))
     if method_start == 2:
-        check_assoc_types_bound(first_type_node, concrete_name)
+        check_assoc_types_bound(node.children[0], concrete_name)
 
     # check each method body (skip first method_start children)
     mut skip := method_start
@@ -625,7 +637,7 @@ fn check_implementation_declaration(node: Node):
                     # catching it here names the gap at the impl block instead
                     # of leaving a confusing "no method" error at the call site
                     if own_in_impl == false:
-                        report_error("E235", "impl of " + iface_base + " for " + concrete_name + " is missing method: " + mn.value)
+                        report_error_at(node.children[0], "E235", "impl of " + iface_base + " for " + concrete_name + " is missing method: " + mn.value)
                 # verify full method signature compatibility on concrete impls so
                 # interface calls cannot mismatch parameter count, parameter types,
                 # or return type at runtime.
@@ -976,13 +988,13 @@ fn module_declares_struct(name: String) -> Bool:
     return false
 
 # an impl of an interface with associated types must bind every one of them.
-fn check_assoc_types_bound(iface_type_node: Node, concrete_name: String):
-    iface_base := name_without_module(iface_type_base_name(iface_type_node))
+fn check_assoc_types_bound(iface_type_idx: Int, concrete_name: String):
+    iface_base := name_without_module(iface_type_base_name(get_node(iface_type_idx)))
     if program.interface_assoc_types.contains_key(iface_base) == false:
         return
     for req_name in program.interface_assoc_types[iface_base].split(","):
         if walk.active_assoc_bindings.contains_key(req_name) == false:
-            report_error("E229", "impl of " + iface_base + " for " + concrete_name + " is missing associated type: " + req_name)
+            report_error_at(iface_type_idx, "E229", "impl of " + iface_base + " for " + concrete_name + " is missing associated type: " + req_name)
 
 # is a method name provided directly by the impl block (vs inherited)?
 fn is_impl_own_method(node: Node, method_start: Int, method_name: String) -> Bool:
@@ -2151,6 +2163,9 @@ fn check_binding_statement(node_idx: Int, scope_id: Int):
     if node.value.contains(" of "):
         check_tuple_binding(node_idx, scope_id)
         return
+    tuple := tuple_of_binding(node_idx)
+    if tuple != "" and tuple_of_binding(lookup_binding_decl_node(scope_id, name)) == tuple:
+        report_second_value(node_idx, name)
     # children: [type_expr?, value_expr]
     # if 2 children -> first is type annotation, second is value
     # if 1 child -> no annotation, child is value
@@ -2235,6 +2250,16 @@ fn check_tuple_binding(node_idx: Int, scope_id: Int):
             c_set_expr_type(node_idx, val_type)
     define_binding_at(scope_id, name, val_type, false, node_idx)
 
+# the hidden name of the tuple that `binding` takes an element of, or "" when it is no name of a
+# tuple binding.
+fn tuple_of_binding(binding: Int) -> String:
+    if binding < 0 or node_child_count(binding) != 1:
+        return ""
+    value := get_node(node_child(binding, 0))
+    if value.kind != "field_access" or not node_value(value.children[0]).starts_with("__tuple_"):
+        return ""
+    return node_value(value.children[0])
+
 # `weak name := expr` holds a struct without keeping it alive. the type of the binding is an
 # optional of the struct's type, as for a weak field (E249): each read gives the struct, or `none`
 # when it is gone. the target has to be a plain struct value, and the binding can't be assigned.
@@ -2253,6 +2278,7 @@ fn check_weak_binding(node_idx: Int, scope_id: Int, name: String):
         report_error_at(val_idx, "E261", "a weak binding must hold a struct value, got " + type_text(val_type))
         define_binding_at(scope_id, name, TID_ERR, false, node_idx)
         return
+    note_boxed(val_type)
     define_binding_at(scope_id, name, add_type_info(ti_optional(val_type)), false, node_idx)
 
 # ---------------------------------------------------------------
@@ -2773,6 +2799,7 @@ fn check_while_statement(node: Node, scope_id: Int):
 # subject. bindings are visible only in the matched branch (loop body).
 fn check_let_pattern(pat_idx: Int, subj_idx: Int, branch_scope: Int, outer_scope: Int, form: String):
     bindings := pattern_bindings(pat_idx)
+    refuse_repeated_bindings(pat_idx, {})
     match_let_pattern(pat_idx, subj_idx, branch_scope, outer_scope, form)
     bind_refused_names(bindings, branch_scope)
 
@@ -2933,6 +2960,8 @@ fn check_for_statement(node: Node, scope_id: Int):
         c_set_expr_type(node.children[2], elem_type)
         if node.children.len() >= 4:
             idx_name := get_node(node.children[3]).value
+            if idx_name == elem_name and idx_name != "_":
+                report_second_value(node.children[3], idx_name)
             note_fn_binding_name(idx_name, node.children[3])
             define_binding_at(loop_scope, idx_name, second_type, false, node.children[3])
             c_set_expr_type(node.children[3], second_type)
@@ -3342,6 +3371,9 @@ fn declares_type(decl_idx: Int) -> Bool:
 fn refuse_as_value(node_idx: Int, name: String, decl_idx: Int) -> Bool:
     if node_idx == walk.checking_direct_callee_idx or node_idx == walk.checking_receiver_idx or decl_idx < 0:
         return false
+    # what declares `self` is its method, which can have type parameters
+    if name == "self":
+        return false
     if node_kind(decl_idx) == "fn_decl" and declaration_has_generic_params(get_node(decl_idx)):
         report_error_with_fix_at(node_idx, "E323", "'{name}' has type parameters, and only a call can name it", "wrap it in a closure that calls '{name}'")
         return true
@@ -3438,6 +3470,8 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
             return TID_BOOL
         if right_is_none and get_type_info(left).kind == "optional":
             return TID_BOOL
+        note_boxed(left)
+        note_boxed(right)
 
     if is_error_type(left) or is_error_type(right):
         return TID_ERR
@@ -4400,6 +4434,8 @@ fn check_assertion_equality(call_idx: Int, name: String, arg_indices: List[Int],
         c_check_expr(second_expr, scope_id)
     t1 := read_as_list(first_expr, if first_expr == first_idx: call_idx else: first_idx, c_get_expr_type(first_expr), scope_id)
     t2 := read_as_list(second_expr, if second_expr == second_idx: call_idx else: second_idx, c_get_expr_type(second_expr), scope_id)
+    note_boxed(t1)
+    note_boxed(t2)
     if is_error_type(t1) == false:
         if is_error_type(t2) == false:
             if t1 != t2 and types_structurally_equal(t1, t2) == false:
@@ -5813,6 +5849,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
         check_argument_type(args[1], elem, scope_id)
         return TID_VOID
     if method == "contains":
+        note_boxed(elem)
         expect_one_typed_argument(method, args, elem, scope_id)
         return TID_BOOL
     if method == "join":
@@ -5823,6 +5860,7 @@ fn check_list_method_call(method: String, info: TypeInfo, args: List[Int], scope
             report_error("E219", "join requires a list of String or Int elements, got List[" + type_text(elem) + "]; map elements to String first")
         return TID_STRING
     if method == "index_of":
+        note_boxed(elem)
         expect_one_typed_argument(method, args, elem, scope_id)
         return add_type_info(ti_optional(TID_INT))
     if method == "slice":
@@ -7026,6 +7064,7 @@ fn check_match_arm(arm: Node, subject_type: Int, scope_id: Int, tail_expected: I
     arm_scope := create_scope(scope_id)
     # check pattern
     bindings := pattern_bindings(arm.children[0])
+    refuse_repeated_bindings(arm.children[0], {})
     walk.pattern_rejected = false
     check_pattern_match(arm.children[0], subject_type, arm_scope)
     # a match in the guard or the body sets it again
@@ -7269,19 +7308,11 @@ fn check_or_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
     if pat.children.len() < 2:
         return
     first := pattern_bindings(pat.children[0])
-    dup_first := first_duplicate_pattern_binding(first)
-    if dup_first != "":
-        report_error_at(pat.children[0], "E228", "duplicate binding '" + dup_first + "' in or-pattern alternative")
-        return
     for alt, ai in pat.children:
         if ai == 0:
             continue
         these := pattern_bindings(alt)
-        dup_alt := first_duplicate_pattern_binding(these)
-        if dup_alt != "":
-            report_error_at(alt, "E228", "duplicate binding '" + dup_alt + "' in or-pattern alternative")
-            return
-        mut differs := these.len() != first.len()
+        mut differs := false
         for b in first:
             mut matched := false
             for other in these:
@@ -7300,15 +7331,24 @@ fn check_or_pattern_match(pat: Node, expected_type: Int, scope_id: Int):
             report_error_at(alt, "E228", "or-pattern alternatives must bind the same names with the same types")
             return
 
-# return the first binding name that appears more than once in `bindings`, or "".
-fn first_duplicate_pattern_binding(bindings: List[Int]) -> String:
-    mut seen: Map[String, Bool] := {}
-    for b in bindings:
-        name := node_value(b)
-        if seen.contains_key(name):
-            return name
-        seen.insert(name, true)
-    return ""
+# report each binding of a pattern whose name is in `names` or has a value in this pattern already.
+fn refuse_repeated_bindings(pat_idx: Int, names: Set[String]):
+    pat := get_node(pat_idx)
+    if pat.kind == "pat_binding":
+        if names.contains(pat.value):
+            report_second_value(pat_idx, pat.value)
+        names.add(pat.value)
+    elif pat.kind == "pat_or":
+        # only one alternative gives its names a value, and each has the same names
+        for alternative in pat.children.slice(1, pat.children.len()):
+            refuse_repeated_bindings(alternative, names.copy())
+        refuse_repeated_bindings(pat.children[0], names)
+    else:
+        for child in pat.children:
+            refuse_repeated_bindings(child, names)
+
+fn report_second_value(at: Int, name: String):
+    report_error_with_fix_at(at, "E203", "duplicate definition of '{name}' in one pattern", "give one of the values another name, or write `_` to leave it out")
 
 # the binding nodes a pattern introduces, at any depth
 fn collect_pattern_bindings(pat_idx: Int, out: List[Int]):
@@ -8115,9 +8155,9 @@ fn check_await_expression(node: Node, scope_id: Int) -> Int:
 # call initialize_checker() once, then c_run_module() for each module in order.
 pub fn c_run_module(root_idx: Int) -> List[Diagnostic]:
     saved_aliases := walk.module_aliases.copy()
-    process_import_aliases(root_idx)
+    imports := process_import_aliases(root_idx)
     snapshot_module_context(root_idx)
-    c_register_all(root_idx)
+    c_register_all(root_idx, imports)
     c_check_all(root_idx)
     finish_empty_literals()
     drain_generic_body_worklist()
@@ -8403,6 +8443,11 @@ fn walk_specialization(decl_idx: Int, self_tid: Int, params: List[String], args:
     decl_node := get_node(decl_idx)
     param_types := collect_function_param_types_with_subst(decl_node, params, args)
     ret_type := collect_function_return_type_with_subst(decl_node, params, args)
+    for tid in args:
+        note_boxed(tid)
+    for tid in param_types:
+        note_boxed(tid)
+    note_boxed(ret_type)
     walk_specialized_body(decl_idx, decl_node, self_tid, param_types, ret_type)
     leave_body(saved)
     checker_set_reporting(reporting)

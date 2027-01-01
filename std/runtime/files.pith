@@ -266,6 +266,15 @@ pub fn append_file_bytes(path: String, data: Bytes) -> Bool!:
 pub fn create_new(path: String, data: Bytes, permissions: Int) -> Int:
     return unsafe put(path, fd.CREATE, permissions, "", data.pointer(), data.len())
 
+# create a new exclusive file with `permissions`, write `data`, and sync its data to disk.
+# returns 0 on success or the error code, removing `path` if any step after creation fails.
+pub fn create_new_synced(path: String, data: Bytes, permissions: Int) -> Int:
+    if not is_errand_due():
+        return unsafe fd.write_file_synced(path, permissions, data.pointer(), data.len())
+    codes: List[Int] := []
+    unsafe pith_run_errand(fn() => codes.push(unsafe fd.write_file_synced(path, permissions, data.pointer(), data.len())))
+    return codes[0]
+
 unsafe fn put_replacing(path: String, purpose: Int, permissions: Int, old: fd.LinkInfo, start: Pointer, count: Int) -> Int:
     if not is_errand_due():
         return fd.write_file_replacing(path, purpose, permissions, old, start, count)

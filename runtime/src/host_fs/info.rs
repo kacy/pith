@@ -5,7 +5,7 @@ use super::directory::start_of;
 use std::ffi::c_char;
 
 /// Why a file is opened, with the name that `std.runtime.fd` has for the place in this list.
-const FLAGS: [(&str, libc::c_int); 8] = [
+const FLAGS: [(&str, libc::c_int); 9] = [
     ("READ", libc::O_RDONLY),
     ("READ_NOW", libc::O_RDONLY | libc::O_NONBLOCK),
     ("WRITE", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC),
@@ -14,6 +14,7 @@ const FLAGS: [(&str, libc::c_int); 8] = [
     ("READ_NO_LINK", libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW),
     ("WRITE_NO_LINK", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW),
     ("DIRECTORY", libc::O_RDONLY | libc::O_DIRECTORY),
+    ("READ_WRITE", libc::O_RDWR | libc::O_CREAT),
 ];
 
 /// What `pith_file_info` can look up: the mode of a file, ...
@@ -183,6 +184,54 @@ pub unsafe extern "C" fn pith_file_lstat(path: *const c_char, out: *mut i64) -> 
     0
 }
 
+/// Flush buffered writes for `fd` to storage, retrying on `EINTR`.
+/// Uses `fdatasync(2)` on Linux when `data_only != 0` and `fsync(2)` otherwise.
+/// Returns 0 on success, or -1 with errno preserved on error.
+///
+/// # Safety
+/// `fd` must refer to an open file descriptor owned by the caller (invalid descriptors fail with `EBADF`).
+#[no_mangle]
+pub unsafe extern "C" fn pith_file_sync(fd: i64, data_only: i64) -> i64 {
+    let Ok(raw_fd) = libc::c_int::try_from(fd) else {
+        crate::fdio::set_errno(libc::EBADF);
+        return -1;
+    };
+    if raw_fd < 0 {
+        crate::fdio::set_errno(libc::EBADF);
+        return -1;
+    }
+    loop {
+        // SAFETY: `raw_fd` is a non-negative file descriptor; the OS validates ownership and kind.
+        let rc = unsafe {
+            #[cfg(target_os = "linux")]
+            {
+                if data_only != 0 {
+                    libc::fdatasync(raw_fd)
+                } else {
+                    libc::fsync(raw_fd)
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = data_only;
+                libc::fsync(raw_fd)
+            }
+        };
+        if rc == 0 {
+            return 0;
+        }
+        if crate::fdio::errno() != libc::EINTR {
+            return -1;
+        }
+    }
+}
+
+/// Return the number of logical CPU cores available to this process (at least 1).
+#[no_mangle]
+pub extern "C" fn pith_cpu_count() -> i64 {
+    std::thread::available_parallelism().map_or(1, |n| n.get().min(i64::MAX as usize) as i64)
+}
+
 /// Thread-safe system error text for `code`, returned as a fresh Pith string.
 #[no_mangle]
 pub extern "C" fn pith_error_text(code: i64) -> *mut i8 {
@@ -324,5 +373,77 @@ mod tests {
         assert_eq!((nofollow_out[0] as libc::mode_t) & libc::S_IFMT, libc::S_IFLNK);
         assert!(reg_out[5] >= 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pith_file_sync_flushes_files_dirs_and_rejects_bad_fds() {
+        let dir = std::env::temp_dir().join(format!("pith-sync-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("data.bin");
+        std::fs::write(&file_path, b"payload").unwrap();
+
+        let file_c = std::ffi::CString::new(file_path.to_str().unwrap()).unwrap();
+        let dir_c = std::ffi::CString::new(dir.to_str().unwrap()).unwrap();
+
+        // SAFETY: valid C strings and open fds closed before returning.
+        unsafe {
+            let fd = pith_file_open(-1, file_c.as_ptr(), 8, 0o600);
+            assert!(fd >= 0);
+            assert_eq!(pith_file_sync(fd, 0), 0);
+            assert_eq!(pith_file_sync(fd, 1), 0);
+            libc::close(fd as libc::c_int);
+
+            // Closed fd fails with EBADF.
+            assert_eq!(pith_file_sync(fd, 0), -1);
+            assert_eq!(crate::fdio::errno(), libc::EBADF);
+
+            // Directory descriptor syncs cleanly.
+            let dir_fd = pith_file_open(-1, dir_c.as_ptr(), 7, 0);
+            assert!(dir_fd >= 0);
+            assert_eq!(pith_file_sync(dir_fd, 0), 0);
+            libc::close(dir_fd as libc::c_int);
+
+            // Negative and out-of-range fds fail with EBADF without truncation.
+            assert_eq!(pith_file_sync(-1, 0), -1);
+            assert_eq!(crate::fdio::errno(), libc::EBADF);
+            assert_eq!(pith_file_sync((1i64 << 32) | 1, 0), -1);
+            assert_eq!(crate::fdio::errno(), libc::EBADF);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pith_file_open_read_write_preserves_existing_content() {
+        let dir = std::env::temp_dir().join(format!("pith-rw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("rw.bin");
+        let file_c = std::ffi::CString::new(file_path.to_str().unwrap()).unwrap();
+
+        // SAFETY: valid C string, valid fd, and valid stack buffers.
+        unsafe {
+            let fd = pith_file_open(-1, file_c.as_ptr(), 8, 0o600);
+            assert!(fd >= 0);
+            let msg = b"abcdef";
+            assert_eq!(libc::pwrite(fd as libc::c_int, msg.as_ptr().cast(), msg.len(), 0), 6);
+            libc::close(fd as libc::c_int);
+
+            // Re-opening with READ_WRITE must not truncate existing bytes.
+            let fd2 = pith_file_open(-1, file_c.as_ptr(), 8, 0o600);
+            assert!(fd2 >= 0);
+            let mut buf = [0u8; 6];
+            assert_eq!(libc::pread(fd2 as libc::c_int, buf.as_mut_ptr().cast(), buf.len(), 0), 6);
+            assert_eq!(&buf, b"abcdef");
+            libc::close(fd2 as libc::c_int);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pith_cpu_count_is_positive() {
+        let count = pith_cpu_count();
+        assert!(count >= 1);
+        assert_eq!(count, pith_cpu_count());
     }
 }

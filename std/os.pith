@@ -11,6 +11,9 @@ import std.runtime.fd as fd
 extern "c":
     fn uname(into: Pointer) -> Int32
 
+extern "pith":
+    fn pith_cpu_count() -> Int
+
 # return the current working directory.
 pub fn cwd() -> String:
     return fd.current_directory()
@@ -45,6 +48,10 @@ pub fn arch() -> String:
 # return the directory for temporary files: TMPDIR, or /tmp when that isn't set.
 pub fn temp_dir() -> String:
     return env.str_or("TMPDIR", "/tmp")
+
+# return the number of logical CPU cores available to this process (at least 1).
+pub fn cpu_count() -> Int:
+    return max(unsafe pith_cpu_count(), 1)
 
 # return the current user's home directory, or "" when HOME isn't set.
 pub fn home_dir() -> String:
@@ -115,3 +122,8 @@ test "os can set and unset environment variables":
 
 test "the platform has a name":
     assert(["linux", "darwin", "freebsd", "openbsd", "netbsd"].contains(platform()))
+
+test "os reports a positive cpu count":
+    count := cpu_count()
+    assert(count >= 1)
+    assert_eq(count, cpu_count())

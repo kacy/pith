@@ -10,6 +10,9 @@ extern "c":
     blocking fn read(file: Int32, into: Pointer, count: Int) -> Int
     blocking fn pread(file: Int32, into: Pointer, count: Int, offset: Int) -> Int
     blocking fn write(file: Int32, source: Pointer, count: Int) -> Int
+    blocking fn pwrite(file: Int32, source: Pointer, count: Int, offset: Int) -> Int
+    blocking fn ftruncate(file: Int32, length: Int) -> Int32
+    blocking fn flock(file: Int32, operation: Int32) -> Int32
     fn close(file: Int32) -> Int32
     fn chdir(path: String) -> Int32
     fn fchmod(file: Int32, permissions: UInt32) -> Int32
@@ -22,6 +25,7 @@ extern "c":
 
 extern "pith":
     blocking fn pith_file_open(parent: Int, path: String, purpose: Int, permissions: Int) -> Int
+    blocking fn pith_file_sync(file: Int, data_only: Int) -> Int
     fn pith_file_info(file: Int, path: Pointer, what: Int) -> Int
     fn pith_file_stat(file: Int, path: Pointer, follow: Int, out: Pointer) -> Int
     fn pith_file_lstat(path: Pointer, out: Pointer) -> Int
@@ -44,8 +48,8 @@ pub READY := 1
 
 # what a stream reads at once when it isn't told how much.
 pub DEFAULT_CHUNK := 4096
-# ... and the most that it reads
-LARGEST_CHUNK := 4194304
+# ... and the most that a single stream read asks for.
+pub LARGEST_CHUNK := 4194304
 
 # the most that one call reads or writes. macos refuses 2 GiB.
 pub LARGEST_CALL := 1073741824
@@ -72,6 +76,15 @@ pub READ_NO_LINK := 5
 pub WRITE_NO_LINK := 6
 # ... or open a directory descriptor directly without allocating a DIR* stream.
 pub DIRECTORY := 7
+# ... or open a file for both reading and writing, creating it if missing.
+pub READ_WRITE := 8
+
+# BSD flock(2) operation flags, shared across Linux, macOS, and BSDs.
+LOCK_EX := 2
+LOCK_NB := 4
+LOCK_UN := 8
+
+LARGEST_INT := 9223372036854775807
 
 # what to ask about a file: its kind and permissions, ...
 pub MODE := 0
@@ -300,6 +313,22 @@ pub unsafe fn write_file_replacing(path: String, purpose: Int, permissions: Int,
         unlink(path)
     return code
 
+# create a new exclusive file, write `count` bytes, set `permissions`, and flush its data to disk.
+# returns 0 on success or the OS error code, removing `path` if any step after creation fails.
+pub unsafe fn write_file_synced(path: String, permissions: Int, start: Pointer, count: Int) -> Int:
+    number := open_number(HERE, path, CREATE, OWNER_WRITES)
+    if number < 0:
+        return -number
+    file := OpenFile(number)
+    mut code := file.write_all(start, count)
+    if code == 0:
+        code = file.set_mode(permissions)
+    if code == 0 and pith_file_sync(file.number, 1) != 0:
+        code = c.errno()
+    if code != 0:
+        unlink(path)
+    return code
+
 impl OpenFile:
     # something about the file, or -1 when it can't be looked up.
     fn info(what: Int) -> Int:
@@ -376,6 +405,90 @@ impl OpenFile:
                 return ENOSPC
             written += wrote
         return 0
+
+    # flush file data and metadata to stable storage.
+    fn sync_all() -> Bool!:
+        if (unsafe pith_file_sync(self.number, 0)) != 0:
+            fail error_text(c.errno())
+        return true
+
+    # flush file data to stable storage, omitting non-essential metadata when supported.
+    fn sync_data() -> Bool!:
+        if (unsafe pith_file_sync(self.number, 1)) != 0:
+            fail error_text(c.errno())
+        return true
+
+    # resize the open file to `length` bytes, extending with zero bytes or discarding excess data.
+    fn truncate(length: Int) -> Bool!:
+        if length < 0:
+            fail "truncate length must be non-negative"
+        while true:
+            rc := unsafe ftruncate(Int32(self.number), length)
+            code := if rc != 0: c.errno() else: 0
+            if code == 0:
+                return true
+            if code != EINTR:
+                fail error_text(code)
+        return true
+
+    # try to acquire an exclusive advisory lock without blocking. returns false if another handle holds it.
+    fn try_lock_exclusive() -> Bool!:
+        while true:
+            rc := unsafe flock(Int32(self.number), Int32(LOCK_EX + LOCK_NB))
+            code := if rc != 0: c.errno() else: 0
+            if code == 0:
+                return true
+            if is_not_ready(code):
+                return false
+            if code != EINTR:
+                fail error_text(code)
+        return false
+
+    # acquire an exclusive advisory lock, waiting until conflicting locks are released.
+    fn lock_exclusive() -> Bool!:
+        while true:
+            rc := unsafe flock(Int32(self.number), Int32(LOCK_EX))
+            code := if rc != 0: c.errno() else: 0
+            if code == 0:
+                return true
+            if code != EINTR:
+                fail error_text(code)
+        return true
+
+    # release any advisory lock held through this open file.
+    fn unlock() -> Bool!:
+        while true:
+            rc := unsafe flock(Int32(self.number), Int32(LOCK_UN))
+            code := if rc != 0: c.errno() else: 0
+            if code == 0:
+                return true
+            if code != EINTR:
+                fail error_text(code)
+        return true
+
+    # write all bytes of `data` starting at `offset` without changing the file's current position.
+    fn pwrite_all(offset: Int, data: Bytes) -> Int!:
+        if offset < 0:
+            fail "pwrite offset must be non-negative"
+        total := data.len()
+        if total == 0:
+            return 0
+        if total > LARGEST_INT - offset:
+            fail error_text(EINVAL)
+        start := data.pointer()
+        mut written := 0
+        while written < total:
+            step := min(total - written, LARGEST_CALL)
+            wrote := unsafe pwrite(Int32(self.number), start.offset(written), step, offset + written)
+            code := if wrote < 0: c.errno() else: 0
+            if wrote < 0:
+                if code == EINTR:
+                    continue
+                fail error_text(code)
+            if wrote == 0:
+                fail error_text(ENOSPC)
+            written += wrote
+        return written
 
 unsafe fn read_once(number: Int, into: Pointer, count: Int, offset: Int) -> Int:
     if offset == NEXT:
@@ -469,3 +582,33 @@ impl SharedFile:
 test "a group that can't be kept leaves nobody with more than before":
     for before, after in {0o660: 0o600, 0o640: 0o600, 0o664: 0o644, 0o644: 0o644, 0o755: 0o755, 0o604: 0o600, 0o777: 0o777, 0o444: 0o444}:
         assert_eq(without_group(before), after)
+
+test "OpenFile supports pwrite_all, truncate, sync, and flock":
+    tmp := env_opt("TMPDIR").unwrap_or("/tmp")
+    path := "{tmp}/pith-fd-openfile-{time_nanos()}.bin"
+    defer remove_file(path)
+
+    file := open_file(path, READ_WRITE, OWNER_WRITES)!
+    assert_eq(file.pwrite_all(0, bytes.from_string_utf8("hello world"))!, 11)
+    assert_eq(file.pwrite_all(6, bytes.from_string_utf8("PITH!"))!, 5)
+    assert(file.pwrite_all(-1, bytes.from_string_utf8("x")).is_err)
+    assert(file.pwrite_all(LARGEST_INT, bytes.from_string_utf8("x")).is_err)
+    assert_eq(file.pwrite_all(0, bytes.empty())!, 0)
+    assert(file.sync_data()!)
+    assert(file.sync_all()!)
+
+    buf := bytes.buffer()
+    assert_eq(file.read_into(buf, 32, 0)!, 11)
+    assert_eq(buf.take_bytes().to_string_utf8()!, "hello PITH!")
+
+    assert(file.truncate(5)!)
+    assert_eq(file.info(SIZE), 5)
+    assert(file.truncate(-1).is_err)
+
+    other := open_file(path, READ_WRITE, OWNER_WRITES)!
+    assert(file.try_lock_exclusive()!)
+    assert(not other.try_lock_exclusive()!)
+    assert(file.unlock()!)
+    assert(other.lock_exclusive()!)
+    assert(not file.try_lock_exclusive()!)
+    assert(other.unlock()!)

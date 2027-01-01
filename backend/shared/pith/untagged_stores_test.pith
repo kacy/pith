@@ -138,3 +138,23 @@ test "the first value of a threadlocal without a tag is reported when it has a c
     assert_eq(problems_of(program("list_string", 0))!.len(), 1)
     assert(problems_of(program("list_string", 2))!.is_empty())
     assert(problems_of(program("int", 0))!.is_empty())
+
+test "map_insert_span with kind 0 reports counted values and allows plain values":
+    span := fn(callee: String, val_kind: String, tag: Int) => [
+        "func f 3 void; param m; param start; param v; mark kind v {val_kind}; load 1 m; load 2 start; iconst 3 4; load 4 v; iconst 5 {tag}",
+        "call 6 {callee} void 5 1 2 3 4 5; iconst 99 0; ret 99; endfunc"
+    ]
+    assert_eq(problems_of(span("map_insert_span", "string", 0))!, ["f: `call 6 map_insert_span void 5 1 2 3 4 5` stores a borrowed string into a map without its kind, which takes no count of it"])
+    assert(problems_of(span("map_insert_span", "string", 1))!.is_empty())
+    assert(problems_of(span("map_insert_span", "int", 0))!.is_empty())
+    assert_eq(problems_of(span("map_insert_span_kind", "string", 0))!, ["f: `call 6 map_insert_span_kind void 5 1 2 3 4 5` stores a borrowed string into a map without its kind, which takes no count of it"])
+    assert(problems_of(span("map_insert_span_kind", "string", 1))!.is_empty())
+    # a local scratch slot marked `unknown` that only holds ints is accepted,
+    # while one that also receives a string is reported
+    scratch := fn(second_store: String) => [
+        "func f 3 void; param m; param start; param s; mark kind s string; mark kind scratch unknown",
+        "iconst 1 0; store scratch 1; {second_store}; load 4 m; load 5 start; iconst 6 4; load 7 scratch; iconst 8 0",
+        "call 9 map_insert_span void 5 4 5 6 7 8; iconst 99 0; ret 99; endfunc"
+    ]
+    assert(problems_of(scratch("iconst 2 7; store scratch 2"))!.is_empty())
+    assert_eq(problems_of(scratch("load 2 s; store scratch 2"))!.len(), 1)

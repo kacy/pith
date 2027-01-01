@@ -329,6 +329,13 @@ fn add_spawn_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_n
         for child, i in call.children:
             if i >= 1:
                 add_event(body, AliasEvent(kind: "escape", b: arg_value(child), site: idx, block: block))
+        targets := fn_value_targets(af, spawned)
+        if note_targets(af, af.fv_targets, body, spawned, targets):
+            add_event(body, AliasEvent(kind: "fv_task_result", a: spawned, site: idx, block: block, loop_node: loop_node))
+            push_made_events(body, spawned, af.fv_targets[spawned], block)
+        elif af.fns.pruned:
+            af.fv_targets.insert(spawned, [])
+            add_event(body, AliasEvent(kind: "fv_task_result", a: spawned, site: idx, block: block, loop_node: loop_node))
 
 # where an assignment puts its value: into a local, a guard, or something that a name holds
 fn add_assignment_events(af: AliasFlow, body: AliasBody, idx: Int, block: Int, loop_node: Int):

@@ -9,10 +9,10 @@ from checker_guards import is_guarded_alias, guarded_segment, guarded_lock_key, 
 from checker_tables import called_declaration
 from program_graph import builtin_method_types, arg_value, node_typings
 from alias_state import UNKNOWN_TYPE, Roots, AliasSummary, AliasEvent, AliasBody, AliasFlow, DirectedFlow, Outside, PartEdge, AliasSolve, push_local, push_source, add_to, sorted_keys, uf_find, uf_union, add_edge, add_local_source, mark_site, mark_source_site, list_of, is_param_source, add_sources, reachable_groups, is_guard_source
-from alias_types import uses_parts, node_may_share, content_safe, call_arg, is_recursive, is_name, types_of_local, stored_types, can_hold_type, has_room, hides_a_type, can_have_type
+from alias_types import uses_parts, event_targets, node_may_share, content_safe, call_arg, is_recursive, is_name, types_of_local, stored_types, can_hold_type, has_room, hides_a_type, can_have_type
 from alias_tree import inside_block, parent_of, given_to, is_called_here_only
 from alias_events import is_guarded_write, changed_by_assignment
-from alias_sources import alias_roots, taken_roots, add_parts, summary_of, callback_is_readonly, record_param_call_arg
+from alias_sources import alias_roots, taken_roots, add_parts, remap_guard_source, summary_of, callback_is_readonly, record_param_call_arg
 from alias_guards import note_aliasing, take_is_blocked
 
 # the local `taker` takes something that `l` is or has: the two are one group from then on. but a
@@ -429,7 +429,7 @@ pub fn mark_escaped(st: AliasSolve, r: Roots, site: Int):
 # a call applies its callee's summary to what it passes
 pub fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent):
     call := ev.a
-    for t in af.targets[call]:
+    for t in event_targets(af, ev):
         s := summary_of(af, t).unwrap_or(af.nothing)
         for key in s.mutated:
             arg := call_arg(af, call, t, key)
@@ -482,7 +482,7 @@ pub fn apply_call(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent
                 if guarded and value == arg and guarded_type_key(arg, true) != "":
                     note_aliasing(af, arg)
                     continue
-                store := AliasEvent(kind: if guarded: "guarded" else: "store", a: arg, b: value, site: ev.site, block: ev.block, what: if value < 0: src else: "", loop_node: ev.loop_node)
+                store := AliasEvent(kind: if guarded: "guarded" else: "store", a: arg, b: value, site: ev.site, block: ev.block, what: if value < 0: remap_guard_source(af, call, t, src) else: "", loop_node: ev.loop_node)
                 if guarded:
                     st.guarded_stores.push(store)
                 else:

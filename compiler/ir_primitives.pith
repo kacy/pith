@@ -12,7 +12,7 @@ from ir_builder import ir_emit, ir_load_slot, ir_reg, ir_str, ir_label, ir_new_t
 from ir_common import ir_parse_field_index, ir_unpack_field_index
 from ir_metadata import ir_map_call, ir_runtime_call_name, ir_set_call
 from ir_state import ir_count_marks, ir_last_was_ret, ir_local_sym, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_func_result_ok_kinds, ir_opt_pair_flag_regs, ir_opt_pair_val_regs, ir_opt_pair_kinds, ir_used_opt_dtors, ir_used_struct_dtors, ir_current_func_return_kind, ir_result_reg_funcs
-from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_rc_kind, ir_retkind, ir_tuple_element_kind, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
+from ir_types import ir_enum_eq_symbol_for_tid, ir_is_declared_callable, ir_rc_kind, ir_rc_kind_for_tid, ir_retkind, ir_tuple_element_kind, ir_type_from_tid, ir_struct_base_name, ir_struct_needs_dtor
 
 # ===========================================================================
 # Call & label emission
@@ -853,7 +853,7 @@ pub fn ir_emit_optional_owned_some(value_r: Int, payload_kind: String) -> Int:
 
 # wrap a value of the type `tid` in an optional, which takes over its count.
 pub fn ir_emit_optional_of(value_r: Int, tid: Int) -> Int:
-    kind := ir_rc_kind(ir_type_from_tid(tid))
+    kind := ir_rc_kind_for_tid(tid)
     if kind == "":
         return ir_emit_optional_some_value(value_r)
     return ir_emit_optional_owned_some(value_r, kind)
@@ -999,6 +999,19 @@ pub fn ir_result_field_kind(obj_tid: Int, fname: String) -> String:
     if fname == "err":
         return ir_type_from_tid(obj_info.value_type)
     return "bool"
+
+# Reference-counting kind for the `ok` or `err` slot of a Result tid.
+pub fn ir_result_field_rc_kind(obj_tid: Int, fname: String) -> String:
+    if obj_tid < 0:
+        return ""
+    obj_info := get_type_info(obj_tid)
+    if obj_info.kind != TypeKind.Result:
+        return ""
+    if fname == "ok":
+        return ir_rc_kind_for_tid(obj_info.inner)
+    if fname == "err":
+        return ir_rc_kind_for_tid(obj_info.value_type)
+    return ""
 
 # load the `ok` (offset 8) or `err` (offset 16) slot from a Result box.
 pub fn ir_emit_result_value_field(obj_r: Int, obj_tid: Int, fname: String) -> Int:

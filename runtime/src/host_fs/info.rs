@@ -5,7 +5,7 @@ use super::directory::start_of;
 use std::ffi::c_char;
 
 /// Why a file is opened, with the name that `std.runtime.fd` has for the place in this list.
-const FLAGS: [(&str, libc::c_int); 9] = [
+const FLAGS: [(&str, libc::c_int); 11] = [
     ("READ", libc::O_RDONLY),
     ("READ_NOW", libc::O_RDONLY | libc::O_NONBLOCK),
     ("WRITE", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC),
@@ -15,6 +15,8 @@ const FLAGS: [(&str, libc::c_int); 9] = [
     ("WRITE_NO_LINK", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW),
     ("DIRECTORY", libc::O_RDONLY | libc::O_DIRECTORY),
     ("READ_WRITE", libc::O_RDWR | libc::O_CREAT),
+    ("APPEND_NO_LINK", libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW),
+    ("APPEND_EXISTING_NO_LINK", libc::O_WRONLY | libc::O_APPEND | libc::O_NOFOLLOW),
 ];
 
 /// What `pith_file_info` can look up: the mode of a file, ...
@@ -76,6 +78,11 @@ pub unsafe extern "C" fn pith_file_open(
     file.into()
 }
 
+fn valid_raw_fd(fd: i64) -> Option<libc::c_int> {
+    let raw_fd = libc::c_int::try_from(fd).ok()?;
+    (raw_fd >= 0).then_some(raw_fd)
+}
+
 /// Look up one thing about an open file, or about the one that `path` leads to when it
 /// isn't null. Returns -1 with the reason in errno.
 ///
@@ -84,13 +91,16 @@ pub unsafe extern "C" fn pith_file_open(
 #[no_mangle]
 pub unsafe extern "C" fn pith_file_info(file: i64, path: *const c_char, what: i64) -> i64 {
     let mut found = std::mem::MaybeUninit::<libc::stat>::zeroed();
-    // SAFETY: Caller guarantees `path`, and `found` has room for what C writes.
-    let status = unsafe {
-        if path.is_null() {
-            libc::fstat(file as libc::c_int, found.as_mut_ptr())
-        } else {
-            libc::stat(path, found.as_mut_ptr())
-        }
+    let status = if path.is_null() {
+        let Some(raw_fd) = valid_raw_fd(file) else {
+            crate::fdio::set_errno(libc::EBADF);
+            return -1;
+        };
+        // SAFETY: `raw_fd` is a non-negative descriptor and `found` is valid for writes.
+        unsafe { libc::fstat(raw_fd, found.as_mut_ptr()) }
+    } else {
+        // SAFETY: Caller guarantees `path`, and `found` has room for what C writes.
+        unsafe { libc::stat(path, found.as_mut_ptr()) }
     };
     if status != 0 {
         return -1;
@@ -132,15 +142,19 @@ pub unsafe extern "C" fn pith_file_stat(
         return -1;
     }
     let mut found = std::mem::MaybeUninit::<libc::stat>::zeroed();
-    // SAFETY: Caller guarantees `path` and `found` is valid for writes.
-    let status = unsafe {
-        if path.is_null() {
-            libc::fstat(file as libc::c_int, found.as_mut_ptr())
-        } else if follow != 0 {
-            libc::stat(path, found.as_mut_ptr())
-        } else {
-            libc::lstat(path, found.as_mut_ptr())
-        }
+    let status = if path.is_null() {
+        let Some(raw_fd) = valid_raw_fd(file) else {
+            crate::fdio::set_errno(libc::EBADF);
+            return -1;
+        };
+        // SAFETY: `raw_fd` is a non-negative descriptor and `found` is valid for writes.
+        unsafe { libc::fstat(raw_fd, found.as_mut_ptr()) }
+    } else if follow != 0 {
+        // SAFETY: Caller guarantees `path` and `found` is valid for writes.
+        unsafe { libc::stat(path, found.as_mut_ptr()) }
+    } else {
+        // SAFETY: Caller guarantees `path` and `found` is valid for writes.
+        unsafe { libc::lstat(path, found.as_mut_ptr()) }
     };
     if status != 0 {
         return -1;
@@ -192,14 +206,10 @@ pub unsafe extern "C" fn pith_file_lstat(path: *const c_char, out: *mut i64) -> 
 /// `fd` must refer to an open file descriptor owned by the caller (invalid descriptors fail with `EBADF`).
 #[no_mangle]
 pub unsafe extern "C" fn pith_file_sync(fd: i64, data_only: i64) -> i64 {
-    let Ok(raw_fd) = libc::c_int::try_from(fd) else {
+    let Some(raw_fd) = valid_raw_fd(fd) else {
         crate::fdio::set_errno(libc::EBADF);
         return -1;
     };
-    if raw_fd < 0 {
-        crate::fdio::set_errno(libc::EBADF);
-        return -1;
-    }
     loop {
         // SAFETY: `raw_fd` is a non-negative file descriptor; the OS validates ownership and kind.
         let rc = unsafe {
@@ -372,6 +382,62 @@ mod tests {
         assert_eq!((reg_out[0] as libc::mode_t) & libc::S_IFMT, libc::S_IFREG);
         assert_eq!((nofollow_out[0] as libc::mode_t) & libc::S_IFMT, libc::S_IFLNK);
         assert!(reg_out[5] >= 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pith_file_stat_and_info_reject_truncated_and_negative_fds() {
+        let mut out = [0i64; 6];
+        // SAFETY: null path queries fd; `out` has 6 writable `i64`s.
+        unsafe {
+            for bad_fd in [-1i64, 1i64 << 32, (1i64 << 32) | 1] {
+                assert_eq!(pith_file_stat(bad_fd, std::ptr::null(), 1, out.as_mut_ptr()), -1);
+                assert_eq!(crate::fdio::errno(), libc::EBADF);
+                assert_eq!(pith_file_info(bad_fd, std::ptr::null(), MODE), -1);
+                assert_eq!(crate::fdio::errno(), libc::EBADF);
+            }
+        }
+    }
+
+    #[test]
+    fn pith_file_open_append_nofollow_flags() {
+        let dir = std::env::temp_dir().join(format!("pith-append-nf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("target.txt");
+        let missing = dir.join("missing.txt");
+        let link = dir.join("link.txt");
+        std::fs::write(&target, b"a").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let target_c = std::ffi::CString::new(target.to_str().unwrap()).unwrap();
+        let missing_c = std::ffi::CString::new(missing.to_str().unwrap()).unwrap();
+        let link_c = std::ffi::CString::new(link.to_str().unwrap()).unwrap();
+
+        // SAFETY: valid C strings and fds closed before exit.
+        unsafe {
+            // APPEND_EXISTING_NO_LINK (10) refuses missing paths without creating them.
+            assert_eq!(pith_file_open(-1, missing_c.as_ptr(), 10, 0o600), -1);
+            assert!(!missing.exists());
+
+            // Both APPEND_NO_LINK (9) and APPEND_EXISTING_NO_LINK (10) refuse symlinks.
+            assert_eq!(pith_file_open(-1, link_c.as_ptr(), 9, 0o600), -1);
+            assert_eq!(pith_file_open(-1, link_c.as_ptr(), 10, 0o600), -1);
+
+            // APPEND_EXISTING_NO_LINK succeeds on an existing regular file.
+            let fd = pith_file_open(-1, target_c.as_ptr(), 10, 0o600);
+            assert!(fd >= 0);
+            assert_eq!(libc::write(fd as libc::c_int, b"b".as_ptr().cast(), 1), 1);
+            libc::close(fd as libc::c_int);
+
+            // APPEND_NO_LINK creates a new non-symlink file.
+            let fd2 = pith_file_open(-1, missing_c.as_ptr(), 9, 0o600);
+            assert!(fd2 >= 0);
+            assert_eq!(libc::write(fd2 as libc::c_int, b"c".as_ptr().cast(), 1), 1);
+            libc::close(fd2 as libc::c_int);
+        }
+        assert_eq!(std::fs::read(&target).unwrap(), b"ab");
+        assert_eq!(std::fs::read(&missing).unwrap(), b"c");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

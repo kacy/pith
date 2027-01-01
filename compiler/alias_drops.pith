@@ -65,7 +65,7 @@ pub fn collect_crossed_types(af: AliasFlow) -> CrossedTypes:
                 note_crossed_node(af, ev.a, crossed)
                 if ev.b >= 0:
                     note_crossed_node(af, ev.b, crossed)
-            elif ev.kind == "task_result":
+            elif ev.kind == "task_result" or ev.kind == "fv_task_result":
                 note_crossed_node(af, ev.a, crossed)
                 call := get_node(ev.a)
                 for child, i in call.children:
@@ -154,7 +154,7 @@ fn place_stored(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, 
             values = [ev.b]
         elif ev.kind == "given" and not closure_only_reads(af, ev.b):
             values = [ev.a]
-        elif ",call,fv_call,task_result,".contains(",{ev.kind},"):
+        elif ",call,fv_call,task_result,fv_task_result,".contains(",{ev.kind},"):
             targets := event_targets(af, ev)
             if targets.is_empty() or targets.filter(fn(t: Int) => keeps_arguments(summary_of(af, t).unwrap_or(af.nothing))).len() > 0:
                 place = ev.site

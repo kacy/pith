@@ -444,13 +444,23 @@ impl Transfer:
                 self.check.problems.push("pith_closure_set_env_rc stores a counted capture into a stack closure that is never released (leak)")
         return not is_weak
 
+    # whether a runtime call takes over the counts listed in its ownership row.
+    # `pith_closure_set_env_rc` and `map_insert_span` skip ownership transfer when their
+    # tag/kind argument is 0.
+    fn consumes_call(call: Call) -> Bool:
+        if call.callee == "pith_closure_set_env_rc":
+            return self.capture(call.arguments)
+        if call.callee == "map_insert_span":
+            return self.constant(call.arguments.get(4).unwrap_or("")) != "0"
+        return true
+
     # any other call of a function by its name.
     fn other_call(call: Call) -> String!Undecided:
         if call.callee == "pith_struct_weak_upgrade" or call.callee == "pith_struct_weak_load_field":
             return self.new_object(call.result, 1)
         if let ownership = self.runtime_ownership(call.callee)!:
             self.note_weak_counts(call)
-            if call.callee != "pith_closure_set_env_rc" or self.capture(call.arguments):
+            if self.consumes_call(call):
                 self.consume(call, ownership)!
             return self.runtime_result(call, ownership.result)
         if call.kind == "unknown" and self.check.ir.constant_functions.contains(call.callee):

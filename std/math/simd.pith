@@ -255,7 +255,7 @@ impl Float32Buffer:
         return sqrt(nsq)
 
     # Divide every element in place by the L2 norm and return the original norm.
-    # Leaves the buffer unchanged and returns 0.0 when empty, zero, or NaN.
+    # Leaves the buffer unchanged and returns 0.0 when empty, zero, +Inf, or NaN.
     pub fn normalize() -> Float:
         if self.count == 0:
             return 0.0
@@ -263,9 +263,10 @@ impl Float32Buffer:
         if nsq != nsq or nsq <= 0.0:
             return 0.0
         n := sqrt(nsq)
-        if n == 0.0 or n != n:
+        inv := 1.0 / n
+        if inv == 0.0 or inv != inv:
             return 0.0
-        unsafe pith_f32_scale_inplace(self.start, self.count, 1.0 / n)
+        unsafe pith_f32_scale_inplace(self.start, self.count, inv)
         return n
 
 impl Drop for Float32Buffer:
@@ -512,6 +513,30 @@ test "normalize scales vectors in place and handles zero and NaN":
 
     nan_buf := f32_from_list([0.0 / 0.0, 1.0])
     assert_eq(nan_buf.normalize(), 0.0)
+
+    # NaN vs zero cosine similarity must return NaN rather than 0.0.
+    nan_single := f32_from_list([0.0 / 0.0])
+    zero_single := f32_from_list([0.0])
+    c_nan := cosine_similarity_f32(nan_single, zero_single)
+    assert(c_nan != c_nan)
+
+    # Large finite f32 values whose squares overflow f32 still compute finite norm,
+    # cosine similarity, and unit-length normalization via f64 fallback.
+    big := f32_from_list([1.0e20, 1.0e20])
+    assert(big.norm() > 1.4e20 and big.norm() < 1.5e20)
+    assert(close(cosine_similarity_f32(big, big), 1.0, 0.0001))
+    big_orig := big.normalize()
+    assert(big_orig > 1.4e20 and big_orig < 1.5e20)
+    assert(close(big.norm(), 1.0, 0.001))
+    assert(close(big.get(0), 0.70710678, 0.001))
+    assert(close(big.get(1), 0.70710678, 0.001))
+
+    # +Inf norm leaves buffer elements untouched and returns 0.0.
+    pos_inf := 1.0 / 0.0
+    inf_buf := f32_from_list([pos_inf, 2.5])
+    assert_eq(inf_buf.normalize(), 0.0)
+    assert(inf_buf.get(0) == pos_inf)
+    assert_eq(inf_buf.get(1), 2.5)
 
 test "arena Bytes and mixed buf/Bytes kernels handle unaligned offsets and bounds":
     va := f32_from_list([1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0])

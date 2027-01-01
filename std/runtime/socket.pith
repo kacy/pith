@@ -581,14 +581,22 @@ pub fn tcp_read(socket: Int, max_bytes: Int) -> String!:
 
 # the builtin `tcp_read_bytes`: read up to `max_bytes`, or none at the end of the stream.
 pub fn tcp_read_bytes(socket: Int, max_bytes: Int) -> Bytes!:
-    data := handles.read_some(socket, handles.Kind.Socket, fd.chunk_size(max_bytes)) catch reason:
+    if max_bytes < 0:
+        fail "tcp_read_bytes failed: negative max_bytes"
+    if max_bytes == 0:
+        return bytes.empty()
+    data := handles.read_some(socket, handles.Kind.Socket, min(max_bytes, fd.LARGEST_CHUNK)) catch reason:
         fail "tcp_read_bytes failed: {reason}"
     return data
 
 # read up to `max_bytes` from a socket directly into `buffer`, reusing its storage.
 # returns the byte count appended, or 0 at EOF.
 pub fn read_into(socket: Int, buffer: bytes.ByteBuffer, max_bytes: Int) -> Int!:
-    got := handles.read_into_buffer(socket, handles.Kind.Socket, buffer, fd.chunk_size(max_bytes)) catch reason:
+    if max_bytes < 0:
+        fail "tcp_read_bytes failed: negative max_bytes"
+    if max_bytes == 0:
+        return 0
+    got := handles.read_into_buffer(socket, handles.Kind.Socket, buffer, min(max_bytes, fd.LARGEST_CHUNK)) catch reason:
         fail "tcp_read_bytes failed: {reason}"
     return got
 

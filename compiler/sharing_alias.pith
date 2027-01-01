@@ -65,7 +65,7 @@ from alias_types import can_have_drop, params_of_fn, fn_value_targets, event_tar
 from alias_events import note_alias_globals, add_alias_body, add_global_inits
 from alias_sources import alias_roots, taken_roots, add_parts, default_roots, map_summary_source, summary_of, drop_changes_parts, mark_dropped_locals, closure_only_reads, record_param_call_arg
 from alias_guards import note_aliasing_guards, take_is_blocked
-from alias_stores import take_from, apply_value_store, note_all_outside, store_in_parts, store_outside, store_in_arguments, store_by_other_names, changed_by, mark_mutated, mark_escaped, apply_call, compute_directed_flow
+from alias_stores import take_from, apply_value_store, note_all_outside, store_in_parts, store_outside, store_in_arguments, store_by_other_names, changed_by, mark_mutated, mark_escaped, apply_call, compute_directed_flow, df_targets
 from alias_twice import expr_has_internal_alias, note_splits, note_guards_with_doubles, note_multi_stored
 from alias_held import summarize_closures
 from alias_drops import judge_drop, collect_crossed_types, summarize_cuts, values_made, is_made_by, dropped_type
@@ -132,7 +132,7 @@ fn add_missing_bodies(af: AliasFlow, has_body: Map[Int, Bool]):
             # newly reachable target bodies in the same backstop loop.
             for b in af.bodies:
                 for ev in b.events:
-                    if ev.kind == "fv_call":
+                    if ev.kind == "fv_call" or ev.kind == "fv_task_result":
                         prev := af.fv_targets[ev.a]
                         refreshed := fn_value_targets(af, ev.a)
                         if refreshed.len() > prev.len():
@@ -263,17 +263,22 @@ fn apply_event(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent):
         if not st.has_cuts:
             for t in af.targets[ev.a]:
                 st.has_cuts = st.has_cuts or not summary_of(af, t).unwrap_or(af.nothing).cuts.is_empty()
+    elif ev.kind == "fv_call":
+        if not st.has_cuts:
+            for t in af.fv_targets[ev.a]:
+                st.has_cuts = st.has_cuts or not summary_of(af, t).unwrap_or(af.nothing).cuts.is_empty()
     elif ev.kind == "guarded":
         st.guarded_stores.push(ev)
-    elif ev.kind == "task_result":
+    elif ev.kind == "task_result" or ev.kind == "fv_task_result":
         # apply the spawned callee's summary so mutations/escapes inside
         # the spawned function are visible to frozen-field checks too
         apply_call(af, body, st, ev)
         # a global's or a frozen field's buffer a task returns reaches
         # the task that awaits it, which may change it (including when returned
         # through a parameter such as `spawn same(a.rows)`)
-        for t in af.targets[ev.a]:
+        for t in event_targets(af, ev):
             if let s = summary_of(af, t):
+                st.has_cuts = st.has_cuts or not s.cuts.is_empty()
                 tr := Roots()
                 for src in s.direct:
                     mark_source_site(st.direct_esc, src, ev.site)
@@ -291,8 +296,14 @@ fn apply_event(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent):
                     for src in list_of(st.srcs, l):
                         if src.starts_with("g") or src.starts_with("z"):
                             mark_source_site(st.direct_esc, src, ev.site)
+                    for src in list_of(st.held_srcs, l):
+                        if src.starts_with("g") or src.starts_with("z"):
+                            mark_source_site(st.direct_esc, src, ev.site)
                 for l in tr.held_locals:
                     for src in list_of(st.srcs, l):
+                        if src.starts_with("g") or src.starts_with("z"):
+                            mark_source_site(st.direct_esc, src, ev.site)
+                    for src in list_of(st.held_srcs, l):
                         if src.starts_with("g") or src.starts_with("z"):
                             mark_source_site(st.direct_esc, src, ev.site)
         r := Roots()
@@ -576,13 +587,13 @@ fn directed_reach(st: AliasSolve, locals: List[Int]) -> List[Int]:
     mut out: List[Int] := []
     mut at := 0
     for l in locals:
-        for b in df.may_be.get_default(l, [l]):
+        for b in df_targets(df, l):
             push_local(out, b)
     while at < out.len():
         cur := out[at]
         at += 1
         for h in df.may_hold.get_default(cur, []):
-            for b in df.may_be.get_default(h, [h]):
+            for b in df_targets(df, h):
                 push_local(out, b)
     return out
 

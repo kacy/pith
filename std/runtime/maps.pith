@@ -290,27 +290,31 @@ pub fn map_replace_ikey_kind(map: Table, key: Int, value: Int, kind: Int) -> Int
     retain_value(value, kind)
     return map_replace_ikey_owned_kind(map, key, value, kind)
 
-fn replace_substring_raw(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int) -> Int?:
+fn checked_substring_bounds(text: Pointer, from_byte: Int, to: Int) -> (Int, Int):
     count := unsafe pith_cstring_len(text)
     start := min(max(from_byte, 0), count)
     end := max(min(to, count), start)
     check_substring_cut(text, count, start, from_byte, to)
     check_substring_cut(text, count, end, from_byte, to)
-    return unsafe replace_part(map, text.offset(start), end - start, value)
+    return (start, end)
 
 # `map.replace(text.substring(from, to), value)` for a value without a count.
 pub fn map_replace_substring(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int) -> Int?:
-    return replace_substring_raw(map, text, from_byte, to, value)
+    (start, end) := checked_substring_bounds(text, from_byte, to)
+    return unsafe replace_part(map, text.offset(start), end - start, value)
 
 # `map.replace(text.substring(from, to), value)`, which takes the caller's count of the value.
 pub fn map_replace_substring_owned_kind(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int, kind: Int) -> Int?:
+    (start, end) := checked_substring_bounds(text, from_byte, to)
     learn_kind(map, kind)
-    return replace_substring_raw(map, text, from_byte, to, value)
+    return unsafe replace_part(map, text.offset(start), end - start, value)
 
 # `map.replace(text.substring(from, to), value)`.
 pub fn map_replace_substring_kind(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int, kind: Int) -> Int?:
+    (start, end) := checked_substring_bounds(text, from_byte, to)
     retain_value(value, kind)
-    return map_replace_substring_owned_kind(map, text, from_byte, to, value, kind)
+    learn_kind(map, kind)
+    return unsafe replace_part(map, text.offset(start), end - start, value)
 
 # `map.replace(buf.string(), value)` for a value without a count.
 pub fn map_replace_span(map: Table, start: Pointer, count: Int, value: Int) -> Int?:
@@ -1090,3 +1094,17 @@ pub fn map_scan_ikey_inline(map: Table, cursor: Int, count: Int, pair_dtor: Int,
 # `map.scan(cursor, count)` of an inline map with Bytes as its keys.
 pub fn map_scan_bkey_inline(map: Table, cursor: Int, count: Int, pair_dtor: Int, val_dtor: Int) -> (Int, List[Int]):
     return scan_bytes_inline_of(map, cursor, count, pair_dtor, val_dtor)
+
+fn trigger_bad_substring_replace_owned(t: Table) -> Int:
+    _prev := map_replace_substring_owned_kind(t, "é".pointer(), 0, 1, 0, STRUCTS)
+    return 0
+
+test "map_replace_substring_owned_kind validates UTF-8 cut before learn_kind":
+    t := map_new()
+    err := isolate_call(fn() -> Int => trigger_bad_substring_replace_owned(t))
+    assert(err != "")
+    assert_eq(t.len, 0)
+    # If learn_kind(STRUCTS) had run before the trap, inserting raw integer 42
+    # and dropping the table would release 42 as a struct pointer and crash.
+    map_insert(t, "ok".pointer(), 42)
+    assert_eq(t.len, 1)

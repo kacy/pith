@@ -200,16 +200,46 @@ fn process_memory_bytes() -> Option<(i64, i64)> {
     None
 }
 
-/// Current resident set size (RSS) of this process in bytes, or 0 if unavailable.
+/// Snapshot current process resident set size (RSS) and virtual memory size
+/// in bytes in a single OS query, writing them to `out_rss` and `out_virt`.
+/// Returns 0 on success, or -1 if either output pointer is null or the metrics
+/// are unavailable.
+///
+/// # Safety
+/// When non-null, `out_rss` and `out_virt` must each point to a writable `i64`.
 #[no_mangle]
-pub extern "C" fn pith_process_rss_bytes() -> i64 {
-    process_memory_bytes().map(|(rss, _)| rss).unwrap_or(0)
+pub unsafe extern "C" fn pith_process_memory_stats(
+    out_rss: *mut i64,
+    out_virt: *mut i64,
+) -> i64 {
+    if out_rss.is_null() || out_virt.is_null() {
+        return -1;
+    }
+    let Some((rss, virt)) = process_memory_bytes() else {
+        // SAFETY: Both pointers are non-null and caller guarantees writable `i64`s.
+        unsafe {
+            std::ptr::write_unaligned(out_rss, 0);
+            std::ptr::write_unaligned(out_virt, 0);
+        }
+        return -1;
+    };
+    // SAFETY: Both pointers are non-null and caller guarantees writable `i64`s.
+    unsafe {
+        std::ptr::write_unaligned(out_rss, rss);
+        std::ptr::write_unaligned(out_virt, virt);
+    }
+    0
 }
 
-/// Current virtual memory size of this process in bytes, or 0 if unavailable.
+/// Return the path to the currently running executable as an owned Pith string,
+/// or an empty string if unavailable or non-UTF-8.
 #[no_mangle]
-pub extern "C" fn pith_process_virt_bytes() -> i64 {
-    process_memory_bytes().map(|(_, virt)| virt).unwrap_or(0)
+pub extern "C" fn pith_process_exe_path() -> *mut i8 {
+    let path = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok())
+        .unwrap_or_default();
+    crate::pith_copy_bytes_to_cstring(path.as_bytes())
 }
 
 #[cfg(test)]
@@ -233,9 +263,34 @@ mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn process_memory_stats_report_positive_rss_and_virt() {
-        let rss = pith_process_rss_bytes();
-        let virt = pith_process_virt_bytes();
+        let mut rss = -1i64;
+        let mut virt = -1i64;
+        // SAFETY: `rss` and `virt` are valid writable stack locals.
+        unsafe {
+            assert_eq!(pith_process_memory_stats(&mut rss, &mut virt), 0);
+            assert_eq!(pith_process_memory_stats(std::ptr::null_mut(), &mut virt), -1);
+            assert_eq!(pith_process_memory_stats(&mut rss, std::ptr::null_mut()), -1);
+            assert_eq!(
+                pith_process_memory_stats(std::ptr::null_mut(), std::ptr::null_mut()),
+                -1
+            );
+        }
         assert!(rss > 0, "expected positive rss, got {rss}");
         assert!(virt >= rss, "expected virt ({virt}) >= rss ({rss})");
+    }
+
+    #[test]
+    fn process_exe_path_returns_existing_executable() {
+        let ptr = pith_process_exe_path();
+        assert!(!ptr.is_null());
+        // SAFETY: `ptr` is an owned Pith C-string returned by `pith_process_exe_path`.
+        let path = unsafe { std::ffi::CStr::from_ptr(ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        // SAFETY: `ptr` is uniquely owned here.
+        unsafe { crate::pith_cstring_release(ptr) };
+        assert!(!path.is_empty());
+        assert!(std::path::Path::new(&path).exists());
     }
 }

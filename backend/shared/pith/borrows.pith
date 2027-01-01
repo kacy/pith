@@ -15,7 +15,7 @@
 
 import std.collections as collections
 from blocks import Block, blocks_of
-from facts import COUNTED_LIST_TAGS, EMPTY_LIST, FILL_LIST, LIST_LITERAL, PRIVATE_LIST_APPENDS, PRIVATE_LIST_READS, VALUE_READ, Facts, Ownership, ResultValue, Role, has_no_count, is_copying
+from facts import COUNTED_LIST_TAGS, EMPTY_LIST, FILL_LIST, LIST_LITERAL, PRIVATE_LIST_APPENDS, PRIVATE_LIST_READS, VALUE_READ, Facts, Ownership, ResultValue, Role, has_count, has_no_count, is_copying
 from ir import Call, Instruction
 from ir.reach import INIT_GLOBALS
 from marked_ir import Function, MarkedIr, makes_plain, operands
@@ -182,6 +182,8 @@ fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
 # mutated or aliased by any function afterwards.
 fn find_fixed_list_globals(writes: Writes, ir: MarkedIr, written_globals: Set[String]) -> Set[String]:
     mut candidates: Set[String] := {}
+    mut bad_slots: Set[String] := {}
+    mut stored_slots: Set[String] := {}
     for known in writes.functions:
         if not known.function.name.contains(INIT_GLOBALS):
             continue
@@ -192,14 +194,18 @@ fn find_fixed_list_globals(writes: Writes, ir: MarkedIr, written_globals: Set[St
             match instruction:
                 Instruction.CallFunction(call) if call.callee == EMPTY_LIST or call.callee == LIST_LITERAL =>
                     fresh_lists.add(call.result)
-                Instruction.Store(slot, src) if ir.declared_globals.contains(slot) and not written_globals.contains(slot) =>
-                    if fresh_lists.contains(src):
-                        if list_target.contains_key(src):
-                            bad_regs.add(src)
-                        else:
-                            list_target[src] = slot
-                    else:
+                Instruction.Load(_, slot) if ir.declared_globals.contains(slot) =>
+                    bad_slots.add(slot)
+                Instruction.Store(slot, src) if ir.declared_globals.contains(slot) =>
+                    if written_globals.contains(slot) or stored_slots.contains(slot) or not fresh_lists.contains(src):
+                        bad_slots.add(slot)
                         bad_regs.add(src)
+                    elif list_target.contains_key(src):
+                        bad_regs.add(src)
+                        bad_slots.add(slot)
+                    else:
+                        stored_slots.add(slot)
+                        list_target[src] = slot
                 Instruction.CallFunction(call) if PRIVATE_LIST_APPENDS.contains(call.callee) or PRIVATE_LIST_READS.contains(call.callee) or call.callee == "pith_share" =>
                     mut i := 1
                     while i < call.arguments.len():
@@ -209,8 +215,10 @@ fn find_fixed_list_globals(writes: Writes, ir: MarkedIr, written_globals: Set[St
                     for r in reads(instruction):
                         bad_regs.add(r)
         for reg, slot in list_target:
-            if not bad_regs.contains(reg):
+            if not bad_regs.contains(reg) and not bad_slots.contains(slot):
                 candidates.add(slot)
+    for slot in bad_slots:
+        candidates.remove(slot)
     if candidates.is_empty():
         return candidates
     for known in writes.functions:
@@ -541,7 +549,8 @@ impl Walk:
             match role:
                 Role.Retain | Role.WeakRetain =>
                     view := self.view_of(first)
-                    self.state[first] = view.with_counts(view.counts + 1)
+                    if not view.is_shell:
+                        self.state[first] = view.with_counts(view.counts + 1)
                 # the optional has a count of the value now
                 Role.SetDestructor if self.view_of(first).is_shell => self.state.remove(first)
                 _ if is_release => self.release(first, callee)
@@ -551,10 +560,12 @@ impl Walk:
         if is_release:
             return
         if let ownership = facts.ownership(callee):
-            for index in ownership.consumed:
-                if index < arguments.len():
-                    into := if callee == LIST_LITERAL: call.result else: arguments[0]
-                    self.give(arguments[index], into, LIST + MAP)
+            skips_consume := callee == "map_insert_span" and self.known.function.constants.get(arguments.get(4).unwrap_or("")) == "0"
+            if not skips_consume:
+                for index in ownership.consumed:
+                    if index < arguments.len():
+                        into := if callee == LIST_LITERAL: call.result else: arguments[0]
+                        self.give(arguments[index], into, LIST + MAP)
             if not self.plain.contains(call.result):
                 if let view = self.result_of(call, ownership):
                     self.state[call.result] = view
@@ -682,11 +693,14 @@ fn local_copies(module: Module, function: Function) -> LocalCopies:
     mut fills: List[(String, String)] := []
     # all (dst, src) pairs from list_extend, so non-counted targets inherit map owners.
     mut extends: List[(String, String)] := []
-    # parameters come from the caller and may be aliased outside this function.
+    # parameters come from the caller and may be aliased outside this function
+    # or carry untagged elements unless `mark element` establishes a counted element kind.
     mut shared: Set[String] := {}
+    mut param_sources: Set[String] := {}
     for name in function.params:
         shared.add(name)
         not_counted.add(name)
+        param_sources.add(name)
     mut same: List[(String, String)] := []
     mut has_unknown := false
     for instruction in function.body:
@@ -797,17 +811,22 @@ fn local_copies(module: Module, function: Function) -> LocalCopies:
     for name in appended:
         if not counted.contains(name) or not_counted.contains(name):
             shared.add(name)
-    # propagate untagged sources along value flow so list_extend cannot copy unretained words
-    # from a borrowed or untagged list into an empty list and mark it self-owning.
+    # propagate untagged and parameter sources along value flow so list_extend cannot copy
+    # unretained words from a borrowed, untagged, or untyped parameter list into an empty
+    # untagged list and mark it self-owning.
     has_changed = true
     while has_changed:
-        before := untagged.len()
+        before := untagged.len() + param_sources.len()
         for pair in same:
             if untagged.contains(pair.1):
                 untagged.add(pair.0)
-        has_changed = untagged.len() != before
+            if param_sources.contains(pair.1):
+                param_sources.add(pair.0)
+        has_changed = untagged.len() + param_sources.len() != before
     for fill in fills:
         if untagged.contains(fill.1):
+            shared.add(fill.0)
+        elif param_sources.contains(fill.1) and not has_counted_element(function, fill.1):
             shared.add(fill.0)
     # a name that shares its value shares it for the others
     has_changed = true
@@ -821,6 +840,12 @@ fn local_copies(module: Module, function: Function) -> LocalCopies:
     for name in shared:
         copies.remove(name)
     return LocalCopies(private: copies, map_owners: map_owners)
+
+# whether `register` carries a `mark element` naming a known counted element kind.
+fn has_counted_element(function: Function, register: String) -> Bool:
+    if let kind = function.elements.get(register):
+        return has_count(kind)
+    return false
 
 # add `more` map owners to `name`, returning whether any new owner was added.
 fn add_owners(map_owners: Map[String, List[String]], name: String, more: List[String]) -> Bool:

@@ -237,6 +237,10 @@ test "write_all on an empty buffer writes nothing and does not fail":
     empty_buf := bytes.buffer()
     assert_eq(write_all_buffer(-1, empty_buf) catch -1, 0)
     assert(read_into(-1, empty_buf, 16).is_err)
+    assert(read_into(-1, empty_buf, -1).is_err)
+    assert_eq(read_into(-1, empty_buf, 0)!, 0)
+    assert(read_bytes(-1, -1).is_err)
+    assert(read_bytes(-1, 0)!.is_empty())
 
 test "read_into and write_all_buffer reuse ByteBuffer storage across rounds":
     mut listener := -1
@@ -267,6 +271,23 @@ test "read_into and write_all_buffer reuse ByteBuffer storage across rounds":
             got := read_into(server, in_buf, 64)!
             assert(got > 0)
         assert_eq(in_buf.string(), round)
+
+    # Zero max_bytes reads nothing without consuming queued peer bytes; negative fails.
+    assert_eq(write_all(client, "keep-me")!, 7)
+    in_buf.clear()
+    neg_into := read_into(server, in_buf, -1)
+    assert(neg_into.is_err)
+    assert(neg_into.err.contains("negative max_bytes"))
+    neg_bytes := read_bytes(server, -1)
+    assert(neg_bytes.is_err)
+    assert(neg_bytes.err.contains("negative max_bytes"))
+    assert_eq(read_into(server, in_buf, 0)!, 0)
+    assert_eq(in_buf.len(), 0)
+    assert(read_bytes(server, 0)!.is_empty())
+    while in_buf.len() < 7:
+        got := read_into(server, in_buf, 7 - in_buf.len())!
+        assert(got > 0)
+    assert_eq(in_buf.string(), "keep-me")
 
 test "tcp connect_timeout, read_bytes, and shutdown":
     assert(connect_timeout("127.0.0.1", 80, 0).is_err)

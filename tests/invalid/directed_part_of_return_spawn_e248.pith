@@ -1,0 +1,21 @@
+# Pushing a freshly built struct's sub-field into a parameter and returning it
+# must mark the return value aliased with that parameter (E248).
+struct Pair:
+    a: List[Int]
+    b: List[Int]
+
+fn work(xs: List[List[Int]]):
+    xs[0].push(1)
+
+fn leak_part(dst: List[List[Int]]) -> List[Int]:
+    p := Pair(a: [1, 2], b: [3, 4])
+    x := p.a
+    dst.push(x)
+    return p.a
+
+fn main():
+    dst: List[List[Int]] := []
+    leaked := leak_part(dst)
+    t := spawn work(dst)
+    leaked.push(99)
+    await t

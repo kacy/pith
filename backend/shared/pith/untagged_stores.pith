@@ -106,6 +106,7 @@ impl UntaggedCheck:
             "pith_closure_set_env" => true
             "pith_tls_set_tagged" | "pith_tls_get_or_init_tagged" => self.constant(call, 2) == "0"
             "Channel" => self.constant(call, 1) == "0"
+            "map_insert_span" | "map_insert_span_kind" => self.constant(call, 4) == "0"
             name => MAP_STORES.contains_key(name)
 
     # the kind of the value in a register.
@@ -116,12 +117,15 @@ impl UntaggedCheck:
 
     fn note_kinds():
         for instruction in self.function.body:
-            self.note_kind(instruction)
-        # a loop can load a slot in a line above the one that stores in it
+            self.note_kind(instruction, false)
+        # a loop can load a slot in a line above the one that stores in it;
+        # a third pass propagates any slot widened to `unknown` back into earlier loads.
         for instruction in self.function.body:
-            self.note_kind(instruction)
+            self.note_kind(instruction, true)
+        for instruction in self.function.body:
+            self.note_kind(instruction, true)
 
-    fn note_kind(instruction: Instruction):
+    fn note_kind(instruction: Instruction, is_final: Bool):
         match instruction:
             Instruction.CallFunction(call) | Instruction.CallForPair(_, call) =>
                 self.kinds[call.result] = self.result_kind(call)
@@ -140,9 +144,11 @@ impl UntaggedCheck:
             Instruction.Load(result, slot) =>
                 if let kind = self.slot_kind(slot):
                     self.kinds[result] = kind
-            Instruction.Store(slot, value) if self.marked_kind(slot) == none =>
+            Instruction.Store(slot, value) if self.is_inferred_slot(slot) =>
                 if let kind = self.kinds.get(value):
                     self.slot_kinds[slot] = joined(self.slot_kinds.get(slot).unwrap_or(kind), kind)
+                elif is_final:
+                    self.slot_kinds[slot] = joined(self.slot_kinds.get(slot).unwrap_or("unknown"), "unknown")
             _ if makes_plain(instruction) =>
                 for register in instruction.writes():
                     self.kinds[register] = "int"
@@ -163,7 +169,18 @@ impl UntaggedCheck:
             return kind
         return self.ir.globals.get(slot)
 
+    # whether a local slot's kind can be inferred from the values stored into it.
+    # parameters and globals are excluded because callers or other functions write them.
+    fn is_inferred_slot(slot: String) -> Bool:
+        if self.function.params.contains(slot) or self.ir.globals.contains_key(slot):
+            return false
+        marked := self.function.kinds.get(slot)
+        return marked == none or marked == "unknown"
+
     fn slot_kind(slot: String) -> String?:
+        if self.is_inferred_slot(slot):
+            if let inferred = self.slot_kinds.get(slot):
+                return inferred
         if let kind = self.marked_kind(slot):
             return kind
         return self.slot_kinds.get(slot)
@@ -186,6 +203,8 @@ impl UntaggedCheck:
             "pith_tls_get_or_init_tagged" if self.takes_no_count(call) =>
                 return if has_no_count(call.kind): none else: "starts a threadlocal without a tag with a value of kind {call.kind}, which it takes no count of"
             "Channel" if self.takes_no_count(call) => return self.built_without_tag(call, "a channel")
+            "map_insert_span" | "map_insert_span_kind" if self.takes_no_count(call) =>
+                return self.stored_without_count(call, 3, "a map without its kind")
             name =>
                 if let at = MAP_STORES.get(name):
                     return self.stored_without_count(call, at, "a map without its kind")

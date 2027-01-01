@@ -885,6 +885,96 @@ fn unpacked_wire_const(ptype: String) -> String:
         return "WIRE_I64"
     return "WIRE_VARINT"
 
+# the wire-type constant expected for a non-packed field of proto type `ptype`.
+fn expected_wire_const(ptype: String, message_names: List[String]) -> String:
+    if ptype == "string" or ptype == "bytes" or is_message(ptype, message_names):
+        return "WIRE_LEN"
+    return unpacked_wire_const(ptype)
+
+# whether `name` is a Pith reserved keyword that cannot be emitted as a bare identifier.
+fn is_pith_keyword(name: String) -> Bool:
+    return match name:
+        "match" | "type" | "fn" | "struct" | "enum" | "let" | "mut" | "return" | "import" | "from" | "as" | "if" | "elif" | "else" | "while" | "for" | "in" | "break" | "continue" | "defer" | "errdefer" | "spawn" | "await" | "select" | "guard" | "locked" | "holding" | "pub" | "impl" | "interface" | "fail" | "catch" | "unsafe" | "extern" | "test" | "true" | "false" | "none" | "and" | "or" | "not" | "self" | "weak" | "frozen" | "threadlocal" | "blocking" => true
+        _ => false
+
+fn check_pith_ident(kind: String, name: String) -> Bool!ParseError:
+    if is_pith_keyword(name):
+        fail parse_fail("{kind} '{name}' collides with a Pith keyword")
+    return true
+
+# validate that no emitted symbol collides with a Pith keyword or another symbol in the same scope.
+fn validate_names(pf: ProtoFile, all_messages: List[Message]) -> Bool!ParseError:
+    mut top_types: List[String] := []
+    mut enum_consts: List[String] := []
+    for e in pf.enums:
+        check_pith_ident("enum", e.name)!
+        if list_has(top_types, e.name):
+            fail parse_fail("duplicate top-level symbol '{e.name}'")
+        top_types.push(e.name)
+        mut seen_vals: List[String] := []
+        for v in e.values:
+            check_pith_ident("enum value", v.name)!
+            if list_has(seen_vals, v.name):
+                fail parse_fail("duplicate enum value '{v.name}' in enum '{e.name}'")
+            seen_vals.push(v.name)
+            cname := "{e.name}_{v.name}"
+            if list_has(enum_consts, cname):
+                fail parse_fail("duplicate enum constant '{cname}'")
+            enum_consts.push(cname)
+    for m in all_messages:
+        check_pith_ident("message", m.name)!
+        if list_has(top_types, m.name):
+            fail parse_fail("duplicate top-level symbol '{m.name}'")
+        top_types.push(m.name)
+        mut member_names: List[String] := []
+        mut oneof_field_names: List[String] := []
+        for f in m.fields:
+            check_pith_ident("field", f.name)!
+            if list_has(member_names, f.name):
+                fail parse_fail("duplicate field '{f.name}' in message '{m.name}'")
+            member_names.push(f.name)
+        for mf in m.maps:
+            check_pith_ident("map field", mf.name)!
+            if list_has(member_names, mf.name):
+                fail parse_fail("duplicate field '{mf.name}' in message '{m.name}'")
+            member_names.push(mf.name)
+        for o in m.oneofs:
+            check_pith_ident("oneof", o.name)!
+            if list_has(member_names, o.name):
+                fail parse_fail("duplicate member '{o.name}' in message '{m.name}'")
+            member_names.push(o.name)
+            ename := oneof_enum_name(m.name, o)
+            if list_has(top_types, ename):
+                fail parse_fail("duplicate top-level symbol '{ename}'")
+            top_types.push(ename)
+            mut variants: List[String] := []
+            for f in o.fields:
+                check_pith_ident("oneof field", f.name)!
+                if list_has(oneof_field_names, f.name):
+                    fail parse_fail("duplicate oneof field '{f.name}' in message '{m.name}'")
+                oneof_field_names.push(f.name)
+                variant := camel(f.name)
+                if list_has(variants, variant):
+                    fail parse_fail("duplicate oneof variant '{variant}' in '{m.name}.{o.name}'")
+                variants.push(variant)
+    mut service_names: List[String] := []
+    for svc in pf.services:
+        check_pith_ident("service", svc.name)!
+        if list_has(service_names, svc.name):
+            fail parse_fail("duplicate service '{svc.name}'")
+        service_names.push(svc.name)
+        client_name := "{svc.name}Client"
+        if list_has(top_types, client_name):
+            fail parse_fail("duplicate top-level symbol '{client_name}'")
+        top_types.push(client_name)
+        mut rpc_seen: List[String] := []
+        for rpc in svc.rpcs:
+            check_pith_ident("rpc", rpc.name)!
+            if list_has(rpc_seen, rpc.name):
+                fail parse_fail("duplicate rpc '{rpc.name}' in service '{svc.name}'")
+            rpc_seen.push(rpc.name)
+    return true
+
 # the proto3 "is this field non-default" guard for a singular scalar.
 fn zero_guard(fieldname: String, ptype: String, enum_names: List[String]) -> String:
     fref := "m.{fieldname}"
@@ -953,11 +1043,20 @@ fn decode_field(f: Field, first: Bool, message_names: List[String], enum_names: 
     if f.label == "repeated":
         if is_message(f.ptype, message_names):
             tn := simple_name(f.ptype)
-            out.push("            {fref}.push(decode_{tn}_at(r.read_message()!, depth + 1)!)")
+            out.push("            if tag.wire == WIRE_LEN:")
+            out.push("                {fref}.push(decode_{tn}_at(r.read_message()!, depth + 1)!)")
+            out.push("            else:")
+            out.push("                r.skip(tag.wire)!")
         elif f.ptype == "string":
-            out.push("            {fref}.push(r.read_string()!)")
+            out.push("            if tag.wire == WIRE_LEN:")
+            out.push("                {fref}.push(r.read_string()!)")
+            out.push("            else:")
+            out.push("                r.skip(tag.wire)!")
         elif f.ptype == "bytes":
-            out.push("            {fref}.push(r.read_bytes()!)")
+            out.push("            if tag.wire == WIRE_LEN:")
+            out.push("                {fref}.push(r.read_bytes()!)")
+            out.push("            else:")
+            out.push("                r.skip(tag.wire)!")
         else:
             pmethod := packed_read_method(f.ptype, enum_names)
             if pmethod == "":
@@ -973,10 +1072,17 @@ fn decode_field(f: Field, first: Bool, message_names: List[String], enum_names: 
         return out
     if is_message(f.ptype, message_names):
         tn := simple_name(f.ptype)
-        out.push("            {fref} = decode_{tn}_at(r.read_message()!, depth + 1)!")
+        out.push("            if tag.wire == WIRE_LEN:")
+        out.push("                {fref} = decode_{tn}_at(r.read_message()!, depth + 1)!")
+        out.push("            else:")
+        out.push("                r.skip(tag.wire)!")
         return out
     rmethod := read_method(f.ptype, enum_names)
-    out.push("            {fref} = r.{rmethod}()!")
+    wconst := expected_wire_const(f.ptype, message_names)
+    out.push("            if tag.wire == {wconst}:")
+    out.push("                {fref} = r.{rmethod}()!")
+    out.push("            else:")
+    out.push("                r.skip(tag.wire)!")
     return out
 
 # the encode-body lines for one map field: each entry is a little message
@@ -1031,25 +1137,30 @@ fn decode_map_field(mf: MapField, first: Bool, message_names: List[String], enum
     mv := "mv_{mf.name}"
     key_zero := if mf.key_type == "string": "\"\"" else: "0"
     kread := read_method(mf.key_type, enum_names)
+    k_wire := expected_wire_const(mf.key_type, message_names)
+    v_wire := expected_wire_const(mf.value_type, message_names)
     value_zero := map_value_zero(mf.value_type, message_names, enum_names)
     out.push("        {keyword} tag.field == {num}:")
-    out.push("            {er} := reader(r.read_message()!)")
-    out.push("            mut {mk} := {key_zero}")
-    out.push("            mut {mv} := {value_zero}")
-    out.push("            while not {er}.at_end():")
-    out.push("                {et} := {er}.read_tag()!")
-    out.push("                if {et}.field == 1:")
-    out.push("                    {mk} = {er}.{kread}()!")
-    out.push("                elif {et}.field == 2:")
+    out.push("            if tag.wire == WIRE_LEN:")
+    out.push("                {er} := reader(r.read_message()!)")
+    out.push("                mut {mk} := {key_zero}")
+    out.push("                mut {mv} := {value_zero}")
+    out.push("                while not {er}.at_end():")
+    out.push("                    {et} := {er}.read_tag()!")
+    out.push("                    if {et}.field == 1 and {et}.wire == {k_wire}:")
+    out.push("                        {mk} = {er}.{kread}()!")
+    out.push("                    elif {et}.field == 2 and {et}.wire == {v_wire}:")
     if is_message(mf.value_type, message_names):
         tn := simple_name(mf.value_type)
-        out.push("                    {mv} = decode_{tn}_at({er}.read_message()!, depth + 1)!")
+        out.push("                        {mv} = decode_{tn}_at({er}.read_message()!, depth + 1)!")
     else:
         vread := read_method(mf.value_type, enum_names)
-        out.push("                    {mv} = {er}.{vread}()!")
-    out.push("                else:")
-    out.push("                    {er}.skip({et}.wire)!")
-    out.push("            {decode_local(mf.name)}.insert({mk}, {mv})")
+        out.push("                        {mv} = {er}.{vread}()!")
+    out.push("                    else:")
+    out.push("                        {er}.skip({et}.wire)!")
+    out.push("                {decode_local(mf.name)}.insert({mk}, {mv})")
+    out.push("            else:")
+    out.push("                r.skip(tag.wire)!")
     return out
 
 # the local a decoder reads one member into. the decoder builds the message
@@ -1122,10 +1233,17 @@ fn decode_oneof_field(ename: String, oname: String, f: Field, first: Bool, messa
     out.push("        {keyword} tag.field == {num}:")
     if is_message(f.ptype, message_names):
         tn := simple_name(f.ptype)
-        out.push("            {decode_local(oname)} = {ename}.{variant}(decode_{tn}_at(r.read_message()!, depth + 1)!)")
+        out.push("            if tag.wire == WIRE_LEN:")
+        out.push("                {decode_local(oname)} = {ename}.{variant}(decode_{tn}_at(r.read_message()!, depth + 1)!)")
+        out.push("            else:")
+        out.push("                r.skip(tag.wire)!")
     else:
         rmethod := read_method(f.ptype, enum_names)
-        out.push("            {decode_local(oname)} = {ename}.{variant}(r.{rmethod}()!)")
+        wconst := expected_wire_const(f.ptype, message_names)
+        out.push("            if tag.wire == {wconst}:")
+        out.push("                {decode_local(oname)} = {ename}.{variant}(r.{rmethod}()!)")
+        out.push("            else:")
+        out.push("                r.skip(tag.wire)!")
     return out
 
 # generate the full pith module for a parsed proto file.
@@ -1137,6 +1255,7 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
     all_messages.extend(pf.messages)
     for wkt_name in wkt_used:
         all_messages.push(wkt_message(wkt_name))
+    validate_names(pf, all_messages)!
     message_names := message_names_of(all_messages)
     enum_names := enum_names_of(pf)
     lines: List[String] := []

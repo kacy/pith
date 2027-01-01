@@ -1,0 +1,19 @@
+# A `holding` method storing `self.items` into a parameter guarded by a different
+# lock must not match the caller's `self.mu` (E276).
+struct Vault:
+    guard mu:
+        items: List[List[Int]]
+
+impl Vault:
+    fn push_into(dst: List[List[Int]]) holding self.mu:
+        dst.push(self.items[0])
+
+    fn steal_into(other: Vault):
+        locked self.mu:
+            locked other.mu:
+                other.push_into(self.items)
+
+fn main():
+    a := Vault(items: [[1]])
+    b := Vault(items: [[2]])
+    a.steal_into(b)

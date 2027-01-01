@@ -42,8 +42,89 @@ unsafe fn write_f64_unaligned(ptr: *mut f64, val: f64) {
 }
 
 // ---------------------------------------------------------------------------
-// Portable scalar kernels (also used as reference implementations in tests)
+// Portable scalar kernels (f64 overflow fallbacks and portable target path)
 // ---------------------------------------------------------------------------
+
+unsafe fn scalar_cosine_parts(a: *const u8, b: *const u8, n: usize) -> (f64, f64, f64) {
+    let mut dot0 = 0.0f64;
+    let mut dot1 = 0.0f64;
+    let mut na0 = 0.0f64;
+    let mut na1 = 0.0f64;
+    let mut nb0 = 0.0f64;
+    let mut nb1 = 0.0f64;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let off = i * 4;
+        // SAFETY: `i + 4 <= n`, so `off + 16 <= n * 4` bytes are readable in both buffers.
+        unsafe {
+            let a0 = read_f32_le(a.add(off)) as f64;
+            let b0 = read_f32_le(b.add(off)) as f64;
+            let a1 = read_f32_le(a.add(off + 4)) as f64;
+            let b1 = read_f32_le(b.add(off + 4)) as f64;
+            let a2 = read_f32_le(a.add(off + 8)) as f64;
+            let b2 = read_f32_le(b.add(off + 8)) as f64;
+            let a3 = read_f32_le(a.add(off + 12)) as f64;
+            let b3 = read_f32_le(b.add(off + 12)) as f64;
+            dot0 += a0 * b0 + a2 * b2;
+            dot1 += a1 * b1 + a3 * b3;
+            na0 += a0 * a0 + a2 * a2;
+            na1 += a1 * a1 + a3 * a3;
+            nb0 += b0 * b0 + b2 * b2;
+            nb1 += b1 * b1 + b3 * b3;
+        }
+        i += 4;
+    }
+    let mut dot = dot0 + dot1;
+    let mut na = na0 + na1;
+    let mut nb = nb0 + nb1;
+    while i < n {
+        let off = i * 4;
+        // SAFETY: `i < n`, so 4 bytes at `off` are readable in both buffers.
+        unsafe {
+            let va = read_f32_le(a.add(off)) as f64;
+            let vb = read_f32_le(b.add(off)) as f64;
+            dot += va * vb;
+            na += va * va;
+            nb += vb * vb;
+        }
+        i += 1;
+    }
+    (dot, na, nb)
+}
+
+unsafe fn scalar_norm_sq(a: *const u8, n: usize) -> f64 {
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let off = i * 4;
+        // SAFETY: `i + 4 <= n`, so `off + 16 <= n * 4` bytes are readable.
+        unsafe {
+            let v0 = read_f32_le(a.add(off)) as f64;
+            let v1 = read_f32_le(a.add(off + 4)) as f64;
+            let v2 = read_f32_le(a.add(off + 8)) as f64;
+            let v3 = read_f32_le(a.add(off + 12)) as f64;
+            s0 += v0 * v0;
+            s1 += v1 * v1;
+            s2 += v2 * v2;
+            s3 += v3 * v3;
+        }
+        i += 4;
+    }
+    let mut sum = (s0 + s1) + (s2 + s3);
+    while i < n {
+        let off = i * 4;
+        // SAFETY: `i < n`, so 4 bytes at `off` are readable.
+        unsafe {
+            let v = read_f32_le(a.add(off)) as f64;
+            sum += v * v;
+        }
+        i += 1;
+    }
+    sum
+}
 
 #[cfg(any(
     test,
@@ -112,87 +193,6 @@ mod scalar {
         unsafe {
             let d = (read_f32_le(a.add(off)) as f64) - (read_f32_le(b.add(off)) as f64);
             sum += d * d;
-        }
-        i += 1;
-    }
-    sum
-}
-
-    pub(super) unsafe fn scalar_cosine_parts(a: *const u8, b: *const u8, n: usize) -> (f64, f64, f64) {
-    let mut dot0 = 0.0f64;
-    let mut dot1 = 0.0f64;
-    let mut na0 = 0.0f64;
-    let mut na1 = 0.0f64;
-    let mut nb0 = 0.0f64;
-    let mut nb1 = 0.0f64;
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let off = i * 4;
-        // SAFETY: `i + 4 <= n`, so `off + 16 <= n * 4` bytes are readable in both buffers.
-        unsafe {
-            let a0 = read_f32_le(a.add(off)) as f64;
-            let b0 = read_f32_le(b.add(off)) as f64;
-            let a1 = read_f32_le(a.add(off + 4)) as f64;
-            let b1 = read_f32_le(b.add(off + 4)) as f64;
-            let a2 = read_f32_le(a.add(off + 8)) as f64;
-            let b2 = read_f32_le(b.add(off + 8)) as f64;
-            let a3 = read_f32_le(a.add(off + 12)) as f64;
-            let b3 = read_f32_le(b.add(off + 12)) as f64;
-            dot0 += a0 * b0 + a2 * b2;
-            dot1 += a1 * b1 + a3 * b3;
-            na0 += a0 * a0 + a2 * a2;
-            na1 += a1 * a1 + a3 * a3;
-            nb0 += b0 * b0 + b2 * b2;
-            nb1 += b1 * b1 + b3 * b3;
-        }
-        i += 4;
-    }
-    let mut dot = dot0 + dot1;
-    let mut na = na0 + na1;
-    let mut nb = nb0 + nb1;
-    while i < n {
-        let off = i * 4;
-        // SAFETY: `i < n`, so 4 bytes at `off` are readable in both buffers.
-        unsafe {
-            let va = read_f32_le(a.add(off)) as f64;
-            let vb = read_f32_le(b.add(off)) as f64;
-            dot += va * vb;
-            na += va * va;
-            nb += vb * vb;
-        }
-        i += 1;
-    }
-    (dot, na, nb)
-}
-
-    pub(super) unsafe fn scalar_norm_sq(a: *const u8, n: usize) -> f64 {
-    let mut s0 = 0.0f64;
-    let mut s1 = 0.0f64;
-    let mut s2 = 0.0f64;
-    let mut s3 = 0.0f64;
-    let mut i = 0usize;
-    while i + 4 <= n {
-        let off = i * 4;
-        // SAFETY: `i + 4 <= n`, so `off + 16 <= n * 4` bytes are readable.
-        unsafe {
-            let v0 = read_f32_le(a.add(off)) as f64;
-            let v1 = read_f32_le(a.add(off + 4)) as f64;
-            let v2 = read_f32_le(a.add(off + 8)) as f64;
-            let v3 = read_f32_le(a.add(off + 12)) as f64;
-            s0 += v0 * v0;
-            s1 += v1 * v1;
-            s2 += v2 * v2;
-            s3 += v3 * v3;
-        }
-        i += 4;
-    }
-    let mut sum = (s0 + s1) + (s2 + s3);
-    while i < n {
-        let off = i * 4;
-        // SAFETY: `i < n`, so 4 bytes at `off` are readable.
-        unsafe {
-            let v = read_f32_le(a.add(off)) as f64;
-            sum += v * v;
         }
         i += 1;
     }
@@ -275,8 +275,7 @@ mod scalar {
     ))
 ))]
 use scalar::{
-    scalar_cosine_parts, scalar_dot, scalar_l2_sq, scalar_norm_sq, scalar_pack_f64,
-    scalar_scale_inplace, scalar_unpack_f64,
+    scalar_dot, scalar_l2_sq, scalar_pack_f64, scalar_scale_inplace, scalar_unpack_f64,
 };
 
 // ---------------------------------------------------------------------------
@@ -1994,8 +1993,7 @@ pub unsafe extern "C" fn pith_f32_l2_sq(a: *const u8, b: *const u8, dims: i64) -
 /// When `dims > 0`, `a` and `b` must each point to at least `dims * 4`
 /// readable bytes. Any non-null `out_na` or `out_nb` must be writable for 8
 /// bytes.
-#[no_mangle]
-pub unsafe extern "C" fn pith_f32_cosine_parts(
+unsafe fn f32_cosine_parts(
     a: *const u8,
     b: *const u8,
     dims: i64,
@@ -2079,18 +2077,28 @@ pub unsafe extern "C" fn pith_f32_cosine_parts(
 /// readable bytes.
 #[no_mangle]
 pub unsafe extern "C" fn pith_f32_cosine_similarity(a: *const u8, b: *const u8, dims: i64) -> f64 {
+    if a.is_null() || b.is_null() {
+        return 0.0;
+    }
+    let Some(n) = valid_dims(dims, MAX_F32_DIMS) else {
+        return 0.0;
+    };
     let mut na = 0.0_f64;
     let mut nb = 0.0_f64;
     // SAFETY: Caller guarantees readable ranges; `na` and `nb` are valid stack outputs.
-    let dot = unsafe { pith_f32_cosine_parts(a, b, dims, &mut na, &mut nb) };
+    let mut dot = unsafe { f32_cosine_parts(a, b, dims, &mut na, &mut nb) };
+    if na.is_infinite() || nb.is_infinite() || dot.is_infinite() {
+        // SAFETY: Caller guarantees `n * 4` readable bytes; f64 accumulation avoids f32 square overflow.
+        (dot, na, nb) = unsafe { scalar_cosine_parts(a, b, n) };
+    }
+    if na.is_nan() || nb.is_nan() || dot.is_nan() {
+        return f64::NAN;
+    }
     if na <= 0.0 || nb <= 0.0 {
         return 0.0;
     }
-    if na.is_nan() || nb.is_nan() {
-        return f64::NAN;
-    }
     let denom = na.sqrt() * nb.sqrt();
-    if denom == 0.0 {
+    if denom == 0.0 || denom.is_infinite() {
         return 0.0;
     }
     dot / denom
@@ -2110,38 +2118,45 @@ pub unsafe extern "C" fn pith_f32_norm_sq(a: *const u8, dims: i64) -> f64 {
     let Some(n) = valid_dims(dims, MAX_F32_DIMS) else {
         return 0.0;
     };
-    #[cfg(target_arch = "x86_64")]
-    {
-        if n >= 16
-            && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+    let res = {
+        #[cfg(target_arch = "x86_64")]
         {
-            // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
-            return unsafe { x86::norm_sq_avx512(a, n) };
+            if n >= 16
+                && std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::norm_sq_avx512(a, n) }
+            } else if std::arch::is_x86_feature_detected!("avx2")
+                && std::arch::is_x86_feature_detected!("fma")
+            {
+                // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::norm_sq_avx2(a, n) }
+            } else {
+                // SAFETY: SSE2 is guaranteed on x86-64; caller guarantees `n * 4` readable bytes.
+                unsafe { x86::norm_sq_sse2(a, n) }
+            }
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("fma")
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            // SAFETY: CPU feature check succeeded; caller guarantees `n * 4` readable bytes.
-            return unsafe { x86::norm_sq_avx2(a, n) };
+            // SAFETY: NEON is guaranteed on aarch64; caller guarantees `n * 4` readable bytes.
+            unsafe { neon::norm_sq_neon(a, n) }
         }
-        // SAFETY: SSE2 is guaranteed on x86-64; caller guarantees `n * 4` readable bytes.
-        return unsafe { x86::norm_sq_sse2(a, n) };
+        #[cfg(not(any(
+            target_arch = "x86_64",
+            all(target_arch = "aarch64", target_endian = "little")
+        )))]
+        {
+            // SAFETY: Caller guarantees `n * 4` readable bytes.
+            unsafe { scalar_norm_sq(a, n) }
+        }
+    };
+    if res.is_infinite() {
+        // SAFETY: Caller guarantees `n * 4` readable bytes; f64 accumulation avoids f32 square overflow.
+        return unsafe { scalar_norm_sq(a, n) };
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    {
-        // SAFETY: NEON is guaranteed on aarch64; caller guarantees `n * 4` readable bytes.
-        return unsafe { neon::norm_sq_neon(a, n) };
-    }
-    #[cfg(not(any(
-        target_arch = "x86_64",
-        all(target_arch = "aarch64", target_endian = "little")
-    )))]
-    {
-        // SAFETY: Caller guarantees `n * 4` readable bytes.
-        unsafe { scalar_norm_sq(a, n) }
-    }
+    res
 }
 
 /// Multiply every packed little-endian `f32` lane in place by `scale as f32`.
@@ -2348,7 +2363,7 @@ mod tests {
             assert_eq!(pith_f32_l2_sq(sample.as_ptr(), sample.as_ptr(), -1), 0.0);
 
             assert_eq!(
-                pith_f32_cosine_parts(
+                f32_cosine_parts(
                     std::ptr::null(),
                     sample.as_ptr(),
                     4,
@@ -2363,7 +2378,7 @@ mod tests {
             out_na = 5.0;
             out_nb = 6.0;
             assert_eq!(
-                pith_f32_cosine_parts(
+                f32_cosine_parts(
                     sample.as_ptr(),
                     sample.as_ptr(),
                     -3,
@@ -2376,7 +2391,7 @@ mod tests {
             assert_eq!(out_nb, 0.0);
 
             // Null output pointers are ignored cleanly.
-            let dot = pith_f32_cosine_parts(
+            let dot = f32_cosine_parts(
                 sample.as_ptr(),
                 sample.as_ptr(),
                 4,
@@ -2439,7 +2454,7 @@ mod tests {
                     unsafe {
                         let dot = pith_f32_dot(pa, pb, dims as i64);
                         let l2 = pith_f32_l2_sq(pa, pb, dims as i64);
-                        let cdot = pith_f32_cosine_parts(pa, pb, dims as i64, &mut na, &mut nb);
+                        let cdot = f32_cosine_parts(pa, pb, dims as i64, &mut na, &mut nb);
                         let norm_a = pith_f32_norm_sq(pa, dims as i64);
 
                         assert_close(dot, ref_dot, mag, &format!("dot dims={dims} pad=({pad_a},{pad_b})"));
@@ -2486,7 +2501,7 @@ mod tests {
                 assert_eq!(pith_f32_dot(pz, pz, dims as i64), 0.0);
                 assert_eq!(pith_f32_l2_sq(pz, pz, dims as i64), 0.0);
                 assert_eq!(pith_f32_norm_sq(pz, dims as i64), 0.0);
-                assert_eq!(pith_f32_cosine_parts(pz, pn, dims as i64, &mut na, &mut nb), 0.0);
+                assert_eq!(f32_cosine_parts(pz, pn, dims as i64, &mut na, &mut nb), 0.0);
                 assert_eq!(na, 0.0);
                 assert!(nb > 0.0);
 
@@ -2497,6 +2512,53 @@ mod tests {
                 assert_close(dot_np, -norm_n, norm_n, "opposite dot");
                 assert_close(l2_np, 4.0 * norm_n, 4.0 * norm_n, "opposite l2_sq");
                 assert_eq!(pith_f32_l2_sq(pn, pn, dims as i64), 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn nan_large_finite_and_infinite_cosine_and_norm_sq() {
+        for &dims in &[1usize, 2, 16, 33] {
+            let nan_vec = vec![f32::NAN; dims];
+            let zero_vec = vec![0.0f32; dims];
+            let large = vec![1e20_f32; dims];
+            let alt: Vec<f32> = (0..dims)
+                .map(|i| if i % 2 == 0 { 1e20_f32 } else { -1e20_f32 })
+                .collect();
+            let inf_vec = vec![f32::INFINITY; dims];
+
+            let b_nan = make_f32_bytes(&nan_vec, 0);
+            let b_zero = make_f32_bytes(&zero_vec, 0);
+            let b_large = make_f32_bytes(&large, 0);
+            let b_alt = make_f32_bytes(&alt, 0);
+            let b_inf = make_f32_bytes(&inf_vec, 0);
+
+            unsafe {
+                // NaN paired with zero must return NaN, not 0.0.
+                assert!(pith_f32_cosine_similarity(b_nan.as_ptr(), b_zero.as_ptr(), dims as i64).is_nan());
+                assert!(pith_f32_cosine_similarity(b_zero.as_ptr(), b_nan.as_ptr(), dims as i64).is_nan());
+
+                // Large finite values (1e20^2 overflows f32) fall back to f64 accumulation cleanly.
+                let nsq = pith_f32_norm_sq(b_large.as_ptr(), dims as i64);
+                let expected_nsq = (dims as f64) * (1e20_f32 as f64) * (1e20_f32 as f64);
+                assert!(nsq.is_finite(), "expected finite norm_sq for dims={dims}, got {nsq}");
+                assert_close(nsq, expected_nsq, expected_nsq, "large norm_sq");
+
+                let cos_same = pith_f32_cosine_similarity(b_large.as_ptr(), b_large.as_ptr(), dims as i64);
+                assert_close(cos_same, 1.0, 1.0, "large cosine same");
+
+                if dims % 2 == 0 {
+                    let cos_orth = pith_f32_cosine_similarity(b_large.as_ptr(), b_alt.as_ptr(), dims as i64);
+                    assert_close(cos_orth, 0.0, 1.0, "large cosine orthogonal");
+                }
+
+                // True +Inf inputs stay finite/well-defined without panicking.
+                assert!(pith_f32_norm_sq(b_inf.as_ptr(), dims as i64).is_infinite());
+                assert_eq!(
+                    pith_f32_cosine_similarity(b_inf.as_ptr(), b_large.as_ptr(), dims as i64),
+                    0.0
+                );
+                assert!(pith_f32_cosine_similarity(b_inf.as_ptr(), b_zero.as_ptr(), dims as i64).is_nan());
             }
         }
     }

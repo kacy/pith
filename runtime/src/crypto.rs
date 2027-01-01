@@ -278,6 +278,21 @@ fn sign_rsa(encoding: &'static dyn signature::RsaEncoding, key: &[u8], message: 
     Some(made)
 }
 
+/// Validate a raw pointer and signed byte length without constructing a Rust slice.
+#[inline]
+fn valid_raw_len(ptr: *const u8, len: i64) -> Option<usize> {
+    if len < 0 {
+        return None;
+    }
+    if len == 0 {
+        return Some(0);
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    usize::try_from(len).ok()
+}
+
 /// Borrow `len` readable bytes at `start`. Returns `Some(&[])` when `len == 0`
 /// without dereferencing `start`, and `None` when `len < 0` or `start` is null
 /// for a non-empty length.
@@ -458,7 +473,7 @@ impl Drop for KeyReadGuard<'_> {
     fn drop(&mut self) {
         let prev = self.entry.state.fetch_sub(1, Ordering::Release);
         if (prev & !AEAD_CLOSED_BIT) == 1 {
-            std::sync::atomic::fence(Ordering::Acquire);
+            acquire_last_count!(self.entry.state);
             // SAFETY: Count hit 0 after `AEAD_CLOSED_BIT` was set, so no
             // reader remains and no future reader can acquire.
             unsafe {
@@ -604,16 +619,16 @@ pub unsafe extern "C" fn pith_aead_key_seal_raw(
     let Some(out_len) = pt_len.checked_add(aead::MAX_TAG_LEN as i64) else {
         return -1;
     };
-    let Ok(pt_usize) = usize::try_from(pt_len) else {
+    if nonce_ptr.is_null() {
+        return -1;
+    }
+    let Some(_aad_usize) = valid_raw_len(aad_ptr, aad_len) else {
         return -1;
     };
-    // SAFETY: Caller guarantees readable inputs and writable output room.
-    let (Some(nonce_slice), Some(aad_slice), Some(_pt_slice), Some(out_slice)) = (
-        unsafe { raw_slice(nonce_ptr, nonce_len) },
-        unsafe { raw_slice(aad_ptr, aad_len) },
-        unsafe { raw_slice(pt_ptr, pt_len) },
-        unsafe { raw_slice_mut(out_ptr, out_len) },
-    ) else {
+    let Some(pt_usize) = valid_raw_len(pt_ptr, pt_len) else {
+        return -1;
+    };
+    let Some(out_usize) = valid_raw_len(out_ptr as *const u8, out_len) else {
         return -1;
     };
     // SAFETY: Caller guarantees `handle` is live until `pith_aead_key_drop`.
@@ -624,21 +639,41 @@ pub unsafe extern "C" fn pith_aead_key_seal_raw(
     let Some(key) = guard.key() else {
         return -2;
     };
-    let Ok(nonce) = aead::Nonce::try_assume_unique_for_key(nonce_slice) else {
-        return -1;
-    };
+    // Copy nonce by value before touching `out_ptr` in case buffers overlap.
+    let mut nonce_bytes = [0u8; aead::NONCE_LEN];
+    // SAFETY: `nonce_ptr` is non-null and caller guarantees `NONCE_LEN` readable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(nonce_ptr, nonce_bytes.as_mut_ptr(), aead::NONCE_LEN);
+    }
+    let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
     if pt_usize > 0 && out_ptr as *const u8 != pt_ptr {
         // SAFETY: `pt_ptr` and `out_ptr` are valid for `pt_usize` bytes; `copy`
-        // handles both overlapping and non-overlapping ranges safely.
+        // handles overlapping and non-overlapping ranges before any slice borrow exists.
         unsafe { std::ptr::copy(pt_ptr, out_ptr, pt_usize) };
     }
-    let (ct_buf, tag_buf) = out_slice.split_at_mut(pt_usize);
-    let Ok(tag) = key.seal_in_place_separate_tag(nonce, aead::Aad::from(aad_slice), ct_buf) else {
-        // SAFETY: `out_ptr` is valid for `out_slice.len()` writable bytes.
-        unsafe { wipe_raw(out_ptr, out_slice.len()) };
-        return -1;
+    let sealed_ok = {
+        // SAFETY: `aad_ptr` is readable for `aad_len` bytes and `out_ptr` is exclusively
+        // writable for `out_len` bytes; no slice borrows `pt_ptr`.
+        let (Some(aad_slice), Some(out_slice)) = (
+            unsafe { raw_slice(aad_ptr, aad_len) },
+            unsafe { raw_slice_mut(out_ptr, out_len) },
+        ) else {
+            return -1;
+        };
+        let (ct_buf, tag_buf) = out_slice.split_at_mut(pt_usize);
+        match key.seal_in_place_separate_tag(nonce, aead::Aad::from(aad_slice), ct_buf) {
+            Ok(tag) => {
+                tag_buf.copy_from_slice(tag.as_ref());
+                true
+            }
+            Err(_) => false,
+        }
     };
-    tag_buf.copy_from_slice(tag.as_ref());
+    if !sealed_ok {
+        // SAFETY: `out_slice` is dropped; `out_ptr` is valid for `out_usize` writable bytes.
+        unsafe { wipe_raw(out_ptr, out_usize) };
+        return -1;
+    }
     out_len
 }
 
@@ -670,15 +705,16 @@ pub unsafe extern "C" fn pith_aead_key_open_raw(
         return -1;
     }
     let pt_len = ct_len - aead::MAX_TAG_LEN as i64;
-    let Ok(pt_usize) = usize::try_from(pt_len) else {
+    if nonce_ptr.is_null() {
+        return -1;
+    }
+    let Some(_aad_usize) = valid_raw_len(aad_ptr, aad_len) else {
         return -1;
     };
-    // SAFETY: Caller guarantees readable inputs.
-    let (Some(nonce_slice), Some(aad_slice), Some(ct_slice)) = (
-        unsafe { raw_slice(nonce_ptr, nonce_len) },
-        unsafe { raw_slice(aad_ptr, aad_len) },
-        unsafe { raw_slice(ct_ptr, ct_len) },
-    ) else {
+    let Some(_ct_usize) = valid_raw_len(ct_ptr, ct_len) else {
+        return -1;
+    };
+    let Some(pt_usize) = valid_raw_len(out_ptr as *const u8, pt_len) else {
         return -1;
     };
     // SAFETY: Caller guarantees `handle` is live until `pith_aead_key_drop`.
@@ -689,32 +725,55 @@ pub unsafe extern "C" fn pith_aead_key_open_raw(
     let Some(key) = guard.key() else {
         return -2;
     };
-    let Ok(nonce) = aead::Nonce::try_assume_unique_for_key(nonce_slice) else {
-        return -1;
-    };
-    let Ok(tag) = aead::Tag::try_from(&ct_slice[pt_usize..]) else {
+    // Copy nonce and tag by value before touching `out_ptr` in case buffers overlap.
+    let mut nonce_bytes = [0u8; aead::NONCE_LEN];
+    // SAFETY: `nonce_ptr` is non-null and caller guarantees `NONCE_LEN` readable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(nonce_ptr, nonce_bytes.as_mut_ptr(), aead::NONCE_LEN);
+    }
+    let nonce = aead::Nonce::assume_unique_for_key(nonce_bytes);
+    let mut tag_bytes = [0u8; aead::MAX_TAG_LEN];
+    // SAFETY: `ct_ptr` is valid for `pt_usize + MAX_TAG_LEN` readable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            ct_ptr.add(pt_usize),
+            tag_bytes.as_mut_ptr(),
+            aead::MAX_TAG_LEN,
+        );
+    }
+    let Ok(tag) = aead::Tag::try_from(&tag_bytes[..]) else {
         return -1;
     };
     if pt_usize == 0 {
+        // SAFETY: `aad_ptr` is readable for `aad_len` bytes.
+        let Some(aad_slice) = (unsafe { raw_slice(aad_ptr, aad_len) }) else {
+            return -1;
+        };
         let mut empty = [0u8; 0];
         let ok = key
             .open_in_place_separate_tag(nonce, aead::Aad::from(aad_slice), tag, &mut empty, 0..)
             .is_ok();
         return if ok { 0 } else { -1 };
     }
-    // SAFETY: Caller guarantees `out_ptr` is writable for `pt_len` bytes.
-    let Some(out_slice) = (unsafe { raw_slice_mut(out_ptr, pt_len) }) else {
-        return -1;
-    };
     if out_ptr as *const u8 != ct_ptr {
-        // SAFETY: `ct_ptr` is readable and `out_ptr` is writable for `pt_usize` bytes.
+        // SAFETY: `ct_ptr` is readable and `out_ptr` is writable for `pt_usize` bytes;
+        // `copy` handles overlapping and non-overlapping ranges before any slice borrow exists.
         unsafe { std::ptr::copy(ct_ptr, out_ptr, pt_usize) };
     }
-    if key
-        .open_in_place_separate_tag(nonce, aead::Aad::from(aad_slice), tag, out_slice, 0..)
-        .is_err()
-    {
-        // SAFETY: Wipe unauthenticated plaintext bytes before failing.
+    let opened_ok = {
+        // SAFETY: `aad_ptr` is readable for `aad_len` bytes and `out_ptr` is exclusively
+        // writable for `pt_len` bytes; no slice borrows `ct_ptr`.
+        let (Some(aad_slice), Some(out_slice)) = (
+            unsafe { raw_slice(aad_ptr, aad_len) },
+            unsafe { raw_slice_mut(out_ptr, pt_len) },
+        ) else {
+            return -1;
+        };
+        key.open_in_place_separate_tag(nonce, aead::Aad::from(aad_slice), tag, out_slice, 0..)
+            .is_ok()
+    };
+    if !opened_ok {
+        // SAFETY: `out_slice` is dropped; wipe unauthenticated plaintext bytes before failing.
         unsafe { wipe_raw(out_ptr, pt_usize) };
         return -1;
     }
@@ -1067,6 +1126,90 @@ mod tests {
                     pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, ct.as_ptr(), ct.len() as i64, opened.as_mut_ptr()),
                     -2
                 );
+
+                pith_aead_key_drop(h);
+            }
+        }
+    }
+
+    #[test]
+    fn aead_key_in_place_and_overlapping_buffers() {
+        let key = [0x11u8; 32];
+        let nonce = [0x22u8; 12];
+        let aad = b"frame-aad";
+        let pt = b"overlapping-aead-plaintext-payload";
+
+        for (cipher, klen) in [(1i64, 16i64), (2i64, 32i64), (3i64, 32i64)] {
+            unsafe {
+                let h = pith_aead_key_new(cipher, key.as_ptr(), klen);
+                assert_ne!(h, 0);
+
+                // 1. Exact in-place seal (out_ptr == pt_ptr) and exact in-place open (out_ptr == ct_ptr).
+                let mut buf = vec![0u8; pt.len() + 16];
+                buf[..pt.len()].copy_from_slice(pt);
+                let base = buf.as_mut_ptr();
+                assert_eq!(
+                    pith_aead_key_seal_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, base, pt.len() as i64, base),
+                    (pt.len() + 16) as i64
+                );
+                let sealed_copy = buf.clone();
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, base, buf.len() as i64, base),
+                    pt.len() as i64
+                );
+                assert_eq!(&buf[..pt.len()], pt);
+
+                // 2. Forward-shifted overlapping seal (out_ptr = pt_ptr + 4) and forward-shifted open
+                // (out_ptr = ct_ptr + 4, which overwrites part of the tag during copy).
+                let mut fwd = vec![0u8; pt.len() + 32];
+                fwd[..pt.len()].copy_from_slice(pt);
+                let fp = fwd.as_mut_ptr();
+                assert_eq!(
+                    pith_aead_key_seal_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, fp, pt.len() as i64, fp.add(4)),
+                    (pt.len() + 16) as i64
+                );
+                assert_eq!(&fwd[4..4 + pt.len() + 16], &sealed_copy[..]);
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, fp.add(4), (pt.len() + 16) as i64, fp.add(8)),
+                    pt.len() as i64
+                );
+                assert_eq!(&fwd[8..8 + pt.len()], pt);
+
+                // 3. Backward-shifted overlapping seal (out_ptr = pt_ptr - 4) and open (out_ptr = ct_ptr - 4).
+                let mut bwd = vec![0u8; pt.len() + 32];
+                bwd[8..8 + pt.len()].copy_from_slice(pt);
+                let bp = bwd.as_mut_ptr();
+                assert_eq!(
+                    pith_aead_key_seal_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, bp.add(8), pt.len() as i64, bp.add(4)),
+                    (pt.len() + 16) as i64
+                );
+                assert_eq!(&bwd[4..4 + pt.len() + 16], &sealed_copy[..]);
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, bp.add(4), (pt.len() + 16) as i64, bp),
+                    pt.len() as i64
+                );
+                assert_eq!(&bwd[..pt.len()], pt);
+
+                // 4. Auth failure on in-place and shifted-overlapping open wipes the output range.
+                let mut bad_inplace = sealed_copy.clone();
+                let last = bad_inplace.len() - 1;
+                bad_inplace[last] ^= 0x80;
+                let bip = bad_inplace.as_mut_ptr();
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, bip, bad_inplace.len() as i64, bip),
+                    -1
+                );
+                assert!(bad_inplace[..pt.len()].iter().all(|&b| b == 0));
+
+                let mut bad_shift = vec![0xAAu8; pt.len() + 32];
+                bad_shift[..sealed_copy.len()].copy_from_slice(&sealed_copy);
+                bad_shift[sealed_copy.len() - 1] ^= 0x04;
+                let bsp = bad_shift.as_mut_ptr();
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, bsp, sealed_copy.len() as i64, bsp.add(4)),
+                    -1
+                );
+                assert!(bad_shift[4..4 + pt.len()].iter().all(|&b| b == 0));
 
                 pith_aead_key_drop(h);
             }

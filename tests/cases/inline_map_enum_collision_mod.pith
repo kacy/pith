@@ -1,0 +1,62 @@
+# Helper module declaring a heap struct Kind and a boxed enum Tag whose bare
+# names collide with unboxed enums in test_inline_map_enum_collision.pith.
+
+# Heap struct with an RC String field, sharing its bare name with an unboxed enum in the importer.
+pub struct Kind:
+    pub label: String
+
+# Inline-eligible struct holding a Kind field.
+pub struct Entry:
+    pub k: Kind
+    pub n: Int
+
+# Boxed enum with a String payload, sharing its bare name with an unboxed enum in the importer.
+pub enum Tag:
+    Text(String)
+    Empty
+
+impl Tag:
+    # Return the payload text or an empty string.
+    pub fn text() -> String:
+        return match self:
+            Tag.Text(s) => s
+            Tag.Empty => ""
+
+# Inline-eligible struct holding a boxed Tag enum field.
+pub struct TagEntry:
+    pub t: Tag
+    pub n: Int
+
+# Build a fresh heap-backed Kind value.
+pub fn make_kind(prefix: String, suffix: String) -> Kind:
+    return Kind(label: prefix + "-" + suffix)
+
+# Build a fresh heap-backed Tag value.
+pub fn make_tag(prefix: String, suffix: String) -> Tag:
+    return Tag.Text(prefix + "-" + suffix)
+
+# Build a temporary inline map holding an Entry with a dynamic Kind payload.
+pub fn make_map() -> Map[String, Entry]:
+    mut m: Map[String, Entry] := {}
+    m["x"] = Entry(k: make_kind("temp", "kind"), n: 7)
+    return m
+
+# Build a temporary inline map holding a TagEntry with a dynamic Tag payload.
+pub fn make_tag_map() -> Map[String, TagEntry]:
+    mut m: Map[String, TagEntry] := {}
+    m["x"] = TagEntry(t: make_tag("temp", "tag"), n: 9)
+    return m
+
+# Build a boxed map holding heap-backed Kind values.
+pub fn make_kind_map() -> Map[String, Kind]:
+    mut m: Map[String, Kind] := {}
+    m["a"] = make_kind("scan", "alpha")
+    m["b"] = make_kind("scan", "beta")
+    return m
+
+# Build a boxed map holding heap-backed Tag values.
+pub fn make_tag_boxed_map() -> Map[String, Tag]:
+    mut m: Map[String, Tag] := {}
+    m["a"] = make_tag("scan", "one")
+    m["b"] = make_tag("scan", "two")
+    return m

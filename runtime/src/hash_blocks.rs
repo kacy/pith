@@ -110,8 +110,10 @@ fn crc32_hw(crc: u32, data: &[u8]) -> Option<u32> {
     {
         if data.len() >= 256
             && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("vpclmulqdq")
             && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("sse4.1")
         {
             return Some(x86::crc32_fold_avx512(crc, data));
         }
@@ -119,6 +121,7 @@ fn crc32_hw(crc: u32, data: &[u8]) -> Option<u32> {
             && std::arch::is_x86_feature_detected!("avx2")
             && std::arch::is_x86_feature_detected!("vpclmulqdq")
             && std::arch::is_x86_feature_detected!("pclmulqdq")
+            && std::arch::is_x86_feature_detected!("sse4.1")
         {
             return Some(x86::crc32_fold_avx2(crc, data));
         }
@@ -144,6 +147,7 @@ fn sha256_hw(state: &mut [u32; 8], data: &[u8]) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("ssse3")
             && std::arch::is_x86_feature_detected!("sse4.1")
         {
             x86::sha256_blocks(state, data);
@@ -1509,10 +1513,13 @@ mod tests {
                 && std::arch::is_x86_feature_detected!("sse4.1");
             let has_avx2 = std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("vpclmulqdq")
-                && std::arch::is_x86_feature_detected!("pclmulqdq");
+                && std::arch::is_x86_feature_detected!("pclmulqdq")
+                && std::arch::is_x86_feature_detected!("sse4.1");
             let has_avx512 = std::arch::is_x86_feature_detected!("avx512f")
+                && std::arch::is_x86_feature_detected!("avx2")
                 && std::arch::is_x86_feature_detected!("vpclmulqdq")
-                && std::arch::is_x86_feature_detected!("pclmulqdq");
+                && std::arch::is_x86_feature_detected!("pclmulqdq")
+                && std::arch::is_x86_feature_detected!("sse4.1");
 
             // Compare every x86 SIMD kernel directly on all valid multiples of 16 in 64..=4096.
             for len in (64..=4096).step_by(16) {
@@ -1631,12 +1638,15 @@ mod tests {
                 if std::arch::is_x86_feature_detected!("avx2")
                     && std::arch::is_x86_feature_detected!("vpclmulqdq")
                     && std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("sse4.1")
                 {
                     assert_eq!(x86::crc32_fold_avx2(!0, data), expected, "avx2 {label}");
                 }
                 if std::arch::is_x86_feature_detected!("avx512f")
+                    && std::arch::is_x86_feature_detected!("avx2")
                     && std::arch::is_x86_feature_detected!("vpclmulqdq")
                     && std::arch::is_x86_feature_detected!("pclmulqdq")
+                    && std::arch::is_x86_feature_detected!("sse4.1")
                 {
                     assert_eq!(x86::crc32_fold_avx512(!0, data), expected, "avx512 {label}");
                 }

@@ -76,8 +76,12 @@ pub READ_NO_LINK := 5
 pub WRITE_NO_LINK := 6
 # ... or open a directory descriptor directly without allocating a DIR* stream.
 pub DIRECTORY := 7
-# ... or open a file for both reading and writing, creating it if missing.
+# ... or open a file for both reading and writing, creating it if missing, ...
 pub READ_WRITE := 8
+# ... or append/create a file directly without following a symlink at the final path component, ...
+pub APPEND_NO_LINK := 9
+# ... or append to an existing file without creating it or following a symlink at the final path component.
+pub APPEND_EXISTING_NO_LINK := 10
 
 # BSD flock(2) operation flags, shared across Linux, macOS, and BSDs.
 LOCK_EX := 2
@@ -313,7 +317,7 @@ pub unsafe fn write_file_replacing(path: String, purpose: Int, permissions: Int,
         unlink(path)
     return code
 
-# create a new exclusive file, write `count` bytes, set `permissions`, and flush its data to disk.
+# create a new exclusive file, write `count` bytes, set `permissions`, and flush its data and metadata to disk.
 # returns 0 on success or the OS error code, removing `path` if any step after creation fails.
 pub unsafe fn write_file_synced(path: String, permissions: Int, start: Pointer, count: Int) -> Int:
     number := open_number(HERE, path, CREATE, OWNER_WRITES)
@@ -323,7 +327,7 @@ pub unsafe fn write_file_synced(path: String, permissions: Int, start: Pointer, 
     mut code := file.write_all(start, count)
     if code == 0:
         code = file.set_mode(permissions)
-    if code == 0 and pith_file_sync(file.number, 1) != 0:
+    if code == 0 and pith_file_sync(file.number, 0) != 0:
         code = c.errno()
     if code != 0:
         unlink(path)

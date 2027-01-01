@@ -6,7 +6,7 @@
 
 from ast import get_node, node_kind
 from types import TypeKind, get_type_info, is_error_type
-from checker_guards import BUFFER_MUTATORS, guarded_lock_key, shard_of, guarded_type_key, is_collection_mutator, is_frozen_field, is_guarded_field, is_holding
+from checker_guards import BUFFER_MUTATORS, guarded_lock_key, shard_of, guarded_type_key, is_collection_mutator, is_frozen_field, is_guarded_field, is_holding, locked_path_key, shard_index_key_pair, is_immutable_global_decl
 from checker_tables import parse_integer_string
 from program_graph import builtin_method_types, is_builtin_method, is_storing_method, may_run_builtin, callback_builtin, called_builtin, called_method, builtin_args, builtin_calls, lambda_results, known_value, function_meant, LIST_MUTATOR_BUILTINS, NAMED_DECLS, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, node_typings, used_defaults, made_with_drop, drop_method, holds_type, holds_itself
 from alias_state import SAME_RESULT, Roots, Cut, AliasSummary, AliasEvent, AliasBody, AliasFlow, AliasSolve, is_removing_method, is_part_accessor, threadlocal_value, push_local, push_source, merge_roots, merge_cuts, uf_find, mark_site, mark_source_site, is_param_source, is_guard_source
@@ -177,7 +177,7 @@ pub fn add_call_cut(af: AliasFlow, call: Int, target: Int, cut: String, r: Roots
     src := cut_source(cut)
     whole := Roots()
     if not is_param_source(src):
-        push_source(whole.sources, src)
+        push_source(whole.sources, remap_guard_source(af, call, target, src))
     elif call_arg(af, call, target, src) >= 0:
         collect_roots(af, call_arg(af, call, target, src), whole)
     add_cut(af, r, cut_type(cut), whole)
@@ -233,13 +233,13 @@ pub fn collect_callback_return_roots(af: AliasFlow, cb: Int, r: Roots):
         if let s = summary_of(af, fdef):
             for src in s.direct:
                 if not is_param_source(src):
-                    push_source(r.sources, src)
+                    push_source(r.sources, remap_guard_source(af, -1, fdef, src))
             for src in s.content:
                 if not is_param_source(src):
-                    push_source(r.sources, src)
+                    push_source(r.sources, remap_guard_source(af, -1, fdef, src))
             for cut in s.cuts.get_default("r", []):
                 src := cut_source(cut)
-                add_callback_cut(af, r, cut_type(cut), [], if is_param_source(src): [] else: [src], is_param_source(src))
+                add_callback_cut(af, r, cut_type(cut), [], if is_param_source(src): [] else: [remap_guard_source(af, -1, fdef, src)], is_param_source(src))
         return
     push_source(r.sources, "x")
 
@@ -261,6 +261,18 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
         return
     if calls_function_value(af.defs, idx):
         push_source(r.sources, "x")
+        if af.fv_targets.contains_key(idx):
+            content_kept := not content_safe(af, idx)
+            for t in af.fv_targets[idx]:
+                if let s = summary_of(af, t):
+                    for src in s.direct:
+                        map_summary_source(af, idx, t, src, r, false)
+                    if content_kept:
+                        for src in s.content:
+                            map_summary_source(af, idx, t, src, r, true)
+                    for cut in s.cuts.get_default("r", []):
+                        add_call_cut(af, idx, t, cut, r)
+            default_roots(af, idx, r)
         return
     if af.targets.contains_key(idx):
         content_kept := not content_safe(af, idx)
@@ -363,7 +375,8 @@ fn closure_call_roots(af: AliasFlow, call: Int, r: Roots):
 pub fn default_roots(af: AliasFlow, idx: Int, r: Roots):
     # only a function has instances
     every_instance := af.reporting or get_node(af.bodies[af.current].decl).kind != "fn_decl"
-    for used in used_defaults(idx, af.targets.get_default(idx, []), every_instance):
+    targets := if af.targets.contains_key(idx): af.targets[idx] else: af.fv_targets.get_default(idx, [])
+    for used in used_defaults(idx, targets, every_instance):
         sub := value_roots(af, used.node)
         if is_frozen_field(used.tid, used.field) and only_unchanging_sources(sub):
             continue
@@ -399,6 +412,78 @@ fn only_unchanging_sources(r: Roots) -> Bool:
             return false
     return true
 
+# remap a guard source from callee `target` to call site `call`.
+# module-global lock keys stay valid across calls (with any parameter shard
+# index remapped); receiver and parameter field lock keys remap through
+# `call_arg` and `locked_path_key`. unmappable field locks collapse to
+# "q\t<field>" so they never match a caller lock.
+pub fn remap_guard_source(af: AliasFlow, call: Int, target: Int, src: String) -> String:
+    if src.starts_with("t"):
+        bracket := src.index_of("[#")
+        if bracket < 0 or not src.ends_with("]"):
+            return src
+        prefix := src.substring(0, bracket)
+        param_id := parse_integer_string(src.substring(bracket + 2, src.len() - 1))
+        if call >= 0:
+            if let k = params_of_fn(af, target).index_of(param_id):
+                arg := call_arg(af, call, target, "p{k}")
+                if arg >= 0:
+                    skey := shard_index_key_pair(arg).1
+                    if skey != "":
+                        return "{prefix}[{skey}]"
+        return "{prefix}[?]"
+    if not src.starts_with("q"):
+        return src
+    rest := src.substring(1, src.len())
+    tab := rest.index_of("\t")
+    lkey := if tab >= 0: rest.substring(0, tab) else: ""
+    fname := if tab >= 0: rest.substring(tab + 1, rest.len()) else: rest
+    if lkey == "":
+        return "q\t" + fname
+    if lkey.starts_with("m:"):
+        bracket := lkey.index_of("[#")
+        if bracket < 0 or not lkey.ends_with("]"):
+            return src
+        prefix := lkey.substring(0, bracket)
+        param_id := parse_integer_string(lkey.substring(bracket + 2, lkey.len() - 1))
+        if call >= 0:
+            if let k = params_of_fn(af, target).index_of(param_id):
+                arg := call_arg(af, call, target, "p{k}")
+                if arg >= 0:
+                    skey := shard_index_key_pair(arg).1
+                    if skey != "":
+                        return "q{prefix}[{skey}]\t{fname}"
+        return "q\t" + fname
+    if lkey.starts_with("f:"):
+        frest := lkey.substring(2, lkey.len())
+        dot := frest.index_of(".")
+        if dot <= 0:
+            return "q\t" + fname
+        root_s := frest.substring(0, dot)
+        tail := frest.substring(dot, frest.len())
+        if root_s == "self":
+            if call >= 0:
+                arg := call_arg(af, call, target, "s")
+                if arg >= 0:
+                    bk := locked_path_key(arg)
+                    if bk != "":
+                        return "qf:" + bk + tail + "\t" + fname
+            return "q\t" + fname
+        if root_s.starts_with("#"):
+            decl_id := parse_integer_string(root_s.substring(1, root_s.len()))
+            if call >= 0:
+                if let k = params_of_fn(af, target).index_of(decl_id):
+                    arg := call_arg(af, call, target, "p{k}")
+                    if arg >= 0:
+                        bk := locked_path_key(arg)
+                        if bk != "":
+                            return "qf:" + bk + tail + "\t" + fname
+                    return "q\t" + fname
+            if is_immutable_global_decl(decl_id):
+                return src
+            return "q\t" + fname
+    return "q\t" + fname
+
 # one source of a callee's result, seen from the call
 pub fn map_summary_source(af: AliasFlow, call: Int, target: Int, src: String, r: Roots, held: Bool):
     if src == "s" or src.starts_with("p"):
@@ -414,10 +499,11 @@ pub fn map_summary_source(af: AliasFlow, call: Int, target: Int, src: String, r:
         sub.part = true
         merge_roots(r, sub, held)
         return
+    mapped := remap_guard_source(af, call, target, src)
     if held:
-        push_source(r.held_sources, src)
+        push_source(r.held_sources, mapped)
     else:
-        push_source(r.sources, src)
+        push_source(r.sources, mapped)
 
 # whether what a call returns can be something inside its argument, by their types: it can't when
 # the result can hold the argument, unless the argument can hold a value of its own type.

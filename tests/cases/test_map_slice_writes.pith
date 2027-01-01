@@ -3,6 +3,17 @@
 
 import std.bytes as bytes
 from std.bytes import slice
+import map_slice_default_mod as default_mod
+from map_slice_default_mod import DefaultCollideEntry as ModEntry
+
+struct CutBox:
+    value: Int
+
+mut dropped_cut_boxes := 0
+
+impl Drop for CutBox:
+    fn drop():
+        dropped_cut_boxes += 1
 
 struct MutableBox:
     value: Int
@@ -37,6 +48,36 @@ struct BufHolder:
 struct GuardedCache:
     guard mu:
         entries: Map[Bytes, InlineBytesEntry] = {}
+
+struct DropBomb:
+    buf: bytes.ByteBuffer
+    val: Int
+    free_mode: Bool = true
+
+mut bomb_drops := 0
+
+impl Drop for DropBomb:
+    fn drop():
+        bomb_drops += 1
+        if self.free_mode:
+            self.buf.free()
+        else:
+            self.buf.clear()
+            self.buf.write_string_utf8("MUTATED-BY-DROP-BOMB-OVER-22-BYTES")
+
+struct DropBombWrap:
+    bomb: DropBomb
+    val: Int
+
+struct DropEntryInline:
+    val: Int
+    tag: String
+
+# Local struct sharing the bare name DefaultCollideEntry with map_slice_default_mod,
+# using only pure inline defaults so tid-based default lookup is required.
+struct DefaultCollideEntry:
+    val: Int = 1
+    tag: String = "local"
 
 fn make_frame() -> Bytes:
     buf := bytes.buffer()
@@ -458,11 +499,168 @@ fn test_aliasing_temps_fallible_and_guard():
     assert_eq(got_seq, 21)
     print("aliasing_temps_fallible=ok")
 
-fn main():
+fn bad_replace_borrowed(m: Map[String, CutBox], val: CutBox) -> Int:
+    _prev := m.replace("é".substring(0, 1), val)
+    return 0
+
+fn bad_replace_owned(m: Map[String, CutBox]) -> Int:
+    _prev := m.replace("é".substring(0, 1), CutBox(value: 99))
+    return 0
+
+fn run_substring_cut_replace_no_leak():
+    dropped_cut_boxes = 0
+    mut m: Map[String, CutBox] := {}
+    if true:
+        val := CutBox(value: 7)
+        err := isolate_call(fn() -> Int => bad_replace_borrowed(m, val))
+        assert(err != "")
+        assert_eq(m.len(), 0)
+    # Borrowed value must not have a leaked retain count from the trapped replace.
+    assert_eq(dropped_cut_boxes, 1)
+
+    err2 := isolate_call(fn() -> Int => bad_replace_owned(m))
+    assert(err2 != "")
+    assert_eq(m.len(), 0)
+
+fn test_buffer_drop_and_default_fusion_safety():
+    bomb_drops = 0
+
+    # Inline map: DropBomb calling buf.free() during RHS must not UAF or corrupt key
+    mut mi: Map[String, DropEntryInline] := {}
+    b1 := bytes.buffer()
+    b1.write_string_utf8("INLINE-DROP-KEY-OVER-22-BYTES-A")
+    mi[b1.string()] = DropEntryInline(val: DropBomb(buf: b1, val: 42).val, tag: "t-" + "1")
+    assert_eq(b1.len(), 0)
+    if let e = mi.get("INLINE-DROP-KEY-OVER-22-BYTES-A"):
+        assert_eq(e.val, 42)
+        assert_eq(e.tag, "t-1")
+    else:
+        assert(false)
+
+    # Inline map insert with DropBomb mutating buffer contents
+    b1.write_string_utf8("INLINE-DROP-KEY-OVER-22-BYTES-B")
+    mi.insert(b1.string(), DropEntryInline(val: DropBomb(buf: b1, val: 43, free_mode: false).val, tag: "t-" + "2"))
+    assert(not mi.contains_key("MUTATED-BY-DROP-BOMB-OVER-22-BYTES"))
+    if let e = mi.get("INLINE-DROP-KEY-OVER-22-BYTES-B"):
+        assert_eq(e.val, 43)
+        assert_eq(e.tag, "t-2")
+    else:
+        assert(false)
+
+    # Inline map replace with DropBomb freeing buffer
+    b1.clear()
+    b1.write_string_utf8("INLINE-DROP-KEY-OVER-22-BYTES-A")
+    if let old = mi.replace(b1.string(), DropEntryInline(val: DropBomb(buf: b1, val: 44).val, tag: "t-" + "3")):
+        assert_eq(old.val, 42)
+        assert_eq(old.tag, "t-1")
+    else:
+        assert(false)
+    if let cur = mi.get("INLINE-DROP-KEY-OVER-22-BYTES-A"):
+        assert_eq(cur.val, 44)
+        assert_eq(cur.tag, "t-3")
+    else:
+        assert(false)
+
+    # Inline map with transitive Drop field inside wrapper struct
+    b1.write_string_utf8("INLINE-WRAP-DROP-KEY-OVER-22-BYTES")
+    mi[b1.string()] = DropEntryInline(val: DropBombWrap(bomb: DropBomb(buf: b1, val: 55), val: 55).val, tag: "t-" + "4")
+    if let cur = mi.get("INLINE-WRAP-DROP-KEY-OVER-22-BYTES"):
+        assert_eq(cur.val, 55)
+    else:
+        assert(false)
+
+    # Boxed map: index assign, insert, replace, and literal with DropBomb
+    mut mb: Map[String, Int] := {}
+    b2 := bytes.buffer()
+    b2.write_string_utf8("BOXED-DROP-KEY-OVER-22-BYTES-A")
+    mb[b2.string()] = DropBomb(buf: b2, val: 101).val
+    assert_eq(mb.get("BOXED-DROP-KEY-OVER-22-BYTES-A").unwrap_or(-1), 101)
+
+    b2.write_string_utf8("BOXED-DROP-KEY-OVER-22-BYTES-B")
+    mb.insert(b2.string(), DropBomb(buf: b2, val: 102, free_mode: false).val)
+    assert_eq(mb.get("BOXED-DROP-KEY-OVER-22-BYTES-B").unwrap_or(-1), 102)
+    assert(not mb.contains_key("MUTATED-BY-DROP-BOMB-OVER-22-BYTES"))
+
+    b2.clear()
+    b2.write_string_utf8("BOXED-DROP-KEY-OVER-22-BYTES-A")
+    assert_eq(mb.replace(b2.string(), DropBomb(buf: b2, val: 103).val).unwrap_or(-1), 101)
+    assert_eq(mb.get("BOXED-DROP-KEY-OVER-22-BYTES-A").unwrap_or(-1), 103)
+
+    b2.write_string_utf8("BOXED-LIT-KEY-OVER-22-BYTES")
+    mlit: Map[String, Int] := {b2.string(): DropBomb(buf: b2, val: 104).val}
+    assert_eq(mlit.get("BOXED-LIT-KEY-OVER-22-BYTES").unwrap_or(-1), 104)
+
+    assert_eq(bomb_drops, 8)
+
+    # Cross-module same-named struct with mutating default vs local pure default
+    local_e := DefaultCollideEntry()
+    assert_eq(local_e.val, 1)
+    assert_eq(local_e.tag, "local")
+
+    b3 := bytes.buffer()
+    default_mod.set_target_buf(b3)
+    defer default_mod.clear_target_buf()
+
+    mut mc_inline: Map[String, ModEntry] := {}
+    b3.write_string_utf8("CROSS-MOD-INLINE-KEY-OVER-22-BYTES")
+    mc_inline[b3.string()] = ModEntry(tag: "override")
+    assert(not mc_inline.contains_key("MOD-DEFAULT-REWRITTEN-KEY-OVER-22-BYTES"))
+    if let e = mc_inline.get("CROSS-MOD-INLINE-KEY-OVER-22-BYTES"):
+        assert_eq(e.val, 91)
+        assert_eq(e.tag, "override")
+    else:
+        assert(false)
+
+    b3.clear()
+    b3.write_string_utf8("CROSS-MOD-INLINE-INSERT-OVER-22-BYTES")
+    mc_inline.insert(b3.string(), ModEntry())
+    assert(not mc_inline.contains_key("MOD-DEFAULT-REWRITTEN-KEY-OVER-22-BYTES"))
+    if let e = mc_inline.get("CROSS-MOD-INLINE-INSERT-OVER-22-BYTES"):
+        assert_eq(e.val, 91)
+        assert_eq(e.tag, "from-mod")
+    else:
+        assert(false)
+
+    b3.clear()
+    b3.write_string_utf8("CROSS-MOD-INLINE-REPLACE-OVER-22-BYTES")
+    assert(mc_inline.replace(b3.string(), ModEntry()) == none)
+    if let e = mc_inline.get("CROSS-MOD-INLINE-REPLACE-OVER-22-BYTES"):
+        assert_eq(e.val, 91)
+    else:
+        assert(false)
+
+    mut mc_boxed: Map[String, Int] := {}
+    b3.clear()
+    b3.write_string_utf8("CROSS-MOD-BOXED-KEY-OVER-22-BYTES")
+    mc_boxed[b3.string()] = ModEntry().val
+    assert(not mc_boxed.contains_key("MOD-DEFAULT-REWRITTEN-KEY-OVER-22-BYTES"))
+    assert_eq(mc_boxed.get("CROSS-MOD-BOXED-KEY-OVER-22-BYTES").unwrap_or(-1), 91)
+
+    b3.clear()
+    b3.write_string_utf8("CROSS-MOD-QUAL-KEY-OVER-22-BYTES")
+    mc_boxed[b3.string()] = default_mod.DefaultCollideEntry().val
+    assert(not mc_boxed.contains_key("MOD-DEFAULT-REWRITTEN-KEY-OVER-22-BYTES"))
+    assert_eq(mc_boxed.get("CROSS-MOD-QUAL-KEY-OVER-22-BYTES").unwrap_or(-1), 91)
+
+    default_mod.run_mod_default_fusion_test()
+    print("drop_and_default_fusion=ok")
+
+fn run_all():
     test_boxed_bytes_int()
     test_boxed_rc_values_and_drops()
     test_inline_maps_slice_ops()
     test_string_substring_and_buffer_keys()
     test_aliasing_temps_fallible_and_guard()
+    run_substring_cut_replace_no_leak()
+    test_buffer_drop_and_default_fusion_safety()
     assert_eq(dropped_boxes, 4)
+
+fn main():
+    run_all()
     print("all_map_slice_writes=ok")
+
+test "map replace with invalid UTF-8 substring cut does not leak or mutate empty map":
+    run_substring_cut_replace_no_leak()
+
+test "fused slice, substring, and ByteBuffer map writes and Drop/default safety":
+    run_all()

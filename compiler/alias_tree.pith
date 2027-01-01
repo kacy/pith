@@ -210,23 +210,24 @@ fn rebind_member(state: FlowState, m: Int, rhs: Int, af: AliasFlow, members: Lis
     is_known := rhs >= 0 and rhs_member_deps(af, rhs, members, deps)
     if not is_known:
         state.aliases.insert(m, members.copy())
-        for k in members:
-            cur := state.aliases.get_default(k, [k])
-            if not cur.contains(m):
-                cur.push(m)
-            state.aliases.insert(k, cur)
+        merge_member_aliases(state, members)
         return
     mut group := [m]
+    mut any_dead := false
     for d in deps:
         for k in state.aliases.get_default(d, [d]):
             if not group.contains(k):
                 group.push(k)
+            if state.dead.contains_key(k):
+                any_dead = true
     state.aliases.insert(m, group)
     for k in group:
         cur := state.aliases.get_default(k, [k])
         if not cur.contains(m):
             cur.push(m)
         state.aliases.insert(k, cur)
+    if any_dead:
+        state.dead.insert(m, true)
 
 fn merge_member_aliases(state: FlowState, group: List[Int]):
     mut combined: List[Int] := []
@@ -248,6 +249,51 @@ fn rebind_pattern_members(state: FlowState, pat: Int, subject: Int, af: AliasFlo
     for child in get_node(pat).children:
         rebind_pattern_members(state, child, subject, af, members)
 
+fn pattern_has_member(pat: Int, members: List[Int]) -> Bool:
+    if members.contains(pat):
+        return true
+    for child in get_node(pat).children:
+        if pattern_has_member(child, members):
+            return true
+    return false
+
+fn rebind_member_from_iter(state: FlowState, m: Int, iter_id: Int, members: List[Int]):
+    state.dead.remove(m)
+    for k in members:
+        if k != m:
+            kept := state.aliases.get_default(k, [k]).filter(fn(x: Int) => x != m)
+            state.aliases.insert(k, kept)
+    mut group := [m]
+    mut any_dead := state.dead.contains_key(iter_id)
+    for k in state.aliases.get_default(iter_id, [iter_id]):
+        if k == iter_id:
+            continue
+        if not group.contains(k):
+            group.push(k)
+        if state.dead.contains_key(k):
+            any_dead = true
+    state.aliases.insert(m, group)
+    for k in group:
+        cur := state.aliases.get_default(k, [k])
+        if not cur.contains(m):
+            cur.push(m)
+        state.aliases.insert(k, cur)
+    if any_dead:
+        state.dead.insert(m, true)
+
+fn rebind_pattern_from_iter(state: FlowState, pat: Int, iter_id: Int, members: List[Int]):
+    if members.contains(pat):
+        rebind_member_from_iter(state, pat, iter_id, members)
+    for child in get_node(pat).children:
+        rebind_pattern_from_iter(state, child, iter_id, members)
+
+fn remove_member_from_flow(state: FlowState, target: Int, members: List[Int]):
+    state.dead.remove(target)
+    state.aliases.remove(target)
+    for k in members:
+        kept := state.aliases.get_default(k, [k]).filter(fn(x: Int) => x != target)
+        state.aliases.insert(k, kept)
+
 fn is_used_after_flow(af: AliasFlow, body: AliasBody, members: List[Int], value: Int, ignored: List[Int]) -> Bool:
     mut init_al: Map[Int, List[Int]] := {}
     mut param_members: List[Int] := []
@@ -259,7 +305,7 @@ fn is_used_after_flow(af: AliasFlow, body: AliasBody, members: List[Int], value:
             init_al.insert(m, param_members.copy())
         else:
             init_al.insert(m, [m])
-    walk := FlowWalk(af: af, body: body, members: members, value: value, ignored: ignored)
+    walk := FlowWalk(af: af, body: body, members: members.copy(), value: value, ignored: ignored)
     walk.step(body.decl, FlowState(reachable: true, dead: {}, aliases: init_al))
     return walk.failed
 
@@ -417,6 +463,18 @@ impl FlowWalk:
         self.at_break = FlowState(reachable: false)
         self.at_continue = FlowState(reachable: false)
         mut head := if is_for: self.step(children[0], state) else: copy_flow(state)
+        mut iter_id := 0
+        if is_for:
+            mut iter_members: List[Int] := []
+            collect_member_uses_in(self.af, children[0], self.members, iter_members)
+            mut pat_tracked := false
+            for p in children.slice(2, children.len()):
+                if pattern_has_member(p, self.members):
+                    pat_tracked = true
+            if not iter_members.is_empty() or pat_tracked:
+                iter_id = -idx - 1
+                self.members.push(iter_id)
+                rebind_member(head, iter_id, children[0], self.af, self.members)
         is_endless := node.kind == "while_stmt" and node_kind(children[0]) == "bool_lit" and node_value(children[0]) == "true"
         mut end := if is_endless: FlowState(reachable: false) else: copy_flow(head)
         mut done := false
@@ -427,7 +485,10 @@ impl FlowWalk:
             if is_for:
                 end = join_flow(end, head, self.members)
                 for p in children.slice(2, children.len()):
-                    rebind_pattern_members(now, p, -1, self.af, self.members)
+                    if iter_id < 0:
+                        rebind_pattern_from_iter(now, p, iter_id, self.members)
+                    else:
+                        rebind_pattern_members(now, p, -1, self.af, self.members)
             else:
                 for p, pi in children.slice(0, body_i):
                     if not (node.kind == "while_let" and pi == 0):
@@ -445,6 +506,9 @@ impl FlowWalk:
         if not done:
             self.failed = true
         out := join_flow(end, self.at_break, self.members)
+        if iter_id < 0:
+            _popped := self.members.pop()
+            remove_member_from_flow(out, iter_id, self.members)
         self.at_break = outer_break
         self.at_continue = outer_continue
         return out

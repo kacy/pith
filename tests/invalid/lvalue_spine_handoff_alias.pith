@@ -1,0 +1,17 @@
+# an assignment lvalue spine (`xs[0] = hand_off(xs)`) still mutates `xs` after
+# `hand_off(xs)` sends it to another task (E248).
+fn send_list(ch: Channel[List[Int]], xs: List[Int]) -> Int:
+    ch.send(xs)
+    return 9
+
+fn drain(ch: Channel[List[Int]]) -> Int:
+    if let xs = ch.recv():
+        return xs.len()
+    return 0
+
+fn main():
+    ch := Channel[List[Int]](1)
+    w := spawn drain(ch)
+    mut xs := [1, 2]
+    xs[0] = send_list(ch, xs)
+    print("{await w}")

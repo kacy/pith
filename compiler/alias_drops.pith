@@ -8,7 +8,7 @@ from ast import get_node, node_kind
 from types import get_type_name
 from program_graph import may_run_builtin, callback_builtin, function_meant, arg_value, is_struct_literal, node_typings, drop_method
 from alias_state import Roots, Cut, AliasSummary, Made, AliasEvent, AliasBody, AliasFlow, AliasSolve, push_local, push_source, sorted_keys, merge_roots, merge_cuts, uf_find, AliasGroups, list_of, is_param_source, local_name, describe_source, reachable_groups, all_sources, report_error
-from alias_types import drops_within, parts_of_type, can_have_drop, can_have_cut, hides_parts, event_targets, node_may_share, call_arg, can_have_type, drop_uses
+from alias_types import drops_within, parts_of_type, can_have_drop, can_have_cut, hides_parts, event_targets, node_may_share, call_arg, can_have_type, drop_uses, type_shares, type_hides_parts
 from alias_tree import inside_block, parent_of, uses_of
 from alias_sources import alias_roots, add_call_cut, map_summary_source, summary_of, drop_changes_parts, can_change_parts, closure_only_reads
 from alias_twice import expr_has_internal_alias
@@ -26,27 +26,88 @@ struct FoundCuts:
 pub fn dropped_type(body: AliasBody) -> Int:
     return body.types.get_default(body.decl, []).filter(fn(tid: Int) => drop_method(tid) == body.decl).first().unwrap_or(-1)
 
+# the shared types that can cross a task boundary in this program (through spawn
+# arguments/results, channels, guards, frozen fields, or non-threadlocal globals)
+pub struct CrossedTypes:
+    pub mut all: Bool = false
+    pub tids: Map[Int, Bool] = {}
+
+fn note_crossed_tid(af: AliasFlow, tid: Int, crossed: CrossedTypes):
+    if crossed.all or tid < 0:
+        return
+    if type_hides_parts(af, tid):
+        crossed.all = true
+        return
+    for part in parts_of_type(tid):
+        if type_shares(af, part):
+            crossed.tids.insert(part, true)
+
+fn note_crossed_node(af: AliasFlow, idx: Int, crossed: CrossedTypes):
+    if crossed.all or idx < 0:
+        return
+    tids := node_typings(idx)
+    if tids.is_empty():
+        crossed.all = true
+        return
+    for tid in tids:
+        note_crossed_tid(af, tid, crossed)
+
+# collect every shared type that can cross a task boundary in the program
+pub fn collect_crossed_types(af: AliasFlow) -> CrossedTypes:
+    crossed := CrossedTypes()
+    for gdecl, _name in af.globals:
+        note_crossed_node(af, gdecl, crossed)
+    for body in af.bodies:
+        for ev in body.events:
+            if ev.kind == "handoff" or ev.kind == "guarded_init" or ev.kind == "guarded_global_init" or ev.kind == "frozen_init":
+                note_crossed_node(af, ev.b, crossed)
+            elif ev.kind == "guarded":
+                note_crossed_node(af, ev.a, crossed)
+                if ev.b >= 0:
+                    note_crossed_node(af, ev.b, crossed)
+            elif ev.kind == "task_result":
+                note_crossed_node(af, ev.a, crossed)
+                call := get_node(ev.a)
+                for child, i in call.children:
+                    if i == 0 and call.kind == "call" and node_kind(child) == "ident":
+                        continue
+                    note_crossed_node(af, arg_value(child), crossed)
+    return crossed
+
+# whether any shared part of `tid` can cross a task boundary in this program
+fn type_crosses_tasks(af: AliasFlow, tid: Int, crossed: CrossedTypes) -> Bool:
+    if crossed.all or tid < 0:
+        return true
+    for part in parts_of_type(tid):
+        if type_shares(af, part) and crossed.tids.contains_key(part):
+            return true
+    return false
+
 # a `drop()` may use the parts of its value, but it may not hand over or store one that can still be
 # changed. no place in the source says when it runs, and somebody else can have the part by then. so
 # it is judged here, for all values of the type at once. a new value may go, and so may one that the
 # `drop()` takes out of the value's own guard, because nothing else can have that.
 #
+# when neither the `drop()` itself nor any shared part of the type ever crosses a task boundary, all
+# instances stay on one task and storing a part into a task-local pool cannot race.
+#
 # `self.a = self.b` is refused as well. it does no harm, but it looks like `self.a.b = self.b`, which
 # stores the part in something that lives on.
-pub fn judge_drop(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, s: AliasSummary):
-    name := get_type_name(dropped_type(body))
+pub fn judge_drop(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, s: AliasSummary, crossed: CrossedTypes):
+    tid := dropped_type(body)
+    name := get_type_name(tid)
     mut at := outside_stored_in_part(af, body, st, g)
     if at >= 0:
         report_error(af, body, at, "E248", "the `drop` of `{name}` can't store something from outside of its value in a part of it, because other code can still have that part", "store a copy")
         return
     at = st.given_at.get_default("s", -1)
     mut how := given_away(s.consumed.get_default("s", ""))
-    if at < 0:
+    if at < 0 and type_crosses_tasks(af, tid, crossed):
         at = place_stored(af, body, st, g, s)
         how = "is stored where it outlives the value"
     if at >= 0:
         report_error(af, body, at, "E248", "the `drop` of `{name}` can't hand over a part of its value that can still be changed, and this {how}", "hand over a copy, or keep the part under a guard of `{name}` and take it out of there")
-    elif s.deep.contains("s") and not s.multi_stores.get_default("s", []).is_empty():
+    elif s.deep.contains("s") and not s.multi_stores.get_default("s", []).is_empty() and type_crosses_tasks(af, tid, crossed):
         report_error(af, body, last_store(af, body, st), "E248", "the `drop` of `{name}` can't store one value in two parts of it, because other code can still have those parts", "store a copy in one of them")
 
 # where the last store into something that gets a value twice is, or the function when it has none

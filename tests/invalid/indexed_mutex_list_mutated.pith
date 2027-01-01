@@ -1,0 +1,24 @@
+# passing a non-frozen mutex list to a user function between `locks[i].lock()`
+# and `locks[i].unlock()` can swap the element at `i` (E272).
+guard aux_mu:
+    mut aux_val: Int := 0
+
+fn use_mutex(m: Mutex) -> Int:
+    locked m:
+        return 1
+
+fn swap_locks(xs: List[Mutex]):
+    xs.reverse()
+
+fn bad_unlock(locks: List[Mutex], i: Int):
+    locks[i].lock()
+    swap_locks(locks)
+    locks[i].unlock()
+
+fn main():
+    if false:
+        _u := use_mutex(aux_mu)
+    locks := [Mutex(), Mutex()]
+    bad_unlock(locks, 0)
+    locked aux_mu:
+        print("{aux_val}")

@@ -1,0 +1,18 @@
+# using `batch` between `ch.send(batch)` and `batch = []` races with the receiver (E248).
+fn worker(ch: Channel[List[Int]]) -> Int:
+    mut n := 0
+    while let b = ch.recv():
+        n += b.len()
+    return n
+
+fn main():
+    ch := Channel[List[Int]](4)
+    w := spawn worker(ch)
+    mut batch: List[Int] := []
+    for i in 0..4:
+        batch.push(i)
+        ch.send(batch)
+        batch.push(99)
+        batch = []
+    ch.close()
+    print("{await w}")

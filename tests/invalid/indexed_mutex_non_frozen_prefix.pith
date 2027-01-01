@@ -1,0 +1,28 @@
+# A `frozen` mutex list behind a mutable prefix field can be swapped by an
+# intervening call between `lock()` and `unlock()` (E272).
+guard aux_mu:
+    mut aux_val: Int := 0
+
+fn use_mutex(m: Mutex) -> Int:
+    locked m:
+        return 1
+
+struct Inner:
+    pub frozen locks: List[Mutex]
+
+struct Outer:
+    pub mut inner: Inner
+
+fn swap_inner(o: Outer):
+    o.inner = Inner([Mutex(), Mutex()])
+
+fn main():
+    if false:
+        _u := use_mutex(aux_mu)
+    o := Outer(Inner([Mutex(), Mutex()]))
+    i := 0
+    o.inner.locks[i].lock()
+    swap_inner(o)
+    o.inner.locks[i].unlock()
+    locked aux_mu:
+        print("{aux_val}")

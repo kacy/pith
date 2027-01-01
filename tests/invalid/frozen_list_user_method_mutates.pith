@@ -1,0 +1,20 @@
+# a user method named `add` on a struct inside a `frozen` list that mutates an
+# unguarded field must still be rejected with E275.
+struct Bucket:
+    items: List[Int]
+
+impl Bucket:
+    fn add(v: Int):
+        self.items.push(v)
+
+struct Sharded:
+    frozen buckets: List[Bucket]
+
+fn worker(s: Sharded) -> Int:
+    return s.buckets.len()
+
+fn main():
+    s := Sharded([Bucket([])])
+    t := spawn worker(s)
+    s.buckets[0].add(1)
+    print("{await t}")

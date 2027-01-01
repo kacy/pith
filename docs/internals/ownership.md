@@ -1128,8 +1128,9 @@ reassigns is settled and behaves like a `frozen` one. A field holding a
 number or a flag is exempt. A send hands over the handle, so the value sent
 must be one the sender does not keep: built in the call, a local the sender
 does not use again, or an independent copy (`.copy()`, or
-`std.collections.copy_list` and friends). A spawn evaluates its arguments on the new task, so a copy made in
-a spawn's arguments reads the original there. Make the copy before the spawn.
+`std.collections.copy_list` and friends). A spawn evaluates its arguments in the
+calling task before launching the new task, so `spawn total(xs.copy())` copies
+`xs` in the caller before continuing.
 
 ### Frozen fields
 

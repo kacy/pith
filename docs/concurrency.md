@@ -268,8 +268,7 @@ fn total(xs: List[Int]) -> Int:
 
 fn main():
     mut xs := [1, 2, 3]
-    own := xs.copy()
-    adding := spawn total(own)
+    adding := spawn total(xs.copy())
     xs.push(100)
     print("{await adding}")
 ```
@@ -278,12 +277,20 @@ fn main():
 6
 ```
 
-**Important:** make the copy on its own line. `spawn total(xs.copy())` is refused,
-because the arguments of a `spawn` are worked out on the new task, while this one may
-already be changing `xs`.
+`spawn` evaluates its arguments, method receiver, and callee expression in the calling
+task before the new task starts. `spawn total(xs.copy())` makes the copy before `xs.push(100)`
+runs, and calling a helper that reads a caller-held lock in a spawn argument does not
+deadlock. Handing over an expression that still aliases `xs` (such as a helper returning `xs`
+itself) is still refused (E248).
 
 `.copy()` copies one level. If the list holds other lists, they're still shared, and
 you'll get the same error.
+
+A local that is sent or stored in a loop can be reused once it is reset to a fresh value
+on every path before the next read, as in `out.send(batch); batch = []` or
+`full := batch; batch = []; out.send(full)`. Reading an unguarded, never-reassigned
+number, `Bool`, `String`, or `Bytes` field of a concrete struct after handing the struct
+over is also allowed.
 
 ### Structs
 
@@ -312,8 +319,10 @@ Request handlers are where you'll meet this. `std.web`, `std.net.http`,
 so a handler can't capture a list your program keeps changing. Put the list in a
 `guard` block, or a `frozen` field if it never changes.
 
-The arguments of a `spawn` are worked out on the new task, so `spawn show(f())` calls `f`
-there. If `f` captures a list, call it on the line before and hand over the result.
+Because `spawn` evaluates its arguments in the calling task, `spawn show(f())` calls `f`
+before the new task starts and only sends the result across. Passing the closure `f`
+itself as an argument (or spawning a closure value directly) runs it on the new task,
+so its captures are checked.
 
 A closure that stays put, like one you pass to `map`, can capture anything.
 

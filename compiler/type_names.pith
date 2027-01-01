@@ -56,6 +56,10 @@ mut function_keys: Set[String] := {}
 mut imports_current: Map[String, String] := {}
 mut imports_first: Map[String, String] := {}
 mut imports_renamed: Map[String, String] := {}
+mut imports_renamed_in: Map[String, String] := {}
+mut imports_shared: Set[String] := {}
+mut imports_modules_with_renames: Set[String] := {}
+mut imports_module_scopes: Map[Int, TypeScope] := {}
 mut imports_generic: Map[String, List[String]] := {}
 mut imports_function_names: Set[String] := {}
 mut imports_function_keys: Set[String] := {}
@@ -379,6 +383,68 @@ fn naming_turn(module_path: String) -> Int:
         return 0
     return if module_path.starts_with("std."): 1 else: 2
 
+fn copy_string_list_map(src: Map[String, List[String]]) -> Map[String, List[String]]:
+    mut out: Map[String, List[String]] := {}
+    for k, val in src:
+        out.insert(k, val.copy())
+    return out
+
+fn copy_type_scope_map(src: Map[Int, TypeScope]) -> Map[Int, TypeScope]:
+    mut out: Map[Int, TypeScope] := {}
+    for k, scope in src:
+        out.insert(k, TypeScope(scope.bare.copy(), scope.aliases.copy()))
+    return out
+
+# snapshot of the post-import type-disambiguation tables for multi-entry closure caching.
+pub struct TypeNamesSnapshot:
+    current: Map[String, String]
+    first: Map[String, String]
+    renamed: Map[String, String]
+    renamed_in: Map[String, String]
+    shared: Set[String]
+    modules_with_renames: Set[String]
+    module_scopes: Map[Int, TypeScope]
+    generic: Map[String, List[String]]
+    function_names: Set[String]
+    function_keys: Set[String]
+
+# copy the post-import type-name tables out so another entry file can restore them later.
+pub fn take_type_names_snapshot() -> TypeNamesSnapshot:
+    return TypeNamesSnapshot(
+        current: imports_current.copy(),
+        first: imports_first.copy(),
+        renamed: imports_renamed.copy(),
+        renamed_in: imports_renamed_in.copy(),
+        shared: imports_shared.copy(),
+        modules_with_renames: imports_modules_with_renames.copy(),
+        module_scopes: copy_type_scope_map(imports_module_scopes),
+        generic: copy_string_list_map(imports_generic),
+        function_names: imports_function_names.copy(),
+        function_keys: imports_function_keys.copy())
+
+# restore the post-import type-name tables from a snapshot before checking an entry file.
+pub fn restore_type_names_snapshot(s: TypeNamesSnapshot):
+    imports_current = s.current.copy()
+    imports_first = s.first.copy()
+    imports_renamed = s.renamed.copy()
+    imports_renamed_in = s.renamed_in.copy()
+    imports_shared = s.shared.copy()
+    imports_modules_with_renames = s.modules_with_renames.copy()
+    imports_module_scopes = copy_type_scope_map(s.module_scopes)
+    imports_generic = copy_string_list_map(s.generic)
+    imports_function_names = s.function_names.copy()
+    imports_function_keys = s.function_keys.copy()
+    current_names = s.current.copy()
+    first_declared_in = s.first.copy()
+    renamed_types = s.renamed.copy()
+    renamed_in = s.renamed_in.copy()
+    shared_names = s.shared.copy()
+    modules_with_renames = s.modules_with_renames.copy()
+    module_scopes = copy_type_scope_map(s.module_scopes)
+    generic_parameters = copy_string_list_map(s.generic)
+    function_names = s.function_names.copy()
+    function_keys = s.function_keys.copy()
+
 # name the types the imported modules declare. `paths` holds the module path of
 # each root. call this once per program, after the imports are parsed and
 # before any of them is checked.
@@ -404,7 +470,11 @@ pub fn separate_import_types(import_roots: List[Int], paths: List[String]):
     imports_current = current_names.copy()
     imports_first = first_declared_in.copy()
     imports_renamed = renamed_types.copy()
-    imports_generic = generic_parameters.copy()
+    imports_renamed_in = renamed_in.copy()
+    imports_shared = shared_names.copy()
+    imports_modules_with_renames = modules_with_renames.copy()
+    imports_module_scopes = copy_type_scope_map(module_scopes)
+    imports_generic = copy_string_list_map(generic_parameters)
     imports_function_names = function_names.copy()
     imports_function_keys = function_keys.copy()
 
@@ -414,7 +484,11 @@ pub fn separate_entry_types(root: Int):
     current_names = imports_current.copy()
     first_declared_in = imports_first.copy()
     renamed_types = imports_renamed.copy()
-    generic_parameters = imports_generic.copy()
+    renamed_in = imports_renamed_in.copy()
+    shared_names = imports_shared.copy()
+    modules_with_renames = imports_modules_with_renames.copy()
+    module_scopes = copy_type_scope_map(imports_module_scopes)
+    generic_parameters = copy_string_list_map(imports_generic)
     function_names = imports_function_names.copy()
     function_keys = imports_function_keys.copy()
     name_declarations(root, "", true)

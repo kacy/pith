@@ -1,0 +1,21 @@
+# storing a taken guarded value in an outer local and skipping replacement via
+# `break` leaves the guarded buffer aliased outside the lock (E276).
+guard mu:
+    mut rows: List[String] := []
+
+fn take_bad(flag: Bool) -> List[String]:
+    mut out: List[String] := []
+    for _ in 0..1:
+        locked mu:
+            out = rows
+            if flag:
+                break
+            rows = []
+    return out
+
+fn main():
+    locked mu:
+        rows = ["a"]
+    got := take_bad(true)
+    got.push("b")
+    print("{got.len()}")

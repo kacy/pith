@@ -24,7 +24,7 @@ import checker_tables as ct
 from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, declaration_module, struct_declared_module, is_runtime_buffer_type, interface_declaration_node, declaration_has_generic_params, is_interface_type, is_interface_value_type, encode_tid_list, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string, enum_instance_base_name, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, struct_default_of, type_implements_drop
 from checker_instances import enter_request, enter_type_request, note_decoded_type, note_instance_call
 from checker_unlocks import check_unlocks
-from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, note_deferred_locals, check_guard_rules, check_lock_escapes_in_block, holds_shared_buffer_type
+from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, note_deferred_locals, check_frozen_writes, check_guard_escapes, check_lock_escapes_in_block, holds_shared_buffer_type, key_of_lock
 from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_array_interface_part, refuse_misplaced_array
 from checker_equality import types_structurally_equal, types_compatible, is_same_type
 from checker_extern import check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
@@ -116,6 +116,35 @@ fn binding_is_mutable(value: String) -> Bool:
 # declarations
 # ---------------------------------------------------------------
 
+struct PendingGuardCheck:
+    body_idx: Int
+    held_lock_keys: List[String]
+    check_body_escapes: Bool
+
+mut deferring_guard_checks := false
+mut pending_guard_checks: List[PendingGuardCheck] := []
+mut pending_deferred_holding: List[Int] := []
+
+fn run_or_queue_guard_check(body_idx: Int, held_lock_keys: List[String], check_body_escapes: Bool):
+    check_frozen_writes(body_idx)
+    if deferring_guard_checks:
+        pending_guard_checks.push(PendingGuardCheck(body_idx, held_lock_keys, check_body_escapes))
+        return
+    check_guard_escapes(body_idx, held_lock_keys)
+    if check_body_escapes:
+        check_lock_escapes_in_block(body_idx, body_idx, "", held_lock_keys)
+
+fn flush_pending_guard_checks():
+    for dh in pending_deferred_holding:
+        c_check_deferred_body(dh)
+    pending_deferred_holding = []
+    checks := pending_guard_checks
+    pending_guard_checks = []
+    for pg in checks:
+        check_guard_escapes(pg.body_idx, pg.held_lock_keys)
+        if pg.check_body_escapes:
+            check_lock_escapes_in_block(pg.body_idx, pg.body_idx, "", pg.held_lock_keys)
+
 # check the bodies of functions, methods and test blocks and the module's global bindings. every
 # name at the top is in scope since c_register_all. the body of a generic function is checked
 # later, once for each set of types that the program uses it with, so a mistake in one that
@@ -123,12 +152,23 @@ fn binding_is_mutable(value: String) -> Bool:
 fn c_check_all(root_idx: Int):
     prev_root := walk.current_checked_root_idx
     walk.current_checked_root_idx = root_idx
+    saved_defer := deferring_guard_checks
+    saved_pending := pending_guard_checks
+    saved_dh := pending_deferred_holding
+    deferring_guard_checks = true
+    pending_guard_checks = []
+    pending_deferred_holding = []
     root := get_node(root_idx)
     # the declarations first, since a call of one can stand above it (see is_refused_interface)
     for child in root.children:
         check_interface_value_types(get_node(unwrap_pub(child)))
     for child in root.children:
         check_top_level_declarations(child)
+    deferring_guard_checks = false
+    flush_pending_guard_checks()
+    pending_guard_checks = saved_pending
+    pending_deferred_holding = saved_dh
+    deferring_guard_checks = saved_defer
     walk.current_checked_root_idx = prev_root
 
 fn check_top_level_declarations(node_idx: Int):
@@ -858,8 +898,21 @@ fn drop_escape_walk(idx: Int, aliases: List[String], closure: Bool, top: Bool) -
         if closure:
             return drop_escape_refuse(idx, top, "is captured by a closure or a spawn", true)
         return drop_escape_refuse(idx, top, "is used as a value", true)
-    if node.kind == "lambda" or node.kind == "spawn":
+    if node.kind == "lambda":
         return drop_escape_children(node, 0, aliases, true, top)
+    if node.kind == "spawn" and node.children.len() > 0:
+        # arguments and receiver evaluate in the caller before spawning, so
+        # reading a field on `self` (e.g. `self.id`) is safe, while handing
+        # `self` itself to the spawned task still escapes drop.
+        call := get_node(node.children[0])
+        is_cf := call.kind == "method_call" and is_closure_field_method(call)
+        for child, ci in call.children:
+            val := if ci > 0: argument_expression_index(child) else: child
+            if (ci > 0 or (call.kind == "method_call" and not is_cf)) and drop_escape_is_alias(get_node(val), aliases):
+                return drop_escape_refuse(val, top, "is captured by a closure or a spawn", true)
+            if not drop_escape_walk(val, aliases, closure, top):
+                return false
+        return true
     if closure == false and node.children.len() > 0 and drop_escape_is_alias(get_node(node.children[0]), aliases):
         if node.kind == "field_access":
             return true
@@ -1063,7 +1116,7 @@ fn check_test_declaration(node: Node):
         if cn.kind == "body":
             unlocks_before := walk.unlocks_by_hand
             check_function_body(child, test_scope)
-            check_guard_rules(child)
+            run_or_queue_guard_check(child, [], false)
             check_unlocks_since(unlocks_before, child)
     walk.checking_test_decl = false
 
@@ -1258,16 +1311,18 @@ fn check_body_holding(decl: Node, body_idx: Int, scope_id: Int):
     walk.checking_tail_match_node = saved_tail_node
     walk.checking_tail_match_return_type = saved_tail_ret
     restore_locked_paths(saved)
+    mut held_lock_keys: List[String] := []
     for child in decl.children:
         if node_kind(child) == "holding":
             for p in get_node(child).children:
+                k := key_of_lock(p)
+                if k != "":
+                    held_lock_keys.push(k)
                 reassigned := locked_body_reassigns(body_idx, p)
                 if reassigned != "":
                     report_error_with_fix_at(p, "E272", "the body of this holding function changes '" + reassigned + "', so guarded accesses through it could reach a different mutex", "bind the new value to a name of its own")
-    check_guard_rules(body_idx)
+    run_or_queue_guard_check(body_idx, held_lock_keys, held.len() > 0)
     check_unlocks_since(unlocks_before, body_idx)
-    if held.len() > 0:
-        check_lock_escapes_in_block(body_idx, body_idx, "")
     if walk.recording_generic_types:
         record_generic_types(body_idx)
 
@@ -1459,7 +1514,20 @@ fn check_argument_labels(call_idx: Int, node: Node):
 # a call to a function declared `holding m` needs `m` held at the call. a
 # path rooted at `self` is read off the receiver, and one rooted at a
 # parameter off that argument.
+# the call node directly under the active `spawn`, so its own `holding`
+# clauses are checked without the caller's locks while its arguments still
+# run under them.
+mut spawn_call_idx := -1
+
 fn check_holding_call(call_idx: Int, node: Node, scope_id: Int):
+    if call_idx == spawn_call_idx:
+        saved_locked := swap_locked_paths([])
+        saved_spawn := spawn_call_idx
+        spawn_call_idx = -1
+        check_holding_call(call_idx, node, scope_id)
+        spawn_call_idx = saved_spawn
+        restore_locked_paths(saved_locked)
+        return
     decl_idx := called_declaration(call_idx)
     if decl_idx < 0:
         return
@@ -1472,6 +1540,8 @@ fn check_holding_call(call_idx: Int, node: Node, scope_id: Int):
             holding = child
     if holding < 0:
         return
+    if is_deferred_body(decl_idx) and not pending_deferred_holding.contains(decl_idx):
+        pending_deferred_holding.push(decl_idx)
     params := declared_param_names(decl)
     # a method call carries its receiver first; a plain call its callee
     mut args: List[Int] := []
@@ -8050,6 +8120,21 @@ fn check_struct_initialization(node: Node, scope_id: Int) -> Int:
 # spawn/await
 # ---------------------------------------------------------------
 
+fn is_closure_field_method(node: Node) -> Bool:
+    if node.kind != "method_call" or node.children.len() == 0:
+        return false
+    recv_tid := c_get_expr_type(node.children[0])
+    if is_error_type(recv_tid):
+        return false
+    info := get_type_info(recv_tid)
+    if info.kind != TypeKind.Struct:
+        return false
+    for fname, fi in info.fields:
+        if fname == node.value and fi < info.field_types.len():
+            ftid := info.field_types[fi]
+            return not is_error_type(ftid) and get_type_info(ftid).kind == TypeKind.Function
+    return false
+
 fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
     if node.children.len() < 1:
         report_error("E232", "spawn requires a function call")
@@ -8058,39 +8143,24 @@ fn check_spawn_expression(node: Node, scope_id: Int) -> Int:
     if inner_node.kind != "call" and inner_node.kind != "method_call":
         report_error("E232", "spawn requires a function call")
         return TID_ERR
-    # a spawned call and its arguments run on the new task, not while holding
-    # the spawner's locks, so clear `locked_paths` just as a lambda body does.
-    saved_locked := swap_locked_paths([])
+    # arguments, receiver, and indirect callee evaluate in the caller while the
+    # caller's locks are held; only the spawned call itself runs on the new
+    # task without those locks (enforced in check_holding_call).
+    prev_spawn := spawn_call_idx
+    spawn_call_idx = node.children[0]
     inner := c_check_expr(node.children[0], scope_id)
-    restore_locked_paths(saved_locked)
+    spawn_call_idx = prev_spawn
     if is_error_type(inner):
         return TID_ERR
     callee := called_declaration(node.children[0])
     if callee >= 0 and extern_library(get_node(callee)) != "":
         report_error_with_fix("E232", "spawn can't call a C function directly", "call it from a function, and spawn that")
         return TID_ERR
-    for child in inner_node.children:
-        if report_spawn_early_exit(child):
-            return TID_ERR
-    # the callee of a plain call is child 0, and a method call's receiver is
-    # evaluated in the task like its arguments
-    first_arg := if inner_node.kind == "method_call": 0 else: 1
+    # the callee of a plain call is child 0; a closure-field method call loads
+    # the closure in the caller without handing the receiver struct to the task.
+    first_arg := if inner_node.kind == "method_call" and not is_closure_field_method(inner_node): 0 else: 1
     check_spawn_shared_collections(inner_node, first_arg, scope_id)
     return add_type_info(ti_task(inner))
-
-# a spawned call runs on the new task, arguments included, so nothing in it can leave the
-# enclosing function. a lambda in it is a function of its own. true when it reported one.
-fn report_spawn_early_exit(idx: Int) -> Bool:
-    node := get_node(idx)
-    if node.kind == "lambda" or is_type_argument(idx):
-        return false
-    if let written = EARLY_EXITS.get(node.kind):
-        report_error_with_fix_at(idx, "E232", "`{written}` cannot be used in a spawn's arguments, which run on the new task", "bind the value before the spawn")
-        return true
-    for child in node.children:
-        if report_spawn_early_exit(child):
-            return true
-    return false
 
 # a task can run on another thread. counts are atomic, but a list, a map or a set is a buffer with
 # no lock, so one that this scope still holds can't be handed over: both threads could change it.
@@ -8229,6 +8299,12 @@ fn check_deferred_body(fn_idx: Int):
     saved := enter_body(check.module_path, [], [], check.assoc, "")
     saved_root := walk.current_checked_root_idx
     saved_fn := walk.current_checked_fn_idx
+    saved_defer := deferring_guard_checks
+    saved_pending := pending_guard_checks
+    saved_dh := pending_deferred_holding
+    deferring_guard_checks = false
+    pending_guard_checks = []
+    pending_deferred_holding = []
     walk.current_checked_root_idx = check.root
     node := get_node(fn_idx)
     if check.owner == none:
@@ -8240,6 +8316,10 @@ fn check_deferred_body(fn_idx: Int):
     check_missing_returns(fn_idx)
     finish_empty_literals()
     drain_generic_body_worklist()
+    flush_pending_guard_checks()
+    pending_guard_checks = saved_pending
+    pending_deferred_holding = saved_dh
+    deferring_guard_checks = saved_defer
     walk.current_checked_fn_idx = saved_fn
     walk.current_checked_root_idx = saved_root
     leave_body(saved)

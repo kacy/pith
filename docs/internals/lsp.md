@@ -337,93 +337,157 @@ analysis and the tenth is the working set reaching its size.
 
 ### The closure cache
 
-Nearly every analysis finds the import closure exactly as the last one
-left it, because the keystroke was in the open document.
-`run_check_pipeline` in cache mode (the server turns it on with
-`enable_closure_cache`; `pith
-check` never does) keeps what the imports produced and redoes only the
-entry file.
+Nearly every analysis finds the import closure of an open document unchanged,
+because the edit was in the entry file itself or the user switched back to
+another open tab. `run_check_pipeline` in cache mode (the server turns it on
+with `enable_closure_cache`; `pith check` never does) maintains a bounded
+multi-entry LRU cache of checked import closures and redoes only the entry
+file on a hit.
 
-It keeps three things. First, the imports' nodes stay in the arena,
-because the arena is laid out imports first: the entry file is parsed,
-its import list is read off its nodes, the nodes are lifted out
-(`take_nodes_from`) so the walk parses the imports from index 0, and
-the entry's nodes go back at the end with their child indices shifted
-(`append_relocated_nodes`). A later run truncates the arena to the
-imports' end and parses the new entry text there, so every node index
-the checker's tables hold for an import is the index it was. Second,
-the driver's post-walk state is copied out (`DriverSnapshot`). Third,
-the checker's state after the imports were checked is copied out
-(`CheckerSnapshot` in `compiler/checker_state.pith`): the type table, the
-scope arena, the diagnostics, the method and interface registries, and
-`program`, the struct with what the checked modules declare and what the
-check found out about them. The struct `walk` has what is in force while
-one module is checked, so a hit starts with a new one. A field added to
-`program` has to be copied in `copy_of_program` as well;
-`tests/lsp/cases/resumed_check.jsonl` has a case for the declarations that
-an edited file takes from its imports.
+The cache holds up to 8 entry files by default. Setting
+`PITH_LSP_CACHE_ENTRIES` overrides the limit (up to 64; `0` disables caching).
+Closing a document (`textDocument/didClose`) evicts its entry immediately via
+`forget_document`, and opening more than the limit evicts the least recently
+used entry so memory stays bounded.
 
-The cache keys on the entry path, the entry's import list in order, and
-the walk itself. Before a hit the driver resolves every recorded import
-edge again, reads every module file again through the overlays, and
-re-checks every consulted `pith.toml` and `pith.lock` snapshot
-(`s.config_files` / `s.config_contents`), and one different answer is a
-miss (`walk_is_unchanged`). An edited module, an edited overlay, an edited
-`pith.toml` or `pith.lock`, a file that appeared on a resolution path
-where none was, and an import added to the entry file all miss and
-rebuild. A miss
-costs what a cold run always cost plus one copy of the state; a hit
-costs one copy of the state back in plus the entry file. The copy is
-the whole of the hit's fixed cost, and the log line reports it as
-`snapshot=`.
+Each cached entry keeps four things. First, the imports' AST nodes are laid
+out at the front of the arena and copied out (`copy_arena_prefix`) after
+`check_import_roots` finishes, so any synthetic nodes appended while checking
+imports (such as `wrap_child` helpers on `Array` types) stay inside the
+`0..imported_nodes` prefix. The entry file is parsed first to read its import
+list, its nodes are lifted out (`take_nodes_from`) so the import walk and
+import check run from index 0, and the entry's nodes go onto the end with
+their child indices shifted (`append_relocated_nodes`). When the same entry
+file is edited again and its prefix is already sitting unmodified at the front
+of the arena (`active_arena_entry_id` matches and `arena_prefix_was_mutated()`
+is false), the server truncates to `imported_nodes` and parses the new entry
+text in place with zero arena copy. When switching to another cached entry
+file (or if a prior entry check rewrote a node inside the guarded prefix),
+the entry parses first, and on a hit `restore_arena_prefix` replaces the arena
+in place and relocates only the entry file's nodes onto the end. Second, the
+driver's post-walk state is copied out (`DriverSnapshot`). Third, the
+checker's state after the imports were checked is copied out
+(`CheckerSnapshot` in `compiler/checker_state.pith`): the type table
+(including `has_arrays`), the scope arena, the diagnostics, the method and
+interface registries, the guard and generic-instance tables, and `program`,
+the struct with what the checked modules declare and what the check found out
+about them. The struct `walk` holds only per-module state, so a hit starts
+with a new one. A field added to `program` has to be copied in
+`copy_of_program` as well; `tests/lsp/cases/resumed_check.jsonl` tests the
+declarations an edited file takes from its imports. Fourth, the post-import
+type-disambiguation tables are copied out (`TypeNamesSnapshot` in
+`compiler/type_names.pith`), so switching between two entry files whose
+imports declare colliding type names restores each closure's own rename tables.
 
-Keystroke to diagnostics on the two large closures (53 and 54
-modules), the same one-line edit repeated 49 times, `PITH_LSP_NO_DEBOUNCE=1`, median of
-the edits, measured on a quiet box against a server from the same tree
-without the cache:
+Each entry keys on its entry path, its import list in order, and the walk
+itself. Before a hit, `walk_is_unchanged` evaluates every recorded import edge
+against the entry's own `stdlib_root` and `PackageGraph` (leaving the active
+driver state untouched), reads every imported module file through the live
+overlays, and re-checks every consulted `pith.toml` and `pith.lock` snapshot
+(`s.config_files`). Any change to an imported file, an overlay, a manifest or
+lockfile, a resolved import path, or the entry's import list misses and
+rebuilds only that entry while keeping the other cached entries intact. A miss
+costs a cold run plus one snapshot copy; a hit costs restoring the entry's
+snapshot (plus copying its import-node list on a tab switch) and checking the
+entry file. The log line reports that copy cost as `snapshot=`.
+
+Keystroke to diagnostics on two large closures edited in place (the same
+one-line edit repeated 49 times, `PITH_LSP_NO_DEBOUNCE=1`, median, against a
+server without the cache):
 
 | Closure                  | Before   | After  | Of which snapshot | Check |
 |--------------------------|----------|--------|-------------------|-------|
 | compiler/pith_main.pith | 1525 ms  |  65 ms |             25 ms | 13 ms |
 | examples/web_login.pith  | 1113 ms  |  51 ms |             34 ms |  3 ms |
 
-The residual is the copy. The 54-module closure's checker state
-describes 184,000 nodes, 6,700 types and 17,000 bindings, and copying
-it back costs more than checking the 200-line entry file does. The
-copy is what keeps the snapshot pristine for the next hit. A journal
-that undid the entry file's writes would remove it, at the price of
-wrapping every table write in the checker.
+Alternating one-line edits across two independent open closures (50 alternating
+edits, `PITH_LSP_NO_DEBOUNCE=1`, median wall time, comparing single-entry
+`PITH_LSP_CACHE_ENTRIES=1` against the default 8-entry LRU cache on the same
+binary):
 
-The snapshot costs memory: it is a second copy of the tables, so a
-session sits about 15 MB higher than without the cache (89 MB against
-74 MB after 50 analyses of pith_main.pith, 104 MB against 87 MB for
-web_login.pith) and is flat from there.
+| Pair (alternating edits)                            | Modules   | 1-entry median    | 8-entry median   | Cache hits | RSS 10 / 30 / 50 edits |
+|-----------------------------------------------------|-----------|-------------------|------------------|------------|------------------------|
+| compiler/lsp_state.pith <-> compiler/ir_driver.pith | 42 / 129  | 511 ms / 1588 ms  | 73 ms / 343 ms   | 50 / 50    | 213 / 213 / 214 MB     |
+| compiler/pith_main.pith <-> examples/web_login.pith | 160 / 75  | 1867 ms / 1703 ms | 134 ms / 252 ms  | 50 / 50    | 315 / 330 / 326 MB     |
 
-The cache holds one entry at a time. The arena is one global list, so a
-snapshot for a second entry file would need an arena of its own, and
-switching between two open documents misses on each switch. A workflow
-that edits a module while its dependents are open pays the miss on
-every return to the module once a dependent has been analyzed.
+On a quiet run without background load, alternating `lsp_state.pith` and
+`ir_driver.pith` hit medians of 27 ms and 116 ms (against 202 ms and 598 ms
+with a single entry). Rotating edits through 12 distinct compiler files across
+3 full rounds (exceeding the default 8-entry cap) settled at 489 / 520 / 521 MB
+after rounds 1, 2, and 3, confirming LRU eviction releases evicted snapshots
+without leaking.
+
+The residual on a hit is the snapshot restore plus checking the entry file
+(including the reachable-spawn sharing pass on closures that spawn tasks, such
+as `examples/web_login.pith`). Copying the snapshot back on each hit keeps the
+cached copy pristine for the next run.
 
 #### Dependents
 
 The server keeps, per analyzed document, the module files its closure
-covered and a rendering of its interface: every top-level declaration
-except tests, with the bodies of non-generic functions and methods left
-out (`module_interface_digest`). After an analysis whose rendering
-differs from the document's previous one, every other open document
-whose closure holds the file is analyzed and republished. A body edit
-changes nothing a dependent's check can see, so it re-runs nothing. A
-signature change re-runs every open dependent, each as a full run
-because the module they import changed. Generic bodies stay in the
-rendering because a dependent's check walks them at each instantiation.
-Three transcripts pin this: `dependency_signature_edit` (a parameter
-added to an imported function reports E207 in the importer and clears
-when it is removed), `dependency_body_edit` (a changed return value
-publishes for the module alone), and `cached_types` (the type a hover
-answers after a cold run, after a cache hit, after the imported
-module's return type changed, and after the importer was edited against
-the new type).
+covered and a rendering of its interface (`module_interface_digest`): imports,
+`pub` declarations, type and `impl` declarations, and any private top-level
+function or global referenced by an exposed signature or generic body (found
+by a fixed-point scan over exposed identifiers). Tests and unreferenced
+private functions or globals (including `threadlocal` and `guard` bindings)
+are left out, as are the bodies of non-generic functions and non-generic
+methods. Generic function bodies, method bodies inside generic `impl` blocks,
+and the `unsafe` flag on function declarations stay in the rendering because a
+dependent's check observes them.
+
+After an analysis whose rendering differs from the document's previous one,
+every other open document whose closure holds the file is analyzed and
+republished. A body edit or an edit to an unreferenced private function or
+global changes nothing a dependent's check can see, so it re-runs nothing. A
+public signature change, or a change to a private helper called by a public
+generic function, re-runs every open dependent. Six transcripts pin this and
+multi-file caching: `dependency_signature_edit`, `dependency_body_edit`,
+`dependency_private_edit`, `cached_types`, `multi_file_switch`, and
+`cache_eviction`.
+
+### References and navigation performance (#1071)
+
+On large closures, `textDocument/references` used to spend seconds (and could
+time out editor clients) on common names because of four quadratic hotspots:
+
+- Per-reference full-file line scans: every matching site called `text_line`
+  and `line_col_to_lsp_pos` (which called `text_line_count` and `text_line`
+  twice), scanning the entire source file byte by byte five times per match.
+- Per-reference line lexing: `token_length_at` ran `lex_all` on the entire
+  source line for every reference site, and also returned a zero-width span for
+  identifiers inside interpolated expressions.
+- O(R^2) insertion sort in `sort_sites` when ordering reference locations.
+- Full-closure scans during cursor resolution: `type_decl_at` walked every AST
+  node in the arena and called `type_sites` across all modules even though only
+  the cursor's file mattered; `named_use_at`, `use_node_at`, and `decl_node_at`
+  walked the whole `definition_of` map across all imported modules instead of
+  the cursor file's AST range.
+
+`lsp_navigation.pith`, `lsp_features.pith`, and `lsp_state.pith` now split
+each touched file once per request via `split_lines` (`String.split_exact("\n")`)
+and convert positions in O(1) line lookup (`line_col_to_lsp_pos_in_lines`),
+scan identifier token spans directly in O(word length) (`use_token_length_at`),
+sort sites with O(R log R) `std.collections.sort_by`, restrict `named_use_at`,
+`use_node_at`, and `decl_node_at` to `node_range_for_file(path)` (also
+resolving unused declarations on their declaration line), restrict
+`type_decl_at` to top-level declarations of `analyzed_module_roots()` checked
+against the cursor file only, and index import edges once via
+`walk_edge_files()`.
+
+Measured `textDocument/references` latency before and after on the compiler's
+own closures and a 500 KB synthetic file (`PITH_LSP_NO_DEBOUNCE=1`):
+
+| Target                                           | Locations | Before    | After   |
+|--------------------------------------------------|-----------|-----------|---------|
+| compiler/checker.pith `get_node`                 |       583 |  267.5 ms |  6.8 ms |
+| compiler/pith_main.pith `get_node` (160 modules) |      1044 |  307.0 ms |  8.8 ms |
+| compiler/pith_main.pith `Node` (160 modules)     |       230 |  105.4 ms | 11.9 ms |
+| compiler/checker.pith `c_check_expr` (on decl)   |        97 |  134.0 ms |  4.7 ms |
+| 500 KB file, 2500 calls to one helper            |      2501 | 2053.2 ms | 11.1 ms |
+
+`tests/lsp/cases/references_common_symbol.jsonl` pins multi-file reference
+resolution across imports, call sites, type uses, interpolated expressions,
+and declaration lines (including unused functions).
 
 #### What a per-module cache would still take
 
@@ -488,17 +552,19 @@ are diagnostic latency only.
   single-file closure, seconds on the largest ones), and incoming
   messages wait in the pipe buffer meanwhile. A snapshot/multi-task
   split is a later, measured change.
-- The closure cache holds one entry file. Switching between two open
-  documents misses on each switch, and an edit to a module re-checks
-  its whole closure, not only the modules that import it; see "What a
-  per-module cache would still take" above.
+- The closure cache is bounded at 8 entry files by default
+  (`PITH_LSP_CACHE_ENTRIES` overrides it). Switching across more than 8
+  open files evicts the least recently used closure, and an edit to an
+  imported module re-checks an affected dependent's whole closure rather
+  than only the changed module; see "What a per-module cache would still
+  take" above.
 - Dependents are re-reported only while they are open, and an
   interface change re-runs each of them in full. A dependent that is
   not open picks up the change when it is opened or edited.
-- The interface rendering that decides when dependents re-run is
-  syntactic and conservative: a private function's signature is part
-  of it, so changing one re-runs the dependents although none can see
-  it.
+- The interface rendering that decides when dependents re-run excludes
+  unreferenced private top-level functions and globals, while keeping
+  private types, `impl` blocks, and any private function or global
+  referenced from an exposed signature or generic body.
 - Document sync is full-text only; incremental sync is not offered. On
   a large file the cost of shipping and decoding the whole buffer per
   keystroke exceeds the cost of parsing it.

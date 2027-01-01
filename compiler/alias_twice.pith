@@ -9,9 +9,10 @@ from program_graph import may_run_builtin, callback_builtin, lambda_results, kno
 from checker_guards import guarded_lock_key, guarded_segment, guarded_type_key
 from alias_state import Roots, AliasBody, AliasFlow, AliasSolve, add_to, uf_find, AliasGroups, list_of, is_param_source, reachable_groups, AliasEvent, all_sources, source_of_guard, push_source
 from alias_types import receiver_kind, node_may_share, content_safe, call_arg, note_doubled
-from alias_tree import is_instead_of, parent_of, uses_of
+from alias_tree import is_instead_of, parent_of, uses_of, inside_block
 from alias_sources import alias_roots, is_callback_expr, collect_callback_return_roots, summary_of, only_uses
-from alias_guards import guard_has_multiple_buffer_slots, guarded_init_type_key, is_taken_out, has_all_doubles, note_doubles
+from alias_events import local_take_kind
+from alias_guards import guard_has_multiple_buffer_slots, guarded_init_type_key, is_taken_out, has_all_doubles, note_doubles, is_whole_guarded_take
 from alias_stores import part_holders, stored_roots
 from types import TypeKind
 
@@ -156,12 +157,29 @@ fn puts_one_in_twice(af: AliasFlow, st: AliasSolve, idx: Int) -> Bool:
         if callback_has_internal_alias(af, st, value):
             return true
         if callback_builtin(af.defs, idx) == "map":
-            # each element is what the callback returns
+            # each element is what the callback returns; a local declared inside
+            # the inline lambda whose group stays inside it is fresh per call.
             result := Roots()
             collect_callback_return_roots(af, value, result)
-            if result.locals.len() + result.held_locals.len() + result.sources.len() + result.held_sources.len() > 0:
+            if result.sources.len() + result.held_sources.len() > 0:
                 return true
+            if node_kind(value) != "lambda":
+                if result.locals.len() + result.held_locals.len() > 0:
+                    return true
+            else:
+                for root in reachable_groups(st, result):
+                    if not group_is_fresh_inside(af, st, root, value):
+                        return true
     return have_one_twice(af, st, values)
+
+# whether every local in the group `root` is declared inside `lam` and has no
+# external sources, so each call of `lam` produces a fresh buffer
+fn group_is_fresh_inside(af: AliasFlow, st: AliasSolve, root: Int, lam: Int) -> Bool:
+    for l in st.parent.keys():
+        if uf_find(st, l) == root:
+            if not inside_block(af, lam, l) or st.srcs.contains_key(l) or st.held_srcs.contains_key(l):
+                return false
+    return true
 
 # whether the function `target`, called by `call`, returns a value with one buffer in it twice: one that
 # it makes so, or one with two parameters in it that get the same buffer here, as in `make_pair(v, v)`
@@ -271,8 +289,10 @@ pub fn note_guards_with_doubles(af: AliasFlow, body: AliasBody, st: AliasSolve, 
                 across = across or firsts.filter(fn(first: AliasEvent) => guarded_segment(first.a) != slot).len() > 0
             if st.multi_stored.contains_key(root):
                 twice = true
-        # what the same lock guards is in there already
-        if all_sources(st, g, value).filter(fn(src: String) => source_of_guard(src, lock)).len() > 0:
+        # what the same lock guards is in there already, unless this moves a
+        # whole guarded field that is immediately replaced with a fresh value
+        moved_whole := ev.b >= 0 and is_whole_guarded_take(af, ev.b) and local_take_kind(af, ev.b, ev.block) == "take" and af.given_in_takes.get_default(ev.b, []).is_empty()
+        if not moved_whole and all_sources(st, g, value).filter(fn(src: String) => source_of_guard(src, lock)).len() > 0:
             twice = true
             across = true
         note_doubles(af, tkey, twice, across)

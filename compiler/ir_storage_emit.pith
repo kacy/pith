@@ -73,16 +73,21 @@ pub fn ir_struct_array(object_r: Int, struct_tid: Int, at: Int) -> Int:
 pub fn ir_copy_array(to_r: Int, from_r: Int, size: Int):
     ir_emit("array_copy {to_r} {from_r} {size}")
 
-# a counted copy of the array in a variable, for the closure of a `spawn`, which keeps one
+# a counted copy of the array at `arr_r`, for the closure of a `spawn`, which keeps one
 # word for a value. `kind` is the type name of the array.
-pub fn ir_boxed_array(name: String, kind: String) -> Int:
+pub fn ir_boxed_array_reg(arr_r: Int, kind: String) -> Int:
     size := kind_bytes(kind)
     words_r := ir_reg()
     ir_emit("iconst {words_r} {(size + 7) / 8}")
     box_r := ir_reg()
     ir_emit_call1(box_r, "pith_struct_alloc", "struct:array", words_r)
-    ir_copy_array(boxed_address(box_r, size), ir_array_address(ir_variable_storage(name)), size)
+    ir_copy_array(boxed_address(box_r, size), arr_r, size)
     return box_r
+
+# a counted copy of the array in a variable, for the closure of a `spawn`, which keeps one
+# word for a value. `kind` is the type name of the array.
+pub fn ir_boxed_array(name: String, kind: String) -> Int:
+    return ir_boxed_array_reg(ir_array_address(ir_variable_storage(name)), kind)
 
 # give a variable the array in a box from ir_boxed_array.
 pub fn ir_unbox_array(name: String, box_r: Int, kind: String):
@@ -158,7 +163,8 @@ pub fn ir_emit_list_copy(list_r: Int) -> Int:
 
 # --- function-local vs global vs threadlocal name resolution ---------------
 
-fn ir_record_func_local_name(name: String):
+# record a local variable name in the current function so it shadows any same-named global.
+pub fn ir_record_func_local_name(name: String):
     if name.len() == 0:
         return
     ir_func_local_names.add(name)
@@ -266,10 +272,11 @@ pub fn ir_emit_local_slot_load(dest_r: Int, name: String):
 # collect every name a function body binds function-wide (a local, a
 # parameter, an `if let` or `match` payload) into ir_func_local_names.
 # `for` loop variables are deliberately excluded (block-scoped private slots),
-# and nested lambda/spawn bodies own separate frames so recursion stops there.
+# nested lambda bodies own separate frames so recursion stops there.
+# spawn call arguments evaluate in the enclosing frame before launching the task.
 fn ir_collect_func_local_names(idx: Int):
     node := get_node(idx)
-    if node.kind == "lambda" or node.kind == "spawn":
+    if node.kind == "lambda":
         return
     if node.kind == "param" or ir_is_binding_kind(node.kind):
         ir_record_func_local_name(ir_binding_name(node))

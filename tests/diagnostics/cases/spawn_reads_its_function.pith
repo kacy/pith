@@ -1,37 +1,38 @@
-# a task finds the function that it calls itself, so a list or a struct that has the function can't
-# change while the task runs.
+# a spawned closure loaded from a list or struct field runs on the new task, so a
+# list it captures cannot be mutated by the caller afterwards (E248).
 struct Job:
     pub mut run: fn() -> Int
 
 fn one() -> Int:
     return 1
 
-fn changed_list() -> Int:
+fn changed_captured_in_list() -> Int:
+    mut rows := [1, 2]
+    runs := [fn() => rows.len()]
+    task := spawn (runs[0])()
+    rows.push(3)
+    return await task
+
+fn changed_captured_in_field() -> Int:
+    mut rows := [1, 2]
+    job := Job(fn() => rows.len())
+    task := spawn (job.run)()
+    rows.push(3)
+    return await task
+
+# clearing the container holding the function value is fine once the callee is loaded in the caller.
+
+fn cleared_list() -> Int:
     mut runs := [fn() => one()]
     task := spawn (runs[0])()
     runs.clear()
     return await task
 
-fn changed_field() -> Int:
+fn replaced_field() -> Int:
     mut job := Job(fn() => one())
     task := spawn (job.run)()
     job.run = fn() => 2
     return await task
 
-# nothing changes these
-
-fn read_list() -> Int:
-    runs := [fn() => one()]
-    first := spawn (runs[0])()
-    second := spawn (runs[0])()
-    return await first + await second
-
-fn taken() -> Int:
-    mut runs := [fn() => one()]
-    run := runs[0]
-    task := spawn run()
-    runs.clear()
-    return await task
-
 fn main():
-    print("{changed_list()} {changed_field()} {read_list()} {taken()}")
+    print("{changed_captured_in_list()} {changed_captured_in_field()} {cleared_list()} {replaced_field()}")

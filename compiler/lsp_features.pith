@@ -9,12 +9,12 @@
 # describe only the most recent run_check_pipeline call — so every
 # feature goes through ensure_analyzed first.
 
-from check_pipeline import run_check_pipeline, run_parse_only, last_timing_line, last_module_timing_lines, last_parse_only_ms, last_closure_files
+from check_pipeline import run_check_pipeline, run_parse_only, evict_closure_cache, last_timing_line, last_module_timing_lines, last_parse_only_ms, last_closure_files
 from driver import file_for_node, node_range_for_file, dr_read_source
 from checker import c_get_expr_type, get_definition_of
 from types import shown_type, TID_ERR
 from type_names import written_name
-from ast import get_node, node_count, unwrap_pub, strip_generic_params, binding_name
+from ast import Node, get_node, node_count, node_kind, unwrap_pub, strip_generic_params, binding_name
 from errors import Diagnostic
 from lexer import lex_all
 from formatter import fmt_source
@@ -183,36 +183,152 @@ fn log_analysis_timing(path: String, publish_ms: Int):
     for line in last_module_timing_lines():
         log.info("  " + line)
 
-# one node and its subtree rendered without positions, the body of a
-# non-generic function left out: what a dependent's check can see of it.
-# a generic body is walked at each instantiation a dependent makes, so
-# it stays in.
-fn render_interface(idx: Int, out: List[String]):
+# true when a declaration node carries any generic_param children.
+fn decl_has_generic_params(idx: Int) -> Bool:
+    for c in get_node(idx).children:
+        if node_kind(c) == "generic_param":
+            return true
+    return false
+
+# true when an impl_decl targets a generic type (explicit `impl Box[T]:` or
+# implicit `impl Box:` where `Box` is a generic struct or enum in this module).
+fn impl_is_generic(idx: Int, generic_types: Set[String]) -> Bool:
+    node := get_node(idx)
+    if node.children.len() == 0:
+        return false
+    mut target_idx := node.children[0]
+    if node.children.len() > 1 and node_kind(node.children[1]) == "for_type":
+        ft := get_node(node.children[1])
+        if ft.children.len() > 0:
+            target_idx = ft.children[0]
+    target := get_node(target_idx)
+    if target.kind == "generic_type":
+        return true
+    return generic_types.contains(bare_symbol_name(target.value))
+
+# unwrap a `threadlocal` wrapper if present.
+fn unwrap_threadlocal(idx: Int) -> Int:
+    node := get_node(idx)
+    if node.kind == "threadlocal" and node.children.len() > 0:
+        return node.children[0]
+    return idx
+
+# collect identifier names referenced inside an exposed signature or generic
+# body so any private function or global it calls/reads stays in the interface
+# digest (for example a private helper called by a pub generic function, or a
+# private constant used as a parameter default on a pub function).
+fn collect_exposed_idents(idx: Int, keep_bodies: Bool, out: Set[String]):
+    node := get_node(idx)
+    if node.kind == "ident":
+        out.add(node.value)
+    mut skip_body := false
+    mut child_keep := keep_bodies
+    if node.kind == "fn_decl":
+        if keep_bodies or decl_has_generic_params(idx):
+            child_keep = true
+        else:
+            skip_body = true
+    elif node.kind == "interface_decl" and decl_has_generic_params(idx):
+        child_keep = true
+    if node.type_args >= 0:
+        collect_exposed_idents(node.type_args, child_keep, out)
+    for c in node.children:
+        if skip_body and node_kind(c) == "body":
+            continue
+        collect_exposed_idents(c, child_keep, out)
+
+# one node and its subtree rendered without positions, with the bodies of
+# non-generic functions and methods left out: what a dependent's check can see.
+# generic bodies (and method bodies on generic types) are walked at each
+# instantiation a dependent makes, so they stay in.
+fn render_interface(idx: Int, keep_bodies: Bool, out: List[String]):
     node := get_node(idx)
     out.push(node.kind)
     out.push(node.value)
-    mut skip_body := node.kind == "fn_decl"
-    if skip_body:
-        for c in node.children:
-            if get_node(c).kind == "generic_param":
-                skip_body = false
+    if node.kind == "fn_decl" and node.is_unsafe:
+        out.push("unsafe")
+    mut skip_body := false
+    mut child_keep := keep_bodies
+    if node.kind == "fn_decl":
+        if keep_bodies or decl_has_generic_params(idx):
+            child_keep = true
+        else:
+            skip_body = true
+    elif node.kind == "interface_decl" and decl_has_generic_params(idx):
+        child_keep = true
+    if node.type_args >= 0:
+        render_interface(node.type_args, child_keep, out)
     for c in node.children:
-        if skip_body and get_node(c).kind == "body":
+        if skip_body and node_kind(c) == "body":
             continue
-        render_interface(c, out)
+        render_interface(c, child_keep, out)
     out.push("/")
 
+# the private symbol name for a non-pub top-level fn_decl or binding (including
+# `threadlocal` and `guard` bindings), or "" for any other declaration.
+fn private_top_level_name(child_idx: Int) -> String:
+    node := get_node(child_idx)
+    if node.kind == "pub":
+        return ""
+    inner := get_node(unwrap_threadlocal(child_idx))
+    if inner.kind == "fn_decl":
+        return bare_symbol_name(inner.value)
+    if inner.kind == "binding":
+        return binding_name(inner.value)
+    return ""
+
 # the part of a module a dependent's check can see, rendered as one
-# string: every top-level declaration except tests, with the bodies of
-# non-generic functions and methods left out. two renderings compare
-# equal exactly when no dependent could report anything different.
+# string: imports, pub declarations, type and impl declarations, and any
+# private function or global referenced by an exposed signature or generic
+# body. tests and unreferenced private functions or globals are left out,
+# as are the bodies of non-generic functions and methods. two renderings
+# compare equal when no dependent's check can observe a change.
 pub fn module_interface_digest(root_idx: Int) -> String:
-    mut out: List[String] := []
     root := get_node(root_idx)
+    mut generic_types: Set[String] := {}
     for child in root.children:
-        if get_node(unwrap_pub(child)).kind == "test_decl":
+        decl_idx := unwrap_pub(child)
+        decl := get_node(decl_idx)
+        if (decl.kind == "struct_decl" or decl.kind == "enum_decl") and decl_has_generic_params(decl_idx):
+            generic_types.add(bare_symbol_name(decl.value))
+
+    mut needed_privates: Set[String] := {}
+    mut private_indices: List[Int] := []
+    for child, i in root.children:
+        unwrapped := get_node(unwrap_pub(child))
+        if unwrapped.kind == "test_decl":
             continue
-        render_interface(child, out)
+        if private_top_level_name(child) != "":
+            private_indices.push(i)
+            continue
+        keep := unwrapped.kind == "impl_decl" and impl_is_generic(unwrap_pub(child), generic_types)
+        collect_exposed_idents(child, keep, needed_privates)
+
+    # fixed-point closure over private functions/globals referenced from
+    # exposed signatures (parameter defaults) or generic bodies.
+    mut included_private: Set[Int] := {}
+    mut grew := true
+    while grew:
+        grew = false
+        for i in private_indices:
+            if included_private.contains(i):
+                continue
+            child := root.children[i]
+            pname := private_top_level_name(child)
+            if needed_privates.contains(pname):
+                included_private.add(i)
+                grew = true
+                collect_exposed_idents(child, false, needed_privates)
+
+    mut out: List[String] := []
+    for child, i in root.children:
+        unwrapped := get_node(unwrap_pub(child))
+        if unwrapped.kind == "test_decl":
+            continue
+        if private_top_level_name(child) != "" and not included_private.contains(i):
+            continue
+        keep := unwrapped.kind == "impl_decl" and impl_is_generic(unwrap_pub(child), generic_types)
+        render_interface(child, keep, out)
     return out.join("\t")
 
 # the open documents other than `uri` whose last closure held `path`.
@@ -335,10 +451,27 @@ pub fn syntax_diagnostics(uri: String) -> List[String]:
 pub fn forget_syntax_cost(uri: String):
     parse_only_cost_ms.remove(uri_to_path(uri))
 
+# release all per-document caches (syntax timing, closure cache entry,
+# dependency tracking) when the client closes a document.
+pub fn forget_document(uri: String):
+    path := uri_to_path(uri)
+    parse_only_cost_ms.remove(path)
+    closure_files.remove(path)
+    interface_digests.remove(path)
+    evict_closure_cache(path)
+
 # whether the last analysis ran the checker to completion, so the
 # type cache and definition map describe the current node arena.
 pub fn analysis_is_checked() -> Bool:
     return analyzed_checked
+
+# all module roots from the last analysis (entry root followed by imported roots).
+pub fn analyzed_module_roots() -> List[Int]:
+    mut roots: List[Int] := []
+    if analyzed_root >= 0:
+        roots.push(analyzed_root)
+    roots.extend(analyzed_import_roots)
+    return roots
 
 # make the compiler state describe this document, re-running analysis
 # when the last run was for another document or the text changed since.
@@ -449,6 +582,11 @@ fn hover_body(value: String) -> Int:
     json.object_set(result, "contents", contents)
     return result
 
+fn decl_symbol_name(decl: Node) -> String:
+    if decl.kind == "binding" or decl.kind == "param" or decl.kind == "loop_var" or decl.kind == "loop_index" or decl.kind == "pat_binding":
+        return binding_name(decl.value)
+    return bare_symbol_name(decl.value)
+
 # the use of `word` on the cursor's line that is closest to the cursor, as the node that has its
 # declaration, or -1. a call of a method, or of a function in another module, starts at what stands
 # before the dot, and two of them on one line can have the same name, so the place of the name
@@ -456,17 +594,29 @@ fn hover_body(value: String) -> Int:
 pub fn named_use_at(path: String, pos: PithPos, word: String) -> Int:
     if word == "":
         return -1
+    file_range := node_range_for_file(path)
+    mut start := file_range.0
+    if start < 0:
+        start = 0
+    mut end := file_range.1
+    total := node_count()
+    if end > total:
+        end = total
+    defs := get_definition_of()
     mut found := -1
     mut found_gap := 0
-    for use_idx, decl_idx in get_definition_of():
+    mut use_idx := start
+    while use_idx < end:
         node := get_node(use_idx)
-        if node.name_line != pos.line or file_for_node(use_idx) != path or bare_symbol_name(get_node(decl_idx).value) != word:
-            continue
-        gap := max(0, max(node.name_col - pos.col, pos.col - node.name_col - word.len() + 1))
-        # a call `f(x)` and its `f` are at one place, and have one declaration
-        if found < 0 or gap < found_gap or gap == found_gap and use_idx < found:
-            found = use_idx
-            found_gap = gap
+        if node.name_line == pos.line and defs.contains_key(use_idx):
+            decl_idx := defs[use_idx]
+            if decl_symbol_name(get_node(decl_idx)) == word:
+                gap := max(0, max(node.name_col - pos.col, pos.col - node.name_col - word.len() + 1))
+                # a call `f(x)` and its `f` are at one place, and have one declaration
+                if found < 0 or gap < found_gap or (gap == found_gap and use_idx < found):
+                    found = use_idx
+                    found_gap = gap
+        use_idx += 1
     return found
 
 # the json handle for a textDocument/hover result, or -1 when there is

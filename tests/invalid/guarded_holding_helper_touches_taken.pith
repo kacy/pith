@@ -1,0 +1,27 @@
+# a `holding` helper called between reading a guarded buffer and replacing it
+# must be rejected when the helper touches that guarded buffer (E276).
+guard mu:
+    mut rows: List[String] := []
+    mut backup: List[List[String]] := []
+
+fn stash_rows() holding mu:
+    backup.push(rows)
+
+fn worker() -> Int:
+    locked mu:
+        return backup.len()
+
+fn take_bad() -> List[String]:
+    locked mu:
+        out := rows
+        stash_rows()
+        rows = []
+        return out
+
+fn main():
+    t := spawn worker()
+    locked mu:
+        rows = ["a"]
+    got := take_bad()
+    got.push("b")
+    print("{got.len()} {await t}")

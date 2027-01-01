@@ -1,13 +1,14 @@
-# a spawn evaluates its arguments on the new task, so a copy made in the
-# call reads the list there while this task keeps pushing to it (E248)
-from std.collections import copy_list
+# a spawn evaluates its arguments in the caller, but if an argument expression
+# returns an alias to a local buffer that the caller keeps mutating, E248 still fires.
+fn same(xs: List[String]) -> List[String]:
+    return xs
 
 fn total(xs: List[String]) -> Int:
     return xs.len()
 
 fn main() -> Int!:
     mut xs: List[String] := ["a"]
-    t := spawn total(copy_list(xs))
+    t := spawn total(same(xs))
     xs.push("b")
     print("{await t}")
     return 0

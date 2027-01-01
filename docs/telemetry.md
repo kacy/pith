@@ -301,9 +301,8 @@ fn main():
 same trace: true
 ```
 
-**Important:** give the context a name before the `spawn`. In
-`spawn resize(trace.current_context())`, the argument is worked out on the new task, where
-there's no span yet.
+`spawn` evaluates its arguments in the calling task before launching the new task, so
+`spawn resize(trace.current_context())` also captures the caller's active span.
 
 ### Carry a trace between services
 

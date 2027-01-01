@@ -187,27 +187,23 @@ pub struct LspPos:
     pub line: Int
     pub character: Int
 
+# split text into lines on LF in a single native pass, keeping any trailing CR
+# so byte offsets match what the lexer sees.
+pub fn split_lines(text: String) -> List[String]:
+    return text.split_exact("\n")
+
 # how many lines the text has; an empty text still has one.
 pub fn text_line_count(text: String) -> Int:
-    mut n := 1
-    for i in 0..text.len():
-        if ord(text[i]) == 10:
-            n += 1
-    return n
+    return text.split_exact("\n").len()
 
 # the text of the 0-based line, without its newline. a trailing \r from
-# crlf endings is kept — columns here are byte offsets, and the lexer
+# crlf endings is kept because columns here are byte offsets, and the lexer
 # sees the same byte.
 pub fn text_line(text: String, line0: Int) -> String:
-    mut current := 0
-    mut start := 0
-    for i in 0..text.len():
-        if ord(text[i]) == 10:
-            if current == line0:
-                return text.substring(start, i)
-            current += 1
-            start = i + 1
-    return text.substring(start, text.len())
+    lines := text.split_exact("\n")
+    if line0 < 0 or line0 >= lines.len():
+        return lines[lines.len() - 1]
+    return lines[line0]
 
 # the byte length of a line's content. a trailing \r from a crlf ending
 # belongs to the line terminator as the protocol counts lines, so no
@@ -268,16 +264,30 @@ pub fn lsp_pos_to_line_col(text: String, line0: Int, character: Int, mode: Strin
     lt := text_line(text, l)
     return PithPos(l + 1, character_to_byte(lt, character, mode) + 1)
 
-# a compiler position to an lsp position, clamped into the document.
-pub fn line_col_to_lsp_pos(text: String, line1: Int, col1: Int, mode: String) -> LspPos:
+# a compiler position to an lsp position using pre-split lines, clamped into
+# the document. O(1) line lookup so large reference and rename results stay linear.
+pub fn line_col_to_lsp_pos_in_lines(lines: List[String], line1: Int, col1: Int, mode: String) -> LspPos:
+    if lines.len() == 0:
+        return LspPos(0, 0)
     mut l := line1 - 1
     if l < 0:
         l = 0
-    last := text_line_count(text) - 1
+    last := lines.len() - 1
     if l > last:
         l = last
-    lt := text_line(text, l)
-    return LspPos(l, byte_to_character(lt, col1 - 1, mode))
+    return LspPos(l, byte_to_character(lines[l], col1 - 1, mode))
+
+# a compiler position to an lsp position, clamped into the document.
+pub fn line_col_to_lsp_pos(text: String, line1: Int, col1: Int, mode: String) -> LspPos:
+    return line_col_to_lsp_pos_in_lines(split_lines(text), line1, col1, mode)
+
+# true for ASCII bytes that may start a Pith identifier.
+pub fn is_ident_start_byte(b: Int) -> Bool:
+    if b >= 97 and b <= 122:
+        return true
+    if b >= 65 and b <= 90:
+        return true
+    return b == 95
 
 # the byte offset where the 0-based line starts in the whole text, or
 # the text's length when the text has fewer lines.

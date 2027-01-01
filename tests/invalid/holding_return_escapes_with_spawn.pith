@@ -1,0 +1,28 @@
+# a `holding` helper may return a guarded element to a caller holding the lock,
+# but escaping that handle out of `locked` in a spawning program is E276.
+struct NodeBox:
+    id: Int
+    mut edges: List[Int]
+
+guard graph_mu:
+    mut nodes: Map[Int, NodeBox] := {}
+
+fn get_or_create(id: Int) -> NodeBox holding graph_mu:
+    if let existing = nodes.get(id):
+        return existing
+    n := NodeBox(id, [])
+    nodes[id] = n
+    return n
+
+fn reader() -> Int:
+    locked graph_mu:
+        return nodes.len()
+
+fn main():
+    t := spawn reader()
+    mut leaked: NodeBox? := none
+    locked graph_mu:
+        leaked = get_or_create(1)
+    if let nb = leaked:
+        nb.edges.push(2)
+    print("{await t}")

@@ -650,14 +650,6 @@ A `spawn`, `await`, or `select` expression is malformed or has a type error:
 - `select` requires at least one arm, allows at most one `default` arm and one
   `timeout` arm, and requires valid `name := ch.recv()`, `ch.send(value)`, or
   `timeout ms` arm forms.
-- A spawn's arguments and a method call's receiver are evaluated on the new task, so
-  `!`, `?`, `return` and the like have no function to leave there. Bind the value before
-  the spawn:
-
-```
-value := load()!
-t := spawn work(value)
-```
 
 ### E233: type nesting too deep
 
@@ -958,16 +950,15 @@ A value may cross only when nothing else holds what it holds:
   happen on every path from one store to the next, in a loop as well. A value
   that something else has, as in `part = out[0]`, isn't new.
 
-A spawn evaluates its arguments on the new task, so an argument that reads a
-local, such as `spawn total(copy_list(xs))`, reads `xs` there. That is refused
-if this scope changes `xs` as well, or gives it to somebody who can: it returns
-`xs`, sends it or stores it under a lock. In-place builtins such as
-`sha256_blocks` and `sha512_blocks` change their first `List[Int]` argument.
-Make the copy before the spawn and hand over the copy, or move `xs`.
-
-A closure that an argument calls or passes on, as in `spawn show(f())`, runs on
-the new task as well, so it can only capture what a spawned closure can. Call it
-before the spawn and hand over the result.
+A spawn evaluates its arguments, method receiver, and indirect callee in the
+calling task before starting the new task. Expressions that build a fresh value
+or read a scalar in the caller, such as `spawn total(xs.copy())`,
+`spawn total(copy_list(xs))`, or `spawn show(f())`, finish before the task runs.
+If an argument expression returns a buffer shared with a local this scope still
+uses (such as `spawn total(same(xs))`), or hands a closure capturing mutable
+state to the new task (such as `spawn run_cb(f)`), E248 still refuses it.
+In-place builtins such as `sha256_blocks` and `sha512_blocks` change their first
+`List[Int]` argument.
 
 A field path or an element (`acct.inbox`, `xs[0]`) is judged by its type, since
 the value that holds it still does.
@@ -993,13 +984,6 @@ error[E248]: a spawned task cannot take this value: it shares a buffer with 'dat
   6 |     t := spawn worker(data)
                             ^
   fix: hand over a value nothing else holds: build it in the call, or move a local the scope does not use again
-```
-
-```
-error[E248]: a spawned task evaluates the call itself, so this part of it reads a buffer it shares with 'xs', which this scope uses again, while this scope may still change it
-  10 |     t := spawn total(copy_list(xs))
-                                     ^
-  fix: compute the argument before the spawn, such as `n := rows.len()` and then `spawn show(n)`, or move a local the scope does not use again
 ```
 
 A module global is refused too, and the message names it. The whole program

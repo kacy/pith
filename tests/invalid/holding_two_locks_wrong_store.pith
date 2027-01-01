@@ -1,0 +1,18 @@
+# A `holding` helper that can return guarded handles from two different locks
+# cannot be stored into one of those guards without E276, even without `spawn`.
+struct Box:
+    guard mu:
+        mut items: List[Int]
+
+fn pick(a: Box, b: Box, flag: Bool) -> List[Int] holding a.mu, b.mu:
+    if flag:
+        return a.items
+    return b.items
+
+fn main():
+    a := Box([1])
+    b := Box([2])
+    locked a.mu:
+        locked b.mu:
+            a.items = pick(a, b, false)
+        a.items.push(99)

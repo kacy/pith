@@ -1,0 +1,31 @@
+# a `Drop` that returns `self.conn` to a shared guarded pool crosses tasks and
+# must remain rejected (E248).
+struct Conn:
+    id: Int
+    mut log: List[String]
+
+struct Pool:
+    guard mu:
+        mut idle: List[Conn]
+
+struct Lease:
+    pool: Pool
+    conn: Conn
+
+impl Drop for Lease:
+    fn drop():
+        locked self.pool.mu:
+            self.pool.idle.push(self.conn)
+
+fn worker(p: Pool) -> Int:
+    locked p.mu:
+        return p.idle.len()
+
+fn main():
+    pool := Pool([Conn(1, [])])
+    t := spawn worker(pool)
+    locked pool.mu:
+        if let c = pool.idle.pop():
+            lease := Lease(pool, c)
+            lease.conn.log.push("hi")
+    print("{await t}")

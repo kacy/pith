@@ -157,10 +157,10 @@ edges](book/rough-edges.md).
 
 ## Tooling
 
-- **The language server caches one import closure**. Editing a module that others import
-  checks everything again, and so does switching between two open files. In a large
-  program, finding the references of a common name can fail to answer (#1071). [The
-  language server](lsp.md) lists what else to expect.
+- **The language server caches whole import closures, up to eight open files**. Switching
+  between open files reuses their cached imports, while editing a module that another file
+  imports checks that dependent's whole closure again rather than only the changed module.
+  [The language server](lsp.md) lists what else to expect.
 - **A declaration or a statement points at its last token**. An error in an expression,
   a type or a pattern points at where it starts. One about a whole function or statement
   names its last line, so a duplicate method is reported at the end of its body.
@@ -205,11 +205,15 @@ edges](book/rough-edges.md).
   (E248, E276) can't tell which closure you're calling, so they assume it could be any
   of them. An argument you pass that way may count as kept when it isn't. Copy it first
   if you get an error you don't expect.
-- **The sharing rules are flow-insensitive within a function**. After you hand a value
-  to a task, it counts as used again if its name appears later in the function, outside
-  another branch of the same `if` or `match` and before any `return` that follows. It
-  counts as changed if you change it anywhere in the function. Reorder the code, or read
-  what you need before you hand it over.
+- **The sharing rules track local resets, not general flow**. After you hand a value
+  to a task or lock, resetting the local to a fresh value on every path before the next
+  read (such as `out.send(batch); batch = []` in a loop, or `full := batch; batch = [];
+  out.send(full)`) and exiting a loop with `return` or `break` are tracked. Reading an
+  unguarded, never-reassigned scalar, `String`, or `Bytes` field of a concrete struct
+  after handing it over is also allowed. Other uses later in the function still count as
+  aliasing the old value, and mutating a local anywhere in the function counts as
+  changing it. Reorder the code or read what you need before the handoff when that
+  happens.
 
 ## Related reading
 

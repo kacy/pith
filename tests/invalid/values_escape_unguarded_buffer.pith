@@ -1,0 +1,20 @@
+# `return peers.values()` must still reject when the element struct holds an
+# unguarded mutable list (E276).
+struct Peer:
+    id: String
+    tags: List[String]
+
+struct Registry:
+    guard mu:
+        mut peers: Map[String, Peer]
+
+impl Registry:
+    fn all() -> List[Peer]:
+        locked self.mu:
+            return self.peers.values()
+
+fn main():
+    reg := Registry({"a": Peer("a", ["x"])})
+    ps := reg.all()
+    ps[0].tags.push("y")
+    print("{ps[0].tags.len()}")

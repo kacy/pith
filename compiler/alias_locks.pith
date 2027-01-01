@@ -5,7 +5,7 @@
 # closure that leaves (E276). It relies on the solved groups.
 
 from ast import get_node, node_kind
-from checker_guards import guarded_segment
+from checker_guards import guarded_segment, key_of_lock
 from program_graph import arg_value, calls_function_value
 from alias_state import Roots, CLOSURES_OF, AliasEvent, AliasBody, AliasFlow, AliasSolve, NOT_FOLLOWED, push_local, sorted_keys, merge_roots, uf_find, AliasGroups, list_of, source_of_guard, lock_of_source, describe_source, guarded_source, is_guard_source, all_sources, report_error
 from alias_types import node_may_share, content_safe, call_arg
@@ -32,7 +32,7 @@ pub fn report_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
         if ev.block < 0:
             continue
         if ev.kind == "return":
-            report_lock_leak(af, body, st, g, ev.b, ev.block, "this returns it out of the block", true)
+            report_lock_leak(af, body, st, g, ev.b, ev.block, "this returns it out of the block", true, false, true)
         elif (ev.kind == "alias" or ev.kind == "part") and not inside_block(af, ev.block, ev.a):
             report_lock_leak(af, body, st, g, ev.b, ev.block, "this stores it where it outlives the block", true)
         elif ev.kind == "take" and not inside_block(af, ev.block, ev.a) and take_is_blocked(af, ev.b):
@@ -93,7 +93,17 @@ fn report_call_lock_leaks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Ali
 # a variable or returned (`paths_judged`). a guarded path the block then
 # empties is a take, not an escape. with `is_result`, a closure returns the value, so what the
 # closure was called with only goes back to that call.
-fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, block: Int, how: String, paths_judged: Bool, is_result: Bool = false):
+fn holding_locks_of(body: AliasBody) -> List[String]:
+    mut held: List[String] := []
+    for child in get_node(body.decl).children:
+        if node_kind(child) == "holding":
+            for lock in get_node(child).children:
+                k := key_of_lock(lock)
+                if k != "":
+                    held.push(k)
+    return held
+
+fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, value: Int, block: Int, how: String, paths_judged: Bool, is_result: Bool = false, is_return: Bool = false):
     path := guarded_segment(value) != ""
     if path and (paths_judged or (local_take_kind(af, value, block) == "take" and not take_is_blocked(af, value))):
         return
@@ -102,7 +112,10 @@ fn report_lock_leak(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGrou
         merge_roots(r, alias_roots(af, st, value), false)
         if not is_result:
             add_given(af, body, st, g, r)
-    guarded := guarded_source(st, g, r, [])
+    # a `holding` function returning directly from its body keeps its caller's
+    # held locks active; the caller is checked for any escape out of `locked`.
+    allowed := if is_return and get_node(body.decl).children.contains(block): holding_locks_of(body) else: []
+    guarded := guarded_source(st, g, r, allowed)
     if guarded == "":
         report_kept_by_closure(af, body, st, g, value, how)
     else:
@@ -141,7 +154,22 @@ fn kept_by_closures(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGrou
 # function that returns a new one, and a local is as new as all that it can be. if the value can go
 # into something that the container has in it, as it can with `deep`, all of that has to be new too.
 # a local can have what `lock` guards: that is the lock of the value, which stays under it there.
+fn expr_contains_await(idx: Int) -> Bool:
+    if idx < 0:
+        return false
+    kind := node_kind(idx)
+    if kind == "await":
+        return true
+    if kind == "lambda":
+        return false
+    for child in get_node(idx).children:
+        if expr_contains_await(child):
+            return true
+    return false
+
 fn is_made_in_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, container: Int, block: Int, deep: Bool, lock: String) -> Bool:
+    if expr_contains_await(container):
+        return false
     whole := alias_roots(af, st, container)
     if names_global(af, container) or not whole.sources.is_empty():
         return false
@@ -152,6 +180,8 @@ fn is_made_in_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGrou
     mut groups: List[Int] := []
     mut at := 0
     while let value = values.pop():
+        if expr_contains_await(value):
+            return false
         r := alias_roots(af, st, value)
         if has_other_source(r.sources, lock) or (in_parts and has_other_source(r.held_sources, lock)):
             return false
@@ -165,6 +195,8 @@ fn is_made_in_block(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGrou
             at += 1
             for m in g.members.get_default(root, [root]):
                 if not inside_block(af, block, m) or not has_known_values(af, body, st, m, in_parts, lock):
+                    return false
+                if ways_into(af, body, m).values.filter(expr_contains_await).len() > 0:
                     return false
                 values.extend(given_to(af, body, m))
             if in_parts:

@@ -215,7 +215,15 @@ fn holding_paths(idx: Int) -> List[String]:
 # and each mutex taken while another is held
 fn walk_locks(idx: Int, k: Int, held: List[String], held_paths: List[String], g: LockGraph):
     node := get_node(idx)
-    if node.kind == "lambda" or node.kind == "spawn":
+    if node.kind == "lambda":
+        return
+    if node.kind == "spawn":
+        if node.children.len() > 0:
+            call := get_node(node.children[0])
+            for child, i in call.children:
+                if i == 0 and call.kind == "call" and get_node(child).kind == "ident":
+                    continue
+                walk_locks(child, k, held, held_paths, g)
         return
     module := g.fn_modules[k]
     if node.kind == "locked_stmt" and node.children.len() == 4:

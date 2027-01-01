@@ -61,10 +61,14 @@ pub struct Node:
     pub name_col: Int
     pub is_unsafe: Bool
 
-# global node arena — all nodes live here
+# global node arena: all nodes live here
 mut nodes: List[Node] := []
 # whether the parser is inside `unsafe`
 mut in_unsafe := false
+# prefix length guarded for the active cached import closure, and whether any
+# mutation touched a node inside `0..protected_prefix` since the guard was set.
+mut protected_prefix := 0
+mut prefix_mutated := false
 
 # mark the nodes added from now on as unsafe, or stop doing so. returns what
 # the setting was, for the caller to put back.
@@ -97,6 +101,8 @@ pub fn get_node(idx: Int) -> Node:
 
 # replace a node's value, keeping everything else about it.
 pub fn set_node_value(idx: Int, value: String):
+    if idx < protected_prefix:
+        prefix_mutated = true
     n := nodes[idx]
     nodes[idx] = Node(n.kind, value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
@@ -109,6 +115,8 @@ pub fn discard_arm_values(idx: Int):
             last := arm.children[arm.children.len() - 1]
             n := nodes[last]
             if n.kind == "body":
+                if last < protected_prefix:
+                    prefix_mutated = true
                 nodes[last] = Node("block", n.value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
 # replace a node's value and children, keeping its kind and its place in the
@@ -118,6 +126,8 @@ pub fn rewrite_node(idx: Int, value: String, children: List[Int]):
 
 # put another node in the place of one, at the same position in the file.
 pub fn replace_node(idx: Int, kind: String, value: String, children: List[Int]):
+    if idx < protected_prefix:
+        prefix_mutated = true
     n := nodes[idx]
     nodes[idx] = Node(kind, value, children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
 
@@ -131,6 +141,8 @@ pub fn wrap_child(idx: Int, child: Int, kind: String, value: String) -> Int:
 # add `child` as the last child of the node at `idx`. the checker uses it to
 # give a call the default arguments it leaves out.
 pub fn append_node_child(idx: Int, child: Int):
+    if idx < protected_prefix:
+        prefix_mutated = true
     n := nodes[idx]
     mut kids: List[Int] := []
     kids.extend(n.children)
@@ -139,6 +151,8 @@ pub fn append_node_child(idx: Int, child: Int):
 
 # record where the name a node carries was written. see Node.
 pub fn set_node_name_position(idx: Int, line: Int, col: Int):
+    if idx < protected_prefix:
+        prefix_mutated = true
     n := nodes[idx]
     nodes[idx] = Node(n.kind, n.value, n.children, n.line, n.col, n.type_args, line, col, n.is_unsafe)
 
@@ -179,9 +193,11 @@ pub fn node_child(idx: Int, pos: Int) -> Int:
 # one that hurt.
 pub fn reset_arena():
     nodes.clear()
+    protected_prefix = 0
+    prefix_mutated = false
 
 # drop every node added since the arena held `count` of them, leaving
-# the earlier nodes — and every index into them — exactly as they were.
+# the earlier nodes, and every index into them, exactly as they were.
 # parses append contiguously, so a count taken before a parse and handed
 # back here undoes precisely that parse. that is what lets a throwaway
 # parse share the arena with an analysis the editor is still reading
@@ -191,8 +207,34 @@ pub fn reset_arena():
 pub fn truncate_arena(count: Int):
     if count < 0:
         return
+    if count < protected_prefix:
+        protected_prefix = count
     while nodes.len() > count:
         nodes.pop()
+
+# mark `0..count` as the active cached import prefix and clear the mutation flag.
+pub fn set_arena_prefix_guard(count: Int):
+    protected_prefix = if count < 0: 0 else: count
+    prefix_mutated = false
+
+# true when any AST rewrite touched a node below the guarded prefix length.
+pub fn arena_prefix_was_mutated() -> Bool:
+    return prefix_mutated
+
+# copy the first `count` nodes out of the arena for multi-file closure caching.
+# Node records are replaced wholesale rather than mutated in place, so a
+# shallow copy of the node list stays pristine across later rewrites.
+pub fn copy_arena_prefix(count: Int) -> List[Node]:
+    end := min(max(count, 0), nodes.len())
+    return nodes.slice(0, end)
+
+# replace the arena in place with a saved import prefix. mutating `nodes` in
+# place via clear/extend keeps the arena buffer warm and releases prior nodes.
+pub fn restore_arena_prefix(saved: List[Node]):
+    nodes.clear()
+    nodes.extend(saved)
+    protected_prefix = saved.len()
+    prefix_mutated = false
 
 # copy every node from `start` on out of the arena and drop them from it,
 # so they can be put back at another position with append_relocated_nodes.

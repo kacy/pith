@@ -1,4 +1,5 @@
-# SH-C12: interprocedural peek in one function + pop in another leaks an alias to a guarded element.
+# SH-C12: interprocedural peek under a held lock plus a `holding` callee that pops
+# from the same guarded list leaks an alias to the popped element (E276).
 guard mu:
     mut q: List[List[Int]] := []
 
@@ -6,16 +7,17 @@ fn reader() -> Int:
     locked mu:
         return q.len()
 
-fn peek_only() -> Int:
+fn pop_holding() -> List[Int] holding mu:
+    if let v = q.pop():
+        return v
+    return []
+
+fn peek_and_pop() -> List[Int]:
     locked mu:
         if q.len() > 0:
             p := q[0]
-            return p.len()
-    return 0
-
-fn pop_only() -> List[Int]:
-    locked mu:
-        if let v = q.pop():
+            v := pop_holding()
+            print("{p.len()}")
             return v
     return []
 
@@ -23,7 +25,6 @@ fn main():
     t := spawn reader()
     locked mu:
         q.push([1, 2])
-    _n := peek_only()
-    escaped := pop_only()
+    escaped := peek_and_pop()
     escaped.push(3)
     print("{await t}")

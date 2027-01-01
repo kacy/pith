@@ -6,13 +6,13 @@
 
 from lexer import lex_all
 from parser import parse_with_file, parser_diagnostics, parser_has_errors
-from ast import reset_arena, get_node, node_count, truncate_arena, take_nodes_from, append_relocated_nodes
+from ast import Node, reset_arena, get_node, node_count, truncate_arena, take_nodes_from, append_relocated_nodes, copy_arena_prefix, restore_arena_prefix, set_arena_prefix_guard, arena_prefix_was_mutated
 from driver import init_driver, begin_driver, resolve_imports, resolve_import_list, respell_imports, find_imports, import_positions, record_entry_node_range, dr_read_source, get_driver_parse_diagnostics, driver_has_parse_errors, get_resolved_module_path, get_resolved_module_file, set_source_overlay, clear_source_overlays, file_for_node, import_timing_line, import_module_timings, walk_module_files, walk_is_unchanged, DriverSnapshot, take_driver_snapshot, restore_driver_snapshot, dr_find_stdlib_root
 from checker import set_checker_module_path, set_checker_file_path, c_run_module, get_definition_of
 from checker_state import CheckerSnapshot, initialize_checker, restore_checker_snapshot, take_checker_snapshot
 from errors import Diagnostic, has_errors
 from sharing_lint import add_sharing_errors
-from type_names import separate_entry_types, separate_import_types, type_name_in
+from type_names import TypeNamesSnapshot, separate_entry_types, separate_import_types, take_type_names_snapshot, restore_type_names_snapshot, type_name_in
 import std.os.path as paths
 import std.time as time
 
@@ -86,40 +86,131 @@ pub fn run_parse_only(path: String) -> List[Diagnostic]!:
 # the closure cache
 # ---------------------------------------------------------------
 #
-# the language server checks a program again after each change, and nearly every change is in the
-# entry file. so it keeps what came out of the imports, and reads and checks only the entry file
-# as long as these stay the same.
+# the language server checks a program again after each change, and nearly every change is in an
+# open entry file. the cache keeps a bounded LRU table of checked import closures (default 8,
+# overridable via PITH_LSP_CACHE_ENTRIES): for each entry file it keeps the import-prefix AST
+# nodes (`0..node_count`), the driver snapshot, the checker snapshot, and the type-names snapshot.
 #
-# the nodes of the imports stay at the front of the arena, and the state of the driver and the
-# checker after the imports is copied. both name nodes by their index, so an import has to have
-# the same indices each time. run_plain_pipeline puts the entry file at index 0, and its imports
-# after it. here the entry file is parsed to see what it imports, its nodes are taken out
-# (take_nodes_from), the imports are read, and then its nodes go to the end.
-#
-# there is one arena, and so the imports of one entry file. walk_is_unchanged says whether they
-# are still the same.
+# when the same entry file is edited repeatedly and its import prefix is already at the front of
+# the global arena (and unmodified), the entry parses directly at `node_count` with zero arena
+# copy. when switching to another cached entry file, the entry parses first and, on a cache hit,
+# the entry's saved import prefix replaces the arena in place before the entry nodes are relocated
+# onto the end. walk_is_unchanged validates every edge, overlay, file, and manifest/lockfile
+# snapshot before any hit.
 
-# the imports of the last program that was checked.
-struct ClosureCache:
+DEFAULT_CLOSURE_CACHE_ENTRIES := 8
+MAX_CLOSURE_CACHE_ENTRIES := 64
+
+# one cached import closure for an entry file.
+struct ClosureCacheEntry:
+    id: Int
     entry_path: String
     # what the entry file imports, in order
     imports: List[String]
-    # how many nodes the imported modules have, at the front of the arena
+    # the imported modules' AST nodes, copied from arena indices 0..node_count
+    import_nodes: List[Node]
     node_count: Int
     import_roots: List[Int]
     driver: DriverSnapshot
     checker: CheckerSnapshot
+    type_names: TypeNamesSnapshot
 
-mut closure_cache: ClosureCache? := none
+# LRU list: index 0 is most recently used, last index is least recently used.
+mut closure_cache_entries: List[ClosureCacheEntry] := []
+mut closure_cache_capacity := DEFAULT_CLOSURE_CACHE_ENTRIES
+mut next_closure_entry_id := 1
+# which cached entry's pristine import prefix currently occupies arena indices
+# `0..active_arena_node_count`, or -1 when the arena does not hold one.
+mut active_arena_entry_id := -1
+mut active_arena_node_count := 0
 mut uses_closure_cache := false
 
-# keep the imports from now on. `pith check` doesn't, since it checks one program.
+# keep checked import closures in a bounded LRU cache. `pith check` never enables
+# this since it checks one program. `PITH_LSP_CACHE_ENTRIES` overrides the default
+# capacity (0 disables the cache, positive values clamp to MAX_CLOSURE_CACHE_ENTRIES).
 pub fn enable_closure_cache():
+    raw := env("PITH_LSP_CACHE_ENTRIES").trim()
+    if raw != "":
+        parsed := parse_int(raw) catch -1
+        if parsed == 0:
+            uses_closure_cache = false
+            closure_cache_capacity = 0
+            clear_closure_cache()
+            return
+        if parsed > 0:
+            closure_cache_capacity = min(parsed, MAX_CLOSURE_CACHE_ENTRIES)
+        else:
+            closure_cache_capacity = DEFAULT_CLOSURE_CACHE_ENTRIES
+    else:
+        closure_cache_capacity = DEFAULT_CLOSURE_CACHE_ENTRIES
     uses_closure_cache = true
+    trim_closure_cache()
 
-# forget the imports, so that the next run reads them again.
+# adjust the maximum number of cached closures (evicting least-recently-used
+# entries immediately). passing <= 0 disables and clears the cache.
+pub fn set_closure_cache_capacity(limit: Int):
+    if limit <= 0:
+        uses_closure_cache = false
+        closure_cache_capacity = 0
+        clear_closure_cache()
+        return
+    closure_cache_capacity = min(limit, MAX_CLOSURE_CACHE_ENTRIES)
+    uses_closure_cache = true
+    trim_closure_cache()
+
+# how many entry-file import closures are currently cached.
+pub fn closure_cache_size() -> Int:
+    return closure_cache_entries.len()
+
+# cache outcome of the last pipeline run: "hit", "miss", or "off".
+pub fn last_cache_status() -> String:
+    return timings.cache
+
+# drop the cached closure for one entry path (for example on didClose).
+pub fn evict_closure_cache(path: String):
+    idx := find_cache_entry(path)
+    if idx < 0:
+        return
+    if closure_cache_entries[idx].id == active_arena_entry_id:
+        active_arena_entry_id = -1
+        active_arena_node_count = 0
+        set_arena_prefix_guard(0)
+    closure_cache_entries.remove(idx)
+
+# forget every cached closure, so that subsequent runs read imports again.
 pub fn clear_closure_cache():
-    closure_cache = none
+    closure_cache_entries.clear()
+    active_arena_entry_id = -1
+    active_arena_node_count = 0
+    set_arena_prefix_guard(0)
+
+fn find_cache_entry(path: String) -> Int:
+    for entry, i in closure_cache_entries:
+        if entry.entry_path == path:
+            return i
+    return -1
+
+fn trim_closure_cache():
+    while closure_cache_entries.len() > closure_cache_capacity:
+        if let evicted = closure_cache_entries.pop():
+            if evicted.id == active_arena_entry_id:
+                active_arena_entry_id = -1
+                active_arena_node_count = 0
+                set_arena_prefix_guard(0)
+
+fn touch_cache_entry(idx: Int) -> ClosureCacheEntry:
+    entry := closure_cache_entries[idx]
+    if idx > 0:
+        closure_cache_entries.remove(idx)
+        closure_cache_entries.insert(0, entry)
+    return entry
+
+fn put_cache_entry(entry: ClosureCacheEntry):
+    existing := find_cache_entry(entry.entry_path)
+    if existing >= 0:
+        closure_cache_entries.remove(existing)
+    closure_cache_entries.insert(0, entry)
+    trim_closure_cache()
 
 # the files that the last run read for imports. a change to one of them can change its outcome.
 pub fn last_closure_files() -> List[String]:
@@ -178,32 +269,47 @@ fn check_entry(path: String, root: Int, import_roots: List[Int], started: Int, r
     timings.check_ms = time.mono_millis() - started
     return CheckOutcome(true, true, diags, root, import_roots)
 
-# how many nodes at the front of the arena are of imports that a run on `path` may use again. the
-# cache of another program is dropped, and the arena is then free.
-fn cached_node_count(path: String) -> Int:
-    if let cached = closure_cache:
-        if cached.entry_path == path:
-            return cached.node_count
-    clear_closure_cache()
-    return 0
-
-# go back to the state after the last check of the imports, and return their roots, when these
-# imports are still the same. the entry file is the module at `root`.
-fn restore_imports(path: String, root: Int, imports: List[String]) -> List[Int]?:
-    if let cached = closure_cache:
-        if is_same_list(imports, cached.imports) and walk_is_unchanged(cached.driver):
-            started := time.mono_millis()
-            restore_driver_snapshot(cached.driver)
-            respell_imports(root, path)
-            record_entry_node_range(cached.node_count, node_count(), path)
-            restore_checker_snapshot(cached.checker)
-            timings.snapshot_ms = time.mono_millis() - started
-            timings.cache = "hit"
-            return cached.import_roots.copy()
-    return none
+# restore a cached entry's import state (switching the arena prefix when needed)
+# and return (new_root, import_roots), or none on a miss.
+fn restore_cached_imports(path: String, root: Int, kept: Int, in_place: Bool, imports: List[String]) -> (Int, List[Int])?:
+    idx := find_cache_entry(path)
+    if idx < 0:
+        return none
+    cached := closure_cache_entries[idx]
+    if not is_same_list(imports, cached.imports) or not walk_is_unchanged(cached.driver):
+        return none
+    started := time.mono_millis()
+    mut final_root := root
+    if not in_place:
+        taken := take_nodes_from(kept)
+        restore_arena_prefix(cached.import_nodes)
+        final_root = root + append_relocated_nodes(taken, kept)
+        active_arena_entry_id = cached.id
+        active_arena_node_count = cached.node_count
+    else:
+        set_arena_prefix_guard(cached.node_count)
+    restore_driver_snapshot(cached.driver)
+    respell_imports(final_root, path)
+    record_entry_node_range(cached.node_count, node_count(), path)
+    restore_checker_snapshot(cached.checker)
+    restore_type_names_snapshot(cached.type_names)
+    _mru := touch_cache_entry(idx)
+    timings.snapshot_ms = time.mono_millis() - started
+    timings.cache = "hit"
+    return (final_root, cached.import_roots.copy())
 
 fn run_cached_pipeline(path: String) -> CheckOutcome!:
-    kept := cached_node_count(path)
+    idx := find_cache_entry(path)
+    # when this entry's pristine import prefix already sits at the front of the
+    # arena, parse directly after it with zero arena copy or relocation.
+    # otherwise preserve any active cached prefix during parsing so a syntax
+    # error in the switched-to file never discards the prior file's arena prefix.
+    in_place := idx >= 0 and closure_cache_entries[idx].id == active_arena_entry_id and not arena_prefix_was_mutated()
+    mut kept := 0
+    if in_place:
+        kept = closure_cache_entries[idx].node_count
+    elif active_arena_entry_id >= 0:
+        kept = active_arena_node_count
     mut root := parse_entry(path, kept)!
     timings.cache = "miss"
     if parser_has_errors():
@@ -211,30 +317,53 @@ fn run_cached_pipeline(path: String) -> CheckOutcome!:
 
     parsed := time.mono_millis()
     imports := find_imports(root)
-    if let import_roots = restore_imports(path, root, imports):
-        return check_entry(path, root, import_roots, end_of_imports(parsed, import_roots), true)
+    if let restored = restore_cached_imports(path, root, kept, in_place, imports):
+        return check_entry(path, restored.0, restored.1, end_of_imports(parsed, restored.1), true)
 
-    # the imports are not the same. their nodes leave the arena now, so the cache has to go even if
-    # the walk then stops at an import that it can't find.
+    # cache miss for `path`: remove only `path`'s stale entry so other open files
+    # stay cached in the LRU table.
     positions := import_positions(root, imports)
     taken := take_nodes_from(kept)
-    clear_closure_cache()
+    evict_closure_cache(path)
+    active_arena_entry_id = -1
+    active_arena_node_count = 0
     reset_arena()
     begin_driver(path, true)
     import_roots := resolve_import_list(imports, positions, path)!
-    imported_nodes := node_count()
-    root = root + append_relocated_nodes(taken, kept)
-    respell_imports(root, path)
     resolved := end_of_imports(parsed, import_roots)
     if driver_has_parse_errors():
+        root = root + append_relocated_nodes(taken, kept)
+        respell_imports(root, path)
         return CheckOutcome(true, false, get_driver_parse_diagnostics(), root, import_roots)
-    record_entry_node_range(imported_nodes, node_count(), path)
 
     initialize_checker(path)
     check_import_roots(import_roots)
+    # record the prefix boundary AFTER check_import_roots so any synthetic nodes
+    # appended while checking imports (for example wrap_child on Array helpers)
+    # live inside 0..imported_nodes and are preserved in the cached prefix.
+    imported_nodes := node_count()
     snapshot_started := time.mono_millis()
-    closure_cache = ClosureCache(path, imports, imported_nodes, import_roots.copy(), take_driver_snapshot(), take_checker_snapshot())
+    entry_id := next_closure_entry_id
+    next_closure_entry_id += 1
+    entry := ClosureCacheEntry(
+        id: entry_id,
+        entry_path: path,
+        imports: imports,
+        import_nodes: copy_arena_prefix(imported_nodes),
+        node_count: imported_nodes,
+        import_roots: import_roots.copy(),
+        driver: take_driver_snapshot(),
+        checker: take_checker_snapshot(),
+        type_names: take_type_names_snapshot())
+    put_cache_entry(entry)
+    active_arena_entry_id = entry_id
+    active_arena_node_count = imported_nodes
     timings.snapshot_ms = time.mono_millis() - snapshot_started
+
+    root = root + append_relocated_nodes(taken, kept)
+    respell_imports(root, path)
+    record_entry_node_range(imported_nodes, node_count(), path)
+    set_arena_prefix_guard(imported_nodes)
     return check_entry(path, root, import_roots, resolved, true)
 
 # run the whole front end for one entry file. sources are read through
@@ -521,5 +650,115 @@ test "parse-only leaves a cached closure's arena alone":
     again := run_check_pipeline("__cache4_main.pith")!
     assert_eq(again.import_roots[0], outcome.import_roots[0])
     assert_eq(again.diags.len(), 0)
+    clear_closure_cache()
+    clear_source_overlays()
+
+test "multi-file closure cache hits on alternating edits across two entries":
+    set_source_overlay("__mcache_shared.pith", "pub fn factor() -> Int:\n    return 3\n")
+    set_source_overlay("__mcache_dep_a.pith", "pub fn alpha(n: Int) -> Int:\n    return n + 1\n")
+    set_source_overlay("__mcache_dep_b.pith", "pub fn beta(n: Int) -> String:\n    return n.to_string()\n")
+    set_source_overlay("__mcache_a.pith", "import __mcache_shared\nimport __mcache_dep_a\n\nfn main():\n    x := __mcache_dep_a.alpha(__mcache_shared.factor())\n    print(x.to_string())\n")
+    set_source_overlay("__mcache_b.pith", "import __mcache_shared\nimport __mcache_dep_b\n\nfn main():\n    s := __mcache_dep_b.beta(__mcache_shared.factor())\n    print(s)\n")
+    clear_closure_cache()
+    set_closure_cache_capacity(4)
+
+    a1 := run_check_pipeline("__mcache_a.pith")!
+    assert(a1.parse_ok and a1.import_ok and a1.diags.len() == 0)
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(closure_cache_size(), 1)
+
+    b1 := run_check_pipeline("__mcache_b.pith")!
+    assert(b1.parse_ok and b1.import_ok and b1.diags.len() == 0)
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(closure_cache_size(), 2)
+
+    # switching back to A and B with edits must hit the multi-entry cache
+    set_source_overlay("__mcache_a.pith", "import __mcache_shared\nimport __mcache_dep_a\n\nfn main():\n    x := __mcache_dep_a.alpha(__mcache_shared.factor() + 1)\n    print(x.to_string())\n")
+    a2 := run_check_pipeline("__mcache_a.pith")!
+    assert(a2.parse_ok and a2.import_ok and a2.diags.len() == 0)
+    assert_eq(last_cache_status(), "hit")
+    assert_eq(a2.import_roots[0], a1.import_roots[0])
+
+    set_source_overlay("__mcache_b.pith", "import __mcache_shared\nimport __mcache_dep_b\n\nfn main():\n    s := __mcache_dep_b.beta(__mcache_shared.factor() + 2)\n    print(s)\n")
+    b2 := run_check_pipeline("__mcache_b.pith")!
+    assert(b2.parse_ok and b2.import_ok and b2.diags.len() == 0)
+    assert_eq(last_cache_status(), "hit")
+    assert_eq(b2.import_roots[0], b1.import_roots[0])
+
+    # changing the shared dependency invalidates both cached entries
+    set_source_overlay("__mcache_shared.pith", "pub fn factor(scale: Int) -> Int:\n    return scale * 3\n")
+    a3 := run_check_pipeline("__mcache_a.pith")!
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(a3.diags.len(), 1)
+    assert_eq(a3.diags[0].code, "E207")
+
+    b3 := run_check_pipeline("__mcache_b.pith")!
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(b3.diags.len(), 1)
+    assert_eq(b3.diags[0].code, "E207")
+
+    clear_closure_cache()
+    clear_source_overlays()
+
+test "multi-file closure cache evicts least recently used entry at capacity":
+    set_source_overlay("__lru_lib.pith", "pub fn id(x: Int) -> Int:\n    return x\n")
+    for name in ["__lru_a.pith", "__lru_b.pith", "__lru_c.pith", "__lru_d.pith"]:
+        set_source_overlay(name, "import __lru_lib\n\nfn main():\n    print(__lru_lib.id(1).to_string())\n")
+    clear_closure_cache()
+    set_closure_cache_capacity(2)
+
+    _a1 := run_check_pipeline("__lru_a.pith")!
+    assert_eq(last_cache_status(), "miss")
+    _b1 := run_check_pipeline("__lru_b.pith")!
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(closure_cache_size(), 2)
+
+    # touching A promotes A above B, so C evicts B rather than A
+    _a2 := run_check_pipeline("__lru_a.pith")!
+    assert_eq(last_cache_status(), "hit")
+    _c1 := run_check_pipeline("__lru_c.pith")!
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(closure_cache_size(), 2)
+
+    # A is still cached; B was evicted
+    _a3 := run_check_pipeline("__lru_a.pith")!
+    assert_eq(last_cache_status(), "hit")
+    _b2 := run_check_pipeline("__lru_b.pith")!
+    assert_eq(last_cache_status(), "miss")
+    assert_eq(closure_cache_size(), 2)
+
+    # explicit eviction drops only the named entry
+    evict_closure_cache("__lru_a.pith")
+    assert_eq(closure_cache_size(), 1)
+    _b3 := run_check_pipeline("__lru_b.pith")!
+    assert_eq(last_cache_status(), "hit")
+
+    clear_closure_cache()
+    clear_source_overlays()
+
+test "multi-file closure cache preserves separate type names and synthetic array nodes across switches":
+    set_source_overlay("__mtype_dep_a.pith", "pub struct Item:\n    pub count: Int\n\npub fn make_a() -> Item:\n    xs: Array[Int, 3] := [1, 2, 3]\n    mut total := 0\n    for x in xs:\n        total += x\n    return Item(total)\n")
+    set_source_overlay("__mtype_dep_b.pith", "pub struct Item:\n    pub label: String\n\npub fn make_b() -> Item:\n    return Item(\"hi\")\n")
+    set_source_overlay("__mtype_a.pith", "import __mtype_dep_a\n\nstruct Item:\n    flag: Bool\n\nfn main():\n    print(__mtype_dep_a.make_a().count.to_string() + Item(true).flag.to_string())\n")
+    set_source_overlay("__mtype_b.pith", "import __mtype_dep_b\n\nstruct Item:\n    score: Int\n\nfn main():\n    print(__mtype_dep_b.make_b().label + Item(9).score.to_string())\n")
+    clear_closure_cache()
+    set_closure_cache_capacity(4)
+
+    a1 := run_check_pipeline("__mtype_a.pith")!
+    assert(a1.parse_ok and a1.import_ok and a1.diags.len() == 0)
+    b1 := run_check_pipeline("__mtype_b.pith")!
+    assert(b1.parse_ok and b1.import_ok and b1.diags.len() == 0)
+
+    # alternating edits (including shorter entry text) keep synthetic nodes and disambiguated types valid
+    set_source_overlay("__mtype_a.pith", "import __mtype_dep_a\n\nfn main():\n    print(__mtype_dep_a.make_a().count.to_string())\n")
+    a2 := run_check_pipeline("__mtype_a.pith")!
+    assert(a2.parse_ok and a2.import_ok and a2.diags.len() == 0)
+    assert_eq(last_cache_status(), "hit")
+
+    set_source_overlay("__mtype_b.pith", "import __mtype_dep_b\n\nstruct Item:\n    score: Int\n\nfn main():\n    print(__mtype_dep_b.make_b().label + Item(7).score.to_string())\n")
+    b2 := run_check_pipeline("__mtype_b.pith")!
+    assert(b2.parse_ok and b2.import_ok and b2.diags.len() == 0)
+    assert_eq(last_cache_status(), "hit")
+
     clear_closure_cache()
     clear_source_overlays()

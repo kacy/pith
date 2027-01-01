@@ -1,0 +1,18 @@
+# returning the taken guarded local before replacing the guard leaks it (E276).
+guard mu:
+    mut rows: List[String] := []
+
+fn take_bad(early: Bool) -> List[String]:
+    locked mu:
+        out := rows
+        if early:
+            return out
+        rows = []
+        return out
+
+fn main():
+    locked mu:
+        rows = ["a"]
+    got := take_bad(true)
+    got.push("b")
+    print("{got.len()}")

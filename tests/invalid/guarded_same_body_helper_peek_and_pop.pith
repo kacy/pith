@@ -1,0 +1,25 @@
+# calling a helper that copies an element out of a guarded queue and then popping
+# from the queue in the same `locked` block creates a dangling alias (E276).
+guard mu:
+    mut q: List[List[Int]] := []
+
+fn copy_elem(src: List[List[Int]], dst: List[List[Int]]):
+    if src.len() > 0:
+        dst.push(src[0])
+
+fn reader() -> Int:
+    locked mu:
+        return q.len()
+
+fn main():
+    t := spawn reader()
+    locked mu:
+        q.push([1, 2])
+    mut kept: List[List[Int]] := []
+    mut popped: List[Int] := []
+    locked mu:
+        copy_elem(q, kept)
+        if let v = q.pop():
+            popped = v
+    popped.push(3)
+    print("{kept.len()} {await t}")

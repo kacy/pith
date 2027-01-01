@@ -1,0 +1,18 @@
+# A `holding` helper returning a guarded handle wrapped in a struct cannot
+# escape the caller's `locked` block (E276), even without `spawn`.
+struct Box:
+    guard mu:
+        mut items: List[Int]
+
+struct Wrap:
+    pub rows: List[Int]
+
+fn leak_wrapped(b: Box) -> Wrap holding b.mu:
+    return Wrap(b.items)
+
+fn main():
+    b := Box([1, 2])
+    mut w := Wrap([])
+    locked b.mu:
+        w = leak_wrapped(b)
+    w.rows.push(3)

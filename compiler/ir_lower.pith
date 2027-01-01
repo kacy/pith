@@ -2,27 +2,28 @@
 # operators, indexing, Result/try/catch/return, bind/assign, loops, defers,
 # and lambdas/spawn.
 
-from ast import Node, branch_ends, get_node, node_child, node_child_count, node_kind, node_value
-from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target, c_argument_widens
-from types import TypeKind, TID_NONE, TID_VOID, get_type_info, is_array_type, is_error_type, stored_bytes, type_text
+from ast import Node, add_leaf, branch_ends, get_node, node_child, node_child_count, node_kind, node_value, replace_node
+from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, c_pattern_type, c_result_widening_target
+from checker_tables import c_has_expr_type, c_set_expr_type
+from types import TypeKind, TID_NONE, TID_VOID, add_type_info, get_type_info, is_array_type, is_error_type, stored_bytes, ti_optional, type_text
 from ir_count_marks import ir_count_mark_family, ir_count_mark_kind, ir_emit_holds_mark, ir_emit_value_mark
 from ir_common import IrForBindingNames, IrIfBranch, ir_collect_bind_parts, ir_collect_if_branch, ir_for_binding_names, ir_remove_string, ir_stmt_is_expr, ir_unpack_field_index, IrBindParts
 from ir_ast_helpers import ir_is_binding_kind
 from ir_metadata import ir_is_map_type, ir_map_call, ir_opt_getter_pair_name
 from ir_builder import ir_const_reg, ir_emit, ir_emit_func_meta, ir_emit_loc, ir_label, ir_load_slot, ir_new_temp_name, ir_reg, ir_step_slot, ir_str, ir_zero_reg, TEST_ERROR_VALUE, ir_zero_slot
-from ir_state import IrHeldSlot, IR_DEFER_RELEASE, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_impl_type, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_holds_lock, ir_defer_push_scope, ir_defer_register, ir_defer_register_release, ir_defer_register_unlock, ir_defer_register_unlock_borrowed, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, IrInlinePlace, ir_inline_places, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_held, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot, ir_loop_var_slot_name, ir_loop_var_slots, ir_locals_may_drop, ir_map_value_types, ir_module_aliases, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_return_move_candidates, ir_return_moved_names, ir_returned_local_name, ir_set_match_pin, ir_shared_err_label, ir_shared_oob_label, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names, ir_loop_head_depth, ir_array_call_idx, ir_array_target, ir_body_source_file, DeferredLine, ir_deferred_line, ir_internal_error, ir_rc_local_kind
+from ir_state import IrHeldSlot, IR_DEFER_RELEASE, IrEmitHooks, ir_active_generic_concrete_types, ir_active_generic_params, ir_boxed_enums, ir_break_stack, ir_caught_error_reg, ir_closure_return_kinds, ir_continue_stack, ir_count_marks, ir_counter_steps, ir_current_func_display_name, ir_current_func_miss_fails, ir_current_func_optional_inner_kind, ir_current_func_result_depth, ir_current_func_return_kind, ir_current_func_returns_result, ir_current_global_symbol, ir_current_impl_type, ir_defer_is_err, ir_defer_loop_base_stack, ir_defer_loop_enter, ir_defer_loop_exit, ir_defer_loop_slots, ir_defer_nodes, ir_defer_holds_lock, ir_defer_push_scope, ir_defer_register, ir_defer_register_release, ir_defer_register_unlock, ir_defer_register_unlock_borrowed, ir_defer_scope_starts, ir_defer_unlock_slots, ir_emit_tests, ir_emitting_main_body, ir_emitting_test_func, ir_enter_nested_func, ir_exact_int_arith, ir_for_count, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_inflight_regs, IrInlinePlace, ir_inline_places, ir_lambda_borrows_captures, ir_lambda_count, ir_lambda_on_stack, ir_last_lambda_symbol, ir_last_was_ret, ir_leave_nested_func, ir_local_sym, ir_loop_held, ir_loop_var_pop, ir_loop_var_push, ir_loop_var_slot, ir_loop_var_slot_name, ir_loop_var_slots, ir_locals_may_drop, ir_map_value_types, ir_module_aliases, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_plain_int_arith, ir_rc_prologue_captures, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_return_move_candidates, ir_return_moved_names, ir_returned_local_name, ir_set_match_pin, ir_shared_err_label, ir_shared_oob_label, ir_stack_box_built, ir_stack_box_call_idx, ir_stack_closure_names, ir_stack_closure_regs, ir_stack_tuple_names, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tail_match_node, ir_task_owner_locals, ir_tuple_cascade_names, ir_tuple_local_tid, ir_var_regs, ir_var_types, ir_weak_capture_names, ir_loop_head_depth, ir_array_call_idx, ir_array_target, ir_body_source_file, DeferredLine, ir_deferred_line, ir_internal_error, ir_rc_local_kind
 from ir_types import ir_bytes_keyed_type, ir_checked_index_type, ir_checked_type, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_rc_kind, ir_retkind, ir_strip_type_args, ir_type_from_tid
-from ir_symbols import ir_import_global_name, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
-from ir_primitives import ir_compound_assignment_ir_op, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_opt_shell_release, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_string_retain_reg, ir_call_arg_expr_index, ir_emit_cold_label, ir_emit_getter_pair, ir_emit_ok_result_tuple, ir_emit_err_result_tuple
+from ir_symbols import ir_import_global_name, ir_imported_closure_slot_kind, ir_plain_method_name, ir_resolve_map_value_type_node, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
+from ir_primitives import ir_compound_assignment_ir_op, ir_emit_bool_literal, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_callc_text, ir_emit_float_literal, ir_emit_int_literal, ir_emit_int_literal_text, ir_emit_label, ir_emit_named_field_access, ir_emit_opt_shell_release, ir_emit_optional_none_value, ir_emit_optional_owned_some, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_string_literal, ir_emit_tuple_field_access, ir_emit_unary_op, ir_emit_weak_field_read, ir_join_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_enabled, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_string_release_reg, ir_string_retain_reg, ir_call_arg_expr_index, ir_emit_cold_label, ir_emit_getter_pair, ir_emit_ok_result_tuple, ir_emit_err_result_tuple
 from ir_collections_ops import ir_for_iter_conversion_call, ir_for_iter_conversion_return_kind, ir_for_iter_item_kind, ir_for_len_call_name, ir_index_get_call_name, ir_index_set_call_name, ir_lookup_map_value_type_for_expr
 from ir_match_emit import ir_emit_match_expr, ir_emit_match_return, ir_function_tail_match
-from ir_storage_emit import ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_resolve_storage_name, ARRAY_RESULT, ir_array_address, ir_copy_array, ir_declare_array, ir_new_array
-from ir_type_infer import ir_await_retkind, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_of, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name, ir_strict_keyed_type, ir_enter_return_type
-from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_find_free_vars, ir_index_offset_unchecked, ir_later_operands_drop, ir_node_type_may_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_upsert_delta_idx, ir_subtree_mentions_ident
-from ir_rc_lifecycle import ir_attach_local_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_held_release, ir_emit_inflight_for_loop_jump, ir_emit_inflight_releases, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_for_iterable_needs_count, ir_for_map_borrows_values, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_operand, ir_is_byte_operand, ir_kind_discards_at_statement, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_arm_part_may_drop, ir_match_guard_needs_shell, ir_match_pin_name, ir_match_subject_is_owned, ir_match_value_may_view, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_pin_inflight, ir_pin_operand, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell, ir_builds_its_own_box
+from ir_storage_emit import ir_boxed_array_reg, ir_emit_element_tag_const, ir_emit_func_header, ir_emit_local_slot_load, ir_emit_name_load, ir_emit_name_store, ir_name_is_func_local, ir_name_is_threadlocal, ir_record_func_local_name, ir_resolve_storage_name, ARRAY_RESULT, ir_array_address, ir_copy_array, ir_declare_array, ir_new_array
+from ir_type_infer import ir_await_retkind, ir_bound_fn_target, ir_callee_is_function_expr, ir_checked_struct_field_index, ir_checked_struct_field_type, ir_checked_target_type, ir_compound_op, ir_emit_result_ok_field_for_expr, ir_expr_result_kind, ir_field_lookup_key, ir_fused_add_declines, ir_index_get_opt_call_name, ir_index_supports_propagate, ir_infer_type, ir_int_checks_overflow, ir_interface_coercion, ir_is_unsigned_word, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_narrow_sized_result, ir_narrow_to_tid, ir_optional_inner_type_of_node, ir_optional_inner_type_of_tid, ir_optional_payload_rc_kind, ir_record_lambda_binding, ir_resolve_field_lookup_key, ir_result_payload_rc_kind, ir_store_of, ir_struct_field_is_weak, ir_struct_fn_field_return_kind, ir_substitute_type_name, ir_tid_result_depth, ir_try_checked_field_read, ir_type_is_scalar_word, ir_variant_receiver_enum_name, ir_strict_keyed_type, ir_enter_return_type
+from ir_analysis import ir_assign_targets_global_slot, ir_collect_lambda_parts, ir_count_insert_value, ir_count_update_delta, ir_index_offset_unchecked, ir_later_operands_drop, ir_node_type_may_drop, ir_mark_counter_steps, ir_mark_guarded_steps, ir_pure_read_expr, ir_single_stmt, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_upsert_delta_idx, ir_subtree_mentions_ident
+from ir_rc_lifecycle import ir_attach_local_box_dtor, ir_attach_result_box_dtor, ir_attach_result_box_dtor_for_tid, ir_branches_take_counts, ir_captures_are_frame_locals, ir_captures_uncounted, ir_discard_chain_root, ir_discarded_branch_value_is_owned, ir_emit_held_release, ir_emit_inflight_for_loop_jump, ir_emit_inflight_releases, ir_emit_pair_payload_release, ir_emit_rc_cleanup, ir_emit_rc_prologue, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_emit_task_owner_detach, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_for_iterable_needs_count, ir_for_map_borrows_values, ir_has_active_defers, ir_ident_names_module, ir_index_container_is_owned_temp, ir_index_reads_owned_element, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_is_byte_operand, ir_kind_discards_at_statement, ir_let_subject_releases_early, ir_loop_iter_emit_releases, ir_main_returns_exit_code, ir_match_alias_release, ir_match_alias_track, ir_match_arm_part_may_drop, ir_match_guard_needs_shell, ir_match_pin_name, ir_match_subject_is_owned, ir_match_value_may_view, ir_name_is_weak_read, ir_optional_subject_is_owned, ir_pin_inflight, ir_pin_operand, ir_rc_release_local, ir_release_fresh_result_receiver, ir_release_inflight_kind, ir_release_owned_field_receiver, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_store_receiver, ir_result_local_releases_by_count, ir_return_forwards_result, ir_stmt_discards_owned_value, ir_unpin_inflight, ir_unpin_operand, ir_untrack_rc_locals, ir_unwrap_frees_shell, ir_builds_its_own_box
 from ir_dtors_tracers import ir_emit_boxing_call, ir_emit_share_expr, ir_emit_share_into, ir_emit_share_reg, ir_emit_variant_of, ir_emit_share_into_map
 from ir_inline_maps import IrInlineMapInfo, ir_inline_map_info, ir_inline_map_info_for_tid, ir_is_inline_map_expr, ir_var_only_field_reads
-from ir_synth_helpers import ir_binary_is_optional_compare, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_try_emit_none_to_none_compare
+from ir_synth_helpers import ir_binary_is_optional_compare, ir_emit_env_store, ir_emit_for_loop_marks, ir_emit_for_loop_value_binding, ir_emit_ident_load, ir_emit_lambda_capture_loads, ir_emit_lambda_capture_setup, ir_emit_lambda_default_return, ir_emit_lambda_hidden_param, ir_emit_lambda_params, ir_emit_let_bindings, ir_emit_let_cond, ir_emit_main_box_error_exit, ir_emit_main_error_exit, ir_emit_main_error_report, ir_emit_main_zero_ret, ir_emit_optional_binary_compare, ir_emit_result_field_access, ir_emit_ret_err_value, ir_emit_some_over, ir_emit_value_binary, ir_named_function_value_wrapper, ir_try_emit_none_to_none_compare
 from ir_test_emit import ir_test_fail_return, ir_test_result_error_return
 from ir_lower_data import ir_emit_byte_operand_with, ir_emit_call_arg_with, ir_emit_holder_value_with, ir_emit_inline_map_insert, ir_emit_inline_map_store, ir_emit_interface_value, ir_emit_list_literal, ir_emit_map_literal, ir_emit_owned_branch_value_with, ir_emit_owned_field_default, ir_emit_select_expr, ir_emit_set_literal, ir_emit_string_add_expr, ir_emit_string_interp, ir_emit_struct_init, ir_emit_tuple_literal, ir_emit_value_for_target_inner_with, ir_emit_value_for_target_with, ir_emit_weak_payload_with, ir_try_emit_string_self_append, ir_emit_converted
 from ir_arrays import IrElement, ir_array_local, ir_array_storage, ir_array_until_use, ir_compare_arrays, ir_constant_array, ir_element_number, ir_element_of, ir_end_struct_use, ir_field_array, ir_field_array_in_use, ir_fill_array, ir_inner_array, ir_is_array, ir_is_array_constructor, ir_is_field_array, ir_note_loop_count, ir_note_loop_range, ir_read_element, ir_use_struct_of, ir_write_element
@@ -603,44 +604,255 @@ fn ir_emit_lambda(idx: Int) -> Int:
     ir_last_lambda_symbol = lambda_name
     return r
 
-# build the `__spawn_N` wrapper a `spawn f(args)` runs on the new task: the
-# free variables of the call become the wrapper's captures, so the call is
-# evaluated inside the task.
-fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
+struct IrSpawnSlot:
+    owner_idx: Int
+    child_pos: Int
+    expr_idx: Int
+    is_arg: Bool
+    reg: Int
+    rc_kind: String
+    var_type: String
+    tid: Int
+    name: String
+    is_array: Bool
+
+fn ir_spawn_is_pure_literal(idx: Int) -> Bool:
+    k := node_kind(idx)
+    return k == "int" or k == "int_lit" or k == "float" or k == "float_lit" or k == "bool" or k == "bool_lit" or k == "string" or k == "string_lit" or k == "str_lit" or k == "none_lit"
+
+fn ir_spawn_callee_is_runtime_expr(c0: Int) -> Bool:
+    c0_node := get_node(c0)
+    if ir_callee_is_function_expr(c0, c0_node):
+        return true
+    if c0_node.kind != "ident" or not c_has_expr_type(c0):
+        return false
+    callee := ir_resolve_static_callee(c0)
+    bound := ir_bound_fn_target(callee.name)
+    if bound.starts_with("lambda:") or bound.starts_with("fn:"):
+        return true
+    if ir_loop_var_slot(c0_node.value).len() > 0 or ir_name_is_func_local(c0_node.value):
+        return true
+    if not callee.imported and not ir_is_declared_callable(callee.name):
+        if ir_name_is_threadlocal(c0_node.value) or ir_global_slot_names.contains(c0_node.value):
+            return true
+    if callee.imported and ir_imported_closure_slot_kind(callee.name).len() > 0:
+        return true
+    return false
+
+fn ir_spawn_eval_operand(owner_idx: Int, child_pos: Int, expr_idx: Int, is_arg: Bool, name: String) -> IrSpawnSlot:
+    if ir_is_array(expr_idx):
+        in_use := ir_use_struct_of(expr_idx, [], ir_lower_hooks())
+        arr_r := ir_expr(expr_idx)
+        tid := c_get_expr_type(expr_idx)
+        arr_kind := ir_type_from_tid(tid)
+        box_r := ir_boxed_array_reg(arr_r, arr_kind)
+        ir_end_struct_use(expr_idx, in_use)
+        return IrSpawnSlot(owner_idx, child_pos, expr_idx, is_arg, box_r, "struct", arr_kind, tid, name, true)
+    val_r := if is_arg: ir_emit_call_arg_with(expr_idx, ir_lower_hooks()) else: ir_expr(expr_idx)
+    if is_arg and c_argument_widens(expr_idx):
+        mut tid := c_get_expr_type(expr_idx)
+        if c_argument_widens_to_result(expr_idx):
+            tid = c_result_widening_target(expr_idx)
+            ir_attach_result_box_dtor(val_r, expr_idx)
+        else:
+            tid = add_type_info(ti_optional(tid))
+        return IrSpawnSlot(owner_idx, child_pos, expr_idx, is_arg, val_r, "tuple", "tuple", tid, name, false)
+    if ir_interface_coercion(expr_idx) >= 0:
+        iface_tid := ir_interface_coercion(expr_idx)
+        var_type := ir_type_from_tid(iface_tid)
+        return IrSpawnSlot(owner_idx, child_pos, expr_idx, is_arg, val_r, "struct", var_type, iface_tid, name, false)
+    tid := c_get_expr_type(expr_idx)
+    mut var_type := ir_type_from_tid(tid)
+    if var_type.len() == 0:
+        var_type = ir_substitute_type_name(ir_infer_type(expr_idx))
+    mut rc_kind := ir_rc_kind(var_type)
+    if tid >= 0 and get_type_info(tid).kind == TypeKind.Function:
+        var_type = "closure"
+        rc_kind = "closure"
+    if rc_kind == "tuple" and tid >= 0 and get_type_info(tid).kind == TypeKind.Result:
+        ir_attach_result_box_dtor_for_tid(val_r, tid)
+    if rc_kind.len() > 0 and ir_expr_is_borrowed(expr_idx):
+        ir_rc_retain_reg(val_r, rc_kind)
+    return IrSpawnSlot(owner_idx, child_pos, expr_idx, is_arg, val_r, rc_kind, var_type, tid, name, false)
+
+fn ir_emit_spawn_slot_setup(closure_r: Int, slots: List[IrSpawnSlot]):
+    for slot, i in slots:
+        slot_r := ir_reg()
+        ir_emit("iconst {slot_r} {i}")
+        if slot.is_array:
+            ir_emit_env_store(closure_r, slot_r, slot.reg, "struct")
+            continue
+        ir_emit_value_mark(slot.reg, slot.tid)
+        if slot.rc_kind.len() > 0:
+            ir_emit_env_store(closure_r, slot_r, slot.reg, slot.rc_kind)
+        else:
+            ir_emit_call3(ir_reg(), "pith_closure_set_env", "void", closure_r, slot_r, slot.reg)
+
+# lower `spawn obj.cb(args)` where `cb` is a closure-typed field on `obj`:
+# load the closure handle and evaluate all arguments in the caller so `obj`
+# does not cross to the spawned task.
+fn ir_emit_spawn_closure_field_wrapper(call_idx: Int, call_node: Node, mname: String, obj_type: String) -> Int:
     wrapper_name := ir_local_sym("__spawn_" + ir_lambda_count.to_string())
     ir_lambda_count += 1
-    mut capture_tids: Map[String, Int] := {}
-    captures := ir_find_free_vars(call_idx, [], capture_tids)
-    call_node := get_node(call_idx)
+    field_key := ir_strip_type_args(obj_type) + "." + mname
+    recv_r := ir_expr(call_node.children[0])
+    recv_owned := ir_field_receiver_is_owned_temp(call_node.children[0])
+    recv_owned_kind := if recv_owned: ir_rc_kind(ir_infer_type(call_node.children[0])) else: ""
+    mut field_idx := ir_checked_struct_field_index(call_node.children[0], mname)
+    if field_idx < 0:
+        field_idx = ir_unpack_field_index(ir_struct_field_index_lookup[field_key])
+    handle_r := ir_reg()
+    ir_emit("field {handle_r} {recv_r} {field_idx * 8} unknown {mname}")
+    ir_rc_retain_reg(handle_r, "closure")
+    if recv_owned and recv_owned_kind.len() > 0:
+        ir_rc_release_reg(recv_r, recv_owned_kind)
+    mut slots: List[IrSpawnSlot] := [IrSpawnSlot(-1, -1, -1, false, handle_r, "closure", "closure", -1, "__spawn_arg_0", false)]
+    mut inflight := ir_inflight_field_value(handle_r, "closure")
+    mut ai := 1
+    while ai < call_node.children.len():
+        arg_idx := ir_call_arg_expr_index(call_node.children[ai])
+        slot := ir_spawn_eval_operand(-1, -1, arg_idx, true, "__spawn_arg_" + slots.len().to_string())
+        inflight = inflight + ir_inflight_field_value(slot.reg, slot.rc_kind)
+        slots.push(slot)
+        ai += 1
+    ir_inflight_pop_n(inflight)
 
-    # decide which captures are weak, and their types, while the ENCLOSING frame
-    # is active.
-    mut spawn_weak_caps: List[String] := []
-    mut spawn_cap_types: Map[String, String] := {}
-    for cap in captures:
-        if ir_name_is_weak_read(cap):
-            spawn_weak_caps.push(cap)
-        cap_t := ir_lookup_name_type(cap)
-        if cap_t.len() > 0:
-            spawn_cap_types.insert(cap, cap_t)
+    enclosing_disp := ir_current_func_display_name
+    spawn_disp := if enclosing_disp.len() > 0: enclosing_disp + ".<spawn>" else: "<spawn>"
+    ret_kind := ir_retkind(ir_infer_type(call_idx))
+    mut cap_names: List[String] := []
+    for slot in slots:
+        cap_names.push(slot.name)
+
+    saved := ir_enter_nested_func()
+    ir_current_func_display_name = spawn_disp
+    ir_emit_func_meta(wrapper_name, ir_body_source_file, call_node.line, spawn_disp)
+    ir_emit_func_header(wrapper_name, 1, "unknown")
+    ir_emit_lambda_hidden_param()
+    for slot in slots:
+        if slot.var_type.len() > 0:
+            ir_var_types.insert(slot.name, slot.var_type)
+    ir_emit_lambda_capture_loads(cap_names)
+    ir_rc_prologue_captures = cap_names
+    ir_emit_rc_prologue(-1)
+    ir_rc_prologue_captures = []
+    for cname in cap_names:
+        ir_record_func_local_name(cname)
+    ir_untrack_rc_locals(cap_names)
+    loaded_handle := ir_reg()
+    ir_emit("load {loaded_handle} __spawn_arg_0")
+    mut arg_regs: List[Int] := []
+    mut si := 1
+    while si < slots.len():
+        ar := ir_reg()
+        ir_emit("load {ar} {slots[si].name}")
+        arg_regs.push(ar)
+        si += 1
+    result_r := ir_reg()
+    ir_emit_callc_text(result_r, loaded_handle, ret_kind, arg_regs.len(), ir_join_arg_regs(arg_regs))
+    ir_emit_share_expr(result_r, call_idx)
+    ir_emit_rc_cleanup("")
+    ir_emit("ret {result_r}")
+    ir_emit_lambda_default_return()
+    ir_leave_nested_func(saved)
+
+    closure_r := ir_reg()
+    ir_emit("closure_ref {closure_r} {wrapper_name}")
+    ir_emit_spawn_slot_setup(closure_r, slots)
+    return closure_r
+
+# build the `__spawn_N` wrapper a `spawn f(args)` runs on the new task.
+# the callee expression (if indirect), receiver (if a method call), and all
+# non-literal arguments are evaluated in the caller before the task starts,
+# so errors, locks, and caller-local reads resolve synchronously in the caller.
+fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
+    call_node := get_node(call_idx)
+    if call_node.kind == "method_call" and call_node.children.len() > 0:
+        mname := ir_plain_method_name(call_node.value)
+        obj_type := ir_method_receiver_type(call_node)
+        if ir_method_call_is_closure_field(call_node, mname, obj_type):
+            return ir_emit_spawn_closure_field_wrapper(call_idx, call_node, mname, obj_type)
+
+    wrapper_name := ir_local_sym("__spawn_" + ir_lambda_count.to_string())
+    ir_lambda_count += 1
+    mut slots: List[IrSpawnSlot] := []
+    mut inflight := 0
+
+    for child, i in call_node.children:
+        if i == 0:
+            if call_node.kind == "call":
+                if ir_spawn_callee_is_runtime_expr(child):
+                    slot := ir_spawn_eval_operand(call_idx, 0, child, false, "__spawn_arg_" + slots.len().to_string())
+                    inflight = inflight + ir_inflight_field_value(slot.reg, slot.rc_kind)
+                    slots.push(slot)
+            elif call_node.kind == "method_call":
+                is_enum := ir_variant_receiver_enum_name(child).len() > 0
+                is_mod := ir_resolve_module_alias_method_call_name(call_idx).len() > 0
+                if not is_enum and not is_mod and not ir_spawn_is_pure_literal(child):
+                    slot := ir_spawn_eval_operand(call_idx, 0, child, false, "__spawn_arg_" + slots.len().to_string())
+                    inflight = inflight + ir_inflight_field_value(slot.reg, slot.rc_kind)
+                    slots.push(slot)
+            continue
+        mut owner_idx := call_idx
+        mut child_pos := i
+        mut expr_idx := child
+        if node_kind(child) == "arg":
+            cn := get_node(child)
+            if cn.children.len() == 0:
+                continue
+            owner_idx = child
+            child_pos = 0
+            expr_idx = cn.children[0]
+        if ir_spawn_is_pure_literal(expr_idx):
+            continue
+        slot := ir_spawn_eval_operand(owner_idx, child_pos, expr_idx, true, "__spawn_arg_" + slots.len().to_string())
+        inflight = inflight + ir_inflight_field_value(slot.reg, slot.rc_kind)
+        slots.push(slot)
+    ir_inflight_pop_n(inflight)
+
+    # temporarily swap each evaluated operand in `call_idx` with a synthetic
+    # ident naming its wrapper capture so `ir_expr(call_idx)` lowers the call
+    # directly inside `__spawn_N`, then restore the original AST immediately.
+    orig_call_children := call_node.children.copy()
+    mut saved_arg_owners: List[Int] := []
+    mut saved_arg_children: List[List[Int]] := []
+    mut patched_call_children := orig_call_children.copy()
+    mut cap_names: List[String] := []
+    for slot in slots:
+        cap_names.push(slot.name)
+        en := get_node(slot.expr_idx)
+        leaf := add_leaf("ident", slot.name, en.line, en.col)
+        if slot.tid >= 0:
+            c_set_expr_type(leaf, slot.tid)
+        if slot.owner_idx == call_idx:
+            patched_call_children[slot.child_pos] = leaf
+        else:
+            an := get_node(slot.owner_idx)
+            saved_arg_owners.push(slot.owner_idx)
+            saved_arg_children.push(an.children.copy())
+            mut patched := an.children.copy()
+            patched[slot.child_pos] = leaf
+            replace_node(slot.owner_idx, an.kind, an.value, patched)
+    replace_node(call_idx, call_node.kind, call_node.value, patched_call_children)
 
     enclosing_disp := ir_current_func_display_name
     spawn_disp := if enclosing_disp.len() > 0: enclosing_disp + ".<spawn>" else: "<spawn>"
     spawn_line := call_node.line
     saved := ir_enter_nested_func()
     ir_current_func_display_name = spawn_disp
-    ir_weak_capture_names = spawn_weak_caps
     ir_emit_func_meta(wrapper_name, ir_body_source_file, spawn_line, spawn_disp)
     ir_emit_func_header(wrapper_name, 1, "unknown")
     ir_emit_lambda_hidden_param()
-    for cap in captures:
-        if spawn_cap_types.contains_key(cap):
-            ir_var_types.insert(cap, spawn_cap_types[cap])
-    ir_emit_lambda_capture_loads(captures)
-    ir_rc_prologue_captures = captures
+    for slot in slots:
+        if slot.var_type.len() > 0:
+            ir_var_types.insert(slot.name, slot.var_type)
+    ir_emit_lambda_capture_loads(cap_names)
+    ir_rc_prologue_captures = cap_names
     ir_emit_rc_prologue(call_idx)
     ir_rc_prologue_captures = []
-    ir_untrack_rc_locals(captures)
+    for cname in cap_names:
+        ir_record_func_local_name(cname)
+    ir_untrack_rc_locals(cap_names)
     result_r := ir_expr(call_idx)
     if ir_expr_is_borrowed(call_idx):
         res_kind := ir_rc_kind(ir_infer_type(call_idx))
@@ -652,9 +864,14 @@ fn ir_emit_spawn_wrapper(call_idx: Int) -> Int:
     ir_emit_lambda_default_return()
     ir_leave_nested_func(saved)
 
+    replace_node(call_idx, call_node.kind, call_node.value, orig_call_children)
+    for owner, oi in saved_arg_owners:
+        an := get_node(owner)
+        replace_node(owner, an.kind, an.value, saved_arg_children[oi])
+
     closure_r := ir_reg()
     ir_emit("closure_ref {closure_r} {wrapper_name}")
-    ir_emit_lambda_capture_setup(closure_r, captures, false, capture_tids)
+    ir_emit_spawn_slot_setup(closure_r, slots)
     return closure_r
 
 fn ir_emit_spawn_expr(node: Node) -> Int:
@@ -3308,8 +3525,10 @@ fn ir_extract_fused_map_update_val(stmt_idx: Int, map_idx: Int, key_idx: Int) ->
 fn ir_subtree_may_release_opaque_rc(idx: Int) -> Bool:
     node := get_node(idx)
     kind := node.kind
-    if kind == "lambda" or kind == "spawn":
+    if kind == "lambda":
         return false
+    if kind == "spawn":
+        return true
     if kind == "defer" or kind == "errdefer" or kind == "if_let" or kind == "if_let_expr" or kind == "while_let" or kind == "elif_let_branch" or kind == "match_expr" or kind == "try" or kind == "try_expr" or kind == "unwrap" or kind == "catch_expr" or kind == "catch_block":
         return true
     if ir_is_binding_kind(kind):

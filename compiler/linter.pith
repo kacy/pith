@@ -629,7 +629,15 @@ fn lint_unclosed_resources(body_idx: Int):
 # held.
 fn lint_parking_in_locked(idx: Int, held: Int):
     node := get_node(idx)
-    if node.kind == "lambda" or node.kind == "spawn":
+    if node.kind == "lambda":
+        return
+    if node.kind == "spawn":
+        if node.children.len() > 0:
+            call := get_node(node.children[0])
+            for child, i in call.children:
+                if i == 0 and call.kind == "call" and get_node(child).kind == "ident":
+                    continue
+                lint_parking_in_locked(child, held)
         return
     if node.kind == "locked_stmt" and node.children.len() == 4:
         lint_parking_in_locked(node.children[0], held)

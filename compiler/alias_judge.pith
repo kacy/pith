@@ -8,9 +8,9 @@
 from ast import get_node, node_kind, node_value
 from checker_guards import is_one_lock_in, guarded_segment, guarded_lock_key, key_of_lock, guarded_type_key
 from program_graph import is_builtin_method, callback_builtin, builtin_args, builtin_calls, node_typings
-from alias_state import NO_GROUP, Roots, Cut, AliasEvent, AliasBody, AliasFlow, AliasSolve, STORED_IN_A_PART, IN_TWO_PLACES, push_source, sorted_keys, uf_find, AliasGroups, list_of, local_name, allowed_source, describe_source, reachable_groups, is_guard_source, report_error
+from alias_state import NO_GROUP, Roots, Cut, AliasEvent, AliasBody, AliasFlow, AliasSolve, STORED_IN_A_PART, IN_TWO_PLACES, push_source, sorted_keys, uf_find, AliasGroups, list_of, local_name, allowed_source, describe_source, reachable_groups, is_guard_source, is_param_source, report_error
 from alias_types import uses_parts, hides_parts, event_targets, node_may_share, call_arg, is_recursive, types_of_local, can_have_type
-from alias_tree import inside_block, used_again, parent_of, uses_outside
+from alias_tree import inside_block, used_again, is_used_after, parent_of, uses_outside
 from alias_events import names_global
 from alias_sources import alias_roots, add_call_cut, summary_of, can_change_parts
 from alias_guards import is_taken_out
@@ -34,6 +34,8 @@ struct Sink:
     each: Bool = false
     # the groups that only the lock of a guarded store reaches. they are no second holder.
     under_lock: List[Int] = []
+    # uses that may run after the store (direct returns under a `holding` lock)
+    ignored_uses: List[Int] = []
 
 # why the value of a node can't go to the sink `to`, or "". a sink that needs the value alone refuses
 # one that is used again or that something else holds. a frozen field refuses only what is changed or
@@ -72,6 +74,8 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
                 push_source(own_params, body.initial[m])
         for src in list_of(g.all, root):
             if not own_params.contains(src) and not allowed_source(src, guard):
+                if is_param_source(src) and param_group_in_groups(body, st, src, groups):
+                    continue
                 return describe_source(af, src)
         if not frozen_only and guard != "*" and st.frozen_roots.contains_key(root):
             return describe_source(af, st.frozen_roots[root])
@@ -95,9 +99,9 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
         owner := owner_left(af, body, st, members, r, frozen_only)
         if owner >= 0:
             return if st.built_with.contains_key(owner): "{name}, which {holder_name(members, owner)} also holds" else: "{holder_name(members, owner)}{note}, whose `drop` uses it"
-        if used_again(af, body, members, value):
+        if is_used_after(af, body, members, value, to.ignored_uses):
             if not frozen_only:
-                used := members.filter(fn(m: Int) => used_again(af, body, [m], value))
+                used := members.filter(fn(m: Int) => is_used_after(af, body, [m], value, to.ignored_uses))
                 why := if note == "": tie_note(st, root, groups) else: note
                 return "{holder_name(members, if used.is_empty(): members[0] else: used[0])}{why}, which this scope uses again"
             if g.mutated.contains_key(root):
@@ -124,6 +128,14 @@ fn value_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups,
             st.consumed.insert(src, to.code)
             st.given_at.insert(src, value)
     return ""
+
+# whether the parameter that `src` names belongs to one of `groups`, so the
+# loop in `value_refusal` checks that parameter and propagates it to `consumed`
+fn param_group_in_groups(body: AliasBody, st: AliasSolve, src: String, groups: List[Int]) -> Bool:
+    for decl, init_src in body.initial:
+        if init_src == src and groups.contains(uf_find(st, decl)):
+            return true
+    return false
 
 # one of the locals `members` that stays behind when a value with the roots `r` goes to somebody else,
 # and whose `drop` uses what the value has, or changes it when `only_changes` is set. or -1.
@@ -216,6 +228,28 @@ fn each_goes_to(af: AliasFlow, body: AliasBody, guard: String, loop_node: Int, m
         at = parent_of(body, at)
     return uses_outside(af, body, members, value).is_empty()
 
+# direct `return <name>` uses of `ev.b`'s locals when `body` is `holding` the
+# lock of `ev.a` and the lock is not released before the function returns
+fn holding_return_uses(body: AliasBody, ev: AliasEvent) -> List[Int]:
+    if ev.block < 0 or not get_node(body.decl).children.contains(ev.block):
+        return []
+    lock := guarded_lock_key(ev.a)
+    if lock == "":
+        return []
+    mut holds := false
+    for child in get_node(body.decl).children:
+        if node_kind(child) == "holding":
+            for p in get_node(child).children:
+                if key_of_lock(p) == lock:
+                    holds = true
+    if not holds:
+        return []
+    mut ignored: List[Int] := []
+    for rev in body.events:
+        if rev.kind == "return" and rev.block == ev.block and node_kind(rev.b) == "ident":
+            ignored.push(rev.b)
+    return ignored
+
 # why a value stored into a guarded collection is shared, or "". a value read
 # under the same guard lock stays there, when note_aliasing_guards saw it.
 fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> String:
@@ -227,7 +261,7 @@ fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
         return if ev.what == "": "" else: other_place(af, body, st, g, ev, guard)
     if ev.b < 0:
         return if allowed_source(ev.what, guard): "" else: describe_source(af, ev.what)
-    return value_refusal(af, body, st, g, ev.b, Sink(code: "E276", guard: guard, under_lock: groups_under_lock(af, body, st, g, ev)))
+    return value_refusal(af, body, st, g, ev.b, Sink(code: "E276", guard: guard, under_lock: groups_under_lock(af, body, st, g, ev), ignored_uses: holding_return_uses(body, ev)))
 
 # what else has the value that a called function puts in the guard of `ev` and in a second place, or ""
 fn other_place(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, guard: String) -> String:
@@ -309,13 +343,6 @@ pub fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroup
                 refused.insert(ev.b, true)
                 if af.reporting:
                     report_error(af, body, ev.b, "E248", "{ev.what} this value: it shares a buffer with {what}, and both tasks would reach it", fix_for(what, hand_over_fix(what)))
-        elif ev.kind == "task_read" and not refused.contains_key(ev.a) and node_may_share(af, ev.b):
-            # what the task reads must be moved, or be a value nothing
-            # changes, which both tasks may read at once
-            what := value_refusal(af, body, st, g, ev.b, Sink(code: "E248", guard: "*"))
-            if what != "" and af.reporting and (not read_only_local(st, g, alias_roots(af, st, ev.b), body) or cut_refusal(af, body, st, g, ev.b, true) != "" or is_given_away(af, body, st, ev)):
-                refused.insert(ev.a, true)
-                report_error(af, body, ev.b, "E248", "a spawned task evaluates the call itself, so this part of it reads a buffer it shares with {what}, while this scope may still change it", fix_for(what, "compute the argument before the spawn, such as `n := rows.len()` and then `spawn show(n)`, or move a local the scope does not use again"))
         elif ev.kind == "task_result" and af.reporting:
             r := Roots()
             for t in af.targets[ev.a]:
@@ -390,53 +417,3 @@ fn refuse_argument(af: AliasFlow, body: AliasBody, arg: Int, target: Int, code: 
 # a default, which can be in another file, at the call or the literal that uses it.
 fn init_place(af: AliasFlow, ev: AliasEvent) -> Int:
     return if inside_block(af, ev.site, ev.b): ev.b else: ev.site
-
-# whether a value reaches only locals of this function that nothing changes
-# in place, lets escape, or holds from outside: two tasks may read such a
-# value at once
-fn read_only_local(st: AliasSolve, g: AliasGroups, r: Roots, body: AliasBody) -> Bool:
-    if r.sources.len() > 0 or r.held_sources.len() > 0:
-        return false
-    groups := reachable_groups(st, r)
-    for root in groups:
-        if g.mutated.contains_key(root) or g.escaped.contains_key(root) or g.param_escaped.contains_key(root):
-            return false
-        for src in list_of(g.all, root):
-            if not src.starts_with("g") and not src.starts_with("z"):
-                return false
-        if g.members.contains_key(root):
-            for m in g.members[root]:
-                if body.initial.contains_key(m):
-                    return false
-        for h, i in st.holders:
-            if uf_find(st, st.held[i]) == root and not groups.contains(uf_find(st, h)):
-                return false
-    return true
-
-# whether the function gives what a task reads to somebody who can change it while the task still
-# reads: it returns the value, or lets another task or a lock have it.
-fn is_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve, read: AliasEvent) -> Bool:
-    mut spawned := read.a
-    while node_kind(spawned) != "spawn":
-        spawned = parent_of(body, spawned)
-    groups := reachable_groups(st, alias_roots(af, st, read.b))
-    for value in values_given_away(af, body, st):
-        if inside_block(af, spawned, value) or not node_may_share(af, value):
-            continue
-        for root in reachable_groups(st, alias_roots(af, st, value)):
-            if groups.contains(root):
-                return true
-    return false
-
-fn values_given_away(af: AliasFlow, body: AliasBody, st: AliasSolve) -> List[Int]:
-    mut values := st.guarded_stores.map(fn(ev: AliasEvent) => ev.b).filter(fn(value: Int) => value >= 0)
-    for ev in body.events:
-        if ",return,handoff,guarded_init,guarded_global_init,".contains(",{ev.kind},"):
-            values.push(ev.b)
-        elif ev.kind == "call" or ev.kind == "fv_call":
-            for t in event_targets(af, ev):
-                for key, code in summary_of(af, t).unwrap_or(af.nothing).consumed:
-                    arg := call_arg(af, ev.a, t, key)
-                    if code != "E248f" and arg >= 0:
-                        values.push(arg)
-    return values

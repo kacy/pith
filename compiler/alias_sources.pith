@@ -6,7 +6,7 @@
 
 from ast import get_node, node_kind
 from types import TypeKind, get_type_info, is_error_type
-from checker_guards import COLLECTION_MUTATORS, BUFFER_MUTATORS, guarded_lock_key, shard_of, guarded_type_key, is_frozen_field, is_guarded_field
+from checker_guards import COLLECTION_MUTATORS, BUFFER_MUTATORS, guarded_lock_key, shard_of, guarded_type_key, is_frozen_field, is_guarded_field, is_holding
 from checker_tables import parse_integer_string
 from program_graph import builtin_method_types, is_builtin_method, may_run_builtin, callback_builtin, called_builtin, called_method, builtin_args, builtin_calls, lambda_results, known_value, function_meant, STORING_METHODS, LIST_MUTATOR_BUILTINS, NAMED_DECLS, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, node_typings, used_defaults, made_with_drop, drop_method, holds_type, holds_itself
 from alias_state import SAME_RESULT, Roots, Cut, AliasSummary, AliasEvent, AliasBody, AliasFlow, AliasSolve, REMOVING_METHODS, PART_ACCESSORS, threadlocal_value, push_local, push_source, merge_roots, merge_cuts, uf_find, mark_site, mark_source_site, is_param_source, is_guard_source
@@ -108,7 +108,8 @@ pub fn collect_roots(af: AliasFlow, idx: Int, r: Roots):
         call_roots(af, idx, r)
         return
     if kind == "await":
-        push_source(r.sources, "x")
+        # awaiting takes the finished task's result once (a second await traps);
+        # task_result already rejects returning a global, frozen field, or drop cut.
         return
     if kind == "lambda" or kind == "spawn":
         return
@@ -294,7 +295,9 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
             # a value taken out of a guarded collection is no longer in it,
             # and was fresh when it was stored, so nothing else holds it
             tkey := guarded_type_key(receiver)
-            if REMOVING_METHODS.contains(",{method},") and tkey != "" and not af.aliasing_guards.contains_key(tkey) and not af.body_guard_peeks.contains_key(tkey):
+            body := af.bodies[af.current]
+            peeked := if is_holding(body.decl) or body.calls_holding: af.body_guard_peeks.contains_key(tkey) else: body.guard_peeks.contains_key(tkey)
+            if REMOVING_METHODS.contains(",{method},") and tkey != "" and not af.aliasing_guards.contains_key(tkey) and not peeked:
                 return
             for arg in builtin_args(idx):
                 part_roots(af, arg, r)

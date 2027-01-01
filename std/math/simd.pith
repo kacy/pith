@@ -1,0 +1,585 @@
+# std.math.simd - packed float32 buffers and SIMD vector distance kernels
+#
+# Stores dense 32-bit floats in contiguous native memory and computes dot
+# product, squared L2 distance, L2 distance, and cosine similarity or distance
+# with runtime-dispatched SIMD kernels (AVX-512F, AVX2+FMA, SSE2, NEON, or a
+# portable scalar fallback).
+
+import std.bytes as bytes
+import std.c as c
+
+extern "c":
+    fn free(memory: Pointer)
+    fn malloc(size: Int) -> Pointer
+    fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
+
+extern "pith":
+    fn pith_bytes_new(length: Int) -> Bytes
+    fn pith_runtime_error(code: Int) -> Int
+    fn pith_value_list(words: Pointer, count: Int, kind: Int) -> List[Float]
+    fn pith_f32_dot(a: Pointer, b: Pointer, dims: Int) -> Float
+    fn pith_f32_l2_sq(a: Pointer, b: Pointer, dims: Int) -> Float
+    fn pith_f32_cosine_similarity(a: Pointer, b: Pointer, dims: Int) -> Float
+    fn pith_f32_norm_sq(a: Pointer, dims: Int) -> Float
+    fn pith_f32_scale_inplace(a: Pointer, dims: Int, scale: Float)
+    fn pith_f32_pack_f64(dst: Pointer, src: Pointer, dims: Int)
+    fn pith_f32_unpack_f64(dst: Pointer, src: Pointer, dims: Int)
+
+# Minimum element capacity allocated when growing an empty buffer (64 bytes).
+MIN_CAP := 16
+
+# Largest element count whose byte size (`count * 4`) fits in a signed 64-bit Int.
+MAX_F32_ELEMENTS := 2305843009213693951
+
+# Largest element count whose `List[Float]` buffer (`count * 8`) fits in a signed 64-bit Int.
+MAX_F64_ELEMENTS := 1152921504606846975
+
+# Runtime trap code matching std.bytes out-of-memory handling.
+OUT_OF_MEMORY := 10
+
+# Chunk size in elements when staging f64 values for bulk SIMD packing.
+PACK_CHUNK := 256
+
+# Owned growable buffer of little-endian 32-bit floats.
+# Element counts (`count`, `cap`) are measured in 32-bit floats; the underlying
+# allocation holds `cap * 4` bytes inside a private std.c.Buffer so the sharing
+# checker tracks concurrent task access and memory is freed on Drop or free().
+pub struct Float32Buffer:
+    backing: c.Buffer?
+    start: Pointer
+    count: Int
+    cap: Int
+
+fn grow(buf: Float32Buffer, more: Int) -> Bool:
+    if more < 0:
+        return false
+    if more == 0:
+        return true
+    if more > MAX_F32_ELEMENTS - buf.count:
+        return false
+    needed := buf.count + more
+    if needed <= buf.cap:
+        return true
+    mut next_cap := MIN_CAP
+    if buf.cap > 0:
+        if buf.cap <= MAX_F32_ELEMENTS / 2:
+            next_cap = buf.cap * 2
+        else:
+            next_cap = MAX_F32_ELEMENTS
+    if next_cap < needed:
+        next_cap = needed
+    next_buf := c.buffer(next_cap * 4) catch:
+        return false
+    next_ptr := next_buf.pointer()
+    if buf.count > 0:
+        unsafe memcpy(next_ptr, buf.start, buf.count * 4)
+    buf.backing = next_buf
+    buf.start = next_ptr
+    buf.cap = next_cap
+    return true
+
+fn reserve(buf: Float32Buffer, more: Int):
+    if not grow(buf, more):
+        unsafe pith_runtime_error(OUT_OF_MEMORY)
+
+fn bytes_range_valid(data: Bytes, byte_off: Int, dims: Int) -> Bool:
+    if dims <= 0 or byte_off < 0:
+        return false
+    n := data.len()
+    if byte_off > n:
+        return false
+    return dims <= (n - byte_off) / 4
+
+fn cosine_similarity_raw(pa: Pointer, pb: Pointer, dims: Int) -> Float:
+    return unsafe pith_f32_cosine_similarity(pa, pb, dims)
+
+# Create an empty Float32Buffer without allocating storage.
+pub fn f32_buffer() -> Float32Buffer:
+    return Float32Buffer(none, Pointer(0), 0, 0)
+
+# Create an empty Float32Buffer preallocated for at least `cap` elements.
+pub fn f32_with_capacity(cap: Int) -> Float32Buffer:
+    buf := Float32Buffer(none, Pointer(0), 0, 0)
+    if cap > 0:
+        reserve(buf, cap)
+    return buf
+
+# Create a Float32Buffer containing `dims` zeros. Returns an empty buffer when
+# `dims <= 0`.
+pub fn f32_zeros(dims: Int) -> Float32Buffer:
+    if dims <= 0:
+        return Float32Buffer(none, Pointer(0), 0, 0)
+    if dims > MAX_F32_ELEMENTS:
+        unsafe pith_runtime_error(OUT_OF_MEMORY)
+    buf := f32_with_capacity(dims)
+    buf.count = dims
+    return buf
+
+# Pack a List[Float] into a newly allocated Float32Buffer.
+pub fn f32_from_list(xs: List[Float]) -> Float32Buffer:
+    buf := f32_with_capacity(xs.len())
+    buf.extend_list(xs)
+    return buf
+
+# Copy packed little-endian 32-bit float bytes into a new Float32Buffer.
+# Fails when `data.len()` is not a multiple of 4.
+pub fn f32_from_bytes(data: Bytes) -> Float32Buffer!:
+    n := data.len()
+    if n % 4 != 0:
+        fail "f32_from_bytes length must be a multiple of 4, got {n}"
+    if n == 0:
+        return Float32Buffer(none, Pointer(0), 0, 0)
+    dims := n / 4
+    buf := f32_with_capacity(dims)
+    unsafe memcpy(buf.start, data.pointer(), n)
+    buf.count = dims
+    return buf
+
+impl Float32Buffer:
+    # Number of 32-bit float elements stored in the buffer.
+    pub fn len() -> Int:
+        return self.count
+
+    # Return true when the buffer contains no elements.
+    pub fn is_empty() -> Bool:
+        return self.count == 0
+
+    # Read the element at `index` widened to Float, or 0.0 if out of bounds.
+    pub fn get(index: Int) -> Float:
+        if index < 0 or index >= self.count:
+            return 0.0
+        return unsafe self.start.load[Float32](index * 4)
+
+    # Read the element at `index` widened to Float, or none if out of bounds.
+    pub fn get_opt(index: Int) -> Float?:
+        if index < 0 or index >= self.count:
+            return none
+        return unsafe self.start.load[Float32](index * 4)
+
+    # Overwrite the element at `index` narrowed to 32-bit float. Returns false
+    # when `index` is out of bounds.
+    pub fn set(index: Int, value: Float) -> Bool:
+        if index < 0 or index >= self.count:
+            return false
+        unsafe self.start.store[Float32](value, index * 4)
+        return true
+
+    # Append a single float narrowed to 32-bit precision.
+    pub fn push(value: Float):
+        if self.count == self.cap:
+            reserve(self, 1)
+        unsafe self.start.store[Float32](value, self.count * 4)
+        self.count = self.count + 1
+
+    # Append every float from `xs`, converting each to 32-bit precision.
+    pub fn extend_list(xs: List[Float]):
+        n := xs.len()
+        if n == 0:
+            return
+        reserve(self, n)
+        base := self.count
+        if n <= 4:
+            for x, i in xs:
+                unsafe self.start.store[Float32](x, (base + i) * 4)
+            self.count = base + n
+            return
+        chunk_cap := min(n, PACK_CHUNK)
+        stage := unsafe malloc(chunk_cap * 8)
+        if stage.is_null():
+            for x, i in xs:
+                unsafe self.start.store[Float32](x, (base + i) * 4)
+            self.count = base + n
+            return
+        mut pos := 0
+        while pos < n:
+            take := min(chunk_cap, n - pos)
+            for j in 0..take:
+                unsafe stage.store[Float](xs[pos + j], j * 8)
+            unsafe pith_f32_pack_f64(self.start.offset((base + pos) * 4), stage, take)
+            pos += take
+        unsafe free(stage)
+        self.count = base + n
+
+    # Reset the logical length to 0 while keeping the allocated capacity.
+    pub fn clear():
+        self.count = 0
+
+    # Release the backing allocation early and reset the buffer to empty.
+    # Safe to call more than once; subsequent writes allocate fresh memory.
+    pub fn free():
+        self.backing = none
+        self.start = Pointer(0)
+        self.count = 0
+        self.cap = 0
+
+    # Return an independent deep copy of this buffer.
+    pub fn copy() -> Float32Buffer:
+        if self.count == 0:
+            return Float32Buffer(none, Pointer(0), 0, 0)
+        out := f32_with_capacity(self.count)
+        unsafe memcpy(out.start, self.start, self.count * 4)
+        out.count = self.count
+        return out
+
+    # Unpack all elements into a new List[Float].
+    pub fn to_list() -> List[Float]:
+        n := self.count
+        if n == 0:
+            return []
+        if n > MAX_F64_ELEMENTS:
+            unsafe pith_runtime_error(OUT_OF_MEMORY)
+        words := unsafe malloc(n * 8)
+        if words.is_null():
+            unsafe pith_runtime_error(OUT_OF_MEMORY)
+        unsafe pith_f32_unpack_f64(words, self.start, n)
+        return unsafe pith_value_list(words, n, 0)
+
+    # Copy the packed little-endian 32-bit float representation into a Bytes value.
+    pub fn to_bytes() -> Bytes:
+        if self.count == 0:
+            return bytes.empty()
+        byte_len := self.count * 4
+        out := unsafe pith_bytes_new(byte_len)
+        unsafe memcpy(out.pointer(), self.start, byte_len)
+        return out
+
+    # Compute the L2 (Euclidean) norm of the vector. Returns 0.0 when empty.
+    pub fn norm() -> Float:
+        if self.count == 0:
+            return 0.0
+        nsq := unsafe pith_f32_norm_sq(self.start, self.count)
+        if nsq != nsq:
+            return nsq
+        if nsq <= 0.0:
+            return 0.0
+        return sqrt(nsq)
+
+    # Divide every element in place by the L2 norm and return the original norm.
+    # Leaves the buffer unchanged and returns 0.0 when empty, zero, or NaN.
+    pub fn normalize() -> Float:
+        if self.count == 0:
+            return 0.0
+        nsq := unsafe pith_f32_norm_sq(self.start, self.count)
+        if nsq != nsq or nsq <= 0.0:
+            return 0.0
+        n := sqrt(nsq)
+        if n == 0.0 or n != n:
+            return 0.0
+        unsafe pith_f32_scale_inplace(self.start, self.count, 1.0 / n)
+        return n
+
+impl Drop for Float32Buffer:
+    fn drop():
+        self.backing = none
+        self.start = Pointer(0)
+        self.count = 0
+        self.cap = 0
+
+# Compute the dot product over `min(a.len(), b.len())` elements, or 0.0 if empty.
+pub fn dot_f32(a: Float32Buffer, b: Float32Buffer) -> Float:
+    dims := min(a.count, b.count)
+    if dims <= 0:
+        return 0.0
+    return unsafe pith_f32_dot(a.start, b.start, dims)
+
+# Compute the squared L2 distance over `min(a.len(), b.len())` elements, or 0.0 if empty.
+pub fn l2_sq_f32(a: Float32Buffer, b: Float32Buffer) -> Float:
+    dims := min(a.count, b.count)
+    if dims <= 0:
+        return 0.0
+    return unsafe pith_f32_l2_sq(a.start, b.start, dims)
+
+# Compute the L2 (Euclidean) distance over `min(a.len(), b.len())` elements, or 0.0 if empty.
+pub fn l2_f32(a: Float32Buffer, b: Float32Buffer) -> Float:
+    d := l2_sq_f32(a, b)
+    if d != d:
+        return d
+    if d <= 0.0:
+        return 0.0
+    return sqrt(d)
+
+# Compute the cosine similarity over `min(a.len(), b.len())` elements.
+# Returns 0.0 when empty or when either vector has zero norm.
+pub fn cosine_similarity_f32(a: Float32Buffer, b: Float32Buffer) -> Float:
+    dims := min(a.count, b.count)
+    if dims <= 0:
+        return 0.0
+    return cosine_similarity_raw(a.start, b.start, dims)
+
+# Compute the cosine distance (`1.0 - cosine_similarity_f32`) over `min(a.len(), b.len())`
+# elements. Returns 1.0 when empty or when either vector has zero norm.
+pub fn cosine_distance_f32(a: Float32Buffer, b: Float32Buffer) -> Float:
+    dims := min(a.count, b.count)
+    if dims <= 0:
+        return 1.0
+    return 1.0 - cosine_similarity_raw(a.start, b.start, dims)
+
+# Compute the dot product of two packed little-endian float32 vectors stored inside
+# Bytes arenas at `a_byte_off` and `b_byte_off`. Returns 0.0 when `dims <= 0`, either
+# offset is negative, or either range exceeds its buffer.
+pub fn dot_f32_bytes(a: Bytes, a_byte_off: Int, b: Bytes, b_byte_off: Int, dims: Int) -> Float:
+    if not bytes_range_valid(a, a_byte_off, dims) or not bytes_range_valid(b, b_byte_off, dims):
+        return 0.0
+    return unsafe pith_f32_dot(a.pointer().offset(a_byte_off), b.pointer().offset(b_byte_off), dims)
+
+# Compute the squared L2 distance between two packed little-endian float32 vectors
+# stored inside Bytes arenas. Returns 0.0 when out of bounds or `dims <= 0`.
+pub fn l2_sq_f32_bytes(a: Bytes, a_byte_off: Int, b: Bytes, b_byte_off: Int, dims: Int) -> Float:
+    if not bytes_range_valid(a, a_byte_off, dims) or not bytes_range_valid(b, b_byte_off, dims):
+        return 0.0
+    return unsafe pith_f32_l2_sq(a.pointer().offset(a_byte_off), b.pointer().offset(b_byte_off), dims)
+
+# Compute the cosine similarity between two packed little-endian float32 vectors
+# stored inside Bytes arenas. Returns 0.0 when out of bounds, `dims <= 0`, or zero norm.
+pub fn cosine_similarity_f32_bytes(a: Bytes, a_byte_off: Int, b: Bytes, b_byte_off: Int, dims: Int) -> Float:
+    if not bytes_range_valid(a, a_byte_off, dims) or not bytes_range_valid(b, b_byte_off, dims):
+        return 0.0
+    return cosine_similarity_raw(a.pointer().offset(a_byte_off), b.pointer().offset(b_byte_off), dims)
+
+# Compute the cosine distance between two packed little-endian float32 vectors
+# stored inside Bytes arenas. Returns 1.0 when out of bounds, `dims <= 0`, or zero norm.
+pub fn cosine_distance_f32_bytes(a: Bytes, a_byte_off: Int, b: Bytes, b_byte_off: Int, dims: Int) -> Float:
+    if not bytes_range_valid(a, a_byte_off, dims) or not bytes_range_valid(b, b_byte_off, dims):
+        return 1.0
+    return 1.0 - cosine_similarity_raw(a.pointer().offset(a_byte_off), b.pointer().offset(b_byte_off), dims)
+
+# Compute the dot product between a Float32Buffer query and a packed float32 vector
+# inside a Bytes arena at `b_byte_off`. Returns 0.0 when out of bounds or `dims <= 0`.
+pub fn dot_f32_buf_bytes(a: Float32Buffer, b: Bytes, b_byte_off: Int, dims: Int) -> Float:
+    if dims <= 0 or dims > a.count or not bytes_range_valid(b, b_byte_off, dims):
+        return 0.0
+    return unsafe pith_f32_dot(a.start, b.pointer().offset(b_byte_off), dims)
+
+# Compute the squared L2 distance between a Float32Buffer query and a packed float32
+# vector inside a Bytes arena at `b_byte_off`. Returns 0.0 when out of bounds or `dims <= 0`.
+pub fn l2_sq_f32_buf_bytes(a: Float32Buffer, b: Bytes, b_byte_off: Int, dims: Int) -> Float:
+    if dims <= 0 or dims > a.count or not bytes_range_valid(b, b_byte_off, dims):
+        return 0.0
+    return unsafe pith_f32_l2_sq(a.start, b.pointer().offset(b_byte_off), dims)
+
+# Compute the cosine similarity between a Float32Buffer query and a packed float32
+# vector inside a Bytes arena at `b_byte_off`. Returns 0.0 when out of bounds, `dims <= 0`,
+# or either vector has zero norm.
+pub fn cosine_similarity_f32_buf_bytes(a: Float32Buffer, b: Bytes, b_byte_off: Int, dims: Int) -> Float:
+    if dims <= 0 or dims > a.count or not bytes_range_valid(b, b_byte_off, dims):
+        return 0.0
+    return cosine_similarity_raw(a.start, b.pointer().offset(b_byte_off), dims)
+
+# Compute the cosine distance between a Float32Buffer query and a packed float32
+# vector inside a Bytes arena at `b_byte_off`. Returns 1.0 when out of bounds, `dims <= 0`,
+# or either vector has zero norm.
+pub fn cosine_distance_f32_buf_bytes(a: Float32Buffer, b: Bytes, b_byte_off: Int, dims: Int) -> Float:
+    if dims <= 0 or dims > a.count or not bytes_range_valid(b, b_byte_off, dims):
+        return 1.0
+    return 1.0 - cosine_similarity_raw(a.start, b.pointer().offset(b_byte_off), dims)
+
+fn abs_f(x: Float) -> Float:
+    return if x < 0.0: 0.0 - x else: x
+
+fn close(got: Float, expected: Float, tol: Float) -> Bool:
+    return abs_f(got - expected) <= tol
+
+test "Float32Buffer lifecycle, indexing, copy, bytes, and list roundtrip":
+    empty := f32_buffer()
+    assert_eq(empty.len(), 0)
+    assert(empty.is_empty())
+    assert_eq(empty.get(0), 0.0)
+    assert_eq(empty.get(-1), 0.0)
+    assert(empty.get_opt(0) == none)
+    assert(not empty.set(0, 1.0))
+    assert_eq(empty.to_list().len(), 0)
+    assert_eq(empty.to_bytes().len(), 0)
+    assert_eq(empty.norm(), 0.0)
+    assert_eq(empty.normalize(), 0.0)
+
+    zeros := f32_zeros(5)
+    assert_eq(zeros.len(), 5)
+    assert(not zeros.is_empty())
+    for i in 0..5:
+        assert_eq(zeros.get(i), 0.0)
+    assert_eq(f32_zeros(0).len(), 0)
+    assert_eq(f32_zeros(-3).len(), 0)
+
+    buf := f32_with_capacity(2)
+    buf.push(1.5)
+    buf.push(-2.25)
+    buf.push(3.0)
+    assert_eq(buf.len(), 3)
+    assert_eq(buf.get(0), 1.5)
+    assert_eq(buf.get(1), -2.25)
+    assert_eq(buf.get(2), 3.0)
+    assert_eq(buf.get_opt(1).unwrap_or(0.0), -2.25)
+    assert(buf.get_opt(3) == none)
+    assert(buf.set(1, 4.0))
+    assert(not buf.set(-1, 1.0))
+    assert(not buf.set(3, 1.0))
+    assert_eq(buf.get(1), 4.0)
+
+    cloned := buf.copy()
+    assert(cloned.set(0, 99.0))
+    assert_eq(buf.get(0), 1.5)
+    assert_eq(cloned.get(0), 99.0)
+
+    packed := buf.to_bytes()
+    assert_eq(packed.len(), 12)
+    rebuilt := f32_from_bytes(packed)!
+    assert_eq(rebuilt.to_list(), [1.5, 4.0, 3.0])
+
+    # Non-multiple-of-4 byte lengths fail cleanly.
+    bad := bytes.from_string_utf8("abc")
+    assert(f32_from_bytes(bad).is_err)
+    assert_eq(f32_from_bytes(bytes.empty())!.len(), 0)
+
+    # Clear keeps buffer usable; free is idempotent and reusable.
+    buf.clear()
+    assert_eq(buf.len(), 0)
+    buf.extend_list([])
+    assert_eq(buf.len(), 0)
+    buf.extend_list([10.0, 20.0, 30.0])
+    buf.extend_list([40.0, 50.0, 60.0, 70.0, 80.0])
+    assert_eq(buf.to_list(), [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0])
+
+    # Multi-chunk extend_list across PACK_CHUNK (256) boundary.
+    mut big_list: List[Float] := []
+    for i in 0..300:
+        big_list.push(i.to_float() * 0.5)
+    buf.extend_list(big_list)
+    assert_eq(buf.len(), 308)
+    assert_eq(buf.get(7), 80.0)
+    assert_eq(buf.get(8), 0.0)
+    assert_eq(buf.get(307), 149.5)
+
+    buf.free()
+    buf.free()
+    assert_eq(buf.len(), 0)
+    buf.push(7.5)
+    assert_eq(buf.to_list(), [7.5])
+
+    # Mismatched lengths use min(a.len(), b.len()).
+    short := f32_from_list([1.0, 2.0])
+    long := f32_from_list([3.0, 4.0, 100.0, 200.0])
+    assert_eq(dot_f32(short, long), 11.0)
+    assert_eq(l2_sq_f32(short, long), 8.0)
+    assert(close(l2_f32(short, long), sqrt(8.0), 0.0001))
+    assert(close(cosine_similarity_f32(short, long), 11.0 / (sqrt(5.0) * 5.0), 0.0001))
+    assert(close(cosine_distance_f32(short, long), 1.0 - 11.0 / (sqrt(5.0) * 5.0), 0.0001))
+    assert_eq(dot_f32(short, f32_buffer()), 0.0)
+    assert_eq(cosine_distance_f32(short, f32_buffer()), 1.0)
+
+test "SIMD distance kernels match scalar reference across dimensions":
+    dims_list := [1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 64, 128, 384, 1536]
+    for dims in dims_list:
+        mut la: List[Float] := []
+        mut lb: List[Float] := []
+        mut ref_dot := 0.0
+        mut ref_l2 := 0.0
+        mut ref_na := 0.0
+        mut ref_nb := 0.0
+        for i in 0..dims:
+            # Exact dyadic values avoid f64->f32 rounding drift in the reference.
+            va := (((i * 7) % 19) - 9).to_float() * 0.25
+            vb := (((i * 11) % 23) - 11).to_float() * 0.25
+            la.push(va)
+            lb.push(vb)
+            ref_dot = ref_dot + va * vb
+            d := va - vb
+            ref_l2 = ref_l2 + d * d
+            ref_na = ref_na + va * va
+            ref_nb = ref_nb + vb * vb
+        a := f32_from_list(la)
+        b := f32_from_list(lb)
+        tol := 0.001 * (1.0 + ref_na + ref_nb)
+        assert(close(dot_f32(a, b), ref_dot, tol))
+        assert(close(l2_sq_f32(a, b), ref_l2, tol))
+        assert(close(l2_f32(a, b), sqrt(ref_l2), 0.001 * (1.0 + sqrt(ref_l2))))
+        assert(close(a.norm(), sqrt(ref_na), 0.001 * (1.0 + sqrt(ref_na))))
+        ref_cos := if ref_na > 0.0 and ref_nb > 0.0: ref_dot / (sqrt(ref_na) * sqrt(ref_nb)) else: 0.0
+        assert(close(cosine_similarity_f32(a, b), ref_cos, 0.0001))
+        assert(close(cosine_distance_f32(a, b), 1.0 - ref_cos, 0.0001))
+
+test "normalize scales vectors in place and handles zero and NaN":
+    v := f32_from_list([3.0, 4.0])
+    orig := v.normalize()
+    assert(close(orig, 5.0, 0.0001))
+    assert(close(v.get(0), 0.6, 0.0001))
+    assert(close(v.get(1), 0.8, 0.0001))
+    assert(close(v.norm(), 1.0, 0.0001))
+
+    z := f32_zeros(64)
+    assert_eq(z.normalize(), 0.0)
+    assert_eq(cosine_similarity_f32(v, z), 0.0)
+    assert_eq(cosine_distance_f32(v, z), 1.0)
+
+    nan_buf := f32_from_list([0.0 / 0.0, 1.0])
+    assert_eq(nan_buf.normalize(), 0.0)
+
+test "arena Bytes and mixed buf/Bytes kernels handle unaligned offsets and bounds":
+    va := f32_from_list([1.0, -2.0, 3.0, -4.0, 5.0, -6.0, 7.0, -8.0, 9.0])
+    vb := f32_from_list([0.5, 1.5, -2.5, 3.5, -4.5, 5.5, -6.5, 7.5, -8.5])
+    ba := va.to_bytes()
+    bb := vb.to_bytes()
+
+    # Prefix with 1, 2, or 3 padding bytes to exercise unaligned SIMD loads.
+    for pad in 0..4:
+        abuf := bytes.buffer()
+        for p in 0..pad:
+            abuf.write_byte(170)!
+        abuf.write(ba)!
+        abuf.write(bb)!
+        arena := abuf.take_bytes()
+
+        off_a := pad
+        off_b := pad + ba.len()
+        dims := 9
+
+        assert(close(dot_f32_bytes(arena, off_a, arena, off_b, dims), dot_f32(va, vb), 0.0001))
+        assert(close(l2_sq_f32_bytes(arena, off_a, arena, off_b, dims), l2_sq_f32(va, vb), 0.0001))
+        assert(close(cosine_similarity_f32_bytes(arena, off_a, arena, off_b, dims), cosine_similarity_f32(va, vb), 0.0001))
+        assert(close(cosine_distance_f32_bytes(arena, off_a, arena, off_b, dims), cosine_distance_f32(va, vb), 0.0001))
+
+        assert(close(dot_f32_buf_bytes(va, arena, off_b, dims), dot_f32(va, vb), 0.0001))
+        assert(close(l2_sq_f32_buf_bytes(va, arena, off_b, dims), l2_sq_f32(va, vb), 0.0001))
+        assert(close(cosine_similarity_f32_buf_bytes(va, arena, off_b, dims), cosine_similarity_f32(va, vb), 0.0001))
+        assert(close(cosine_distance_f32_buf_bytes(va, arena, off_b, dims), cosine_distance_f32(va, vb), 0.0001))
+
+    # Strict bounds and overflow guards never read past the buffer or trap.
+    huge := 9223372036854775807
+    assert_eq(dot_f32_bytes(ba, -1, bb, 0, 1), 0.0)
+    assert_eq(dot_f32_bytes(ba, 0, bb, -1, 1), 0.0)
+    assert_eq(dot_f32_bytes(ba, 0, bb, 0, 0), 0.0)
+    assert_eq(dot_f32_bytes(ba, 0, bb, 0, -4), 0.0)
+    assert_eq(dot_f32_bytes(ba, 0, bb, 0, 10), 0.0)
+    assert_eq(dot_f32_bytes(ba, 0, bb, 0, huge), 0.0)
+    assert_eq(dot_f32_bytes(ba, huge, bb, 0, 1), 0.0)
+    assert_eq(l2_sq_f32_bytes(ba, 33, bb, 0, 1), 0.0)
+    assert_eq(cosine_similarity_f32_bytes(ba, 0, bb, 0, 10), 0.0)
+    assert_eq(cosine_distance_f32_bytes(ba, 0, bb, 0, 10), 1.0)
+    assert_eq(cosine_distance_f32_bytes(ba, 0, bb, 0, huge), 1.0)
+
+    assert_eq(dot_f32_buf_bytes(va, bb, 0, 10), 0.0)
+    assert_eq(dot_f32_buf_bytes(va, bb, 0, huge), 0.0)
+    assert_eq(l2_sq_f32_buf_bytes(va, bb, -4, 1), 0.0)
+    assert_eq(cosine_similarity_f32_buf_bytes(va, bb, 0, 10), 0.0)
+    assert_eq(cosine_distance_f32_buf_bytes(va, bb, 0, 10), 1.0)
+    assert_eq(cosine_distance_f32_buf_bytes(va, bb, 0, 0), 1.0)
+
+test "concurrent green tasks compute SIMD distances safely":
+    mut tasks: List[Task[Float]] := []
+    for t in 0..8:
+        seed := t + 1
+        tasks.push(spawn fn() -> Float:
+            mut xs: List[Float] := []
+            mut ys: List[Float] := []
+            for i in 0..128:
+                xs.push(((i + seed) % 7).to_float() * 0.5)
+                ys.push(((i * 3 + seed) % 5).to_float() * 0.5)
+            a := f32_from_list(xs)
+            b := f32_from_list(ys)
+            mut acc := 0.0
+            for k in 0..50:
+                acc = acc + cosine_distance_f32(a, b) + l2_sq_f32(a, b) + dot_f32(a, b)
+            return acc
+        ())
+    for task in tasks:
+        total := await task
+        assert(total > 0.0)

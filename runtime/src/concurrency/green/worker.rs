@@ -225,11 +225,11 @@ pub(super) enum WaitingTurn {
 /// first. a preempted task and a task that has never run then wait a bounded
 /// number of turns, even on a worker whose pinned queue never empties. returns
 /// `None` if the whole pool is momentarily empty.
-pub(super) fn find_work(
+fn find_work(
     index: usize,
     turn: Option<WaitingTurn>,
     watch: &mut PinWatch,
-) -> Option<TaskId> {
+) -> Option<(TaskId, bool)> {
     let sched = scheduler();
 
     let waiting = match turn {
@@ -237,19 +237,19 @@ pub(super) fn find_work(
         Some(WaitingTurn::Fresh) => pop_fresh(index).or_else(|| pop_deferred(index)),
         None => None,
     };
-    if waiting.is_some() {
-        return waiting;
+    if let Some(id) = waiting {
+        return Some((id, false));
     }
 
     // pinned first: these are woken tasks this worker must resume itself.
     // check the owner-private lock-free `runnext` slot first, then the shared
     // `pinned` fifo (respecting `MAX_AFFINITY_STREAK`).
     if let Some(id) = pop_pinned(index) {
-        return Some(id);
+        return Some((id, true));
     }
 
     if let Some(id) = pop_fresh(index) {
-        return Some(id);
+        return Some((id, false));
     }
 
     // steal from a started peer. start at a pseudo-random offset so workers do
@@ -267,7 +267,7 @@ pub(super) fn find_work(
             }
             if let Some(id) = sched.workers[victim].local.steal_half(own) {
                 debug_assert_stealable(id);
-                return Some(id);
+                return Some((id, false));
             }
         }
 
@@ -277,7 +277,7 @@ pub(super) fn find_work(
             let victim = (start + k) % active;
             if victim != index {
                 if let Some(id) = steal_pinned(victim, index, watch) {
-                    return Some(id);
+                    return Some((id, true));
                 }
             }
         }
@@ -289,7 +289,7 @@ pub(super) fn find_work(
     // nothing else: no owned woken work, no fresh work anywhere to run or steal.
     // this is what lets the other tasks on this worker make progress before the
     // hog runs again.
-    pop_deferred(index)
+    pop_deferred(index).map(|id| (id, false))
 }
 
 /// take a woken task owned by worker `index`: its lock-free owner-private
@@ -519,8 +519,18 @@ pub(super) fn park(index: usize, timeout: Duration) -> bool {
     // never sleep.
     worker.parked.store(true, AtomicOrdering::SeqCst);
     sched.parked_workers.fetch_add(1, AtomicOrdering::SeqCst);
+    if index < 64 {
+        sched
+            .parked_mask
+            .fetch_or(1u64 << index, AtomicOrdering::Release);
+    }
     // one last check: if work appeared or a cycle-GC stop is pending, don't sleep.
     if has_any_work(index) || crate::cycle::stop_requested() {
+        if index < 64 {
+            sched
+                .parked_mask
+                .fetch_and(!(1u64 << index), AtomicOrdering::Relaxed);
+        }
         sched.parked_workers.fetch_sub(1, AtomicOrdering::SeqCst);
         worker.parked.store(false, AtomicOrdering::SeqCst);
         return false;
@@ -537,6 +547,11 @@ pub(super) fn park(index: usize, timeout: Duration) -> bool {
         let _native = crate::cycle::native_bracket();
         crate::netpoll::idle_wait(index, timeout)
     };
+    if index < 64 {
+        sched
+            .parked_mask
+            .fetch_and(!(1u64 << index), AtomicOrdering::Relaxed);
+    }
     sched.parked_workers.fetch_sub(1, AtomicOrdering::SeqCst);
     worker.parked.store(false, AtomicOrdering::SeqCst);
     if stats_on() {
@@ -571,14 +586,14 @@ pub(super) const POLL_EVERY: u32 = 61;
 /// spinning neither pays `SeqCst` barriers nor hammers queue locks on the peer
 /// this worker is waiting on; `Instant::now()` is sampled every 256 pauses (4
 /// probe rounds) instead of every 64.
-pub(super) fn spin_for_work(index: usize) -> bool {
+pub(super) fn spin_for_work(index: usize, check_stealable: bool) -> bool {
     let deadline = Instant::now() + PARK_SPIN;
     let mut rounds: u32 = 0;
     loop {
         for _ in 0..64 {
             std::hint::spin_loop();
         }
-        if has_any_work_hint(index) {
+        if has_any_work_hint(index, check_stealable) {
             return true;
         }
         rounds = rounds.wrapping_add(1);
@@ -591,7 +606,7 @@ pub(super) fn spin_for_work(index: usize) -> bool {
 /// relaxed work-availability hint for `spin_for_work`. correctness of parking
 /// does not depend on this; `park()` runs the authoritative `SeqCst` Dekker
 /// check via `has_any_work`.
-pub(super) fn has_any_work_hint(index: usize) -> bool {
+pub(super) fn has_any_work_hint(index: usize, check_stealable: bool) -> bool {
     if with_worker_cache(index, |cache| cache.runnext.is_some()).unwrap_or(false) {
         return true;
     }
@@ -600,7 +615,7 @@ pub(super) fn has_any_work_hint(index: usize) -> bool {
     if worker.pinned_total.load(AtomicOrdering::Relaxed) != 0 {
         return true;
     }
-    if any_stealable_relaxed() {
+    if check_stealable && any_stealable_relaxed() {
         return true;
     }
     worker.deferred_len.load(AtomicOrdering::Relaxed) != 0
@@ -659,12 +674,15 @@ pub(super) fn worker_loop(index: usize, cycle_slot: Option<Arc<crate::cycle::Mut
     // when it runs out of work, or inherits one from the `wake_searcher` that
     // woke it, and gives it up when it finds a task or parks.
     let mut searching = false;
-    let worker = &scheduler().workers[index];
+    let sched = scheduler();
+    let worker = &sched.workers[index];
+    let max_searchers = (sched.size / 2).clamp(1, 4);
     let mut since_poll: u32 = 0;
     // set on the same count as the socket poll: the next `find_work` serves
     // one preempted or fresh task ahead of everything else.
     let mut waiting_turn = None;
     let mut last_turn = WaitingTurn::Fresh;
+    let mut had_pinned = false;
     let mut watch = PinWatch::new();
     loop {
         if worker.search_token.load(AtomicOrdering::Acquire)
@@ -672,13 +690,14 @@ pub(super) fn worker_loop(index: usize, cycle_slot: Option<Arc<crate::cycle::Mut
         {
             if searching {
                 // already counted: the slot the waker took is one too many.
-                scheduler().searching.fetch_sub(1, AtomicOrdering::SeqCst);
+                sched.searching.fetch_sub(1, AtomicOrdering::SeqCst);
             }
             searching = true;
         }
         match find_work(index, waiting_turn.take(), &mut watch) {
-            Some(id) => {
+            Some((id, from_pinned)) => {
                 idle_timeout = PARK_TIMEOUT_MIN;
+                had_pinned = from_pinned;
                 if searching {
                     searching = false;
                     stop_searching();
@@ -720,29 +739,36 @@ pub(super) fn worker_loop(index: usize, cycle_slot: Option<Arc<crate::cycle::Mut
                 if crate::netpoll::poll_ready(index) {
                     continue;
                 }
-                // an idle worker is about to look at the stealable queues
-                // until it parks, so it counts as a searcher: a spawn in that
-                // window need not wake anyone else.
-                if !searching {
+                // Cap concurrent stealable-queue searchers so many idle cores
+                // do not storm `sched.searching` and `injector.head` during
+                // short bursts; workers that were running pinned tasks still
+                // spin on their own local pinned queue for split-pipeline latency.
+                if !searching && sched.searching.load(AtomicOrdering::Relaxed) < max_searchers {
                     searching = true;
-                    scheduler().searching.fetch_add(1, AtomicOrdering::SeqCst);
+                    sched.searching.fetch_add(1, AtomicOrdering::SeqCst);
                 }
-                // a worker still at the floor timeout was running a moment ago,
-                // so a handoff aimed at it is plausibly already in flight and
-                // worth a bounded look before paying a park/futex round trip.
-                if idle_timeout == PARK_TIMEOUT_MIN && spin_for_work(index) {
-                    continue;
+                if idle_timeout == PARK_TIMEOUT_MIN {
+                    if searching {
+                        if spin_for_work(index, true) {
+                            continue;
+                        }
+                    } else if had_pinned && spin_for_work(index, false) {
+                        continue;
+                    }
                 }
-                // give the slot up before the last look at the queues, so a
-                // spawn racing with this either sees no searcher and wakes a
-                // worker, or lands before the look below and is seen by it.
-                searching = false;
-                scheduler().searching.fetch_sub(1, AtomicOrdering::SeqCst);
-                // a task behind a call needs no look when this worker watches a
-                // peer already: it takes another one shortly, below.
-                if any_stealable() || (!watch.watching && any_behind_call()) {
-                    continue;
+                if searching {
+                    // give the slot up before the last look at the queues, so a
+                    // spawn racing with this either sees no searcher and wakes a
+                    // worker, or lands before the look below and is seen by it.
+                    searching = false;
+                    sched.searching.fetch_sub(1, AtomicOrdering::SeqCst);
+                    // a task behind a call needs no look when this worker watches a
+                    // peer already: it takes another one shortly, below.
+                    if any_stealable() || (!watch.watching && any_behind_call()) {
+                        continue;
+                    }
                 }
+                had_pinned = false;
                 // a peer this worker is watching for a stuck task needs a
                 // second look once `PIN_STEAL_WAIT` has passed, so the worker
                 // sleeps for that long instead of its backed-off timeout. a

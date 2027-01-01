@@ -143,8 +143,12 @@ pub(crate) unsafe fn with_bytes3<R>(
     .flatten()
 }
 
-/// Maximum `Vec<u8>` capacity retained inside a pooled `PithBytes` shell.
-const BYTES_POOL_MAX_CAP: usize = 4096;
+/// Maximum `Vec<u8>` capacity retained inside the small pooled `PithBytes` shell bucket.
+/// Keeping this at 256 prevents small long-lived slices (such as KV map keys/values)
+/// from pinning multi-kilobyte network or directory buffers in memory.
+const BYTES_SMALL_POOL_MAX_CAP: usize = 256;
+/// Maximum `Vec<u8>` capacity retained inside the large pooled `PithBytes` shell bucket.
+const BYTES_POOL_MAX_CAP: usize = 16384;
 
 pub(crate) fn pith_bytes_from_vec(data: Vec<u8>) -> i64 {
     crate::perf_stats!(PERF_BYTES_ALLOCS += 1, PERF_BYTES_ALLOC_BYTES += data.len());
@@ -181,7 +185,16 @@ pub(crate) fn pith_bytes_from_vec(data: Vec<u8>) -> i64 {
 fn bytes_with_room(len: usize) -> Option<i64> {
     crate::perf_stats!(PERF_BYTES_ALLOCS += 1, PERF_BYTES_ALLOC_BYTES += len);
     crate::alloc_sites::record("bytes");
-    let pooled = crate::runtime_core::pool::bytes_shell_pool_take();
+    let pooled = if len > BYTES_SMALL_POOL_MAX_CAP && len <= BYTES_POOL_MAX_CAP {
+        let large = crate::runtime_core::pool::bytes_large_shell_pool_take();
+        if !large.is_null() {
+            large
+        } else {
+            crate::runtime_core::pool::bytes_shell_pool_take()
+        }
+    } else {
+        crate::runtime_core::pool::bytes_shell_pool_take()
+    };
     let mut shell = if pooled.is_null() {
         Box::new(PithBytes {
             data_ptr: std::ptr::null(),
@@ -200,6 +213,76 @@ fn bytes_with_room(len: usize) -> Option<i64> {
     shell.rc = std::sync::atomic::AtomicU32::new(1);
     shell.magic = BYTES_MAGIC;
     Some(Box::into_raw(shell) as i64)
+}
+
+/// Build an immutable `PithBytes` by populating a recycled `Vec<u8>` from a
+/// pooled shell when available. On `Err`, returns the cleared shell to the pool
+/// so errors avoid heap churn.
+pub(crate) fn pith_bytes_build_with<E>(
+    f: impl FnOnce(&mut Vec<u8>) -> Result<(), E>,
+) -> Result<i64, E> {
+    let large = crate::runtime_core::pool::bytes_large_shell_pool_take();
+    let pooled = if !large.is_null() {
+        large
+    } else {
+        crate::runtime_core::pool::bytes_shell_pool_take()
+    };
+    let mut shell = if pooled.is_null() {
+        Box::new(PithBytes {
+            data_ptr: std::ptr::null(),
+            data_len: 0,
+            data: Vec::new(),
+            rc: std::sync::atomic::AtomicU32::new(1),
+            magic: BYTES_MAGIC,
+        })
+    } else {
+        // SAFETY: `pooled` is an unowned recycled `PithBytes` box with empty `data`.
+        unsafe { Box::from_raw(pooled as *mut PithBytes) }
+    };
+    shell.data.clear();
+    match f(&mut shell.data) {
+        Ok(()) => {
+            crate::perf_stats!(
+                PERF_BYTES_ALLOCS += 1,
+                PERF_BYTES_ALLOC_BYTES += shell.data.len()
+            );
+            crate::alloc_sites::record("bytes");
+            shell.data_ptr = shell.data.as_ptr();
+            shell.data_len = shell.data.len();
+            shell.rc = std::sync::atomic::AtomicU32::new(1);
+            shell.magic = BYTES_MAGIC;
+            Ok(Box::into_raw(shell) as i64)
+        }
+        Err(err) => {
+            shell.data.clear();
+            shell.data_ptr = std::ptr::null();
+            shell.data_len = 0;
+            shell.magic = 0;
+            if !crate::quarantine::on() {
+                let cap = shell.data.capacity();
+                if cap > BYTES_POOL_MAX_CAP {
+                    shell.data = Vec::new();
+                }
+                let raw = Box::into_raw(shell) as *mut u8;
+                let kept = if cap > BYTES_SMALL_POOL_MAX_CAP && cap <= BYTES_POOL_MAX_CAP {
+                    if crate::runtime_core::pool::bytes_large_shell_pool_return(raw) {
+                        true
+                    } else {
+                        // SAFETY: `raw` was not accepted by the large pool; shrink and try small pool.
+                        unsafe { (*(raw as *mut PithBytes)).data = Vec::new() };
+                        crate::runtime_core::pool::bytes_shell_pool_return(raw)
+                    }
+                } else {
+                    crate::runtime_core::pool::bytes_shell_pool_return(raw)
+                };
+                if !kept {
+                    // SAFETY: pool did not accept `raw`, so reclaim the box.
+                    unsafe { drop(Box::from_raw(raw as *mut PithBytes)) };
+                }
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Build an immutable `PithBytes` copying from `slice`.
@@ -233,7 +316,7 @@ pub extern "C" fn pith_bytes_new(length: i64) -> i64 {
 }
 
 /// The largest storage that is kept for a later `ByteBuffer`.
-const STORAGE_POOL_MAX: i64 = 4096;
+const STORAGE_POOL_MAX: i64 = 16384;
 
 /// Storage that an earlier `ByteBuffer` of this thread left, whose first word is its size,
 /// or null.
@@ -373,15 +456,27 @@ unsafe fn bytes_free_last<const HOOKED: bool>(ptr: *mut PithBytes) {
         // scrub the magic so stale handles fail the validity check
         (*ptr).magic = 0;
         if !HOOKED || !crate::quarantine::on() {
-            if (*ptr).data.capacity() > BYTES_POOL_MAX_CAP {
-                (*ptr).data = Vec::new();
-            } else {
-                (*ptr).data.clear();
-            }
+            let cap = (*ptr).data.capacity();
             (*ptr).data_ptr = std::ptr::null();
             (*ptr).data_len = 0;
-            if crate::runtime_core::pool::bytes_shell_pool_return(ptr as *mut u8) {
-                return;
+            if cap > BYTES_SMALL_POOL_MAX_CAP && cap <= BYTES_POOL_MAX_CAP {
+                (*ptr).data.clear();
+                if crate::runtime_core::pool::bytes_large_shell_pool_return(ptr as *mut u8) {
+                    return;
+                }
+                (*ptr).data = Vec::new();
+                if crate::runtime_core::pool::bytes_shell_pool_return(ptr as *mut u8) {
+                    return;
+                }
+            } else {
+                if cap > BYTES_POOL_MAX_CAP {
+                    (*ptr).data = Vec::new();
+                } else {
+                    (*ptr).data.clear();
+                }
+                if crate::runtime_core::pool::bytes_shell_pool_return(ptr as *mut u8) {
+                    return;
+                }
             }
         }
         if HOOKED {

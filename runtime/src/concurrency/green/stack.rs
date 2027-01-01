@@ -264,6 +264,29 @@ pub(super) fn recycle_stack(coro: SendCoroutine) {
         return;
     }
     let mut stack = Some(coro.0.into_stack());
+    // Fast path: with lazy worker-side coroutine setup, each worker pops and
+    // returns its own L1-hot stack in steady state (`len` oscillates 0 <-> 1),
+    // never hitting the donation threshold or initializing a spill array.
+    let kept = with_own_cache(|cache| {
+        if cache.stacks.len() + 1 < WORKER_STACK_DONATE_AT {
+            if let Some(s) = stack.take() {
+                cache.stacks.push(s);
+            }
+            true
+        } else {
+            false
+        }
+    })
+    .unwrap_or(false);
+    if kept {
+        return;
+    }
+    recycle_stack_slow(stack);
+}
+
+#[cold]
+#[inline(never)]
+fn recycle_stack_slow(mut stack: Option<corosensei::stack::DefaultStack>) {
     let mut spilled: [Option<corosensei::stack::DefaultStack>; WORKER_STACK_SPILL] =
         [const { None }; WORKER_STACK_SPILL];
     let mut spilled_len = 0usize;

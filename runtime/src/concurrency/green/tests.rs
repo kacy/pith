@@ -1390,3 +1390,108 @@ fn single_worker_pool_runnext_pingpong_stays_fair_and_loses_no_wakes() {
     };
     assert!(status.success(), "child failed with status {status:?}");
 }
+
+static LAZY_DROP_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "C" fn lazy_closure_dtor(_ptr: i64) {
+    LAZY_DROP_COUNT.fetch_add(1, AtomicOrdering::SeqCst);
+}
+
+extern "C" fn lazy_task_body(closure: i64) -> i64 {
+    let val = unsafe { crate::runtime_core::pith_closure_get_env(closure, 0) };
+    val * 3 + 1
+}
+
+extern "C" fn lazy_task_park_body(closure: i64) -> i64 {
+    let val = unsafe { crate::runtime_core::pith_closure_get_env(closure, 0) };
+    if let Some(id) = current_task() {
+        park_current(id);
+    }
+    val + 100
+}
+
+extern "C-unwind" fn lazy_task_panic_body(_closure: i64) -> i64 {
+    panic!("intentional panic inside lazy-armed green task");
+}
+
+#[test]
+fn lazy_armed_task_runs_parks_detaches_and_releases_closure_without_leaks() {
+    use crate::runtime_core::{
+        pith_closure_new, pith_closure_set_env, pith_closure_set_env_rc, pith_struct_alloc,
+        pith_struct_set_dtor,
+    };
+
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    set_current_worker(Some(0));
+    while take_pinned_on_0().is_some() {}
+    LAZY_DROP_COUNT.store(0, AtomicOrdering::SeqCst);
+
+    // 1. Normal completion: coro starts None, built lazily on run_task, closure dropped.
+    let s1 = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(s1, lazy_closure_dtor as *const () as usize as i64) };
+    let c1 = pith_closure_new(lazy_task_body as *const () as usize as i64);
+    unsafe {
+        pith_closure_set_env(c1, 0, 10);
+        pith_closure_set_env_rc(c1, 1, s1, crate::child_kind::STRUCT as i64);
+    }
+    let id1 = alloc_id();
+    let gen1 = scheduler().sync.ensure(id1).arm_lazy(c1);
+    let h1 = make_handle(id1, gen1);
+    assert!(unsafe { (*sync_block(id1).unwrap().coro.get()).is_none() });
+    run_task(id1);
+    assert_eq!(green_await(h1), Some(31));
+    assert_eq!(LAZY_DROP_COUNT.load(AtomicOrdering::SeqCst), 1);
+
+    // 2. Detach BEFORE first run: task still runs lazily, releases closure, and retires.
+    let s2 = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(s2, lazy_closure_dtor as *const () as usize as i64) };
+    let c2 = pith_closure_new(lazy_task_body as *const () as usize as i64);
+    unsafe {
+        pith_closure_set_env(c2, 0, 5);
+        pith_closure_set_env_rc(c2, 1, s2, crate::child_kind::STRUCT as i64);
+    }
+    let id2 = alloc_id();
+    let gen2 = scheduler().sync.ensure(id2).arm_lazy(c2);
+    let h2 = make_handle(id2, gen2);
+    green_detach(h2);
+    assert!(sync_block(id2).unwrap().is_live());
+    run_task(id2);
+    assert!(!sync_block(id2).unwrap().is_live());
+    assert_eq!(green_await(h2), None);
+    assert_eq!(LAZY_DROP_COUNT.load(AtomicOrdering::SeqCst), 2);
+
+    // 3. Park and resume: coroutine is saved back on Yield and resumed without rebuilding.
+    let s3 = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(s3, lazy_closure_dtor as *const () as usize as i64) };
+    let c3 = pith_closure_new(lazy_task_park_body as *const () as usize as i64);
+    unsafe {
+        pith_closure_set_env(c3, 0, 7);
+        pith_closure_set_env_rc(c3, 1, s3, crate::child_kind::STRUCT as i64);
+    }
+    let id3 = alloc_id();
+    let gen3 = scheduler().sync.ensure(id3).arm_lazy(c3);
+    let h3 = make_handle(id3, gen3);
+    run_task(id3);
+    assert_eq!(state_of(id3), S_PARKED);
+    assert!(unsafe { (*sync_block(id3).unwrap().coro.get()).is_some() });
+    assert_eq!(LAZY_DROP_COUNT.load(AtomicOrdering::SeqCst), 2);
+    wake(id3);
+    assert_eq!(take_pinned_on_0(), Some(id3));
+    run_task(id3);
+    assert_eq!(green_await(h3), Some(107));
+    assert_eq!(LAZY_DROP_COUNT.load(AtomicOrdering::SeqCst), 3);
+
+    // 4. Panic inside lazy-armed task: caught cleanly, closure released, result 0 published.
+    let s4 = unsafe { pith_struct_alloc(1) };
+    unsafe { pith_struct_set_dtor(s4, lazy_closure_dtor as *const () as usize as i64) };
+    let c4 = pith_closure_new(lazy_task_panic_body as *const () as usize as i64);
+    unsafe { pith_closure_set_env_rc(c4, 0, s4, crate::child_kind::STRUCT as i64) };
+    let id4 = alloc_id();
+    let gen4 = scheduler().sync.ensure(id4).arm_lazy(c4);
+    let h4 = make_handle(id4, gen4);
+    run_task(id4);
+    assert_eq!(green_await(h4), Some(0));
+    assert_eq!(LAZY_DROP_COUNT.load(AtomicOrdering::SeqCst), 4);
+
+    set_current_worker(None);
+}

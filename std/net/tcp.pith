@@ -133,10 +133,20 @@ pub fn write(fd: Int, data: String) -> Int!:
 pub fn write_all(fd: Int, data: String) -> Int!:
     return write_all_bytes(fd, bytes.from_string_utf8(data))
 
+# Reads up to max_bytes from a connection directly into `buffer`, reusing its storage.
+# Returns the number of bytes appended (0 when the peer closed the stream).
+pub fn read_into(fd: Int, buffer: bytes.ByteBuffer, max_bytes: Int) -> Int!:
+    return socket.read_into(fd, buffer, max_bytes)
+
 # Writes every byte of data to a connection, and returns how many that was.
 # The Bytes form of write_all(); see it for the contract.
 pub fn write_all_bytes(fd: Int, data: Bytes) -> Int!:
     return socket.write_all_bytes(fd, data)
+
+# Writes every byte currently in `buffer` to a connection without taking or copying its storage.
+# Callers can call `buffer.clear()` afterwards to reuse the allocation across batches.
+pub fn write_all_buffer(fd: Int, buffer: bytes.ByteBuffer) -> Int!:
+    return socket.write_all_buffer(fd, buffer)
 
 # Set read timeout in milliseconds (0 = no timeout).
 #
@@ -199,3 +209,36 @@ test "tcp wrappers report invalid descriptor errors":
 test "write_all on an empty buffer writes nothing and does not fail":
     assert_eq(write_all(-1, "") catch -1, 0)
     assert_eq(write_all_bytes(-1, bytes.empty()) catch -1, 0)
+    empty_buf := bytes.buffer()
+    assert_eq(write_all_buffer(-1, empty_buf) catch -1, 0)
+    assert(read_into(-1, empty_buf, 16).is_err)
+
+test "read_into and write_all_buffer reuse ByteBuffer storage across rounds":
+    mut listener := -1
+    mut port := 0
+    for candidate in 22500..22600:
+        l := listen("127.0.0.1", candidate) catch:
+            continue
+        listener = l
+        port = candidate
+        break
+    assert(listener >= 0)
+    defer close(listener)
+    client := connect("127.0.0.1", port)!
+    defer close(client)
+    server := accept(listener)!
+    defer close(server)
+
+    out := bytes.buffer_with_capacity(64)
+    in_buf := bytes.buffer_with_capacity(64)
+    defer out.free()
+    defer in_buf.free()
+    for round in ["first-batch", "second-batch-longer", "third"]:
+        out.clear()
+        out.write_string_utf8(round)!
+        assert_eq(write_all_buffer(client, out)!, round.len())
+        in_buf.clear()
+        while in_buf.len() < round.len():
+            got := read_into(server, in_buf, 64)!
+            assert(got > 0)
+        assert_eq(in_buf.string(), round)

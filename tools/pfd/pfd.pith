@@ -211,13 +211,13 @@ pub fn run_find(cfg: FindConfig) -> FindResult!:
 
     # read folders here until there are enough to start the workers with
     mut first := 0
-    while cfg.workers > 1 and first < dirs.len() and dirs.len() - first < cfg.workers * 2:
+    while cfg.workers > 1 and first < dirs.len() and dirs.len() - first < 4:
         dir := dirs[first]
         first += 1
         scan_dir(dir.path, read_dir(dir.path, matcher) catch bytes.empty(), dir.depth, matcher, found, dirs)
 
     if cfg.workers > 1 and first < dirs.len():
-        jobs := Channel[DirTask](16384)
+        jobs := Channel[DirTask](1024)
         pending := AtomicInt(dirs.len() - first)
         for i in first..dirs.len():
             if not jobs.try_send(DirTask(dirs[i].path, dirs[i].depth)):

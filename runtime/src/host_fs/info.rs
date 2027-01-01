@@ -5,7 +5,7 @@ use super::directory::start_of;
 use std::ffi::c_char;
 
 /// Why a file is opened, with the name that `std.runtime.fd` has for the place in this list.
-const FLAGS: [(&str, libc::c_int); 7] = [
+const FLAGS: [(&str, libc::c_int); 8] = [
     ("READ", libc::O_RDONLY),
     ("READ_NOW", libc::O_RDONLY | libc::O_NONBLOCK),
     ("WRITE", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC),
@@ -13,6 +13,7 @@ const FLAGS: [(&str, libc::c_int); 7] = [
     ("CREATE", libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW),
     ("READ_NO_LINK", libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW),
     ("WRITE_NO_LINK", libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC | libc::O_NOFOLLOW),
+    ("DIRECTORY", libc::O_RDONLY | libc::O_DIRECTORY),
 ];
 
 /// What `pith_file_info` can look up: the mode of a file, ...

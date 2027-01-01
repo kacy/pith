@@ -74,8 +74,9 @@ impl TlsMap {
     }
 
     /// Every value, with its tag, leaving the map empty.
+    #[inline(always)]
     pub(crate) fn is_empty(&self) -> bool {
-        self.values.iter().all(|s| !s.init)
+        self.values.is_empty() || self.values.iter().all(|s| !s.init)
     }
 
     pub(crate) fn take_values(&mut self) -> Vec<(i64, u8)> {

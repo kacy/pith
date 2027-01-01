@@ -170,9 +170,57 @@ pub fn wait_after(handle: Int, code: Int, to_read: Bool, end: Int) -> Int!:
         fail TIMED_OUT
     return limit
 
+# largest chunk whose ByteBuffer backing stays in the thread-local storage pool
+STORAGE_POOL_MAX_CHUNK := 16384
+
+# read up to `count` bytes directly into `buffer`, reusing its storage and holding the handle
+# once across EAGAIN/EINTR retries. returns how many bytes were appended (0 on clean EOF).
+pub fn read_into_buffer(handle: Int, kind: Kind, buffer: bytes.ByteBuffer, count: Int) -> Int!:
+    if count <= 0:
+        return 0
+    size := min(count, fd.LARGEST_CALL)
+    room := unsafe buffer.room(size)
+    if room.is_null():
+        fail "out of memory"
+    number := hold(handle)!
+    state := table.state_of(handle)
+    mut end := NOT_KNOWN
+    while true:
+        got := unsafe if kind == Kind.Socket: recv(Int32(number), room, size, 0) else: read(Int32(number), room, size)
+        if got > 0:
+            unsafe buffer.grew(got)
+            let_go(handle)
+            return got
+        if got == 0:
+            is_open := let_go(handle)
+            if not is_open:
+                fail CLOSED
+            return 0
+        code := c.errno()
+        if code == fd.EINTR:
+            continue
+        if not fd.is_not_ready(code):
+            is_open := let_go(handle)
+            fail if is_open: fd.error_text(code) else: CLOSED
+        limit := if end == NOT_KNOWN: end_by_limits(handle, true) else: end
+        left_ms := if limit == NEVER: -1 else: max(limit - time_nanos() + NANOS_PER_MS - 1, 0) / NANOS_PER_MS
+        waited := if left_ms == 0: TIME_UP else: unsafe pith_file_wait(number, 1, left_ms, state)
+        if waited < 0:
+            let_go(handle)
+            fail CLOSED
+        if waited == TIME_UP:
+            let_go(handle)
+            fail TIMED_OUT
+        end = limit
+    let_go(handle)
+    return 0
+
 # read some of what there is, but at most `count` bytes, or none once the other end is
 # closed and everything has been read.
 pub fn read_some(handle: Int, kind: Kind, count: Int) -> Bytes!:
+    if count <= 0:
+        return bytes.empty()
+    size := min(count, fd.LARGEST_CALL)
     mut code := 0
     mut end := NOT_KNOWN
     while true:
@@ -180,11 +228,11 @@ pub fn read_some(handle: Int, kind: Kind, count: Int) -> Bytes!:
             # the buffer of the last round is gone by now, so an idle connection has none
             end = wait_after(handle, code, true, end)!
         data := bytes.buffer()
-        code = read_once(handle, kind, data, count)!
+        code = read_once(handle, kind, data, size)!
         if code == 0:
-            # a small buffer goes back to where it came from, and leaves a copy that is no
-            # larger than it must be
-            return if count > fd.DEFAULT_CHUNK: data.take_bytes() else: data.bytes()
+            # buffers up to 16 KiB return to the storage pool and copy only the bytes read into
+            # a pooled Bytes shell so small reads never hoard 16 KiB allocations
+            return if size > STORAGE_POOL_MAX_CHUNK: data.take_bytes() else: data.bytes()
     return bytes.empty()
 
 # add to a buffer what one system call reads. returns what `release` does
@@ -216,18 +264,89 @@ pub fn read_rest(handle: Int, kind: Kind, step: Int) -> Bytes!:
 
 # write some of the `count` bytes at an address, which must be readable. returns how many.
 pub unsafe fn write_some(handle: Int, kind: Kind, start: Pointer, count: Int) -> Int!:
+    number := hold(handle)!
+    state := table.state_of(handle)
+    size := min(count, fd.LARGEST_CALL)
     mut end := NOT_KNOWN
     while true:
-        number := Int32(hold(handle)!)
-        size := min(count, fd.LARGEST_CALL)
         mut wrote := 0
         if size > 0:
-            wrote = if kind == Kind.Socket: send(number, start, size, 0) else: write(number, start, size)
-        code := release(handle, wrote)
-        if code == 0:
+            wrote = if kind == Kind.Socket: send(Int32(number), start, size, 0) else: write(Int32(number), start, size)
+        if wrote > 0:
+            let_go(handle)
             return wrote
-        end = wait_after(handle, code, false, end)!
+        if wrote == 0:
+            is_open := let_go(handle)
+            if not is_open:
+                fail CLOSED
+            return 0
+        code := c.errno()
+        if code == fd.EINTR:
+            continue
+        if not fd.is_not_ready(code):
+            is_open := let_go(handle)
+            fail if is_open: fd.error_text(code) else: CLOSED
+        limit := if end == NOT_KNOWN: end_by_limits(handle, false) else: end
+        left_ms := if limit == NEVER: -1 else: max(limit - time_nanos() + NANOS_PER_MS - 1, 0) / NANOS_PER_MS
+        waited := if left_ms == 0: TIME_UP else: pith_file_wait(number, 0, left_ms, state)
+        if waited < 0:
+            let_go(handle)
+            fail CLOSED
+        if waited == TIME_UP:
+            let_go(handle)
+            fail TIMED_OUT
+        end = limit
+    let_go(handle)
     return 0
+
+# write all `total` bytes starting at `start`, holding the handle once across short writes
+# and EAGAIN/EINTR retries. returns `total`.
+pub unsafe fn write_all_raw(handle: Int, kind: Kind, start: Pointer, total: Int) -> Int!:
+    if total <= 0:
+        return 0
+    number := hold(handle)!
+    state := table.state_of(handle)
+    mut sent := 0
+    mut end := NOT_KNOWN
+    while sent < total:
+        size := min(total - sent, fd.LARGEST_CALL)
+        wrote := if kind == Kind.Socket: send(Int32(number), start.offset(sent), size, 0) else: write(Int32(number), start.offset(sent), size)
+        if wrote > 0:
+            sent += wrote
+            end = NOT_KNOWN
+            continue
+        if wrote == 0:
+            is_open := let_go(handle)
+            if not is_open:
+                fail CLOSED
+            fail "connection closed after writing {sent} of {total} bytes"
+        code := c.errno()
+        if code == fd.EINTR:
+            continue
+        if not fd.is_not_ready(code):
+            is_open := let_go(handle)
+            fail if is_open: fd.error_text(code) else: CLOSED
+        limit := if end == NOT_KNOWN: end_by_limits(handle, false) else: end
+        left_ms := if limit == NEVER: -1 else: max(limit - time_nanos() + NANOS_PER_MS - 1, 0) / NANOS_PER_MS
+        waited := if left_ms == 0: TIME_UP else: pith_file_wait(number, 0, left_ms, state)
+        if waited < 0:
+            let_go(handle)
+            fail CLOSED
+        if waited == TIME_UP:
+            let_go(handle)
+            fail TIMED_OUT
+        end = limit
+    let_go(handle)
+    return total
+
+# write every byte currently in `buffer`, without copying or releasing its storage.
+pub fn write_all_buffer(handle: Int, kind: Kind, buffer: bytes.ByteBuffer) -> Int!:
+    total := buffer.len()
+    if total <= 0:
+        return 0
+    # `total > 0` guarantees the buffer owns storage, so `room(0)` returns `start + total`.
+    start := unsafe buffer.room(0).offset(0 - total)
+    return unsafe write_all_raw(handle, kind, start, total)!
 
 # close a handle, which ends the calls that wait for it. returns false when it was closed
 # already.

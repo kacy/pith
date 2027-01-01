@@ -61,6 +61,26 @@ where
     }
 }
 
+/// Like `run`, but allows the inline fast path (`Place::Here`) to borrow
+/// caller-owned inputs without heap copying while `make_pool_job` constructs
+/// an owned `'static` closure only when offloading to a pool thread.
+pub(crate) fn run_borrowed<T, FHere, FMake, FPool>(
+    pool: &'static Pool,
+    here: FHere,
+    make_pool_job: FMake,
+) -> T
+where
+    T: Default + Send + 'static,
+    FHere: FnOnce() -> T,
+    FMake: FnOnce() -> FPool,
+    FPool: FnOnce() -> T + Send + 'static,
+{
+    match pool.place() {
+        Place::Here(_here) => contained(here),
+        Place::Pool(task) => hand_over(pool, task, make_pool_job()),
+    }
+}
+
 /// run a part of the program that makes many system calls, like `run` runs one.
 ///
 /// on a pool thread it is still the task's own code, with its thread-locals, and the task

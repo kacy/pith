@@ -179,15 +179,17 @@ impl Shard:
         return false
 
     fn set_locked(buf: Bytes, ks: Int, ke: Int, val: Bytes):
-        if let slot = self.index.get(bytes.slice(buf, ks, ke)):
+        key := bytes.slice(buf, ks, ke)
+        if let slot = self.index.get(key):
             self.vals[slot] = val
             self.move_to_front(slot)
             return
-        self.insert_new(bytes.slice(buf, ks, ke), val)
+        self.insert_new(key, val)
 
     fn del_locked(buf: Bytes, ks: Int, ke: Int) -> Int:
-        if let slot = self.index.get(bytes.slice(buf, ks, ke)):
-            self.index.remove(bytes.slice(buf, ks, ke))
+        key := bytes.slice(buf, ks, ke)
+        if let slot = self.index.get(key):
+            self.index.remove(key)
             self.unlink(slot)
             empty := bytes.empty()
             self.keys[slot] = empty
@@ -198,7 +200,8 @@ impl Shard:
         return 0
 
     fn incr_locked(buf: Bytes, ks: Int, ke: Int) -> Int!:
-        if let slot = self.index.get(bytes.slice(buf, ks, ke)):
+        key := bytes.slice(buf, ks, ke)
+        if let slot = self.index.get(key):
             cur := parse_i64_strict_bytes(self.vals[slot])!
             if cur == INT64_MAX:
                 fail "out of range"
@@ -206,7 +209,7 @@ impl Shard:
             self.vals[slot] = bytes.from_string_utf8(nxt.to_string())
             self.move_to_front(slot)
             return nxt
-        self.insert_new(bytes.slice(buf, ks, ke), bytes.from_string_utf8("1"))
+        self.insert_new(key, bytes.from_string_utf8("1"))
         return 1
 
     fn flush_locked():
@@ -267,9 +270,12 @@ fn find_crlf(buf: Bytes, start: Int, n: Int) -> Int:
     mut i := start
     limit := n - 1
     while i < limit:
-        if bytes.get(buf, i) == 13 and bytes.get(buf, i + 1) == 10:
-            return i
-        i += 1
+        cr := bytes.index_of_byte_from(buf, 13, i)
+        if cr < 0 or cr >= limit:
+            return -1
+        if bytes.get(buf, cr + 1) == 10:
+            return cr
+        i = cr + 1
     return -1
 
 # Parse a non-negative base-10 integer from `buf[start..end]`, or -1 if invalid.
@@ -451,18 +457,13 @@ fn serve_client_loop(fd: Int) -> Int!:
     defer in_buf.free()
     defer out_buf.free()
     while true:
-        chunk := tcp_read_bytes(fd, READ_CHUNK)!
-        clen := chunk.len()
-        if clen == 0:
+        got := tcp.read_into(fd, in_buf, READ_CHUNK)!
+        if got == 0:
             return 0
 
-        mut work := chunk
-        mut wlen := clen
-        if in_buf.len() > 0:
-            _w := in_buf.write(chunk) catch 0
-            work = in_buf.bytes()
-            wlen = work.len()
-            in_buf.clear()
+        wlen := in_buf.len()
+        work := in_buf.bytes()
+        in_buf.clear()
 
         consumed := process_buffer(work, wlen, out_buf)
         if consumed < 0:
@@ -471,7 +472,8 @@ fn serve_client_loop(fd: Int) -> Int!:
             if not in_buf.write_range(work, consumed, wlen - consumed):
                 return 0
         if out_buf.len() > 0:
-            tcp.write_all_bytes(fd, out_buf.take_bytes())!
+            tcp.write_all_buffer(fd, out_buf)!
+            out_buf.clear()
     return 0
 
 fn serve_client(fd: Int) -> Int:

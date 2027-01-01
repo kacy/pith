@@ -21,6 +21,18 @@ pub extern "C" fn pith_calls_go_to_pool() -> i64 {
     POOL.takes_next() as i64
 }
 
+/// Run a quick blocking native operation on `c_call::POOL`, borrowing caller
+/// data on the inline fast path and copying only when offloading to a pool thread.
+pub(crate) fn run_borrowed<T, FHere, FMake, FPool>(here: FHere, make_pool_job: FMake) -> T
+where
+    T: Default + Send + 'static,
+    FHere: FnOnce() -> T,
+    FMake: FnOnce() -> FPool,
+    FPool: FnOnce() -> T + Send + 'static,
+{
+    blocking::run_borrowed(&POOL, here, make_pool_job)
+}
+
 /// Make a C call that may take a while, without holding up the other tasks. Its errno
 /// becomes the one of the calling thread, and is 0 if C left it alone.
 ///

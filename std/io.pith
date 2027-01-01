@@ -922,6 +922,70 @@ fn file_stream_write_bytes(stream: FileStream, data: Bytes) -> Int!:
     return (unsafe stream.file.write(data.pointer(), data.len())) catch reason:
         fail "write failed: {reason}"
 
+fn file_stream_sync_all(stream: FileStream) -> Bool!:
+    file := stream.file.get() catch reason:
+        fail "sync_all failed: {reason}"
+    return file.sync_all() catch reason:
+        fail "sync_all failed: {reason}"
+
+fn file_stream_sync_data(stream: FileStream) -> Bool!:
+    file := stream.file.get() catch reason:
+        fail "sync_data failed: {reason}"
+    return file.sync_data() catch reason:
+        fail "sync_data failed: {reason}"
+
+fn file_stream_set_len(stream: FileStream, length: Int) -> Bool!:
+    file := stream.file.get() catch reason:
+        fail "set_len failed: {reason}"
+    return file.truncate(length) catch reason:
+        fail "set_len failed: {reason}"
+
+fn file_stream_try_lock_exclusive(stream: FileStream) -> Bool!:
+    file := stream.file.get() catch reason:
+        fail "try_lock_exclusive failed: {reason}"
+    return file.try_lock_exclusive() catch reason:
+        fail "try_lock_exclusive failed: {reason}"
+
+fn file_stream_lock_exclusive(stream: FileStream) -> Bool!:
+    file := stream.file.get() catch reason:
+        fail "lock_exclusive failed: {reason}"
+    return file.lock_exclusive() catch reason:
+        fail "lock_exclusive failed: {reason}"
+
+fn file_stream_unlock(stream: FileStream) -> Bool!:
+    file := stream.file.get() catch reason:
+        fail "unlock failed: {reason}"
+    return file.unlock() catch reason:
+        fail "unlock failed: {reason}"
+
+fn file_stream_read_at(stream: FileStream, offset: Int, max_bytes: Int) -> Bytes!:
+    file := stream.file.get() catch reason:
+        fail "read_at failed: {reason}"
+    if offset < 0:
+        fail "read_at failed: offset must be non-negative"
+    if max_bytes < 0:
+        fail "read_at failed: max_bytes must be non-negative"
+    if max_bytes == 0:
+        return bytes.empty()
+    data := bytes.buffer()
+    errdefer data.free()
+    while data.len() < max_bytes:
+        so_far := data.len()
+        if so_far > 9223372036854775807 - offset:
+            break
+        step := min(max_bytes - so_far, fd.LARGEST_CHUNK)
+        got := file.read_into(data, step, offset + so_far) catch reason:
+            fail "read_at failed: {reason}"
+        if got == 0:
+            break
+    return data.take_bytes()
+
+fn file_stream_write_at(stream: FileStream, offset: Int, data: Bytes) -> Int!:
+    file := stream.file.get() catch reason:
+        fail "write_at failed: {reason}"
+    return file.pwrite_all(offset, data) catch reason:
+        fail "write_at failed: {reason}"
+
 fn file_stream_close(stream: FileStream):
     stream.file.close()
 
@@ -2396,6 +2460,38 @@ impl FileStream:
     fn buffered_writer_chunked(chunk_size: Int) -> BufferedWriter:
         return buffered_writer(self, chunk_size)
 
+    # Flush file data and metadata to stable storage.
+    pub fn sync_all() -> Bool!:
+        return file_stream_sync_all(self)
+
+    # Flush file data to stable storage, omitting non-essential metadata when supported.
+    pub fn sync_data() -> Bool!:
+        return file_stream_sync_data(self)
+
+    # Resize the file to `length` bytes, extending with zero bytes or truncating excess data.
+    pub fn set_len(length: Int) -> Bool!:
+        return file_stream_set_len(self, length)
+
+    # Try to acquire an exclusive advisory lock without blocking. Returns false if another handle holds it.
+    pub fn try_lock_exclusive() -> Bool!:
+        return file_stream_try_lock_exclusive(self)
+
+    # Acquire an exclusive advisory lock, waiting until conflicting locks are released.
+    pub fn lock_exclusive() -> Bool!:
+        return file_stream_lock_exclusive(self)
+
+    # Release any advisory lock held through this file handle.
+    pub fn unlock() -> Bool!:
+        return file_stream_unlock(self)
+
+    # Read up to `max_bytes` starting at `offset` without changing the stream position.
+    pub fn read_at(offset: Int, max_bytes: Int) -> Bytes!:
+        return file_stream_read_at(self, offset, max_bytes)
+
+    # Write all bytes of `data` starting at `offset` without changing the stream position.
+    pub fn write_at(offset: Int, data: Bytes) -> Int!:
+        return file_stream_write_at(self, offset, data)
+
     fn close():
         file_stream_close(self)
 
@@ -2964,3 +3060,81 @@ test "io string buffer transfers cleanly across tasks":
     assert_eq(alias.write("after")!, 0)
     assert_eq(alias.string(), "")
     assert(alias.is_empty())
+
+fn wait_for_exclusive_lock(path: String, ready: Channel[Int], done: Channel[Int]):
+    second := open_file_stream(path, fd.READ_WRITE) catch:
+        done.send(-1)
+        return
+    defer second.close()
+    ready.send(1)
+    got_lock := second.lock_exclusive() catch false
+    if got_lock:
+        second.unlock() catch false
+        done.send(1)
+    else:
+        done.send(0)
+
+test "file stream supports sync, set_len, random-access I/O, locking, and closed checks":
+    tmp := env_opt("TMPDIR").unwrap_or("/tmp")
+    path := "{tmp}/pith-io-filestream-{time_nanos()}.bin"
+    defer remove_file(path)
+
+    stream := open_file_stream(path, fd.READ_WRITE)!
+    defer stream.close()
+
+    assert_eq(stream.write_at(0, bytes.from_string_utf8("abcdefgh"))!, 8)
+    assert_eq(stream.write_at(2, bytes.from_string_utf8("XY"))!, 2)
+    assert_eq(stream.read_at(0, 8)!.to_string_utf8()!, "abXYefgh")
+    assert_eq(stream.read_at(4, 0)!.len(), 0)
+    assert_eq(stream.read_at(100, 8)!.len(), 0)
+    assert(stream.read_at(-1, 4).is_err)
+    assert(stream.read_at(0, -1).is_err)
+    assert(stream.write_at(-1, bytes.from_string_utf8("z")).is_err)
+    assert_eq(stream.write_at(0, bytes.empty())!, 0)
+
+    # Sequential read position was untouched by read_at / write_at.
+    assert_eq(stream.read_bytes(4)!.to_string_utf8()!, "abXY")
+
+    assert(stream.sync_data()!)
+    assert(stream.sync_all()!)
+
+    # Truncate shorter and extend longer with zero bytes.
+    assert(stream.set_len(4)!)
+    assert_eq(stream.read_at(0, 16)!.to_string_utf8()!, "abXY")
+    assert(stream.set_len(6)!)
+    extended := stream.read_at(0, 16)!
+    assert_eq(extended.len(), 6)
+    assert_eq(extended[4], 0)
+    assert_eq(extended[5], 0)
+    assert(stream.set_len(-1).is_err)
+
+    # Advisory exclusive lock blocks a second open handle until unlocked.
+    other := open_file_stream(path, fd.READ_WRITE)!
+    defer other.close()
+    assert(stream.try_lock_exclusive()!)
+    assert(not other.try_lock_exclusive()!)
+
+    ready := Channel[Int](1)
+    done := Channel[Int](1)
+    waiter := spawn wait_for_exclusive_lock(path, ready, done)
+    assert_eq(ready.recv().unwrap_or(0), 1)
+    sleep(25)
+    assert(done.try_recv() == none)
+    assert(stream.unlock()!)
+    assert_eq(done.recv().unwrap_or(0), 1)
+    await waiter
+
+    assert(other.try_lock_exclusive()!)
+    assert(other.unlock()!)
+
+    # Every new method fails cleanly once closed.
+    stream.close()
+    assert(stream.sync_all().is_err)
+    assert(stream.sync_data().is_err)
+    assert(stream.set_len(0).is_err)
+    assert(stream.try_lock_exclusive().is_err)
+    assert(stream.lock_exclusive().is_err)
+    assert(stream.unlock().is_err)
+    assert(stream.read_at(0, 4).is_err)
+    assert(stream.write_at(0, bytes.from_string_utf8("x")).is_err)
+    assert(stream.write_at(0, bytes.empty()).is_err)

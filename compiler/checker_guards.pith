@@ -14,6 +14,16 @@ from types import TypeKind, get_type_info, get_type_name, is_error_type, is_none
 
 # the methods that change a list, a map or a set in place
 pub COLLECTION_MUTATORS := ",push,pop,insert,remove,take,clear,set,sort,sort_by,reverse,extend,append,truncate,remove_at,push_front,pop_front,swap,fill,retain,drain,add,discard,put,get_or_insert,"
+
+# true when `node` is a built-in method that mutates a collection in place.
+# `replace` mutates a Map in place, while `String.replace` returns a fresh String.
+pub fn is_collection_mutator(node: Node) -> Bool:
+    if COLLECTION_MUTATORS.contains("," + node.value + ","):
+        return true
+    if node.value == "replace" and node.children.len() >= 1:
+        tid := c_get_expr_type(node.children[0])
+        return not is_error_type(tid) and get_type_info(tid).kind == TypeKind.Map
+    return false
 # the methods that write to a value for which writes_through_pointer is true.
 pub BUFFER_MUTATORS := ",write,write_byte,write_bytes,write_all_bytes,write_n_bytes,write_string_utf8,write_line_utf8,write_range,write_word,write_json_text,copy_within,take_bytes,clear,reset,free,set,push,room,grew,wipe,"
 
@@ -401,7 +411,7 @@ fn reassigned_part(idx: Int, path: String, variables: List[String]) -> String:
         is_variable := variables.contains(target)
         is_change := match node.kind:
             "assignment" => is_variable or target == path or path.starts_with(target + ".") or path.starts_with(target + "[")
-            _ => COLLECTION_MUTATORS.contains("," + node.value + ",") and path.starts_with(target + "[")
+            _ => is_collection_mutator(node) and path.starts_with(target + "[")
         if target != "" and is_change:
             return locked_path_text(node.children[0])
     # the calls that a nested block makes on its own mutex are not in the source
@@ -793,7 +803,7 @@ pub fn shared_field_errors() -> List[Diagnostic]:
 # both checks run after a body is checked, when every expression has a type.
 
 fn is_frozen_mutator_call(idx: Int, node: Node) -> Bool:
-    if called_declaration(idx) < 0 and COLLECTION_MUTATORS.contains("," + node.value + ","):
+    if called_declaration(idx) < 0 and is_collection_mutator(node):
         return true
     if BUFFER_MUTATORS.contains("," + node.value + ","):
         recv_tid := c_get_expr_type(node.children[0])
@@ -864,7 +874,7 @@ pub fn holds_shared_buffer_type(tid: Int) -> Bool:
     return buffer_path(tid, seen) != ""
 
 # the builtin methods that hand back part of their receiver
-ELEMENT_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,values,get_or_insert,"
+ELEMENT_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,values,scan,get_or_insert,"
 
 # the expressions that can read a guarded value: a path, or a call that hands
 # back part of a guarded argument
@@ -872,22 +882,19 @@ fn reads_through_path(idx: Int) -> Bool:
     kind := get_node(idx).kind
     return kind == "ident" or kind == "field_access" or kind == "index" or kind == "method_call" or kind == "call"
 
-# whether `idx` is a builtin `m.values()` call returning a fresh list whose
-# element type holds no unguarded shared buffer (so only reassigned counted
-# fields on the element type need to be checked on escape).
+# whether `idx` is a builtin `m.values()` or `m.scan(...)` call returning a fresh
+# collection whose map value type holds no unguarded shared buffer (so only
+# reassigned counted fields on the value type need to be checked on escape).
 fn safe_values_elem_tid(idx: Int) -> Int:
     node := get_node(idx)
     if node.kind == "ident" and definition_of_contains(idx):
         return safe_values_aliases.get_default(definition_of_get(idx), -1)
-    if node.kind != "method_call" or node.value != "values" or node.children.len() < 1 or called_declaration(idx) >= 0:
+    if node.kind != "method_call" or (node.value != "values" and node.value != "scan") or node.children.len() < 1 or called_declaration(idx) >= 0:
         return -1
     recv_tid := c_get_expr_type(node.children[0])
     if is_error_type(recv_tid) or get_type_info(recv_tid).kind != TypeKind.Map:
         return -1
-    ret_tid := c_get_expr_type(idx)
-    if is_error_type(ret_tid) or get_type_info(ret_tid).kind != TypeKind.List:
-        return -1
-    elem_tid := get_type_info(ret_tid).inner
+    elem_tid := get_type_info(recv_tid).value_type
     if elem_tid < 0 or holds_shared_buffer_type(elem_tid):
         return -1
     return elem_tid
@@ -1316,7 +1323,7 @@ fn collect_stored_into_held(idx: Int, held: List[String], out: Map[Int, String])
         if lhs_k != "" and lhs_s != "" and held.contains(lhs_k):
             if node_kind(node.children[1]) == "ident" and definition_of_contains(node.children[1]):
                 _added := insert_local_holding_guard(out, definition_of_get(node.children[1]), "{lhs_s}\t{lhs_k}")
-    elif node.kind == "method_call" and node.children.len() >= 2 and called_declaration(idx) < 0 and COLLECTION_MUTATORS.contains(",{node.value},"):
+    elif node.kind == "method_call" and node.children.len() >= 2 and called_declaration(idx) < 0 and is_collection_mutator(node):
         rk := guarded_lock_key(node.children[0])
         rs := guarded_segment(node.children[0])
         if rk != "" and rs != "" and held.contains(rk):
@@ -2158,7 +2165,7 @@ fn lets_out(idx: Int, take: Take) -> Bool:
             others := values.filter(fn(value: Int) => value != receiver and not callbacks.contains(value))
             if others.filter(fn(value: Int) => old.contains(value)).len() > 0:
                 return true
-            is_change := COLLECTION_MUTATORS.contains(",{node.value},") and old.contains(receiver)
+            is_change := is_collection_mutator(node) and old.contains(receiver)
             if is_change and not callbacks.is_empty() or is_change and others.filter(is_made_here).len() < others.len():
                 return true
     for child in node.children:
@@ -2303,7 +2310,7 @@ fn call_goes_on(idx: Int, node: Node, take: Take) -> Bool:
         # the name of an enum has the type itself, as in `State.Busy(rows)`
         TypeKind.Enum => made == tid and can_drop(made, take)
         TypeKind.List => ",push,copy,len,is_empty,".contains(",{node.value},")
-        TypeKind.Map => ",insert,copy,len,is_empty,contains_key,".contains(",{node.value},") and (node.value != "insert" or can_drop(tid, take))
+        TypeKind.Map => ",insert,replace,copy,len,is_empty,contains_key,random_key,sample_keys,scan,".contains(",{node.value},") and ((node.value != "insert" and node.value != "replace") or can_drop(tid, take))
         TypeKind.Set => ",add,copy,len,is_empty,contains,".contains(",{node.value},")
         _ => false
 
@@ -2316,7 +2323,7 @@ fn builtin_can_fail(node: Node, tid: Int, take: Take) -> Bool:
             return false
     elif is_error_type(tid) or not (kind_can_fail(get_type_info(tid).kind) or is_counter(tid)):
         return false
-    elif COLLECTION_MUTATORS.contains(",{node.value},") and not (can_drop(tid, take) and (take.is_whole or not take.on_path.contains(tid))):
+    elif is_collection_mutator(node) and not (can_drop(tid, take) and (take.is_whole or not take.on_path.contains(tid))):
         return false
     values := given_values(node)
     callbacks := callbacks_of(node, values)
@@ -2408,7 +2415,8 @@ fn inserts_replacement(idx: Int, take: Take) -> Bool:
     outer := get_node(idx)
     call_idx := if outer.kind == "expr_stmt" and outer.children.len() == 1: outer.children[0] else: idx
     node := get_node(call_idx)
-    if node.kind != "method_call" or node.value != "insert" or node.children.len() != 3 or called_declaration(call_idx) >= 0:
+    is_map_replace := node.value == "replace" and node.children.len() == 3 and not is_error_type(c_get_expr_type(node.children[0])) and get_type_info(c_get_expr_type(node.children[0])).kind == TypeKind.Map
+    if node.kind != "method_call" or (node.value != "insert" and not is_map_replace) or node.children.len() != 3 or called_declaration(call_idx) >= 0:
         return false
     if locked_path_key(node.children[0]) != take.container or element_key(argument_value(node.children[1])) != take.key:
         return false

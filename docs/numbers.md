@@ -108,6 +108,12 @@ fn main():
 and rotates (`rotl32`, `rotr32`, `rotl64`, `rotr64`). A rotate takes its amount modulo the
 width, so it never stops.
 
+Both `bit_shr(x, n)` and `std.bits.shr(x, n)` perform a logical (zero-filling) 64-bit right
+shift, not an arithmetic sign-extending shift. They lower to the same instruction and stop
+the program when `n` is outside `0..=63`. For example, `bit_shr(-1, 1)` and `bits.shr(-1, 1)`
+both return `9223372036854775807` (`0x7fffffffffffffff`), not `-1`. Use `bit_shr` directly or
+`bits.shr` when you already import `std.bits`.
+
 ### Count leading and trailing zero bits
 
 Every signed and unsigned integer type (`Int`, `UInt`, `Int8`..`Int64`, `UInt8`..`UInt64`)
@@ -214,6 +220,72 @@ For constants, trigonometry and logarithms, import `std.math`:
 | Exponentials and logs | `exp(x)`, `log(x)`, `log10(x)`, `log2(x)` |
 | Trigonometry | `sin(x)`, `cos(x)`, `tan(x)`, `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` |
 | Helpers | `abs_float(x)`, `sign(x)`, `degrees(rad)`, `radians(deg)` |
+
+## Float bits and binary encoding
+
+`Float` provides four methods for inspecting IEEE 754 classification and raw bit patterns:
+
+- `x.is_nan()` returns `true` for any quiet or signaling NaN.
+- `x.is_infinite()` returns `true` for positive or negative infinity.
+- `x.is_finite()` returns `true` when `x` is neither NaN nor infinite.
+- `x.to_bits()` returns the 64-bit IEEE 754 pattern of `x` as an `Int`.
+
+Two builtins convert between floats and bit patterns with no import:
+
+- `float_to_bits(x)` returns the same 64-bit IEEE 754 pattern as `x.to_bits()`.
+- `float_from_bits(bits)` builds a `Float` from a 64-bit `Int` pattern.
+
+Because `Int` is signed, negative floats (including `-0.0`) have bit 63 set and produce
+negative `Int` values. Both functions preserve `-0.0`, infinities, and NaN payloads verbatim:
+
+```pith
+fn main():
+    bits := (1.5).to_bits()
+    print("{bits}")
+    print("{float_from_bits(bits)} {(1.5).is_finite()}")
+    inf := float_from_bits(9218868437227405312)
+    nan := float_from_bits(9221120237041090560)
+    print("{inf.is_infinite()} {nan.is_nan()}")
+    neg_zero := -0.0
+    print("{float_to_bits(neg_zero)}")
+```
+
+```
+4609434218613702656
+1.5 true
+true true
+-9223372036854775808
+```
+
+To read and write floats in binary formats, import `std.binary`. It provides IEEE 754
+`f32` (4-byte, narrowed on write and widened to `Float` on read) and `f64` (8-byte) codecs
+in both little-endian and big-endian byte order:
+
+| Width | Read from `binary.Reader` | Write to `bytes.ByteBuffer` |
+|---|---|---|
+| 32-bit float | `read_f32_le`, `read_f32_be` | `write_f32_le`, `write_f32_be` |
+| 64-bit float | `read_f64_le`, `read_f64_be` | `write_f64_le`, `write_f64_be` |
+
+Offset-based readers (`read_f32_le_at`, `read_f32_be_at`, `read_f64_le_at`, `read_f64_be_at`)
+read directly from a `Bytes` slice without creating a `Reader`. All float codecs preserve
+the full bit pattern, including negative values, `-0.0`, infinities, and NaN:
+
+```pith
+import std.binary as binary
+import std.bytes as bytes
+
+fn main() -> Int!binary.BinaryError:
+    buf := bytes.buffer()
+    binary.write_f32_le(buf, -2.5)!
+    binary.write_f64_be(buf, 3.141592653589793)!
+    r := binary.reader(buf.take_bytes())
+    print("{binary.read_f32_le(r)!} {binary.read_f64_be(r)!}")
+    return 0
+```
+
+```
+-2.5 3.141593
+```
 
 ## Work with money
 

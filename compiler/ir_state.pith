@@ -352,6 +352,8 @@ pub mut ir_optional_tuple_dtor_needed := false
 pub mut ir_used_opt_dtors: Map[String, Bool] := {}
 # non-generic struct/enum base names whose `__dtor_<name>` was referenced in this module.
 pub mut ir_used_struct_dtors: Map[String, Bool] := {}
+# inline-map struct TypeIds whose `__dtor_inline_<tid>` was referenced in this module.
+pub mut ir_used_inline_struct_dtors: Map[Int, Bool] := {}
 # non-generic boxed enum names whose `__enum_eq_<name>` was referenced in this module.
 pub mut ir_used_enum_eqs: Map[String, Bool] := {}
 # named function symbol -> generated `__fnval_N` closure wrapper symbol.
@@ -442,6 +444,8 @@ pub struct IrInlinePlace:
     pub address_slot: String
     # the slot with the distance from there to the first field, or "" for none
     pub offset_slot: String = ""
+    # pre-loaded field name -> local slot holding the loaded (and retained, if RC) field
+    pub preloaded: Map[String, String] = {}
 
 # the names that stand for such a struct, in the statements that only read its fields.
 pub mut ir_inline_places: Map[String, IrInlinePlace] := {}
@@ -1123,6 +1127,7 @@ pub fn ir_reset_generic_dtor_maps():
     ir_generic_struct_dtor_drop = {}
     ir_used_opt_dtors = {}
     ir_used_struct_dtors = {}
+    ir_used_inline_struct_dtors = {}
     ir_used_enum_eqs = {}
 
 # advance module ordinal and consume per-module driver flags at emit_ir_lines exit.
@@ -1228,6 +1233,8 @@ pub fn ir_defer_register_unlock_borrowed(slot: String):
 
 # the entry of a name whose value is released when the block that binds it ends.
 pub IR_DEFER_RELEASE := -3
+# an entry that releases a hidden pre-loaded inline-struct field slot when its scope ends.
+pub IR_DEFER_INLINE_RELEASE := -4
 
 # release the value of `name` when the innermost block ends. a function's exit
 # leaves that to its cleanup, which knows what the return hands over.
@@ -1236,6 +1243,13 @@ pub fn ir_defer_register_release(name: String):
     ir_defer_is_err.push(0)
     ir_defer_loop_slots.push({})
     ir_defer_unlock_slots.push(name)
+
+# release the pre-loaded inline-struct field `slot` of RC kind `kind` on every exit from its scope.
+pub fn ir_defer_register_inline_release(slot: String, kind: String):
+    ir_defer_nodes.push(IR_DEFER_INLINE_RELEASE)
+    ir_defer_is_err.push(0)
+    ir_defer_loop_slots.push({})
+    ir_defer_unlock_slots.push("{slot}:{kind}")
 
 # whether a `locked` block around this point holds its mutex.
 pub fn ir_defer_holds_lock() -> Bool:

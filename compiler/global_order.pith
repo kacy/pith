@@ -28,7 +28,7 @@ from driver import startup_order
 from errors import Diagnostic
 from global_values import constant_global_text, is_built_at_startup
 from ir_common import ir_collect_bind_parts
-from program_graph import builtin_method_types, callback_builtin, ProgramFns, STORING_METHODS, arg_value, calls_function_value, fn_value_callee_tids, interface_receiver, named_functions, node_typings, param_for_arg, typed_targets, types_fit, used_defaults, made_with_drop, drop_method, defaults_in_drop, types_within
+from program_graph import builtin_method_types, callback_builtin, ProgramFns, is_storing_method, arg_value, calls_function_value, fn_value_callee_tids, interface_receiver, named_functions, node_typings, param_for_arg, typed_targets, types_fit, used_defaults, made_with_drop, drop_method, defaults_in_drop, types_within
 from types import TypeKind, get_type_info, type_text
 
 # a piece of code that runs as a whole, known by its node: a function, a closure, a global's
@@ -329,7 +329,7 @@ fn read_call(order: GlobalOrder, idx: Int, node: Node, module: Int, body: Body):
 fn runs_arguments(order: GlobalOrder, idx: Int, node: Node) -> Bool:
     if callback_builtin(order.fns.defs, idx) != "" or node.kind == "call" and get_node(node.children[0]).value == "isolate_call":
         return true
-    if node.kind != "method_call" or STORING_METHODS.contains(",{node.value},") or node.value.ends_with("send"):
+    if node.kind != "method_call" or is_storing_method(node) or node.value.ends_with("send"):
         return false
     return passes_function(node) and not builtin_method_types(node).is_empty()
 

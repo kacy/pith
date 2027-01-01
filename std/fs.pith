@@ -383,6 +383,29 @@ pub fn write_atomic(target_path: String, data: String) -> Bool!:
 pub fn write_bytes_atomic(target_path: String, data: Bytes) -> Bool!:
     return write_bytes_atomic_impl(target_path, data)
 
+# Write bytes to a new exclusive temp file in the parent directory with `mode` (0..=0o777),
+# flush its data to storage, and atomically rename it over `target_path`.
+# Removes the temp file on any error.
+pub fn write_bytes_atomic_mode(target_path: String, data: Bytes, mode: Int) -> Bool!:
+    if mode < 0 or mode > 0o777:
+        fail "invalid file mode: {mode}"
+    if target_path.is_empty():
+        fail "could not replace file atomically: target path is empty"
+    dir_path := make_parent(target_path)!
+    prefix := "." + path.base(target_path) + "."
+    temp_path := create_temp("file", dir_path, prefix, ".tmp", fn(temp_path: String) => files.create_new_synced(temp_path, data, mode))!
+    if not rename(temp_path, target_path):
+        remove(temp_path)
+        fail "could not replace file atomically: " + target_path
+    return true
+
+# Flush directory metadata to stable storage so creations and renames inside `dir_path` survive a crash.
+pub fn sync_dir(dir_path: String) -> Bool!:
+    dir := fd.open_file(dir_path, fd.DIRECTORY, 0) catch reason:
+        fail "sync_dir failed: {dir_path}: {reason}"
+    return dir.sync_all() catch reason:
+        fail "sync_dir failed: {dir_path}: {reason}"
+
 # append text to a file.
 pub fn append(path: String, data: String) -> Bool!:
     return append_file(path, data)
@@ -402,6 +425,10 @@ pub fn create(path: String) -> FileStream!:
 # open a file for appending.
 pub fn open_append(path: String) -> FileStream!:
     return io.file_stream(fd.open_shared(path, fd.APPEND, fd.ANYONE_WRITES)!)
+
+# Open a file for both reading and writing, creating it if it does not exist.
+pub fn open_read_write(path: String) -> FileStream!:
+    return io.file_stream(fd.open_shared(path, fd.READ_WRITE, fd.ANYONE_WRITES)!)
 
 # ===============================================================
 # File and Directory Management
@@ -1100,3 +1127,59 @@ test "fs info, info_nofollow, ReadFile.info, and ReadFile.touch":
     rf.close()
     assert(rf.info().is_err)
     assert(rf.touch().is_err)
+
+test "fs open_read_write, sync_dir, and write_bytes_atomic_mode":
+    dir := make_temp_dir("pith-std-fs-durable-")!
+    defer remove_tree(dir)
+
+    # open_read_write creates missing files, preserves existing bytes, and supports random-access I/O.
+    wal := path.join(dir, "wal.dat")
+    s1 := open_read_write(wal)!
+    assert_eq(s1.write_at(0, bytes.from_string_utf8("header:0000"))!, 11)
+    assert(s1.sync_data()!)
+    assert(s1.sync_all()!)
+    s1.close()
+
+    s2 := open_read_write(wal)!
+    defer s2.close()
+    assert_eq(s2.read_at(0, 11)!.to_string_utf8()!, "header:0000")
+    assert_eq(s2.write_at(7, bytes.from_string_utf8("1234"))!, 4)
+    assert_eq(s2.read_at(0, 16)!.to_string_utf8()!, "header:1234")
+    assert(s2.set_len(6)!)
+    assert_eq(size(wal)!, 6)
+    assert_eq(s2.read_at(0, 16)!.to_string_utf8()!, "header")
+
+    # sync_dir succeeds on directories and fails on regular files or missing paths.
+    assert(sync_dir(dir)!)
+    assert(sync_dir(wal).is_err)
+    assert(sync_dir(path.join(dir, "missing")).is_err)
+
+    # write_bytes_atomic_mode enforces explicit permission bits and cleans up temp files on failure.
+    secret := path.join(dir, "secret.key")
+    assert(write_bytes_atomic_mode(secret, bytes.from_string_utf8("k1"), 0o600)!)
+    assert_eq(read(secret)!, "k1")
+    assert_eq(fd.path_permissions(secret), 0o600)
+
+    assert(write_bytes_atomic_mode(secret, bytes.from_string_utf8("k2-updated"), 0o640)!)
+    assert_eq(read(secret)!, "k2-updated")
+    assert_eq(fd.path_permissions(secret), 0o640)
+
+    ro := path.join(dir, "readonly.dat")
+    assert(write_bytes_atomic_mode(ro, bytes.from_string_utf8("fixed"), 0o400)!)
+    assert_eq(read(ro)!, "fixed")
+    assert_eq(fd.path_permissions(ro), 0o400)
+    # restore owner write so remove_tree cleans up cleanly on all systems
+    _chmod := exec_output("chmod 600 {ro}")
+
+    # Reject invalid modes and empty target path.
+    assert(write_bytes_atomic_mode(secret, bytes.from_string_utf8("x"), -1).is_err)
+    assert(write_bytes_atomic_mode(secret, bytes.from_string_utf8("x"), 0o1000).is_err)
+    assert(write_bytes_atomic_mode(secret, bytes.from_string_utf8("x"), 0o4755).is_err)
+    assert(write_bytes_atomic_mode("", bytes.from_string_utf8("x"), 0o600).is_err)
+
+    # Renaming over a directory fails and leaves no leftover temp files behind.
+    blocker := path.join(dir, "blocker")
+    assert(make_dir(blocker))
+    before_count := list(dir).len()
+    assert(write_bytes_atomic_mode(blocker, bytes.from_string_utf8("x"), 0o600).is_err)
+    assert_eq(list(dir).len(), before_count)

@@ -256,16 +256,30 @@ impl Module:
         kind := if let own = function.kinds.get(slot): own else: self.ir.globals.get(slot).unwrap_or("")
         return has_no_count(kind)
 
+    # whether a register carries a `mark kind` saying it holds a value with no count.
+    fn marked_plain(function: Function, register: String) -> Bool:
+        if let kind = function.kinds.get(register):
+            return has_no_count(kind)
+        return false
+
+    # the kind of a payload read from an optional or result, falling back to `mark payload`
+    # on the container when the instruction itself leaves the kind as `unknown`.
+    fn payload_kind(function: Function, container: String, kind: String, field: String) -> String:
+        if kind == "unknown" and (field == "ok" or field == "err" or field == "value"):
+            if let payloads = function.payloads.get(container):
+                return payloads.get(if field == "err": 1 else: 0).unwrap_or(kind)
+        return kind
+
     # whether the result of an instruction is a number or a literal. an address in a map is
     # no use without the map.
     fn is_plain(function: Function, instruction: Instruction) -> Bool:
         return match instruction:
             Instruction.Load(_, slot) => self.holds_number(function, slot)
             Instruction.CallFunction(call) if self.facts.is_map_search(call.callee) => false
-            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => has_no_count(call.kind)
-            Instruction.CallPointer(call) | Instruction.CallClosure(call) => has_no_count(call.kind)
-            Instruction.ValueOf(_, _, kind) => has_no_count(kind)
-            Instruction.ReadField(field) => has_no_count(field.kind)
+            Instruction.CallFunction(call) | Instruction.CallForPair(_, call) => has_no_count(call.kind) or self.marked_plain(function, call.result)
+            Instruction.CallPointer(call) | Instruction.CallClosure(call) => has_no_count(call.kind) or self.marked_plain(function, call.result)
+            Instruction.ValueOf(result, optional, kind) => has_no_count(self.payload_kind(function, optional, kind, "value")) or self.marked_plain(function, result)
+            Instruction.ReadField(field) => has_no_count(self.payload_kind(function, field.object, field.kind, field.name)) or self.marked_plain(function, field.result)
             _ => makes_plain(instruction)
 
 # the registers that an instruction reads, with the function that it calls.
@@ -475,6 +489,10 @@ impl Walk:
         view := self.view_of(register)
         is_counted := not view.is_borrowed()
         if self.known.function.owns.contains(slot) or self.module.ir.declared_globals.contains(slot):
+            # an unretained optional shell owns only its wrapper; its payload stays borrowed.
+            if view.is_shell and view.is_borrowed():
+                self.state[slot] = view
+                return
             # the slot has a count, which it can also get after this
             if is_counted or view.is_root and view.places == 0:
                 self.state[register] = View(roots: [slot])

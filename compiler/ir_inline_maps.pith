@@ -27,10 +27,17 @@ INLINE_KEY_WORDS_BIT := 44
 INLINE_RC_NONE := 0
 INLINE_RC_SINGLE_STRING := 1
 INLINE_RC_GENERAL := 2
+INLINE_RC_SINGLE_BYTES := 3
 INLINE_WORD_BYTES := 8
 
 # concrete struct TypeIds approved for inline map storage in the active build.
 pub mut ir_inline_struct_tids: Set[Int] := {}
+# cached trace flag for PITH_INLINE_MAPS=trace.
+mut inline_maps_trace := false
+
+# true when PITH_INLINE_MAPS=trace is active for the current build.
+pub fn ir_inline_maps_trace_enabled() -> Bool:
+    return inline_maps_trace
 
 # resolved inline map metadata for a concrete Map[K, S] type.
 pub struct IrInlineMapInfo:
@@ -58,6 +65,7 @@ impl IrInlineMapInfo:
 # reset whole-program inline map analysis state.
 pub fn ir_reset_inline_maps():
     ir_inline_struct_tids = {}
+    inline_maps_trace = false
 
 fn inline_key_words_for_tid(key_tid: Int) -> Int:
     if key_tid < 0:
@@ -124,24 +132,25 @@ pub fn ir_inline_layout_word(struct_tid: Int, key_words: Int) -> Int:
     val_words := info.field_types.len()
     mut layout := bit_or(bit_shl(val_words, INLINE_VAL_WORDS_BIT), bit_shl(key_words, INLINE_KEY_WORDS_BIT))
     mut rc_count := 0
-    mut str_word := 0
-    mut only_str := true
+    mut single_word := 0
+    mut single_kind := ""
     mut has_trace := false
     for ftid, i in info.field_types:
         kind := inline_field_kind(ftid).unwrap_or("")
         layout = bit_or(layout, bit_shl(ir_element_tag_code(kind), i * 4))
         if kind != "":
             rc_count += 1
-            if kind == "string":
-                str_word = i
-            else:
-                only_str = false
+            single_word = i
+            single_kind = kind
             if ir_trace_kind_enabled(kind):
                 has_trace = true
     mut mode := INLINE_RC_NONE
-    if rc_count == 1 and only_str:
+    if rc_count == 1 and single_kind == "string":
         mode = INLINE_RC_SINGLE_STRING
-        layout = bit_or(layout, bit_shl(str_word, INLINE_STR_WORD_BIT))
+        layout = bit_or(layout, bit_shl(single_word, INLINE_STR_WORD_BIT))
+    elif rc_count == 1 and single_kind == "bytes":
+        mode = INLINE_RC_SINGLE_BYTES
+        layout = bit_or(layout, bit_shl(single_word, INLINE_STR_WORD_BIT))
     elif rc_count > 0:
         mode = INLINE_RC_GENERAL
     layout = bit_or(layout, bit_shl(mode, INLINE_RC_MODE_BIT))
@@ -168,16 +177,35 @@ fn types_inside(info: TypeInfo) -> List[Int]:
             return types
         _ => return []
 
-# add every struct in the type `tid` to `structs`.
-fn add_structs_in(tid: Int, structs: Set[Int], seen: Set[Int]):
+# add every struct in the type `tid` to `structs`, recording `reason` for new entries.
+fn add_structs_in(tid: Int, structs: Set[Int], seen: Set[Int], reasons: Map[Int, String], reason: String):
     if tid < 0 or seen.contains(tid):
         return
     seen.add(tid)
     info := get_type_info(tid)
     if info.kind == TypeKind.Struct:
-        structs.add(tid)
+        mark_boxed(tid, structs, reasons, reason)
     for inside in types_inside(info):
-        add_structs_in(inside, structs, seen)
+        add_structs_in(inside, structs, seen, reasons, reason)
+
+# mark direct struct(s) in `tid` without crossing Map boundaries or recursing into struct fields.
+fn add_direct_structs(tid: Int, structs: Set[Int], seen: Set[Int], reasons: Map[Int, String], reason: String):
+    if tid < 0 or seen.contains(tid):
+        return
+    seen.add(tid)
+    info := get_type_info(tid)
+    if info.kind == TypeKind.Map:
+        return
+    if info.kind == TypeKind.Struct:
+        mark_boxed(tid, structs, reasons, reason)
+        return
+    for inside in types_inside(info):
+        add_direct_structs(inside, structs, seen, reasons, reason)
+
+fn mark_boxed(tid: Int, boxed: Set[Int], reasons: Map[Int, String], reason: String):
+    boxed.add(tid)
+    if not reasons.contains_key(tid):
+        reasons[tid] = reason
 
 fn is_valid_tid(tid: Int) -> Bool:
     return tid >= 0 and not is_error_type(tid)
@@ -218,12 +246,14 @@ fn is_map_type(tid: Int) -> Bool:
 pub fn ir_analyze_inline_maps(is_library: Bool):
     ir_inline_struct_tids = {}
     mode := env("PITH_INLINE_MAPS")
+    inline_maps_trace = not is_library and mode == "trace"
     if is_library or mode == "0":
         return
     candidates := structs_in_maps()
     if candidates.is_empty():
         return
-    boxed := structs_that_need_boxes()
+    mut reasons: Map[Int, String] := {}
+    boxed := structs_that_need_boxes(reasons)
     # what is worth it: a struct that some place makes in a map, and that some place reads there
     # without a box
     mut stored: Set[Int] := {}
@@ -236,14 +266,30 @@ pub fn ir_analyze_inline_maps(is_library: Bool):
             "method_call" => note_insert(node, stored)
             "field_access" | "if_let" | "for_stmt" => note_read_in_place(node, read_in_place)
             _ => ()
+    mut rejected_lines: List[String] := []
     for tid in candidates:
-        if is_inline_shape(tid) and not boxed.contains(tid) and stored.contains(tid) and read_in_place.contains(tid):
+        shape_reason := inline_shape_rejection(tid)
+        if shape_reason == "" and not boxed.contains(tid) and stored.contains(tid) and read_in_place.contains(tid):
             ir_inline_struct_tids.add(tid)
-    if mode == "trace":
+        elif inline_maps_trace:
+            mut why := shape_reason
+            if why == "":
+                if boxed.contains(tid):
+                    why = reasons.get(tid).unwrap_or("boxed")
+                elif not stored.contains(tid):
+                    why = "not_direct_ctor_stored"
+                else:
+                    why = "not_read_in_place"
+            mod_name := struct_declared_module(tid)
+            label := if mod_name.len() > 0: "{mod_name}.{get_type_info(tid).name}" else: get_type_info(tid).name
+            rejected_lines.push("inline_maps: rejected {label}: {why}")
+    if inline_maps_trace:
         mut approved: List[String] := []
         for tid in ir_inline_struct_tids:
             approved.push(get_type_info(tid).name)
         print_err("inline_maps: approved=[{approved.sort().join(", ")}] candidates={candidates.len()}")
+        for line in rejected_lines.sort():
+            print_err(line)
 
 # the structs that are the values of some map.
 fn structs_in_maps() -> Set[Int]:
@@ -255,48 +301,62 @@ fn structs_in_maps() -> Set[Int]:
     return structs
 
 # the structs that the program uses in a way that only works with a box.
-fn structs_that_need_boxes() -> Set[Int]:
+fn structs_that_need_boxes(reasons: Map[Int, String]) -> Set[Int]:
     mut boxed: Set[Int] := {}
-    mut seen: Set[Int] := {}
+    mut seen_boxed: Set[Int] := {}
     for tid in c_boxed_types():
-        add_structs_in(tid, boxed, seen)
+        add_structs_in(tid, boxed, seen_boxed, reasons, "boxed_type")
     # what a generic struct or enum was made for
+    mut seen_generic: Set[Int] := {}
     for instances in [struct_instance_tids, enum_instance_tids]:
         for tid in instances:
-            add_structs_in(tid, boxed, seen)
+            add_structs_in(tid, boxed, seen_generic, reasons, "generic_instance_arg")
     mut by_name: Map[String, Int] := {}
     for tid in 0..get_type_count():
         info := get_type_info(tid)
         if info.kind == TypeKind.Map and info.value_type >= 0 and inline_key_words_for_tid(info.key_type) == 0:
-            boxed.add(info.value_type)
+            mark_boxed(info.value_type, boxed, reasons, "unsupported_key")
         if info.kind != TypeKind.Struct:
             continue
-        # other parts of the compiler find a struct by its name, so that has to be the only one
-        if let other = by_name.get(info.name):
-            boxed.add(other)
-            boxed.add(tid)
-        by_name[info.name] = tid
+        qual_name := "{struct_declared_module(tid)}::{info.name}"
+        if let other = by_name.get(qual_name):
+            mark_boxed(other, boxed, reasons, "duplicate_name")
+            mark_boxed(tid, boxed, reasons, "duplicate_name")
+        by_name[qual_name] = tid
         for name, i in info.fields:
             if is_written_field(tid, name):
-                add_structs_in(tid, boxed, seen)
-            if is_weak_field(tid, name) or struct_field_guard_of(tid, name).len() > 0:
-                boxed.add(tid)
-                add_structs_in(info.field_types[i], boxed, seen)
+                mark_boxed(tid, boxed, reasons, "written_field:{name}")
+            if is_weak_field(tid, name):
+                mark_boxed(tid, boxed, reasons, "weak_field:{name}")
+                add_direct_structs(info.field_types[i], boxed, {}, reasons, "weak_target:{info.name}.{name}")
+            if struct_field_guard_of(tid, name).len() > 0:
+                mark_boxed(tid, boxed, reasons, "guarded_field:{name}")
+                add_direct_structs(info.field_types[i], boxed, {}, reasons, "guarded_target:{info.name}.{name}")
     for tid in interface_implementer_tids("Drop"):
-        boxed.add(tid)
+        mark_boxed(tid, boxed, reasons, "implements_drop")
     return boxed
 
-# whether a map can store the fields of this struct in place of a box, by its declaration.
-fn is_inline_shape(tid: Int) -> Bool:
+# reason a struct's declaration prevents inline storage, or "" when its shape is eligible.
+fn inline_shape_rejection(tid: Int) -> String:
     info := get_type_info(tid)
-    if struct_instance_base_name.contains_key(tid) or extern_struct_declaration(tid) >= 0 or is_interface_type(tid):
-        return false
-    if info.fields.len() < 1 or info.fields.len() > 8 or inline_is_builtin_internal_struct(tid, info.name):
-        return false
+    if struct_instance_base_name.contains_key(tid):
+        return "shape:generic_struct"
+    if extern_struct_declaration(tid) >= 0:
+        return "shape:extern"
+    if is_interface_type(tid):
+        return "shape:interface"
+    if info.fields.len() < 1 or info.fields.len() > 8:
+        return "shape:field_count({info.fields.len()})"
+    if inline_is_builtin_internal_struct(tid, info.name):
+        return "shape:builtin_internal"
     for ftid, i in info.field_types:
-        if info.field_mut[i] or inline_field_kind(ftid) == none:
-            return false
-    return not holds_sync_handle(tid, {})
+        if info.field_mut[i]:
+            return "shape:mut_field({info.fields[i]})"
+        if inline_field_kind(ftid) == none:
+            return "shape:unsupported_field({info.fields[i]})"
+    if holds_sync_handle(tid, {}):
+        return "shape:sync_handle"
+    return ""
 
 # note the struct that a value made on the spot has, `S(...)`, where a map that has them takes it.
 fn note_store(map_tid: Int, value_idx: Int, stored: Set[Int]):
@@ -319,9 +379,10 @@ fn note_index_store(node: Node, stored: Set[Int]):
         if target.kind == "index" and target.children.len() >= 2:
             note_store(c_get_expr_type(target.children[0]), node.children[1], stored)
 
-# `m.insert(k, S(...))`
+# `m.insert(k, S(...))` or `m.replace(k, S(...))`
 fn note_insert(node: Node, stored: Set[Int]):
-    if ir_plain_method_name(node.value) == "insert" and node.children.len() == 3:
+    mname := ir_plain_method_name(node.value)
+    if (mname == "insert" or mname == "replace") and node.children.len() == 3:
         note_store(c_get_expr_type(node.children[0]), unwrap_arg_expr(node.children[2]), stored)
 
 # `m[k].field`, `if let v = m.get(k):` or `for _, v in m:` where the body only reads fields of `v`

@@ -517,7 +517,7 @@ OWN_METHODS := {
     "String": "len to_string trim to_upper to_lower is_empty contains starts_with ends_with index_of last_index_of index_of_any split split_exact substring replace repeat pad_left pad_right chars get strip_prefix strip_suffix split_once pointer",
     "Bytes": "len is_empty slice concat pointer",
     "Int": "to_string to_float to_int trailing_zeros leading_zeros wrapping_add wrapping_sub wrapping_mul",
-    "Float": "to_string to_int",
+    "Float": "to_string to_int is_nan is_infinite is_finite to_bits",
     "Bool": "to_string",
 }
 
@@ -3393,6 +3393,8 @@ fn check_identifier(node_idx: Int, name: String, scope_id: Int) -> Int:
                 return TID_ERR
             if decl_idx >= 0:
                 check_module_binding_access(node_idx, name, decl_idx, scope_id)
+            elif name == "exit" and node_idx == walk.checking_direct_callee_idx and is_builtin_binding("exit", owned_idx):
+                ct.note_builtin_exit_callee(node_idx)
             elif node_idx != walk.checking_direct_callee_idx and is_builtin_binding(name, owned_idx) and get_type_info(binding_type_at(owned_idx)).kind == TypeKind.Function:
                 # the emitter has no function to point at: a builtin is a call
                 # into the runtime, or code written in place of the call
@@ -4915,7 +4917,7 @@ fn container_from_store(literal_kind: TypeKind, method: String, args: List[Int],
     second := argument_expression_index(args[1])
     if literal_kind == TypeKind.List and method == "insert":
         return list_holding(c_check_expr(second, scope_id))
-    if literal_kind == TypeKind.Map and (method == "insert" or method == "get_default" or method == "get_or_insert"):
+    if literal_kind == TypeKind.Map and (method == "insert" or method == "replace" or method == "get_default" or method == "get_or_insert"):
         return map_holding(first, c_check_expr(first, scope_id), c_check_expr(second, scope_id))
     return TID_ERR
 
@@ -5894,9 +5896,12 @@ fn check_float_method_call(method: String, args: List[Int], scope_id: Int) -> In
     if method == "to_string":
         expect_no_arguments(method, args)
         return TID_STRING
-    if method == "to_int":
+    if method == "to_int" or method == "to_bits":
         expect_no_arguments(method, args)
         return TID_INT
+    if method == "is_nan" or method == "is_infinite" or method == "is_finite":
+        expect_no_arguments(method, args)
+        return TID_BOOL
     report_error("E209", "Float has no method '" + method + "'")
     return TID_ERR
 
@@ -6002,6 +6007,13 @@ fn check_map_method_call(method: String, info: TypeInfo, args: List[Int], scope_
         check_argument_type(args[0], key_t, scope_id)
         check_argument_type(args[1], val_t, scope_id)
         return TID_VOID
+    if method == "replace":
+        if args.len() != 2:
+            report_error("E207", "replace expects 2 arguments, got " + args.len().to_string())
+            return add_type_info(ti_optional(val_t))
+        check_argument_type(args[0], key_t, scope_id)
+        check_argument_type(args[1], val_t, scope_id)
+        return add_type_info(ti_optional(val_t))
     if method == "len":
         expect_no_arguments(method, args)
         return TID_INT
@@ -6051,6 +6063,19 @@ fn check_map_method_call(method: String, info: TypeInfo, args: List[Int], scope_
     if method == "copy":
         expect_no_arguments(method, args)
         return intern_map_type(key_t, val_t)
+    if method == "random_key":
+        expect_no_arguments(method, args)
+        return add_type_info(ti_optional(key_t))
+    if method == "sample_keys":
+        expect_one_typed_argument(method, args, TID_INT, scope_id)
+        return intern_list_type(key_t)
+    if method == "scan":
+        if args.len() != 2:
+            report_error("E207", "scan expects 2 arguments, got " + args.len().to_string())
+            return add_type_info(ti_tuple([TID_INT, intern_list_type(add_type_info(ti_tuple([key_t, val_t])))]))
+        check_argument_type(args[0], TID_INT, scope_id)
+        check_argument_type(args[1], TID_INT, scope_id)
+        return add_type_info(ti_tuple([TID_INT, intern_list_type(add_type_info(ti_tuple([key_t, val_t])))]))
     return -1
 
 # ---------------------------------------------------------------
@@ -6601,11 +6626,10 @@ fn check_catch_block(node: Node, scope_id: Int) -> Int:
     walk.caught_error_type = saved_caught
 
     if block_node.children.len() == 0:
-        report_error("E253", "a catch block cannot be empty; it runs on the error path and must leave with return, fail, continue or break")
+        report_error("E253", "a catch block cannot be empty; it runs on the error path and must leave with return, fail, continue, break or exit")
         return TID_ERR
-    last := get_node(block_node.children[block_node.children.len() - 1])
-    if last.kind != "return" and last.kind != "fail" and last.kind != "continue" and last.kind != "break":
-        report_error("E253", "a catch block must end with return, fail, continue or break; it produces no value for the surrounding expression")
+    if not statement_always_diverges(node.children[1]):
+        report_error("E253", "a catch block must end with return, fail, continue, break or exit; it produces no value for the surrounding expression")
         return TID_ERR
     return result_info.inner
 

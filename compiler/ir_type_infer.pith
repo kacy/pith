@@ -454,6 +454,11 @@ fn ir_known_method_return_type(obj_type: String, meth: String) -> String:
     # owner; an unresolved receiver stays unknown rather than guessed at.
     if meth == "to_string" and (obj_type == "int" or obj_type == "float" or obj_type == "bool"):
         return "string"
+    if ir_is_map_type(obj_type):
+        if meth == "replace" or meth == "random_key" or meth == "scan":
+            return "tuple"
+        if meth == "sample_keys":
+            return if obj_type == "map": "list_string" else: "list"
     string_type := ir_known_string_method_return_type(meth)
     if string_type.len() > 0:
         return string_type
@@ -462,6 +467,10 @@ fn ir_known_method_return_type(obj_type: String, meth: String) -> String:
     if meth == "len" or meth == "cap":
         return "int"
     if (meth == "trailing_zeros" or meth == "leading_zeros") and obj_type == "int":
+        return "int"
+    if (meth == "is_nan" or meth == "is_infinite" or meth == "is_finite") and obj_type == "float":
+        return "bool"
+    if meth == "to_bits" and obj_type == "float":
         return "int"
     if (meth == "slice" or meth == "concat") and obj_type == "bytes":
         return "bytes"
@@ -929,7 +938,7 @@ pub fn ir_callee_is_function_expr(callee_idx: Int, callee_node: Node) -> Bool:
 pub fn ir_type_is_scalar_word(type_hint: String) -> Bool:
     return type_hint == "int" or type_hint == "float" or type_hint == "bool"
 
-MAP_INSERTS := ir_map_calls(["map_insert"])
+MAP_INSERTS := ir_map_calls(["map_insert", "map_replace"])
 # the maps' `get_or_insert`, which lends its second argument: it can hand it back
 pub MAP_GET_OR_INSERTS := ir_map_calls(["map_get_or_insert"])
 

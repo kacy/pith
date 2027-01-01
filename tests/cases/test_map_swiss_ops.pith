@@ -1,0 +1,306 @@
+# Verify Map.replace, Map.random_key, Map.sample_keys, and Map.scan across
+# Int, UInt, String, Bytes keys, regular & inline-struct values, edge cases, and guards.
+
+import std.bytes as bytes
+
+struct FrozenText:
+    frozen label: String
+
+struct ImmutableRow:
+    tag: String
+    weight: Int
+
+struct InlineBytesRow:
+    payload: Bytes
+    seq: Int
+
+struct GuardedStore:
+    guard mu:
+        rows: Map[String, ImmutableRow] = {}
+
+fn make_binary_key(seed: Int, long: Bool) -> Bytes:
+    buf := bytes.buffer()
+    buf.write_byte(seed % 251 + 1)
+    buf.write_byte(0)
+    buf.write_byte((seed * 7) % 251 + 1)
+    if long:
+        for i in 0..28:
+            buf.write_byte((seed + i * 3) % 256)
+        buf.write_byte(0)
+        buf.write_byte(seed % 127 + 1)
+    return buf.take_bytes()
+
+fn test_replace_int_and_zero_value():
+    mut m: Map[Int, Int] := {}
+    # Absent insert returns none
+    assert(m.replace(1, 0) == none)
+    # Replacing scalar 0 MUST return Some(0), never none
+    prev0 := m.replace(1, 42)
+    assert(prev0 != none)
+    assert_eq(prev0.unwrap_or(-1), 0)
+    assert_eq(m[1], 42)
+    # Self-replace with same value
+    prev1 := m.replace(1, 42)
+    assert_eq(prev1.unwrap_or(-1), 42)
+    # Empty literal type inference via replace
+    mut inferred := {}
+    assert(inferred.replace(10, "ten") == none)
+    assert_eq(inferred.replace(10, "TEN").unwrap_or(""), "ten")
+    assert_eq(inferred[10], "TEN")
+
+fn test_replace_uint_and_string_and_optional():
+    mut um: Map[UInt, String] := {}
+    assert(um.replace(UInt(5), "five") == none)
+    assert_eq(um.replace(UInt(5), "FIVE").unwrap_or(""), "five")
+    assert_eq(um.random_key().unwrap_or(UInt(0)), UInt(5))
+    assert_eq(um.sample_keys(4), [UInt(5)])
+
+    mut sm: Map[String, String] := {}
+    short_k := "k"
+    long_k := "long-string-key-exceeding-twenty-two-bytes-0123456789"
+    v1 := "first-value-" + "owned"
+    assert(sm.replace(short_k, v1) == none)
+    assert(sm.replace(long_k, "long-v1-value-over-twenty-two-bytes") == none)
+    # Borrowed value replace
+    v2 := "second-value"
+    assert_eq(sm.replace(short_k, v2).unwrap_or(""), "first-value-owned")
+    # Self-replace with identical String handle
+    assert_eq(sm.replace(short_k, v2).unwrap_or(""), "second-value")
+    # Owned temporary value replace on long key
+    assert_eq(sm.replace(long_k, "long-" + "v2").unwrap_or(""), "long-v1-value-over-twenty-two-bytes")
+    assert_eq(sm[long_k], "long-v2")
+
+    # Optional values in Map: replacing none returns Some(none)
+    mut om: Map[Int, String?] := {}
+    assert(om.replace(1, none) == none)
+    r_none := om.replace(1, "present")
+    assert(r_none != none)
+    if let inner = r_none:
+        assert(inner == none)
+    r_some := om.replace(1, none)
+    assert(r_some != none)
+    if let inner = r_some:
+        assert_eq(inner.unwrap_or(""), "present")
+
+fn test_replace_and_scan_bytes_with_nuls():
+    mut bm: Map[Bytes, Bytes] := {}
+    k_short := make_binary_key(1, false)
+    k_long := make_binary_key(2, true)
+    v_a := make_binary_key(10, true)
+    v_b := make_binary_key(20, true)
+    assert(bm.replace(k_short, v_a) == none)
+    assert(bm.replace(k_long, v_b) == none)
+    old_s := bm.replace(k_short, make_binary_key(30, false))
+    assert(old_s != none)
+    if let prev = old_s:
+        assert(bytes.eq(prev, v_a))
+    old_l := bm.replace(k_long, make_binary_key(40, true))
+    assert(old_l != none)
+    if let prev = old_l:
+        assert(bytes.eq(prev, v_b))
+    # Verify random_key, sample_keys, scan preserve embedded NUL bytes on both short and long keys
+    rk := bm.random_key()
+    assert(rk != none)
+    if let key = rk:
+        assert(bm.contains_key(key))
+    sampled := bm.sample_keys(2)
+    assert_eq(sampled.len(), 2)
+    for k in sampled:
+        assert(bm.contains_key(k))
+    mut seen := 0
+    mut cursor := 0
+    while true:
+        (next, batch) := bm.scan(cursor, 1)
+        for pair in batch:
+            (k, v) := pair
+            assert(bm.contains_key(k))
+            assert(bytes.eq(bm[k], v))
+            seen += 1
+        if next == 0:
+            break
+        cursor = next
+    assert_eq(seen, 2)
+
+fn test_sampling_and_scan_regular():
+    mut empty_i: Map[Int, Int] := {}
+    empty_list: List[Int] := []
+    assert(empty_i.random_key() == none)
+    assert_eq(empty_i.sample_keys(0), empty_list)
+    assert_eq(empty_i.sample_keys(-5), empty_list)
+    assert_eq(empty_i.sample_keys(10), empty_list)
+    (ec, eitems) := empty_i.scan(0, 10)
+    assert_eq(ec, 0)
+    assert_eq(eitems.len(), 0)
+
+    mut m: Map[Int, List[Int]] := {}
+    for i in 0..50:
+        m[i] = [i, i * 2]
+    # Remove a slice to exercise tombstones
+    for i in 10..20:
+        m.remove(i)
+    assert_eq(m.len(), 40)
+
+    for _ in 0..20:
+        rk := m.random_key()
+        assert(rk != none)
+        assert(m.contains_key(rk.unwrap_or(-1)))
+
+    # Edge cases and <=16 and >16 distinct sampling
+    assert_eq(m.sample_keys(0).len(), 0)
+    assert_eq(m.sample_keys(-3).len(), 0)
+    for want in [1, 5, 16, 25, 40, 100]:
+        got := m.sample_keys(want)
+        expected_len := if want > 40: 40 else: want
+        assert_eq(got.len(), expected_len)
+        mut seen: Set[Int] := {}
+        for k in got:
+            assert(m.contains_key(k))
+            assert(not seen.contains(k))
+            seen.add(k)
+
+    # Full scan for multiple batch sizes plus edge cursors/counts
+    for step in [1, 3, 7, 64]:
+        mut visited: Set[Int] := {}
+        mut cursor := 0
+        while true:
+            (next, batch) := m.scan(cursor, step)
+            assert(batch.len() <= step)
+            for pair in batch:
+                (k, v) := pair
+                assert(not visited.contains(k))
+                visited.add(k)
+                assert_eq(v, [k, k * 2])
+            if next == 0:
+                break
+            cursor = next
+        assert_eq(visited.len(), 40)
+
+    (neg_next, neg_batch) := m.scan(-5, 3)
+    assert_eq(neg_batch.len(), 3)
+    assert(neg_next > 0)
+    (zero_next, zero_batch) := m.scan(0, 0)
+    assert_eq(zero_next, 0)
+    assert_eq(zero_batch.len(), 0)
+    (past_next, past_batch) := m.scan(99999, 5)
+    assert_eq(past_next, 0)
+    assert_eq(past_batch.len(), 0)
+
+fn test_inline_maps_swiss_ops():
+    # Int-keyed, String-keyed, and Bytes-keyed inline maps
+    mut mi: Map[Int, ImmutableRow] := {}
+    for i in 0..35:
+        assert(mi.replace(i, ImmutableRow(tag: "row-{i}", weight: i * 3)) == none)
+    # Replace via direct constructor
+    if let old = mi.replace(5, ImmutableRow(tag: "updated-5", weight: 500)):
+        assert_eq(old.tag, "row-5")
+        assert_eq(old.weight, 15)
+    else:
+        assert(false)
+    # Replace via boxed local
+    boxed := ImmutableRow(tag: "boxed-6", weight: 600)
+    if let old = mi.replace(6, boxed):
+        assert_eq(old.tag, "row-6")
+        assert_eq(old.weight, 18)
+    else:
+        assert(false)
+    if let r = mi.get(5):
+        assert_eq(r.weight, 500)
+    if let r = mi.get(6):
+        assert_eq(r.tag, "boxed-6")
+
+    # Sampling on inline map (both <=16 and >16 paths)
+    for want in [1, 8, 22, 35, 50]:
+        got := mi.sample_keys(want)
+        expected := if want > 35: 35 else: want
+        assert_eq(got.len(), expected)
+        mut seen: Set[Int] := {}
+        for k in got:
+            assert(mi.contains_key(k))
+            assert(not seen.contains(k))
+            seen.add(k)
+
+    # Full scan on inline map
+    mut seen_i: Set[Int] := {}
+    mut cur := 0
+    while true:
+        (next, batch) := mi.scan(cur, 4)
+        for pair in batch:
+            (k, v) := pair
+            assert(not seen_i.contains(k))
+            seen_i.add(k)
+            if k == 5:
+                assert_eq(v.weight, 500)
+            elif k == 6:
+                assert_eq(v.tag, "boxed-6")
+            else:
+                assert_eq(v.weight, k * 3)
+        if next == 0:
+            break
+        cur = next
+    assert_eq(seen_i.len(), 35)
+
+    # Bytes-keyed inline map with RC_SINGLE_BYTES
+    mut mb: Map[Bytes, InlineBytesRow] := {}
+    for i in 0..24:
+        k := make_binary_key(i, i % 2 == 1)
+        mb.insert(k, InlineBytesRow(payload: bytes.from_string_utf8("p-{i}"), seq: i))
+    k_hit := make_binary_key(7, true)
+    if let old = mb.replace(k_hit, InlineBytesRow(payload: bytes.from_string_utf8("new-7"), seq: 777)):
+        assert_eq(old.seq, 7)
+        assert_eq(old.payload.to_string_utf8() catch "", "p-7")
+    else:
+        assert(false)
+    if let got = mb.get(k_hit):
+        assert_eq(got.seq, 777)
+    mut count_b := 0
+    mut bcur := 0
+    while true:
+        (next, batch) := mb.scan(bcur, 5)
+        for pair in batch:
+            (k, v) := pair
+            assert(mb.contains_key(k))
+            assert(v.payload.len() > 0)
+            count_b += 1
+        if next == 0:
+            break
+        bcur = next
+    assert_eq(count_b, 24)
+
+fn test_frozen_string_and_guarded_immutable_scan():
+    # String.replace must still work on frozen fields (must not be confused with Map.replace)
+    ft := FrozenText(label: "hello world")
+    assert_eq(ft.label.replace("world", "pith"), "hello pith")
+
+    # Guarded map with immutable struct values allows replace, random_key, sample_keys, and scan
+    gs := GuardedStore()
+    mut old_out: ImmutableRow? := none
+    mut scanned_out: List[(String, ImmutableRow)] := []
+    mut keys_out: List[String] := []
+    mut rand_out: String? := none
+    locked gs.mu:
+        gs.rows.replace("a", ImmutableRow(tag: "one", weight: 1))
+        gs.rows.replace("b", ImmutableRow(tag: "two", weight: 2))
+        old_out = gs.rows.replace("a", ImmutableRow(tag: "uno", weight: 10))
+        rand_out = gs.rows.random_key()
+        keys_out = gs.rows.sample_keys(2)
+        (_, batch) := gs.rows.scan(0, 10)
+        scanned_out = batch
+    assert(old_out != none)
+    assert(rand_out != none)
+    assert_eq(keys_out.len(), 2)
+    assert_eq(scanned_out.len(), 2)
+
+fn run_all():
+    test_replace_int_and_zero_value()
+    test_replace_uint_and_string_and_optional()
+    test_replace_and_scan_bytes_with_nuls()
+    test_sampling_and_scan_regular()
+    test_inline_maps_swiss_ops()
+    test_frozen_string_and_guarded_immutable_scan()
+
+fn main():
+    run_all()
+    print("map_swiss_ops=ok")
+
+test "swiss table replace, random_key, sample_keys, and scan":
+    run_all()

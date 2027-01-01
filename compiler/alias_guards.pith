@@ -5,10 +5,10 @@
 # a store that they miss lets a race through.
 
 from ast import get_node, node_kind
-from types import get_type_info, is_error_type
+from types import TypeKind, get_type_info, is_error_type
 from checker_guards import guarded_segment, guarded_lock_key, guarded_type_key, global_guard_key_of, struct_field_guard_of, holds_shared_buffer_type, is_holding, GivenTo
 from checker_tables import c_get_expr_type, field_write_key
-from program_graph import is_builtin_method, callback_builtin, called_method, builtin_args, implicit_calls, arg_value, is_struct_literal, node_typings, types_fit
+from program_graph import builtin_method_types, is_builtin_method, callback_builtin, called_method, builtin_args, implicit_calls, arg_value, is_struct_literal, node_typings, types_fit
 from alias_state import AliasBody, AliasEvent, AliasFlow, REMOVING_METHODS
 from alias_types import type_hides_parts, node_may_share, content_safe, call_arg, shared_parts
 from alias_tree import is_instead_of
@@ -26,9 +26,10 @@ fn collect_non_removing_guard_peeks(af: AliasFlow, body: AliasBody, idx: Int):
         return
     node := get_node(idx)
     if node.kind == "method_call" and node.children.len() > 0:
-        if REMOVING_METHODS.contains("," + node.value + ",") and is_builtin_method(node):
+        is_map_replace := node.value == "replace" and builtin_method_types(node).filter(fn(tid: Int) => get_type_info(tid).kind == TypeKind.Map).len() > 0
+        if (REMOVING_METHODS.contains("," + node.value + ",") or is_map_replace) and is_builtin_method(node):
             return
-        if is_builtin_method(node) and (node.value == "keys" or (",values,slice,copy,sort,".contains(",{node.value},") and content_safe(af, idx))):
+        if is_builtin_method(node) and (node.value == "keys" or node.value == "random_key" or node.value == "sample_keys" or (",values,scan,slice,copy,sort,".contains(",{node.value},") and content_safe(af, idx))):
             return
         t := guarded_type_key(node.children[0])
         if t != "":
@@ -237,7 +238,7 @@ fn collect_shared_defs(af: AliasFlow, idx: Int, assigned: Map[Int, List[Int]], f
     if idx < 0 or not node_may_share(af, idx):
         return
     node := get_node(idx)
-    if node.kind == "method_call" and not af.targets.contains_key(idx) and is_builtin_method(node) and ",slice,copy,sort,keys,values,filter,split,split_exact,chars,".contains(",{node.value},") and content_safe(af, idx):
+    if node.kind == "method_call" and not af.targets.contains_key(idx) and is_builtin_method(node) and ",slice,copy,sort,keys,random_key,sample_keys,values,scan,filter,split,split_exact,chars,".contains(",{node.value},") and content_safe(af, idx):
         return
     if node.kind == "ident" and af.defs.contains_key(idx):
         d := af.defs[idx]

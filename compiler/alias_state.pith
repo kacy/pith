@@ -9,6 +9,7 @@ from errors import Diagnostic
 from checker_guards import global_guard_key_of, GivenTo
 from checker_tables import parse_integer_string
 from program_graph import ProgramFns, slot_field_name
+from types import TypeKind
 
 # how often a summary can change before it keeps every fact that it had
 pub MAX_SUMMARY_CHANGES := 12
@@ -309,6 +310,14 @@ pub REMOVING_METHODS := ",remove,take,pop,pop_front,remove_at,"
 
 # the builtin methods whose result is a part of their receiver or an argument
 pub PART_ACCESSORS := ",get,first,last,unwrap,unwrap_or,expect,value,or_else,get_default,get_or_insert,remove,take,reduce,pop,pop_front,remove_at,"
+
+# true when a built-in method takes its result out of its receiver (`Map.replace` removes the old entry).
+pub fn is_removing_method(method: String, rkind: TypeKind) -> Bool:
+    return REMOVING_METHODS.contains(",{method},") or (method == "replace" and rkind == TypeKind.Map)
+
+# true when a built-in method returns a part of its receiver or an argument.
+pub fn is_part_accessor(method: String, rkind: TypeKind) -> Bool:
+    return PART_ACCESSORS.contains(",{method},") or (method == "replace" and rkind == TypeKind.Map)
 
 # the solved groups, by their root: each one's own sources, the sources of
 # everything it holds as well, and where it was changed in place, changed

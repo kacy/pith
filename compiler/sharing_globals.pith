@@ -6,7 +6,7 @@
 # written after module init.
 
 from ast import get_node, unwrap_pub, binding_name, strip_generic_params
-from checker_guards import COLLECTION_MUTATORS, BUFFER_MUTATORS, guarded_segment, holds_shared_buffer_type, is_counted_type, reassigned_field_of
+from checker_guards import BUFFER_MUTATORS, guarded_segment, holds_shared_buffer_type, is_collection_mutator, is_counted_type, reassigned_field_of
 from checker_tables import c_get_expr_type, get_definition_of, writes_through_pointer
 from driver import get_resolved_module_file
 from errors import Diagnostic
@@ -236,7 +236,7 @@ fn collect_writes(idx: Int, defs: Map[Int, Int], written: Map[Int, Bool], replac
                 written.insert(root_decl, true)
     if node.kind == "method_call" and node.children.len() >= 1:
         recv_idx := node.children[0]
-        is_mut := COLLECTION_MUTATORS.contains("," + node.value + ",") or (BUFFER_MUTATORS.contains("," + node.value + ",") and writes_through_pointer(c_get_expr_type(recv_idx)))
+        is_mut := is_collection_mutator(node) or (BUFFER_MUTATORS.contains("," + node.value + ",") and writes_through_pointer(c_get_expr_type(recv_idx)))
         if is_mut and guarded_segment(recv_idx) == "":
             root_decl := path_root_decl(recv_idx, defs)
             if root_decl >= 0:

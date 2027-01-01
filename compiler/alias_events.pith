@@ -8,8 +8,8 @@ from ast import Node, get_node, node_kind, unwrap_pub, unwrap_tail_match, collec
 from types import TypeKind, get_type_info, is_error_type
 from checker import c_check_deferred_body
 from checker_tables import c_get_expr_type
-from checker_guards import COLLECTION_MUTATORS, BUFFER_MUTATORS, guarded_segment, global_guard_key_of, is_frozen_field, is_guarded_field, taken_out
-from program_graph import builtin_method_types, is_builtin_method, callback_builtin, called_builtin, builtin_args, builtin_calls, returns_child, function_meant, STORING_METHODS, LIST_MUTATOR_BUILTINS, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, collect_subtree, node_typings, used_defaults, made_with_drop, drop_method
+from checker_guards import BUFFER_MUTATORS, guarded_segment, global_guard_key_of, is_collection_mutator, is_frozen_field, is_guarded_field, taken_out
+from program_graph import builtin_method_types, is_builtin_method, is_storing_method, callback_builtin, called_builtin, builtin_args, builtin_calls, returns_child, function_meant, LIST_MUTATOR_BUILTINS, implicit_calls, arg_value, calls_function_value, is_struct_literal, struct_literal_tids, collect_subtree, node_typings, used_defaults, made_with_drop, drop_method
 from alias_state import AliasEvent, AliasBody, AliasFlow, threadlocal_value, push_local
 from alias_types import drops_within, has_drop_within, hides_parts, note_call_targets, note_targets, fn_value_targets, receiver_kind, makes_variant, receiver_writes_through_pointer, node_may_share, content_safe
 from alias_tree import note_parents
@@ -431,7 +431,7 @@ fn record_builtin_method_events(af: AliasFlow, body: AliasBody, idx: Int, block:
     node := get_node(idx)
     receiver := node.children[0]
     is_sent := node.value == "send" or node.value == "try_send"
-    if not is_sent and not STORING_METHODS.contains(",{node.value},") and not COLLECTION_MUTATORS.contains(",{node.value},"):
+    if not is_sent and not is_storing_method(node) and not is_collection_mutator(node):
         return
     kinds := builtin_method_types(node).map(fn(tid: Int) => get_type_info(tid).kind)
     args := builtin_args(idx).slice(1, node.children.len())
@@ -441,8 +441,8 @@ fn record_builtin_method_events(af: AliasFlow, body: AliasBody, idx: Int, block:
     if not kinds.contains(TypeKind.List) and not kinds.contains(TypeKind.Map) and not kinds.contains(TypeKind.Set):
         return
     is_extend := node.value == "extend"
-    if is_extend or not STORING_METHODS.contains(",{node.value},"):
-        if COLLECTION_MUTATORS.contains(",{node.value},"):
+    if is_extend or not is_storing_method(node):
+        if is_collection_mutator(node):
             add_event(body, AliasEvent(kind: "mutate", a: receiver, site: idx, block: block))
         if not is_extend:
             return

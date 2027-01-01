@@ -25,6 +25,11 @@ import std.runtime.socket as socket
 pub fn connect(host: String, port: Int) -> Int!:
     return tcp_connect(host, port)
 
+# Connects to a TCP server at the specified host and port within timeout_ms milliseconds.
+# Fails if timeout_ms is not positive, the deadline expires, or every address fails.
+pub fn connect_timeout(host: String, port: Int, timeout_ms: Int) -> Int!:
+    return socket.connect_timeout(host, port, timeout_ms)
+
 # ===============================================================
 # Server Operations
 # ===============================================================
@@ -104,6 +109,11 @@ test "an accept loop keeps going while the run is short":
 # fails it at once; a close during it returns it with the same failure.
 pub fn read(fd: Int, max_bytes: Int) -> String!:
     return tcp_read(fd, max_bytes)
+
+# Reads up to max_bytes from a connection as raw bytes.
+# Returns an empty Bytes value at EOF, or fails if the connection errors, times out, or is closed.
+pub fn read_bytes(fd: Int, max_bytes: Int) -> Bytes!:
+    return tcp_read_bytes(fd, max_bytes)
 
 # Writes data to a connection.
 #
@@ -185,6 +195,11 @@ pub fn set_write_deadline(fd: Int, ms: Int):
 pub fn peer_address(fd: Int) -> String:
     return tcp_peer_address(fd)
 
+# Shuts down both read and write sides of a TCP socket without closing the handle.
+# Returns true when the socket was open, or false when it was already closed or invalid.
+pub fn shutdown(fd: Int) -> Bool:
+    return tcp_shutdown(fd) != 0
+
 # Closes a TCP connection.
 #
 # safe to call from any task, and safe to call twice: a second close is a no-op.
@@ -242,3 +257,52 @@ test "read_into and write_all_buffer reuse ByteBuffer storage across rounds":
             got := read_into(server, in_buf, 64)!
             assert(got > 0)
         assert_eq(in_buf.string(), round)
+
+test "tcp connect_timeout, read_bytes, and shutdown":
+    assert(connect_timeout("127.0.0.1", 80, 0).is_err)
+    assert(connect_timeout("127.0.0.1", 80, -10).is_err)
+    assert(read_bytes(-1, 16).is_err)
+    assert(not shutdown(-1))
+
+    mut listener := -1
+    mut port := 0
+    for candidate in 22600..22700:
+        l := listen("127.0.0.1", candidate) catch:
+            continue
+        listener = l
+        port = candidate
+        break
+    assert(listener >= 0)
+    defer close(listener)
+
+    client := connect_timeout("127.0.0.1", port, 5000)!
+    defer close(client)
+    server := accept(listener)!
+    defer close(server)
+
+    # Raw binary payload including NUL and invalid UTF-8 bytes arrives intact via read_bytes.
+    raw_buf := bytes.buffer()
+    raw_buf.write_byte(0)!
+    raw_buf.write_byte(255)!
+    raw_buf.write_byte(128)!
+    raw_buf.write_byte(65)!
+    payload := raw_buf.take_bytes()
+    assert_eq(write_all_bytes(client, payload)!, 4)
+
+    got_buf := bytes.buffer()
+    while got_buf.len() < 4:
+        chunk := read_bytes(server, 16)!
+        assert(not chunk.is_empty())
+        got_buf.write(chunk)!
+    assert(bytes.eq(got_buf.take_bytes(), payload))
+
+    # Shutting down the client delivers EOF to the server; closing makes shutdown return false.
+    assert(shutdown(client))
+    assert(read_bytes(server, 16)!.is_empty())
+    close(client)
+    assert(not shutdown(client))
+
+    # Connecting to a closed port fails quickly instead of hanging for the full timeout.
+    close(listener)
+    refused := connect_timeout("127.0.0.1", port, 5000)
+    assert(refused.is_err)

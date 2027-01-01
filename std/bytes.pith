@@ -30,6 +30,7 @@ pub struct ByteArray:
     held: ByteBuffer
 
 extern "c":
+    fn memcmp(left: Pointer, right: Pointer, count: Int) -> Int32
     fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
     fn memset(memory: Pointer, byte: Int32, count: Int) -> Pointer
     fn realloc(memory: Pointer, size: Int) -> Pointer
@@ -88,6 +89,61 @@ pub fn concat(left: Bytes, right: Bytes) -> Bytes:
 # compare two byte slices for exact equality.
 pub fn eq(left: Bytes, right: Bytes) -> Bool:
     return bytes_eq(left, right)
+
+# compare `len` bytes of `a` starting at `a_off` against `b` starting at `b_off` without slicing.
+# returns false if either offset or `len` is negative or extends past the end of its buffer.
+pub fn eq_range(a: Bytes, a_off: Int, b: Bytes, b_off: Int, len: Int) -> Bool:
+    if a_off < 0 or b_off < 0 or len < 0:
+        return false
+    if a_off > a.len() or len > a.len() - a_off:
+        return false
+    if b_off > b.len() or len > b.len() - b_off:
+        return false
+    if len == 0:
+        return true
+    return (unsafe memcmp(a.pointer().offset(a_off), b.pointer().offset(b_off), len)).to_int() == 0
+
+# lexicographically compare clamped byte ranges `a[a_off..a_off + a_len)` and
+# `b[b_off..b_off + b_len)` in unsigned byte order, returning -1, 0, or 1.
+pub fn cmp_range(a: Bytes, a_off: Int, a_len: Int, b: Bytes, b_off: Int, b_len: Int) -> Int:
+    al := a.len()
+    mut sa := a_off
+    if sa < 0:
+        sa = 0
+    elif sa > al:
+        sa = al
+    mut na := a_len
+    if na <= 0:
+        na = 0
+    else:
+        avail_a := al - sa
+        if na > avail_a:
+            na = avail_a
+    bl := b.len()
+    mut sb := b_off
+    if sb < 0:
+        sb = 0
+    elif sb > bl:
+        sb = bl
+    mut nb := b_len
+    if nb <= 0:
+        nb = 0
+    else:
+        avail_b := bl - sb
+        if nb > avail_b:
+            nb = avail_b
+    n := if na < nb: na else: nb
+    if n > 0:
+        diff := (unsafe memcmp(a.pointer().offset(sa), b.pointer().offset(sb), n)).to_int()
+        if diff < 0:
+            return -1
+        if diff > 0:
+            return 1
+    if na < nb:
+        return -1
+    if na > nb:
+        return 1
+    return 0
 
 # the byte offset of the first occurrence of `needle` in `data`, or -1 when
 # absent. an empty needle is reported as absent rather than matching
@@ -1333,3 +1389,51 @@ test "ByteBuffer empty writes on unallocated buffer succeed without UB":
     buf.write_string_utf8("ok")!
     buf.write(empty())!
     assert_eq(buf.take_bytes().to_string_utf8()!, "ok")
+
+test "bytes eq_range and cmp_range handle bounds, overflow, and unsigned ordering":
+    a := from_string_utf8("xx_alpha_yy")
+    b := from_string_utf8("zz_alpha_ww")
+    huge := 9223372036854775807
+
+    assert(eq_range(a, 3, b, 3, 5))
+    assert(eq_range(a, 3, b, 3, 6))
+    assert(not eq_range(a, 3, b, 3, 7))
+    assert(eq_range(a, 0, b, 0, 0))
+    assert(eq_range(a, a.len(), b, b.len(), 0))
+    assert(eq_range(empty(), 0, empty(), 0, 0))
+
+    # Out-of-bounds and overflow inputs return false safely.
+    assert(not eq_range(a, -1, b, 0, 1))
+    assert(not eq_range(a, 0, b, -1, 1))
+    assert(not eq_range(a, 0, b, 0, -1))
+    assert(not eq_range(a, a.len() + 1, b, 0, 0))
+    assert(not eq_range(a, 0, b, b.len() + 1, 0))
+    assert(not eq_range(a, 8, b, 8, 4))
+    assert(not eq_range(a, 1, b, 1, huge))
+    assert(not eq_range(a, huge, b, 0, 1))
+
+    # Lexicographical comparisons across equal, differing, and prefix ranges.
+    assert_eq(cmp_range(a, 3, 5, b, 3, 5), 0)
+    assert_eq(cmp_range(a, 3, 4, b, 3, 5), -1)
+    assert_eq(cmp_range(a, 3, 5, b, 3, 4), 1)
+    assert_eq(cmp_range(a, 0, 2, b, 0, 2), -1)
+    assert_eq(cmp_range(b, 0, 2, a, 0, 2), 1)
+    assert_eq(cmp_range(a, 0, 0, b, 0, 0), 0)
+    assert_eq(cmp_range(empty(), 0, 0, empty(), 0, 0), 0)
+
+    # Unsigned byte ordering: 0x7f (127) < 0x80 (128) < 0xff (255).
+    hb := buffer()
+    hb.write_byte(127)!
+    hb.write_byte(128)!
+    hb.write_byte(255)!
+    high := hb.take_bytes()
+    assert_eq(cmp_range(high, 0, 1, high, 1, 1), -1)
+    assert_eq(cmp_range(high, 1, 1, high, 0, 1), 1)
+    assert_eq(cmp_range(high, 1, 1, high, 2, 1), -1)
+    assert_eq(cmp_range(high, 2, 1, high, 1, 1), 1)
+
+    # Clamped out-of-bounds and huge ranges never overflow or read past the buffer.
+    assert_eq(cmp_range(a, 3, huge, b, 3, huge), 1)
+    assert_eq(cmp_range(a, huge, 5, b, huge, 5), 0)
+    assert_eq(cmp_range(a, -5, 2, a, 0, 2), 0)
+    assert_eq(cmp_range(a, 3, -5, b, 3, -1), 0)

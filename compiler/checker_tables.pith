@@ -61,6 +61,10 @@ mut extern_structs: Map[Int, Int] := {}
 
 # "<struct name>.<field>" -> the default of the field
 mut struct_default_nodes: Map[String, Int] := {}
+# "<tid>.<field>" -> the default of the field
+mut struct_default_nodes_by_tid: Map[String, Int] := {}
+# direct callee nodes that resolved to the builtin `exit` function
+mut builtin_exit_callees: Set[Int] := {}
 
 # ---------------------------------------------------------------
 # reset & snapshots
@@ -94,6 +98,8 @@ pub struct CheckerTablesSnapshot:
     pub program_externs: Map[String, String]
     pub extern_structs: Map[Int, Int]
     pub struct_default_nodes: Map[String, Int]
+    pub struct_default_nodes_by_tid: Map[String, Int]
+    pub builtin_exit_callees: Set[Int]
 
 # clear every shared table in place for a fresh check run.
 pub fn reset_checker_tables():
@@ -119,6 +125,8 @@ pub fn reset_checker_tables():
     program_externs.clear()
     extern_structs.clear()
     struct_default_nodes.clear()
+    struct_default_nodes_by_tid.clear()
+    builtin_exit_callees.clear()
 
 # capture a snapshot of all shared checker lookup tables.
 pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
@@ -143,7 +151,9 @@ pub fn take_checker_tables_snapshot() -> CheckerTablesSnapshot:
         constructor_names: constructor_names.copy(),
         program_externs: program_externs.copy(),
         extern_structs: extern_structs.copy(),
-        struct_default_nodes: struct_default_nodes.copy())
+        struct_default_nodes: struct_default_nodes.copy(),
+        struct_default_nodes_by_tid: struct_default_nodes_by_tid.copy(),
+        builtin_exit_callees: builtin_exit_callees.copy())
 
 # restore all shared checker lookup tables from a prior snapshot.
 pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
@@ -169,6 +179,8 @@ pub fn restore_checker_tables_snapshot(s: CheckerTablesSnapshot):
     program_externs = s.program_externs.copy()
     extern_structs = s.extern_structs.copy()
     struct_default_nodes = s.struct_default_nodes.copy()
+    struct_default_nodes_by_tid = s.struct_default_nodes_by_tid.copy()
+    builtin_exit_callees = s.builtin_exit_callees.copy()
 
 # ---------------------------------------------------------------
 # expression types & definitions
@@ -256,6 +268,14 @@ pub fn note_constructor_name(idx: Int):
 pub fn is_constructor_name(idx: Int) -> Bool:
     return constructor_names.contains(idx)
 
+# note that the direct callee node `idx` resolved to the builtin `exit`.
+pub fn note_builtin_exit_callee(idx: Int):
+    builtin_exit_callees.add(idx)
+
+# whether the direct callee node `idx` resolved to the builtin `exit`.
+pub fn is_builtin_exit_callee(idx: Int) -> Bool:
+    return builtin_exit_callees.contains(idx)
+
 # note the machine types of a declaration of a C function: its result, and then its
 # parameters.
 pub fn record_extern_signature(decl_idx: Int, signature: String):
@@ -315,6 +335,14 @@ pub fn register_struct_default(struct_name: String, field: String, value: Int):
 # the expression that a field of a struct has as its default, or -1.
 pub fn struct_default_of(struct_name: String, field: String) -> Int:
     return struct_default_nodes.get_default("{struct_name}.{field}", -1)
+
+# record the default expression for a field of struct `tid`.
+pub fn register_struct_default_tid(tid: Int, field: String, value: Int):
+    struct_default_nodes_by_tid.insert("{tid}.{field}", value)
+
+# the default expression for a field of struct `tid`, or -1.
+pub fn struct_default_of_tid(tid: Int, field: String) -> Int:
+    return struct_default_nodes_by_tid.get_default("{tid}.{field}", -1)
 
 # record the owning module path for generic declaration `decl_idx`.
 pub fn register_generic_decl_module(decl_idx: Int, module_path: String):

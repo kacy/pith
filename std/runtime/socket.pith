@@ -76,6 +76,10 @@ NO_ROOM := [12, 23, 24, 55, 105]
 SHORTEST_PAUSE_MS := 5
 LONGEST_PAUSE_MS := 200
 
+NANOS_PER_MS := 1000000
+LONGEST_TIMEOUT_MS := 2147483647
+LARGEST_INT := 9223372036854775807
+
 # how often a program says that connections are waiting
 REPORT_EVERY := 10000000000
 STDERR := 2
@@ -238,6 +242,67 @@ fn connect_to(addresses: Addresses, at: Int) -> Int!:
 fn longer(pause_ms: Int) -> Int:
     return min(pause_ms * 2, LONGEST_PAUSE_MS)
 
+fn deadline_from_ms(timeout_ms: Int) -> Int:
+    bounded := min(timeout_ms, LONGEST_TIMEOUT_MS)
+    delta := bounded * NANOS_PER_MS
+    now := time_nanos()
+    if delta > LARGEST_INT - now:
+        return LARGEST_INT
+    return now + delta
+
+fn remaining_ms(deadline: Int) -> Int:
+    left := deadline - time_nanos()
+    if left <= 0:
+        return 0
+    if left > LARGEST_INT - (NANOS_PER_MS - 1):
+        return LONGEST_TIMEOUT_MS
+    return min((left + NANOS_PER_MS - 1) / NANOS_PER_MS, LONGEST_TIMEOUT_MS)
+
+fn connect_to_deadline(addresses: Addresses, at: Int, deadline: Int) -> Int!:
+    if remaining_ms(deadline) <= 0:
+        fail handles.TIMED_OUT
+    socket := new_socket(addresses.family(at), false)!
+    finish_connecting_deadline(socket, addresses, at, deadline) catch reason:
+        handles.close(socket)
+        fail reason
+    return socket
+
+# connect a socket before `deadline`, failing with TIMED_OUT if the handshake stalls.
+fn finish_connecting_deadline(socket: Int, addresses: Addresses, at: Int, deadline: Int) -> Bool!:
+    mut pause_ms := SHORTEST_PAUSE_MS
+    while true:
+        if remaining_ms(deadline) <= 0:
+            fail handles.TIMED_OUT
+        number := handles.hold(socket)!
+        started := unsafe connect(Int32(number), addresses.name(at), addresses.length(at))
+        code := handles.release(socket, started.to_int())
+        if code == 0:
+            return true
+        if code == fd.EINTR or STILL_CONNECTING.contains(code):
+            break
+        if not fd.is_not_ready(code):
+            fail handles.failure(code)
+        left := remaining_ms(deadline)
+        if left <= 0:
+            fail handles.TIMED_OUT
+        sleep(min(pause_ms, left))
+        pause_ms = longer(pause_ms)
+    while true:
+        left := remaining_ms(deadline)
+        if left <= 0:
+            fail handles.TIMED_OUT
+        waited := handles.wait(socket, false, left)
+        if waited < 0:
+            fail handles.CLOSED
+        if waited == 0:
+            fail handles.TIMED_OUT
+        code := connect_result(socket)!
+        if code == 0:
+            return true
+        if not fd.is_not_ready(code):
+            fail handles.failure(code)
+    return true
+
 # connect a socket, and wait until it is. fails when it can't be.
 fn finish_connecting(socket: Int, addresses: Addresses, at: Int) -> Bool!:
     mut pause_ms := SHORTEST_PAUSE_MS
@@ -394,6 +459,30 @@ pub fn tcp_connect(host: String, port: Int) -> Int!:
 
 fn connect_to_host(host: String, port: Int) -> Int!:
     return first_socket(look_up(host, port)!, connect_to)
+
+# connect to a host, trying its resolved addresses until one answers or `timeout_ms` elapses.
+pub fn connect_timeout(host: String, port: Int, timeout_ms: Int) -> Int!:
+    name := if host.is_empty(): "127.0.0.1" else: host
+    if timeout_ms <= 0:
+        fail failure("tcp_connect_timeout", "{name}:{port}", "timeout must be positive")
+    deadline := deadline_from_ms(timeout_ms)
+    socket := connect_to_host_timeout(name, port, deadline) catch reason:
+        fail failure("tcp_connect_timeout", "{name}:{port}", reason)
+    return socket
+
+fn connect_to_host_timeout(host: String, port: Int, deadline: Int) -> Int!:
+    addresses := look_up(host, port)!
+    mut reason := handles.TIMED_OUT
+    for at in 0..addresses.count:
+        if remaining_ms(deadline) <= 0:
+            fail handles.TIMED_OUT
+        socket := connect_to_deadline(addresses, at, deadline)
+        if socket.is_ok:
+            return socket.ok
+        reason = socket.err
+        if reason == handles.TIMED_OUT:
+            fail reason
+    fail reason
 
 # the builtin `tcp_listen`: a listener for connections to one of this machine's addresses,
 # or to any of them for "".
@@ -572,3 +661,30 @@ test "asking how a connection went takes nothing that was sent":
     assert_eq(tcp_read(client, 10)!, "sent")
     tcp_close(client)
     tcp_close(listening.0)
+
+test "connect_timeout validates timeout, connects on loopback, and honors expired deadlines":
+    assert(connect_timeout("127.0.0.1", 80, 0).is_err)
+    assert(connect_timeout("127.0.0.1", 80, -5).is_err)
+
+    listening := listen_somewhere()!
+    defer tcp_close(listening.0)
+
+    client := connect_timeout("127.0.0.1", listening.1, 5000)!
+    defer tcp_close(client)
+    server := tcp_accept(listening.0)!
+    defer tcp_close(server)
+
+    tcp_write(client, "ping")!
+    assert_eq(tcp_read(server, 16)!, "ping")
+
+    # Huge timeout clamps cleanly without overflowing deadline arithmetic.
+    client2 := connect_timeout("127.0.0.1", listening.1, LARGEST_INT)!
+    defer tcp_close(client2)
+    server2 := tcp_accept(listening.0)!
+    defer tcp_close(server2)
+
+    # An already-expired deadline fails immediately with TIMED_OUT.
+    addrs := look_up("127.0.0.1", listening.1)!
+    expired := connect_to_deadline(addrs, 0, time_nanos() - 1)
+    assert(expired.is_err)
+    assert_eq(expired.err, handles.TIMED_OUT)

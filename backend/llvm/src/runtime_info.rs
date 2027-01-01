@@ -16,6 +16,18 @@ pub(crate) const TRAP: &str = "asm sideeffect \"udf #7\", \"~{memory}\"() cold n
 #[cfg(not(target_arch = "aarch64"))]
 pub(crate) const TRAP: &str = "asm sideeffect \"ud2\", \"~{memory}\"() cold noreturn nounwind nomerge";
 
+/// Read the thread-local struct freelist pointer directly from the Linux x86-64
+/// thread register so a task that resumes on another thread never keeps a stale
+/// address across a call. On other targets `inline_alloc` is off and callers
+/// never emit calls to the pooled helpers; a null pointer keeps `prelude.ll`
+/// valid target-independent IR even if an uninlined prelude helper reaches `llc`.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const READ_STRUCT_POOL: &str =
+    "call ptr asm sideeffect \"movq %fs:PITH_STRUCT_POOL@tpoff, $0\", \"=r\"() nounwind memory(inaccessiblemem: readwrite)";
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+const READ_STRUCT_POOL: &str = "select i1 false, ptr null, ptr null";
+
 pub(crate) fn llvm_type(ty: AbiType) -> &'static str {
     match ty {
         AbiType::I64 => "i64",
@@ -57,8 +69,12 @@ pub(crate) const LAYOUT: &[(&str, i64)] = &[
     ("STRUCT_MAGIC_FROM_DATA", STRUCT_MAGIC_FROM_DATA as i64),
     ("STRUCT_FLAGS_FROM_DATA", STRUCT_FLAGS_FROM_DATA as i64),
     ("STRUCT_STRONG_FROM_DATA", STRUCT_STRONG_FROM_DATA as i64),
+    ("STRUCT_WEAK_FROM_DATA", STRUCT_WEAK_OFFSET as i64 - STRUCT_HEADER as i64),
+    ("STRUCT_SIZE_FROM_DATA", STRUCT_SIZE_OFFSET as i64 - STRUCT_HEADER as i64),
     ("STRUCT_DTOR_FROM_DATA", STRUCT_DTOR_FROM_DATA as i64),
     ("STRUCT_MAGIC", STRUCT_MAGIC as i64),
+    ("STRUCT_STATIC_MAGIC", (STRUCT_MAGIC | 1) as i64),
+    ("STRUCT_DTOR_GUARD", STRUCT_DTOR_GUARD as i64),
     ("UNIT_VARIANTS", UNIT_VARIANTS as i64),
     ("UNIT_VARIANT_SIZE", UNIT_VARIANT_SIZE as i64),
     ("STRUCT_BAD_FLAGS", (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64),
@@ -90,10 +106,14 @@ pub(crate) const LAYOUT: &[(&str, i64)] = &[
     ("STRUCT_POOL_BYTES", STRUCT_POOL_BYTES_OFFSET as i64),
     ("STRUCT_POOL_NEXT", STRUCT_POOL_NEXT_OFFSET as i64),
     ("STRUCT_POOL_MAX_FIELDS", STRUCT_POOL_MAX_FIELDS),
+    ("STRUCT_POOL_MAX_SIZE", STRUCT_POOL_MAX_FIELDS * 8),
+    ("STRUCT_POOL_MAX_BYTES", 1024 * 1024),
 ];
 
 pub(crate) fn prelude() -> String {
-    let mut text = PRELUDE.replace("{TRAP}", TRAP);
+    let mut text = PRELUDE
+        .replace("{TRAP}", TRAP)
+        .replace("{READ_STRUCT_POOL}", READ_STRUCT_POOL);
     for (name, value) in LAYOUT {
         text = text.replace(&format!("{{{name}}}"), &value.to_string());
     }
@@ -120,5 +140,13 @@ mod tests {
         let is_name = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
         let left: Vec<&str> = left.filter(|n| is_name(n)).collect();
         assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn prelude_avoids_x86_tls_asm_outside_linux_x86_64() {
+        let text = prelude();
+        let has_fs_tpoff = text.contains("%fs:PITH_STRUCT_POOL@tpoff");
+        let expect_fs_tpoff = cfg!(all(target_os = "linux", target_arch = "x86_64"));
+        assert_eq!(has_fs_tpoff, expect_fs_tpoff);
     }
 }

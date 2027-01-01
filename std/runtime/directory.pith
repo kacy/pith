@@ -14,7 +14,6 @@ extern "c":
     fn free(memory: Pointer)
     fn closedir(stream: Pointer) -> Int32
     fn dirfd(stream: Pointer) -> Int32
-    fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
     fn strlen(text: Pointer) -> Int
 
 extern "pith":
@@ -22,6 +21,7 @@ extern "pith":
     fn pith_directory_next(stream: Pointer, entry: Pointer) -> Int
     fn pith_directory_look_up(parent: Int, name: Pointer, follow: Int, entry: Pointer) -> Int
     fn pith_directory_remove(parent: Int, name: Pointer, is_directory: Int) -> Int
+    fn pith_directory_read_slab(path: String, flags: Int) -> Bytes
 
 # where the runtime puts what it finds out about an entry
 NAME := 0
@@ -38,10 +38,6 @@ UNKNOWN := 0
 DIRECTORY := 16384
 REGULAR := 32768
 LINK := 40960
-
-# the letters D, F and L, which a slab has for them
-MARKS := {DIRECTORY: 68, REGULAR: 70, LINK: 76}
-SHARED_MARK := 72
 
 # there are no more entries
 END := -1
@@ -69,6 +65,7 @@ LARGEST_INT := 9223372036854775807
 ENOENT := 2
 ENFILE := 23
 EMFILE := 24
+EFBIG := 27
 
 # what the runtime found out about an entry
 struct Entry:
@@ -145,18 +142,6 @@ impl Directory:
 # the entries of one directory
 # ---------------------------------------------------------------
 
-unsafe fn is_ascii(text: Pointer, count: Int) -> Bool:
-    for at in 0..count:
-        if text.load[UInt8](at) > 127:
-            return false
-    return true
-
-unsafe fn add_bytes(data: bytes.ByteBuffer, start: Pointer, count: Int):
-    room := data.room(count)
-    assert(not room.is_null())
-    memcpy(room, start, count)
-    data.grew(count)
-
 # the name of an entry. it has U+FFFD in the place of what isn't UTF-8.
 unsafe fn name_text(name: Pointer) -> String:
     return bytes.to_string_lossy(c.copy_bytes(name, strlen(name)))
@@ -175,63 +160,6 @@ pub fn list_dir(path: String) -> List[String]:
 fn names_of(path: String) -> List[String]:
     return errand.run(fn() => read_names(path)) catch []
 
-# add an entry to a slab, which has what `read_slab` says
-fn add_entry(slab: bytes.ByteBuffer, mark: Int, entry: Entry, size: Int?, name: Pointer, count: Int):
-    slab.write_word(mark + count * 256, 3)
-    if let bytes_in = size:
-        slab.write_word(bytes_in, 8)
-        if mark == SHARED_MARK:
-            slab.write_word(entry.word(DEVICE), 8)
-            slab.write_word(entry.word(INODE), 8)
-    unsafe add_bytes(slab, name, count)
-
-fn fill_slab(path: String, flags: Int) -> Bytes!:
-    with_size := bit_and(flags, WITH_SIZE) != 0
-    follow := bit_and(flags, FOLLOW_LINKS) != 0
-    skip := bit_and(flags, SKIP_LINKS) != 0
-    with_id := with_size and bit_and(flags, WITH_FILE_ID) != 0
-    directory := open_path(path)!
-    entry := directory.entry
-    number := directory.number()
-    slab := bytes.buffer()
-    while true:
-        mut kind := directory.next()
-        if kind == END:
-            break
-        name := directory.name()
-        if kind == LINK and skip:
-            continue
-        mut is_known := false
-        if kind == UNKNOWN or with_size and (kind == REGULAR or kind == LINK and not follow):
-            is_known = entry.look_up(number, name, false)
-            if kind == UNKNOWN and is_known:
-                kind = entry.kind()
-        if kind == LINK and (skip or follow):
-            is_known = not skip and entry.look_up(number, name, true)
-            kind = if is_known: entry.kind() else: UNKNOWN
-        mut mark := MARKS.get_default(kind, 0)
-        # a pipe, a socket or a device
-        if mark == 0:
-            continue
-        mut size: Int? := none
-        if with_size:
-            has_size := is_known and kind != DIRECTORY
-            size = if has_size: entry.word(SIZE) else: 0
-            if with_id and has_size and entry.word(LINKS) > 1:
-                mark = SHARED_MARK
-        count := unsafe strlen(name)
-        if unsafe is_ascii(name, count):
-            add_entry(slab, mark, entry, size, name, count)
-        else:
-            text := unsafe name_text(name)
-            add_entry(slab, mark, entry, size, text.pointer(), text.len())
-        if slab.len() > LARGEST_SLAB:
-            fail "directory listing exceeds size limit"
-    code := c.errno()
-    if code != 0:
-        fail fd.error_text(code)
-    return slab.take_bytes()
-
 # the entries of a directory in one piece, apart from pipes, sockets and devices. each has
 #
 #   a byte that says what it is: 'D' for a directory, 'F' for a file, 'L' for a link, and
@@ -243,7 +171,16 @@ fn fill_slab(path: String, flags: Int) -> Bytes!:
 #
 # and every number starts with its lowest byte.
 pub fn read_slab(path: String, flags: Int) -> Bytes!:
-    return errand.run(fn() => fill_slab(path, flags))!
+    if c.has_nul(path):
+        fail fd.error_text(fd.EINVAL)
+    slab := unsafe pith_directory_read_slab(path, flags)
+    if slab.is_empty():
+        code := c.errno()
+        if code == EFBIG:
+            fail "directory listing exceeds size limit"
+        if code != 0:
+            fail fd.error_text(code)
+    return slab
 
 # ---------------------------------------------------------------
 # whole trees
@@ -465,10 +402,67 @@ pub fn read_files(paths: List[String]) -> List[Bytes]:
 fn is_plain_name(name: String) -> Bool:
     return name != "" and name != "." and name != ".." and not name.contains("/")
 
+# Sentinel status returned by `DirReader.read_file_into` when an entry is skipped
+# (unreadable, symlink, non-regular, or invalid name).
+pub FILE_SKIP := -1
+# Sentinel status returned by `DirReader.read_file_into` when a regular file exceeds `limit`.
+pub FILE_TOO_LARGE := -2
+
+# An open directory descriptor for reading regular files inside it into a reusable
+# caller-owned `ByteBuffer` without allocating a `DIR` stream or per-file buffers.
+pub struct DirReader:
+    dir: fd.OpenFile
+    entry: Entry
+
+# Open `path` directly as a directory descriptor (`O_RDONLY | O_DIRECTORY | O_CLOEXEC`).
+pub fn open_dir_reader(path: String) -> DirReader!:
+    dir := fd.open_file(path, fd.DIRECTORY, 0)!
+    return DirReader(dir, new_entry())
+
+# Open `path` as a `DirReader` and pass it to `work` inside a single errand so
+# reading many files in a directory avoids per-syscall blocking-pool handoffs.
+pub fn with_dir_reader(path: String, work: fn(DirReader)):
+    errand.run(fn() -> Int:
+        reader := open_dir_reader(path) catch:
+            return 0
+        work(reader)
+        return 0
+    )
+
+impl DirReader:
+    # Read a regular file (without following symlinks) inside this directory into `buffer`,
+    # replacing any previous contents, if its size is at most `limit`.
+    # Returns >= 0 (bytes read; 0 for an empty regular file), `FILE_SKIP` (-1), or `FILE_TOO_LARGE` (-2).
+    pub fn read_file_into(name: String, buffer: bytes.ByteBuffer, limit: Int) -> Int:
+        buffer.clear()
+        if not is_plain_name(name):
+            return FILE_SKIP
+        file := fd.open_file_in(self.dir.number, name, fd.READ_NO_LINK, 0) catch:
+            return FILE_SKIP
+        if not (self.entry.look_up(file.number, Pointer(0), false) and self.entry.kind() == REGULAR):
+            return FILE_SKIP
+        size := self.entry.word(SIZE)
+        if size <= 0:
+            return 0
+        if size > limit:
+            return FILE_TOO_LARGE
+        files.read_part(buffer, file, size, 0, size) catch:
+            return FILE_SKIP
+        return buffer.len()
+
 fn read_in(path: String, names: List[String]) -> List[Bytes]!:
-    directory := open_path(path)!
-    # an empty path is no file
-    return read_each(directory.number(), names.map(fn(name: String) => if is_plain_name(name): name else: ""), fd.READ_NO_LINK)
+    dir := fd.open_file(path, fd.DIRECTORY, 0)!
+    mut left := LARGEST_BATCH
+    found: List[Bytes] := []
+    entry := new_entry()
+    for name in names:
+        if not is_plain_name(name):
+            found.push(bytes.empty())
+            continue
+        data := read_small(dir.number, name, fd.READ_NO_LINK, min(left, LARGEST_FILE), entry) catch bytes.empty()
+        left -= data.len()
+        found.push(data)
+    return found
 
 # the same for files in a directory, by their names. it is nothing for a link too.
 pub fn read_files_in(path: String, names: List[String]) -> List[Bytes]:

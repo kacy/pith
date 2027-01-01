@@ -129,6 +129,7 @@ pub(crate) const HAS_REACTOR: bool = true;
 
 /// one worker's poller: its OS reactor state (`epoll`+`eventfd` on Linux,
 /// `kqueue`+`EVFILT_USER` on macOS/BSD), park condvar, and waiter registry.
+#[repr(align(64))]
 struct Poller {
     /// initialized lazily on first I/O registration or reactor wait so
     /// compute-only programs never open epoll/eventfd descriptors. it stays empty

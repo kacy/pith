@@ -90,9 +90,9 @@ pub(crate) unsafe fn invoke_closure(closure_handle: i64) -> i64 {
     if func_ptr == 0 {
         return 0;
     }
-    // SAFETY: `func_ptr` came from a valid Pith closure header matching `extern "C" fn(i64) -> i64`.
+    // SAFETY: `func_ptr` came from a valid Pith closure header matching `extern "C-unwind" fn(i64) -> i64`.
     // panic-guard: calling a compiler-emitted closure body through the pith closure abi.
-    let func: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(func_ptr as *const ()) };
+    let func: extern "C-unwind" fn(i64) -> i64 = unsafe { std::mem::transmute(func_ptr as *const ()) };
     func(closure_handle)
 }
 

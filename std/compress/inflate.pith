@@ -109,12 +109,15 @@ fn huffman_from_lengths(lengths: List[Int], incomplete_mode: Int) -> Huffman!:
             offsets[cl] = offsets[cl] + 1
         sym += 1
 
-    # build 512-entry 9-bit lsb-first lookup table
+    # build 10-bit lsb-first fast lookup table; leave invalid symbols (> 285
+    # for lit/len, > 29 for dist) at 0 so they fall through to the slow path
+    # and report the exact error without checking symbol ranges on the hot path.
+    zero16 := [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
     mut fast: List[Int] := []
     k = 0
     while k < FAST_SIZE:
-        fast.push(0)
-        k += 1
+        fast.extend(zero16)
+        k += 16
     mut code := 0
     mut idx := 0
     mut length := 1
@@ -124,16 +127,24 @@ fn huffman_from_lengths(lengths: List[Int], incomplete_mode: Int) -> Huffman!:
         mut j := 0
         while j < cnt:
             s := symbols[idx]
+            mut valid_fast := true
             mut entry := bit_or(bit_shl(s, 5), length)
-            if incomplete_mode == 1 and s >= 257 and s <= 285:
-                li := s - 257
-                entry = bit_or(entry, bit_or(bit_shl(LENGTH_EXTRA[li], 16), bit_shl(LENGTH_BASE[li], 20)))
-            elif incomplete_mode == 2 and s <= 29:
-                entry = bit_or(entry, bit_or(bit_shl(DIST_EXTRA[s], 16), bit_shl(DIST_BASE[s], 20)))
-            mut slot := reverse_code(code, length)
-            while slot < FAST_SIZE:
-                fast[slot] = entry
-                slot += step
+            if incomplete_mode == 1:
+                if s > 285:
+                    valid_fast = false
+                elif s >= 257:
+                    li := s - 257
+                    entry = bit_or(entry, bit_or(bit_shl(LENGTH_EXTRA[li], 16), bit_shl(LENGTH_BASE[li], 20)))
+            elif incomplete_mode == 2:
+                if s > 29:
+                    valid_fast = false
+                else:
+                    entry = bit_or(entry, bit_or(bit_shl(DIST_EXTRA[s], 16), bit_shl(DIST_BASE[s], 20)))
+            if valid_fast:
+                mut slot := reverse_code(code, length)
+                while slot < FAST_SIZE:
+                    fast[slot] = entry
+                    slot += step
             code += 1
             idx += 1
             j += 1
@@ -280,154 +291,168 @@ fn read_dynamic_huffmans(r: BitReader) -> HuffmanPair!:
 fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max_output: Int) -> Bool!:
     data := r.data
     data_len := data.len()
+    data_ptr := data.pointer()
     lit_fast := lit.fast
     dist_fast := dist.fast
-    len_base := LENGTH_BASE
-    len_extra := LENGTH_EXTRA
-    dist_base := DIST_BASE
-    dist_extra := DIST_EXTRA
+    if lit_fast.len() <= FAST_MASK or dist_fast.len() <= FAST_MASK:
+        fail "inflate: invalid huffman table"
 
     # load any remaining bits of the current byte into a local 64-bit bit buffer
     mut pos := r.pos
+    if pos < 0:
+        fail "inflate: invalid stream position"
     mut acc := 0
     mut nbits := 0
     if r.bit > 0 and pos < data_len:
-        acc = bit_shr(bytes.get(data, pos), r.bit)
-        nbits = 8 - r.bit
-        pos += 1
+        acc = bit_shr(bytes_get(data, pos), bit_and(r.bit, 7))
+        nbits = 8.wrapping_sub(r.bit)
+        pos = pos.wrapping_add(1)
 
     mut out_len := out.len()
     mut lit_word := 0
     mut lit_cnt := 0
 
-    # Fast loop while at least 8 input bytes remain: one branchless 64-bit
-    # refill guarantees nbits in [56, 63], which covers either 4-6 consecutive
-    # literals in the inner drain loop or a full DEFLATE match (<= 48 bits).
+    # Fast loop while at least 8 input bytes remain: one unconditional branchless
+    # 64-bit refill brings nbits to [56, 63], covering consecutive fast-table
+    # literals down to nbits < FAST_BITS or a full DEFLATE match (<= 33 bits).
+    # In lit_fast: 0 = slow path, 1..8191 = fast literal (sym = entry >> 5),
+    # 8192..16383 = fast EOB (sym 256), >= 16384 = fast match length.
     fast_limit := data_len - 8
     while pos <= fast_limit:
-        if nbits < 48:
-            acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 8), nbits))
-            adv := bit_shr(63 - nbits, 3)
-            pos += adv
-            nbits += bit_shl(adv, 3)
+        acc = bit_or(acc, bit_shl(unsafe data_ptr.load[Int](pos), bit_and(nbits, 63)))
+        adv := bit_shr(63.wrapping_sub(nbits), 3)
+        pos = pos.wrapping_add(adv)
+        nbits = nbits.wrapping_add(bit_shl(adv, 3))
 
-        # Drain consecutive fast-table literals without refilling while nbits >= 15.
+        # Drain consecutive fast-table literals without refilling while nbits >= FAST_BITS.
         mut entry := lit_fast[bit_and(acc, FAST_MASK)]
-        mut clen := bit_and(entry, 31)
-        mut sym := bit_and(bit_shr(entry, 5), 2047)
-        while clen != 0 and sym < 256:
-            acc = bit_shr(acc, clen)
-            nbits -= clen
-            if out_len >= max_output:
-                fail "inflate: output exceeds maximum size"
-            lit_word = bit_or(lit_word, bit_shl(sym, lit_cnt * 8))
-            lit_cnt += 1
-            out_len += 1
+        while entry != 0 and entry < 8192:
+            lclen := bit_and(entry, 31)
+            acc = bit_shr(acc, bit_and(lclen, 63))
+            nbits = nbits.wrapping_sub(lclen)
+            lit_word = bit_or(lit_word, bit_shl(bit_shr(entry, 5), bit_and(bit_shl(lit_cnt, 3), 63)))
+            lit_cnt = lit_cnt.wrapping_add(1)
+            out_len = out_len.wrapping_add(1)
             if lit_cnt == 8:
+                if out_len > max_output or out_len < 0:
+                    fail "inflate: output exceeds maximum size"
                 out.write_word(lit_word, 8)
                 lit_word = 0
                 lit_cnt = 0
-            if nbits < 15:
+            if nbits < FAST_BITS:
                 break
             entry = lit_fast[bit_and(acc, FAST_MASK)]
-            clen = bit_and(entry, 31)
-            sym = bit_and(bit_shr(entry, 5), 2047)
-        if clen != 0 and sym < 256:
+        if entry != 0 and entry < 8192:
             continue
 
         mut lex := 0
         mut length := 0
-        if clen == 0:
+        mut is_eob := false
+        if entry == 0:
             if nbits < 48:
                 if pos <= fast_limit:
-                    acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 8), nbits))
-                    adv := bit_shr(63 - nbits, 3)
-                    pos += adv
-                    nbits += bit_shl(adv, 3)
+                    acc = bit_or(acc, bit_shl(unsafe data_ptr.load[Int](pos), bit_and(nbits, 63)))
+                    adv2 := bit_shr(63.wrapping_sub(nbits), 3)
+                    pos = pos.wrapping_add(adv2)
+                    nbits = nbits.wrapping_add(bit_shl(adv2, 3))
                 else:
                     if nbits < 64:
-                        acc = bit_and(acc, bit_shl(1, nbits) - 1)
+                        acc = bit_and(acc, bit_shl(1, bit_and(nbits, 63)).wrapping_sub(1))
                     while nbits <= 55 and pos < data_len:
-                        acc = bit_or(acc, bit_shl(bytes.get(data, pos), nbits))
-                        pos += 1
-                        nbits += 8
+                        acc = bit_or(acc, bit_shl(bytes_get(data, pos), bit_and(nbits, 63)))
+                        pos = pos.wrapping_add(1)
+                        nbits = nbits.wrapping_add(8)
             slow := huffman_decode_slow(acc, nbits, lit)
             if slow == -2:
                 fail "inflate: unexpected end of stream"
             if slow < 0:
                 fail "inflate: invalid huffman code"
-            clen = bit_and(slow, 31)
-            sym = bit_shr(slow, 5)
-            acc = bit_shr(acc, clen)
-            nbits -= clen
-            if sym < 256:
-                if out_len >= max_output:
-                    fail "inflate: output exceeds maximum size"
-                lit_word = bit_or(lit_word, bit_shl(sym, lit_cnt * 8))
-                lit_cnt += 1
-                out_len += 1
+            sclen := bit_and(slow, 31)
+            ssym := bit_shr(slow, 5)
+            acc = bit_shr(acc, bit_and(sclen, 63))
+            nbits = nbits.wrapping_sub(sclen)
+            if ssym < 256:
+                lit_word = bit_or(lit_word, bit_shl(ssym, bit_and(bit_shl(lit_cnt, 3), 63)))
+                lit_cnt = lit_cnt.wrapping_add(1)
+                out_len = out_len.wrapping_add(1)
                 if lit_cnt == 8:
+                    if out_len > max_output or out_len < 0:
+                        fail "inflate: output exceeds maximum size"
                     out.write_word(lit_word, 8)
                     lit_word = 0
                     lit_cnt = 0
                 continue
-            if sym != 256:
-                if sym > 285:
+            if ssym == 256:
+                is_eob = true
+            else:
+                if ssym > 285:
                     fail "inflate: invalid length symbol"
-                li := sym - 257
-                lex = len_extra[li]
-                length = len_base[li]
+                li := ssym.wrapping_sub(257)
+                lex = LENGTH_EXTRA[li]
+                length = LENGTH_BASE[li]
         else:
-            acc = bit_shr(acc, clen)
-            nbits -= clen
-            if sym != 256:
-                if sym > 285:
-                    fail "inflate: invalid length symbol"
+            fclen := bit_and(entry, 31)
+            acc = bit_shr(acc, bit_and(fclen, 63))
+            nbits = nbits.wrapping_sub(fclen)
+            if entry < 16384:
+                is_eob = true
+            else:
                 lex = bit_and(bit_shr(entry, 16), 15)
                 length = bit_shr(entry, 20)
 
-        if sym == 256:
+        if is_eob:
             if lit_cnt > 0:
+                if out_len > max_output or out_len < 0:
+                    fail "inflate: output exceeds maximum size"
                 out.write_word(lit_word, lit_cnt)
             unused_bytes := bit_shr(nbits, 3)
             rem_bits := bit_and(nbits, 7)
             if rem_bits > 0:
-                r.pos = pos - unused_bytes - 1
-                r.bit = 8 - rem_bits
+                r.pos = pos.wrapping_sub(unused_bytes).wrapping_sub(1)
+                r.bit = 8.wrapping_sub(rem_bits)
             else:
-                r.pos = pos - unused_bytes
+                r.pos = pos.wrapping_sub(unused_bytes)
                 r.bit = 0
             return true
 
         if lit_cnt > 0:
+            if out_len > max_output or out_len < 0:
+                fail "inflate: output exceeds maximum size"
             out.write_word(lit_word, lit_cnt)
             lit_word = 0
             lit_cnt = 0
         if nbits < 33:
             if pos <= fast_limit:
-                acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 8), nbits))
-                adv := bit_shr(63 - nbits, 3)
-                pos += adv
-                nbits += bit_shl(adv, 3)
+                acc = bit_or(acc, bit_shl(unsafe data_ptr.load[Int](pos), bit_and(nbits, 63)))
+                adv3 := bit_shr(63.wrapping_sub(nbits), 3)
+                pos = pos.wrapping_add(adv3)
+                nbits = nbits.wrapping_add(bit_shl(adv3, 3))
             else:
                 if nbits < 64:
-                    acc = bit_and(acc, bit_shl(1, nbits) - 1)
+                    acc = bit_and(acc, bit_shl(1, bit_and(nbits, 63)).wrapping_sub(1))
                 while nbits <= 55 and pos < data_len:
-                    acc = bit_or(acc, bit_shl(bytes.get(data, pos), nbits))
-                    pos += 1
-                    nbits += 8
+                    acc = bit_or(acc, bit_shl(bytes_get(data, pos), bit_and(nbits, 63)))
+                    pos = pos.wrapping_add(1)
+                    nbits = nbits.wrapping_add(8)
+
+        mut dex := 0
+        mut distance := 0
         if lex > 0:
             if lex > nbits:
                 fail "inflate: unexpected end of stream"
-            length += bit_and(acc, bit_shl(1, lex) - 1)
-            acc = bit_shr(acc, lex)
-            nbits -= lex
-
+            length = length.wrapping_add(bit_and(acc, bit_shl(1, bit_and(lex, 63)).wrapping_sub(1)))
+            acc = bit_shr(acc, bit_and(lex, 63))
+            nbits = nbits.wrapping_sub(lex)
         dentry := dist_fast[bit_and(acc, FAST_MASK)]
         mut dclen := bit_and(dentry, 31)
-        mut dex := 0
-        mut distance := 0
-        if dclen == 0:
+        if dclen != 0:
+            if dclen > nbits:
+                fail "inflate: unexpected end of stream"
+            acc = bit_shr(acc, bit_and(dclen, 63))
+            nbits = nbits.wrapping_sub(dclen)
+            dex = bit_and(bit_shr(dentry, 16), 15)
+            distance = bit_shr(dentry, 20)
+        else:
             dslow := huffman_decode_slow(acc, nbits, dist)
             if dslow == -2:
                 fail "inflate: unexpected end of stream"
@@ -435,53 +460,56 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
                 fail "inflate: invalid huffman code"
             dclen = bit_and(dslow, 31)
             dsym := bit_shr(dslow, 5)
-            acc = bit_shr(acc, dclen)
-            nbits -= dclen
+            acc = bit_shr(acc, bit_and(dclen, 63))
+            nbits = nbits.wrapping_sub(dclen)
             if dsym > 29:
                 fail "inflate: invalid distance symbol"
-            dex = dist_extra[dsym]
-            distance = dist_base[dsym]
-        else:
-            if dclen > nbits:
-                fail "inflate: unexpected end of stream"
-            dsym := bit_and(bit_shr(dentry, 5), 2047)
-            acc = bit_shr(acc, dclen)
-            nbits -= dclen
-            if dsym > 29:
-                fail "inflate: invalid distance symbol"
-            dex = bit_and(bit_shr(dentry, 16), 15)
-            distance = bit_shr(dentry, 20)
+            dex = DIST_EXTRA[dsym]
+            distance = DIST_BASE[dsym]
         if dex > 0:
             if dex > nbits:
                 fail "inflate: unexpected end of stream"
-            distance += bit_and(acc, bit_shl(1, dex) - 1)
-            acc = bit_shr(acc, dex)
-            nbits -= dex
+            distance = distance.wrapping_add(bit_and(acc, bit_shl(1, bit_and(dex, 63)).wrapping_sub(1)))
+            acc = bit_shr(acc, bit_and(dex, 63))
+            nbits = nbits.wrapping_sub(dex)
 
         if distance > out_len:
             fail "inflate: distance beyond output"
-        if length > max_output - out_len:
+        if length > max_output.wrapping_sub(out_len):
             fail "inflate: output exceeds maximum size"
-        if not out.copy_within(out_len - distance, length):
+        if not out.copy_within(out_len.wrapping_sub(distance), length):
             fail "inflate: back-reference copy failed"
-        out_len += length
+        out_len = out_len.wrapping_add(length)
+
+    # Flush any pending literals and enforce max_output before entering tail loop.
+    if lit_cnt > 0:
+        if out_len > max_output or out_len < 0:
+            fail "inflate: output exceeds maximum size"
+        out.write_word(lit_word, lit_cnt)
+        lit_word = 0
+        lit_cnt = 0
 
     # Mask any peeked bits above nbits before entering the byte-wise tail loop.
     if nbits < 64:
-        acc = bit_and(acc, bit_shl(1, nbits) - 1)
+        acc = bit_and(acc, bit_shl(1, bit_and(nbits, 63)).wrapping_sub(1))
+
+    len_base := LENGTH_BASE
+    len_extra := LENGTH_EXTRA
+    dist_base := DIST_BASE
+    dist_extra := DIST_EXTRA
 
     while true:
         # refill bit buffer to >= 25 bits whenever bytes remain (never exceeds 56 bits)
         if nbits < 25 and pos < data_len:
             if pos + 4 <= data_len:
-                acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 4), nbits))
-                pos += 4
-                nbits += 32
+                acc = bit_or(acc, bit_shl(bytes_read_word(data, pos, 4), bit_and(nbits, 63)))
+                pos = pos.wrapping_add(4)
+                nbits = nbits.wrapping_add(32)
             else:
                 while nbits <= 48 and pos < data_len:
-                    acc = bit_or(acc, bit_shl(bytes.get(data, pos), nbits))
-                    pos += 1
-                    nbits += 8
+                    acc = bit_or(acc, bit_shl(bytes_get(data, pos), bit_and(nbits, 63)))
+                    pos = pos.wrapping_add(1)
+                    nbits = nbits.wrapping_add(8)
 
         mut entry := lit_fast[bit_and(acc, FAST_MASK)]
         mut clen := bit_and(entry, 31)
@@ -496,15 +524,15 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
             sym = bit_shr(slow, 5)
         if clen > nbits:
             fail "inflate: unexpected end of stream"
-        acc = bit_shr(acc, clen)
-        nbits -= clen
+        acc = bit_shr(acc, bit_and(clen, 63))
+        nbits = nbits.wrapping_sub(clen)
 
         if sym < 256:
             if out_len >= max_output:
                 fail "inflate: output exceeds maximum size"
-            lit_word = bit_or(lit_word, bit_shl(sym, lit_cnt * 8))
-            lit_cnt += 1
-            out_len += 1
+            lit_word = bit_or(lit_word, bit_shl(sym, bit_and(bit_shl(lit_cnt, 3), 63)))
+            lit_cnt = lit_cnt.wrapping_add(1)
+            out_len = out_len.wrapping_add(1)
             if lit_cnt == 8:
                 out.write_word(lit_word, 8)
                 lit_word = 0
@@ -513,13 +541,13 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
             if lit_cnt > 0:
                 out.write_word(lit_word, lit_cnt)
             # sync unread bytes back to BitReader so subsequent blocks / trailers align
-            unused_bytes := nbits / 8
-            rem_bits := nbits % 8
+            unused_bytes := bit_shr(nbits, 3)
+            rem_bits := bit_and(nbits, 7)
             if rem_bits > 0:
-                r.pos = pos - unused_bytes - 1
-                r.bit = 8 - rem_bits
+                r.pos = pos.wrapping_sub(unused_bytes).wrapping_sub(1)
+                r.bit = 8.wrapping_sub(rem_bits)
             else:
-                r.pos = pos - unused_bytes
+                r.pos = pos.wrapping_sub(unused_bytes)
                 r.bit = 0
             return true
         else:
@@ -532,23 +560,23 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
             # refill before reading length extra + distance symbol + distance extra (up to 33 bits)
             if nbits < 34 and pos < data_len:
                 if pos + 4 <= data_len and nbits <= 24:
-                    acc = bit_or(acc, bit_shl(bytes.read_word(data, pos, 4), nbits))
-                    pos += 4
-                    nbits += 32
+                    acc = bit_or(acc, bit_shl(bytes_read_word(data, pos, 4), bit_and(nbits, 63)))
+                    pos = pos.wrapping_add(4)
+                    nbits = nbits.wrapping_add(32)
                 else:
                     while nbits <= 48 and pos < data_len:
-                        acc = bit_or(acc, bit_shl(bytes.get(data, pos), nbits))
-                        pos += 1
-                        nbits += 8
-            li := sym - 257
+                        acc = bit_or(acc, bit_shl(bytes_get(data, pos), bit_and(nbits, 63)))
+                        pos = pos.wrapping_add(1)
+                        nbits = nbits.wrapping_add(8)
+            li := sym.wrapping_sub(257)
             lex := len_extra[li]
             mut length := len_base[li]
             if lex > 0:
                 if lex > nbits:
                     fail "inflate: unexpected end of stream"
-                length += bit_and(acc, bit_shl(1, lex) - 1)
-                acc = bit_shr(acc, lex)
-                nbits -= lex
+                length = length.wrapping_add(bit_and(acc, bit_shl(1, bit_and(lex, 63)).wrapping_sub(1)))
+                acc = bit_shr(acc, bit_and(lex, 63))
+                nbits = nbits.wrapping_sub(lex)
 
             mut dentry := dist_fast[bit_and(acc, FAST_MASK)]
             mut dclen := bit_and(dentry, 31)
@@ -563,8 +591,8 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
                 dsym = bit_shr(dslow, 5)
             if dclen > nbits:
                 fail "inflate: unexpected end of stream"
-            acc = bit_shr(acc, dclen)
-            nbits -= dclen
+            acc = bit_shr(acc, bit_and(dclen, 63))
+            nbits = nbits.wrapping_sub(dclen)
             if dsym > 29:
                 fail "inflate: invalid distance symbol"
             dex := dist_extra[dsym]
@@ -573,22 +601,22 @@ fn inflate_block(r: BitReader, out: ByteBuffer, lit: Huffman, dist: Huffman, max
                 if dex > nbits:
                     if pos < data_len:
                         while nbits <= 48 and pos < data_len:
-                            acc = bit_or(acc, bit_shl(bytes.get(data, pos), nbits))
-                            pos += 1
-                            nbits += 8
+                            acc = bit_or(acc, bit_shl(bytes_get(data, pos), bit_and(nbits, 63)))
+                            pos = pos.wrapping_add(1)
+                            nbits = nbits.wrapping_add(8)
                     if dex > nbits:
                         fail "inflate: unexpected end of stream"
-                distance += bit_and(acc, bit_shl(1, dex) - 1)
-                acc = bit_shr(acc, dex)
-                nbits -= dex
+                distance = distance.wrapping_add(bit_and(acc, bit_shl(1, bit_and(dex, 63)).wrapping_sub(1)))
+                acc = bit_shr(acc, bit_and(dex, 63))
+                nbits = nbits.wrapping_sub(dex)
 
             if distance > out_len:
                 fail "inflate: distance beyond output"
-            if length > max_output - out_len:
+            if length > max_output.wrapping_sub(out_len):
                 fail "inflate: output exceeds maximum size"
-            if not out.copy_within(out_len - distance, length):
+            if not out.copy_within(out_len.wrapping_sub(distance), length):
                 fail "inflate: back-reference copy failed"
-            out_len += length
+            out_len = out_len.wrapping_add(length)
     return true
 
 # an inflate result that also reports where the stream ended, so a
@@ -636,7 +664,7 @@ pub fn inflate_with_end_bounded_hint(data: Bytes, start: Int, max_output: Int, s
         cap_hint = max_output
     if cap_hint > 16777216:
         cap_hint = 16777216
-    out := bytes.buffer_with_capacity(cap_hint)
+    out := bytes.buffer_with_capacity(cap_hint + 16)
     errdefer out.free()
     mut final_block := false
     while not final_block:

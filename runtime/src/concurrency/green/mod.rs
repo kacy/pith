@@ -113,7 +113,7 @@ struct Scheduler {
     /// those starts when every other is stuck in a call (see `hold`).
     size: usize,
     workers: Vec<Worker>,
-    injector: CacheLine<StealQueue>,
+    injector: CacheLine<InjectorQueue>,
     /// workers looking for fresh work in other workers' queues. a fresh spawn
     /// wakes a parked worker only while this is zero, and the woken worker
     /// starts out counted here, so a burst of spawns wakes one worker rather
@@ -126,6 +126,10 @@ struct Scheduler {
     /// `idle_wait`). checked with `SeqCst` in `wake_searcher` so spawns skip
     /// the `searching` CAS and worker scan whenever every worker is already awake.
     parked_workers: CacheLine<AtomicUsize>,
+    /// bitmask hint of parked workers with index < 64 so `wake_searcher` jumps
+    /// straight to a parked worker in O(1) instead of scanning up to `size`
+    /// worker cache lines. correctness rests on `parked_workers` + `worker.parked`.
+    parked_mask: CacheLine<AtomicU64>,
     /// number of OS worker threads started so far (`0..=size`, plus the spares).
     /// workers start lazily on demand in `wake_searcher` so short-lived
     /// programs do not spawn and tear down `nproc` OS threads for 1 task.
@@ -465,10 +469,11 @@ fn scheduler() -> &'static Scheduler {
             sync: SyncArena::new(),
             size,
             workers,
-            injector: CacheLine::default(),
+            injector: CacheLine(InjectorQueue::new()),
             searching: CacheLine(AtomicUsize::new(0)),
             behind_call: AtomicBool::new(false),
             parked_workers: CacheLine(AtomicUsize::new(0)),
+            parked_mask: CacheLine(AtomicU64::new(0)),
             started_workers: CacheLine(AtomicUsize::new(0)),
             total_spawns: CacheLine(AtomicUsize::new(0)),
             migrate: migration_on(),
@@ -577,6 +582,7 @@ fn ensure_monitor_started() {
     MONITOR_STARTED.call_once(start_monitor);
 }
 
+#[cfg(test)]
 pub(super) fn build_task_coroutine(
     stack: corosensei::stack::DefaultStack,
     body: impl FnOnce() -> i64 + 'static,
@@ -612,10 +618,46 @@ pub(super) fn build_task_coroutine(
     )
 }
 
+/// Build a coroutine for a lazily-armed pith task directly on the worker that
+/// runs it, passing its immortal `SyncBlock` so entry and teardown avoid
+/// redundant `current_task()` and `sync_block(id)` lookups.
+fn build_task_coroutine_lazy(
+    block: &'static SyncBlock,
+    stack: corosensei::stack::DefaultStack,
+    closure_handle: i64,
+) -> TaskCoroutine {
+    TaskCoroutine::with_stack(
+        stack,
+        move |yielder: &TaskYielder, _input: ()| -> i64 {
+            // SAFETY: this worker holds the Running claim on `block` (whose
+            // address in the immortal arena never moves), so the write is
+            // exclusive.
+            unsafe { *block.yielder.get() = yielder as *const TaskYielder };
+            let _finish = block.fiber.started();
+            // Run the pith closure inside `catch_unwind` so unwinding finishes
+            // before `teardown_task_block` runs destructors that may park and
+            // migrate across workers.
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                // SAFETY: Caller transferred ownership of `closure_handle` to
+                // this task until `teardown_task_block` releases it.
+                unsafe { super::scheduler::invoke_closure(closure_handle) }
+            }));
+            teardown_task_block(block);
+            match outcome {
+                Ok(result) => result,
+                Err(payload) => {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        drop(payload);
+                    }));
+                    0
+                }
+            }
+        },
+    )
+}
+
+#[cfg(test)]
 fn green_spawn_with(closure_handle: i64, body: impl FnOnce() -> i64 + 'static) -> i64 {
-    // Prepare the coroutine stack and arm the task BEFORE waking/starting a
-    // worker so task 0 runs `mmap`/`mprotect` while single-threaded (no TLB
-    // shootdown) and worker 0 pops task 0 immediately on its first `find_work`.
     let stack = take_stack();
     let bounds = StackBounds::of(&stack);
     let coro = build_task_coroutine(stack, body);
@@ -639,17 +681,30 @@ fn green_spawn_with(closure_handle: i64, body: impl FnOnce() -> i64 + 'static) -
 /// start a task running the pith closure and return its handle (see
 /// `make_handle`). the handle is never 0, matching `os_thread_spawn`.
 ///
+/// defers stack allocation and coroutine setup to the worker that pops the
+/// task so each worker reuses its own L1-hot stack in `WorkerCache::stacks`
+/// without cross-thread `STACK_POOL` traffic.
+///
 /// # Safety
 /// `closure_handle` must be a valid pith closure handle or 0.
 pub(crate) unsafe fn green_spawn(closure_handle: i64) -> i64 {
     if closure_handle == 0 {
         return 0;
     }
-    // SAFETY: Caller guarantees `closure_handle` is a valid pith closure handle
-    // whose lifetime is owned by the task until `finish_task` releases it.
-    green_spawn_with(closure_handle, move || unsafe {
-        super::scheduler::invoke_closure(closure_handle)
-    })
+    let sched = scheduler();
+    if sched.total_spawns.load(AtomicOrdering::Relaxed) < 4 {
+        let prev = sched.total_spawns.fetch_add(1, AtomicOrdering::Relaxed);
+        if prev == 1 {
+            ensure_monitor_started();
+        } else if prev == 3 {
+            ensure_all_workers(true);
+        }
+    }
+
+    let id = alloc_id();
+    let generation = sched.sync.ensure(id).arm_lazy(closure_handle);
+    enqueue_fresh(id);
+    make_handle(id, generation)
 }
 
 /// green await: return the target task's result, blocking until it completes.
@@ -694,6 +749,7 @@ fn spin_claim_done(block: &SyncBlock, expected_gen: u64) -> ClaimOutcome {
         }
     }
     let deadline = Instant::now() + PARK_SPIN;
+    let mut rounds: u32 = 0;
     loop {
         for _ in 0..32 {
             std::hint::spin_loop();
@@ -705,7 +761,8 @@ fn spin_claim_done(block: &SyncBlock, expected_gen: u64) -> ClaimOutcome {
                 settled => return settled,
             }
         }
-        if Instant::now() >= deadline {
+        rounds = rounds.wrapping_add(1);
+        if rounds & 3 == 0 && Instant::now() >= deadline {
             return ClaimOutcome::Pending;
         }
     }

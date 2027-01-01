@@ -27,6 +27,15 @@ OTHER_KINDS := {
 # the destructor of a map or a set.
 TABLE_DESTRUCTOR := "std$runtime$table$__dtor_Table"
 
+# C helpers that never invoke user callbacks or mutate Pith containers/structs.
+PURE_C_CALLEES := {
+    "c.memchr", "c.memcmp", "c.memcpy", "c.memset",
+    "c.pith_string_copy", "c.pith_string_new", "c.pith_string_room", "c.pith_string_in_room",
+    "c.pith_string_split_error", "c.pith_string_grow_unique", "c.pith_cstring_byte_at_strict",
+    "c.pith_bytes_new", "c.pith_bytes_adopt", "c.pith_storage_take", "c.pith_storage_keep",
+    "c.pith_runtime_error", "c.pith_json_mask16", "c.pith_known_length", "c.realloc"
+}
+
 # the places, as bits: a field of a struct, a global or a threadlocal.
 pub FIELD := 1
 pub LIST := 2
@@ -60,7 +69,7 @@ pub struct Writes:
     destructor_places: Int = 0
     # the fields that the module writes in a struct that already exists. none when a
     # store does not say which field it writes.
-    written_fields: Set[String]? = none
+    pub written_fields: Set[String]? = none
     # what `evicts_from` said of each call
     evictions: Map[String, Int] = {}
 
@@ -344,6 +353,8 @@ impl Writes:
             return self.places_through(known, call.arguments[0])
         # C can only get at the program's values by calling it back
         if callee.starts_with(C_FUNCTION):
+            if PURE_C_CALLEES.contains(callee):
+                return 0
             return self.ir.callbacks.reduce(0, fn(places: Int, name: String) => bit_or(places, self.places.get(name).unwrap_or(0)))
         # a function that the ownership table does not have may do anything
         if self.facts.ownership(callee) == none:
@@ -398,7 +409,7 @@ impl Writes:
             return false
         for instruction in function.body:
             match instruction:
-                Instruction.Load(result, name) if result == field.object and function.params.contains(name) and not is_stored_to(function, name) => return true
+                Instruction.Load(result, name) if result == field.object and (self.ir.lasting_globals.contains(name) or function.params.contains(name) and not is_stored_to(function, name)) => return true
                 _ => continue
         return false
 

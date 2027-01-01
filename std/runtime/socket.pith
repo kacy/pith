@@ -457,6 +457,13 @@ pub fn tcp_read_bytes(socket: Int, max_bytes: Int) -> Bytes!:
         fail "tcp_read_bytes failed: {reason}"
     return data
 
+# read up to `max_bytes` from a socket directly into `buffer`, reusing its storage.
+# returns the byte count appended, or 0 at EOF.
+pub fn read_into(socket: Int, buffer: bytes.ByteBuffer, max_bytes: Int) -> Int!:
+    got := handles.read_into_buffer(socket, handles.Kind.Socket, buffer, fd.chunk_size(max_bytes)) catch reason:
+        fail "tcp_read_bytes failed: {reason}"
+    return got
+
 # the builtin `tcp_write`: write some of a text. returns how many bytes.
 pub fn tcp_write(socket: Int, data: String) -> Int!:
     wrote := unsafe handles.write_some(socket, handles.Kind.Socket, data.pointer(), data.len()) catch reason:
@@ -470,13 +477,17 @@ pub fn tcp_write_bytes(socket: Int, data: Bytes) -> Int!:
 # write all of some bytes, in as many writes as that takes. returns how many there were.
 pub fn write_all_bytes(socket: Int, data: Bytes) -> Int!:
     total := data.len()
-    mut sent := 0
-    while sent < total:
-        wrote := write_after(socket, data, sent)!
-        if wrote <= 0:
-            fail "tcp: connection closed after writing {sent} of {total} bytes"
-        sent += wrote
-    return total
+    if total == 0:
+        return 0
+    wrote := unsafe handles.write_all_raw(socket, handles.Kind.Socket, data.pointer(), total) catch reason:
+        fail "tcp_write_bytes failed: {reason}"
+    return wrote
+
+# write all bytes currently in `buffer`, without copying or releasing its storage.
+pub fn write_all_buffer(socket: Int, buffer: bytes.ByteBuffer) -> Int!:
+    wrote := handles.write_all_buffer(socket, handles.Kind.Socket, buffer) catch reason:
+        fail "tcp_write_bytes failed: {reason}"
+    return wrote
 
 # write some of the bytes that follow the first `sent`. returns how many.
 fn write_after(socket: Int, data: Bytes, sent: Int) -> Int!:

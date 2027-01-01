@@ -189,11 +189,13 @@ const LIST_BUF_POOL_CAP: usize = 64;
 const LIST_BUF_MIN_CAP: usize = 8;
 const LIST_BUF_MAX_CAP: usize = 64;
 
-// Recycled storages of `ByteBuffer`s (up to 4 KiB each) and `PithBytes` shells
-// (empty `Vec<u8>`), avoiding per-message malloc/free in protobuf, json, gzip,
-// and HTTP pipelines.
-const STORAGE_POOL_CAP: usize = 64;
+// Recycled storages of `ByteBuffer`s (up to 16 KiB each) and `PithBytes` shells,
+// split into small (`<= 256 B`) and large (`257 B..=16 KiB`) buckets so tiny map
+// keys/values never pin multi-kilobyte I/O buffers while 1-16 KiB network buffers
+// and directory slabs still recycle without malloc/free.
+const STORAGE_POOL_CAP: usize = 32;
 const BYTES_SHELL_POOL_CAP: usize = 128;
+const BYTES_LARGE_SHELL_POOL_CAP: usize = 16;
 
 #[inline(always)]
 fn cstring_pool_bucket(size: usize) -> Option<usize> {
@@ -281,6 +283,25 @@ pub(crate) fn bytes_shell_pool_take() -> *mut u8 {
 pub(crate) fn bytes_shell_pool_return(ptr: *mut u8) -> bool {
     with_pool_slot(|s| return_vec_pool(&mut s.bytes_shells, ptr, BYTES_SHELL_POOL_CAP, None))
         .unwrap_or(false)
+}
+
+#[inline(always)]
+pub(crate) fn bytes_large_shell_pool_take() -> *mut u8 {
+    with_pool_slot(|s| take_vec_pool(&mut s.bytes_large_shells, None))
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[inline(always)]
+pub(crate) fn bytes_large_shell_pool_return(ptr: *mut u8) -> bool {
+    with_pool_slot(|s| {
+        return_vec_pool(
+            &mut s.bytes_large_shells,
+            ptr,
+            BYTES_LARGE_SHELL_POOL_CAP,
+            None,
+        )
+    })
+    .unwrap_or(false)
 }
 
 pub(crate) fn list_pool_take() -> *mut u8 {
@@ -392,6 +413,7 @@ pub(super) struct PoolSlot {
     list_bufs: Vec<Vec<i64>>,
     storages: Vec<*mut u8>,
     bytes_shells: Vec<*mut u8>,
+    bytes_large_shells: Vec<*mut u8>,
     /// per-OS-thread cache of recycled green task ids and coroutine stacks for
     /// non-worker spawners/awaiters (such as `main`). flushed back to the
     /// shared pools on thread exit so exited threads never strand stacks.
@@ -414,6 +436,7 @@ impl PoolSlot {
             list_bufs: Vec::new(),
             storages: Vec::new(),
             bytes_shells: Vec::new(),
+            bytes_large_shells: Vec::new(),
             green_ids: Vec::new(),
             green_stacks: Vec::new(),
             owned: std::sync::atomic::AtomicBool::new(true),

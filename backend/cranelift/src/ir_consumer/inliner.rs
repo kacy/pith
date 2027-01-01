@@ -30,14 +30,31 @@ use std::panic::resume_unwind;
 use std::sync::{Mutex, PoisonError};
 
 /// Callees with more hot (non-cold) instructions than this keep their call.
-/// Sized to keep small std wrappers around magic-checked fast paths and
-/// 1-2 line arithmetic helpers eligible for inlining while excluding cold
-/// fallback/trap blocks from the budget.
-const INLINE_MAX_INSTS: usize = 48;
+/// Measured after dead stack-slot elimination so small ByteBuffer/JSON helpers
+/// (`copy_plain`, `write_text`, `write_number`, `write_word`, `write_json_text`)
+/// and arithmetic wrappers qualify while cold fallback/trap blocks are excluded.
+const INLINE_MAX_INSTS: usize = 88;
 
 /// Callees with more bytes of stack slots than this keep their call, because the
 /// caller's frame gets a copy of the slots for each call.
 const INLINE_MAX_SLOT_BYTES: u32 = 256;
+
+/// Maximum rounds of inlining into a single caller, enabling 2-3 level helper
+/// chains (e.g. write_json_text -> write_text -> copy_plain) to flatten.
+const INLINE_MAX_ROUNDS: usize = 3;
+
+/// Maximum total instructions added to a single caller across all rounds.
+const INLINE_MAX_ADDED_INSTS: usize = 1536;
+
+/// Maximum caller instruction count when inlining medium callees (above `INLINE_MAX_SMALL_CALLEE`).
+const INLINE_MAX_CALLER_INSTS: usize = 3072;
+
+/// Tiny callees under this hot-instruction threshold may still inline into large callers
+/// (bounded by `INLINE_MAX_ADDED_INSTS`).
+const INLINE_MAX_SMALL_CALLEE: usize = 24;
+
+/// Maximum total stack-slot bytes in a caller after inlining a callee.
+const INLINE_MAX_CALLER_SLOT_BYTES: u32 = 1024;
 
 pub(super) struct BuiltFunc {
     pub(super) func_id: FuncId,
@@ -58,6 +75,9 @@ struct InlineBody {
     global_names: Vec<Option<UserExternalName>>,
     /// The line of each instruction, in the order Cranelift's inliner copies them.
     lines: Vec<u32>,
+    hot_insts: usize,
+    total_insts: usize,
+    slot_bytes: u32,
 }
 
 type InlineBodies = HashMap<FuncId, InlineBody>;
@@ -77,6 +97,7 @@ struct CompiledFunc {
 /// same for all functions of the module.
 struct Pipeline<'a> {
     bodies: InlineBodies,
+    recursive_funcs: HashSet<FuncId>,
     hoist_calls: loop_hoist::HoistCallSets<'a>,
     atomic_calls: &'a HashMap<u32, Atomic>,
     preempt_yield_id: Option<FuncId>,
@@ -102,14 +123,14 @@ impl Pipeline<'_> {
     ) -> Result<Optimized, CompileError> {
         let BuiltFunc { func_id, func_name, display_name, def_loc, func } = built;
         let mut ctx = Context::for_function(func);
-        let inlined = inline_small_callees(&mut ctx, func_id, &func_name, &self.bodies)?;
+        let inlined = inline_small_callees(
+            &mut ctx,
+            func_id,
+            &func_name,
+            &self.bodies,
+            &self.recursive_funcs,
+        )?;
         let func = &mut ctx.func;
-        // Cranelift's inliner leaves chains of jumps, and the passes see through straight
-        // code only.
-        if inlined.is_some() {
-            stack_slot_elim::merge_single_pred_jumps(func);
-        }
-        stack_slot_elim::elim_dead_stack_slots(func);
         select_fold::fold_pure_diamonds(func);
         range_check::fuse_range_checks(func);
         loop_hoist::hoist_list_headers_with_calls(func, &self.hoist_calls);
@@ -182,9 +203,33 @@ pub(super) fn define_with_inlining(
     atomic_calls: &HashMap<u32, Atomic>,
     options: &CompileOptions,
 ) -> Result<CompiledMetadata, CompileError> {
+    let most_threads = MAX_THREADS.min(built.len() / FUNCS_PER_THREAD);
+    let threads = most_threads.min(options.cores);
+    // Eliminate dead stack slots before measuring inline candidates so small
+    // helpers are judged by their real instruction and frame cost.
+    let built = if threads > 1 {
+        in_parallel(built, threads, |mut item| {
+            stack_slot_elim::elim_dead_stack_slots(&mut item.func);
+            item
+        })
+    } else {
+        built
+            .into_iter()
+            .map(|mut item| {
+                stack_slot_elim::elim_dead_stack_slots(&mut item.func);
+                item
+            })
+            .collect()
+    };
     let user_keep_calls = collect_header_preserving_user_funcs(&built, hoist_calls);
+    let (bodies, recursive_funcs) = if options.inline_small_fns {
+        (collect_inline_bodies(codegen, &built), find_recursive_funcs(&built))
+    } else {
+        (HashMap::new(), HashSet::new())
+    };
     let pipeline = Pipeline {
-        bodies: if options.inline_small_fns { collect_inline_bodies(codegen, &built) } else { HashMap::new() },
+        bodies,
+        recursive_funcs,
         hoist_calls: loop_hoist::HoistCallSets {
             extra_keep_calls: (!user_keep_calls.is_empty()).then_some(&user_keep_calls),
             ..*hoist_calls
@@ -192,8 +237,6 @@ pub(super) fn define_with_inlining(
         atomic_calls,
         preempt_yield_id,
     };
-    let most_threads = MAX_THREADS.min(built.len() / FUNCS_PER_THREAD);
-    let threads = most_threads.min(options.cores);
 
     // threads can't declare the stub, so a module that is large enough for them always has it,
     // also on one core. a small module has it only when a loop calls it.
@@ -556,9 +599,9 @@ pub(super) fn collect_header_preserving_user_funcs(
 fn collect_inline_bodies(codegen: &mut CodeGen, built: &[BuiltFunc]) -> InlineBodies {
     let mut bodies: InlineBodies = HashMap::new();
     for item in built {
-        if !is_inline_candidate(&item.func_name, &item.func) {
+        let Some((hot_insts, total_insts, slot_bytes)) = inline_candidate_metrics(&item.func_name, &item.func) else {
             continue;
-        }
+        };
         let mut ctx = codegen.module.make_context();
         ctx.func = item.func.clone();
         if ctx.legalize(codegen.module.isa()).is_ok() {
@@ -579,7 +622,17 @@ fn collect_inline_bodies(codegen: &mut CodeGen, built: &[BuiltFunc]) -> InlineBo
                 .flat_map(|block| ctx.func.layout.block_insts(block))
                 .map(|inst| line_of(&ctx.func, inst))
                 .collect();
-            bodies.insert(item.func_id, InlineBody { func: ctx.func, global_names, lines });
+            bodies.insert(
+                item.func_id,
+                InlineBody {
+                    func: ctx.func,
+                    global_names,
+                    lines,
+                    hot_insts,
+                    total_insts,
+                    slot_bytes,
+                },
+            );
         }
     }
     bodies
@@ -591,32 +644,92 @@ fn line_of(func: &Function, inst: Inst) -> u32 {
     if loc.is_default() { 0 } else { loc.bits() }
 }
 
-/// Replace calls of small functions by copies of their code. Returns the lines the
-/// copies stand for, or none when there is no such call.
+/// Count live instructions in a function.
+fn count_func_insts(func: &Function) -> usize {
+    func.layout
+        .blocks()
+        .map(|block| func.layout.block_insts(block).count())
+        .sum()
+}
+
+/// Total stack slot bytes in a function.
+fn total_slot_bytes(func: &Function) -> u32 {
+    func.sized_stack_slots.values().map(|slot| slot.size).sum()
+}
+
+/// Whether `target` already appears in the inlined call chain of `call_loc`.
+fn in_inline_ancestry(inlined: &[InlinedLine], call_loc: u32, target: FuncId) -> bool {
+    let mut loc = call_loc;
+    let mut limit = inlined.len() + 1;
+    while let Some(idx) = InlinedLine::index(loc) {
+        if limit == 0 {
+            break;
+        }
+        limit -= 1;
+        let Some(entry) = inlined.get(idx) else {
+            break;
+        };
+        if entry.callee == target {
+            return true;
+        }
+        loc = entry.call_line;
+    }
+    false
+}
+
+/// Replace calls of small functions by copies of their code, up to `INLINE_MAX_ROUNDS`
+/// levels deep. Returns the lines the copies stand for, or none when there is no such call.
 fn inline_small_callees(
     ctx: &mut Context,
     func_id: FuncId,
     func_name: &str,
     bodies: &InlineBodies,
+    recursive_funcs: &HashSet<FuncId>,
 ) -> Result<Option<Vec<InlinedLine>>, CompileError> {
-    if bodies.is_empty() || !calls_any_inline_candidate(&ctx.func, func_id, bodies) {
+    if bodies.is_empty()
+        || recursive_funcs.contains(&func_id)
+        || !calls_any_inline_candidate(&ctx.func, func_id, bodies)
+    {
         return Ok(None);
     }
-    let gv_len_before = ctx.func.global_values.len();
-    let caller_is_recursive = is_self_recursive(&ctx.func, func_id);
-    let mut calls: Vec<InlinedCall> = Vec::new();
-    let inliner = SmallFnInliner {
-        caller: func_id,
-        caller_is_recursive,
-        bodies,
-        calls: &mut calls,
-    };
-    ctx.inline(inliner).map_err(|e| {
-        CompileError::ModuleError(format!("IR consumer: inlining into {func_name}: {e}"))
-    })?;
-    let inlined = locate_inlined_code(&mut ctx.func, func_name, &calls, bodies)?;
-    fixup_inlined_global_values(&mut ctx.func, func_name, gv_len_before, &calls, bodies)?;
-    Ok(Some(inlined))
+    let mut inlined: Vec<InlinedLine> = Vec::new();
+    let mut added_insts: usize = 0;
+    let mut caller_insts = count_func_insts(&ctx.func);
+    for _round in 0..INLINE_MAX_ROUNDS {
+        if !calls_any_inline_candidate(&ctx.func, func_id, bodies) {
+            break;
+        }
+        let gv_len_before = ctx.func.global_values.len();
+        let mut caller_slot_bytes = total_slot_bytes(&ctx.func);
+        let mut calls: Vec<InlinedCall> = Vec::new();
+        let inliner = SmallFnInliner {
+            caller: func_id,
+            bodies,
+            inlined: &inlined,
+            calls: &mut calls,
+            caller_insts,
+            added_insts: &mut added_insts,
+            caller_slot_bytes: &mut caller_slot_bytes,
+        };
+        ctx.inline(inliner).map_err(|e| {
+            CompileError::ModuleError(format!("IR consumer: inlining into {func_name}: {e}"))
+        })?;
+        if calls.is_empty() {
+            break;
+        }
+        locate_inlined_code(&mut ctx.func, func_name, &calls, bodies, &mut inlined)?;
+        fixup_inlined_global_values(&mut ctx.func, func_name, gv_len_before, &calls, bodies)?;
+        // Cranelift's inliner leaves chains of jumps and copied stack slots; clean
+        // them up between rounds so the next round and later passes see straight code.
+        stack_slot_elim::merge_single_pred_jumps(&mut ctx.func);
+        stack_slot_elim::elim_dead_stack_slots(&mut ctx.func);
+        caller_insts = count_func_insts(&ctx.func);
+    }
+    if inlined.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(inlined))
+    }
 }
 
 /// Cranelift's inliner leaves the copied instructions without a source location. Give each
@@ -626,8 +739,8 @@ fn locate_inlined_code(
     func_name: &str,
     calls: &[InlinedCall],
     bodies: &InlineBodies,
-) -> Result<Vec<InlinedLine>, CompileError> {
-    let mut inlined: Vec<InlinedLine> = Vec::new();
+    inlined: &mut Vec<InlinedLine>,
+) -> Result<(), CompileError> {
     for (i, call) in calls.iter().enumerate() {
         let lines = &bodies[&call.callee].lines;
         let end = calls.get(i + 1).map_or(func.dfg.num_insts(), |next| next.first_inst);
@@ -648,7 +761,7 @@ fn locate_inlined_code(
             func.set_srcloc(Inst::from_u32(copy as u32), location);
         }
     }
-    Ok(inlined)
+    Ok(())
 }
 
 /// Cranelift's inliner clones `GlobalValueData::Symbol` verbatim without
@@ -701,14 +814,14 @@ fn calls_any_inline_candidate(func: &Function, caller: FuncId, bodies: &InlineBo
     false
 }
 
-/// Whether calls to this function may be inlined: small, in its code and in its
-/// frame, and not one of the entry points the runtime calls by name.
-pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
+/// Measure an inline candidate's `(hot_insts, total_insts, slot_bytes)`, or `None` if ineligible.
+fn inline_candidate_metrics(name: &str, func: &Function) -> Option<(usize, usize, u32)> {
     if name == "main" || name.starts_with(INIT_GLOBALS) {
-        return false;
+        return None;
     }
-    if func.sized_stack_slots.values().map(|slot| slot.size).sum::<u32>() > INLINE_MAX_SLOT_BYTES {
-        return false;
+    let slot_bytes = total_slot_bytes(func);
+    if slot_bytes > INLINE_MAX_SLOT_BYTES {
+        return None;
     }
     let mut hot_insts = 0usize;
     let mut total_insts = 0usize;
@@ -716,31 +829,117 @@ pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
         let n = func.layout.block_insts(block).count();
         total_insts += n;
         if total_insts > INLINE_MAX_INSTS * 3 {
-            return false;
+            return None;
         }
         if !func.layout.is_cold(block) {
             hot_insts += n;
             if hot_insts > INLINE_MAX_INSTS {
-                return false;
+                return None;
             }
         }
     }
-    true
+    Some((hot_insts, total_insts, slot_bytes))
 }
 
-/// Whether `func` directly calls itself. Self-recursive callers keep a tighter
-/// inlining budget so their stack frame does not grow and shrink max recursion depth.
-fn is_self_recursive(func: &Function, caller: FuncId) -> bool {
-    for ext in func.dfg.ext_funcs.values() {
-        let ExternalName::User(name_ref) = ext.name else {
+/// Whether calls to this function may be inlined: small, in its code and in its
+/// frame, and not one of the entry points the runtime calls by name.
+#[cfg(test)]
+pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
+    inline_candidate_metrics(name, func).is_some()
+}
+
+/// Find every function that can reach itself through one or more direct calls
+/// (both self-recursion and mutual recursion cycles). Skipping inlining inside
+/// recursive functions keeps their stack frames small so deep call chains do
+/// not overflow the stack.
+pub(super) fn find_recursive_funcs(built: &[BuiltFunc]) -> HashSet<FuncId> {
+    let n = built.len();
+    let id_to_idx: HashMap<FuncId, usize> = built
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.func_id, i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, item) in built.iter().enumerate() {
+        for block in item.func.layout.blocks() {
+            for inst in item.func.layout.block_insts(block) {
+                let InstructionData::Call { func_ref, .. } = item.func.dfg.insts[inst] else {
+                    continue;
+                };
+                let ExternalName::User(name_ref) = item.func.dfg.ext_funcs[func_ref].name else {
+                    continue;
+                };
+                let name = &item.func.params.user_named_funcs()[name_ref];
+                if name.namespace == 0 {
+                    if let Some(&v) = id_to_idx.get(&FuncId::from_u32(name.index)) {
+                        adj[u].push(v);
+                    }
+                }
+            }
+        }
+        adj[u].sort_unstable();
+        adj[u].dedup();
+    }
+
+    let mut index = vec![u32::MAX; n];
+    let mut lowlink = vec![u32::MAX; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut next_index: u32 = 0;
+    let mut recursive: HashSet<FuncId> = HashSet::new();
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..n {
+        if index[start] != u32::MAX {
             continue;
-        };
-        let name = &func.params.user_named_funcs()[name_ref];
-        if name.namespace == 0 && FuncId::from_u32(name.index) == caller {
-            return true;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        frames.push((start, 0));
+
+        while let Some((v, edge_i)) = frames.last_mut() {
+            let v = *v;
+            if *edge_i < adj[v].len() {
+                let w = adj[v][*edge_i];
+                *edge_i += 1;
+                if index[w] == u32::MAX {
+                    index[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    frames.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w]);
+                }
+            } else {
+                frames.pop();
+                if let Some(&(parent, _)) = frames.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == index[v] {
+                    let mut scc: Vec<usize> = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if scc.len() > 1 || adj[v].contains(&v) {
+                        for member in scc {
+                            recursive.insert(built[member].func_id);
+                        }
+                    }
+                }
+            }
         }
     }
-    false
+
+    recursive
 }
 
 /// A call that was replaced by a copy of the callee's code.
@@ -753,12 +952,15 @@ struct InlinedCall {
 }
 
 /// Directs Cranelift's inliner: a direct call to a small Pith function is
-/// inlined, everything else keeps its call.
+/// inlined within caller growth and stack-slot budgets, everything else keeps its call.
 struct SmallFnInliner<'a> {
     caller: FuncId,
-    caller_is_recursive: bool,
     bodies: &'a InlineBodies,
+    inlined: &'a [InlinedLine],
     calls: &'a mut Vec<InlinedCall>,
+    caller_insts: usize,
+    added_insts: &'a mut usize,
+    caller_slot_bytes: &'a mut u32,
 }
 
 impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
@@ -771,6 +973,13 @@ impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
         _call_args: &[Value],
     ) -> cranelift::codegen::inline::InlineCommand<'_> {
         use cranelift::codegen::inline::InlineCommand;
+        if caller
+            .layout
+            .inst_block(call_inst)
+            .is_some_and(|block| caller.layout.is_cold(block))
+        {
+            return InlineCommand::KeepCall;
+        }
         let ExternalName::User(name_ref) = caller.dfg.ext_funcs[callee].name else {
             return InlineCommand::KeepCall;
         };
@@ -782,15 +991,30 @@ impl cranelift::codegen::inline::Inline for SmallFnInliner<'_> {
         if id == self.caller {
             return InlineCommand::KeepCall;
         }
+        let call_loc = line_of(caller, call_inst);
+        if in_inline_ancestry(self.inlined, call_loc, id) {
+            return InlineCommand::KeepCall;
+        }
         match self.bodies.get(&id) {
             Some(body) => {
-                if self.caller_is_recursive {
+                if self.added_insts.saturating_add(body.total_insts) > INLINE_MAX_ADDED_INSTS {
                     return InlineCommand::KeepCall;
                 }
+                if body.hot_insts > INLINE_MAX_SMALL_CALLEE
+                    && self.caller_insts.saturating_add(*self.added_insts).saturating_add(body.total_insts)
+                        > INLINE_MAX_CALLER_INSTS
+                {
+                    return InlineCommand::KeepCall;
+                }
+                if self.caller_slot_bytes.saturating_add(body.slot_bytes) > INLINE_MAX_CALLER_SLOT_BYTES {
+                    return InlineCommand::KeepCall;
+                }
+                *self.added_insts += body.total_insts;
+                *self.caller_slot_bytes += body.slot_bytes;
                 self.calls.push(InlinedCall {
                     callee: id,
                     first_inst: caller.dfg.num_insts(),
-                    line: line_of(caller, call_inst),
+                    line: call_loc,
                 });
                 InlineCommand::Inline {
                     callee: std::borrow::Cow::Borrowed(&body.func),

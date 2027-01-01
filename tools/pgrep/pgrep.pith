@@ -16,7 +16,7 @@ MAX_WALK_DEPTH := 128
 MAX_WORKERS := 64
 DEFAULT_WORKERS := 16
 BINARY_PROBE_LIMIT := 8192
-FILE_BATCH_SIZE := 32
+FILE_BATCH_SIZE := 64
 STREAM_FLUSH_BYTES := 65536
 pub LARGE_FILE_CHUNK_THRESHOLD := 4194304
 # a large file is read in blocks of this size: one fits into a core's cache, and its memory
@@ -37,7 +37,9 @@ MAX_IGNORE_RULES := 4096
 # the most lines, and bytes of them, that a block passes on for a match in the next one
 MAX_CARRIED_LINES := 4096
 MAX_CARRIED_BYTES := 4194304
-MAX_QUEUED_JOBS := 16384
+MAX_QUEUED_JOBS := 1024
+FILES_WITH_MATCHES_SMALL_LIMIT := 65536
+GITIGNORE_MARKER := bytes.from_string_utf8("F\n\0.gitignore")
 
 pub enum OutputMode:
     Lines
@@ -570,13 +572,14 @@ struct Searcher:
     cfg: GrepConfig
     show_filename: Bool
     out: ByteBuffer
+    buf: ByteBuffer
     out_mu: Mutex
     context: Context = Context()
     matches: Int = 0
     files_matched: Int = 0
 
 fn new_searcher(cfg: GrepConfig, show_filename: Bool, out_mu: Mutex) -> Searcher!:
-    return Searcher(build_search_plan(cfg)!, cfg, show_filename, bytes.buffer_with_capacity(4096), out_mu)
+    return Searcher(build_search_plan(cfg)!, cfg, show_filename, bytes.buffer_with_capacity(4096), bytes.buffer_with_capacity(65536), out_mu)
 
 impl Searcher:
     # Write the output to stdout when it has `least` bytes.
@@ -760,6 +763,8 @@ impl Searcher:
         defer rf.close()
         if rf.size > (if self.cfg.has_context(): MAX_SINGLE_READ_BYTES else: BLOCK_BYTES):
             self.search_blocks(path, rf, BLOCK_BYTES)
+        elif self.cfg.mode == OutputMode.FilesWithMatches and rf.size > FILES_WITH_MATCHES_SMALL_LIMIT:
+            self.search_blocks(path, rf, FILES_WITH_MATCHES_SMALL_LIMIT)
         elif rf.size > 0:
             self.search_data("", path, rf.pread(0, rf.size) catch bytes.empty())
         self.flush(STREAM_FLUSH_BYTES)
@@ -780,16 +785,25 @@ impl Searcher:
                 self.search_file(paths[i], fs.open_read(paths[i]))
         self.flush(STREAM_FLUSH_BYTES)
 
-    # Search files of a folder. A name that has become a link since the folder was read isn't
-    # followed, because it can lead out of the folder.
+    # Search files of a folder using a single reusable worker buffer inside one errand.
+    # A name that has become a link since the folder was read isn't followed, because it
+    # can lead out of the folder.
     fn search_dir_files(dir_path: String, names: List[String]):
         prefix := dir_prefix(dir_path)
-        for data, i in fs.read_dir_files(dir_path, names):
-            if data.len() > 0:
-                self.search_data(prefix, names[i], data)
-            else:
-                path := prefix + names[i]
-                self.search_file(path, fs.open_read_nofollow(path))
+        limit := if self.cfg.has_context(): MAX_SINGLE_READ_BYTES elif self.cfg.mode == OutputMode.FilesWithMatches: FILES_WITH_MATCHES_SMALL_LIMIT else: BLOCK_BYTES
+        large: List[String] := []
+        fs.with_dir_reader(dir_path, fn(reader: fs.DirReader):
+            for name in names:
+                status := reader.read_file_into(name, self.buf, limit)
+                if status > 0:
+                    data := if status > 16384: self.buf.take_bytes() else: self.buf.bytes()
+                    self.search_data(prefix, name, data)
+                elif status == fs.DIR_FILE_TOO_LARGE:
+                    large.push(name)
+        )
+        for name in large:
+            path := prefix + name
+            self.search_file(path, fs.open_read_nofollow(path))
         self.flush(STREAM_FLUSH_BYTES)
 
     # Read a folder, whose own .gitignore adds to the rules. An entry has a letter for its kind
@@ -799,7 +813,7 @@ impl Searcher:
         slab := fs.dir_slab(dir.path, 0) catch bytes.empty()
         prefix := dir_prefix(dir.path)
         mut rules := dir.rules
-        if cfg.use_default_ignores and bytes.index_of(slab, bytes.from_string_utf8("F\n\0.gitignore")) >= 0:
+        if cfg.use_default_ignores and bytes.index_of(slab, GITIGNORE_MARKER) >= 0:
             rules = dir.rules.copy()
             add_ignore_rules(read_gitignore(prefix + ".gitignore"), dir.path, "", rules)
         scanned := ScannedDir()
@@ -830,14 +844,15 @@ impl Searcher:
 
     fn walk(dir: DirTask):
         scanned := self.scan_dir(dir)
-        for batch in in_batches(scanned.files):
-            self.search_dir_files(dir.path, batch)
+        if scanned.files.len() > 0:
+            self.search_dir_files(dir.path, scanned.files)
         for child in scanned.dirs:
             self.walk(child)
 
     # What was found, with the output that isn't on stdout yet.
     fn finish() -> GrepResult:
         self.flush(1)
+        self.buf.free()
         return GrepResult(self.matches, self.files_matched, self.out.string())
 
     fn add(part: GrepResult):
@@ -933,7 +948,7 @@ fn search_dirs(searcher: Searcher, roots: List[DirTask]):
     workers := searcher.cfg.workers
     mut dirs := roots
     mut next := 0
-    while next < dirs.len() and dirs.len() - next + pending.load() < workers * 2:
+    while next < dirs.len() and dirs.len() - next + pending.load() < 4:
         dir := dirs[next]
         next += 1
         scanned := searcher.scan_dir(dir)

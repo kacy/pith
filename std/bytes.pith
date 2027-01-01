@@ -31,6 +31,7 @@ pub struct ByteArray:
 
 extern "c":
     fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
+    fn memset(memory: Pointer, byte: Int32, count: Int) -> Pointer
     fn realloc(memory: Pointer, size: Int) -> Pointer
 
 extern "pith":
@@ -42,6 +43,7 @@ extern "pith":
     fn pith_runtime_error(code: Int) -> Int
     fn pith_known_length(text: String) -> Int
     fn pith_json_mask16(low: Int, high: Int) -> Int
+    fn pith_mask_eq16(start: Pointer, byte: Int) -> Int
 
 EMPTY_BYTES := bytes_from_string_utf8("")
 
@@ -255,11 +257,50 @@ pub fn to_string_lossy(data: Bytes) -> String:
         start += count
     return out.string()
 
+# SWAR constants for per-byte checks across 8-byte words.
+SWAR_LO := 0x0101010101010101
+ASCII_HIGH_BITS := bit_not(0x7f7f7f7f7f7f7f7f)
+CSV_COMMA_WORD := 0x2c2c2c2c2c2c2c2c
+CSV_QUOTE_WORD := 0x2222222222222222
+CSV_LF_WORD := 0x0a0a0a0a0a0a0a0a
+CSV_CR_WORD := 0x0d0d0d0d0d0d0d0d
+CSV_PAD_WORD := 0x4141414141414141
+
 # decode a byte range as utf-8 in one step. equivalent to
 # to_string_utf8(slice(data, start, end)) but without the intermediate
 # byte-slice allocation, which matters in tight scanning loops.
 pub fn substring_utf8(data: Bytes, start: Int, end: Int) -> String!:
-    return bytes_substring_utf8(data, start, end)
+    n := data.len()
+    mut s := start
+    if s < 0:
+        s = 0
+    elif s > n:
+        s = n
+    mut e := end
+    if e < s:
+        e = s
+    elif e > n:
+        e = n
+    count := e.wrapping_sub(s)
+    if count == 0:
+        return ""
+    base := data.pointer().offset(s)
+    mut high := 0
+    if count >= 8:
+        mut i := 0
+        while i.wrapping_add(8) <= count:
+            high = bit_or(high, unsafe base.load[Int](i))
+            i = i.wrapping_add(8)
+        high = bit_or(high, unsafe base.load[Int](count.wrapping_sub(8)))
+    elif count >= 4:
+        high = bit_or(unsafe base.load[UInt32]().to_int(), unsafe base.load[UInt32](count.wrapping_sub(4)).to_int())
+    elif count >= 2:
+        high = bit_or(unsafe base.load[UInt16]().to_int(), unsafe base.load[UInt16](count.wrapping_sub(2)).to_int())
+    else:
+        high = unsafe base.load[UInt8]().to_int()
+    if bit_and(high, ASCII_HIGH_BITS) == 0:
+        return unsafe pith_string_copy(base, count)
+    return bytes_substring_utf8(data, s, e)
 
 # ---------------------------------------------------------------
 # the storage of a buffer
@@ -307,7 +348,21 @@ fn append(buffer: ByteBuffer, source: Pointer, count: Int):
     if count > 0:
         if count > buffer.size.wrapping_sub(buffer.count):
             reserve(buffer, count)
-        unsafe memcpy(buffer.start.offset(buffer.count), source, count)
+        dst := buffer.start.offset(buffer.count)
+        if count <= 16:
+            if count >= 8:
+                unsafe dst.store[Int](source.load[Int]())
+                unsafe dst.store[Int](source.load[Int](count.wrapping_sub(8)), count.wrapping_sub(8))
+            elif count >= 4:
+                unsafe dst.store[UInt32](source.load[UInt32]())
+                unsafe dst.store[UInt32](source.load[UInt32](count.wrapping_sub(4)), count.wrapping_sub(4))
+            elif count >= 2:
+                unsafe dst.store[UInt16](source.load[UInt16]())
+                unsafe dst.store[UInt16](source.load[UInt16](count.wrapping_sub(2)), count.wrapping_sub(2))
+            else:
+                unsafe dst.store[UInt8](source.load[UInt8]())
+        else:
+            unsafe memcpy(dst, source, count)
         buffer.count = buffer.count.wrapping_add(count)
 
 fn new_buffer(capacity: Int) -> ByteBuffer:
@@ -524,6 +579,76 @@ fn write_literal(buffer: ByteBuffer, text: String, size: Int, lead: Int, lead_le
     return written
 
 # ---------------------------------------------------------------
+# text in csv
+# ---------------------------------------------------------------
+
+fn has_byte_word(w: Int, mask: Int) -> Int:
+    x := bit_xor(w, mask)
+    return bit_and(bit_and(x.wrapping_sub(SWAR_LO), bit_not(x)), ASCII_HIGH_BITS)
+
+fn csv_special_in_word(w: Int) -> Bool:
+    x1 := bit_xor(w, CSV_COMMA_WORD)
+    x2 := bit_xor(w, CSV_QUOTE_WORD)
+    x3 := bit_xor(w, CSV_LF_WORD)
+    x4 := bit_xor(w, CSV_CR_WORD)
+    m1 := bit_and(x1.wrapping_sub(SWAR_LO), bit_not(x1))
+    m2 := bit_and(x2.wrapping_sub(SWAR_LO), bit_not(x2))
+    m3 := bit_and(x3.wrapping_sub(SWAR_LO), bit_not(x3))
+    m4 := bit_and(x4.wrapping_sub(SWAR_LO), bit_not(x4))
+    return bit_and(bit_or(bit_or(m1, m2), bit_or(m3, m4)), ASCII_HIGH_BITS) != 0
+
+fn csv_special_in_words(w0: Int, w1: Int) -> Bool:
+    return csv_special_in_word(w0) or csv_special_in_word(w1)
+
+# write a CSV field that needs quoting: any leading comma (when `lead == 1`) is
+# already at `buffer.start + buffer.count`, so emit opening quote, field bytes
+# with quotes doubled, and closing quote.
+fn write_csv_quoted(buffer: ByteBuffer, src: Pointer, size: Int, lead: Int):
+    need := size.wrapping_add(lead).wrapping_add(24)
+    if buffer.size.wrapping_sub(buffer.count) < need:
+        reserve(buffer, need)
+    mut end := buffer.count.wrapping_add(lead)
+    unsafe buffer.start.store[UInt8](34, end)
+    end = end.wrapping_add(1)
+    mut at := 0
+    while at.wrapping_add(16) <= size:
+        w0 := unsafe src.load[Int](at)
+        w1 := unsafe src.load[Int](at.wrapping_add(8))
+        unsafe buffer.start.store[Int](w0, end)
+        unsafe buffer.start.store[Int](w1, end.wrapping_add(8))
+        qm := unsafe pith_mask_eq16(src.offset(at), 34)
+        if qm == 0:
+            at = at.wrapping_add(16)
+            end = end.wrapping_add(16)
+            continue
+        hit := qm.trailing_zeros()
+        at = at.wrapping_add(hit)
+        end = end.wrapping_add(hit)
+        left := size.wrapping_sub(at)
+        if buffer.size.wrapping_sub(end) < left.wrapping_add(24):
+            buffer.count = end
+            reserve(buffer, left.wrapping_add(24))
+        unsafe buffer.start.store[UInt16](0x2222, end)
+        end = end.wrapping_add(2)
+        at = at.wrapping_add(1)
+    if at < size:
+        left := size.wrapping_sub(at)
+        if buffer.size.wrapping_sub(end) < left.wrapping_add(left).wrapping_add(4):
+            buffer.count = end
+            reserve(buffer, left.wrapping_add(left).wrapping_add(4))
+        while at < size:
+            b := unsafe src.load[UInt8](at).to_int()
+            if b == 34:
+                unsafe buffer.start.store[UInt16](0x2222, end)
+                end = end.wrapping_add(2)
+            else:
+                unsafe buffer.start.store[UInt8](b.wrapping_uint8(), end)
+                end = end.wrapping_add(1)
+            at = at.wrapping_add(1)
+    unsafe buffer.start.store[UInt8](34, end)
+    buffer.count = end.wrapping_add(1)
+
+# ---------------------------------------------------------------
 # buffers
 # ---------------------------------------------------------------
 
@@ -560,8 +685,9 @@ pub fn array_filled(count: Int, value: Int) -> ByteArray!:
 
 impl ByteBuffer:
     fn write(data: Bytes) -> Int!:
-        append(self, data.pointer(), data.len())
-        return data.len()
+        n := data.len()
+        append(self, data.pointer(), n)
+        return n
 
     # release the contents now instead of when the buffer dies. the buffer
     # stays usable and starts out empty again.
@@ -606,8 +732,13 @@ impl ByteBuffer:
         return 1
 
     fn write_string_utf8(text: String) -> Int!:
+        n := text.len()
+        append(self, text.pointer(), n)
+        return n
+
+    # append utf-8 text bytes without Result boxing.
+    fn write_str(text: String):
         append(self, text.pointer(), text.len())
-        return text.len()
 
     fn write_line_utf8(text: String) -> Int!:
         wrote := self.write_string_utf8(text)!
@@ -633,26 +764,141 @@ impl ByteBuffer:
             return 0
         return unsafe self.start.load[UInt8](index).to_int()
 
-    # append `len` bytes copied from `src` within this buffer — the
-    # back-reference an lz-family decoder emits. an overlapping range
+    # append `len` bytes copied from `src` within this buffer (the
+    # back-reference an lz-family decoder emits). an overlapping range
     # repeats, which is how a run costs one short match.
     fn copy_within(src: Int, len: Int) -> Bool:
         before := self.count
         if src < 0 or len < 0 or src >= before:
             return false
-        if len > self.size.wrapping_sub(self.count) and not grow(self, len):
+        if len == 0:
+            return true
+        if len > self.size.wrapping_sub(before) and not grow(self, len):
             return false
-        # what was copied is there to be copied again
+        offset := before.wrapping_sub(src)
+        avail := self.size.wrapping_sub(before)
+        slack := avail.wrapping_sub(len)
+        dst := self.start.offset(before)
+        sptr := self.start.offset(src)
+        if offset >= 8:
+            if slack >= 16 and offset >= 16:
+                if len <= 8:
+                    unsafe dst.store[Int](sptr.load[Int]())
+                    self.count = before.wrapping_add(len)
+                    return true
+                if len <= 16:
+                    unsafe dst.store[Int](sptr.load[Int]())
+                    unsafe dst.store[Int](sptr.load[Int](8), 8)
+                    self.count = before.wrapping_add(len)
+                    return true
+                if len >= 128 and offset >= len:
+                    unsafe memcpy(dst, sptr, len)
+                    self.count = before.wrapping_add(len)
+                    return true
+                mut done := 0
+                while done < len:
+                    unsafe dst.store[Int](sptr.load[Int](done), done)
+                    unsafe dst.store[Int](sptr.load[Int](done.wrapping_add(8)), done.wrapping_add(8))
+                    done = done.wrapping_add(16)
+                self.count = before.wrapping_add(len)
+                return true
+            if slack >= 8:
+                mut done := 0
+                while done < len:
+                    unsafe dst.store[Int](sptr.load[Int](done), done)
+                    done = done.wrapping_add(8)
+                self.count = before.wrapping_add(len)
+                return true
+            if offset >= len:
+                unsafe memcpy(dst, sptr, len)
+                self.count = before.wrapping_add(len)
+                return true
+            mut done := 0
+            while done.wrapping_add(8) <= len:
+                unsafe dst.store[Int](sptr.load[Int](done), done)
+                done = done.wrapping_add(8)
+            while done < len:
+                unsafe dst.store[UInt8](sptr.load[UInt8](done), done)
+                done = done.wrapping_add(1)
+            self.count = before.wrapping_add(len)
+            return true
+        if offset == 1:
+            b := unsafe sptr.load[UInt8]().to_int()
+            if len >= 128:
+                unsafe memset(dst, Int32(b), len)
+                self.count = before.wrapping_add(len)
+                return true
+            word := b.wrapping_mul(SWAR_LO)
+            if slack >= 8:
+                mut done := 0
+                while done < len:
+                    unsafe dst.store[Int](word, done)
+                    done = done.wrapping_add(8)
+                self.count = before.wrapping_add(len)
+                return true
+            mut done := 0
+            while done.wrapping_add(8) <= len:
+                unsafe dst.store[Int](word, done)
+                done = done.wrapping_add(8)
+            while done < len:
+                unsafe dst.store[UInt8](b.wrapping_uint8(), done)
+                done = done.wrapping_add(1)
+            self.count = before.wrapping_add(len)
+            return true
+        if offset == 2 or offset == 4:
+            mut word := 0
+            if offset == 2:
+                p2 := unsafe sptr.load[UInt16]().to_int()
+                p4 := bit_or(p2, bit_shl(p2, 16))
+                word = bit_or(p4, bit_shl(p4, 32))
+            else:
+                p4 := unsafe sptr.load[UInt32]().to_int()
+                word = bit_or(p4, bit_shl(p4, 32))
+            if slack >= 8:
+                mut done := 0
+                while done < len:
+                    unsafe dst.store[Int](word, done)
+                    done = done.wrapping_add(8)
+                self.count = before.wrapping_add(len)
+                return true
+            mut done := 0
+            while done.wrapping_add(8) <= len:
+                unsafe dst.store[Int](word, done)
+                done = done.wrapping_add(8)
+            while done < len:
+                unsafe dst.store[UInt8](sptr.load[UInt8](done), done)
+                done = done.wrapping_add(1)
+            self.count = before.wrapping_add(len)
+            return true
+        # offset in {3, 5, 6, 7}: seed repeating copies until the period reaches >= 8,
+        # then copy 8 bytes at a time from `before + done - step`.
         mut done := 0
-        while done < len:
-            step := min(before - src + done, len - done)
-            unsafe memcpy(self.start.offset(before + done), self.start.offset(src), step)
-            done += step
-        self.count = before + len
+        mut step := offset
+        while done < len and step < 8:
+            chunk := min(offset, len.wrapping_sub(done))
+            mut k := 0
+            while k < chunk:
+                unsafe dst.store[UInt8](sptr.load[UInt8](k), done.wrapping_add(k))
+                k = k.wrapping_add(1)
+            done = done.wrapping_add(chunk)
+            step = step.wrapping_add(chunk)
+        if done < len:
+            if slack >= 8:
+                while done < len:
+                    unsafe dst.store[Int](self.start.load[Int](before.wrapping_add(done).wrapping_sub(step)), done)
+                    done = done.wrapping_add(8)
+            else:
+                while done.wrapping_add(8) <= len:
+                    unsafe dst.store[Int](self.start.load[Int](before.wrapping_add(done).wrapping_sub(step)), done)
+                    done = done.wrapping_add(8)
+                while done < len:
+                    unsafe dst.store[UInt8](self.start.load[UInt8](before.wrapping_add(done).wrapping_sub(step)), done)
+                    done = done.wrapping_add(1)
+        self.count = before.wrapping_add(len)
         return true
 
-    # append `len` bytes of `src` starting at `start` — slice-then-write
-    # without the intermediate bytes allocation. false when the range
+    # append `len` bytes of `src` starting at `start` (slice-then-write
+    # without the intermediate bytes allocation). false when the range
     # falls outside `src`.
     fn write_range(src: Bytes, start: Int, len: Int) -> Bool:
         if start < 0 or len < 0 or start > src.len().wrapping_sub(len):
@@ -660,17 +906,107 @@ impl ByteBuffer:
         append(self, src.pointer().offset(start), len)
         return true
 
-    # append the low `count` bytes of `word`, least significant first —
-    # lets a byte-at-a-time producer batch eight appends into one call.
+    # append the low `count` bytes of `word`, least significant first.
     # false when `count` is outside 1..=8.
     fn write_word(word: Int, count: Int) -> Bool:
         if count < 1 or count > 8:
             return false
-        if self.size.wrapping_sub(self.count) < 8:
-            reserve(self, 8)
-        unsafe self.start.store[Int](word, self.count)
+        avail := self.size.wrapping_sub(self.count)
+        if avail >= 8:
+            unsafe self.start.store[Int](word, self.count)
+            self.count = self.count.wrapping_add(count)
+            return true
+        if avail < count:
+            reserve(self, count)
+            if self.size.wrapping_sub(self.count) >= 8:
+                unsafe self.start.store[Int](word, self.count)
+                self.count = self.count.wrapping_add(count)
+                return true
+        mut dst := self.start.offset(self.count)
+        mut rem := count
+        mut w := word
+        if rem >= 4:
+            unsafe dst.store[UInt32](w.wrapping_uint32())
+            dst = dst.offset(4)
+            w = bit_shr(w, 32)
+            rem = rem.wrapping_sub(4)
+        if rem >= 2:
+            unsafe dst.store[UInt16](w.wrapping_uint16())
+            dst = dst.offset(2)
+            w = bit_shr(w, 16)
+            rem = rem.wrapping_sub(2)
+        if rem > 0:
+            unsafe dst.store[UInt8](w.wrapping_uint8())
         self.count = self.count.wrapping_add(count)
         return true
+
+    # append one CSV field (optionally preceded by a comma), quoting and doubling
+    # quotes in one pass when the field starts or ends with <= space or contains
+    # comma, quote, CR, or LF.
+    fn write_csv_field(field: String, leading_comma: Bool):
+        size := field.len()
+        if size == 0:
+            if leading_comma:
+                if self.count == self.size:
+                    reserve(self, 1)
+                unsafe self.start.store[UInt8](44, self.count)
+                self.count = self.count.wrapping_add(1)
+            return
+        lead := if leading_comma: 1 else: 0
+        need := size.wrapping_add(24)
+        if self.size.wrapping_sub(self.count) < need:
+            reserve(self, need)
+        mut dst := self.start.offset(self.count)
+        if leading_comma:
+            unsafe dst.store[UInt8](44)
+            dst = dst.offset(1)
+        src := field.pointer()
+        if size <= 16:
+            last := size.wrapping_sub(8)
+            raw_tail := unsafe src.load[Int](last)
+            mut head := raw_tail
+            mut tail := raw_tail
+            if last >= 0:
+                head = unsafe src.load[Int]()
+                unsafe dst.store[Int](tail, last)
+            else:
+                bits := bit_and(size.wrapping_mul(8), 63)
+                head = bit_or(bit_shr(raw_tail, bit_and((0).wrapping_sub(bits), 63)), bit_shl(CSV_PAD_WORD, bits))
+                tail = head
+            unsafe dst.store[Int](head)
+            first := bit_and(head, 255)
+            last_byte := bit_shr(raw_tail, 56)
+            if first <= 32 or last_byte <= 32:
+                write_csv_quoted(self, src, size, lead)
+                return
+            jm := unsafe pith_json_mask16(head, tail)
+            cm := bit_or(has_byte_word(head, CSV_COMMA_WORD), has_byte_word(tail, CSV_COMMA_WORD))
+            if bit_or(jm, cm) != 0:
+                if cm != 0 or csv_special_in_words(head, tail):
+                    write_csv_quoted(self, src, size, lead)
+                    return
+            self.count = self.count.wrapping_add(lead).wrapping_add(size)
+            return
+        first := unsafe src.load[UInt8]().to_int()
+        last_byte := unsafe src.load[UInt8](size.wrapping_sub(1)).to_int()
+        if first <= 32 or last_byte <= 32:
+            write_csv_quoted(self, src, size, lead)
+            return
+        mut at := 0
+        while at < size:
+            place := min(at, size.wrapping_sub(16))
+            w0 := unsafe src.load[Int](place)
+            w1 := unsafe src.load[Int](place.wrapping_add(8))
+            unsafe dst.store[Int](w0, place)
+            unsafe dst.store[Int](w1, place.wrapping_add(8))
+            jm := unsafe pith_json_mask16(w0, w1)
+            cm := unsafe pith_mask_eq16(src.offset(place), 44)
+            if bit_or(jm, cm) != 0:
+                if cm != 0 or csv_special_in_words(w0, w1):
+                    write_csv_quoted(self, src, size, lead)
+                    return
+            at = at.wrapping_add(16)
+        self.count = self.count.wrapping_add(lead).wrapping_add(size)
 
     # append `text` with the characters json escapes escaped, between the low
     # `lead_len` bytes of `lead` and the low `trail_len` bytes of `trail`, both
@@ -691,6 +1027,12 @@ impl ByteBuffer:
 
     fn clear():
         self.count = 0
+
+    # shorten the buffer to `new_len` bytes, keeping allocated capacity.
+    # no-op when `new_len` is negative or past the current length.
+    fn truncate(new_len: Int):
+        if new_len >= 0 and new_len < self.count:
+            self.count = new_len
 
     fn reset():
         self.clear()

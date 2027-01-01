@@ -412,12 +412,16 @@ fn a_small_storage_goes_to_a_later_buffer() {
     std::thread::spawn(|| unsafe {
         while !pith_storage_take().is_null() {}
         let sized = |size: usize| libc::malloc(size).cast::<u8>();
-        let (small, most, large) = (sized(64), sized(4096), sized(4097));
+        let (small, most, large) = (
+            sized(64),
+            sized(STORAGE_POOL_MAX as usize),
+            sized((STORAGE_POOL_MAX + 1) as usize),
+        );
         pith_storage_keep(small, 64);
-        pith_storage_keep(most, 4096);
-        pith_storage_keep(large, 4097);
+        pith_storage_keep(most, STORAGE_POOL_MAX);
+        pith_storage_keep(large, STORAGE_POOL_MAX + 1);
         // the last one first, each with its size, and the large one is gone
-        for (storage, size) in [(most, 4096), (small, 64)] {
+        for (storage, size) in [(most, STORAGE_POOL_MAX), (small, 64)] {
             let taken = pith_storage_take();
             assert_eq!(taken, storage);
             assert_eq!(taken.cast::<i64>().read_unaligned(), size);

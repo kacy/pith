@@ -235,6 +235,34 @@ impl SyncBlock {
         generation
     }
 
+    /// arm the block for a freshly spawned pith task whose coroutine stack and
+    /// frame are set up lazily on the worker that claims and runs it. keeping
+    /// stack pop, coroutine build, and stack recycle on the same worker keeps
+    /// the stack L1-hot and avoids cross-thread `STACK_POOL` traffic.
+    pub(super) fn arm_lazy(&self, closure: i64) -> u32 {
+        // SAFETY: the id came off a free pool, so no task owns this block and
+        // no thread touches its cells until the task is enqueued below.
+        unsafe {
+            *self.coro.get() = None;
+            *self.yielder.get() = ptr::null();
+            *self.closure.get() = closure;
+            (*self.tls.get()).isolation = 0;
+            debug_assert!((*self.tls.get()).is_empty(), "a retired task left threadlocals");
+        }
+        self.stack_bottom.store(0, AtomicOrdering::Relaxed);
+        self.stack_top.store(0, AtomicOrdering::Relaxed);
+        // The block was retired before its id returned to the free pool, so
+        // `J_LIVE` is clear and no live handle matches `generation`.
+        let prev = self.join_state.load(AtomicOrdering::Relaxed);
+        debug_assert_eq!(prev & J_LIVE, 0, "armed a sync block still marked live");
+        let generation = ((prev >> 32) as u32) & GEN_MASK;
+        self.join_result.store(0, AtomicOrdering::Relaxed);
+        self.join_state
+            .store(join_gen_bits(generation) | J_LIVE, AtomicOrdering::Release);
+        self.word.store(S_READY, AtomicOrdering::Release);
+        generation
+    }
+
     #[cfg(test)]
     pub(super) fn is_live(&self) -> bool {
         self.join_state.load(AtomicOrdering::Acquire) & J_LIVE != 0
@@ -569,8 +597,55 @@ pub(super) fn alloc_id() -> TaskId {
 }
 
 /// give a retired task's id back for reuse.
+///
+/// the fast path pushes onto this worker's (or non-worker OS thread's) local
+/// freelist without touching `SHARED_IDS` or zeroing a spill buffer on the
+/// stack; batch spills are outlined to cold helpers using `MaybeUninit`.
 pub(super) fn free_id(id: TaskId) {
-    let mut spill_buf = [0usize; WORKER_IDS_MAX + 1];
+    let worker_kept = with_own_cache(|cache| {
+        let len = cache.ids.len();
+        if len < 16
+            || (len < WORKER_IDS_MAX
+                && SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) >= SHARED_IDS_LOW_WATER)
+        {
+            cache.ids.push(id);
+            true
+        } else {
+            false
+        }
+    });
+    match worker_kept {
+        Some(true) => return,
+        Some(false) => {
+            free_id_worker_spill(id);
+            return;
+        }
+        None => {}
+    }
+    if is_os_thread_cache_eligible() {
+        match crate::runtime_core::pool::with_os_green_cache(|ids, _| {
+            if ids.len() < OS_IDS_MAX {
+                ids.push(id);
+                true
+            } else {
+                false
+            }
+        }) {
+            Some(true) => return,
+            Some(false) => {
+                free_id_os_spill(id);
+                return;
+            }
+            None => {}
+        }
+    }
+    free_id_shared_slow(id);
+}
+
+#[cold]
+#[inline(never)]
+fn free_id_worker_spill(id: TaskId) {
+    let mut spill_buf = [std::mem::MaybeUninit::<TaskId>::uninit(); WORKER_IDS_MAX + 1];
     if let Some(spilled_len) = with_own_cache(|cache| {
         if SHARED_IDS_LEN.load(AtomicOrdering::Relaxed) < SHARED_IDS_LOW_WATER
             && cache.ids.len() >= 16
@@ -578,10 +653,10 @@ pub(super) fn free_id(id: TaskId) {
             let split_at = cache.ids.len() / 2;
             let mut n = 0usize;
             for x in cache.ids.drain(split_at..) {
-                spill_buf[n] = x;
+                spill_buf[n].write(x);
                 n += 1;
             }
-            spill_buf[n] = id;
+            spill_buf[n].write(id);
             n + 1
         } else if cache.ids.len() < WORKER_IDS_MAX {
             cache.ids.push(id);
@@ -590,7 +665,7 @@ pub(super) fn free_id(id: TaskId) {
             let split_at = cache.ids.len().saturating_sub(ARENA_CHUNK);
             let mut n = 0usize;
             for x in cache.ids.drain(split_at..) {
-                spill_buf[n] = x;
+                spill_buf[n].write(x);
                 n += 1;
             }
             cache.ids.push(id);
@@ -598,32 +673,53 @@ pub(super) fn free_id(id: TaskId) {
         }
     }) {
         if spilled_len > 0 {
-            return_ids_to_shared(spill_buf[..spilled_len].iter().copied());
+            // SAFETY: `spill_buf[..spilled_len]` was initialized in the drain loop above.
+            return_ids_to_shared(
+                spill_buf[..spilled_len]
+                    .iter()
+                    .map(|slot| unsafe { slot.assume_init() }),
+            );
         }
         return;
     }
-    if is_os_thread_cache_eligible() {
-        if let Some(spilled_len) = crate::runtime_core::pool::with_os_green_cache(|ids, _| {
-            if ids.len() < OS_IDS_MAX {
-                ids.push(id);
-                0
-            } else {
-                let split_at = ids.len() / 2;
-                let mut n = 0usize;
-                for x in ids.drain(split_at..) {
-                    spill_buf[n] = x;
-                    n += 1;
-                }
-                ids.push(id);
-                n
+    free_id_shared_slow(id);
+}
+
+#[cold]
+#[inline(never)]
+fn free_id_os_spill(id: TaskId) {
+    let mut spill_buf = [std::mem::MaybeUninit::<TaskId>::uninit(); OS_IDS_MAX + 1];
+    if let Some(spilled_len) = crate::runtime_core::pool::with_os_green_cache(|ids, _| {
+        if ids.len() < OS_IDS_MAX {
+            ids.push(id);
+            0
+        } else {
+            let split_at = ids.len() / 2;
+            let mut n = 0usize;
+            for x in ids.drain(split_at..) {
+                spill_buf[n].write(x);
+                n += 1;
             }
-        }) {
-            if spilled_len > 0 {
-                return_ids_to_shared(spill_buf[..spilled_len].iter().copied());
-            }
-            return;
+            ids.push(id);
+            n
         }
+    }) {
+        if spilled_len > 0 {
+            // SAFETY: `spill_buf[..spilled_len]` was initialized in the drain loop above.
+            return_ids_to_shared(
+                spill_buf[..spilled_len]
+                    .iter()
+                    .map(|slot| unsafe { slot.assume_init() }),
+            );
+        }
+        return;
     }
+    free_id_shared_slow(id);
+}
+
+#[cold]
+#[inline(never)]
+fn free_id_shared_slow(id: TaskId) {
     let mut shared = lock_ids();
     shared.push(id);
     SHARED_IDS_LEN.store(shared.len(), AtomicOrdering::Relaxed);

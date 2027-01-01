@@ -2382,3 +2382,308 @@ fn work_on_threads_keeps_the_order_and_the_message_of_a_panic() {
         assert_eq!(panic.unwrap_err().downcast_ref::<String>().unwrap(), "item 60 went wrong");
     }
 }
+
+#[test]
+fn domain_raw_ops_inline_and_fallback_when_fast_paths_disabled() {
+    let body = [
+        "load 1 base",
+        "load 2 off",
+        "call 3 pith_load_elem_u8 int 2 1 2",
+        "call 4 pith_load_elem_u64 int 2 1 2",
+        "call 5 pith_store_field_u64 void 3 1 2 4",
+        "ret 3",
+    ];
+    let clif = compile_test_fn(&["base", "off"], &body).display().to_string();
+    assert!(clif.contains("load.i8 notrap little"), "elem u8 load:\n{clif}");
+    assert!(clif.contains("load.i64 notrap little"), "elem u64 load:\n{clif}");
+    assert!(clif.contains("store notrap little"), "field u64 store:\n{clif}");
+    assert!(!clif.contains(" = call "), "no runtime call on fast path:\n{clif}");
+
+    let ir = "\
+func main 2 int
+param base word
+param off word
+load 1 base
+load 2 off
+call 3 pith_load_elem_u8 int 2 1 2
+call 4 pith_store_field_u64 void 3 1 2 3
+ret 3
+endfunc
+";
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("runtime funcs");
+    let mut opts = pith_backend_shared::options::CompileOptions::from_env().expect("opts");
+    opts.quarantine = true;
+    let declared = super::compile_from_ir_with_options(&mut codegen, ir, &runtime_funcs, &opts)
+        .expect("fallback compile");
+    assert!(declared.contains_key("main"));
+}
+
+#[test]
+fn multi_level_inlining_and_mutual_recursion_compile_cleanly() {
+    let ir = "\
+file 1 \"inline_chain.pith\"
+func_meta leaf 1 1 \"leaf\"
+func_meta mid 1 10 \"mid\"
+func_meta top 1 20 \"top\"
+func_meta ping 1 30 \"ping\"
+func_meta pong 1 40 \"pong\"
+func_meta main 1 50 \"main\"
+func leaf 1 int
+param x word
+loc 2
+load 1 x
+iconst 2 3
+addc 3 1 2
+ret 3
+endfunc
+func mid 1 int
+param x word
+loc 11
+load 1 x
+call 2 leaf int 1 1
+iconst 3 5
+addc 4 2 3
+ret 4
+endfunc
+func top 1 int
+param x word
+loc 21
+load 1 x
+call 2 mid int 1 1
+ret 2
+endfunc
+func ping 1 int
+param x word
+loc 31
+load 1 x
+iconst 2 0
+lte 3 1 2
+brif 3 L0 L1
+label L0
+ret 1
+label L1
+iconst 4 1
+sub 5 1 4
+call 6 pong int 1 5
+ret 6
+endfunc
+func pong 1 int
+param x word
+loc 41
+load 1 x
+iconst 2 0
+lte 3 1 2
+brif 3 L2 L3
+label L2
+ret 1
+label L3
+iconst 4 1
+sub 5 1 4
+call 6 ping int 1 5
+ret 6
+endfunc
+func main 0 int
+loc 51
+iconst 1 7
+call 2 top int 1 1
+call 3 ping int 1 2
+ret 3
+endfunc
+";
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("runtime funcs");
+    let opts = pith_backend_shared::options::CompileOptions::from_env().expect("opts");
+    let declared = super::compile_from_ir_with_options(&mut codegen, ir, &runtime_funcs, &opts)
+        .expect("multi-level inlining and mutual recursion must compile cleanly");
+    assert!(declared.contains_key("top"));
+    let obj_bytes = codegen.module.finish().emit().expect("emit object");
+    assert!(!obj_bytes.is_empty());
+}
+
+#[test]
+fn find_recursive_funcs_flags_self_and_mutual_cycles_only() {
+    use super::inliner::{find_recursive_funcs, BuiltFunc};
+    use cranelift::codegen::ir::{ExtFuncData, ExternalName, UserExternalName};
+    use cranelift_module::{FuncId, Linkage, Module};
+
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let sig = codegen.module.make_signature();
+    let names = ["leaf", "entry", "self_rec", "ping", "pong", "tri_a", "tri_b", "tri_c"];
+    let ids: Vec<FuncId> = names
+        .iter()
+        .map(|name| codegen.module.declare_function(name, Linkage::Local, &sig).expect("declare"))
+        .collect();
+
+    let make_func = |idx: usize, callees: &[usize]| -> BuiltFunc {
+        let mut func = cranelift::codegen::ir::Function::with_name_signature(
+            cranelift::codegen::ir::UserFuncName::user(0, ids[idx].as_u32()),
+            sig.clone(),
+        );
+        let mut fb_ctx = cranelift::frontend::FunctionBuilderContext::new();
+        let mut fb = cranelift::frontend::FunctionBuilder::new(&mut func, &mut fb_ctx);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.seal_block(entry);
+        for &callee in callees {
+            let sig_ref = fb.import_signature(sig.clone());
+            let uname = fb.func.declare_imported_user_function(UserExternalName {
+                namespace: 0,
+                index: ids[callee].as_u32(),
+            });
+            let fref = fb.import_function(ExtFuncData {
+                name: ExternalName::User(uname),
+                signature: sig_ref,
+                colocated: true,
+                patchable: false,
+            });
+            fb.ins().call(fref, &[]);
+        }
+        fb.ins().return_(&[]);
+        fb.finalize();
+        BuiltFunc {
+            func_id: ids[idx],
+            func_name: names[idx].to_string(),
+            display_name: names[idx].to_string(),
+            def_loc: 0,
+            func,
+        }
+    };
+
+    let built = vec![
+        make_func(0, &[]),       // leaf
+        make_func(1, &[0, 3]),   // entry -> leaf, ping
+        make_func(2, &[2, 0]),   // self_rec -> self_rec, leaf
+        make_func(3, &[4, 0]),   // ping -> pong, leaf
+        make_func(4, &[3]),      // pong -> ping
+        make_func(5, &[6]),      // tri_a -> tri_b
+        make_func(6, &[7]),      // tri_b -> tri_c
+        make_func(7, &[5]),      // tri_c -> tri_a
+    ];
+
+    let rec = find_recursive_funcs(&built);
+    assert!(!rec.contains(&ids[0]), "leaf must not be flagged recursive");
+    assert!(!rec.contains(&ids[1]), "non-recursive caller of cycle must not be flagged");
+    assert!(rec.contains(&ids[2]), "self_rec must be flagged recursive");
+    assert!(rec.contains(&ids[3]), "ping must be flagged recursive");
+    assert!(rec.contains(&ids[4]), "pong must be flagged recursive");
+    assert!(rec.contains(&ids[5]), "tri_a must be flagged recursive");
+    assert!(rec.contains(&ids[6]), "tri_b must be flagged recursive");
+    assert!(rec.contains(&ids[7]), "tri_c must be flagged recursive");
+}
+
+#[test]
+fn known_length_folds_short_string_literals_only() {
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("runtime funcs");
+    let short_id = crate::declare_string_data(&mut codegen.module, "__str_short", "hello")
+        .expect("short string");
+    let long_id = crate::declare_string_data(
+        &mut codegen.module,
+        "__str_long",
+        "this string is longer than sixteen bytes",
+    )
+    .expect("long string");
+    codegen.literal_lengths.insert(short_id, 5);
+    codegen.literal_lengths.insert(long_id, 40);
+    let mut string_lits = HashMap::new();
+    string_lits.insert("s0".to_string(), short_id);
+    string_lits.insert("s1".to_string(), long_id);
+    let empty_funcs = HashMap::new();
+    let empty_structs = HashSet::new();
+    let empty_globals = HashMap::new();
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &empty_funcs,
+        c_functions: &Default::default(),
+        string_lits: &string_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        preempt_flag: None,
+        runtime_switches: None,
+        invalid_sentinel: None,
+        overflow_traps_data: None,
+        symtab_desc_data: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+    };
+    let lines = [
+        "strref 1 s0",
+        "call 2 pith_known_length int 1 1",
+        "strref 3 s1",
+        "call 4 pith_known_length int 1 3",
+        "load 5 dyn",
+        "call 6 pith_known_length int 1 5",
+        "add 7 2 4",
+        "add 8 7 6",
+        "ret 8",
+    ];
+    let func = compile_ir_function(&mut codegen, &mctx, "check_len", "int", &["dyn".to_string()], &lines)
+        .expect("compile");
+    let clif = func.display().to_string();
+    assert!(clif.contains("iconst.i64 5"), "short literal folds to 5:\n{clif}");
+    assert!(clif.contains("iconst.i64 -1"), "long/dynamic folds to -1:\n{clif}");
+    assert!(!clif.contains(" = call "), "no runtime call:\n{clif}");
+}
+
+#[test]
+fn struct_fast_paths_handle_static_magic_and_inline_alloc() {
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)
+        .expect("runtime funcs");
+    let switches_data = codegen
+        .module
+        .declare_data("PITH_RUNTIME_SWITCHES", Linkage::Import, false, false)
+        .expect("switches");
+    let empty_funcs = HashMap::new();
+    let empty_lits = HashMap::new();
+    let empty_structs = HashSet::new();
+    let empty_globals = HashMap::new();
+    let mctx = ModuleCtx {
+        runtime_funcs: &runtime_funcs,
+        declared_funcs: &empty_funcs,
+        c_functions: &Default::default(),
+        string_lits: &empty_lits,
+        struct_names: &empty_structs,
+        global_data: &empty_globals,
+        str_globals: &[],
+        preempt_flag: None,
+        runtime_switches: Some(switches_data),
+        invalid_sentinel: None,
+        overflow_traps_data: None,
+        symtab_desc_data: None,
+        sanitize: None,
+        quarantine: false,
+        fast_paths: true,
+    };
+    let lines = [
+        "iconst 3 10",
+        "iconst 4 20",
+        "iconst 1 2",
+        "call 2 pith_struct_alloc struct:Pair 1 1",
+        "sstore 2 0 3",
+        "sstore 2 1 4",
+        "iconst 5 0",
+        "call 6 pith_struct_set_dtor void 2 2 5",
+        "call 7 pith_struct_retain void 1 2",
+        "call 8 pith_struct_release void 1 2",
+        "ret 2",
+    ];
+    let func = compile_ir_function(&mut codegen, &mctx, "pair_rc", "struct:Pair", &[], &lines)
+        .expect("compile");
+    let clif = func.display().to_string();
+    assert!(
+        clif.contains("0x5053_5453"),
+        "retain/release must check STRUCT_STATIC_MAGIC (0x5053_5453):\n{clif}"
+    );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    assert!(
+        clif.contains("tls_value"),
+        "x86-64 Linux struct alloc fast path must pop from TLS pool:\n{clif}"
+    );
+}

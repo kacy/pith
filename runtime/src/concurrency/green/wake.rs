@@ -238,7 +238,7 @@ pub(super) fn wake_searcher() {
     //   spawns from `main` can all be drained and parked on worker 0 before
     //   worker 1 finishes thread creation).
     let parked = sched.parked_workers.load(AtomicOrdering::SeqCst);
-    let started = sched.started_workers.load(AtomicOrdering::SeqCst);
+    let started = sched.started_workers.load(AtomicOrdering::Acquire);
     if parked == 0 && started >= n {
         return;
     }
@@ -253,9 +253,35 @@ pub(super) fn wake_searcher() {
         {
             return;
         }
-        let started_now = sched.started_workers.load(AtomicOrdering::SeqCst);
+        let started_now = sched.started_workers.load(AtomicOrdering::Acquire);
         if started_now > 0 {
             let start = steal_start(started_now);
+            // O(1) fast-path via `parked_mask` for workers 0..64 so waking a
+            // parked worker does not scan every busy worker's cache line.
+            let mut mask = sched.parked_mask.load(AtomicOrdering::Acquire);
+            if started_now < 64 {
+                mask &= (1u64 << started_now) - 1;
+            }
+            if mask != 0 {
+                let rot = (start & 63) as u32;
+                let mut rotated = mask.rotate_right(rot);
+                while rotated != 0 {
+                    let tz = rotated.trailing_zeros();
+                    let i = ((tz + rot) & 63) as usize;
+                    rotated &= rotated - 1;
+                    if i < started_now {
+                        let worker = &sched.workers[i];
+                        if worker.parked.load(AtomicOrdering::SeqCst)
+                            && !worker.search_token.swap(true, AtomicOrdering::SeqCst)
+                        {
+                            wake_worker(i);
+                            return;
+                        }
+                    }
+                }
+            }
+            // Fallback full scan covers `started_now > 64` or the sliver
+            // between `worker.parked = true` and `parked_mask` bit set.
             for k in 0..started_now {
                 let i = (start + k) % started_now;
                 let worker = &sched.workers[i];
@@ -373,7 +399,7 @@ pub(super) fn any_stealable() -> bool {
 /// before parking. never used for Dekker park/searcher handshakes.
 pub(super) fn any_stealable_relaxed() -> bool {
     let sched = scheduler();
-    if !sched.injector.is_empty_relaxed() {
+    if sched.injector.has_ready_relaxed() {
         return true;
     }
     let active = sched.started_workers.load(AtomicOrdering::Relaxed);

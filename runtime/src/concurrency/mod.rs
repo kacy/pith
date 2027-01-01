@@ -26,7 +26,7 @@ pub use channel::{
     pith_channel_count_close, pith_channel_drop_value, pith_channel_hold, pith_channel_let_go,
     pith_channel_new, pith_channel_not_found, pith_channel_release, pith_channel_retain,
 };
-pub use errand::pith_run_errand;
+pub use errand::{pith_errand_in_task, pith_run_errand};
 pub use mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock, pith_word_lock, pith_word_unlock};
 pub use parking::{pith_pause, pith_sleep_while_zero, pith_sleeper, pith_wake};
 pub use sync_handle::{pith_sync_release, pith_sync_retain};

@@ -52,26 +52,7 @@ fn code_bits(packed: Int) -> Int:
 fn bit_length(v: Int) -> Int:
     if v <= 0:
         return 0
-    mut x := v
-    mut n := 1
-    if x >= 4294967296:
-        x = bits.shr(x, 32)
-        n = n + 32
-    if x >= 65536:
-        x = bits.shr(x, 16)
-        n = n + 16
-    if x >= 256:
-        x = bits.shr(x, 8)
-        n = n + 8
-    if x >= 16:
-        x = bits.shr(x, 4)
-        n = n + 4
-    if x >= 4:
-        x = bits.shr(x, 2)
-        n = n + 2
-    if x >= 2:
-        n += 1
-    return n
+    return (64).wrapping_sub(v.leading_zeros())
 
 # the predefined distributions, used when a mode says so and as the reset
 # point for repeat mode. each sums to its accuracy log by construction.
@@ -624,13 +605,10 @@ pub fn decode_sequences(data: Bytes, start: Int, end: Int, count: Int, tables: S
     return out
 
 # decode `count` sequences from [start, end) and execute each straight
-# into `out` as it decodes — the fused form of decode_sequences followed
-# by execute_into. fusing matters: a sequence struct pushed to a list and
-# read back once cost more than the arithmetic that produced it, and the
-# fused loop never materializes the list at all. the decode half mirrors
-# decode_sequences and the execute half mirrors execute_into — keep all
-# three in sync.
-pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables: SequenceTables, reps: List[Int], literals: Bytes, out: ByteBuffer, max_output: Int) -> Int!:
+# into `out` using literals[lit_start..lit_end), avoiding a slice copy for raw
+# literal blocks. fuses extra-bit and FSE-transition refills into a single
+# 64-bit window refill whenever their combined width fits inside 56 bits.
+pub fn decode_and_execute_range(data: Bytes, start: Int, end: Int, count: Int, tables: SequenceTables, reps: List[Int], literals: Bytes, lit_start: Int, lit_end: Int, out: ByteBuffer, max_output: Int) -> Int!:
     reader := stream.back_reader(data, start, end)
     if not reader.ok:
         fail "zstd: malformed sequence bitstream"
@@ -653,95 +631,124 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
     r_data := reader.data
     end_byte := reader.end_byte
     start_bit := reader.start_bit
+    fast_floor := start_bit.wrapping_add(56)
     mut pos := reader.pos
     mut window := reader.window
     mut window_base := reader.window_base
+    if pos >= fast_floor and (pos < window_base or pos > window_base.wrapping_add(64)):
+        bi0 := bit_shr(pos, 3).wrapping_sub(7)
+        window = bytes_read_word(r_data, bi0, 8)
+        window_base = bit_shl(bi0, 3)
     mut rep0 := reps[0]
     mut rep1 := reps[1]
     mut rep2 := reps[2]
 
-    # execute-side state: out_len mirrors out.len() so the per-sequence
-    # bounds checks cost arithmetic, not an extern call.
-    lit_len := literals.len()
-    mut lit_pos := 0
+    lit_len := lit_end
+    mut lit_pos := lit_start
     mut out_len := out.len()
+    last_i := count.wrapping_sub(1)
 
     for i in 0..count:
         ll_e := ll_p[ll_state]
         ml_e := ml_p[ml_state]
         of_e := of_p[of_state]
 
-        of_bits := bits.band(of_e, 255)
-        of_base := bits.shr(of_e, 24)
-        ml_bits := bits.band(ml_e, 255)
-        ll_bits := bits.band(ll_e, 255)
-        extra_total := of_bits + ml_bits + ll_bits
+        of_bits := bit_and(of_e, 255)
+        of_base := bit_shr(of_e, 24)
+        ml_bits := bit_and(ml_e, 255)
+        ll_bits := bit_and(ll_e, 255)
+        extra_total := of_bits.wrapping_add(ml_bits).wrapping_add(ll_bits)
 
         mut of_extra := 0
         mut ml_extra := 0
         mut ll_extra := 0
-        if extra_total > 0:
+        mut fused := false
+        if i < last_i and pos >= fast_floor:
+            ll_nb := bit_and(bit_shr(ll_e, 8), 255)
+            ml_nb := bit_and(bit_shr(ml_e, 8), 255)
+            of_nb := bit_and(bit_shr(of_e, 8), 255)
+            fse_total := ll_nb.wrapping_add(ml_nb).wrapping_add(of_nb)
+            total_bits := extra_total.wrapping_add(fse_total)
+            if total_bits <= 56:
+                next_pos := pos.wrapping_sub(total_bits)
+                if next_pos < window_base or pos > window_base.wrapping_add(64):
+                    bi := bit_shr(pos, 3).wrapping_sub(7)
+                    window = bytes_read_word(r_data, bi, 8)
+                    window_base = bit_shl(bi, 3)
+                chunk := bit_shr(window, bit_and(next_pos.wrapping_sub(window_base), 63))
+                pos = next_pos
+                if extra_total > 0:
+                    echunk := bit_shr(chunk, bit_and(fse_total, 63))
+                    ll_extra = bit_and(echunk, bit_shl(1, bit_and(ll_bits, 63)).wrapping_sub(1))
+                    ml_extra = bit_and(bit_shr(echunk, bit_and(ll_bits, 63)), bit_shl(1, bit_and(ml_bits, 63)).wrapping_sub(1))
+                    of_extra = bit_and(bit_shr(echunk, bit_and(ll_bits.wrapping_add(ml_bits), 63)), of_base.wrapping_sub(1))
+                of_state = bit_and(bit_shr(of_e, 16), 255).wrapping_add(bit_and(chunk, bit_shl(1, bit_and(of_nb, 63)).wrapping_sub(1)))
+                ml_state = bit_and(bit_shr(ml_e, 16), 65535).wrapping_add(bit_and(bit_shr(chunk, bit_and(of_nb, 63)), bit_shl(1, bit_and(ml_nb, 63)).wrapping_sub(1)))
+                ll_state = bit_and(bit_shr(ll_e, 16), 65535).wrapping_add(bit_and(bit_shr(chunk, bit_and(of_nb.wrapping_add(ml_nb), 63)), bit_shl(1, bit_and(ll_nb, 63)).wrapping_sub(1)))
+                fused = true
+
+        if not fused and extra_total > 0:
             if extra_total <= 56:
-                next_pos := pos - extra_total
+                next_pos := pos.wrapping_sub(extra_total)
                 if next_pos < start_bit:
                     fail "zstd: truncated sequence bitstream"
-                if next_pos < window_base or pos > window_base + 64:
-                    byte_index := bits.shr(pos, 3) - 7
-                    if byte_index >= 0 and byte_index + 8 <= end_byte:
+                if next_pos < window_base or pos > window_base.wrapping_add(64):
+                    byte_index := bit_shr(pos, 3).wrapping_sub(7)
+                    if byte_index >= 0 and byte_index.wrapping_add(8) <= end_byte:
                         window = bytes_read_word(r_data, byte_index, 8)
-                        window_base = bits.shl(byte_index, 3)
+                        window_base = bit_shl(byte_index, 3)
                     else:
                         reader.refill(next_pos, extra_total)
                         window = reader.window
                         window_base = reader.window_base
-                chunk := bits.shr(window, next_pos - window_base)
-                ll_extra = bits.band(chunk, bits.shl(1, ll_bits) - 1)
-                ml_extra = bits.band(bits.shr(chunk, ll_bits), bits.shl(1, ml_bits) - 1)
-                of_extra = bits.band(bits.shr(chunk, ll_bits + ml_bits), of_base - 1)
+                chunk := bit_shr(window, bit_and(next_pos.wrapping_sub(window_base), 63))
+                ll_extra = bit_and(chunk, bit_shl(1, bit_and(ll_bits, 63)).wrapping_sub(1))
+                ml_extra = bit_and(bit_shr(chunk, bit_and(ll_bits, 63)), bit_shl(1, bit_and(ml_bits, 63)).wrapping_sub(1))
+                of_extra = bit_and(bit_shr(chunk, bit_and(ll_bits.wrapping_add(ml_bits), 63)), of_base.wrapping_sub(1))
                 pos = next_pos
             else:
-                pos = pos - of_bits
+                pos = pos.wrapping_sub(of_bits)
                 if pos < start_bit:
                     fail "zstd: truncated sequence bitstream"
                 if of_bits > 0:
-                    if pos < window_base or pos + of_bits > window_base + 64:
+                    if pos < window_base or pos.wrapping_add(of_bits) > window_base.wrapping_add(64):
                         reader.refill(pos, of_bits)
                         window = reader.window
                         window_base = reader.window_base
-                    of_extra = bits.band(bits.shr(window, pos - window_base), of_base - 1)
-                pos = pos - ml_bits
+                    of_extra = bit_and(bit_shr(window, bit_and(pos.wrapping_sub(window_base), 63)), of_base.wrapping_sub(1))
+                pos = pos.wrapping_sub(ml_bits)
                 if pos < start_bit:
                     fail "zstd: truncated sequence bitstream"
                 if ml_bits > 0:
-                    if pos < window_base or pos + ml_bits > window_base + 64:
+                    if pos < window_base or pos.wrapping_add(ml_bits) > window_base.wrapping_add(64):
                         reader.refill(pos, ml_bits)
                         window = reader.window
                         window_base = reader.window_base
-                    ml_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ml_bits) - 1)
-                pos = pos - ll_bits
+                    ml_extra = bit_and(bit_shr(window, bit_and(pos.wrapping_sub(window_base), 63)), bit_shl(1, bit_and(ml_bits, 63)).wrapping_sub(1))
+                pos = pos.wrapping_sub(ll_bits)
                 if pos < start_bit:
                     fail "zstd: truncated sequence bitstream"
                 if ll_bits > 0:
-                    if pos < window_base or pos + ll_bits > window_base + 64:
+                    if pos < window_base or pos.wrapping_add(ll_bits) > window_base.wrapping_add(64):
                         reader.refill(pos, ll_bits)
                         window = reader.window
                         window_base = reader.window_base
-                    ll_extra = bits.band(bits.shr(window, pos - window_base), bits.shl(1, ll_bits) - 1)
+                    ll_extra = bit_and(bit_shr(window, bit_and(pos.wrapping_sub(window_base), 63)), bit_shl(1, bit_and(ll_bits, 63)).wrapping_sub(1))
 
-        offset_value := of_base + of_extra
-        match_length := bits.shr(ml_e, 32) + ml_extra
-        literal_length := bits.shr(ll_e, 32) + ll_extra
+        offset_value := of_base.wrapping_add(of_extra)
+        match_length := bit_shr(ml_e, 32).wrapping_add(ml_extra)
+        literal_length := bit_shr(ll_e, 32).wrapping_add(ll_extra)
 
         mut offset := 0
         if offset_value > 3:
-            offset = offset_value - 3
+            offset = offset_value.wrapping_sub(3)
             rep2 = rep1
             rep1 = rep0
             rep0 = offset
         else:
             mut index := offset_value
             if literal_length == 0:
-                index += 1
+                index = index.wrapping_add(1)
             if index == 1:
                 offset = rep0
             elif index == 2:
@@ -754,58 +761,54 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
                 rep1 = rep0
                 rep0 = offset
             else:
-                # index 4 only arises from value 3 with no literals: one
-                # before the most recent offset — the coded near-repeat.
-                offset = rep0 - 1
+                offset = rep0.wrapping_sub(1)
                 if offset < 1:
                     fail "zstd: repeat offset underflow"
                 rep2 = rep1
                 rep1 = rep0
                 rep0 = offset
 
-        # run the sequence into the frame buffer right away
-        if lit_pos + literal_length > lit_len:
+        if lit_pos.wrapping_add(literal_length) > lit_len:
             fail "zstd: sequence wants more literals than the block holds"
-        if out_len + literal_length + match_length > max_output:
+        if out_len.wrapping_add(literal_length).wrapping_add(match_length) > max_output:
             fail "zstd: output would exceed the decode limit"
         if literal_length > 0:
-            if literal_length <= 8 and lit_pos + 8 <= lit_len:
-                out.write_word(bytes_read_word(literals, lit_pos, literal_length), literal_length)
+            if literal_length <= 8 and lit_pos.wrapping_add(8) <= lit_len:
+                out.write_word(bytes_read_word(literals, lit_pos, 8), literal_length)
             elif not out.write_range(literals, lit_pos, literal_length):
                 fail "zstd: literal write out of range"
-            lit_pos = lit_pos + literal_length
-            out_len = out_len + literal_length
+            lit_pos = lit_pos.wrapping_add(literal_length)
+            out_len = out_len.wrapping_add(literal_length)
         if offset > out_len:
             fail "zstd: match offset reaches before the start of the frame"
-        if not out.copy_within(out_len - offset, match_length):
+        if not out.copy_within(out_len.wrapping_sub(offset), match_length):
             fail "zstd: match copy out of range"
-        out_len = out_len + match_length
+        out_len = out_len.wrapping_add(match_length)
 
-        # the states advance only between sequences, not after the last one.
-        if i + 1 < count:
-            ll_nb := bits.band(bits.shr(ll_e, 8), 255)
-            ml_nb := bits.band(bits.shr(ml_e, 8), 255)
-            of_nb := bits.band(bits.shr(of_e, 8), 255)
-            fse_total := ll_nb + ml_nb + of_nb
+        if not fused and i < last_i:
+            ll_nb := bit_and(bit_shr(ll_e, 8), 255)
+            ml_nb := bit_and(bit_shr(ml_e, 8), 255)
+            of_nb := bit_and(bit_shr(of_e, 8), 255)
+            fse_total := ll_nb.wrapping_add(ml_nb).wrapping_add(of_nb)
             mut fchunk := 0
             if fse_total > 0:
-                next_pos := pos - fse_total
+                next_pos := pos.wrapping_sub(fse_total)
                 if next_pos < start_bit:
                     fail "zstd: truncated sequence bitstream"
-                if next_pos < window_base or pos > window_base + 64:
-                    byte_index := bits.shr(pos, 3) - 7
-                    if byte_index >= 0 and byte_index + 8 <= end_byte:
+                if next_pos < window_base or pos > window_base.wrapping_add(64):
+                    byte_index := bit_shr(pos, 3).wrapping_sub(7)
+                    if byte_index >= 0 and byte_index.wrapping_add(8) <= end_byte:
                         window = bytes_read_word(r_data, byte_index, 8)
-                        window_base = bits.shl(byte_index, 3)
+                        window_base = bit_shl(byte_index, 3)
                     else:
                         reader.refill(next_pos, fse_total)
                         window = reader.window
                         window_base = reader.window_base
-                fchunk = bits.shr(window, next_pos - window_base)
+                fchunk = bit_shr(window, bit_and(next_pos.wrapping_sub(window_base), 63))
                 pos = next_pos
-            of_state = bits.band(bits.shr(of_e, 16), 255) + bits.band(fchunk, bits.shl(1, of_nb) - 1)
-            ml_state = bits.band(bits.shr(ml_e, 16), 65535) + bits.band(bits.shr(fchunk, of_nb), bits.shl(1, ml_nb) - 1)
-            ll_state = bits.band(bits.shr(ll_e, 16), 65535) + bits.band(bits.shr(fchunk, of_nb + ml_nb), bits.shl(1, ll_nb) - 1)
+            of_state = bit_and(bit_shr(of_e, 16), 255).wrapping_add(bit_and(fchunk, bit_shl(1, bit_and(of_nb, 63)).wrapping_sub(1)))
+            ml_state = bit_and(bit_shr(ml_e, 16), 65535).wrapping_add(bit_and(bit_shr(fchunk, bit_and(of_nb, 63)), bit_shl(1, bit_and(ml_nb, 63)).wrapping_sub(1)))
+            ll_state = bit_and(bit_shr(ll_e, 16), 65535).wrapping_add(bit_and(bit_shr(fchunk, bit_and(of_nb.wrapping_add(ml_nb), 63)), bit_shl(1, bit_and(ll_nb, 63)).wrapping_sub(1)))
 
     reader.pos = pos
     reader.window = window
@@ -814,12 +817,18 @@ pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables:
     reps[1] = rep1
     reps[2] = rep2
 
-    if out_len + (lit_len - lit_pos) > max_output:
+    rem_lit := lit_len.wrapping_sub(lit_pos)
+    if out_len.wrapping_add(rem_lit) > max_output:
         fail "zstd: output would exceed the decode limit"
-    if lit_pos < lit_len:
-        if not out.write_range(literals, lit_pos, lit_len - lit_pos):
+    if rem_lit > 0:
+        if not out.write_range(literals, lit_pos, rem_lit):
             fail "zstd: trailing literal write out of range"
     return out.len()
+
+# decode `count` sequences from [start, end) and execute each straight
+# into `out` as it decodes.
+pub fn decode_and_execute(data: Bytes, start: Int, end: Int, count: Int, tables: SequenceTables, reps: List[Int], literals: Bytes, out: ByteBuffer, max_output: Int) -> Int!:
+    return decode_and_execute_range(data, start, end, count, tables, reps, literals, 0, literals.len(), out, max_output)!
 
 # run the sequences into `out`, which already holds everything decoded so
 # far in the frame — matches reach back into it directly, so there is no

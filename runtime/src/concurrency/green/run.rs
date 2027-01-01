@@ -64,20 +64,43 @@ fn take_tls_if_nonempty(tls: &mut TlsMap) -> Vec<(i64, u8)> {
 ///   polluting the worker OS thread's `TLS_GLOBALS`;
 /// - a panicking `Drop` is caught inside the coroutine so remaining slots still
 ///   drain and `finish_task` always publishes `J_DONE`.
+#[cfg(test)]
 pub(super) fn teardown_task_in_coroutine(id: TaskId) {
     let Some(block) = sync_block(id) else {
         return;
     };
+    teardown_task_block(block);
+}
+
+pub(super) fn teardown_task_block(block: &'static SyncBlock) {
     // SAFETY: this task holds the Running claim on `block` (whose address in
     // the immortal arena never moves). Taking `closure` out first guarantees
-    // `finish_task` will not double-release it even if teardown parks, migrates
-    // to another worker, or panics.
+    // `finish_task_block` will not double-release it even if teardown parks,
+    // migrates to another worker, or panics.
     let closure = unsafe { std::mem::take(&mut *block.closure.get()) };
     if closure != 0 {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: Task owned one reference to `closure` transferred by `spawn`.
             unsafe { crate::runtime_core::release_closure(closure) };
         }));
+    }
+    // Fast path: most tasks never touch any `threadlocal` global or isolation frame.
+    let tls_nonempty = unsafe {
+        let tls = &mut *block.tls.get();
+        if tls.is_empty() {
+            if tls.isolation != 0 {
+                tls.isolation = 0;
+            }
+            if !tls.last_backtrace.is_empty() {
+                tls.last_backtrace.clear();
+            }
+            false
+        } else {
+            true
+        }
+    };
+    if !tls_nonempty {
+        return;
     }
     // Drain `block.tls` in bounded passes until empty so any `threadlocal`
     // lazily initialized or set by a closure or TLS `Drop` is also released.
@@ -104,40 +127,51 @@ pub(super) fn teardown_task_in_coroutine(id: TaskId) {
 /// boundary, so an awaiter gets the same defined outcome either way. once
 /// `done` is set under the join lock, a later `green_await` sees it and
 /// returns without registering, so draining `awaiters` here loses no one.
-pub(super) fn finish_task(id: TaskId, result: i64) {
-    let Some(block) = sync_block(id) else {
-        return;
-    };
+pub(super) fn finish_task_block(id: TaskId, block: &'static SyncBlock, result: i64) {
     // from here on every wake reads Done and no-ops. a plain store is enough:
     // only this worker finishes the task, and a racing flag CAS either lands
     // first (and is overwritten) or fails, reloads and sees Done.
     block.word.store(S_DONE, AtomicOrdering::Release);
 
     // Fallback cleanup only: normal tasks already released `closure` and
-    // drained `block.tls` inside the coroutine via `teardown_task_in_coroutine`.
-    // Wrap any residual cleanup (e.g. a task whose coroutine never ran
-    // teardown) in `catch_unwind` so `J_DONE` is ALWAYS published and awaiters
-    // never hang.
+    // drained `block.tls` inside the coroutine via `teardown_task_block`.
+    // Check read-only first so normal completion avoids redundant writes and
+    // vector drains, while still cleaning up raw coroutines that bypassed
+    // in-coroutine teardown and wrapping any residual cleanup in `catch_unwind`
+    // so `J_DONE` is ALWAYS published and awaiters never hang.
     //
     // SAFETY: this worker still holds the claim it took to resume the task.
     // nothing else touches these cells until the task is retired below or by
     // its awaiter, which waits for `done`.
-    let (closure, tls_values) = unsafe {
-        (
-            std::mem::take(&mut *block.closure.get()),
-            take_tls_if_nonempty(&mut *block.tls.get()),
-        )
-    };
-    if closure != 0 {
+    let residual_closure = unsafe { *block.closure.get() };
+    if residual_closure != 0 {
+        unsafe { *block.closure.get() = 0 };
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            // SAFETY: Task owned one reference to `closure` transferred by `spawn`.
-            unsafe { crate::runtime_core::release_closure(closure) };
+            // SAFETY: Task owned one reference to `residual_closure` transferred by `spawn`.
+            unsafe { crate::runtime_core::release_closure(residual_closure) };
         }));
     }
-    if !tls_values.is_empty() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            crate::runtime_core::release_finished_tls(tls_values);
-        }));
+    let tls_nonempty = unsafe {
+        let tls = &mut *block.tls.get();
+        if tls.is_empty() {
+            if tls.isolation != 0 {
+                tls.isolation = 0;
+            }
+            if !tls.last_backtrace.is_empty() {
+                tls.last_backtrace.clear();
+            }
+            false
+        } else {
+            true
+        }
+    };
+    if tls_nonempty {
+        let tls_values = unsafe { take_tls_if_nonempty(&mut *block.tls.get()) };
+        if !tls_values.is_empty() {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::runtime_core::release_finished_tls(tls_values);
+            }));
+        }
     }
 
     block.join_result.store(result, AtomicOrdering::Relaxed);
@@ -176,7 +210,8 @@ pub(super) fn finish_task(id: TaskId, result: i64) {
 }
 
 /// resume one task's coroutine to its next suspension point. the coroutine is
-/// taken out of the task's block, resumed, and then either dropped (the body
+/// taken out of the task's block (or built lazily on first resume from the
+/// pending closure handle), resumed, and then either recycled (the body
 /// returned) or put back (the task suspended).
 pub(super) fn run_task(id: TaskId) {
     // claim the task on its scheduling word: Ready -> Running, pinning it to
@@ -185,9 +220,11 @@ pub(super) fn run_task(id: TaskId) {
     // word so a waker can read it lock-free). finding it not Ready (someone
     // else already claimed a double-enqueued id, or it is gone) means there is
     // nothing to do.
-    let Some(block) = sync_block(id) else {
+    let sched = scheduler();
+    let Some(block) = sched.sync.get(id) else {
         return;
     };
+    let worker_index = current_worker();
     let mut word = block.word.load(AtomicOrdering::Acquire);
     loop {
         if word & S_STATE_MASK != S_READY {
@@ -195,7 +232,7 @@ pub(super) fn run_task(id: TaskId) {
         }
         let mut next = (word & S_OWNER_MASK) | S_RUNNING;
         if next & S_OWNER_MASK == 0 {
-            if let Some(w) = current_worker() {
+            if let Some(w) = worker_index {
                 next |= owner_bits(w);
             }
         }
@@ -211,14 +248,30 @@ pub(super) fn run_task(id: TaskId) {
     }
 
     // the claim above hands this worker the block's cells (see the claim
-    // protocol on `SyncBlock`): take the coroutine out, no lock needed.
+    // protocol on `SyncBlock`): take the coroutine out, or construct it lazily
+    // on this worker's own stack cache on first run.
     //
     // SAFETY: exclusive by the Ready -> Running claim; the previous holder's
     // writes are visible through the word's CAS pairing.
-    let Some(mut coro) = (unsafe { (*block.coro.get()).take() }) else {
-        // a claimed task with no coroutine should be impossible; skip
-        // defensively rather than panic on a corrupt slot.
-        return;
+    let mut coro = match unsafe { (*block.coro.get()).take() } {
+        Some(coro) => coro,
+        None => {
+            let closure = unsafe { *block.closure.get() };
+            if closure == 0 {
+                // a claimed task with neither coroutine nor closure should be
+                // impossible; retire cleanly rather than panic or hang awaiters.
+                finish_task_block(id, block, 0);
+                return;
+            }
+            let stack = take_stack();
+            let bounds = StackBounds::of(&stack);
+            block
+                .stack_bottom
+                .store(bounds.bottom, AtomicOrdering::Relaxed);
+            block.stack_top.store(bounds.top, AtomicOrdering::Relaxed);
+            block.fiber.arm(bounds);
+            SendCoroutine(build_task_coroutine_lazy(block, stack, closure))
+        }
     };
 
     // install this task's identity for the resume: its id (so a blocking
@@ -231,9 +284,8 @@ pub(super) fn run_task(id: TaskId) {
     // monitor thread can detect a quantum overrun and set the preempt flag. only
     // the monitor reads these, and only via atomics, so this never races the
     // coroutine. cleared right after the resume returns.
-    let worker_index = current_worker();
     if let Some(w) = worker_index {
-        let worker = &scheduler().workers[w];
+        let worker = &sched.workers[w];
         let resumes = worker.resumes.load(AtomicOrdering::Relaxed);
         worker.resumes.store(resumes + 1, AtomicOrdering::Relaxed);
         worker.running_since.store(
@@ -273,7 +325,7 @@ pub(super) fn run_task(id: TaskId) {
     // byte load on the common un-armed path) so a task that parked or returned
     // right as the monitor armed it drops the doorbell right away.
     if let Some(w) = worker_index {
-        let worker = &scheduler().workers[w];
+        let worker = &sched.workers[w];
         worker.running_task.store(0, AtomicOrdering::Release);
         clear_worker_preempt(worker);
     }
@@ -283,11 +335,11 @@ pub(super) fn run_task(id: TaskId) {
     match outcome {
         Ok(CoroutineResult::Return(result)) => {
             // clean return: record the result, flip done, wake awaiters of both
-            // kinds, and hand the stack back to the pool. see `finish_task` for
-            // the join-lock / wake ordering.
+            // kinds, and hand the stack back to the pool. see `finish_task_block`
+            // for the join-lock / wake ordering.
             block.fiber.retire();
             recycle_stack(coro);
-            finish_task(id, result);
+            finish_task_block(id, block, result);
         }
         Err(_panic) => {
             // the coroutine's body panicked. corosensei already unwound the
@@ -301,7 +353,7 @@ pub(super) fn run_task(id: TaskId) {
             // unwound coroutine is complete, so its stack is reusable too.
             block.fiber.retire();
             recycle_stack(coro);
-            finish_task(id, 0);
+            finish_task_block(id, block, 0);
         }
         Ok(CoroutineResult::Yield(())) => {
             // the task suspended: either it parked on a blocking op (a channel,

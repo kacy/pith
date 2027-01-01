@@ -11,18 +11,22 @@
 
 use super::cfg::{join_with_fallback_call, jump_with_i64_arg, struct_shared_mark};
 use crate::ir_consumer::arith::iconst_of;
-use crate::ir_consumer::instrumentation::cached_data_gv;
+use crate::ir_consumer::instrumentation::{cached_data_gv, cached_func_ref};
 use crate::{CodeGen, CompileError};
 use cranelift::codegen::ir::{FuncRef, Function, GlobalValue, InstructionData, ValueDef};
 use cranelift::prelude::*;
-use cranelift_module::{DataId, Linkage, Module};
+use cranelift_module::{DataId, FuncId, Linkage, Module};
 use pith_runtime::abi::{
-    STRUCT_DEAD_MASK, STRUCT_DTOR_FROM_DATA, STRUCT_DTOR_GUARD, STRUCT_FLAGS_FROM_DATA,
-    STRUCT_HEADER, STRUCT_MAGIC, STRUCT_MAGIC_FROM_DATA, STRUCT_SHARED_MASK,
-    STRUCT_STRONG_FROM_DATA, SWITCH_LOCAL_COUNTS, SWITCH_STRUCT_RELEASE_FAST_MASK,
+    STRUCT_DEAD_MASK, STRUCT_DTOR_FROM_DATA, STRUCT_DTOR_GUARD, STRUCT_DTOR_OFFSET,
+    STRUCT_FLAGS_FROM_DATA, STRUCT_HEADER, STRUCT_MAGIC, STRUCT_MAGIC_FROM_DATA,
+    STRUCT_POOL_BYTES_OFFSET, STRUCT_POOL_HEADS_OFFSET, STRUCT_POOL_MAX_FIELDS,
+    STRUCT_POOL_NEXT_OFFSET, STRUCT_SHARED_MASK, STRUCT_SIZE_OFFSET, STRUCT_STRONG_FROM_DATA,
+    STRUCT_WEAK_OFFSET, SWITCH_LOCAL_COUNTS, SWITCH_STRUCT_RELEASE_FAST_MASK,
     SWITCH_STRUCT_RETAIN_FAST_MASK, UNIT_VARIANTS, UNIT_VARIANT_SIZE,
 };
 use std::collections::HashMap;
+
+const STRUCT_STATIC_MAGIC: u32 = STRUCT_MAGIC | 1;
 
 fn ptr_is_struct_addressable(builder: &mut FunctionBuilder<'_>, ptr: Value) -> Value {
     let min_addr = (STRUCT_HEADER as i64).max(4096);
@@ -137,17 +141,155 @@ fn is_new_struct(func: &Function, ptr: Value, alloc: FuncRef) -> bool {
     func_ref == alloc && fields.is_some_and(|n| n > 0)
 }
 
+/// Declare `pith_struct_alloc_unset(i64) -> i64` on demand and return its `FuncRef`.
+fn struct_alloc_unset_ref(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    func_ref_cache: &mut HashMap<FuncId, FuncRef>,
+) -> Result<FuncRef, CompileError> {
+    let mut sig = codegen.module.make_signature();
+    sig.params.push(AbiParam::new(types::I64));
+    sig.returns.push(AbiParam::new(types::I64));
+    let fid = codegen
+        .module
+        .declare_function("pith_struct_alloc_unset", Linkage::Import, &sig)
+        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+    Ok(cached_func_ref(codegen, builder, func_ref_cache, fid))
+}
+
+/// Allocate a struct whose `fields` words are stored right after, popping from
+/// the per-thread `PITH_STRUCT_POOL` freelist when single-threaded (`PITH_ALONE != 0`)
+/// on x86-64 Linux, and falling back to `pith_struct_alloc_unset` otherwise.
+///
+/// Guarding on `PITH_ALONE` guarantees there is only one OS thread, so even if
+/// Cranelift's egraph hoists `tls_value`, a green task cannot migrate to another
+/// worker thread and observe a stale pool pointer.
+pub(in crate::ir_consumer) fn inline_struct_new(
+    codegen: &mut CodeGen,
+    builder: &mut FunctionBuilder<'_>,
+    func_ref_cache: &mut HashMap<FuncId, FuncRef>,
+    data_gv_cache: &mut HashMap<DataId, GlobalValue>,
+    fields: i64,
+) -> Result<Value, CompileError> {
+    let fallback = struct_alloc_unset_ref(codegen, builder, func_ref_cache)?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        if (1..=STRUCT_POOL_MAX_FIELDS).contains(&fields) {
+            let alone_id = codegen
+                .module
+                .declare_data("PITH_ALONE", Linkage::Import, true, false)
+                .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+            let pool_id = codegen
+                .module
+                .declare_data("PITH_STRUCT_POOL", Linkage::Import, true, true)
+                .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+
+            let words = fields * 8;
+            let total = words + STRUCT_HEADER as i64;
+            let head_offset = (STRUCT_POOL_HEADS_OFFSET as i64 + total) as i32;
+
+            let check_pool = builder.create_block();
+            let check_head = builder.create_block();
+            let take = builder.create_block();
+            let slow = builder.create_block();
+            let done = builder.create_block();
+            builder.append_block_param(done, types::I64);
+            builder.set_cold_block(slow);
+
+            // Non-readonly load so PITH_ALONE is never hoisted across a `spawn` call.
+            let alone_gv = cached_data_gv(codegen, builder, data_gv_cache, alone_id);
+            let alone_addr = builder.ins().global_value(types::I64, alone_gv);
+            let alone = builder
+                .ins()
+                .load(types::I8, MemFlags::trusted(), alone_addr, 0);
+            builder.ins().brif(alone, check_pool, &[], slow, &[]);
+
+            builder.switch_to_block(check_pool);
+            let pool_gv = cached_data_gv(codegen, builder, data_gv_cache, pool_id);
+            let pool_addr = builder.ins().tls_value(types::I64, pool_gv);
+            let pool = builder
+                .ins()
+                .load(types::I64, MemFlags::trusted(), pool_addr, 0);
+            builder.ins().brif(pool, check_head, &[], slow, &[]);
+
+            builder.switch_to_block(check_head);
+            let head = builder
+                .ins()
+                .load(types::I64, MemFlags::trusted(), pool, head_offset);
+            builder.ins().brif(head, take, &[], slow, &[]);
+
+            builder.switch_to_block(take);
+            let next = builder.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                head,
+                STRUCT_POOL_NEXT_OFFSET as i32,
+            );
+            builder
+                .ins()
+                .store(MemFlags::trusted(), next, pool, head_offset);
+            let bytes = builder.ins().load(
+                types::I64,
+                MemFlags::trusted(),
+                pool,
+                STRUCT_POOL_BYTES_OFFSET as i32,
+            );
+            let bytes1 = builder.ins().iadd_imm(bytes, -total);
+            builder.ins().store(
+                MemFlags::trusted(),
+                bytes1,
+                pool,
+                STRUCT_POOL_BYTES_OFFSET as i32,
+            );
+            // Initialize the 32-byte header: [magic, strong=1], [weak=1, dead=0], size, dtor=0.
+            let magic_strong = builder
+                .ins()
+                .iconst(types::I64, (STRUCT_MAGIC as i64) | (1i64 << 32));
+            builder.ins().store(MemFlags::trusted(), magic_strong, head, 0);
+            let weak_dead = builder.ins().iconst(types::I64, 1);
+            builder
+                .ins()
+                .store(MemFlags::trusted(), weak_dead, head, STRUCT_WEAK_OFFSET);
+            let size_v = builder.ins().iconst(types::I64, words);
+            builder
+                .ins()
+                .store(MemFlags::trusted(), size_v, head, STRUCT_SIZE_OFFSET);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder
+                .ins()
+                .store(MemFlags::trusted(), zero, head, STRUCT_DTOR_OFFSET);
+            let data_ptr = builder.ins().iadd_imm(head, STRUCT_HEADER as i64);
+            jump_with_i64_arg(builder, done, data_ptr);
+
+            builder.switch_to_block(slow);
+            let nfields = builder.ins().iconst(types::I64, fields);
+            let call = builder.ins().call(fallback, &[nfields]);
+            let ptr = builder.func.dfg.first_result(call);
+            jump_with_i64_arg(builder, done, ptr);
+
+            builder.switch_to_block(done);
+            let res = builder.block_params(done)[0];
+            return Ok(res);
+        }
+    }
+    let _ = data_gv_cache;
+    let nfields = builder.ins().iconst(types::I64, fields);
+    let call = builder.ins().call(fallback, &[nfields]);
+    Ok(builder.func.dfg.first_result(call))
+}
+
 /// Inline `pith_struct_set_dtor(ptr, dtor)`: validate alignment and header
 /// magic, then store `dtor` directly at `ptr - 8`. Invalid pointers are a no-op,
 /// matching `runtime_core::struct_rc::pith_struct_set_dtor`. A struct that
-/// `alloc` has just returned needs no check.
+/// allocation has just returned needs no check.
 pub(super) fn inline_struct_set_dtor(
     builder: &mut FunctionBuilder<'_>,
     ptr: Value,
     dtor: Value,
     alloc: FuncRef,
+    is_fresh: bool,
 ) {
-    if is_new_struct(builder.func, ptr, alloc) {
+    if is_fresh || is_new_struct(builder.func, ptr, alloc) {
         builder
             .ins()
             .store(MemFlags::trusted(), dtor, ptr, STRUCT_DTOR_FROM_DATA);
@@ -199,6 +341,8 @@ pub(super) fn inline_struct_retain(
     let pre_ok = builder.ins().band(addressable, switches_ok);
 
     let check_hdr = builder.create_block();
+    let check_static = builder.create_block();
+    let check_live = builder.create_block();
     let fast_inc = builder.create_block();
     let slow = builder.create_block();
     let done = builder.create_block();
@@ -206,7 +350,28 @@ pub(super) fn inline_struct_retain(
     builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
 
     builder.switch_to_block(check_hdr);
-    let ok0 = emit_local_alive_struct_header_ok(builder, ptr);
+    let magic = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_MAGIC_FROM_DATA);
+    let magic_ok = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
+    builder.ins().brif(magic_ok, check_live, &[], check_static, &[]);
+
+    builder.switch_to_block(check_static);
+    let is_static = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, STRUCT_STATIC_MAGIC as i64);
+    builder.ins().brif(is_static, done, &[], slow, &[]);
+
+    builder.switch_to_block(check_live);
+    let flags = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_FLAGS_FROM_DATA);
+    let bad_flags = builder
+        .ins()
+        .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
+    let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
     let strong = builder
         .ins()
         .load(types::I32, MemFlags::trusted(), ptr, STRUCT_STRONG_FROM_DATA);
@@ -218,7 +383,7 @@ pub(super) fn inline_struct_retain(
         strong_m1,
         (STRUCT_DTOR_GUARD - 2) as i64,
     );
-    let hdr_ok = builder.ins().band(ok0, count_ok);
+    let hdr_ok = builder.ins().band(local_alive, count_ok);
     builder.ins().brif(hdr_ok, fast_inc, &[], slow, &[]);
 
     builder.switch_to_block(fast_inc);
@@ -249,6 +414,8 @@ pub(super) fn inline_struct_release(
 ) {
     let check_pre = builder.create_block();
     let check_hdr = builder.create_block();
+    let check_static = builder.create_block();
+    let check_live = builder.create_block();
     let fast_dec = builder.create_block();
     let slow = builder.create_block();
     let done = builder.create_block();
@@ -270,7 +437,28 @@ pub(super) fn inline_struct_release(
     builder.ins().brif(pre_ok, check_hdr, &[], slow, &[]);
 
     builder.switch_to_block(check_hdr);
-    let ok0 = emit_local_alive_struct_header_ok(builder, ptr);
+    let magic = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_MAGIC_FROM_DATA);
+    let magic_ok = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, STRUCT_MAGIC as i64);
+    builder.ins().brif(magic_ok, check_live, &[], check_static, &[]);
+
+    builder.switch_to_block(check_static);
+    let is_static = builder
+        .ins()
+        .icmp_imm(IntCC::Equal, magic, STRUCT_STATIC_MAGIC as i64);
+    builder.ins().brif(is_static, done, &[], slow, &[]);
+
+    builder.switch_to_block(check_live);
+    let flags = builder
+        .ins()
+        .load(types::I32, MemFlags::trusted(), ptr, STRUCT_FLAGS_FROM_DATA);
+    let bad_flags = builder
+        .ins()
+        .band_imm(flags, (STRUCT_DEAD_MASK | STRUCT_SHARED_MASK) as i64);
+    let local_alive = builder.ins().icmp_imm(IntCC::Equal, bad_flags, 0);
     let strong = builder
         .ins()
         .load(types::I32, MemFlags::trusted(), ptr, STRUCT_STRONG_FROM_DATA);
@@ -282,7 +470,7 @@ pub(super) fn inline_struct_release(
         strong_m2,
         (STRUCT_DTOR_GUARD - 2) as i64,
     );
-    let hdr_ok = builder.ins().band(ok0, not_last);
+    let hdr_ok = builder.ins().band(local_alive, not_last);
     builder.ins().brif(hdr_ok, fast_dec, &[], slow, &[]);
 
     builder.switch_to_block(fast_dec);

@@ -35,6 +35,7 @@ use pith_runtime::abi::CSTRING_HEADER_SIZE;
 use std::collections::{HashMap, HashSet};
 
 pub(super) use self::cstring::inline_cstring_eq_literal;
+pub(super) use self::structs::inline_struct_new;
 pub(super) use self::cfg::jump_with_i64_arg;
 pub(super) use self::closure::emit_closure_call;
 pub(super) use self::list::{
@@ -103,6 +104,7 @@ pub(super) fn inline_runtime_call(
     runtime_switches: Option<DataId>,
     invalid_sentinel: Option<DataId>,
     first_param_is_closure: bool,
+    new_structs: &HashSet<Value>,
     fname: &str,
     args: &[Value],
     disabled: bool,
@@ -112,7 +114,7 @@ pub(super) fn inline_runtime_call(
     }
     if fname == "pith_struct_set_dtor" && args.len() == 2 {
         let alloc = runtime_func_ref(codegen, builder, func_ref_cache, runtime_funcs, "pith_struct_alloc")?;
-        inline_struct_set_dtor(builder, args[0], args[1], alloc);
+        inline_struct_set_dtor(builder, args[0], args[1], alloc, new_structs.contains(&args[0]));
         return Ok(Some(builder.ins().iconst(types::I64, 0)));
     }
     if fname == "pith_unit_variant" && args.len() == 1 {
@@ -308,7 +310,14 @@ pub(super) fn inline_runtime_call(
                 false,
             )
         }
-        ("pith_store_u8" | "pith_store_u16" | "pith_store_u32" | "pith_store_u64", 3) => {
+        (
+            "pith_store_u8"
+            | "pith_store_u16"
+            | "pith_store_u32"
+            | "pith_store_u64"
+            | "pith_store_field_u64",
+            3,
+        ) => {
             let addr = builder.ins().iadd(args[0], args[1]);
             let flags = MemFlags::new()
                 .with_notrap()
@@ -321,11 +330,21 @@ pub(super) fn inline_runtime_call(
             };
             builder.ins().iconst(types::I64, 0)
         }
-        ("pith_load_u8" | "pith_load_u16" | "pith_load_u32" | "pith_load_u64", 2) => {
+        (
+            "pith_load_u8"
+            | "pith_load_u16"
+            | "pith_load_u32"
+            | "pith_load_u64"
+            | "pith_load_elem_u8"
+            | "pith_load_elem_u16"
+            | "pith_load_elem_u32"
+            | "pith_load_elem_u64",
+            2,
+        ) => {
             let ty = match fname {
-                "pith_load_u8" => types::I8,
-                "pith_load_u16" => types::I16,
-                "pith_load_u32" => types::I32,
+                "pith_load_u8" | "pith_load_elem_u8" => types::I8,
+                "pith_load_u16" | "pith_load_elem_u16" => types::I16,
+                "pith_load_u32" | "pith_load_elem_u32" => types::I32,
                 _ => types::I64,
             };
             let addr = builder.ins().iadd(args[0], args[1]);

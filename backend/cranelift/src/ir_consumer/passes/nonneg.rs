@@ -310,8 +310,15 @@ impl IntRange {
         })
     }
 
-    /// The range of a runtime call's result, when `CALL_RESULTS` has it.
+    /// The range of a runtime call's result, when `CALL_RESULTS` or an inline
+    /// raw access op bounds it.
     pub(crate) fn call_result(fname: &str) -> Option<Self> {
+        match fname {
+            "pith_load_elem_u8" => return Some(Self::new(0, u8::MAX as i64)),
+            "pith_load_elem_u16" => return Some(Self::new(0, u16::MAX as i64)),
+            "pith_load_elem_u32" => return Some(Self::new(0, u32::MAX as i64)),
+            _ => {}
+        }
         let found = CALL_RESULTS.iter().find(|(_, names)| names.contains(&fname));
         found.map(|&(range, _)| range)
     }

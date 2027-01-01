@@ -14,7 +14,15 @@ from reach import INIT_GLOBALS, registers_tracers
 MAX_LINES := 24
 
 # the same for one that only computes.
-MAX_ARITHMETIC_LINES := 8
+MAX_ARITHMETIC_LINES := 24
+
+# pure inline runtime builtins that a leaf computing function may call.
+COMPUTING_CALLS := {
+    "pith_int_to_float", "pith_float_to_int",
+    "min", "max", "abs", "clamp", "sqrt", "pith_sqrt",
+    "pith_int_trailing_zeros", "pith_int_leading_zeros",
+    "float_from_bits", "float_to_bits", "pith_float_from_bits32", "pith_float_to_bits32"
+}
 
 # copies in one function.
 MAX_COPIES := 64
@@ -168,6 +176,7 @@ impl Small:
             Instruction.Binary(op, _, _, _) => op != "concat"
             Instruction.Store(name, _) => not scope.is_global(name)
             Instruction.Load(_, name) => not scope.is_global(name) and self.has_variable(name)
+            Instruction.CallFunction(call) => not scope.functions.contains_key(call.callee) and (COMPUTING_CALLS.contains(call.callee) or call.callee.starts_with("pith_wrapping_"))
             _ => false
 
     # the parameter that a line loads, where the register can stand for what the
@@ -363,3 +372,18 @@ test "a variable with the name of a function or a struct is renamed too":
         "func f 1 int; param x word; call 7 g int 1 0; ret 7; endfunc"
     ])
     assert_eq(text, "store __inl_0_h 0; load 8 __inl_0_h; store __inl_0_Item 8; load 7 __inl_0_Item; ret 7")
+
+test "pure leaf functions up to 24 lines with inline builtins count as arithmetic":
+    eval_a := [
+        "func eval_a 2 float; param i word; param j word; fconst 2 1.0",
+        "load 3 i; load 4 j; addc 5 3 4; load 6 i; load 7 j; addc 8 6 7",
+        "iconst 9 1; addc 10 8 9; mulc 11 5 10; iconst 12 2; div 13 11 12",
+        "load 14 i; addc 15 13 14; iconst 16 1; addc 17 15 16",
+        "call 18 pith_int_to_float float 1 17; fdiv 19 2 18; ret 19; endfunc"
+    ].join("; ")
+    shadow_min := "func min 2 int; param a word; param b word; load 1 a; ret 1; endfunc"
+    uses_min := "func uses_min 2 int; param a word; param b word; load 1 a; load 2 b; call 3 min int 2 1 2; ret 3; endfunc"
+    fns := functions_in([eval_a, shadow_min, uses_min])
+    scope := Scope(functions: {fns[0].name: fns[0], fns[1].name: fns[1], fns[2].name: fns[2]}, globals: {}, structs: {})
+    assert(read_small(fns[0], scope).value().is_arithmetic)
+    assert(not read_small(fns[2], scope).value().is_arithmetic)

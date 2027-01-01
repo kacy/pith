@@ -327,6 +327,35 @@ pub fn open_read_nofollow(file_path: String) -> ReadFile!:
 pub fn read_dir_files(dir_path: String, names: List[String]) -> List[Bytes]:
     return directory.read_files_in(dir_path, names)
 
+# Status returned by `DirReader.read_file_into` when an entry cannot be opened or is not a regular file.
+pub DIR_FILE_SKIP := directory.FILE_SKIP
+# Status returned by `DirReader.read_file_into` when a regular file exceeds the caller's byte limit.
+pub DIR_FILE_TOO_LARGE := directory.FILE_TOO_LARGE
+
+# An open directory handle for reading regular files directly into a reusable `ByteBuffer`.
+pub struct DirReader:
+    inner: directory.DirReader
+
+# Open a directory for reading plain-name regular files inside it without following symlinks.
+pub fn open_dir_reader(dir_path: String) -> DirReader!:
+    reader := directory.open_dir_reader(dir_path) catch reason:
+        fail "open_dir_reader failed: {dir_path}: {reason}"
+    return DirReader(reader)
+
+impl DirReader:
+    # Read a plain-name regular file (without following symlinks) into `buffer`, replacing any
+    # previous contents, if its size is at most `limit`. Returns >= 0 (bytes read; 0 for an empty
+    # regular file), `DIR_FILE_SKIP` (-1), or `DIR_FILE_TOO_LARGE` (-2).
+    pub fn read_file_into(name: String, buffer: bytes.ByteBuffer, limit: Int) -> Int:
+        return self.inner.read_file_into(name, buffer, limit)
+
+# Open `dir_path` as a `DirReader` and pass it to `work` inside a single errand so
+# multi-file reads avoid per-syscall blocking-pool handoffs on green workers.
+pub fn with_dir_reader(dir_path: String, work: fn(DirReader)):
+    directory.with_dir_reader(dir_path, fn(inner: directory.DirReader):
+        work(DirReader(inner))
+    )
+
 # write text to a file, replacing existing contents.
 pub fn write(path: String, data: String) -> Bool!:
     return write_file(path, data)

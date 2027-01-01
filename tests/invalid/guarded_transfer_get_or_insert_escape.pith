@@ -1,0 +1,34 @@
+# A guarded handle returned by Map.get_or_insert under a lock cannot be mutated
+# in a defer or leave the inserted local used after unlock (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_defer_h(dst: Shard):
+    merged := Hll(regs: [1, 2])
+    locked dst.mu:
+        h := dst.store.items.get_or_insert("b", merged)
+        defer h.regs.push(99)
+
+fn bad_use_merged(dst: Shard) -> Int:
+    merged := Hll(regs: [1, 2])
+    locked dst.mu:
+        h := dst.store.items.get_or_insert("c", merged)
+        h.regs.push(3)
+    return merged.regs.len()
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    bad_defer_h(dst)
+    print("{bad_use_merged(dst)} {await t}")

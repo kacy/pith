@@ -1,0 +1,32 @@
+# An outer local stored inside a loop without exiting the loop can be stored
+# on multiple iterations (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_loop(shards: List[Shard]):
+    merged := Hll(regs: [1, 2, 3])
+    for s in shards:
+        locked s.mu:
+            s.store.set("k", merged)
+
+fn main():
+    s0 := Shard()
+    s1 := Shard()
+    t := spawn reader(s0)
+    bad_loop([s0, s1])
+    print("{await t}")

@@ -1,0 +1,27 @@
+# A value taken from a module global cannot be stored under a lock (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+shared_hll: Hll := Hll(regs: [1, 2, 3])
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn store_global(dst: Shard):
+    merged := shared_hll
+    locked dst.mu:
+        dst.store.items["k"] = merged
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    store_global(dst)
+    print("{await t}")

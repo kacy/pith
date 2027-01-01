@@ -1,0 +1,28 @@
+# Map.replace still returns a guarded entry when the guarded map was peeked in
+# the same scope, so returning the replaced entry out of locked must fail (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_peek_and_replace(dst: Shard) -> Hll?:
+    fresh := Hll(regs: [1, 2])
+    locked dst.mu:
+        if let cur = dst.store.items.get("k"):
+            cur.regs.push(3)
+        return dst.store.items.replace("k", fresh)
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    _r := bad_peek_and_replace(dst)
+    print("{await t}")

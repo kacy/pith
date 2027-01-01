@@ -1,0 +1,29 @@
+# A value read from a frozen field cannot be stored into mutable guarded state (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+struct Config:
+    frozen template: Hll
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn store_frozen(dst: Shard, cfg: Config):
+    merged := cfg.template
+    locked dst.mu:
+        dst.store.items["k"] = merged
+
+fn main():
+    dst := Shard()
+    cfg := Config(template: Hll(regs: [1, 2, 3]))
+    t := spawn reader(dst)
+    store_frozen(dst, cfg)
+    print("{await t}")

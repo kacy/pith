@@ -1,0 +1,31 @@
+# A value read from one lock's guarded state cannot be stored into another lock (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn copy_across_locks(src: Shard, dst: Shard):
+    locked src.mu:
+        if let v = src.store.items.get("k"):
+            locked dst.mu:
+                dst.store.set("k", v)
+
+fn main():
+    src := Shard()
+    dst := Shard()
+    t := spawn reader(dst)
+    copy_across_locks(src, dst)
+    print("{await t}")

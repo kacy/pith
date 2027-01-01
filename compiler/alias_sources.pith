@@ -299,6 +299,10 @@ fn call_roots(af: AliasFlow, idx: Int, r: Roots):
             peeked := if is_holding(body.decl) or body.calls_holding: af.body_guard_peeks.contains_key(tkey) else: body.guard_peeks.contains_key(tkey)
             if is_removing_method(method, rkind) and tkey != "" and not af.aliasing_guards.contains_key(tkey) and not peeked:
                 return
+            if method == "replace" and rkind == TypeKind.Map:
+                # Map.replace(key, val) returns the previous entry from the map, never `val`.
+                part_roots(af, receiver, r)
+                return
             for arg in builtin_args(idx):
                 part_roots(af, arg, r)
             return

@@ -8,9 +8,9 @@
 from ast import get_node, node_kind, node_value
 from checker_guards import is_one_lock_in, guarded_segment, guarded_lock_key, key_of_lock, guarded_type_key
 from program_graph import is_builtin_method, callback_builtin, builtin_args, builtin_calls, node_typings
-from alias_state import NO_GROUP, Roots, Cut, AliasEvent, AliasBody, AliasFlow, AliasSolve, STORED_IN_A_PART, IN_TWO_PLACES, push_source, sorted_keys, uf_find, AliasGroups, list_of, local_name, allowed_source, describe_source, reachable_groups, is_guard_source, is_param_source, report_error
+from alias_state import NO_GROUP, Roots, Cut, AliasEvent, AliasBody, AliasFlow, AliasSolve, STORED_IN_A_PART, IN_TWO_PLACES, push_source, sorted_keys, uf_find, AliasGroups, list_of, local_name, allowed_source, source_of_guard, describe_source, reachable_groups, is_guard_source, is_param_source, report_error
 from alias_types import uses_parts, hides_parts, event_targets, node_may_share, call_arg, is_recursive, types_of_local, can_have_type
-from alias_tree import inside_block, used_again, is_used_after, parent_of, uses_outside
+from alias_tree import inside_block, used_again, is_used_after, parent_of, uses_outside, uses_of
 from alias_events import names_global
 from alias_sources import alias_roots, add_call_cut, summary_of, can_change_parts
 from alias_guards import is_taken_out
@@ -250,6 +250,41 @@ fn holding_return_uses(body: AliasBody, ev: AliasEvent) -> List[Int]:
             ignored.push(rev.b)
     return ignored
 
+# in-block uses of block-local aliases that already carry a guarded source for
+# `ev.a`'s lock (such as `h := dst.store.items.get_or_insert(k, merged)` or
+# `if let old = dst.store.put_ret_old(k, merged):`). those locals are already
+# checked for every escape by `report_lock_leaks`, `report_late_drops`, and
+# `checker_guards`, so using them under the same lock does not expose `ev.b`.
+fn in_block_guarded_uses(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> List[Int]:
+    mut ignored := holding_return_uses(body, ev)
+    if ev.block < 0 or ev.b < 0:
+        return ignored
+    lock := guarded_lock_key(ev.a)
+    if lock == "":
+        return ignored
+    r := alias_roots(af, st, ev.b)
+    for root in reachable_groups(st, r):
+        for m in g.members.get_default(root, [root]):
+            if r.locals.contains(m) or r.held_locals.contains(m):
+                continue
+            if not inside_block(af, ev.block, m):
+                continue
+            if list_of(st.srcs, m).filter(fn(src: String) => source_of_guard(src, lock)).is_empty():
+                continue
+            for u in uses_of(af, body, m):
+                if inside_block(af, ev.block, u) and not is_deferred_in_block(af, body, u, ev.block):
+                    if not ignored.contains(u):
+                        ignored.push(u)
+    return ignored
+
+fn is_deferred_in_block(af: AliasFlow, body: AliasBody, idx: Int, block: Int) -> Bool:
+    mut at := idx
+    while at != block and at != body.decl:
+        at = parent_of(body, at)
+        if ",lambda,defer,errdefer,".contains(",{node_kind(at)},"):
+            return true
+    return false
+
 # why a value stored into a guarded collection is shared, or "". a value read
 # under the same guard lock stays there, when note_aliasing_guards saw it.
 fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent) -> String:
@@ -261,7 +296,7 @@ fn guarded_store_refusal(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
         return if ev.what == "": "" else: other_place(af, body, st, g, ev, guard)
     if ev.b < 0:
         return if allowed_source(ev.what, guard): "" else: describe_source(af, ev.what)
-    return value_refusal(af, body, st, g, ev.b, Sink(code: "E276", guard: guard, under_lock: groups_under_lock(af, body, st, g, ev), ignored_uses: holding_return_uses(body, ev)))
+    return value_refusal(af, body, st, g, ev.b, Sink(code: "E276", guard: guard, under_lock: groups_under_lock(af, body, st, g, ev), ignored_uses: in_block_guarded_uses(af, body, st, g, ev)))
 
 # what else has the value that a called function puts in the guard of `ev` and in a second place, or ""
 fn other_place(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, ev: AliasEvent, guard: String) -> String:
@@ -334,6 +369,8 @@ pub fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroup
     mut refused: Map[Int, Bool] := {}
     for ev in body.events:
         if ev.kind == "handoff":
+            if af.guards_only:
+                continue
             # a field or an element is judged by the checker, by its type, and
             # so is a module global
             if ",field_access,index,lambda,".contains(",{node_kind(ev.b)},") or names_global(af, ev.b) or not node_may_share(af, ev.b):
@@ -343,7 +380,7 @@ pub fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroup
                 refused.insert(ev.b, true)
                 if af.reporting:
                     report_error(af, body, ev.b, "E248", "{ev.what} this value: it shares a buffer with {what}, and both tasks would reach it", fix_for(what, hand_over_fix(what)))
-        elif ev.kind == "task_result" and af.reporting:
+        elif ev.kind == "task_result" and af.reporting and not af.guards_only:
             r := Roots()
             for t in af.targets[ev.a]:
                 for cut in summary_of(af, t).unwrap_or(af.nothing).cuts.get_default("r", []):
@@ -359,7 +396,7 @@ pub fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroup
             if drop_may_change_parts(af, ev.b):
                 if af.reporting:
                     report_error(af, body, init_place(af, ev), "E275", "'{ev.what}' is frozen, and a `drop` in its value changes a part in place, while another task may still be reading it", "keep the part that `drop` changes in a `guard` block, or drop `frozen` and put the field in a `guard` block")
-            else:
+            elif not af.guards_only:
                 what := value_refusal(af, body, st, g, ev.b, Sink("E248f"))
                 if what != "" and af.reporting:
                     report_error(af, body, init_place(af, ev), "E248", "'{ev.what}' is frozen, and the value this builds it with shares a buffer with {what}, so this scope could still change what a task reads", fix_for(what, "build the value in the call, move a local the scope does not use again, or pass a copy"))
@@ -368,6 +405,8 @@ pub fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroup
             for t in event_targets(af, ev):
                 taken := summary_of(af, t).unwrap_or(af.nothing).consumed
                 for key in sorted_keys(taken):
+                    if af.guards_only and taken[key] != "E276":
+                        continue
                     if af.fns.made_at.contains_key(ev.a):
                         judge_given(af, body, st, g, ev.a, t, key, taken[key])
                     else:

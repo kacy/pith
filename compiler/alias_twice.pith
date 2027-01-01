@@ -8,12 +8,12 @@ from taken_values import is_taken_twice
 from program_graph import may_run_builtin, callback_builtin, lambda_results, known_value, function_meant, implicit_calls, arg_value, calls_function_value, is_struct_literal, collect_subtree
 from checker_guards import guarded_lock_key, guarded_segment, guarded_type_key
 from alias_state import Roots, AliasBody, AliasFlow, AliasSolve, add_to, uf_find, AliasGroups, list_of, is_param_source, reachable_groups, AliasEvent, all_sources, source_of_guard, push_source
-from alias_types import receiver_kind, node_may_share, content_safe, call_arg, note_doubled
+from alias_types import receiver_kind, node_may_share, content_safe, call_arg, doubled_types, note_doubled
 from alias_tree import is_instead_of, parent_of, uses_of, inside_block
 from alias_sources import alias_roots, is_callback_expr, collect_callback_return_roots, summary_of, only_uses
 from alias_events import local_take_kind
 from alias_guards import guard_has_multiple_buffer_slots, guarded_init_type_key, is_taken_out, has_all_doubles, note_doubles, is_whole_guarded_take
-from alias_stores import part_holders, stored_roots
+from alias_stores import part_holders, stored_roots, direct_values_overlap, direct_contains_overlap
 from types import TypeKind
 
 fn loop_nodes_of(af: AliasFlow, loop_node: Int) -> Map[Int, Bool]:
@@ -217,37 +217,50 @@ fn callback_has_internal_alias(af: AliasFlow, st: AliasSolve, cb: Int) -> Bool:
 fn stores_twice(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, store: AliasEvent) -> Bool:
     return store.kind == "twice" or (store.loop_node >= 0 and value_escapes_loop_scope(af, body, st, g, stored_roots(af, st, store), store.loop_node))
 
+fn note_doubled_locals(body: AliasBody, st: AliasSolve, holder: Int, store: AliasEvent?):
+    tids := doubled_types(body, store)
+    for target in st.directed.may_be.get_default(holder, [holder]):
+        add_to(st.multi_stored_locals.get_or_insert(target, []), tids)
+
 # note the groups whose values can have one buffer in them twice: by a store that repeats, by two
 # stores of one group, by a value that has it twice already, or because they hold such a group
 pub fn note_multi_stored(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups):
+    df := st.directed
     for store in st.stores:
         if stores_twice(af, body, st, g, store):
             for h in alias_roots(af, st, store.a).locals:
                 note_doubled(body, st, uf_find(st, h), store)
-    mut seen_edges: Map[String, List[AliasEvent?]] := {}
+                note_doubled_locals(body, st, h, store)
     for h, i in st.holders:
         hr := uf_find(st, h)
-        dr := uf_find(st, st.held[i])
-        edge_key := "{hr}:{dr}"
+        d := st.held[i]
+        dr := uf_find(st, d)
         by := st.put_by[i]
-        others := seen_edges.get_or_insert(edge_key, [])
-        firsts := others.filter(fn(other: AliasEvent?) => not is_instead_of(af, body, other, by))
-        others.push(by)
-        if hr == dr or (firsts.len() > 0 and not is_taken_once(af, body, st, g, dr)):
+        mut firsts: List[AliasEvent?] := []
+        for j in 0..i:
+            by0 := st.put_by[j]
+            if not is_instead_of(af, body, by0, by) and direct_values_overlap(df, h, st.holders[j]) and direct_values_overlap(df, d, st.held[j]):
+                firsts.push(by0)
+        if direct_contains_overlap(df, h, d) or (firsts.len() > 0 and not is_taken_once(af, body, st, g, dr)):
             note_doubled(body, st, hr, by)
+            note_doubled_locals(body, st, h, by)
             for first in firsts:
                 note_doubled(body, st, hr, first)
+                note_doubled_locals(body, st, h, first)
     for ev in body.events:
         if (ev.kind == "alias" or ev.kind == "part" or ev.kind == "take") and expr_has_internal_alias(af, st, ev.b):
             note_doubled(body, st, uf_find(st, ev.a), none)
+            note_doubled_locals(body, st, ev.a, none)
         elif ev.kind == "store" and expr_has_internal_alias(af, st, ev.b):
             for h in alias_roots(af, st, ev.a).locals:
                 note_doubled(body, st, uf_find(st, h), none)
+                note_doubled_locals(body, st, h, none)
     for store in st.part_stores:
         repeats := stores_twice(af, body, st, g, store)
         if repeats or expr_has_internal_alias(af, st, store.b):
             for l in part_holders(af, body, st, store):
                 note_doubled(body, st, uf_find(st, l), if repeats: store else: none)
+                note_doubled_locals(body, st, l, if repeats: store else: none)
     mut ms_changed := true
     while ms_changed:
         ms_changed = false
@@ -260,6 +273,17 @@ pub fn note_multi_stored(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
                 before := known.len()
                 add_to(known, st.multi_stored[dr])
                 ms_changed = ms_changed or is_new or known.len() > before
+    mut local_changed := true
+    while local_changed:
+        local_changed = false
+        for a in df.may_hold.keys().sort():
+            for b in df.may_hold[a]:
+                if a != b and st.multi_stored_locals.contains_key(b):
+                    is_new := not st.multi_stored_locals.contains_key(a)
+                    known := st.multi_stored_locals.get_or_insert(a, [])
+                    before := known.len()
+                    add_to(known, st.multi_stored_locals[b])
+                    local_changed = local_changed or is_new or known.len() > before
 
 # note the guards that can have one value twice because of what the body stores in them, or builds them
 # with. `across` means that it can be in two fields or globals of the same lock.

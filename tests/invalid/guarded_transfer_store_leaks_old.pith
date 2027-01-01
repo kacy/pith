@@ -1,0 +1,46 @@
+# Directed flow must still reject a Store method that actually stores a guarded
+# element into an outer argument or retires it into a second container before take (E276).
+struct Hll:
+    regs: List[Int] = []
+    mut prev: Hll? = none
+
+struct Store:
+    items: Map[String, Hll] = {}
+    retired: List[Hll] = []
+
+impl Store:
+    pub fn leak_into_arg(key: String, val: Hll):
+        if let old = self.items.get(key):
+            val.prev = old
+        self.items[key] = val
+
+    pub fn set_and_retire(key: String, val: Hll):
+        if let old = self.items.get(key):
+            self.retired.push(old)
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_leak_into_arg(dst: Shard):
+    outer := Hll(regs: [1, 2])
+    locked dst.mu:
+        dst.store.leak_into_arg("k", outer)
+
+fn bad_retire_and_take(dst: Shard) -> Hll?:
+    fresh := Hll(regs: [3, 4])
+    locked dst.mu:
+        dst.store.set_and_retire("k", fresh)
+        return dst.store.items.pop("k")
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    bad_leak_into_arg(dst)
+    _r := bad_retire_and_take(dst)
+    print("{await t}")

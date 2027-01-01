@@ -1,0 +1,196 @@
+# Last-use ownership transfer into locked blocks (verified with live spawn):
+# - Store.put / Store.set that reads existing entries via get/replace/loop before storing
+# - direct map/field stores, Map.replace, and Map.get_or_insert used under the same lock
+# - holding helper method and free function
+# - pure helper returning a fresh struct, and local wrapped into fresh struct
+# - recursive struct method reading and pushing child
+# - read-only helper aliasing two params under lock
+# - loop with break transferring outer local into locked block
+# - whole Drop struct moved into locked block at last use
+
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    # Insert or overwrite an entry in the store.
+    pub fn put(key: String, val: Hll):
+        self.items[key] = val
+
+    # Inspect an existing entry with get before inserting the replacement.
+    pub fn set_with_get(key: String, val: Hll) -> Int:
+        mut prev_len := 0
+        if let old = self.items.get(key):
+            prev_len = old.regs.len()
+        self.items[key] = val
+        return prev_len
+
+    # Replace an entry and return the previous entry length.
+    pub fn set_with_replace(key: String, val: Hll) -> Int:
+        if let old = self.items.replace(key, val):
+            return old.regs.len()
+        return 0
+
+    # Sum lengths across existing entries before inserting the new entry.
+    pub fn set_with_scan(key: String, val: Hll) -> Int:
+        mut total := 0
+        for _k, v in self.items:
+            total += v.regs.len()
+        self.items[key] = val
+        return total
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+        mut latest: Hll = Hll(regs: [])
+
+impl Shard:
+    fn put_holding(key: String, val: Hll) holding self.mu:
+        self.store.set_with_get(key, val)
+
+fn put_holding_free(dst: Shard, key: String, val: Hll) holding dst.mu:
+    dst.store.put(key, val)
+
+fn make_hll(seed: Int) -> Hll:
+    return Hll(regs: [seed, seed + 1, seed + 2])
+
+fn pick_len(a: Hll, b: Hll, flag: Bool) -> Int:
+    mut chosen := a
+    if flag:
+        chosen = b
+    return chosen.regs.len()
+
+struct TreeNode:
+    tag: Int
+    children: List[TreeNode] = []
+
+impl TreeNode:
+    fn add_child(child: TreeNode) -> Int:
+        mut prev := 0
+        if let first = self.children.first():
+            prev = first.tag
+        self.children.push(child)
+        return prev
+
+struct TreeShard:
+    guard mu:
+        root: TreeNode = TreeNode(tag: 0)
+
+struct DropHll:
+    mut regs: List[Int]
+
+impl Drop for DropHll:
+    fn drop():
+        self.regs.clear()
+
+struct DropShard:
+    guard mu:
+        items: Map[String, DropHll] = {}
+
+fn merge_and_store(dst: Shard, key: String):
+    merged := Hll(regs: [1, 2, 3])
+    locked dst.mu:
+        dst.store.put(key, merged)
+
+fn store_variants(dst: Shard) -> String:
+    a := Hll(regs: [10, 20])
+    mut n1 := 0
+    locked dst.mu:
+        n1 = dst.store.set_with_get("a", a)
+
+    b := Hll(regs: [30, 40, 50])
+    mut n2 := 0
+    locked dst.mu:
+        n2 = dst.store.set_with_replace("a", b)
+
+    c := make_hll(5)
+    mut n3 := 0
+    locked dst.mu:
+        n3 = dst.store.set_with_scan("c", c)
+
+    regs := [7, 8, 9, 10]
+    d := Hll(regs: regs)
+    locked dst.mu:
+        dst.store.items["d"] = d
+
+    e := Hll(regs: [11])
+    locked dst.mu:
+        dst.latest = e
+
+    f := Hll(regs: [12, 13])
+    mut g_len := 0
+    locked dst.mu:
+        h := dst.store.items.get_or_insert("f", f)
+        h.regs.push(14)
+        g_len = h.regs.len()
+
+    g := Hll(regs: [15, 16])
+    locked dst.mu:
+        dst.put_holding("g", g)
+
+    k := Hll(regs: [17, 18, 19])
+    locked dst.mu:
+        put_holding_free(dst, "k", k)
+
+    probe := Hll(regs: [1, 2, 3, 4, 5])
+    mut picked := 0
+    locked dst.mu:
+        if let cur = dst.store.items.get("a"):
+            picked = pick_len(cur, probe, false)
+
+    return "{n1} {n2} {n3} {g_len} {picked}"
+
+fn store_in_loop_break(shards: List[Shard], target: Int, key: String):
+    merged := Hll(regs: [99, 100])
+    for s, i in shards:
+        if i == target:
+            locked s.mu:
+                s.store.set_with_get(key, merged)
+            break
+
+fn store_recursive(ts: TreeShard) -> Int:
+    c1 := TreeNode(tag: 7)
+    locked ts.mu:
+        _prev := ts.root.add_child(c1)
+    c2 := TreeNode(tag: 8)
+    mut prev := 0
+    locked ts.mu:
+        prev = ts.root.add_child(c2)
+    return prev
+
+fn store_whole_drop(ds: DropShard, key: String) -> Int:
+    dh := DropHll(regs: [4, 5, 6])
+    locked ds.mu:
+        ds.items[key] = dh
+    locked ds.mu:
+        if let v = ds.items.get(key):
+            return v.regs.len()
+    return 0
+
+fn bg_reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn main():
+    dst := Shard()
+    bg := spawn bg_reader(dst)
+    merge_and_store(dst, "m")
+    summary := store_variants(dst)
+    shards := [Shard(), Shard()]
+    store_in_loop_break(shards, 1, "looped")
+    ts := TreeShard()
+    prev_tag := store_recursive(ts)
+    ds := DropShard()
+    drop_len := store_whole_drop(ds, "dh")
+    _bg := await bg
+    mut count := 0
+    locked dst.mu:
+        count = dst.store.items.len()
+    mut s1_count := 0
+    sh1 := shards[1]
+    locked sh1.mu:
+        s1_count = sh1.store.items.len()
+    print("variants: {summary}")
+    print("counts: {count} {s1_count} {prev_tag} {drop_len}")

@@ -66,3 +66,47 @@ test "an unwritten Mutex guard field stays live while its holder does":
     # writing a field named `mu` anywhere disqualifies borrowing it without a count
     writer := "func swap_mu 2 void; param b; param m; load 1 b; load 2 m; mark sets mu Mutex; sstore 1 1 2; iconst 3 0; ret 3; endfunc"
     assert(not check_borrows(facts, marked_ir_of("{base}; {writer}")).is_empty())
+
+test "primitive optionals built from a released struct local's list do not borrow the struct":
+    facts := test_facts()!
+    for kind in ["float", "int", "bool"]:
+        # direct wrap from `blk.values[0]` into a fresh optional shell before releasing `blk`
+        direct := "struct Block 1; struct Holder 1; func get_first 1 tuple; param self; iconst 1 0; store blk 1; load 2 self; field 3 2 0 list blocks; iconst 4 0; call 5 pith_list_get_value_strict struct:Block 2 3 4; call 6 pith_struct_retain void 1 5; store blk 5; load 7 blk; field 8 7 0 list values; iconst 9 0; call 10 pith_list_get_value_strict {kind} 2 8 9; store sc 10; load 11 sc; iconst 12 1; iconst 14 2; call 13 pith_struct_alloc tuple 1 14; sstore 13 0 12; sstore 13 1 11; load 15 blk; call 16 pith_struct_release void 1 15; ret 13; mark kind blk Block; mark kind sc {kind}; mark kind self Holder; mark owns blk struct; endfunc"
+        assert_eq(check_borrows(facts, marked_ir_of(direct)).join("\n"), "")
+        # optional shell from `blk.values.get(0)` marked with a primitive payload
+        getter := "struct Block 1; struct Holder 1; func get_opt 1 tuple; param self; iconst 1 0; store blk 1; load 2 self; field 3 2 0 list blocks; iconst 4 0; call 5 pith_list_get_value_strict struct:Block 2 3 4; call 6 pith_struct_retain void 1 5; store blk 5; load 7 blk; field 8 7 0 list values; iconst 9 0; call 10 pith_list_get_opt tuple 2 8 9; mark payload 10 {kind}; load 11 blk; call 12 pith_struct_release void 1 11; ret 10; mark kind blk Block; mark kind self Holder; mark owns blk struct; endfunc"
+        assert_eq(check_borrows(facts, marked_ir_of(getter)).join("\n"), "")
+        # optional shell from a map field `blk.m.get(k)` marked with a primitive payload
+        map_getter := "struct Block 1; struct Holder 1; func get_map_opt 2 tuple; param self; param k; iconst 2 0; store blk 2; load 3 self; field 4 3 0 list blocks; iconst 5 0; call 6 pith_list_get_value_strict struct:Block 2 4 5; call 7 pith_struct_retain void 1 6; store blk 6; load 8 blk; field 9 8 0 map scores; load 10 k; call 11 map_get_opt tuple 2 9 10; mark payload 11 {kind}; load 12 blk; call 13 pith_struct_release void 1 12; ret 11; mark kind blk Block; mark kind k string; mark kind self Holder; mark owns blk struct; endfunc"
+        assert_eq(check_borrows(facts, marked_ir_of(map_getter)).join("\n"), "")
+
+test "unretained counted optionals from a released struct local's list are still flagged":
+    facts := test_facts()!
+    for elem in [("string", "string"), ("struct:Child", "Child")]:
+        ret_kind := elem.0
+        payload_kind := elem.1
+        # unretained element wrapped in a fresh optional shell before releasing `blk`
+        wrapped := "struct Child 1; struct Block 1; struct Holder 1; func bad_wrap 1 tuple; param self; iconst 1 0; store blk 1; load 2 self; field 3 2 0 list blocks; iconst 4 0; call 5 pith_list_get_value_strict struct:Block 2 3 4; call 6 pith_struct_retain void 1 5; store blk 5; load 7 blk; field 8 7 0 list items; iconst 9 0; call 10 pith_list_get_value_strict {ret_kind} 2 8 9; iconst 11 1; iconst 13 2; call 12 pith_struct_alloc tuple 1 13; sstore 12 0 11; sstore 12 1 10; load 14 blk; call 15 pith_struct_release void 1 14; ret 12; mark kind blk Block; mark kind self Holder; mark owns blk struct; endfunc"
+        assert_eq(check_borrows(facts, marked_ir_of(wrapped)), ["bad_wrap: `ret 12` uses 12, which `call 15 pith_struct_release void 1 14` can have dropped"])
+        # unretained optional shell returned directly after releasing `blk`
+        shell := "struct Child 1; struct Block 1; struct Holder 1; func bad_opt 1 tuple; param self; iconst 1 0; store blk 1; load 2 self; field 3 2 0 list blocks; iconst 4 0; call 5 pith_list_get_value_strict struct:Block 2 3 4; call 6 pith_struct_retain void 1 5; store blk 5; load 7 blk; field 8 7 0 list items; iconst 9 0; call 10 pith_list_get_opt tuple 2 8 9; mark payload 10 {payload_kind}; load 11 blk; call 12 pith_struct_release void 1 11; ret 10; mark kind blk Block; mark kind self Holder; mark owns blk struct; endfunc"
+        assert_eq(check_borrows(facts, marked_ir_of(shell)), ["bad_opt: `ret 10` uses 10, which `call 12 pith_struct_release void 1 11` can have dropped"])
+        # unretained optional shell stored through an owned local before releasing `blk`
+        stored := "struct Child 1; struct Block 1; struct Holder 1; func bad_stored_opt 1 tuple; param self; iconst 1 0; store blk 1; iconst 2 0; store opt 2; load 3 self; field 4 3 0 list blocks; iconst 5 0; call 6 pith_list_get_value_strict struct:Block 2 4 5; call 7 pith_struct_retain void 1 6; store blk 6; load 8 blk; field 9 8 0 list items; iconst 10 0; call 11 pith_list_get_opt tuple 2 9 10; mark payload 11 {payload_kind}; store opt 11; load 12 opt; load 13 blk; call 14 pith_struct_release void 1 13; ret 12; mark kind blk Block; mark kind opt tuple; mark kind self Holder; mark owns blk struct; mark owns opt tuple; endfunc"
+        assert_eq(check_borrows(facts, marked_ir_of(stored)), ["bad_stored_opt: `ret 12` uses 12, which `call 14 pith_struct_release void 1 13` can have dropped"])
+
+test "unknown-kind payload reads consult mark payload for scalars vs counted values":
+    facts := test_facts()!
+    for kind in ["float", "int", "bool"]:
+        # forwarding a borrowed `T!` field as `(flag, val)` before releasing `blk`
+        fwd := "struct Block 1; struct Holder 1; func fwd_res 1 result_reg; param self; iconst 1 0; store blk 1; load 2 self; field 3 2 0 list blocks; iconst 4 0; call 5 pith_list_get_value_strict struct:Block 2 3 4; call 6 pith_struct_retain void 1 5; store blk 5; load 7 blk; field 8 7 0 tuple res; mark payload 8 {kind} string; field 9 8 0 bool is_ok; store flag 9; brif 9 L1 L2; label L1; field 10 8 8 unknown ok; store val 10; jmp L3; label L2; field 11 8 16 unknown err; call 12 pith_cstring_retain void 1 11; store val 11; jmp L3; label L3; load 13 blk; call 14 pith_struct_release void 1 13; load 15 flag; load 16 val; ret2 15 16; mark kind blk Block; mark kind self Holder; mark owns blk struct; endfunc"
+        assert_eq(check_borrows(facts, marked_ir_of(fwd)).join("\n"), "")
+        # unwrapping an optional with `optval ... unknown value` when `mark payload` is scalar
+        unwrap := "struct Block 1; struct Holder 1; func unwrap_opt 1 tuple; param self; iconst 1 0; store blk 1; load 2 self; field 3 2 0 list blocks; iconst 4 0; call 5 pith_list_get_value_strict struct:Block 2 3 4; call 6 pith_struct_retain void 1 5; store blk 5; load 7 blk; field 8 7 0 tuple opt; mark payload 8 {kind}; optval 9 8 unknown value; iconst 10 1; iconst 12 2; call 11 pith_struct_alloc tuple 1 12; sstore 11 0 10; sstore 11 1 9; load 13 blk; call 14 pith_struct_release void 1 13; ret 11; mark kind blk Block; mark kind self Holder; mark owns blk struct; endfunc"
+        assert_eq(check_borrows(facts, marked_ir_of(unwrap)).join("\n"), "")
+    # counted `ok` payload without retain is still flagged
+    bad_fwd := "struct Block 1; struct Holder 1; func bad_fwd 1 result_reg; param self; iconst 1 0; store blk 1; load 2 self; field 3 2 0 list blocks; iconst 4 0; call 5 pith_list_get_value_strict struct:Block 2 3 4; call 6 pith_struct_retain void 1 5; store blk 5; load 7 blk; field 8 7 0 tuple res; mark payload 8 string string; field 9 8 0 bool is_ok; store flag 9; brif 9 L1 L2; label L1; field 10 8 8 unknown ok; store val 10; jmp L3; label L2; field 11 8 16 unknown err; call 12 pith_cstring_retain void 1 11; store val 11; jmp L3; label L3; load 13 blk; call 14 pith_struct_release void 1 13; load 15 flag; load 16 val; ret2 15 16; mark kind blk Block; mark kind self Holder; mark owns blk struct; endfunc"
+    assert_eq(check_borrows(facts, marked_ir_of(bad_fwd)), ["bad_fwd: `load 16 val` uses val, which `call 14 pith_struct_release void 1 13` can have dropped"])
+    # counted `optval ... unknown value` payload without retain is still flagged
+    bad_unwrap := "struct Block 1; struct Holder 1; func bad_unwrap 1 tuple; param self; iconst 1 0; store blk 1; load 2 self; field 3 2 0 list blocks; iconst 4 0; call 5 pith_list_get_value_strict struct:Block 2 3 4; call 6 pith_struct_retain void 1 5; store blk 5; load 7 blk; field 8 7 0 tuple opt; mark payload 8 string; optval 9 8 unknown value; iconst 10 1; iconst 12 2; call 11 pith_struct_alloc tuple 1 12; sstore 11 0 10; sstore 11 1 9; load 13 blk; call 14 pith_struct_release void 1 13; ret 11; mark kind blk Block; mark kind self Holder; mark owns blk struct; endfunc"
+    assert_eq(check_borrows(facts, marked_ir_of(bad_unwrap)), ["bad_unwrap: `ret 11` uses 11, which `call 14 pith_struct_release void 1 13` can have dropped"])

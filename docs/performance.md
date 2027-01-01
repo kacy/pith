@@ -11,7 +11,7 @@ helpers in `bench/` before relying on them on different hardware.
 
 ## Where Pith stands
 
-The current numbers come from the full suite run of 2026-12-31, at `ea093d51`,
+The current numbers come from the full suite run of 2027-01-01, at `0734d0b5`,
 in [bench/README.md](../bench/README.md). Each benchmark runs next to its Go
 1.27.5, Rust 1.100.1, GCC 16.2.1 (C/C++) and Blood 0.0.25 ports on a Ryzen 9
 9950X, pinned to half of its cores, and every program prints the same output.
@@ -24,48 +24,49 @@ catalog service, CLI tools and pure zstd):
 
 | Language | `compare.sh` (LLVM) | `compare.sh` (Cranelift) | All suites combined (LLVM) | All suites combined (Cranelift) |
 |---|---|---|---|---|
-| Go 1.27.5 | 54 of 63 faster (2.61x faster) | 51 of 64 faster (2.12x faster) | 71 of 95 faster (1.94x faster) | 69 of 96 faster (1.65x faster) |
-| Rust 1.100.1 | 42 of 64 faster (1.74x faster) | 36 of 65 faster (1.43x faster) | 77 of 113 faster (1.59x faster) | 67 of 114 faster (1.38x faster) |
-| Blood 0.0.25 | 4 of 16 faster (1.10x slower) | 1 of 16 faster (1.41x slower) | 21 of 50 faster (1.23x faster) | 17 of 50 faster (1.05x faster) |
-| C (GCC / GNU tools) | 14 of 20 faster (1.80x faster) | 12 of 21 faster (1.45x faster) | 45 of 60 faster (2.65x faster) | 43 of 61 faster (2.23x faster) |
-| C++ (GCC) | 13 of 17 faster (1.89x faster) | 11 of 17 faster (1.59x faster) | 13 of 17 faster (1.89x faster) | 11 of 17 faster (1.59x faster) |
+| Go 1.27.5 | 60 of 63 faster (2.92x faster) | 55 of 64 faster (2.39x faster) | 80 of 95 faster (2.13x faster) | 74 of 96 faster (1.81x faster) |
+| Rust 1.100.1 | 48 of 64 faster (1.96x faster) | 38 of 65 faster (1.60x faster) | 88 of 113 faster (1.75x faster) | 77 of 114 faster (1.51x faster) |
+| Blood 0.0.25 | 7 of 16 faster (1.06x slower) | 1 of 16 faster (1.31x slower) | 24 of 50 faster (1.27x faster) | 15 of 50 faster (1.10x faster) |
+| C (GCC / GNU tools) | 15 of 20 faster (1.85x faster) | 13 of 21 faster (1.52x faster) | 46 of 60 faster (2.80x faster) | 45 of 61 faster (2.36x faster) |
+| C++ (GCC) | 12 of 17 faster (2.14x faster) | 12 of 17 faster (1.80x faster) | 12 of 17 faster (2.14x faster) | 12 of 17 faster (1.80x faster) |
 
-These are median wall times (or throughput) from the same 2026-12-31 sweep:
+These are median wall times (or throughput) from the same 2027-01-01 sweep:
 
 | Workload | Pith | Pith with LLVM | Go | Rust |
 |---|---:|---:|---:|---:|
-| JSON decode, 20M small objects | 457 ms | 385 ms | 3875 ms | 1111 ms |
-| JSON walk (`list_walk`), 32 x 5k | 33.4 ms | 22.4 ms | 53.1 ms | 31.0 ms |
-| JSON encode, writer / DOM | 55.5 / 58.9 ms | 23.8 / 47.3 ms | 144 / 180 ms | 58.1 / 59.8 ms |
-| Regex matching, logs / search | 46.4 / 14.7 ms | 34.1 / 11.4 ms | 203 / 219 ms | 26.5 / 14.5 ms |
-| Gzip, encode / decode | 22.0 / 21.2 ms | 13.5 / 16.3 ms | 27.2 / 34.3 ms | 41.6 / 13.0 ms |
-| Protobuf, encode / decode | 60.9 / 94.8 ms | 43.9 / 79.0 ms | 57.7 / 64.8 ms | 35.7 / 85.1 ms |
-| TLS 1.3 on loopback, 200 handshakes / 256 MiB | 48.4 / 53.0 ms | 44.8 / 53.0 ms | 95.8 / 64.4 ms | 36.9 / 50.6 ms |
-| HTTP head parsing, 1M requests | 231 ms | 146 ms | 505 ms | 127 ms |
-| Sort 100k, 30 rounds, ints / strings | 84.6 / 154 ms | 64.1 / 108 ms | 514 / 658 ms | 62.1 / 322 ms |
-| Event ledger, 200k events | 58.5 ms | 50.4 ms | 98.6 ms | 52.9 ms |
-| Std pipeline, 50k records | 51.5 ms | 41.0 ms | 88.0 ms | 57.8 ms |
-| Levenshtein, 6,320 pairs | 1243 ms | 1136 ms | 1283 ms | 1126 ms |
-| Search index (BM25), single / 16 workers | 351 / 258 ms | 297 / 204 ms | 362 / 249 ms | 307 / 205 ms |
-| Map updates, 100M int / 50M string | 322 / 290 ms | 260 / 240 ms | 678 / 511 ms | 722 / 467 ms |
-| Map churn, int / string keys | 120 / 76.4 ms | 79.8 / 47.5 ms | 208 / 137 ms | 197 / 193 ms |
-| Expression tree (`ast_eval`) | 120 ms | 113 ms | 89.4 ms | 129 ms |
-| Closure calls / error handling | 29.7 / 161 ms | 29.6 / 138 ms | 60.0 / 184 ms | 42.6 / 157 ms |
-| Channel fan-out, 1M messages | 22.8 ms | 20.3 ms | 49.1 ms | 492 ms |
-| Task ping-pong, 2M rounds | 297 ms | 247 ms | 317 ms | 521 ms |
-| 2M tasks from main | 410 ms | 398 ms | 245 ms | 398 ms |
-| SHA-512, 256 MB (hash only) | 247 ms | 250 ms | 192 ms | 219 ms |
-| HTTP server at 32 / 256 connections | 1.27M / 1.99M req/s, p99 48 / 192 us | 1.19M / 2.13M req/s, p99 47 / 188 us | 747k / 978k req/s, p99 302 / 1970 us | 1.10M / 1.74M req/s, p99 81 / 274 us |
-| gRPC unary calls, 16 B, 8 at once | 120.5k/s | 124.2k/s | 116.0k/s (grpc-go) | 94.0k/s (tonic) |
-| API gateway, forwarding, 64 / 256 / 1024 connections | 664k / 674k / 638k req/s | 707k / 736k / 695k req/s | 268k / 385k / 338k req/s | 570k / 750k / 870k req/s (hyper) |
-| KV cache, `1:128` / `16:32` / `16:128` | 2.08M / 13.55M / 21.12M ops/s | 2.08M / 12.63M / 23.24M ops/s | 2.09M / 15.39M / 27.57M ops/s | 1.51M / 15.05M / 20.64M ops/s |
+| JSON decode, 20M small objects | 456 ms | 369 ms | 3852 ms | 1126 ms |
+| JSON walk (`list_walk`), 32 x 5k | 32.3 ms | 22.0 ms | 52.7 ms | 30.3 ms |
+| JSON encode, writer / DOM | 43.7 / 55.3 ms | 23.7 / 47.5 ms | 144 / 179 ms | 57.5 / 58.9 ms |
+| Regex matching, logs / search | 33.7 / 13.3 ms | 26.0 / 10.6 ms | 201 / 217 ms | 25.9 / 14.3 ms |
+| Gzip, encode / decode | 21.8 / 16.1 ms | 12.5 / 12.8 ms | 27.4 / 32.7 ms | 41.1 / 12.7 ms |
+| Protobuf, encode / decode | 39.6 / 89.9 ms | 27.8 / 64.3 ms | 58.2 / 64.7 ms | 39.0 / 84.6 ms |
+| TLS 1.3 on loopback, 200 handshakes / 256 MiB | 50.6 / 64.0 ms | 44.8 / 63.3 ms | 97.6 / 76.7 ms | 37.7 / 63.5 ms |
+| HTTP head parsing, 1M requests | 139 ms | 102 ms | 501 ms | 126 ms |
+| Sort 100k, 30 rounds, ints / strings | 86.8 / 155 ms | 62.6 / 108 ms | 512 / 656 ms | 62.5 / 321 ms |
+| Event ledger, 200k events | 55.1 ms | 48.2 ms | 98.8 ms | 52.2 ms |
+| Std pipeline, 50k records | 47.0 ms | 38.8 ms | 84.5 ms | 57.1 ms |
+| Levenshtein, 6,320 pairs | 1240 ms | 1136 ms | 1281 ms | 1125 ms |
+| Search index (BM25), single / 16 workers | 346 / 254 ms | 302 / 204 ms | 361 / 247 ms | 305 / 204 ms |
+| Map updates, 100M int / 50M string | 288 / 293 ms | 258 / 232 ms | 677 / 520 ms | 706 / 469 ms |
+| Map churn, int / string keys | 109 / 69.2 ms | 79.3 / 47.0 ms | 205 / 136 ms | 197 / 190 ms |
+| Expression tree (`ast_eval`) | 117 ms | 108 ms | 88.6 ms | 128 ms |
+| Closure calls / error handling | 29.8 / 158 ms | 29.6 / 138 ms | 59.4 / 186 ms | 42.4 / 150 ms |
+| Channel fan-out, 1M messages | 22.1 ms | 20.1 ms | 49.2 ms | 479 ms |
+| Task ping-pong, 2M rounds | 269 ms | 247 ms | 313 ms | 510 ms |
+| 2M tasks from main | 168 ms | 165 ms | 244 ms | 395 ms |
+| SHA-512, 256 MB (hash only) | 170 ms | 170 ms | 190 ms | 219 ms |
+| HTTP server at 32 / 256 connections | 1.25M / 1.99M req/s, p99 49 / 212 us | 1.25M / 2.12M req/s, p99 49 / 186 us | 750k / 982k req/s, p99 298 / 1970 us | 1.08M / 1.73M req/s, p99 79 / 278 us |
+| gRPC unary calls, 16 B, 8 at once | 122.7k/s | 126.6k/s | 116.9k/s (grpc-go) | 94.1k/s (tonic) |
+| API gateway, forwarding, 64 / 256 / 1024 connections | 679k / 697k / 658k req/s | 724k / 752k / 710k req/s | 267k / 385k / 340k req/s | 574k / 749k / 878k req/s (hyper) |
+| KV cache, `1:128` / `16:32` / `16:128` | 2.09M / 15.86M / 25.27M ops/s | 2.10M / 15.90M / 26.28M ops/s | 2.09M / 15.42M / 27.66M ops/s | 1.51M / 15.04M / 20.75M ops/s |
 
-Pith is slower than Go on protobuf decoding, recursive enum trees, reference
-cycles, pure zstd, spawning many tasks from the main thread, and KV traffic in
-batches. The default build is slower than Rust on nearly half of the compute
-rows, and both builds trail `hyper` on plain gateway throughput at 1024
-connections (with lower p99 and 38% less memory). The Go and Rust versions were
-written for this project; faster ports are welcome.
+Pith is slower than Go on recursive enum trees, reference cycles, pure zstd,
+one-request-per-connection catalog latency, and pipelined KV at 128 connections
+(plus protobuf decoding under Cranelift). The default build is slower than Rust
+on 27 of 65 compute rows, LLVM trails Rust by more than 2% on 8 of 64, and both
+builds trail `hyper` on plain gateway throughput at 1024 connections (with
+lower p99 and 40% less memory). The Go and Rust versions were written for this
+project; faster ports are welcome.
 
 ## Against Blood
 
@@ -74,26 +75,29 @@ written for this project; faster ports are welcome.
 on 17 rows and five command-line tools.
 
 Without `tight_loop`, which LLVM replaces with a formula, Pith's LLVM build
-takes 1.10 times as long as Blood across the 16 standard rows (geometric mean),
-and the default build 1.41 times. Written with [fixed-size arrays](arrays.md),
-as Blood's port is, `nbody_array` matches Blood under LLVM (114.4 vs 113.2 ms)
-and brings the 16-row geometric mean to 1.06 times Blood. The LLVM build is
-faster than Blood on `map_update/string_100k`, `json_encode/writer`,
-`map_churn/string_struct` (0.93x after inline struct values in maps landed in
-`#1695`) and `ast_eval`, and within 1% of it on `mandelbrot`,
-`map_update/string_1k`, `map_update/string` and `spectral_norm`. The remaining
-gaps are `nbody` with dynamic lists (1.78x), `binary_trees` (1.65x),
-`map_churn/int_struct` (1.39x) and `levenshtein` (1.28x).
+takes 1.06 times as long as Blood across the 16 standard rows (geometric mean),
+and the default build 1.31 times. Written with [fixed-size arrays](arrays.md),
+as Blood's port is, `nbody_array` matches Blood under LLVM (113.6 vs 112.8 ms)
+and brings the 16-row geometric mean to 1.05 times Blood. Even with dynamic
+lists, `nbody` dropped from 1.78x to 1.05x Blood (117.9 vs 112.8 ms) after
+nested bounds-check elimination and TBAA updates (`#1709`). The LLVM build is
+faster than Blood on 7 of the 16 standard rows (`map_update/string_100k`,
+`json_encode/writer`, `map_churn/string_struct`, `ast_eval`,
+`map_update/string`, `map_update/string_1k`, and `mandelbrot`), and within 2%
+on `spectral_norm`. The largest remaining gaps are `binary_trees` (1.62x),
+`map_churn/int_struct` (1.37x), `levenshtein` (1.28x), and
+`search_index/single` (1.21x).
 
 Across all 34 command-line tool workloads, Pith LLVM is faster than Blood's
-tools on 17 of 34 and 1.42x faster on average (21 of 50 and 1.23x faster when
-combined with `compare.sh`). `pawk` beats `bawk2` on every row, `pjq` is 6.7 to
-13.8 times faster than `bjq` on totals, `pdu` is 2.2 to 2.4 times faster than
-`bdu` in `/usr/include`, and `pgrep` matches or beats `bgrep` on five of six
-100 MB log rows. Blood's `bgrep` and `bfd` remain ahead on `/usr/include`
-directory walks, and `bjq` stays 1% to 10% ahead of `pjq` when printing
-records. Blood has no ports in the server suites, so those tables have Pith, Go
-and Rust only.
+tools on 17 of 34 and 1.45x faster on average (24 of 50 and 1.27x faster when
+combined with `compare.sh`). `pawk` beats `bawk2` on every row, `pjq` is 6.8 to
+13.4 times faster than `bjq` on totals and edges ahead on `extract -r`, `pdu`
+is 2.4 to 2.7 times faster than `bdu` in `/usr/include`, and `pgrep` beats
+`bgrep` on four of six 100 MB log rows while beating `rg` on all 11 rows.
+Blood's `bgrep` and `bfd` stay ahead on `/usr/include` directory walks, and
+`bjq` stays 7% to 13% ahead of `pjq` on `project -c` and `array extract -r`.
+Blood has no ports in the server suites, so those tables have Pith, Go and Rust
+only.
 
 Blood's builds need a CPU with AVX2 by default, and Pith's run on any x86-64 CPU.
 That accounts for little of the gap. On 2026-12-27, when the LLVM build took 1.37
@@ -108,9 +112,9 @@ machine's own.
     pith build --release app.pith
 
 `pith run`, `pith test` and `pith package build` take the option too. Over 69
-rows of the suite on 2026-12-31, a release build takes 18% less time than a
-default one on average (0.82x). It is more than 3% faster on 53 of them and more
-than 3% slower on 4. It also takes longer to compile, so the default build is
+rows of the suite on 2027-01-01, a release build takes 17% less time than a
+default one on average (0.83x). It is more than 3% faster on 59 of them and more
+than 3% slower on 3. It also takes longer to compile, so the default build is
 the better one while you work on a program.
 
 LLVM is not part of Pith. Install version 19 or later first:

@@ -27,7 +27,7 @@ pith build tools/pawk/pawk.pith
 
 ## Benchmarks
 
-These are medians of 7 runs in milliseconds from 2026-12-31 (`ea093d51`) on a
+These are medians of 7 runs in milliseconds from 2027-01-01 (`0734d0b5`) on a
 Ryzen 9 9950X, start of the process included. `bench/tools_bench.py` runs the
 programs in turns, writes their output to a pipe, and checks that it matches.
 "LLVM" is the tool built with `pith build --release`. The other programs
@@ -36,16 +36,16 @@ are Blood 0.0.25's `bawk2` and GNU awk 5.4.1. The input is a TSV file with
 
 | workload | Cranelift | LLVM | bawk2 | gawk |
 |---|---:|---:|---:|---:|
-| filter, count | 18.09 | 11.84 | 24.24 | 68.65 |
-| filter, sum | 20.21 | 13.61 | 26.57 | 79.04 |
-| filter, sum (8 workers) | 10.69 | 9.98 | 26.41 | 80.31 |
-| filter, print | 24.28 | 16.74 | 28.47 | 85.26 |
-| filter, sum, gsub | 23.80 | 15.52 | 57.98 | 150.38 |
-| filter, sum, gsub (8 workers) | 11.52 | 10.14 | 56.36 | 152.90 |
+| filter, count | 16.45 | 11.85 | 23.95 | 70.38 |
+| filter, sum | 18.73 | 13.93 | 26.13 | 79.37 |
+| filter, sum (8 workers) | 10.66 | 9.75 | 26.46 | 79.37 |
+| filter, print | 23.02 | 16.20 | 27.27 | 84.06 |
+| filter, sum, gsub | 22.14 | 15.61 | 57.39 | 152.61 |
+| filter, sum, gsub (8 workers) | 11.48 | 10.13 | 57.12 | 152.45 |
 
 `pawk` has `--where`, `--sum`, `--gsub` and `--print`, and the other two run
-whole awk programs. With one worker it is 1.2 to 2.4 times as fast as `bawk2`
-(1.7 to 3.7 with LLVM) and 3.5 to 6.3 times as fast as `gawk` (5.1 to 9.7 with
+whole awk programs. With one worker it is 1.2 to 2.6 times as fast as `bawk2`
+(1.7 to 3.7 with LLVM) and 3.7 to 6.9 times as fast as `gawk` (5.2 to 9.8 with
 LLVM, and up to 15.1 with 8 workers).
 
 ## Testing

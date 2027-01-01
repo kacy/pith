@@ -113,46 +113,46 @@ It is short, and it builds one program from the first line to a running server.
 ## Performance
 
 Pith is ahead of Go and Rust on most of the project's benchmark suite, and
-behind on some of it. These are median wall times from 2026-12-31 (`ea093d51`)
+behind on some of it. These are median wall times from 2027-01-01 (`0734d0b5`)
 on a Ryzen 9 9950X, pinned to eight cores (16 hardware threads). "Pith" is the
 default build, and "Pith with LLVM" is `pith build --release`, which needs LLVM
 installed ([docs/performance.md](docs/performance.md#release-builds)):
 
 | Workload | Pith | Pith with LLVM | Go | Rust |
 |---|---:|---:|---:|---:|
-| JSON decode, 20M small objects | 457 ms | 385 ms | 3875 ms | 1111 ms |
-| JSON encode, streaming writer | 55.5 ms | 23.8 ms | 144 ms | 58.1 ms |
-| Regex matching, log lines | 46.4 ms | 34.1 ms | 203 ms | 26.5 ms |
-| Sort 100k ints, 30 rounds | 84.6 ms | 64.1 ms | 514 ms | 62.1 ms |
-| Levenshtein distance, 6,320 pairs | 1243 ms | 1136 ms | 1283 ms | 1126 ms |
-| Search index (BM25), single thread | 351 ms | 297 ms | 362 ms | 307 ms |
-| SHA-512, 256 MB (hash only) | 247 ms | 250 ms | 192 ms | 219 ms |
-| Spawn and await 2M tasks from main | 410 ms | 398 ms | 245 ms | 398 ms |
-| HTTP server, 256 connections | 1.99M req/s | 2.13M req/s | 978k req/s (net/http) | 1.74M req/s (hyper) |
-| gRPC unary calls, 16 B, 8 at once | 120.5k/s | 124.2k/s | 116.0k/s (grpc-go) | 94.0k/s (tonic) |
+| JSON decode, 20M small objects | 456 ms | 369 ms | 3852 ms | 1126 ms |
+| JSON encode, streaming writer | 43.7 ms | 23.7 ms | 144 ms | 57.5 ms |
+| Regex matching, log lines | 33.7 ms | 26.0 ms | 201 ms | 25.9 ms |
+| Sort 100k ints, 30 rounds | 86.8 ms | 62.6 ms | 512 ms | 62.5 ms |
+| Levenshtein distance, 6,320 pairs | 1240 ms | 1136 ms | 1281 ms | 1125 ms |
+| Search index (BM25), single thread | 346 ms | 302 ms | 361 ms | 305 ms |
+| SHA-512, 256 MB (hash only) | 170 ms | 170 ms | 190 ms | 219 ms |
+| Spawn and await 2M tasks from main | 168 ms | 165 ms | 244 ms | 395 ms |
+| HTTP server, 256 connections | 1.99M req/s | 2.12M req/s | 982k req/s (net/http) | 1.73M req/s (hyper) |
+| gRPC unary calls, 16 B, 8 at once | 122.7k/s | 126.6k/s | 116.9k/s (grpc-go) | 94.1k/s (tonic) |
 
 Across the full cross-language suite (`bench/compare.sh`), Pith with LLVM is
-faster than Go on 54 of 63 rows (2.61x faster on average, geometric mean),
-faster than Rust on 42 of 64 (1.74x faster), faster than C on 14 of 20 (1.80x
-faster), faster than C++ on 13 of 17 (1.89x faster), and 1.10x slower than
-Blood 0.0.25 across 16 rows (1.06x slower using fixed-size arrays in `nbody`).
+faster than Go on 60 of 63 rows (2.92x faster on average, geometric mean),
+faster than Rust on 48 of 64 (1.96x faster), faster than C on 15 of 20 (1.85x
+faster), faster than C++ on 12 of 17 (2.14x faster), and 1.06x slower than
+Blood 0.0.25 across 16 rows (1.05x slower using fixed-size arrays in `nbody`).
 Combining compute, servers, CLI tools and pure zstd, Pith with LLVM is faster
-than Go on 71 of 95 rows (1.94x faster), Rust on 77 of 113 (1.59x faster),
-Blood on 21 of 50 (1.23x faster), C/GNU tools on 45 of 60 (2.65x faster) and
-C++ on 13 of 17 (1.89x faster).
+than Go on 80 of 95 rows (2.13x faster), Rust on 88 of 113 (1.75x faster),
+Blood on 24 of 50 (1.27x faster), C/GNU tools on 46 of 60 (2.80x faster) and
+C++ on 12 of 17 (2.14x faster).
 
-Pith is slower than Go on protobuf decoding, recursive enum trees, reference
-cycles, pure zstd, pipelined KV batches and spawning many tasks from the main
-thread, and behind Blood on `binary_trees` and `map_churn/int_struct`. All
+Pith is slower than Go on recursive enum trees, reference cycles, pure zstd,
+one-request-per-connection catalog latency and 128-connection pipelined KV
+batches, and behind Blood on `binary_trees` and `map_churn/int_struct`. All
 numbers come from one machine with clients and servers on loopback. The Go and
 Rust versions were written for this project, so they may not be the fastest
 possible versions; faster ports are welcome. The full tables, with C, C++ and
 Blood, and the commands to rerun them are in [bench/README.md](bench/README.md),
 and [docs/performance.md](docs/performance.md) covers how they are measured.
 
-On the same machine, on 2026-12-31, hello world compiled in 0.04 seconds, the
-HTTP benchmark server in 0.41 seconds, and the compiler itself in 3.45 seconds
-with Cranelift (0.07, 0.72 and 5.18 seconds with LLVM).
+On the same machine, on 2027-01-01, hello world compiled in 0.04 seconds, the
+HTTP benchmark server in 0.46 seconds, and the compiler itself in 8.13 seconds
+with Cranelift (0.07, 0.91 and 9.65 seconds with LLVM).
 
 ## What it does not do yet
 

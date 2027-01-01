@@ -471,6 +471,75 @@ impl Writer:
         if cnt > 0:
             buf.write_word(word, cnt)
 
+    # write a packed repeated bool field without Result boxing. omits the field when empty.
+    pub fn put_packed_bools(field: Int, values: List[Bool]):
+        n := values.len()
+        if n == 0:
+            return
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n)
+        for v in values:
+            self.buf.write_word(if v: 1 else: 0, 1)
+
+    # write a packed repeated float field without Result boxing. omits the field when empty.
+    pub fn put_packed_floats(field: Int, values: List[Float]):
+        n := values.len()
+        if n == 0:
+            return
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n * 4)
+        for v in values:
+            self.buf.write_word(float32_bits(v), 4)
+
+    # write a packed repeated double field without Result boxing. omits the field when empty.
+    pub fn put_packed_doubles(field: Int, values: List[Float]):
+        n := values.len()
+        if n == 0:
+            return
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n * 8)
+        for v in values:
+            self.buf.write_word(float_to_bits(v), 8)
+
+    # write a packed repeated fixed32 field without Result boxing. omits the field when empty.
+    pub fn put_packed_fixed32(field: Int, values: List[Int]):
+        n := values.len()
+        if n == 0:
+            return
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n * 4)
+        for v in values:
+            self.buf.write_word(v, 4)
+
+    # write a packed repeated sfixed32 field without Result boxing. omits the field when empty.
+    pub fn put_packed_sfixed32(field: Int, values: List[Int]):
+        self.put_packed_fixed32(field, values)
+
+    # write a packed repeated fixed64 field without Result boxing. omits the field when empty.
+    pub fn put_packed_fixed64(field: Int, values: List[Int]):
+        n := values.len()
+        if n == 0:
+            return
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, n * 8)
+        for v in values:
+            self.buf.write_word(v, 8)
+
+    # write a packed repeated sfixed64 field without Result boxing. omits the field when empty.
+    pub fn put_packed_sfixed64(field: Int, values: List[Int]):
+        self.put_packed_fixed64(field, values)
+
+    # write a packed repeated zigzag sint32 field without Result boxing. omits the field when empty.
+    pub fn put_packed_sint32(field: Int, values: List[Int]):
+        self.put_packed_sint64(field, values)
+
+    # write a packed repeated zigzag sint64 field without Result boxing. omits the field when empty.
+    pub fn put_packed_sint64(field: Int, values: List[Int]):
+        n := values.len()
+        if n == 0:
+            return
+        mut total_len := 0
+        for v in values:
+            total_len = total_len.wrapping_add(varint_encoded_len(zigzag_encode(v)))
+        buf_write_tag_and_varint(self.buf, field, WIRE_LEN, total_len)
+        for v in values:
+            buf_write_varint(self.buf, zigzag_encode(v))
+
     # write a base-128 varint. a 64-bit value takes at most ten bytes; negative
     # ints are encoded as their full two's-complement width, matching how
     # protobuf sign-extends an int32/int64.
@@ -589,6 +658,51 @@ impl Writer:
     # allocating an intermediate Writer or Bytes buffer.
     pub fn write_packed_varints(field: Int, values: List[Int]) -> Bool!ProtoError:
         self.put_packed_varints(field, values)
+        return true
+
+    # write a packed repeated bool field. omits the field when empty per proto3.
+    pub fn write_packed_bools(field: Int, values: List[Bool]) -> Bool!ProtoError:
+        self.put_packed_bools(field, values)
+        return true
+
+    # write a packed repeated float field (little-endian 32-bit ieee754). omits when empty.
+    pub fn write_packed_floats(field: Int, values: List[Float]) -> Bool!ProtoError:
+        self.put_packed_floats(field, values)
+        return true
+
+    # write a packed repeated double field (little-endian 64-bit ieee754). omits when empty.
+    pub fn write_packed_doubles(field: Int, values: List[Float]) -> Bool!ProtoError:
+        self.put_packed_doubles(field, values)
+        return true
+
+    # write a packed repeated fixed32 field (little-endian 32-bit). omits when empty.
+    pub fn write_packed_fixed32(field: Int, values: List[Int]) -> Bool!ProtoError:
+        self.put_packed_fixed32(field, values)
+        return true
+
+    # write a packed repeated sfixed32 field (little-endian 32-bit). omits when empty.
+    pub fn write_packed_sfixed32(field: Int, values: List[Int]) -> Bool!ProtoError:
+        self.put_packed_sfixed32(field, values)
+        return true
+
+    # write a packed repeated fixed64 field (little-endian 64-bit). omits when empty.
+    pub fn write_packed_fixed64(field: Int, values: List[Int]) -> Bool!ProtoError:
+        self.put_packed_fixed64(field, values)
+        return true
+
+    # write a packed repeated sfixed64 field (little-endian 64-bit). omits when empty.
+    pub fn write_packed_sfixed64(field: Int, values: List[Int]) -> Bool!ProtoError:
+        self.put_packed_sfixed64(field, values)
+        return true
+
+    # write a packed repeated zigzag sint32 field. omits when empty.
+    pub fn write_packed_sint32(field: Int, values: List[Int]) -> Bool!ProtoError:
+        self.put_packed_sint32(field, values)
+        return true
+
+    # write a packed repeated zigzag sint64 field. omits when empty.
+    pub fn write_packed_sint64(field: Int, values: List[Int]) -> Bool!ProtoError:
+        self.put_packed_sint64(field, values)
         return true
 
     # the encoded bytes so far. the writer is still usable after this.
@@ -1328,6 +1442,147 @@ impl Reader:
         self.pos = end
         return out
 
+    fn read_packed_len() -> Int!ProtoError:
+        length := self.read_varint()!
+        if length < 0:
+            fail proto_fail("negative length")
+        bound := self.bound()
+        dlen := self.data.len()
+        avail_end := if bound < dlen: bound else: dlen
+        if self.pos < 0 or length > avail_end - self.pos:
+            fail proto_fail("unexpected end of buffer")
+        return length
+
+    fn read_varint_until(end: Int) -> Int!ProtoError:
+        mut pos := self.pos
+        if pos >= end:
+            fail proto_fail("unexpected end of buffer")
+        b0 := self.data[pos]
+        if b0 < 128:
+            self.pos = pos + 1
+            return b0
+        pos += 1
+        if pos >= end:
+            fail proto_fail("unexpected end of buffer")
+        b1 := self.data[pos]
+        if b1 < 128:
+            self.pos = pos + 1
+            return bit_or(bit_and(b0, 127), bit_shl(b1, 7))
+        mut result := bit_or(bit_and(b0, 127), bit_shl(bit_and(b1, 127), 7))
+        mut shift := 14
+        pos += 1
+        while shift <= 63:
+            if pos >= end:
+                fail proto_fail("unexpected end of buffer")
+            b := self.data[pos]
+            pos += 1
+            chunk := bit_and(b, 127)
+            if shift == 63 and chunk > 1:
+                fail proto_fail("varint out of range")
+            result = bit_or(result, bit_shl(chunk, shift))
+            if b < 128:
+                self.pos = pos
+                return result
+            shift += 7
+        fail proto_fail("varint too long")
+
+    # read a packed repeated bool field (varints inside the delimited slice).
+    pub fn read_packed_bools() -> List[Bool]!ProtoError:
+        length := self.read_packed_len()!
+        end := self.pos + length
+        mut out: List[Bool] := []
+        while self.pos < end:
+            out.push(self.read_varint_until(end)! != 0)
+        return out
+
+    # read a packed repeated float field (little-endian 32-bit ieee754, widened to Float).
+    pub fn read_packed_floats() -> List[Float]!ProtoError:
+        length := self.read_packed_len()!
+        if length % 4 != 0:
+            fail proto_fail("packed float length is not a multiple of 4")
+        mut pos := self.pos
+        end := pos + length
+        mut out: List[Float] := []
+        while pos < end:
+            out.push(float32_from_bits(bytes.read_word(self.data, pos, 4)))
+            pos += 4
+        self.pos = end
+        return out
+
+    # read a packed repeated double field (little-endian 64-bit ieee754).
+    pub fn read_packed_doubles() -> List[Float]!ProtoError:
+        length := self.read_packed_len()!
+        if length % 8 != 0:
+            fail proto_fail("packed double length is not a multiple of 8")
+        mut pos := self.pos
+        end := pos + length
+        mut out: List[Float] := []
+        while pos < end:
+            out.push(float_from_bits(bytes.read_word(self.data, pos, 8)))
+            pos += 8
+        self.pos = end
+        return out
+
+    # read a packed repeated fixed32 field (unsigned little-endian 32-bit).
+    pub fn read_packed_fixed32() -> List[Int]!ProtoError:
+        length := self.read_packed_len()!
+        if length % 4 != 0:
+            fail proto_fail("packed fixed32 length is not a multiple of 4")
+        mut pos := self.pos
+        end := pos + length
+        mut out: List[Int] := []
+        while pos < end:
+            out.push(bytes.read_word(self.data, pos, 4))
+            pos += 4
+        self.pos = end
+        return out
+
+    # read a packed repeated sfixed32 field (signed little-endian 32-bit).
+    pub fn read_packed_sfixed32() -> List[Int]!ProtoError:
+        length := self.read_packed_len()!
+        if length % 4 != 0:
+            fail proto_fail("packed sfixed32 length is not a multiple of 4")
+        mut pos := self.pos
+        end := pos + length
+        mut out: List[Int] := []
+        while pos < end:
+            raw := bytes.read_word(self.data, pos, 4)
+            out.push(if raw >= 2147483648: raw - 4294967296 else: raw)
+            pos += 4
+        self.pos = end
+        return out
+
+    # read a packed repeated fixed64 field (little-endian 64-bit).
+    pub fn read_packed_fixed64() -> List[Int]!ProtoError:
+        length := self.read_packed_len()!
+        if length % 8 != 0:
+            fail proto_fail("packed fixed64 length is not a multiple of 8")
+        mut pos := self.pos
+        end := pos + length
+        mut out: List[Int] := []
+        while pos < end:
+            out.push(bytes.read_word(self.data, pos, 8))
+            pos += 8
+        self.pos = end
+        return out
+
+    # read a packed repeated sfixed64 field (signed little-endian 64-bit).
+    pub fn read_packed_sfixed64() -> List[Int]!ProtoError:
+        return self.read_packed_fixed64()
+
+    # read a packed repeated zigzag sint32 field.
+    pub fn read_packed_sint32() -> List[Int]!ProtoError:
+        return self.read_packed_sint64()
+
+    # read a packed repeated zigzag sint64 field.
+    pub fn read_packed_sint64() -> List[Int]!ProtoError:
+        length := self.read_packed_len()!
+        end := self.pos + length
+        mut out: List[Int] := []
+        while self.pos < end:
+            out.push(zigzag_decode(self.read_varint_until(end)!))
+        return out
+
     # skip an unknown field of the given wire type, advancing the cursor
     # directly without allocating a discarded slice.
     pub fn skip(wire: Int) -> Bool!ProtoError:
@@ -1747,3 +2002,238 @@ test "size_varint matches encoded byte count at every 7-bit boundary":
         buf_write_varint(buf, v)
         assert_eq(size_varint(v), buf.len())
         buf.free()
+
+test "packed writers omit empty lists per proto3":
+    w := writer()
+    w.put_packed_floats(1, [])
+    w.write_packed_floats(2, [])!
+    w.put_packed_doubles(3, [])
+    w.write_packed_doubles(4, [])!
+    w.put_packed_bools(5, [])
+    w.write_packed_bools(6, [])!
+    w.put_packed_fixed32(7, [])
+    w.write_packed_fixed32(8, [])!
+    w.put_packed_sfixed32(9, [])
+    w.write_packed_sfixed32(10, [])!
+    w.put_packed_fixed64(11, [])
+    w.write_packed_fixed64(12, [])!
+    w.put_packed_sfixed64(13, [])
+    w.write_packed_sfixed64(14, [])!
+    w.put_packed_sint32(15, [])
+    w.write_packed_sint32(16, [])!
+    w.put_packed_sint64(17, [])
+    w.write_packed_sint64(18, [])!
+    assert_eq(w.bytes().len(), 0)
+    w.free()
+
+test "packed floats round-trip single, multi, negative zero, inf, and nan":
+    neg_zero := float_from_bits(bit_shl(1, 63))
+    pos_inf := float_from_bits(0x7ff0000000000000)
+    neg_inf := float_from_bits(bit_or(bit_shl(1, 63), 0x7ff0000000000000))
+    qnan := float_from_bits(0x7ff8000000000000)
+    qnan_payload := float_from_bits(0x7ff8123400000000)
+
+    # single element canonical hex: field 1, wire 2 (0a), len 4 (04), 1.5f (00 00 c0 3f)
+    w1 := writer()
+    w1.write_packed_floats(1, [1.5])!
+    assert_eq(encoding.to_hex(w1.bytes()), "0a040000c03f")
+    r1 := reader(w1.bytes())
+    tag1 := r1.read_tag()!
+    assert_eq(tag1.field, 1)
+    assert_eq(tag1.wire, WIRE_LEN)
+    assert_eq(r1.read_packed_floats()!, [1.5])
+    assert(r1.at_end())
+    w1.free()
+
+    # multi-element including -0.0, negatives, +/-inf, and NaN payloads
+    vals := [0.0, neg_zero, -2.5, 1.5, pos_inf, neg_inf, qnan, qnan_payload]
+    w2 := writer()
+    w2.put_packed_floats(3, vals)
+    data := w2.bytes()
+    w2.free()
+    assert_eq(data.len(), 2 + vals.len() * 4)
+    r2 := reader(data)
+    tag2 := r2.read_tag()!
+    assert_eq(tag2.field, 3)
+    assert_eq(tag2.wire, WIRE_LEN)
+    got := r2.read_packed_floats()!
+    assert(r2.at_end())
+    assert_eq(got.len(), vals.len())
+    for i in 0..vals.len():
+        assert_eq(float_to_bits(got[i]), float_to_bits(vals[i]))
+
+    # empty zero-length packed payload on wire decodes to []
+    r3 := reader(bytes_of([0x0a, 0x00]))
+    r3.read_tag()!
+    assert_eq(r3.read_packed_floats()!.len(), 0)
+    assert(r3.at_end())
+
+test "packed doubles round-trip single, multi, negative zero, inf, and nan":
+    neg_zero := float_from_bits(bit_shl(1, 63))
+    pos_inf := float_from_bits(0x7ff0000000000000)
+    neg_inf := float_from_bits(bit_or(bit_shl(1, 63), 0x7ff0000000000000))
+    qnan := float_from_bits(0x7ff8000000000000)
+    qnan_payload := float_from_bits(0x7ff8123456789abc)
+
+    # single element canonical hex: field 2, wire 2 (12), len 8 (08), 1.5d (000000000000f83f)
+    w1 := writer()
+    w1.write_packed_doubles(2, [1.5])!
+    assert_eq(encoding.to_hex(w1.bytes()), "1208000000000000f83f")
+    r1 := reader(w1.bytes())
+    tag1 := r1.read_tag()!
+    assert_eq(tag1.field, 2)
+    assert_eq(tag1.wire, WIRE_LEN)
+    assert_eq(r1.read_packed_doubles()!, [1.5])
+    assert(r1.at_end())
+    w1.free()
+
+    vals := [0.0, neg_zero, -3.141592653589793, 1.0e200, pos_inf, neg_inf, qnan, qnan_payload]
+    w2 := writer()
+    w2.put_packed_doubles(4, vals)
+    data := w2.bytes()
+    w2.free()
+    assert_eq(data.len(), 2 + vals.len() * 8)
+    r2 := reader(data)
+    r2.read_tag()!
+    got := r2.read_packed_doubles()!
+    assert(r2.at_end())
+    assert_eq(got.len(), vals.len())
+    for i in 0..vals.len():
+        assert_eq(float_to_bits(got[i]), float_to_bits(vals[i]))
+
+    # empty zero-length packed payload on wire decodes to []
+    r3 := reader(bytes_of([0x12, 0x00]))
+    r3.read_tag()!
+    assert_eq(r3.read_packed_doubles()!.len(), 0)
+    assert(r3.at_end())
+
+test "packed bools round-trip and decode multi-byte varints":
+    # single bool
+    w1 := writer()
+    w1.write_packed_bools(1, [true])!
+    assert_eq(encoding.to_hex(w1.bytes()), "0a0101")
+    r1 := reader(w1.bytes())
+    r1.read_tag()!
+    assert_eq(r1.read_packed_bools()!, [true])
+    w1.free()
+
+    # multi-element
+    w2 := writer()
+    w2.put_packed_bools(2, [true, false, true, false, false])
+    assert_eq(encoding.to_hex(w2.bytes()), "12050100010000")
+    r2 := reader(w2.bytes())
+    r2.read_tag()!
+    assert_eq(r2.read_packed_bools()!, [true, false, true, false, false])
+    assert(r2.at_end())
+    w2.free()
+
+    # non-canonical varints on wire: 0x02 -> true, 0x80 0x01 (128) -> true, 0x80 0x00 (0) -> false
+    r3 := reader(bytes_of([0x0a, 0x05, 0x02, 0x80, 0x01, 0x80, 0x00]))
+    r3.read_tag()!
+    assert_eq(r3.read_packed_bools()!, [true, true, false])
+    assert(r3.at_end())
+
+    # empty zero-length packed bools on wire decodes to []
+    r4 := reader(bytes_of([0x0a, 0x00]))
+    r4.read_tag()!
+    assert_eq(r4.read_packed_bools()!.len(), 0)
+    assert(r4.at_end())
+
+test "packed fixed32, sfixed32, fixed64, sfixed64, sint32, and sint64 round-trip":
+    min_i64 := -9223372036854775807 - 1
+    max_i64 := 9223372036854775807
+
+    w := writer()
+    w.write_packed_fixed32(1, [0, 1, 0x12345678, 4294967295])!
+    w.write_packed_sfixed32(2, [0, -1, -2147483648, 2147483647])!
+    w.write_packed_fixed64(3, [0, 0x0102030405060708, max_i64])!
+    w.write_packed_sfixed64(4, [0, -1, min_i64, max_i64])!
+    w.write_packed_sint32(5, [0, -1, 1, -2, 2, 2147483647, -2147483648])!
+    w.write_packed_sint64(6, [0, -1, 1, min_i64, max_i64])!
+    data := w.bytes()
+    w.free()
+
+    r := reader(data)
+    assert_eq(r.read_tag()!.field, 1)
+    assert_eq(r.read_packed_fixed32()!, [0, 1, 0x12345678, 4294967295])
+    assert_eq(r.read_tag()!.field, 2)
+    assert_eq(r.read_packed_sfixed32()!, [0, -1, -2147483648, 2147483647])
+    assert_eq(r.read_tag()!.field, 3)
+    assert_eq(r.read_packed_fixed64()!, [0, 0x0102030405060708, max_i64])
+    assert_eq(r.read_tag()!.field, 4)
+    assert_eq(r.read_packed_sfixed64()!, [0, -1, min_i64, max_i64])
+    assert_eq(r.read_tag()!.field, 5)
+    assert_eq(r.read_packed_sint32()!, [0, -1, 1, -2, 2, 2147483647, -2147483648])
+    assert_eq(r.read_tag()!.field, 6)
+    assert_eq(r.read_packed_sint64()!, [0, -1, 1, min_i64, max_i64])
+    assert(r.at_end())
+
+test "malformed packed lengths and truncated payloads fail cleanly":
+    # non-multiple-of-4 float/fixed32/sfixed32 lengths
+    for bad_len in [1, 2, 3, 5, 6, 7]:
+        mut raw: List[Int] := [0x0a, bad_len]
+        for _i in 0..bad_len:
+            raw.push(0)
+        b := bytes_of(raw)
+        rf := reader(b)
+        rf.read_tag()!
+        assert(rf.read_packed_floats().is_err)
+        rf32 := reader(b)
+        rf32.read_tag()!
+        assert(rf32.read_packed_fixed32().is_err)
+        rsf32 := reader(b)
+        rsf32.read_tag()!
+        assert(rsf32.read_packed_sfixed32().is_err)
+
+    # non-multiple-of-8 double/fixed64/sfixed64 lengths
+    for bad_len in [1, 2, 4, 7, 9, 12]:
+        mut raw: List[Int] := [0x0a, bad_len]
+        for _i in 0..bad_len:
+            raw.push(0)
+        b := bytes_of(raw)
+        rd := reader(b)
+        rd.read_tag()!
+        assert(rd.read_packed_doubles().is_err)
+        rf64 := reader(b)
+        rf64.read_tag()!
+        assert(rf64.read_packed_fixed64().is_err)
+        rsf64 := reader(b)
+        rsf64.read_tag()!
+        assert(rsf64.read_packed_sfixed64().is_err)
+
+    # declared length exceeds buffer (including overflow-triggering huge length)
+    short_f := reader(bytes_of([0x0a, 0x08, 0x00, 0x00, 0x00, 0x00]))
+    short_f.read_tag()!
+    assert(short_f.read_packed_floats().is_err)
+
+    short_d := reader(bytes_of([0x0a, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]))
+    short_d.read_tag()!
+    assert(short_d.read_packed_doubles().is_err)
+
+    # huge multiple-of-8 length (0x7ffffffffffffff8) must not wrap pos + length
+    huge := encoding.from_hex("0af8ffffffffffffff7f") catch bytes.empty()
+    rh1 := reader(huge)
+    rh1.read_tag()!
+    assert(rh1.read_packed_floats().is_err)
+    rh2 := reader(huge)
+    rh2.read_tag()!
+    assert(rh2.read_packed_doubles().is_err)
+    rh3 := reader(huge)
+    rh3.read_tag()!
+    assert(rh3.read_packed_bools().is_err)
+
+    # truncated varint inside packed bools (even with trailing bytes after slice)
+    trunc_bool := reader(bytes_of([0x0a, 0x02, 0x01, 0x80, 0x00]))
+    trunc_bool.read_tag()!
+    assert(trunc_bool.read_packed_bools().is_err)
+
+    # truncated varint inside packed sint64 (even with trailing bytes after slice)
+    trunc_sint := reader(bytes_of([0x0a, 0x02, 0x02, 0x80, 0x00]))
+    trunc_sint.read_tag()!
+    assert(trunc_sint.read_packed_sint64().is_err)
+
+    # negative varint length (-4) rejected cleanly
+    neg_len := encoding.from_hex("0afcffffffffffffffff01") catch bytes.empty()
+    rn := reader(neg_len)
+    rn.read_tag()!
+    assert(rn.read_packed_floats().is_err)

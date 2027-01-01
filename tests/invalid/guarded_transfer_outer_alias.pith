@@ -1,0 +1,48 @@
+# A local aliased by another outer local, wrapper struct, or shared inner list
+# that is used after the locked block cannot be moved under a lock (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Box:
+    h: Hll
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_alias(dst: Shard) -> Int:
+    merged := Hll(regs: [1, 2])
+    alias := merged
+    locked dst.mu:
+        dst.store.set("a", merged)
+    return alias.regs.len()
+
+fn bad_box(dst: Shard) -> Int:
+    merged := Hll(regs: [1, 2])
+    box := Box(h: merged)
+    locked dst.mu:
+        dst.store.set("b", merged)
+    return box.h.regs.len()
+
+fn bad_inner(dst: Shard) -> Int:
+    regs := [1, 2]
+    merged := Hll(regs: regs)
+    locked dst.mu:
+        dst.store.set("c", merged)
+    return regs.len()
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    print("{bad_alias(dst)} {bad_box(dst)} {bad_inner(dst)} {await t}")

@@ -920,3 +920,53 @@ test "struct release uses pooled fast path when inline_alloc is on":
     assert(definition(with_pool, "f")!.contains("call void @pith.struct_release_pooled("))
     without_pool := emitted(body, {"inline_alloc": 0})!
     assert(definition(without_pool, "f")!.contains("call void @pith.struct_release("))
+
+test "a huge function lowers struct and string releases through pith.release":
+    filler := "load 1 shared; add 2 1 1; store shared 2; ".repeat(2000)
+    releases := "load 3 s; call 4 pith_struct_release void 1 3; load 5 t; call 6 pith_cstring_release void 1 5; "
+    wide := "func wide 2 int; param s word; param t word; {filler}{releases}iconst 7 0; ret 7; endfunc; "
+    ir := "global shared 0; {wide}func main 0 int; iconst 1 0; call 2 wide int 2 1 1; ret 2; endfunc; "
+    for inline_alloc in [1, 0]:
+        writer := modules_of(ir, {"inline_alloc": inline_alloc})!
+        cheap := writer.modules.filter(fn(module: Module) => module.is_cheap)
+        assert_eq(cheap.len(), 1)
+        mut wide_text := ""
+        for module, at in writer.modules:
+            if module.is_cheap:
+                wide_text = definition(writer.text(at), "wide")!
+        assert(wide_text.contains("call void @pith.release(i64 "))
+        assert(wide_text.contains("ptr @pith_struct_release)"))
+        assert(wide_text.contains("ptr @pith_cstring_release)"))
+        assert(not wide_text.contains("@pith.struct_release_pooled("))
+        assert(not wide_text.contains("@pith.struct_release("))
+        assert(not wide_text.contains("@pith.str_release("))
+
+test "plan_modules separates consecutive large functions and balances explicit shards around huge ones":
+    # two 3,600-line non-huge functions should not stack into a single 7,200-line -O2 shard
+    large := "load 1 shared; add 2 1 1; store shared 2; ".repeat(1200)
+    f1 := "func f1 0 int; {large}iconst 3 0; ret 3; endfunc; "
+    f2 := "func f2 0 int; {large}iconst 3 0; ret 3; endfunc; "
+    main_two := "func main 0 int; call 1 f1 int 0; call 2 f2 int 0; add 3 1 2; ret 3; endfunc; "
+    split := modules_of("global shared 0; {f1}{f2}{main_two}", {})!
+    assert_eq(split.modules.len(), 2)
+    assert(not split.modules[0].is_cheap and not split.modules[1].is_cheap)
+    assert_eq(split.modules[0].members.len(), 1)
+    # with explicit shards and a huge function, normal functions still spread across the asked shards
+    huge := "load 1 shared; add 2 1 1; store shared 2; ".repeat(2000)
+    small := "load 1 shared; add 2 1 1; store shared 2; ".repeat(30)
+    mut ir := "global shared 0; func giant 0 int; {huge}iconst 3 0; ret 3; endfunc; "
+    mut calls := "call 1 giant int 0; "
+    for i in 0..8:
+        ir += "func s{i} 0 int; {small}iconst 3 0; ret 3; endfunc; "
+        calls += "call {i + 2} s{i} int 0; "
+    writer := modules_of("{ir}func main 0 int; {calls}iconst 99 0; ret 99; endfunc; ", {"shards": 4})!
+    normal := writer.modules.filter(fn(module: Module) => not module.is_cheap)
+    cheap := writer.modules.filter(fn(module: Module) => module.is_cheap)
+    assert_eq(cheap.len(), 1)
+    assert(normal.len() >= 3)
+    # a heavier full module weighs more than a tiny full module
+    mut small_at := -1
+    for module, at in writer.modules:
+        if not module.is_cheap and small_at < 0:
+            small_at = at
+    assert(small_at >= 0 and split.weight(0) > writer.weight(small_at))

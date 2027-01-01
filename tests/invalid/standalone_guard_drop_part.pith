@@ -1,0 +1,22 @@
+# Standalone library module with guard blocks and no spawn must report E276 when
+# a part of a Drop struct is stored under a lock or a Drop struct holds a guarded
+# part inside a locked block.
+struct Batch:
+    mut names: List[Int]
+
+impl Drop for Batch:
+    fn drop():
+        self.names.clear()
+
+guard mu:
+    mut kept: List[Int] := []
+
+pub fn store_drop_part():
+    batch := Batch([1, 2])
+    names := batch.names
+    locked mu:
+        kept = names
+
+pub fn late_drop_in_lock():
+    locked mu:
+        _b := Batch(kept)

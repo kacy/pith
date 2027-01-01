@@ -9,20 +9,13 @@ from std.collections import any
 from declarations import Literal
 from lower_function import lower_function
 from lowering import parameter_types, return_type
-from program import APPENDS, COPIED_LINES, IrFunction, Program
+from program import APPENDS, COPIED_LINES, HUGE_LINES, IrFunction, Program
 from text import sorted_names
 from traces import descriptor
 from std.bytes import ByteBuffer
 
 # ir lines one module aims for, when the caller names no count.
 MODULE_LINES := 6000
-
-# a function longer than this gets a module of its own and the cheap passes,
-# because the full pipeline takes seconds on one. the cheap code can run three
-# times slower, so the limit sits above a decoder for a wide struct (about 3,600
-# lines) and below the tls handshakes (6,600 and up), which run once per
-# connection.
-HUGE_LINES := 5000
 
 # what a function costs besides its lines.
 FUNCTION_COST := 20
@@ -133,13 +126,18 @@ fn read_body(program: Program, numbers: Map[String, Int], others: Map[String, St
 # stands alone.
 fn plan_modules(program: Program) -> List[Module]:
     mut total := 0
+    mut normal_total := 0
     for function in program.order:
-        total += function.code.len() + FUNCTION_COST
+        cost := function.code.len() + FUNCTION_COST
+        total += cost
+        if function.code.len() <= HUGE_LINES:
+            normal_total += cost
     # the names that a module shares with others could be those of the program that has the library
     asked := if program.exports.is_empty(): program.runtime.shards else: 1
     count := if asked == 0: (total + MODULE_LINES - 1) / MODULE_LINES else: asked
     is_split := count > 1
-    target := (total + count - 1) / max(count, 1)
+    normal_count := if not is_split: 1 elif asked == 0: max((normal_total + MODULE_LINES - 1) / MODULE_LINES, 1) else: asked
+    target := if is_split: max((normal_total + normal_count - 1) / normal_count, 1) else: total
     mut modules: List[Module] := []
     mut run: List[Int] := []
     mut size := 0
@@ -148,8 +146,13 @@ fn plan_modules(program: Program) -> List[Module]:
         if is_split and lines > HUGE_LINES:
             modules.push(Module(members: [number], is_cheap: true))
             continue
+        cost := lines + FUNCTION_COST
+        if is_split and asked == 0 and not run.is_empty() and size + cost > target and size * 2 >= target and cost * 2 >= target:
+            modules.push(Module(run))
+            run = []
+            size = 0
         run.push(number)
-        size += lines + FUNCTION_COST
+        size += cost
         if is_split and size >= target:
             modules.push(Module(run))
             run = []
@@ -197,6 +200,22 @@ impl ModuleWriter:
     # how many functions the program has.
     pub fn function_count() -> Int:
         return self.bodies.len()
+
+    # estimated compile work for a module, used to schedule the heaviest shards first.
+    pub fn weight(at: Int) -> Int:
+        module := self.modules[at]
+        mut total := 0
+        mut widest := 0
+        for number in module.members:
+            lines := self.bodies[number].function.code.len()
+            total += lines + FUNCTION_COST
+            if lines > widest:
+                widest = lines
+        if module.is_cheap:
+            return total / 4
+        for number in module.copied:
+            total += self.bodies[number].function.code.len()
+        return total + widest
 
     # note the module of each function.
     fn find_homes():

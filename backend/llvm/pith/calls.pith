@@ -9,7 +9,7 @@ from inline_calls import InlineForm, conversion_limits, inline_form
 from ir import Call, Instruction
 from lowering import Lowering, return_type, signed, words_text
 from metadata import BYTES_ELEMENT_MARK, ELEMENT_MARK, FIELD_MARK, Kept, MOSTLY
-from program import APPENDS, IrFunction
+from program import APPENDS, HUGE_LINES, IrFunction
 from runtime_info import Container, RuntimeFunction, element_kind, is_list_store, read_kind
 
 # how many fields of an object the lines from `start` on store, from the first one
@@ -50,12 +50,22 @@ impl Lowering:
             text := self.arguments_text(call.arguments)
             self.set(call.result, self.instruction("call i64 {self.program.symbol_of(name)}({text}){self.program.mark_of(name)}"))
 
+    # a huge function goes through the cheap passes and -O0 code generation, where
+    # inlining the full reference-count fast path at every exit bloats code size and
+    # codegen time without paying off. `@pith.release` still skips null handles so
+    # dead cleanup calls from inactive branches vanish after sroa.
+    fn is_huge() -> Bool:
+        return self.function.code.len() > HUGE_LINES
+
     # a struct that comes back in parts goes to the address that the first value has
     fn call_extern(result: String, function: ExternFunction, given: List[String]):
         if not self.runtime.is_on("quarantine") and function.parts.is_empty() and given.len() == 1 and function.params.len() == 1 and function.result.name == "void":
             match function.symbol:
                 "pith_cstring_release" =>
-                    self.statement("call void @pith.str_release(i64 {given[0]})")
+                    if self.is_huge():
+                        self.statement("call void @pith.release(i64 {given[0]}, ptr @pith_cstring_release)")
+                    else:
+                        self.statement("call void @pith.str_release(i64 {given[0]})")
                     self.set(result, "0")
                     return
                 "pith_cstring_retain" =>
@@ -63,8 +73,11 @@ impl Lowering:
                     self.set(result, "0")
                     return
                 "pith_struct_release" =>
-                    release := if self.runtime.is_on("inline_alloc"): "struct_release_pooled" else: "struct_release"
-                    self.statement("call void @pith.{release}(i64 {given[0]})")
+                    if self.is_huge():
+                        self.statement("call void @pith.release(i64 {given[0]}, ptr @pith_struct_release)")
+                    else:
+                        release := if self.runtime.is_on("inline_alloc"): "struct_release_pooled" else: "struct_release"
+                        self.statement("call void @pith.{release}(i64 {given[0]})")
                     self.set(result, "0")
                     return
                 "pith_struct_retain" =>
@@ -261,10 +274,16 @@ impl Lowering:
                     return "0"
                 if call.callee == "pith_cstring_retain":
                     return none
-                self.statement("call void @pith.str_release(i64 {value})")
+                if self.is_huge():
+                    self.statement("call void @pith.release(i64 {value}, ptr @{self.runtime.functions[call.callee].symbol})")
+                else:
+                    self.statement("call void @pith.str_release(i64 {value})")
                 return "0"
             "pith_struct_release" =>
                 if value == "0":
+                    return "0"
+                if self.is_huge():
+                    self.statement("call void @pith.release(i64 {value}, ptr @{self.runtime.functions[call.callee].symbol})")
                     return "0"
                 if self.runtime.is_on("inline_alloc"):
                     self.statement("call void @pith.struct_release_pooled(i64 {value})")

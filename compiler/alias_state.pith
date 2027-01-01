@@ -225,7 +225,23 @@ pub struct AliasFlow:
     # whether the errors are being reported, and not the summaries made. a call that a generic
     # body decodes a type with isn't in the summary, since the caller knows the type.
     pub reporting: Bool = false
+    # when true, the program has no reachable `spawn` and only guard/frozen rules (E276/E275) report
+    pub guards_only: Bool = false
     pub out: List[Diagnostic] = []
+
+# directed flow of locals and sources within one body, keeping container-to-element
+# containment separate from symmetric equivalence so reading an element out of a
+# container does not collapse the container and its stored arguments.
+pub struct DirectedFlow:
+    pub may_be: Map[Int, List[Int]] = {}
+    pub part_of: Map[Int, List[Int]] = {}
+    pub may_hold: Map[Int, List[Int]] = {}
+    pub be_src: Map[Int, List[String]] = {}
+    pub hold_src: Map[Int, List[String]] = {}
+    pub hold_edges_h: List[Int] = []
+    pub hold_edges_d: List[Int] = []
+    pub hold_edges_by: List[AliasEvent?] = []
+    pub hold_edge_seen: Map[String, Bool] = {}
 
 # something in the value of a local that comes from outside of the function's locals: the source, and
 # the expression that names it, or -1 when a called function put it there
@@ -278,6 +294,10 @@ pub struct AliasSolve:
     pub in_arguments: Set[String] = {}
     # the groups that can have one value in two places, with the types of that value
     pub multi_stored: Map[Int, List[Int]] = {}
+    # per-local multi-store types (by exact holder local, without collapsing parts into containers)
+    pub multi_stored_locals: Map[Int, List[Int]] = {}
+    # directed points-to / containment flow for summary and multi-store precision
+    pub mut directed: DirectedFlow = DirectedFlow()
     # the locals that can be built with what their group has, with the type that has the `drop`.
     # their types don't tell whether they are a part of it instead.
     pub built_with: Map[Int, Int] = {}

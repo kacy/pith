@@ -4,6 +4,8 @@ from sample_gen import Point, Shape, encode_Shape, decode_Shape
 from sample_gen import Sticker, encode_Sticker, decode_Sticker, Sticker_anchor, Sticker_stock
 from sample_gen import Inventory, Bin, encode_Inventory, decode_Inventory
 from sample_gen import Event, encode_Event, decode_Event, Timestamp, Duration, Int32Value
+from sample_gen import Series, encode_Series, decode_Series
+from sample_gen import Patch, encode_Patch, decode_Patch
 import std.bytes as bytes
 
 fn main():
@@ -17,5 +19,11 @@ fn main():
         invback := decode_Inventory(encode_Inventory(inv)) catch inv
         ev := Event(name: "tick", at: Timestamp(seconds: 1721800000, nanos: 500), elapsed: Duration(seconds: 3, nanos: 0), priority: Int32Value(value: 7))
         evback := decode_Event(encode_Event(ev)) catch ev
-        i = i + back.id - 41 + stback.name.len() - 3 + invback.counts.len() - 2 + evback.name.len() - 4
+        ser := Series(flags: [true, false, true], readings: [1.5, -0.5], coords: [2.25, -3.5], deltas: [-1, 2], offsets: [-100, 200], hashes: [10, 20], temps: [-5, 6], ids: [1000, 2000], balances: [-9, 11])
+        serback := decode_Series(encode_Series(ser)) catch ser
+        pt := Patch(count: 0, note: "hi", active: false, score: 1.5, ratio: 0.0, raw: bytes.from_string_utf8("z"), kind: 0, origin: Point(x: 1, y: 2), delta: -3, tag: 4)
+        ptback := decode_Patch(encode_Patch(pt)) catch pt
+        empty_pt := Patch()
+        _ep := decode_Patch(encode_Patch(empty_pt)) catch empty_pt
+        i = i + back.id - 41 + stback.name.len() - 3 + invback.counts.len() - 2 + evback.name.len() - 4 + serback.flags.len() - 3 + ptback.count.unwrap_or(1)
     print("ran encode/decode 200 times")

@@ -65,7 +65,7 @@ from alias_types import can_have_drop, params_of_fn, fn_value_targets, event_tar
 from alias_events import note_alias_globals, add_alias_body, add_global_inits
 from alias_sources import alias_roots, taken_roots, add_parts, default_roots, map_summary_source, summary_of, drop_changes_parts, mark_dropped_locals, closure_only_reads, record_param_call_arg
 from alias_guards import note_aliasing_guards, take_is_blocked
-from alias_stores import take_from, apply_value_store, note_all_outside, store_in_parts, store_outside, store_in_arguments, store_by_other_names, changed_by, mark_mutated, mark_escaped, apply_call
+from alias_stores import take_from, apply_value_store, note_all_outside, store_in_parts, store_outside, store_in_arguments, store_by_other_names, changed_by, mark_mutated, mark_escaped, apply_call, compute_directed_flow
 from alias_twice import expr_has_internal_alias, note_splits, note_guards_with_doubles, note_multi_stored
 from alias_held import summarize_closures
 from alias_drops import judge_drop, collect_crossed_types, summarize_cuts, values_made, is_made_by, dropped_type
@@ -75,11 +75,11 @@ from alias_judge import judge_sinks
 # alias shares with another task, over the program rooted at `roots` (the
 # entry first), read from `files`. `skip` holds the globals E309 already
 # reports for a direct write.
-pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], skip: List[Int], fns: ProgramFns) -> List[Diagnostic]:
+pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], skip: List[Int], fns: ProgramFns, guards_only: Bool = false) -> List[Diagnostic]:
     mut skip_globals: Map[Int, Bool] := {}
     for g in skip:
         skip_globals.insert(g, true)
-    af := AliasFlow(fns: fns, files: files, defs: fns.defs, skip_globals: skip_globals, nothing: empty_summary())
+    af := AliasFlow(fns: fns, files: files, defs: fns.defs, skip_globals: skip_globals, nothing: empty_summary(), guards_only: guards_only)
     add_bodies(af, roots)
     note_aliasing_guards(af)
     solve_summaries(af)
@@ -90,7 +90,7 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
         st := AliasSolve(has_cuts: body.has_drops)
         g := alias_solve(af, body, st)
         report_alias_errors(af, body, st, g)
-        if dropped_type(body) >= 0:
+        if not af.guards_only and dropped_type(body) >= 0:
             judge_drop(af, body, st, g, summarize(af, body, st, g), crossed)
     return af.out
 
@@ -203,6 +203,7 @@ fn alias_solve(af: AliasFlow, body: AliasBody, st: AliasSolve) -> AliasGroups:
         store_outside(af, body, st, store)
     store_by_other_names(af, body, st)
     mark_dropped_locals(af, body, st)
+    st.directed = compute_directed_flow(af, body, st)
     g := alias_groups(st)
     note_multi_stored(af, body, st, g)
     note_splits(af, body, st)
@@ -456,6 +457,7 @@ fn alias_groups(st: AliasSolve) -> AliasGroups:
 # what the function does with its parameters, and where its result comes from
 fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups) -> AliasSummary:
     s := AliasSummary(consumed: st.consumed)
+    df := st.directed
     mut deep := g.deep.copy()
     for l in st.parts:
         deep.insert(uf_find(st, l), true)
@@ -468,17 +470,30 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups) -> 
                         push_source(s.deep, src)
                 if g.escaped.contains_key(root):
                     push_source(s.escaped, src)
-                if st.multi_stored.contains_key(root):
-                    add_types(s.multi_stores, src, st.multi_stored[root])
-                for other in list_of(g.all, root):
-                    if other != src and (is_param_source(other) or has_stored(st, g, root, other)):
-                        push_source(s.stores.get_or_insert(src, []), other)
+    for decl in body.initial.keys().sort():
+        src := body.initial[decl]
+        if not is_param_source(src):
+            continue
+        root := uf_find(st, decl)
+        if st.multi_stored_locals.contains_key(decl):
+            add_types(s.multi_stores, src, st.multi_stored_locals[decl])
+        for other in df.hold_src.get_default(decl, []):
+            push_source(s.stores.get_or_insert(src, []), other)
+        if g.escaped.contains_key(root):
+            for other in list_of(st.srcs, decl):
+                if not is_param_source(other):
+                    push_source(s.stores.get_or_insert(src, []), other)
+    for l in st.multi_stored_locals.keys().sort():
+        for src in df.be_src.get_default(l, []):
+            if is_param_source(src):
+                add_types(s.multi_stores, src, st.multi_stored_locals[l])
     # a part of the parameter that is stored in another part of it, by way of a local
-    for h, i in st.holders:
-        held := list_of(g.all, uf_find(st, st.held[i]))
-        for src in list_of(g.own, uf_find(st, h)):
-            if is_param_source(src) and held.contains(src):
-                add_types(s.multi_stores, src, doubled_types(body, st.put_by[i]))
+    for h, i in df.hold_edges_h:
+        if body.initial.contains_key(h) and is_param_source(body.initial[h]):
+            src := body.initial[h]
+            d := df.hold_edges_d[i]
+            if df.be_src.get_default(d, []).contains(src) or df.hold_src.get_default(d, []).contains(src):
+                add_types(s.multi_stores, src, doubled_types(body, df.hold_edges_by[i]))
                 push_source(s.stores.get_or_insert(src, []), src)
     for pc in st.param_calls:
         root := uf_find(st, pc.a)
@@ -555,44 +570,53 @@ fn summarize_result(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGrou
         if g.escaped.contains_key(root):
             push_source(s.content, "x")
 
-# whether the group `root`, which can be from the source `src`, can also have something from there
-# stored in it. a name that is a part of a parameter or gets another value, as in `rows = other`,
-# stores nothing in the parameter.
-fn has_stored(st: AliasSolve, g: AliasGroups, root: Int, src: String) -> Bool:
-    if not list_of(g.own, root).contains(src) or g.escaped.contains_key(root):
-        return true
-    for l, sources in st.held_srcs:
-        if uf_find(st, l) == root and sources.contains(src):
-            return true
-    for h, i in st.holders:
-        if uf_find(st, h) == root and list_of(g.all, uf_find(st, st.held[i])).contains(src):
-            return true
-    return false
+# expand a set of locals through directed points-to and containment flow.
+fn directed_reach(st: AliasSolve, locals: List[Int]) -> List[Int]:
+    df := st.directed
+    mut out: List[Int] := []
+    mut at := 0
+    for l in locals:
+        for b in df.may_be.get_default(l, [l]):
+            push_local(out, b)
+    while at < out.len():
+        cur := out[at]
+        at += 1
+        for h in df.may_hold.get_default(cur, []):
+            for b in df.may_be.get_default(h, [h]):
+                push_local(out, b)
+    return out
 
 # a value that the function puts into a parameter and also returns is a part of that parameter for the
 # caller. one that it puts into two parameters makes the first one hold the second. `by_closures` has
 # what the closures in a parameter hold.
 fn summarize_shared(af: AliasFlow, body: AliasBody, st: AliasSolve, by_closures: Map[Int, List[Int]], s: AliasSummary):
+    df := st.directed
     if st.holders.is_empty() and by_closures.is_empty():
         return
-    holders := st.holders.map(fn(h: Int) => uf_find(st, h))
-    params := body.initial.keys().sort().filter(fn(d: Int) => is_param_source(body.initial[d]) and (by_closures.contains_key(d) or holders.contains(uf_find(st, d))))
+    params := body.initial.keys().sort().filter(fn(d: Int) => is_param_source(body.initial[d]) and (by_closures.contains_key(d) or not df.may_hold.get_default(d, []).is_empty()))
     if params.is_empty():
         return
     mut in_result: List[Int] := []
     for ev in body.events:
         if ev.kind == "return":
-            in_result.extend(reachable_groups(st, alias_roots(af, st, ev.b)))
+            r := alias_roots(af, st, ev.b)
+            mut ret_locals := r.locals.copy()
+            ret_locals.extend(r.held_locals)
+            for l in directed_reach(st, ret_locals):
+                push_local(in_result, l)
     mut earlier: Map[Int, String] := {}
     for decl in params.sort():
         source := body.initial[decl]
-        for root in reachable_groups(st, Roots(locals: [decl], held_locals: by_closures.get_default(decl, []))):
-            if in_result.contains(root):
+        mut held := df.may_hold.get_default(decl, []).copy()
+        held.extend(by_closures.get_default(decl, []))
+        for item in directed_reach(st, held):
+            if in_result.contains(item):
                 push_source(s.direct, source)
-            if let first = earlier.get(root):
-                push_source(s.stores.get_or_insert(first, []), source)
+            if let first = earlier.get(item):
+                if first != source:
+                    push_source(s.stores.get_or_insert(first, []), source)
             else:
-                earlier.insert(root, source)
+                earlier.insert(item, source)
 
 fn report_alias_errors(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups):
     for root in g.members.keys().sort():
@@ -624,6 +648,8 @@ fn report_shared_change(af: AliasFlow, body: AliasBody, src: String, site: Int, 
     if af.drop_sites.contains_key(site):
         at = at + ", by the `drop` of the value there"
     if let num = src.strip_prefix("g"):
+        if af.guards_only:
+            return
         d := parse_integer_string(num)
         if af.skip_globals.contains_key(d):
             return

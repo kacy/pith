@@ -1,0 +1,32 @@
+# A local stored into guarded state cannot be mutated after the locked block (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        if let old = self.items.get(key):
+            _n := old.regs.len()
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_write(dst: Shard):
+    merged := Hll(regs: [1, 2, 3])
+    locked dst.mu:
+        dst.store.set("k", merged)
+    merged.regs.push(4)
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    bad_write(dst)
+    print("{await t}")

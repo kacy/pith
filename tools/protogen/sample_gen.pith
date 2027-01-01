@@ -1,7 +1,7 @@
 # generated from a .proto file by tools/protogen; do not edit by hand.
 # proto package: sample
 
-from std.protobuf import ProtoError, writer, reader, WIRE_LEN, MAX_NESTING_DEPTH, nesting_error
+from std.protobuf import ProtoError, writer, reader, WIRE_VARINT, WIRE_I64, WIRE_LEN, WIRE_I32, MAX_NESTING_DEPTH, nesting_error
 import std.bytes as bytes
 import std.net.grpc as grpc
 
@@ -54,7 +54,7 @@ pub struct Shape:
     pub id: Int
     pub filled: Bool
     pub color: Int
-    pub center: Point?
+    pub center: Point? = none
     pub vertices: List[Point]
     pub tags: List[Int]
     pub labels: List[String]
@@ -132,8 +132,10 @@ fn decode_Shape_at(data: Bytes, depth: Int) -> Shape!ProtoError:
         elif tag.field == 7:
             if tag.wire == WIRE_LEN:
                 f_tags.extend(r.read_packed_varints()!)
-            else:
+            elif tag.wire == WIRE_VARINT:
                 f_tags.push(r.read_int64()!)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 8:
             f_labels.push(r.read_string()!)
         elif tag.field == 9:
@@ -159,10 +161,13 @@ pub enum StickerDesign:
 # constructing the variants directly.
 pub fn Sticker_design_unset() -> StickerDesign:
     return StickerDesign.StickerDesignUnset
+# construct StickerDesign.Emoji.
 pub fn Sticker_emoji(v: String) -> StickerDesign:
     return StickerDesign.Emoji(v)
+# construct StickerDesign.Anchor.
 pub fn Sticker_anchor(v: Point) -> StickerDesign:
     return StickerDesign.Anchor(v)
+# construct StickerDesign.Tint.
 pub fn Sticker_tint(v: Int) -> StickerDesign:
     return StickerDesign.Tint(v)
 
@@ -176,8 +181,10 @@ pub enum StickerBacking:
 # constructing the variants directly.
 pub fn Sticker_backing_unset() -> StickerBacking:
     return StickerBacking.StickerBackingUnset
+# construct StickerBacking.Reusable.
 pub fn Sticker_reusable(v: Bool) -> StickerBacking:
     return StickerBacking.Reusable(v)
+# construct StickerBacking.Stock.
 pub fn Sticker_stock(v: Int) -> StickerBacking:
     return StickerBacking.Stock(v)
 
@@ -269,7 +276,7 @@ fn decode_Bin_at(data: Bytes, depth: Int) -> Bin!ProtoError:
 # message Node
 pub struct Node:
     pub label: String
-    pub child: Node?
+    pub child: Node? = none
 
 # encode a Node to protobuf wire bytes.
 pub fn encode_Node(m: Node) -> Bytes:
@@ -302,6 +309,215 @@ fn decode_Node_at(data: Bytes, depth: Int) -> Node!ProtoError:
         else:
             r.skip(tag.wire)!
     return Node(label: f_label, child: f_child)
+
+# message Series
+pub struct Series:
+    pub flags: List[Bool]
+    pub readings: List[Float]
+    pub coords: List[Float]
+    pub deltas: List[Int]
+    pub offsets: List[Int]
+    pub hashes: List[Int]
+    pub temps: List[Int]
+    pub ids: List[Int]
+    pub balances: List[Int]
+
+# encode a Series to protobuf wire bytes.
+pub fn encode_Series(m: Series) -> Bytes:
+    w := writer()
+    if m.flags.len() > 0:
+        w.write_packed_bools(1, m.flags) catch false
+    if m.readings.len() > 0:
+        w.write_packed_floats(2, m.readings) catch false
+    if m.coords.len() > 0:
+        w.write_packed_doubles(3, m.coords) catch false
+    if m.deltas.len() > 0:
+        w.write_packed_sint32(4, m.deltas) catch false
+    if m.offsets.len() > 0:
+        w.write_packed_sint64(5, m.offsets) catch false
+    if m.hashes.len() > 0:
+        w.write_packed_fixed32(6, m.hashes) catch false
+    if m.temps.len() > 0:
+        w.write_packed_sfixed32(7, m.temps) catch false
+    if m.ids.len() > 0:
+        w.write_packed_fixed64(8, m.ids) catch false
+    if m.balances.len() > 0:
+        w.write_packed_sfixed64(9, m.balances) catch false
+    out := w.bytes()
+    w.free()
+    return out
+
+# decode a Series from protobuf wire bytes.
+pub fn decode_Series(data: Bytes) -> Series!ProtoError:
+    return decode_Series_at(data, 0)!
+
+# decode a Series nested `depth` messages deep.
+fn decode_Series_at(data: Bytes, depth: Int) -> Series!ProtoError:
+    if depth > MAX_NESTING_DEPTH:
+        fail nesting_error()
+    mut f_flags: List[Bool] := []
+    mut f_readings: List[Float] := []
+    mut f_coords: List[Float] := []
+    mut f_deltas: List[Int] := []
+    mut f_offsets: List[Int] := []
+    mut f_hashes: List[Int] := []
+    mut f_temps: List[Int] := []
+    mut f_ids: List[Int] := []
+    mut f_balances: List[Int] := []
+    r := reader(data)
+    while not r.at_end():
+        tag := r.read_tag()!
+        if tag.field == 1:
+            if tag.wire == WIRE_LEN:
+                f_flags.extend(r.read_packed_bools()!)
+            elif tag.wire == WIRE_VARINT:
+                f_flags.push(r.read_bool()!)
+            else:
+                r.skip(tag.wire)!
+        elif tag.field == 2:
+            if tag.wire == WIRE_LEN:
+                f_readings.extend(r.read_packed_floats()!)
+            elif tag.wire == WIRE_I32:
+                f_readings.push(r.read_float()!)
+            else:
+                r.skip(tag.wire)!
+        elif tag.field == 3:
+            if tag.wire == WIRE_LEN:
+                f_coords.extend(r.read_packed_doubles()!)
+            elif tag.wire == WIRE_I64:
+                f_coords.push(r.read_double()!)
+            else:
+                r.skip(tag.wire)!
+        elif tag.field == 4:
+            if tag.wire == WIRE_LEN:
+                f_deltas.extend(r.read_packed_sint32()!)
+            elif tag.wire == WIRE_VARINT:
+                f_deltas.push(r.read_sint64()!)
+            else:
+                r.skip(tag.wire)!
+        elif tag.field == 5:
+            if tag.wire == WIRE_LEN:
+                f_offsets.extend(r.read_packed_sint64()!)
+            elif tag.wire == WIRE_VARINT:
+                f_offsets.push(r.read_sint64()!)
+            else:
+                r.skip(tag.wire)!
+        elif tag.field == 6:
+            if tag.wire == WIRE_LEN:
+                f_hashes.extend(r.read_packed_fixed32()!)
+            elif tag.wire == WIRE_I32:
+                f_hashes.push(r.read_fixed32()!)
+            else:
+                r.skip(tag.wire)!
+        elif tag.field == 7:
+            if tag.wire == WIRE_LEN:
+                f_temps.extend(r.read_packed_sfixed32()!)
+            elif tag.wire == WIRE_I32:
+                f_temps.push(r.read_sfixed32()!)
+            else:
+                r.skip(tag.wire)!
+        elif tag.field == 8:
+            if tag.wire == WIRE_LEN:
+                f_ids.extend(r.read_packed_fixed64()!)
+            elif tag.wire == WIRE_I64:
+                f_ids.push(r.read_fixed64()!)
+            else:
+                r.skip(tag.wire)!
+        elif tag.field == 9:
+            if tag.wire == WIRE_LEN:
+                f_balances.extend(r.read_packed_sfixed64()!)
+            elif tag.wire == WIRE_I64:
+                f_balances.push(r.read_sfixed64()!)
+            else:
+                r.skip(tag.wire)!
+        else:
+            r.skip(tag.wire)!
+    return Series(flags: f_flags, readings: f_readings, coords: f_coords, deltas: f_deltas, offsets: f_offsets, hashes: f_hashes, temps: f_temps, ids: f_ids, balances: f_balances)
+
+# message Patch
+pub struct Patch:
+    pub count: Int? = none
+    pub note: String? = none
+    pub active: Bool? = none
+    pub score: Float? = none
+    pub ratio: Float? = none
+    pub raw: Bytes? = none
+    pub kind: Int? = none
+    pub origin: Point? = none
+    pub delta: Int? = none
+    pub tag: Int? = none
+
+# encode a Patch to protobuf wire bytes.
+pub fn encode_Patch(m: Patch) -> Bytes:
+    w := writer()
+    if let opt_count = m.count:
+        w.write_int32(1, opt_count) catch false
+    if let opt_note = m.note:
+        w.write_string(2, opt_note) catch false
+    if let opt_active = m.active:
+        w.write_bool(3, opt_active) catch false
+    if let opt_score = m.score:
+        w.write_float(4, opt_score) catch false
+    if let opt_ratio = m.ratio:
+        w.write_double(5, opt_ratio) catch false
+    if let opt_raw = m.raw:
+        w.write_bytes(6, opt_raw) catch false
+    if let opt_kind = m.kind:
+        w.write_enum(7, opt_kind) catch false
+    if let sub_origin = m.origin:
+        w.write_message(8, encode_Point(sub_origin)) catch false
+    if let opt_delta = m.delta:
+        w.write_sint32(9, opt_delta) catch false
+    if let opt_tag = m.tag:
+        w.write_fixed32(10, opt_tag) catch false
+    out := w.bytes()
+    w.free()
+    return out
+
+# decode a Patch from protobuf wire bytes.
+pub fn decode_Patch(data: Bytes) -> Patch!ProtoError:
+    return decode_Patch_at(data, 0)!
+
+# decode a Patch nested `depth` messages deep.
+fn decode_Patch_at(data: Bytes, depth: Int) -> Patch!ProtoError:
+    if depth > MAX_NESTING_DEPTH:
+        fail nesting_error()
+    mut f_count: Int? := none
+    mut f_note: String? := none
+    mut f_active: Bool? := none
+    mut f_score: Float? := none
+    mut f_ratio: Float? := none
+    mut f_raw: Bytes? := none
+    mut f_kind: Int? := none
+    mut f_origin: Point? := none
+    mut f_delta: Int? := none
+    mut f_tag: Int? := none
+    r := reader(data)
+    while not r.at_end():
+        tag := r.read_tag()!
+        if tag.field == 1:
+            f_count = r.read_int64()!
+        elif tag.field == 2:
+            f_note = r.read_string()!
+        elif tag.field == 3:
+            f_active = r.read_bool()!
+        elif tag.field == 4:
+            f_score = r.read_float()!
+        elif tag.field == 5:
+            f_ratio = r.read_double()!
+        elif tag.field == 6:
+            f_raw = r.read_bytes()!
+        elif tag.field == 7:
+            f_kind = r.read_enum()!
+        elif tag.field == 8:
+            f_origin = decode_Point_at(r.read_message()!, depth + 1)!
+        elif tag.field == 9:
+            f_delta = r.read_sint64()!
+        elif tag.field == 10:
+            f_tag = r.read_fixed32()!
+        else:
+            r.skip(tag.wire)!
+    return Patch(count: f_count, note: f_note, active: f_active, score: f_score, ratio: f_ratio, raw: f_raw, kind: f_kind, origin: f_origin, delta: f_delta, tag: f_tag)
 
 # message Timestamp (synthesized well-known type google.protobuf.Timestamp)
 pub struct Timestamp:
@@ -436,9 +652,9 @@ fn decode_Empty_at(data: Bytes, depth: Int) -> Empty!ProtoError:
 # message Event
 pub struct Event:
     pub name: String
-    pub at: Timestamp?
-    pub elapsed: Duration?
-    pub priority: Int32Value?
+    pub at: Timestamp? = none
+    pub elapsed: Duration? = none
+    pub priority: Int32Value? = none
 
 # encode a Event to protobuf wire bytes.
 pub fn encode_Event(m: Event) -> Bytes:

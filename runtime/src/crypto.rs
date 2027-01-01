@@ -5,7 +5,11 @@
 //! The numbers that name a cipher, a curve or a scheme are the ones in the Pith modules. A
 //! function that doesn't know one fails like it does for a key that it can't use.
 
-use ring::{aead, agreement, rand, signature};
+use std::cell::UnsafeCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ring::rand::SecureRandom;
+use ring::{aead, agreement, hkdf, hmac, rand, signature};
 
 /// The `len` bytes at an address.
 ///
@@ -272,4 +276,941 @@ fn sign_rsa(encoding: &'static dyn signature::RsaEncoding, key: &[u8], message: 
     let mut made = vec![0; key.public().modulus_len()];
     key.sign(encoding, &rand::SystemRandom::new(), message, &mut made).ok()?;
     Some(made)
+}
+
+/// Borrow `len` readable bytes at `start`. Returns `Some(&[])` when `len == 0`
+/// without dereferencing `start`, and `None` when `len < 0` or `start` is null
+/// for a non-empty length.
+///
+/// # Safety
+/// When `len > 0`, `start` must be valid for `len` readable bytes for `'a`.
+unsafe fn raw_slice<'a>(start: *const u8, len: i64) -> Option<&'a [u8]> {
+    if len < 0 {
+        return None;
+    }
+    if len == 0 {
+        return Some(&[]);
+    }
+    if start.is_null() {
+        return None;
+    }
+    let count = usize::try_from(len).ok()?;
+    // SAFETY: Caller guarantees `start` is valid for `count` readable bytes.
+    Some(unsafe { std::slice::from_raw_parts(start, count) })
+}
+
+/// Borrow `len` writable bytes at `start`. Returns `Some(&mut [])` when
+/// `len == 0`, and `None` when `len < 0` or `start` is null for a non-empty
+/// length.
+///
+/// # Safety
+/// When `len > 0`, `start` must be valid for `len` exclusively writable bytes
+/// for `'a`.
+unsafe fn raw_slice_mut<'a>(start: *mut u8, len: i64) -> Option<&'a mut [u8]> {
+    if len < 0 {
+        return None;
+    }
+    if len == 0 {
+        return Some(&mut []);
+    }
+    if start.is_null() {
+        return None;
+    }
+    let count = usize::try_from(len).ok()?;
+    // SAFETY: Caller guarantees `start` is valid for `count` writable bytes.
+    Some(unsafe { std::slice::from_raw_parts_mut(start, count) })
+}
+
+/// Overwrite `len` bytes starting at `ptr` with zeros using volatile stores
+/// followed by a `SeqCst` compiler fence so dead-store elimination cannot
+/// remove the wipe.
+///
+/// # Safety
+/// When `len > 0`, `ptr` must be valid for `len` writable bytes.
+unsafe fn wipe_raw(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    for i in 0..len {
+        // SAFETY: Caller guarantees `ptr.add(i)` is writable.
+        unsafe { std::ptr::write_volatile(ptr.add(i), 0u8) };
+    }
+    std::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Zeroize `len` bytes starting at `ptr` with volatile writes and a compiler
+/// fence. No-op when `ptr` is null or `len <= 0`.
+///
+/// # Safety
+/// When `ptr` is non-null and `len > 0`, `[ptr..ptr + len]` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn pith_secret_wipe(ptr: *mut u8, len: i64) {
+    if ptr.is_null() || len <= 0 {
+        return;
+    }
+    let Ok(count) = usize::try_from(len) else {
+        return;
+    };
+    // SAFETY: Caller guarantees `[ptr..ptr + count]` is writable.
+    unsafe { wipe_raw(ptr, count) };
+}
+
+/// Maximum single draw for `pith_secret_random` (64 MiB).
+const MAX_SECRET_RANDOM_BYTES: i64 = 64 * 1024 * 1024;
+
+/// Fill `len` bytes at `out` directly from the OS CSPRNG (`ring::rand::SystemRandom`).
+/// Returns `1` on success and `0` on invalid arguments or RNG failure.
+///
+/// # Safety
+/// When `len > 0`, `out` must be valid for `len` writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_secret_random(out: *mut u8, len: i64) -> i64 {
+    if !(0..=MAX_SECRET_RANDOM_BYTES).contains(&len) {
+        return 0;
+    }
+    if len == 0 {
+        return 1;
+    }
+    // SAFETY: Caller guarantees `[out..out + len]` is writable.
+    let Some(dst) = (unsafe { raw_slice_mut(out, len) }) else {
+        return 0;
+    };
+    let rng = rand::SystemRandom::new();
+    if rng.fill(dst).is_ok() {
+        1
+    } else {
+        // SAFETY: `out` is valid for `dst.len()` writable bytes.
+        unsafe { wipe_raw(out, dst.len()) };
+        0
+    }
+}
+
+#[inline(never)]
+fn constant_time_slice_eq(a: &[u8], b: &[u8]) -> i64 {
+    if a.len() != b.len() {
+        return 0;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        // Opaque barrier prevents the optimizer from turning the XOR fold
+        // into a short-circuiting branch on secret bytes.
+        diff |= std::hint::black_box(x ^ y);
+    }
+    let diff = std::hint::black_box(diff);
+    i64::from((u16::from(diff).wrapping_sub(1) >> 8) & 1)
+}
+
+/// Constant-time comparison of two raw byte ranges. Returns `1` if equal, `0`
+/// otherwise (including on invalid lengths or null pointers for non-empty ranges).
+///
+/// # Safety
+/// When `a_len > 0`, `a` must be readable for `a_len` bytes; likewise for `b` and `b_len`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_secret_eq(
+    a: *const u8,
+    a_len: i64,
+    b: *const u8,
+    b_len: i64,
+) -> i64 {
+    // SAFETY: Caller guarantees readable ranges for non-zero lengths.
+    let (Some(sa), Some(sb)) = (unsafe { raw_slice(a, a_len) }, unsafe { raw_slice(b, b_len) }) else {
+        return 0;
+    };
+    constant_time_slice_eq(sa, sb)
+}
+
+// --- Stateful pre-expanded AEAD ciphers ---
+
+const AEAD_CLOSED_BIT: u64 = 1u64 << 63;
+
+/// Pre-expanded AEAD key with a lock-free close gate.
+///
+/// `state` packs a closed bit in bit 63 and a reference count in bits 0..63
+/// (starting at 1 for the open handle, plus 1 per in-flight seal/open call).
+/// Multiple tasks can seal and open concurrently with zero locking, and
+/// `close()` drops the `LessSafeKey` as soon as in-flight calls finish without
+/// risking use-after-free.
+struct PreExpandedKey {
+    state: AtomicU64,
+    #[allow(dead_code)]
+    cipher_id: i64,
+    key: UnsafeCell<Option<aead::LessSafeKey>>,
+}
+
+// SAFETY: `ring::aead::LessSafeKey` is `Send + Sync`, and `PreExpandedKey`
+// synchronizes immutable shared access against exclusive teardown via `state`.
+unsafe impl Send for PreExpandedKey {}
+unsafe impl Sync for PreExpandedKey {}
+
+struct KeyReadGuard<'a> {
+    entry: &'a PreExpandedKey,
+}
+
+impl KeyReadGuard<'_> {
+    fn key(&self) -> Option<&aead::LessSafeKey> {
+        // SAFETY: Holding `KeyReadGuard` keeps the reader count above 0, so
+        // `key` cannot be mutated or dropped until this guard is dropped.
+        unsafe { (*self.entry.key.get()).as_ref() }
+    }
+}
+
+impl Drop for KeyReadGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.entry.state.fetch_sub(1, Ordering::Release);
+        if (prev & !AEAD_CLOSED_BIT) == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            // SAFETY: Count hit 0 after `AEAD_CLOSED_BIT` was set, so no
+            // reader remains and no future reader can acquire.
+            unsafe {
+                *self.entry.key.get() = None;
+            }
+        }
+    }
+}
+
+impl PreExpandedKey {
+    fn acquire(&self) -> Option<KeyReadGuard<'_>> {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            if (cur & AEAD_CLOSED_BIT) != 0 || cur == 0 || cur >= (AEAD_CLOSED_BIT - 1) {
+                return None;
+            }
+            match self.state.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return Some(KeyReadGuard { entry: self }),
+                Err(next) => cur = next,
+            }
+        }
+    }
+
+    fn close(&self) {
+        let prev = self.state.fetch_or(AEAD_CLOSED_BIT, Ordering::AcqRel);
+        if (prev & AEAD_CLOSED_BIT) != 0 {
+            return;
+        }
+        let prev_count = self.state.fetch_sub(1, Ordering::AcqRel);
+        if (prev_count & !AEAD_CLOSED_BIT) == 1 {
+            // SAFETY: We transitioned to closed and observed the final count
+            // drop to 0, so we have exclusive access to `key`.
+            unsafe {
+                *self.key.get() = None;
+            }
+        }
+    }
+}
+
+fn aead_algorithm(id: i64) -> Option<&'static aead::Algorithm> {
+    match id {
+        1 => Some(&aead::AES_128_GCM),
+        2 => Some(&aead::AES_256_GCM),
+        3 => Some(&aead::CHACHA20_POLY1305),
+        _ => None,
+    }
+}
+
+/// Expand a key for `cipher` (1 = AES-128-GCM, 2 = AES-256-GCM, 3 = ChaCha20-Poly1305).
+/// Returns an opaque non-zero handle on success, or `0` on invalid cipher or key length.
+///
+/// # Safety
+/// `key_ptr` must be valid for `key_len` readable bytes when `key_len > 0`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_aead_key_new(
+    cipher: i64,
+    key_ptr: *const u8,
+    key_len: i64,
+) -> i64 {
+    let Some(algorithm) = aead_algorithm(cipher) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees `key_ptr` is readable for `key_len` bytes.
+    let Some(key_bytes) = (unsafe { raw_slice(key_ptr, key_len) }) else {
+        return 0;
+    };
+    if key_bytes.len() != algorithm.key_len() {
+        return 0;
+    }
+    let Ok(unbound) = aead::UnboundKey::new(algorithm, key_bytes) else {
+        return 0;
+    };
+    let entry = Box::new(PreExpandedKey {
+        state: AtomicU64::new(1),
+        cipher_id: cipher,
+        key: UnsafeCell::new(Some(aead::LessSafeKey::new(unbound))),
+    });
+    Box::into_raw(entry) as i64
+}
+
+/// Mark a pre-expanded AEAD key closed and drop the underlying key material
+/// once all in-flight operations finish. Safe to call multiple times or
+/// concurrently across tasks.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle from `pith_aead_key_new` that has not
+/// yet been passed to `pith_aead_key_drop`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_aead_key_close(handle: i64) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `handle` is live until `pith_aead_key_drop`.
+    let entry = unsafe { &*(handle as *const PreExpandedKey) };
+    entry.close();
+}
+
+/// Free a pre-expanded AEAD key handle when its owning Pith struct is dropped.
+///
+/// # Safety
+/// `handle` must be `0` or a live handle from `pith_aead_key_new` with no
+/// remaining concurrent users. Must be called at most once per handle.
+#[no_mangle]
+pub unsafe extern "C" fn pith_aead_key_drop(handle: i64) {
+    if handle == 0 {
+        return;
+    }
+    // SAFETY: Caller transfers exclusive ownership of the Box created by `pith_aead_key_new`.
+    let mut entry = unsafe { Box::from_raw(handle as *mut PreExpandedKey) };
+    *entry.key.get_mut() = None;
+    drop(entry);
+}
+
+/// Seal `pt_len` bytes from `pt_ptr` into `out_ptr` followed by the 16-byte tag,
+/// using a pre-expanded key handle with zero heap allocations.
+///
+/// Returns `pt_len + 16` on success, `-2` if the handle is closed, or `-1` on
+/// invalid arguments, overflow, or encryption failure.
+///
+/// # Safety
+/// `handle` must be a live handle from `pith_aead_key_new`. `nonce_ptr`,
+/// `aad_ptr`, and `pt_ptr` must be readable for their lengths, and `out_ptr`
+/// must be writable for `pt_len + 16` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_aead_key_seal_raw(
+    handle: i64,
+    nonce_ptr: *const u8,
+    nonce_len: i64,
+    aad_ptr: *const u8,
+    aad_len: i64,
+    pt_ptr: *const u8,
+    pt_len: i64,
+    out_ptr: *mut u8,
+) -> i64 {
+    if handle == 0 || nonce_len != aead::NONCE_LEN as i64 || pt_len < 0 {
+        return -1;
+    }
+    let Some(out_len) = pt_len.checked_add(aead::MAX_TAG_LEN as i64) else {
+        return -1;
+    };
+    let Ok(pt_usize) = usize::try_from(pt_len) else {
+        return -1;
+    };
+    // SAFETY: Caller guarantees readable inputs and writable output room.
+    let (Some(nonce_slice), Some(aad_slice), Some(_pt_slice), Some(out_slice)) = (
+        unsafe { raw_slice(nonce_ptr, nonce_len) },
+        unsafe { raw_slice(aad_ptr, aad_len) },
+        unsafe { raw_slice(pt_ptr, pt_len) },
+        unsafe { raw_slice_mut(out_ptr, out_len) },
+    ) else {
+        return -1;
+    };
+    // SAFETY: Caller guarantees `handle` is live until `pith_aead_key_drop`.
+    let entry = unsafe { &*(handle as *const PreExpandedKey) };
+    let Some(guard) = entry.acquire() else {
+        return -2;
+    };
+    let Some(key) = guard.key() else {
+        return -2;
+    };
+    let Ok(nonce) = aead::Nonce::try_assume_unique_for_key(nonce_slice) else {
+        return -1;
+    };
+    if pt_usize > 0 && out_ptr as *const u8 != pt_ptr {
+        // SAFETY: `pt_ptr` and `out_ptr` are valid for `pt_usize` bytes; `copy`
+        // handles both overlapping and non-overlapping ranges safely.
+        unsafe { std::ptr::copy(pt_ptr, out_ptr, pt_usize) };
+    }
+    let (ct_buf, tag_buf) = out_slice.split_at_mut(pt_usize);
+    let Ok(tag) = key.seal_in_place_separate_tag(nonce, aead::Aad::from(aad_slice), ct_buf) else {
+        // SAFETY: `out_ptr` is valid for `out_slice.len()` writable bytes.
+        unsafe { wipe_raw(out_ptr, out_slice.len()) };
+        return -1;
+    };
+    tag_buf.copy_from_slice(tag.as_ref());
+    out_len
+}
+
+/// Open `ct_len` bytes (ciphertext + 16-byte tag) from `ct_ptr` into `out_ptr`,
+/// using a pre-expanded key handle with zero heap allocations.
+///
+/// On authentication failure, any scratch bytes written to `out_ptr` are wiped
+/// with volatile writes before returning `-1`.
+///
+/// Returns `ct_len - 16` on success, `-2` if the handle is closed, or `-1` on
+/// invalid arguments or authentication failure.
+///
+/// # Safety
+/// `handle` must be a live handle from `pith_aead_key_new`. `nonce_ptr`,
+/// `aad_ptr`, and `ct_ptr` must be readable for their lengths, and when
+/// `ct_len > 16`, `out_ptr` must be writable for `ct_len - 16` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_aead_key_open_raw(
+    handle: i64,
+    nonce_ptr: *const u8,
+    nonce_len: i64,
+    aad_ptr: *const u8,
+    aad_len: i64,
+    ct_ptr: *const u8,
+    ct_len: i64,
+    out_ptr: *mut u8,
+) -> i64 {
+    if handle == 0 || nonce_len != aead::NONCE_LEN as i64 || ct_len < aead::MAX_TAG_LEN as i64 {
+        return -1;
+    }
+    let pt_len = ct_len - aead::MAX_TAG_LEN as i64;
+    let Ok(pt_usize) = usize::try_from(pt_len) else {
+        return -1;
+    };
+    // SAFETY: Caller guarantees readable inputs.
+    let (Some(nonce_slice), Some(aad_slice), Some(ct_slice)) = (
+        unsafe { raw_slice(nonce_ptr, nonce_len) },
+        unsafe { raw_slice(aad_ptr, aad_len) },
+        unsafe { raw_slice(ct_ptr, ct_len) },
+    ) else {
+        return -1;
+    };
+    // SAFETY: Caller guarantees `handle` is live until `pith_aead_key_drop`.
+    let entry = unsafe { &*(handle as *const PreExpandedKey) };
+    let Some(guard) = entry.acquire() else {
+        return -2;
+    };
+    let Some(key) = guard.key() else {
+        return -2;
+    };
+    let Ok(nonce) = aead::Nonce::try_assume_unique_for_key(nonce_slice) else {
+        return -1;
+    };
+    let Ok(tag) = aead::Tag::try_from(&ct_slice[pt_usize..]) else {
+        return -1;
+    };
+    if pt_usize == 0 {
+        let mut empty = [0u8; 0];
+        let ok = key
+            .open_in_place_separate_tag(nonce, aead::Aad::from(aad_slice), tag, &mut empty, 0..)
+            .is_ok();
+        return if ok { 0 } else { -1 };
+    }
+    // SAFETY: Caller guarantees `out_ptr` is writable for `pt_len` bytes.
+    let Some(out_slice) = (unsafe { raw_slice_mut(out_ptr, pt_len) }) else {
+        return -1;
+    };
+    if out_ptr as *const u8 != ct_ptr {
+        // SAFETY: `ct_ptr` is readable and `out_ptr` is writable for `pt_usize` bytes.
+        unsafe { std::ptr::copy(ct_ptr, out_ptr, pt_usize) };
+    }
+    if key
+        .open_in_place_separate_tag(nonce, aead::Aad::from(aad_slice), tag, out_slice, 0..)
+        .is_err()
+    {
+        // SAFETY: Wipe unauthenticated plaintext bytes before failing.
+        unsafe { wipe_raw(out_ptr, pt_usize) };
+        return -1;
+    }
+    pt_len
+}
+
+// --- Raw HMAC and HKDF primitives for SecretBytes ---
+
+fn hmac_algorithm(alg: i64) -> Option<hmac::Algorithm> {
+    match alg {
+        1 => Some(hmac::HMAC_SHA256),
+        2 => Some(hmac::HMAC_SHA384),
+        3 => Some(hmac::HMAC_SHA512),
+        _ => None,
+    }
+}
+
+/// Compute HMAC (1 = SHA-256, 2 = SHA-384, 3 = SHA-512) directly from raw key
+/// and message pointers, writing the tag into `out_ptr`.
+/// Returns the tag length on success, or `-1` on invalid arguments.
+///
+/// # Safety
+/// Input ranges must be readable and `out_ptr` must be writable for at least
+/// the algorithm's output length (32, 48, or 64 bytes).
+#[no_mangle]
+pub unsafe extern "C" fn pith_hmac_raw(
+    alg: i64,
+    key_ptr: *const u8,
+    key_len: i64,
+    msg_ptr: *const u8,
+    msg_len: i64,
+    out_ptr: *mut u8,
+    out_cap: i64,
+) -> i64 {
+    let Some(algorithm) = hmac_algorithm(alg) else {
+        return -1;
+    };
+    let out_len = algorithm.digest_algorithm().output_len() as i64;
+    if out_cap < out_len {
+        return -1;
+    }
+    // SAFETY: Caller guarantees readable inputs and writable output room.
+    let (Some(key_slice), Some(msg_slice), Some(out_slice)) = (
+        unsafe { raw_slice(key_ptr, key_len) },
+        unsafe { raw_slice(msg_ptr, msg_len) },
+        unsafe { raw_slice_mut(out_ptr, out_len) },
+    ) else {
+        return -1;
+    };
+    let key = hmac::Key::new(algorithm, key_slice);
+    let tag = hmac::sign(&key, msg_slice);
+    out_slice.copy_from_slice(tag.as_ref());
+    out_len
+}
+
+/// Constant-time HMAC verification directly from raw pointers. Returns `1` if
+/// valid, `0` otherwise.
+///
+/// # Safety
+/// Input ranges must be readable for their lengths.
+#[no_mangle]
+pub unsafe extern "C" fn pith_hmac_verify_raw(
+    alg: i64,
+    key_ptr: *const u8,
+    key_len: i64,
+    msg_ptr: *const u8,
+    msg_len: i64,
+    expected_ptr: *const u8,
+    expected_len: i64,
+) -> i64 {
+    let Some(algorithm) = hmac_algorithm(alg) else {
+        return 0;
+    };
+    // SAFETY: Caller guarantees readable inputs.
+    let (Some(key_slice), Some(msg_slice), Some(expected_slice)) = (
+        unsafe { raw_slice(key_ptr, key_len) },
+        unsafe { raw_slice(msg_ptr, msg_len) },
+        unsafe { raw_slice(expected_ptr, expected_len) },
+    ) else {
+        return 0;
+    };
+    let key = hmac::Key::new(algorithm, key_slice);
+    i64::from(hmac::verify(&key, msg_slice, expected_slice).is_ok())
+}
+
+struct HkdfOutputLen(usize);
+
+impl hkdf::KeyType for HkdfOutputLen {
+    fn len(&self) -> usize {
+        self.0
+    }
+}
+
+const HKDF_SHA256_HASH_LEN: i64 = 32;
+const HKDF_SHA256_MAX_OUT: i64 = 255 * HKDF_SHA256_HASH_LEN;
+
+/// HKDF-SHA256 Extract directly from raw pointers into a 32-byte output buffer.
+/// Returns `32` on success, or `-1` on invalid arguments.
+///
+/// # Safety
+/// Input ranges must be readable and `out_ptr` must be writable for 32 bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_hkdf_sha256_extract_raw(
+    salt_ptr: *const u8,
+    salt_len: i64,
+    ikm_ptr: *const u8,
+    ikm_len: i64,
+    out_ptr: *mut u8,
+    out_cap: i64,
+) -> i64 {
+    if out_cap < HKDF_SHA256_HASH_LEN {
+        return -1;
+    }
+    // SAFETY: Caller guarantees readable inputs and writable output room.
+    let (Some(salt_slice), Some(ikm_slice), Some(out_slice)) = (
+        unsafe { raw_slice(salt_ptr, salt_len) },
+        unsafe { raw_slice(ikm_ptr, ikm_len) },
+        unsafe { raw_slice_mut(out_ptr, HKDF_SHA256_HASH_LEN) },
+    ) else {
+        return -1;
+    };
+    let zero_salt = [0u8; 32];
+    let effective_salt = if salt_slice.is_empty() {
+        &zero_salt[..]
+    } else {
+        salt_slice
+    };
+    let key = hmac::Key::new(hmac::HMAC_SHA256, effective_salt);
+    let prk = hmac::sign(&key, ikm_slice);
+    out_slice.copy_from_slice(prk.as_ref());
+    HKDF_SHA256_HASH_LEN
+}
+
+/// HKDF-SHA256 Expand directly from raw pointers into an output buffer.
+/// Returns `out_len` on success, or `-1` on invalid arguments.
+///
+/// # Safety
+/// Input ranges must be readable and `out_ptr` must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_hkdf_sha256_expand_raw(
+    prk_ptr: *const u8,
+    prk_len: i64,
+    info_ptr: *const u8,
+    info_len: i64,
+    out_ptr: *mut u8,
+    out_len: i64,
+) -> i64 {
+    if !(0..=HKDF_SHA256_MAX_OUT).contains(&out_len) {
+        return -1;
+    }
+    // SAFETY: Caller guarantees readable inputs.
+    let (Some(prk_slice), Some(info_slice)) = (
+        unsafe { raw_slice(prk_ptr, prk_len) },
+        unsafe { raw_slice(info_ptr, info_len) },
+    ) else {
+        return -1;
+    };
+    if out_len == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `out_ptr` is writable for `out_len` bytes.
+    let Some(out_slice) = (unsafe { raw_slice_mut(out_ptr, out_len) }) else {
+        return -1;
+    };
+    let prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, prk_slice);
+    let info_parts = [info_slice];
+    let Ok(okm) = prk.expand(&info_parts, HkdfOutputLen(out_slice.len())) else {
+        return -1;
+    };
+    if okm.fill(out_slice).is_err() {
+        // SAFETY: Wipe partial output on failure.
+        unsafe { wipe_raw(out_ptr, out_slice.len()) };
+        return -1;
+    }
+    out_len
+}
+
+/// Combined HKDF-SHA256 Extract + Expand directly from raw pointers into an
+/// output buffer without exposing the intermediate PRK.
+/// Returns `out_len` on success, or `-1` on invalid arguments.
+///
+/// # Safety
+/// Input ranges must be readable and `out_ptr` must be writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pith_hkdf_sha256_raw(
+    ikm_ptr: *const u8,
+    ikm_len: i64,
+    salt_ptr: *const u8,
+    salt_len: i64,
+    info_ptr: *const u8,
+    info_len: i64,
+    out_ptr: *mut u8,
+    out_len: i64,
+) -> i64 {
+    if !(0..=HKDF_SHA256_MAX_OUT).contains(&out_len) {
+        return -1;
+    }
+    // SAFETY: Caller guarantees readable inputs.
+    let (Some(ikm_slice), Some(salt_slice), Some(info_slice)) = (
+        unsafe { raw_slice(ikm_ptr, ikm_len) },
+        unsafe { raw_slice(salt_ptr, salt_len) },
+        unsafe { raw_slice(info_ptr, info_len) },
+    ) else {
+        return -1;
+    };
+    if out_len == 0 {
+        return 0;
+    }
+    // SAFETY: Caller guarantees `out_ptr` is writable for `out_len` bytes.
+    let Some(out_slice) = (unsafe { raw_slice_mut(out_ptr, out_len) }) else {
+        return -1;
+    };
+    let salt = hkdf::Salt::new(hkdf::HKDF_SHA256, salt_slice);
+    let prk = salt.extract(ikm_slice);
+    let info_parts = [info_slice];
+    let Ok(okm) = prk.expand(&info_parts, HkdfOutputLen(out_slice.len())) else {
+        return -1;
+    };
+    if okm.fill(out_slice).is_err() {
+        // SAFETY: Wipe partial output on failure.
+        unsafe { wipe_raw(out_ptr, out_slice.len()) };
+        return -1;
+    }
+    out_len
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    fn from_hex(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn pre_expanded_key_is_send_and_sync() {
+        assert_send_sync::<aead::LessSafeKey>();
+        assert_send_sync::<PreExpandedKey>();
+    }
+
+    #[test]
+    fn secret_wipe_zeroes_buffer_and_ignores_invalid_args() {
+        let mut buf = [0xAAu8; 64];
+        unsafe {
+            pith_secret_wipe(std::ptr::null_mut(), 64);
+            pith_secret_wipe(buf.as_mut_ptr(), 0);
+            pith_secret_wipe(buf.as_mut_ptr(), -5);
+        }
+        assert!(buf.iter().all(|&b| b == 0xAA));
+
+        unsafe { pith_secret_wipe(buf.as_mut_ptr(), buf.len() as i64) };
+        for i in 0..buf.len() {
+            let b = unsafe { std::ptr::read_volatile(buf.as_ptr().add(i)) };
+            assert_eq!(b, 0);
+        }
+    }
+
+    #[test]
+    fn secret_random_fills_and_validates() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        unsafe {
+            assert_eq!(pith_secret_random(a.as_mut_ptr(), 32), 1);
+            assert_eq!(pith_secret_random(b.as_mut_ptr(), 32), 1);
+            assert_ne!(a, b);
+            assert_eq!(pith_secret_random(std::ptr::null_mut(), 0), 1);
+            assert_eq!(pith_secret_random(std::ptr::null_mut(), 16), 0);
+            assert_eq!(pith_secret_random(a.as_mut_ptr(), -1), 0);
+            assert_eq!(pith_secret_random(a.as_mut_ptr(), MAX_SECRET_RANDOM_BYTES + 1), 0);
+        }
+    }
+
+    #[test]
+    fn secret_eq_checks_slices_in_constant_time() {
+        let a = b"secret-key-bytes";
+        let b = b"secret-key-bytes";
+        let c = b"secret-key-bytez";
+        let d = b"short";
+        unsafe {
+            assert_eq!(pith_secret_eq(a.as_ptr(), a.len() as i64, b.as_ptr(), b.len() as i64), 1);
+            assert_eq!(pith_secret_eq(a.as_ptr(), a.len() as i64, c.as_ptr(), c.len() as i64), 0);
+            assert_eq!(pith_secret_eq(a.as_ptr(), a.len() as i64, d.as_ptr(), d.len() as i64), 0);
+            assert_eq!(pith_secret_eq(std::ptr::null(), 0, std::ptr::null(), 0), 1);
+            assert_eq!(pith_secret_eq(std::ptr::null(), 4, b.as_ptr(), 4), 0);
+            assert_eq!(pith_secret_eq(a.as_ptr(), -1, b.as_ptr(), -1), 0);
+        }
+    }
+
+    #[test]
+    fn aead_key_round_trips_wipes_on_auth_failure_and_closes() {
+        let key = [0u8; 32];
+        let nonce = [0u8; 12];
+        let aad = b"header";
+        let pt = b"secret payload bytes";
+
+        for (cipher, klen) in [(1i64, 16i64), (2i64, 32i64), (3i64, 32i64)] {
+            unsafe {
+                // Invalid key lengths fail cleanly.
+                assert_eq!(pith_aead_key_new(cipher, key.as_ptr(), klen - 1), 0);
+                let h = pith_aead_key_new(cipher, key.as_ptr(), klen);
+                assert_ne!(h, 0);
+
+                // Empty plaintext round-trip.
+                let mut empty_ct = [0u8; 16];
+                assert_eq!(
+                    pith_aead_key_seal_raw(h, nonce.as_ptr(), 12, std::ptr::null(), 0, std::ptr::null(), 0, empty_ct.as_mut_ptr()),
+                    16
+                );
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, std::ptr::null(), 0, empty_ct.as_ptr(), 16, std::ptr::null_mut()),
+                    0
+                );
+
+                // Non-empty plaintext round-trip.
+                let mut ct = vec![0u8; pt.len() + 16];
+                assert_eq!(
+                    pith_aead_key_seal_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, pt.as_ptr(), pt.len() as i64, ct.as_mut_ptr()),
+                    (pt.len() + 16) as i64
+                );
+                let mut opened = vec![0xFFu8; pt.len()];
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, ct.as_ptr(), ct.len() as i64, opened.as_mut_ptr()),
+                    pt.len() as i64
+                );
+                assert_eq!(&opened[..], &pt[..]);
+
+                // Tampered tag must fail AND wipe the output scratch buffer.
+                let last = ct.len() - 1;
+                ct[last] ^= 0x01;
+                opened.fill(0x55);
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, ct.as_ptr(), ct.len() as i64, opened.as_mut_ptr()),
+                    -1
+                );
+                assert!(opened.iter().all(|&b| b == 0));
+
+                // Close is idempotent and prevents further use.
+                pith_aead_key_close(h);
+                pith_aead_key_close(h);
+                assert_eq!(
+                    pith_aead_key_seal_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, pt.as_ptr(), pt.len() as i64, ct.as_mut_ptr()),
+                    -2
+                );
+                assert_eq!(
+                    pith_aead_key_open_raw(h, nonce.as_ptr(), 12, aad.as_ptr(), aad.len() as i64, ct.as_ptr(), ct.len() as i64, opened.as_mut_ptr()),
+                    -2
+                );
+
+                pith_aead_key_drop(h);
+            }
+        }
+    }
+
+    #[test]
+    fn aead_key_concurrent_seal_open_and_close() {
+        let key = [0x42u8; 32];
+        let handle = unsafe { pith_aead_key_new(2, key.as_ptr(), 32) };
+        assert_ne!(handle, 0);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(5));
+        let mut threads = Vec::new();
+        for tid in 0..4u8 {
+            let b = barrier.clone();
+            threads.push(std::thread::spawn(move || {
+                b.wait();
+                let mut ct = [0u8; 48];
+                let mut out = [0u8; 32];
+                let pt = [tid; 32];
+                let mut nonce = [0u8; 12];
+                nonce[0] = tid;
+                for i in 0..2000u32 {
+                    nonce[4..8].copy_from_slice(&i.to_le_bytes());
+                    let n = unsafe {
+                        pith_aead_key_seal_raw(
+                            handle,
+                            nonce.as_ptr(),
+                            12,
+                            std::ptr::null(),
+                            0,
+                            pt.as_ptr(),
+                            32,
+                            ct.as_mut_ptr(),
+                        )
+                    };
+                    if n == -2 {
+                        break;
+                    }
+                    assert_eq!(n, 48);
+                    let m = unsafe {
+                        pith_aead_key_open_raw(
+                            handle,
+                            nonce.as_ptr(),
+                            12,
+                            std::ptr::null(),
+                            0,
+                            ct.as_ptr(),
+                            48,
+                            out.as_mut_ptr(),
+                        )
+                    };
+                    if m == -2 {
+                        break;
+                    }
+                    assert_eq!(m, 32);
+                    assert_eq!(out, pt);
+                }
+            }));
+        }
+
+        barrier.wait();
+        std::thread::yield_now();
+        unsafe { pith_aead_key_close(handle) };
+        for t in threads {
+            t.join().unwrap();
+        }
+        unsafe { pith_aead_key_drop(handle) };
+    }
+
+    #[test]
+    fn hmac_and_hkdf_raw_match_rfc_vectors() {
+        // RFC 4231 Test Case 1 for HMAC-SHA256 / SHA384 / SHA512
+        let key = [0x0bu8; 20];
+        let msg = b"Hi There";
+        let mut tag = [0u8; 64];
+        unsafe {
+            assert_eq!(
+                pith_hmac_raw(1, key.as_ptr(), 20, msg.as_ptr(), 8, tag.as_mut_ptr(), 32),
+                32
+            );
+            let exp256 = from_hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7");
+            assert_eq!(&tag[..32], &exp256[..]);
+            assert_eq!(
+                pith_hmac_verify_raw(1, key.as_ptr(), 20, msg.as_ptr(), 8, exp256.as_ptr(), 32),
+                1
+            );
+            assert_eq!(
+                pith_hmac_verify_raw(1, key.as_ptr(), 20, b"hi there".as_ptr(), 8, exp256.as_ptr(), 32),
+                0
+            );
+
+            assert_eq!(
+                pith_hmac_raw(3, key.as_ptr(), 20, msg.as_ptr(), 8, tag.as_mut_ptr(), 64),
+                64
+            );
+            let exp512 = from_hex(
+                "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854",
+            );
+            assert_eq!(&tag[..64], &exp512[..]);
+            assert_eq!(
+                pith_hmac_verify_raw(3, key.as_ptr(), 20, msg.as_ptr(), 8, exp512.as_ptr(), 64),
+                1
+            );
+        }
+
+        // RFC 5869 Test Case 1 for HKDF-SHA256
+        let ikm = [0x0bu8; 22];
+        let salt = from_hex("000102030405060708090a0b0c");
+        let info = from_hex("f0f1f2f3f4f5f6f7f8f9");
+        let exp_prk = from_hex("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5");
+        let exp_okm = from_hex(
+            "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865",
+        );
+
+        let mut prk = [0u8; 32];
+        let mut okm = [0u8; 42];
+        let mut okm2 = [0u8; 42];
+        unsafe {
+            assert_eq!(
+                pith_hkdf_sha256_extract_raw(salt.as_ptr(), salt.len() as i64, ikm.as_ptr(), ikm.len() as i64, prk.as_mut_ptr(), 32),
+                32
+            );
+            assert_eq!(&prk[..], &exp_prk[..]);
+            assert_eq!(
+                pith_hkdf_sha256_expand_raw(prk.as_ptr(), 32, info.as_ptr(), info.len() as i64, okm.as_mut_ptr(), 42),
+                42
+            );
+            assert_eq!(&okm[..], &exp_okm[..]);
+            assert_eq!(
+                pith_hkdf_sha256_raw(ikm.as_ptr(), ikm.len() as i64, salt.as_ptr(), salt.len() as i64, info.as_ptr(), info.len() as i64, okm2.as_mut_ptr(), 42),
+                42
+            );
+            assert_eq!(&okm2[..], &exp_okm[..]);
+            // Zero output length succeeds, oversized fails.
+            assert_eq!(
+                pith_hkdf_sha256_raw(ikm.as_ptr(), ikm.len() as i64, std::ptr::null(), 0, std::ptr::null(), 0, std::ptr::null_mut(), 0),
+                0
+            );
+            assert_eq!(
+                pith_hkdf_sha256_raw(ikm.as_ptr(), ikm.len() as i64, std::ptr::null(), 0, std::ptr::null(), 0, okm.as_mut_ptr(), HKDF_SHA256_MAX_OUT + 1),
+                -1
+            );
+        }
+    }
 }

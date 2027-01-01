@@ -1,0 +1,27 @@
+# A block-local alias that merges a guarded value with an unguarded outer local
+# or a container holding an outer local must still be rejected by E276.
+
+struct Session:
+    pub mut logs: List[List[String]]
+
+guard mu:
+    mut sessions: List[Session] := [Session([])]
+
+fn mixed_outer_local(flag: Bool) -> Int:
+    outer := Session([])
+    locked mu:
+        session := if flag: sessions[0] else: outer
+        fresh := ["x"]
+        session.logs.push(fresh)
+    return outer.logs.len()
+
+fn mixed_outer_logs(flag: Bool) -> Int:
+    outer_logs: List[List[String]] := []
+    locked mu:
+        session := if flag: sessions[0] else: Session(outer_logs)
+        fresh := ["y"]
+        session.logs.push(fresh)
+    return outer_logs.len()
+
+fn main():
+    print("{mixed_outer_local(true)} {mixed_outer_logs(true)}")

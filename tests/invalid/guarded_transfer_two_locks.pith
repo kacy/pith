@@ -1,0 +1,34 @@
+# One freshly built local cannot be stored into two different locks (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        if let old = self.items.get(key):
+            _n := old.regs.len()
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn store_both(a: Shard, b: Shard):
+    merged := Hll(regs: [1, 2, 3])
+    locked a.mu:
+        a.store.set("k", merged)
+    locked b.mu:
+        b.store.set("k", merged)
+
+fn main():
+    a := Shard()
+    b := Shard()
+    t := spawn reader(a)
+    store_both(a, b)
+    print("{await t}")

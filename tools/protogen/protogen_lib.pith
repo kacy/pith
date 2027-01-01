@@ -13,8 +13,10 @@
 #
 # supported: the scalar types (int32/int64/uint32/uint64/sint32/sint64/bool/
 # string/bytes/float/double/fixed32/fixed64/sfixed32/sfixed64), enums (as Int
-# fields plus named constants), singular message fields (as optionals),
-# repeated int-varint / enum / message / string / bytes fields, `oneof` groups
+# fields plus named constants), singular message fields and proto3 `optional`
+# scalar/enum/message fields (as Pith optionals with default none), repeated
+# scalar / enum / message fields (packed on the wire for numeric, bool, and
+# enum types; decoders accept both packed and unpacked), `oneof` groups
 # (as a payload enum per group), `map<k, v>` fields (as pith Maps; string and
 # integer keys), grpc `service` stubs for all four rpc shapes (unary,
 # server-, client-, and bidi-streaming), and the common well-known types
@@ -22,9 +24,8 @@
 # generated module as plain messages when their google/protobuf file is
 # imported and the type is used.
 #
-# deferred (a clear error names them): bool/fixed map keys, proto2, repeated
-# sint/fixed/float/double, and the other well-known types (Any, Struct,
-# FieldMask, ...).
+# deferred (a clear error names them): bool/fixed map keys, proto2, and the
+# other well-known types (Any, Struct, FieldMask, ...).
 
 import std.bytes as bytes
 import std.strings as strings
@@ -601,12 +602,19 @@ fn is_message(ptype: String, message_names: List[String]) -> Bool:
 fn is_enum(ptype: String, enum_names: List[String]) -> Bool:
     return list_has(enum_names, simple_name(ptype))
 
+# whether a field maps to a pith optional (T?): singular message fields and
+# proto3 `optional` fields (without double-wrapping optional messages).
+fn is_optional_field(f: Field, message_names: List[String]) -> Bool:
+    if f.label == "repeated":
+        return false
+    return is_message(f.ptype, message_names) or f.label == "optional"
+
 # the pith field type for a proto field.
 fn pith_type(f: Field, message_names: List[String], enum_names: List[String]) -> String:
     base := scalar_pith_type(f.ptype, message_names, enum_names)
     if f.label == "repeated":
         return "List[{base}]"
-    if is_message(f.ptype, message_names):
+    if is_optional_field(f, message_names):
         return "{base}?"
     return base
 
@@ -654,7 +662,7 @@ fn scalar_zero(t: String) -> String:
 fn default_value(f: Field, message_names: List[String], enum_names: List[String]) -> String:
     if f.label == "repeated":
         return "[]"
-    if is_message(f.ptype, message_names):
+    if is_optional_field(f, message_names):
         return "none"
     return scalar_zero(scalar_pith_type(f.ptype, message_names, enum_names))
 
@@ -816,11 +824,66 @@ fn read_method(ptype: String, enum_names: List[String]) -> String:
         return "read_sfixed64"
     return "read_int64"
 
-# a repeated scalar packs as varints only for the plain integer and enum types.
-fn is_packable_varint(ptype: String, enum_names: List[String]) -> Bool:
+# the std.protobuf Writer method for a packable repeated scalar/enum field,
+# or "" if the type is not packable.
+fn packed_write_method(ptype: String, enum_names: List[String]) -> String:
     if is_enum(ptype, enum_names):
-        return true
-    return ptype == "int32" or ptype == "int64" or ptype == "uint32" or ptype == "uint64"
+        return "write_packed_varints"
+    if ptype == "int32" or ptype == "int64" or ptype == "uint32" or ptype == "uint64":
+        return "write_packed_varints"
+    if ptype == "bool":
+        return "write_packed_bools"
+    if ptype == "float":
+        return "write_packed_floats"
+    if ptype == "double":
+        return "write_packed_doubles"
+    if ptype == "sint32":
+        return "write_packed_sint32"
+    if ptype == "sint64":
+        return "write_packed_sint64"
+    if ptype == "fixed32":
+        return "write_packed_fixed32"
+    if ptype == "sfixed32":
+        return "write_packed_sfixed32"
+    if ptype == "fixed64":
+        return "write_packed_fixed64"
+    if ptype == "sfixed64":
+        return "write_packed_sfixed64"
+    return ""
+
+# the std.protobuf Reader method for a packed repeated scalar/enum field.
+fn packed_read_method(ptype: String, enum_names: List[String]) -> String:
+    if is_enum(ptype, enum_names):
+        return "read_packed_varints"
+    if ptype == "int32" or ptype == "int64" or ptype == "uint32" or ptype == "uint64":
+        return "read_packed_varints"
+    if ptype == "bool":
+        return "read_packed_bools"
+    if ptype == "float":
+        return "read_packed_floats"
+    if ptype == "double":
+        return "read_packed_doubles"
+    if ptype == "sint32":
+        return "read_packed_sint32"
+    if ptype == "sint64":
+        return "read_packed_sint64"
+    if ptype == "fixed32":
+        return "read_packed_fixed32"
+    if ptype == "sfixed32":
+        return "read_packed_sfixed32"
+    if ptype == "fixed64":
+        return "read_packed_fixed64"
+    if ptype == "sfixed64":
+        return "read_packed_sfixed64"
+    return ""
+
+# the unpacked wire-type constant for a packable repeated scalar/enum field.
+fn unpacked_wire_const(ptype: String) -> String:
+    if ptype == "float" or ptype == "fixed32" or ptype == "sfixed32":
+        return "WIRE_I32"
+    if ptype == "double" or ptype == "fixed64" or ptype == "sfixed64":
+        return "WIRE_I64"
+    return "WIRE_VARINT"
 
 # the proto3 "is this field non-default" guard for a singular scalar.
 fn zero_guard(fieldname: String, ptype: String, enum_names: List[String]) -> String:
@@ -851,11 +914,12 @@ fn encode_field(f: Field, message_names: List[String], enum_names: List[String])
         elif f.ptype == "bytes":
             out.push("    for item in {fref}:")
             out.push("        w.write_bytes({num}, item) catch false")
-        elif is_packable_varint(f.ptype, enum_names):
-            out.push("    if {fref}.len() > 0:")
-            out.push("        w.write_packed_varints({num}, {fref}) catch false")
         else:
-            fail parse_fail("repeated '{f.ptype}' fields are not supported yet")
+            pmethod := packed_write_method(f.ptype, enum_names)
+            if pmethod == "":
+                fail parse_fail("repeated '{f.ptype}' fields are not supported yet")
+            out.push("    if {fref}.len() > 0:")
+            out.push("        w.{pmethod}({num}, {fref}) catch false")
         return out
     if is_message(f.ptype, message_names):
         tn := simple_name(f.ptype)
@@ -868,6 +932,11 @@ fn encode_field(f: Field, message_names: List[String], enum_names: List[String])
     method := write_method(f.ptype, enum_names)
     if method == "":
         fail parse_fail("field type '{f.ptype}' is not supported yet")
+    if f.label == "optional":
+        val := "opt_{f.name}"
+        out.push("    if let {val} = {fref}:")
+        out.push("        w.{method}({num}, {val}) catch false")
+        return out
     guard := zero_guard(f.name, f.ptype, enum_names)
     out.push("    {guard}")
     out.push("        w.{method}({num}, {fref}) catch false")
@@ -889,13 +958,18 @@ fn decode_field(f: Field, first: Bool, message_names: List[String], enum_names: 
             out.push("            {fref}.push(r.read_string()!)")
         elif f.ptype == "bytes":
             out.push("            {fref}.push(r.read_bytes()!)")
-        elif is_packable_varint(f.ptype, enum_names):
-            out.push("            if tag.wire == WIRE_LEN:")
-            out.push("                {fref}.extend(r.read_packed_varints()!)")
-            out.push("            else:")
-            out.push("                {fref}.push(r.read_int64()!)")
         else:
-            fail parse_fail("repeated '{f.ptype}' fields are not supported yet")
+            pmethod := packed_read_method(f.ptype, enum_names)
+            if pmethod == "":
+                fail parse_fail("repeated '{f.ptype}' fields are not supported yet")
+            rmethod := read_method(f.ptype, enum_names)
+            wconst := unpacked_wire_const(f.ptype)
+            out.push("            if tag.wire == WIRE_LEN:")
+            out.push("                {fref}.extend(r.{pmethod}()!)")
+            out.push("            elif tag.wire == {wconst}:")
+            out.push("                {fref}.push(r.{rmethod}()!)")
+            out.push("            else:")
+            out.push("                r.skip(tag.wire)!")
         return out
     if is_message(f.ptype, message_names):
         tn := simple_name(f.ptype)
@@ -1006,6 +1080,7 @@ fn oneof_type_lines(msg_name: String, o: Oneof, message_names: List[String], enu
     for f in o.fields:
         variant := camel(f.name)
         vt := scalar_pith_type(f.ptype, message_names, enum_names)
+        out.push("# construct {ename}.{variant}.")
         out.push("pub fn {msg_name}_{f.name}(v: {vt}) -> {ename}:")
         out.push("    return {ename}.{variant}(v)")
     out.push("")
@@ -1070,7 +1145,7 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
     if pkg != "":
         lines.push("# proto package: {pkg}")
     lines.push("")
-    lines.push("from std.protobuf import ProtoError, writer, reader, WIRE_LEN, MAX_NESTING_DEPTH, nesting_error")
+    lines.push("from std.protobuf import ProtoError, writer, reader, WIRE_VARINT, WIRE_I64, WIRE_LEN, WIRE_I32, MAX_NESTING_DEPTH, nesting_error")
     lines.push("import std.bytes as bytes")
     if pf.services.len() > 0:
         lines.push("import std.net.grpc as grpc")
@@ -1106,7 +1181,10 @@ pub fn generate(pf: ProtoFile) -> String!ParseError:
             lines.push("    pub _empty: Bool")
         for f in m.fields:
             ft := pith_type(f, message_names, enum_names)
-            lines.push("    pub {f.name}: {ft}")
+            if is_optional_field(f, message_names):
+                lines.push("    pub {f.name}: {ft} = none")
+            else:
+                lines.push("    pub {f.name}: {ft}")
         for mf in m.maps:
             mt := map_pith_type(mf, message_names, enum_names)
             lines.push("    pub {mf.name}: {mt}")

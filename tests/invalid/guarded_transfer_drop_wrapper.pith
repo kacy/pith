@@ -1,0 +1,38 @@
+# A local held by a Drop struct whose destructor uses its parts cannot be
+# stored into guarded state (E276), because drop runs at function exit after unlock.
+struct Hll:
+    mut regs: List[Int] = []
+
+struct DropWrap:
+    h: Hll
+
+impl Drop for DropWrap:
+    fn drop():
+        self.h.regs.clear()
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_drop_wrap(dst: Shard):
+    merged := Hll(regs: [1, 2, 3])
+    _w := DropWrap(h: merged)
+    locked dst.mu:
+        dst.store.set("k", merged)
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    bad_drop_wrap(dst)
+    print("{await t}")

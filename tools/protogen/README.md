@@ -18,8 +18,10 @@ pith build tools/protogen/protogen.pith
 - Scalars: int32/int64/uint32/uint64, sint32/sint64, bool, string, bytes,
   float, double, fixed32/fixed64, sfixed32/sfixed64
 - Enums, as `Int` fields plus named `Enum_VALUE` constants
-- Singular message fields, as Pith optionals (`Sub?`)
-- Repeated message / string / bytes / int-varint / enum fields
+- Singular message fields and proto3 `optional` scalar, enum, and message fields,
+  as Pith optionals (`T?`, default `none`)
+- Repeated message, enum, and scalar fields (packed on the wire for numeric,
+  bool, and enum types; decoders accept both packed and unpacked)
 - `oneof` groups, as a payload enum per group (see below)
 - `map<k, v>` fields, as Pith `Map`s (see below)
 - The common well-known types: Timestamp, Duration, Empty, and the
@@ -32,9 +34,11 @@ A `float` field becomes a Pith `Float` (a 64-bit double). Decode widens the
 the same rounding a C `(float)` cast does, so a value with no exact f32 form
 (0.1, for example) round-trips to its f32-rounded double instead of to itself.
 
-Singular message fields have presence (optionals); other singular fields follow
-proto3 and skip their zero value on the wire. `decode_*` skips unknown fields, so
-it stays forward compatible.
+Singular message fields and proto3 `optional` fields track presence as Pith
+optionals (`T?`, default `none`) and write whenever present, even at a zero
+value. Plain singular scalar and enum fields follow proto3 and skip their zero
+value on the wire. `decode_*` skips unknown fields, so it stays forward
+compatible.
 
 ## oneof
 
@@ -240,11 +244,10 @@ runs all four shapes through one streaming listener.
 
 ## Not yet supported
 
-A clear error names these: `bool`/`fixed` map keys, repeated
-`bool`/`sint`/`fixed`/`float`/`double`, and the well-known types beyond the list
-above (`Any`, `Struct`/`Value`/`ListValue`, `FieldMask`, ...). The `syntax`
-header is not enforced, and proto2-only constructs (such as `required` fields)
-are not supported.
+A clear error names these: `bool`/`fixed` map keys and the well-known types
+beyond the list above (`Any`, `Struct`/`Value`/`ListValue`, `FieldMask`, ...).
+The `syntax` header is not enforced, and proto2-only constructs (such as
+`required` fields) are not supported.
 
 A quoted string where the grammar wants a name, a type or a number is also an
 error, because those tokens become part of the generated module.

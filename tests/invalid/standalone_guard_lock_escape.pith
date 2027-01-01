@@ -1,0 +1,18 @@
+# Standalone library module with guard blocks and no spawn must report E276 when
+# a guarded value escapes into an outer container or through a helper call.
+struct Entry:
+    tags: List[String] = []
+
+pub struct Acl:
+    guard mu:
+        entries: Map[String, Entry] = {}
+
+fn stash_into(out: List[Entry], e: Entry):
+    out.push(e)
+
+pub fn leak_to_outer(acl: Acl, key: String) -> List[Entry]:
+    mut out: List[Entry] := []
+    locked acl.mu:
+        if let e = acl.entries.get(key):
+            stash_into(out, e)
+    return out

@@ -1,0 +1,47 @@
+# A local stored into guarded state cannot be read again after the locked block (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        if let old = self.items.get(key):
+            _n := old.regs.len()
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+impl Shard:
+    fn put_holding(key: String, val: Hll) holding self.mu:
+        self.store.set(key, val)
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_direct(dst: Shard) -> Int:
+    merged := Hll(regs: [1, 2, 3])
+    locked dst.mu:
+        dst.store.items["a"] = merged
+    return merged.regs.len()
+
+fn bad_method(dst: Shard) -> Int:
+    merged := Hll(regs: [1, 2, 3])
+    locked dst.mu:
+        dst.store.set("b", merged)
+    return merged.regs.len()
+
+fn bad_holding(dst: Shard) -> Int:
+    merged := Hll(regs: [1, 2, 3])
+    locked dst.mu:
+        dst.put_holding("c", merged)
+    return merged.regs.len()
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    print("{bad_direct(dst)} {bad_method(dst)} {bad_holding(dst)} {await t}")

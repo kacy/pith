@@ -1,0 +1,36 @@
+# One freshly built local cannot be stored under a lock and also passed to spawn or ch.send (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn consume_hll(h: Hll) -> Int:
+    return h.regs.len()
+
+fn store_and_spawn(dst: Shard) -> Task[Int]:
+    merged := Hll(regs: [1, 2, 3])
+    locked dst.mu:
+        dst.store.set("a", merged)
+    return spawn consume_hll(merged)
+
+fn store_and_send(dst: Shard, ch: Channel[Hll]):
+    merged := Hll(regs: [4, 5, 6])
+    locked dst.mu:
+        dst.store.set("b", merged)
+    _ok := ch.send(merged)
+
+fn main():
+    dst := Shard()
+    ch := Channel[Hll](1)
+    t := store_and_spawn(dst)
+    store_and_send(dst, ch)
+    print("{await t}")

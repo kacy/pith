@@ -1,0 +1,32 @@
+# Standalone library module with guard blocks and no spawn must report E276 when
+# storing a local that is still used after the locked block.
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        if let old = self.items.get(key):
+            _n := old.regs.len()
+        self.items[key] = val
+
+pub struct Shard:
+    guard mu:
+        store: Store = Store()
+
+pub fn keep_local(dst: Shard, key: String) -> Int:
+    merged := Hll(regs: [1, 2, 3])
+    locked dst.mu:
+        dst.store.set(key, merged)
+    return merged.regs.len()
+
+fn store_param(dst: Shard, key: String, val: Hll):
+    locked dst.mu:
+        dst.store.set(key, val)
+
+pub fn keep_param_caller(dst: Shard, key: String) -> Int:
+    h := Hll(regs: [4, 5])
+    store_param(dst, key, h)
+    return h.regs.len()

@@ -264,6 +264,11 @@ fn is_numbered_file(code: String) -> Bool:
 # whether a trace can name the address of this instruction: that of a call, or
 # of a trap.
 fn stops(code: String) -> Bool:
+    if code.is_empty():
+        return false
+    first := byte_at(code, 0)
+    if first != 98 and first != 99 and first != 117:
+        return false
     if code.starts_with("call"):
         return true
     mut end := 0
@@ -528,3 +533,9 @@ test "a module's text is the same whatever number its metadata starts from":
     # the numbers of the prelude each have a meaning, and so do names
     for texts in [("!tbaa !21", "!tbaa !27"), ("@\"p.a!1004\"", "@\"p.a!1005\"")]:
         assert(with_own_numbers(texts.0) != with_own_numbers(texts.1))
+
+test "stops recognizes call and trap mnemonics and skips other instructions":
+    for yes in ["callq\tone", "call\t*rax", "bl\t_one", "blr\tx8", "ud2", "udf\t#0"]:
+        assert(stops(yes))
+    for no in ["", "movq\t%rax, %rbx", "cmpq\t$0, %rax", "b.eq\t.L1", "br\tx8", "ubfx\tx0, x1, #0, #8"]:
+        assert(not stops(no))

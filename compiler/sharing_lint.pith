@@ -13,12 +13,13 @@
 #   sharing_globals.pith  — E309 unguarded shared module globals
 #   global_order.pith     — E329 globals that are used before they have a value
 
+from ast import get_node, unwrap_pub
 from checker_guards import shared_field_errors
 from checker_unlocks import unlock_errors
 from driver import get_resolved_module_file
 from errors import Diagnostic, has_errors
 from global_order import global_order_errors
-from program_graph import ProgramFns, build_program_fns
+from program_graph import ProgramFns, build_program_fns, is_runtime_module
 from reachable import program_has_spawn, prune_dead_std, reached_spawn_with_graph
 from sharing_alias import alias_sharing_errors_with_graph
 from sharing_closures import closure_sharing_errors_with_graph
@@ -43,15 +44,17 @@ pub fn add_sharing_errors_with_graph(diags: List[Diagnostic], roots: List[Int], 
     for r in roots.slice(1, roots.len()):
         files.push(get_resolved_module_file(r))
     diags.extend(global_order_errors(roots, files, fns))
-    # a program with no spawn expression anywhere runs on one task, so none of
-    # the task-crossing closure, alias, or global-sharing rules can fire.
-    if not program_has_spawn(roots):
-        return diags
-    # like E309, the closure-capture, buffer-alias, and shared-global rules
-    # apply only when the program actually reaches a spawn; a library that
-    # spawns in an unreachable helper does not make the program share anything.
-    spawn_at := reached_spawn_with_graph(roots, files, fns)
+    # a program with no reachable spawn still runs E276/E275 alias checks
+    # whenever any non-runtime module (or the entry module itself) declares a
+    # `guard` block or `frozen` field, so library modules get guard-escape
+    # diagnostics standalone without needing a `spawn` caller.
+    mut spawn_at := ""
+    if program_has_spawn(roots):
+        spawn_at = reached_spawn_with_graph(roots, files, fns)
     if spawn_at == "":
+        if program_has_guard_or_frozen(roots):
+            prune_dead_std(roots, fns)
+            diags.extend(alias_sharing_errors_with_graph(roots, files, [], fns, true))
         return diags
     # past this point only code that can run matters: a std helper the program
     # never reaches is not emitted.
@@ -61,6 +64,23 @@ pub fn add_sharing_errors_with_graph(diags: List[Diagnostic], roots: List[Int], 
     diags.extend(alias_sharing_errors_with_graph(roots, files, scan.skip, fns))
     diags.extend(lint_shared_globals_with_spawn(roots, files, spawn_at, scan.written, scan.reaching))
     return diags
+
+# whether any checked module (skipping implicitly imported std.runtime modules)
+# declares a `guard` block or `frozen` field that needs alias-level E276/E275 checks.
+fn program_has_guard_or_frozen(roots: List[Int]) -> Bool:
+    for root, module in roots:
+        if module != 0 and is_runtime_module(root):
+            continue
+        for child in get_node(root).children:
+            node := get_node(unwrap_pub(child))
+            if node.kind == "binding" and node.value.contains(" guard:"):
+                return true
+            if node.kind == "struct_decl":
+                for fchild in node.children:
+                    fnode := get_node(fchild)
+                    if fnode.kind == "field" and (fnode.value.contains(" guard:") or fnode.value.contains(" frozen")):
+                        return true
+    return false
 
 # the E309 errors for the program rooted at `entry_root`, read from
 # `entry_path`, with `import_roots` the modules it loaded.

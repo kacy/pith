@@ -1,0 +1,31 @@
+# An outer local stored inside a loop with break cannot still be read after the loop (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn bad_loop_after(shards: List[Shard]) -> Int:
+    merged := Hll(regs: [1, 2, 3])
+    for s in shards:
+        locked s.mu:
+            s.store.set("k", merged)
+        break
+    return merged.regs.len()
+
+fn main():
+    s0 := Shard()
+    t := spawn reader(s0)
+    print("{bad_loop_after([s0])} {await t}")

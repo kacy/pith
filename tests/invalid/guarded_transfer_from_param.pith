@@ -1,0 +1,32 @@
+# A parameter stored under a lock cannot come from a caller that still holds a reference (E276).
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    pub fn set(key: String, val: Hll):
+        if let old = self.items.get(key):
+            _n := old.regs.len()
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+fn reader(dst: Shard) -> Int:
+    locked dst.mu:
+        return dst.store.items.len()
+
+fn store_param(dst: Shard, key: String, val: Hll):
+    locked dst.mu:
+        dst.store.set(key, val)
+
+fn main():
+    dst := Shard()
+    t := spawn reader(dst)
+    h := Hll(regs: [1, 2, 3])
+    store_param(dst, "k", h)
+    h.regs.push(4)
+    print("{await t}")

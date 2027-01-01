@@ -1,0 +1,52 @@
+# Standalone module with guard blocks, frozen fields, and unguarded mut globals
+# but no spawn: E276/E275 alias checks run while E309 stays gated on spawn.
+
+struct Hll:
+    regs: List[Int] = []
+
+struct Store:
+    items: Map[String, Hll] = {}
+
+impl Store:
+    # Inspect an existing entry before overwriting it.
+    pub fn set(key: String, val: Hll):
+        if let old = self.items.get(key):
+            _n := old.regs.len()
+        self.items[key] = val
+
+struct Shard:
+    guard mu:
+        store: Store = Store()
+
+struct Config:
+    frozen tags: List[String]
+
+guard global_mu:
+    mut entries: Map[String, Hll] := {}
+
+# Unguarded mutable globals remain valid when the program has no spawn.
+mut call_count: Int := 0
+mut audit_log: List[String] := []
+
+fn record(dst: Shard, cfg: Config, key: String) -> Int:
+    call_count += 1
+    audit_log.push(key)
+    h := Hll(regs: [1, 2, 3])
+    locked dst.mu:
+        dst.store.set(key, h)
+    g := Hll(regs: [4, 5])
+    locked global_mu:
+        entries[key] = g
+    return cfg.tags.len()
+
+fn main():
+    dst := Shard()
+    cfg := Config(tags: ["a", "b"])
+    n := record(dst, cfg, "k1")
+    mut stored := 0
+    locked dst.mu:
+        stored = dst.store.items.len()
+    mut g_stored := 0
+    locked global_mu:
+        g_stored = entries.len()
+    print("standalone: {n} {stored} {g_stored} {call_count} {audit_log.len()}")

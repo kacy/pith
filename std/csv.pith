@@ -298,41 +298,16 @@ fn csv_row_from_bytes(data: Bytes, start: Int, end: Int) -> Row:
         quoted_fields.push(0)
     return Row(data, starts, ends, quoted_fields)
 
-# a field in quotes, with each quote inside it doubled. most quoted fields
-# hold a comma or a newline and no quote, and those are written as they are:
-# `replace` would build a copy that differs in nothing.
-fn csv_write_escaped_field(out: ByteBuffer, field: String):
-    out.write_word(CSV_QUOTE, 1)
-    if field.contains("\""):
-        _w := out.write_string_utf8(field.replace("\"", "\"\"")) catch 0
-    else:
-        _w := out.write_string_utf8(field) catch 0
-    out.write_word(CSV_QUOTE, 1)
-
-# true when a field has to be quoted: it holds a comma, a quote or a line
-# break. a field with a blank at either end is quoted too, because many readers
-# trim one that is not. index_of_any looks for all four bytes in one pass over
-# the field, eight bytes at a time.
-fn csv_field_needs_quoting(field: String) -> Bool:
-    size := field.len()
-    if size == 0:
-        return false
-    if ord(field[0]) <= CSV_SPACE or ord(field[size - 1]) <= CSV_SPACE:
-        return true
-    return field.index_of_any(",\"\n\r") >= 0
-
 fn encode_row_bytes_to(out: ByteBuffer, row: List[String]):
+    n := row.len()
     # one empty field alone would be an empty line, which is not a row
-    if row.len() == 1 and row[0].len() == 0:
-        csv_write_escaped_field(out, "")
+    if n == 1 and row[0].len() == 0:
+        out.write_word(0x2222, 2)
         return
-    for field, i in row:
-        if i > 0:
-            out.write_word(CSV_COMMA, 1)
-        if csv_field_needs_quoting(field):
-            csv_write_escaped_field(out, field)
-        else:
-            _w := out.write_string_utf8(field) catch 0
+    mut i := 0
+    while i < n:
+        out.write_csv_field(row[i], i > 0)
+        i += 1
 
 fn csv_test_bool_word(value: Bool) -> String:
     if value:
@@ -597,17 +572,38 @@ fn rows_with_headers(all_rows: List[List[String]]) -> List[Map[String, String]]:
 pub fn encode(rows: List[List[String]]) -> String:
     return encode_bytes(rows).to_string_utf8() catch ""
 
+fn csv_row_estimate(row: List[String]) -> Int:
+    mut total := row.len() + 2
+    for field in row:
+        total += field.len()
+    return total
+
 # encode rows into utf-8 csv bytes.
 pub fn encode_bytes(rows: List[List[String]]) -> Bytes:
-    mut cap := rows.len() * 32
-    if cap < 256:
-        cap = 256
-    out := bytes.buffer_with_capacity(cap)
     n := rows.len()
-    for row, i in rows:
-        encode_row_bytes_to(out, row)
+    mut cap := 256
+    if n > 0:
+        mut per_row := csv_row_estimate(rows[0])
+        if n > 1:
+            last_est := csv_row_estimate(rows[n - 1])
+            mid_est := csv_row_estimate(rows[bit_shr(n, 1)])
+            q1_est := csv_row_estimate(rows[bit_shr(n, 2)])
+            avg := bit_shr(per_row + q1_est + mid_est + last_est + 3, 2)
+            per_row = max(avg, last_est)
+        step := per_row + bit_shr(per_row, 3) + 4
+        if step > 16777216 or n > 16777216 / step:
+            cap = 16777216
+        else:
+            est := n * step + 32
+            if est > cap:
+                cap = min(est, 16777216)
+    out := bytes.buffer_with_capacity(cap)
+    mut i := 0
+    while i < n:
+        encode_row_bytes_to(out, rows[i])
         if i + 1 < n:
             out.write_word(CSV_LF, 1)
+        i += 1
     return out.take_bytes()
 
 # write rows to a csv file.
@@ -630,9 +626,10 @@ pub fn save_bytes_chunked(path: String, rows: List[List[String]], chunk_size: In
 
 # Encode a single row into a CSV line
 pub fn encode_row(row: List[String]) -> String:
-    out := bytes.buffer()
+    out := bytes.buffer_with_capacity(csv_row_estimate(row) + 16)
+    defer out.free()
     encode_row_bytes_to(out, row)
-    return out.take_bytes().to_string_utf8() catch ""
+    return out.string()
 
 test "csv parses rows and headers":
     rows := parse("name,score" + "\n" + "ada,10" + "\n" + "grace,20")

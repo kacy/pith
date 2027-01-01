@@ -53,26 +53,7 @@ fn entry_nbits(entry: Int) -> Int:
 fn bit_length(v: Int) -> Int:
     if v <= 0:
         return 0
-    mut x := v
-    mut n := 1
-    if x >= 4294967296:
-        x = bits.shr(x, 32)
-        n = n + 32
-    if x >= 65536:
-        x = bits.shr(x, 16)
-        n = n + 16
-    if x >= 256:
-        x = bits.shr(x, 8)
-        n = n + 8
-    if x >= 16:
-        x = bits.shr(x, 4)
-        n = n + 4
-    if x >= 4:
-        x = bits.shr(x, 2)
-        n = n + 2
-    if x >= 2:
-        n += 1
-    return n
+    return (64).wrapping_sub(v.leading_zeros())
 
 # complete a weight list by inferring the last symbol's weight, then build
 # the decode table. `weights` holds the explicitly coded weights; the
@@ -151,72 +132,55 @@ pub fn build_table(weights: List[Int]) -> HuffTable!:
 
     return HuffTable(max_bits, entries)
 
-# decode `count` symbols straight into `out`: peek the table log, index,
-# append the symbol, consume that entry's code length. writing into the
-# buffer as it goes avoids a second per-byte pass over an intermediate list.
-fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: Int, out: ByteBuffer) -> Int!:
-    # the loop runs once per literal byte, so the reader's window arithmetic
-    # is inlined here rather than paid as method calls per byte. MAX_TABLE_LOG
-    # is 11, so four symbols consume at most 44 bits — easily inside one 64-bit
-    # window refill. we unroll four symbols per refill check while at least
-    # 4 * log bits remain, packing four decoded bytes at a time and flushing
-    # eight bytes per write_word call, then finish the tail one symbol at a time.
+# decode `count` symbols directly into caller-owned memory at `dst` (which must
+# have room for at least `count` bytes), writing 4 bytes per unrolled step and
+# 1 byte per tail symbol so callers can write 4-stream quarters in place without
+# crossing quarter boundaries.
+fn decode_stream_into_ptr(table: HuffTable, reader: stream.BackReader, count: Int, dst: Pointer) -> Int!:
     log := table.log
     entries := table.entries
     data := reader.data
-    end_byte := reader.end_byte
     start_bit := reader.start_bit
-    mask := bits.shl(1, log) - 1
+    mask := bit_shl(1, bit_and(log, 63)).wrapping_sub(1)
+    if log < 1 or log > MAX_TABLE_LOG or entries.len() <= mask:
+        fail "zstd: corrupt huffman table"
     mut pos := reader.pos
     mut window := reader.window
     mut window_base := reader.window_base
-    mut acc := 0
-    mut shift := 0
     mut i := 0
-    four_log := bits.shl(log, 2)
-    fast_floor := start_bit + four_log
-    if log > 0:
-        while i + 4 <= count and pos >= fast_floor:
-            if pos - four_log < window_base or pos > window_base + 64:
-                byte_index := bits.shr(pos, 3) - 7
-                if byte_index >= 0 and byte_index + 8 <= end_byte:
-                    window = bytes_read_word(data, byte_index, 8)
-                    window_base = bits.shl(byte_index, 3)
-                else:
-                    reader.refill(pos - four_log, four_log)
-                    window = reader.window
-                    window_base = reader.window_base
-            mut rel := pos - window_base - log
-            e0 := entries[bits.band(bits.shr(window, rel), mask)]
-            rel = rel - bits.band(e0, 255)
-            e1 := entries[bits.band(bits.shr(window, rel), mask)]
-            rel = rel - bits.band(e1, 255)
-            e2 := entries[bits.band(bits.shr(window, rel), mask)]
-            rel = rel - bits.band(e2, 255)
-            e3 := entries[bits.band(bits.shr(window, rel), mask)]
-            rel = rel - bits.band(e3, 255)
-            pos = window_base + rel + log
-            quad := bits.bor(
-                bits.bor(bits.shr(e0, 8), bits.shl(bits.shr(e1, 8), 8)),
-                bits.bor(bits.shl(bits.shr(e2, 8), 16), bits.shl(bits.shr(e3, 8), 24))
-            )
-            if shift == 0:
-                acc = quad
-                shift = 32
-            else:
-                out.write_word(bits.bor(acc, bits.shl(quad, 32)), 8)
-                acc = 0
-                shift = 0
-            i = i + 4
+    fast_floor := start_bit.wrapping_add(56)
+    base_rel := (56).wrapping_sub(log)
+    while i.wrapping_add(4) <= count and pos >= fast_floor:
+        bi := bit_shr(pos, 3).wrapping_sub(7)
+        w := bytes_read_word(data, bi, 8)
+        init_rel := base_rel.wrapping_add(bit_and(pos, 7))
+        mut rel := init_rel
+        e0 := entries[bit_and(bit_shr(w, bit_and(rel, 63)), mask)]
+        rel = rel.wrapping_sub(bit_and(e0, 255))
+        e1 := entries[bit_and(bit_shr(w, bit_and(rel, 63)), mask)]
+        rel = rel.wrapping_sub(bit_and(e1, 255))
+        e2 := entries[bit_and(bit_shr(w, bit_and(rel, 63)), mask)]
+        rel = rel.wrapping_sub(bit_and(e2, 255))
+        e3 := entries[bit_and(bit_shr(w, bit_and(rel, 63)), mask)]
+        rel = rel.wrapping_sub(bit_and(e3, 255))
+        pos = pos.wrapping_sub(init_rel.wrapping_sub(rel))
+        quad := bit_or(
+            bit_or(bit_shr(e0, 8), bit_shl(bit_shr(e1, 8), 8)),
+            bit_or(bit_shl(bit_shr(e2, 8), 16), bit_shl(bit_shr(e3, 8), 24))
+        )
+        unsafe dst.store[UInt32](quad.wrapping_uint32(), i)
+        i = i.wrapping_add(4)
+    # invalidate cached window after branchless refill loop
+    window_base = 1099511627776
     while i < count:
-        at := pos - log
+        at := pos.wrapping_sub(log)
         mut peeked := 0
         if at >= start_bit:
-            if at < window_base or at + log > window_base + 64:
+            if at < window_base or at.wrapping_add(log) > window_base.wrapping_add(64):
                 reader.refill(at, log)
                 window = reader.window
                 window_base = reader.window_base
-            peeked = bits.band(bits.shr(window, at - window_base), mask)
+            peeked = bit_and(bit_shr(window, bit_and(at.wrapping_sub(window_base), 63)), mask)
         else:
             # cold tail: bits below the stream's start read as zero
             reader.pos = pos
@@ -224,24 +188,30 @@ fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: Int, o
             reader.window_base = window_base
             peeked = reader.peek(log)
         entry := entries[peeked]
-        nbits := bits.band(entry, 255)
+        nbits := bit_and(entry, 255)
         if nbits == 0:
             fail "zstd: huffman code has no symbol"
-        acc = bits.bor(acc, bits.shl(bits.shr(entry, 8), shift))
-        shift = shift + 8
-        if shift == 64:
-            out.write_word(acc, 8)
-            acc = 0
-            shift = 0
-        pos = pos - nbits
+        unsafe dst.store[UInt8](bit_shr(entry, 8).wrapping_uint8(), i)
+        pos = pos.wrapping_sub(nbits)
         if pos < start_bit:
             fail "zstd: truncated huffman bitstream"
-        i += 1
-    if shift > 0:
-        out.write_word(acc, bits.shr(shift, 3))
+        i = i.wrapping_add(1)
     reader.pos = pos
     reader.window = window
     reader.window_base = window_base
+    return count
+
+# decode `count` symbols straight into `out`: peek the table log, index,
+# append the symbol, consume that entry's code length. writing into the
+# buffer as it goes avoids a second per-byte pass over an intermediate list.
+fn decode_stream_into(table: HuffTable, reader: stream.BackReader, count: Int, out: ByteBuffer) -> Int!:
+    if count <= 0:
+        return 0
+    dst := unsafe out.room(count)
+    if dst.is_null():
+        fail "zstd: out of memory decoding literals"
+    decode_stream_into_ptr(table, reader, count, dst)!
+    unsafe out.grew(count)
     return count
 
 # the same, collected into a list — for tests and small callers.
@@ -375,133 +345,123 @@ pub fn decode_literals(table: HuffTable, data: Bytes, start: Int, end: Int, rege
     if not r0.ok or not r1.ok or not r2.ok or not r3.ok:
         fail "zstd: malformed literals stream"
 
-    # Interleave all 4 independent Huffman bitstreams in lockstep (1 symbol per
-    # stream per step, packing 8-byte words into 4 buffers) so the CPU executes
-    # the 4 serial lookup chains in parallel, then finish each stream's tail.
+    # Interleave all 4 independent Huffman bitstreams 4x4 (16 bytes/iter) with
+    # branchless unconditional 64-bit refills and direct quarter writes into the
+    # single pre-sized output buffer (zero secondary buffers or copies).
     log := table.log
-    if log > 0 and want3 >= 8:
+    if log >= 1 and log <= MAX_TABLE_LOG and want3 >= 8:
         entries := table.entries
-        mask := bits.shl(1, log) - 1
-        out1 := bytes.buffer_with_capacity(segment)
-        out2 := bytes.buffer_with_capacity(segment)
-        out3 := bytes.buffer_with_capacity(want3)
-        defer out1.free()
-        defer out2.free()
-        defer out3.free()
+        mask := bit_shl(1, bit_and(log, 63)).wrapping_sub(1)
+        if entries.len() <= mask:
+            fail "zstd: corrupt huffman table"
+        base := unsafe out.room(regenerated)
+        if base.is_null():
+            fail "zstd: out of memory decoding literals"
+        seg1 := segment
+        seg2 := segment.wrapping_mul(2)
+        seg3 := segment.wrapping_mul(3)
 
-        sb0 := r0.start_bit
-        sb1 := r1.start_bit
-        sb2 := r2.start_bit
-        sb3 := r3.start_bit
-        eb0 := r0.end_byte
-        eb1 := r1.end_byte
-        eb2 := r2.end_byte
-        eb3 := r3.end_byte
-        fl0 := sb0 + log + 64
-        fl1 := sb1 + log + 64
-        fl2 := sb2 + log + 64
-        fl3 := sb3 + log + 64
+        fl0 := r0.start_bit.wrapping_add(56)
+        fl1 := r1.start_bit.wrapping_add(56)
+        fl2 := r2.start_bit.wrapping_add(56)
+        fl3 := r3.start_bit.wrapping_add(56)
+        base_rel := (56).wrapping_sub(log)
 
         mut p0 := r0.pos
         mut p1 := r1.pos
         mut p2 := r2.pos
         mut p3 := r3.pos
-        mut w0 := r0.window
-        mut w1 := r1.window
-        mut w2 := r2.window
-        mut w3 := r3.window
-        mut wb0 := r0.window_base
-        mut wb1 := r1.window_base
-        mut wb2 := r2.window_base
-        mut wb3 := r3.window_base
-        mut a0 := 0
-        mut a1 := 0
-        mut a2 := 0
-        mut a3 := 0
-        mut sh := 0
         mut done := 0
-        while done < want3 and p0 >= fl0 and p1 >= fl1 and p2 >= fl2 and p3 >= fl3:
-            if p0 - log < wb0 or p0 > wb0 + 64:
-                mut bi0 := bits.shr(p0, 3) - 7
-                if bi0 + 8 > eb0:
-                    bi0 = eb0 - 8
-                w0 = bytes_read_word(data, bi0, 8)
-                wb0 = bits.shl(bi0, 3)
-            if p1 - log < wb1 or p1 > wb1 + 64:
-                mut bi1 := bits.shr(p1, 3) - 7
-                if bi1 + 8 > eb1:
-                    bi1 = eb1 - 8
-                w1 = bytes_read_word(data, bi1, 8)
-                wb1 = bits.shl(bi1, 3)
-            if p2 - log < wb2 or p2 > wb2 + 64:
-                mut bi2 := bits.shr(p2, 3) - 7
-                if bi2 + 8 > eb2:
-                    bi2 = eb2 - 8
-                w2 = bytes_read_word(data, bi2, 8)
-                wb2 = bits.shl(bi2, 3)
-            if p3 - log < wb3 or p3 > wb3 + 64:
-                mut bi3 := bits.shr(p3, 3) - 7
-                if bi3 + 8 > eb3:
-                    bi3 = eb3 - 8
-                w3 = bytes_read_word(data, bi3, 8)
-                wb3 = bits.shl(bi3, 3)
-            e0 := entries[bits.band(bits.shr(w0, p0 - wb0 - log), mask)]
-            e1 := entries[bits.band(bits.shr(w1, p1 - wb1 - log), mask)]
-            e2 := entries[bits.band(bits.shr(w2, p2 - wb2 - log), mask)]
-            e3 := entries[bits.band(bits.shr(w3, p3 - wb3 - log), mask)]
-            p0 = p0 - bits.band(e0, 255)
-            p1 = p1 - bits.band(e1, 255)
-            p2 = p2 - bits.band(e2, 255)
-            p3 = p3 - bits.band(e3, 255)
-            a0 = bits.bor(a0, bits.shl(bits.shr(e0, 8), sh))
-            a1 = bits.bor(a1, bits.shl(bits.shr(e1, 8), sh))
-            a2 = bits.bor(a2, bits.shl(bits.shr(e2, 8), sh))
-            a3 = bits.bor(a3, bits.shl(bits.shr(e3, 8), sh))
-            sh += 8
-            if sh == 64:
-                out.write_word(a0, 8)
-                out1.write_word(a1, 8)
-                out2.write_word(a2, 8)
-                out3.write_word(a3, 8)
-                a0 = 0
-                a1 = 0
-                a2 = 0
-                a3 = 0
-                sh = 0
-            done += 1
-        if sh > 0:
-            nbytes := bits.shr(sh, 3)
-            out.write_word(a0, nbytes)
-            out1.write_word(a1, nbytes)
-            out2.write_word(a2, nbytes)
-            out3.write_word(a3, nbytes)
+        while done.wrapping_add(4) <= want3 and p0 >= fl0 and p1 >= fl1 and p2 >= fl2 and p3 >= fl3:
+            w0 := bytes_read_word(data, bit_shr(p0, 3).wrapping_sub(7), 8)
+            w1 := bytes_read_word(data, bit_shr(p1, 3).wrapping_sub(7), 8)
+            w2 := bytes_read_word(data, bit_shr(p2, 3).wrapping_sub(7), 8)
+            w3 := bytes_read_word(data, bit_shr(p3, 3).wrapping_sub(7), 8)
+
+            ir0 := base_rel.wrapping_add(bit_and(p0, 7))
+            ir1 := base_rel.wrapping_add(bit_and(p1, 7))
+            ir2 := base_rel.wrapping_add(bit_and(p2, 7))
+            ir3 := base_rel.wrapping_add(bit_and(p3, 7))
+            mut rr0 := ir0
+            mut rr1 := ir1
+            mut rr2 := ir2
+            mut rr3 := ir3
+
+            e0 := entries[bit_and(bit_shr(w0, bit_and(rr0, 63)), mask)]
+            e1 := entries[bit_and(bit_shr(w1, bit_and(rr1, 63)), mask)]
+            e2 := entries[bit_and(bit_shr(w2, bit_and(rr2, 63)), mask)]
+            e3 := entries[bit_and(bit_shr(w3, bit_and(rr3, 63)), mask)]
+            rr0 = rr0.wrapping_sub(bit_and(e0, 255))
+            rr1 = rr1.wrapping_sub(bit_and(e1, 255))
+            rr2 = rr2.wrapping_sub(bit_and(e2, 255))
+            rr3 = rr3.wrapping_sub(bit_and(e3, 255))
+            mut q0 := bit_shr(e0, 8)
+            mut q1 := bit_shr(e1, 8)
+            mut q2 := bit_shr(e2, 8)
+            mut q3 := bit_shr(e3, 8)
+
+            f0 := entries[bit_and(bit_shr(w0, bit_and(rr0, 63)), mask)]
+            f1 := entries[bit_and(bit_shr(w1, bit_and(rr1, 63)), mask)]
+            f2 := entries[bit_and(bit_shr(w2, bit_and(rr2, 63)), mask)]
+            f3 := entries[bit_and(bit_shr(w3, bit_and(rr3, 63)), mask)]
+            rr0 = rr0.wrapping_sub(bit_and(f0, 255))
+            rr1 = rr1.wrapping_sub(bit_and(f1, 255))
+            rr2 = rr2.wrapping_sub(bit_and(f2, 255))
+            rr3 = rr3.wrapping_sub(bit_and(f3, 255))
+            q0 = bit_or(q0, bit_shl(bit_shr(f0, 8), 8))
+            q1 = bit_or(q1, bit_shl(bit_shr(f1, 8), 8))
+            q2 = bit_or(q2, bit_shl(bit_shr(f2, 8), 8))
+            q3 = bit_or(q3, bit_shl(bit_shr(f3, 8), 8))
+
+            g0 := entries[bit_and(bit_shr(w0, bit_and(rr0, 63)), mask)]
+            g1 := entries[bit_and(bit_shr(w1, bit_and(rr1, 63)), mask)]
+            g2 := entries[bit_and(bit_shr(w2, bit_and(rr2, 63)), mask)]
+            g3 := entries[bit_and(bit_shr(w3, bit_and(rr3, 63)), mask)]
+            rr0 = rr0.wrapping_sub(bit_and(g0, 255))
+            rr1 = rr1.wrapping_sub(bit_and(g1, 255))
+            rr2 = rr2.wrapping_sub(bit_and(g2, 255))
+            rr3 = rr3.wrapping_sub(bit_and(g3, 255))
+            q0 = bit_or(q0, bit_shl(bit_shr(g0, 8), 16))
+            q1 = bit_or(q1, bit_shl(bit_shr(g1, 8), 16))
+            q2 = bit_or(q2, bit_shl(bit_shr(g2, 8), 16))
+            q3 = bit_or(q3, bit_shl(bit_shr(g3, 8), 16))
+
+            h0 := entries[bit_and(bit_shr(w0, bit_and(rr0, 63)), mask)]
+            h1 := entries[bit_and(bit_shr(w1, bit_and(rr1, 63)), mask)]
+            h2 := entries[bit_and(bit_shr(w2, bit_and(rr2, 63)), mask)]
+            h3 := entries[bit_and(bit_shr(w3, bit_and(rr3, 63)), mask)]
+            rr0 = rr0.wrapping_sub(bit_and(h0, 255))
+            rr1 = rr1.wrapping_sub(bit_and(h1, 255))
+            rr2 = rr2.wrapping_sub(bit_and(h2, 255))
+            rr3 = rr3.wrapping_sub(bit_and(h3, 255))
+            q0 = bit_or(q0, bit_shl(bit_shr(h0, 8), 24))
+            q1 = bit_or(q1, bit_shl(bit_shr(h1, 8), 24))
+            q2 = bit_or(q2, bit_shl(bit_shr(h2, 8), 24))
+            q3 = bit_or(q3, bit_shl(bit_shr(h3, 8), 24))
+
+            p0 = p0.wrapping_sub(ir0.wrapping_sub(rr0))
+            p1 = p1.wrapping_sub(ir1.wrapping_sub(rr1))
+            p2 = p2.wrapping_sub(ir2.wrapping_sub(rr2))
+            p3 = p3.wrapping_sub(ir3.wrapping_sub(rr3))
+
+            unsafe base.store[UInt32](q0.wrapping_uint32(), done)
+            unsafe base.store[UInt32](q1.wrapping_uint32(), seg1.wrapping_add(done))
+            unsafe base.store[UInt32](q2.wrapping_uint32(), seg2.wrapping_add(done))
+            unsafe base.store[UInt32](q3.wrapping_uint32(), seg3.wrapping_add(done))
+            done = done.wrapping_add(4)
+
         r0.pos = p0
-        r0.window = w0
-        r0.window_base = wb0
         r1.pos = p1
-        r1.window = w1
-        r1.window_base = wb1
         r2.pos = p2
-        r2.window = w2
-        r2.window_base = wb2
         r3.pos = p3
-        r3.window = w3
-        r3.window_base = wb3
         if done < segment:
-            decode_stream_into(table, r0, segment - done, out)!
-            decode_stream_into(table, r1, segment - done, out1)!
-            decode_stream_into(table, r2, segment - done, out2)!
+            rem_seg := segment.wrapping_sub(done)
+            decode_stream_into_ptr(table, r0, rem_seg, base.offset(done))!
+            decode_stream_into_ptr(table, r1, rem_seg, base.offset(seg1.wrapping_add(done)))!
+            decode_stream_into_ptr(table, r2, rem_seg, base.offset(seg2.wrapping_add(done)))!
         if done < want3:
-            decode_stream_into(table, r3, want3 - done, out3)!
-        b1 := out1.bytes()
-        b2 := out2.bytes()
-        b3 := out3.bytes()
-        if b1.len() > 0:
-            out.write_range(b1, 0, b1.len())
-        if b2.len() > 0:
-            out.write_range(b2, 0, b2.len())
-        if b3.len() > 0:
-            out.write_range(b3, 0, b3.len())
+            decode_stream_into_ptr(table, r3, want3.wrapping_sub(done), base.offset(seg3.wrapping_add(done)))!
+        unsafe out.grew(regenerated)
         return out.take_bytes()
 
     decode_stream_into(table, r0, segment, out)!

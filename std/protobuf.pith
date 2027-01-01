@@ -34,6 +34,11 @@ import std.bits as bits
 import std.encoding as encoding
 from std.bytes import ByteBuffer
 
+extern "pith":
+    fn pith_string_copy(start: Pointer, length: Int) -> String
+
+PROTO_ASCII_HIGH := bit_not(0x7f7f7f7f7f7f7f7f)
+
 # wire type 0: varint (int32/64, uint32/64, sint32/64, bool, enum).
 pub WIRE_VARINT := 0
 # wire type 1: 64-bit fixed (fixed64, sfixed64, double).
@@ -93,18 +98,24 @@ pub fn size_tag(field: Int) -> Int:
 
 # encoded byte length of a varint int64 field (tag + value).
 pub fn size_int64_field(field: Int, value: Int) -> Int:
+    if field > 0 and field <= 15 and value >= 0 and value < 128:
+        return 2
     return varint_encoded_len(bit_shl(field, 3)) + varint_encoded_len(value)
 
 # encoded byte length of a length-delimited string field (tag + len + bytes).
 pub fn size_string_field(field: Int, text: String) -> Int:
     n := text.len()
+    if field > 0 and field <= 15 and n < 128:
+        return n.wrapping_add(2)
     return varint_encoded_len(bit_shl(field, 3)) + varint_encoded_len(n) + n
 
 fn varint_encoded_len(value: Int) -> Int:
+    if value >= 0 and value < 128:
+        return 1
     # `bit_or(value, 1)` keeps 0 at 1 bit without changing any higher set bit;
     # for k = 63 - clz(value | 1) in 0..=63, floor((9*k + 73) / 64) == floor(k / 7) + 1.
-    top_bit := 63 - bit_or(value, 1).leading_zeros()
-    return bit_shr(top_bit * 9 + 73, 6)
+    top_bit := 63.wrapping_sub(bit_or(value, 1).leading_zeros())
+    return bit_shr(top_bit.wrapping_mul(9).wrapping_add(73), 6)
 
 fn buf_write_varint(buf: ByteBuffer, value: Int):
     if value >= 0:
@@ -115,20 +126,28 @@ fn buf_write_varint(buf: ByteBuffer, value: Int):
             w := bit_or(bit_or(bit_and(value, 127), 128), bit_shl(bit_shr(value, 7), 8))
             buf.write_word(w, 2)
             return
+        if value < 2097152:
+            w := bit_or(bit_or(bit_and(value, 127), 128), bit_or(bit_shl(bit_or(bit_and(bit_shr(value, 7), 127), 128), 8), bit_shl(bit_shr(value, 14), 16)))
+            buf.write_word(w, 3)
+            return
+        if value < 268435456:
+            w := bit_or(bit_or(bit_and(value, 127), 128), bit_or(bit_shl(bit_or(bit_and(bit_shr(value, 7), 127), 128), 8), bit_or(bit_shl(bit_or(bit_and(bit_shr(value, 14), 127), 128), 16), bit_shl(bit_shr(value, 21), 24))))
+            buf.write_word(w, 4)
+            return
         mut v := value
         mut word := 0
         mut cnt := 0
         while v >= 128:
             b := bit_or(bit_and(v, 127), 128)
-            word = bit_or(word, bit_shl(b, cnt * 8))
-            cnt += 1
+            word = bit_or(word, bit_shl(b, bit_and(bit_shl(cnt, 3), 63)))
+            cnt = cnt.wrapping_add(1)
             v = bit_shr(v, 7)
             if cnt == 8:
                 buf.write_word(word, 8)
                 word = 0
                 cnt = 0
-        word = bit_or(word, bit_shl(v, cnt * 8))
-        buf.write_word(word, cnt + 1)
+        word = bit_or(word, bit_shl(v, bit_and(bit_shl(cnt, 3), 63)))
+        buf.write_word(word, cnt.wrapping_add(1))
         return
     # negative 64-bit signed int: always 10 varint bytes (full two's complement)
     mut v := value
@@ -136,9 +155,9 @@ fn buf_write_varint(buf: ByteBuffer, value: Int):
     mut i := 0
     while i < 8:
         b := bit_or(bit_and(v, 127), 128)
-        w0 = bit_or(w0, bit_shl(b, i * 8))
+        w0 = bit_or(w0, bit_shl(b, bit_and(bit_shl(i, 3), 63)))
         v = bit_shr(v, 7)
-        i += 1
+        i = i.wrapping_add(1)
     buf.write_word(w0, 8)
     b8 := bit_or(bit_and(v, 127), 128)
     b9 := bit_and(bit_shr(v, 7), 1)
@@ -156,20 +175,33 @@ fn buf_write_tag_and_varint(buf: ByteBuffer, field: Int, wire: Int, value: Int):
                 b2 := bit_shr(value, 7)
                 buf.write_word(bit_or(tag, bit_or(bit_shl(b1, 8), bit_shl(b2, 16))), 3)
                 return
+            if value < 2097152:
+                b1 := bit_or(bit_and(value, 127), 128)
+                b2 := bit_or(bit_and(bit_shr(value, 7), 127), 128)
+                b3 := bit_shr(value, 14)
+                buf.write_word(bit_or(tag, bit_or(bit_shl(b1, 8), bit_or(bit_shl(b2, 16), bit_shl(b3, 24)))), 4)
+                return
+            if value < 268435456:
+                b1 := bit_or(bit_and(value, 127), 128)
+                b2 := bit_or(bit_and(bit_shr(value, 7), 127), 128)
+                b3 := bit_or(bit_and(bit_shr(value, 14), 127), 128)
+                b4 := bit_shr(value, 21)
+                buf.write_word(bit_or(tag, bit_or(bit_shl(b1, 8), bit_or(bit_shl(b2, 16), bit_or(bit_shl(b3, 24), bit_shl(b4, 32))))), 5)
+                return
             mut v := value
             mut word := tag
             mut cnt := 1
             while v >= 128:
                 b := bit_or(bit_and(v, 127), 128)
-                word = bit_or(word, bit_shl(b, cnt * 8))
-                cnt += 1
+                word = bit_or(word, bit_shl(b, bit_and(bit_shl(cnt, 3), 63)))
+                cnt = cnt.wrapping_add(1)
                 v = bit_shr(v, 7)
                 if cnt == 8:
                     buf.write_word(word, 8)
                     word = 0
                     cnt = 0
-            word = bit_or(word, bit_shl(v, cnt * 8))
-            buf.write_word(word, cnt + 1)
+            word = bit_or(word, bit_shl(v, bit_and(bit_shl(cnt, 3), 63)))
+            buf.write_word(word, cnt.wrapping_add(1))
             return
         buf.write_word(tag, 1)
         buf_write_varint(buf, value)
@@ -240,6 +272,12 @@ impl Writer:
     # write a little-endian 64-bit fixed field without Result boxing.
     pub fn put_fixed64_field(field: Int, value: Int):
         if field > 0 and field <= 15:
+            dst := unsafe self.buf.room(9)
+            if not dst.is_null():
+                unsafe dst.store[UInt8](bit_or(bit_shl(field, 3), WIRE_I64).wrapping_uint8())
+                unsafe dst.store[Int](value, 1)
+                unsafe self.buf.grew(9)
+                return
             self.buf.write_word(bit_or(bit_shl(field, 3), WIRE_I64), 1)
         else:
             buf_write_varint(self.buf, bit_or(bit_shl(field, 3), WIRE_I64))
@@ -256,27 +294,43 @@ impl Writer:
     # write a length-delimited UTF-8 string field without Result boxing.
     pub fn put_string(field: Int, text: String):
         tlen := text.len()
-        if field > 0 and field <= 15 and tlen <= 14:
-            # Pack 1-byte tag + 1-byte length + short UTF-8 payload into 1-2 inline words.
-            mut w0 := bit_or(bit_or(bit_shl(field, 3), WIRE_LEN), bit_shl(tlen, 8))
-            first_n := if tlen <= 6: tlen else: 6
-            mut i := 0
-            while i < first_n:
-                w0 = bit_or(w0, bit_shl(ord(text[i]), (i + 2) * 8))
-                i += 1
-            self.buf.write_word(w0, 2 + first_n)
-            if tlen > 6:
-                mut w1 := 0
-                mut j := 0
-                while i < tlen:
-                    w1 = bit_or(w1, bit_shl(ord(text[i]), j * 8))
-                    i += 1
-                    j += 1
-                self.buf.write_word(w1, j)
-            return
+        if field > 0 and field <= 15 and tlen <= 32:
+            total := tlen.wrapping_add(2)
+            dst := unsafe self.buf.room(total)
+            if not dst.is_null():
+                hdr := bit_or(bit_or(bit_shl(field, 3), WIRE_LEN), bit_shl(tlen, 8))
+                unsafe dst.store[UInt16](hdr.wrapping_uint16())
+                if tlen > 0:
+                    src := text.pointer()
+                    out := dst.offset(2)
+                    if tlen <= 8:
+                        if tlen == 8:
+                            unsafe out.store[Int](src.load[Int]())
+                        elif tlen >= 4:
+                            unsafe out.store[UInt32](src.load[UInt32]())
+                            unsafe out.store[UInt32](src.load[UInt32](tlen.wrapping_sub(4)), tlen.wrapping_sub(4))
+                        elif tlen >= 2:
+                            unsafe out.store[UInt16](src.load[UInt16]())
+                            unsafe out.store[UInt16](src.load[UInt16](tlen.wrapping_sub(2)), tlen.wrapping_sub(2))
+                        else:
+                            unsafe out.store[UInt8](src.load[UInt8]())
+                    elif tlen <= 16:
+                        unsafe out.store[Int](src.load[Int]())
+                        unsafe out.store[Int](src.load[Int](tlen.wrapping_sub(8)), tlen.wrapping_sub(8))
+                    elif tlen <= 24:
+                        unsafe out.store[Int](src.load[Int]())
+                        unsafe out.store[Int](src.load[Int](8), 8)
+                        unsafe out.store[Int](src.load[Int](tlen.wrapping_sub(8)), tlen.wrapping_sub(8))
+                    else:
+                        unsafe out.store[Int](src.load[Int]())
+                        unsafe out.store[Int](src.load[Int](8), 8)
+                        unsafe out.store[Int](src.load[Int](16), 16)
+                        unsafe out.store[Int](src.load[Int](tlen.wrapping_sub(8)), tlen.wrapping_sub(8))
+                unsafe self.buf.grew(total)
+                return
         buf_write_tag_and_varint(self.buf, field, WIRE_LEN, tlen)
         if tlen > 0:
-            _w := self.buf.write_string_utf8(text) catch 0
+            self.buf.write_str(text)
 
     # write a length-delimited bytes field without Result boxing.
     pub fn put_bytes_field(field: Int, data: Bytes):
@@ -300,11 +354,63 @@ impl Writer:
     # write a packed repeated varint field without Result boxing.
     pub fn put_packed_varints(field: Int, values: List[Int]):
         n := values.len()
+        if n == 0:
+            buf_write_tag_and_varint(self.buf, field, WIRE_LEN, 0)
+            return
+        if field > 0 and field <= 15 and n <= 12:
+            # Up to 12 varints take at most 120 bytes (< 128), so the length prefix
+            # is always 1 byte; encode in a single pass and patch byte 1 at the end.
+            max_bytes := n.wrapping_mul(10).wrapping_add(2)
+            dst := unsafe self.buf.room(max_bytes)
+            if not dst.is_null():
+                unsafe dst.store[UInt8](bit_or(bit_shl(field, 3), WIRE_LEN).wrapping_uint8())
+                mut p := 2
+                mut i := 0
+                while i < n:
+                    v := values[i]
+                    if v >= 0:
+                        if v < 128:
+                            unsafe dst.store[UInt8](v.wrapping_uint8(), p)
+                            p = p.wrapping_add(1)
+                        elif v < 16384:
+                            w2 := bit_or(bit_or(bit_and(v, 127), 128), bit_shl(bit_shr(v, 7), 8))
+                            unsafe dst.store[UInt16](w2.wrapping_uint16(), p)
+                            p = p.wrapping_add(2)
+                        elif v < 2097152:
+                            w3 := bit_or(bit_or(bit_and(v, 127), 128), bit_or(bit_shl(bit_or(bit_and(bit_shr(v, 7), 127), 128), 8), bit_shl(bit_shr(v, 14), 16)))
+                            unsafe dst.store[UInt32](w3.wrapping_uint32(), p)
+                            p = p.wrapping_add(3)
+                        elif v < 268435456:
+                            w4 := bit_or(bit_or(bit_and(v, 127), 128), bit_or(bit_shl(bit_or(bit_and(bit_shr(v, 7), 127), 128), 8), bit_or(bit_shl(bit_or(bit_and(bit_shr(v, 14), 127), 128), 16), bit_shl(bit_shr(v, 21), 24))))
+                            unsafe dst.store[UInt32](w4.wrapping_uint32(), p)
+                            p = p.wrapping_add(4)
+                        else:
+                            mut mv := v
+                            while mv >= 128:
+                                unsafe dst.store[UInt8](bit_or(bit_and(mv, 127), 128).wrapping_uint8(), p)
+                                p = p.wrapping_add(1)
+                                mv = bit_shr(mv, 7)
+                            unsafe dst.store[UInt8](mv.wrapping_uint8(), p)
+                            p = p.wrapping_add(1)
+                    else:
+                        mut mv := v
+                        mut k := 0
+                        while k < 9:
+                            unsafe dst.store[UInt8](bit_or(bit_and(mv, 127), 128).wrapping_uint8(), p)
+                            p = p.wrapping_add(1)
+                            mv = bit_shr(mv, 7)
+                            k = k.wrapping_add(1)
+                        unsafe dst.store[UInt8](bit_and(mv, 1).wrapping_uint8(), p)
+                        p = p.wrapping_add(1)
+                    i = i.wrapping_add(1)
+                unsafe dst.store[UInt8](p.wrapping_sub(2).wrapping_uint8(), 1)
+                unsafe self.buf.grew(p)
+                return
         mut total_len := 0
         mut i := 0
         while i < n:
-            total_len += varint_encoded_len(values[i])
-            i += 1
+            total_len = total_len.wrapping_add(varint_encoded_len(values[i]))
+            i = i.wrapping_add(1)
         buf_write_tag_and_varint(self.buf, field, WIRE_LEN, total_len)
         buf := self.buf
         mut word := 0
@@ -313,8 +419,8 @@ impl Writer:
         while i < n:
             v := values[i]
             if v >= 0 and v < 128:
-                word = bit_or(word, bit_shl(v, cnt * 8))
-                cnt += 1
+                word = bit_or(word, bit_shl(v, bit_and(bit_shl(cnt, 3), 63)))
+                cnt = cnt.wrapping_add(1)
                 if cnt == 8:
                     buf.write_word(word, 8)
                     word = 0
@@ -325,8 +431,32 @@ impl Writer:
                     word = 0
                     cnt = 0
                 w2 := bit_or(bit_or(bit_and(v, 127), 128), bit_shl(bit_shr(v, 7), 8))
-                word = bit_or(word, bit_shl(w2, cnt * 8))
-                cnt += 2
+                word = bit_or(word, bit_shl(w2, bit_and(bit_shl(cnt, 3), 63)))
+                cnt = cnt.wrapping_add(2)
+                if cnt == 8:
+                    buf.write_word(word, 8)
+                    word = 0
+                    cnt = 0
+            elif v >= 0 and v < 2097152:
+                if cnt > 5:
+                    buf.write_word(word, cnt)
+                    word = 0
+                    cnt = 0
+                w3 := bit_or(bit_or(bit_and(v, 127), 128), bit_or(bit_shl(bit_or(bit_and(bit_shr(v, 7), 127), 128), 8), bit_shl(bit_shr(v, 14), 16)))
+                word = bit_or(word, bit_shl(w3, bit_and(bit_shl(cnt, 3), 63)))
+                cnt = cnt.wrapping_add(3)
+                if cnt == 8:
+                    buf.write_word(word, 8)
+                    word = 0
+                    cnt = 0
+            elif v >= 0 and v < 268435456:
+                if cnt > 4:
+                    buf.write_word(word, cnt)
+                    word = 0
+                    cnt = 0
+                w4 := bit_or(bit_or(bit_and(v, 127), 128), bit_or(bit_shl(bit_or(bit_and(bit_shr(v, 7), 127), 128), 8), bit_or(bit_shl(bit_or(bit_and(bit_shr(v, 14), 127), 128), 16), bit_shl(bit_shr(v, 21), 24))))
+                word = bit_or(word, bit_shl(w4, bit_and(bit_shl(cnt, 3), 63)))
+                cnt = cnt.wrapping_add(4)
                 if cnt == 8:
                     buf.write_word(word, 8)
                     word = 0
@@ -337,7 +467,7 @@ impl Writer:
                     word = 0
                     cnt = 0
                 buf_write_varint(buf, v)
-            i += 1
+            i = i.wrapping_add(1)
         if cnt > 0:
             buf.write_word(word, cnt)
 
@@ -410,11 +540,7 @@ impl Writer:
 
     # write a fixed64 field (little-endian 64-bit).
     pub fn write_fixed64(field: Int, value: Int) -> Bool!ProtoError:
-        if field > 0 and field <= 15:
-            self.buf.write_word(bit_or(bit_shl(field, 3), WIRE_I64), 1)
-        else:
-            buf_write_varint(self.buf, bit_or(bit_shl(field, 3), WIRE_I64))
-        self.buf.write_word(value, 8)
+        self.put_fixed64_field(field, value)
         return true
 
     # write an sfixed64 field (little-endian 64-bit).
@@ -559,41 +685,79 @@ impl Reader:
 
     # sticky-error varint reader (zero Result boxing).
     pub fn next_varint() -> Int:
-        n := if self.limit >= 0: self.limit else: self.data.len()
+        data := self.data
+        dlen := data.len()
+        lim := self.limit
+        n := if lim >= 0 and lim <= dlen: lim else: dlen
         mut pos := self.pos
-        if pos >= n:
+        if pos < 0 or pos >= n:
             self.set_err(ERR_EOF)
             return 0
-        b0 := self.data[pos]
+        ptr := data.pointer()
+        if pos.wrapping_add(4) <= n:
+            w := unsafe ptr.load[UInt32](pos).to_int()
+            if bit_and(w, 128) == 0:
+                self.pos = pos.wrapping_add(1)
+                return bit_and(w, 127)
+            if bit_and(w, 32768) == 0:
+                self.pos = pos.wrapping_add(2)
+                return bit_or(bit_and(w, 127), bit_shl(bit_and(bit_shr(w, 8), 127), 7))
+            if bit_and(w, 8388608) == 0:
+                self.pos = pos.wrapping_add(3)
+                return bit_or(bit_and(w, 127), bit_or(bit_shl(bit_and(bit_shr(w, 8), 127), 7), bit_shl(bit_and(bit_shr(w, 16), 127), 14)))
+            if bit_and(w, 2147483648) == 0:
+                self.pos = pos.wrapping_add(4)
+                return bit_or(bit_and(w, 127), bit_or(bit_shl(bit_and(bit_shr(w, 8), 127), 7), bit_or(bit_shl(bit_and(bit_shr(w, 16), 127), 14), bit_shl(bit_and(bit_shr(w, 24), 127), 21))))
+            mut result := bit_or(bit_and(w, 127), bit_or(bit_shl(bit_and(bit_shr(w, 8), 127), 7), bit_or(bit_shl(bit_and(bit_shr(w, 16), 127), 14), bit_shl(bit_and(bit_shr(w, 24), 127), 21))))
+            mut shift := 28
+            pos = pos.wrapping_add(4)
+            while shift <= 63:
+                if pos >= n:
+                    self.set_err(ERR_EOF)
+                    return 0
+                b := unsafe ptr.load[UInt8](pos).to_int()
+                pos = pos.wrapping_add(1)
+                chunk := bit_and(b, 127)
+                if shift == 63 and chunk > 1:
+                    self.set_err(ERR_VARINT_RANGE)
+                    return 0
+                result = bit_or(result, bit_shl(chunk, bit_and(shift, 63)))
+                if b < 128:
+                    self.pos = pos
+                    return result
+                shift = shift.wrapping_add(7)
+            self.set_err(ERR_VARINT_LONG)
+            return 0
+        b0 := unsafe ptr.load[UInt8](pos).to_int()
         if b0 < 128:
-            self.pos = pos + 1
+            self.pos = pos.wrapping_add(1)
             return b0
-        pos += 1
+        pos = pos.wrapping_add(1)
         if pos >= n:
             self.set_err(ERR_EOF)
             return 0
-        b1 := self.data[pos]
+        b1 := unsafe ptr.load[UInt8](pos).to_int()
         if b1 < 128:
-            self.pos = pos + 1
+            self.pos = pos.wrapping_add(1)
             return bit_or(bit_and(b0, 127), bit_shl(b1, 7))
         mut result := bit_or(bit_and(b0, 127), bit_shl(bit_and(b1, 127), 7))
         mut shift := 14
-        pos += 1
+        pos = pos.wrapping_add(1)
         while shift <= 63:
             if pos >= n:
                 self.set_err(ERR_EOF)
                 return 0
-            b := self.data[pos]
-            pos += 1
+            b := unsafe ptr.load[UInt8](pos).to_int()
+            pos = pos.wrapping_add(1)
             chunk := bit_and(b, 127)
             if shift == 63 and chunk > 1:
                 self.set_err(ERR_VARINT_RANGE)
                 return 0
-            result = bit_or(result, bit_shl(chunk, shift))
+            result = bit_or(result, bit_shl(chunk, bit_and(shift, 63)))
             if b < 128:
                 self.pos = pos
                 return result
-            shift += 7
+            shift = shift.wrapping_add(7)
         self.set_err(ERR_VARINT_LONG)
         return 0
 
@@ -601,13 +765,16 @@ impl Reader:
     pub fn next_tag_raw() -> Int:
         if self.err_code != 0:
             return -1
-        n := if self.limit >= 0: self.limit else: self.data.len()
+        data := self.data
+        dlen := data.len()
+        lim := self.limit
+        n := if lim >= 0 and lim <= dlen: lim else: dlen
         pos := self.pos
-        if pos >= n:
+        if pos < 0 or pos >= n:
             return -1
-        b := self.data[pos]
+        b := unsafe data.pointer().load[UInt8](pos).to_int()
         if b < 128:
-            self.pos = pos + 1
+            self.pos = pos.wrapping_add(1)
             return b
         key := self.next_varint()
         if self.err_code != 0:
@@ -632,24 +799,30 @@ impl Reader:
 
     # sticky-error little-endian fixed32 reader.
     pub fn next_fixed32() -> Int:
-        n := if self.limit >= 0: self.limit else: self.data.len()
+        data := self.data
+        dlen := data.len()
+        lim := self.limit
+        n := if lim >= 0 and lim <= dlen: lim else: dlen
         pos := self.pos
-        if 4 > n - pos:
+        if pos < 0 or 4 > n.wrapping_sub(pos):
             self.set_err(ERR_EOF)
             return 0
-        v := bytes.read_word(self.data, pos, 4)
-        self.pos = pos + 4
+        v := unsafe data.pointer().load[UInt32](pos).to_int()
+        self.pos = pos.wrapping_add(4)
         return v
 
     # sticky-error little-endian fixed64 reader.
     pub fn next_fixed64() -> Int:
-        n := if self.limit >= 0: self.limit else: self.data.len()
+        data := self.data
+        dlen := data.len()
+        lim := self.limit
+        n := if lim >= 0 and lim <= dlen: lim else: dlen
         pos := self.pos
-        if 8 > n - pos:
+        if pos < 0 or 8 > n.wrapping_sub(pos):
             self.set_err(ERR_EOF)
             return 0
-        v := bytes.read_word(self.data, pos, 8)
-        self.pos = pos + 8
+        v := unsafe data.pointer().load[Int](pos)
+        self.pos = pos.wrapping_add(8)
         return v
 
     # sticky-error IEEE-754 double reader.
@@ -662,97 +835,258 @@ impl Reader:
 
     # sticky-error length-delimited UTF-8 string reader.
     pub fn next_string() -> String:
-        length := self.next_varint()
-        if self.err_code != 0:
+        data := self.data
+        dlen := data.len()
+        lim := self.limit
+        n := if lim >= 0 and lim <= dlen: lim else: dlen
+        mut pos := self.pos
+        mut length := 0
+        if pos >= 0 and pos < n:
+            b0 := unsafe data.pointer().load[UInt8](pos).to_int()
+            if b0 < 128:
+                length = b0
+                pos = pos.wrapping_add(1)
+            else:
+                length = self.next_varint()
+                if self.err_code != 0:
+                    return ""
+                pos = self.pos
+        else:
+            self.set_err(ERR_EOF)
             return ""
         if length < 0:
             self.set_err(ERR_NEG_LEN)
             return ""
-        n := if self.limit >= 0: self.limit else: self.data.len()
-        pos := self.pos
-        if length > n - pos:
+        if length > n.wrapping_sub(pos):
             self.set_err(ERR_EOF)
             return ""
-        end := pos + length
+        end := pos.wrapping_add(length)
         self.pos = end
         if length == 0:
             return ""
-        return bytes.substring_utf8(self.data, pos, end) catch:
+        base := data.pointer().offset(pos)
+        mut high := 0
+        if length >= 8:
+            mut i := 0
+            while i.wrapping_add(8) <= length:
+                high = bit_or(high, unsafe base.load[Int](i))
+                i = i.wrapping_add(8)
+            high = bit_or(high, unsafe base.load[Int](length.wrapping_sub(8)))
+        elif length >= 4:
+            high = bit_or(unsafe base.load[UInt32]().to_int(), unsafe base.load[UInt32](length.wrapping_sub(4)).to_int())
+        elif length >= 2:
+            high = bit_or(unsafe base.load[UInt16]().to_int(), unsafe base.load[UInt16](length.wrapping_sub(2)).to_int())
+        else:
+            high = unsafe base.load[UInt8]().to_int()
+        if bit_and(high, PROTO_ASCII_HIGH) == 0:
+            return unsafe pith_string_copy(base, length)
+        return bytes.substring_utf8(data, pos, end) catch:
             self.set_err(ERR_UTF8)
             return ""
 
     # sticky-error length-delimited bytes reader.
     pub fn next_bytes() -> Bytes:
-        length := self.next_varint()
-        if self.err_code != 0:
+        data := self.data
+        dlen := data.len()
+        lim := self.limit
+        n := if lim >= 0 and lim <= dlen: lim else: dlen
+        mut pos := self.pos
+        mut length := 0
+        if pos >= 0 and pos < n:
+            b0 := unsafe data.pointer().load[UInt8](pos).to_int()
+            if b0 < 128:
+                length = b0
+                pos = pos.wrapping_add(1)
+            else:
+                length = self.next_varint()
+                if self.err_code != 0:
+                    return bytes.empty()
+                pos = self.pos
+        else:
+            self.set_err(ERR_EOF)
             return bytes.empty()
         if length < 0:
             self.set_err(ERR_NEG_LEN)
             return bytes.empty()
-        n := if self.limit >= 0: self.limit else: self.data.len()
-        pos := self.pos
-        if length > n - pos:
+        if length > n.wrapping_sub(pos):
             self.set_err(ERR_EOF)
             return bytes.empty()
-        out := self.data.slice(pos, pos + length)
-        self.pos = pos + length
-        return out
+        end := pos.wrapping_add(length)
+        self.pos = end
+        return data.slice(pos, end)
 
     # sticky-error packed repeated varint reader.
     pub fn next_packed_varints() -> List[Int]:
-        length := self.next_varint()
-        if self.err_code != 0:
+        data := self.data
+        dlen := data.len()
+        lim := self.limit
+        n := if lim >= 0 and lim <= dlen: lim else: dlen
+        mut pos := self.pos
+        mut length := 0
+        if pos >= 0 and pos < n:
+            b0 := unsafe data.pointer().load[UInt8](pos).to_int()
+            if b0 < 128:
+                length = b0
+                pos = pos.wrapping_add(1)
+            else:
+                length = self.next_varint()
+                if self.err_code != 0:
+                    return []
+                pos = self.pos
+        else:
+            self.set_err(ERR_EOF)
             return []
         if length < 0:
             self.set_err(ERR_NEG_LEN)
             return []
-        n := if self.limit >= 0: self.limit else: self.data.len()
-        mut pos := self.pos
-        if length > n - pos:
+        if length > n.wrapping_sub(pos):
             self.set_err(ERR_EOF)
             return []
-        end := pos + length
+        end := pos.wrapping_add(length)
+        if length == 0:
+            self.pos = end
+            return []
+        ptr := data.pointer()
+        # Decode up to 8 elements into locals to build exact-size small lists without reallocs.
+        mut v0 := 0
+        mut v1 := 0
+        mut v2 := 0
+        mut v3 := 0
+        mut v4 := 0
+        mut v5 := 0
+        mut v6 := 0
+        mut v7 := 0
+        mut cnt := 0
         mut out: List[Int] := []
         while pos < end:
-            b0 := self.data[pos]
-            if b0 < 128:
-                out.push(b0)
-                pos += 1
-            else:
-                pos += 1
-                if pos >= end:
-                    self.set_err(ERR_EOF)
-                    return []
-                b1 := self.data[pos]
-                if b1 < 128:
-                    out.push(bit_or(bit_and(b0, 127), bit_shl(b1, 7)))
-                    pos += 1
+            mut val := 0
+            if pos.wrapping_add(4) <= dlen:
+                w := unsafe ptr.load[UInt32](pos).to_int()
+                if bit_and(w, 128) == 0:
+                    val = bit_and(w, 127)
+                    pos = pos.wrapping_add(1)
+                elif bit_and(w, 32768) == 0:
+                    if pos.wrapping_add(2) > end:
+                        self.set_err(ERR_EOF)
+                        return []
+                    val = bit_or(bit_and(w, 127), bit_shl(bit_and(bit_shr(w, 8), 127), 7))
+                    pos = pos.wrapping_add(2)
+                elif bit_and(w, 8388608) == 0:
+                    if pos.wrapping_add(3) > end:
+                        self.set_err(ERR_EOF)
+                        return []
+                    val = bit_or(bit_and(w, 127), bit_or(bit_shl(bit_and(bit_shr(w, 8), 127), 7), bit_shl(bit_and(bit_shr(w, 16), 127), 14)))
+                    pos = pos.wrapping_add(3)
+                elif bit_and(w, 2147483648) == 0:
+                    if pos.wrapping_add(4) > end:
+                        self.set_err(ERR_EOF)
+                        return []
+                    val = bit_or(bit_and(w, 127), bit_or(bit_shl(bit_and(bit_shr(w, 8), 127), 7), bit_or(bit_shl(bit_and(bit_shr(w, 16), 127), 14), bit_shl(bit_and(bit_shr(w, 24), 127), 21))))
+                    pos = pos.wrapping_add(4)
                 else:
-                    mut result := bit_or(bit_and(b0, 127), bit_shl(bit_and(b1, 127), 7))
-                    mut shift := 14
-                    pos += 1
+                    if pos.wrapping_add(4) >= end:
+                        self.set_err(ERR_EOF)
+                        return []
+                    mut result := bit_or(bit_and(w, 127), bit_or(bit_shl(bit_and(bit_shr(w, 8), 127), 7), bit_or(bit_shl(bit_and(bit_shr(w, 16), 127), 14), bit_shl(bit_and(bit_shr(w, 24), 127), 21))))
+                    mut shift := 28
+                    pos = pos.wrapping_add(4)
                     mut done := false
                     while shift <= 63:
                         if pos >= end:
                             self.set_err(ERR_EOF)
                             return []
-                        b := self.data[pos]
-                        pos += 1
+                        b := unsafe ptr.load[UInt8](pos).to_int()
+                        pos = pos.wrapping_add(1)
                         chunk := bit_and(b, 127)
                         if shift == 63 and chunk > 1:
                             self.set_err(ERR_VARINT_RANGE)
                             return []
-                        result = bit_or(result, bit_shl(chunk, shift))
+                        result = bit_or(result, bit_shl(chunk, bit_and(shift, 63)))
                         if b < 128:
-                            out.push(result)
+                            val = result
                             done = true
                             break
-                        shift += 7
+                        shift = shift.wrapping_add(7)
                     if not done:
                         self.set_err(ERR_VARINT_LONG)
                         return []
+            else:
+                b0 := unsafe ptr.load[UInt8](pos).to_int()
+                pos = pos.wrapping_add(1)
+                if b0 < 128:
+                    val = b0
+                else:
+                    if pos >= end:
+                        self.set_err(ERR_EOF)
+                        return []
+                    b1 := unsafe ptr.load[UInt8](pos).to_int()
+                    pos = pos.wrapping_add(1)
+                    if b1 < 128:
+                        val = bit_or(bit_and(b0, 127), bit_shl(b1, 7))
+                    else:
+                        mut result := bit_or(bit_and(b0, 127), bit_shl(bit_and(b1, 127), 7))
+                        mut shift := 14
+                        mut done := false
+                        while shift <= 63:
+                            if pos >= end:
+                                self.set_err(ERR_EOF)
+                                return []
+                            b := unsafe ptr.load[UInt8](pos).to_int()
+                            pos = pos.wrapping_add(1)
+                            chunk := bit_and(b, 127)
+                            if shift == 63 and chunk > 1:
+                                self.set_err(ERR_VARINT_RANGE)
+                                return []
+                            result = bit_or(result, bit_shl(chunk, bit_and(shift, 63)))
+                            if b < 128:
+                                val = result
+                                done = true
+                                break
+                            shift = shift.wrapping_add(7)
+                        if not done:
+                            self.set_err(ERR_VARINT_LONG)
+                            return []
+            if cnt < 8:
+                if cnt == 0:
+                    v0 = val
+                elif cnt == 1:
+                    v1 = val
+                elif cnt == 2:
+                    v2 = val
+                elif cnt == 3:
+                    v3 = val
+                elif cnt == 4:
+                    v4 = val
+                elif cnt == 5:
+                    v5 = val
+                elif cnt == 6:
+                    v6 = val
+                else:
+                    v7 = val
+                cnt = cnt.wrapping_add(1)
+            else:
+                if cnt == 8:
+                    out = [v0, v1, v2, v3, v4, v5, v6, v7]
+                    cnt = 9
+                out.push(val)
         self.pos = end
-        return out
+        if cnt == 8:
+            return [v0, v1, v2, v3, v4, v5, v6, v7]
+        if cnt > 8:
+            return out
+        if cnt == 1:
+            return [v0]
+        if cnt == 2:
+            return [v0, v1]
+        if cnt == 3:
+            return [v0, v1, v2]
+        if cnt == 4:
+            return [v0, v1, v2, v3]
+        if cnt == 5:
+            return [v0, v1, v2, v3, v4]
+        if cnt == 6:
+            return [v0, v1, v2, v3, v4, v5]
+        return [v0, v1, v2, v3, v4, v5, v6]
 
     # sticky-error skip over an unknown field of the given wire type.
     pub fn next_skip(wire: Int):
@@ -1104,12 +1438,12 @@ fn float32_from_bits(b: Int) -> Float:
 # ops so the full 64-bit signed range including Int::MIN and Int::MAX round-trips.
 fn zigzag_encode(value: Int) -> Int:
     sign_mask := if value < 0: -1 else: 0
-    return bits.xor(bits.shl(value, 1), sign_mask)
+    return bit_xor(bit_shl(value, 1), sign_mask)
 
 fn zigzag_decode(value: Int) -> Int:
-    half := bits.shr(value, 1)
-    sign_mask := if bits.band(value, 1) != 0: -1 else: 0
-    return bits.xor(half, sign_mask)
+    half := bit_shr(value, 1)
+    sign_mask := if bit_and(value, 1) != 0: -1 else: 0
+    return bit_xor(half, sign_mask)
 
 # ----------------------------------------------------------------------------
 

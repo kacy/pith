@@ -35,6 +35,11 @@ from std.io import BufferedBytesReader, BufferedBytesWriter, BufferedReader, Tcp
 import std.io as io
 from std.bytes import ByteBuffer
 from std.runtime.handle import TIMED_OUT
+
+extern "pith":
+    fn pith_string_copy(start: Pointer, length: Int) -> String
+
+HTTP_ASCII_HIGH := bit_not(0x7f7f7f7f7f7f7f7f)
 # ===============================================================
 # MIME Types
 # ===============================================================
@@ -1558,22 +1563,26 @@ REQUEST_TARGET_LEN_MASK := 2147483647
 # advance past valid RFC 9110 header field-value bytes (VCHAR, obs-text, SP,
 # and HTAB), stopping at the first CTL (other than HTAB), DEL (127), or `n`.
 fn scan_header_value_end(buf: Bytes, start: Int, n: Int) -> Int:
+    ptr := buf.pointer()
     mut pos := start
     while n >= 16 and pos < n:
         # when fewer than 16 bytes are left, the window reaches back over
         # bytes that are already done, and their bits are shifted out
-        window := if pos + 16 <= n: pos else: n - 16
+        window := if pos.wrapping_add(16) <= n: pos else: n.wrapping_sub(16)
         controls := bit_or(bytes.mask_lt16(buf, window, 32), bytes.mask_eq16(buf, window, 127))
-        ahead := bit_shr(controls, pos - window)
+        ahead := bit_shr(controls, bit_and(pos.wrapping_sub(window), 63))
         if ahead == 0:
-            pos = window + 16
+            pos = window.wrapping_add(16)
             continue
-        pos += ahead.trailing_zeros()
-        if buf[pos] != 9:
+        pos = pos.wrapping_add(ahead.trailing_zeros())
+        if unsafe ptr.load[UInt8](pos).to_int() != 9:
             return pos
-        pos += 1
-    while pos < n and (buf[pos] >= 32 or buf[pos] == 9) and buf[pos] != 127:
-        pos += 1
+        pos = pos.wrapping_add(1)
+    while pos < n:
+        b := unsafe ptr.load[UInt8](pos).to_int()
+        if (b < 32 and b != 9) or b == 127:
+            break
+        pos = pos.wrapping_add(1)
     return pos
 
 # scan an RFC 9112 request-target starting at `start` (stopping at the first
@@ -1621,9 +1630,11 @@ fn scan_request_target(buf: Bytes, start: Int, n: Int) -> Int:
 # and responses share it; each applies its own framing rules to the result.
 # a failure is a bad_request message, or INCOMPLETE_HEAD_MESSAGE when the head
 # stops before its empty line.
-fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
+fn scan_field_lines(head: Bytes, start: Int, server: Bool) -> FieldScan!:
     n := head.len()
+    ptr := head.pointer()
     tchar := HTTP_TCHAR_TABLE
+    tptr := tchar.pointer()
     mut pos := start
     mut content_length := -1
     mut host_count := 0
@@ -1639,45 +1650,92 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
         if pos >= n:
             fail INCOMPLETE_HEAD_MESSAGE
         line_start := pos
-        b := head[pos]
+        b := unsafe ptr.load[UInt8](pos).to_int()
         if b == 10:
             break
         if b == 13:
-            if pos + 1 < n and head[pos + 1] == 10:
+            if unsafe pos.wrapping_add(1) < n and ptr.load[UInt8](pos.wrapping_add(1)).to_int() == 10:
                 break
             fail bad_request("bare CR in the head")
         if b == 32 or b == 9:
             # obs-fold, or whitespace before the first field (rfc 9112 2.2, 5.2)
             fail bad_request("folded or indented header field")
-        while pos < n and tchar[head[pos]] != 0:
-            pos += 1
+        if unsafe b == 67 and pos.wrapping_add(24) <= n and ptr.load[Int](pos) == 7598807758576447299 and ptr.load[Int](pos.wrapping_add(8)) == 8098991015672311407 and ptr.load[Int](pos.wrapping_add(16)) == 724346674325774637:
+            has_keep_alive = true
+            pos = pos.wrapping_add(24)
+            continue
+        if unsafe b == 72 and pos.wrapping_add(6) <= n and ptr.load[UInt32](pos).to_int() == 1953722184 and ptr.load[UInt16](pos.wrapping_add(4)).to_int() == 8250:
+            pos = pos.wrapping_add(6)
+            while pos < n:
+                wb := unsafe ptr.load[UInt8](pos).to_int()
+                if wb != 32 and wb != 9:
+                    break
+                pos = pos.wrapping_add(1)
+            vstart := pos
+            while pos < n:
+                vb := unsafe ptr.load[UInt8](pos).to_int()
+                if (vb < 32 and vb != 9) or vb == 127:
+                    break
+                pos = pos.wrapping_add(1)
+            if pos >= n:
+                fail INCOMPLETE_HEAD_MESSAGE
+            hc := unsafe ptr.load[UInt8](pos).to_int()
+            if hc == 13:
+                if unsafe pos.wrapping_add(1) >= n or ptr.load[UInt8](pos.wrapping_add(1)).to_int() != 10:
+                    fail bad_request("bare CR in a header field")
+            elif hc != 10:
+                fail bad_request("control character in a header field")
+            host_count = host_count.wrapping_add(1)
+            if server:
+                mut vend := pos
+                while vend > vstart:
+                    tb := unsafe ptr.load[UInt8](vend.wrapping_sub(1)).to_int()
+                    if tb != 32 and tb != 9:
+                        break
+                    vend = vend.wrapping_sub(1)
+                if not valid_host(head, vstart, vend):
+                    host_valid = false
+            if hc == 13:
+                pos = pos.wrapping_add(2)
+            else:
+                pos = pos.wrapping_add(1)
+            continue
+        while unsafe pos < n and tptr.load[UInt8](ptr.load[UInt8](pos).to_int()).to_int() != 0:
+            pos = pos.wrapping_add(1)
         name_end := pos
-        if name_end == line_start or pos >= n or head[pos] != 58:
+        if unsafe name_end == line_start or pos >= n or ptr.load[UInt8](pos).to_int() != 58:
             fail bad_request("malformed header field")
-        pos += 1
-        while pos < n and (head[pos] == 32 or head[pos] == 9):
-            pos += 1
+        pos = pos.wrapping_add(1)
+        while pos < n:
+            wb := unsafe ptr.load[UInt8](pos).to_int()
+            if wb != 32 and wb != 9:
+                break
+            pos = pos.wrapping_add(1)
         value_start := pos
         pos = scan_header_value_end(head, pos, n)
         if pos >= n:
             fail INCOMPLETE_HEAD_MESSAGE
-        c := head[pos]
+        c := unsafe ptr.load[UInt8](pos).to_int()
         if c == 13:
-            if pos + 1 >= n or head[pos + 1] != 10:
+            if unsafe pos.wrapping_add(1) >= n or ptr.load[UInt8](pos.wrapping_add(1)).to_int() != 10:
                 fail bad_request("bare CR in a header field")
         elif c != 10:
             fail bad_request("control character in a header field")
         mut value_end := pos
-        while value_end > value_start and (head[value_end - 1] == 32 or head[value_end - 1] == 9):
-            value_end -= 1
-        if head[pos] == 13:
-            pos += 1
-        pos += 1
+        while value_end > value_start:
+            tb := unsafe ptr.load[UInt8](value_end.wrapping_sub(1)).to_int()
+            if tb != 32 and tb != 9:
+                break
+            value_end = value_end.wrapping_sub(1)
+        if c == 13:
+            pos = pos.wrapping_add(2)
+        else:
+            pos = pos.wrapping_add(1)
 
-        name_len := name_end - line_start
+        name_len := name_end.wrapping_sub(line_start)
         if name_len == 4 and is_host_name(head, line_start):
-            host_count += 1
-            if not valid_host(head, value_start, value_end):
+            host_count = host_count.wrapping_add(1)
+            if server and not valid_host(head, value_start, value_end):
                 host_valid = false
         elif name_len == 14 and is_content_length_name(head, line_start):
             length := parse_content_length(head, value_start, value_end)!
@@ -1704,7 +1762,7 @@ fn scan_field_lines(head: Bytes, start: Int) -> FieldScan!:
                         te_last_chunked = false
                 item = item_end + 1
         elif name_len == 10 and is_connection_name(head, line_start):
-            vlen := value_end - value_start
+            vlen := value_end.wrapping_sub(value_start)
             if vlen == 10 and is_keep_alive_token(head, value_start):
                 has_keep_alive = true
             elif vlen == 5 and is_close_token(head, value_start):
@@ -1816,7 +1874,7 @@ fn parse_request_head(head: Bytes, server: Bool) -> RequestHead!:
             path_end = query_pos
             query_start = query_pos + 1
 
-    fields := scan_field_lines(head, pos)!
+    fields := scan_field_lines(head, pos, server)!
     if server:
         if not fields.host_valid:
             fail bad_request("malformed Host")
@@ -1840,15 +1898,162 @@ fn parse_request_head(head: Bytes, server: Bool) -> RequestHead!:
         content_length = 0
     return RequestHead(head, method_end, target_end, path_start, path_end, query_start, authority_start, authority_end, minor, content_length, fields.te_seen, fields.expect, connection_closes(minor == 0, fields.has_close, fields.has_keep_alive))
 
+# fast ASCII slice decode without Result boxing; returns "" and lets caller fall
+# back to full UTF-8 validation if any byte has high bit 0x80 set.
+fn fast_ascii_slice(data: Bytes, start: Int, end: Int) -> String?:
+    count := end.wrapping_sub(start)
+    if count <= 0:
+        return ""
+    base := data.pointer().offset(start)
+    mut high := 0
+    if count >= 8:
+        mut i := 0
+        while i.wrapping_add(8) <= count:
+            high = bit_or(high, unsafe base.load[Int](i))
+            i = i.wrapping_add(8)
+        high = bit_or(high, unsafe base.load[Int](count.wrapping_sub(8)))
+    elif count >= 4:
+        high = bit_or(unsafe base.load[UInt32]().to_int(), unsafe base.load[UInt32](count.wrapping_sub(4)).to_int())
+    elif count >= 2:
+        high = bit_or(unsafe base.load[UInt16]().to_int(), unsafe base.load[UInt16](count.wrapping_sub(2)).to_int())
+    else:
+        high = unsafe base.load[UInt8]().to_int()
+    if bit_and(high, HTTP_ASCII_HIGH) == 0:
+        return unsafe pith_string_copy(base, count)
+    return none
+
 # decode part of a checked head as text. the request line holds no CTLs, but
 # it may hold bytes that are not utf-8, and that is a bad request.
 fn head_text(head: Bytes, start: Int, end: Int) -> String!:
     if start >= end:
         return ""
+    if start >= 0 and end <= head.len():
+        if let ascii = fast_ascii_slice(head, start, end):
+            return ascii
     text := bytes.substring_utf8(head, start, end)
     if text.is_err:
         fail bad_request("request line is not utf-8")
     return text.ok
+
+# fused fast path for the common HTTP/1.1 keep-alive GET request with an ASCII
+# origin-form target, CRLF framing, and no body/framing headers. avoids
+# FieldScan and RequestHead allocations; returns none on any edge case or error
+# so the full RFC parser handles it identically.
+fn try_parse_get_nobody_fast(head: Bytes, server: Bool) -> HttpRequestBytes?:
+    n := head.len()
+    if n < 18:
+        return none
+    ptr := head.pointer()
+    if unsafe ptr.load[UInt32]().to_int() != 542393671:
+        return none
+    if unsafe ptr.load[UInt8](4).to_int() != 47:
+        return none
+    limit := if n.wrapping_sub(4) > MAX_REQUEST_TARGET_BYTES + 1: 4 + MAX_REQUEST_TARGET_BYTES + 1 else: n
+    mut pos := 4
+    mut query_pos := -1
+    mut non_ascii := 0
+    while pos < limit:
+        tb := unsafe ptr.load[UInt8](pos).to_int()
+        if tb <= 32 or tb == 127:
+            break
+        non_ascii = bit_or(non_ascii, tb)
+        if tb == 63 and query_pos < 0:
+            query_pos = pos
+        pos = pos.wrapping_add(1)
+    target_end := pos
+    if unsafe target_end.wrapping_sub(4) > MAX_REQUEST_TARGET_BYTES or pos >= n or ptr.load[UInt8](pos).to_int() != 32:
+        return none
+    if bit_and(non_ascii, 128) != 0:
+        return none
+    pos = pos.wrapping_add(1)
+    if pos.wrapping_add(10) > n:
+        return none
+    if unsafe ptr.load[Int](pos) != 3543824036068086856 or ptr.load[UInt16](pos.wrapping_add(8)).to_int() != 2573:
+        return none
+    pos = pos.wrapping_add(10)
+
+    tchar := HTTP_TCHAR_TABLE
+    tptr := tchar.pointer()
+    mut host_count := 0
+    while true:
+        if pos.wrapping_add(2) > n:
+            return none
+        b := unsafe ptr.load[UInt8](pos).to_int()
+        if b == 13:
+            if unsafe ptr.load[UInt8](pos.wrapping_add(1)).to_int() == 10:
+                break
+            return none
+        if unsafe b == 67 and pos.wrapping_add(24) <= n and ptr.load[Int](pos) == 7598807758576447299 and ptr.load[Int](pos.wrapping_add(8)) == 8098991015672311407 and ptr.load[Int](pos.wrapping_add(16)) == 724346674325774637:
+            pos = pos.wrapping_add(24)
+            continue
+        if unsafe b == 72 and pos.wrapping_add(6) <= n and ptr.load[UInt32](pos).to_int() == 1953722184 and ptr.load[UInt16](pos.wrapping_add(4)).to_int() == 8250:
+            pos = pos.wrapping_add(6)
+            while pos < n:
+                wb := unsafe ptr.load[UInt8](pos).to_int()
+                if wb != 32 and wb != 9:
+                    break
+                pos = pos.wrapping_add(1)
+            vstart := pos
+            while pos < n:
+                vb := unsafe ptr.load[UInt8](pos).to_int()
+                if (vb < 32 and vb != 9) or vb == 127:
+                    break
+                pos = pos.wrapping_add(1)
+            if unsafe pos.wrapping_add(2) > n or ptr.load[UInt16](pos).to_int() != 2573:
+                return none
+            if server:
+                mut vend := pos
+                while vend > vstart:
+                    tb := unsafe ptr.load[UInt8](vend.wrapping_sub(1)).to_int()
+                    if tb != 32 and tb != 9:
+                        break
+                    vend = vend.wrapping_sub(1)
+                if not valid_host(head, vstart, vend):
+                    return none
+            host_count = host_count.wrapping_add(1)
+            pos = pos.wrapping_add(2)
+            continue
+        if b == 10 or b == 32 or b == 9:
+            return none
+        line_start := pos
+        while unsafe pos < n and tptr.load[UInt8](ptr.load[UInt8](pos).to_int()).to_int() != 0:
+            pos = pos.wrapping_add(1)
+        name_end := pos
+        if unsafe name_end == line_start or pos >= n or ptr.load[UInt8](pos).to_int() != 58:
+            return none
+        name_len := name_end.wrapping_sub(line_start)
+        if name_len == 4 and is_host_name(head, line_start):
+            return none
+        if name_len == 6 and is_expect_name(head, line_start):
+            return none
+        if name_len == 10 and is_connection_name(head, line_start):
+            return none
+        if name_len == 14 and is_content_length_name(head, line_start):
+            return none
+        if name_len == 17 and header_name_matches(head, line_start, name_end, "transfer-encoding"):
+            return none
+        pos = pos.wrapping_add(1)
+        while pos < n:
+            wb := unsafe ptr.load[UInt8](pos).to_int()
+            if wb != 32 and wb != 9:
+                break
+            pos = pos.wrapping_add(1)
+        pos = scan_header_value_end(head, pos, n)
+        if unsafe pos.wrapping_add(2) > n or ptr.load[UInt16](pos).to_int() != 2573:
+            return none
+        pos = pos.wrapping_add(2)
+
+    if server and host_count != 1:
+        return none
+    mut path_end := target_end
+    mut query_text := ""
+    if query_pos >= 0:
+        path_end = query_pos
+        qstart := query_pos.wrapping_add(1)
+        if target_end > qstart:
+            query_text = unsafe pith_string_copy(ptr.offset(qstart), target_end.wrapping_sub(qstart))
+    path_text := unsafe pith_string_copy(ptr.offset(4), path_end.wrapping_sub(4))
+    return HttpRequestBytes(head: head, body: bytes.empty(), method_text: "GET", path_text: path_text, query_text: query_text, version_text: "HTTP/1.1", headers_text: "", body_text_cache: "", header_map: none, query_map: none, path_parts_cache: none)
 
 # the method as text, without allocating for the common ones.
 fn method_text_of(head: Bytes, end: Int) -> String!:
@@ -2605,7 +2810,7 @@ fn parse_response_head(head: Bytes, method: String) -> ResponseHead!:
         fail RESPONSE_INCOMPLETE_MESSAGE
     if head[pos] != 10:
         fail RESPONSE_PREFIX + "malformed status line"
-    scanned := scan_field_lines(head, pos + 1)
+    scanned := scan_field_lines(head, pos + 1, false)
     if scanned.is_err:
         fail response_failure(scanned.err)
     fields := scanned!
@@ -2712,6 +2917,20 @@ struct ParsedResponseHeaders:
     set_cookies: List[String]
     raw_headers: List[HeaderField]
 
+fn decode_header_text(raw_head: Bytes, start: Int, end: Int) -> String:
+    if start >= end:
+        return ""
+    if let ascii = fast_ascii_slice(raw_head, start, end):
+        return ascii
+    return bytes.substring_utf8(raw_head, start, end) catch ""
+
+fn put_header_with_key(headers: Map[String, String], stored: Map[String, String], key: String, name: String, value: String):
+    if let spelling = stored.get(key):
+        if spelling != name:
+            headers.remove(spelling)
+    stored.insert(key, name)
+    headers.insert(name, value)
+
 fn parse_response_headers_all(raw_head: Bytes) -> ParsedResponseHeaders:
     mut headers: Map[String, String] := {}
     stored: Map[String, String] := {}
@@ -2721,25 +2940,35 @@ fn parse_response_headers_all(raw_head: Bytes) -> ParsedResponseHeaders:
     mut line_start := headers_block_start(raw_head)
     hend := headers_block_end(raw_head)
     while line_start < hend:
-        nl := header_line_break(raw_head, line_start, hend)
+        nl_found := bytes_index_of_byte_from(raw_head, 10, line_start)
+        nl := if nl_found >= 0 and nl_found < hend: nl_found else: hend
         line_end := trim_trailing_cr(raw_head, line_start, nl)
         if line_end > line_start:
-            colon := find_byte(raw_head, line_start, 58)
+            colon := bytes_index_of_byte_from(raw_head, 58, line_start)
             if colon > line_start and colon < line_end:
                 name_s := trim_ascii_start(raw_head, line_start, colon)
                 name_e := trim_ascii_end(raw_head, name_s, colon)
                 if name_e > name_s:
-                    name := bytes.substring_utf8(raw_head, name_s, name_e) catch ""
+                    name := decode_header_text(raw_head, name_s, name_e)
                     val_s := trim_ascii_start(raw_head, colon + 1, line_end)
                     val_e := trim_ascii_end(raw_head, val_s, line_end)
-                    val := if val_e > val_s: (bytes.substring_utf8(raw_head, val_s, val_e) catch "") else: ""
+                    val := if val_e > val_s: decode_header_text(raw_head, val_s, val_e) else: ""
                     raw_headers.push(HeaderField(name, val))
                     name_len := name_e - name_s
                     if name_len == 12 and header_name_matches(raw_head, name_s, name_e, "Content-Type"):
                         content_type = val
+                    elif name_len == 14 and is_content_length_name(raw_head, name_s):
+                        put_header_with_key(headers, stored, "content-length", name, val)
+                    elif name_len == 10 and is_connection_name(raw_head, name_s):
+                        put_header_with_key(headers, stored, "connection", name, val)
+                    elif name_len == 10 and header_name_matches(raw_head, name_s, name_e, "Set-Cookie"):
+                        set_cookies.push(val)
+                        put_header_with_key(headers, stored, "set-cookie", name, val)
+                    elif name_len == 4 and header_name_matches(raw_head, name_s, name_e, "Date"):
+                        put_header_with_key(headers, stored, "date", name, val)
+                    elif name_len == 6 and header_name_matches(raw_head, name_s, name_e, "Server"):
+                        put_header_with_key(headers, stored, "server", name, val)
                     else:
-                        if name_len == 10 and header_name_matches(raw_head, name_s, name_e, "Set-Cookie"):
-                            set_cookies.push(val)
                         put_header(headers, stored, name, val)
         line_start = nl + 1
     return ParsedResponseHeaders(content_type, headers, set_cookies, raw_headers)
@@ -4109,6 +4338,8 @@ fn read_request_from_reader(reader: BufferedBytesReader) -> HttpRequestBytes!:
         head = skip_to_head(head, buffered_source(reader), MAX_HEADER_BYTES)!
     if head.len() == 0:
         return empty_request()
+    if let fast_req = try_parse_get_nobody_fast(head, false):
+        return fast_req
     errdefer reader.free()
     parsed := parse_request_head(head, false)!
     mut body := bytes.empty()
@@ -4151,6 +4382,10 @@ fn read_server_request(conn: ServerConn, body_due: Int, rearm: Bool) -> ServerRe
     raw := read_request_head(src, config.max_header_bytes)!
     if raw.is_empty():
         return ServerRequest(empty_request(), true)
+    if let fast_req = try_parse_get_nobody_fast(raw, true):
+        if config.write_timeout_ms > 0:
+            tcp_set_write_deadline(src.socket, config.write_timeout_ms)
+        return ServerRequest(fast_req, false)
     errdefer src.reader.free()
     parsed := parse_request_head(raw, true)!
 
@@ -6280,9 +6515,11 @@ fn env_either(upper: String, lower: String) -> String:
 # none: HTTPS_PROXY for https and HTTP_PROXY for http, unless NO_PROXY
 # excludes the host (see proxy_for).
 fn proxy_from_env(use_tls: Bool, host: String, port: Int) -> String:
-    mut proxy := env_either("HTTP_PROXY", "http_proxy")
-    if use_tls:
-        proxy = env_either("HTTPS_PROXY", "https_proxy")
+    if is_loopback_host(host):
+        return ""
+    proxy := if use_tls: env_either("HTTPS_PROXY", "https_proxy") else: env_either("HTTP_PROXY", "http_proxy")
+    if proxy == "":
+        return ""
     return proxy_for(proxy, env_either("NO_PROXY", "no_proxy"), host, port)
 
 fn is_loopback_ipv4(name: String) -> Bool:
@@ -6307,6 +6544,8 @@ fn is_loopback_ipv4(name: String) -> Bool:
 # whether `host` is localhost or a loopback address, which net/http never
 # sends through a proxy from the environment.
 fn is_loopback_host(host: String) -> Bool:
+    if host == "127.0.0.1" or host == "localhost" or host == "::1" or host == "[::1]":
+        return true
     name := host.to_lower()
     return name == "localhost" or name.ends_with(".localhost") or is_loopback_ipv4(name) or name == "::1" or name == "[::1]"
 
@@ -6851,7 +7090,7 @@ impl Client:
         if max_total < 100:
             max_total = 100
         sharded := self.max_idle_conns_per_host >= POOL_SHARDS
-        if sharded:
+        if sharded and self.pool.sharded_used.load() == 0:
             self.pool.sharded_used.store(1)
         base_s := if sharded: client_pool_stripe() else: 0
         probes := if sharded: POOL_SHARDS else: 1

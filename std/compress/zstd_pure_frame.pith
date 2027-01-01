@@ -167,47 +167,57 @@ fn decode_compressed_block(data: Bytes, start: Int, end: Int, out: ByteBuffer, m
         fail "zstd: literals exceed the decode limit"
 
     mut literals := bytes.empty()
+    mut lit_start := 0
+    mut lit_end := 0
     if lit.kind == huffman.LITERALS_RAW:
         if pos + lit.regenerated_size > end:
             fail "zstd: raw literals run past the block"
-        literals = data.slice(pos, pos + lit.regenerated_size)
-        pos = pos + lit.regenerated_size
+        literals = data
+        lit_start = pos
+        lit_end = pos + lit.regenerated_size
+        pos = lit_end
     elif lit.kind == huffman.LITERALS_RLE:
         if pos >= end:
             fail "zstd: truncated rle literals"
         literals = build_rle_literals(data[pos], lit.regenerated_size)!
+        lit_end = literals.len()
         pos += 1
     else:
         # compressed literals carry their own tree; treeless literals reuse
         # the last one this frame built, which is why the table is threaded
         # from block to block.
-        lit_end := pos + lit.compressed_size
-        if lit_end > end:
+        comp_end := pos + lit.compressed_size
+        if comp_end > end:
             fail "zstd: literals section runs past the block"
         mut table_start := pos
         if lit.kind == huffman.LITERALS_COMPRESSED:
-            desc := huffman.read_tree_description(data, pos, lit_end)!
+            desc := huffman.read_tree_description(data, pos, comp_end)!
             trees.clear()
             trees.push(desc.table)
             table_start = pos + desc.bytes_used
         if trees.len() == 0:
             fail "zstd: treeless literals with no previous huffman table"
-        literals = huffman.decode_literals(trees[0], data, table_start, lit_end, lit.regenerated_size, lit.streams)!
-        pos = lit_end
+        literals = huffman.decode_literals(trees[0], data, table_start, comp_end, lit.regenerated_size, lit.streams)!
+        lit_end = literals.len()
+        pos = comp_end
 
     # a block with no sequences is literals alone.
     if pos >= end:
-        if out.len() + literals.len() > max_output:
+        lit_count := lit_end - lit_start
+        if out.len() + lit_count > max_output:
             fail "zstd: output would exceed the decode limit"
-        out.write(literals)!
+        if lit_count > 0 and not out.write_range(literals, lit_start, lit_count):
+            fail "zstd: literal write out of range"
         return out.len()
 
     count := sequences.read_sequence_count_bounded(data, pos, end)!
     pos = pos + count.bytes_used
     if count.count == 0:
-        if out.len() + literals.len() > max_output:
+        lit_count := lit_end - lit_start
+        if out.len() + lit_count > max_output:
             fail "zstd: output would exceed the decode limit"
-        out.write(literals)!
+        if lit_count > 0 and not out.write_range(literals, lit_start, lit_count):
+            fail "zstd: literal write out of range"
         return out.len()
 
     built := sequences.read_tables(data, pos, end, seq_tables)!
@@ -215,9 +225,7 @@ fn decode_compressed_block(data: Bytes, start: Int, end: Int, out: ByteBuffer, m
     # remember this block's tables so a later block can repeat them
     seq_tables.clear()
     seq_tables.push(built.0)
-    # one fused pass: decoding a sequence list and reading it back cost
-    # more than the decode arithmetic itself
-    return sequences.decode_and_execute(data, pos, end, count.count, built.0, reps, literals, out, max_output)!
+    return sequences.decode_and_execute_range(data, pos, end, count.count, built.0, reps, literals, lit_start, lit_end, out, max_output)!
 
 # decompress a run of frames, holding their output together to `max_output`.
 # rfc 8878 lets frames follow each other, with skippable frames among them, and
@@ -281,7 +289,7 @@ fn decode_blocks(data: Bytes, start: Int, content_size: Int, max_output: Int) ->
             init_cap = 1048576
     if init_cap > max_output:
         init_cap = max_output
-    mut out := bytes.buffer_with_capacity(init_cap)
+    mut out := bytes.buffer_with_capacity(init_cap + 16)
     errdefer out.free()
     mut pos := start
     # state a later block inherits from an earlier one: the huffman table a

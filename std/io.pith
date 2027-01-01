@@ -17,6 +17,95 @@ import std.time as time
 from std.bytes import ByteBuffer
 from std.concurrent import Context, BlockingError, as_blocking, blocking_failed, background
 
+extern "c":
+    fn memcpy(to: Pointer, source: Pointer, count: Int) -> Pointer
+
+extern "pith":
+    fn pith_string_room(text: Pointer, length: Int) -> Pointer
+    fn pith_string_in_room(text: Pointer, length: Int) -> String
+    fn pith_string_grow_unique(base: Pointer, added: Int) -> Pointer
+    fn pith_string_copy(start: Pointer, length: Int) -> String
+    fn pith_cstring_retain(text: Pointer)
+    fn pith_cstring_release(text: Pointer)
+    fn pith_runtime_error(code: Int) -> Int
+
+SB_OUT_OF_MEMORY := 10
+SB_INITIAL_CAP := 71
+
+# Largest string length that fits in the same runtime cstring size class as
+# `needed` bytes, matching runtime/src/runtime_core/cstring.rs. Keeping `cap`
+# aligned to a size-class ceiling lets `pith_string_in_room` and
+# `pith_string_grow_unique` seal and resume in place without shrinking reallocs.
+fn sb_class_cap(needed: Int) -> Int:
+    total := needed.wrapping_add(17)
+    if total <= 136:
+        size := bit_shl(bit_shr(total.wrapping_add(7), 4), 4).wrapping_add(8)
+        return size.wrapping_sub(17)
+    top := (63).wrapping_sub(total.wrapping_sub(1).leading_zeros())
+    step := bit_shl(1, bit_and(top.wrapping_sub(2), 63))
+    mask := step.wrapping_sub(1)
+    size := bit_and(total.wrapping_add(mask), bit_not(mask))
+    return size.wrapping_sub(17)
+
+fn sb_copy_inline(dst: Pointer, src: Pointer, n: Int):
+    if n <= 16:
+        if n >= 8:
+            unsafe dst.store[Int](src.load[Int]())
+            unsafe dst.store[Int](src.load[Int](n.wrapping_sub(8)), n.wrapping_sub(8))
+        elif n >= 4:
+            unsafe dst.store[UInt32](src.load[UInt32]())
+            unsafe dst.store[UInt32](src.load[UInt32](n.wrapping_sub(4)), n.wrapping_sub(4))
+        elif n >= 2:
+            unsafe dst.store[UInt16](src.load[UInt16]())
+            unsafe dst.store[UInt16](src.load[UInt16](n.wrapping_sub(2)), n.wrapping_sub(2))
+        elif n == 1:
+            unsafe dst.store[UInt8](src.load[UInt8]())
+    else:
+        unsafe memcpy(dst, src, n)
+
+fn sb_ensure(buf: StringBuffer, extra: Int, src_addr: Int):
+    needed := buf.count.wrapping_add(extra)
+    if extra < 0 or needed < 0:
+        unsafe pith_runtime_error(SB_OUT_OF_MEMORY)
+    if not buf.sealed.is_null():
+        sealed := buf.sealed
+        class_cap := sb_class_cap(max(needed, SB_INITIAL_CAP))
+        added := class_cap.wrapping_sub(buf.count)
+        if src_addr != sealed.address() and added >= 0:
+            grown := unsafe pith_string_grow_unique(sealed, added)
+            if not grown.is_null():
+                buf.sealed = Pointer(0)
+                buf.room = grown
+                buf.cap = class_cap
+                return
+        fresh_cap := sb_class_cap(max(needed, max(buf.count.wrapping_mul(2), SB_INITIAL_CAP)))
+        fresh := unsafe pith_string_room(Pointer(0), fresh_cap)
+        if fresh.is_null():
+            unsafe pith_runtime_error(SB_OUT_OF_MEMORY)
+        if buf.count > 0:
+            unsafe memcpy(fresh, sealed, buf.count)
+        buf.room = fresh
+        buf.cap = fresh_cap
+        # note: if src_addr == sealed.address(), caller holds `data`'s own refcount
+        unsafe pith_cstring_release(sealed)
+        buf.sealed = Pointer(0)
+        return
+    if needed <= buf.cap and not buf.room.is_null():
+        return
+    # Below 64 KiB double capacity to minimize tiny reallocs; above 64 KiB step
+    # by exact runtime cstring size classes (1.25x geometric steps) so the final
+    # `pith_string_in_room` never shrinks across a size class (keeping glibc's
+    # dynamic mmap threshold aligned and eliminating repeated page faults).
+    target := if needed >= 65536 or buf.cap >= 65536: needed else: max(needed, max(buf.cap.wrapping_mul(2), SB_INITIAL_CAP))
+    new_cap := sb_class_cap(target)
+    if new_cap < needed:
+        unsafe pith_runtime_error(SB_OUT_OF_MEMORY)
+    moved := unsafe pith_string_room(buf.room, new_cap)
+    if moved.is_null():
+        unsafe pith_runtime_error(SB_OUT_OF_MEMORY)
+    buf.room = moved
+    buf.cap = new_cap
+
 DEFAULT_CHUNK_SIZE := 4096
 
 # the stream registries below are threadlocal, which under the green backend
@@ -150,14 +239,17 @@ threadlocal mut buffered_writers: Map[Int, BufferedWriterState] := {}
 pub struct StringReader:
     pub handle: Int
 
-# an in-memory text builder backed directly by one growable ByteBuffer.
-# each write appends bytes in place and the storage doubles as it fills, so
-# building a string of n bytes copies O(n) bytes in total; string() copies the
-# whole content out once per call. all aliases share this RC struct, so writes,
-# clear() and close() are immediately visible through every alias, and dropping
-# the last alias releases `buf` automatically on whichever task drops it.
+# an in-memory text builder backed directly by a growable runtime string room,
+# materializing a ByteBuffer only if `string_buffer_storage` is called.
+# string() seals the backing room with zero copy, and a later write() resumes
+# in place when no caller still holds the snapshot (falling back to a copy
+# whenever an earlier snapshot is still live).
 pub struct StringBuffer:
-    buf: ByteBuffer
+    mut room: Pointer
+    mut count: Int
+    mut cap: Int
+    mut sealed: Pointer
+    mut storage: ByteBuffer?
     mut closed: Bool
 
 # reads a `Bytes` value from start to end, a part at a time. `bytes_reader` makes one.
@@ -224,11 +316,42 @@ impl Drop for StringReader:
     fn drop():
         self.close()
 
+fn sb_write_slow(buf: StringBuffer, data: String, n: Int) -> Int!:
+    if buf.closed:
+        return 0
+    if let b = buf.storage:
+        return b.write_string_utf8(data)
+    src := data.pointer()
+    sb_ensure(buf, n, src.address())
+    sb_copy_inline(buf.room.offset(buf.count), src, n)
+    buf.count = buf.count.wrapping_add(n)
+    return n
+
 impl StringBuffer:
     fn write(data: String) -> Int!:
-        if self.closed:
+        n := data.len()
+        if n == 0:
             return 0
-        return self.buf.write_string_utf8(data)
+        if n <= self.cap.wrapping_sub(self.count):
+            dst := self.room.offset(self.count)
+            src := data.pointer()
+            if n <= 16:
+                if n >= 8:
+                    unsafe dst.store[Int](src.load[Int]())
+                    unsafe dst.store[Int](src.load[Int](n.wrapping_sub(8)), n.wrapping_sub(8))
+                elif n >= 4:
+                    unsafe dst.store[UInt32](src.load[UInt32]())
+                    unsafe dst.store[UInt32](src.load[UInt32](n.wrapping_sub(4)), n.wrapping_sub(4))
+                elif n >= 2:
+                    unsafe dst.store[UInt16](src.load[UInt16]())
+                    unsafe dst.store[UInt16](src.load[UInt16](n.wrapping_sub(2)), n.wrapping_sub(2))
+                else:
+                    unsafe dst.store[UInt8](src.load[UInt8]())
+            else:
+                unsafe memcpy(dst, src, n)
+            self.count = self.count.wrapping_add(n)
+            return n
+        return sb_write_slow(self, data, n)
 
     fn write_all(data: String) -> Int!:
         return write_all(self, data)
@@ -236,65 +359,130 @@ impl StringBuffer:
     fn write_line(data: String) -> Int!:
         if self.closed:
             return 0
-        wrote := self.buf.write_string_utf8(data)!
-        wrote_nl := self.buf.write_string_utf8("\n")!
-        return wrote + wrote_nl
+        if let b = self.storage:
+            wrote := b.write_string_utf8(data)!
+            wrote_nl := b.write_string_utf8("\n")!
+            return wrote + wrote_nl
+        n := data.len()
+        total := n.wrapping_add(1)
+        src := data.pointer()
+        if total > self.cap.wrapping_sub(self.count) or self.room.is_null():
+            sb_ensure(self, total, src.address())
+        if n > 0:
+            sb_copy_inline(self.room.offset(self.count), src, n)
+        unsafe self.room.store[UInt8](10, self.count.wrapping_add(n))
+        self.count = self.count.wrapping_add(total)
+        return total
 
     fn newline() -> Int!:
         if self.closed:
             return 0
-        return self.buf.write_string_utf8("\n")
+        if let b = self.storage:
+            return b.write_string_utf8("\n")
+        if 1 > self.cap.wrapping_sub(self.count) or self.room.is_null():
+            sb_ensure(self, 1, 0)
+        unsafe self.room.store[UInt8](10, self.count)
+        self.count = self.count.wrapping_add(1)
+        return 1
 
-    # the accumulated text as a fresh string: one copy of the storage, taken
-    # verbatim (the buffer holds whatever bytes were written, valid utf-8 or
-    # not, so nothing is decoded). the copy is what keeps an earlier snapshot
-    # unchanged when the buffer is written to, cleared or closed afterwards.
+    # the accumulated text as a string. seals the backing room in place with
+    # zero copy when unsealed; an earlier snapshot stays unchanged if the buffer
+    # is written to, cleared or closed afterwards.
     fn string() -> String:
         if self.closed:
             return ""
-        return self.buf.string()
+        if let b = self.storage:
+            return b.string()
+        if self.count == 0:
+            return ""
+        if not self.sealed.is_null():
+            return unsafe pith_string_copy(self.sealed, self.count)
+        s := unsafe pith_string_in_room(self.room, self.count)
+        unsafe pith_cstring_retain(s.pointer())
+        self.sealed = s.pointer()
+        self.room = Pointer(0)
+        self.cap = 0
+        return s
 
     fn len() -> Int:
         if self.closed:
             return 0
-        return self.buf.len()
+        if let b = self.storage:
+            return b.len()
+        return self.count
 
     fn is_empty() -> Bool:
         if self.closed:
             return true
-        return self.buf.len() == 0
+        if let b = self.storage:
+            return b.len() == 0
+        return self.count == 0
 
     fn clear():
-        # clearing a closed buffer must leave it closed. the storage keeps its
-        # capacity, so a buffer cleared and refilled in a loop stops allocating
-        # after the first fill.
+        # clearing a closed buffer must leave it closed. an unsealed room keeps
+        # its capacity, so a buffer cleared and refilled in a loop stops
+        # allocating after the first fill.
         if self.closed:
             return
-        self.buf.clear()
+        if let b = self.storage:
+            b.clear()
+            return
+        if not self.sealed.is_null():
+            unsafe pith_cstring_release(self.sealed)
+            self.sealed = Pointer(0)
+        self.count = 0
 
 impl Writer for StringBuffer:
     fn write(data: String) -> Int!:
-        if self.closed:
+        n := data.len()
+        if n == 0:
             return 0
-        return self.buf.write_string_utf8(data)
+        if n <= self.cap.wrapping_sub(self.count):
+            dst := self.room.offset(self.count)
+            src := data.pointer()
+            if n <= 16:
+                if n >= 8:
+                    unsafe dst.store[Int](src.load[Int]())
+                    unsafe dst.store[Int](src.load[Int](n.wrapping_sub(8)), n.wrapping_sub(8))
+                elif n >= 4:
+                    unsafe dst.store[UInt32](src.load[UInt32]())
+                    unsafe dst.store[UInt32](src.load[UInt32](n.wrapping_sub(4)), n.wrapping_sub(4))
+                elif n >= 2:
+                    unsafe dst.store[UInt16](src.load[UInt16]())
+                    unsafe dst.store[UInt16](src.load[UInt16](n.wrapping_sub(2)), n.wrapping_sub(2))
+                else:
+                    unsafe dst.store[UInt8](src.load[UInt8]())
+            else:
+                unsafe memcpy(dst, src, n)
+            self.count = self.count.wrapping_add(n)
+            return n
+        return sb_write_slow(self, data, n)
 
 impl Closer for StringBuffer:
     # free the buffer's storage and mark it closed, discarding the accumulated
-    # text: read string() first. strings string() already returned are copies
-    # and stay valid. a write or clear after close leaves the buffer closed
-    # and reports nothing written; a second close is a no-op.
+    # text: read string() first. strings string() already returned stay valid.
+    # a write or clear after close leaves the buffer closed and reports nothing
+    # written; a second close is a no-op.
     fn close():
         if self.closed:
             return
         self.closed = true
-        # move the backing allocation out so a closed buffer whose alias stays
-        # in scope releases its accumulated storage immediately.
-        _discarded := self.buf.take_bytes()
+        if not self.room.is_null():
+            unsafe pith_cstring_release(self.room)
+            self.room = Pointer(0)
+            self.cap = 0
+        if not self.sealed.is_null():
+            unsafe pith_cstring_release(self.sealed)
+            self.sealed = Pointer(0)
+        self.count = 0
+        if let b = self.storage:
+            _discarded := b.take_bytes()
+            self.storage = none
 
-# a buffer nobody closes frees its ByteBuffer field when its last alias dies.
+# a buffer nobody closes frees its backing room or snapshot when its last alias dies.
 impl Drop for StringBuffer:
     fn drop():
-        self.closed = true
+        self.close()
 
 impl BytesCursor:
     fn read_bytes(max_bytes: Int) -> Bytes!:
@@ -548,14 +736,33 @@ pub fn string_reader(data: String) -> StringReader:
 
 # build an in-memory string writer.
 pub fn string_buffer() -> StringBuffer:
-    return StringBuffer(bytes.buffer(), false)
+    return StringBuffer(Pointer(0), 0, 0, Pointer(0), none, false)
 
 # where a writer keeps its text. it is for std.json, which writes a document of any size
 # in place. use the methods of the writer instead: only they keep a closed one empty.
 pub fn string_buffer_storage(writer: StringBuffer) -> ByteBuffer!:
     if writer.closed:
         fail "write returned 0"
-    return writer.buf
+    if let b = writer.storage:
+        return b
+    b := bytes.buffer_with_capacity(writer.count)
+    if writer.count > 0:
+        src := if not writer.room.is_null(): writer.room else: writer.sealed
+        dst := unsafe b.room(writer.count)
+        if dst.is_null():
+            unsafe pith_runtime_error(SB_OUT_OF_MEMORY)
+        unsafe memcpy(dst, src, writer.count)
+        unsafe b.grew(writer.count)
+    if not writer.room.is_null():
+        unsafe pith_cstring_release(writer.room)
+        writer.room = Pointer(0)
+        writer.cap = 0
+    if not writer.sealed.is_null():
+        unsafe pith_cstring_release(writer.sealed)
+        writer.sealed = Pointer(0)
+    writer.count = 0
+    writer.storage = b
+    return b
 
 # build an in-memory bytes reader from raw bytes.
 pub fn bytes_reader(data: Bytes) -> BytesCursor:

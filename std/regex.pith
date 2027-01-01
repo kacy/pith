@@ -109,6 +109,7 @@ pub struct Regex:
     post_anch_init_acc: Int = 0
     alt_lits: List[String] = []
     alt_exact: Bool = false
+    alt_first_bytes: String = ""
 
 # one match: the half-open [start, stop) range and its text.
 pub struct Match:
@@ -1518,7 +1519,14 @@ fn build_onepass_dfa(ops: List[Int], ia: List[Int], ib: List[Int], leaf_of: List
                         op_end_saves.push(end_sv_box[0])
                         push_zeros(op_trans, num_classes)
                         push_zeros(op_saves, num_classes)
-            op_trans[osi * num_classes + cls] = next_id
+            if next_id > 0:
+                next_off := next_id * num_classes
+                if next_off >= 1048576:
+                    op_ok_box[0] = 0
+                    break
+                op_trans[osi * num_classes + cls] = bit_or(next_off, bit_shl(tr_save, 20))
+            else:
+                op_trans[osi * num_classes + cls] = 0
             op_saves[osi * num_classes + cls] = tr_save
             cls += 1
         osi += 1
@@ -1755,12 +1763,40 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
     if not alt_exact and not has_dfa:
         alt_lits = []
 
+    mut alt_first_bytes := ""
+    if alt_lits.len() >= 2:
+        mut fb_list: List[Int] := []
+        mut fb_ok := true
+        for al in alt_lits:
+            if al.len() == 0:
+                fb_ok = false
+                break
+            fb := unsafe al.pointer().load[UInt8]().to_int()
+            if fb <= 0 or fb >= 128:
+                fb_ok = false
+                break
+            mut seen_fb := false
+            for prev_fb in fb_list:
+                if prev_fb == fb:
+                    seen_fb = true
+                    break
+            if not seen_fb:
+                fb_list.push(fb)
+                if fb_list.len() > 4:
+                    fb_ok = false
+                    break
+        if fb_ok and fb_list.len() >= 1:
+            mut fb_str := ""
+            for fb in fb_list:
+                fb_str = fb_str + chr(fb)
+            alt_first_bytes = fb_str
+
     mut has_onepass := false
     mut op_trans: List[Int] := []
     mut op_saves: List[Int] := []
     mut op_end_saves: List[Int] := []
     mut op_end_ok: List[Int] := []
-    if has_dfa and ngroups > 1 and ngroups <= 30:
+    if has_dfa and ngroups > 1 and ngroups <= 21:
         op_dfa := build_onepass_dfa(ops, ia, ib, leaf_of, leaf_pc, cls_mask)
         has_onepass = op_dfa.ok
         op_trans = op_dfa.trans
@@ -1814,7 +1850,8 @@ fn finalize_regex(insts: List[Inst], classes: List[ClassDef], ngroups: Int) -> R
         post_anch_trans,
         post_anch_init_acc,
         alt_lits,
-        alt_exact
+        alt_exact,
+        alt_first_bytes
     )
 
 # --- DFA fast paths ------------------------------------------------------
@@ -1828,45 +1865,55 @@ threadlocal mut regex_scratch: RegexScratch := RegexScratch(0, [], [])
 
 fn apply_save_mask(slots: List[Int], nslots: Int, mask: Int, pos: Int):
     mut rem := mask
-    mut idx := 0
-    while rem != 0 and idx < nslots:
-        bit := bit_shl(1, idx)
-        if bit_and(rem, bit) != 0:
-            slots[idx] = pos
-            rem = bit_and(rem, bit_not(bit))
-        idx += 1
+    while rem != 0:
+        idx := rem.trailing_zeros()
+        if idx >= nslots:
+            break
+        slots[idx] = pos
+        rem = bit_and(rem, rem.wrapping_sub(1))
 
 # zero-allocation one-pass capture extraction over [start, stop].
 # fills scratch.slots[0..ngroups*2] and returns true on success.
-fn onepass_fill_slots(re: Regex, input: String, start: Int, stop: Int, slots: List[Int]) -> Bool:
+# when `check_ascii` is true, folds non-ASCII detection into the same pass and
+# returns false if any byte in [start, stop) has high bit 0x80 set.
+fn onepass_fill_slots(re: Regex, input: String, start: Int, stop: Int, slots: List[Int], check_ascii: Bool) -> Bool:
     nslots := re.ngroups * 2
     while slots.len() < nslots:
         slots.push(-1)
     mut i := 0
     while i < nslots:
         slots[i] = -1
-        i += 1
+        i = i.wrapping_add(1)
 
     nc := re.num_classes
     bc := re.byte_class
+    if bc.len() < 256 or start < 0 or stop > input.len() or start > stop:
+        return false
     ot := re.op_trans
-    osv := re.op_saves
-    mut s := 1
+    inp := input.pointer()
+    bcp := bc.pointer()
+    mut s := nc
     mut pos := start
+    mut ascii_acc := 0
     while pos < stop:
-        idx := s * nc + bc[ord(input[pos])]
-        ns := ot[idx]
-        if ns == 0:
+        b := unsafe inp.load[UInt8](pos).to_int()
+        ascii_acc = bit_or(ascii_acc, b)
+        cls := unsafe bcp.load[UInt8](b).to_int()
+        entry := ot[s.wrapping_add(cls)]
+        if entry == 0:
             return false
-        sv := osv[idx]
+        sv := bit_shr(entry, 20)
         if sv != 0:
             apply_save_mask(slots, nslots, sv, pos)
-        s = ns
-        pos += 1
-    eok := re.op_end_ok[s]
+        s = bit_and(entry, 1048575)
+        pos = pos.wrapping_add(1)
+    if check_ascii and bit_and(ascii_acc, 128) != 0:
+        return false
+    sid := s / nc
+    eok := re.op_end_ok[sid]
     if eok == 0 or (eok == 2 and stop != input.len()):
         return false
-    esv := re.op_end_saves[s]
+    esv := re.op_end_saves[sid]
     if esv != 0:
         apply_save_mask(slots, nslots, esv, stop)
     return true
@@ -1888,19 +1935,22 @@ fn dfa_anch_run(re: Regex, input: String, pos0: Int, init_state: Int) -> Int:
     nc := re.num_classes
     bc := re.byte_class
     trans := re.anch_trans
-    if init_state == 0:
+    if init_state == 0 or bc.len() < 256 or pos0 < 0:
         return -1
     mut last_end := -1
     a0 := re.anch_accept[init_state]
     if a0 == 1 or (a0 == 2 and pos0 == n):
         last_end = pos0
+    inp := input.pointer()
+    bcp := bc.pointer()
     mut s := init_state * nc
     mut pos := pos0
     while pos < n:
-        e := trans[s + bc[ord(input[pos])]]
+        b := unsafe inp.load[UInt8](pos).to_int()
+        e := trans[s.wrapping_add(unsafe bcp.load[UInt8](b).to_int())]
         if e == 0:
             break
-        pos += 1
+        pos = pos.wrapping_add(1)
         a := bit_and(e, 3)
         if a == 1 or (a == 2 and pos == n):
             last_end = pos
@@ -1920,7 +1970,7 @@ fn dfa_anch_run_budgeted(re: Regex, input: String, pos0: Int, init_state: Int, m
     nc := re.num_classes
     bc := re.byte_class
     trans := re.anch_trans
-    if init_state == 0:
+    if init_state == 0 or bc.len() < 256 or pos0 < 0:
         regex_scratch.scan_end = 0
         return -1
     mut last_end := -1
@@ -1930,19 +1980,22 @@ fn dfa_anch_run_budgeted(re: Regex, input: String, pos0: Int, init_state: Int, m
     mut limit := pos0 + max_steps
     if limit > n:
         limit = n
+    inp := input.pointer()
+    bcp := bc.pointer()
     mut s := init_state * nc
     mut pos := pos0
     while pos < limit:
-        e := trans[s + bc[ord(input[pos])]]
+        b := unsafe inp.load[UInt8](pos).to_int()
+        e := trans[s.wrapping_add(unsafe bcp.load[UInt8](b).to_int())]
         if e == 0:
-            regex_scratch.scan_end = pos - pos0 + 1
+            regex_scratch.scan_end = pos.wrapping_sub(pos0).wrapping_add(1)
             return last_end
-        pos += 1
+        pos = pos.wrapping_add(1)
         a := bit_and(e, 3)
         if a == 1 or (a == 2 and pos == n):
             last_end = pos
         s = bit_shr(e, 2)
-    regex_scratch.scan_end = pos - pos0
+    regex_scratch.scan_end = pos.wrapping_sub(pos0)
     if pos < n:
         # still alive past step budget: let caller fall back to linear unanchored DFA
         return -2
@@ -1953,11 +2006,15 @@ fn dfa_anch_run_budgeted(re: Regex, input: String, pos0: Int, init_state: Int, m
 fn dfa_find_span_in_range(re: Regex, input: String, lo: Int, hi: Int) -> Int:
     nc := re.num_classes
     bc := re.byte_class
+    if bc.len() < 256 or lo < 0 or hi > input.len():
+        return -1
     ftrans := re.fwd_trans
     has_sf := re.has_start_filter
     sbo := re.start_byte_ok
     sb_lit := re.start_bytes_lit
     use_sb_simd := sb_lit.len() > 0 and hi >= input.len()
+    inp := input.pointer()
+    bcp := bc.pointer()
 
     mut s := nc
     mut last_end := -1
@@ -1972,14 +2029,15 @@ fn dfa_find_span_in_range(re: Regex, input: String, lo: Int, hi: Int) -> Int:
                     break
                 pos = next_pos
             else:
-                while pos < hi and sbo[ord(input[pos])] == 0:
-                    pos += 1
+                while pos < hi and sbo[unsafe inp.load[UInt8](pos).to_int()] == 0:
+                    pos = pos.wrapping_add(1)
                 if pos >= hi:
                     break
-        e := ftrans[s + bc[ord(input[pos])]]
+        b := unsafe inp.load[UInt8](pos).to_int()
+        e := ftrans[s.wrapping_add(unsafe bcp.load[UInt8](b).to_int())]
         if e == 0:
             break
-        pos += 1
+        pos = pos.wrapping_add(1)
         if bit_and(e, 1) != 0:
             last_end = pos
         s = bit_shr(e, 2)
@@ -1993,15 +2051,16 @@ fn dfa_find_span_in_range(re: Regex, input: String, lo: Int, hi: Int) -> Int:
         best_start = last_end
     rtrans := re.rev_trans
     mut rs := nc
-    mut rpos := last_end - 1
+    mut rpos := last_end.wrapping_sub(1)
     while rpos >= lo:
-        e := rtrans[rs + bc[ord(input[rpos])]]
+        rb := unsafe inp.load[UInt8](rpos).to_int()
+        e := rtrans[rs.wrapping_add(unsafe bcp.load[UInt8](rb).to_int())]
         if e == 0:
             break
         if bit_and(e, 1) != 0:
             best_start = rpos
         rs = bit_shr(e, 2)
-        rpos -= 1
+        rpos = rpos.wrapping_sub(1)
     if best_start < 0:
         return -1
     return pack_span(best_start, last_end)
@@ -2010,12 +2069,65 @@ fn lit_matches_at(input: String, at: Int, lit: String) -> Bool:
     llen := lit.len()
     if at < 0 or at + llen > input.len():
         return false
+    inp := input.pointer()
+    lp := lit.pointer()
     mut i := 0
     while i < llen:
-        if ord(input[at + i]) != ord(lit[i]):
+        if unsafe inp.load[UInt8](at.wrapping_add(i)).to_int() != lp.load[UInt8](i).to_int():
             return false
-        i += 1
+        i = i.wrapping_add(1)
     return true
+
+fn alt_match_len_at(input: String, at: Int, lits: List[String]) -> Int:
+    n := input.len()
+    inp := input.pointer()
+    b0 := unsafe inp.load[UInt8](at).to_int()
+    nlits := lits.len()
+    mut li := 0
+    while li < nlits:
+        lit := lits[li]
+        llen := lit.len()
+        if at.wrapping_add(llen) <= n:
+            lp := lit.pointer()
+            if unsafe lp.load[UInt8]().to_int() == b0:
+                mut matched := true
+                mut k := 1
+                while k < llen:
+                    if unsafe inp.load[UInt8](at.wrapping_add(k)).to_int() != lp.load[UInt8](k).to_int():
+                        matched = false
+                        break
+                    k = k.wrapping_add(1)
+                if matched:
+                    return llen
+        li = li.wrapping_add(1)
+    return -1
+
+fn find_alt_exact_short(input: String, lits: List[String], first_bytes: String, start_at: Int) -> Int:
+    n := input.len()
+    mut pos := start_at
+    while pos < n:
+        cand := pith_cstring_index_of_any_from(input, first_bytes, pos)
+        if cand < 0:
+            return -1
+        mlen := alt_match_len_at(input, cand, lits)
+        if mlen >= 0:
+            stop := cand.wrapping_add(mlen)
+            regex_scratch.scan_end = stop
+            return pack_span(cand, stop)
+        pos = cand.wrapping_add(1)
+    return -1
+
+fn find_alt_cand_short(input: String, lits: List[String], first_bytes: String, start_at: Int) -> Int:
+    n := input.len()
+    mut pos := start_at
+    while pos < n:
+        cand := pith_cstring_index_of_any_from(input, first_bytes, pos)
+        if cand < 0:
+            return -1
+        if alt_match_len_at(input, cand, lits) >= 0:
+            return cand
+        pos = cand.wrapping_add(1)
+    return -1
 
 # find leftmost-first span at or after `start_at` using prefilter + DFA.
 # returns packed (start << 32) | stop, or -1 if no match.
@@ -2033,12 +2145,17 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
         return pack_span(0, stop)
 
     # multi-literal alternation prefilter (exact `ERROR|WARN|CRITICAL` or
-    # prefix alternation `ERROR.*timeout|WARN.*reset` via packed-pair / Slim Teddy).
+    # prefix alternation `ERROR.*timeout|WARN.*reset`). For short inputs with
+    # <= 4 distinct first bytes, scan with index_of_any instead of rebuilding
+    # Slim Teddy tables per call.
     mut dfa_start := start_at
     if re.alt_lits.len() >= 2:
         lits := re.alt_lits
         nlits := lits.len()
+        use_short_alt := n < 512 and re.alt_first_bytes.len() > 0
         if re.alt_exact:
+            if use_short_alt:
+                return find_alt_exact_short(input, lits, re.alt_first_bytes, start_at)
             cand := pith_cstring_index_of_multi_from(input, lits, start_at)
             if cand < 0:
                 return -1
@@ -2056,7 +2173,7 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
             mut total_probe_steps := 0
             mut fallback := false
             while pos < n:
-                cand := pith_cstring_index_of_multi_from(input, lits, pos)
+                cand := if use_short_alt: find_alt_cand_short(input, lits, re.alt_first_bytes, pos) else: pith_cstring_index_of_multi_from(input, lits, pos)
                 if cand < 0:
                     return -1
                 stop := dfa_anch_run_budgeted(re, input, cand, 1, 512)
@@ -2112,8 +2229,12 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
         req_len := re.req_lit.len()
         nc := re.num_classes
         bc := re.byte_class
+        if bc.len() < 256:
+            return dfa_find_span_in_range(re, input, dfa_start, n)
         pre_t := re.pre_rev_trans
         post_t := re.post_anch_trans
+        inp := input.pointer()
+        bcp := bc.pointer()
         mut search_pos := start_at
         mut total_probe_steps := 0
         mut fallback := false
@@ -2123,32 +2244,34 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
                 return -1
             mut best_start := if re.pre_rev_nullable: hit else: -1
             mut rs := nc
-            mut rpos := hit - 1
+            mut rpos := hit.wrapping_sub(1)
             mut steps := 0
             while rpos >= start_at and steps < 512:
-                e := pre_t[rs + bc[ord(input[rpos])]]
-                steps += 1
+                rb := unsafe inp.load[UInt8](rpos).to_int()
+                e := pre_t[rs.wrapping_add(unsafe bcp.load[UInt8](rb).to_int())]
+                steps = steps.wrapping_add(1)
                 if e == 0:
                     break
                 if bit_and(e, 1) != 0:
                     best_start = rpos
                 rs = bit_shr(e, 2)
-                rpos -= 1
+                rpos = rpos.wrapping_sub(1)
             if rpos >= start_at and steps >= 512:
                 fallback = true
                 break
             if best_start >= 0:
-                p0 := hit + req_len
+                p0 := hit.wrapping_add(req_len)
                 mut last_end := if re.post_anch_init_acc == 1: p0 else: -1
                 mut ps := nc
                 mut ppos := p0
                 mut fsteps := 0
                 while ppos < n and fsteps < 512:
-                    e := post_t[ps + bc[ord(input[ppos])]]
-                    fsteps += 1
+                    pb := unsafe inp.load[UInt8](ppos).to_int()
+                    e := post_t[ps.wrapping_add(unsafe bcp.load[UInt8](pb).to_int())]
+                    fsteps = fsteps.wrapping_add(1)
                     if e == 0:
                         break
-                    ppos += 1
+                    ppos = ppos.wrapping_add(1)
                     if bit_and(e, 1) != 0:
                         last_end = ppos
                     ps = bit_shr(e, 2)
@@ -2158,12 +2281,12 @@ fn dfa_find_span(re: Regex, input: String, start_at: Int) -> Int:
                 if last_end >= 0:
                     regex_scratch.scan_end = last_end
                     return pack_span(best_start, last_end)
-                steps += fsteps
-            total_probe_steps += steps + 1
+                steps = steps.wrapping_add(fsteps)
+            total_probe_steps = total_probe_steps.wrapping_add(steps).wrapping_add(1)
             if total_probe_steps > 256 and total_probe_steps > (hit - start_at + 1) * 4:
                 fallback = true
                 break
-            search_pos = hit + 1
+            search_pos = hit.wrapping_add(1)
         if not fallback:
             return -1
     elif re.req_lit.len() > 0:
@@ -2218,6 +2341,8 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
     if re.prefix_exact and not re.bol_anchored and not re.has_eol:
         return input.contains(re.prefix_lit)
     if re.alt_exact and re.alt_lits.len() >= 2:
+        if input.len() < 512 and re.alt_first_bytes.len() > 0:
+            return find_alt_exact_short(input, re.alt_lits, re.alt_first_bytes, 0) >= 0
         return pith_cstring_index_of_multi_from(input, re.alt_lits, 0) >= 0
     if re.alt_lits.len() > 0 or re.has_inner_split or re.prefix_bytes.len() > 0:
         sp := dfa_find_span(re, input, 0)
@@ -2239,11 +2364,15 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
     n := input.len()
     nc := re.num_classes
     bc := re.byte_class
+    if bc.len() < 256:
+        return search(re, input, 0).len() >= 2
     ftrans := re.fwd_trans
     has_sf := re.has_start_filter
     sbo := re.start_byte_ok
     sb_lit := re.start_bytes_lit
     use_sb_simd := sb_lit.len() > 0
+    inp := input.pointer()
+    bcp := bc.pointer()
     if re.fwd_accept[1] != 0:
         return true
     mut s := nc
@@ -2256,14 +2385,15 @@ fn dfa_is_match(re: Regex, input: String) -> Bool:
                     return false
                 pos = next_pos
             else:
-                while pos < n and sbo[ord(input[pos])] == 0:
-                    pos += 1
+                while pos < n and sbo[unsafe inp.load[UInt8](pos).to_int()] == 0:
+                    pos = pos.wrapping_add(1)
                 if pos >= n:
                     return false
-        e := ftrans[s + bc[ord(input[pos])]]
+        b := unsafe inp.load[UInt8](pos).to_int()
+        e := ftrans[s.wrapping_add(unsafe bcp.load[UInt8](b).to_int())]
         if e == 0:
             return false
-        pos += 1
+        pos = pos.wrapping_add(1)
         if bit_and(e, 1) != 0:
             if not re.can_split_utf8:
                 return true
@@ -2968,14 +3098,49 @@ fn collect_match_spans(re: Regex, input: String, out: List[Int]):
     if re.insts.len() == 0:
         return
     if re.has_dfa and not re.has_eol and not re.bol_anchored:
+        n := input.len()
+        check_utf8 := re.can_split_utf8
+        if re.prefix_bytes.len() > 0 and not check_utf8:
+            plen := re.prefix_bytes.len()
+            plit := re.prefix_lit
+            pexact := re.prefix_exact
+            pstate := re.prefix_after_state
+            mut pos := 0
+            mut total_probe_steps := 0
+            while pos <= n:
+                hit := pith_cstring_index_of_from(input, plit, pos)
+                if hit < 0:
+                    return
+                if pexact:
+                    stop := hit.wrapping_add(plen)
+                    out.push(hit)
+                    out.push(stop)
+                    pos = stop
+                    continue
+                stop := dfa_anch_run_budgeted(re, input, hit.wrapping_add(plen), pstate, 512)
+                steps := regex_scratch.scan_end
+                if stop >= 0:
+                    out.push(hit)
+                    out.push(stop)
+                    pos = stop
+                    continue
+                if stop == -2:
+                    out.clear()
+                    collect_match_spans_scan(re, input, out)
+                    return
+                total_probe_steps = total_probe_steps.wrapping_add(steps).wrapping_add(1)
+                if total_probe_steps > 256 and total_probe_steps > (hit + 1) * 4:
+                    out.clear()
+                    collect_match_spans_scan(re, input, out)
+                    return
+                pos = hit.wrapping_add(1)
+            return
         mut wasted := 0
         mut pos := 0
         mut prev_end := -1
-        n := input.len()
-        check_utf8 := re.can_split_utf8
         while pos <= n:
             while pos < n and not on_boundary(input, pos):
-                pos += 1
+                pos = pos.wrapping_add(1)
             regex_scratch.scan_end = pos
             sp := dfa_find_span(re, input, pos)
             if sp < 0:
@@ -3013,7 +3178,41 @@ fn match_spans(re: Regex, input: String) -> List[Int]:
     collect_match_spans(re, input, out)
     return out
 
+fn cap_slice(input: String, slots: List[Int], lo_i: Int, hi_i: Int) -> String:
+    lo := slots[lo_i]
+    hi := slots[hi_i]
+    if lo >= 0 and hi >= lo:
+        return input.substring(lo, hi)
+    return ""
+
 fn materialize_captures(input: String, slots: List[Int], ngroups: Int) -> List[String]:
+    if slots.len() >= ngroups * 2:
+        if ngroups == 2:
+            return [
+                cap_slice(input, slots, 0, 1),
+                cap_slice(input, slots, 2, 3),
+            ]
+        if ngroups == 3:
+            return [
+                cap_slice(input, slots, 0, 1),
+                cap_slice(input, slots, 2, 3),
+                cap_slice(input, slots, 4, 5),
+            ]
+        if ngroups == 4:
+            return [
+                cap_slice(input, slots, 0, 1),
+                cap_slice(input, slots, 2, 3),
+                cap_slice(input, slots, 4, 5),
+                cap_slice(input, slots, 6, 7),
+            ]
+        if ngroups == 5:
+            return [
+                cap_slice(input, slots, 0, 1),
+                cap_slice(input, slots, 2, 3),
+                cap_slice(input, slots, 4, 5),
+                cap_slice(input, slots, 6, 7),
+                cap_slice(input, slots, 8, 9),
+            ]
     mut out: List[String] := []
     mut g := 0
     while g < ngroups:
@@ -3027,10 +3226,19 @@ fn materialize_captures(input: String, slots: List[Int], ngroups: Int) -> List[S
     return out
 
 fn find_all_from_spans(spans: List[Int], input: String) -> List[Match]:
+    slen := spans.len()
+    if slen == 0:
+        return []
+    if slen == 2:
+        s0 := spans[0]
+        s1 := spans[1]
+        return [Match(s0, s1, input.substring(s0, s1))]
     mut out: List[Match] := []
     mut i := 0
-    while i < spans.len():
-        out.push(Match(spans[i], spans[i + 1], input.substring(spans[i], spans[i + 1])))
+    while i < slen:
+        s0 := spans[i]
+        s1 := spans[i + 1]
+        out.push(Match(s0, s1, input.substring(s0, s1)))
         i = i + 2
     return out
 
@@ -3132,17 +3340,17 @@ impl Regex:
                 return none
             s0 := span_start(sp)
             s1 := span_stop(sp)
-            if span_utf8_safe(self, input, s0, s1):
-                if self.ngroups == 1:
+            if self.ngroups == 1:
+                if span_utf8_safe(self, input, s0, s1):
                     return [input.substring(s0, s1)]
-                elif self.has_onepass:
-                    # span_utf8_safe already proved [s0, s1) is pure ASCII when can_split_utf8 is true.
-                    if onepass_fill_slots(self, input, s0, s1, regex_scratch.slots):
+            elif self.has_onepass:
+                if (not self.can_split_utf8) or (on_boundary(input, s0) and on_boundary(input, s1)):
+                    if onepass_fill_slots(self, input, s0, s1, regex_scratch.slots, self.can_split_utf8):
                         return materialize_captures(input, regex_scratch.slots, self.ngroups)
-                else:
-                    cand := pike_captures_anchored(self, input, s0, s1)
-                    if cand.len() >= 2:
-                        slots = cand
+            elif span_utf8_safe(self, input, s0, s1):
+                cand := pike_captures_anchored(self, input, s0, s1)
+                if cand.len() >= 2:
+                    slots = cand
         else:
             if self.req_lit.len() > 0 and not input.contains(self.req_lit):
                 return none

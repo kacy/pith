@@ -1,6 +1,9 @@
 //! Immutable `Bytes` operations, raw codegen word loads/stores, and RNG helpers.
 
-use super::{pith_bytes_from_slice, pith_bytes_from_two, pith_bytes_from_vec, pith_bytes_retain, with_bytes, with_bytes2};
+use super::{
+    pith_bytes_from_slice, pith_bytes_from_two, pith_bytes_from_vec, pith_bytes_retain,
+    pith_bytes_view, with_bytes, with_bytes2, with_bytes_obj, PithBytes,
+};
 use crate::ffi_util::with_cstr_bytes;
 use crate::strings::search::{find_any_from, find_from};
 
@@ -235,14 +238,24 @@ pub unsafe extern "C" fn pith_bytes_get_strict(handle: i64, idx: i64) -> i64 {
     }
 }
 
+/// Minimum sub-slice length eligible for zero-copy view sharing.
+const BYTES_SLICE_SHARE_MIN_LEN: usize = 256;
+/// Maximum root-capacity-to-slice-length ratio before copying instead of pinning.
+const BYTES_SLICE_MAX_PIN_RATIO: usize = 32;
+
 enum SliceOutcome {
     ShareWhole,
+    ShareView {
+        root: i64,
+        data_ptr: *const u8,
+        data_len: usize,
+    },
     Owned(i64),
 }
 
 #[inline(always)]
-fn bytes_slice_impl(data: &[u8], start: i64, end: i64) -> SliceOutcome {
-    let len = data.len() as i64;
+fn bytes_slice_impl(handle: i64, b: &PithBytes, start: i64, end: i64) -> SliceOutcome {
+    let len = b.data_len as i64;
     // see the note in pith_bytes_substring_utf8: an inverted range is empty.
     let start_idx = start.max(0).min(len);
     let end_idx = end.max(start_idx).min(len);
@@ -250,20 +263,54 @@ fn bytes_slice_impl(data: &[u8], start: i64, end: i64) -> SliceOutcome {
     if start_idx == 0 && end_idx == len {
         return SliceOutcome::ShareWhole;
     }
-    SliceOutcome::Owned(pith_bytes_from_slice(
-        &data[start_idx as usize..end_idx as usize],
-    ))
+    let slice_len = (end_idx - start_idx) as usize;
+    if slice_len == 0 {
+        return SliceOutcome::Owned(pith_bytes_from_slice(&[]));
+    }
+    if slice_len >= BYTES_SLICE_SHARE_MIN_LEN {
+        let (root, root_cap) = if b.owner == 0 {
+            (handle, b.data.capacity().max(b.data_len))
+        } else {
+            // SAFETY: `b` is a live view holding a strong reference to `b.owner`.
+            let cap = unsafe {
+                with_bytes_obj(b.owner, |r| r.data.capacity().max(r.data_len))
+            }
+            .unwrap_or(usize::MAX);
+            (b.owner, cap.max(b.data_len))
+        };
+        if root_cap <= slice_len.saturating_mul(BYTES_SLICE_MAX_PIN_RATIO) {
+            // SAFETY: `start_idx <= end_idx <= b.data_len` and `b.data_ptr` covers `b.data_len`.
+            let data_ptr = unsafe { b.data_ptr.add(start_idx as usize) };
+            return SliceOutcome::ShareView {
+                root,
+                data_ptr,
+                data_len: slice_len,
+            };
+        }
+    }
+    // SAFETY: `start_idx + slice_len <= b.data_len` and `b.data_ptr` covers `b.data_len` bytes.
+    let slice = unsafe { std::slice::from_raw_parts(b.data_ptr.add(start_idx as usize), slice_len) };
+    SliceOutcome::Owned(pith_bytes_from_slice(slice))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_bytes_slice(handle: i64, start: i64, end: i64) -> i64 {
-    // SAFETY: `handle` is validated by `with_bytes` before borrowing its slice.
-    match unsafe { with_bytes(handle, |data| bytes_slice_impl(data, start, end)) } {
+    // SAFETY: `handle` is validated by `with_bytes_obj` before reading its fields.
+    match unsafe { with_bytes_obj(handle, |b| bytes_slice_impl(handle, b, start, end)) } {
         None => 0,
         Some(SliceOutcome::ShareWhole) => {
             // SAFETY: `handle` was just validated as a live `PithBytes`.
             unsafe { pith_bytes_retain(handle) };
             handle
+        }
+        Some(SliceOutcome::ShareView {
+            root,
+            data_ptr,
+            data_len,
+        }) => {
+            // SAFETY: `root` is the flat root owner (`owner == 0`), kept alive by `handle`.
+            unsafe { pith_bytes_retain(root) };
+            pith_bytes_view(root, data_ptr, data_len)
         }
         Some(SliceOutcome::Owned(new_handle)) => new_handle,
     }

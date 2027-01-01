@@ -338,8 +338,9 @@ impl Sizes:
                 if self.code.is_fixed(variable, self.variables):
                     proof.vars.add(variable)
                     return true
+                load_line := self.code.line_of(register).unwrap_or(0)
                 stores := self.code.stores(variable)
-                if not self.variables.contains(variable) or stores.len() != 1 or stores[0].line >= at or not is_on_every_pass_in(self.code, self.counted.stay, self.counted.exit != none, stores[0].line) or proof.busy.contains(variable):
+                if not self.variables.contains(variable) or stores.len() != 1 or stores[0].line >= load_line or stores[0].line >= at or not is_on_every_pass_in(self.code, self.counted.stay, self.counted.exit != none, stores[0].line) or proof.busy.contains(variable):
                     return false
                 proof.busy.push(variable)
                 ok := self.prove_nonneg(stores[0].value, stores[0].line, safe_ops, proof)
@@ -500,11 +501,12 @@ fn moved_offset_in(code: LoopCode, start: String, more: String, at: Int, sign: I
     return none
 
 fn loaded_offset_in(code: LoopCode, register: String, variable: String, at: Int, counter: String, moved: List[Int], stay_label: String, has_exit: Bool, variables: Set[String]) -> Int?:
+    load_line := code.line_of(register).unwrap_or(0)
     if variable == counter:
-        step := moved[code.line_of(register).unwrap_or(0)]
+        step := moved[load_line]
         return if step == UNKNOWN: none else: step
     stores := code.stores(variable)
-    if not variables.contains(variable) or stores.len() != 1 or stores[0].line >= at or not is_on_every_pass_in(code, stay_label, has_exit, stores[0].line):
+    if not variables.contains(variable) or stores.len() != 1 or stores[0].line >= load_line or stores[0].line >= at or not is_on_every_pass_in(code, stay_label, has_exit, stores[0].line):
         return none
     return offset_in(code, stores[0].value, stores[0].line, counter, moved, stay_label, has_exit, variables)
 

@@ -39,6 +39,16 @@ pub fn connect_timeout(host: String, port: Int, timeout_ms: Int) -> Int!:
 pub fn listen(host: String, port: Int) -> Int!:
     return tcp_listen(host, port)
 
+# Starts a TCP listener on the specified host and port with optional SO_REUSEPORT
+# and listen backlog settings. When backlog is 0 or negative, the default queue size is used.
+pub fn listen_options(host: String, port: Int, reuse_port: Bool = false, backlog: Int = 0) -> Int!:
+    return socket.listen_options(host, port, reuse_port = reuse_port, backlog = backlog)
+
+# Starts a TCP listener with SO_REUSEPORT enabled so multiple listeners can bind
+# the same host and port concurrently.
+pub fn listen_reuse_port(host: String, port: Int) -> Int!:
+    return listen_options(host, port, reuse_port = true)
+
 # Accepts an incoming connection on a server file descriptor.
 # Blocks until a client connects. Returns a client file descriptor.
 pub fn accept(server_fd: Int) -> Int!:
@@ -227,6 +237,10 @@ test "write_all on an empty buffer writes nothing and does not fail":
     empty_buf := bytes.buffer()
     assert_eq(write_all_buffer(-1, empty_buf) catch -1, 0)
     assert(read_into(-1, empty_buf, 16).is_err)
+    assert(read_into(-1, empty_buf, -1).is_err)
+    assert_eq(read_into(-1, empty_buf, 0)!, 0)
+    assert(read_bytes(-1, -1).is_err)
+    assert(read_bytes(-1, 0)!.is_empty())
 
 test "read_into and write_all_buffer reuse ByteBuffer storage across rounds":
     mut listener := -1
@@ -257,6 +271,23 @@ test "read_into and write_all_buffer reuse ByteBuffer storage across rounds":
             got := read_into(server, in_buf, 64)!
             assert(got > 0)
         assert_eq(in_buf.string(), round)
+
+    # Zero max_bytes reads nothing without consuming queued peer bytes; negative fails.
+    assert_eq(write_all(client, "keep-me")!, 7)
+    in_buf.clear()
+    neg_into := read_into(server, in_buf, -1)
+    assert(neg_into.is_err)
+    assert(neg_into.err.contains("negative max_bytes"))
+    neg_bytes := read_bytes(server, -1)
+    assert(neg_bytes.is_err)
+    assert(neg_bytes.err.contains("negative max_bytes"))
+    assert_eq(read_into(server, in_buf, 0)!, 0)
+    assert_eq(in_buf.len(), 0)
+    assert(read_bytes(server, 0)!.is_empty())
+    while in_buf.len() < 7:
+        got := read_into(server, in_buf, 7 - in_buf.len())!
+        assert(got > 0)
+    assert_eq(in_buf.string(), "keep-me")
 
 test "tcp connect_timeout, read_bytes, and shutdown":
     assert(connect_timeout("127.0.0.1", 80, 0).is_err)
@@ -306,3 +337,84 @@ test "tcp connect_timeout, read_bytes, and shutdown":
     close(listener)
     refused := connect_timeout("127.0.0.1", port, 5000)
     assert(refused.is_err)
+
+fn serve_reuse_listener(listener: Int, tag: String) -> Int:
+    mut handled := 0
+    while true:
+        conn := accept(listener) catch:
+            break
+        got := read(conn, 16) catch:
+            close(conn)
+            continue
+        if got == "ping":
+            if write_all(conn, tag).is_ok:
+                handled += 1
+        close(conn)
+    return handled
+
+test "listen_reuse_port and listen_options allow concurrent listeners on the same port":
+    mut l1 := -1
+    mut port := 0
+    for candidate in 25200..25300:
+        opened := listen_reuse_port("127.0.0.1", candidate) catch:
+            continue
+        l1 = opened
+        port = candidate
+        break
+    assert(l1 >= 0)
+    defer close(l1)
+
+    l2 := listen_options("127.0.0.1", port, reuse_port = true, backlog = 16)!
+    defer close(l2)
+
+    # A listener without SO_REUSEPORT cannot share the same port.
+    assert(listen_options("127.0.0.1", port, reuse_port = false).is_err)
+
+    t1 := spawn serve_reuse_listener(l1, "l1")
+    t2 := spawn serve_reuse_listener(l2, "l2")
+
+    for _ in 0..6:
+        c := connect_timeout("127.0.0.1", port, 5000)!
+        assert_eq(write_all(c, "ping")!, 4)
+        reply := read(c, 16)!
+        assert(reply == "l1" or reply == "l2")
+        close(c)
+
+    # Closing the first listener leaves the second listener serving the same port.
+    close(l1)
+    handled1 := await t1
+    assert(handled1 >= 0)
+
+    for _ in 0..2:
+        c := connect_timeout("127.0.0.1", port, 5000)!
+        assert_eq(write_all(c, "ping")!, 4)
+        assert_eq(read(c, 16)!, "l2")
+        close(c)
+
+    close(l2)
+    handled2 := await t2
+    assert(handled2 >= 2)
+    assert_eq(handled1 + handled2, 8)
+
+test "listen_options and listen_reuse_port reject invalid ports and hosts":
+    ephemeral_default := listen_options("127.0.0.1", 0)!
+    close(ephemeral_default)
+
+    ephemeral := listen_options("127.0.0.1", 0, reuse_port = false, backlog = -1)!
+    close(ephemeral)
+
+    bad_neg := listen_reuse_port("127.0.0.1", -1)
+    assert(bad_neg.is_err)
+    assert(bad_neg.err.contains("port"))
+
+    bad_high := listen_options("127.0.0.1", 70000, reuse_port = true)
+    assert(bad_high.is_err)
+    assert(bad_high.err.contains("port"))
+
+    bad_nul := listen_reuse_port("127.0.0.1\0bad", 0)
+    assert(bad_nul.is_err)
+    assert(bad_nul.err.contains("NUL"))
+
+    bad_bind := listen_options("192.0.2.1", 0, reuse_port = true, backlog = 8)
+    assert(bad_bind.is_err)
+    assert(bad_bind.err.contains("192.0.2.1:0"))

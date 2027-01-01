@@ -1,0 +1,155 @@
+# Structs with Drop, live weak references, and >28-field structs that spill
+# the thread-local struct pool all finish through `post_slow` in LLVM release builds.
+
+mut drops := 0
+
+struct SmallDrop:
+    id: Int
+    label: String
+
+impl Drop for SmallDrop:
+    fn drop():
+        drops = drops + 1
+
+struct SmallWatcher:
+    weak target: SmallDrop?
+
+struct LargePlain:
+    f0: Int = 0
+    f1: Int = 1
+    f2: Int = 2
+    f3: Int = 3
+    f4: Int = 4
+    f5: Int = 5
+    f6: Int = 6
+    f7: Int = 7
+    f8: Int = 8
+    f9: Int = 9
+    f10: Int = 10
+    f11: Int = 11
+    f12: Int = 12
+    f13: Int = 13
+    f14: Int = 14
+    f15: Int = 15
+    f16: Int = 16
+    f17: Int = 17
+    f18: Int = 18
+    f19: Int = 19
+    f20: Int = 20
+    f21: Int = 21
+    f22: Int = 22
+    f23: Int = 23
+    f24: Int = 24
+    f25: Int = 25
+    f26: Int = 26
+    f27: Int = 27
+    f28: Int = 28
+    f29: Int = 29
+    f30: Int = 30
+    f31: Int = 31
+
+struct LargeDrop:
+    id: Int
+    f1: Int = 1
+    f2: Int = 2
+    f3: Int = 3
+    f4: Int = 4
+    f5: Int = 5
+    f6: Int = 6
+    f7: Int = 7
+    f8: Int = 8
+    f9: Int = 9
+    f10: Int = 10
+    f11: Int = 11
+    f12: Int = 12
+    f13: Int = 13
+    f14: Int = 14
+    f15: Int = 15
+    f16: Int = 16
+    f17: Int = 17
+    f18: Int = 18
+    f19: Int = 19
+    f20: Int = 20
+    f21: Int = 21
+    f22: Int = 22
+    f23: Int = 23
+    f24: Int = 24
+    f25: Int = 25
+    f26: Int = 26
+    f27: Int = 27
+    f28: Int = 28
+    f29: Int = 29
+    f30: Int = 30
+    f31: Int = 31
+
+impl Drop for LargeDrop:
+    fn drop():
+        drops = drops + 10
+
+struct LargeWatcher:
+    weak target: LargeDrop?
+
+fn make_small_dead() -> SmallWatcher:
+    s := SmallDrop(id: 7, label: "small")
+    w := SmallWatcher(target: s)
+    assert(w.target != none)
+    return w
+
+fn make_large_dead() -> LargeWatcher:
+    big := LargeDrop(id: 9)
+    w := LargeWatcher(target: big)
+    assert(w.target != none)
+    return w
+
+fn touch_large_plain(n: Int) -> Int:
+    mut sum := 0
+    for i in 0..n:
+        p := LargePlain(f0: i)
+        sum = sum + p.f0 + p.f31
+    return sum
+
+fn touch_large_drop_sole(n: Int) -> Int:
+    mut sum := 0
+    for i in 0..n:
+        big := LargeDrop(id: i)
+        sum = sum + big.id + big.f31
+    return sum
+
+struct PoolFiller:
+    f0: Int = 0
+    f1: Int = 1
+    f2: Int = 2
+    f3: Int = 3
+    f4: Int = 4
+    f5: Int = 5
+    f6: Int = 6
+    f7: Int = 7
+    f8: Int = 8
+    f9: Int = 9
+    f10: Int = 10
+    f11: Int = 11
+    f12: Int = 12
+    f13: Int = 13
+    f14: Int = 14
+    f15: Int = 15
+
+impl Drop for PoolFiller:
+    fn drop():
+        drops = drops + 1
+
+fn overflow_struct_pool(n: Int) -> Int:
+    mut items: List[PoolFiller] := []
+    for i in 0..n:
+        items.push(PoolFiller(f0: i))
+    return items.len()
+
+fn main() -> Int!:
+    sw := make_small_dead()
+    assert(sw.target == none)
+    lw := make_large_dead()
+    assert(lw.target == none)
+    plain_sum := touch_large_plain(64)
+    sole_sum := touch_large_drop_sole(16)
+    filled := overflow_struct_pool(8000)
+    print("drops={drops} plain={plain_sum} sole={sole_sum} filled={filled}")
+    return 0

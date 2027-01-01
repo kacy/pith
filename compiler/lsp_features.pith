@@ -344,6 +344,12 @@ fn dependents_of(uri: String, path: String) -> List[String]:
             found.push(open_uri)
     return found
 
+# the open documents other than `uri` whose last analyzed closure included `uri`.
+pub fn open_dependents_of(uri: String) -> List[String]:
+    if uri == "":
+        return []
+    return dependents_of(uri, uri_to_path(uri))
+
 # run the front end for one document and build the publishDiagnostics
 # notifications that fall out: always one for the analyzed document,
 # and one per other open document that has findings now or had some at
@@ -373,6 +379,7 @@ pub fn run_analysis(uri: String) -> List[String]:
 fn analyze_one(uri: String) -> List[String]:
     path := uri_to_path(uri)
     mut bodies: List[String] := []
+    analyzed_uri = ""
     analyzed_parse_ok = false
     analyzed_checked = false
     analyzed_root = -1
@@ -388,6 +395,10 @@ fn analyze_one(uri: String) -> List[String]:
     analyzed_parse_ok = outcome.parse_ok
     if analyzed_checked:
         closure_files.insert(path, last_closure_files())
+        for imp_root in analyzed_import_roots:
+            imp_path := file_for_node(imp_root)
+            if imp_path != "" and not interface_digests.contains_key(imp_path):
+                interface_digests.insert(imp_path, module_interface_digest(imp_root))
     mode := get_position_encoding()
 
     # group findings by the file they point at
@@ -452,12 +463,28 @@ pub fn forget_syntax_cost(uri: String):
     parse_only_cost_ms.remove(uri_to_path(uri))
 
 # release all per-document caches (syntax timing, closure cache entry,
-# dependency tracking) when the client closes a document.
+# dependency tracking, published diagnostic counts, and active analysis state)
+# when the client closes a document.
 pub fn forget_document(uri: String):
     path := uri_to_path(uri)
     parse_only_cost_ms.remove(path)
     closure_files.remove(path)
     interface_digests.remove(path)
+    last_published_counts.remove(path)
+    last_diags_by_path.remove(path)
+    mut invalidates := analyzed_uri == uri
+    if not invalidates and analyzed_uri != "":
+        if closure_files.get_default(uri_to_path(analyzed_uri), []).contains(path):
+            invalidates = true
+        for imp_root in analyzed_import_roots:
+            if file_for_node(imp_root) == path:
+                invalidates = true
+    if invalidates:
+        analyzed_uri = ""
+        analyzed_root = -1
+        analyzed_import_roots = []
+        analyzed_checked = false
+        analyzed_parse_ok = false
     evict_closure_cache(path)
 
 # whether the last analysis ran the checker to completion, so the

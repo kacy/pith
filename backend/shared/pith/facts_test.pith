@@ -65,3 +65,33 @@ test "a push takes over its value, a read borrows from its list or map, and so d
         match ownership_of(facts, name)!.result:
             ResultValue.Shell(argument) => assert_eq(argument, 0)
             _ => assert(false)
+
+test "fused slice, substring, span, and place map helpers declare exact ownership facts":
+    facts := test_facts()!
+    for name in ["map_insert_slice_owned_kind", "map_insert_substring_owned_kind"]:
+        o := ownership_of(facts, name)!
+        assert_eq(o.consumed, [4])
+        assert_eq(o.result, ResultValue.Plain)
+    for name in ["map_replace_slice_owned_kind", "map_replace_substring_owned_kind"]:
+        o := ownership_of(facts, name)!
+        assert_eq(o.consumed, [4])
+        assert_eq(o.result, ResultValue.Owned)
+        assert(OPTIONAL_RESULTS.contains(name))
+    span_replace := ownership_of(facts, "map_replace_span_owned_kind")!
+    assert_eq(span_replace.consumed, [3])
+    assert_eq(span_replace.result, ResultValue.Owned)
+    assert(OPTIONAL_RESULTS.contains("map_replace_span_owned_kind"))
+    for name in ["map_insert_slice_kind", "map_insert_substring_kind", "map_insert_span_kind", "map_insert_slice_inline_owned", "map_insert_slice_inline_copy"]:
+        o := ownership_of(facts, name)!
+        assert_eq(o.consumed.len(), 0)
+        assert_eq(o.result, ResultValue.Plain)
+    for name in ["map_pop_place_opt", "map_pop_slice_opt_inline", "map_pop_substring_opt_inline", "map_pop_span_opt_inline", "map_replace_slice_inline_owned", "map_replace_substring_inline_copy", "map_replace_span_inline_owned"]:
+        o := ownership_of(facts, name)!
+        assert_eq(o.consumed.len(), 0)
+        assert_eq(o.result, ResultValue.Owned)
+        assert(OPTIONAL_RESULTS.contains(name))
+    for name in ["map_take_place", "map_take_slice_inline", "map_take_substring_inline", "map_take_span_inline"]:
+        o := ownership_of(facts, name)!
+        assert_eq(o.consumed.len(), 0)
+        assert_eq(o.result, ResultValue.Owned)
+        assert(not OPTIONAL_RESULTS.contains(name))

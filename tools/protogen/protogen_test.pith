@@ -838,3 +838,82 @@ test "optional inside oneof or on map is still rejected":
     assert(bad1.is_err)
     bad2 := parse(proto_message("optional map<string, int32> m = 1;"))
     assert(bad2.is_err)
+
+test "wire-type mismatch is skipped instead of smuggling fields":
+    # Exact wire-type smuggling payload on Patch:
+    # 0d = field 1 (optional int32 count) with WIRE_I32 (5); 4-byte payload is 01 12 01 41.
+    # Without wire validation, reading varint 01 would leave 12 01 41 to smuggle note = "A".
+    smuggled := encoding.from_hex("0d01120141") catch bytes.empty()
+    p1 := decode_Patch(smuggled)!
+    assert(p1.count == none)
+    assert(p1.note == none)
+
+    # A valid field after the skipped mismatched-wire field decodes cleanly.
+    smuggled_then_valid := encoding.from_hex("0d011201411801") catch bytes.empty()
+    p2 := decode_Patch(smuggled_then_valid)!
+    assert(p2.count == none)
+    assert(p2.note == none)
+    assert(p2.active != none)
+    assert_eq(p2.active.value(), true)
+
+    # Mismatched wire types on singular message, repeated message/string, and bytes on Shape.
+    # 08 01: field 1 (string name) as varint -> skip
+    # 2d 01020304: field 5 (Point center) as i32 -> skip
+    # 30 07: field 6 (repeated Point vertices) as varint -> skip
+    # 45 01020304: field 8 (repeated string labels) as i32 -> skip
+    # 49 0102030405060708: field 9 (bytes blob) as i64 -> skip
+    # 10 2a: field 2 (int32 id) as varint 42 -> valid
+    shape_raw := encoding.from_hex("08012d0102030430074501020304490102030405060708102a") catch bytes.empty()
+    sh := decode_Shape(shape_raw)!
+    assert_eq(sh.name, "")
+    assert(sh.center == none)
+    assert_eq(sh.vertices.len(), 0)
+    assert_eq(sh.labels.len(), 0)
+    assert_eq(sh.blob.len(), 0)
+    assert_eq(sh.id, 42)
+
+    # Mismatched wire types on oneof string, message, and scalar fields on Sticker.
+    # 15 01020304: field 2 (emoji string) as i32 -> skip
+    # 18 01: field 3 (anchor Point) as varint -> skip
+    # 2a 02 01 02: field 5 (reusable bool) as len -> skip
+    sticker_raw := encoding.from_hex("150102030418012a020102") catch bytes.empty()
+    st := decode_Sticker(sticker_raw)!
+    assert_eq(show_design(st.design), "unset")
+    assert_eq(show_backing(st.backing), "unset")
+
+    # Mismatched wire types on outer map field and inner map entry key/value on Inventory.
+    # Outer: 0d 01120141 (field 1 counts as i32) -> skipped cleanly.
+    inv_outer := decode_Inventory(encoding.from_hex("0d01120141") catch bytes.empty())!
+    assert_eq(inv_outer.counts.len(), 0)
+
+    # Inner entry with key (field 1) encoded as i32 containing smuggled value bytes 10 05:
+    # 0a 05 (field 1 len 5) then 0d 01 10 05 00 (entry field 1 as i32, 4-byte payload).
+    inv_inner_key := decode_Inventory(encoding.from_hex("0a050d01100500") catch bytes.empty())!
+    assert_eq(inv_inner_key.counts.len(), 1)
+    assert_eq(inv_inner_key.counts[""], 0)
+
+    # Inner entry with valid key "k" (0a 01 6b) and value (field 2) encoded as len (12 02 01 02).
+    inv_inner_val := decode_Inventory(encoding.from_hex("0a070a016b12020102") catch bytes.empty())!
+    assert_eq(inv_inner_val.counts.len(), 1)
+    assert_eq(inv_inner_val.counts["k"], 0)
+
+test "pith keywords and duplicate symbol names are refused cleanly":
+    for kw in ["match", "type", "fn", "struct", "enum", "let", "mut", "return", "in", "self", "weak", "frozen", "threadlocal", "blocking"]:
+        msg := refusal(proto_message("int32 " + kw + " = 1;"))
+        assert(has(msg, "Pith keyword"))
+    assert(has(refusal("message match " + chr(123) + " int32 x = 1; " + chr(125)), "Pith keyword"))
+    assert(has(refusal("enum type " + chr(123) + " A = 0; " + chr(125)), "Pith keyword"))
+    assert(has(refusal("enum E " + chr(123) + " fn = 0; " + chr(125)), "Pith keyword"))
+    assert(has(refusal(proto_message("map<string, int32> return = 1;")), "Pith keyword"))
+    assert(has(refusal(proto_message("oneof select " + chr(123) + " int32 x = 1; " + chr(125))), "Pith keyword"))
+    assert(has(refusal(proto_message("oneof choice " + chr(123) + " int32 await = 1; " + chr(125))), "Pith keyword"))
+    assert(has(refusal("message M " + chr(123) + chr(125) + " service guard " + chr(123) + " rpc Ping(M) returns (M); " + chr(125)), "Pith keyword"))
+    assert(has(refusal("message M " + chr(123) + chr(125) + " service S " + chr(123) + " rpc spawn(M) returns (M); " + chr(125)), "Pith keyword"))
+
+    # Duplicate symbols are rejected before code emission.
+    assert(has(refusal("message M " + chr(123) + chr(125) + " message M " + chr(123) + chr(125)), "duplicate"))
+    assert(has(refusal(proto_message("int32 x = 1; string x = 2;")), "duplicate"))
+    assert(has(refusal("enum E " + chr(123) + " A = 0; A = 1; " + chr(125)), "duplicate"))
+    assert(has(refusal(proto_message("int32 x = 1; map<string, int32> x = 2;")), "duplicate"))
+    assert(has(refusal(proto_message("oneof u " + chr(123) + " int32 a = 1; string a = 2; " + chr(125))), "duplicate"))
+    assert(has(refusal("message M " + chr(123) + chr(125) + " service S " + chr(123) + " rpc R(M) returns (M); rpc R(M) returns (M); " + chr(125)), "duplicate"))

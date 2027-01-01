@@ -6,16 +6,16 @@ from lexer import int_literal_value
 from checker import c_argument_widens_to_optional, c_get_expr_type, c_impl_adds_method, c_is_interface_value_type, get_definition_of
 from checker_names import has_generic_declaration
 from checker_builtins import is_builtin_function
-from checker_tables import c_has_expr_type, called_declaration, is_constructor_name, is_runtime_buffer_type
+from checker_tables import c_has_expr_type, called_declaration, is_constructor_name, is_runtime_buffer_type, type_implements_drop
 from types import TID_POINTER, TypeKind, get_type_info, get_type_name, is_error_type, lookup_type_id
 from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_list_contains, ir_unwrap_pub_child
 from pith_builtins import makes_text
 from ir_common import ir_collect_bind_parts, ir_collect_if_branch, ir_copy_var_regs, ir_for_binding_names, ir_import_impl_method_name, ir_method_symbol, ir_root_items
 from ir_metadata import ir_is_known_returning_func
 from ir_state import ir_assigned_field_names, ir_assigned_names, ir_borrow_param_exported, ir_borrow_param_local, ir_boxed_enums, ir_cas_return_fns_exported, ir_cas_return_fns_local, ir_counter_steps, ir_current_global_symbol, ir_current_impl_type, ir_current_module_path, ir_func_result_ok_kinds, ir_global_slot_names, ir_import_mutable_global_symbols, ir_import_renames, ir_index_offset_targets, ir_is_node_reachable, ir_keeper_pass_cas, ir_local_sym, ir_loop_var_slot, ir_loop_var_slots, ir_module_count, ir_mutable_global_names, ir_nodes_scanned, ir_optional_tuple_dtor_needed, ir_result_reg_blocked, ir_result_reg_funcs, ir_storage_keepers_exported, ir_storage_keepers_local, ir_struct_drop_symbols, ir_struct_names, ir_tuple_borrow_walk_active, ir_tuple_walk_pair_callee, ir_tuple_walk_pair_returns, ir_tuple_walk_root, ir_var_regs, ir_var_types, ir_changed_elements
-from ir_types import ir_checked_index_type, ir_drop_runs_code, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_field_default_nodes, ir_type_from_tid
+from ir_types import ir_checked_index_type, ir_drop_runs_code, ir_is_declared_callable, ir_list_element_kind, ir_lookup_name_type, ir_lookup_specialized_method, ir_rc_kind, ir_rc_kind_for_tid, ir_resolve_assoc_type, ir_retkind, ir_struct_drop_symbol, ir_field_default_nodes, ir_type_from_tid
 from ir_symbols import ir_capture_blocked_names, ir_function_symbol, ir_has_generic_params, ir_ident_callee, ir_is_fn_decl_kind, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee, ir_resolve_type_node
-from ir_primitives import ir_call_arg_expr_index, ir_result_field_kind
+from ir_primitives import ir_call_arg_expr_index, ir_result_field_rc_kind
 from ir_storage_emit import ir_name_is_func_local, ir_resolve_storage_name
 from ir_type_infer import ir_extract_param_type, ir_extract_return_type, ir_fused_add_declines, ir_impl_type_name, ir_impl_interface_base, ir_infer_type, ir_is_sync_primitive_name, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_node_contains_lambda_or_spawn, ir_result_reg_enabled, ir_result_reg_ok_kind_fits, ir_tuple_elem_code, ir_type_is_scalar_word, ir_variant_receiver_enum_name
 
@@ -813,6 +813,8 @@ fn ir_tid_may_drop_walk(tid: Int, visited: Set[Int]) -> Bool:
         drop_sym := ir_struct_drop_symbol(info.name)
         if drop_sym.len() > 0 and drop_sym != BUFFER_DROP:
             return true
+        if drop_sym.len() == 0 and type_implements_drop(tid) and not is_runtime_buffer_type(tid):
+            return true
         for ftid in info.field_types:
             if ir_tid_may_drop_walk(ftid, visited):
                 return true
@@ -1351,9 +1353,9 @@ pub fn ir_tuple_uses_all_safe(idx: Int, name: String, is_result: Bool) -> Bool:
 pub fn ir_tuple_local_has_rc_payload(tid: Int) -> Bool:
     info := get_type_info(tid)
     if info.kind == TypeKind.Result:
-        if ir_rc_kind(ir_result_field_kind(tid, "ok")).len() > 0:
+        if ir_result_field_rc_kind(tid, "ok").len() > 0:
             return true
-        return ir_rc_kind(ir_result_field_kind(tid, "err")).len() > 0
+        return ir_result_field_rc_kind(tid, "err").len() > 0
     return false
 
 # the ok payload kind (slot 8) and error payload kind (slot 16) that a result
@@ -1361,8 +1363,8 @@ pub fn ir_tuple_local_has_rc_payload(tid: Int) -> Bool:
 pub fn ir_tuple_cascade_signature(tid: Int) -> String:
     info := get_type_info(tid)
     if info.kind == TypeKind.Result:
-        ok_code := ir_tuple_elem_code(ir_rc_kind(ir_result_field_kind(tid, "ok")))
-        err_code := ir_tuple_elem_code(ir_rc_kind(ir_result_field_kind(tid, "err")))
+        ok_code := ir_tuple_elem_code(ir_result_field_rc_kind(tid, "ok"))
+        err_code := ir_tuple_elem_code(ir_result_field_rc_kind(tid, "err"))
         return ok_code + err_code
     return "00"
 
@@ -1517,7 +1519,7 @@ fn ir_subtree_reads_uncounted(idx: Int, params: List[String]) -> Bool:
         tid := c_get_expr_type(idx)
         if tid < 0:
             return false
-        if ir_rc_kind(ir_type_from_tid(tid)).len() > 0:
+        if ir_rc_kind_for_tid(tid).len() > 0:
             return false
     for i in 0..node.children.len():
         # skip only free-function callees; a local or param callee is a captured

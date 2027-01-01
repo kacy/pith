@@ -11,23 +11,23 @@ from checker_guards import is_weak_field
 from checker_tables import struct_declared_module, struct_default_of_tid
 from global_values import constant_array_text
 from types import TypeKind, get_type_info, stored_bytes
-from ir_common import ir_copy_var_regs, ir_copy_var_types, ir_default_symbol
-from ir_symbols import ir_plain_method_name
+from ir_common import ir_copy_var_regs, ir_copy_var_types, ir_default_symbol, ir_import_target_name, ir_method_symbol, ir_unpack_field_index
+from ir_symbols import ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
 from ir_builder import ir_const_reg, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
-from ir_state import IrEmitHooks, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_return_move_candidates, ir_return_moved_names, ir_select_takes_counts, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types, ir_rc_local_kind
-from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_struct_field_default_node, ir_type_from_tid
-from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_of, ir_join_arg_regs, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_emit_ok_result_tuple
+from ir_state import IrEmitHooks, ir_current_module_path, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_return_move_candidates, ir_return_moved_names, ir_select_takes_counts, ir_struct_field_index_lookup, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types, ir_rc_local_kind
+from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_field_default_nodes, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_rc_kind_for_tid, ir_struct_field_default_node, ir_type_from_tid
+from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_of, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_emit_ok_result_tuple
 from ir_count_marks import ir_emit_holds_mark
 from ir_metadata import ir_map_call, ir_set_call
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_new_name
 from ir_match_emit import ir_resolved_variant_kinds_for_tid
 from ir_storage_emit import ir_element_tag_code, ir_emit_element_tag_const, ir_emit_name_load, ir_emit_name_store, ir_emit_new_list, ir_new_array
-from ir_type_infer import ir_bytes_keyed_target, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_store_of, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
-from ir_analysis import ir_callee_runs_user_code, ir_is_plain_struct_ctor_call, ir_later_operands_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
+from ir_type_infer import ir_bytes_keyed_target, ir_ctor_field_count, ir_ctor_field_inner_type_name, ir_ctor_field_name_at, ir_ctor_field_tid, ir_ctor_field_type_name, ir_empty_literal_is_typed, ir_infer_type, ir_is_sync_primitive_name, ir_is_unsigned_word, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_receiver_type, ir_optional_inner_type_of_tid, ir_rc_kind_for_expr, ir_store_of, ir_string_lit_single_byte, ir_struct_args_have_names, ir_struct_field_is_weak, ir_tuple_dtor_name, ir_tuple_elem_code, ir_tuple_sig_has_rc, ir_value_is_already_the_optional
+from ir_analysis import ir_callee_runs_user_code, ir_is_plain_struct_ctor_call, ir_later_operands_drop, ir_node_type_may_drop, ir_select_arm_returns_binding, ir_subtree_assigns_name, ir_subtree_keeps_storage, ir_subtree_mentions_ident
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_release_fresh_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand, ir_attach_result_box_dtor_for_tid, ir_builds_its_own_box
 from ir_display_emit import ir_emit_stringify_value, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
 from ir_arrays import ir_array_until_use, ir_is_array, ir_is_array_constructor
-from ir_dtors_tracers import ir_emit_inline_struct_dtor_or_zero, ir_emit_share_expr, ir_emit_share_into_inline_fields, ir_emit_share_into_inline_struct, ir_emit_share_reg, ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_variant_of
+from ir_dtors_tracers import ir_emit_inline_struct_dtor_or_zero, ir_emit_share_expr, ir_emit_share_into_inline_fields, ir_emit_share_into_inline_struct, ir_emit_share_into_map, ir_emit_share_reg, ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_variant_of
 from ir_inline_maps import IrInlineMapInfo, ir_inline_map_info_for_tid
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id, IrSelectParts
 
@@ -46,14 +46,14 @@ pub fn ir_emit_weak_payload_with(val_idx: Int, hooks: IrEmitHooks) -> Int:
         return zero_r
     val_r := hooks.emit_expr(val_idx)
     mut payload_r := val_r
-    if ir_rc_kind(ir_infer_type(val_idx)) == "tuple":
+    value_kind := ir_rc_kind_for_expr(val_idx)
+    if value_kind == "tuple":
         # already an optional: its payload, or 0 when it is none
         payload_r = ir_optional_value_as(val_r, "unknown")
     retain_r := ir_reg()
     ir_emit("call {retain_r} pith_struct_weak_retain void 1 {payload_r}")
     # a fresh optional (a call result, another weak read) has no other owner.
     # the weak count above keeps the header readable after its release.
-    value_kind := ir_rc_kind(ir_infer_type(val_idx))
     if value_kind == "tuple" and ir_optional_subject_is_owned(val_idx):
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", val_r)
     # so does a fresh struct (`h.w = Child(n: 1)`): nothing holds its strong
@@ -90,7 +90,7 @@ pub fn ir_emit_call_arg_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
 pub fn ir_emit_owned_branch_value_with(expr_idx: Int, hooks: IrEmitHooks) -> Int:
     r := ir_emit_call_arg_with(expr_idx, hooks)
     if not c_argument_widens(expr_idx) and ir_expr_is_borrowed(expr_idx):
-        ir_rc_retain_reg(r, ir_rc_kind(ir_infer_type(expr_idx)))
+        ir_rc_retain_reg(r, ir_rc_kind_for_expr(expr_idx))
         # whoever takes a call's result apart owns its box alone
         tid := c_get_expr_type(expr_idx)
         if tid >= 0 and get_type_info(tid).kind == TypeKind.Result:
@@ -110,7 +110,7 @@ fn ir_emit_optional_for_target(val_idx: Int, vn: Node, target_inner: String, hoo
             ok_r = ir_emit_some_over(hooks.emit_expr(val_idx), val_idx, true)
         else:
             ok_r = hooks.emit_expr(val_idx)
-            ok_kind := ir_rc_kind(ir_infer_type(val_idx))
+            ok_kind := ir_rc_kind_for_expr(val_idx)
             if ok_kind.len() > 0 and ir_expr_is_borrowed(val_idx):
                 ir_rc_retain_reg(ok_r, ok_kind)
             # an ok value that is a result itself is a box that this one holds alone
@@ -518,7 +518,7 @@ fn ir_emit_inline_default(sname: String, tid: Int, field_name: String, default_i
     if field_tid >= 0 and vn.children.len() == 0 and (vn.kind == "list" or vn.kind == "map"):
         info := get_type_info(field_tid)
         if vn.kind == "list" and info.kind == TypeKind.List and info.inner >= 0:
-            r := ir_emit_new_list(ir_rc_kind(ir_type_from_tid(info.inner)))
+            r := ir_emit_new_list(ir_rc_kind_for_tid(info.inner))
             ir_emit_holds_mark(r, field_tid)
             return r
         if vn.kind == "map" and info.kind == TypeKind.Map and info.value_type >= 0:
@@ -607,8 +607,9 @@ fn ir_emit_struct_fields(sname: String, arg_nodes: List[Int], tid: Int, hooks: I
         if value_idx < 0 and default_idx < 0:
             field_regs.push(ir_zero_reg())
             continue
+        field_tid := ir_ctor_field_tid(sname, tid, field_name)
         field_type := ir_ctor_field_type_name(sname, tid, field_name)
-        kind := ir_rc_kind(field_type)
+        kind := if field_tid >= 0: ir_rc_kind_for_tid(field_tid) else: ir_rc_kind(field_type)
         mut field_r := -1
         if value_idx < 0:
             field_r = ir_emit_owned_field_default(sname, tid, field_name, default_idx, hooks)
@@ -647,10 +648,167 @@ fn ir_inline_field_word(field_r: Int, field_tid: Int) -> Int:
     ir_emit_call1(bits_r, "float_to_bits", "int", field_r)
     return bits_r
 
-# store the fields of the struct `value_idx` in a map. `store` is `map_insert` for its kind of keys,
-# where `at_r` is the key, or `map_put`, where that is the address of the value to replace. a
-# struct that is made right here never gets a box: the map takes the fields from the stack.
-pub fn ir_emit_inline_map_store(store: String, map_r: Int, at_r: Int, value_idx: Int, minfo: IrInlineMapInfo, hooks: IrEmitHooks):
+# --- fused map slice/substring/span key helpers ---
+
+# true when `impl_name` is the std.bytes.ByteBuffer method `mname`.
+pub fn ir_is_std_byte_buffer_impl_name(impl_name: String, mname: String) -> Bool:
+    own_name := ir_method_symbol("ByteBuffer", mname)
+    if impl_name == ir_import_target_name("std.bytes", own_name):
+        return true
+    return (ir_current_module_path == "std.bytes" or ir_current_module_path == "std/bytes.pith") and impl_name == own_name
+
+# read where the contents of a ByteBuffer are, or how many bytes they have
+pub fn ir_emit_buffer_field(buffer_r: Int, field: String) -> Int:
+    r := ir_reg()
+    ir_emit("field {r} {buffer_r} {ir_unpack_field_index(ir_struct_field_index_lookup["ByteBuffer." + field]) * 8} int {field}")
+    return r
+
+# evaluate a sequence of operand expressions left-to-right, pinning and tracking
+# in-flight RC operands across later expressions.
+pub fn ir_emit_expr_list_pinned(exprs: List[Int], pins: List[String], hooks: IrEmitHooks) -> List[Int]:
+    later_drops := ir_later_operands_drop(exprs)
+    mut regs: List[Int] := []
+    mut inflight := 0
+    mut i := 0
+    while i < exprs.len():
+        e := exprs[i]
+        r := hooks.emit_expr(e)
+        inflight = inflight + ir_pin_arg_inflight(e, r, pins, later_drops[i])
+        regs.push(r)
+        i += 1
+    ir_inflight_pop_n(inflight)
+    return regs
+
+# release any owned temporaries among `exprs[start..]` with matching registers `regs`.
+pub fn ir_release_expr_list_from(exprs: List[Int], regs: List[Int], start: Int):
+    mut i := start
+    while i < exprs.len():
+        ir_release_owned_operand(exprs[i], regs[i], ir_infer_type(exprs[i]))
+        i += 1
+
+# temporary slice, substring, or ByteBuffer key fused into a zero-copy map call.
+pub struct IrFusedMapKey:
+    # "slice", "substring", "span", or "" when the key is not fused
+    pub flavor: String
+    # the search of std.runtime.maps for such a key, or ""
+    pub search: String
+    # the expressions that say where the key is
+    pub parts: List[Int]
+    # whether the only part is a ByteBuffer, whose contents are the key
+    pub is_buffer: Bool = false
+
+# the runtime key arguments (without map_r) from the registers of the key's parts.
+pub fn ir_fused_key_part_regs(key: IrFusedMapKey, part_regs: List[Int]) -> List[Int]:
+    if key.is_buffer:
+        return [ir_emit_buffer_field(part_regs[0], "start"), ir_emit_buffer_field(part_regs[0], "count")]
+    return part_regs
+
+# the arguments of the search in the map `map_r`, from the registers of the key's parts.
+pub fn ir_fused_search_args(key: IrFusedMapKey, map_r: Int, part_regs: List[Int]) -> List[Int]:
+    return ir_method_call_arg_regs(map_r, ir_fused_key_part_regs(key, part_regs))
+
+# recognize a temporary slice/substring/buffer key expression that can be passed
+# directly into a zero-copy search or write of the map.
+pub fn ir_match_fused_map_key(key_idx: Int, is_bytes_map: Bool) -> IrFusedMapKey:
+    cur := key_idx
+    kn := get_node(cur)
+    if is_bytes_map:
+        if kn.kind == "method_call":
+            if kn.children.len() == 4 and ir_resolve_module_alias_method_call_name(cur) == "std$bytes$slice":
+                return IrFusedMapKey("slice", "map_find_slice", [ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1), ir_method_call_arg_expr(kn, 2)])
+            if kn.children.len() == 3 and ir_plain_method_name(kn.value) == "slice":
+                recv_type := ir_method_receiver_type(kn)
+                if recv_type == "bytes" and ir_lookup_impl_method_for(kn.children[0], recv_type, "slice").len() == 0:
+                    return IrFusedMapKey("slice", "map_find_slice", [kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1)])
+        elif kn.kind == "call" and kn.children.len() == 4:
+            callee := ir_resolve_static_callee(kn.children[0])
+            is_std := callee.imported and callee.name == "std$bytes$slice"
+            is_raw := not callee.imported and (callee.name == "bytes_slice" or callee.name == "pith_bytes_slice") and not ir_callee_runs_user_code(kn.children[0])
+            if is_std or is_raw:
+                return IrFusedMapKey("slice", "map_find_slice", [ir_call_arg_expr_index(kn.children[1]), ir_call_arg_expr_index(kn.children[2]), ir_call_arg_expr_index(kn.children[3])])
+        return IrFusedMapKey("", "", [])
+    if kn.kind == "method_call":
+        mname := ir_plain_method_name(kn.value)
+        if mname == "substring" and kn.children.len() == 3:
+            recv_type := ir_method_receiver_type(kn)
+            sub_impl := ir_lookup_impl_method_for(kn.children[0], recv_type, "substring")
+            if recv_type == "string" and (sub_impl == "" or sub_impl == "string_substring"):
+                return IrFusedMapKey("substring", "map_find_substring", [kn.children[0], ir_method_call_arg_expr(kn, 0), ir_method_call_arg_expr(kn, 1)])
+        if mname == "string" and kn.children.len() == 1:
+            recv_type := ir_method_receiver_type(kn)
+            impl_name := ir_lookup_impl_method_for(kn.children[0], recv_type, "string")
+            if ir_is_std_byte_buffer_impl_name(impl_name, "string"):
+                return IrFusedMapKey("span", "map_find_span", [kn.children[0]], true)
+    return IrFusedMapKey("", "", [])
+
+# true when evaluating `idx` cannot mutate or reallocate a ByteBuffer's storage.
+pub fn ir_expr_cannot_mutate_buffer(idx: Int) -> Bool:
+    if idx < 0:
+        return true
+    node := get_node(idx)
+    if node.kind == "arg" or node.kind == "field_init":
+        return ir_all_children_keep_buffer(node.children, 0)
+    if ir_node_type_may_drop(idx):
+        return false
+    return match node.kind:
+        "int_lit" | "int" | "integer" | "float_lit" | "float" | "bool" | "bool_lit" | "string_lit" | "string" | "str_lit" | "none_lit" | "ident" | "self" => true
+        "unary" | "binary" | "field_access" | "tuple" | "list" => ir_all_children_keep_buffer(node.children, 0)
+        "struct_init" => ir_struct_ctor_keeps_buffer(idx, node.children, 0)
+        "call" => ir_is_plain_struct_ctor_call(idx) and ir_struct_ctor_keeps_buffer(idx, node.children, 1)
+        _ => false
+
+fn ir_all_children_keep_buffer(children: List[Int], start: Int) -> Bool:
+    mut i := start
+    while i < children.len():
+        if not ir_expr_cannot_mutate_buffer(children[i]):
+            return false
+        i += 1
+    return true
+
+fn ir_struct_ctor_keeps_buffer(idx: Int, children: List[Int], start: Int) -> Bool:
+    stid := c_get_expr_type(idx)
+    if stid < 0:
+        return false
+    for default_idx in ir_field_default_nodes(stid):
+        if not ir_default_is_inline(default_idx):
+            return false
+    return ir_all_children_keep_buffer(children, start)
+
+# recognize a fused key for a 2-arg write/replace (`m[k] = v`, `m.insert`, `m.replace`).
+# declines ByteBuffer `buf.string()` keys if evaluating `value_idx` could mutate `buf`.
+pub fn ir_match_fused_map_key_for_write(key_idx: Int, is_bytes_map: Bool, value_idx: Int) -> IrFusedMapKey:
+    key := ir_match_fused_map_key(key_idx, is_bytes_map)
+    if key.flavor == "" or (key.is_buffer and not ir_expr_cannot_mutate_buffer(value_idx)):
+        return IrFusedMapKey("", "", [])
+    return key
+
+# emit a fused boxed-map `insert` or `replace` call for `key` ("slice", "substring", or "span").
+pub fn ir_emit_fused_boxed_map_store(op: String, key: IrFusedMapKey, map_r: Int, part_regs: List[Int], val_r: Int, kind: String, owned: Bool) -> Int:
+    mut args := ir_fused_search_args(key, map_r, part_regs)
+    args.push(val_r)
+    ret_kind := if op == "replace": "tuple" else: "void"
+    mut call_name := "map_{op}_{key.flavor}"
+    if op == "insert" and key.flavor == "span":
+        if kind == "":
+            args.push(ir_zero_reg())
+        else:
+            if not owned:
+                call_name = "map_insert_span_kind"
+            ir_emit_share_into_map(call_name, map_r, val_r, kind)
+            args.push(ir_emit_element_tag_const(kind))
+    elif kind != "":
+        call_name = call_name + (if owned: "_owned_kind" else: "_kind")
+        ir_emit_share_into_map(call_name, map_r, val_r, kind)
+        args.push(ir_emit_element_tag_const(kind))
+    r := ir_reg()
+    ir_emit_call_text(r, call_name, ret_kind, args.len(), ir_join_arg_regs(args))
+    return r
+
+# store the fields of the struct `value_idx` in a map. `store` is `map_insert` (or `map_insert_slice`,
+# etc.) for its kind of keys, where `key_part_regs` holds the key register(s), or `map_put`, where it holds
+# the address of the value to replace. `fused_key` is extracted after evaluating `value_idx` so raw
+# ByteBuffer span pointers are never held live across RHS evaluation.
+fn ir_emit_inline_map_store_args(store: String, map_r: Int, fused_key: IrFusedMapKey, key_part_regs: List[Int], value_idx: Int, minfo: IrInlineMapInfo, hooks: IrEmitHooks):
     if let ctor_args = ir_direct_struct_ctor_args(value_idx, minfo.struct_tid):
         field_regs := ir_emit_struct_fields(minfo.struct_name, ctor_args, minfo.struct_tid, hooks)
         ir_emit_share_into_inline_fields(map_r, minfo.struct_tid, field_regs)
@@ -660,17 +818,49 @@ pub fn ir_emit_inline_map_store(store: String, map_r: Int, at_r: Int, value_idx:
         for field_r, i in field_regs:
             word_r := ir_inline_field_word(field_r, field_types[i])
             ir_emit_call3(ir_reg(), "pith_store_u64", "void", fields_r, ir_const_reg(i * 8), word_r)
-        ir_emit_call3(ir_reg(), store + "_inline_owned", "void", map_r, at_r, fields_r)
+        key_args := if fused_key.flavor != "": ir_fused_key_part_regs(fused_key, key_part_regs) else: key_part_regs
+        mut args := [map_r]
+        args.extend(key_args)
+        args.push(fields_r)
+        ir_emit_call_text(ir_reg(), store + "_inline_owned", "void", args.len(), ir_join_arg_regs(args))
         return
     value_r := ir_emit_holder_value_with(value_idx, "struct:" + minfo.struct_name, "", hooks)
     ir_emit_share_into_inline_struct(map_r, minfo.struct_tid, value_r)
-    ir_emit_call3(ir_reg(), store + "_inline_copy", "void", map_r, at_r, value_r)
+    key_args := if fused_key.flavor != "": ir_fused_key_part_regs(fused_key, key_part_regs) else: key_part_regs
+    mut args := [map_r]
+    args.extend(key_args)
+    args.push(value_r)
+    ir_emit_call_text(ir_reg(), store + "_inline_copy", "void", args.len(), ir_join_arg_regs(args))
     if not ir_expr_is_borrowed(value_idx):
         ir_rc_release_reg(value_r, "struct")
+
+# store the fields of the struct `value_idx` in a map. `store` is `map_insert` for its kind of keys,
+# where `at_r` is the key, or `map_put`, where that is the address of the value to replace. a
+# struct that is made right here never gets a box: the map takes the fields from the stack.
+pub fn ir_emit_inline_map_store(store: String, map_r: Int, at_r: Int, value_idx: Int, minfo: IrInlineMapInfo, hooks: IrEmitHooks):
+    ir_emit_inline_map_store_args(store, map_r, IrFusedMapKey("", "", []), [at_r], value_idx, minfo, hooks)
 
 # lower the key and the value of an entry, and store it. the map copies the bytes of the key, so a
 # key that was built on the spot dies here.
 fn ir_emit_inline_map_entry(map_r: Int, key_idx: Int, value_idx: Int, minfo: IrInlineMapInfo, hooks: IrEmitHooks):
+    if minfo.key_suffix != "_ikey":
+        key := ir_match_fused_map_key_for_write(key_idx, minfo.key_suffix == "_bkey", value_idx)
+        if key.flavor != "":
+            mut part_exprs := key.parts.copy()
+            part_exprs.push(value_idx)
+            part_later := ir_later_operands_drop(part_exprs)
+            mut part_regs: List[Int] := []
+            mut part_pins: List[String] := []
+            mut part_inflight := 0
+            for pe, pi in key.parts:
+                pr := hooks.emit_expr(pe)
+                part_inflight += ir_pin_arg_inflight(pe, pr, part_pins, part_later[pi])
+                part_regs.push(pr)
+            ir_emit_inline_map_store_args("map_insert_" + key.flavor, map_r, key, part_regs, value_idx, minfo, hooks)
+            ir_inflight_pop_n(part_inflight)
+            ir_release_expr_list_from(key.parts, part_regs, 0)
+            ir_unpin_args(part_regs, part_pins)
+            return
     key_r := hooks.emit_expr(key_idx)
     key_pin := ir_pin_operand(key_idx, key_r, not ir_subtree_keeps_storage(value_idx, none))
     key_inflight := ir_inflight_operand(key_idx, key_r, key_pin)
@@ -683,7 +873,14 @@ fn ir_emit_inline_map_entry(map_r: Int, key_idx: Int, value_idx: Int, minfo: IrI
 # lower `map[key] = value`, or `map.insert(key, value)`. returns the register of the map, which
 # the caller still has to release if the expression made it.
 pub fn ir_emit_inline_map_insert(map_idx: Int, key_idx: Int, value_idx: Int, minfo: IrInlineMapInfo, hooks: IrEmitHooks) -> Int:
-    later_drops := ir_later_operands_drop([map_idx, key_idx, value_idx])
+    key := if minfo.key_suffix != "_ikey": ir_match_fused_map_key_for_write(key_idx, minfo.key_suffix == "_bkey", value_idx) else: IrFusedMapKey("", "", [])
+    mut eval_exprs := [map_idx]
+    if key.flavor != "":
+        eval_exprs.extend(key.parts)
+    else:
+        eval_exprs.push(key_idx)
+    eval_exprs.push(value_idx)
+    later_drops := ir_later_operands_drop(eval_exprs)
     map_r := hooks.emit_expr(map_idx)
     map_pin := ir_pin_operand(map_idx, map_r, later_drops[0])
     map_inflight := ir_inflight_operand(map_idx, map_r, map_pin)
@@ -695,14 +892,23 @@ pub fn ir_emit_inline_map_insert(map_idx: Int, key_idx: Int, value_idx: Int, min
 
 # lower `map.replace(key, value)` on an inline map, returning the old value as `V?` (tuple).
 pub fn ir_emit_inline_map_replace(map_idx: Int, key_idx: Int, value_idx: Int, minfo: IrInlineMapInfo, hooks: IrEmitHooks) -> Int:
-    later_drops := ir_later_operands_drop([map_idx, key_idx, value_idx])
+    key := if minfo.key_suffix != "_ikey": ir_match_fused_map_key_for_write(key_idx, minfo.key_suffix == "_bkey", value_idx) else: IrFusedMapKey("", "", [])
+    key_exprs := if key.flavor != "": key.parts else: [key_idx]
+    mut eval_exprs := [map_idx]
+    eval_exprs.extend(key_exprs)
+    eval_exprs.push(value_idx)
+    later_drops := ir_later_operands_drop(eval_exprs)
     map_r := hooks.emit_expr(map_idx)
     map_pin := ir_pin_operand(map_idx, map_r, later_drops[0])
     map_inflight := ir_inflight_operand(map_idx, map_r, map_pin)
-    key_r := hooks.emit_expr(key_idx)
-    key_pin := ir_pin_operand(key_idx, key_r, later_drops[1])
-    key_inflight := ir_inflight_operand(key_idx, key_r, key_pin)
-    dtor_r := ir_emit_inline_struct_dtor_or_zero(minfo.struct_tid)
+    mut key_regs: List[Int] := []
+    mut key_pins: List[String] := []
+    mut key_inflight := 0
+    for ke, ki in key_exprs:
+        kr := hooks.emit_expr(ke)
+        key_inflight += ir_pin_arg_inflight(ke, kr, key_pins, later_drops[1 + ki])
+        key_regs.push(kr)
+    base := if key.flavor != "": "map_replace_" + key.flavor else: minfo.call("map_replace")
     r := ir_reg()
     if let ctor_args = ir_direct_struct_ctor_args(value_idx, minfo.struct_tid):
         field_regs := ir_emit_struct_fields(minfo.struct_name, ctor_args, minfo.struct_tid, hooks)
@@ -713,17 +919,31 @@ pub fn ir_emit_inline_map_replace(map_idx: Int, key_idx: Int, value_idx: Int, mi
         for field_r, i in field_regs:
             word_r := ir_inline_field_word(field_r, field_types[i])
             ir_emit_call3(ir_reg(), "pith_store_u64", "void", fields_r, ir_const_reg(i * 8), word_r)
-        ir_emit_call4(r, minfo.call("map_replace_inline_owned"), "tuple", map_r, key_r, fields_r, dtor_r)
+        dtor_r := ir_emit_inline_struct_dtor_or_zero(minfo.struct_tid)
+        key_arg_regs := if key.flavor != "": ir_fused_key_part_regs(key, key_regs) else: key_regs
+        mut args := [map_r]
+        args.extend(key_arg_regs)
+        args.push(fields_r)
+        args.push(dtor_r)
+        ir_emit_call_text(r, base + "_inline_owned", "tuple", args.len(), ir_join_arg_regs(args))
     else:
         value_r := ir_emit_holder_value_with(value_idx, "struct:" + minfo.struct_name, "", hooks)
         ir_emit_share_into_inline_struct(map_r, minfo.struct_tid, value_r)
-        ir_emit_call4(r, minfo.call("map_replace_inline_copy"), "tuple", map_r, key_r, value_r, dtor_r)
+        dtor_r := ir_emit_inline_struct_dtor_or_zero(minfo.struct_tid)
+        key_arg_regs := if key.flavor != "": ir_fused_key_part_regs(key, key_regs) else: key_regs
+        mut args := [map_r]
+        args.extend(key_arg_regs)
+        args.push(value_r)
+        args.push(dtor_r)
+        ir_emit_call_text(r, base + "_inline_copy", "tuple", args.len(), ir_join_arg_regs(args))
         if not ir_expr_is_borrowed(value_idx):
             ir_rc_release_reg(value_r, "struct")
-    if key_inflight:
-        ir_inflight_drop(key_r)
-    ir_release_owned_index_key(key_idx, key_r)
-    ir_unpin_operand(key_r, key_pin)
+    ir_inflight_pop_n(key_inflight)
+    if key.flavor != "":
+        ir_release_expr_list_from(key.parts, key_regs, 0)
+    else:
+        ir_release_owned_index_key(key_idx, key_regs[0])
+    ir_unpin_args(key_regs, key_pins)
     if map_inflight:
         ir_inflight_drop(map_r)
     ir_unpin_operand(map_r, map_pin)
@@ -814,9 +1034,32 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
 # store_name is the plain store for the literal's key flavor (map_insert,
 # map_insert_ikey, map_insert_bkey); the value's kind and ownership may
 # rewrite it into the kind-carrying or transferring variant below.
-fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_target: String, val_inner: String, hooks: IrEmitHooks):
+fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tid: Int, val_target: String, val_inner: String, hooks: IrEmitHooks):
     if entry.kind != "entry" or entry.children.len() < 2:
         return
+    if store_name == "map_insert" or store_name == "map_insert_bkey":
+        key := ir_match_fused_map_key_for_write(entry.children[0], store_name == "map_insert_bkey", entry.children[1])
+        if key.flavor != "":
+            mut part_exprs := key.parts.copy()
+            part_exprs.push(entry.children[1])
+            part_later := ir_later_operands_drop(part_exprs)
+            mut part_regs: List[Int] := []
+            mut part_pins: List[String] := []
+            mut part_inflight := 0
+            for pe, pi in key.parts:
+                pr := hooks.emit_expr(pe)
+                part_inflight += ir_pin_arg_inflight(pe, pr, part_pins, part_later[pi])
+                part_regs.push(pr)
+            v_r := ir_emit_holder_value_with(entry.children[1], val_target, val_inner, hooks)
+            ir_inflight_pop_n(part_inflight)
+            entry_kind := if val_tid >= 0: ir_rc_kind_for_tid(val_tid) else: ir_rc_kind(val_target)
+            mut entry_owned := not ir_expr_is_borrowed(entry.children[1])
+            if entry_kind == "tuple":
+                entry_owned = true
+            ir_emit_fused_boxed_map_store("insert", key, map_r, part_regs, v_r, entry_kind, entry_owned)
+            ir_release_expr_list_from(key.parts, part_regs, 0)
+            ir_unpin_args(part_regs, part_pins)
+            return
     k_r := hooks.emit_expr(entry.children[0])
     k_pin := ir_pin_operand(entry.children[0], k_r, not ir_subtree_keeps_storage(entry.children[1], none))
     key_inflight := ir_inflight_operand(entry.children[0], k_r, k_pin)
@@ -832,7 +1075,7 @@ fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tar
     # holds. without this `{k: inner}` left the map a bare handle whose only
     # count belonged to `inner`, and reading the entry after `inner` died read
     # freed memory.
-    entry_kind := ir_rc_kind(val_target)
+    entry_kind := if val_tid >= 0: ir_rc_kind_for_tid(val_tid) else: ir_rc_kind(val_target)
     mut entry_owned := not ir_expr_is_borrowed(entry.children[1])
     # an optional value's register is a wrapper this literal owns (see the
     # list literal), so the owned store transfers it whatever the child was
@@ -869,11 +1112,13 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # kind, so let it decide, the same way ir_emit_set_literal does. the
     # probe stays as the fallback for a literal the checker left untyped.
     has_int_keys := ir_map_uses_int_keys(node) or ir_checked_type(idx) == "map_int"
+    mut val_tid := -1
     mut val_target := ""
     mut val_inner := ""
     if tid >= 0:
         info := get_type_info(tid)
         if info.kind == TypeKind.Map and info.value_type >= 0:
+            val_tid = info.value_type
             val_target = ir_type_from_tid(info.value_type)
             val_inner = ir_optional_inner_type_of_tid(info.value_type)
     if has_int_keys:
@@ -883,7 +1128,7 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     store_name := ir_map_call("map_insert", if has_int_keys: "map_int" else: ir_bytes_keyed_type(idx, "map"))
     ir_inflight_push(map_r, "struct")
     for child in node.children:
-        ir_emit_map_entry_insert(map_r, store_name, get_node(child), val_target, val_inner, hooks)
+        ir_emit_map_entry_insert(map_r, store_name, get_node(child), val_tid, val_target, val_inner, hooks)
     ir_inflight_drop(map_r)
     return map_r
 
@@ -962,7 +1207,7 @@ pub fn ir_emit_list_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
         info := get_type_info(tid)
         if info.kind == TypeKind.List and info.inner >= 0:
             elem_target = ir_type_from_tid(info.inner)
-            elem_kind = ir_rc_kind(elem_target)
+            elem_kind = ir_rc_kind_for_tid(info.inner)
             elem_inner = ir_optional_inner_type_of_tid(info.inner)
     # an optional element is a wrapper with its own release rule, so a
     # literal of those keeps the push per element below
@@ -1245,7 +1490,7 @@ pub fn ir_emit_converted(value_r: Int, source: Int, to: Int) -> Int:
         return value_r
     target := get_type_info(to)
     if c_is_interface_value_type(to):
-        return ir_emit_interface_over(value_r, ir_rc_kind(ir_type_from_tid(source)), get_type_info(source).name, target.name)
+        return ir_emit_interface_over(value_r, ir_rc_kind_for_tid(source), get_type_info(source).name, target.name)
     if target.kind != TypeKind.Optional and target.kind != TypeKind.Result:
         return value_r
     inner_r := ir_emit_converted(value_r, source, target.inner)

@@ -7,7 +7,7 @@
 # counted. the map takes a count of it, or in an `owned` store, takes the caller's.
 
 from std.runtime.memory import allocate
-from std.runtime.table import SHORT, TEXT, TEXT_PAIR, WORD, WORD_PAIR, Table, STRUCTS, box_inline_value, clear_table, copy_number_pairs, copy_table, copy_text_pairs, drop_value, inline_entries_of, find_number_inline, find_text_inline, inline_slot_of, insert_number_inline, insert_text_inline, key_size_of, learn_kind, list_of_values, new_inline_table, new_table, numbers_of, place_of_number, place_of_text, put_inline, random_bytes_of, random_number_of, random_text_ptr_of, release_value, remove_inline_slot, replace_number, replace_number_inline, replace_part, replace_part_inline, replace_text, replace_text_inline, retain_value, sample_numbers_of, sample_texts_of, scan_bytes_inline_of, scan_bytes_of, scan_numbers_inline_of, scan_numbers_of, scan_texts_inline_of, scan_texts_of, seek_number_inline, seek_text_inline, slot_count_of, slots_of, take_inline_slot, take_value, texts_of, values_inline_of, values_of
+from std.runtime.table import TEXT, TEXT_PAIR, WORD, WORD_PAIR, Table, STRUCTS, box_inline_value, clear_table, copy_number_pairs, copy_table, copy_text_pairs, drop_value, inline_entries_of, find_number_inline, find_text_inline, inline_slot_of, insert_number_inline, insert_part_inline, insert_text_inline, key_size_of, learn_kind, list_of_values, new_inline_table, new_table, numbers_of, place_of_number, place_of_part, place_of_text, put_inline, random_bytes_of, random_number_of, random_text_ptr_of, release_value, remove_inline_slot, replace_number, replace_number_inline, replace_part, replace_part_inline, replace_text, replace_text_inline, retain_value, sample_numbers_of, sample_texts_of, scan_bytes_inline_of, scan_bytes_of, scan_numbers_inline_of, scan_numbers_of, scan_texts_inline_of, scan_texts_of, seek_number_inline, seek_text_inline, slot_count_of, slots_of, take_inline_slot, take_value, texts_of, values_inline_of, values_of
 from std.runtime.utf8 import is_continuation_byte, split_character
 
 extern "pith":
@@ -20,8 +20,6 @@ extern "pith":
     fn pith_runtime_error(code: Int) -> Int
     fn pith_cstring_len(text: Pointer) -> Int
     fn pith_string_split_error(text: Pointer, lead: Int, width: Int, index: Int, start: Int, end: Int)
-    fn pith_string_copy(start: Pointer, length: Int) -> Pointer
-    fn pith_cstring_release(text: Pointer)
 
 # the code of `pith_runtime_error` for a sum that is no Int
 INT_OVERFLOW := 7
@@ -81,6 +79,16 @@ pub fn map_value_opt(place: Pointer) -> Int?:
 pub fn map_drop(map: Table, place: Pointer):
     if not place.is_null():
         drop_value(map, place)
+
+# take the entry that a search found out of a map, returning its value or 0.
+pub fn map_take_place(map: Table, place: Pointer) -> Int:
+    return if place.is_null(): 0 else: take_value(map, place)
+
+# pop the entry that a search found out of a map, returning its value or none.
+pub fn map_pop_place_opt(map: Table, place: Pointer) -> Int?:
+    if place.is_null():
+        return none
+    return take_value(map, place)
 
 # where the value of a number is, or null.
 pub fn map_find_ikey(map: Table, key: Int) -> Pointer:
@@ -187,18 +195,40 @@ pub fn map_insert_span(map: Table, start: Pointer, count: Int, value: Int, kind:
         learn_kind(map, kind)
         put(place, value, kind)
 
+# `map[buf.string()] = value` for a borrowed counted value.
+pub fn map_insert_span_kind(map: Table, start: Pointer, count: Int, value: Int, kind: Int):
+    retain_value(value, kind)
+    map_insert_span(map, start, count, value, kind)
+
 # where the value goes for a key that isn't a String of its own. the map only needs one for a long
 # key that it doesn't have.
 fn place_for_part(map: Table, start: Pointer, count: Int) -> Pointer:
-    if count <= SHORT:
-        return place_of_text(map, start, count, true)
-    place := place_of_text(map, start, count, false)
-    if not place.is_null():
-        return place
-    text := unsafe pith_string_copy(start, count)
-    added := place_of_text(map, text, count, true)
-    unsafe pith_cstring_release(text)
-    return added
+    return unsafe place_of_part(map, start, count)
+
+fn place_for_substring(map: Table, text: Pointer, from_byte: Int, to: Int) -> Pointer:
+    count := unsafe pith_cstring_len(text)
+    start := min(max(from_byte, 0), count)
+    end := max(min(to, count), start)
+    check_substring_cut(text, count, start, from_byte, to)
+    check_substring_cut(text, count, end, from_byte, to)
+    return place_for_part(map, text.offset(start), end - start)
+
+# `map[text.substring(from, to)] = value` for a value without a count.
+pub fn map_insert_substring(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int):
+    unsafe place_for_substring(map, text, from_byte, to).store[Int](value)
+
+# `map[text.substring(from, to)] = value`, which takes the caller's count of the value.
+pub fn map_insert_substring_owned_kind(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int, kind: Int):
+    place := place_for_substring(map, text, from_byte, to)
+    learn_kind(map, kind)
+    put(place, value, kind)
+
+# `map[text.substring(from, to)] = value`.
+pub fn map_insert_substring_kind(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int, kind: Int):
+    place := place_for_substring(map, text, from_byte, to)
+    retain_value(value, kind)
+    learn_kind(map, kind)
+    put(place, value, kind)
 
 # `map.get_or_insert(text, value)` for a value without a count.
 pub fn map_get_or_insert(map: Table, key: Pointer, value: Int) -> Int:
@@ -259,6 +289,46 @@ pub fn map_replace_kind(map: Table, key: Pointer, value: Int, kind: Int) -> Int?
 pub fn map_replace_ikey_kind(map: Table, key: Int, value: Int, kind: Int) -> Int?:
     retain_value(value, kind)
     return map_replace_ikey_owned_kind(map, key, value, kind)
+
+fn checked_substring_bounds(text: Pointer, from_byte: Int, to: Int) -> (Int, Int):
+    count := unsafe pith_cstring_len(text)
+    start := min(max(from_byte, 0), count)
+    end := max(min(to, count), start)
+    check_substring_cut(text, count, start, from_byte, to)
+    check_substring_cut(text, count, end, from_byte, to)
+    return (start, end)
+
+# `map.replace(text.substring(from, to), value)` for a value without a count.
+pub fn map_replace_substring(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int) -> Int?:
+    (start, end) := checked_substring_bounds(text, from_byte, to)
+    return unsafe replace_part(map, text.offset(start), end - start, value)
+
+# `map.replace(text.substring(from, to), value)`, which takes the caller's count of the value.
+pub fn map_replace_substring_owned_kind(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int, kind: Int) -> Int?:
+    (start, end) := checked_substring_bounds(text, from_byte, to)
+    learn_kind(map, kind)
+    return unsafe replace_part(map, text.offset(start), end - start, value)
+
+# `map.replace(text.substring(from, to), value)`.
+pub fn map_replace_substring_kind(map: Table, text: Pointer, from_byte: Int, to: Int, value: Int, kind: Int) -> Int?:
+    (start, end) := checked_substring_bounds(text, from_byte, to)
+    retain_value(value, kind)
+    learn_kind(map, kind)
+    return unsafe replace_part(map, text.offset(start), end - start, value)
+
+# `map.replace(buf.string(), value)` for a value without a count.
+pub fn map_replace_span(map: Table, start: Pointer, count: Int, value: Int) -> Int?:
+    return unsafe replace_part(map, start, count, value)
+
+# `map.replace(buf.string(), value)`, which takes the caller's count of the value.
+pub fn map_replace_span_owned_kind(map: Table, start: Pointer, count: Int, value: Int, kind: Int) -> Int?:
+    learn_kind(map, kind)
+    return unsafe replace_part(map, start, count, value)
+
+# `map.replace(buf.string(), value)`.
+pub fn map_replace_span_kind(map: Table, start: Pointer, count: Int, value: Int, kind: Int) -> Int?:
+    retain_value(value, kind)
+    return map_replace_span_owned_kind(map, start, count, value, kind)
 
 # ---------------------------------------------------------------
 # adding to a number
@@ -519,6 +589,25 @@ pub fn map_insert_bkey_kind(map: Table, key: Bytes, value: Int, kind: Int):
     retain_value(value, kind)
     map_insert_bkey_owned_kind(map, key, value, kind)
 
+fn place_for_slice(map: Table, data: Bytes, from_byte: Int, to: Int) -> Pointer:
+    start := min(max(from_byte, 0), data.len())
+    end := min(max(to, start), data.len())
+    return place_for_part(map, (unsafe data.pointer()).offset(start), end - start)
+
+# `map[data.slice(from, to)] = value` for a value without a count.
+pub fn map_insert_slice(map: Table, data: Bytes, from_byte: Int, to: Int, value: Int):
+    unsafe place_for_slice(map, data, from_byte, to).store[Int](value)
+
+# `map[data.slice(from, to)] = value`, which takes the caller's count of the value.
+pub fn map_insert_slice_owned_kind(map: Table, data: Bytes, from_byte: Int, to: Int, value: Int, kind: Int):
+    learn_kind(map, kind)
+    put(place_for_slice(map, data, from_byte, to), value, kind)
+
+# `map[data.slice(from, to)] = value`.
+pub fn map_insert_slice_kind(map: Table, data: Bytes, from_byte: Int, to: Int, value: Int, kind: Int):
+    retain_value(value, kind)
+    map_insert_slice_owned_kind(map, data, from_byte, to, value, kind)
+
 # `map.get_or_insert(bytes, value)` for a value without a count.
 pub fn map_get_or_insert_bkey(map: Table, key: Bytes, value: Int) -> Int:
     place := map_find_bkey(map, key)
@@ -548,6 +637,25 @@ pub fn map_replace_bkey_owned_kind(map: Table, key: Bytes, value: Int, kind: Int
 pub fn map_replace_bkey_kind(map: Table, key: Bytes, value: Int, kind: Int) -> Int?:
     retain_value(value, kind)
     return map_replace_bkey_owned_kind(map, key, value, kind)
+
+fn replace_slice_raw(map: Table, data: Bytes, from_byte: Int, to: Int, value: Int) -> Int?:
+    start := min(max(from_byte, 0), data.len())
+    end := min(max(to, start), data.len())
+    return unsafe replace_part(map, data.pointer().offset(start), end - start, value)
+
+# `map.replace(data.slice(from, to), value)` for a value without a count.
+pub fn map_replace_slice(map: Table, data: Bytes, from_byte: Int, to: Int, value: Int) -> Int?:
+    return replace_slice_raw(map, data, from_byte, to, value)
+
+# `map.replace(data.slice(from, to), value)`, which takes the caller's count of the value.
+pub fn map_replace_slice_owned_kind(map: Table, data: Bytes, from_byte: Int, to: Int, value: Int, kind: Int) -> Int?:
+    learn_kind(map, kind)
+    return replace_slice_raw(map, data, from_byte, to, value)
+
+# `map.replace(data.slice(from, to), value)`.
+pub fn map_replace_slice_kind(map: Table, data: Bytes, from_byte: Int, to: Int, value: Int, kind: Int) -> Int?:
+    retain_value(value, kind)
+    return map_replace_slice_owned_kind(map, data, from_byte, to, value, kind)
 
 # `map[bytes] += more`.
 pub fn map_upsert_add_bkey(map: Table, key: Bytes, more: Int) -> Int:
@@ -768,16 +876,81 @@ pub fn map_replace_bkey_inline_copy(map: Table, key: Bytes, value: Pointer, dtor
 
 # store fields for a key that isn't a String of its own, as `place_for_part` does it for a value.
 fn insert_part(map: Table, start: Pointer, count: Int, fields: Pointer, retains: Bool):
-    if count <= SHORT:
-        unsafe insert_text_inline(map, start, count, fields, retains)
-        return
-    place := unsafe find_text_inline(map, start, count)
-    if not place.is_null():
-        put_inline(map, place, fields, retains)
-        return
-    text := unsafe pith_string_copy(start, count)
-    unsafe insert_text_inline(map, text, count, fields, retains)
-    unsafe pith_cstring_release(text)
+    unsafe insert_part_inline(map, start, count, fields, retains)
+
+fn insert_slice_inline(map: Table, data: Bytes, from_byte: Int, to: Int, fields: Pointer, retains: Bool):
+    start := min(max(from_byte, 0), data.len())
+    end := min(max(to, start), data.len())
+    insert_part(map, (unsafe data.pointer()).offset(start), end - start, fields, retains)
+
+fn insert_substring_inline(map: Table, text: Pointer, from_byte: Int, to: Int, fields: Pointer, retains: Bool):
+    count := unsafe pith_cstring_len(text)
+    start := min(max(from_byte, 0), count)
+    end := max(min(to, count), start)
+    check_substring_cut(text, count, start, from_byte, to)
+    check_substring_cut(text, count, end, from_byte, to)
+    insert_part(map, text.offset(start), end - start, fields, retains)
+
+fn replace_slice_inline_raw(map: Table, data: Bytes, from_byte: Int, to: Int, fields: Pointer, retains: Bool, dtor: Int) -> Int?:
+    start := min(max(from_byte, 0), data.len())
+    end := min(max(to, start), data.len())
+    return unsafe replace_part_inline(map, data.pointer().offset(start), end - start, fields, retains, dtor)
+
+fn replace_substring_inline_raw(map: Table, text: Pointer, from_byte: Int, to: Int, fields: Pointer, retains: Bool, dtor: Int) -> Int?:
+    count := unsafe pith_cstring_len(text)
+    start := min(max(from_byte, 0), count)
+    end := max(min(to, count), start)
+    check_substring_cut(text, count, start, from_byte, to)
+    check_substring_cut(text, count, end, from_byte, to)
+    return unsafe replace_part_inline(map, text.offset(start), end - start, fields, retains, dtor)
+
+# `map[data.slice(from, to)] = value`, which takes the caller's counts of the fields.
+pub fn map_insert_slice_inline_owned(map: Table, data: Bytes, from_byte: Int, to: Int, fields: Pointer):
+    insert_slice_inline(map, data, from_byte, to, fields, false)
+
+# `map[data.slice(from, to)] = value` for a struct that the caller keeps.
+pub fn map_insert_slice_inline_copy(map: Table, data: Bytes, from_byte: Int, to: Int, value: Pointer):
+    insert_slice_inline(map, data, from_byte, to, value, true)
+
+# `map[text.substring(from, to)] = value`, which takes the caller's counts of the fields.
+pub fn map_insert_substring_inline_owned(map: Table, text: Pointer, from_byte: Int, to: Int, fields: Pointer):
+    insert_substring_inline(map, text, from_byte, to, fields, false)
+
+# `map[text.substring(from, to)] = value` for a struct that the caller keeps.
+pub fn map_insert_substring_inline_copy(map: Table, text: Pointer, from_byte: Int, to: Int, value: Pointer):
+    insert_substring_inline(map, text, from_byte, to, value, true)
+
+# `map[buf.string()] = value`, which takes the caller's counts of the fields.
+pub fn map_insert_span_inline_owned(map: Table, start: Pointer, count: Int, fields: Pointer):
+    insert_part(map, start, count, fields, false)
+
+# `map[buf.string()] = value` for a struct that the caller keeps.
+pub fn map_insert_span_inline_copy(map: Table, start: Pointer, count: Int, value: Pointer):
+    insert_part(map, start, count, value, true)
+
+# `map.replace(data.slice(from, to), value)`, which takes the caller's counts of the fields.
+pub fn map_replace_slice_inline_owned(map: Table, data: Bytes, from_byte: Int, to: Int, fields: Pointer, dtor: Int) -> Int?:
+    return replace_slice_inline_raw(map, data, from_byte, to, fields, false, dtor)
+
+# `map.replace(data.slice(from, to), value)` for a struct that the caller keeps.
+pub fn map_replace_slice_inline_copy(map: Table, data: Bytes, from_byte: Int, to: Int, value: Pointer, dtor: Int) -> Int?:
+    return replace_slice_inline_raw(map, data, from_byte, to, value, true, dtor)
+
+# `map.replace(text.substring(from, to), value)`, which takes the caller's counts of the fields.
+pub fn map_replace_substring_inline_owned(map: Table, text: Pointer, from_byte: Int, to: Int, fields: Pointer, dtor: Int) -> Int?:
+    return replace_substring_inline_raw(map, text, from_byte, to, fields, false, dtor)
+
+# `map.replace(text.substring(from, to), value)` for a struct that the caller keeps.
+pub fn map_replace_substring_inline_copy(map: Table, text: Pointer, from_byte: Int, to: Int, value: Pointer, dtor: Int) -> Int?:
+    return replace_substring_inline_raw(map, text, from_byte, to, value, true, dtor)
+
+# `map.replace(buf.string(), value)`, which takes the caller's counts of the fields.
+pub fn map_replace_span_inline_owned(map: Table, start: Pointer, count: Int, fields: Pointer, dtor: Int) -> Int?:
+    return unsafe replace_part_inline(map, start, count, fields, false, dtor)
+
+# `map.replace(buf.string(), value)` for a struct that the caller keeps.
+pub fn map_replace_span_inline_copy(map: Table, start: Pointer, count: Int, value: Pointer, dtor: Int) -> Int?:
+    return unsafe replace_part_inline(map, start, count, value, true, dtor)
 
 # store fields in place of those that a search found. the map takes the caller's counts of them.
 pub fn map_put_inline_owned(map: Table, place: Pointer, fields: Pointer):
@@ -843,6 +1016,43 @@ pub fn map_pop_ikey_opt_inline(map: Table, key: Int, dtor: Int) -> Int?:
 pub fn map_pop_bkey_opt_inline(map: Table, key: Bytes, dtor: Int) -> Int?:
     return pop_inline_slot(map, unsafe seek_text_inline(map, key.pointer(), key.len()), dtor)
 
+fn seek_slice_inline(map: Table, data: Bytes, from_byte: Int, to: Int) -> Int:
+    start := min(max(from_byte, 0), data.len())
+    end := min(max(to, start), data.len())
+    return unsafe seek_text_inline(map, data.pointer().offset(start), end - start)
+
+fn seek_substring_inline(map: Table, text: Pointer, from_byte: Int, to: Int) -> Int:
+    count := unsafe pith_cstring_len(text)
+    start := min(max(from_byte, 0), count)
+    end := max(min(to, count), start)
+    check_substring_cut(text, count, start, from_byte, to)
+    check_substring_cut(text, count, end, from_byte, to)
+    return unsafe seek_text_inline(map, text.offset(start), end - start)
+
+# `map.take(data.slice(from, to))`.
+pub fn map_take_slice_inline(map: Table, data: Bytes, from_byte: Int, to: Int, dtor: Int) -> Int:
+    return take_inline_slot(map, seek_slice_inline(map, data, from_byte, to), dtor)
+
+# `map.take(text.substring(from, to))`.
+pub fn map_take_substring_inline(map: Table, text: Pointer, from_byte: Int, to: Int, dtor: Int) -> Int:
+    return take_inline_slot(map, seek_substring_inline(map, text, from_byte, to), dtor)
+
+# `map.take(buf.string())`.
+pub fn map_take_span_inline(map: Table, start: Pointer, count: Int, dtor: Int) -> Int:
+    return take_inline_slot(map, unsafe seek_text_inline(map, start, count), dtor)
+
+# `map.pop(data.slice(from, to))`.
+pub fn map_pop_slice_opt_inline(map: Table, data: Bytes, from_byte: Int, to: Int, dtor: Int) -> Int?:
+    return pop_inline_slot(map, seek_slice_inline(map, data, from_byte, to), dtor)
+
+# `map.pop(text.substring(from, to))`.
+pub fn map_pop_substring_opt_inline(map: Table, text: Pointer, from_byte: Int, to: Int, dtor: Int) -> Int?:
+    return pop_inline_slot(map, seek_substring_inline(map, text, from_byte, to), dtor)
+
+# `map.pop(buf.string())`.
+pub fn map_pop_span_opt_inline(map: Table, start: Pointer, count: Int, dtor: Int) -> Int?:
+    return pop_inline_slot(map, unsafe seek_text_inline(map, start, count), dtor)
+
 # `map.values()`.
 pub fn map_values_inline(map: Table, dtor: Int) -> List[Int]:
     return values_inline_of(map, dtor)
@@ -884,3 +1094,17 @@ pub fn map_scan_ikey_inline(map: Table, cursor: Int, count: Int, pair_dtor: Int,
 # `map.scan(cursor, count)` of an inline map with Bytes as its keys.
 pub fn map_scan_bkey_inline(map: Table, cursor: Int, count: Int, pair_dtor: Int, val_dtor: Int) -> (Int, List[Int]):
     return scan_bytes_inline_of(map, cursor, count, pair_dtor, val_dtor)
+
+fn trigger_bad_substring_replace_owned(t: Table) -> Int:
+    _prev := map_replace_substring_owned_kind(t, "é".pointer(), 0, 1, 0, STRUCTS)
+    return 0
+
+test "map_replace_substring_owned_kind validates UTF-8 cut before learn_kind":
+    t := map_new()
+    err := isolate_call(fn() -> Int => trigger_bad_substring_replace_owned(t))
+    assert(err != "")
+    assert_eq(t.len, 0)
+    # If learn_kind(STRUCTS) had run before the trap, inserting raw integer 42
+    # and dropping the table would release 42 as a struct pointer and crash.
+    map_insert(t, "ok".pointer(), 42)
+    assert_eq(t.len, 1)

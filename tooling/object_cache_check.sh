@@ -387,7 +387,7 @@ awk '
   /^pub struct ObjectCache/ {
     print "fn stop(place: String):\n    if env(\"PITH_STOP_AT\") == place:\n        unsafe kill(unsafe getpid(), Int32(9))\n"
   }
-  /fs.append\(paths.join\(directory, MARK\), MARK_LINE\)/ {
+  /fs.append_nofollow\(paths.join\(directory, MARK\), MARK_LINE\)/ {
     print "        stop(\"created\")"
     print "        if env(\"PITH_STOP_AT\") == \"unmarked\":"
     print "            fs.write(paths.join(directory, MARK), \"\") catch false"
@@ -397,10 +397,12 @@ awk '
     print "        if env(\"PITH_STOP_AT\") == \"exchanged\":"
     print "            fs.rename(\"{self.path_of(key)}.other\", self.path_of(key))"
   }
-  /if fs.write_bytes\(path, content\)/ {
-    print "        stop(\"empty\")"
+  /return fs.make_temp_file_bytes_in\(self.directory, UNFINISHED, UNFINISHED_END, content\)/ {
+    print "        if env(\"PITH_STOP_AT\") == \"empty\":"
+    print "            fs.make_temp_file_bytes_in(self.directory, UNFINISHED, UNFINISHED_END, bytes.empty()) catch \"\""
+    print "            stop(\"empty\")"
     print "        if env(\"PITH_STOP_AT\") == \"half\":"
-    print "            fs.write_bytes(path, content.slice(0, content.len() / 2)) catch false"
+    print "            fs.make_temp_file_bytes_in(self.directory, UNFINISHED, UNFINISHED_END, content.slice(0, content.len() / 2)) catch \"\""
     print "            stop(\"half\")"
   }
   /is_counted := fs.append/ { print "            stop(\"whole\")" }

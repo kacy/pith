@@ -12,7 +12,7 @@ from alias_state import CLOSURES_OF, DROPPED, NO_GROUP, SAME_RESULT, GLOBAL_OWNE
 from alias_types import drops_within, parts_of_type, is_dropped_field, hides_parts, type_hides_parts, can_share_with, event_targets, receiver_kind, node_may_share, call_arg, types_directly_in, drop_uses
 from alias_tree import inside_block, is_used_after, parent_of, given_to, uses_of_closure, call_around, uses_of, is_called_here_only
 from alias_events import names_global, local_take_kind, literal_values
-from alias_sources import alias_roots, collect_roots, summary_of
+from alias_sources import alias_roots, collect_roots, remap_guard_source, summary_of
 from alias_guards import take_is_blocked
 from alias_stores import is_whole_value, note_all_outside, outside_of, sources_outside
 
@@ -304,7 +304,7 @@ fn is_used_by_drop(af: AliasFlow, idx: Int) -> Bool:
 fn add_mapped(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, call: Int, target: Int, sources: List[String], held: HeldSources):
     for src in sources:
         if is_guard_source(src):
-            held.add_source(src)
+            held.add_source(remap_guard_source(af, call, target, src))
             continue
         value := call_arg_of(af, call, target, src.strip_prefix(DROPPED).unwrap_or(src))
         if value >= 0 or src.ends_with(SAME_RESULT):

@@ -407,9 +407,9 @@ pub fn judge_sinks(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroup
                 refused.insert(ev.b, true)
                 if af.reporting:
                     report_error(af, body, ev.b, "E248", "{ev.what} this value: it shares a buffer with {what}, and both tasks would reach it", fix_for(what, hand_over_fix(what)))
-        elif ev.kind == "task_result" and af.reporting and not af.guards_only:
+        elif (ev.kind == "task_result" or ev.kind == "fv_task_result") and af.reporting and not af.guards_only:
             r := Roots()
-            for t in af.targets[ev.a]:
+            for t in event_targets(af, ev):
                 for cut in summary_of(af, t).unwrap_or(af.nothing).cuts.get_default("r", []):
                     add_call_cut(af, ev.a, t, cut, r)
             what := describe_cuts(af, body, r.cuts.filter(fn(cut: Cut) => not cut.locals.is_empty()), false)

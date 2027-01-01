@@ -658,6 +658,47 @@ pub unsafe extern "C" fn pith_struct_release(ptr: i64) {
     unsafe { struct_release::<false, false>(ptr, switches) };
 }
 
+/// Finish the last strong release of a struct after its destructor has already
+/// run, or when a sole-owner release without a destructor cannot push the block
+/// back into the thread-local pool. Never restores `strong = 1`, so live weak
+/// references cannot transiently upgrade a dying struct.
+///
+/// # Safety
+/// `ptr` must be a `pith_struct_alloc` result whose last strong owner has
+/// already run any destructor (or 0/garbage, magic-checked).
+#[no_mangle]
+pub unsafe extern "C" fn pith_struct_release_after_dtor(ptr: i64) {
+    let switches = crate::switches::get();
+    if switches & STRUCT_RELEASE_HOOKS != 0 {
+        // SAFETY: Preconditions forwarded from caller.
+        return unsafe { struct_release_after_dtor_hooked(ptr, switches) };
+    }
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_release_after_dtor::<false>(ptr, switches) };
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn struct_release_after_dtor_hooked(ptr: i64, switches: u8) {
+    // SAFETY: Preconditions forwarded from caller.
+    unsafe { struct_release_after_dtor::<true>(ptr, switches) };
+}
+
+#[inline(always)]
+unsafe fn struct_release_after_dtor<const HOOKED: bool>(ptr: i64, switches: u8) {
+    // SAFETY: `ptr` is validated by `with_struct_header_for` before finishing the release,
+    // and the caller already relinquished the last strong count and ran any destructor.
+    let should_free = unsafe {
+        with_struct_header_for::<HOOKED, _>(ptr, crate::quarantine::Op::Release, |h| {
+            struct_release_finish::<HOOKED>(h, ptr, switches)
+        })
+    };
+    if should_free == Some(true) {
+        // SAFETY: Last weak unit was dropped and `&StructHeader` borrow has ended.
+        unsafe { free_struct_header_if::<HOOKED>(ptr, switches) };
+    }
+}
+
 // the switches that add work to a struct release, kept out of line for the
 // same reason as the retain's
 const STRUCT_RELEASE_HOOKS: u8 = crate::switches::PERF_STATS
@@ -984,5 +1025,97 @@ pub(crate) unsafe fn struct_dead_word_for_tests(ptr: i64) -> u32 {
 pub(crate) unsafe fn struct_weak_count_for_tests(ptr: i64) -> u32 {
     // SAFETY: Preconditions forwarded from test caller.
     unsafe { with_struct_header(ptr, |h| h.weak.load(Ordering::Relaxed)) }.unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_core::struct_weak::{
+        pith_struct_weak_release, pith_struct_weak_retain, pith_struct_weak_upgrade,
+    };
+
+    #[test]
+    fn release_after_dtor_with_live_weak_ref_never_upgrades_and_frees_on_weak_drop() {
+        unsafe {
+            let s = pith_struct_alloc(4);
+            assert_ne!(s, 0);
+            pith_struct_weak_retain(s);
+            assert_eq!(struct_weak_count_for_tests(s), 2);
+
+            // Simulate `@pith.struct_release_last` after `run_dtor`: `strong == STRUCT_DTOR_GUARD`.
+            let base = (s as usize - STRUCT_HEADER) as *const StructHeader;
+            (*base).strong.store(STRUCT_DTOR_GUARD, Ordering::Release);
+            assert_eq!(pith_struct_weak_upgrade(s), 0);
+
+            // Finishing the release marks the struct dead and drops the implicit weak unit
+            // without restoring `strong = 1`.
+            pith_struct_release_after_dtor(s);
+            assert_ne!(struct_dead_word_for_tests(s) & STRUCT_DEAD_BIT, 0);
+            assert_eq!(struct_weak_count_for_tests(s), 1);
+            assert_eq!(pith_struct_weak_upgrade(s), 0);
+
+            // Dropping the last live weak ref frees the header and scrubs magic.
+            pith_struct_weak_release(s);
+            assert_eq!(struct_weak_count_for_tests(s), u32::MAX);
+            assert_eq!(pith_struct_weak_upgrade(s), 0);
+        }
+    }
+
+    #[test]
+    fn release_after_dtor_frees_large_unpooled_struct_and_ignores_invalid_pointers() {
+        unsafe {
+            let large_fields = STRUCT_POOL_MAX_FIELDS + 4;
+            let s = pith_struct_alloc(large_fields);
+            assert_ne!(s, 0);
+            pith_struct_release_after_dtor(s);
+            assert_eq!(struct_weak_count_for_tests(s), u32::MAX);
+
+            for bad in [0i64, 8, 64, 4088] {
+                pith_struct_release_after_dtor(bad);
+            }
+        }
+    }
+
+    #[test]
+    fn release_after_dtor_blocks_concurrent_weak_upgrades_across_threads() {
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        for _ in 0..64 {
+            unsafe {
+                let s = pith_struct_alloc(2);
+                assert_ne!(s, 0);
+                // Mark shared so cross-thread weak operations use atomic paths.
+                assert!(struct_mark_shared(s));
+                pith_struct_weak_retain(s);
+
+                // Install the destructor guard before the reader begins hammering upgrades.
+                let base = (s as usize - STRUCT_HEADER) as *const StructHeader;
+                (*base).strong.store(STRUCT_DTOR_GUARD, Ordering::Release);
+
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_reader = Arc::clone(&stop);
+                let reader = std::thread::spawn(move || {
+                    while !stop_reader.load(Ordering::Acquire) {
+                        assert_eq!(
+                            pith_struct_weak_upgrade(s),
+                            0,
+                            "weak upgrade must never succeed during or after pith_struct_release_after_dtor"
+                        );
+                    }
+                    assert_eq!(pith_struct_weak_upgrade(s), 0);
+                });
+
+                pith_struct_release_after_dtor(s);
+                stop.store(true, Ordering::Release);
+                reader.join().unwrap();
+
+                assert_ne!(struct_dead_word_for_tests(s) & STRUCT_DEAD_BIT, 0);
+                assert_eq!(struct_weak_count_for_tests(s), 1);
+                pith_struct_weak_release(s);
+                assert_eq!(struct_weak_count_for_tests(s), u32::MAX);
+            }
+        }
+    }
 }
 

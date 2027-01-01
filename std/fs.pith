@@ -372,6 +372,14 @@ pub fn write_new(path: String, data: Bytes) -> Bool!:
         fail "write_new failed: {path}: {fd.error_text(code)}"
     return true
 
+# Write bytes to a new owner-only file (mode 0600) in one exclusive open without following symlinks.
+# Fails when the path already exists or is a symlink, and removes the file if writing fails.
+pub fn write_bytes_exclusive(path: String, data: Bytes) -> Bool!:
+    code := files.create_new(path, data, fd.OWNER_WRITES)
+    if code != 0:
+        fail "write_bytes_exclusive failed: {path}: {fd.error_text(code)}"
+    return true
+
 # write text to a temp file and rename it into place. the new file gets the
 # permissions and the group of the one that it replaces, and its owner if the
 # program runs as root. without those rights, it belongs to the program's user,
@@ -409,6 +417,14 @@ pub fn sync_dir(dir_path: String) -> Bool!:
 # append text to a file.
 pub fn append(path: String, data: String) -> Bool!:
     return append_file(path, data)
+
+# Append text to a file (creating it if absent) without following a symlink at the final component.
+pub fn append_nofollow(path: String, data: String) -> Bool!:
+    return files.append_file_nofollow(path, data)
+
+# Append text to an existing file without creating it or following a symlink at the final component.
+pub fn append_existing_nofollow(path: String, data: String) -> Bool!:
+    return files.append_existing_file_nofollow(path, data)
 
 # append raw bytes to a file.
 pub fn append_bytes(path: String, data: Bytes) -> Bool!:
@@ -666,6 +682,10 @@ pub fn make_temp_file(prefix: String, suffix: String) -> String!:
 # create a new empty temporary file inside a specific directory.
 pub fn make_temp_file_in(dir_path: String, prefix: String, suffix: String) -> String!:
     return create_temp_file(dir_path, prefix, suffix)
+
+# Create a new owner-only temporary file inside `dir_path` and write `data` in a single exclusive open.
+pub fn make_temp_file_bytes_in(dir_path: String, prefix: String, suffix: String, data: Bytes) -> String!:
+    return create_temp("file", dir_path, prefix, suffix, fn(temp_path: String) => files.create_new(temp_path, data, fd.OWNER_WRITES))
 
 # walk a file tree in preorder starting at root_path.
 # a link is listed as the file or directory it leads to, and a link to a directory
@@ -1183,3 +1203,49 @@ test "fs open_read_write, sync_dir, and write_bytes_atomic_mode":
     before_count := list(dir).len()
     assert(write_bytes_atomic_mode(blocker, bytes.from_string_utf8("x"), 0o600).is_err)
     assert_eq(list(dir).len(), before_count)
+
+test "fs DirReader limit bounds, append_nofollow, append_existing_nofollow, and exclusive writes":
+    dir := make_temp_dir("pith-std-fs-hardening-")!
+    defer remove_tree(dir)
+
+    empty_file := path.join(dir, "empty.txt")
+    small_file := path.join(dir, "small.txt")
+    assert(write(empty_file, "")!)
+    assert(write(small_file, "abc")!)
+
+    reader := open_dir_reader(dir)!
+    buf := bytes.buffer()
+    defer buf.free()
+    assert_eq(reader.read_file_into("empty.txt", buf, 0), 0)
+    assert_eq(reader.read_file_into("empty.txt", buf, -1), DIR_FILE_TOO_LARGE)
+    assert_eq(reader.read_file_into("small.txt", buf, 0), DIR_FILE_TOO_LARGE)
+    assert_eq(reader.read_file_into("small.txt", buf, -1), DIR_FILE_TOO_LARGE)
+    assert_eq(reader.read_file_into("small.txt", buf, 3), 3)
+    assert_eq(buf.string(), "abc")
+
+    # append_existing_nofollow refuses missing files without creating them and refuses symlinks.
+    missing := path.join(dir, "missing.txt")
+    assert(append_existing_nofollow(missing, "line\n").is_err)
+    assert(not exists(missing))
+
+    link := path.join(dir, "link.txt")
+    _ln := exec_output("ln -s {small_file} {link}")
+    assert(append_nofollow(link, "x").is_err)
+    assert(append_existing_nofollow(link, "x").is_err)
+    assert_eq(read(small_file)!, "abc")
+
+    assert(append_nofollow(missing, "one\n")!)
+    assert(append_existing_nofollow(missing, "two\n")!)
+    assert_eq(read(missing)!, "one\ntwo\n")
+
+    # write_bytes_exclusive and make_temp_file_bytes_in create mode 0600 files exclusively.
+    excl := path.join(dir, "excl.bin")
+    assert(write_bytes_exclusive(excl, bytes.from_string_utf8("secret"))!)
+    assert_eq(read(excl)!, "secret")
+    assert_eq(fd.path_permissions(excl), 0o600)
+    assert(write_bytes_exclusive(excl, bytes.from_string_utf8("again")).is_err)
+    assert(write_bytes_exclusive(link, bytes.from_string_utf8("again")).is_err)
+
+    tmp_bytes := make_temp_file_bytes_in(dir, "tmp-", ".bin", bytes.from_string_utf8("payload"))!
+    assert_eq(read(tmp_bytes)!, "payload")
+    assert_eq(fd.path_permissions(tmp_bytes), 0o600)

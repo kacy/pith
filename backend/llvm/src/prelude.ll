@@ -31,7 +31,8 @@ declare {i64, i1} @llvm.umul.with.overflow.i64(i64, i64)
 
 ; hands out memory that nothing else can reach, as malloc does. the fields are
 ; not set, so only code that stores all of them next may call it.
-declare nonnull align 8 noalias ptr @pith_struct_alloc_unset(i64) nounwind memory(inaccessiblemem: readwrite)
+declare nonnull align 8 noalias ptr @pith_struct_alloc_unset(i64) nounwind
+declare void @pith_struct_release_after_dtor(i64) nounwind
 declare void @pith_cstring_release_last(i64) nounwind
 declare void @llvm.prefetch.p0(ptr, i32 immarg, i32 immarg, i32 immarg)
 
@@ -852,9 +853,7 @@ push:
   store i64 %k1, ptr %kp, align 8, !tbaa !31
   ret void
 post_slow:
-  store i64 0, ptr %dp, align 8, !tbaa !4
-  store atomic i32 1, ptr %cp release, align 4, !tbaa !5
-  tail call void @pith_struct_release(i64 %o)
+  tail call void @pith_struct_release_after_dtor(i64 %o)
   ret void
 s:
   tail call void @pith_struct_release(i64 %o)

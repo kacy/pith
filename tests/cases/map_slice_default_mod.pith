@@ -1,0 +1,74 @@
+# Helper module defining a struct with a side-effecting field default that frees
+# and rewrites a target ByteBuffer, colliding by name with a local struct in
+# test_map_slice_writes.pith whose defaults are pure inline literals.
+
+import std.bytes as bytes
+
+mut target_buf: bytes.ByteBuffer? := none
+
+# Point the mutating default helper at `buf`.
+pub fn set_target_buf(buf: bytes.ByteBuffer):
+    target_buf = buf
+
+# Release the held target buffer reference so leak checks see zero live buffers.
+pub fn clear_target_buf():
+    target_buf = none
+
+# Free and overwrite the target ByteBuffer, returning a distinct field value.
+pub fn mutate_target_default() -> Int:
+    if let b = target_buf:
+        b.free()
+        b.write_string_utf8("MOD-DEFAULT-REWRITTEN-KEY-OVER-22-BYTES")
+    return 91
+
+# Inline-eligible struct whose default mutates the shared ByteBuffer.
+pub struct DefaultCollideEntry:
+    pub val: Int = mutate_target_default()
+    pub tag: String = "from-mod"
+
+# Exercise direct bare-constructor writes into inline and boxed maps with a
+# ByteBuffer.string() key while the entry module declares a pure same-named struct.
+pub fn run_mod_default_fusion_test():
+    b := bytes.buffer()
+    set_target_buf(b)
+    defer clear_target_buf()
+
+    mut mi: Map[String, DefaultCollideEntry] := {}
+    b.write_string_utf8("MOD-BARE-INLINE-KEY-OVER-22-BYTES-A")
+    mi[b.string()] = DefaultCollideEntry()
+    assert(not mi.contains_key("MOD-DEFAULT-REWRITTEN-KEY-OVER-22-BYTES"))
+    if let e = mi.get("MOD-BARE-INLINE-KEY-OVER-22-BYTES-A"):
+        assert_eq(e.val, 91)
+        assert_eq(e.tag, "from-mod")
+    else:
+        assert(false)
+
+    b.clear()
+    b.write_string_utf8("MOD-BARE-INLINE-KEY-OVER-22-BYTES-B")
+    mi.insert(b.string(), DefaultCollideEntry(tag: "ins"))
+    assert(not mi.contains_key("MOD-DEFAULT-REWRITTEN-KEY-OVER-22-BYTES"))
+    if let e = mi.get("MOD-BARE-INLINE-KEY-OVER-22-BYTES-B"):
+        assert_eq(e.val, 91)
+        assert_eq(e.tag, "ins")
+    else:
+        assert(false)
+
+    b.clear()
+    b.write_string_utf8("MOD-BARE-INLINE-KEY-OVER-22-BYTES-A")
+    if let old = mi.replace(b.string(), DefaultCollideEntry(tag: "rep")):
+        assert_eq(old.val, 91)
+        assert_eq(old.tag, "from-mod")
+    else:
+        assert(false)
+    if let cur = mi.get("MOD-BARE-INLINE-KEY-OVER-22-BYTES-A"):
+        assert_eq(cur.val, 91)
+        assert_eq(cur.tag, "rep")
+    else:
+        assert(false)
+
+    mut mb: Map[String, Int] := {}
+    b.clear()
+    b.write_string_utf8("MOD-BARE-BOXED-KEY-OVER-22-BYTES")
+    mb[b.string()] = DefaultCollideEntry().val
+    assert(not mb.contains_key("MOD-DEFAULT-REWRITTEN-KEY-OVER-22-BYTES"))
+    assert_eq(mb.get("MOD-BARE-BOXED-KEY-OVER-22-BYTES").unwrap_or(-1), 91)

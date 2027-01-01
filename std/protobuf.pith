@@ -1397,12 +1397,8 @@ impl Reader:
     # read a packed repeated varint field directly in-place without slicing
     # or constructing a sub-Reader.
     pub fn read_packed_varints() -> List[Int]!ProtoError:
-        length := self.read_varint()!
-        if length < 0:
-            fail proto_fail("negative length")
+        length := self.read_packed_len()!
         mut pos := self.pos
-        if length > self.data.len() - pos:
-            fail proto_fail("unexpected end of buffer")
         end := pos + length
         mut out: List[Int] := []
         while pos < end:
@@ -1443,13 +1439,15 @@ impl Reader:
         return out
 
     fn read_packed_len() -> Int!ProtoError:
-        length := self.read_varint()!
-        if length < 0:
-            fail proto_fail("negative length")
         bound := self.bound()
         dlen := self.data.len()
         avail_end := if bound < dlen: bound else: dlen
-        if self.pos < 0 or length > avail_end - self.pos:
+        if self.pos < 0:
+            fail proto_fail("unexpected end of buffer")
+        length := self.read_varint_until(avail_end)!
+        if length < 0:
+            fail proto_fail("negative length")
+        if length > avail_end - self.pos:
             fail proto_fail("unexpected end of buffer")
         return length
 
@@ -2237,3 +2235,47 @@ test "malformed packed lengths and truncated payloads fail cleanly":
     rn := reader(neg_len)
     rn.read_tag()!
     assert(rn.read_packed_floats().is_err)
+
+test "packed readers enforce push_limit for both length varints and elements":
+    # Packed varint field of 3 elements [1, 2, 3] followed by extra trailing bytes.
+    # Full wire: len=3, payload=01 02 03, trailing=04 05.
+    varint_data := bytes_of([0x03, 0x01, 0x02, 0x03, 0x04, 0x05])
+    # Limit allows length + 2 bytes (3 total), so length 3 crosses the active limit.
+    rv := reader(varint_data)
+    _prev1 := rv.push_limit(3)
+    assert(rv.read_packed_varints().is_err)
+
+    # Exact limit (4 bytes = len + 3 elements) succeeds and stops at the limit.
+    rv_ok := reader(varint_data)
+    prev_ok := rv_ok.push_limit(4)
+    assert_eq(rv_ok.read_packed_varints()!, [1, 2, 3])
+    assert(rv_ok.at_end())
+    rv_ok.pop_limit(prev_ok)
+    assert_eq(rv_ok.remaining(), 2)
+
+    # Multi-byte length varint (0x82 0x00 = 2) whose second byte crosses push_limit(1).
+    split_len := bytes_of([0x82, 0x00, 0x01, 0x02])
+    rv_split := reader(split_len)
+    _prev2 := rv_split.push_limit(1)
+    assert(rv_split.read_packed_varints().is_err)
+    rs_split := reader(split_len)
+    _prev3 := rs_split.push_limit(1)
+    assert(rs_split.read_packed_sint32().is_err)
+
+    # Packed sint32 payload crossing push_limit is rejected.
+    sint_data := bytes_of([0x03, 0x00, 0x01, 0x02, 0x99])
+    rs := reader(sint_data)
+    _prev4 := rs.push_limit(3)
+    assert(rs.read_packed_sint32().is_err)
+
+    # Packed fixed32 payload and length varint crossing push_limit are rejected.
+    f32_data := bytes_of([0x04, 0x01, 0x00, 0x00, 0x00, 0x99])
+    rf := reader(f32_data)
+    _prev5 := rf.push_limit(4)
+    assert(rf.read_packed_fixed32().is_err)
+    rf_ok := reader(f32_data)
+    prev_f32 := rf_ok.push_limit(5)
+    assert_eq(rf_ok.read_packed_fixed32()!, [1])
+    assert(rf_ok.at_end())
+    rf_ok.pop_limit(prev_f32)
+    assert_eq(rf_ok.remaining(), 1)

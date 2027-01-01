@@ -44,6 +44,7 @@ ONLY_THE_OWNER := UInt32(448)
 # the permission bits of others to write (group write | world write = 0o022)
 OTHERS_WRITE := 18
 
+# on-disk cache of compiled module object files for one compiler and build configuration.
 pub struct ObjectCache:
     directory: String
     # a hash of what every module's object depends on
@@ -134,7 +135,7 @@ pub fn open_cache(raw_directory: String, common: String, megabytes: Int) -> Obje
         return none
     # two builds can do this at once. the second line then counts as no size
     if not is_marked(directory) and is_unused(directory):
-        fs.append(paths.join(directory, MARK), MARK_LINE) catch false
+        fs.append_nofollow(paths.join(directory, MARK), MARK_LINE) catch false
     if not is_marked(directory):
         return none
     return ObjectCache(directory, hash.sha256_string("{FORMAT}\n{common}"), clamp(megabytes, 0, MOST_MEGABYTES) * 1048576)
@@ -200,12 +201,7 @@ impl ObjectCache:
     # write a file that gets its name when it is whole, so that no build finds half of one.
     # returns its path until then, or none when that fails.
     fn write_unfinished(content: Bytes) -> String?:
-        path := fs.make_temp_file_in(self.directory, UNFINISHED, UNFINISHED_END) catch:
-            return none
-        if fs.write_bytes(path, content) catch false:
-            return path
-        fs.remove(path)
-        return none
+        return fs.make_temp_file_bytes_in(self.directory, UNFINISHED, UNFINISHED_END, content) catch none
 
     # keep an object for later builds. false when that fails.
     pub fn keep(key: String, object: Bytes) -> Bool:
@@ -220,8 +216,9 @@ impl ObjectCache:
         size := entry.len()
         if let unfinished = self.write_unfinished(entry.take_bytes()):
             # it counts before it is there, or else the cache could grow without end. two builds
-            # can add their lines at once
-            is_counted := fs.append(paths.join(self.directory, MARK), "{size}\n") catch false
+            # can add their lines at once; append_existing_nofollow avoids recreating a headerless
+            # mark file if another process deleted or replaced it concurrently.
+            is_counted := fs.append_existing_nofollow(paths.join(self.directory, MARK), "{size}\n") catch false
             if is_counted and fs.rename(unfinished, self.path_of(key)):
                 return true
             fs.remove(unfinished)
@@ -471,3 +468,41 @@ test "the objects that were used last stay":
     # huge or negative numbers in the mark file cannot overflow or suppress cleanup
     fs.append(paths.join(cache.directory, MARK), "-999999999\n5000000000000000000\n5000000000000000000\n")!
     assert(cache.clean_up())
+
+fn remove_mark_for_test(mark_path: String) -> Int:
+    fs.remove(mark_path)
+    return 0
+
+test "concurrent mark deletion or symlink replacement never wedges the cache":
+    root := fs.make_temp_dir("pith-objects-race-")!
+    defer fs.remove_tree(root)
+    dir := paths.join(root, "objects")
+    cache := cache_for_test(dir, "race")!
+    mark_path := paths.join(dir, MARK)
+
+    # Replacing the mark file with a symlink fails keep() without following the link.
+    outside := paths.join(root, "outside.txt")
+    fs.write(outside, MARK_LINE)!
+    assert(fs.remove(mark_path))
+    assert_eq((unsafe symlink(outside, mark_path)).to_int(), 0)
+    assert(not cache.keep(cache.key(["symlink-case"]), bytes.from_string_utf8("payload")))
+    assert_eq(fs.read(outside)!, MARK_LINE)
+    assert(fs.remove(mark_path))
+
+    # Recreating mark cleanly, then racing mark deletion against keep() must never
+    # leave behind a headerless mark file that permanently wedges open_cache().
+    payload := bytes.from_string_utf8("x".repeat(4096))
+    for round in 0..25:
+        fs.write(mark_path, MARK_LINE)!
+        k := cache.key(["round-{round}"])
+        remover := spawn remove_mark_for_test(mark_path)
+        _kept := cache.keep(k, payload)
+        await remover
+        if fs.exists(mark_path):
+            content := fs.read(mark_path)!
+            assert(content.starts_with(MARK_LINE))
+        else:
+            # Removing all entries leaves an empty directory that open_cache can reuse.
+            for name in fs.list(dir):
+                fs.remove(paths.join(dir, name))
+            assert(open_cache(dir, "race", 1) != none)

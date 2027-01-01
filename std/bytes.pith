@@ -45,6 +45,8 @@ extern "pith":
     fn pith_known_length(text: String) -> Int
     fn pith_json_mask16(low: Int, high: Int) -> Int
     fn pith_mask_eq16(start: Pointer, byte: Int) -> Int
+    fn pith_bytes_popcount_ptr(ptr: Pointer, len: Int) -> Int
+    fn pith_bytes_bitop_ptr(op: Int, dst: Pointer, a: Pointer, b: Pointer, len: Int)
 
 EMPTY_BYTES := bytes_from_string_utf8("")
 
@@ -251,6 +253,99 @@ pub fn starts_with(data: Bytes, prefix: Bytes) -> Bool:
     if prefix.len() > data.len():
         return false
     return eq(slice(data, 0, prefix.len()), prefix)
+
+BITOP_AND := 0
+BITOP_OR := 1
+BITOP_XOR := 2
+BITOP_NOT := 3
+BITOP_MAX_U8 := 4
+
+# count the total number of set bits across `data`.
+pub fn popcount(data: Bytes) -> Int:
+    n := data.len()
+    if n == 0:
+        return 0
+    return unsafe pith_bytes_popcount_ptr(data.pointer(), n)
+
+# count the set bits in the clamped byte range `data[start..end)`.
+# returns 0 for an empty or inverted range.
+pub fn popcount_range(data: Bytes, start: Int, end: Int) -> Int:
+    n := data.len()
+    mut s := start
+    if s < 0:
+        s = 0
+    elif s > n:
+        s = n
+    mut e := end
+    if e < s:
+        e = s
+    elif e > n:
+        e = n
+    count := e.wrapping_sub(s)
+    if count == 0:
+        return 0
+    return unsafe pith_bytes_popcount_ptr(data.pointer().offset(s), count)
+
+# shared implementation for binary ops where zero-extending the shorter input
+# copies the remaining tail bytes from the longer input verbatim.
+fn bitop_copy_tail(op: Int, a: Bytes, b: Bytes) -> Bytes:
+    al := a.len()
+    bl := b.len()
+    if al == 0:
+        return b
+    if bl == 0:
+        return a
+    out_len := if al > bl: al else: bl
+    common := if al < bl: al else: bl
+    out := unsafe pith_bytes_new(out_len)
+    dst := out.pointer()
+    unsafe pith_bytes_bitop_ptr(op, dst, a.pointer(), b.pointer(), common)
+    if al > common:
+        unsafe memcpy(dst.offset(common), a.pointer().offset(common), al.wrapping_sub(common))
+    elif bl > common:
+        unsafe memcpy(dst.offset(common), b.pointer().offset(common), bl.wrapping_sub(common))
+    return out
+
+# bitwise AND of `a` and `b`. the result has length `max(a.len(), b.len())`,
+# with the shorter input treated as zero-extended.
+pub fn bitop_and(a: Bytes, b: Bytes) -> Bytes:
+    al := a.len()
+    bl := b.len()
+    out_len := if al > bl: al else: bl
+    if out_len == 0:
+        return empty()
+    common := if al < bl: al else: bl
+    out := unsafe pith_bytes_new(out_len)
+    dst := out.pointer()
+    if common > 0:
+        unsafe pith_bytes_bitop_ptr(BITOP_AND, dst, a.pointer(), b.pointer(), common)
+    if out_len > common:
+        unsafe memset(dst.offset(common), Int32(0), out_len.wrapping_sub(common))
+    return out
+
+# bitwise OR of `a` and `b`. the result has length `max(a.len(), b.len())`,
+# with trailing bytes copied from the longer input.
+pub fn bitop_or(a: Bytes, b: Bytes) -> Bytes:
+    return bitop_copy_tail(BITOP_OR, a, b)
+
+# bitwise XOR of `a` and `b`. the result has length `max(a.len(), b.len())`,
+# with trailing bytes copied from the longer input.
+pub fn bitop_xor(a: Bytes, b: Bytes) -> Bytes:
+    return bitop_copy_tail(BITOP_XOR, a, b)
+
+# bitwise invert every byte of `a`.
+pub fn bitop_not(a: Bytes) -> Bytes:
+    n := a.len()
+    if n == 0:
+        return empty()
+    out := unsafe pith_bytes_new(n)
+    unsafe pith_bytes_bitop_ptr(BITOP_NOT, out.pointer(), a.pointer(), Pointer(0), n)
+    return out
+
+# unsigned bytewise maximum of `a` and `b`. the result has length
+# `max(a.len(), b.len())`, with trailing bytes copied from the longer input.
+pub fn max_u8(a: Bytes, b: Bytes) -> Bytes:
+    return bitop_copy_tail(BITOP_MAX_U8, a, b)
 
 fn decode_utf8_result(data: Bytes) -> String!Utf8DecodeError:
     text := bytes_to_string_utf8(data)
@@ -730,6 +825,14 @@ pub fn array_from(data: Bytes) -> ByteArray!:
     out.write(data)!
     return out
 
+# create a mutable byte array initialized with a copy of `data`.
+pub fn array_from_bytes(data: Bytes) -> ByteArray:
+    n := data.len()
+    buf := new_buffer(n)
+    if n > 0:
+        append(buf, data.pointer(), n)
+    return ByteArray(buf)
+
 # create a mutable byte array filled with one byte value.
 pub fn array_filled(count: Int, value: Int) -> ByteArray!:
     if count < 0:
@@ -1115,6 +1218,101 @@ impl ByteArray:
     fn clear():
         self.held.clear()
 
+    # return an independent mutable copy of the array's contents.
+    pub fn copy() -> ByteArray:
+        n := self.held.count
+        buf := new_buffer(n)
+        if n > 0:
+            append(buf, self.held.start, n)
+        return ByteArray(buf)
+
+    # move the contents out as immutable bytes, leaving the array empty.
+    pub fn take_bytes() -> Bytes:
+        return self.held.take_bytes()
+
+    # count the total number of set bits across the array.
+    pub fn popcount() -> Int:
+        if self.held.count == 0:
+            return 0
+        return unsafe pith_bytes_popcount_ptr(self.held.start, self.held.count)
+
+    # count the set bits in the clamped range `start..end`.
+    # returns 0 for an empty or inverted range.
+    pub fn popcount_range(start: Int, end: Int) -> Int:
+        n := self.held.count
+        mut s := start
+        if s < 0:
+            s = 0
+        elif s > n:
+            s = n
+        mut e := end
+        if e < s:
+            e = s
+        elif e > n:
+            e = n
+        count := e.wrapping_sub(s)
+        if count == 0:
+            return 0
+        return unsafe pith_bytes_popcount_ptr(self.held.start.offset(s), count)
+
+    # bitwise AND `other` into this array in place over `min(self.len(), other.len())`
+    # bytes, zeroing any remaining bytes when `other` is shorter.
+    pub fn bitop_and_inplace(other: Bytes):
+        n := self.held.count
+        if n == 0:
+            return
+        m := other.len()
+        common := if n < m: n else: m
+        if common > 0:
+            unsafe pith_bytes_bitop_ptr(BITOP_AND, self.held.start, self.held.start, other.pointer(), common)
+        if n > common:
+            unsafe memset(self.held.start.offset(common), Int32(0), n.wrapping_sub(common))
+
+    # bitwise OR `other` into this array in place over `min(self.len(), other.len())` bytes.
+    pub fn bitop_or_inplace(other: Bytes):
+        n := self.held.count
+        m := other.len()
+        common := if n < m: n else: m
+        if common == 0:
+            return
+        unsafe pith_bytes_bitop_ptr(BITOP_OR, self.held.start, self.held.start, other.pointer(), common)
+
+    # bitwise XOR `other` into this array in place over `min(self.len(), other.len())` bytes.
+    pub fn bitop_xor_inplace(other: Bytes):
+        n := self.held.count
+        m := other.len()
+        common := if n < m: n else: m
+        if common == 0:
+            return
+        unsafe pith_bytes_bitop_ptr(BITOP_XOR, self.held.start, self.held.start, other.pointer(), common)
+
+    # bitwise invert every byte of this array in place.
+    pub fn bitop_not_inplace():
+        n := self.held.count
+        if n == 0:
+            return
+        unsafe pith_bytes_bitop_ptr(BITOP_NOT, self.held.start, self.held.start, Pointer(0), n)
+
+    # update each byte in place to the unsigned maximum with `other` over
+    # `min(self.len(), other.len())` bytes.
+    pub fn max_u8_inplace(other: Bytes):
+        n := self.held.count
+        m := other.len()
+        common := if n < m: n else: m
+        if common == 0:
+            return
+        unsafe pith_bytes_bitop_ptr(BITOP_MAX_U8, self.held.start, self.held.start, other.pointer(), common)
+
+    # update each byte in place to the unsigned maximum with `other` over
+    # `min(self.len(), other.len())` bytes. safe when `self` and `other` alias.
+    pub fn max_u8_array(other: ByteArray):
+        n := self.held.count
+        m := other.held.count
+        common := if n < m: n else: m
+        if common == 0:
+            return
+        unsafe pith_bytes_bitop_ptr(BITOP_MAX_U8, self.held.start, self.held.start, other.held.start, common)
+
 # a small storage goes to a later buffer
 impl Drop for ByteBuffer:
     fn drop():
@@ -1437,3 +1635,193 @@ test "bytes eq_range and cmp_range handle bounds, overflow, and unsigned orderin
     assert_eq(cmp_range(a, huge, 5, b, huge, 5), 0)
     assert_eq(cmp_range(a, -5, 2, a, 0, 2), 0)
     assert_eq(cmp_range(a, 3, -5, b, 3, -1), 0)
+
+test "bytes large slices share storage and preserve exact content":
+    buf := buffer_with_capacity(65536)
+    for i in 0..65536:
+        buf.write_byte((i * 37 + 13) % 256)!
+    parent := buf.take_bytes()
+    sub := parent.slice(1024, 1024 + 16384)
+    assert_eq(sub.len(), 16384)
+    assert_eq(sub[0], parent[1024])
+    assert_eq(sub[16383], parent[1024 + 16383])
+    assert(eq_range(parent, 1024, sub, 0, 16384))
+
+    # Nested slice shares the root directly and stays valid across independent use.
+    nested := sub.slice(512, 512 + 4096)
+    assert_eq(nested.len(), 4096)
+    assert(eq_range(parent, 1536, nested, 0, 4096))
+
+    # Small and empty slices from a large buffer return exact content without pinning.
+    small := parent.slice(100, 200)
+    assert_eq(small.len(), 100)
+    assert(eq_range(parent, 100, small, 0, 100))
+    assert_eq(parent.slice(500, 500).len(), 0)
+    assert_eq(parent.slice(900, 400).len(), 0)
+
+test "bytes popcount and popcount_range":
+    assert_eq(popcount(empty()), 0)
+    assert_eq(popcount_range(empty(), 0, 10), 0)
+
+    # 0x00 (0), 0x01 (1), 0x0f (4), 0x55 (4), 0xaa (4), 0x7f (7), 0x80 (1), 0xff (8) => 29 bits
+    sample := array()
+    for b in [0, 1, 15, 85, 170, 127, 128, 255]:
+        sample.push(b)!
+    raw := sample.take_bytes()
+    assert_eq(popcount(raw), 29)
+    assert_eq(popcount_range(raw, 0, 8), 29)
+    assert_eq(popcount_range(raw, 2, 6), 19)
+    assert_eq(popcount_range(raw, -100, 999999), 29)
+    assert_eq(popcount_range(raw, 5, 2), 0)
+    assert_eq(popcount_range(raw, 99, 100), 0)
+
+    # Large 12 KiB buffer exercises AVX2/NEON paths: 0x55 has 4 bits per byte.
+    big := array_filled(12288, 0x55)!
+    big_bytes := big.take_bytes()
+    assert_eq(popcount(big_bytes), 12288 * 4)
+    assert_eq(popcount_range(big_bytes, 17, 12271), 12254 * 4)
+
+test "bytes bitwise ops and unsigned max_u8":
+    ab := array()
+    for b in [0x00, 0x0f, 0x55, 0x80, 0xff]:
+        ab.push(b)!
+    a := ab.take_bytes()
+
+    bb := array()
+    for b in [0xff, 0xf0, 0x33]:
+        bb.push(b)!
+    b := bb.take_bytes()
+
+    and_ab := bitop_and(a, b)
+    assert_eq(and_ab.len(), 5)
+    assert_eq(and_ab[0], 0x00)
+    assert_eq(and_ab[1], 0x00)
+    assert_eq(and_ab[2], 0x11)
+    assert_eq(and_ab[3], 0x00)
+    assert_eq(and_ab[4], 0x00)
+    assert(eq(bitop_and(b, a), and_ab))
+
+    or_ab := bitop_or(a, b)
+    assert_eq(or_ab.len(), 5)
+    assert_eq(or_ab[0], 0xff)
+    assert_eq(or_ab[1], 0xff)
+    assert_eq(or_ab[2], 0x77)
+    assert_eq(or_ab[3], 0x80)
+    assert_eq(or_ab[4], 0xff)
+    assert(eq(bitop_or(b, a), or_ab))
+
+    xor_ab := bitop_xor(a, b)
+    assert_eq(xor_ab.len(), 5)
+    assert_eq(xor_ab[0], 0xff)
+    assert_eq(xor_ab[1], 0xff)
+    assert_eq(xor_ab[2], 0x66)
+    assert_eq(xor_ab[3], 0x80)
+    assert_eq(xor_ab[4], 0xff)
+    assert(eq(bitop_xor(b, a), xor_ab))
+
+    not_a := bitop_not(a)
+    assert_eq(not_a.len(), 5)
+    assert_eq(not_a[0], 0xff)
+    assert_eq(not_a[1], 0xf0)
+    assert_eq(not_a[2], 0xaa)
+    assert_eq(not_a[3], 0x7f)
+    assert_eq(not_a[4], 0x00)
+    assert(eq(bitop_not(not_a), a))
+
+    # Unsigned bytewise max: 0x80 (128) > 0x7f (127), 0xff (255) > 0x00.
+    max_ab := max_u8(a, b)
+    assert_eq(max_ab.len(), 5)
+    assert_eq(max_ab[0], 0xff)
+    assert_eq(max_ab[1], 0xf0)
+    assert_eq(max_ab[2], 0x55)
+    assert_eq(max_ab[3], 0x80)
+    assert_eq(max_ab[4], 0xff)
+    assert(eq(max_u8(b, a), max_ab))
+
+    # Empty edge cases.
+    assert_eq(bitop_and(empty(), empty()).len(), 0)
+    assert_eq(bitop_and(empty(), b).len(), 3)
+    assert_eq(popcount(bitop_and(empty(), b)), 0)
+    assert(eq(bitop_or(empty(), b), b))
+    assert(eq(bitop_xor(a, empty()), a))
+    assert_eq(bitop_not(empty()).len(), 0)
+    assert(eq(max_u8(empty(), a), a))
+
+    # Large 12 KiB SIMD verification for unsigned max_u8.
+    la := array_filled(12288, 0x7f)!
+    lb := array_filled(12288, 0x80)!
+    la.set(7, 0xff)
+    lb.set(12287, 0xfe)
+    merged := max_u8(la.take_bytes(), lb.take_bytes())
+    assert_eq(merged.len(), 12288)
+    assert_eq(merged[0], 0x80)
+    assert_eq(merged[7], 0xff)
+    assert_eq(merged[12287], 0xfe)
+
+test "ByteArray copy, take_bytes, popcount, and in-place SIMD ops":
+    seed := from_string_utf8("ABCDEF")
+    arr := array_from_bytes(seed)
+    assert_eq(arr.len(), 6)
+    assert_eq(arr.get(0), 65)
+
+    # copy produces an independent mutable array.
+    clone := arr.copy()
+    assert(clone.set(0, 90))
+    assert_eq(arr.get(0), 65)
+    assert_eq(clone.get(0), 90)
+    assert_eq(clone.take_bytes().to_string_utf8()!, "ZBCDEF")
+    assert_eq(clone.len(), 0)
+    assert_eq(clone.popcount(), 0)
+    assert_eq(clone.popcount_range(0, 5), 0)
+
+    # In-place bitwise ops on a 12 KiB array.
+    a := array_filled(12288, 0x0f)!
+    b := array_filled(12288, 0xf0)!.take_bytes()
+    assert_eq(a.popcount(), 12288 * 4)
+    assert_eq(a.popcount_range(100, 200), 100 * 4)
+    assert_eq(a.popcount_range(200, 100), 0)
+
+    a.bitop_or_inplace(b)
+    assert_eq(a.popcount(), 12288 * 8)
+
+    a.bitop_xor_inplace(b)
+    assert_eq(a.popcount(), 12288 * 4)
+    assert_eq(a.get(0), 0x0f)
+
+    a.bitop_not_inplace()
+    assert_eq(a.get(0), 0xf0)
+    assert_eq(a.popcount(), 12288 * 4)
+
+    # Shorter `other` in bitop_and_inplace zeroes the remaining tail.
+    short_mask := array_filled(100, 0xff)!.take_bytes()
+    a.bitop_and_inplace(short_mask)
+    assert_eq(a.get(0), 0xf0)
+    assert_eq(a.get(99), 0xf0)
+    assert_eq(a.get(100), 0x00)
+    assert_eq(a.get(12287), 0x00)
+    assert_eq(a.popcount(), 100 * 4)
+
+    # max_u8_inplace and max_u8_array (including self-aliasing).
+    h1 := array_filled(12288, 0x7f)!
+    h2 := array_filled(12288, 0x80)!
+    h1.set(0, 0xfe)
+    h2.set(500, 0xff)
+    h1.max_u8_array(h2)
+    assert_eq(h1.get(0), 0xfe)
+    assert_eq(h1.get(1), 0x80)
+    assert_eq(h1.get(500), 0xff)
+
+    # Self-aliasing max_u8_array is a safe no-op.
+    h1.max_u8_array(h1)
+    assert_eq(h1.get(0), 0xfe)
+    assert_eq(h1.get(1), 0x80)
+    assert_eq(h1.get(500), 0xff)
+
+    # max_u8_inplace with a shorter Bytes updates only the common prefix.
+    patch := array_filled(64, 0xff)!.take_bytes()
+    h1.max_u8_inplace(patch)
+    assert_eq(h1.get(0), 0xff)
+    assert_eq(h1.get(63), 0xff)
+    assert_eq(h1.get(64), 0x80)
+    assert_eq(h1.take_bytes().len(), 12288)
+    assert_eq(h1.len(), 0)

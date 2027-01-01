@@ -7,7 +7,7 @@
 
 from ir_builder import ir_emit
 from ir_state import ir_count_marks, ir_count_marks_seeded, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
-from ir_types import ir_dropped_kinds, ir_held_kinds, ir_rc_kind, ir_type_from_tid, ir_unboxed_enum_hint
+from ir_types import ir_dropped_kinds, ir_held_kinds, ir_rc_kind, ir_rc_kind_for_tid, ir_type_from_tid, ir_unboxed_enum_hint
 from ir_storage_emit import ir_name_is_func_local
 from types import TypeKind, TID_NONE, get_type_info
 
@@ -90,7 +90,13 @@ pub fn ir_emit_value_mark(reg: Int, tid: Int):
 fn ir_payload_mark_kind(tid: Int) -> String:
     if tid == TID_NONE:
         return "void"
-    return if tid < 0: "unknown" else: ir_count_mark_kind(ir_type_from_tid(tid))
+    if tid < 0:
+        return "unknown"
+    raw := ir_type_from_tid(tid)
+    rc := ir_rc_kind_for_tid(tid)
+    if rc.len() > 0 and ir_unboxed_enum_hint(raw):
+        return rc
+    return ir_count_mark_kind(raw)
 
 # the marks for the function being closed. they come last so they describe
 # the whole body.
@@ -103,7 +109,12 @@ pub fn ir_emit_count_marks():
             continue
         names.push(name)
     for name in names.sort():
-        ir_emit("mark kind " + ir_count_mark_name(name) + " " + ir_count_mark_kind(ir_var_types[name]))
+        mut mk := ir_count_mark_kind(ir_var_types[name])
+        if mk == "int":
+            idx := ir_rc_locals.index_of(name).unwrap_or(-1)
+            if idx >= 0 and ir_rc_local_kinds[idx].len() > 0:
+                mk = ir_count_mark_kind(ir_rc_local_kinds[idx])
+        ir_emit("mark kind " + ir_count_mark_name(name) + " " + mk)
     for name, i in ir_rc_locals:
         ir_emit("mark owns " + ir_count_mark_name(name) + " " + ir_count_mark_kind(ir_rc_local_kinds[i]))
     for name in ir_untracked_rc_binds:

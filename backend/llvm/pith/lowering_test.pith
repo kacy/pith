@@ -970,3 +970,51 @@ test "plan_modules separates consecutive large functions and balances explicit s
         if not module.is_cheap and small_at < 0:
             small_at = at
     assert(small_at >= 0 and split.weight(0) > writer.weight(small_at))
+
+test "post-load stores do not prove non-negativity for division or offsets for list bounds":
+    # control: store to x happens before loading x, so div lowers to lshr
+    div_before := [
+        "iconst 5 -5; store x 5",
+        "store i 1; label top; load 2 i; load 3 n; lt 4 2 3; brif 4 body done",
+        "label body; load 10 i; store x 10; load 11 x; iconst 12 2; div 13 11 12; load 14 t; addc 15 14 13; store t 15",
+        "{STEP}jmp top; "
+    ].join("; ")
+    f_div_ok := lowered(program(div_before))!
+    assert(part(f_div_ok, "F").contains("lshr i64 ") and not part(f_div_ok, "F").contains("@pith.div"))
+    # regression: load r11 from x happens before store x r10, so div must NOT lower to lshr
+    div_after := [
+        "iconst 5 -5; store x 5",
+        "store i 1; label top; load 2 i; load 3 n; lt 4 2 3; brif 4 body done",
+        "label body; load 11 x; load 10 i; store x 10; iconst 12 2; div 13 11 12; load 14 t; addc 15 14 13; store t 15",
+        "{STEP}jmp top; "
+    ].join("; ")
+    f_div_bad := lowered(program(div_after))!
+    assert(not part(f_div_bad, "F").contains("lshr i64 "))
+    assert(f_div_bad.contains("@pith.div("))
+    # control: store to x happens before loading x, so list_set eliminates its bounds check
+    set_before := [
+        "iconst 5 99; store x 5",
+        "store i 1; label top; load 2 i; load 3 n; lt 4 2 3; brif 4 body done",
+        "label body; load 10 i; store x 10; load 11 x; load 20 ys; call 22 pith_list_set_scalar_strict void 3 20 11 11",
+        "{STEP}jmp top; "
+    ].join("; ")
+    f_set_ok := lowered(program(set_before))!
+    assert(part(f_set_ok, "F") != "" and bounds_checks(part(f_set_ok, "F")) == 0)
+    # regression: load r11 from x happens before store x r10, so bounds check must remain
+    set_after := [
+        "iconst 5 99; store x 5",
+        "store i 1; label top; load 2 i; load 3 n; lt 4 2 3; brif 4 body done",
+        "label body; load 11 x; load 10 i; store x 10; load 20 ys; call 22 pith_list_set_scalar_strict void 3 20 11 11",
+        "{STEP}jmp top; "
+    ].join("; ")
+    f_set_bad := lowered(program(set_after))!
+    assert(part(f_set_bad, "F") == "" or bounds_checks(part(f_set_bad, "F")) > 0)
+    assert(bounds_checks(f_set_bad) > 0)
+
+test "prelude drops false memory attribute on struct alloc and finishes post_slow without restoring strong":
+    prelude := runtime_with({})!.prelude
+    assert(prelude.contains("declare nonnull align 8 noalias ptr @pith_struct_alloc_unset(i64) nounwind\n"))
+    assert(prelude.contains("declare void @pith_struct_release_after_dtor(i64) nounwind\n"))
+    after_post := prelude.split("post_slow:\n")[1].split("\ns:\n")[0]
+    assert(after_post.contains("tail call void @pith_struct_release_after_dtor(i64 %o)"))
+    assert(not after_post.contains("store atomic i32 1,"))

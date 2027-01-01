@@ -56,6 +56,7 @@ pub struct KnownFunction:
     # the function in a register that holds a closure or a function made there
     made: Map[String, String]
 
+# module-level write and destructor-eviction summary for the borrow checker.
 pub struct Writes:
     facts: Facts
     ir: MarkedIr
@@ -364,10 +365,16 @@ impl Writes:
         if places == 0 or callee.contains("pop"):
             return places
         # every value of a container has the kind of the one going in
-        for at in [0, 2]:
-            if let kinds = known.held_by(call, at):
+        if let kinds = known.held_by(call, 0):
+            return bit_or(places, self.drop_all_places(kinds))
+        is_inline := callee.contains("_inline_owned") or callee.contains("_inline_copy")
+        val_at := value_arg_index(callee)
+        if not is_inline and val_at >= 0:
+            if let kinds = known.held_by(call, val_at):
                 return bit_or(places, self.drop_all_places(kinds))
-        return bit_or(places, if let kind = known.kind_of(call, 2): self.drop_places(kind) else: self.destructor_places)
+            if let kind = known.kind_of(call, val_at):
+                return bit_or(places, self.drop_places(kind))
+        return bit_or(places, self.destructor_places)
 
     # what the destructors that a release of a value of this kind can run may do.
     fn release_places(callee: String, kind: String?) -> Int:
@@ -412,6 +419,21 @@ impl Writes:
                 Instruction.Load(result, name) if result == field.object and (self.ir.lasting_globals.contains(name) or function.params.contains(name) and not is_stored_to(function, name)) => return true
                 _ => continue
         return false
+
+# the argument index carrying the inserted or replacement value for an evicting
+# call, or -1 when the call does not pass a value argument.
+fn value_arg_index(callee: String) -> Int:
+    if callee == "map_put":
+        return 1
+    if callee.starts_with("map_insert") or callee.starts_with("map_replace"):
+        if callee.contains("_slice") or callee.contains("_substring"):
+            return 4
+        if callee.contains("_span"):
+            return 3
+        return 2
+    if callee.starts_with("map_put_") or callee.contains("set_value") or callee.contains("set_kind"):
+        return 2
+    return -1
 
 fn is_stored_to(function: Function, slot: String) -> Bool:
     return collections.any(function.body, fn(instruction: Instruction) -> Bool:

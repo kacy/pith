@@ -68,10 +68,15 @@ pub fn tools_of(llvm: LLVM, runtime: RuntimeInfo) -> Tools!:
     tuning := if runtime.is_on("x86_64"): "-falign-loops=32 -mllvm -x86-cmov-converter=false" else: ""
     return Tools(llvm, jobs, level, "{env("PITH_LLVM_FLAGS")} {cpu}", tuning, runtime.is_on("address"))
 
-# the file of this program. on linux, the link names the one that runs, even when another has
-# taken its place.
+# the file of this program. on linux, /proc/self/exe opens the running binary even when another
+# file has taken its path; elsewhere current_exe resolves the executable path reliably.
 fn own_program() -> String:
-    return if fs.exists("/proc/self/exe"): "/proc/self/exe" else: args()[0]
+    if fs.exists("/proc/self/exe"):
+        return "/proc/self/exe"
+    exe := os.current_exe()
+    if exe != "":
+        return exe
+    return os.which(args()[0])
 
 # what clang prints before the path of a configuration file that it reads
 CONFIGURATION := "\nConfiguration file: "
@@ -154,9 +159,13 @@ impl Tools:
             fail said.stderr
         return said.stderr
 
-    # the files of the llvm, as they are now.
-    fn identities() -> String:
-        return files_of(self.llvm).map(fn(file: String) => identity(file) catch "").join("")
+    # the files of the llvm, as they are now. fails if any tool or library cannot be read so
+    # callers disable the cache instead of computing an incomplete key.
+    fn identities() -> String!:
+        mut out := ""
+        for file in files_of(self.llvm):
+            out = out + identity(file)!
+        return out
 
     # what makes the objects of this build, or none when it goes without the cache. an object
     # depends on
@@ -173,7 +182,8 @@ impl Tools:
         directory := chosen_directory()!
         if directory == "" or env("PITH_LLVM_FLAGS") != "" or env("CCC_OVERRIDE_OPTIONS") != "" or not LEVELS.contains(self.level):
             return none
-        files := self.identities()
+        files := self.identities() catch:
+            return none
         program := fs.read_bytes(own_program()) catch:
             return none
         description := self.description() catch:
@@ -212,7 +222,9 @@ impl Tools:
     # keep the objects that this build made. `made` has the key for each module. a tool that was
     # replaced in the meantime may have made some of them, and then their keys are wrong.
     fn keep(cache: ObjectCache, made: Map[Int, String], files: String, directory: String) -> Int!:
-        if made.is_empty() or self.identities() != files:
+        current_files := self.identities() catch:
+            return 0
+        if made.is_empty() or current_files != files:
             return 0
         for module, key in made:
             if key != "":
@@ -329,3 +341,20 @@ test "cheap passes promote allocas before always-inline":
     assert(passes.index_of("sroa") < passes.index_of("always-inline"))
     assert(passes.index_of("always-inline") < passes.index_of("globaldce"))
     assert(passes.index_of("globaldce") < passes.last_index_of("simplifycfg"))
+
+test "identities fails when a required llvm tool is missing and own_program resolves":
+    dir := fs.make_temp_dir("pith-tools-id-")!
+    defer fs.remove_tree(dir)
+    fs.write("{dir}/clang", "c")!
+    fs.write("{dir}/opt", "o")!
+    missing_llc := Tools(llvm_in(dir), 1, "-O2", "", "", false)
+    assert(missing_llc.identities().is_err)
+
+    fs.write("{dir}/llc", "l")!
+    all_present := Tools(llvm_in(dir), 1, "-O2", "", "", false)
+    ids := all_present.identities()!
+    assert(ids.contains("clang") and ids.contains("opt") and ids.contains("llc"))
+
+    prog := own_program()
+    assert(prog != "")
+    assert(fs.exists(prog))

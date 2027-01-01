@@ -572,10 +572,14 @@ pub(super) fn alloc_id() -> TaskId {
         };
         if extra_len > 0 {
             let slice = &extra[..extra_len];
-            if with_own_cache(|cache| cache.ids.extend_from_slice(slice)).is_none() && os_eligible {
-                crate::runtime_core::pool::with_os_green_cache(|ids, _| {
-                    ids.extend_from_slice(slice)
-                });
+            let cached = with_own_cache(|cache| cache.ids.extend_from_slice(slice)).is_some()
+                || (os_eligible
+                    && crate::runtime_core::pool::with_os_green_cache(|ids, _| {
+                        ids.extend_from_slice(slice);
+                    })
+                    .is_some());
+            if !cached {
+                return_ids_to_shared(slice.iter().copied());
             }
         }
         if let Some(id) = taken {

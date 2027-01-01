@@ -1,0 +1,24 @@
+# A `holding` method returning a guarded field of `other` must not match `self.mu`
+# when stored into `self.items` (E276), even when `Vault.mu` is in `aliasing_guards`.
+struct Vault:
+    guard mu:
+        items: List[List[Int]]
+
+impl Vault:
+    fn peek() -> List[Int] holding self.mu:
+        return self.items[0]
+
+    fn dup_own() holding self.mu:
+        self.items.push(self.peek())
+
+    fn steal_from(other: Vault):
+        locked self.mu:
+            locked other.mu:
+                self.items.push(other.peek())
+
+fn main():
+    a := Vault(items: [[1]])
+    b := Vault(items: [[2]])
+    locked a.mu:
+        a.dup_own()
+    a.steal_from(b)

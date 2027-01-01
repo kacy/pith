@@ -41,9 +41,15 @@ fn decode_Point_at(data: Bytes, depth: Int) -> Point!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_x = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_x = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            f_y = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_y = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Point(x: f_x, y: f_y)
@@ -118,17 +124,35 @@ fn decode_Shape_at(data: Bytes, depth: Int) -> Shape!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_name = r.read_string()!
+            if tag.wire == WIRE_LEN:
+                f_name = r.read_string()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            f_id = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_id = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 3:
-            f_filled = r.read_bool()!
+            if tag.wire == WIRE_VARINT:
+                f_filled = r.read_bool()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 4:
-            f_color = r.read_enum()!
+            if tag.wire == WIRE_VARINT:
+                f_color = r.read_enum()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 5:
-            f_center = decode_Point_at(r.read_message()!, depth + 1)!
+            if tag.wire == WIRE_LEN:
+                f_center = decode_Point_at(r.read_message()!, depth + 1)!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 6:
-            f_vertices.push(decode_Point_at(r.read_message()!, depth + 1)!)
+            if tag.wire == WIRE_LEN:
+                f_vertices.push(decode_Point_at(r.read_message()!, depth + 1)!)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 7:
             if tag.wire == WIRE_LEN:
                 f_tags.extend(r.read_packed_varints()!)
@@ -137,15 +161,30 @@ fn decode_Shape_at(data: Bytes, depth: Int) -> Shape!ProtoError:
             else:
                 r.skip(tag.wire)!
         elif tag.field == 8:
-            f_labels.push(r.read_string()!)
+            if tag.wire == WIRE_LEN:
+                f_labels.push(r.read_string()!)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 9:
-            f_blob = r.read_bytes()!
+            if tag.wire == WIRE_LEN:
+                f_blob = r.read_bytes()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 10:
-            f_area = r.read_double()!
+            if tag.wire == WIRE_I64:
+                f_area = r.read_double()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 11:
-            f_offset = r.read_sint64()!
+            if tag.wire == WIRE_VARINT:
+                f_offset = r.read_sint64()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 12:
-            f_weight = r.read_float()!
+            if tag.wire == WIRE_I32:
+                f_weight = r.read_float()!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Shape(name: f_name, id: f_id, filled: f_filled, color: f_color, center: f_center, vertices: f_vertices, tags: f_tags, labels: f_labels, blob: f_blob, area: f_area, offset: f_offset, weight: f_weight)
@@ -227,17 +266,35 @@ fn decode_Sticker_at(data: Bytes, depth: Int) -> Sticker!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_name = r.read_string()!
+            if tag.wire == WIRE_LEN:
+                f_name = r.read_string()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            f_design = StickerDesign.Emoji(r.read_string()!)
+            if tag.wire == WIRE_LEN:
+                f_design = StickerDesign.Emoji(r.read_string()!)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 3:
-            f_design = StickerDesign.Anchor(decode_Point_at(r.read_message()!, depth + 1)!)
+            if tag.wire == WIRE_LEN:
+                f_design = StickerDesign.Anchor(decode_Point_at(r.read_message()!, depth + 1)!)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 4:
-            f_design = StickerDesign.Tint(r.read_enum()!)
+            if tag.wire == WIRE_VARINT:
+                f_design = StickerDesign.Tint(r.read_enum()!)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 5:
-            f_backing = StickerBacking.Reusable(r.read_bool()!)
+            if tag.wire == WIRE_VARINT:
+                f_backing = StickerBacking.Reusable(r.read_bool()!)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 6:
-            f_backing = StickerBacking.Stock(r.read_int64()!)
+            if tag.wire == WIRE_VARINT:
+                f_backing = StickerBacking.Stock(r.read_int64()!)
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Sticker(name: f_name, design: f_design, backing: f_backing)
@@ -268,7 +325,10 @@ fn decode_Bin_at(data: Bytes, depth: Int) -> Bin!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_size = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_size = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Bin(size: f_size)
@@ -303,9 +363,15 @@ fn decode_Node_at(data: Bytes, depth: Int) -> Node!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_label = r.read_string()!
+            if tag.wire == WIRE_LEN:
+                f_label = r.read_string()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            f_child = decode_Node_at(r.read_message()!, depth + 1)!
+            if tag.wire == WIRE_LEN:
+                f_child = decode_Node_at(r.read_message()!, depth + 1)!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Node(label: f_label, child: f_child)
@@ -496,25 +562,55 @@ fn decode_Patch_at(data: Bytes, depth: Int) -> Patch!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_count = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_count = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            f_note = r.read_string()!
+            if tag.wire == WIRE_LEN:
+                f_note = r.read_string()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 3:
-            f_active = r.read_bool()!
+            if tag.wire == WIRE_VARINT:
+                f_active = r.read_bool()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 4:
-            f_score = r.read_float()!
+            if tag.wire == WIRE_I32:
+                f_score = r.read_float()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 5:
-            f_ratio = r.read_double()!
+            if tag.wire == WIRE_I64:
+                f_ratio = r.read_double()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 6:
-            f_raw = r.read_bytes()!
+            if tag.wire == WIRE_LEN:
+                f_raw = r.read_bytes()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 7:
-            f_kind = r.read_enum()!
+            if tag.wire == WIRE_VARINT:
+                f_kind = r.read_enum()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 8:
-            f_origin = decode_Point_at(r.read_message()!, depth + 1)!
+            if tag.wire == WIRE_LEN:
+                f_origin = decode_Point_at(r.read_message()!, depth + 1)!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 9:
-            f_delta = r.read_sint64()!
+            if tag.wire == WIRE_VARINT:
+                f_delta = r.read_sint64()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 10:
-            f_tag = r.read_fixed32()!
+            if tag.wire == WIRE_I32:
+                f_tag = r.read_fixed32()!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Patch(count: f_count, note: f_note, active: f_active, score: f_score, ratio: f_ratio, raw: f_raw, kind: f_kind, origin: f_origin, delta: f_delta, tag: f_tag)
@@ -549,9 +645,15 @@ fn decode_Timestamp_at(data: Bytes, depth: Int) -> Timestamp!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_seconds = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_seconds = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            f_nanos = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_nanos = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Timestamp(seconds: f_seconds, nanos: f_nanos)
@@ -586,9 +688,15 @@ fn decode_Duration_at(data: Bytes, depth: Int) -> Duration!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_seconds = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_seconds = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            f_nanos = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_nanos = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Duration(seconds: f_seconds, nanos: f_nanos)
@@ -619,7 +727,10 @@ fn decode_Int32Value_at(data: Bytes, depth: Int) -> Int32Value!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_value = r.read_int64()!
+            if tag.wire == WIRE_VARINT:
+                f_value = r.read_int64()!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Int32Value(value: f_value)
@@ -687,13 +798,25 @@ fn decode_Event_at(data: Bytes, depth: Int) -> Event!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            f_name = r.read_string()!
+            if tag.wire == WIRE_LEN:
+                f_name = r.read_string()!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            f_at = decode_Timestamp_at(r.read_message()!, depth + 1)!
+            if tag.wire == WIRE_LEN:
+                f_at = decode_Timestamp_at(r.read_message()!, depth + 1)!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 3:
-            f_elapsed = decode_Duration_at(r.read_message()!, depth + 1)!
+            if tag.wire == WIRE_LEN:
+                f_elapsed = decode_Duration_at(r.read_message()!, depth + 1)!
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 4:
-            f_priority = decode_Int32Value_at(r.read_message()!, depth + 1)!
+            if tag.wire == WIRE_LEN:
+                f_priority = decode_Int32Value_at(r.read_message()!, depth + 1)!
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Event(name: f_name, at: f_at, elapsed: f_elapsed, priority: f_priority)
@@ -744,44 +867,53 @@ fn decode_Inventory_at(data: Bytes, depth: Int) -> Inventory!ProtoError:
     while not r.at_end():
         tag := r.read_tag()!
         if tag.field == 1:
-            er_counts := reader(r.read_message()!)
-            mut mk_counts := ""
-            mut mv_counts := 0
-            while not er_counts.at_end():
-                et_counts := er_counts.read_tag()!
-                if et_counts.field == 1:
-                    mk_counts = er_counts.read_string()!
-                elif et_counts.field == 2:
-                    mv_counts = er_counts.read_int64()!
-                else:
-                    er_counts.skip(et_counts.wire)!
-            f_counts.insert(mk_counts, mv_counts)
+            if tag.wire == WIRE_LEN:
+                er_counts := reader(r.read_message()!)
+                mut mk_counts := ""
+                mut mv_counts := 0
+                while not er_counts.at_end():
+                    et_counts := er_counts.read_tag()!
+                    if et_counts.field == 1 and et_counts.wire == WIRE_LEN:
+                        mk_counts = er_counts.read_string()!
+                    elif et_counts.field == 2 and et_counts.wire == WIRE_VARINT:
+                        mv_counts = er_counts.read_int64()!
+                    else:
+                        er_counts.skip(et_counts.wire)!
+                f_counts.insert(mk_counts, mv_counts)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 2:
-            er_bins := reader(r.read_message()!)
-            mut mk_bins := ""
-            mut mv_bins := decode_Bin_at(bytes.empty(), depth + 1)!
-            while not er_bins.at_end():
-                et_bins := er_bins.read_tag()!
-                if et_bins.field == 1:
-                    mk_bins = er_bins.read_string()!
-                elif et_bins.field == 2:
-                    mv_bins = decode_Bin_at(er_bins.read_message()!, depth + 1)!
-                else:
-                    er_bins.skip(et_bins.wire)!
-            f_bins.insert(mk_bins, mv_bins)
+            if tag.wire == WIRE_LEN:
+                er_bins := reader(r.read_message()!)
+                mut mk_bins := ""
+                mut mv_bins := decode_Bin_at(bytes.empty(), depth + 1)!
+                while not er_bins.at_end():
+                    et_bins := er_bins.read_tag()!
+                    if et_bins.field == 1 and et_bins.wire == WIRE_LEN:
+                        mk_bins = er_bins.read_string()!
+                    elif et_bins.field == 2 and et_bins.wire == WIRE_LEN:
+                        mv_bins = decode_Bin_at(er_bins.read_message()!, depth + 1)!
+                    else:
+                        er_bins.skip(et_bins.wire)!
+                f_bins.insert(mk_bins, mv_bins)
+            else:
+                r.skip(tag.wire)!
         elif tag.field == 3:
-            er_names := reader(r.read_message()!)
-            mut mk_names := 0
-            mut mv_names := ""
-            while not er_names.at_end():
-                et_names := er_names.read_tag()!
-                if et_names.field == 1:
-                    mk_names = er_names.read_int64()!
-                elif et_names.field == 2:
-                    mv_names = er_names.read_string()!
-                else:
-                    er_names.skip(et_names.wire)!
-            f_names.insert(mk_names, mv_names)
+            if tag.wire == WIRE_LEN:
+                er_names := reader(r.read_message()!)
+                mut mk_names := 0
+                mut mv_names := ""
+                while not er_names.at_end():
+                    et_names := er_names.read_tag()!
+                    if et_names.field == 1 and et_names.wire == WIRE_VARINT:
+                        mk_names = er_names.read_int64()!
+                    elif et_names.field == 2 and et_names.wire == WIRE_LEN:
+                        mv_names = er_names.read_string()!
+                    else:
+                        er_names.skip(et_names.wire)!
+                f_names.insert(mk_names, mv_names)
+            else:
+                r.skip(tag.wire)!
         else:
             r.skip(tag.wire)!
     return Inventory(counts: f_counts, bins: f_bins, names: f_names)

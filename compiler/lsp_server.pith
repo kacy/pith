@@ -15,8 +15,8 @@
 # fd 1 is the protocol channel, so nothing here may print(): a stray
 # newline corrupts the frame stream.
 
-from lsp_state import lsp_open_document, lsp_change_document, lsp_save_document, lsp_close_document, document_is_open, document_text, has_dirty, take_dirty, set_position_encoding, get_position_encoding, apply_ranged_change
-from lsp_features import run_analysis, syntax_diagnostics, forget_document, DEBOUNCE_MS, ensure_analyzed, hover_result, document_symbols, workspace_symbols, code_actions, formatting_edits
+from lsp_state import lsp_open_document, lsp_change_document, lsp_save_document, lsp_close_document, lsp_mark_dirty, document_is_open, document_text, has_dirty, take_dirty, set_position_encoding, get_position_encoding, apply_ranged_change
+from lsp_features import run_analysis, syntax_diagnostics, forget_document, open_dependents_of, DEBOUNCE_MS, ensure_analyzed, hover_result, document_symbols, workspace_symbols, code_actions, formatting_edits
 from lsp_navigation import definition_location, references_locations, completion_items, prepare_rename_range, rename_workspace_edit
 from lsp_tokens import semantic_token_legend, semantic_tokens_full, signature_help, inlay_hints
 from check_pipeline import enable_closure_cache
@@ -349,8 +349,17 @@ fn handle_did_save(params: Int):
     note_changed(uri)
 
 fn handle_did_close(uri: String):
+    if uri == "":
+        return
+    dependents := open_dependents_of(uri)
     forget_document(uri)
     lsp_close_document(uri)
+    for dependent in dependents:
+        if document_is_open(dependent):
+            if no_debounce:
+                analyze_now(dependent)
+            else:
+                lsp_mark_dirty(dependent)
 
 fn handle_notification(m: Message):
     if m.method == "exit":

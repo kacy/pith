@@ -2,11 +2,13 @@
 
 mod json_scan;
 mod ops;
+mod simd;
 #[cfg(test)]
 mod tests;
 
 pub use json_scan::*;
 pub use ops::*;
+pub use simd::*;
 
 #[cfg(test)]
 use crate::ffi_util::with_cstr_bytes;
@@ -19,8 +21,13 @@ pub(crate) struct PithBytes {
     // reads the magic word, through BYTES_MAGIC_OFFSET below.
     pub(crate) data_ptr: *const u8,
     pub(crate) data_len: usize,
-    // owns the memory at data_ptr. its own length can be less than data_len.
+    // owns the memory at data_ptr when `owner == 0`; empty for zero-copy views (`owner != 0`).
+    // its own length can be less than data_len.
     pub(crate) data: Vec<u8>,
+    // 0 when this object owns `data`; otherwise the root `PithBytes` handle whose
+    // backing buffer `data_ptr..data_ptr + data_len` borrows from. Always flat (at
+    // most 1 level): the referenced root always has `owner == 0`.
+    pub(crate) owner: i64,
     pub(crate) rc: std::sync::atomic::AtomicU32,
     pub(crate) magic: u32,
 }
@@ -92,7 +99,8 @@ pub(crate) unsafe fn with_bytes_obj<R>(handle: i64, f: impl FnOnce(&PithBytes) -
 #[inline(always)]
 pub(crate) unsafe fn with_bytes<R>(handle: i64, f: impl FnOnce(&[u8]) -> R) -> Option<R> {
     // SAFETY: Preconditions forwarded from caller; every live `PithBytes` has `data_len`
-    // written bytes at a non-null `data_ptr`, in the memory of `b.data`.
+    // written bytes at a non-null `data_ptr`, owned by `b.data` (when `owner == 0`) or by
+    // the retained root `PithBytes` referenced by `b.owner`.
     unsafe {
         with_bytes_obj(handle, |b| {
             f(std::slice::from_raw_parts(b.data_ptr, b.data_len))
@@ -163,6 +171,7 @@ pub(crate) fn pith_bytes_from_vec(data: Vec<u8>) -> i64 {
             (*ptr).data_ptr = data_ptr;
             (*ptr).data_len = data_len;
             (*ptr).data = data;
+            (*ptr).owner = 0;
             (*ptr).rc = std::sync::atomic::AtomicU32::new(1);
             (*ptr).magic = BYTES_MAGIC;
         }
@@ -172,6 +181,41 @@ pub(crate) fn pith_bytes_from_vec(data: Vec<u8>) -> i64 {
         data_ptr,
         data_len,
         data,
+        owner: 0,
+        rc: std::sync::atomic::AtomicU32::new(1),
+        magic: BYTES_MAGIC,
+    }));
+    ptr as i64
+}
+
+/// Build an immutable `PithBytes` view borrowing `data_ptr..data_ptr + data_len`
+/// from `root`. Caller must have already retained `root`, and `root` must be a
+/// root owner (`owner == 0`) so ownership stays flat at 1 level.
+pub(crate) fn pith_bytes_view(root: i64, data_ptr: *const u8, data_len: usize) -> i64 {
+    crate::perf_stats!(PERF_BYTES_ALLOCS += 1, PERF_BYTES_ALLOC_BYTES += 0);
+    crate::alloc_sites::record("bytes");
+    let pooled = crate::runtime_core::pool::bytes_shell_pool_take();
+    if !pooled.is_null() {
+        let ptr = pooled as *mut PithBytes;
+        // SAFETY: `pooled` is an unowned recycled `PithBytes` box.
+        unsafe {
+            // Release any leftover backing capacity so this view never holds an unused Vec.
+            if (*ptr).data.capacity() > 0 {
+                (*ptr).data = Vec::new();
+            }
+            (*ptr).data_ptr = data_ptr;
+            (*ptr).data_len = data_len;
+            (*ptr).owner = root;
+            (*ptr).rc = std::sync::atomic::AtomicU32::new(1);
+            (*ptr).magic = BYTES_MAGIC;
+        }
+        return ptr as i64;
+    }
+    let ptr = Box::into_raw(Box::new(PithBytes {
+        data_ptr,
+        data_len,
+        data: Vec::new(),
+        owner: root,
         rc: std::sync::atomic::AtomicU32::new(1),
         magic: BYTES_MAGIC,
     }));
@@ -200,6 +244,7 @@ fn bytes_with_room(len: usize) -> Option<i64> {
             data_ptr: std::ptr::null(),
             data_len: 0,
             data: Vec::new(),
+            owner: 0,
             rc: std::sync::atomic::AtomicU32::new(1),
             magic: BYTES_MAGIC,
         })
@@ -210,6 +255,7 @@ fn bytes_with_room(len: usize) -> Option<i64> {
     shell.data.try_reserve_exact(len).ok()?;
     shell.data_ptr = shell.data.as_ptr();
     shell.data_len = len;
+    shell.owner = 0;
     shell.rc = std::sync::atomic::AtomicU32::new(1);
     shell.magic = BYTES_MAGIC;
     Some(Box::into_raw(shell) as i64)
@@ -232,6 +278,7 @@ pub(crate) fn pith_bytes_build_with<E>(
             data_ptr: std::ptr::null(),
             data_len: 0,
             data: Vec::new(),
+            owner: 0,
             rc: std::sync::atomic::AtomicU32::new(1),
             magic: BYTES_MAGIC,
         })
@@ -249,6 +296,7 @@ pub(crate) fn pith_bytes_build_with<E>(
             crate::alloc_sites::record("bytes");
             shell.data_ptr = shell.data.as_ptr();
             shell.data_len = shell.data.len();
+            shell.owner = 0;
             shell.rc = std::sync::atomic::AtomicU32::new(1);
             shell.magic = BYTES_MAGIC;
             Ok(Box::into_raw(shell) as i64)
@@ -257,6 +305,7 @@ pub(crate) fn pith_bytes_build_with<E>(
             shell.data.clear();
             shell.data_ptr = std::ptr::null();
             shell.data_len = 0;
+            shell.owner = 0;
             shell.magic = 0;
             if !crate::quarantine::on() {
                 let cap = shell.data.capacity();
@@ -452,9 +501,12 @@ unsafe fn bytes_free_last<const HOOKED: bool>(ptr: *mut PithBytes) {
         crate::perf_count(&crate::PERF_BYTES_FREES, 1);
     }
     // SAFETY: Last reference was released and no borrow of `ptr` remains live.
-    unsafe {
+    let owner = unsafe {
+        let owner = (*ptr).owner;
+        (*ptr).owner = 0;
         // scrub the magic so stale handles fail the validity check
         (*ptr).magic = 0;
+        let mut recycled = false;
         if !HOOKED || !crate::quarantine::on() {
             let cap = (*ptr).data.capacity();
             (*ptr).data_ptr = std::ptr::null();
@@ -462,11 +514,10 @@ unsafe fn bytes_free_last<const HOOKED: bool>(ptr: *mut PithBytes) {
             if cap > BYTES_SMALL_POOL_MAX_CAP && cap <= BYTES_POOL_MAX_CAP {
                 (*ptr).data.clear();
                 if crate::runtime_core::pool::bytes_large_shell_pool_return(ptr as *mut u8) {
-                    return;
-                }
-                (*ptr).data = Vec::new();
-                if crate::runtime_core::pool::bytes_shell_pool_return(ptr as *mut u8) {
-                    return;
+                    recycled = true;
+                } else {
+                    (*ptr).data = Vec::new();
+                    recycled = crate::runtime_core::pool::bytes_shell_pool_return(ptr as *mut u8);
                 }
             } else {
                 if cap > BYTES_POOL_MAX_CAP {
@@ -474,20 +525,26 @@ unsafe fn bytes_free_last<const HOOKED: bool>(ptr: *mut PithBytes) {
                 } else {
                     (*ptr).data.clear();
                 }
-                if crate::runtime_core::pool::bytes_shell_pool_return(ptr as *mut u8) {
-                    return;
-                }
+                recycled = crate::runtime_core::pool::bytes_shell_pool_return(ptr as *mut u8);
             }
         }
-        if HOOKED {
-            crate::quarantine::free_box(
-                ptr,
-                std::ptr::addr_of_mut!((*ptr).magic),
-                crate::quarantine::Kind::Bytes,
-            );
-        } else {
-            drop(Box::from_raw(ptr));
+        if !recycled {
+            if HOOKED {
+                crate::quarantine::free_box(
+                    ptr,
+                    std::ptr::addr_of_mut!((*ptr).magic),
+                    crate::quarantine::Kind::Bytes,
+                );
+            } else {
+                drop(Box::from_raw(ptr));
+            }
         }
+        owner
+    };
+    if owner != 0 {
+        // SAFETY: `owner` is the flat root `PithBytes` (always `owner == 0`) retained
+        // when this view was created, so release depth is at most 1.
+        unsafe { bytes_release_impl::<HOOKED>(owner) };
     }
 }
 

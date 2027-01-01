@@ -1,8 +1,8 @@
-# std.debug - runtime stack trace helpers
-#
-# Functions:
+# std.debug - runtime stack trace and process memory helpers
 #   backtrace() -> String              Return the caller's current call stack trace
 #   last_error_backtrace() -> String   Return the trace captured by the last trapped isolate_call
+
+import std.c as c
 
 # Return a formatted stack trace of the caller's current call stack, or an
 # empty string if symbol metadata is unavailable.
@@ -14,3 +14,39 @@ pub fn backtrace() -> String:
 # last isolated call succeeded or `PITH_BACKTRACE=0` is set.
 pub fn last_error_backtrace() -> String:
     return backtrace_last_error()
+
+extern "pith":
+    fn pith_process_memory_stats(out_rss: Pointer, out_virt: Pointer) -> Int
+
+# Snapshot of process memory usage reported by the operating system.
+pub struct MemoryStats:
+    pub rss_bytes: Int
+    pub virt_bytes: Int
+
+# Return current process resident set size and virtual memory size in bytes.
+pub fn memory_stats() -> MemoryStats:
+    buf := c.buffer(16) catch:
+        return MemoryStats(rss_bytes: 0, virt_bytes: 0)
+    ptr := buf.pointer()
+    if (unsafe pith_process_memory_stats(ptr, ptr.offset(8))) != 0:
+        return MemoryStats(rss_bytes: 0, virt_bytes: 0)
+    unsafe:
+        rss := ptr.load[Int](0)
+        virt := ptr.load[Int](8)
+        return MemoryStats(rss_bytes: rss, virt_bytes: virt)
+
+test "memory_stats reports positive rss and virtual memory":
+    stats := memory_stats()
+    assert(stats.rss_bytes > 0)
+    assert(stats.virt_bytes >= stats.rss_bytes)
+
+test "memory_stats remains valid after allocating a multi-megabyte buffer":
+    before := memory_stats()
+    assert(before.rss_bytes > 0)
+    assert(before.virt_bytes >= before.rss_bytes)
+
+    buf := "a".repeat(4 * 1024 * 1024)
+    after := memory_stats()
+    assert_eq(buf.len(), 4 * 1024 * 1024)
+    assert(after.rss_bytes > 0)
+    assert(after.virt_bytes >= after.rss_bytes)

@@ -1,0 +1,185 @@
+# Verify cross-module inline-map and Map.scan RC classification when the importing
+# module defines unboxed enums sharing names with imported structs and boxed enums.
+
+import inline_map_enum_collision_mod as a
+
+enum Kind:
+    A
+    B
+
+enum Tag:
+    P
+    Q
+
+fn consume_label(s: String) -> Int:
+    return s.len()
+
+fn check_local_enums():
+    lk := Kind.B
+    lt := Tag.Q
+    assert(lk == Kind.B)
+    assert(lt == Tag.Q)
+
+fn test_borrowed_insert_and_remove():
+    borrowed_k := a.make_kind("borrowed", "kind")
+    mut m: Map[String, a.Entry] := {}
+    m["x"] = a.Entry(k: borrowed_k, n: 1)
+    m.remove("x")
+    assert_eq(borrowed_k.label, "borrowed-kind")
+    assert_eq(consume_label(borrowed_k.label), 13)
+
+    borrowed_t := a.make_tag("borrowed", "tag")
+    mut mt: Map[String, a.TagEntry] := {}
+    mt["x"] = a.TagEntry(t: borrowed_t, n: 2)
+    mt.remove("x")
+    assert_eq(borrowed_t.text(), "borrowed-tag")
+
+fn test_preloaded_if_let_remove():
+    mut m: Map[String, a.Entry] := {}
+    m["x"] = a.Entry(k: a.make_kind("preload", "kind"), n: 10)
+    mut got := ""
+    if let e = m.get("x"):
+        m.remove("x")
+        got = e.k.label + ":" + e.n.to_string()
+    assert_eq(got, "preload-kind:10")
+    assert_eq(m.len(), 0)
+
+    mut mt: Map[String, a.TagEntry] := {}
+    mt["x"] = a.TagEntry(t: a.make_tag("preload", "tag"), n: 20)
+    mut got_t := ""
+    if let e = mt.get("x"):
+        mt.remove("x")
+        got_t = e.t.text() + ":" + e.n.to_string()
+    assert_eq(got_t, "preload-tag:20")
+    assert_eq(mt.len(), 0)
+
+fn test_temp_map_inline_field_read():
+    lbl := a.make_map()["x"].k.label
+    assert_eq(lbl, "temp-kind")
+    assert_eq(consume_label(a.make_map()["x"].k.label), 9)
+
+    txt := a.make_tag_map()["x"].t.text()
+    assert_eq(txt, "temp-tag")
+
+fn test_inline_boxed_reads_no_leak():
+    mut m: Map[String, a.Entry] := {}
+    m["a"] = a.Entry(k: a.make_kind("box", "a"), n: 1)
+    m["b"] = a.Entry(k: a.make_kind("box", "b"), n: 2)
+    m["c"] = a.Entry(k: a.make_kind("box", "c"), n: 3)
+
+    # Boxed get (value escapes if-let instead of field-only preload)
+    got_opt := m.get("a")
+    if let e = got_opt:
+        assert_eq(e.k.label, "box-a")
+        assert_eq(e.n, 1)
+    else:
+        assert(false)
+
+    # Boxed replace
+    old_opt := m.replace("a", a.Entry(k: a.make_kind("box", "a2"), n: 11))
+    if let old = old_opt:
+        assert_eq(old.k.label, "box-a")
+        assert_eq(old.n, 1)
+    else:
+        assert(false)
+
+    # Boxed values
+    vals := m.values()
+    assert_eq(vals.len(), 3)
+    mut sum_n := 0
+    for v in vals:
+        sum_n += v.n
+        assert(v.k.label.starts_with("box-"))
+    assert_eq(sum_n, 16)
+
+    # Boxed scan on inline map
+    mut cursor := 0
+    mut scanned := 0
+    while true:
+        (next_c, batch) := m.scan(cursor, 2)
+        for pair in batch:
+            (_, entry) := pair
+            assert(entry.k.label.starts_with("box-"))
+            scanned += 1
+        cursor = next_c
+        if cursor == 0:
+            break
+    assert_eq(scanned, 3)
+
+    # Boxed pop
+    popped := m.pop("b")
+    if let e = popped:
+        assert_eq(e.k.label, "box-b")
+    else:
+        assert(false)
+
+    # Boxed take
+    taken := m.take("c")
+    assert_eq(taken.k.label, "box-c")
+    assert_eq(taken.n, 3)
+    assert_eq(m.len(), 1)
+
+    # Same boxed-read checks for TagEntry (boxed enum payload)
+    mut mt: Map[String, a.TagEntry] := {}
+    mt["a"] = a.TagEntry(t: a.make_tag("tbox", "a"), n: 1)
+    mt["b"] = a.TagEntry(t: a.make_tag("tbox", "b"), n: 2)
+    if let old_t = mt.replace("a", a.TagEntry(t: a.make_tag("tbox", "a2"), n: 5)):
+        assert_eq(old_t.t.text(), "tbox-a")
+    else:
+        assert(false)
+    tvals := mt.values()
+    assert_eq(tvals.len(), 2)
+    (_, tbatch) := mt.scan(0, 10)
+    assert_eq(tbatch.len(), 2)
+    if let pt = mt.pop("b"):
+        assert_eq(pt.t.text(), "tbox-b")
+    else:
+        assert(false)
+    tt := mt.take("a")
+    assert_eq(tt.t.text(), "tbox-a2")
+
+fn test_boxed_map_scan_same_name_enum():
+    # Boxed Map[String, a.Kind] built in helper and in main, scanned in main
+    bm := a.make_kind_map()
+    mut cursor := 0
+    mut seen := 0
+    while true:
+        (next_c, batch) := bm.scan(cursor, 1)
+        for pair in batch:
+            (_, kv) := pair
+            assert(kv.label.starts_with("scan-"))
+            seen += 1
+        cursor = next_c
+        if cursor == 0:
+            break
+    assert_eq(seen, 2)
+
+    # Also test direct index store, insert, and scan on Map[String, a.Kind] created in main
+    mut local_bm: Map[String, a.Kind] := {}
+    local_bm["k1"] = a.make_kind("local", "one")
+    local_bm.insert("k2", a.make_kind("local", "two"))
+    (_, lbatch) := local_bm.scan(0, 10)
+    assert_eq(lbatch.len(), 2)
+
+    # Boxed Map[String, a.Tag] scanned in main
+    tm := a.make_tag_boxed_map()
+    (_, tbatch) := tm.scan(0, 10)
+    assert_eq(tbatch.len(), 2)
+    for pair in tbatch:
+        (_, tv) := pair
+        assert(tv.text().starts_with("scan-"))
+
+fn run_all():
+    check_local_enums()
+    test_borrowed_insert_and_remove()
+    test_preloaded_if_let_remove()
+    test_temp_map_inline_field_read()
+    test_inline_boxed_reads_no_leak()
+    test_boxed_map_scan_same_name_enum()
+
+fn main():
+    run_all()
+    print("inline_map_enum_collision=ok")
+
+test "cross-module inline map and scan RC classification with colliding unboxed enum":
+    run_all()

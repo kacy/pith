@@ -519,6 +519,22 @@ pub fn place_of_text(map: Table, start: Pointer, count: Int, adds: Bool) -> Poin
                 return if adds: value_at(map, add_entry(map, hash, at.wrapping_add(empty.trailing_zeros()), one, two, three)) else: Pointer(0)
         return place_in(map, seek_words(map, hash, one, two, three, adds), adds)
 
+# where the value goes for a key that isn't a String of its own. probes once on both
+# hits and misses, and only allocates a String for a long key that the map doesn't have.
+pub unsafe fn place_of_part(map: Table, start: Pointer, count: Int) -> Pointer:
+    if count <= SHORT:
+        return place_of_text(map, start, count, true)
+    hash := pith_hash_text(start, count)
+    mut slot := seek_alike(map, hash, count, 0)
+    if slot >= 0 and not has_bytes(map, slot, start, count):
+        slot = seek_hashed(map, hash, start, count)
+    if slot >= 0:
+        return value_at(map, slot)
+    text := pith_string_copy(start, count)
+    added := add_entry(map, hash, bit_not(slot), text.address(), count, long_word(hash))
+    pith_cstring_release(text)
+    return value_at(map, added)
+
 # the place that a search gave as a slot
 fn place_in(map: Table, slot: Int, adds: Bool) -> Pointer:
     if slot >= 0:
@@ -1436,6 +1452,25 @@ unsafe fn insert_long_inline(mut map: Table, start: Pointer, count: Int, fields:
     map.shape = bit_or(map.shape, KEEPS)
     entry := new_entry(map, hash, bit_not(slot))
     entry.store[Pointer](start)
+    entry.store[Int](count, 8)
+    entry.store[Int](long_word(hash), 16)
+    store_fields(entry.offset(TEXT), fields, map.layout, retains)
+
+# store inline fields for a key that isn't a String of its own in a single probe,
+# allocating a String only for a long key that the map doesn't have.
+pub unsafe fn insert_part_inline(mut map: Table, start: Pointer, count: Int, fields: Pointer, retains: Bool):
+    if count <= SHORT:
+        insert_text_inline(map, start, count, fields, retains)
+        return
+    hash := pith_hash_text(start, count)
+    slot := seek_hashed_inline(map, hash, start, count)
+    if slot >= 0:
+        put_inline(map, inline_entry_at(map, slot).offset(TEXT), fields, retains)
+        return
+    text := pith_string_copy(start, count)
+    map.shape = bit_or(map.shape, KEEPS)
+    entry := new_entry(map, hash, bit_not(slot))
+    entry.store[Pointer](text)
     entry.store[Int](count, 8)
     entry.store[Int](long_word(hash), 16)
     store_fields(entry.offset(TEXT), fields, map.layout, retains)

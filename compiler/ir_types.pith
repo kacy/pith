@@ -3,8 +3,9 @@
 
 from ast import get_node, Node, strip_generic_params, node_value
 from checker import c_get_expr_type, c_is_interface_value_type
+from checker_tables import struct_default_of_tid
 from lexer import int_literal_value
-from types import TypeKind, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, stored_bytes, TID_NONE
+from types import TypeKind, get_type_info, get_type_name, lookup_declared_type_id, lookup_type_id, stored_bytes, TID_BYTES, TID_ERR, TID_NONE, TID_STRING, TID_VOID
 from ir_common import ir_import_impl_method_name
 from ir_ast_helpers import ir_unwrap_pub_node
 from ir_metadata import ir_is_list_type, ir_is_map_type, ir_is_set_type, ir_is_float_returning_func, ir_is_bool_returning_func, ir_is_int_returning_func, ir_is_string_returning_func, ir_is_bytes_returning_func, ir_is_list_returning_func, ir_is_list_string_returning_func, ir_is_string_returning_method
@@ -499,10 +500,17 @@ pub fn ir_struct_field_default_node(struct_name: String, field_name: String) -> 
     return ir_struct_field_default_nodes.get_default(key, -1)
 
 # the default expressions of the fields of the struct `tid`: what runs when one is built without
-# some of its fields.
+# some of its fields. checks tid-keyed defaults first so same-named structs across modules do not collide.
 pub fn ir_field_default_nodes(tid: Int) -> List[Int]:
     info := get_type_info(tid)
-    return info.fields.map(fn(field: String) => ir_struct_field_default_node(info.name, field)).filter(fn(node: Int) => node >= 0)
+    mut nodes: List[Int] := []
+    for field in info.fields:
+        mut node := struct_default_of_tid(tid, field)
+        if node < 0:
+            node = ir_struct_field_default_node(info.name, field)
+        if node >= 0:
+            nodes.push(node)
+    return nodes
 
 # true when `type_hint` names a tag-only enum (lowered as a plain integer).
 pub fn ir_unboxed_enum_hint(type_hint: String) -> Bool:
@@ -561,6 +569,35 @@ pub fn ir_rc_kind(type_hint: String) -> String:
     if inst_tid >= 0 and get_type_info(inst_tid).kind == TypeKind.Struct:
         return "struct"
     return ""
+
+# Reference-counting kind for a checker type id, or "" for non-RC types.
+# Inspects TypeInfo directly so cross-module types never drift against same-named local enums.
+pub fn ir_rc_kind_for_tid(tid: Int) -> String:
+    if tid < 0 or tid == TID_VOID or tid == TID_NONE or tid == TID_ERR:
+        return ""
+    if tid == TID_STRING:
+        return "string"
+    if tid == TID_BYTES:
+        return "bytes"
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Primitive | TypeKind.Array | TypeKind.Task | TypeKind.Error => return ""
+        TypeKind.Optional | TypeKind.Result | TypeKind.Tuple => return "tuple"
+        TypeKind.List => return "list"
+        TypeKind.Channel => return "channel"
+        TypeKind.Map | TypeKind.Set => return "struct"
+        TypeKind.Function => return "closure"
+        TypeKind.Enum =>
+            for vlist in info.variant_types:
+                if vlist.len() > 0:
+                    return "struct"
+            return ""
+        TypeKind.Struct =>
+            if c_is_interface_value_type(tid):
+                return "struct"
+            if ir_sync_type_hint(info.name):
+                return "sync"
+            return "struct"
 
 # boxed-enum equality helper symbol for a resolved type id, or "" when `tid`
 # is not a boxed enum. generic enum instances register a per-instance helper so

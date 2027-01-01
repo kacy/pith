@@ -138,6 +138,7 @@ pub mod crypto;
 pub mod encoding;
 pub mod hash_blocks;
 pub mod json;
+mod simd_f32;
 // `std.compress.zstd` calls libzstd from Pith, and this is what puts it into
 // the runtime library.
 extern crate zstd_sys as _;
@@ -162,6 +163,7 @@ pub use network::*;
 pub use perf::*;
 pub use platform::*;
 pub use runtime_core::*;
+pub use simd_f32::*;
 pub use strings::*;
 
 pub(crate) use runtime_core::{pith_copy_bytes_to_cstring, pith_cstring_empty};

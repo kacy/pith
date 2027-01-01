@@ -1495,3 +1495,81 @@ fn lazy_armed_task_runs_parks_detaches_and_releases_closure_without_leaks() {
 
     set_current_worker(None);
 }
+
+#[test]
+fn alloc_id_returns_extra_ids_to_shared_during_os_thread_teardown() {
+    let _guard = PREEMPT_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    set_current_worker(None);
+
+    // Ensure SHARED_IDS has more than WORKER_IDS_REFILL real IDs so alloc_id()
+    // takes the shared-pool refill path during OS thread teardown.
+    let mut seeded = Vec::new();
+    for _ in 0..48 {
+        seeded.push(alloc_id());
+    }
+    return_ids_to_shared(seeded);
+
+    let ran_drop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let before_len = std::sync::Arc::new(AtomicUsize::new(0));
+    let after_len = std::sync::Arc::new(AtomicUsize::new(0));
+    let taken_id = std::sync::Arc::new(AtomicUsize::new(0));
+
+    struct TeardownProbe {
+        ran_drop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        before_len: std::sync::Arc<AtomicUsize>,
+        after_len: std::sync::Arc<AtomicUsize>,
+        taken_id: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl Drop for TeardownProbe {
+        fn drop(&mut self) {
+            // POOL_SLOT was initialized after PROBE, so POOL_SLOT has already dropped
+            // and marked POOL_SLOT_FAST as released.
+            assert!(
+                crate::runtime_core::pool::with_os_green_cache(|_, _| ()).is_none(),
+                "expected OS pool slot to be released during thread teardown"
+            );
+            let before = lock_ids().len();
+            assert!(before >= 32, "expected refillable shared pool, got {before}");
+            self.before_len.store(before, AtomicOrdering::SeqCst);
+            let id = alloc_id();
+            let after = lock_ids().len();
+            self.after_len.store(after, AtomicOrdering::SeqCst);
+            self.taken_id.store(id, AtomicOrdering::SeqCst);
+            self.ran_drop.store(true, AtomicOrdering::SeqCst);
+        }
+    }
+
+    let ran_clone = ran_drop.clone();
+    let before_clone = before_len.clone();
+    let after_clone = after_len.clone();
+    let taken_clone = taken_id.clone();
+
+    std::thread::spawn(move || {
+        thread_local! {
+            static PROBE: std::cell::RefCell<Option<TeardownProbe>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        // Register PROBE first so its Drop runs after POOL_SLOT's Drop.
+        PROBE.with(|cell| {
+            *cell.borrow_mut() = Some(TeardownProbe {
+                ran_drop: ran_clone,
+                before_len: before_clone,
+                after_len: after_clone,
+                taken_id: taken_clone,
+            });
+        });
+        // Initialize POOL_SLOT on this thread so it drops first on thread exit.
+        assert!(crate::runtime_core::pool::with_os_green_cache(|_, _| ()).is_some());
+    })
+    .join()
+    .unwrap();
+
+    assert!(ran_drop.load(AtomicOrdering::SeqCst));
+    let before = before_len.load(AtomicOrdering::SeqCst);
+    let after = after_len.load(AtomicOrdering::SeqCst);
+    // Only the single returned ID should be removed; all extra refill IDs must
+    // be returned to SHARED_IDS rather than dropped on the floor.
+    assert_eq!(after + 1, before);
+    return_ids_to_shared(std::iter::once(taken_id.load(AtomicOrdering::SeqCst)));
+}

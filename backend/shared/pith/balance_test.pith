@@ -765,3 +765,16 @@ test "a temp that nothing reads again owns no count":
         "label L1; iconst 99 0; ret 99; endfunc"
     ])
     assert_eq(outcome(leaked)!, "1 unbalanced")
+
+test "map_insert_span consumes its value only when kind is nonzero":
+    span := fn(kind: Int, release_after: Bool) => text_of([
+        "func span_store 3 void; param m word; param start word; param n word; mark kind m map; mark kind start int; mark kind n int",
+        "load 1 m; load 2 start; iconst 3 4; load 4 n; call 5 format_int string 1 4; iconst 6 {kind}",
+        "call 7 map_insert_span void 5 1 2 3 5 6",
+        if release_after: "call 8 pith_cstring_release void 1 5; iconst 99 0; ret 99; endfunc" else: "iconst 99 0; ret 99; endfunc"
+    ])
+    # kind != 0 takes ownership of register 5
+    assert_eq(outcome(span(1, false))!, "1 balanced")
+    # kind == 0 does not take ownership of register 5, so omitting release leaks and releasing balances
+    assert_eq(outcome(span(0, false))!, "1 unbalanced")
+    assert_eq(outcome(span(0, true))!, "1 balanced")

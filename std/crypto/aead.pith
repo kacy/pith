@@ -1,14 +1,21 @@
 # std.crypto.aead - authenticated encryption helpers
 #
 # the runtime has the ciphers. this module checks what they get, and makes room for what
-# they write.
+# they write. Use the reusable cipher types (Aes128Gcm, Aes256Gcm, ChaCha20Poly1305)
+# when sealing or opening many messages under the same key so key expansion runs once.
 
 import std.bytes as bytes
 import std.encoding as encoding
+import std.crypto.secret as secret
 
 extern "pith":
     fn pith_aead_seal(cipher: Int, key: Bytes, nonce: Bytes, aad: Bytes, aad_len: Int, plaintext: Bytes, plaintext_len: Int, sealed: Pointer) -> Int
     fn pith_aead_open(cipher: Int, key: Bytes, nonce: Bytes, aad: Bytes, aad_len: Int, ciphertext: Bytes, plaintext_len: Int, plaintext: Pointer) -> Int
+    fn pith_aead_key_new(cipher: Int, key_ptr: Pointer, key_len: Int) -> Int
+    fn pith_aead_key_close(handle: Int)
+    fn pith_aead_key_drop(handle: Int)
+    fn pith_aead_key_seal_raw(handle: Int, nonce_ptr: Pointer, nonce_len: Int, aad_ptr: Pointer, aad_len: Int, pt_ptr: Pointer, pt_len: Int, out_ptr: Pointer) -> Int
+    fn pith_aead_key_open_raw(handle: Int, nonce_ptr: Pointer, nonce_len: Int, aad_ptr: Pointer, aad_len: Int, ct_ptr: Pointer, ct_len: Int, out_ptr: Pointer) -> Int
     fn pith_bytes_new(length: Int) -> Bytes
 
 # a cipher, with its number in the runtime and the length of its keys
@@ -23,6 +30,7 @@ CHACHA20_POLY1305 := Cipher("chacha20-poly1305", 3, 32)
 
 NONCE_LEN := 12
 TAG_LEN := 16
+MAX_SEAL_LEN := 9223372036854775791
 
 impl Cipher:
     # the runtime reads as many bytes as a key and a nonce of this cipher have
@@ -48,6 +56,253 @@ impl Cipher:
             if unsafe pith_aead_open(self.id, key, nonce, aad, aad.len(), ciphertext, size, plaintext.pointer()) != 0:
                 return plaintext
         fail "{self.name} open failed"
+
+# Shared handle for a pre-expanded runtime AEAD key. Thread-safe across tasks
+# with lock-free close protection and automatic teardown on Drop.
+struct KeyHandle:
+    name: String
+    handle: Int
+
+fn new_key_from_bytes(cipher: Cipher, key: Bytes) -> KeyHandle!:
+    if key.len() != cipher.key_len:
+        fail "{cipher.name} key must be {cipher.key_len} bytes"
+    handle := unsafe pith_aead_key_new(cipher.id, key.pointer(), key.len())
+    if handle == 0:
+        fail "{cipher.name} key expansion failed"
+    return KeyHandle(cipher.name, handle)
+
+fn new_key_from_secret(cipher: Cipher, key: secret.SecretBytes) -> KeyHandle!:
+    (ptr, length) := (unsafe key.ptr_and_len())!
+    if length != cipher.key_len:
+        fail "{cipher.name} key must be {cipher.key_len} bytes"
+    handle := unsafe pith_aead_key_new(cipher.id, ptr, length)
+    if handle == 0:
+        fail "{cipher.name} key expansion failed"
+    return KeyHandle(cipher.name, handle)
+
+impl KeyHandle:
+    fn seal(nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
+        if nonce.len() != NONCE_LEN:
+            fail "{self.name} nonce must be {NONCE_LEN} bytes"
+        pt_len := plaintext.len()
+        if pt_len > MAX_SEAL_LEN:
+            fail "{self.name} plaintext too large"
+        sealed := unsafe pith_bytes_new(pt_len + TAG_LEN)
+        src := if pt_len == 0: Pointer(0) else: plaintext.pointer()
+        aad_ptr := if aad.len() == 0: Pointer(0) else: aad.pointer()
+        wrote := unsafe pith_aead_key_seal_raw(self.handle, nonce.pointer(), nonce.len(), aad_ptr, aad.len(), src, pt_len, sealed.pointer())
+        if wrote == -2:
+            fail "{self.name} cipher is closed"
+        if wrote < 0:
+            fail "{self.name} seal failed"
+        return sealed
+
+    fn open(nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes!:
+        if nonce.len() != NONCE_LEN:
+            fail "{self.name} nonce must be {NONCE_LEN} bytes"
+        ct_len := ciphertext.len()
+        if ct_len < TAG_LEN:
+            fail "{self.name} open failed"
+        pt_len := ct_len - TAG_LEN
+        aad_ptr := if aad.len() == 0: Pointer(0) else: aad.pointer()
+        if pt_len == 0:
+            wrote := unsafe pith_aead_key_open_raw(self.handle, nonce.pointer(), nonce.len(), aad_ptr, aad.len(), ciphertext.pointer(), ct_len, Pointer(0))
+            if wrote == -2:
+                fail "{self.name} cipher is closed"
+            if wrote < 0:
+                fail "{self.name} open failed"
+            return bytes.empty()
+        plaintext := unsafe pith_bytes_new(pt_len)
+        wrote := unsafe pith_aead_key_open_raw(self.handle, nonce.pointer(), nonce.len(), aad_ptr, aad.len(), ciphertext.pointer(), ct_len, plaintext.pointer())
+        if wrote == -2:
+            fail "{self.name} cipher is closed"
+        if wrote < 0:
+            fail "{self.name} open failed"
+        return plaintext
+
+    fn seal_range_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, data: Bytes, start: Int, len: Int) -> Int!:
+        if nonce.len() != NONCE_LEN:
+            fail "{self.name} nonce must be {NONCE_LEN} bytes"
+        if start < 0 or len < 0 or start > data.len() or len > data.len() - start:
+            fail "{self.name} data range out of bounds"
+        if len > MAX_SEAL_LEN:
+            fail "{self.name} plaintext too large"
+        need := len + TAG_LEN
+        dst := unsafe out.room(need)
+        if dst.is_null():
+            fail "{self.name} seal failed: out of memory"
+        src := if len == 0: Pointer(0) else: data.pointer().offset(start)
+        aad_ptr := if aad.len() == 0: Pointer(0) else: aad.pointer()
+        wrote := unsafe pith_aead_key_seal_raw(self.handle, nonce.pointer(), nonce.len(), aad_ptr, aad.len(), src, len, dst)
+        if wrote == -2:
+            fail "{self.name} cipher is closed"
+        if wrote < 0:
+            fail "{self.name} seal failed"
+        unsafe out.grew(wrote)
+        return wrote
+
+    fn open_range_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, data: Bytes, start: Int, len: Int) -> Int!:
+        if nonce.len() != NONCE_LEN:
+            fail "{self.name} nonce must be {NONCE_LEN} bytes"
+        if start < 0 or len < 0 or start > data.len() or len > data.len() - start:
+            fail "{self.name} data range out of bounds"
+        if len < TAG_LEN:
+            fail "{self.name} open failed"
+        pt_len := len - TAG_LEN
+        mut dst := Pointer(0)
+        if pt_len > 0:
+            dst = unsafe out.room(pt_len)
+            if dst.is_null():
+                fail "{self.name} open failed: out of memory"
+        src := data.pointer().offset(start)
+        aad_ptr := if aad.len() == 0: Pointer(0) else: aad.pointer()
+        wrote := unsafe pith_aead_key_open_raw(self.handle, nonce.pointer(), nonce.len(), aad_ptr, aad.len(), src, len, dst)
+        if wrote == -2:
+            fail "{self.name} cipher is closed"
+        if wrote < 0:
+            fail "{self.name} open failed"
+        if wrote > 0:
+            unsafe out.grew(wrote)
+        return wrote
+
+    fn close():
+        unsafe pith_aead_key_close(self.handle)
+
+impl Drop for KeyHandle:
+    fn drop():
+        unsafe pith_aead_key_drop(self.handle)
+
+# Reusable pre-expanded AES-128-GCM cipher. Safe to share across tasks;
+# releases its key material on close() or when the last reference drops.
+pub struct Aes128Gcm:
+    inner: KeyHandle
+
+# Reusable pre-expanded AES-256-GCM cipher. Safe to share across tasks;
+# releases its key material on close() or when the last reference drops.
+pub struct Aes256Gcm:
+    inner: KeyHandle
+
+# Reusable pre-expanded ChaCha20-Poly1305 cipher. Safe to share across tasks;
+# releases its key material on close() or when the last reference drops.
+pub struct ChaCha20Poly1305:
+    inner: KeyHandle
+
+# Create a pre-expanded AES-128-GCM cipher from a 16-byte key.
+pub fn aes_128_gcm(key: Bytes) -> Aes128Gcm!:
+    return Aes128Gcm(new_key_from_bytes(AES_128_GCM, key)!)
+
+# Create a pre-expanded AES-128-GCM cipher directly from a 16-byte SecretBytes key.
+pub fn aes_128_gcm_secret(key: secret.SecretBytes) -> Aes128Gcm!:
+    return Aes128Gcm(new_key_from_secret(AES_128_GCM, key)!)
+
+# Create a pre-expanded AES-256-GCM cipher from a 32-byte key.
+pub fn aes_256_gcm(key: Bytes) -> Aes256Gcm!:
+    return Aes256Gcm(new_key_from_bytes(AES_256_GCM, key)!)
+
+# Create a pre-expanded AES-256-GCM cipher directly from a 32-byte SecretBytes key.
+pub fn aes_256_gcm_secret(key: secret.SecretBytes) -> Aes256Gcm!:
+    return Aes256Gcm(new_key_from_secret(AES_256_GCM, key)!)
+
+# Create a pre-expanded ChaCha20-Poly1305 cipher from a 32-byte key.
+pub fn chacha20_poly1305(key: Bytes) -> ChaCha20Poly1305!:
+    return ChaCha20Poly1305(new_key_from_bytes(CHACHA20_POLY1305, key)!)
+
+# Create a pre-expanded ChaCha20-Poly1305 cipher directly from a 32-byte SecretBytes key.
+pub fn chacha20_poly1305_secret(key: secret.SecretBytes) -> ChaCha20Poly1305!:
+    return ChaCha20Poly1305(new_key_from_secret(CHACHA20_POLY1305, key)!)
+
+impl Aes128Gcm:
+    # Seal plaintext and return ciphertext followed by the 16-byte tag.
+    pub fn seal(nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
+        return self.inner.seal(nonce, aad, plaintext)
+
+    # Open ciphertext with its 16-byte tag appended and return plaintext.
+    pub fn open(nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes!:
+        return self.inner.open(nonce, aad, ciphertext)
+
+    # Append ciphertext and 16-byte tag directly into `out`, returning bytes written.
+    pub fn seal_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Int!:
+        return self.inner.seal_range_into(out, nonce, aad, plaintext, 0, plaintext.len())
+
+    # Append decrypted plaintext directly into `out`, returning bytes written.
+    # On authentication failure, `out` keeps its length and scratch bytes are wiped.
+    pub fn open_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Int!:
+        return self.inner.open_range_into(out, nonce, aad, ciphertext, 0, ciphertext.len())
+
+    # Seal `data[start..start + len)` directly into `out` without slicing `data`.
+    pub fn seal_range_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, data: Bytes, start: Int, len: Int) -> Int!:
+        return self.inner.seal_range_into(out, nonce, aad, data, start, len)
+
+    # Open `data[start..start + len)` directly into `out` without slicing `data`.
+    # On authentication failure, `out` keeps its length and scratch bytes are wiped.
+    pub fn open_range_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, data: Bytes, start: Int, len: Int) -> Int!:
+        return self.inner.open_range_into(out, nonce, aad, data, start, len)
+
+    # Close the cipher and drop its key schedule. Safe to call more than once.
+    pub fn close():
+        self.inner.close()
+
+impl Aes256Gcm:
+    # Seal plaintext and return ciphertext followed by the 16-byte tag.
+    pub fn seal(nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
+        return self.inner.seal(nonce, aad, plaintext)
+
+    # Open ciphertext with its 16-byte tag appended and return plaintext.
+    pub fn open(nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes!:
+        return self.inner.open(nonce, aad, ciphertext)
+
+    # Append ciphertext and 16-byte tag directly into `out`, returning bytes written.
+    pub fn seal_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Int!:
+        return self.inner.seal_range_into(out, nonce, aad, plaintext, 0, plaintext.len())
+
+    # Append decrypted plaintext directly into `out`, returning bytes written.
+    # On authentication failure, `out` keeps its length and scratch bytes are wiped.
+    pub fn open_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Int!:
+        return self.inner.open_range_into(out, nonce, aad, ciphertext, 0, ciphertext.len())
+
+    # Seal `data[start..start + len)` directly into `out` without slicing `data`.
+    pub fn seal_range_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, data: Bytes, start: Int, len: Int) -> Int!:
+        return self.inner.seal_range_into(out, nonce, aad, data, start, len)
+
+    # Open `data[start..start + len)` directly into `out` without slicing `data`.
+    # On authentication failure, `out` keeps its length and scratch bytes are wiped.
+    pub fn open_range_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, data: Bytes, start: Int, len: Int) -> Int!:
+        return self.inner.open_range_into(out, nonce, aad, data, start, len)
+
+    # Close the cipher and drop its key schedule. Safe to call more than once.
+    pub fn close():
+        self.inner.close()
+
+impl ChaCha20Poly1305:
+    # Seal plaintext and return ciphertext followed by the 16-byte tag.
+    pub fn seal(nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
+        return self.inner.seal(nonce, aad, plaintext)
+
+    # Open ciphertext with its 16-byte tag appended and return plaintext.
+    pub fn open(nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Bytes!:
+        return self.inner.open(nonce, aad, ciphertext)
+
+    # Append ciphertext and 16-byte tag directly into `out`, returning bytes written.
+    pub fn seal_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Int!:
+        return self.inner.seal_range_into(out, nonce, aad, plaintext, 0, plaintext.len())
+
+    # Append decrypted plaintext directly into `out`, returning bytes written.
+    # On authentication failure, `out` keeps its length and scratch bytes are wiped.
+    pub fn open_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, ciphertext: Bytes) -> Int!:
+        return self.inner.open_range_into(out, nonce, aad, ciphertext, 0, ciphertext.len())
+
+    # Seal `data[start..start + len)` directly into `out` without slicing `data`.
+    pub fn seal_range_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, data: Bytes, start: Int, len: Int) -> Int!:
+        return self.inner.seal_range_into(out, nonce, aad, data, start, len)
+
+    # Open `data[start..start + len)` directly into `out` without slicing `data`.
+    # On authentication failure, `out` keeps its length and scratch bytes are wiped.
+    pub fn open_range_into(out: bytes.ByteBuffer, nonce: Bytes, aad: Bytes, data: Bytes, start: Int, len: Int) -> Int!:
+        return self.inner.open_range_into(out, nonce, aad, data, start, len)
+
+    # Close the cipher and drop its key schedule. Safe to call more than once.
+    pub fn close():
+        self.inner.close()
 
 # seal with aes-128-gcm. the result is ciphertext followed by the 16 byte tag.
 pub fn aes_128_gcm_seal(key: Bytes, nonce: Bytes, aad: Bytes, plaintext: Bytes) -> Bytes!:
@@ -123,3 +378,192 @@ test "a ciphertext that is shorter than a tag does not open":
         short := bytes.from_string_utf8("0123456789abcdef").slice(0, size)
         opened := aes_128_gcm_open(key, nonce, bytes.empty(), short)
         assert(opened.is_err and opened.err == "aes-128-gcm open failed")
+
+test "stateful ciphers match one-shot vectors and accept SecretBytes keys":
+    nonce := encoding.from_hex("000000000000000000000000")!
+    aad := bytes.from_string_utf8("frame-hdr")
+    pt := bytes.from_string_utf8("stateful aead payload")
+
+    k128 := encoding.from_hex("00000000000000000000000000000000")!
+    s128 := secret.from_bytes(k128)!
+    c128 := aes_128_gcm_secret(s128)!
+    s128.wipe()
+    assert_eq(encoding.to_hex(c128.seal(nonce, bytes.empty(), bytes.empty())!), "58e2fccefa7e3061367f1d57a4e7455a")
+    sealed128 := c128.seal(nonce, aad, pt)!
+    assert(bytes.eq(sealed128, aes_128_gcm_seal(k128, nonce, aad, pt)!))
+    assert(bytes.eq(c128.open(nonce, aad, sealed128)!, pt))
+    assert_eq(c128.open(nonce, bytes.empty(), c128.seal(nonce, bytes.empty(), bytes.empty())!)!.len(), 0)
+
+    k256 := encoding.from_hex("0000000000000000000000000000000000000000000000000000000000000000")!
+    s256 := secret.from_bytes(k256)!
+    c256 := aes_256_gcm_secret(s256)!
+    s256.wipe()
+    assert_eq(encoding.to_hex(c256.seal(nonce, bytes.empty(), bytes.empty())!), "530f8afbc74536b9a963b4f1c4cb738b")
+    sealed256 := c256.seal(nonce, aad, pt)!
+    assert(bytes.eq(sealed256, aes_256_gcm_seal(k256, nonce, aad, pt)!))
+    assert(bytes.eq(c256.open(nonce, aad, sealed256)!, pt))
+
+    kcc := encoding.from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")!
+    scc := secret.from_bytes(kcc)!
+    ccc := chacha20_poly1305_secret(scc)!
+    scc.wipe()
+    sealed_cc := ccc.seal(nonce, aad, pt)!
+    assert(bytes.eq(sealed_cc, chacha20_poly1305_seal(kcc, nonce, aad, pt)!))
+    assert(bytes.eq(ccc.open(nonce, aad, sealed_cc)!, pt))
+
+    # Wiped SecretBytes and wrong lengths fail cleanly.
+    assert(aes_128_gcm_secret(s128).is_err)
+    assert(aes_256_gcm_secret(s256).is_err)
+    assert(chacha20_poly1305_secret(scc).is_err)
+    assert(aes_128_gcm(k256).is_err)
+    assert(aes_256_gcm(k128).is_err)
+    assert(chacha20_poly1305(k128).is_err)
+
+test "seal_into, open_into, and range_into append cleanly and wipe scratch on auth failure":
+    key := secret.random(32)!
+    cipher := aes_256_gcm_secret(key)!
+    key.wipe()
+    nonce := encoding.from_hex("0102030405060708090a0b0c")!
+    aad := bytes.from_string_utf8("aad")
+
+    # Frame a payload inside a larger buffer and seal a sub-range without slicing.
+    framed := bytes.from_string_utf8("HEAD:hello framed world:TAIL")
+    out := bytes.buffer_with_capacity(64)
+    out.write_str("HDR:")
+    wrote := cipher.seal_range_into(out, nonce, aad, framed, 5, 18)!
+    assert_eq(wrote, 18 + TAG_LEN)
+    assert_eq(out.len(), 4 + 18 + TAG_LEN)
+
+    wire := out.take_bytes()
+    assert_eq(wire.slice(0, 4).to_string_utf8()!, "HDR:")
+
+    # Open the ciphertext range directly into a buffer that already holds a prefix.
+    plain_buf := bytes.buffer_with_capacity(64)
+    plain_buf.write_str("PFX:")
+    opened_n := cipher.open_range_into(plain_buf, nonce, aad, wire, 4, 18 + TAG_LEN)!
+    assert_eq(opened_n, 18)
+    assert_eq(plain_buf.len(), 4 + 18)
+    assert_eq(plain_buf.bytes().to_string_utf8()!, "PFX:hello framed world")
+
+    # Tamper with the last tag byte and verify open_into leaves out.len() unchanged
+    # and zeroes scratch bytes in spare capacity.
+    bad := wire.slice(4, wire.len() - 1).concat(bytes.from_string_utf8(chr(bit_xor(wire[wire.len() - 1], 1))))
+    fail_buf := bytes.buffer_with_capacity(64)
+    fail_buf.write_str("KEEP:")
+    scratch_ptr := unsafe fail_buf.room(18)
+    for i in 0..18:
+        unsafe scratch_ptr.store[UInt8](0x77, i)
+    assert(cipher.open_into(fail_buf, nonce, aad, bad).is_err)
+    assert_eq(fail_buf.len(), 5)
+    assert_eq(fail_buf.bytes().to_string_utf8()!, "KEEP:")
+    # Verify the runtime wiped the scratch area on auth failure.
+    after_ptr := unsafe fail_buf.room(18)
+    for i in 0..18:
+        assert_eq((unsafe after_ptr.load[UInt8](i)).to_int(), 0)
+
+    # Overflow-safe range checks reject negative, oversized, or wrapping ranges.
+    assert(cipher.seal_range_into(fail_buf, nonce, aad, framed, -1, 4).is_err)
+    assert(cipher.seal_range_into(fail_buf, nonce, aad, framed, 0, -1).is_err)
+    assert(cipher.seal_range_into(fail_buf, nonce, aad, framed, 5, 9223372036854775807).is_err)
+    assert(cipher.seal_range_into(fail_buf, nonce, aad, framed, framed.len() + 1, 0).is_err)
+    assert(cipher.open_range_into(fail_buf, nonce, aad, wire, 4, 15).is_err)
+    assert(cipher.open_range_into(fail_buf, nonce, aad, wire, 4, 9223372036854775807).is_err)
+    assert_eq(fail_buf.len(), 5)
+
+test "closed ciphers fail cleanly and double close is safe":
+    key := secret.random(32)!
+    cipher := chacha20_poly1305_secret(key)!
+    nonce := encoding.from_hex("000102030405060708090a0b")!
+    pt := bytes.from_string_utf8("payload")
+    ct := cipher.seal(nonce, bytes.empty(), pt)!
+
+    cipher.close()
+    cipher.close()
+
+    assert(cipher.seal(nonce, bytes.empty(), pt).is_err)
+    assert(cipher.open(nonce, bytes.empty(), ct).is_err)
+    buf := bytes.buffer()
+    assert(cipher.seal_into(buf, nonce, bytes.empty(), pt).is_err)
+    assert(cipher.open_into(buf, nonce, bytes.empty(), ct).is_err)
+    assert_eq(buf.len(), 0)
+
+test "stateful cipher can be shared concurrently across tasks":
+    key := secret.random(32)!
+    cipher := aes_256_gcm_secret(key)!
+    key.wipe()
+
+    mut tasks: List[Task[Bool]] := []
+    for worker in 0..8:
+        tasks.push(spawn (fn() -> Bool:
+            out := bytes.buffer_with_capacity(64)
+            plain := bytes.buffer_with_capacity(64)
+            msg := bytes.from_string_utf8("worker-{worker}-msg")
+            for iter in 0..200:
+                nonce := bytes.from_string_utf8("n{worker:03}{iter:08}")
+                out.free()
+                plain.free()
+                if cipher.seal_into(out, nonce, bytes.empty(), msg).is_err:
+                    return false
+                ct := out.take_bytes()
+                if cipher.open_into(plain, nonce, bytes.empty(), ct).is_err:
+                    return false
+                if not bytes.eq(plain.take_bytes(), msg):
+                    return false
+            return true
+        )())
+    for t in tasks:
+        assert(await t)
+    cipher.close()
+
+test "all three stateful ciphers handle empty payloads, bad nonces, and concurrent close":
+    nonce := encoding.from_hex("0102030405060708090a0b0c")!
+    bad_nonce := encoding.from_hex("010203")!
+    aad := bytes.from_string_utf8("meta")
+    framed := bytes.from_string_utf8("xxPAYLOADyy")
+
+    c128 := aes_128_gcm(encoding.from_hex("000102030405060708090a0b0c0d0e0f")!)!
+    c256 := aes_256_gcm(encoding.from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")!)!
+    ccc := chacha20_poly1305(encoding.from_hex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")!)!
+
+    # Exercise Aes128Gcm seal_into/open_into/range_into and empty payload edge cases.
+    out128 := bytes.buffer_with_capacity(64)
+    assert_eq(c128.seal_range_into(out128, nonce, aad, framed, framed.len(), 0)!, TAG_LEN)
+    empty_ct := out128.take_bytes()
+    plain128 := bytes.buffer()
+    assert_eq(c128.open_into(plain128, nonce, aad, empty_ct)!, 0)
+    assert_eq(plain128.len(), 0)
+    bad_empty := empty_ct.slice(0, 15).concat(bytes.from_string_utf8(chr(bit_xor(empty_ct[15], 1))))
+    assert(c128.open_into(plain128, nonce, aad, bad_empty).is_err)
+    assert_eq(plain128.len(), 0)
+    assert(c128.seal_into(plain128, bad_nonce, aad, framed).is_err)
+    assert(c128.open_into(plain128, bad_nonce, aad, empty_ct).is_err)
+    assert_eq(plain128.len(), 0)
+    c128.close()
+    assert(c128.seal(nonce, aad, framed).is_err)
+
+    # Exercise ChaCha20Poly1305 range_into.
+    out_cc := bytes.buffer_with_capacity(64)
+    assert_eq(ccc.seal_range_into(out_cc, nonce, aad, framed, 2, 7)!, 7 + TAG_LEN)
+    ct_cc := out_cc.take_bytes()
+    plain_cc := bytes.buffer_with_capacity(32)
+    assert_eq(ccc.open_range_into(plain_cc, nonce, aad, ct_cc, 0, ct_cc.len())!, 7)
+    assert_eq(plain_cc.take_bytes().to_string_utf8()!, "PAYLOAD")
+    ccc.close()
+
+    # Race close() against active sealing tasks on Aes256Gcm.
+    mut racers: List[Task[Bool]] := []
+    for worker in 0..4:
+        racers.push(spawn (fn() -> Bool:
+            out := bytes.buffer_with_capacity(64)
+            msg := bytes.from_string_utf8("race-payload")
+            for iter in 0..500:
+                n := bytes.from_string_utf8("r{worker:03}{iter:08}")
+                out.free()
+                res := c256.seal_into(out, n, aad, msg)
+                if res.is_err:
+                    return res.err == "aes-256-gcm cipher is closed"
+            return true
+        )())
+    c256.close()
+    for t in racers:
+        assert(await t)

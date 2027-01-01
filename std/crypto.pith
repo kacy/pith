@@ -38,6 +38,11 @@
 # `std.crypto.random` is the os random source. use it for keys, nonces, salts
 # and session ids; `std.rand` is the seedable one, for tests and simulations.
 #
+# `std.crypto.secret` holds sensitive material in `SecretBytes`, an owned raw
+# buffer that zeroes its memory with volatile writes on `wipe()` and on `Drop`.
+# Use it directly with the `*_secret` entry points in `aead`, `kdf`, and `hmac`
+# to keep keys out of normal ARC `Bytes` memory.
+#
 # `std.crypto.hmac` is hmac over sha-1, sha-256, sha-384 and sha-512, with
 # constant-time verify helpers.
 #
@@ -53,9 +58,11 @@
 #
 # ## encrypting and authenticating messages
 #
-# `std.crypto.aead` is aes-128-gcm and chacha20-poly1305. both authenticate as
-# well as encrypt, so a tampered ciphertext fails to open rather than
-# decrypting to garbage.
+# `std.crypto.aead` is aes-128-gcm, aes-256-gcm, and chacha20-poly1305, in both
+# one-shot functions and reusable pre-expanded cipher structs (`Aes128Gcm`,
+# `Aes256Gcm`, `ChaCha20Poly1305`) that support sealing and opening directly into
+# a `ByteBuffer`. All of them authenticate as well as encrypt, so a tampered
+# ciphertext fails to open rather than decrypting to garbage.
 #
 # `std.crypto.signature` verifies ed25519, ecdsa p-256 and p-384, and rsa
 # pkcs#1 and pss signatures, and signs with rsa-pss.
@@ -79,7 +86,7 @@ import std.strings as strings
 
 # the submodules the index above describes. the test below reads the directory
 # and compares, so a new module cannot ship without a line in the index.
-INDEXED := "aead,argon2,blake2b,ecdh,hmac,jwks,jwt,kdf,oauth2,password,random,signature,subtle,x509"
+INDEXED := "aead,argon2,blake2b,ecdh,hmac,jwks,jwt,kdf,oauth2,password,random,secret,signature,subtle,x509"
 
 test "the index covers every submodule that ships":
     mut found: List[String] := []

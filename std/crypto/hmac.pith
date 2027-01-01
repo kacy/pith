@@ -5,6 +5,16 @@ import std.bytes as bytes
 import std.encoding as encoding
 import std.hash as hash
 import std.crypto.subtle as subtle
+import std.crypto.secret as secret
+
+extern "pith":
+    fn pith_bytes_new(length: Int) -> Bytes
+    fn pith_hmac_raw(alg: Int, key_ptr: Pointer, key_len: Int, msg_ptr: Pointer, msg_len: Int, out_ptr: Pointer, out_cap: Int) -> Int
+    fn pith_hmac_verify_raw(alg: Int, key_ptr: Pointer, key_len: Int, msg_ptr: Pointer, msg_len: Int, expected_ptr: Pointer, expected_len: Int) -> Int
+
+HMAC_ALG_SHA256 := 1
+HMAC_ALG_SHA384 := 2
+HMAC_ALG_SHA512 := 3
 
 fn list_to_bytes(data: List[Int]) -> Bytes:
     out := bytes.buffer_with_capacity(data.len())
@@ -127,6 +137,51 @@ pub fn verify_sha384(key: Bytes, message: Bytes, expected: Bytes) -> Bool:
 pub fn verify_sha512(key: Bytes, message: Bytes, expected: Bytes) -> Bool:
     return subtle.equal(sha512(key, message), expected)
 
+fn hmac_secret_raw(alg: Int, out_len: Int, key: secret.SecretBytes, message: Bytes) -> Bytes!:
+    (key_ptr, key_len) := (unsafe key.ptr_and_len())!
+    out := unsafe pith_bytes_new(out_len)
+    msg_ptr := if message.len() == 0: Pointer(0) else: message.pointer()
+    if unsafe pith_hmac_raw(alg, key_ptr, key_len, msg_ptr, message.len(), out.pointer(), out_len) != out_len:
+        fail "hmac failed"
+    return out
+
+fn hmac_verify_secret_raw(alg: Int, key: secret.SecretBytes, message: Bytes, expected: Bytes) -> Bool:
+    (key_ptr, key_len) := (unsafe key.ptr_and_len()) catch:
+        return false
+    msg_ptr := if message.len() == 0: Pointer(0) else: message.pointer()
+    exp_ptr := if expected.len() == 0: Pointer(0) else: expected.pointer()
+    return unsafe pith_hmac_verify_raw(alg, key_ptr, key_len, msg_ptr, message.len(), exp_ptr, expected.len()) != 0
+
+# Compute HMAC-SHA256 directly from a SecretBytes key without copying the key
+# into ARC Bytes. Fails if the key has been wiped.
+pub fn sha256_secret(key: secret.SecretBytes, message: Bytes) -> Bytes!:
+    return hmac_secret_raw(HMAC_ALG_SHA256, 32, key, message)
+
+# Verify HMAC-SHA256 in constant time directly against a SecretBytes key.
+# Returns false if the key has been wiped or the tag does not match.
+pub fn verify_sha256_secret(key: secret.SecretBytes, message: Bytes, expected: Bytes) -> Bool:
+    return hmac_verify_secret_raw(HMAC_ALG_SHA256, key, message, expected)
+
+# Compute HMAC-SHA384 directly from a SecretBytes key without copying the key
+# into ARC Bytes. Fails if the key has been wiped.
+pub fn sha384_secret(key: secret.SecretBytes, message: Bytes) -> Bytes!:
+    return hmac_secret_raw(HMAC_ALG_SHA384, 48, key, message)
+
+# Verify HMAC-SHA384 in constant time directly against a SecretBytes key.
+# Returns false if the key has been wiped or the tag does not match.
+pub fn verify_sha384_secret(key: secret.SecretBytes, message: Bytes, expected: Bytes) -> Bool:
+    return hmac_verify_secret_raw(HMAC_ALG_SHA384, key, message, expected)
+
+# Compute HMAC-SHA512 directly from a SecretBytes key without copying the key
+# into ARC Bytes. Fails if the key has been wiped.
+pub fn sha512_secret(key: secret.SecretBytes, message: Bytes) -> Bytes!:
+    return hmac_secret_raw(HMAC_ALG_SHA512, 64, key, message)
+
+# Verify HMAC-SHA512 in constant time directly against a SecretBytes key.
+# Returns false if the key has been wiped or the tag does not match.
+pub fn verify_sha512_secret(key: secret.SecretBytes, message: Bytes, expected: Bytes) -> Bool:
+    return hmac_verify_secret_raw(HMAC_ALG_SHA512, key, message, expected)
+
 test "hmac sha256 matches rfc 4231 vector":
     key := list_to_bytes([11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11])
     message := bytes.from_string_utf8("Hi There")
@@ -204,3 +259,39 @@ test "hmac handles empty, unaligned, block-sized, and oversized keys":
         out_buf.write(hash.sha256_bytes(in_buf.take_bytes()))!
         expected := hash.sha256_bytes(out_buf.take_bytes())
         assert(bytes.eq(sha256(k, msg), expected))
+
+test "hmac secret helpers match rfc 4231 vectors and reject wiped keys":
+    key_raw := list_to_bytes([11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11, 11])
+    key := secret.from_bytes(key_raw)!
+    message := bytes.from_string_utf8("Hi There")
+    wrong_msg := bytes.from_string_utf8("hi there")
+
+    exp256 := encoding.from_hex("b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")!
+    exp384 := encoding.from_hex("afd03944d84895626b0825f4ab46907f15f9dadbe4101ec682aa034c7cebc59cfaea9ea9076ede7f4af152e8b2fa9cb6")!
+    exp512 := encoding.from_hex("87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854")!
+
+    assert(bytes.eq(sha256_secret(key, message)!, exp256))
+    assert(verify_sha256_secret(key, message, exp256))
+    assert(not verify_sha256_secret(key, wrong_msg, exp256))
+
+    assert(bytes.eq(sha384_secret(key, message)!, exp384))
+    assert(verify_sha384_secret(key, message, exp384))
+    assert(not verify_sha384_secret(key, wrong_msg, exp384))
+
+    assert(bytes.eq(sha512_secret(key, message)!, exp512))
+    assert(verify_sha512_secret(key, message, exp512))
+    assert(not verify_sha512_secret(key, wrong_msg, exp512))
+
+    # Empty message and empty key both work.
+    empty_key := secret.from_bytes(bytes.empty())!
+    assert(bytes.eq(sha256_secret(empty_key, bytes.empty())!, sha256(bytes.empty(), bytes.empty())))
+    assert(verify_sha256_secret(empty_key, bytes.empty(), sha256(bytes.empty(), bytes.empty())))
+
+    # Wiped keys fail cleanly on sign and return false on verify.
+    key.wipe()
+    assert(sha256_secret(key, message).is_err)
+    assert(sha384_secret(key, message).is_err)
+    assert(sha512_secret(key, message).is_err)
+    assert(not verify_sha256_secret(key, message, exp256))
+    assert(not verify_sha384_secret(key, message, exp384))
+    assert(not verify_sha512_secret(key, message, exp512))

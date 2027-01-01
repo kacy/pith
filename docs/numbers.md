@@ -223,10 +223,16 @@ For constants, trigonometry and logarithms, import `std.math`:
 
 ## Float bits and binary encoding
 
-When you serialize floats or inspect IEEE 754 bit patterns, convert the raw bits instead of
-the numeric value. Two builtins do this with no import:
+`Float` provides four methods for inspecting IEEE 754 classification and raw bit patterns:
 
-- `float_to_bits(x)` returns the 64-bit IEEE 754 pattern of a `Float` as an `Int`.
+- `x.is_nan()` returns `true` for any quiet or signaling NaN.
+- `x.is_infinite()` returns `true` for positive or negative infinity.
+- `x.is_finite()` returns `true` when `x` is neither NaN nor infinite.
+- `x.to_bits()` returns the 64-bit IEEE 754 pattern of `x` as an `Int`.
+
+Two builtins convert between floats and bit patterns with no import:
+
+- `float_to_bits(x)` returns the same 64-bit IEEE 754 pattern as `x.to_bits()`.
 - `float_from_bits(bits)` builds a `Float` from a 64-bit `Int` pattern.
 
 Because `Int` is signed, negative floats (including `-0.0`) have bit 63 set and produce
@@ -234,16 +240,20 @@ negative `Int` values. Both functions preserve `-0.0`, infinities, and NaN paylo
 
 ```pith
 fn main():
-    bits := float_to_bits(1.5)
+    bits := (1.5).to_bits()
     print("{bits}")
-    print("{float_from_bits(bits)}")
-    neg_zero := float_from_bits(bit_shl(1, 63))
+    print("{float_from_bits(bits)} {(1.5).is_finite()}")
+    inf := float_from_bits(9218868437227405312)
+    nan := float_from_bits(9221120237041090560)
+    print("{inf.is_infinite()} {nan.is_nan()}")
+    neg_zero := -0.0
     print("{float_to_bits(neg_zero)}")
 ```
 
 ```
 4609434218613702656
-1.5
+1.5 true
+true true
 -9223372036854775808
 ```
 

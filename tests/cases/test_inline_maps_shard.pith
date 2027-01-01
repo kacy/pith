@@ -1,0 +1,200 @@
+# Verify inline-map analysis fixes (#5, #12a, #12b, #12c, #13, #14):
+# - Keyspace with mut counters does not disqualify KvEntry (#12a)
+# - Shard with `guard mu: store: Keyspace` does not disqualify KvEntry (#12b, #5)
+# - Same-named structs across modules do not collide (#12c)
+# - Single-Bytes inline struct uses RC_SINGLE_BYTES fast path (#14)
+# - `if let entry = m.get(k):` with calls / cold remove pre-loads fields without boxing (#13)
+
+import std.bytes as bytes
+import inline_same_name_mod as same_mod
+
+struct KvEntry:
+    val: Bytes
+    expires_at: Int
+
+struct Keyspace:
+    entries: Map[Bytes, KvEntry] = {}
+    mut hits: Int = 0
+    mut misses: Int = 0
+
+struct Shard:
+    guard mu:
+        store: Keyspace = Keyspace()
+
+# Local struct sharing the name `Entry` with `inline_same_name_mod.Entry`,
+# exercising module-qualified analysis and tid-keyed destructors plus a Float field.
+struct Entry:
+    val: Bytes
+    score: Float
+
+fn log_event(tag: String, n: Int) -> Int:
+    return tag.len() + n
+
+fn compute_key(prefix: String, id: Int) -> Bytes:
+    return bytes.from_string_utf8("{prefix}:{id}")
+
+impl Shard:
+    fn set_entry(key: Bytes, val: Bytes, expires_at: Int):
+        locked self.mu:
+            self.store.entries[key] = KvEntry(val: val, expires_at: expires_at)
+
+    # Pre-loaded inline read with cold removal, function call, and early return.
+    fn get_live(key: Bytes, now: Int) -> Bytes?:
+        locked self.mu:
+            if let entry = self.store.entries.get(key):
+                if entry.expires_at > 0 and entry.expires_at <= now:
+                    log_event("expired", entry.expires_at)
+                    self.store.entries.remove(key)
+                    self.store.misses += 1
+                    return none
+                self.store.hits += 1
+                log_event("hit", entry.val.len())
+                return entry.val
+            else:
+                self.store.misses += 1
+                return none
+
+    # Pre-loaded inline read with fallible `!` exit, defer, and key expression calling a function.
+    fn read_checked(prefix: String, id: Int, fail_on_empty: Bool) -> Int!:
+        locked self.mu:
+            if let entry = self.store.entries.get(compute_key(prefix, id)):
+                mut note := 0
+                defer note += 1
+                if fail_on_empty and entry.val.len() == 0:
+                    fail "empty value"
+                n := log_event("checked", entry.val.len())
+                if entry.expires_at > 100:
+                    return n + entry.expires_at
+                return n
+            return -1
+
+    fn scan_all() -> List[(Bytes, KvEntry)]:
+        locked self.mu:
+            mut out: List[(Bytes, KvEntry)] := []
+            mut cursor := 0
+            while true:
+                (next, batch) := self.store.entries.scan(cursor, 2)
+                for pair in batch:
+                    out.push(pair)
+                if next == 0:
+                    break
+                cursor = next
+            return out
+
+    fn stats() -> (Int, Int):
+        locked self.mu:
+            return (self.store.hits, self.store.misses)
+
+fn test_loop_control_preload():
+    mut m: Map[Bytes, KvEntry] := {}
+    for i in 0..8:
+        k := bytes.from_string_utf8("k-{i}")
+        v := bytes.from_string_utf8("payload-value-{i}")
+        m.insert(k, KvEntry(val: v, expires_at: i * 10))
+    mut total := 0
+    for i in 0..8:
+        k := bytes.from_string_utf8("k-{i}")
+        if let entry = m.get(k):
+            if entry.expires_at == 20:
+                m.remove(k)
+                continue
+            if entry.expires_at == 60:
+                total += entry.val.len()
+                break
+            total += log_event("step", entry.val.len())
+    assert(total > 0)
+    assert(not m.contains_key(bytes.from_string_utf8("k-2")))
+
+fn test_single_bytes_rc_lifecycle():
+    mut m: Map[Bytes, KvEntry] := {}
+    shared := bytes.from_string_utf8("shared-payload-over-twenty-two-bytes-long")
+    for i in 0..40:
+        k := bytes.from_string_utf8("key-{i}-long-bytes-suffix-0123456789")
+        v := bytes.from_string_utf8("val-{i}-initial")
+        m.insert(k, KvEntry(val: v, expires_at: i))
+    # Overwrite with distinct Bytes and same Bytes
+    for i in 0..40:
+        k := bytes.from_string_utf8("key-{i}-long-bytes-suffix-0123456789")
+        if i % 2 == 0:
+            m.insert(k, KvEntry(val: shared, expires_at: i + 100))
+        else:
+            old := m.replace(k, KvEntry(val: bytes.from_string_utf8("replaced-{i}"), expires_at: i + 200))
+            assert(old != none)
+            if let prev = old:
+                assert_eq(prev.expires_at, i)
+                assert_eq(prev.val.to_string_utf8() catch "", "val-{i}-initial")
+    copied := m.copy()
+    assert_eq(copied.len(), 40)
+    for i in 0..20:
+        k := bytes.from_string_utf8("key-{i}-long-bytes-suffix-0123456789")
+        m.remove(k)
+    assert_eq(m.len(), 20)
+    assert_eq(copied.len(), 40)
+    popped := copied.pop(bytes.from_string_utf8("key-0-long-bytes-suffix-0123456789"))
+    assert(popped != none)
+    if let p = popped:
+        assert(bytes.eq(p.val, shared))
+    m.clear()
+    assert_eq(m.len(), 0)
+
+fn test_same_name_and_float_inline():
+    # Helper module's Entry (String, Int)
+    assert_eq(same_mod.run_helper_inline_map(), 37)
+    # Local Entry (Bytes, Float)
+    mut scores: Map[String, Entry] := {}
+    scores.insert("p1", Entry(val: bytes.from_string_utf8("one"), score: 1.5))
+    scores.insert("p2", Entry(val: bytes.from_string_utf8("two"), score: -2.25))
+    mut sum := 0.0
+    if let e = scores.get("p1"):
+        log_event("p1", e.val.len())
+        sum = sum + e.score
+    if let e = scores.get("p2"):
+        sum = sum + e.score
+    assert_eq(sum, -0.75)
+    old := scores.replace("p1", Entry(val: bytes.from_string_utf8("updated"), score: 3.5))
+    if let prev = old:
+        assert_eq(prev.score, 1.5)
+        assert_eq(prev.val.to_string_utf8() catch "", "one")
+    else:
+        assert(false)
+    if let e = scores.get("p1"):
+        assert_eq(e.score, 3.5)
+        assert_eq(e.val.to_string_utf8() catch "", "updated")
+
+fn run_all():
+    shard := Shard()
+    k1 := bytes.from_string_utf8("live")
+    k2 := bytes.from_string_utf8("stale")
+    k3 := compute_key("item", 3)
+    shard.set_entry(k1, bytes.from_string_utf8("fresh-bytes"), 500)
+    shard.set_entry(k2, bytes.from_string_utf8("old-bytes"), 10)
+    shard.set_entry(k3, bytes.from_string_utf8("hello"), 200)
+    shard.set_entry(compute_key("empty", 4), bytes.empty(), 0)
+
+    got1 := shard.get_live(k1, 100)
+    assert(got1 != none)
+    if let b = got1:
+        assert_eq(b.to_string_utf8() catch "", "fresh-bytes")
+    assert(shard.get_live(k2, 100) == none)
+    assert(shard.get_live(bytes.from_string_utf8("missing"), 100) == none)
+    (hits, misses) := shard.stats()
+    assert_eq(hits, 1)
+    assert_eq(misses, 2)
+
+    assert_eq(shard.read_checked("item", 3, true) catch -99, 212)
+    assert_eq(shard.read_checked("empty", 4, true) catch -99, -99)
+    assert_eq(shard.read_checked("missing", 9, false) catch -99, -1)
+
+    scanned := shard.scan_all()
+    assert_eq(scanned.len(), 3)
+
+    test_loop_control_preload()
+    test_single_bytes_rc_lifecycle()
+    test_same_name_and_float_inline()
+
+fn main():
+    run_all()
+    print("inline_maps_shard=ok")
+
+test "inline maps shard, RC_SINGLE_BYTES, preloaded if let, and cross-module names":
+    run_all()

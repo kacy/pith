@@ -1,0 +1,21 @@
+# Immediate guard and frozen checks for Map.replace (E275) and Map.scan (E276).
+
+struct FrozenMapHolder:
+    frozen items: Map[String, Int]
+
+struct SharedBox:
+    guard mu:
+        lists: Map[String, List[Int]] = {}
+
+fn mutate_frozen(h: FrozenMapHolder):
+    h.items.replace("a", 1)
+
+fn escape_scan_buffer(s: SharedBox) -> (Int, List[(String, List[Int])]):
+    locked s.mu:
+        return s.lists.scan(0, 10)
+
+fn main():
+    h := FrozenMapHolder(items: {"a": 0})
+    mutate_frozen(h)
+    s := SharedBox()
+    escape_scan_buffer(s)

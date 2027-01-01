@@ -1,0 +1,43 @@
+# Verify builtin exit(Int) diverges inside catch blocks without a dummy return.
+
+fn parse_positive(raw: String) -> Int!:
+    n := parse_int(raw)!
+    if n <= 0:
+        fail "non-positive: {raw}"
+    return n
+
+fn load_config(raw: String) -> Int:
+    cfg := parse_positive(raw) catch err:
+        print_err(err)
+        exit(2)
+    return cfg * 10
+
+fn load_nested(raw: String, fallback_exit: Bool) -> Int:
+    cfg := parse_positive(raw) catch err:
+        if fallback_exit:
+            print_err(err)
+            exit(3)
+        else:
+            exit(4)
+    return cfg + 1
+
+fn load_in_loop(xs: List[String]) -> Int:
+    mut total := 0
+    for item in xs:
+        n := parse_positive(item) catch err:
+            print_err(err)
+            exit(5)
+        total += n
+    return total
+
+fn run_checks():
+    assert_eq(load_config("7"), 70)
+    assert_eq(load_nested("9", true), 10)
+    assert_eq(load_in_loop(["1", "2", "3"]), 6)
+
+fn main():
+    run_checks()
+    print("exit_diverges=ok")
+
+test "builtin exit diverges in catch blocks":
+    run_checks()

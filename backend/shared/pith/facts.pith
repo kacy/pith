@@ -66,10 +66,12 @@ pub BUILTIN_FUNCTIONS := {
     "map_value_opt": "shell:0", "map_drop": "-", "map_contains_key": "-", "map_contains": "-",
     "map_get_strict": "borrow:0", "map_get_opt": "shell:0", "map_get_default": "borrow:0",
     "map_insert": "-", "map_insert_kind": "-", "map_insert_owned_kind": "- - - c", "map_insert_span": "- - - - c",
+    "map_replace": "own", "map_replace_kind": "own", "map_replace_owned_kind": "own - - c",
     "map_get_or_insert": "borrow:0", "map_get_or_insert_kind": "borrow:0",
     "map_upsert_add": "-", "map_try_upsert_add": "-", "map_add_or_insert": "-",
     "map_remove": "-", "map_take": "own", "map_pop_opt": "own", "map_clear": "-",
-    "map_keys": "own", "map_values": "own", "map_values_borrowed": "own", "map_values_for": "own", "map_entries": "own", "map_entries_borrowed": "own",
+    "map_keys": "own", "map_random_key": "own", "map_sample_keys": "own", "map_scan": "own",
+    "map_values": "own", "map_values_borrowed": "own", "map_values_for": "own", "map_entries": "own", "map_entries_borrowed": "own",
     "map_find_slots": "borrow:0", "map_find_inline_entries": "borrow:0", "map_slot_count": "-",
     "map_put": "-", "map_put_kind": "-", "map_put_owned_kind": "- - - c",
     "map_new_inline": "own",
@@ -77,11 +79,12 @@ pub BUILTIN_FUNCTIONS := {
     "map_find_strict_inline": "borrow:0",
     "map_contains_key_inline": "-", "map_contains_inline": "-",
     "map_insert_inline_owned": "-", "map_insert_inline_copy": "-",
+    "map_replace_inline_owned": "own", "map_replace_inline_copy": "own",
     "map_put_inline_owned": "-", "map_put_inline_copy": "-",
     "map_remove_inline": "-", "map_drop_inline": "-",
     "map_box_inline": "own", "map_opt_box_inline": "own",
     "map_take_inline": "own", "map_pop_opt_inline": "own",
-    "map_values_inline": "own", "map_values_for_inline": "own", "map_entries_inline": "own",
+    "map_values_inline": "own", "map_values_for_inline": "own", "map_entries_inline": "own", "map_scan_inline": "own",
     "channel_send": "- - c", "channel_try_send": "- - c", "channel_recv": "own", "channel_try_recv": "own",
     "channel_recv_pair": "own", "channel_try_recv_pair": "own",
     "channel_close": "-", "channel_is_closed": "-", "channel_len": "-", "channel_cap": "-",
@@ -119,6 +122,7 @@ pub LIST_STORES := {
 # the same for the stores that leave out the kind of a map's value.
 pub MAP_STORES := {
     "map_insert": 2, "map_insert_ikey": 2, "map_insert_bkey": 2,
+    "map_replace": 2, "map_replace_ikey": 2, "map_replace_bkey": 2,
     "map_get_or_insert": 2, "map_get_or_insert_ikey": 2, "map_get_or_insert_bkey": 2
 }
 
@@ -129,6 +133,12 @@ pub CONDITIONAL_TAKES := {"channel_send", "channel_try_send", "pith_list_set_val
 # calls that hand back an optional without a shell when nothing came.
 pub OPTIONAL_RESULTS := {
     "channel_recv", "channel_try_recv", "select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt",
+    "map_replace", "map_replace_ikey", "map_replace_bkey",
+    "map_replace_kind", "map_replace_ikey_kind", "map_replace_bkey_kind",
+    "map_replace_owned_kind", "map_replace_ikey_owned_kind", "map_replace_bkey_owned_kind",
+    "map_replace_inline_owned", "map_replace_ikey_inline_owned", "map_replace_bkey_inline_owned",
+    "map_replace_inline_copy", "map_replace_ikey_inline_copy", "map_replace_bkey_inline_copy",
+    "map_random_key", "map_random_key_ikey", "map_random_key_bkey",
     "map_pop_opt_inline", "map_pop_ikey_opt_inline", "map_pop_bkey_opt_inline", "map_opt_box_inline"
 }
 
@@ -166,11 +176,11 @@ pub WORD_STORE := "pith_store_u64"
 
 # parts of the names of the runtime calls that can drop a stored value.
 pub EVICTING := [
-    "clear", "remove", "pop", "set_value", "set_kind", "map_insert", "map_drop", "map_put", "take", "tls_set"
+    "clear", "remove", "pop", "set_value", "set_kind", "map_insert", "map_replace", "map_drop", "map_put", "take", "tls_set"
 ]
 
 # and of those that copy what a container holds into a new one, for a loop.
-pub COPYING := ["map_entries", "map_values", "list_slice_copy"]
+pub COPYING := ["map_entries", "map_values", "map_scan", "list_slice_copy"]
 
 # a loop copies a list by filling a new one, which these two do. the new list has no kind yet:
 # the code for it is 0.
@@ -235,6 +245,7 @@ impl Ownership:
             ResultValue.Borrowed(_) => true
             _ => false
 
+# Runtime and std.runtime ownership and role tables used by the count checker.
 pub struct Facts:
     # the runtime functions, by the name the ir calls them
     runtime: Map[String, Ownership] = {}

@@ -12,7 +12,7 @@
 # and the linter as a warning under the same code.
 
 from ast import Node, binding_name, branch_ends, get_node, unwrap_pub
-from checker_tables import called_declaration
+from checker_tables import called_declaration, is_builtin_exit_callee
 from parser import is_deferred_body
 from scope import has_user_module_binding
 
@@ -168,11 +168,11 @@ fn block_returns_a_value(node: Node) -> Bool:
 # whether control can never run past the end of the block: some statement
 # in it always leaves the function (what follows that one is unreachable)
 fn block_always_leaves(block: Node, around: Around) -> Bool:
-    return children_always_exit(block, false, around)
+    return children_always_exit(block, false, around, false)
 
-fn children_always_exit(node: Node, count_loop_jumps: Bool, around: Around) -> Bool:
+fn children_always_exit(node: Node, count_loop_jumps: Bool, around: Around, checked_exit_only: Bool) -> Bool:
     for child in node.children:
-        if statement_always_exits(child, count_loop_jumps, around):
+        if statement_always_exits(child, count_loop_jumps, around, checked_exit_only):
             return true
     return false
 
@@ -181,9 +181,9 @@ fn children_always_exit(node: Node, count_loop_jumps: Bool, around: Around) -> B
 # `continue` (used when checking whether an `if` / `if let` / `match` branch
 # produces a value).
 pub fn statement_always_diverges(idx: Int) -> Bool:
-    return statement_always_exits(idx, true, Around([]))
+    return statement_always_exits(idx, true, Around([]), true)
 
-fn statement_always_exits(idx: Int, count_loop_jumps: Bool, around: Around) -> Bool:
+fn statement_always_exits(idx: Int, count_loop_jumps: Bool, around: Around, checked_exit_only: Bool) -> Bool:
     node := get_node(idx)
     kind := node.kind
     if kind == "return" or kind == "fail":
@@ -191,18 +191,18 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool, around: Around) -> B
     if count_loop_jumps and (kind == "break" or kind == "continue"):
         return true
     if kind == "block" or kind == "then" or kind == "else":
-        return children_always_exit(node, count_loop_jumps, around)
+        return children_always_exit(node, count_loop_jumps, around, checked_exit_only)
     if kind == "locked_stmt":
-        return node.children.len() >= 4 and statement_always_exits(node.children[3], count_loop_jumps, around)
+        return node.children.len() >= 4 and statement_always_exits(node.children[3], count_loop_jumps, around, checked_exit_only)
     if kind == "if_stmt":
-        return if_always_exits(node, count_loop_jumps, around)
+        return if_always_exits(node, count_loop_jumps, around, checked_exit_only)
     if kind == "if_let":
         if node.children.len() < 4:
             return false
-        return statement_always_exits(node.children[2], count_loop_jumps, around) and statement_always_exits(node.children[3], count_loop_jumps, around)
+        return statement_always_exits(node.children[2], count_loop_jumps, around, checked_exit_only) and statement_always_exits(node.children[3], count_loop_jumps, around, checked_exit_only)
     if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr" or kind == "select_expr":
         ends := branch_ends(idx)
-        falls_through := ends.filter(fn(end: Int) => end < 0 or not statement_always_exits(end, count_loop_jumps, around))
+        falls_through := ends.filter(fn(end: Int) => end < 0 or not statement_always_exits(end, count_loop_jumps, around, checked_exit_only))
         return not ends.is_empty() and falls_through.is_empty()
     if kind == "while_stmt":
         if node.children.len() < 2:
@@ -215,11 +215,13 @@ fn statement_always_exits(idx: Int, count_loop_jumps: Bool, around: Around) -> B
         if node.children.len() == 0:
             return false
         callee := get_node(node.children[0])
+        if checked_exit_only:
+            return callee.kind == "ident" and callee.value == "exit" and is_builtin_exit_callee(node.children[0])
         # a function, a parameter or a local of the program with the name `exit` can return
         return callee.kind == "ident" and callee.value == "exit" and called_declaration(idx) < 0 and not around.hides_exit()
     return false
 
-fn if_always_exits(node: Node, count_loop_jumps: Bool, around: Around) -> Bool:
+fn if_always_exits(node: Node, count_loop_jumps: Bool, around: Around, checked_exit_only: Bool) -> Bool:
     # children: [condition, then, elif..., else?]
     if node.children.len() < 3:
         return false
@@ -236,7 +238,7 @@ fn if_always_exits(node: Node, count_loop_jumps: Bool, around: Around) -> Bool:
         block_pos := if branch.kind == "elif": 1 else: 0
         if branch.children.len() <= block_pos:
             return false
-        if not statement_always_exits(branch.children[block_pos], count_loop_jumps, around):
+        if not statement_always_exits(branch.children[block_pos], count_loop_jumps, around, checked_exit_only):
             return false
     return has_else
 

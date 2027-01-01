@@ -1,0 +1,73 @@
+# Verify Float.is_nan(), Float.is_infinite(), Float.is_finite(), and Float.to_bits()
+# across normal values, signed zero, subnormals, MAX_FLOAT, infinities, and quiet/signaling NaNs.
+
+struct Measurement:
+    value: Float
+
+fn classify(x: Float) -> String:
+    return "{x.is_nan().to_string()}:{x.is_infinite().to_string()}:{x.is_finite().to_string()}"
+
+fn check_float_methods():
+    pos_zero := 0.0
+    neg_zero := -0.0
+    assert_eq(pos_zero.to_bits(), 0)
+    assert_eq(neg_zero.to_bits(), -9223372036854775808)
+    assert_eq(classify(pos_zero), "false:false:true")
+    assert_eq(classify(neg_zero), "false:false:true")
+
+    one_half := 1.5
+    neg_half := -1.5
+    assert_eq(one_half.to_bits(), 4609434218613702656)
+    assert_eq(neg_half.to_bits(), -4613937818241073152)
+    assert(one_half.is_finite() and not one_half.is_nan() and not one_half.is_infinite())
+    assert(neg_half.is_finite() and not neg_half.is_nan() and not neg_half.is_infinite())
+
+    # Subnormals and MAX_FLOAT
+    min_sub := float_from_bits(1)
+    neg_sub := float_from_bits(-9223372036854775807)
+    max_fin := float_from_bits(9218868437227405311)
+    neg_max := float_from_bits(-4503599627370497)
+    assert_eq(min_sub.to_bits(), 1)
+    assert_eq(neg_sub.to_bits(), -9223372036854775807)
+    assert_eq(max_fin.to_bits(), 9218868437227405311)
+    assert_eq(neg_max.to_bits(), -4503599627370497)
+    assert(min_sub.is_finite() and not min_sub.is_nan() and not min_sub.is_infinite())
+    assert(neg_sub.is_finite() and not neg_sub.is_nan() and not neg_sub.is_infinite())
+    assert(max_fin.is_finite() and not max_fin.is_nan() and not max_fin.is_infinite())
+    assert(neg_max.is_finite() and not neg_max.is_nan() and not neg_max.is_infinite())
+
+    # Infinities via division and float_from_bits
+    pos_inf_div := 1.0 / pos_zero
+    neg_inf_div := -1.0 / pos_zero
+    pos_inf_bits := float_from_bits(9218868437227405312)
+    neg_inf_bits := float_from_bits(-4503599627370496)
+    assert_eq(pos_inf_div.to_bits(), 9218868437227405312)
+    assert_eq(neg_inf_div.to_bits(), -4503599627370496)
+    assert_eq(classify(pos_inf_div), "false:true:false")
+    assert_eq(classify(neg_inf_div), "false:true:false")
+    assert_eq(classify(pos_inf_bits), "false:true:false")
+    assert_eq(classify(neg_inf_bits), "false:true:false")
+
+    # NaNs: arithmetic, quiet NaN, signaling NaN bit pattern, negative NaN
+    arith_nan := pos_zero / pos_zero
+    qnan := float_from_bits(9221120237041090560)
+    snan := float_from_bits(9218868437227405313)
+    neg_nan := float_from_bits(-1)
+    assert_eq(classify(arith_nan), "true:false:false")
+    assert_eq(classify(qnan), "true:false:false")
+    assert_eq(classify(snan), "true:false:false")
+    assert_eq(classify(neg_nan), "true:false:false")
+    assert_eq(qnan.to_bits(), 9221120237041090560)
+    assert_eq(neg_nan.to_bits(), -1)
+
+    # Field receiver and chained formatting
+    m := Measurement(value: pos_inf_bits)
+    assert(m.value.is_infinite())
+    assert_eq(m.value.to_bits().to_string(), "9218868437227405312")
+
+fn main():
+    check_float_methods()
+    print("float_predicates=ok")
+
+test "float predicate and bit methods":
+    check_float_methods()

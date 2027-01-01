@@ -31,9 +31,13 @@ extern "pith":
     fn pith_mask_eq16(start: Pointer, byte: Int) -> Int
     fn pith_prefetch(address: Pointer)
     fn pith_string_new(length: Int) -> Pointer
+    fn pith_string_copy(start: Pointer, length: Int) -> Pointer
     fn pith_text_list(words: Pointer, count: Int) -> List[String]
     fn pith_cstring_retain(text: Pointer)
     fn pith_cstring_release(text: Pointer)
+    fn pith_bytes_retain(value: Int)
+    fn pith_bytes_release(value: Int)
+    fn pith_bytes_from_string_utf8(text: Pointer) -> Int
     fn pith_struct_alloc(fields: Int) -> Int
     fn pith_struct_set_dtor(ptr: Int, dtor: Int)
     fn pith_struct_retain(value: Int)
@@ -71,6 +75,7 @@ KEY_0 := unsafe pith_hash_key(0)
 KEY_1 := bit_or(unsafe pith_hash_key(1), 1)
 KEY_2 := bit_or(unsafe pith_hash_key(2), 1)
 KEY_3 := bit_or(unsafe pith_hash_key(3), 1)
+RAND_STATE := AtomicInt(bit_or(KEY_0, 1))
 
 # programs can have a lot of small sets, so this has only what each search needs
 pub struct Table:
@@ -101,10 +106,11 @@ RC_MODE_BIT := 36
 STR_WORD_BIT := 40
 HAS_TRACEABLE := 0x80000000000
 KEY_WORDS_BIT := 44
-# the map has no counts of the fields, one of a single String, or any others
+# the map has no counts of the fields, one of a single String or Bytes, or any others
 RC_NONE := 0
 RC_SINGLE_STRING := 1
 RC_GENERAL := 2
+RC_SINGLE_BYTES := 3
 
 fn mask_of(table: Table) -> Int:
     return bit_and(table.shape, MASK)
@@ -536,6 +542,7 @@ fn slot_of(map: Table, place: Pointer) -> Int:
 TEXTS := 1
 LISTS := 2
 pub STRUCTS := 4
+BYTES := 5
 CLOSURES := 6
 CHANNELS := 8
 
@@ -553,6 +560,8 @@ pub fn retain_value(value: Int, kind: Int):
             pith_struct_retain(value)
         elif kind == TEXTS:
             pith_cstring_retain(Pointer(value))
+        elif kind == BYTES:
+            pith_bytes_retain(value)
         else:
             pith_retain_value(value, kind)
 
@@ -563,6 +572,8 @@ pub fn release_value(value: Int, kind: Int):
             pith_struct_release(value)
         elif kind == TEXTS:
             pith_cstring_release(Pointer(value))
+        elif kind == BYTES:
+            pith_bytes_release(value)
         else:
             pith_release_value(value, kind)
 
@@ -1066,6 +1077,9 @@ fn retain_inline_fields(place: Pointer, layout: Int):
     if mode == RC_SINGLE_STRING:
         unsafe pith_cstring_retain(place.load[Pointer](single_text_of(layout)))
         return
+    if mode == RC_SINGLE_BYTES:
+        unsafe pith_bytes_retain(place.load[Int](single_text_of(layout)))
+        return
     for i in 0..val_words_of(layout):
         kind := field_kind_at(layout, i)
         value := unsafe place.load[Int](i * WORD)
@@ -1086,12 +1100,21 @@ fn release_inline_texts(table: Table):
 fn drop_inline_values(table: Table):
     layout := table.layout
     size := size_of(table)
+    mode := rc_mode_of(layout)
     mut place := inline_entries_of(table).offset(key_size_of(table))
-    if rc_mode_of(layout) == RC_SINGLE_STRING:
+    if mode == RC_SINGLE_STRING:
         place = place.offset(single_text_of(layout))
         for _ in 0..table.len:
             unsafe pith_cstring_release(place.load[Pointer]())
             place = place.offset(size)
+        return
+    if mode == RC_SINGLE_BYTES:
+        place = place.offset(single_text_of(layout))
+        mut rem := table.len
+        while rem > 0:
+            unsafe pith_bytes_release(place.load[Int]())
+            place = place.offset(size)
+            rem -= 1
         return
     for _ in 0..table.len:
         for i in 0..val_words_of(layout):
@@ -1475,6 +1498,11 @@ pub fn put_inline(map: Table, place: Pointer, fields: Pointer, retains: Bool):
         unsafe copy_words(place, fields, words)
         unsafe pith_cstring_release(old)
         return
+    if mode == RC_SINGLE_BYTES:
+        old := unsafe place.load[Int](single_text_of(layout))
+        unsafe copy_words(place, fields, words)
+        unsafe pith_bytes_release(old)
+        return
     put_inline_general(place, fields, layout, words)
 
 # the same with any kinds of fields. few maps need it, so it is no part of the function above.
@@ -1522,6 +1550,12 @@ pub fn remove_inline_slot(mut map: Table, slot: Int, key_size: Int):
     place := entry.offset(key_size)
     if mode == RC_GENERAL:
         remove_inline_general(map, slot, place, key, layout)
+        return
+    if mode == RC_SINGLE_BYTES:
+        old_bytes := unsafe place.load[Int](single_text_of(layout))
+        clear_inline_slot(map, slot, key_size)
+        release_kept(key)
+        unsafe pith_bytes_release(old_bytes)
         return
     text := if mode == RC_SINGLE_STRING: unsafe place.load[Pointer](single_text_of(layout)) else: Pointer(0)
     clear_inline_slot(map, slot, key_size)
@@ -1579,6 +1613,444 @@ pub fn values_inline_of(map: Table, dtor: Int) -> List[Int]:
         unsafe words.store[Int](box_inline_value(map, place, dtor), i * WORD)
         place = place.offset(size_of(map))
     return unsafe pith_value_list(words, map.len, STRUCTS)
+
+# ---------------------------------------------------------------
+# single-probe replace, sampling, and cursor scan
+# ---------------------------------------------------------------
+
+fn next_rand() -> Int:
+    mut z := RAND_STATE.fetch_add(-7046029254386353131)
+    z = bit_xor(z, bit_shr(z, 30)).wrapping_mul(-4658895280553007687)
+    z = bit_xor(z, bit_shr(z, 27)).wrapping_mul(-7723592293110705685)
+    return bit_xor(z, bit_shr(z, 31))
+
+fn rand_below(bound: Int) -> Int:
+    return bit_and(next_rand(), 9223372036854775807) % bound
+
+# a Bytes handle with the text of an entry, and a count of it for the caller.
+unsafe fn new_bytes(entry: Pointer) -> Int:
+    three := entry.load[Int](16)
+    if three < 0:
+        return pith_bytes_from_string_utf8(entry.load[Pointer]())
+    text := new_text(entry)
+    bytes := pith_bytes_from_string_utf8(text)
+    pith_cstring_release(text)
+    return bytes
+
+# replace the value of a number key in a single probe, returning the old value or none.
+pub fn replace_number(map: Table, key: Int, value: Int) -> Int?:
+    hash := hash_number(key)
+    slots := map.slots
+    at := bit_and(bit_shr(hash, 28), map.shape)
+    same := unsafe pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        entry := slots.offset(bit_and(at.wrapping_add(same.trailing_zeros()), map.shape).wrapping_mul(-WORD_PAIR))
+        if unsafe entry.load[Int](-16) == key:
+            old := unsafe entry.load[Int](-8)
+            unsafe entry.store[Int](value, -8)
+            return old
+    if without_first(same) == 0:
+        empty := unsafe pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            added := add_entry(map, hash, at.wrapping_add(empty.trailing_zeros()), key, 0, 0)
+            unsafe value_at(map, added).store[Int](value)
+            return none
+    slot := seek_groups(map, hash, key, true)
+    if slot >= 0:
+        place := value_at(map, slot)
+        old := unsafe place.load[Int]()
+        unsafe place.store[Int](value)
+        return old
+    unsafe value_at(map, bit_not(slot)).store[Int](value)
+    return none
+
+# replace the value of a String key in a single probe, returning the old value or none.
+pub unsafe fn replace_text(map: Table, start: Pointer, count: Int, value: Int) -> Int?:
+    if count > SHORT:
+        slot := seek_long(map, start, count, true)
+        if slot >= 0:
+            place := value_at(map, slot)
+            old := place.load[Int]()
+            place.store[Int](value)
+            return old
+        value_at(map, bit_not(slot)).store[Int](value)
+        return none
+    words := short_words(start, count)
+    hash := hash_words(words[0], words[1], words[2])
+    slots := map.slots
+    at := bit_and(bit_shr(hash, 28), map.shape)
+    same := pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        entry := slots.offset(bit_and(at.wrapping_add(same.trailing_zeros()), map.shape).wrapping_mul(-TEXT_PAIR))
+        if entry.load[Int](-32) == words[0] and entry.load[Int](-24) == words[1] and entry.load[Int](-16) == words[2]:
+            old := entry.load[Int](-8)
+            entry.store[Int](value, -8)
+            return old
+    if without_first(same) == 0:
+        empty := pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            added := add_entry(map, hash, at.wrapping_add(empty.trailing_zeros()), words[0], words[1], words[2])
+            value_at(map, added).store[Int](value)
+            return none
+    slot := seek_words(map, hash, words[0], words[1], words[2], true)
+    if slot >= 0:
+        place := value_at(map, slot)
+        old := place.load[Int]()
+        place.store[Int](value)
+        return old
+    value_at(map, bit_not(slot)).store[Int](value)
+    return none
+
+# replace the value of a Bytes key in a single probe without allocating a String on hits.
+pub unsafe fn replace_part(map: Table, start: Pointer, count: Int, value: Int) -> Int?:
+    if count <= SHORT:
+        return replace_text(map, start, count, value)
+    hash := pith_hash_text(start, count)
+    mut slot := seek_alike(map, hash, count, 0)
+    if slot >= 0 and not has_bytes(map, slot, start, count):
+        slot = seek_hashed(map, hash, start, count)
+    if slot >= 0:
+        place := value_at(map, slot)
+        old := place.load[Int]()
+        place.store[Int](value)
+        return old
+    text := pith_string_copy(start, count)
+    added := add_entry(map, hash, bit_not(slot), text.address(), count, long_word(hash))
+    pith_cstring_release(text)
+    value_at(map, added).store[Int](value)
+    return none
+
+# box the existing inline fields at `place` (transferring their counts) and overwrite with `fields`.
+fn swap_inline(map: Table, place: Pointer, fields: Pointer, retains: Bool, dtor: Int) -> Int:
+    old_box := new_box(map, place, dtor)
+    store_fields(place, fields, map.layout, retains)
+    return old_box
+
+# replace the inline value of a number key in a single probe, returning the old boxed struct or none.
+pub fn replace_number_inline(mut map: Table, key: Int, fields: Pointer, retains: Bool, dtor: Int) -> Int?:
+    hash := hash_number(key)
+    slots := map.slots
+    at := bit_and(bit_shr(hash, 28), map.shape)
+    same := unsafe pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        entry := unsafe first_entry(slots, map.shape, at, same)
+        if unsafe entry.load[Int]() == key:
+            return swap_inline(map, entry.offset(WORD), fields, retains, dtor)
+    empty := unsafe pith_mask_eq16(slots.offset(at), EMPTY)
+    mut end := at.wrapping_add(empty.trailing_zeros())
+    if empty == 0 or without_first(same) != 0:
+        slot := seek_groups_inline(map, hash, key)
+        if slot >= 0:
+            return swap_inline(map, inline_entry_at(map, slot).offset(WORD), fields, retains, dtor)
+        end = bit_not(slot)
+    entry := new_entry(map, hash, end)
+    unsafe entry.store[Int](key)
+    store_fields(entry.offset(WORD), fields, map.layout, retains)
+    return none
+
+# replace the inline value of a String key in a single probe, returning the old boxed struct or none.
+pub unsafe fn replace_text_inline(mut map: Table, start: Pointer, count: Int, fields: Pointer, retains: Bool, dtor: Int) -> Int?:
+    if count > SHORT:
+        return replace_long_inline(map, start, count, fields, retains, dtor)
+    words := short_words(start, count)
+    hash := hash_words(words[0], words[1], words[2])
+    slots := map.slots
+    at := bit_and(bit_shr(hash, 28), map.shape)
+    same := pith_mask_eq16(slots.offset(at), tag_of(hash))
+    if same != 0:
+        entry := first_entry(slots, map.shape, at, same)
+        if entry.load[Int]() == words[0] and entry.load[Int](8) == words[1] and entry.load[Int](16) == words[2]:
+            return swap_inline(map, entry.offset(TEXT), fields, retains, dtor)
+    empty := pith_mask_eq16(slots.offset(at), EMPTY)
+    mut end := at.wrapping_add(empty.trailing_zeros())
+    if empty == 0 or without_first(same) != 0:
+        slot := seek_words_inline(map, hash, words[0], words[1], words[2])
+        if slot >= 0:
+            return swap_inline(map, inline_entry_at(map, slot).offset(TEXT), fields, retains, dtor)
+        end = bit_not(slot)
+    entry := new_entry(map, hash, end)
+    entry.store[Int](words[0])
+    entry.store[Int](words[1], 8)
+    entry.store[Int](words[2], 16)
+    store_fields(entry.offset(TEXT), fields, map.layout, retains)
+    return none
+
+unsafe fn replace_long_inline(mut map: Table, start: Pointer, count: Int, fields: Pointer, retains: Bool, dtor: Int) -> Int?:
+    hash := pith_hash_text(start, count)
+    slot := seek_hashed_inline(map, hash, start, count)
+    if slot >= 0:
+        return swap_inline(map, inline_entry_at(map, slot).offset(TEXT), fields, retains, dtor)
+    pith_cstring_retain(start)
+    map.shape = bit_or(map.shape, KEEPS)
+    entry := new_entry(map, hash, bit_not(slot))
+    entry.store[Pointer](start)
+    entry.store[Int](count, 8)
+    entry.store[Int](long_word(hash), 16)
+    store_fields(entry.offset(TEXT), fields, map.layout, retains)
+    return none
+
+# replace the inline value of a Bytes key in a single probe without allocating a String on hits.
+pub unsafe fn replace_part_inline(mut map: Table, start: Pointer, count: Int, fields: Pointer, retains: Bool, dtor: Int) -> Int?:
+    if count <= SHORT:
+        return replace_text_inline(map, start, count, fields, retains, dtor)
+    hash := pith_hash_text(start, count)
+    slot := seek_hashed_inline(map, hash, start, count)
+    if slot >= 0:
+        return swap_inline(map, inline_entry_at(map, slot).offset(TEXT), fields, retains, dtor)
+    text := pith_string_copy(start, count)
+    map.shape = bit_or(map.shape, KEEPS)
+    entry := new_entry(map, hash, bit_not(slot))
+    entry.store[Pointer](text)
+    entry.store[Int](count, 8)
+    entry.store[Int](long_word(hash), 16)
+    store_fields(entry.offset(TEXT), fields, map.layout, retains)
+    return none
+
+# pointer to a randomly chosen live entry in a non-empty table.
+fn random_entry(table: Table) -> Pointer:
+    if table.layout != 0:
+        return inline_entries_of(table).offset(rand_below(table.len).wrapping_mul(size_of(table)))
+    mask := mask_of(table)
+    slots := table.slots
+    mut tries := 0
+    while tries < 4:
+        slot := bit_and(next_rand(), mask)
+        if (unsafe slots.load[UInt8](slot)).to_int() < REMOVED:
+            return entry_at(table, slot)
+        tries += 1
+    start := bit_and(next_rand(), mask)
+    mut found := next_entry(table, start)
+    if found < 0:
+        found = next_entry(table, 0)
+    return entry_at(table, found)
+
+# a random integer key from the table, or none when empty.
+pub fn random_number_of(table: Table) -> Int?:
+    if table.len == 0:
+        return none
+    return unsafe random_entry(table).load[Int]()
+
+# a random String key's pointer (with count 1) from the table, or none when empty.
+pub fn random_text_ptr_of(table: Table) -> Int?:
+    if table.len == 0:
+        return none
+    return unsafe new_text(random_entry(table)).address()
+
+# a random Bytes key handle (with count 1) from the table, or none when empty.
+pub fn random_bytes_of(table: Table) -> Int?:
+    if table.len == 0:
+        return none
+    return unsafe new_bytes(random_entry(table))
+
+# store a key from `entry` into `words[at]`: `is_text` chooses between new_text and raw Int.
+unsafe fn store_sampled_key(words: Pointer, at: Int, entry: Pointer, is_text: Bool):
+    if is_text:
+        words.store[Pointer](new_text(entry), at.wrapping_mul(WORD))
+    else:
+        words.store[Int](entry.load[Int](), at.wrapping_mul(WORD))
+
+# sample `count` distinct keys from an inline table in O(count) via Floyd's algorithm.
+fn sample_inline_words(table: Table, count: Int, is_text: Bool) -> Pointer:
+    words := allocate(count * WORD)
+    entries := inline_entries_of(table)
+    size := size_of(table)
+    if count <= 16:
+        mut picked: Array[Int, 16] := [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+        mut k := 0
+        while k < count:
+            j := table.len - count + k
+            mut idx := rand_below(j + 1)
+            mut p := 0
+            while p < k:
+                if picked[p] == idx:
+                    idx = j
+                    break
+                p += 1
+            picked[k] = idx
+            unsafe store_sampled_key(words, k, entries.offset(idx.wrapping_mul(size)), is_text)
+            k += 1
+        return words
+    seen := new_table(WORD)
+    mut k := 0
+    while k < count:
+        j := table.len - count + k
+        t := rand_below(j + 1)
+        idx := if seek_number(seen, t, false) >= 0: j else: t
+        seek_number(seen, idx, true)
+        unsafe store_sampled_key(words, k, entries.offset(idx.wrapping_mul(size)), is_text)
+        k += 1
+    return words
+
+# sample `count` distinct keys from a regular table without materializing all keys.
+fn sample_regular_words(table: Table, count: Int, is_text: Bool) -> Pointer:
+    words := allocate(count * WORD)
+    mask := mask_of(table)
+    slots := table.slots
+    budget := count * 8 + 32
+    if count <= 16:
+        mut picked: Array[Int, 16] := [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]
+        mut found := 0
+        mut probes := 0
+        while found < count and probes < budget:
+            slot := bit_and(next_rand(), mask)
+            if (unsafe slots.load[UInt8](slot)).to_int() < REMOVED:
+                mut dup := false
+                mut p := 0
+                while p < found:
+                    if picked[p] == slot:
+                        dup = true
+                        break
+                    p += 1
+                if not dup:
+                    picked[found] = slot
+                    unsafe store_sampled_key(words, found, entry_at(table, slot), is_text)
+                    found += 1
+            probes += 1
+        mut cursor := bit_and(next_rand(), mask)
+        while found < count:
+            mut slot := next_entry(table, cursor)
+            if slot < 0:
+                slot = next_entry(table, 0)
+            mut dup := false
+            mut p := 0
+            while p < found:
+                if picked[p] == slot:
+                    dup = true
+                    break
+                p += 1
+            if not dup:
+                picked[found] = slot
+                unsafe store_sampled_key(words, found, entry_at(table, slot), is_text)
+                found += 1
+            cursor = slot + 1
+        return words
+    seen := new_table(WORD)
+    mut found := 0
+    mut probes := 0
+    while found < count and probes < budget:
+        slot := bit_and(next_rand(), mask)
+        if (unsafe slots.load[UInt8](slot)).to_int() < REMOVED and seek_number(seen, slot, false) < 0:
+            seek_number(seen, slot, true)
+            unsafe store_sampled_key(words, found, entry_at(table, slot), is_text)
+            found += 1
+        probes += 1
+    mut cursor := bit_and(next_rand(), mask)
+    while found < count:
+        mut slot := next_entry(table, cursor)
+        if slot < 0:
+            slot = next_entry(table, 0)
+        if seek_number(seen, slot, false) < 0:
+            seek_number(seen, slot, true)
+            unsafe store_sampled_key(words, found, entry_at(table, slot), is_text)
+            found += 1
+        cursor = slot + 1
+    return words
+
+# up to `count` distinct random integer keys from the table.
+pub fn sample_numbers_of(table: Table, count: Int) -> List[Int]:
+    if count <= 0 or table.len == 0:
+        return []
+    if count >= table.len:
+        return numbers_of(table)
+    words := if table.layout != 0: sample_inline_words(table, count, false) else: sample_regular_words(table, count, false)
+    return unsafe pith_value_list(words, count, 0)
+
+# up to `count` distinct random String keys from the table.
+pub fn sample_texts_of(table: Table, count: Int) -> List[String]:
+    if count <= 0 or table.len == 0:
+        return []
+    if count >= table.len:
+        return texts_of(table)
+    words := if table.layout != 0: sample_inline_words(table, count, true) else: sample_regular_words(table, count, true)
+    return unsafe pith_text_list(words, count)
+
+fn make_pair(key_word: Int, val_word: Int, pair_dtor: Int) -> Int:
+    pair := unsafe pith_struct_alloc(2)
+    if pair_dtor != 0:
+        unsafe pith_struct_set_dtor(pair, pair_dtor)
+    unsafe Pointer(pair).store[Int](key_word)
+    unsafe Pointer(pair).store[Int](val_word, 8)
+    return pair
+
+# key mode for scan helpers: 0 = Int, 1 = String, 2 = Bytes.
+SCAN_KEY_INT := 0
+SCAN_KEY_TEXT := 1
+SCAN_KEY_BYTES := 2
+
+unsafe fn read_scan_key(entry: Pointer, key_mode: Int) -> Int:
+    if key_mode == SCAN_KEY_INT:
+        return entry.load[Int]()
+    if key_mode == SCAN_KEY_TEXT:
+        return new_text(entry).address()
+    return new_bytes(entry)
+
+fn scan_regular(map: Table, cursor: Int, count: Int, key_mode: Int, pair_dtor: Int) -> (Int, List[Int]):
+    start := if cursor < 0: 0 else: cursor
+    if count <= 0 or map.len == 0 or start >= count_of(map):
+        return (0, [])
+    mut slot := next_entry(map, start)
+    if slot < 0:
+        return (0, [])
+    limit_take := min(count, map.len)
+    mut words := allocate(limit_take * WORD)
+    kind := kind_of(map)
+    mut taken := 0
+    while slot >= 0 and taken < limit_take:
+        key_word := unsafe read_scan_key(entry_at(map, slot), key_mode)
+        val_word := unsafe value_at(map, slot).load[Int]()
+        if kind != 0 and val_word != 0:
+            retain_value(val_word, kind)
+        unsafe words.store[Int](make_pair(key_word, val_word, pair_dtor), taken.wrapping_mul(WORD))
+        taken += 1
+        slot = next_entry(map, slot + 1)
+    if taken < limit_take:
+        words = resize(words, taken * WORD)
+    next := if slot < 0: 0 else: slot
+    return (next, unsafe pith_value_list(words, taken, STRUCTS))
+
+fn scan_inline(map: Table, cursor: Int, count: Int, key_mode: Int, pair_dtor: Int, val_dtor: Int) -> (Int, List[Int]):
+    start := if cursor < 0: 0 else: cursor
+    if count <= 0 or map.len == 0 or start >= map.len:
+        return (0, [])
+    take := min(count, map.len - start)
+    words := allocate(take * WORD)
+    size := size_of(map)
+    key_size := key_size_of(map)
+    mut entry := inline_entries_of(map).offset(start.wrapping_mul(size))
+    mut i := 0
+    while i < take:
+        key_word := unsafe read_scan_key(entry, key_mode)
+        val_word := box_inline_value(map, entry.offset(key_size), val_dtor)
+        unsafe words.store[Int](make_pair(key_word, val_word, pair_dtor), i.wrapping_mul(WORD))
+        entry = entry.offset(size)
+        i += 1
+    end := start + take
+    next := if end >= map.len: 0 else: end
+    return (next, unsafe pith_value_list(words, take, STRUCTS))
+
+# cursor scan of a String-keyed regular map.
+pub fn scan_texts_of(map: Table, cursor: Int, count: Int, pair_dtor: Int) -> (Int, List[Int]):
+    return scan_regular(map, cursor, count, SCAN_KEY_TEXT, pair_dtor)
+
+# cursor scan of an Int-keyed regular map.
+pub fn scan_numbers_of(map: Table, cursor: Int, count: Int, pair_dtor: Int) -> (Int, List[Int]):
+    return scan_regular(map, cursor, count, SCAN_KEY_INT, pair_dtor)
+
+# cursor scan of a Bytes-keyed regular map.
+pub fn scan_bytes_of(map: Table, cursor: Int, count: Int, pair_dtor: Int) -> (Int, List[Int]):
+    return scan_regular(map, cursor, count, SCAN_KEY_BYTES, pair_dtor)
+
+# cursor scan of a String-keyed inline map.
+pub fn scan_texts_inline_of(map: Table, cursor: Int, count: Int, pair_dtor: Int, val_dtor: Int) -> (Int, List[Int]):
+    return scan_inline(map, cursor, count, SCAN_KEY_TEXT, pair_dtor, val_dtor)
+
+# cursor scan of an Int-keyed inline map.
+pub fn scan_numbers_inline_of(map: Table, cursor: Int, count: Int, pair_dtor: Int, val_dtor: Int) -> (Int, List[Int]):
+    return scan_inline(map, cursor, count, SCAN_KEY_INT, pair_dtor, val_dtor)
+
+# cursor scan of a Bytes-keyed inline map.
+pub fn scan_bytes_inline_of(map: Table, cursor: Int, count: Int, pair_dtor: Int, val_dtor: Int) -> (Int, List[Int]):
+    return scan_inline(map, cursor, count, SCAN_KEY_BYTES, pair_dtor, val_dtor)
 
 # keys that a weak hash gives the same place: each one differs from the others in a few bits, or
 # is made so that what is added for one word is taken away again for the next
@@ -1750,16 +2222,26 @@ test "a copy grows like any other table":
 # what a map knows of fields with these kinds, as the compiler makes it
 fn layout_of(kinds: List[Int], key_size: Int) -> Int:
     mut layout := bit_or(bit_shl(kinds.len(), VAL_WORDS_BIT), bit_shl(key_size / WORD, KEY_WORDS_BIT))
-    mut mode := RC_NONE
+    mut rc_count := 0
+    mut single_word := 0
+    mut single_kind := 0
     for kind, i in kinds:
         layout = bit_or(layout, bit_shl(kind, i * 4))
-        if kind == TEXTS and mode == RC_NONE:
-            mode = RC_SINGLE_STRING
-            layout = bit_or(layout, bit_shl(i, STR_WORD_BIT))
-        elif kind != 0:
-            mode = RC_GENERAL
+        if kind != 0:
+            rc_count += 1
+            single_word = i
+            single_kind = kind
         if has_children(kind):
             layout = bit_or(layout, HAS_TRACEABLE)
+    mut mode := RC_NONE
+    if rc_count == 1 and single_kind == TEXTS:
+        mode = RC_SINGLE_STRING
+        layout = bit_or(layout, bit_shl(single_word, STR_WORD_BIT))
+    elif rc_count == 1 and single_kind == BYTES:
+        mode = RC_SINGLE_BYTES
+        layout = bit_or(layout, bit_shl(single_word, STR_WORD_BIT))
+    elif rc_count > 0:
+        mode = RC_GENERAL
     return bit_or(layout, bit_shl(mode, RC_MODE_BIT))
 
 # a map with fields of these kinds, for numbers or for texts, some of which are long
@@ -1840,8 +2322,8 @@ test "a map keeps the fields of its values through each change":
             unsafe free(fields)
 
 test "a map has counts of its fields":
-    # the only String of four fields, and Strings among other fields
-    for kinds in [[0, 0, 0, TEXTS], [TEXTS, 0, TEXTS]]:
+    # the only String of four fields, the only Bytes of four fields, and Strings among other fields
+    for kinds in [[0, 0, 0, TEXTS], [0, 0, 0, BYTES], [TEXTS, 0, TEXTS]]:
         for key_size in [WORD, TEXT]:
             map := map_with(kinds, key_size)
             fields := allocate(kinds.len() * WORD)
@@ -1849,17 +2331,23 @@ test "a map has counts of its fields":
                 for key in 0..150:
                     text := "the text for {key} of round {round}"
                     for kind, i in kinds:
-                        unsafe fields.store[Int](if kind == TEXTS: text.pointer().address() else: key, i * WORD)
+                        val := if kind == TEXTS: text.pointer().address() elif kind == BYTES: unsafe pith_bytes_from_string_utf8(text.pointer()) else: key
+                        unsafe fields.store[Int](val, i * WORD)
                     # the test has a count of the text only until the end of this pass
                     insert(map, key, fields, true)
+                    if kinds.contains(BYTES):
+                        for kind, i in kinds:
+                            if kind == BYTES:
+                                unsafe pith_bytes_release(fields.load[Int](i * WORD))
                 assert_eq(map.len, 150)
             copy := copy_table(map)
             for key in 0..75:
                 remove(map, key)
             assert_eq(map.len, 75)
             assert_indexed(map)
-            place := unsafe find(copy, 3).load[Pointer]((kinds.len() - 1) * WORD)
-            assert_eq(unsafe pith_text_list(one_word(place), 1)[0], "the text for 3 of round 1")
+            if kinds[kinds.len() - 1] == TEXTS:
+                place := unsafe find(copy, 3).load[Pointer]((kinds.len() - 1) * WORD)
+                assert_eq(unsafe pith_text_list(one_word(place), 1)[0], "the text for 3 of round 1")
             clear_table(map)
             assert_eq(map.len, 0)
             unsafe free(fields)

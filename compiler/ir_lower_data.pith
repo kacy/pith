@@ -7,7 +7,8 @@
 from ast import Node, get_node, node_kind, node_value
 from checker import c_argument_widens, c_argument_widens_to_optional, c_argument_widens_to_result, c_get_expr_type, c_interface_coercion, c_is_interface_value_type, c_result_widening_target
 from checker_equality import is_same_type
-from checker_tables import struct_declared_module
+from checker_guards import is_weak_field
+from checker_tables import struct_declared_module, struct_default_of_tid
 from global_values import constant_array_text
 from types import TypeKind, get_type_info, stored_bytes
 from ir_common import ir_copy_var_regs, ir_copy_var_types, ir_default_symbol
@@ -26,7 +27,7 @@ from ir_analysis import ir_callee_runs_user_code, ir_is_plain_struct_ctor_call, 
 from ir_rc_lifecycle import ir_attach_result_box_dtor, ir_branches_take_counts, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_string_index, ir_inflight_field_value, ir_inflight_operand, ir_inflight_pop_n, ir_optional_subject_is_owned, ir_owned_operand_kind, ir_pin_arg_inflight, ir_pin_operand, ir_release_fresh_operand, ir_release_fresh_result_arg, ir_release_owned_index_key, ir_release_owned_operand, ir_release_owned_optional_operand, ir_runtime_opt_producer_payload_kind, ir_string_interp_part_owned, ir_unpin_args, ir_unpin_operand, ir_attach_result_box_dtor_for_tid, ir_builds_its_own_box
 from ir_display_emit import ir_emit_stringify_value, ir_interp_spec_align, ir_interp_spec_fill, ir_interp_spec_precision, ir_interp_spec_width
 from ir_arrays import ir_array_until_use, ir_is_array, ir_is_array_constructor
-from ir_dtors_tracers import ir_emit_share_expr, ir_emit_share_into_inline_fields, ir_emit_share_into_inline_struct, ir_emit_share_reg, ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_variant_of
+from ir_dtors_tracers import ir_emit_inline_struct_dtor_or_zero, ir_emit_share_expr, ir_emit_share_into_inline_fields, ir_emit_share_into_inline_struct, ir_emit_share_reg, ir_emit_struct_of, ir_emit_attach_tuple_dtor, ir_emit_variant_of
 from ir_inline_maps import IrInlineMapInfo, ir_inline_map_info_for_tid
 from ir_synth_helpers import ir_collect_select_parts, ir_emit_some_over, ir_emit_tuple_literal_stores, ir_interface_methods, ir_interface_slot_target, ir_interface_type_id, IrSelectParts
 
@@ -595,8 +596,11 @@ fn ir_emit_struct_fields(sname: String, arg_nodes: List[Int], tid: Int, hooks: I
     for i in 0..ir_ctor_field_count(sname, tid):
         field_name := ir_ctor_field_name_at(sname, tid, i)
         value_idx := ir_ctor_argument(arg_nodes, has_names, field_name, i)
-        default_idx := ir_struct_field_default_node(sname, field_name)
-        if ir_struct_field_is_weak(sname, field_name):
+        mut default_idx := if tid >= 0: struct_default_of_tid(tid, field_name) else: -1
+        if default_idx < 0:
+            default_idx = ir_struct_field_default_node(sname, field_name)
+        is_weak := if tid >= 0: is_weak_field(tid, field_name) else: ir_struct_field_is_weak(sname, field_name)
+        if is_weak:
             # the address of the target, or 0 for none. it has no count, so it keeps nothing alive
             field_regs.push(if value_idx >= 0: ir_emit_weak_payload_with(value_idx, hooks) else: ir_emit_weak_default(sname, tid, field_name, hooks))
             continue
@@ -635,6 +639,14 @@ fn ir_direct_struct_ctor_args(val_idx: Int, struct_tid: Int) -> List[Int]?:
         return vn.children.slice(1, vn.children.len())
     return none
 
+# bitcast a Float register to raw i64 bits before storing into a raw word slot.
+fn ir_inline_field_word(field_r: Int, field_tid: Int) -> Int:
+    if ir_type_from_tid(field_tid) != "float":
+        return field_r
+    bits_r := ir_reg()
+    ir_emit_call1(bits_r, "float_to_bits", "int", field_r)
+    return bits_r
+
 # store the fields of the struct `value_idx` in a map. `store` is `map_insert` for its kind of keys,
 # where `at_r` is the key, or `map_put`, where that is the address of the value to replace. a
 # struct that is made right here never gets a box: the map takes the fields from the stack.
@@ -642,10 +654,12 @@ pub fn ir_emit_inline_map_store(store: String, map_r: Int, at_r: Int, value_idx:
     if let ctor_args = ir_direct_struct_ctor_args(value_idx, minfo.struct_tid):
         field_regs := ir_emit_struct_fields(minfo.struct_name, ctor_args, minfo.struct_tid, hooks)
         ir_emit_share_into_inline_fields(map_r, minfo.struct_tid, field_regs)
+        field_types := get_type_info(minfo.struct_tid).field_types
         fields_r := ir_reg()
         ir_emit("tuple_stack {fields_r} {minfo.val_words}")
         for field_r, i in field_regs:
-            ir_emit_call3(ir_reg(), "pith_store_u64", "void", fields_r, ir_const_reg(i * 8), field_r)
+            word_r := ir_inline_field_word(field_r, field_types[i])
+            ir_emit_call3(ir_reg(), "pith_store_u64", "void", fields_r, ir_const_reg(i * 8), word_r)
         ir_emit_call3(ir_reg(), store + "_inline_owned", "void", map_r, at_r, fields_r)
         return
     value_r := ir_emit_holder_value_with(value_idx, "struct:" + minfo.struct_name, "", hooks)
@@ -678,6 +692,44 @@ pub fn ir_emit_inline_map_insert(map_idx: Int, key_idx: Int, value_idx: Int, min
         ir_inflight_drop(map_r)
     ir_unpin_operand(map_r, map_pin)
     return map_r
+
+# lower `map.replace(key, value)` on an inline map, returning the old value as `V?` (tuple).
+pub fn ir_emit_inline_map_replace(map_idx: Int, key_idx: Int, value_idx: Int, minfo: IrInlineMapInfo, hooks: IrEmitHooks) -> Int:
+    later_drops := ir_later_operands_drop([map_idx, key_idx, value_idx])
+    map_r := hooks.emit_expr(map_idx)
+    map_pin := ir_pin_operand(map_idx, map_r, later_drops[0])
+    map_inflight := ir_inflight_operand(map_idx, map_r, map_pin)
+    key_r := hooks.emit_expr(key_idx)
+    key_pin := ir_pin_operand(key_idx, key_r, later_drops[1])
+    key_inflight := ir_inflight_operand(key_idx, key_r, key_pin)
+    dtor_r := ir_emit_inline_struct_dtor_or_zero(minfo.struct_tid)
+    r := ir_reg()
+    if let ctor_args = ir_direct_struct_ctor_args(value_idx, minfo.struct_tid):
+        field_regs := ir_emit_struct_fields(minfo.struct_name, ctor_args, minfo.struct_tid, hooks)
+        ir_emit_share_into_inline_fields(map_r, minfo.struct_tid, field_regs)
+        field_types := get_type_info(minfo.struct_tid).field_types
+        fields_r := ir_reg()
+        ir_emit("tuple_stack {fields_r} {minfo.val_words}")
+        for field_r, i in field_regs:
+            word_r := ir_inline_field_word(field_r, field_types[i])
+            ir_emit_call3(ir_reg(), "pith_store_u64", "void", fields_r, ir_const_reg(i * 8), word_r)
+        ir_emit_call4(r, minfo.call("map_replace_inline_owned"), "tuple", map_r, key_r, fields_r, dtor_r)
+    else:
+        value_r := ir_emit_holder_value_with(value_idx, "struct:" + minfo.struct_name, "", hooks)
+        ir_emit_share_into_inline_struct(map_r, minfo.struct_tid, value_r)
+        ir_emit_call4(r, minfo.call("map_replace_inline_copy"), "tuple", map_r, key_r, value_r, dtor_r)
+        if not ir_expr_is_borrowed(value_idx):
+            ir_rc_release_reg(value_r, "struct")
+    if key_inflight:
+        ir_inflight_drop(key_r)
+    ir_release_owned_index_key(key_idx, key_r)
+    ir_unpin_operand(key_r, key_pin)
+    if map_inflight:
+        ir_inflight_drop(map_r)
+    ir_unpin_operand(map_r, map_pin)
+    if not ir_expr_is_borrowed(map_idx):
+        ir_rc_release_reg(map_r, "struct")
+    return r
 
 # lower struct init.
 pub fn ir_emit_struct_init(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:

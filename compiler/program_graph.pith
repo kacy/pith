@@ -16,6 +16,17 @@ from types import TypeKind, TID_STRING, TypeInfo, get_type_info, get_type_name, 
 # the methods that store an argument into the collection they are called on
 pub STORING_METHODS := ",push,insert,set,push_front,append,extend,put,add,get_or_insert,"
 
+# true when `node` is a built-in method that stores an argument into its receiver.
+# `replace` stores into a Map, while `String.replace` returns a fresh String.
+pub fn is_storing_method(node: Node) -> Bool:
+    if STORING_METHODS.contains(",{node.value},"):
+        return true
+    if node.value == "replace" and node.children.len() >= 1:
+        for tid in builtin_method_types(node):
+            if get_type_info(tid).kind == TypeKind.Map:
+                return true
+    return false
+
 # the runtime builtins that mutate a List argument in place
 pub LIST_MUTATOR_BUILTINS := ",sha256_blocks,sha512_blocks,bytes_scan_json_structural,"
 

@@ -1,0 +1,64 @@
+# Leak churn for Map.replace, Map.random_key, Map.sample_keys, Map.scan,
+# RC_SINGLE_BYTES inline structs, and pre-loaded if-let inline reads.
+# leak-limit-kb: 2048
+import leakprobe as probe
+import std.bytes as bytes
+
+struct KvEntry:
+    val: Bytes
+    expires_at: Int
+
+fn touch_len(b: Bytes) -> Int:
+    return b.len()
+
+fn round_regular(i: Int) -> Int:
+    mut m: Map[String, String] := {}
+    k1 := "short-{i % 17}"
+    k2 := "long-regular-key-over-twenty-two-bytes-{i % 19}"
+    m.replace(k1, "val-a-{i}")
+    m.replace(k2, "val-b-long-string-{i}")
+    mut acc := 0
+    if let old = m.replace(k1, "val-a2-{i}"):
+        acc += old.len()
+    if let rk = m.random_key():
+        acc += rk.len()
+    for k in m.sample_keys(2):
+        acc += k.len()
+    (_, batch) := m.scan(0, 4)
+    for pair in batch:
+        acc += pair.0.len() + pair.1.len()
+    return acc
+
+fn round_inline_bytes(i: Int) -> Int:
+    mut m: Map[Bytes, KvEntry] := {}
+    k1 := bytes.from_string_utf8("k1-{i % 13}")
+    k2 := bytes.from_string_utf8("k2-long-inline-bytes-key-0123456789-{i % 11}")
+    m.insert(k1, KvEntry(val: bytes.from_string_utf8("v1-{i}"), expires_at: i))
+    m.replace(k2, KvEntry(val: bytes.from_string_utf8("v2-{i}"), expires_at: i + 1))
+    mut acc := 0
+    if let old = m.replace(k1, KvEntry(val: bytes.from_string_utf8("v1-new-{i}"), expires_at: i + 2)):
+        acc += old.val.len() + old.expires_at
+    if let entry = m.get(k1):
+        acc += touch_len(entry.val)
+        if i % 3 == 0:
+            m.remove(k1)
+    if let rk = m.random_key():
+        acc += rk.len()
+    for k in m.sample_keys(2):
+        acc += k.len()
+    (_, batch) := m.scan(0, 4)
+    for pair in batch:
+        acc += pair.0.len() + pair.1.val.len()
+    return acc
+
+fn main():
+    n := probe.rounds() / 10
+    mut i := 0
+    mut checksum := 0
+    while i < n:
+        checksum += round_regular(i) + round_inline_bytes(i)
+        i += 1
+    if checksum == -999999:
+        print("impossible")
+    kb := probe.peak_kb()
+    print("{kb}")

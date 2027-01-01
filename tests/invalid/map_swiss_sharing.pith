@@ -1,0 +1,28 @@
+# Whole-program sharing checks for Map.scan (reassigned field E276) and Map.replace (global E309).
+
+struct MutableEntry:
+    mut label: String
+
+struct SharedBox:
+    guard mu:
+        entries: Map[String, MutableEntry] = {}
+
+mut global_map: Map[String, Int] := {}
+
+fn escape_scan_mut_field(s: SharedBox) -> (Int, List[(String, MutableEntry)]):
+    locked s.mu:
+        return s.entries.scan(0, 10)
+
+fn mutate_global() -> Int:
+    global_map.replace("x", 1)
+    return 0
+
+fn main():
+    s := SharedBox()
+    locked s.mu:
+        s.entries["k"] = MutableEntry(label: "before")
+        if let e = s.entries.get("k"):
+            e.label = "after"
+    escape_scan_mut_field(s)
+    t := spawn mutate_global()
+    await t

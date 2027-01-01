@@ -14,7 +14,7 @@ from types import TypeKind, array_field_word, get_type_info, get_type_name, is_a
 from pith_builtins import TABLE_TRACE
 from ir_count_marks import ir_emit_drop_mark
 from ir_builder import ir_emit, ir_label, ir_reg, ir_zero_reg
-from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, startup_init_calls, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_opt_dtors, ir_used_struct_dtors
+from ir_state import ir_boxed_enums, ir_current_module_has_global_inits, ir_current_module_path, ir_enum_payload_kinds, ir_enum_variant_lists, ir_generic_enum_dtor_base, ir_generic_enum_dtor_kinds, ir_generic_enum_eq_tids, ir_generic_struct_dtor_base, ir_generic_struct_dtor_drop, ir_generic_struct_dtor_kinds, ir_is_decl_tparam, ir_local_sym, ir_module_count, ir_optional_tuple_dtor_needed, ir_result_arg_release_sigs, ir_result_unshare_sigs, startup_init_calls, ir_startup_tracer_funcs, ir_struct_field_index_lookup, ir_struct_names, ir_tracer_memo, ir_tuple_cascade_sigs, ir_tuple_dtor_sigs, ir_tuple_stack_cascade_sigs, ir_used_enum_eqs, ir_used_inline_struct_dtors, ir_used_opt_dtors, ir_used_struct_dtors
 from ir_types import ir_declared_rc_field_kind, ir_drop_runs_code, ir_enum_needs_dtor, ir_lookup_specialized_method, ir_rc_field_kind, ir_rc_kind, ir_struct_base_name, ir_struct_drop_symbol, ir_struct_field_count, ir_struct_field_name_at, ir_struct_field_tid, ir_struct_field_type_name, ir_struct_is_map, ir_struct_needs_dtor, ir_type_from_tid
 from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_label, ir_emit_struct_dtor_of, ir_join_arg_regs, ir_emit_value_eq_for_tid, ir_kind_is_struct_header, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_kind, ir_trace_kind_enabled
 from ir_match_emit import ir_payload_kind_is_unresolved, ir_resolved_variant_kinds_for_tid
@@ -149,11 +149,37 @@ pub fn ir_emit_share_into_inline_struct(map_r: Int, struct_tid: Int, struct_r: I
             ir_emit("field {field_r} {struct_r} {i * 8} {kind} {info.fields[i]}")
             ir_emit_share_into(map_r, field_r, kind)
 
+# true when an inline struct TypeId has at least one RC field that needs releasing when boxed.
+fn ir_inline_struct_needs_dtor(struct_tid: Int) -> Bool:
+    if struct_tid < 0:
+        return false
+    for ftid in get_type_info(struct_tid).field_types:
+        if ir_rc_kind(ir_type_from_tid(ftid)).len() > 0:
+            return true
+    return false
+
+# true when an inline struct TypeId has at least one traceable RC field for cycle collection / sharing.
+fn ir_inline_struct_needs_tracer(struct_tid: Int) -> Bool:
+    if struct_tid < 0:
+        return false
+    for ftid in get_type_info(struct_tid).field_types:
+        if ir_trace_kind_enabled(ir_rc_kind(ir_type_from_tid(ftid))):
+            return true
+    return false
+
+# return a funcref to the tid-keyed destructor for an inline struct, or 0 when all fields are scalar.
+pub fn ir_emit_inline_struct_dtor_or_zero(struct_tid: Int) -> Int:
+    if not ir_inline_struct_needs_dtor(struct_tid):
+        return ir_zero_reg()
+    ir_used_inline_struct_dtors.insert(struct_tid, true)
+    r := ir_reg()
+    ir_emit("funcref {r} {ir_local_sym("__dtor_inline_" + struct_tid.to_string())}")
+    return r
+
 # call a function of std.runtime.maps that makes boxes for the fields in a map. its last argument
 # is the destructor of the struct, or 0 if it has none.
 pub fn ir_emit_boxing_call(name: String, kind: String, args: List[Int], struct_tid: Int) -> Int:
-    struct_name := get_type_info(struct_tid).name
-    dtor_r := if ir_struct_needs_dtor(struct_name): ir_emit_struct_dtor_of(ir_struct_base_name(struct_name)) else: ir_zero_reg()
+    dtor_r := ir_emit_inline_struct_dtor_or_zero(struct_tid)
     r := ir_reg()
     ir_emit_call_text(r, name, kind, args.len() + 1, "{ir_join_arg_regs(args)} {dtor_r}")
     return r
@@ -469,6 +495,16 @@ pub fn ir_emit_attach_tuple_dtor(tuple_r: Int, elem_nodes: List[Int]):
         ir_tuple_dtor_sigs.push(sig)
     ir_emit_set_dtor_sym(tuple_r, ir_tuple_dtor_name(sig))
 
+# return a funcref to the shared tuple destructor for `sig`, or 0 when all elements are scalar.
+pub fn ir_emit_tuple_dtor_for_sig(sig: String) -> Int:
+    if not ir_tuple_sig_has_rc(sig):
+        return ir_zero_reg()
+    if not ir_tuple_dtor_sigs.contains(sig):
+        ir_tuple_dtor_sigs.push(sig)
+    r := ir_reg()
+    ir_emit("funcref {r} {ir_tuple_dtor_name(sig)}")
+    return r
+
 # true when a specific constructed enum variant carries any RC payload (or an
 # unresolved type parameter that could instantiate to one) or when the enum
 # defines a user Drop impl. scalar/unit variants of an enum without Drop need
@@ -715,6 +751,22 @@ pub fn ir_emit_struct_walks(trace: Bool):
                 ir_emit("field {fr} {pr} {i * 8} unknown {fname}")
                 if not trace:
                     ir_emit_drop_mark(fr, ir_struct_field_tid(sname, i))
+                ir_rc_walk_slot(fr, fkind, trace)
+        ir_emit_zero_ret_endfunc()
+    for tid in ir_used_inline_struct_dtors.keys().sort():
+        if not ir_inline_struct_needs_dtor(tid):
+            continue
+        if trace and not ir_inline_struct_needs_tracer(tid):
+            continue
+        info := get_type_info(tid)
+        pr := ir_emit_rc_walk_header(ir_local_sym(ir_rc_walk_prefix(trace) + "inline_" + tid.to_string()))
+        for ftid, i in info.field_types:
+            fkind := ir_rc_kind(ir_type_from_tid(ftid))
+            if ir_rc_walk_covers(fkind, trace):
+                fr := ir_reg()
+                ir_emit("field {fr} {pr} {i * 8} unknown {info.fields[i]}")
+                if not trace:
+                    ir_emit_drop_mark(fr, ftid)
                 ir_rc_walk_slot(fr, fkind, trace)
         ir_emit_zero_ret_endfunc()
 
@@ -1051,6 +1103,9 @@ fn ir_cc_module_has_registrations() -> Bool:
     for sym in ir_generic_struct_dtor_base.keys():
         if ir_generic_struct_dtor_drop.contains_key(sym) or ir_generic_struct_instance_needs_tracer(sym):
             return true
+    for tid in ir_used_inline_struct_dtors.keys():
+        if ir_inline_struct_needs_tracer(tid):
+            return true
     return false
 
 # emit the startup function that registers every destructor/tracer pair in this module.
@@ -1105,6 +1160,10 @@ pub fn ir_emit_cc_register_tracers():
         if not ir_generic_struct_instance_needs_tracer(sym):
             continue
         ir_emit_cc_register_pair(ir_local_sym("__dtor_" + sym), ir_local_sym("__cc_trace_" + sym))
+    for tid in ir_used_inline_struct_dtors.keys().sort():
+        if not ir_inline_struct_needs_tracer(tid):
+            continue
+        ir_emit_cc_register_pair(ir_local_sym("__dtor_inline_" + tid.to_string()), ir_local_sym("__cc_trace_inline_" + tid.to_string()))
     ir_emit_zero_ret_endfunc()
 
 # name a destructor that runs a user drop to the collector, which leaves a

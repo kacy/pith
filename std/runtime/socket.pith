@@ -26,6 +26,7 @@ extern "pith":
     fn pith_net_numeric(host: String, port: String, into: Pointer) -> Int
     # returns the number of a file, or the error code as a negative number, as accept does
     fn pith_net_open(family: Int, to_listen: Int) -> Int
+    fn pith_net_open_tcp(family: Int, flags: Int) -> Int
     fn pith_net_unix(path: Pointer, count: Int, into: Pointer) -> Int
 
 # the runtime's `Address`: how long the system's address is, and from `NAME` on the address
@@ -55,6 +56,11 @@ LARGEST_PORT := 65535
 # is 4096 on current linux. with less room, linux drops what a burst has too much, and each
 # of those clients waits for 200 ms or longer before it tries again.
 MOST_WAITING := 65535
+MAX_BACKLOG := 2147483647
+
+# pre-bind socket flags for `pith_net_open_tcp`
+TCP_OPEN_LISTEN := 1
+TCP_OPEN_REUSE_PORT := 2
 
 # the error codes that say a connection isn't there yet: linux has the first, macos the other
 STILL_CONNECTING := [115, 36]
@@ -210,6 +216,19 @@ fn new_socket(family: Int, to_listen: Bool) -> Int!:
         fail fd.error_text(-socket)
     return socket
 
+fn new_tcp_socket(family: Int, flags: Int) -> Int!:
+    # a write to a socket whose other end is gone must fail, and not end the program
+    unsafe pith_ignore_sigpipe()
+    socket := handles.of_new(unsafe pith_net_open_tcp(family, flags))
+    if socket < 0:
+        fail fd.error_text(-socket)
+    return socket
+
+fn effective_backlog(backlog: Int) -> Int32:
+    if backlog <= 0:
+        return Int32(MOST_WAITING)
+    return Int32(min(backlog, MAX_BACKLOG))
+
 # the socket that `start` makes for the first of these addresses where that works
 fn first_socket(addresses: Addresses, start: fn(Addresses, Int) -> Int!) -> Int!:
     mut reason := ""
@@ -220,17 +239,25 @@ fn first_socket(addresses: Addresses, start: fn(Addresses, Int) -> Int!) -> Int!
         reason = socket.err
     fail reason
 
-fn listen_at(addresses: Addresses, at: Int) -> Int!:
-    socket := new_socket(addresses.family(at), true)!
+fn bind_and_listen(socket: Int, addresses: Addresses, at: Int, backlog: Int) -> Int!:
     number := Int32(handles.hold(socket)!)
     mut result := unsafe bind(number, addresses.name(at), addresses.length(at))
     if result == 0:
-        result = unsafe listen(number, Int32(MOST_WAITING))
+        result = unsafe listen(number, effective_backlog(backlog))
     code := handles.release(socket, result.to_int())
     if code != 0:
         handles.close(socket)
         fail handles.failure(code)
     return socket
+
+fn listen_at(addresses: Addresses, at: Int) -> Int!:
+    socket := new_socket(addresses.family(at), true)!
+    return bind_and_listen(socket, addresses, at, 0)
+
+fn listen_tcp_at(addresses: Addresses, at: Int, reuse_port: Bool, backlog: Int) -> Int!:
+    flags := if reuse_port: bit_or(TCP_OPEN_LISTEN, TCP_OPEN_REUSE_PORT) else: TCP_OPEN_LISTEN
+    socket := new_tcp_socket(addresses.family(at), flags)!
+    return bind_and_listen(socket, addresses, at, backlog)
 
 fn connect_to(addresses: Addresses, at: Int) -> Int!:
     socket := new_socket(addresses.family(at), false)!
@@ -487,13 +514,25 @@ fn connect_to_host_timeout(host: String, port: Int, deadline: Int) -> Int!:
 # the builtin `tcp_listen`: a listener for connections to one of this machine's addresses,
 # or to any of them for "".
 pub fn tcp_listen(host: String, port: Int) -> Int!:
+    return listen_options(host, port)
+
+# Open a TCP listener bound to `host` and `port` with optional SO_REUSEPORT and backlog settings.
+# An empty `host` binds to "0.0.0.0". A non-positive `backlog` uses the default queue size.
+pub fn listen_options(host: String, port: Int, reuse_port: Bool = false, backlog: Int = 0) -> Int!:
     name := if host.is_empty(): "0.0.0.0" else: host
-    socket := listen_at_host(name, port) catch reason:
+    socket := listen_at_host_options(name, port, reuse_port, backlog) catch reason:
         fail failure("tcp_listen", "{name}:{port}", reason)
     return socket
 
-fn listen_at_host(host: String, port: Int) -> Int!:
-    return first_socket(look_up(host, port)!, listen_at)
+fn listen_at_host_options(host: String, port: Int, reuse_port: Bool, backlog: Int) -> Int!:
+    addresses := look_up(host, port)!
+    mut reason := ""
+    for at in 0..addresses.count:
+        socket := listen_tcp_at(addresses, at, reuse_port, backlog)
+        if socket.is_ok:
+            return socket.ok
+        reason = socket.err
+    fail reason
 
 # the builtin `tcp_accept`: wait for the next connection to a listener.
 pub fn tcp_accept(listener: Int) -> Int!:

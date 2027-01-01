@@ -147,8 +147,17 @@ fn set_option(fd: &OwnedFd, level: libc::c_int, option: libc::c_int) {
     }
 }
 
-fn open(family: i64, to_listen: bool) -> io::Result<OwnedFd> {
-    let family = family as libc::c_int;
+const TCP_OPEN_LISTEN: i64 = 1;
+const TCP_OPEN_REUSE_PORT: i64 = 2;
+
+fn open_tcp(family: i64, flags: i64) -> io::Result<OwnedFd> {
+    use std::os::fd::AsRawFd;
+
+    let family = libc::c_int::try_from(family)
+        .map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))?;
+    if family == libc::AF_UNIX && (flags & TCP_OPEN_REUSE_PORT) != 0 {
+        return Err(io::Error::from_raw_os_error(libc::EINVAL));
+    }
     #[cfg(target_os = "linux")]
     let kind = libc::SOCK_STREAM | NEW_FLAGS;
     #[cfg(not(target_os = "linux"))]
@@ -160,11 +169,20 @@ fn open(family: i64, to_listen: bool) -> io::Result<OwnedFd> {
         // it back until the peer acknowledges the last one, which takes up to 40 ms. the
         // connections of a listener start with its options.
         set_option(&socket, libc::IPPROTO_TCP, libc::TCP_NODELAY);
-        if to_listen {
-            set_option(&socket, libc::SOL_SOCKET, libc::SO_REUSEADDR);
+        let fd = socket.as_raw_fd();
+        if (flags & TCP_OPEN_LISTEN) != 0 {
+            set_option_int(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+        }
+        if (flags & TCP_OPEN_REUSE_PORT) != 0 {
+            set_option_int(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, 1)?;
         }
     }
     Ok(socket)
+}
+
+fn open(family: i64, to_listen: bool) -> io::Result<OwnedFd> {
+    let flags = if to_listen { TCP_OPEN_LISTEN } else { 0 };
+    open_tcp(family, flags)
 }
 
 /// The next connection that waits at a listener. It never blocks.
@@ -184,6 +202,13 @@ fn accept(listener: libc::c_int) -> io::Result<OwnedFd> {
 #[no_mangle]
 pub extern "C" fn pith_net_open(family: i64, to_listen: i64) -> i64 {
     number_or_code(open(family, to_listen != 0))
+}
+
+/// Make a TCP socket for `family` with optional pre-bind flags (`TCP_OPEN_LISTEN`,
+/// `TCP_OPEN_REUSE_PORT`). Returns its descriptor number, or the error code as a negative number.
+#[no_mangle]
+pub extern "C" fn pith_net_open_tcp(family: i64, flags: i64) -> i64 {
+    number_or_code(open_tcp(family, flags))
 }
 
 /// Accept a connection that waits at the listener with this number, which the caller holds
@@ -1215,6 +1240,55 @@ mod tests {
                 pith_net_udp_send_batch(i64::from(tx_fd), slices.as_ptr(), target.as_ptr(), 65),
                 -i64::from(libc::EINVAL)
             );
+        }
+    }
+
+    #[test]
+    fn tcp_open_reuse_port_allows_two_listeners_on_same_port() {
+        let l1 = socket(pith_net_open_tcp(
+            libc::AF_INET.into(),
+            TCP_OPEN_LISTEN | TCP_OPEN_REUSE_PORT,
+        ));
+        let l2 = socket(pith_net_open_tcp(
+            libc::AF_INET.into(),
+            TCP_OPEN_LISTEN | TCP_OPEN_REUSE_PORT,
+        ));
+        assert_eq!(flags(&l1), (true, true));
+        assert_eq!(flags(&l2), (true, true));
+        assert!(sends_at_once(&l1));
+        assert!(sends_at_once(&l2));
+        assert_ne!(
+            get_option_int(l1.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR)
+                .expect("getsockopt SO_REUSEADDR"),
+            0
+        );
+        assert_ne!(
+            get_option_int(l1.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEPORT)
+                .expect("getsockopt SO_REUSEPORT"),
+            0
+        );
+        assert!(pith_net_open_tcp(-1, TCP_OPEN_LISTEN) < 0);
+        assert_eq!(
+            pith_net_open_tcp(libc::AF_UNIX.into(), TCP_OPEN_REUSE_PORT),
+            -i64::from(libc::EINVAL)
+        );
+
+        let mut address = no_addresses(1);
+        let fd1 = l1.as_raw_fd();
+        let fd2 = l2.as_raw_fd();
+        // SAFETY: numeric address fits in `address`, and both descriptors are open.
+        unsafe {
+            assert_eq!(
+                pith_net_numeric(c"127.0.0.1".as_ptr(), c"0".as_ptr(), address.as_mut_ptr()),
+                1
+            );
+            let name = (&raw mut address[0].name).cast::<libc::sockaddr>();
+            assert_eq!(libc::bind(fd1, name, address[0].length), 0);
+            assert_eq!(libc::listen(fd1, 8), 0);
+            address[0].length = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            assert_eq!(libc::getsockname(fd1, name, &mut address[0].length), 0);
+            assert_eq!(libc::bind(fd2, name, address[0].length), 0);
+            assert_eq!(libc::listen(fd2, 8), 0);
         }
     }
 }

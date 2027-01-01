@@ -117,3 +117,125 @@ pub unsafe extern "C" fn pith_args() -> crate::collections::list::PithList {
 
     list
 }
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_statm(statm: &str, page_size: i64) -> Option<(i64, i64)> {
+    if page_size <= 0 {
+        return None;
+    }
+    let page_size = page_size as u64;
+    let mut fields = statm.split_whitespace();
+    let virt_pages: u64 = fields.next()?.parse().ok()?;
+    let rss_pages: u64 = fields.next()?.parse().ok()?;
+    let virt = virt_pages.saturating_mul(page_size).min(i64::MAX as u64) as i64;
+    let rss = rss_pages.saturating_mul(page_size).min(i64::MAX as u64) as i64;
+    Some((rss, virt))
+}
+
+#[cfg(target_os = "linux")]
+fn process_memory_bytes() -> Option<(i64, i64)> {
+    // SAFETY: `_SC_PAGESIZE` is a valid `sysconf` name and takes no pointers.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    parse_linux_statm(&statm, page_size)
+}
+
+#[cfg(target_os = "macos")]
+fn process_memory_bytes() -> Option<(i64, i64)> {
+    const KERN_SUCCESS: libc::c_int = 0;
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct MachTimeValue {
+        seconds: i32,
+        microseconds: i32,
+    }
+
+    #[repr(C)]
+    #[allow(dead_code)]
+    struct MachTaskBasicInfo {
+        virtual_size: u64,
+        resident_size: u64,
+        resident_size_max: u64,
+        user_time: MachTimeValue,
+        system_time: MachTimeValue,
+        policy: i32,
+        suspend_count: i32,
+    }
+
+    extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut i32,
+            task_info_out_cnt: *mut u32,
+        ) -> libc::c_int;
+    }
+
+    // SAFETY: `MachTaskBasicInfo` contains only plain integers; zeroing is valid.
+    let mut info: MachTaskBasicInfo = unsafe { std::mem::zeroed() };
+    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+    // SAFETY: `mach_task_self_` is initialized by libSystem before `main`, and `info`
+    // has `count` 32-bit words of writable storage for `MACH_TASK_BASIC_INFO`.
+    let status = unsafe {
+        task_info(
+            mach_task_self_,
+            MACH_TASK_BASIC_INFO,
+            (&raw mut info).cast::<i32>(),
+            &raw mut count,
+        )
+    };
+    if status != KERN_SUCCESS {
+        return None;
+    }
+    let rss = info.resident_size.min(i64::MAX as u64) as i64;
+    let virt = info.virtual_size.min(i64::MAX as u64) as i64;
+    Some((rss, virt))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_memory_bytes() -> Option<(i64, i64)> {
+    None
+}
+
+/// Current resident set size (RSS) of this process in bytes, or 0 if unavailable.
+#[no_mangle]
+pub extern "C" fn pith_process_rss_bytes() -> i64 {
+    process_memory_bytes().map(|(rss, _)| rss).unwrap_or(0)
+}
+
+/// Current virtual memory size of this process in bytes, or 0 if unavailable.
+#[no_mangle]
+pub extern "C" fn pith_process_virt_bytes() -> i64 {
+    process_memory_bytes().map(|(_, virt)| virt).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_linux_statm_handles_valid_malformed_and_overflow_inputs() {
+        assert_eq!(parse_linux_statm("100 25 10 1 0 15 0\n", 4096), Some((102_400, 409_600)));
+        assert_eq!(parse_linux_statm("", 4096), None);
+        assert_eq!(parse_linux_statm("100", 4096), None);
+        assert_eq!(parse_linux_statm("abc 25", 4096), None);
+        assert_eq!(parse_linux_statm("100 25", 0), None);
+        assert_eq!(parse_linux_statm("100 25", -4096), None);
+        assert_eq!(
+            parse_linux_statm("18446744073709551615 18446744073709551615", 4096),
+            Some((i64::MAX, i64::MAX))
+        );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn process_memory_stats_report_positive_rss_and_virt() {
+        let rss = pith_process_rss_bytes();
+        let virt = pith_process_virt_bytes();
+        assert!(rss > 0, "expected positive rss, got {rss}");
+        assert!(virt >= rss, "expected virt ({virt}) >= rss ({rss})");
+    }
+}

@@ -359,11 +359,12 @@ There's no reader-writer lock. Readers wait for each other.
 
 ### Without a spawn
 
-In a program that spawns no tasks, the compiler reports a guarded value only where
-it is returned, stored outside the block, or captured in a closure directly. These
-functions compile without an error, and each one lets the list out of the block:
+The compiler runs the full `E276` and `E275` checks whenever a checked module
+declares a `guard` block or a `frozen` field, even if the program has no
+`spawn`. Checking a library module on its own catches indirect escapes like
+these right away:
 
-```pith
+```pith no-check
 guard items_mu:
     mut items: List[Int] := [1]
 
@@ -403,12 +404,9 @@ fn into_a_list(pages: List[List[Int]]):
         pages.push(items)
 ```
 
-A map literal, an enum variant and a method that keeps its argument do the same.
-
-There is no race, because the program has only one task. If the program can reach a
-`spawn`, each of these functions is E276. A library that you check by itself can
-therefore pass, and then fail in a program that spawns tasks. Include a `spawn` in
-its tests.
+A map literal, an enum variant, and a method that keeps its argument are also
+refused with `E276`. Task-handoff checks (`E248`) and unguarded global checks
+(`E309`) still apply only once the program can reach a `spawn`.
 
 ## What it costs
 

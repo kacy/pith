@@ -8,7 +8,7 @@ description: >-
 
 # Pith
 
-Statically typed, indentation-scoped compiled language for servers (4-space indent, native binaries via Cranelift or `--release` LLVM, ARC memory management, M:N green tasks, no `null`, no exceptions, no curly-brace blocks). Matches `v0.2.20`.
+Statically typed, indentation-scoped compiled language for servers (4-space indent, native binaries via Cranelift or `--release` LLVM, ARC memory management, M:N green tasks, no `null`, no exceptions, no curly-brace blocks). Matches `v0.2.21`.
 
 - **Before coding:** search `std` first with `pith doc search <query>` and inspect any module's exact signatures with `pith doc --json <file.pith>` (or `pith package context [pkg]` / `pith package inspect [pkg] --api` for dependencies) before hand-rolling helpers. See [Already Exists](#already-exists).
 - **No upfront dump:** do NOT bulk-read `docs/` or `std/` upfront. Pull one offline guide on demand via `pith doc <topic>` (run `pith doc` to list topics) or query one module via `pith doc --json <file.pith>`.
@@ -170,15 +170,15 @@ C FFI (extern "c" + std.c):
 
 ## Already Exists
 
-140 pure-Pith `std` modules (crypto primitives via `ring`, zstd via `libzstd`). Run `pith doc search <kw>` or `pith doc --json std/<mod>.pith` before implementing any of these:
+143 pure-Pith `std` modules (crypto primitives via `ring`, zstd via `libzstd`). Run `pith doc search <kw>` or `pith doc --json std/<mod>.pith` before implementing any of these:
 
-- **Core, text & math:** `std.strings`, `std.text` (`scanner`, `graphemes`, `width`, `utf16`), `std.bytes`, `std.bits`, `std.binary`, `std.fmt`, `std.collections` (`lists_equal`, `sets_equal`, `sort_by_key`, `sorted_by`, `group_by`, `index_by`, `find`, `any`, `all`, `flat_map`, `partition`), `std.algo` (string-key sort), `std.iter`, `std.math`, `std.bigint`, `std.decimal`, `std.rand`, `std.uuid`, `std.regex` (linear-time Pike VM; no lookaround/backrefs/lazy), `std.glob`, `std.intl`, `std.data.table`
+- **Core, text & math:** `std.strings`, `std.text` (`scanner`, `graphemes`, `width`, `utf16`), `std.bytes`, `std.bits`, `std.binary`, `std.fmt`, `std.collections` (`lists_equal`, `sets_equal`, `sort_by_key`, `sorted_by`, `group_by`, `index_by`, `find`, `any`, `all`, `flat_map`, `partition`), `std.algo` (string-key sort), `std.iter`, `std.math` (`simd`), `std.bigint`, `std.decimal`, `std.rand`, `std.uuid`, `std.regex` (linear-time Pike VM; no lookaround/backrefs/lazy), `std.glob`, `std.intl`, `std.data.table`
 - **Formats & markup:** `std.json`, `std.toml` (no dates/times), `std.yaml`, `std.xml`, `std.csv`, `std.protobuf`, `std.encoding` (base64/hex/url), `std.html`, `std.markdown` (`terminal`), `std.template`, `std.config`
 - **Compression & archives:** `std.compress.{gzip,zlib,deflate,inflate,zstd}`, `std.archive.{tar,zip}`, `std.checksum`
 - **OS, I/O & time:** `std.fs`, `std.io`, `std.os` (`path`, `process`, `certs`), `std.env`, `std.args`, `std.cli`, `std.signal`, `std.shutdown`, `std.time`, `std.datetime`, `std.c`
 - **Networking & web:** `std.net.{tcp,udp,unix,dns,tls,url,http,http2,websocket,sse,grpc,socks5}`, `std.web` (`auth`, `cors`, `csrf`, `session`, `pages`)
 - **Databases:** `std.db` (`postgres`, `mysql`), `std.sql`, `std.postgres`, `std.mysql`, `std.redis`
-- **Crypto & auth:** `std.crypto` (`aead`, `argon2`, `blake2b`, `ecdh`, `hmac`, `jwks`, `jwt`, `kdf`, `oauth2`, `password`, `random`, `signature`, `subtle`, `x509`), `std.hash`
+- **Crypto & auth:** `std.crypto` (`aead`, `argon2`, `blake2b`, `ecdh`, `hmac`, `jwks`, `jwt`, `kdf`, `oauth2`, `password`, `random`, `secret`, `signature`, `subtle`, `x509`), `std.hash`
 - **Concurrency, resilience & observability:** `std.concurrent`, `std.resilience` (retry, rate limiter, circuit breaker), `std.log`, `std.metrics`, `std.prometheus`, `std.trace`, `std.otlp`, `std.obs`, `std.debug` (`backtrace()`)
 - **Terminal & tooling:** `std.term` (`ansi`, `style`, `input`, `tty`, `session`, `ui`, `app`), `std.diagnostic`, `std.lsp.{protocol,transport}`, `std.pith.{lexer,highlight}`, `std.testing`
 
@@ -215,7 +215,7 @@ C FFI (extern "c" + std.c):
 - `pith doc --check <file.md>`: type-checks every ```` ```pith ```` block in Markdown; mark intentional non-compiling snippets ```` ```pith no-check ````.
 - `pith test --json`: JSON Lines — `{"type":"test"|"case"|"summary", ...}` (`outcome`: `passed|failed|skipped|filtered`, `position` for built-in assertions). Also configurable via `PITH_TEST_{JSON,FILTER,TAGS,EXCLUDE_TAGS}`.
 
-**Key env vars:** `PITH_BACKEND=llvm` (same as `--release`, needs LLVM 19+), `PITH_CPU=native`, `PITH_HASH_SEED=<n>` (deterministic map/set iteration order), `PITH_BACKTRACE=0|full`, `PITH_FROZEN=1`, `PITH_OFFLINE=1`, `PITH_GREEN=0` (OS threads), `PITH_CYCLE_GC=1`, `PITH_HOME`.
+**Key env vars:** `PITH_BACKEND=llvm` (same as `--release`, needs LLVM 19+), `PITH_OBJECT_CACHE=on`, `PITH_CPU=native`, `PITH_HASH_SEED=<n>` (deterministic map/set iteration order), `PITH_BACKTRACE=0|full`, `PITH_FROZEN=1`, `PITH_OFFLINE=1`, `PITH_GREEN=0` (OS threads), `PITH_CYCLE_GC=1`, `PITH_HOME`.
 
 ## Install
 
@@ -225,7 +225,7 @@ Prebuilt toolchains (Linux & macOS, `x86_64` & `arm64`; requires system `cc`):
 curl -fsSL https://pithlang.org/install.sh | sh
 ```
 
-Installs to `~/.pith` (`PITH_HOME` to override, `PITH_VERSION=v0.2.20` to pin). From source (requires Rust/Cargo + `cc`): `cargo build --release && ./target/release/pith run examples/hello.pith`.
+Installs to `~/.pith` (`PITH_HOME` to override, `PITH_VERSION=v0.2.21` to pin). From source (requires Rust/Cargo + `cc`): `cargo build --release && ./target/release/pith run examples/hello.pith`.
 
 ## Where to read next
 

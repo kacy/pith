@@ -10,7 +10,7 @@ garbage collector. The compiler and the standard library are written in
 Pith.
 
 Pith is young. The first commit was in March 2026, the current release is
-v0.2.20, and the language still changes in breaking ways between releases.
+v0.2.21, and the language still changes in breaking ways between releases.
 It runs on Linux and macOS. If you try it and something breaks, please open
 an issue.
 
@@ -88,7 +88,7 @@ It is short, and it builds one program from the first line to a running server.
   Rust and Pith, takes longer to compile and produces faster code. CI checks
   that the compiler builds an identical copy of itself
   ([docs/architecture.md](docs/architecture.md)).
-- The standard library has 140 modules, all in Pith, including TLS 1.2 and
+- The standard library has 143 modules, all in Pith, including TLS 1.2 and
   1.3, HTTP/1.1 and HTTP/2, gRPC, the Postgres and MySQL wire protocols,
   JSON, YAML, a regex engine and gzip. The cryptographic primitives come
   from the Rust `ring` crate, and zstd links libzstd.
@@ -179,7 +179,7 @@ curl -fsSL https://pithlang.org/install.sh | sh
 
 The script installs the toolchain in `~/.pith` and prints the line to add
 to your `PATH`. Set `PITH_HOME` to install somewhere else, or
-`PITH_VERSION` to pin a release such as `v0.2.20`. Prebuilt toolchains
+`PITH_VERSION` to pin a release such as `v0.2.21`. Prebuilt toolchains
 cover Linux and macOS on x86_64 and arm64. Pith links each program with
 the system C compiler, so you also need `cc`: the Xcode command line tools
 on macOS, or GCC or Clang on Linux.

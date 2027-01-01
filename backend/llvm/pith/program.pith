@@ -17,6 +17,13 @@ from traces import Sources
 # be inlined there.
 pub COPIED_LINES := 40
 
+# a function longer than this gets a module of its own and the cheap passes,
+# because the full pipeline takes seconds on one. the cheap code can run three
+# times slower, so the limit sits above a decoder for a wide struct (about 3,600
+# lines) and below the tls handshakes (6,600 and up), which run once per
+# connection.
+pub HUGE_LINES := 5000
+
 # the append that stays a function of its own. a function that writes a key and a number is
 # then short enough to be a part of its caller, where the key is known.
 pub NUMBER_APPEND := "std$bytes$write_number"
@@ -63,6 +70,7 @@ pub fn inlining_of(name: String) -> String:
     helper := name.substring(TABLE.len(), name.len())
     return if TABLE_PARTS.contains(helper): " alwaysinline" elif COLD_TABLE_HELPERS.contains(helper): " noinline cold" else: ""
 
+# one function of the program's ir, ready for lowering.
 pub struct IrFunction:
     pub name: String
     pub retkind: String
@@ -81,6 +89,7 @@ pub struct Forward:
     pub number: Int
     pub line: Int
 
+# a parsed program and the facts shared across all of its lowered functions.
 pub struct Program:
     pub runtime: RuntimeInfo
     # the functions by name, and those to compile in order

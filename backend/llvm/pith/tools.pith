@@ -4,6 +4,7 @@ import std.fs as fs
 import std.hash as hash
 import std.os as os
 import std.os.process as process
+from std.collections import sort_by_key
 from std.concurrent import Context, background, group_limited
 from find_llvm import LLVM, check_version, files_of, llvm_in
 from modules import ModuleWriter
@@ -11,8 +12,11 @@ from object_cache import ObjectCache, chosen_directory, identity, open_cache
 from runtime_info import RuntimeInfo
 from traces import with_own_numbers
 
-# the passes that do the most for a function too large for the usual ones
-CHEAP_PASSES := "always-inline,globaldce,function(sroa,early-cse,simplifycfg,dce)"
+# the passes that do the most for a function too large for the usual ones.
+# promote allocas and simplify dead branches before `always-inline` so null
+# cleanup calls from inactive match/elif arms fold away during inlining instead
+# of expanding into tens of thousands of basic blocks ahead of sroa.
+CHEAP_PASSES := "function(sroa,early-cse,simplifycfg,dce),always-inline,globaldce,function(early-cse,simplifycfg,dce)"
 
 # the register allocator that -O0 has by default gives every value a place of its own on
 # the stack. a recursive function soon uses up a task's stack that way, so it gets the
@@ -230,7 +234,11 @@ impl Tools:
         group := group_limited(background(), self.jobs)
         ctx := group.ctx
         done := Channel[Compiled](count)
-        for module, at in writer.modules:
+        mut order: List[Int] := []
+        for _, at in writer.modules:
+            order.push(at)
+        for at in sort_by_key(order, fn(at: Int) => 0 - writer.weight(at)):
+            module := writer.modules[at]
             base := "{directory}/{at}"
             fs.write("{base}.ll", writer.text(at))!
             work := Work(at, base, module.is_cheap, module.is_recursive, writer.table_facts(at))
@@ -313,3 +321,11 @@ test "a build that keeps its objects reads no configuration file":
     for step in [tools.to_assembly(false, false)[0], tools.to_object()]:
         assert(step.options.split(" ").contains("--no-default-config"))
         assert(step.options.split(" ").contains("-march=native"))
+
+test "cheap passes promote allocas before always-inline":
+    tools := Tools(llvm_in("/opt/llvm/bin"), 1, "-O2", "", "", false)
+    passes := tools.to_assembly(true, false)[0].options
+    assert(passes.index_of("sroa") >= 0)
+    assert(passes.index_of("sroa") < passes.index_of("always-inline"))
+    assert(passes.index_of("always-inline") < passes.index_of("globaldce"))
+    assert(passes.index_of("globaldce") < passes.last_index_of("simplifycfg"))

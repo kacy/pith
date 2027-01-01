@@ -83,6 +83,7 @@ and generate it again.
 | `double`, `float` | `Float` |
 | `string`, `bool`, `bytes` | `String`, `Bool`, `Bytes` |
 | `repeated T` | `List[T]` |
+| `optional T` | `T?`, `none` when it's unset |
 | `map<string, V>`, `map<int64, V>` | `Map[String, V]`, `Map[Int, V]` |
 | Another message | An optional, `none` when it's missing |
 | An enum | `Int`, with a constant for each value, such as `Category_ELECTRONICS` |
@@ -483,8 +484,7 @@ The server also has HTTP/2's [flood limits](web.md#http2-limits).
 
 ## What isn't here yet
 
-- `bool` and `fixed` map keys, and repeated `bool`, `sint`, `fixed`, `float` and
-  `double` fields. The generator stops and names the feature.
+- `bool` and `fixed` map keys. The generator stops and names the feature.
 - Google's well-known types other than `Timestamp`, `Duration`, `Empty` and the
   wrappers.
 - proto2.

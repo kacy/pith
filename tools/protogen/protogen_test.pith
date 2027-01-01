@@ -9,6 +9,8 @@ from sample_gen import Inventory, Bin, encode_Inventory, decode_Inventory
 from sample_gen import Node, encode_Node, decode_Node
 from sample_gen import Event, encode_Event, decode_Event, Timestamp, Duration, Int32Value
 from sample_gen import encode_Timestamp, decode_Timestamp, Empty, encode_Empty, decode_Empty
+from sample_gen import Series, encode_Series, decode_Series
+from sample_gen import Patch, encode_Patch, decode_Patch, Color_UNKNOWN, Color_BLUE
 from protogen_lib import parse, generate, Field, EnumValue
 from std.protobuf import writer, MAX_NESTING_DEPTH
 import std.bits as bits
@@ -564,3 +566,275 @@ test "numbers are read as protobuf writes them":
     assert_eq(parsed.enums[0].values.map(fn(v: EnumValue) => v.value), [0, -1, 2147483647, -2147483648])
     assert(not refusal("enum E \{ A = 2147483648; }").starts_with("accepted"))
     assert(not refusal("enum E \{ A = \"0\"; }").starts_with("accepted"))
+
+# --- repeated bool/float/double/sint/fixed ----------------------------------
+
+fn empty_series() -> Series:
+    return Series(flags: [], readings: [], coords: [], deltas: [], offsets: [], hashes: [], temps: [], ids: [], balances: [])
+
+test "an empty series encodes nothing and decodes to empty lists":
+    assert_eq(encoding.to_hex(encode_Series(empty_series())), "")
+    back := decode_Series(bytes.empty())!
+    assert_eq(back.flags.len(), 0)
+    assert_eq(back.readings.len(), 0)
+    assert_eq(back.coords.len(), 0)
+    assert_eq(back.deltas.len(), 0)
+    assert_eq(back.offsets.len(), 0)
+    assert_eq(back.hashes.len(), 0)
+    assert_eq(back.temps.len(), 0)
+    assert_eq(back.ids.len(), 0)
+    assert_eq(back.balances.len(), 0)
+
+test "series packed repeated fields round-trip":
+    min_i64 := -9223372036854775807 - 1
+    max_i64 := 9223372036854775807
+    neg_zero := float_from_bits(bit_shl(1, 63))
+    s := Series(
+        flags: [true, false, true],
+        readings: [0.0, neg_zero, -2.5, 1.5],
+        coords: [0.0, neg_zero, 3.141592653589793, -1.0e100],
+        deltas: [0, -1, 1, -2, 2147483647, -2147483648],
+        offsets: [0, -1, min_i64, max_i64],
+        hashes: [0, 0x12345678, 4294967295],
+        temps: [0, -1, -2147483648, 2147483647],
+        ids: [0, 0x0102030405060708, max_i64],
+        balances: [0, -1, min_i64, max_i64]
+    )
+    back := decode_Series(encode_Series(s))!
+    assert_eq(back.flags, [true, false, true])
+    assert_eq(back.readings.len(), 4)
+    for i in 0..4:
+        assert_eq(float_to_bits(back.readings[i]), float_to_bits(s.readings[i]))
+    assert_eq(back.coords.len(), 4)
+    for i in 0..4:
+        assert_eq(float_to_bits(back.coords[i]), float_to_bits(s.coords[i]))
+    assert_eq(back.deltas, s.deltas)
+    assert_eq(back.offsets, s.offsets)
+    assert_eq(back.hashes, s.hashes)
+    assert_eq(back.temps, s.temps)
+    assert_eq(back.ids, s.ids)
+    assert_eq(back.balances, s.balances)
+
+test "series packed repeated fields emit canonical wire bytes":
+    # field 1 repeated bool: 0a 03 01 00 01
+    s1 := empty_series()
+    s1.flags = [true, false, true]
+    assert_eq(encoding.to_hex(encode_Series(s1)), "0a03010001")
+
+    # field 2 repeated float: 12 08 then 1.5 (0000c03f) and -2.0 (000000c0)
+    s2 := empty_series()
+    s2.readings = [1.5, -2.0]
+    assert_eq(encoding.to_hex(encode_Series(s2)), "12080000c03f000000c0")
+
+    # field 3 repeated double: 1a 08 then 1.5 (000000000000f83f)
+    s3 := empty_series()
+    s3.coords = [1.5]
+    assert_eq(encoding.to_hex(encode_Series(s3)), "1a08000000000000f83f")
+
+    # field 4 repeated sint32: 22 03 then zigzag(0, -1, 1) = 00 01 02
+    s4 := empty_series()
+    s4.deltas = [0, -1, 1]
+    assert_eq(encoding.to_hex(encode_Series(s4)), "2203000102")
+
+    # field 6 repeated fixed32: 32 04 then 0x12345678 little-endian
+    s6 := empty_series()
+    s6.hashes = [0x12345678]
+    assert_eq(encoding.to_hex(encode_Series(s6)), "320478563412")
+
+test "series decoder accepts unpacked and mixed packed wire encodings":
+    # hand-craft unpacked elements followed by packed elements for every field.
+    w := writer()
+    # field 1 bool: unpacked true, false, then packed [true]
+    w.write_bool(1, true)!
+    w.write_bool(1, false)!
+    w.write_packed_bools(1, [true])!
+    # field 2 float: unpacked 1.5, then packed [-0.5, 2.0]
+    w.write_float(2, 1.5)!
+    w.write_packed_floats(2, [-0.5, 2.0])!
+    # field 3 double: unpacked 0.25, then packed [3.5]
+    w.write_double(3, 0.25)!
+    w.write_packed_doubles(3, [3.5])!
+    # field 4 sint32: unpacked -1, then packed [2, -3]
+    w.write_sint32(4, -1)!
+    w.write_packed_sint32(4, [2, -3])!
+    # field 5 sint64: unpacked -100, then packed [200]
+    w.write_sint64(5, -100)!
+    w.write_packed_sint64(5, [200])!
+    # field 6 fixed32: unpacked 10, then packed [20]
+    w.write_fixed32(6, 10)!
+    w.write_packed_fixed32(6, [20])!
+    # field 7 sfixed32: unpacked -5, then packed [6]
+    w.write_sfixed32(7, -5)!
+    w.write_packed_sfixed32(7, [6])!
+    # field 8 fixed64: unpacked 1000, then packed [2000]
+    w.write_fixed64(8, 1000)!
+    w.write_packed_fixed64(8, [2000])!
+    # field 9 sfixed64: unpacked -9, then packed [11]
+    w.write_sfixed64(9, -9)!
+    w.write_packed_sfixed64(9, [11])!
+    raw := w.bytes()
+    w.free()
+
+    back := decode_Series(raw)!
+    assert_eq(back.flags, [true, false, true])
+    assert_eq(back.readings, [1.5, -0.5, 2.0])
+    assert_eq(back.coords, [0.25, 3.5])
+    assert_eq(back.deltas, [-1, 2, -3])
+    assert_eq(back.offsets, [-100, 200])
+    assert_eq(back.hashes, [10, 20])
+    assert_eq(back.temps, [-5, 6])
+    assert_eq(back.ids, [1000, 2000])
+    assert_eq(back.balances, [-9, 11])
+
+test "series decoder rejects malformed packed float and double lengths":
+    # field 2 (float) with 3-byte payload (not a multiple of 4)
+    bad_f := encoding.from_hex("1203000000") catch bytes.empty()
+    assert(decode_Series(bad_f).is_err)
+    # field 3 (double) with 5-byte payload (not a multiple of 8)
+    bad_d := encoding.from_hex("1a050000000000") catch bytes.empty()
+    assert(decode_Series(bad_d).is_err)
+    # field 1 (bool) with truncated varint
+    bad_b := encoding.from_hex("0a020180") catch bytes.empty()
+    assert(decode_Series(bad_b).is_err)
+
+# --- proto3 optional --------------------------------------------------------
+
+test "an all-unset patch encodes nothing and decodes back to none":
+    p := Patch()
+    assert_eq(encoding.to_hex(encode_Patch(p)), "")
+    back := decode_Patch(bytes.empty())!
+    assert(back.count == none)
+    assert(back.note == none)
+    assert(back.active == none)
+    assert(back.score == none)
+    assert(back.ratio == none)
+    assert(back.raw == none)
+    assert(back.kind == none)
+    assert(back.origin == none)
+    assert(back.delta == none)
+    assert(back.tag == none)
+
+test "optional fields set to zero values still encode and preserve presence":
+    p := Patch(
+        count: 0,
+        note: "",
+        active: false,
+        score: 0.0,
+        ratio: 0.0,
+        raw: bytes.empty(),
+        kind: Color_UNKNOWN,
+        origin: Point(x: 0, y: 0),
+        delta: 0,
+        tag: 0
+    )
+    encoded := encode_Patch(p)
+    # Every present zero-valued field must appear on the wire:
+    # 1: 0800, 2: 1200, 3: 1800, 4: 2500000000, 5: 290000000000000000,
+    # 6: 3200, 7: 3800, 8: 4200, 9: 4800, 10: 5500000000
+    assert_eq(encoding.to_hex(encoded), "080012001800250000000029000000000000000032003800420048005500000000")
+    back := decode_Patch(encoded)!
+    assert(back.count != none)
+    assert_eq(back.count.value(), 0)
+    assert(back.note != none)
+    assert_eq(back.note.value(), "")
+    assert(back.active != none)
+    assert_eq(back.active.value(), false)
+    assert(back.score != none)
+    assert_eq(back.score.value(), 0.0)
+    assert(back.ratio != none)
+    assert_eq(back.ratio.value(), 0.0)
+    if let r = back.raw:
+        assert_eq(r.len(), 0)
+    else:
+        assert(false)
+    assert(back.kind != none)
+    assert_eq(back.kind.value(), Color_UNKNOWN)
+    if let o = back.origin:
+        assert_eq(o.x, 0)
+        assert_eq(o.y, 0)
+    else:
+        assert(false)
+    assert(back.delta != none)
+    assert_eq(back.delta.value(), 0)
+    assert(back.tag != none)
+    assert_eq(back.tag.value(), 0)
+
+test "optional fields with non-zero values round-trip and leave others none":
+    p := Patch(
+        count: -7,
+        note: "hello",
+        active: true,
+        score: 1.5,
+        ratio: 2.25,
+        raw: bytes.from_string_utf8("ab"),
+        kind: Color_BLUE,
+        origin: Point(x: 3, y: 4),
+        delta: -9,
+        tag: 0xdeadbeef
+    )
+    back := decode_Patch(encode_Patch(p))!
+    assert(back.count != none)
+    assert_eq(back.count.value(), -7)
+    assert(back.note != none)
+    assert_eq(back.note.value(), "hello")
+    assert(back.active != none)
+    assert_eq(back.active.value(), true)
+    assert(back.score != none)
+    assert_eq(back.score.value(), 1.5)
+    assert(back.ratio != none)
+    assert_eq(back.ratio.value(), 2.25)
+    if let r = back.raw:
+        assert_eq(encoding.to_hex(r), "6162")
+    else:
+        assert(false)
+    assert(back.kind != none)
+    assert_eq(back.kind.value(), Color_BLUE)
+    if let o = back.origin:
+        assert_eq(o.x, 3)
+        assert_eq(o.y, 4)
+    else:
+        assert(false)
+    assert(back.delta != none)
+    assert_eq(back.delta.value(), -9)
+    assert(back.tag != none)
+    assert_eq(back.tag.value(), 0xdeadbeef)
+
+    # partial patch: only count and note set; the rest stay none
+    partial := Patch(count: 1, note: "x")
+    back_partial := decode_Patch(encode_Patch(partial))!
+    assert(back_partial.count != none)
+    assert_eq(back_partial.count.value(), 1)
+    assert(back_partial.note != none)
+    assert_eq(back_partial.note.value(), "x")
+    assert(back_partial.active == none)
+    assert(back_partial.score == none)
+    assert(back_partial.origin == none)
+
+test "duplicate optional fields on wire use last value":
+    w := writer()
+    w.write_string(2, "first")!
+    w.write_string(2, "")!
+    w.write_int32(1, 99)!
+    w.write_int32(1, 0)!
+    raw := w.bytes()
+    w.free()
+    back := decode_Patch(raw)!
+    assert(back.count != none)
+    assert_eq(back.count.value(), 0)
+    assert(back.note != none)
+    assert_eq(back.note.value(), "")
+
+test "optional message and well-known type do not double-wrap":
+    src := proto_import("google/protobuf/timestamp.proto") + "message Sub " + chr(123) + " int32 x = 1; " + chr(125) + " message Outer " + chr(123) + " optional Sub s = 1; optional google.protobuf.Timestamp t = 2; " + chr(125)
+    parsed := parse(src)!
+    out := generate(parsed)!
+    assert(has(out, "pub s: Sub? = none"))
+    assert(has(out, "pub t: Timestamp? = none"))
+    assert(not has(out, "Sub??"))
+    assert(not has(out, "Timestamp??"))
+
+test "optional inside oneof or on map is still rejected":
+    bad1 := parse(proto_message("oneof u " + chr(123) + " optional int32 x = 1; " + chr(125)))
+    assert(bad1.is_err)
+    bad2 := parse(proto_message("optional map<string, int32> m = 1;"))
+    assert(bad2.is_err)

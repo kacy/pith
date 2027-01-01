@@ -461,21 +461,32 @@ fn summarize(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups) -> 
     mut deep := g.deep.copy()
     for l in st.parts:
         deep.insert(uf_find(st, l), true)
+    for root in g.members.keys().sort():
+        for src in list_of(g.own, root):
+            if is_param_source(src):
+                if g.mutated.contains_key(root):
+                    push_source(s.mutated, src)
+                    if deep.contains_key(root):
+                        push_source(s.deep, src)
+                if g.escaped.contains_key(root):
+                    push_source(s.escaped, src)
     for decl in body.initial.keys().sort():
         src := body.initial[decl]
         if not is_param_source(src):
             continue
         root := uf_find(st, decl)
-        if g.mutated.contains_key(root):
-            push_source(s.mutated, src)
-            if deep.contains_key(root):
-                push_source(s.deep, src)
-        if g.escaped.contains_key(root):
-            push_source(s.escaped, src)
         if st.multi_stored_locals.contains_key(decl):
             add_types(s.multi_stores, src, st.multi_stored_locals[decl])
         for other in df.hold_src.get_default(decl, []):
             push_source(s.stores.get_or_insert(src, []), other)
+        if g.escaped.contains_key(root):
+            for other in list_of(st.srcs, decl):
+                if not is_param_source(other):
+                    push_source(s.stores.get_or_insert(src, []), other)
+    for l in st.multi_stored_locals.keys().sort():
+        for src in df.be_src.get_default(l, []):
+            if is_param_source(src):
+                add_types(s.multi_stores, src, st.multi_stored_locals[l])
     # a part of the parameter that is stored in another part of it, by way of a local
     for h, i in df.hold_edges_h:
         if body.initial.contains_key(h) and is_param_source(body.initial[h]):

@@ -13,7 +13,7 @@ from alias_tree import is_instead_of, parent_of, uses_of, inside_block
 from alias_sources import alias_roots, is_callback_expr, collect_callback_return_roots, summary_of, only_uses
 from alias_events import local_take_kind
 from alias_guards import guard_has_multiple_buffer_slots, guarded_init_type_key, is_taken_out, has_all_doubles, note_doubles, is_whole_guarded_take
-from alias_stores import part_holders, stored_roots, direct_values_overlap, direct_contains_overlap
+from alias_stores import part_holders, stored_roots, df_targets, direct_values_overlap, direct_contains_overlap
 from types import TypeKind
 
 fn loop_nodes_of(af: AliasFlow, loop_node: Int) -> Map[Int, Bool]:
@@ -219,7 +219,7 @@ fn stores_twice(af: AliasFlow, body: AliasBody, st: AliasSolve, g: AliasGroups, 
 
 fn note_doubled_locals(body: AliasBody, st: AliasSolve, holder: Int, store: AliasEvent?):
     tids := doubled_types(body, store)
-    for target in st.directed.may_be.get_default(holder, [holder]):
+    for target in df_targets(st.directed, holder):
         add_to(st.multi_stored_locals.get_or_insert(target, []), tids)
 
 # note the groups whose values can have one buffer in them twice: by a store that repeats, by two

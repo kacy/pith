@@ -8,7 +8,7 @@
 from ast import get_node, node_kind, node_value
 from checker_guards import is_one_lock_in, guarded_segment, guarded_lock_key, key_of_lock, guarded_type_key
 from program_graph import is_builtin_method, callback_builtin, builtin_args, builtin_calls, node_typings
-from alias_state import NO_GROUP, Roots, Cut, AliasEvent, AliasBody, AliasFlow, AliasSolve, STORED_IN_A_PART, IN_TWO_PLACES, push_source, sorted_keys, uf_find, AliasGroups, list_of, local_name, allowed_source, source_of_guard, describe_source, reachable_groups, is_guard_source, is_param_source, report_error
+from alias_state import NO_GROUP, Roots, Cut, AliasEvent, AliasBody, AliasFlow, AliasSolve, STORED_IN_A_PART, IN_TWO_PLACES, push_local, push_source, sorted_keys, uf_find, AliasGroups, list_of, local_name, allowed_source, source_of_guard, describe_source, reachable_groups, is_guard_source, is_param_source, report_error
 from alias_types import uses_parts, hides_parts, event_targets, node_may_share, call_arg, is_recursive, types_of_local, can_have_type
 from alias_tree import inside_block, used_again, is_used_after, parent_of, uses_outside, uses_of
 from alias_events import names_global
@@ -262,7 +262,22 @@ fn in_block_guarded_uses(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
     lock := guarded_lock_key(ev.a)
     if lock == "":
         return ignored
+    df := st.directed
     r := alias_roots(af, st, ev.b)
+    mut ev_b_reach: List[Int] := []
+    mut at := 0
+    for l in r.locals:
+        for b in df.may_be.get_default(l, [l]):
+            push_local(ev_b_reach, b)
+    for l in r.held_locals:
+        for b in df.may_be.get_default(l, [l]):
+            push_local(ev_b_reach, b)
+    while at < ev_b_reach.len():
+        cur := ev_b_reach[at]
+        at += 1
+        for h in df.may_hold.get_default(cur, []):
+            for b in df.may_be.get_default(h, [h]):
+                push_local(ev_b_reach, b)
     for root in reachable_groups(st, r):
         for m in g.members.get_default(root, [root]):
             if r.locals.contains(m) or r.held_locals.contains(m):
@@ -270,6 +285,18 @@ fn in_block_guarded_uses(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
             if not inside_block(af, ev.block, m):
                 continue
             if list_of(st.srcs, m).filter(fn(src: String) => source_of_guard(src, lock)).is_empty():
+                continue
+            if not has_known_values(af, body, st, m, true, lock):
+                continue
+            if not df.be_src.get_default(m, []).filter(fn(src: String) => not source_of_guard(src, lock)).is_empty():
+                continue
+            if not df.hold_src.get_default(m, []).filter(fn(src: String) => not source_of_guard(src, lock)).is_empty():
+                continue
+            if not df.may_be.get_default(m, [m]).filter(fn(l: Int) => not inside_block(af, ev.block, l) and not ev_b_reach.contains(l)).is_empty():
+                continue
+            if not df.part_of.get_default(m, []).filter(fn(l: Int) => not inside_block(af, ev.block, l) and not ev_b_reach.contains(l)).is_empty():
+                continue
+            if not df.may_hold.get_default(m, []).filter(fn(l: Int) => not inside_block(af, ev.block, l) and not ev_b_reach.contains(l)).is_empty():
                 continue
             for u in uses_of(af, body, m):
                 if inside_block(af, ev.block, u) and not is_deferred_in_block(af, body, u, ev.block):

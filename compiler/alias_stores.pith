@@ -540,15 +540,21 @@ fn df_add_hold_edge(df: DirectedFlow, holder: Int, held: Int, by: AliasEvent?) -
         changed = true
     return changed
 
+pub fn df_targets(df: DirectedFlow, l: Int) -> List[Int]:
+    mut out := df.may_be.get_default(l, [l]).copy()
+    for p in df.part_of.get_default(l, []):
+        push_local(out, p)
+    return out
+
 fn directed_part_holders(af: AliasFlow, body: AliasBody, st: AliasSolve, df: DirectedFlow, store: AliasEvent) -> List[Int]:
     into := alias_roots(af, st, store.a)
     mut work: List[Int] := []
     mut inside: List[Int] := []
     for l in into.locals:
-        for t in df.may_be.get_default(l, [l]):
+        for t in df_targets(df, l):
             push_local(work, t)
     for l in into.held_locals:
-        for t in df.may_be.get_default(l, [l]):
+        for t in df_targets(df, l):
             push_local(work, t)
             push_local(inside, t)
     is_twice := store.kind == "twice"
@@ -613,9 +619,18 @@ pub fn compute_directed_flow(af: AliasFlow, body: AliasBody, st: AliasSolve) -> 
         for ev in body.events:
             if ev.kind == "alias" or ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)):
                 r := taken_roots(af, st, ev)
+                is_part_ev := ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part)
                 for l in r.locals:
-                    if df_add_ints(df.may_be, ev.a, df.may_be.get_default(l, [l]).copy()):
-                        changed = true
+                    if is_part_ev:
+                        if df_add_ints(df.part_of, ev.a, df.may_be.get_default(l, [l]).copy()):
+                            changed = true
+                        if df_add_ints(df.part_of, ev.a, df.part_of.get_default(l, []).copy()):
+                            changed = true
+                    else:
+                        if df_add_ints(df.may_be, ev.a, df.may_be.get_default(l, [l]).copy()):
+                            changed = true
+                        if df_add_ints(df.part_of, ev.a, df.part_of.get_default(l, []).copy()):
+                            changed = true
                     if df_add_strs(df.be_src, ev.a, df.be_src.get_default(l, []).copy()):
                         changed = true
                 for s in r.sources:
@@ -632,12 +647,13 @@ pub fn compute_directed_flow(af: AliasFlow, body: AliasBody, st: AliasSolve) -> 
                 for s in r.held_sources:
                     if df_add_str(df.hold_src, ev.a, s):
                         changed = true
-                is_part_ev := ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part)
                 if is_part_ev:
                     for l in r.locals:
-                        for owner in df.may_be.get_default(l, [l]).copy():
+                        for owner in df_targets(df, l):
                             for held in df.may_hold.get_default(owner, []).copy():
                                 if df_add_ints(df.may_be, ev.a, df.may_be.get_default(held, [held]).copy()):
+                                    changed = true
+                                if df_add_ints(df.part_of, ev.a, df.part_of.get_default(held, []).copy()):
                                     changed = true
                                 if df_add_strs(df.be_src, ev.a, df.be_src.get_default(held, []).copy()):
                                     changed = true
@@ -654,7 +670,7 @@ pub fn compute_directed_flow(af: AliasFlow, body: AliasBody, st: AliasSolve) -> 
             val := stored_roots(af, st, store)
             mut targets: List[Int] := []
             for l in into.locals:
-                for t in df.may_be.get_default(l, [l]):
+                for t in df_targets(df, l):
                     push_local(targets, t)
             if targets.is_empty():
                 for s in into.sources:
@@ -697,14 +713,14 @@ fn srcs_overlap(a: List[String], b: List[String]) -> Bool:
 
 # whether two locals may refer to the same buffer under directed flow.
 pub fn direct_values_overlap(df: DirectedFlow, a: Int, b: Int) -> Bool:
-    if ints_overlap(df.may_be.get_default(a, [a]), df.may_be.get_default(b, [b])):
+    if ints_overlap(df_targets(df, a), df_targets(df, b)):
         return true
     return srcs_overlap(df.be_src.get_default(a, []), df.be_src.get_default(b, []))
 
 # whether `holder` may alias `held` or something `held` already holds (a self-store or cycle).
 pub fn direct_contains_overlap(df: DirectedFlow, holder: Int, held: Int) -> Bool:
-    h_be := df.may_be.get_default(holder, [holder])
-    if ints_overlap(h_be, df.may_be.get_default(held, [held])) or ints_overlap(h_be, df.may_hold.get_default(held, [])):
+    h_be := df_targets(df, holder)
+    if ints_overlap(h_be, df_targets(df, held)) or ints_overlap(h_be, df.may_hold.get_default(held, [])):
         return true
     h_src := df.be_src.get_default(holder, [])
     return srcs_overlap(h_src, df.be_src.get_default(held, [])) or srcs_overlap(h_src, df.hold_src.get_default(held, []))

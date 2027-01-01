@@ -1,0 +1,468 @@
+# Verify zero-alloc fused slice/substring/buffer key writes, replaces, pops, and takes
+# across boxed and inline-struct maps, bounds clamping, UTF-8 cuts, aliasing, and RC safety.
+
+import std.bytes as bytes
+from std.bytes import slice
+
+struct MutableBox:
+    value: Int
+    tag: String
+
+mut dropped_boxes := 0
+
+impl Drop for MutableBox:
+    fn drop():
+        dropped_boxes += 1
+
+struct InlineScalar:
+    a: Int
+    b: Float
+
+struct InlineBytesEntry:
+    payload: Bytes
+    seq: Int
+
+struct InlineStringEntry:
+    label: String
+    count: Int
+
+struct InlineMixedEntry:
+    payload: Bytes
+    label: String
+    seq: Int
+
+struct BufHolder:
+    buf: Bytes
+
+struct GuardedCache:
+    guard mu:
+        entries: Map[Bytes, InlineBytesEntry] = {}
+
+fn make_frame() -> Bytes:
+    buf := bytes.buffer()
+    # [0..4): "k0\0a" (4B with embedded NUL)
+    buf.write_string_utf8("k0")
+    buf.write_byte(0)
+    buf.write_string_utf8("a")
+    # [4..26): 22-byte exact short boundary key
+    buf.write_string_utf8("short-key-exact-22byte")
+    # [26..49): 23-byte long boundary key
+    buf.write_string_utf8("long-key-exact-23bytes!")
+    # [49..80): 31-byte long binary key with embedded NULs
+    buf.write_string_utf8("prefix-")
+    buf.write_byte(0)
+    buf.write_string_utf8("middle-payload-")
+    buf.write_byte(0)
+    buf.write_string_utf8("tail123")
+    return buf.take_bytes()
+
+fn make_temp_buf(text: String) -> Bytes:
+    return bytes.from_string_utf8("XX" + text + "YY")
+
+fn make_temp_bytes_map() -> Map[Bytes, String]:
+    mut m: Map[Bytes, String] := {}
+    m[bytes.from_string_utf8("seed")] = "init-" + "val"
+    return m
+
+fn make_temp_inline_map() -> Map[Bytes, InlineStringEntry]:
+    mut m: Map[Bytes, InlineStringEntry] := {}
+    m[bytes.from_string_utf8("seed")] = InlineStringEntry(label: "init-" + "lbl", count: 7)
+    return m
+
+fn make_inline_bytes(label: String, seq: Int) -> InlineBytesEntry:
+    return InlineBytesEntry(payload: bytes.from_string_utf8(label), seq: seq)
+
+fn make_inline_mixed(p: String, l: String, seq: Int) -> InlineMixedEntry:
+    return InlineMixedEntry(payload: bytes.from_string_utf8(p), label: l, seq: seq)
+
+fn test_boxed_bytes_int():
+    frame := make_frame()
+    mut m: Map[Bytes, Int] := {frame.slice(0, 4): 10}
+    assert_eq(m[frame.slice(0, 4)], 10)
+
+    # Index assign and insert across all 3 slice spellings, short/22B/23B/long+NUL keys
+    m[frame.slice(4, 26)] = 22
+    m.insert(bytes.slice(frame, 26, 49), 23)
+    m[slice(frame, 49, 80)] = 31
+
+    assert_eq(m.len(), 4)
+    assert_eq(m[frame.slice(4, 26)], 22)
+    assert_eq(m[bytes.slice(frame, 26, 49)], 23)
+    assert_eq(m[slice(frame, 49, 80)], 31)
+
+    # Overwrite existing keys (hit path)
+    m[frame.slice(4, 26)] = 220
+    m.insert(frame.slice(26, 49), 230)
+    m[frame.slice(49, 80)] = 310
+    assert_eq(m[frame.slice(4, 26)], 220)
+    assert_eq(m[frame.slice(26, 49)], 230)
+    assert_eq(m[frame.slice(49, 80)], 310)
+
+    # Replace: absent -> none, scalar 0 -> Some(0), existing -> Some(old)
+    assert(m.replace(frame.slice(0, 2), 0) == none)
+    prev0 := m.replace(frame.slice(0, 2), 99)
+    assert(prev0 != none)
+    assert_eq(prev0.unwrap_or(-1), 0)
+    assert_eq(m[frame.slice(0, 2)], 99)
+
+    prev_long := m.replace(bytes.slice(frame, 49, 80), 311)
+    assert_eq(prev_long.unwrap_or(-1), 310)
+    assert_eq(m[frame.slice(49, 80)], 311)
+
+    # Pop and take on short and long keys
+    assert_eq(m.pop(frame.slice(0, 2)).unwrap_or(-1), 99)
+    assert(m.pop(frame.slice(0, 2)) == none)
+    assert_eq(m.pop(slice(frame, 49, 80)).unwrap_or(-1), 311)
+    assert(m.pop(frame.slice(49, 80)) == none)
+    assert_eq(m.take(frame.slice(26, 49)), 230)
+    assert(not m.contains_key(frame.slice(26, 49)))
+    assert_eq(m.len(), 2)
+
+    # Clamped, negative, inverted, past-end, and empty ranges match bytes.slice exactly
+    m[frame.slice(-10, 4)] = 1000
+    assert_eq(m[frame.slice(0, 4)], 1000)
+    assert_eq(m.replace(frame.slice(10, 5), 77), none)
+    assert_eq(m[bytes.empty()], 77)
+    assert_eq(m.replace(frame.slice(500, 600), 88).unwrap_or(-1), 77)
+    assert_eq(m[frame.slice(-5, -1)], 88)
+    assert_eq(m.pop(bytes.empty().slice(-3, 9)).unwrap_or(-1), 88)
+    assert(not m.contains_key(bytes.empty()))
+
+    # Full-buffer clamp (to > len)
+    m[frame.slice(-99, 9999)] = 555
+    assert_eq(m.take(frame.slice(0, frame.len())), 555)
+    print("boxed_int=ok")
+
+fn test_boxed_rc_values_and_drops():
+    frame := make_frame()
+
+    # Map[Bytes, String] with borrowed, owned, self-overwrite, replace, pop, take
+    mut ms: Map[Bytes, String] := {}
+    borrowed := "borrowed-val"
+    ms[frame.slice(4, 26)] = borrowed
+    ms.insert(frame.slice(26, 49), "owned-" + "long-1")
+    # Self-overwrite with same borrowed string
+    ms[frame.slice(4, 26)] = borrowed
+    assert_eq(ms[frame.slice(4, 26)], "borrowed-val")
+    # Overwrite owned string with new owned string
+    ms[frame.slice(26, 49)] = "owned-" + "long-2"
+    assert_eq(ms[frame.slice(26, 49)], "owned-long-2")
+    assert_eq(ms.replace(frame.slice(26, 49), borrowed).unwrap_or(""), "owned-long-2")
+    assert_eq(ms.replace(frame.slice(49, 80), "fresh-" + "3"), none)
+    # Discarded replace and pop must release old RC payloads cleanly
+    ms.replace(frame.slice(49, 80), "fresh-" + "4")
+    ms.pop(frame.slice(49, 80))
+    assert_eq(ms.pop(frame.slice(26, 49)).unwrap_or(""), "borrowed-val")
+    assert_eq(ms.take(frame.slice(4, 26)), "borrowed-val")
+    assert_eq(ms.len(), 0)
+
+    # Map[Bytes, Bytes]
+    mut mb: Map[Bytes, Bytes] := {}
+    mb[frame.slice(0, 4)] = frame.slice(4, 26)
+    mb.insert(frame.slice(49, 80), bytes.from_string_utf8("v-long-1"))
+    old_b := mb.replace(frame.slice(49, 80), bytes.from_string_utf8("v-long-2"))
+    assert(old_b != none)
+    if let prev = old_b:
+        assert_eq(prev.to_string_utf8() catch "", "v-long-1")
+    pop_b := mb.pop(frame.slice(49, 80))
+    assert(pop_b != none)
+    if let prev = pop_b:
+        assert_eq(prev.to_string_utf8() catch "", "v-long-2")
+    taken_b := mb.take(frame.slice(0, 4))
+    assert_eq(taken_b.to_string_utf8() catch "", "short-key-exact-22byte")
+
+    # Map[Bytes, String?] optional widening and none handling
+    mut mo: Map[Bytes, String?] := {}
+    mo[frame.slice(0, 4)] = none
+    mo[frame.slice(4, 26)] = "widened-" + "opt"
+    r_none := mo.replace(frame.slice(0, 4), "now-present")
+    assert(r_none != none)
+    if let inner = r_none:
+        assert(inner == none)
+    r_some := mo.replace(frame.slice(0, 4), none)
+    assert(r_some != none)
+    if let inner = r_some:
+        assert_eq(inner.unwrap_or(""), "now-present")
+    assert_eq(mo.pop(frame.slice(4, 26)).unwrap_or(none).unwrap_or(""), "widened-opt")
+
+    # Map[Bytes, MutableBox] with Drop verification
+    dropped_boxes = 0
+    mut mm: Map[Bytes, MutableBox] := {}
+    mm[frame.slice(4, 26)] = MutableBox(value: 1, tag: "b1-" + "x")
+    mm.insert(frame.slice(26, 49), MutableBox(value: 2, tag: "b2-" + "x"))
+    assert_eq(dropped_boxes, 0)
+    # Overwrite drops old box immediately
+    mm[frame.slice(4, 26)] = MutableBox(value: 10, tag: "b10-" + "x")
+    assert_eq(dropped_boxes, 1)
+    # Replace hands old box back without dropping while live
+    if let old_box = mm.replace(frame.slice(26, 49), MutableBox(value: 20, tag: "b20-" + "x")):
+        assert_eq(old_box.value, 2)
+        old_box.value = 99
+        assert_eq(dropped_boxes, 1)
+    assert_eq(dropped_boxes, 2)
+    # Pop and take transfer ownership cleanly
+    if let popped_box = mm.pop(frame.slice(4, 26)):
+        assert_eq(popped_box.value, 10)
+        assert_eq(dropped_boxes, 2)
+    assert_eq(dropped_boxes, 3)
+    taken_box := mm.take(frame.slice(26, 49))
+    assert_eq(taken_box.value, 20)
+    assert_eq(dropped_boxes, 3)
+    print("boxed_rc=ok")
+
+fn test_inline_maps_slice_ops():
+    frame := make_frame()
+
+    # 1) RC_NONE inline struct
+    mut ms: Map[Bytes, InlineScalar] := {frame.slice(0, 4): InlineScalar(a: 1, b: 1.5)}
+    ms[frame.slice(4, 26)] = InlineScalar(a: 2, b: 2.5)
+    ms.insert(frame.slice(26, 49), InlineScalar(a: 3, b: 3.5))
+    existing_s := InlineScalar(a: 4, b: 4.5)
+    ms[frame.slice(49, 80)] = existing_s
+    if let v = ms.get(frame.slice(4, 26)):
+        assert_eq(v.a, 2)
+        assert_eq(v.b, 2.5)
+    if let old = ms.replace(frame.slice(26, 49), InlineScalar(a: 30, b: 30.5)):
+        assert_eq(old.a, 3)
+    else:
+        assert(false)
+    if let old = ms.replace(frame.slice(49, 80), existing_s):
+        assert_eq(old.a, 4)
+    else:
+        assert(false)
+    assert(ms.replace(frame.slice(0, 2), InlineScalar(a: 9, b: 9.0)) == none)
+    if let popped = ms.pop(frame.slice(0, 2)):
+        assert_eq(popped.a, 9)
+    else:
+        assert(false)
+    assert(ms.pop(frame.slice(0, 2)) == none)
+    taken_s := ms.take(frame.slice(26, 49))
+    assert_eq(taken_s.a, 30)
+    assert_eq(taken_s.b, 30.5)
+
+    # 2) RC_SINGLE_BYTES inline struct
+    mut mb: Map[Bytes, InlineBytesEntry] := {}
+    mb[frame.slice(4, 26)] = InlineBytesEntry(payload: bytes.from_string_utf8("short-v1"), seq: 1)
+    mb.insert(bytes.slice(frame, 26, 49), InlineBytesEntry(payload: bytes.from_string_utf8("long-v1"), seq: 2))
+    local_b := make_inline_bytes("local-b", 3)
+    mb[frame.slice(49, 80)] = local_b
+    mb.insert(frame.slice(0, 4), make_inline_bytes("temp-b", 4))
+
+    # Overwrite via direct ctor, local, and owned temp
+    mb[frame.slice(4, 26)] = InlineBytesEntry(payload: bytes.from_string_utf8("short-v2"), seq: 11)
+    mb[frame.slice(26, 49)] = local_b
+    mb[frame.slice(49, 80)] = make_inline_bytes("temp-b2", 33)
+
+    if let e = mb.get(frame.slice(4, 26)):
+        assert_eq(e.seq, 11)
+        assert_eq(e.payload.to_string_utf8() catch "", "short-v2")
+    if let e = mb.get(frame.slice(49, 80)):
+        assert_eq(e.seq, 33)
+        assert_eq(e.payload.to_string_utf8() catch "", "temp-b2")
+
+    # Replace via direct ctor, local, and owned temp
+    if let old = mb.replace(frame.slice(4, 26), InlineBytesEntry(payload: bytes.from_string_utf8("short-v3"), seq: 12)):
+        assert_eq(old.seq, 11)
+        assert_eq(old.payload.to_string_utf8() catch "", "short-v2")
+    else:
+        assert(false)
+    if let old = mb.replace(frame.slice(26, 49), make_inline_bytes("temp-rep", 22)):
+        assert_eq(old.seq, 3)
+        assert_eq(old.payload.to_string_utf8() catch "", "local-b")
+    else:
+        assert(false)
+    assert(mb.replace(frame.slice(10, 5), InlineBytesEntry(payload: bytes.from_string_utf8("empty-k"), seq: 99)) == none)
+    if let old = mb.replace(bytes.empty().slice(0, 0), local_b):
+        assert_eq(old.seq, 99)
+    else:
+        assert(false)
+
+    # Pop and take on inline RC_SINGLE_BYTES
+    if let popped = mb.pop(frame.slice(49, 80)):
+        assert_eq(popped.seq, 33)
+        assert_eq(popped.payload.to_string_utf8() catch "", "temp-b2")
+    else:
+        assert(false)
+    assert(mb.pop(frame.slice(49, 80)) == none)
+    # Discarded pop/replace
+    mb.replace(frame.slice(0, 4), InlineBytesEntry(payload: bytes.from_string_utf8("disc"), seq: 40))
+    mb.pop(frame.slice(0, 4))
+    taken_b := mb.take(frame.slice(26, 49))
+    assert_eq(taken_b.seq, 22)
+    assert_eq(taken_b.payload.to_string_utf8() catch "", "temp-rep")
+
+    # 3) RC_SINGLE_STRING inline struct
+    mut mstr: Map[Bytes, InlineStringEntry] := {}
+    mstr[frame.slice(4, 26)] = InlineStringEntry(label: "s1-" + "a", count: 1)
+    mstr.insert(frame.slice(26, 49), InlineStringEntry(label: "s2-" + "b", count: 2))
+    if let old = mstr.replace(frame.slice(26, 49), InlineStringEntry(label: "s2-" + "c", count: 20)):
+        assert_eq(old.label, "s2-b")
+        assert_eq(old.count, 2)
+    else:
+        assert(false)
+    if let v = mstr.get(frame.slice(26, 49)):
+        assert_eq(v.label, "s2-c")
+        assert_eq(v.count, 20)
+    assert_eq(mstr.pop(frame.slice(4, 26)).value().label, "s1-a")
+    assert_eq(mstr.take(frame.slice(26, 49)).count, 20)
+
+    # 4) RC_GENERAL inline struct (Bytes + String + Int)
+    mut mmix: Map[Bytes, InlineMixedEntry] := {}
+    mmix[frame.slice(4, 26)] = InlineMixedEntry(payload: bytes.from_string_utf8("p1"), label: "l1-" + "a", seq: 1)
+    mmix.insert(frame.slice(49, 80), make_inline_mixed("p2", "l2-a", 2))
+    mmix[frame.slice(4, 26)] = InlineMixedEntry(payload: bytes.from_string_utf8("p1b"), label: "l1-" + "b", seq: 10)
+    if let old = mmix.replace(frame.slice(49, 80), InlineMixedEntry(payload: bytes.from_string_utf8("p2b"), label: "l2-" + "b", seq: 20)):
+        assert_eq(old.label, "l2-a")
+        assert_eq(old.payload.to_string_utf8() catch "", "p2")
+    else:
+        assert(false)
+    if let e = mmix.get(frame.slice(49, 80)):
+        assert_eq(e.seq, 20)
+        assert_eq(e.label, "l2-b")
+    assert_eq(mmix.pop(frame.slice(4, 26)).value().seq, 10)
+    taken_mix := mmix.take(frame.slice(49, 80))
+    assert_eq(taken_mix.label, "l2-b")
+    assert_eq(taken_mix.payload.to_string_utf8() catch "", "p2b")
+    print("inline_bytes=ok")
+
+fn mutate_buf_and_return(buf: bytes.ByteBuffer) -> String:
+    buf.clear()
+    buf.write_string_utf8("MUTATED-KEY")
+    return "snapshot-val"
+
+fn test_string_substring_and_buffer_keys():
+    # Multi-byte UTF-8 string: "a"(0..1), "é"(1..3), "😀"(3..7), "z"(7..8), then 25-byte tail(8..33)
+    src := "aé😀zlong-utf8-key-over-22bytes"
+    mut m: Map[String, String] := {}
+    m[src.substring(0, 3)] = "val-ae"
+    m.insert(src.substring(1, 7), "val-" + "emoji")
+    m[src.substring(8, src.len())] = "val-long-1"
+    assert_eq(m["aé"], "val-ae")
+    assert_eq(m["é😀"], "val-emoji")
+    assert_eq(m["long-utf8-key-over-22bytes"], "val-long-1")
+
+    assert_eq(m.replace(src.substring(8, src.len()), "val-long-2").unwrap_or(""), "val-long-1")
+    assert_eq(m.replace(src.substring(-5, 3), "val-ae-2").unwrap_or(""), "val-ae")
+    assert(m.replace(src.substring(7, 3), "empty-inv") == none)
+    assert_eq(m[""], "empty-inv")
+    assert_eq(m.pop(src.substring(1, 7)).unwrap_or(""), "val-emoji")
+    assert(m.pop(src.substring(1, 7)) == none)
+    assert_eq(m.take(src.substring(8, 999)), "val-long-2")
+
+    # Inline Map[String, InlineStringEntry] with substring & ByteBuffer keys
+    mut mi: Map[String, InlineStringEntry] := {}
+    mi[src.substring(0, 3)] = InlineStringEntry(label: "in-ae", count: 1)
+    mi.insert(src.substring(8, src.len()), InlineStringEntry(label: "in-long", count: 2))
+    if let old = mi.replace(src.substring(8, src.len()), InlineStringEntry(label: "in-long-2", count: 20)):
+        assert_eq(old.label, "in-long")
+    else:
+        assert(false)
+    if let e = mi.get(src.substring(8, src.len())):
+        assert_eq(e.count, 20)
+    assert_eq(mi.pop(src.substring(0, 3)).value().label, "in-ae")
+    assert_eq(mi.take(src.substring(8, src.len())).count, 20)
+
+    # ByteBuffer .string() keys (pure RHS fuses; mutating RHS snapshots before mutation)
+    buf := bytes.buffer()
+    buf.write_string_utf8("buf-key-exceeding-twenty-two-bytes-01")
+    m[buf.string()] = "buf-v1"
+    assert_eq(m.replace(buf.string(), "buf-v2").unwrap_or(""), "buf-v1")
+    assert_eq(m.pop(buf.string()).unwrap_or(""), "buf-v2")
+    m.insert(buf.string(), "buf-v3")
+    assert_eq(m.take(buf.string()), "buf-v3")
+
+    mi[buf.string()] = InlineStringEntry(label: "bi-1", count: 5)
+    assert_eq(mi.replace(buf.string(), InlineStringEntry(label: "bi-2", count: 6)).value().count, 5)
+    assert_eq(mi.pop(buf.string()).value().label, "bi-2")
+    mi[buf.string()] = InlineStringEntry(label: "bi-3", count: 7)
+    assert_eq(mi.take(buf.string()).count, 7)
+
+    # Aliasing safety: RHS mutates ByteBuffer — key must be the pre-mutation contents!
+    buf.clear()
+    buf.write_string_utf8("ORIGINAL-KEY")
+    m[buf.string()] = mutate_buf_and_return(buf)
+    assert_eq(m.get("ORIGINAL-KEY").unwrap_or(""), "snapshot-val")
+    assert(not m.contains_key("MUTATED-KEY"))
+    print("string_sub_buf=ok")
+
+fn replace_holder_buf(h: BufHolder) -> String:
+    h.buf = bytes.from_string_utf8("completely-different-buffer-contents-here")
+    return "after-swap"
+
+fn grow_map_and_return(mut m: Map[Bytes, Int]) -> Int:
+    for i in 0..64:
+        m[bytes.from_string_utf8("grow-entry-key-{i}")] = i
+    return 777
+
+fn fallible_boxed_write(mut m: Map[Bytes, Int], raw: String) -> Int!:
+    m[make_temp_buf("fail-key").slice(2, 10)] = parse_int(raw)!
+    return 1
+
+fn fallible_inline_write(mut m: Map[Bytes, InlineStringEntry], raw: String) -> Int!:
+    m[make_temp_buf("fail-inline-key-over-22-bytes").slice(2, 31)] = InlineStringEntry(label: "ok-" + raw, count: parse_int(raw)!)
+    return 1
+
+fn test_aliasing_temps_fallible_and_guard():
+    # Pinning holder.buf while RHS replaces holder.buf
+    h := BufHolder(buf: bytes.from_string_utf8("AAkeep-this-long-key-over-22-bytesZZ"))
+    mut ms: Map[Bytes, String] := {}
+    ms[h.buf.slice(2, 34)] = replace_holder_buf(h)
+    assert_eq(ms[bytes.from_string_utf8("keep-this-long-key-over-22-bytes")], "after-swap")
+
+    # Growing map during RHS evaluation before fused store probes
+    frame := make_frame()
+    mut mg: Map[Bytes, Int] := {}
+    mg[frame.slice(49, 80)] = grow_map_and_return(mg)
+    assert_eq(mg[frame.slice(49, 80)], 777)
+    assert_eq(mg.len(), 65)
+
+    # Owned temporary maps and owned temporary buffers
+    make_temp_bytes_map()[make_temp_buf("seed").slice(2, 6)] = "over-" + "1"
+    make_temp_bytes_map().insert(make_temp_buf("seed").slice(2, 6), "over-" + "2")
+    assert_eq(make_temp_bytes_map().replace(make_temp_buf("seed").slice(2, 6), "over-3").unwrap_or(""), "init-val")
+    assert_eq(make_temp_bytes_map().pop(make_temp_buf("seed").slice(2, 6)).unwrap_or(""), "init-val")
+    assert_eq(make_temp_bytes_map().take(make_temp_buf("seed").slice(2, 6)), "init-val")
+
+    make_temp_inline_map()[make_temp_buf("seed").slice(2, 6)] = InlineStringEntry(label: "x", count: 1)
+    make_temp_inline_map().insert(make_temp_buf("seed").slice(2, 6), InlineStringEntry(label: "y", count: 2))
+    assert_eq(make_temp_inline_map().replace(make_temp_buf("seed").slice(2, 6), InlineStringEntry(label: "z", count: 3)).value().label, "init-lbl")
+    assert_eq(make_temp_inline_map().pop(make_temp_buf("seed").slice(2, 6)).value().count, 7)
+    assert_eq(make_temp_inline_map().take(make_temp_buf("seed").slice(2, 6)).count, 7)
+
+    # Fallible ! unwind cleans up inflight temp Bytes without leaking
+    mut mf: Map[Bytes, Int] := {}
+    assert(fallible_boxed_write(mf, "not-an-int").is_err)
+    assert_eq(mf.len(), 0)
+    assert_eq(fallible_boxed_write(mf, "42") catch -1, 1)
+    assert_eq(mf[bytes.from_string_utf8("fail-key")], 42)
+
+    mut mfi: Map[Bytes, InlineStringEntry] := {}
+    assert(fallible_inline_write(mfi, "nope").is_err)
+    assert_eq(mfi.len(), 0)
+    assert_eq(fallible_inline_write(mfi, "19") catch -1, 1)
+    if let e = mfi.get(bytes.from_string_utf8("fail-inline-key-over-22-bytes")):
+        assert_eq(e.count, 19)
+        assert_eq(e.label, "ok-19")
+    else:
+        assert(false)
+
+    # Guarded inline map with fused slice writes/replaces/pops
+    gc := GuardedCache()
+    mut got_seq := 0
+    locked gc.mu:
+        gc.entries[frame.slice(4, 26)] = InlineBytesEntry(payload: bytes.from_string_utf8("g1"), seq: 1)
+        if let old = gc.entries.replace(frame.slice(4, 26), InlineBytesEntry(payload: bytes.from_string_utf8("g2"), seq: 2)):
+            got_seq = old.seq
+        if let popped = gc.entries.pop(frame.slice(4, 26)):
+            got_seq += popped.seq * 10
+    assert_eq(got_seq, 21)
+    print("aliasing_temps_fallible=ok")
+
+fn main():
+    test_boxed_bytes_int()
+    test_boxed_rc_values_and_drops()
+    test_inline_maps_slice_ops()
+    test_string_substring_and_buffer_keys()
+    test_aliasing_temps_fallible_and_guard()
+    assert_eq(dropped_boxes, 4)
+    print("all_map_slice_writes=ok")

@@ -63,10 +63,17 @@ pub ROLES := {
 pub BUILTIN_FUNCTIONS := {
     "map_new": "own", "map_new_int": "own", "map_copy": "own", "map_len": "-", "map_is_empty": "-",
     "map_find": "borrow:0", "map_find_substring": "borrow:0", "map_find_span": "borrow:0", "map_find_slice": "borrow:0",
-    "map_value_opt": "shell:0", "map_drop": "-", "map_contains_key": "-", "map_contains": "-",
+    "map_value_opt": "shell:0", "map_drop": "-", "map_take_place": "own", "map_pop_place_opt": "own",
+    "map_contains_key": "-", "map_contains": "-",
     "map_get_strict": "borrow:0", "map_get_opt": "shell:0", "map_get_default": "borrow:0",
-    "map_insert": "-", "map_insert_kind": "-", "map_insert_owned_kind": "- - - c", "map_insert_span": "- - - - c",
+    "map_insert": "-", "map_insert_kind": "-", "map_insert_owned_kind": "- - - c",
+    "map_insert_span": "- - - - c", "map_insert_span_kind": "-",
+    "map_insert_slice": "-", "map_insert_slice_kind": "-", "map_insert_slice_owned_kind": "- - - - - c",
+    "map_insert_substring": "-", "map_insert_substring_kind": "-", "map_insert_substring_owned_kind": "- - - - - c",
     "map_replace": "own", "map_replace_kind": "own", "map_replace_owned_kind": "own - - c",
+    "map_replace_span": "own", "map_replace_span_kind": "own", "map_replace_span_owned_kind": "own - - - c",
+    "map_replace_slice": "own", "map_replace_slice_kind": "own", "map_replace_slice_owned_kind": "own - - - - c",
+    "map_replace_substring": "own", "map_replace_substring_kind": "own", "map_replace_substring_owned_kind": "own - - - - c",
     "map_get_or_insert": "borrow:0", "map_get_or_insert_kind": "borrow:0",
     "map_upsert_add": "-", "map_try_upsert_add": "-", "map_add_or_insert": "-",
     "map_remove": "-", "map_take": "own", "map_pop_opt": "own", "map_clear": "-",
@@ -79,11 +86,19 @@ pub BUILTIN_FUNCTIONS := {
     "map_find_strict_inline": "borrow:0",
     "map_contains_key_inline": "-", "map_contains_inline": "-",
     "map_insert_inline_owned": "-", "map_insert_inline_copy": "-",
+    "map_insert_slice_inline_owned": "-", "map_insert_slice_inline_copy": "-",
+    "map_insert_substring_inline_owned": "-", "map_insert_substring_inline_copy": "-",
+    "map_insert_span_inline_owned": "-", "map_insert_span_inline_copy": "-",
     "map_replace_inline_owned": "own", "map_replace_inline_copy": "own",
+    "map_replace_slice_inline_owned": "own", "map_replace_slice_inline_copy": "own",
+    "map_replace_substring_inline_owned": "own", "map_replace_substring_inline_copy": "own",
+    "map_replace_span_inline_owned": "own", "map_replace_span_inline_copy": "own",
     "map_put_inline_owned": "-", "map_put_inline_copy": "-",
     "map_remove_inline": "-", "map_drop_inline": "-",
     "map_box_inline": "own", "map_opt_box_inline": "own",
     "map_take_inline": "own", "map_pop_opt_inline": "own",
+    "map_take_slice_inline": "own", "map_take_substring_inline": "own", "map_take_span_inline": "own",
+    "map_pop_slice_opt_inline": "own", "map_pop_substring_opt_inline": "own", "map_pop_span_opt_inline": "own",
     "map_values_inline": "own", "map_values_for_inline": "own", "map_entries_inline": "own", "map_scan_inline": "own",
     "channel_send": "- - c", "channel_try_send": "- - c", "channel_recv": "own", "channel_try_recv": "own",
     "channel_recv_pair": "own", "channel_try_recv_pair": "own",
@@ -122,7 +137,9 @@ pub LIST_STORES := {
 # the same for the stores that leave out the kind of a map's value.
 pub MAP_STORES := {
     "map_insert": 2, "map_insert_ikey": 2, "map_insert_bkey": 2,
+    "map_insert_slice": 4, "map_insert_substring": 4,
     "map_replace": 2, "map_replace_ikey": 2, "map_replace_bkey": 2,
+    "map_replace_slice": 4, "map_replace_substring": 4, "map_replace_span": 3,
     "map_get_or_insert": 2, "map_get_or_insert_ikey": 2, "map_get_or_insert_bkey": 2
 }
 
@@ -132,14 +149,23 @@ pub CONDITIONAL_TAKES := {"channel_send", "channel_try_send", "pith_list_set_val
 
 # calls that hand back an optional without a shell when nothing came.
 pub OPTIONAL_RESULTS := {
-    "channel_recv", "channel_try_recv", "select_received", "pith_list_pop_opt", "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt",
+    "channel_recv", "channel_try_recv", "select_received", "pith_list_pop_opt",
+    "map_pop_opt", "map_pop_ikey_opt", "map_pop_bkey_opt", "map_pop_place_opt",
     "map_replace", "map_replace_ikey", "map_replace_bkey",
     "map_replace_kind", "map_replace_ikey_kind", "map_replace_bkey_kind",
     "map_replace_owned_kind", "map_replace_ikey_owned_kind", "map_replace_bkey_owned_kind",
+    "map_replace_slice", "map_replace_slice_kind", "map_replace_slice_owned_kind",
+    "map_replace_substring", "map_replace_substring_kind", "map_replace_substring_owned_kind",
+    "map_replace_span", "map_replace_span_kind", "map_replace_span_owned_kind",
     "map_replace_inline_owned", "map_replace_ikey_inline_owned", "map_replace_bkey_inline_owned",
     "map_replace_inline_copy", "map_replace_ikey_inline_copy", "map_replace_bkey_inline_copy",
+    "map_replace_slice_inline_owned", "map_replace_slice_inline_copy",
+    "map_replace_substring_inline_owned", "map_replace_substring_inline_copy",
+    "map_replace_span_inline_owned", "map_replace_span_inline_copy",
     "map_random_key", "map_random_key_ikey", "map_random_key_bkey",
-    "map_pop_opt_inline", "map_pop_ikey_opt_inline", "map_pop_bkey_opt_inline", "map_opt_box_inline"
+    "map_pop_opt_inline", "map_pop_ikey_opt_inline", "map_pop_bkey_opt_inline",
+    "map_pop_slice_opt_inline", "map_pop_substring_opt_inline", "map_pop_span_opt_inline",
+    "map_opt_box_inline"
 }
 
 # the runtime functions that end the process, ...

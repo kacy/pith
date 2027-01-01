@@ -459,3 +459,465 @@ fn json_mask16_finds_what_json_escapes() {
     assert_eq!(pith_json_mask16(0, 0), 0xffff);
     assert_eq!(pith_known_length(c"text".as_ptr().cast()), -1);
 }
+
+fn owner_of(handle: i64) -> i64 {
+    unsafe { with_bytes_obj(handle, |b| b.owner).unwrap_or(-1) }
+}
+
+fn backing_cap_of(handle: i64) -> usize {
+    unsafe { with_bytes_obj(handle, |b| b.data.capacity()).unwrap_or(usize::MAX) }
+}
+
+#[test]
+fn large_sub_slices_share_backing_memory_zero_copy() {
+    unsafe {
+        let len = 256 * 1024usize;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        let parent = pith_bytes_from_vec(payload.clone());
+        let parent_ptr = pith_bytes_data_ptr(parent);
+        assert_eq!(owner_of(parent), 0);
+        assert_eq!(rc_of(parent), 1);
+
+        let sub16 = pith_bytes_slice(parent, 4096, 4096 + 16 * 1024);
+        assert_ne!(sub16, parent);
+        assert_eq!(pith_bytes_data_ptr(sub16), parent_ptr + 4096);
+        assert_eq!(pith_bytes_len(sub16), 16 * 1024);
+        assert_eq!(owner_of(sub16), parent);
+        assert_eq!(backing_cap_of(sub16), 0);
+        assert_eq!(rc_of(parent), 2);
+        assert_eq!(rc_of(sub16), 1);
+        assert_eq!(
+            with_bytes(sub16, <[u8]>::to_vec).unwrap(),
+            payload[4096..4096 + 16 * 1024]
+        );
+
+        let sub64 = pith_bytes_slice(parent, 65536, 131072);
+        assert_ne!(sub64, parent);
+        assert_eq!(pith_bytes_data_ptr(sub64), parent_ptr + 65536);
+        assert_eq!(pith_bytes_len(sub64), 65536);
+        assert_eq!(owner_of(sub64), parent);
+        assert_eq!(rc_of(parent), 3);
+        assert_eq!(
+            with_bytes(sub64, <[u8]>::to_vec).unwrap(),
+            payload[65536..131072]
+        );
+
+        // Child-first release drops parent rc back to 1.
+        pith_bytes_release(sub16);
+        assert_eq!(rc_of(parent), 2);
+        pith_bytes_release(sub64);
+        assert_eq!(rc_of(parent), 1);
+        assert_eq!(with_bytes(parent, <[u8]>::to_vec).unwrap(), payload);
+        pith_bytes_release(parent);
+    }
+}
+
+#[test]
+fn slice_of_slice_flattens_to_root_owner_and_survives_parent_and_mid_drop() {
+    unsafe {
+        let len = 256 * 1024usize;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        let root = pith_bytes_from_vec(payload.clone());
+        let root_ptr = pith_bytes_data_ptr(root);
+
+        let mid = pith_bytes_slice(root, 10000, 10000 + 65536);
+        assert_eq!(owner_of(mid), root);
+        assert_eq!(pith_bytes_data_ptr(mid), root_ptr + 10000);
+        assert_eq!(rc_of(root), 2);
+
+        // Exact full slice of a view retains the view itself.
+        let same_mid = pith_bytes_slice(mid, 0, 65536);
+        assert_eq!(same_mid, mid);
+        assert_eq!(rc_of(mid), 2);
+        assert_eq!(rc_of(root), 2);
+        pith_bytes_release(same_mid);
+        assert_eq!(rc_of(mid), 1);
+
+        // Grandchild slice flattens `owner` directly to `root`, not `mid`.
+        let leaf = pith_bytes_slice(mid, 2048, 2048 + 16384);
+        assert_ne!(leaf, mid);
+        assert_eq!(owner_of(leaf), root);
+        assert_eq!(pith_bytes_data_ptr(leaf), root_ptr + 12048);
+        assert_eq!(rc_of(root), 3);
+        assert_eq!(rc_of(mid), 1);
+
+        // Release both `mid` and `root` before `leaf`: `leaf` stays valid and readable.
+        pith_bytes_release(mid);
+        assert_eq!(rc_of(root), 2);
+        pith_bytes_release(root);
+        assert_eq!(rc_of(root), 1);
+        assert_eq!(
+            with_bytes(leaf, <[u8]>::to_vec).unwrap(),
+            payload[12048..12048 + 16384]
+        );
+
+        // Releasing `leaf` now drops `root` as well.
+        pith_bytes_release(leaf);
+    }
+}
+
+#[test]
+fn small_and_high_pin_ratio_slices_copy_instead_of_pinning() {
+    unsafe {
+        // 4 KiB buffer: 255 bytes copies, 256 bytes shares (4096 <= 256 * 32).
+        let buf4k = pith_bytes_from_vec(vec![0x5a; 4096]);
+        let p4k = pith_bytes_data_ptr(buf4k);
+
+        let s255 = pith_bytes_slice(buf4k, 10, 265);
+        assert_eq!(owner_of(s255), 0);
+        assert_ne!(pith_bytes_data_ptr(s255), p4k + 10);
+        assert_eq!(rc_of(buf4k), 1);
+        assert_eq!(pith_bytes_len(s255), 255);
+        pith_bytes_release(s255);
+
+        let s256 = pith_bytes_slice(buf4k, 10, 266);
+        assert_eq!(owner_of(s256), buf4k);
+        assert_eq!(pith_bytes_data_ptr(s256), p4k + 10);
+        assert_eq!(rc_of(buf4k), 2);
+        pith_bytes_release(s256);
+        assert_eq!(rc_of(buf4k), 1);
+        pith_bytes_release(buf4k);
+
+        // 64 KiB buffer: 512 B (512*32 = 16 KiB < 64 KiB) and 2047 B copy; 2048 B shares.
+        let buf64k = pith_bytes_from_vec(vec![0xa5; 65536]);
+        let p64k = pith_bytes_data_ptr(buf64k);
+
+        let s512 = pith_bytes_slice(buf64k, 100, 612);
+        assert_eq!(owner_of(s512), 0);
+        assert_ne!(pith_bytes_data_ptr(s512), p64k + 100);
+        assert_eq!(rc_of(buf64k), 1);
+        pith_bytes_release(s512);
+
+        let s2047 = pith_bytes_slice(buf64k, 100, 2147);
+        assert_eq!(owner_of(s2047), 0);
+        assert_ne!(pith_bytes_data_ptr(s2047), p64k + 100);
+        assert_eq!(rc_of(buf64k), 1);
+        pith_bytes_release(s2047);
+
+        let s2048 = pith_bytes_slice(buf64k, 100, 2148);
+        assert_eq!(owner_of(s2048), buf64k);
+        assert_eq!(pith_bytes_data_ptr(s2048), p64k + 100);
+        assert_eq!(rc_of(buf64k), 2);
+        pith_bytes_release(s2048);
+
+        // Empty and inverted slices from a large buffer do not pin it.
+        let empty1 = pith_bytes_slice(buf64k, 500, 500);
+        let empty2 = pith_bytes_slice(buf64k, 900, 100);
+        assert_eq!(pith_bytes_len(empty1), 0);
+        assert_eq!(pith_bytes_len(empty2), 0);
+        assert_eq!(owner_of(empty1), 0);
+        assert_eq!(owner_of(empty2), 0);
+        assert_eq!(rc_of(buf64k), 1);
+        pith_bytes_release(empty1);
+        pith_bytes_release(empty2);
+        pith_bytes_release(buf64k);
+
+        // Pin ratio on a slice-of-slice checks the root's capacity, not the mid slice's length.
+        let root256k = pith_bytes_from_vec(vec![0x3c; 262144]);
+        let mid16k = pith_bytes_slice(root256k, 0, 16384);
+        assert_eq!(owner_of(mid16k), root256k);
+        let tiny_from_mid = pith_bytes_slice(mid16k, 100, 612);
+        assert_eq!(owner_of(tiny_from_mid), 0);
+        assert_eq!(rc_of(root256k), 2);
+        pith_bytes_release(tiny_from_mid);
+        pith_bytes_release(mid16k);
+        pith_bytes_release(root256k);
+    }
+}
+
+#[test]
+fn pooled_shell_turned_into_view_drops_leftover_vec_capacity() {
+    // Run on a fresh thread so the shell pool starts empty and deterministic.
+    std::thread::spawn(|| unsafe {
+        let small = pith_bytes_from_slice(&[1u8; 128]);
+        assert!(backing_cap_of(small) >= 128);
+        pith_bytes_release(small);
+
+        let big = pith_bytes_from_vec(vec![7u8; 65536]);
+        let view = pith_bytes_slice(big, 1024, 1024 + 8192);
+        assert_eq!(owner_of(view), big);
+        assert_eq!(backing_cap_of(view), 0);
+        pith_bytes_release(view);
+        pith_bytes_release(big);
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn multithreaded_slice_retain_release_stress() {
+    unsafe {
+        let len = 128 * 1024usize;
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 29 + 11) & 0xff) as u8).collect();
+        let root = pith_bytes_from_vec(payload.clone());
+        let expected = std::sync::Arc::new(payload);
+
+        let threads: Vec<_> = (0..8)
+            .map(|tid| {
+                pith_bytes_retain(root);
+                let exp = std::sync::Arc::clone(&expected);
+                std::thread::spawn(move || {
+                    for iter in 0..2000usize {
+                        let start = ((tid * 4096 + iter * 137) % (len - 16384)) as i64;
+                        let slen = match iter % 4 {
+                            0 => 16384i64,
+                            1 => 4096i64,
+                            2 => 200i64,
+                            _ => 0i64,
+                        };
+                        let s1 = pith_bytes_slice(root, start, start + slen);
+                        if slen >= 4096 {
+                            let s2 = pith_bytes_slice(s1, 512, 512 + 2048);
+                            let got = with_bytes(s2, |b| {
+                                (b.len(), b[0], b[b.len() - 1])
+                            })
+                            .unwrap();
+                            let off = (start + 512) as usize;
+                            assert_eq!(got, (2048, exp[off], exp[off + 2047]));
+                            if iter % 2 == 0 {
+                                pith_bytes_release(s1);
+                                pith_bytes_release(s2);
+                            } else {
+                                pith_bytes_release(s2);
+                                pith_bytes_release(s1);
+                            }
+                        } else {
+                            let got_len = pith_bytes_len(s1);
+                            assert_eq!(got_len, slen);
+                            pith_bytes_release(s1);
+                        }
+                    }
+                    pith_bytes_release(root);
+                })
+            })
+            .collect();
+
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(rc_of(root), 1);
+        assert_eq!(with_bytes(root, <[u8]>::to_vec).unwrap(), *expected);
+        pith_bytes_release(root);
+    }
+}
+
+#[test]
+fn simd_popcount_matches_scalar_across_lengths_and_alignments() {
+    unsafe {
+        assert_eq!(pith_bytes_popcount_ptr(std::ptr::null(), 10), 0);
+        let dummy = [0xffu8; 8];
+        assert_eq!(pith_bytes_popcount_ptr(dummy.as_ptr(), 0), 0);
+        assert_eq!(pith_bytes_popcount_ptr(dummy.as_ptr(), -5), 0);
+
+        let buf: Vec<u8> = (0..1088)
+            .map(|i| ((i * 73 + (i >> 3) * 19 + 5) & 0xff) as u8)
+            .collect();
+
+        for align in 0..32usize {
+            let max_len = if align == 0 { 1056 } else { 320 };
+            for len in 0..=max_len {
+                let slice = &buf[align..align + len];
+                let expected: i64 = slice.iter().map(|b| b.count_ones() as i64).sum();
+                assert_eq!(
+                    pith_bytes_popcount_ptr(slice.as_ptr(), len as i64),
+                    expected,
+                    "dispatch popcount align={align} len={len}"
+                );
+                assert_eq!(
+                    super::simd::popcount_scalar(slice.as_ptr(), len) as i64,
+                    expected,
+                    "scalar popcount align={align} len={len}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                {
+                    if std::arch::is_x86_feature_detected!("avx2") {
+                        assert_eq!(
+                            super::simd::popcount_avx2(slice.as_ptr(), len) as i64,
+                            expected,
+                            "avx2 popcount align={align} len={len}"
+                        );
+                    }
+                    if std::arch::is_x86_feature_detected!("popcnt") {
+                        assert_eq!(
+                            super::simd::popcount_x86_popcnt(slice.as_ptr(), len) as i64,
+                            expected,
+                            "popcnt popcount align={align} len={len}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // All-ones and all-zeros 12 KiB buffers (tests Harley-Seal saturation and weight shifts).
+        let ones = vec![0xffu8; 12288];
+        let zeros = vec![0x00u8; 12288];
+        assert_eq!(pith_bytes_popcount_ptr(ones.as_ptr(), 12288), 12288 * 8);
+        assert_eq!(pith_bytes_popcount_ptr(zeros.as_ptr(), 12288), 0);
+    }
+}
+
+#[test]
+fn simd_bitops_and_max_u8_match_reference_and_support_aliasing() {
+    use super::simd::{BITOP_AND, BITOP_MAX_U8, BITOP_NOT, BITOP_OR, BITOP_XOR};
+
+    unsafe {
+        // Null and non-positive lengths are safe no-ops.
+        let mut guard = [0x42u8; 8];
+        pith_bytes_bitop_ptr(BITOP_AND, std::ptr::null_mut(), guard.as_ptr(), guard.as_ptr(), 8);
+        pith_bytes_bitop_ptr(BITOP_AND, guard.as_mut_ptr(), std::ptr::null(), guard.as_ptr(), 8);
+        pith_bytes_bitop_ptr(BITOP_AND, guard.as_mut_ptr(), guard.as_ptr(), std::ptr::null(), 8);
+        pith_bytes_bitop_ptr(BITOP_AND, guard.as_mut_ptr(), guard.as_ptr(), guard.as_ptr(), 0);
+        pith_bytes_bitop_ptr(BITOP_AND, guard.as_mut_ptr(), guard.as_ptr(), guard.as_ptr(), -1);
+        pith_bytes_bitop_ptr(99, guard.as_mut_ptr(), guard.as_ptr(), guard.as_ptr(), 8);
+        assert_eq!(guard, [0x42u8; 8]);
+
+        let a_full: Vec<u8> = (0..600).map(|i| ((i * 53 + 17) & 0xff) as u8).collect();
+        let b_full: Vec<u8> = (0..600).map(|i| ((i * 97 + 131) & 0xff) as u8).collect();
+
+        let lengths = [
+            0usize, 1, 2, 3, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 127, 128,
+            129, 255, 256, 257, 513,
+        ];
+        for &len in &lengths {
+            for off in [0usize, 1, 7, 15] {
+                let a = &a_full[off..off + len];
+                let b = &b_full[off..off + len];
+                for op in [BITOP_AND, BITOP_OR, BITOP_XOR, BITOP_NOT, BITOP_MAX_U8] {
+                    let expected: Vec<u8> = (0..len)
+                        .map(|i| match op {
+                            BITOP_AND => a[i] & b[i],
+                            BITOP_OR => a[i] | b[i],
+                            BITOP_XOR => a[i] ^ b[i],
+                            BITOP_NOT => !a[i],
+                            BITOP_MAX_U8 => a[i].max(b[i]),
+                            _ => a[i],
+                        })
+                        .collect();
+
+                    let b_ptr = if op == BITOP_NOT { std::ptr::null() } else { b.as_ptr() };
+
+                    // Out-of-place dispatch.
+                    let mut out = vec![0xccu8; len];
+                    pith_bytes_bitop_ptr(op, out.as_mut_ptr(), a.as_ptr(), b_ptr, len as i64);
+                    assert_eq!(out, expected, "out-of-place op={op} len={len} off={off}");
+
+                    // In-place aliasing: dst == a.
+                    let mut inplace_a = a.to_vec();
+                    pith_bytes_bitop_ptr(
+                        op,
+                        inplace_a.as_mut_ptr(),
+                        inplace_a.as_ptr(),
+                        b_ptr,
+                        len as i64,
+                    );
+                    assert_eq!(inplace_a, expected, "dst==a op={op} len={len} off={off}");
+
+                    // In-place aliasing: dst == b (binary ops).
+                    if op != BITOP_NOT {
+                        let mut inplace_b = b.to_vec();
+                        pith_bytes_bitop_ptr(
+                            op,
+                            inplace_b.as_mut_ptr(),
+                            a.as_ptr(),
+                            inplace_b.as_ptr(),
+                            len as i64,
+                        );
+                        assert_eq!(inplace_b, expected, "dst==b op={op} len={len} off={off}");
+
+                        // Self-aliasing: dst == a == b.
+                        let mut self_alias = a.to_vec();
+                        let self_expected: Vec<u8> = a
+                            .iter()
+                            .map(|&x| match op {
+                                BITOP_AND | BITOP_OR | BITOP_MAX_U8 => x,
+                                BITOP_XOR => 0,
+                                _ => x,
+                            })
+                            .collect();
+                        pith_bytes_bitop_ptr(
+                            op,
+                            self_alias.as_mut_ptr(),
+                            self_alias.as_ptr(),
+                            self_alias.as_ptr(),
+                            len as i64,
+                        );
+                        assert_eq!(
+                            self_alias, self_expected,
+                            "dst==a==b op={op} len={len} off={off}"
+                        );
+                    }
+
+                    // Explicitly test scalar fallback parity too.
+                    let mut scalar_out = vec![0x99u8; len];
+                    match op {
+                        BITOP_AND => super::simd::bitop_scalar::<BITOP_AND>(
+                            scalar_out.as_mut_ptr(),
+                            a.as_ptr(),
+                            b_ptr,
+                            len,
+                        ),
+                        BITOP_OR => super::simd::bitop_scalar::<BITOP_OR>(
+                            scalar_out.as_mut_ptr(),
+                            a.as_ptr(),
+                            b_ptr,
+                            len,
+                        ),
+                        BITOP_XOR => super::simd::bitop_scalar::<BITOP_XOR>(
+                            scalar_out.as_mut_ptr(),
+                            a.as_ptr(),
+                            b_ptr,
+                            len,
+                        ),
+                        BITOP_NOT => super::simd::bitop_scalar::<BITOP_NOT>(
+                            scalar_out.as_mut_ptr(),
+                            a.as_ptr(),
+                            b_ptr,
+                            len,
+                        ),
+                        BITOP_MAX_U8 => super::simd::bitop_scalar::<BITOP_MAX_U8>(
+                            scalar_out.as_mut_ptr(),
+                            a.as_ptr(),
+                            b_ptr,
+                            len,
+                        ),
+                        _ => {}
+                    }
+                    assert_eq!(scalar_out, expected, "scalar op={op} len={len} off={off}");
+                }
+            }
+        }
+
+        // Unsigned edge values for MAX_U8: 0x7f vs 0x80 vs 0xff vs 0x00 across 12 KiB.
+        let mut hll_a = vec![0u8; 12288];
+        let mut hll_b = vec![0u8; 12288];
+        for i in 0..12288 {
+            hll_a[i] = match i % 4 {
+                0 => 0x7f,
+                1 => 0x80,
+                2 => 0x00,
+                _ => 0xff,
+            };
+            hll_b[i] = match i % 4 {
+                0 => 0x80,
+                1 => 0x7f,
+                2 => 0xfe,
+                _ => 0x01,
+            };
+        }
+        pith_bytes_bitop_ptr(
+            BITOP_MAX_U8,
+            hll_a.as_mut_ptr(),
+            hll_a.as_ptr(),
+            hll_b.as_ptr(),
+            12288,
+        );
+        for (i, &v) in hll_a.iter().enumerate() {
+            let want = match i % 4 {
+                0 | 1 => 0x80,
+                2 => 0xfe,
+                _ => 0xff,
+            };
+            assert_eq!(v, want, "unsigned max_u8 at {i}");
+        }
+    }
+}

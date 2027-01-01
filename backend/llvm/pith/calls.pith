@@ -8,7 +8,7 @@ from externs import ExternFunction
 from inline_calls import InlineForm, conversion_limits, inline_form
 from ir import Call, Instruction
 from lowering import Lowering, return_type, signed, words_text
-from metadata import ELEMENT_MARK, Kept, MOSTLY
+from metadata import BYTES_ELEMENT_MARK, ELEMENT_MARK, FIELD_MARK, Kept, MOSTLY
 from program import APPENDS, IrFunction
 from runtime_info import Container, RuntimeFunction, element_kind, is_list_store, read_kind
 
@@ -63,7 +63,8 @@ impl Lowering:
                     self.set(result, "0")
                     return
                 "pith_struct_release" =>
-                    self.statement("call void @pith.struct_release(i64 {given[0]})")
+                    release := if self.runtime.is_on("inline_alloc"): "struct_release_pooled" else: "struct_release"
+                    self.statement("call void @pith.{release}(i64 {given[0]})")
                     self.set(result, "0")
                     return
                 "pith_struct_retain" =>
@@ -127,7 +128,7 @@ impl Lowering:
         if let elements = self.covered_elements():
             element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
             self.set(flag, "1")
-            self.set(call.result, self.instruction("load i64, ptr {element}, align 8{ELEMENT_MARK}"))
+            self.set(call.result, self.instruction("load i64, ptr {element}, align 8{ELEMENT_MARK}{self.alias_mark()}"))
             return
         returns := "\{i64, i64}"
         self.set_pair(flag, call.result, returns, self.instruction("call {returns} {self.pair_callee(name, values)}"))
@@ -170,8 +171,17 @@ impl Lowering:
             if let value = self.inline_call(call, values):
                 self.set(call.result, value)
                 return
-        if let function = self.runtime.functions.get(call.callee):
-            text := "call {function.returns} {self.runtime_callee(call.callee, function, values)}"
+        if call.callee == "pith_store_field_u64" and values.len() == 3 and self.runtime.is_on("quarantine"):
+            self.statement("call void @pith.quarantine(i64 {values[0]})")
+        fallback := match call.callee:
+            "pith_load_elem_u8" => "pith_load_u8"
+            "pith_load_elem_u16" => "pith_load_u16"
+            "pith_load_elem_u32" => "pith_load_u32"
+            "pith_load_elem_u64" => "pith_load_u64"
+            "pith_store_field_u64" => "pith_store_u64"
+            _ => call.callee
+        if let function = self.runtime.functions.get(fallback):
+            text := "call {function.returns} {self.runtime_callee(fallback, function, values)}"
             match function.returns:
                 "void" =>
                     self.statement(text)
@@ -222,15 +232,16 @@ impl Lowering:
     fn covered_access(elements: String, call: Call, values: List[String]) -> String:
         if element_kind(call.callee) != Container.List:
             element := self.instruction("getelementptr inbounds i8, ptr {elements}, i64 {values[1]}")
-            byte := self.instruction("load i8, ptr {element}, align 1{ELEMENT_MARK}")
+            byte := self.instruction("load i8, ptr {element}, align 1{BYTES_ELEMENT_MARK}")
             return self.instruction("zext i8 {byte} to i64")
         element := self.instruction("getelementptr inbounds i64, ptr {elements}, i64 {values[1]}")
+        alias := self.alias_mark()
         if values.len() > 2:
-            self.statement("store i64 {values[2]}, ptr {element}, align 8{ELEMENT_MARK}")
+            self.statement("store i64 {values[2]}, ptr {element}, align 8{ELEMENT_MARK}{alias}")
             return if call.callee.ends_with("_checked"): "1" else: "0"
         if call.kind == "float":
-            return self.as_word(self.instruction("load double, ptr {element}, align 8{ELEMENT_MARK}"))
-        return self.instruction("load i64, ptr {element}, align 8{ELEMENT_MARK}")
+            return self.as_word(self.instruction("load double, ptr {element}, align 8{ELEMENT_MARK}{alias}"))
+        return self.instruction("load i64, ptr {element}, align 8{ELEMENT_MARK}{alias}")
 
     # read the length, the address or some of the bytes that a view gives.
     fn read_view(view: String, name: String, values: List[String]) -> String?:
@@ -252,7 +263,13 @@ impl Lowering:
                     return none
                 self.statement("call void @pith.str_release(i64 {value})")
                 return "0"
-            "pith_struct_release" => return if value == "0": "0" else: none
+            "pith_struct_release" =>
+                if value == "0":
+                    return "0"
+                if self.runtime.is_on("inline_alloc"):
+                    self.statement("call void @pith.struct_release_pooled(i64 {value})")
+                    return "0"
+                return none
             "pith_list_release_handle" | "pith_bytes_release" | "pith_closure_release" =>
                 # a null handle has nothing to release, and a variable without a
                 # value yet holds null
@@ -311,11 +328,20 @@ impl Lowering:
             at := self.raw_address(values)
             loaded := self.instruction("load i{bits}, ptr {at}, align 1{Kept.All.mark()}")
             return if bits == "64": loaded else: self.instruction("zext i{bits} {loaded} to i64")
+        if values.len() == 2 and name.starts_with("pith_load_elem_u"):
+            bits := name.substring(16, name.len())
+            at := self.raw_address(values)
+            loaded := self.instruction("load i{bits}, ptr {at}, align 1{BYTES_ELEMENT_MARK}")
+            return if bits == "64": loaded else: self.instruction("zext i{bits} {loaded} to i64")
         if values.len() == 3 and name.starts_with("pith_store_u"):
             bits := name.substring(12, name.len())
             value := if bits == "64": values[2] else: self.instruction("trunc i64 {values[2]} to i{bits}")
             at := self.raw_address(values)
             self.statement("store i{bits} {value}, ptr {at}, align 1{Kept.All.mark()}")
+            return "0"
+        if values.len() == 3 and name == "pith_store_field_u64":
+            at := self.raw_address(values)
+            self.statement("store i64 {values[2]}, ptr {at}, align 8{FIELD_MARK}")
             return "0"
         return none
 

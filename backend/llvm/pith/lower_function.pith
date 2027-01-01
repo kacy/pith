@@ -8,16 +8,17 @@ import arrays
 import calls
 import function_facts
 import objects
-from batches import Batch, access_key, is_short
+from batches import Batch, access_key, is_short, nested_access_key
 from forks import Fork, Way
 from ir import Instruction
 from ir.reach import LIBRARY_START
 from jumps import Span
-from loops import Counted
+from loops import Counted, LoopShape
 from lowering import Block, Lowering, LoopCopy, new_lowering, parameter_types, return_type
 from metadata import MOSTLY, RARELY, UNROLLED, UNTIL_BATCH_ENDS
 from program import Program, inlining_of
-from sizes import Access, new_sizes
+from runtime_info import Container
+from sizes import Access, NestedAccess, new_sizes
 
 # a loop that can leave early makes checked passes until its counter reaches a
 # multiple of this, a power of two, and only then gets a batch.
@@ -157,35 +158,58 @@ impl Lowering:
             self.statement("call void @pith.safepoint()")
             self.is_terminated = false
 
-    # the outer loop around a counted loop: poll, then run a batch, in an unchecked
-    # copy when nothing in the batch can overflow.
+    # the outer loop around a counted loop: poll on entry (if top-level), then run
+    # a batch, in an unchecked copy when nothing in the batch can overflow or go out of bounds.
     fn outer_loop(loop: Counted):
         if not self.is_terminated:
             # most scans for the end of something find it at once, and a batch
             # takes longer to set up than a few passes take to run
-            first := if loop.is_early: Block.Code else: Block.Outer
+            first := if not loop.has_enclosing: Block.Entry elif loop.is_early: Block.Code else: Block.Outer
             self.statement("br label %{first.of(loop.header)}")
+        if not loop.has_enclosing:
+            self.emit_entry_poll(loop)
         batch := self.open_batch(loop)
         self.is_terminated = true
         if not loop.is_copied:
             self.start_batch(Block.Code, batch)
+            self.emit_done_and_poll(loop)
+            self.is_terminated = true
             return
         sizes := new_sizes(self.program, self.variables, loop)
+        if loop.is_nested():
+            if let nested = sizes.nested_accesses():
+                self.start_batch(Block.Test, batch)
+                self.test_batch_nested(batch, nested)
+                self.lower_nested_copy(batch, nested)
+                self.emit_done_and_poll(loop)
+                self.is_terminated = true
+                return
+            self.start_batch(Block.Code, batch)
+            self.emit_done_and_poll(loop)
+            self.is_terminated = true
+            return
         covered := sizes.covered()
         accesses := sizes.accesses()
+        shifts := sizes.nonneg_shifts(covered.registers)
         apart := if is_short(loop.bound): none else: sizes.scan(accesses)
-        if covered.registers.is_empty() and loop.steps.is_empty() and accesses.is_empty():
+        hi_steps := match loop.shape:
+            LoopShape.TwoPointer(_, steps, _) => steps
+            _ => []
+        if covered.registers.is_empty() and loop.steps.is_empty() and hi_steps.is_empty() and accesses.is_empty() and shifts.by_register.is_empty():
             self.start_batch(Block.Code, batch)
+            self.emit_done_and_poll(loop)
+            self.is_terminated = true
             return
         self.start_batch(Block.Test, batch)
-        self.test_batch(batch, accesses, covered.sizes, if apart == none: Block.Tested else: Block.Scan)
+        self.test_batch(batch, accesses, covered.sizes, shifts, if apart == none: Block.Tested else: Block.Scan)
         if let pairs = apart:
             scanned := sizes.covered()
             self.scan_batch(batch, pairs, scanned.sizes)
-            self.lower_copy(Block.Tested, batch, accesses, covered.registers)
-            self.lower_copy(Block.Scanned, batch, accesses, scanned.registers)
+            self.lower_copy(Block.Tested, batch, accesses, covered.registers, shifts.by_register)
+            self.lower_copy(Block.Scanned, batch, accesses, scanned.registers, {})
         else:
-            self.lower_copy(Block.Tested, batch, accesses, covered.registers)
+            self.lower_copy(Block.Tested, batch, accesses, covered.registers, shifts.by_register)
+        self.emit_done_and_poll(loop)
         self.is_terminated = true
 
     fn start_batch(first: Block, batch: Batch):
@@ -197,16 +221,47 @@ impl Lowering:
 
     # lower the loop once more, without the checks that the batch's test covers:
     # those of the accesses, and those of the operations that write `registers`.
-    fn lower_copy(block: Block, batch: Batch, accesses: List[Access], registers: List[String]):
-        copy := LoopCopy(block: block, labels: {}, fits: {}, inside: {})
+    fn lower_copy(block: Block, batch: Batch, accesses: List[Access], registers: List[String], shifts: Map[String, Int]):
+        copy := LoopCopy(block: block, header: batch.loop.header, labels: {}, fits: {}, inside: {}, shifts: shifts)
         for instruction in batch.loop.code.lines:
             if let Instruction.Label(name, _) = instruction:
                 copy.labels.add(name)
-        for fitting in [registers, batch.loop.steps]:
+        hi_steps := match batch.loop.shape:
+            LoopShape.TwoPointer(_, steps, _) => steps
+            _ => []
+        for fitting in [registers, batch.loop.steps, hi_steps]:
             for register in fitting:
                 copy.fits.add(register)
         for access in accesses:
-            copy.inside[batch.loop.lines.start + access.line] = batch.elements[access_key(access)]
+            func_line := batch.loop.lines.start + access.line
+            copy.inside[func_line] = batch.elements[access_key(access)]
+            if access.kind == Container.List:
+                if let mark = batch.alias_marks_by_var.get(access.variable):
+                    copy.alias_marks[func_line] = mark
+        place := self.place
+        self.loop_copy = copy
+        self.is_terminated = true
+        self.lines(batch.loop.lines)
+        self.loop_copy = none
+        self.place = place
+
+    # lower a nested outer loop copy without bounds checks or inner-loop polls.
+    fn lower_nested_copy(batch: Batch, accesses: List[NestedAccess]):
+        copy := LoopCopy(block: Block.Tested, header: batch.loop.header, is_nested: true, labels: {}, fits: {}, inside: {})
+        for instruction in batch.loop.code.lines:
+            if let Instruction.Label(name, _) = instruction:
+                copy.labels.add(name)
+        for register in batch.loop.steps:
+            copy.fits.add(register)
+        for child in batch.loop.children:
+            for register in child.steps:
+                copy.fits.add(register)
+        for access in accesses:
+            func_line := batch.loop.lines.start + access.line
+            copy.inside[func_line] = batch.elements[nested_access_key(access)]
+            if access.kind == Container.List:
+                if let mark = batch.alias_marks_by_var.get(access.variable):
+                    copy.alias_marks[func_line] = mark
         place := self.place
         self.loop_copy = copy
         self.is_terminated = true
@@ -215,10 +270,17 @@ impl Lowering:
         self.place = place
 
     # go on without the loop test at this line when the outer loop has made it
-    # already. it has not for a loop that starts with a few passes of its own.
+    # already. it has not for a loop that starts with a few passes of its own,
+    # nor for inner child loops inside a nested copy.
     fn has_made_test(line: Int) -> Bool:
         if let loop = self.tests.get(line):
-            if self.loop_copy != none or loop.exit != none and not loop.is_early:
+            if let copy = self.loop_copy:
+                if loop.header == copy.header:
+                    self.statement("br label %{self.block(loop.stay)}")
+                    self.is_terminated = true
+                    return true
+                return false
+            if loop.exit != none and not loop.is_early:
                 self.statement("br label %{self.block(loop.stay)}")
                 self.is_terminated = true
                 return true
@@ -230,20 +292,33 @@ impl Lowering:
             self.statement("call void @pith.safepoint()")
 
     fn label(name: String):
-        block := self.current_block().of(name)
+        block := self.label_block(name)
         if not self.is_terminated:
             self.statement("br label %{block}")
         self.start_block(block)
         if self.loop_copy == none:
             self.seen.add(name)
         self.is_terminated = false
-        if let loop = self.counted.get(name):
-            if loop.has_calls:
-                self.statement("store i1 false, ptr %\"c.{name}\", align 1")
+        if self.loop_copy == none:
+            if let loop = self.counted.get(name):
+                if loop.has_calls:
+                    self.statement("store i1 false, ptr %\"c.{name}\", align 1")
 
     fn jump(label: String):
+        if let copy = self.loop_copy:
+            if label == copy.header:
+                self.next_pass(self.counted[label])
+                return
+            mut inner_mark := ""
+            if copy.is_nested and self.counted[copy.header].nest_depth >= 2 and self.counted.contains_key(label):
+                number := self.program.sources.new_loop()
+                self.notes.write_string_utf8("!{number} = distinct !\{!{number}, {UNROLLED}}\n")
+                inner_mark = ", !llvm.loop !{number}"
+            self.statement("br label %{self.block(label)}{inner_mark}")
+            self.is_terminated = true
+            return
         if let loop = self.counted.get(label):
-            if self.loop_copy != none or self.seen.contains(label):
+            if self.seen.contains(label):
                 self.next_pass(loop)
                 return
         mut mark := ""
@@ -261,25 +336,33 @@ impl Lowering:
         self.statement("br label %{self.block(label)}{mark}")
         self.is_terminated = true
 
-    # go back for another pass of a counted loop, or to its outer loop when the
-    # batch is over.
+    # go back for another pass of a counted loop, or to Block.Done (or Block.Poll)
+    # when the batch is over.
     fn next_pass(loop: Counted):
         if loop.has_calls:
             has_called := self.instruction("load i1, ptr %\"c.{loop.header}\", align 1")
             self.statement("call void @pith.safepoint_if(i1 {has_called})")
         counter := self.load_variable(loop.counter)
         mut goes_on := ""
+        mut after_batch := Block.Done
         if loop.is_early and self.loop_copy == none:
             past := self.instruction("and i64 {counter}, {EARLY_PASSES - 1}")
             goes_on = self.instruction("icmp ne i64 {past}, 0")
+            after_batch = Block.Poll
         else:
             stop := self.load_slot("n.{loop.header}")
-            goes_on = self.instruction("icmp slt i64 {counter}, {stop}")
-        self.statement("br i1 {goes_on}, label %{self.current_block().of(loop.header)}, label %{Block.Outer.of(loop.header)}{UNTIL_BATCH_ENDS}")
+            op := match loop.shape:
+                LoopShape.Down(_) => "sgt"
+                _ => "slt"
+            goes_on = self.instruction("icmp {op} i64 {counter}, {stop}")
+            if loop.exit == none and self.loop_copy == none:
+                after_batch = Block.Poll
+        self.statement("br i1 {goes_on}, label %{self.label_block(loop.header)}, label %{after_batch.of(loop.header)}{UNTIL_BATCH_ENDS}")
         self.is_terminated = true
 
     fn branch(condition: String, taken: String, other: String):
-        self.safepoint(taken, other)
+        if self.loop_copy == none:
+            self.safepoint(taken, other)
         is_taken := self.is_set(condition)
         odds := match (self.cold.contains(taken), self.cold.contains(other)):
             (true, false) => RARELY

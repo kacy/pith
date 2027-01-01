@@ -10,7 +10,7 @@ from std.collections import all, any, count_where
 from ir.closures import CAPTURES
 from ir.finish import finished
 from loops import MAX_BATCHED_LINES
-from metadata import ARRAY_MARK, CLOSURE_MARK, COUNT_MARK, ELEMENT_MARK, FIELD_MARK, GLOBAL_MARK, Kept, MOSTLY, RARELY, STRUCT_HEADER_MARK, UNROLLED, UNTIL_BATCH_ENDS
+from metadata import ARRAY_MARK, BYTES_ELEMENT_MARK, CLOSURE_MARK, COUNT_MARK, ELEMENT_MARK, FIELD_MARK, GLOBAL_MARK, Kept, MOSTLY, RARELY, STRUCT_HEADER_MARK, UNROLLED, UNTIL_BATCH_ENDS
 from modules import Module, ModuleWriter, new_module_writer
 from program import COLD_TABLE_HELPERS, COPIED_LINES, NUMBER_APPEND, PURE_MAP_READERS, TABLE_PARTS, read_program
 from runtime_info import INLINE_CALLS, RuntimeInfo, parse_runtime_info
@@ -31,7 +31,7 @@ NEXT := "; "
 # the kinds of code a loop is split into. `O` is the poll between batches, `T` the
 # test ahead of one, `S` and `R` the scan, `F` and `V` the copies of the loop with
 # checks left out, and `L` is all other code.
-KINDS := ["O", "T", "S", "R", "F", "V", "L"]
+KINDS := ["E", "O", "T", "S", "R", "F", "V", "D", "P", "L"]
 
 # what the runtime crate says, with some build options set to other values.
 fn runtime_with(options: Map[String, Int]) -> RuntimeInfo!:
@@ -786,7 +786,8 @@ fn entry(prelude: List[String], number: String) -> String!:
 test "the metadata is what the prelude says it is":
     prelude := lines_of(runtime_with({})!.prelude)
     marks := [
-        (ELEMENT_MARK, "element"), (FIELD_MARK, "field"), (STRUCT_HEADER_MARK, "struct header"), (COUNT_MARK, "count"),
+        (ELEMENT_MARK, "list element"), (BYTES_ELEMENT_MARK, "bytes element"), (FIELD_MARK, "field"),
+        (STRUCT_HEADER_MARK, "struct header"), (COUNT_MARK, "count"),
         (CLOSURE_MARK, "closure"), (GLOBAL_MARK, "global"), (ARRAY_MARK, "array"), (Kept.All.mark(), "not a header"),
         (Kept.Lists.mark(), "not a list or bytes header")
     ]
@@ -799,3 +800,123 @@ test "the metadata is what the prelude says it is":
         (weights, ways) := pair
         assert(entry(prelude, weights.substring(8, weights.len()))!.contains(ways))
     assert(entry(prelude, UNROLLED)!.contains("llvm.loop.unroll.full"))
+
+test "domain raw ops carry narrow tbaa marks and fall back under quarantine":
+    body := "load 1 xs; load 2 n; call 3 pith_load_elem_u8 int 2 1 2; call 4 pith_load_elem_u64 int 2 1 2; "
+    store := "call 5 pith_store_field_u64 void 3 1 2 4; call 6 pith_load_u64 int 2 1 2; store t 6; "
+    fast := lowered(program(body + store))!
+    assert(fast.contains("load i8, ptr ") and fast.contains(BYTES_ELEMENT_MARK))
+    assert(fast.contains("load i64, ptr ") and fast.contains(BYTES_ELEMENT_MARK))
+    assert(fast.contains("store i64 ") and fast.contains("align 8{FIELD_MARK}"))
+    assert(fast.contains("load i64, ptr ") and fast.contains(Kept.All.mark()))
+    checked := definition(emitted(program(body + store), {"quarantine": 1})!, "f")!
+    assert(checked.contains("call i64 @pith_load_u8("))
+    assert(checked.contains("call i64 @pith_load_u64("))
+    assert(checked.contains("call void @pith.quarantine("))
+    assert(checked.contains("call void @pith_store_u64("))
+
+test "an inlined leaf with non-negative division by two lowers to lshr in the fast batch":
+    eval_a := [
+        "func eval_a 2 float; param a word; param b word; fconst 2 1.0",
+        "load 3 a; load 4 b; addc 5 3 4; load 6 a; load 7 b; addc 8 6 7",
+        "iconst 9 1; addc 10 8 9; mulc 11 5 10; iconst 12 2; div 13 11 12",
+        "load 14 a; addc 15 13 14; iconst 16 1; addc 17 15 16",
+        "call 18 pith_int_to_float float 1 17; fdiv 19 2 18; ret 19; endfunc; "
+    ].join("; ")
+    body := "load 10 ys; load 11 i; call 12 eval_a float 2 10 11; load 13 t; fadd 14 13 12; store t 14; "
+    f := lowered(eval_a + looping(body, STEP))!
+    fast := part(f, "F")
+    test_part := part(f, "T")
+    assert(not fast.contains("eval_a") and not fast.contains("with.overflow"))
+    assert(fast.contains("lshr i64 ") and not fast.contains("@pith.div"))
+    assert(test_part.contains("icmp sge i64 "))
+
+test "counted loops poll on entry only at top level and never on exit":
+    f := lowered(looping(SUM, STEP))!
+    assert_eq(times(part(f, "E"), "@pith.safepoint("), 1)
+    assert_eq(times(part(f, "O"), "@pith.safepoint("), 0)
+    assert_eq(times(part(f, "D"), "@pith.safepoint("), 0)
+    assert_eq(times(part(f, "P"), "@pith.safepoint("), 1)
+    assert(polls(f))
+    # an inner counted loop skips its entry poll because the outer loop already polls
+    step_j := STEP.replace("9", "7").replace("load 70 i", "load 70 j").replace("store i", "store j")
+    inner := "iconst 40 0; store j 40; label in; load 41 j; load 42 n; lt 43 41 42; brif 43 inner outer; label inner; {step_j}jmp in; label outer; "
+    nested_f := lowered(looping(inner, STEP))!
+    assert(nested_f.contains("\"O.in\":") and not nested_f.contains("\"E.in\":"))
+    assert(nested_f.contains("\"D.in\":") and nested_f.contains("\"P.in\":"))
+    assert(polls(nested_f))
+
+test "down-counting loops including neq batch unchecked and stay sound":
+    down_neq := [
+        "load 1 n; store r 1; label top; load 2 r; iconst 3 1; neq 4 2 3; brif 4 body done",
+        "label body; load 10 xs; load 11 r; iconst 12 1; subc 13 11 12; load 14 r; call 15 pith_list_set_scalar_strict void 3 10 13 14",
+        "load 20 r; iconst 21 1; subc 22 20 21; store r 22; jmp top; "
+    ].join("; ")
+    f := lowered(program(down_neq))!
+    assert_eq(bounds_checks(part(f, "F")), 0)
+    assert_eq(overflow_checks(part(f, "F")), 0)
+    assert(part(f, "O").contains("9223372036854775807"))
+    assert(part(f, "F").contains("icmp sgt i64 "))
+    assert(polls(f))
+
+test "two-pointer converging loops batch unchecked":
+    two_ptr := [
+        "iconst 1 0; store lo 1; load 2 n; store hi 2; label top; load 3 lo; load 4 hi; lt 5 3 4; brif 5 body done",
+        "label body; load 10 xs; load 11 lo; call 12 pith_list_get_value_strict int 2 10 11; store t 12",
+        "load 13 xs; load 14 lo; load 15 xs; load 16 hi; call 17 pith_list_get_value_strict int 2 15 16",
+        "call 18 pith_list_set_scalar_strict void 3 13 14 17; load 19 xs; load 20 hi; load 21 t",
+        "call 22 pith_list_set_scalar_strict void 3 19 20 21",
+        "load 30 lo; iconst 31 1; addnsw 32 30 31; store lo 32",
+        "load 33 hi; iconst 34 1; sub 35 33 34; store hi 35; jmp top; "
+    ].join("; ")
+    f := lowered(program(two_ptr))!
+    assert_eq(bounds_checks(part(f, "F")), 0)
+    assert(part(f, "O").contains("@llvm.umin.i64("))
+    assert(polls(f))
+
+test "multi-list writing loops check pairwise disjointness and attach noalias":
+    copy_body := "load 10 xs; load 11 i; call 12 pith_list_get_value_strict int 2 10 11; load 13 ys; load 14 i; call 15 pith_list_set_scalar_strict void 3 13 14 12; "
+    f := lowered(looping(copy_body, STEP))!
+    assert(part(f, "T").contains("icmp ne ptr "))
+    assert(part(f, "F").contains("!alias.scope !") and part(f, "F").contains("!noalias !"))
+    # two read-only lists need no disjointness check
+    read_both := "{SUM}load 20 ys; load 21 i; call 22 pith_list_get_value_strict int 2 20 21; load 23 t; addc 24 23 22; store t 24; "
+    ro := lowered(looping(read_both, STEP))!
+    assert(not part(ro, "T").contains("icmp ne ptr "))
+    assert(not part(ro, "F").contains("!alias.scope !"))
+
+test "nested counted loops share one outer preheader check with noalias":
+    body := [
+        "iconst 40 0; store j 40; label mid; load 41 j; load 42 n; lt 43 41 42; brif 43 mid_b mid_e",
+        "label mid_b; load 44 j; iconst 45 1; addnsw 46 44 45; store k 46",
+        "label in; load 47 k; load 48 n; lt 49 47 48; brif 49 in_b in_e",
+        "label in_b; load 50 xs; load 51 k; call 52 pith_list_get_value_strict int 2 50 51",
+        "load 53 ys; load 54 k; call 55 pith_list_set_scalar_strict void 3 53 54 52",
+        "load 56 k; iconst 57 1; addnsw 58 56 57; store k 58; jmp in",
+        "label in_e; load 60 j; iconst 61 1; addnsw 62 60 61; store j 62; jmp mid; label mid_e; "
+    ].join("; ")
+    full := emitted(looping(body, STEP), {})!
+    f := definition(full, "f")!
+    assert(f.contains("\"F.top\":") and f.contains("\"F.top.in\":"))
+    assert_eq(bounds_checks(part(f, "F")), 0)
+    assert_eq(times(part(f, "F"), "@pith.safepoint("), 0)
+    assert(part(f, "T").contains("icmp ne ptr "))
+    assert(part(f, "F").contains("!alias.scope !") and part(f, "F").contains("!noalias !"))
+    assert(full.contains(UNROLLED))
+
+test "list header hoisting ignores loop-exiting cleanup blocks":
+    exiting := [
+        "iconst 1 0; store p 1; call 2 pith_list_new list 1 1; store p 2",
+        "label top; load 3 n; brif 3 leave stay",
+        "label leave; load 4 p; call 5 pith_list_release_handle void 1 4; iconst 6 0; ret 6",
+        "label stay; load 7 p; iconst 8 0; call 9 pith_list_get_value_strict int 2 7 8; store t 9; jmp top; "
+    ].join("; ")
+    f := lowered(program(exiting))!
+    assert(f.contains("call void @pith.touch_list("))
+
+test "struct release uses pooled fast path when inline_alloc is on":
+    body := "func f 1 void; param s; load 1 s; call 2 pith_struct_release void 1 1; iconst 3 0; ret 3; endfunc"
+    with_pool := emitted(body, {"inline_alloc": 1})!
+    assert(definition(with_pool, "f")!.contains("call void @pith.struct_release_pooled("))
+    without_pool := emitted(body, {"inline_alloc": 0})!
+    assert(definition(without_pool, "f")!.contains("call void @pith.struct_release("))

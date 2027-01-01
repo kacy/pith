@@ -9,9 +9,10 @@
 from std.collections import all, count_where
 from ir import Call, Instruction, number
 from jumps import LoopCode, label_in
-from loops import Counted, UNKNOWN
+from loops import Counted, LoopShape, NestedChild, UNKNOWN
 from program import Program
 from runtime_info import Container, element_kind, is_list_store, is_releasing_store, length_kind
+from text import sorted_names
 
 # most passes between two polls. after a pass that calls something there is always
 # one.
@@ -41,13 +42,25 @@ pub struct Element:
     pub offset: Int
 
 # an element read or store at counter + offset in a list, bytes or string
-# variable that the loop does not reassign.
+# variable that the loop does not reassign. `is_hi` is true when indexed by the
+# descending counter of a two-pointer loop.
 pub struct Access:
     pub line: Int
     pub variable: String
     pub offset: Int
     pub kind: Container
     pub is_store: Bool
+    pub is_hi: Bool = false
+
+# an element access inside a nested batched loop, attributed to the loop whose
+# counter indexes it.
+pub struct NestedAccess:
+    pub line: Int
+    pub variable: String
+    pub offset: Int
+    pub kind: Container
+    pub is_store: Bool
+    pub owner: String
 
 # two list variables that have to hold different lists.
 pub struct Apart:
@@ -58,6 +71,17 @@ pub struct Apart:
 pub struct Covered:
     pub registers: List[String] = []
     pub sizes: List[Size] = []
+
+# divisions by a power of two whose dividend is non-negative when the batch's test passes.
+pub struct Shifts:
+    pub by_register: Map[String, Int] = {}
+    pub needs_counter: Bool = false
+    pub nonneg_vars: List[String] = []
+
+struct NonnegProof:
+    pub needs_counter: Bool = false
+    pub vars: Set[String] = {}
+    pub busy: List[String] = []
 
 # bounds the values in one counted loop. a value with no bound gives none, and an
 # operation that needs it keeps its check.
@@ -77,9 +101,12 @@ pub struct Sizes:
 # what can be said about the values in a loop.
 pub fn new_sizes(program: Program, variables: Set[String], counted: Counted) -> Sizes:
     sizes := Sizes(program, variables, counted, counted.code)
+    hi_steps := match counted.shape:
+        LoopShape.TwoPointer(_, steps, _) => steps
+        _ => []
     for instruction in counted.code.lines:
         if let Instruction.Binary("addc" | "subc" | "mulc", result, _, _) = instruction:
-            if not counted.steps.contains(result):
+            if not counted.steps.contains(result) and not hi_steps.contains(result):
                 sizes.checked.push(result)
     return sizes
 
@@ -106,6 +133,17 @@ pub fn scanned_elements(sizes: List[Size]) -> List[Element]:
 # the size of an integer. that of -2^63 is 2^63, which has the same bits.
 fn size_of(value: Int) -> Size:
     return Size.Constant(if value < 0 and value != -9223372036854775808: 0 - value else: value)
+
+# the shift amount k in 1..=62 for which value == 2^k, or none.
+fn power_of_two_shift(value: Int) -> Int?:
+    if value <= 1 or bit_and(value, value - 1) != 0:
+        return none
+    mut k := 0
+    mut v := value
+    while v > 1:
+        v = v / 2
+        k += 1
+    return if k >= 1 and k <= 62: k else: none
 
 fn is_branch(instruction: Instruction) -> Bool:
     return match instruction:
@@ -170,47 +208,17 @@ impl Sizes:
     # the k for which a register holds counter + k at a line, for the counter the
     # pass began with.
     fn offset(register: String, at: Int) -> Int?:
-        found := match self.code.definition(register):
-            Instruction.Load(_, variable) => self.loaded_offset(register, variable, at)
-            Instruction.Binary("addc" | "add" | "addnsw", _, start, more) => self.moved_offset(start, more, at, 1)
-            Instruction.Binary("subc" | "sub", _, start, more) => self.moved_offset(start, more, at, -1)
-            _ => none
-        offset := found.unwrap_or(MAX_OFFSET)
-        return if offset > 0 - MAX_OFFSET and offset < MAX_OFFSET: found else: none
-
-    fn moved_offset(start: String, more: String, at: Int, sign: Int) -> Int?:
-        if let offset = self.offset(start, at):
-            if let distance = self.constant(more):
-                # further than this is out of range anyway
-                if distance > -4 * MAX_OFFSET and distance < 4 * MAX_OFFSET:
-                    return offset + sign * distance
-        return none
-
-    fn loaded_offset(register: String, variable: String, at: Int) -> Int?:
-        if variable == self.counted.counter:
-            moved := self.counted.moved[self.code.line_of(register).unwrap_or(0)]
-            return if moved == UNKNOWN: none else: moved
-        # a copy of the counter, made on every pass ahead of this read. a store of
-        # the variable to itself is not one.
-        stores := self.code.stores(variable)
-        if not self.variables.contains(variable) or stores.len() != 1 or stores[0].line >= at or not self.is_on_every_pass(stores[0].line):
-            return none
-        return self.offset(stores[0].value, stores[0].line)
-
-    # whether no jump can go past a line: every pass starts ahead of it, with no
-    # label in between.
-    fn is_on_every_pass(line: Int) -> Bool:
-        if let stay = self.code.label(self.counted.stay):
-            entry := if self.counted.exit == none: 0 else: stay
-            return line > entry and all(self.code.lines.slice(entry + 1, line), fn(line: Instruction) => label_in(line) == "")
-        return false
+        return offset_in(self.code, register, at, self.counted.counter, self.counted.moved, self.counted.stay, self.counted.exit != none, self.variables)
 
     # the access that a call makes, when one test per batch can cover it.
     fn access(call: Call, kind: Container, line: Int) -> Access?:
         if let variable = self.code.loaded(call.arguments[0]):
             if self.code.is_fixed(variable, self.variables):
                 if let offset = self.offset(call.arguments[1], line):
-                    return Access(line, variable, offset, kind, is_list_store(call.callee))
+                    return Access(line, variable, offset, kind, is_list_store(call.callee), false)
+                if let LoopShape.TwoPointer(hi_var, _, hi_moved) = self.counted.shape:
+                    if let offset = offset_in(self.code, call.arguments[1], line, hi_var, hi_moved, self.counted.stay, self.counted.exit != none, self.variables):
+                        return Access(line, variable, offset, kind, is_list_store(call.callee), true)
         return none
 
     # the accesses that one test per batch can cover.
@@ -231,6 +239,57 @@ impl Sizes:
                             return []
         return found
 
+    # the accesses across a nested outer loop and all of its counted children.
+    # returns none if there are none or if an uncovered releasing store could free a list.
+    pub fn nested_accesses() -> List[NestedAccess]?:
+        mut by_header: Map[String, NestedChild] := {}
+        for child in self.counted.children:
+            by_header[child.header] = child
+        mut found: List[NestedAccess] := []
+        for instruction, rel_line in self.code.lines:
+            if let call = instruction.named_call():
+                if let kind = element_kind(call.callee):
+                    if not self.program.is_builtin(call.callee):
+                        continue
+                    if let access = self.nested_access(call, kind, rel_line, by_header):
+                        found.push(access)
+                    elif is_releasing_store(call.callee):
+                        return none
+        return if found.is_empty(): none else: found
+
+    fn nested_access(call: Call, kind: Container, rel_line: Int, by_header: Map[String, NestedChild]) -> NestedAccess?:
+        func_line := self.counted.lines.start + rel_line
+        if let variable = self.code.loaded(call.arguments[0]):
+            if not self.code.is_fixed(variable, self.variables):
+                return none
+            # find innermost child containing this line
+            mut inner_child: NestedChild? := none
+            mut idx := self.counted.children.len()
+            while idx > 0:
+                idx -= 1
+                child := self.counted.children[idx]
+                if child.lines.contains(func_line):
+                    inner_child = child
+                    break
+            if let child = inner_child:
+                in_child := func_line - child.lines.start
+                if let off = offset_in(child.code, call.arguments[1], in_child, child.counter, child.moved, child.stay, true, self.variables):
+                    return NestedAccess(rel_line, variable, off, kind, is_list_store(call.callee), child.header)
+                # also allow indexing by an ancestor loop's counter (fixed within child)
+                if let parent = by_header.get(child.parent):
+                    at_parent := child.lines.start - parent.lines.start
+                    if at_parent >= 0 and at_parent < parent.moved.len() and parent.moved[at_parent] == 0:
+                        if let off = fixed_counter_offset(child.code, call.arguments[1], parent.counter):
+                            return NestedAccess(rel_line, variable, off, kind, is_list_store(call.callee), parent.header)
+                at_outer := child.lines.start - self.counted.lines.start
+                if at_outer >= 0 and at_outer < self.counted.moved.len() and self.counted.moved[at_outer] == 0:
+                    if let off = fixed_counter_offset(child.code, call.arguments[1], self.counted.counter):
+                        return NestedAccess(rel_line, variable, off, kind, is_list_store(call.callee), self.counted.header)
+                return none
+            if let off = self.offset(call.arguments[1], rel_line):
+                return NestedAccess(rel_line, variable, off, kind, is_list_store(call.callee), self.counted.header)
+        return none
+
     # the checked operations with a bound, and the bounds.
     pub fn covered() -> Covered:
         found := Covered()
@@ -240,12 +299,83 @@ impl Sizes:
                 found.sizes.push(size)
         return found
 
+    # divisions by positive powers of two that can lower to logical right shifts
+    # once the batch's test confirms the counter and any needed fixed locals are non-negative.
+    pub fn nonneg_shifts(fits: List[String]) -> Shifts:
+        mut safe_ops: Set[String] := {}
+        for register in fits:
+            safe_ops.add(register)
+        for register in self.counted.steps:
+            safe_ops.add(register)
+        result := Shifts()
+        mut vars: Set[String] := {}
+        for instruction, line in self.code.lines:
+            if let Instruction.Binary("div", dest, left, right) = instruction:
+                if let divisor = self.constant(right):
+                    if let shift = power_of_two_shift(divisor):
+                        proof := NonnegProof()
+                        if self.prove_nonneg(left, line, safe_ops, proof):
+                            result.by_register[dest] = shift
+                            if proof.needs_counter:
+                                result.needs_counter = true
+                            for name in proof.vars:
+                                vars.add(name)
+        result.nonneg_vars = sorted_names(vars)
+        return result
+
+    fn prove_nonneg(register: String, at: Int, safe_ops: Set[String], proof: NonnegProof) -> Bool:
+        match self.code.definition(register):
+            Instruction.Integer(_, text) => return number(text).unwrap_or(-1) >= 0
+            Instruction.Load(_, variable) =>
+                if variable == self.counted.counter:
+                    if not self.counted.is_up():
+                        return false
+                    moved := self.counted.moved[self.code.line_of(register).unwrap_or(0)]
+                    if moved != UNKNOWN and moved >= 0:
+                        proof.needs_counter = true
+                        return true
+                    return false
+                if self.code.is_fixed(variable, self.variables):
+                    proof.vars.add(variable)
+                    return true
+                stores := self.code.stores(variable)
+                if not self.variables.contains(variable) or stores.len() != 1 or stores[0].line >= at or not is_on_every_pass_in(self.code, self.counted.stay, self.counted.exit != none, stores[0].line) or proof.busy.contains(variable):
+                    return false
+                proof.busy.push(variable)
+                ok := self.prove_nonneg(stores[0].value, stores[0].line, safe_ops, proof)
+                proof.busy.pop()
+                return ok
+            Instruction.Binary(op, dest, a, b) =>
+                match op:
+                    "addc" | "mulc" =>
+                        return safe_ops.contains(dest) and self.prove_nonneg(a, at, safe_ops, proof) and self.prove_nonneg(b, at, safe_ops, proof)
+                    "addnsw" =>
+                        return self.prove_nonneg(a, at, safe_ops, proof) and self.prove_nonneg(b, at, safe_ops, proof)
+                    "div" =>
+                        return self.constant(b).unwrap_or(0) > 0 and self.prove_nonneg(a, at, safe_ops, proof)
+                    "band" =>
+                        return self.constant(a).unwrap_or(-1) >= 0 or self.constant(b).unwrap_or(-1) >= 0
+                    "shr" =>
+                        shift_amt := self.constant(b).unwrap_or(-1)
+                        return shift_amt >= 1 and shift_amt <= 63
+                    _ => return false
+            Instruction.CallFunction(call) =>
+                if not self.program.is_builtin(call.callee):
+                    return false
+                return match call.callee:
+                    "bytes_get" | "bytes_get_strict" | "pith_cstring_byte_at_strict" | "pith_list_len" | "bytes_len" | "pith_cstring_len" | "pith_int_trailing_zeros" | "pith_int_leading_zeros" => true
+                    "min" | "max" => call.arguments.len() == 2 and self.prove_nonneg(call.arguments[0], at, safe_ops, proof) and self.prove_nonneg(call.arguments[1], at, safe_ops, proof)
+                    _ => false
+            _ => return false
+
     # whether reading a batch's integers first could leave the loop with no check
     # at all, so that it can run as vector code. if so, `scans` is filled in and
     # the result names the lists scanned and the lists stored to, which must
     # differ. a list both read and stored to keeps its scanned values only when
     # each pass reads an element before it stores the same one.
     pub fn scan(accesses: List[Access]) -> List[Apart]?:
+        if not self.counted.is_up():
+            return none
         stores := accesses.filter(fn(access: Access) => access.is_store)
         mut reads: List[Access] := []
         mut scans: Map[String, Element] := {}
@@ -343,3 +473,55 @@ fn keep_values(reads: List[Access], stores: List[Access]) -> Bool:
             if store.variable == access.variable and (store.offset != access.offset or store.line <= access.line):
                 return false
     return true
+
+# whether no jump can go past a line: every pass starts ahead of it, with no label in between.
+fn is_on_every_pass_in(code: LoopCode, stay_label: String, has_exit: Bool, line: Int) -> Bool:
+    if let stay = code.label(stay_label):
+        entry := if not has_exit: 0 else: stay
+        return line > entry and all(code.lines.slice(entry + 1, line), fn(inst: Instruction) => label_in(inst) == "")
+    return false
+
+# the k for which `register` holds `counter + k` at `at` inside `code`.
+fn offset_in(code: LoopCode, register: String, at: Int, counter: String, moved: List[Int], stay_label: String, has_exit: Bool, variables: Set[String]) -> Int?:
+    found := match code.definition(register):
+        Instruction.Load(_, variable) => loaded_offset_in(code, register, variable, at, counter, moved, stay_label, has_exit, variables)
+        Instruction.Binary("addc" | "add" | "addnsw", _, start, more) => moved_offset_in(code, start, more, at, 1, counter, moved, stay_label, has_exit, variables)
+        Instruction.Binary("subc" | "sub", _, start, more) => moved_offset_in(code, start, more, at, -1, counter, moved, stay_label, has_exit, variables)
+        _ => none
+    offset := found.unwrap_or(MAX_OFFSET)
+    return if offset > 0 - MAX_OFFSET and offset < MAX_OFFSET: found else: none
+
+fn moved_offset_in(code: LoopCode, start: String, more: String, at: Int, sign: Int, counter: String, moved: List[Int], stay_label: String, has_exit: Bool, variables: Set[String]) -> Int?:
+    if let offset = offset_in(code, start, at, counter, moved, stay_label, has_exit, variables):
+        if let value = code.constant(more):
+            if let distance = number(value):
+                if distance > -4 * MAX_OFFSET and distance < 4 * MAX_OFFSET:
+                    return offset + sign * distance
+    return none
+
+fn loaded_offset_in(code: LoopCode, register: String, variable: String, at: Int, counter: String, moved: List[Int], stay_label: String, has_exit: Bool, variables: Set[String]) -> Int?:
+    if variable == counter:
+        step := moved[code.line_of(register).unwrap_or(0)]
+        return if step == UNKNOWN: none else: step
+    stores := code.stores(variable)
+    if not variables.contains(variable) or stores.len() != 1 or stores[0].line >= at or not is_on_every_pass_in(code, stay_label, has_exit, stores[0].line):
+        return none
+    return offset_in(code, stores[0].value, stores[0].line, counter, moved, stay_label, has_exit, variables)
+
+# the k for which `register` holds a fixed ancestor `counter + k` inside a child loop.
+fn fixed_counter_offset(code: LoopCode, register: String, counter: String) -> Int?:
+    found := match code.definition(register):
+        Instruction.Load(_, variable) => if variable == counter: 0 else: none
+        Instruction.Binary("addc" | "add" | "addnsw", _, start, more) => fixed_moved_offset(code, start, more, 1, counter)
+        Instruction.Binary("subc" | "sub", _, start, more) => fixed_moved_offset(code, start, more, -1, counter)
+        _ => none
+    offset := found.unwrap_or(MAX_OFFSET)
+    return if offset > 0 - MAX_OFFSET and offset < MAX_OFFSET: found else: none
+
+fn fixed_moved_offset(code: LoopCode, start: String, more: String, sign: Int, counter: String) -> Int?:
+    if let offset = fixed_counter_offset(code, start, counter):
+        if let value = code.constant(more):
+            if let distance = number(value):
+                if distance > -4 * MAX_OFFSET and distance < 4 * MAX_OFFSET:
+                    return offset + sign * distance
+    return none

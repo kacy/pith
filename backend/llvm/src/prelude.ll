@@ -15,6 +15,8 @@ declare i64 @llvm.umax.i64(i64, i64)
 declare i64 @llvm.uadd.sat.i64(i64, i64)
 declare i64 @llvm.abs.i64(i64, i1 immarg)
 declare i64 @llvm.sadd.sat.i64(i64, i64)
+declare i64 @llvm.ssub.sat.i64(i64, i64)
+declare i64 @llvm.umin.i64(i64, i64)
 declare double @llvm.sqrt.f64(double)
 declare i64 @llvm.fshl.i64(i64, i64, i64)
 declare i64 @llvm.fshr.i64(i64, i64, i64)
@@ -444,7 +446,7 @@ define internal i64 @pith.bytes_get({ptr, i64} %w, i64 %h, i64 %i) alwaysinline 
   br i1 %in, label %f, label %s
 f:
   %e = getelementptr inbounds i8, ptr %d, i64 %i
-  %v = load i8, ptr %e, align 1, !tbaa !2
+  %v = load i8, ptr %e, align 1, !tbaa !36
   %z = zext i8 %v to i64
   ret i64 %z
 s:
@@ -457,7 +459,7 @@ define internal i64 @pith.bytes_get_strict({ptr, i64} %w, i64 %h, i64 %i) always
   br i1 %in, label %f, label %s, !prof !9
 f:
   %e = getelementptr inbounds i8, ptr %d, i64 %i
-  %v = load i8, ptr %e, align 1, !tbaa !2
+  %v = load i8, ptr %e, align 1, !tbaa !36
   %z = zext i8 %v to i64
   ret i64 %z
 s:
@@ -475,7 +477,7 @@ define internal i64 @pith.bytes_read_word({ptr, i64} %w, i64 %h, i64 %o, i64 %c)
   br i1 %ok, label %f, label %s
 f:
   %e = getelementptr inbounds i8, ptr %d, i64 %o
-  %v = load i64, ptr %e, align 1, !tbaa !2
+  %v = load i64, ptr %e, align 1, !tbaa !36
   %sp = sub i64 8, %c
   %sh = shl i64 %sp, 3
   %m = lshr i64 -1, %sh
@@ -497,7 +499,7 @@ define internal {<16 x i8>, i1} @pith.bytes_chunk({ptr, i64} %w, i64 %o, i1 %ok0
   br i1 %ok, label %f, label %s, !prof !9
 f:
   %e = getelementptr inbounds i8, ptr %d, i64 %o
-  %v = load <16 x i8>, ptr %e, align 1, !tbaa !2
+  %v = load <16 x i8>, ptr %e, align 1, !tbaa !36
   %r0 = insertvalue {<16 x i8>, i1} {<16 x i8> undef, i1 true}, <16 x i8> %v, 0
   ret {<16 x i8>, i1} %r0
 s:
@@ -649,7 +651,7 @@ define internal i64 @pith.str_byte({ptr, i64} %w, i64 %s, i64 %i, ptr %slow) alw
   br i1 %in, label %f, label %sl, !prof !9
 f:
   %e = getelementptr inbounds i8, ptr %b, i64 %i
-  %v = load i8, ptr %e, align 1, !tbaa !2
+  %v = load i8, ptr %e, align 1, !tbaa !36
   %z = zext i8 %v to i64
   ret i64 %z
 sl:
@@ -661,7 +663,7 @@ define internal i64 @pith.str_eq_lit(i64 %s, i64 %lit, i8 %b0, i8 %b1, ptr %fall
   br i1 %z, label %no, label %a
 a:
   %p = inttoptr i64 %s to ptr
-  %c0 = load i8, ptr %p, align 1, !tbaa !2
+  %c0 = load i8, ptr %p, align 1, !tbaa !36
   %q0 = icmp eq i8 %c0, %b0
   br i1 %q0, label %b, label %no
 b:
@@ -669,7 +671,7 @@ b:
   br i1 %e0, label %same, label %c
 c:
   %p1 = getelementptr i8, ptr %p, i64 1
-  %c1 = load i8, ptr %p1, align 1, !tbaa !2
+  %c1 = load i8, ptr %p1, align 1, !tbaa !36
   %q1 = icmp eq i8 %c1, %b1
   br i1 %q1, label %same, label %no
 same:
@@ -709,8 +711,8 @@ h:
   %m = load i32, ptr %mp, align 4, !tbaa !4
   %mok = icmp eq i32 %m, {STRUCT_MAGIC}
   %fp = getelementptr i8, ptr %p, i64 {STRUCT_FLAGS_FROM_DATA}
-  %f = load i32, ptr %fp, align 4, !tbaa !4
-  %bad = and i32 %f, {STRUCT_BAD_FLAGS}
+  %fl = load i32, ptr %fp, align 4, !tbaa !4
+  %bad = and i32 %fl, {STRUCT_BAD_FLAGS}
   %fok = icmp eq i32 %bad, 0
   %r = and i1 %mok, %fok
   ret i1 %r
@@ -718,15 +720,33 @@ n:
   ret i1 false
 }
 define internal void @pith.struct_retain(i64 %o) alwaysinline nounwind {
-  %l = call i1 @pith.struct_local(i64 %o, i8 {RETAIN_MASK})
-  br i1 %l, label %f, label %s, !prof !9
-f:
+  %ok = call i1 @pith.addressable(i64 %o, i64 8)
+  %sw = load i8, ptr @PITH_RUNTIME_SWITCHES, align 1, !tbaa !7, !invariant.load !10
+  %sm = and i8 %sw, {RETAIN_MASK}
+  %sok = icmp eq i8 %sm, {LOCAL_COUNTS}
+  %pre = and i1 %ok, %sok
+  br i1 %pre, label %h, label %s, !prof !9
+h:
   %p = inttoptr i64 %o to ptr
+  %mp = getelementptr i8, ptr %p, i64 {STRUCT_MAGIC_FROM_DATA}
+  %m = load i32, ptr %mp, align 4, !tbaa !4
+  %mok = icmp eq i32 %m, {STRUCT_MAGIC}
+  br i1 %mok, label %chk, label %nh, !prof !9
+nh:
+  %st = icmp eq i32 %m, {STRUCT_STATIC_MAGIC}
+  br i1 %st, label %d, label %s, !prof !9
+chk:
+  %fp = getelementptr i8, ptr %p, i64 {STRUCT_FLAGS_FROM_DATA}
+  %fl = load i32, ptr %fp, align 4, !tbaa !4
+  %bad = and i32 %fl, {STRUCT_BAD_FLAGS}
+  %fok = icmp eq i32 %bad, 0
+  br i1 %fok, label %f, label %s, !prof !9
+f:
   %cp = getelementptr i8, ptr %p, i64 {STRUCT_STRONG_FROM_DATA}
   %c = load i32, ptr %cp, align 4, !tbaa !5
   %c1 = sub i32 %c, 1
-  %ok = icmp ult i32 %c1, 2147483646
-  br i1 %ok, label %w, label %s, !prof !9
+  %cok = icmp ult i32 %c1, 2147483646
+  br i1 %cok, label %w, label %s, !prof !9
 w:
   %n = add i32 %c, 1
   store i32 %n, ptr %cp, align 4, !tbaa !5
@@ -734,23 +754,161 @@ w:
 s:
   call preserve_allcc void @cold.pith_struct_retain(i64 %o) cold, !tbaa !21
   ret void
+d:
+  ret void
 }
 define internal void @pith.struct_release(i64 %o) alwaysinline nounwind {
   %z = icmp eq i64 %o, 0
   br i1 %z, label %d, label %a
 a:
-  %l = call i1 @pith.struct_local(i64 %o, i8 {RELEASE_MASK})
-  br i1 %l, label %f, label %s, !prof !9
-f:
+  %ok = call i1 @pith.addressable(i64 %o, i64 8)
+  %sw = load i8, ptr @PITH_RUNTIME_SWITCHES, align 1, !tbaa !7, !invariant.load !10
+  %sm = and i8 %sw, {RELEASE_MASK}
+  %sok = icmp eq i8 %sm, {LOCAL_COUNTS}
+  %pre = and i1 %ok, %sok
+  br i1 %pre, label %h, label %s, !prof !9
+h:
   %p = inttoptr i64 %o to ptr
+  %mp = getelementptr i8, ptr %p, i64 {STRUCT_MAGIC_FROM_DATA}
+  %m = load i32, ptr %mp, align 4, !tbaa !4
+  %mok = icmp eq i32 %m, {STRUCT_MAGIC}
+  br i1 %mok, label %chk, label %nh, !prof !9
+nh:
+  %st = icmp eq i32 %m, {STRUCT_STATIC_MAGIC}
+  br i1 %st, label %d, label %s, !prof !9
+chk:
+  %fp = getelementptr i8, ptr %p, i64 {STRUCT_FLAGS_FROM_DATA}
+  %fl = load i32, ptr %fp, align 4, !tbaa !4
+  %bad = and i32 %fl, {STRUCT_BAD_FLAGS}
+  %fok = icmp eq i32 %bad, 0
+  br i1 %fok, label %f, label %s, !prof !9
+f:
   %cp = getelementptr i8, ptr %p, i64 {STRUCT_STRONG_FROM_DATA}
   %c = load i32, ptr %cp, align 4, !tbaa !5
   %c2 = sub i32 %c, 2
-  %ok = icmp ult i32 %c2, 2147483646
-  br i1 %ok, label %w, label %s
+  %cok = icmp ult i32 %c2, 2147483646
+  br i1 %cok, label %w, label %s
 w:
   %n = sub i32 %c, 1
   store i32 %n, ptr %cp, align 4, !tbaa !5
+  ret void
+s:
+  call void @pith_struct_release(i64 %o)
+  ret void
+d:
+  ret void
+}
+; sole-owner final drop + TLS freelist push, shared per module so callers stay small
+; while hot leaf destructors can still inline it.
+define internal void @pith.struct_release_last(i64 %o, ptr %pool0) nounwind {
+  %p = inttoptr i64 %o to ptr
+  %mp = getelementptr i8, ptr %p, i64 {STRUCT_MAGIC_FROM_DATA}
+  %cp = getelementptr i8, ptr %p, i64 {STRUCT_STRONG_FROM_DATA}
+  %wp = getelementptr i8, ptr %p, i64 {STRUCT_WEAK_FROM_DATA}
+  %wk = load i32, ptr %wp, align 4, !tbaa !4
+  %wk_one = icmp eq i32 %wk, 1
+  br i1 %wk_one, label %drop, label %s, !prof !9
+drop:
+  %dp = getelementptr i8, ptr %p, i64 {STRUCT_DTOR_FROM_DATA}
+  %dtor = load i64, ptr %dp, align 8, !tbaa !4
+  %has_dtor = icmp ne i64 %dtor, 0
+  br i1 %has_dtor, label %run_dtor, label %try_push
+run_dtor:
+  store atomic i32 {STRUCT_DTOR_GUARD}, ptr %cp release, align 4, !tbaa !5
+  %df = inttoptr i64 %dtor to ptr
+  call void %df(i64 %o)
+  %wk2 = load atomic i32, ptr %wp acquire, align 4, !tbaa !4
+  %wk2_one = icmp eq i32 %wk2, 1
+  br i1 %wk2_one, label %post_dtor, label %post_slow, !prof !9
+post_dtor:
+  %pool1 = call ptr asm sideeffect "movq %fs:PITH_STRUCT_POOL@tpoff, $0", "=r"() nounwind memory(inaccessiblemem: readwrite)
+  %no_pool = icmp eq ptr %pool1, null
+  br i1 %no_pool, label %post_slow, label %try_push, !prof !0
+try_push:
+  %pool = phi ptr [ %pool0, %drop ], [ %pool1, %post_dtor ]
+  %szp = getelementptr i8, ptr %p, i64 {STRUCT_SIZE_FROM_DATA}
+  %sz = load i64, ptr %szp, align 8, !tbaa !4
+  %total = add nuw nsw i64 %sz, {STRUCT_HEADER}
+  %sz_lo = icmp uge i64 %sz, 8
+  %sz_hi = icmp ule i64 %sz, {STRUCT_POOL_MAX_SIZE}
+  %sz_al = and i64 %sz, 7
+  %sz_al_ok = icmp eq i64 %sz_al, 0
+  %sz_ok1 = and i1 %sz_lo, %sz_hi
+  %sz_ok = and i1 %sz_ok1, %sz_al_ok
+  %kp = getelementptr inbounds i8, ptr %pool, i64 {STRUCT_POOL_BYTES}
+  %k = load i64, ptr %kp, align 8, !tbaa !31
+  %k1 = add i64 %k, %total
+  %room = icmp ule i64 %k1, {STRUCT_POOL_MAX_BYTES}
+  %can_push = and i1 %sz_ok, %room
+  br i1 %can_push, label %push, label %post_slow, !prof !9
+push:
+  store i32 0, ptr %mp, align 8, !tbaa !4
+  %heads = getelementptr inbounds i8, ptr %pool, i64 {STRUCT_POOL_HEADS}
+  %hp = getelementptr inbounds i8, ptr %heads, i64 %total
+  %prev = load ptr, ptr %hp, align 8, !tbaa !31
+  %np = getelementptr inbounds i8, ptr %mp, i64 {STRUCT_POOL_NEXT}
+  store ptr %prev, ptr %np, align 8
+  store ptr %mp, ptr %hp, align 8, !tbaa !31
+  store i64 %k1, ptr %kp, align 8, !tbaa !31
+  ret void
+post_slow:
+  store i64 0, ptr %dp, align 8, !tbaa !4
+  store atomic i32 1, ptr %cp release, align 4, !tbaa !5
+  tail call void @pith_struct_release(i64 %o)
+  ret void
+s:
+  tail call void @pith_struct_release(i64 %o)
+  ret void
+}
+define internal void @pith.struct_release_pooled(i64 %o) alwaysinline nounwind {
+  %z = icmp eq i64 %o, 0
+  br i1 %z, label %d, label %a
+a:
+  %ok = call i1 @pith.addressable(i64 %o, i64 8)
+  %sw = load i8, ptr @PITH_RUNTIME_SWITCHES, align 1, !tbaa !7, !invariant.load !10
+  %sm = and i8 %sw, {RELEASE_MASK}
+  %sok = icmp eq i8 %sm, {LOCAL_COUNTS}
+  %pre = and i1 %ok, %sok
+  br i1 %pre, label %h, label %s, !prof !9
+h:
+  %p = inttoptr i64 %o to ptr
+  %mp = getelementptr i8, ptr %p, i64 {STRUCT_MAGIC_FROM_DATA}
+  %m = load i32, ptr %mp, align 4, !tbaa !4
+  %mok = icmp eq i32 %m, {STRUCT_MAGIC}
+  br i1 %mok, label %chk, label %nh, !prof !9
+nh:
+  %st = icmp eq i32 %m, {STRUCT_STATIC_MAGIC}
+  br i1 %st, label %d, label %s, !prof !9
+chk:
+  %fp = getelementptr i8, ptr %p, i64 {STRUCT_FLAGS_FROM_DATA}
+  %fl = load i32, ptr %fp, align 4, !tbaa !4
+  %bad = and i32 %fl, {STRUCT_BAD_FLAGS}
+  %fok = icmp eq i32 %bad, 0
+  br i1 %fok, label %f, label %s, !prof !9
+f:
+  %cp = getelementptr i8, ptr %p, i64 {STRUCT_STRONG_FROM_DATA}
+  %c = load i32, ptr %cp, align 4, !tbaa !5
+  %c2 = sub i32 %c, 2
+  %not_last = icmp ult i32 %c2, 2147483646
+  br i1 %not_last, label %w, label %last
+w:
+  %n = sub i32 %c, 1
+  store i32 %n, ptr %cp, align 4, !tbaa !5
+  ret void
+last:
+  %is_one = icmp eq i32 %c, 1
+  br i1 %is_one, label %chk_pool, label %s, !prof !9
+chk_pool:
+  %pool = call ptr asm sideeffect "movq %fs:PITH_STRUCT_POOL@tpoff, $0", "=r"() nounwind memory(inaccessiblemem: readwrite)
+  %has_pool = icmp ne ptr %pool, null
+  br i1 %has_pool, label %chk_room, label %s, !prof !9
+chk_room:
+  %kp = getelementptr inbounds i8, ptr %pool, i64 {STRUCT_POOL_BYTES}
+  %k = load i64, ptr %kp, align 8, !tbaa !31
+  %has_room = icmp ult i64 %k, {STRUCT_POOL_MAX_BYTES}
+  br i1 %has_room, label %sole, label %s
+sole:
+  call void @pith.struct_release_last(i64 %o, ptr %pool)
   ret void
 s:
   call void @pith_struct_release(i64 %o)
@@ -913,7 +1071,9 @@ define internal void @pith.touch_list(i64 %l) alwaysinline nounwind {
   %b = call ptr @pith.list_base(i64 %l)
   %n = call i64 @pith.list_count(ptr %b)
   %d = call ptr @pith.list_data(ptr %b)
-  call void asm sideeffect "", "r,r"(i64 %n, ptr %d) nounwind memory(none)
+  %p = call i1 @pith.list_plain(ptr %b)
+  %pz = zext i1 %p to i64
+  call void asm sideeffect "", "r,r,r"(i64 %n, ptr %d, i64 %pz) nounwind memory(none)
   ret void
 }
 define internal i64 @pith.abs(i64 %x) alwaysinline nounwind {
@@ -1127,7 +1287,7 @@ define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline c
 !28 = !{!"not a list or bytes header", !20, i64 0}
 !29 = !{!"string header", !28, i64 0}
 !19 = !{!"not a header", !28, i64 0}
-!12 = !{!"element", !19, i64 0}
+!12 = !{!"list element", !19, i64 0}
 !13 = !{!"field", !19, i64 0}
 !14 = !{!"struct header", !19, i64 0}
 !15 = !{!"count", !19, i64 0}
@@ -1153,3 +1313,5 @@ define internal preserve_allcc void @cold.pith_struct_retain(i64 %a0) noinline c
 !34 = !{!"llvm.loop.unroll.full"}
 !26 = !{!29, !29, i64 0}
 !27 = !{!28, !28, i64 0}
+!35 = !{!"bytes element", !19, i64 0}
+!36 = !{!35, !35, i64 0}

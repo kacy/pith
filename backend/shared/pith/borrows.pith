@@ -13,6 +13,7 @@
 # what a tuple, an enum or a closure holds never changes, so only a release of the
 # whole takes it away. the same goes for a copy that a loop made for itself.
 
+import std.collections as collections
 from blocks import Block, blocks_of
 from facts import COUNTED_LIST_TAGS, EMPTY_LIST, FILL_LIST, LIST_LITERAL, PRIVATE_LIST_APPENDS, PRIVATE_LIST_READS, VALUE_READ, Facts, Ownership, ResultValue, Role, has_no_count, is_copying
 from ir import Call, Instruction
@@ -150,6 +151,9 @@ struct Module:
     ir: MarkedIr
     # the globals that something other than their initializer stores to
     written_globals: Set[String] = {}
+    # globals initialized to a fresh list in INIT_GLOBALS and only read via
+    # non-escaping list accessors afterwards (e.g., sharded `guard mu[N]:` lists)
+    fixed_globals: Set[String] = {}
     # the numbers of the threadlocals that something stores to, with "" for one that
     # the ir does not name
     written_threadlocals: Set[String] = {}
@@ -171,7 +175,76 @@ fn new_module(facts: Facts, writes: Writes, ir: MarkedIr) -> Module:
                     if let kind = known.kinds.get(field.object):
                         module.enums.add(kind)
                 _ => continue
+    module.fixed_globals = find_fixed_list_globals(writes, ir, module.written_globals)
     return module
+
+# globals that are initialized once in INIT_GLOBALS to a fresh list and never
+# mutated or aliased by any function afterwards.
+fn find_fixed_list_globals(writes: Writes, ir: MarkedIr, written_globals: Set[String]) -> Set[String]:
+    mut candidates: Set[String] := {}
+    for known in writes.functions:
+        if not known.function.name.contains(INIT_GLOBALS):
+            continue
+        mut fresh_lists: Set[String] := {}
+        mut list_target: Map[String, String] := {}
+        mut bad_regs: Set[String] := {}
+        for instruction in known.function.body:
+            match instruction:
+                Instruction.CallFunction(call) if call.callee == EMPTY_LIST or call.callee == LIST_LITERAL =>
+                    fresh_lists.add(call.result)
+                Instruction.Store(slot, src) if ir.declared_globals.contains(slot) and not written_globals.contains(slot) =>
+                    if fresh_lists.contains(src):
+                        if list_target.contains_key(src):
+                            bad_regs.add(src)
+                        else:
+                            list_target[src] = slot
+                    else:
+                        bad_regs.add(src)
+                Instruction.CallFunction(call) if PRIVATE_LIST_APPENDS.contains(call.callee) or PRIVATE_LIST_READS.contains(call.callee) or call.callee == "pith_share" =>
+                    mut i := 1
+                    while i < call.arguments.len():
+                        bad_regs.add(call.arguments[i])
+                        i += 1
+                _ =>
+                    for r in reads(instruction):
+                        bad_regs.add(r)
+        for reg, slot in list_target:
+            if not bad_regs.contains(reg):
+                candidates.add(slot)
+    if candidates.is_empty():
+        return candidates
+    for known in writes.functions:
+        if known.function.name.contains(INIT_GLOBALS):
+            continue
+        mut reg_global: Map[String, String] := {}
+        mut redef: Set[String] := {}
+        for instruction in known.function.body:
+            match instruction:
+                Instruction.Load(result, slot) if candidates.contains(slot) =>
+                    if reg_global.contains_key(result):
+                        redef.add(result)
+                    reg_global[result] = slot
+                _ =>
+                    for w in instruction.writes():
+                        if reg_global.contains_key(w):
+                            redef.add(w)
+        for r in redef:
+            if let g = reg_global.get(r):
+                candidates.remove(g)
+        for instruction in known.function.body:
+            match instruction:
+                Instruction.Load(_, _) => continue
+                Instruction.CallFunction(call) | Instruction.CallForPair(_, call) if PRIVATE_LIST_READS.contains(call.callee) =>
+                    mut i := 1
+                    while i < call.arguments.len():
+                        if let g = reg_global.get(call.arguments[i]):
+                            candidates.remove(g)
+                        i += 1
+                _ =>
+                    for r in reads(instruction):
+                        if let g = reg_global.get(r):
+                            candidates.remove(g)
+    return candidates
 
 impl Module:
     # whether a threadlocal keeps its first value for as long as its task runs.
@@ -228,6 +301,8 @@ struct Walk:
     # the registers and slots with a copy that only this function can reach, plus the
     # maps whose unretained elements any borrowed-copy list holds.
     private: Set[String]
+    # registers loaded directly from a never-mutated global list.
+    fixed_list_regs: Set[String]
     map_owners: Map[String, List[String]]
     # the last instruction that reads each register, where that is in the block that
     # makes it
@@ -240,7 +315,13 @@ struct Walk:
 
 fn new_walk(module: Module, known: KnownFunction) -> Walk:
     local := local_copies(module, known.function)
-    walk := Walk(module: module, known: known, private: local.private, map_owners: local.map_owners)
+    mut fixed_list_regs: Set[String] := {}
+    if not module.fixed_globals.is_empty():
+        for instruction in known.function.body:
+            if let Instruction.Load(result, slot) = instruction:
+                if module.fixed_globals.contains(slot):
+                    fixed_list_regs.add(result)
+    walk := Walk(module: module, known: known, private: local.private, fixed_list_regs: fixed_list_regs, map_owners: local.map_owners)
     for instruction in known.function.body:
         if module.is_plain(known.function, instruction):
             # a flag comes before the value
@@ -341,7 +422,7 @@ impl Walk:
             Instruction.Store(slot, value) => self.store(slot, value)
             # the caller keeps a value that lasts the call
             Instruction.ReadField(field) if not field.is_lasting and not self.plain.contains(field.result) =>
-                mut view := self.inside(field.object, self.place_of_fields(field.object))
+                mut view := self.inside(field.object, self.place_of_fields(field.object, field.kind, field.name))
                 view.fields = with_all(view.fields, [field.name])
                 self.state[field.result] = view
             Instruction.ValueOf(result, optional, _) if not self.plain.contains(result) =>
@@ -377,10 +458,12 @@ impl Walk:
         self.state[register] = view
 
     # where something can take the fields of the value in a register out of. nothing
-    # writes to a tuple or to the payload of an enum.
-    fn place_of_fields(register: String) -> Int:
+    # writes to a tuple, the payload of an enum, or an unwritten Mutex guard field.
+    fn place_of_fields(register: String, field_kind: String, field_name: String) -> Int:
         kind := self.known.kinds.get(register).unwrap_or("")
-        is_fixed := kind == "tuple" or self.module.enums.contains(kind) or self.private.contains(register)
+        is_mutex := field_kind == "Mutex" or field_kind == "opaque:Mutex"
+        is_fixed_mutex := is_mutex and (if let written = self.module.writes.written_fields: not written.contains(field_name) else: false)
+        is_fixed := kind == "tuple" or self.module.enums.contains(kind) or self.private.contains(register) or is_fixed_mutex
         return if is_fixed: 0 else: FIELD
 
     fn store(slot: String, register: String):
@@ -470,6 +553,9 @@ impl Walk:
         match ownership.result:
             ResultValue.Borrowed(at) => return self.borrowed_from(call.arguments[at], call.callee)
             ResultValue.Shell(at) =>
+                if let payload = self.known.function.payloads.get(call.result):
+                    if not payload.is_empty() and collections.all(payload, has_no_count):
+                        return none
                 mut view := self.borrowed_from(call.arguments[at], call.callee)
                 view.is_shell = true
                 return view
@@ -477,7 +563,7 @@ impl Walk:
 
     # a value that a runtime call reads out of the one in a register.
     fn borrowed_from(register: String, callee: String) -> View:
-        is_fixed := self.private.contains(register) or callee == "second" or callee == "pith_closure_get_env"
+        is_fixed := self.private.contains(register) or self.fixed_list_regs.contains(register) or callee == "second" or callee == "pith_closure_get_env"
         mut view := self.inside(register, if is_fixed: 0 elif callee.contains("list_"): LIST else: MAP)
         if let owners = self.map_owners.get(register):
             for map in owners:

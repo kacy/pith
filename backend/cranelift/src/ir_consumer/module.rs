@@ -448,6 +448,7 @@ fn declare_strings(
                 let mut bytes = text.bytes();
                 let prefix = [bytes.next().unwrap_or(0), bytes.next().unwrap_or(0)];
                 codegen.literal_prefixes.insert(data_id, prefix);
+                codegen.literal_lengths.insert(data_id, text.len());
                 data_of_text.insert(text, data_id);
                 data_id
             }

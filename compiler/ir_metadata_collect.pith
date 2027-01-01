@@ -3,6 +3,7 @@
 
 from ast import Node, from_import_name_aliases, from_import_names, get_node, node_count
 from checker_types import collect_generic_parameter_names
+from checker_guards import guard_of_value
 from checker_names import get_generic_declaration_index, has_generic_declaration
 from checker_tables import enum_instance_base_name, enum_instance_tids, struct_instance_base_name, struct_instance_tids
 from global_values import constant_array_text, constant_global_text, is_converted_value
@@ -11,7 +12,7 @@ from ir_ast_helpers import ir_binding_name, ir_is_binding_kind, ir_unwrap_pub_ch
 from checker_methods import declaration_that_runs
 from ir_common import ir_base_decl_name, ir_collect_bind_parts, ir_declared_function_symbol, ir_global_storage_symbol, ir_import_impl_method_name, ir_import_target_name, ir_method_symbol, ir_root_items
 from ir_builder import ir_emit, ir_str
-from ir_state import ir_has_all_layouts, ir_active_generic_module_path, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_module_aliases, ir_module_source_files, ir_mutable_global_names, ir_next_tls_slot, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names, ir_body_source_file
+from ir_state import ir_has_all_layouts, ir_active_generic_module_path, ir_all_module_paths, ir_all_module_roots, ir_assoc_bindings, ir_boxed_enums, ir_collecting_entry_impls, ir_count_marks, ir_current_global_symbol, ir_current_module_path, ir_entry_root, ir_enum_payload_kinds, ir_enum_variant_lists, ir_func_result_ok_kinds, ir_func_returns, ir_generic_decl_tparams, ir_global_map_value_types, ir_impl_method_owner, ir_impl_method_specializations, ir_impl_methods, ir_import_renames, ir_interface_decl_index, ir_layout_only_structs, ir_local_func_names, ir_local_struct_names, ir_module_aliases, ir_module_source_files, ir_mutable_global_names, ir_guard_mutex_globals, ir_next_tls_slot, ir_own_import_renames, ir_own_module_aliases, ir_preloaded_import_paths, ir_preloaded_import_roots, ir_record_global_slot, ir_record_global_type, ir_reset_import_metadata, ir_reset_phase_one_metadata, ir_reset_phase_two_metadata, ir_result_reg_blocked, ir_result_reg_funcs, ir_struct_decl_nodes, ir_struct_drop_symbols, ir_struct_field_default_nodes, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_struct_names, ir_threadlocal_kinds, ir_threadlocal_slots, ir_type_assoc_names, ir_body_source_file
 from ir_types import ir_checked_type, ir_impl_method_key, ir_impl_tid_key, ir_register_instance_method, ir_resolve_assoc_type, ir_resolve_plain_type_node, ir_retkind
 from ir_symbols import ir_collect_from_import_renames, ir_collect_preloaded_root_metadata, ir_function_symbol, ir_has_generic_params, ir_is_fn_decl_kind, ir_record_generic_function_decl, ir_record_generic_method_decl, ir_register_import_alias, ir_resolve_map_value_type_node, ir_resolve_type_node
 from ir_storage_emit import ir_tls_key
@@ -601,6 +602,9 @@ fn ir_emit_global_binding(node: Node, is_threadlocal: Bool):
     ir_record_global_slot(gname)
     if node.value.contains(" mut"):
         ir_mutable_global_names.insert(gname, true)
+    guard_name := guard_of_value(node.value)
+    if guard_name.len() > 0:
+        ir_guard_mutex_globals.add(guard_name)
     mut init_val := "0"
     mut global_type := ""
     mut global_map_value_type := ""

@@ -5,14 +5,24 @@
 
 from std.collections import any, group_by, max_of
 from ir import number
-from loops import Bound, Counted
+from loops import Bound, ChildStart, Counted, LoopShape
 from lowering import Block, Lowering
 from metadata import MOSTLY
 from runtime_info import Container
-from sizes import Access, Apart, BATCH, Element, Size, scanned_elements
+from sizes import Access, Apart, BATCH, Element, NestedAccess, Shifts, Size, scanned_elements
 
 # fewest passes in a batch worth reading the elements for first.
 SCAN_PASSES := 32
+
+# outer batch sizes and inner trip-count caps for nested counted loops, keeping
+# worst-case iterations between polls bounded.
+BATCH_NESTED_1 := 32
+MAX_TRIP_1 := 64
+BATCH_NESTED_2 := 32
+MAX_TRIP_2 := 16
+
+# maximum distinct list variables to compare pairwise for !alias.scope / !noalias.
+MAX_ALIAS_LISTS := 8
 
 # a counted loop's batch, as its outer loop sets it up.
 pub struct Batch:
@@ -22,13 +32,22 @@ pub struct Batch:
     stop: String
     # whether there is a pass left to make
     pub goes_on: String
+    # for TwoPointer, hi's starting value and the batch's pass count
+    hi_start: String = ""
+    passes: String = ""
     # the address of the elements that each access reads or stores one of
     pub elements: Map[String, String] = {}
     # what the scans found, by variable and offset
     scanned: Map[String, String] = {}
+    # !alias.scope / !noalias metadata suffix by list variable name
+    pub alias_marks_by_var: Map[String, String] = {}
 
 # a key that is the same for all accesses to one variable's elements.
 pub fn access_key(access: Access) -> String:
+    return elements_key(access.variable, access.kind)
+
+# a key that is the same for all nested accesses to one variable's elements.
+pub fn nested_access_key(access: NestedAccess) -> String:
     return elements_key(access.variable, access.kind)
 
 fn elements_key(variable: String, kind: Container) -> String:
@@ -36,6 +55,13 @@ fn elements_key(variable: String, kind: Container) -> String:
 
 fn scan_key(element: Element) -> String:
     return "{element.variable} {element.offset}"
+
+fn min_offset(offsets: List[Int]) -> Int:
+    mut lowest := offsets[0]
+    for offset in offsets:
+        if offset < lowest:
+            lowest = offset
+    return lowest
 
 # whether a loop makes too few passes to repay a scan.
 pub fn is_short(bound: Bound) -> Bool:
@@ -45,18 +71,83 @@ pub fn is_short(bound: Bound) -> Bool:
     return false
 
 impl Lowering:
-    # poll, then size a batch: up to min(counter + BATCH, bound).
+    # one-time poll ahead of a top-level counted loop so recursive callers stay bounded.
+    pub fn emit_entry_poll(loop: Counted):
+        self.start_block(Block.Entry.of(loop.header))
+        self.statement("call void @pith.safepoint()")
+        first := if loop.is_early: Block.Code else: Block.Outer
+        self.statement("br label %{first.of(loop.header)}")
+
+    # size a batch without polling; polling happens on entry (for top-level loops)
+    # and on the continuation edge in Block.Poll between batches.
     pub fn open_batch(loop: Counted) -> Batch:
         self.start_block(Block.Outer.of(loop.header))
-        self.statement("call void @pith.safepoint()")
         counter := self.load_variable(loop.counter)
-        bound := self.bound_value(loop.bound)
-        # a pass where the counter equals the bound is left to the checked copy
-        far := self.combined("sadd.sat", counter, "{BATCH}")
-        stop := self.combined("smin", far, bound)
-        self.statement("store i64 {stop}, ptr %\"n.{loop.header}\", align 8")
-        goes_on := self.instruction("icmp {if loop.has_last: "sle" else: "slt"} i64 {counter}, {bound}")
-        return Batch(loop, counter, stop, goes_on)
+        batch_size := if loop.nest_depth >= 2: BATCH_NESTED_2 elif loop.nest_depth == 1: BATCH_NESTED_1 else: BATCH
+        match loop.shape:
+            LoopShape.Up =>
+                bound := self.bound_value(loop.bound)
+                self.statement("store i64 {bound}, ptr %\"m.{loop.header}\", align 8")
+                # a pass where the counter equals the bound is left to the checked copy
+                far := self.combined("sadd.sat", counter, "{batch_size}")
+                stop := self.combined("smin", far, bound)
+                self.statement("store i64 {stop}, ptr %\"n.{loop.header}\", align 8")
+                goes_on := self.instruction("icmp {if loop.has_last: "sle" else: "slt"} i64 {counter}, {bound}")
+                return Batch(loop: loop, counter: counter, stop: stop, goes_on: goes_on)
+            LoopShape.Down(is_neq) =>
+                bound := self.bound_value(loop.bound)
+                self.statement("store i64 {bound}, ptr %\"m.{loop.header}\", align 8")
+                far := self.combined("ssub.sat", counter, "{batch_size}")
+                clamped := self.combined("smax", far, bound)
+                mut stop := clamped
+                mut goes_on := ""
+                if is_neq:
+                    above := self.instruction("icmp sgt i64 {counter}, {bound}")
+                    stop = self.instruction("select i1 {above}, i64 {clamped}, i64 9223372036854775807")
+                    goes_on = self.instruction("icmp ne i64 {counter}, {bound}")
+                else:
+                    goes_on = self.instruction("icmp {if loop.has_last: "sge" else: "sgt"} i64 {counter}, {bound}")
+                self.statement("store i64 {stop}, ptr %\"n.{loop.header}\", align 8")
+                return Batch(loop: loop, counter: counter, stop: stop, goes_on: goes_on)
+            LoopShape.TwoPointer(hi_var, _, _) =>
+                hi := self.load_variable(hi_var)
+                lt := self.instruction("icmp slt i64 {counter}, {hi}")
+                diff := self.instruction("sub i64 {hi}, {counter}")
+                diff_m1 := self.instruction("sub i64 {diff}, 1")
+                half := self.instruction("lshr i64 {diff_m1}, 1")
+                total := self.instruction("add i64 {half}, 1")
+                capped := self.combined("umin", "{batch_size}", total)
+                passes := self.instruction("select i1 {lt}, i64 {capped}, i64 0")
+                stop := self.instruction("add i64 {counter}, {passes}")
+                self.statement("store i64 {stop}, ptr %\"n.{loop.header}\", align 8")
+                goes_on := if loop.has_last: self.instruction("icmp sle i64 {counter}, {hi}") else: lt
+                return Batch(loop: loop, counter: counter, stop: stop, goes_on: goes_on, hi_start: hi, passes: passes)
+
+    # after a batch finishes, exit directly when done; poll only when more passes remain.
+    pub fn emit_done_and_poll(loop: Counted):
+        header := loop.header
+        self.start_block(Block.Done.of(header))
+        counter := self.load_variable(loop.counter)
+        mut more := ""
+        match loop.shape:
+            LoopShape.Up =>
+                bound := self.load_slot("m.{header}")
+                more = self.instruction("icmp {if loop.has_last: "sle" else: "slt"} i64 {counter}, {bound}")
+            LoopShape.Down(is_neq) =>
+                bound := self.load_slot("m.{header}")
+                op := if is_neq: "ne" elif loop.has_last: "sge" else: "sgt"
+                more = self.instruction("icmp {op} i64 {counter}, {bound}")
+            LoopShape.TwoPointer(hi_var, _, _) =>
+                hi := self.load_variable(hi_var)
+                more = self.instruction("icmp {if loop.has_last: "sle" else: "slt"} i64 {counter}, {hi}")
+        if let exit = loop.exit:
+            self.statement("br i1 {more}, label %{Block.Poll.of(header)}, label %{self.block(exit)}")
+        else:
+            # for i in a..=b: when counter == bound, finish the last pass in Block.Code
+            self.statement("br i1 {more}, label %{Block.Poll.of(header)}, label %{Block.Code.of(header)}")
+        self.start_block(Block.Poll.of(header))
+        self.statement("call void @pith.safepoint()")
+        self.statement("br label %{Block.Outer.of(header)}")
 
     fn bound_value(bound: Bound) -> String:
         match bound:
@@ -67,33 +158,226 @@ impl Lowering:
                 length := if kind == Container.List: self.instruction("call i64 @pith.list_len(i64 {handle})") else: self.count_of(self.view(kind, handle))
                 return self.instruction("add nsw i64 {length}, {more}")
 
-    # the test ahead of a batch: whether every access is in bounds and every value
-    # fits. it goes on to the block `next` when they do.
-    pub fn test_batch(batch: Batch, accesses: List[Access], sizes: List[Size], next: Block):
+    # the test ahead of a batch: whether every access is in bounds, lists are disjoint
+    # where needed, and every value fits. it goes on to the block `next` when they do.
+    pub fn test_batch(batch: Batch, accesses: List[Access], sizes: List[Size], shifts: Shifts, next: Block):
         header := batch.loop.header
         self.start_block(Block.Test.of(header))
-        # every access is in bounds when the first pass is and the last is, so the
-        # batch ends where the shortest list does. that is found on its own, so it
-        # can move out of any loop around this one.
-        mut shortest: String? := none
-        groups := group_by(accesses, access_key)
-        for key in groups.keys().sort():
-            length := self.element_view(batch, groups[key])
-            shortest = if let known = shortest: self.combined("smin", known, length) else: length
-        if let length = shortest:
-            batch.stop = self.combined("smin", batch.stop, length)
-        mut fits := self.instruction("icmp slt i64 {batch.counter}, {batch.stop}")
-        if not accesses.is_empty():
-            lowest := max_of(accesses.map(fn(access: Access) => 0 - access.offset))
-            above := self.instruction("icmp sge i64 {batch.counter}, {lowest}")
-            fits = self.instruction("and i1 {fits}, {above}")
+        mut fits := ""
+        mut adjusted_stop := false
+        match batch.loop.shape:
+            LoopShape.Up =>
+                # every access is in bounds when the first pass is and the last is, so the
+                # batch ends where the shortest list does. that is found on its own, so it
+                # can move out of any loop around this one.
+                mut shortest: String? := none
+                groups := group_by(accesses, access_key)
+                for key in groups.keys().sort():
+                    length := self.element_view(batch, groups[key])
+                    shortest = if let known = shortest: self.combined("smin", known, length) else: length
+                if let length = shortest:
+                    batch.stop = self.combined("smin", batch.stop, length)
+                    adjusted_stop = true
+                fits = self.instruction("icmp slt i64 {batch.counter}, {batch.stop}")
+                if not accesses.is_empty():
+                    lowest := max_of(accesses.map(fn(access: Access) => 0 - access.offset))
+                    above := self.instruction("icmp sge i64 {batch.counter}, {lowest}")
+                    fits = self.instruction("and i1 {fits}, {above}")
+            LoopShape.Down(_) =>
+                if not accesses.is_empty():
+                    low_limit := max_of(accesses.map(fn(access: Access) => -1 - access.offset))
+                    batch.stop = self.combined("smax", batch.stop, "{low_limit}")
+                    adjusted_stop = true
+                fits = self.instruction("icmp sgt i64 {batch.counter}, {batch.stop}")
+                groups := group_by(accesses, access_key)
+                for key in groups.keys().sort():
+                    group := groups[key]
+                    info := self.container_info(batch, group[0].variable, group[0].kind, any(group, fn(a: Access) => a.is_store))
+                    if let plain = info.1:
+                        fits = self.instruction("and i1 {fits}, {plain}")
+                    max_off := max_of(group.map(fn(a: Access) => a.offset))
+                    limit := if max_off == 0: info.0 else: self.combined("sadd.sat", info.0, "{0 - max_off}")
+                    under := self.instruction("icmp slt i64 {batch.counter}, {limit}")
+                    fits = self.instruction("and i1 {fits}, {under}")
+            LoopShape.TwoPointer(_, _, _) =>
+                fits = self.instruction("icmp slt i64 {batch.counter}, {batch.stop}")
+                groups := group_by(accesses, access_key)
+                for key in groups.keys().sort():
+                    group := groups[key]
+                    info := self.container_info(batch, group[0].variable, group[0].kind, any(group, fn(a: Access) => a.is_store))
+                    if let plain = info.1:
+                        fits = self.instruction("and i1 {fits}, {plain}")
+                    # on every batched pass, lo_0 <= lo < hi <= hi_0
+                    offsets := group.map(fn(a: Access) => a.offset)
+                    min_off := min_offset(offsets)
+                    max_off := max_of(offsets)
+                    above := self.instruction("icmp sge i64 {batch.counter}, {0 - min_off}")
+                    limit := if max_off == 0: info.0 else: self.combined("sadd.sat", info.0, "{0 - max_off}")
+                    under := self.instruction("icmp slt i64 {batch.hi_start}, {limit}")
+                    fits = self.instruction("and i1 {fits}, {self.instruction("and i1 {above}, {under}")}")
+        if let disjoint = self.emit_disjointness_single(batch, accesses):
+            fits = self.instruction("and i1 {fits}, {disjoint}")
+        if shifts.needs_counter:
+            nonneg_counter := self.instruction("icmp sge i64 {batch.counter}, 0")
+            fits = self.instruction("and i1 {fits}, {nonneg_counter}")
+        for name in shifts.nonneg_vars:
+            nonneg_var := self.instruction("icmp sge i64 {self.load_variable(name)}, 0")
+            fits = self.instruction("and i1 {fits}, {nonneg_var}")
         small := self.all_fit(sizes, batch)
         fits = self.instruction("and i1 {fits}, {small}")
-        if not accesses.is_empty():
+        if adjusted_stop:
             whole := self.load_slot("n.{header}")
             end := self.instruction("select i1 {fits}, i64 {batch.stop}, i64 {whole}")
             self.statement("store i64 {end}, ptr %\"n.{header}\", align 8")
         self.statement("br i1 {fits}, label %{next.of(header)}, label %{Block.Code.of(header)}{MOSTLY}")
+
+    # test ahead of a nested outer batch: trip-count caps on children, bounds across
+    # all covered accesses, plain-element checks on written lists, and pairwise list
+    # disjointness for !alias.scope / !noalias.
+    pub fn test_batch_nested(batch: Batch, accesses: List[NestedAccess]):
+        header := batch.loop.header
+        self.start_block(Block.Test.of(header))
+        mut fits := self.instruction("icmp slt i64 {batch.counter}, {batch.stop}")
+        max_trip := if batch.loop.nest_depth >= 2: MAX_TRIP_2 else: MAX_TRIP_1
+        mut lo_by_hdr: Map[String, String] := {header: batch.counter}
+        mut hi_by_hdr: Map[String, String] := {header: batch.stop}
+        mut empty_by_hdr: Map[String, String] := {}
+        for child in batch.loop.children:
+            child_hi := self.bound_value(child.bound)
+            mut child_lo := ""
+            match child.start:
+                ChildStart.Constant(c) => child_lo = "{c}"
+                ChildStart.Variable(v) => child_lo = self.load_variable(v)
+                ChildStart.FromOuter(parent_hdr, off) =>
+                    lo_pair := self.with_overflow("sadd", lo_by_hdr[parent_hdr], "{off}")
+                    hi_pair := self.with_overflow("sadd", hi_by_hdr[parent_hdr], "{off}")
+                    any_ovf := self.instruction("or i1 {lo_pair.1}, {hi_pair.1}")
+                    no_ovf := self.instruction("xor i1 {any_ovf}, true")
+                    fits = self.instruction("and i1 {fits}, {no_ovf}")
+                    child_lo = lo_pair.0
+            lo_by_hdr[child.header] = child_lo
+            hi_by_hdr[child.header] = child_hi
+            is_empty := self.instruction("icmp sge i64 {child_lo}, {child_hi}")
+            empty_by_hdr[child.header] = is_empty
+            diff := self.with_overflow("ssub", child_hi, child_lo)
+            no_diff_ovf := self.instruction("xor i1 {diff.1}, true")
+            le_cap := self.instruction("icmp sle i64 {diff.0}, {max_trip}")
+            within_cap := self.instruction("and i1 {no_diff_ovf}, {le_cap}")
+            trip_ok := self.instruction("or i1 {is_empty}, {within_cap}")
+            fits = self.instruction("and i1 {fits}, {trip_ok}")
+        # load each container's data pointer, length, and plainness once
+        mut lengths: Map[String, String] := {}
+        containers := group_by(accesses, nested_access_key)
+        for key in containers.keys().sort():
+            group := containers[key]
+            info := self.container_info(batch, group[0].variable, group[0].kind, any(group, fn(a: NestedAccess) => a.is_store))
+            lengths[key] = info.0
+            if let plain = info.1:
+                fits = self.instruction("and i1 {fits}, {plain}")
+        # check bounds per (container, owner loop)
+        by_owner := group_by(accesses, fn(a: NestedAccess) => "{nested_access_key(a)}|{a.owner}")
+        for okey in by_owner.keys().sort():
+            group := by_owner[okey]
+            first := group[0]
+            length := lengths[nested_access_key(first)]
+            lo_v := lo_by_hdr[first.owner]
+            hi_v := hi_by_hdr[first.owner]
+            offsets := group.map(fn(a: NestedAccess) => a.offset)
+            min_off := min_offset(offsets)
+            max_off := max_of(offsets)
+            lo_ok := self.instruction("icmp sge i64 {lo_v}, {0 - min_off}")
+            limit := if max_off == 0: length else: self.combined("sadd.sat", length, "{0 - max_off}")
+            hi_ok := self.instruction("icmp sle i64 {hi_v}, {limit}")
+            mut in_bounds := self.instruction("and i1 {lo_ok}, {hi_ok}")
+            if let is_empty = empty_by_hdr.get(first.owner):
+                in_bounds = self.instruction("or i1 {is_empty}, {in_bounds}")
+            fits = self.instruction("and i1 {fits}, {in_bounds}")
+        if let disjoint = self.emit_disjointness_nested(batch, accesses):
+            fits = self.instruction("and i1 {fits}, {disjoint}")
+        self.statement("br i1 {fits}, label %{Block.Tested.of(header)}, label %{Block.Code.of(header)}{MOSTLY}")
+
+    # load a container's data pointer into batch.elements and return (length, optional is_plain).
+    fn container_info(batch: Batch, variable: String, kind: Container, has_store: Bool) -> (String, String?):
+        handle := self.load_variable(variable)
+        mut data := ""
+        mut length := ""
+        mut plain: String? := none
+        if kind == Container.List:
+            base := self.instruction("call ptr @pith.list_base(i64 {handle})")
+            length = self.instruction("call i64 @pith.list_count(ptr {base})")
+            data = self.instruction("call ptr @pith.list_data(ptr {base})")
+            if has_store:
+                plain = self.instruction("call i1 @pith.list_plain(ptr {base})")
+        else:
+            view := self.view(kind, handle)
+            data = self.start_of(view)
+            length = self.count_of(view)
+        batch.elements[elements_key(variable, kind)] = data
+        return (length, plain)
+
+    fn emit_disjointness_single(batch: Batch, accesses: List[Access]) -> String?:
+        mut lists: Set[String] := {}
+        mut written: Set[String] := {}
+        for access in accesses:
+            if access.kind == Container.List:
+                lists.add(access.variable)
+                if access.is_store:
+                    written.add(access.variable)
+        return self.emit_disjointness(batch, lists, written)
+
+    fn emit_disjointness_nested(batch: Batch, accesses: List[NestedAccess]) -> String?:
+        mut lists: Set[String] := {}
+        mut written: Set[String] := {}
+        for access in accesses:
+            if access.kind == Container.List:
+                lists.add(access.variable)
+                if access.is_store:
+                    written.add(access.variable)
+        return self.emit_disjointness(batch, lists, written)
+
+    # emit pairwise data-pointer disjointness checks for lists where at least one in each
+    # pair is written, and record !alias.scope / !noalias metadata per list variable.
+    fn emit_disjointness(batch: Batch, list_set: Set[String], written: Set[String]) -> String?:
+        if list_set.len() < 2 or list_set.len() > MAX_ALIAS_LISTS or written.is_empty():
+            return none
+        mut list_vars: List[String] := []
+        for name in list_set:
+            list_vars.push(name)
+        list_vars = list_vars.sort()
+        domain := self.program.sources.new_loop()
+        self.notes.write_string_utf8("!{domain} = distinct !\{!{domain}, !\"pith.loop\"}\n")
+        mut scopes: Map[String, Int] := {}
+        mut self_lists: Map[String, Int] := {}
+        mut peers: Map[String, List[String]] := {}
+        for name in list_vars:
+            scope := self.program.sources.new_loop()
+            self.notes.write_string_utf8("!{scope} = distinct !\{!{scope}, !{domain}}\n")
+            self_list := self.program.sources.new_loop()
+            self.notes.write_string_utf8("!{self_list} = !\{!{scope}}\n")
+            scopes[name] = scope
+            self_lists[name] = self_list
+            peers[name] = []
+        mut all_apart := ""
+        for i in 0..list_vars.len():
+            a := list_vars[i]
+            for j in i + 1..list_vars.len():
+                b := list_vars[j]
+                if written.contains(a) or written.contains(b):
+                    pa := batch.elements[elements_key(a, Container.List)]
+                    pb := batch.elements[elements_key(b, Container.List)]
+                    diff := self.instruction("icmp ne ptr {pa}, {pb}")
+                    all_apart = if all_apart == "": diff else: self.instruction("and i1 {all_apart}, {diff}")
+                    peers[a].push("!{scopes[b]}")
+                    peers[b].push("!{scopes[a]}")
+        if all_apart == "":
+            return none
+        for name in list_vars:
+            other := peers[name]
+            if not other.is_empty():
+                na_list := self.program.sources.new_loop()
+                self.notes.write_string_utf8("!{na_list} = !\{{other.join(", ")}}\n")
+                batch.alias_marks_by_var[name] = ", !alias.scope !{self_lists[name]}, !noalias !{na_list}"
+        return all_apart
 
     # read the elements' address and the count for the variable that some of a
     # batch's accesses are to. the result is how far the counter can go.

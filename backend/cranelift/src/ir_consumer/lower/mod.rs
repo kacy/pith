@@ -77,6 +77,8 @@ pub(super) struct FuncLowerer<'a, 'b, 'm, 't, 'ir> {
     pub(super) regs: HashMap<usize, Value>,
     pub(super) literal_values: HashSet<Value>,
     pub(super) literal_prefixes: HashMap<Value, [u8; 2]>,
+    pub(super) literal_lengths: HashMap<Value, usize>,
+    pub(super) new_structs: HashSet<Value>,
     pub(super) named_vars: HashMap<String, Variable>,
     pub(super) defined_labels: HashSet<String>,
     pub(super) labels: HashMap<String, Block>,
@@ -263,6 +265,8 @@ pub(super) fn compile_ir_function_with_loc(
         regs,
         literal_values: HashSet::new(),
         literal_prefixes: HashMap::new(),
+        literal_lengths: HashMap::new(),
+        new_structs: HashSet::new(),
         named_vars,
         defined_labels: HashSet::new(),
         labels,
@@ -407,6 +411,9 @@ impl<'ir> FuncLowerer<'_, '_, '_, '_, 'ir> {
                 self.literal_values.insert(v);
                 if let Some(&prefix) = self.codegen.literal_prefixes.get(&lit_id) {
                     self.literal_prefixes.insert(v, prefix);
+                }
+                if let Some(&len) = self.codegen.literal_lengths.get(&lit_id) {
+                    self.literal_lengths.insert(v, len);
                 }
                 self.regs.insert(reg, v);
             }

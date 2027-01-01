@@ -29,7 +29,9 @@ from std.bytes import ByteBuffer
 pub enum Block:
     # the code itself, with all its checks
     Code
-    # ahead of a loop: polls, and sizes the next batch
+    # once ahead of a top-level counted loop: polls before the first batch
+    Entry
+    # ahead of a loop: sizes the next batch
     Outer
     # tests whether the batch can do with fewer checks
     Test
@@ -39,28 +41,49 @@ pub enum Block:
     # a copy of the loop without the checks that the test covers, and one without any
     Tested
     Scanned
+    # after a batch finishes: checks if more passes remain, and exits or polls
+    Done
+    # polls between batches when more passes remain
+    Poll
 
 impl Block:
     # the name of this block of a label.
     pub fn of(label: String) -> String:
         letter := match self:
             Block.Code => "L"
+            Block.Entry => "E"
             Block.Outer => "O"
             Block.Test => "T"
             Block.Scan => "S"
             Block.Read => "R"
             Block.Tested => "F"
             Block.Scanned => "V"
+            Block.Done => "D"
+            Block.Poll => "P"
         return "\"{letter}.{label}\""
 
 # what a counted loop's unchecked copy may leave out.
 pub struct LoopCopy:
     pub block: Block
+    pub header: String
+    pub is_nested: Bool = false
     pub labels: Set[String]
     # checked operations that fit, by result register
     pub fits: Set[String]
     # the elements' address for the reads and stores in bounds, by line
     pub inside: Map[Int, String]
+    # non-negative power-of-two divisions lowered to lshr, by result register
+    pub shifts: Map[String, Int] = {}
+    # !alias.scope / !noalias metadata suffix for covered list accesses, by line
+    pub alias_marks: Map[Int, String] = {}
+
+impl LoopCopy:
+    # unique block name for `label` inside this copy. nested copies qualify inner
+    # labels with the copy's outer header so inner loops can still emit their own copies.
+    pub fn block_of(label: String) -> String:
+        if self.is_nested and label != self.header:
+            return self.block.of("{self.header}.{label}")
+        return self.block.of(label)
 
 # the address and count of the bytes or text that a value holds.
 pub struct View:
@@ -304,24 +327,46 @@ impl Lowering:
             return loop.polls_ahead
         return false
 
+    # the block name for `label` at its own definition in the current copy or main code.
+    pub fn label_block(label: String) -> String:
+        if let copy = self.loop_copy:
+            return copy.block_of(label)
+        return Block.Code.of(label)
+
     # the block that a jump to a label goes to.
     pub fn block(label: String) -> String:
         if let copy = self.loop_copy:
             if copy.labels.contains(label):
-                return copy.block.of(label)
+                return copy.block_of(label)
         mut block := Block.Code
         if let loop = self.counted.get(label):
-            if not loop.is_early or loop.lines.contains(self.line):
+            if loop.lines.contains(self.line):
+                block = Block.Outer
+            elif not loop.has_enclosing:
+                block = Block.Entry
+            elif not loop.is_early:
                 block = Block.Outer
         elif self.polls_ahead(label) and not self.small[label].loop.lines.contains(self.line):
             block = Block.Outer
         return block.of(label)
+
+    # the alias-scope metadata suffix for a covered list access on the current line.
+    pub fn alias_mark() -> String:
+        if let copy = self.loop_copy:
+            return copy.alias_marks.get(self.line).unwrap_or("")
+        return ""
 
     # whether a batch's test showed that an operation can't overflow.
     pub fn fits(result: String) -> Bool:
         if let copy = self.loop_copy:
             return copy.fits.contains(result)
         return false
+
+    # the logical right shift amount for a proven non-negative power-of-two division, or 0.
+    pub fn shift_of(result: String) -> Int:
+        if let copy = self.loop_copy:
+            return copy.shifts.get(result).unwrap_or(0)
+        return 0
 
     # the first two bytes of the literal that a register holds the address of.
     pub fn literal_prefix(register: String) -> Int?:

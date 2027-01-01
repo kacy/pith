@@ -8,10 +8,10 @@ from std.collections import all, any, count_where
 from ir import Instruction, number
 from jumps import Jumps, LoopCode, Span, Stored, extend, label_in, read_loop
 from program import Program, is_opaque, joins_text
-from runtime_info import Container, is_releasing_store, length_kind
+from runtime_info import Container, element_kind, is_releasing_store, length_kind
 
 # longest loop worth another copy, in ir lines.
-pub MAX_BATCHED_LINES := 256
+pub MAX_BATCHED_LINES := 320
 
 # the most passes of a loop without a poll, and the most ir lines that it runs in all
 # with the loops in it. a batch can run 16 times as many.
@@ -26,13 +26,16 @@ MAX_LINES_LEFT := 512
 # loops inside. llvm decides well for a loop with none inside, but keeps the ones around.
 MAX_UNROLLED_PASSES := 16
 
+# maximum constant offset from a parent counter for a nested child's start.
+MAX_CHILD_OFFSET := 1048576
+
 # `moved` for a line that finds the counter an unknown way from its start, and
 # for one that no jump reaches.
-pub UNKNOWN := -1
-UNREACHED := -2
+pub UNKNOWN := -1000000000
+UNREACHED := -1000000001
 
 # each ordering, and what it is with its sides exchanged.
-TURNED := {"lt": "gt", "gt": "lt", "lte": "gte", "gte": "lte"}
+TURNED := {"lt": "gt", "gt": "lt", "lte": "gte", "gte": "lte", "neq": "neq", "eq": "eq"}
 
 # the bound a counter is tested against.
 pub enum Bound:
@@ -41,8 +44,39 @@ pub enum Bound:
     # the length of what a variable holds, by its kind, and a constant to add
     Length(Container, String, Int)
 
-# a loop whose counter goes up by one on every pass, tested against a bound that
-# nothing in the loop changes.
+# how a counted loop's counter moves and tests for termination.
+pub enum LoopShape:
+    # counter += 1 while counter < bound (or <= bound)
+    Up
+    # counter -= 1 while counter > bound, >= bound, or != bound (when is_neq is true)
+    Down(Bool)
+    # lo += 1 and hi -= 1 while lo < hi (or <= hi): carries hi's variable name,
+    # its step registers, and its per-line movement
+    TwoPointer(String, List[String], List[Int])
+
+# where a nested child loop's counter starts on each pass of its immediate parent.
+pub enum ChildStart:
+    Constant(Int)
+    Variable(String)
+    # immediate parent's header and constant offset added to the parent's counter
+    FromOuter(String, Int)
+
+# a counted loop nested inside an outer batched loop.
+pub struct NestedChild:
+    pub header: String
+    pub counter: String
+    pub stay: String
+    pub bound: Bound
+    pub start: ChildStart
+    pub parent: String
+    pub depth: Int
+    pub steps: List[String]
+    pub moved: List[Int]
+    pub lines: Span
+    pub code: LoopCode
+
+# a loop whose counter moves by one on every pass, tested against a bound that
+# nothing in the loop changes (or two converging counters).
 pub struct Counted:
     pub header: String
     pub counter: String
@@ -67,9 +101,28 @@ pub struct Counted:
     # whether a batch may run in a copy without checks: a loop that is short, and
     # calls nothing that could change what the checks are about
     pub is_copied: Bool = false
+    # how the loop counts
+    pub shape: LoopShape = LoopShape.Up
+    # whether another loop encloses this one (so recursion is already polled)
+    pub has_enclosing: Bool = false
+    # nested counted children covered by this loop's outer batch, in top-down order
+    pub children: List[NestedChild] = []
+    # maximum nesting depth of children (0 for innermost, 1 or 2 for nested outer)
+    pub nest_depth: Int = 0
     # where the loop is in the function
     pub lines: Span
     pub code: LoopCode
+
+impl Counted:
+    # whether this loop is a plain up-counting loop.
+    pub fn is_up() -> Bool:
+        return match self.shape:
+            LoopShape.Up => true
+            _ => false
+
+    # whether this outer loop covers nested child counted loops in one preheader test.
+    pub fn is_nested() -> Bool:
+        return not self.children.is_empty()
 
 # a counted loop that needs no poll while its counter is not negative.
 pub struct Small:
@@ -105,6 +158,12 @@ struct LoopBranch:
     out: String
     # whether it comes before each pass
     is_first: Bool
+    # +1 for up-counting, -1 for down-counting
+    delta: Int
+    # true for != / == down-counting
+    is_neq: Bool
+    # non-empty for converging two-pointer loops (the descending counter variable)
+    hi_counter: String = ""
 
 # how far the counter has moved where two ways meet.
 fn joined(first: Int, second: Int) -> Int:
@@ -181,7 +240,7 @@ impl LoopReader:
             Instruction.Branch(_, taken, _) => return self.code.label(taken)
             Instruction.CallFunction(call) =>
                 return if length_kind(call.callee) != none and self.program.is_builtin(call.callee): line + 1 else: none
-            Instruction.Binary("lt" | "gt" | "lte" | "gte" | "subc" | "sub", _, _, _) => return line + 1
+            Instruction.Binary("lt" | "gt" | "lte" | "gte" | "neq" | "eq" | "subc" | "sub", _, _, _) => return line + 1
             Instruction.Load(_, _) | Instruction.Integer(_, _) | Instruction.Label(_, _) => return line + 1
             Instruction.Note | Instruction.Location(_) => return line + 1
             _ => return none
@@ -204,20 +263,21 @@ impl LoopReader:
             line = next
         return none
 
-    # whether a register holds the counter, as the pass began it, plus one.
-    fn is_step(register: String, counter: String, moved: List[Int]) -> Bool:
-        if let Instruction.Binary("add" | "addc" | "addnsw", _, left, right) = self.code.definition(register):
-            return self.is_next(left, right, counter, moved) or self.is_next(right, left, counter, moved)
-        return false
+    # whether a register holds the counter, as the pass began it, plus delta (+1 or -1).
+    fn is_step(register: String, counter: String, moved: List[Int], delta: Int) -> Bool:
+        return match self.code.definition(register):
+            Instruction.Binary("add" | "addc" | "addnsw", _, left, right) => self.is_next(left, right, counter, moved, "{delta}") or self.is_next(right, left, counter, moved, "{delta}")
+            Instruction.Binary("sub" | "subc", _, left, right) => self.is_next(left, right, counter, moved, "{0 - delta}")
+            _ => false
 
-    fn is_next(start: String, more: String, counter: String, moved: List[Int]) -> Bool:
-        if self.code.loaded(start) != counter or self.code.constant(more) != "1":
+    fn is_next(start: String, more: String, counter: String, moved: List[Int], want: String) -> Bool:
+        if self.code.loaded(start) != counter or self.code.constant(more) != want:
             return false
         return moved[self.code.line_of(start).unwrap_or(0)] == 0
 
     # follow the loop from a line to the jumps back to its header. none when some
-    # pass does not step the counter by exactly one.
-    fn follow(counter: String, start: Int) -> Walk?:
+    # pass does not step the counter by exactly delta (+1 or -1).
+    fn follow(counter: String, start: Int, delta: Int) -> Walk?:
         walk := Walk()
         for _ in self.code.lines:
             walk.moved.push(UNKNOWN)
@@ -236,24 +296,24 @@ impl LoopReader:
             for target in targets:
                 if target == self.code.header:
                     # only a plain jump goes back, with the counter stepped once
-                    if targets.len() > 1 or now != 1:
+                    if targets.len() > 1 or now != delta:
                         return none
                     walk.has_loop = true
                 at[target] = joined(at.get(target).unwrap_or(UNREACHED), now)
             if let Instruction.Store(name, value) = instruction:
                 if name == counter:
-                    if now != 0 or not self.is_step(value, counter, walk.moved):
+                    if now != 0 or not self.is_step(value, counter, walk.moved, delta):
                         return none
                     walk.steps.push(value)
-                    now = 1
+                    now = delta
             if instruction.is_last():
                 now = UNREACHED
         return walk
 
     # whether a jump to this label leaves the loop, at once or in a few lines.
-    fn leaves(target: String, counter: String) -> Bool:
+    fn leaves(target: String, counter: String, delta: Int) -> Bool:
         if let line = self.code.label(target):
-            if let walk = self.follow(counter, line):
+            if let walk = self.follow(counter, line, delta):
                 return not walk.has_loop
             return false
         return true
@@ -274,15 +334,47 @@ impl LoopReader:
         # where a pass goes on after the test, or starts
         start := if branch.is_first: self.code.label(branch.stay) else: 0
         first := start.unwrap_or(0)
-        if start == none or branch.out == branch.stay or not self.leaves(branch.out, branch.compare.counter):
+        if start == none or branch.out == branch.stay or not self.leaves(branch.out, branch.compare.counter, branch.delta):
             return none
-        if let walk = self.follow(branch.compare.counter, first):
+        if branch.hi_counter != "":
+            if not self.leaves(branch.out, branch.hi_counter, -1):
+                return none
+            if let walk_lo = self.follow(branch.compare.counter, first, 1):
+                if not walk_lo.has_loop:
+                    return none
+                if let walk_hi = self.follow(branch.hi_counter, first, -1):
+                    if not walk_hi.has_loop:
+                        return none
+                    for line in 0..first:
+                        walk_lo.moved[line] = 0
+                        walk_hi.moved[line] = 0
+                    is_copied := not self.has_calls and self.code.lines.len() <= MAX_BATCHED_LINES
+                    return Counted(
+                        header: self.code.header,
+                        counter: branch.compare.counter,
+                        bound: branch.compare.bound,
+                        has_last: branch.has_last,
+                        test_line: self.span.start + branch.line,
+                        stay: branch.stay,
+                        exit: if branch.is_first: branch.out else: none,
+                        steps: walk_lo.steps,
+                        moved: walk_lo.moved,
+                        is_early: is_copied and self.has_other_exit(branch.line),
+                        has_calls: self.has_calls,
+                        is_copied: is_copied,
+                        shape: LoopShape.TwoPointer(branch.hi_counter, walk_hi.steps, walk_hi.moved),
+                        lines: self.span,
+                        code: self.code
+                    )
+            return none
+        if let walk = self.follow(branch.compare.counter, first, branch.delta):
             if not walk.has_loop:
                 return none
             # the lines up to the test run before any step
             for line in 0..first:
                 walk.moved[line] = 0
             is_copied := not self.has_calls and self.code.lines.len() <= MAX_BATCHED_LINES
+            shape := if branch.delta == 1: LoopShape.Up else: LoopShape.Down(branch.is_neq)
             return Counted(
                 header: self.code.header,
                 counter: branch.compare.counter,
@@ -296,26 +388,54 @@ impl LoopReader:
                 is_early: is_copied and self.has_other_exit(branch.line),
                 has_calls: self.has_calls,
                 is_copied: is_copied,
+                shape: shape,
                 lines: self.span,
                 code: self.code
             )
         return none
 
-    # the branch of a loop that tests before each pass.
-    fn tested_first() -> LoopBranch?:
+    # candidate branches of a loop that tests before each pass: up, down, or two-pointer.
+    fn tested_first() -> List[LoopBranch]:
+        mut branches: List[LoopBranch] := []
         if let line = self.first_test():
             if let Instruction.Branch(condition, taken, other) = self.code.lines[line]:
+                sums := count_where(self.code.lines.slice(0, line), is_difference)
+                if sums == 0:
+                    if let Instruction.Binary(op, _, left, right) = self.code.definition(condition):
+                        if let left_var = self.counter(left):
+                            if let right_var = self.counter(right):
+                                if left_var != right_var:
+                                    match op:
+                                        "lt" => branches.push(LoopBranch(line, Compare(left_var, "lt", Bound.Variable(right_var)), false, taken, other, true, 1, false, right_var))
+                                        "lte" => branches.push(LoopBranch(line, Compare(left_var, "lte", Bound.Variable(right_var)), true, taken, other, true, 1, false, right_var))
+                                        "gt" =>
+                                            branches.push(LoopBranch(line, Compare(right_var, "lt", Bound.Variable(left_var)), false, taken, other, true, 1, false, left_var))
+                                            branches.push(LoopBranch(line, Compare(left_var, "lte", Bound.Variable(right_var)), true, other, taken, true, 1, false, right_var))
+                                        "gte" =>
+                                            branches.push(LoopBranch(line, Compare(right_var, "lte", Bound.Variable(left_var)), true, taken, other, true, 1, false, left_var))
+                                            branches.push(LoopBranch(line, Compare(left_var, "lt", Bound.Variable(right_var)), false, other, taken, true, 1, false, right_var))
+                                        _ => ()
                 if let compare = self.compare(condition):
                     # the exit skips whatever the header computes, so that can only be
                     # the bound
-                    sums := count_where(self.code.lines.slice(0, line), is_difference)
-                    if sums > (if has_sum(compare.bound): 1 else: 0):
-                        return none
-                    has_last := compare.op == "lte" or compare.op == "gt"
-                    if compare.op == "lt" or compare.op == "lte":
-                        return LoopBranch(line, compare, has_last, taken, other, true)
-                    return LoopBranch(line, compare, has_last, other, taken, true)
-        return none
+                    if sums <= (if has_sum(compare.bound): 1 else: 0):
+                        match compare.op:
+                            "lt" =>
+                                branches.push(LoopBranch(line, compare, false, taken, other, true, 1, false))
+                                branches.push(LoopBranch(line, compare, true, other, taken, true, -1, false))
+                            "lte" =>
+                                branches.push(LoopBranch(line, compare, true, taken, other, true, 1, false))
+                                branches.push(LoopBranch(line, compare, false, other, taken, true, -1, false))
+                            "gt" =>
+                                branches.push(LoopBranch(line, compare, true, other, taken, true, 1, false))
+                                branches.push(LoopBranch(line, compare, false, taken, other, true, -1, false))
+                            "gte" =>
+                                branches.push(LoopBranch(line, compare, false, other, taken, true, 1, false))
+                                branches.push(LoopBranch(line, compare, true, taken, other, true, -1, false))
+                            "neq" => branches.push(LoopBranch(line, compare, false, taken, other, true, -1, true))
+                            "eq" => branches.push(LoopBranch(line, compare, false, other, taken, true, -1, true))
+                            _ => ()
+        return branches
 
     # `for i in a..=b` tests for the last pass just ahead of its one step.
     fn tested_last() -> LoopBranch?:
@@ -332,11 +452,11 @@ impl LoopReader:
                     (Instruction.Label(label, _), Instruction.Store(name, _)) => label == taken and name == compare.counter
                     _ => false
                 if is_step and compare.op == "lt":
-                    return LoopBranch(ends[ends.len() - 6], compare, false, taken, other, false)
+                    return LoopBranch(ends[ends.len() - 6], compare, false, taken, other, false, 1, false)
         return none
 
     fn counted() -> Counted?:
-        if let branch = self.tested_first():
+        for branch in self.tested_first():
             if let found = self.build(branch):
                 return found
         if let branch = self.tested_last():
@@ -420,17 +540,155 @@ fn inner_loops(loops: List[Span], index: Int) -> List[Span]:
         found.push(Span(loops[i].start - outer.start, loops[i].end - outer.start))
     return found
 
-# the counted loops that can run a batch of passes unpolled, in order: the
-# innermost ones, and those with calls.
-pub fn counted_loops(code: List[Instruction], jumps: Jumps, program: Program, variables: Set[String]) -> List[Counted]:
+# whether a register holds `parent_counter` (at pass start) plus a constant offset.
+fn from_parent_counter(outer: LoopCode, outer_span: Span, register: String, parent_header: String, parent_counter: String, parent_lines: Span, parent_moved: List[Int], extra: Int) -> ChildStart?:
+    if outer.loaded(register) != parent_counter:
+        return none
+    load_line := outer.line_of(register).unwrap_or(-1)
+    in_parent := outer_span.start + load_line - parent_lines.start
+    if in_parent >= 0 and in_parent < parent_moved.len() and parent_moved[in_parent] == 0 and extra > 0 - MAX_CHILD_OFFSET and extra < MAX_CHILD_OFFSET:
+        return ChildStart.FromOuter(parent_header, extra)
+    return none
+
+# resolve a nested child's initial counter register in terms of outer-fixed values or
+# its immediate parent's counter.
+fn resolve_child_start(outer: LoopCode, outer_span: Span, register: String, parent_header: String, parent_counter: String, parent_lines: Span, parent_moved: List[Int], variables: Set[String]) -> ChildStart?:
+    match outer.definition(register):
+        Instruction.Integer(_, text) =>
+            if let value = number(text):
+                return ChildStart.Constant(value)
+            return none
+        Instruction.Load(_, name) =>
+            if name == parent_counter:
+                return from_parent_counter(outer, outer_span, register, parent_header, parent_counter, parent_lines, parent_moved, 0)
+            return if outer.is_fixed(name, variables): ChildStart.Variable(name) else: none
+        Instruction.Binary("add" | "addc" | "addnsw", _, left, right) =>
+            if let value = number(outer.constant(right).unwrap_or("")):
+                if let found = from_parent_counter(outer, outer_span, left, parent_header, parent_counter, parent_lines, parent_moved, value):
+                    return found
+            if let value = number(outer.constant(left).unwrap_or("")):
+                return from_parent_counter(outer, outer_span, right, parent_header, parent_counter, parent_lines, parent_moved, value)
+            return none
+        Instruction.Binary("sub" | "subc", _, left, right) =>
+            if let value = number(outer.constant(right).unwrap_or("")):
+                return from_parent_counter(outer, outer_span, left, parent_header, parent_counter, parent_lines, parent_moved, 0 - value)
+            return none
+        _ => return none
+
+# find the straight-line initialization of a nested child's counter immediately before
+# its header label.
+fn find_child_start(outer: LoopCode, outer_span: Span, child: Counted, parent_header: String, parent_counter: String, parent_lines: Span, parent_moved: List[Int], variables: Set[String]) -> ChildStart?:
+    mut line := child.lines.start - outer_span.start
+    while line > 0:
+        line -= 1
+        match outer.lines[line]:
+            Instruction.Store(name, value) =>
+                if name == child.counter:
+                    return resolve_child_start(outer, outer_span, value, parent_header, parent_counter, parent_lines, parent_moved, variables)
+                if name == parent_counter:
+                    return none
+            Instruction.Label(_, _) | Instruction.Jump(_) | Instruction.Branch(_, _, _) | Instruction.Return(_) => return none
+            _ => continue
+    return none
+
+# resolve a nested child's bound in terms of values fixed across the outer loop.
+fn find_child_bound(outer: LoopCode, outer_span: Span, child: Counted, outer_reader: LoopReader, variables: Set[String]) -> Bound?:
+    match child.bound:
+        Bound.Constant(_) => return child.bound
+        Bound.Length(_, name, _) =>
+            return if outer.is_fixed(name, variables) and not outer_reader.has_release(): child.bound else: none
+        Bound.Variable(name) =>
+            if outer.is_fixed(name, variables):
+                return child.bound
+            # a `for` loop stores its bound into a local right before its header
+            mut line := child.lines.start - outer_span.start
+            while line > 0:
+                line -= 1
+                match outer.lines[line]:
+                    Instruction.Store(stored, value) =>
+                        if stored == name:
+                            return outer_reader.bound(value)
+                    Instruction.Label(_, _) | Instruction.Jump(_) | Instruction.Branch(_, _, _) | Instruction.Return(_) => return none
+                    _ => continue
+            return none
+
+# whether an outer loop contains at least one builtin element access on an outer-fixed variable.
+fn has_fixed_element_access(outer: LoopCode, program: Program, variables: Set[String]) -> Bool:
+    for instruction in outer.lines:
+        if let call = instruction.named_call():
+            if element_kind(call.callee) != none and program.is_builtin(call.callee):
+                if let name = outer.loaded(call.arguments[0]):
+                    if outer.is_fixed(name, variables):
+                        return true
+    return false
+
+# collect nested depth-1 and depth-2 counted children covered by an outer loop's batch.
+fn build_nested_children(outer: Counted, outer_reader: LoopReader, inner: List[Span], by_header: Map[String, Counted], small: Map[String, Small], program: Program, variables: Set[String]) -> (List[NestedChild], Int)?:
+    if not has_fixed_element_access(outer.code, program, variables):
+        return none
+    mut built: List[NestedChild] := []
+    mut max_depth := 0
+    for rel_span in inner:
+        header := label_in(outer.code.lines[rel_span.start])
+        if small.contains_key(header):
+            return none
+        if let child = by_header.get(header):
+            if not child.is_up() or child.has_calls or child.exit == none or child.has_last or child.is_early or child.nest_depth > 1:
+                return none
+            mut parent_header := outer.header
+            mut parent_counter := outer.counter
+            mut parent_lines := outer.lines
+            mut parent_moved := outer.moved
+            mut depth := 1
+            mut prev_idx := built.len()
+            while prev_idx > 0:
+                prev_idx -= 1
+                prev := built[prev_idx]
+                if prev.lines.contains(child.lines.start):
+                    if prev.depth >= 2:
+                        return none
+                    parent_header = prev.header
+                    parent_counter = prev.counter
+                    parent_lines = prev.lines
+                    parent_moved = prev.moved
+                    depth = prev.depth + 1
+                    break
+            if child.counter == outer.counter or child.counter == parent_counter:
+                return none
+            if has_step(outer.code, [rel_span], parent_counter):
+                return none
+            if let bound = find_child_bound(outer.code, outer.lines, child, outer_reader, variables):
+                if let start = find_child_start(outer.code, outer.lines, child, parent_header, parent_counter, parent_lines, parent_moved, variables):
+                    built.push(NestedChild(child.header, child.counter, child.stay, bound, start, parent_header, depth, child.steps, child.moved, child.lines, child.code))
+                    max_depth = max(max_depth, depth)
+                    continue
+            return none
+        else:
+            return none
+    return (built, max_depth)
+
+# the counted loops that can run a batch of passes unpolled: innermost loops,
+# loops with quiet passes alongside calls, and outer loops whose inner loops are
+# counted up-loops with fixed element accesses.
+pub fn counted_loops(code: List[Instruction], jumps: Jumps, program: Program, variables: Set[String], small: Map[String, Small]) -> List[Counted]:
     mut found: List[Counted] := []
+    mut by_header: Map[String, Counted] := {}
     mut used: Map[String, Span] := {}
-    for span, i in jumps.loops:
+    # process inner loops before outer loops so nested outer loops can inspect them
+    mut i := jumps.loops.len()
+    while i > 0:
+        i -= 1
+        span := jumps.loops[i]
         lines := span.of(code)
+        header := label_in(lines[0])
+        if small.contains_key(header):
+            continue
         inner := inner_loops(jumps.loops, i)
         has_calls := any(lines, fn(line: Instruction) => calls_out(line, program))
-        # next to an inner loop a poll costs nothing, unless a pass can go by it
-        is_worth := if has_calls: has_quiet_pass(lines, inner, program) else: inner.is_empty()
+        is_nested_candidate := not inner.is_empty() and not has_calls and lines.len() <= MAX_BATCHED_LINES
+        # next to an inner loop a poll costs nothing, unless a pass can go by it or
+        # the outer loop can batch its inner counted loops together
+        is_worth := if has_calls: has_quiet_pass(lines, inner, program) else: inner.is_empty() or is_nested_candidate
         if not is_worth:
             continue
         # one way in, and nothing computed in the loop used after it
@@ -441,8 +699,21 @@ pub fn counted_loops(code: List[Instruction], jumps: Jumps, program: Program, va
             continue
         reader := LoopReader(program, variables, span, loop, has_calls)
         if let counted = reader.counted():
-            if not (has_calls and is_list_length(counted.bound)) and not has_step(loop, inner, counted.counter):
-                found.push(counted)
+            if (has_calls and is_list_length(counted.bound)) or has_step(loop, inner, counted.counter):
+                continue
+            counted.has_enclosing = any(jumps.loops, fn(other: Span) => other.start < span.start and other.end >= span.end)
+            if is_nested_candidate:
+                if not counted.is_up() or counted.exit == none or counted.is_early:
+                    continue
+                if let nested = build_nested_children(counted, reader, inner, by_header, small, program, variables):
+                    counted.children = nested.0
+                    counted.nest_depth = nested.1
+                    counted.is_copied = true
+                    by_header[counted.header] = counted
+                    found.push(counted)
+                continue
+            by_header[counted.header] = counted
+            found.push(counted)
     return found
 
 # the most ir lines that one pass runs, with the loops in it, or none when one of
@@ -491,6 +762,8 @@ pub fn small_loops(code: List[Instruction], jumps: Jumps, program: Program, vari
         if let pass_lines = lines_of_pass(lines, inner, found, program):
             loop := read_loop(lines)
             if let counted = LoopReader(program, variables, span, loop, false).counted():
+                if not counted.is_up():
+                    continue
                 known := match counted.bound:
                     Bound.Constant(value) => number(value)
                     Bound.Variable(name) => constant(name)

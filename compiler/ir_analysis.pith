@@ -774,7 +774,7 @@ fn ir_is_cas_return(node: Node) -> Bool:
         return true
     return ret.children.len() == 1 and ["int_lit", "bool_lit"].contains(node_kind(ret.children[0]))
 
-PURE_BUILTINS := "print,print_err,ord,chr,abs,min,max,clamp,sqrt,pith_sqrt,floor,ceil,round,pow,fmt_float,pith_json_format_float,parse_int,parse_float,float_to_bits,float_from_bits,bit_not,bit_and,bit_or,bit_xor,bit_shl,bit_shr,bit_rotl32,bit_rotr32,bit_rotl64,bit_rotr64,pith_int_trailing_zeros,pith_int_leading_zeros,bytes_eq,bytes_len,bytes_is_empty,bytes_get,bytes_slice,bytes_concat,bytes_to_string_utf8,bytes_substring_utf8,bytes_from_string_utf8,bytes_index_of_from,bytes_index_of_byte_from,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,crypto_constant_time_eq"
+PURE_BUILTINS := "print,print_err,ord,chr,abs,min,max,clamp,sqrt,pith_sqrt,floor,ceil,round,pow,fmt_float,pith_json_format_float,parse_int,parse_float,float_to_bits,float_from_bits,bit_not,bit_and,bit_or,bit_xor,bit_shl,bit_shr,bit_rotl32,bit_rotr32,bit_rotl64,bit_rotr64,pith_int_trailing_zeros,pith_int_leading_zeros,bytes_eq,bytes_len,bytes_is_empty,bytes_get,bytes_slice,bytes_concat,bytes_to_string_utf8,bytes_substring_utf8,bytes_from_string_utf8,bytes_index_of_from,bytes_index_of_byte_from,bytes_index_of_any_from,bytes_count_byte_range,bytes_index_of_alt_pair_from,bytes_index_of_multi_from,bytes_mask_eq16,bytes_mask_any4_16,bytes_mask_lt16,pith_cstring_index_of_from,pith_cstring_index_of_any_from,pith_cstring_index_of_multi_from,crypto_constant_time_eq,Pointer"
 BUFFER_DROP := ir_import_impl_method_name("std.bytes", "ByteBuffer", "drop")
 # the C functions that the String methods and the searches of std call. they do not call the
 # program back, so a value that the caller holds stays alive.
@@ -810,7 +810,8 @@ fn ir_tid_may_drop_walk(tid: Int, visited: Set[Int]) -> Bool:
         return true
     visited.add(tid)
     if k == TypeKind.Struct:
-        if ir_struct_drop_symbol(info.name).len() > 0:
+        drop_sym := ir_struct_drop_symbol(info.name)
+        if drop_sym.len() > 0 and drop_sym != BUFFER_DROP:
             return true
         for ftid in info.field_types:
             if ir_tid_may_drop_walk(ftid, visited):
@@ -851,8 +852,9 @@ pub fn ir_type_name_may_drop(raw_name: String) -> Bool:
     tid := lookup_type_id(raw_name)
     if tid >= 0:
         return ir_tid_may_drop(tid)
-    if ir_struct_drop_symbol(raw_name).len() > 0:
-        return true
+    drop_sym := ir_struct_drop_symbol(raw_name)
+    if drop_sym.len() > 0:
+        return drop_sym != BUFFER_DROP
     return true
 
 # true when dropping the value of expression node `expr_idx` can invoke a user `Drop.drop`.
@@ -971,7 +973,7 @@ pub fn ir_subtree_keeps_storage(idx: Int, bound: Set[String]?) -> Bool:
         elif ir_is_declared_callable(resolved.name):
             if not ir_is_storage_keeper(resolved.name):
                 return false
-        elif bound == none and ir_is_plain_struct_ctor_call(idx):
+        elif ir_is_plain_struct_ctor_call(idx) and (bound == none or ir_struct_drop_symbol(get_type_info(c_get_expr_type(idx)).name) == BUFFER_DROP):
             for default_idx in ir_field_default_nodes(c_get_expr_type(idx)):
                 if not ir_subtree_keeps_storage(default_idx, none):
                     return false

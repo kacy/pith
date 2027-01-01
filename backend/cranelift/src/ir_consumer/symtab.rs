@@ -100,7 +100,10 @@ pub(super) fn collect_compiled_sym(
             let (Some(index), Some(_)) = (before, next_stop.filter(|&&stop| stop < sl.end)) else {
                 continue;
             };
-            inlined[index].call_line
+            let Some(entry) = inlined.get(index) else {
+                continue;
+            };
+            entry.call_line
         } else {
             sl.loc.bits()
         };
@@ -252,11 +255,31 @@ pub(super) fn emit_symtab_data(
         for &(pc_off, location) in &sym.lines {
             let location = match InlinedLine::index(location) {
                 Some(index) => {
-                    let InlinedLine { callee, line, call_line } = sym.inlined[index];
-                    let call = place(sym.func_id, call_line, 0);
-                    let number = place(callee, line, call);
+                    let mut chain: Vec<(FuncId, u32)> = Vec::new();
+                    let mut cur = index;
+                    let root_call_line = loop {
+                        let Some(&entry) = sym.inlined.get(cur) else {
+                            break 0;
+                        };
+                        chain.push((entry.callee, entry.line));
+                        if let Some(parent) = InlinedLine::index(entry.call_line) {
+                            if parent < cur {
+                                cur = parent;
+                                continue;
+                            }
+                        }
+                        break entry.call_line;
+                    };
+                    let mut caller_place = place(sym.func_id, root_call_line, 0);
+                    for &(callee, line) in chain.iter().rev() {
+                        caller_place = place(callee, line, caller_place);
+                    }
                     // past the last number, a trace lacks the frame of the callee
-                    if number <= LOC_LINE_MASK { LOC_PLACE + number } else { call_line }
+                    if caller_place <= LOC_LINE_MASK {
+                        LOC_PLACE + caller_place
+                    } else {
+                        root_call_line
+                    }
                 }
                 None => location,
             };

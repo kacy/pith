@@ -96,7 +96,7 @@ impl Lowering:
             return
         if self.runtime.is_on("preempt"):
             self.small = small_loops(self.code, jumps, self.program, self.variables, fn(name: String) => self.constant_in(name))
-            for loop in counted_loops(self.code, jumps, self.program, self.variables):
+            for loop in counted_loops(self.code, jumps, self.program, self.variables, self.small):
                 if not self.small.contains_key(loop.header):
                     self.add_counted(loop)
             self.find_touches(jumps)
@@ -123,6 +123,7 @@ impl Lowering:
         self.counted[loop.header] = loop
         self.tests[loop.test_line] = loop
         self.reserve("%\"n.{loop.header}\"", "i64", 8)
+        self.reserve("%\"m.{loop.header}\"", "i64", 8)
         if loop.has_calls:
             self.reserve("%\"c.{loop.header}\"", "i1", 1)
             for line in loop.lines.start..=loop.lines.end:
@@ -168,18 +169,19 @@ impl Lowering:
 
     # find the lists whose headers are worth reading ahead of each loop: those it
     # can't change or free, held in a variable set once, before it. such a variable
-    # is live when the loop starts, since the loop reads it.
+    # is live when the loop starts, since the loop reads it. blocks that only exit
+    # the loop cannot reach its header again, so they are ignored.
     fn find_touches(jumps: Jumps):
         mut done := 0
         for span in jumps.loops:
             if span.start < done or self.is_copied(label_in(self.code[span.start])):
                 continue
-            if not all(span.of(self.code), fn(line: Instruction) => self.keeps_lists(line)):
+            if not all(repeating_lines(span.of(self.code)), fn(line: Instruction) => self.keeps_lists(line)):
                 continue
             mut lists: List[String] := []
             for read in self.reads(span):
                 stores := self.stores[read.variable]
-                if read.kind == Container.List and stores.len() == 1 and stores[0] < span.start:
+                if read.kind == Container.List and not stores.is_empty() and all(stores, fn(line: Int) => line < span.start):
                     lists.push(read.variable)
             done = span.end
             self.touches[span.start] = lists
@@ -189,3 +191,54 @@ impl Lowering:
         if let loop = self.counted.get(header):
             return loop.is_copied
         return false
+
+# the instructions in blocks of a loop that can reach a jump back to its header.
+# a block that only runs on the way out cannot change a header before another pass reads it.
+fn repeating_lines(lines: List[Instruction]) -> List[Instruction]:
+    header := label_in(lines[0])
+    mut block_names: List[String] := []
+    mut block_ranges: List[Span] := []
+    mut cur_name := header
+    mut cur_start := 0
+    for instruction, line in lines:
+        if line > 0:
+            name := label_in(instruction)
+            if name != "":
+                block_names.push(cur_name)
+                block_ranges.push(Span(cur_start, line - 1))
+                cur_name = name
+                cur_start = line
+    block_names.push(cur_name)
+    block_ranges.push(Span(cur_start, lines.len() - 1))
+    mut preds: Map[String, List[String]] := {}
+    mut can_repeat: Set[String] := {}
+    for range, i in block_ranges:
+        name := block_names[i]
+        mut ended := false
+        for line in range.start..=range.end:
+            if ended:
+                continue
+            inst := lines[line]
+            for target in inst.targets():
+                if target == header:
+                    can_repeat.add(name)
+                else:
+                    preds.get_or_insert(target, []).push(name)
+            if inst.is_last():
+                ended = true
+        if not ended and i + 1 < block_names.len():
+            preds.get_or_insert(block_names[i + 1], []).push(name)
+    mut work: List[String] := []
+    for name in can_repeat:
+        work.push(name)
+    while let block = work.pop():
+        for pred in preds.get(block).unwrap_or([]):
+            if not can_repeat.contains(pred):
+                can_repeat.add(pred)
+                work.push(pred)
+    mut kept: List[Instruction] := []
+    for range, i in block_ranges:
+        if can_repeat.contains(block_names[i]):
+            for line in range.start..=range.end:
+                kept.push(lines[line])
+    return kept

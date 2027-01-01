@@ -4,10 +4,12 @@
 use super::FuncLowerer;
 use crate::ir::externs::ExternFunction;
 use crate::ir::{parse_call_shape, parse_reg, retkind_expects_a_value};
+use crate::ir_consumer::arith::iconst_of;
 use crate::ir_consumer::externs::{variadic_padding, word_of};
 use crate::ir_consumer::fast_paths::{
     checked_store_branch, emit_closure_call, inline_cstring_eq_literal, inline_list_get_opt,
-    inline_list_set_value_branch, inline_runtime_call, is_noop_count_call, is_null_safe_release,
+    inline_list_set_value_branch, inline_runtime_call, inline_struct_new, is_noop_count_call,
+    is_null_safe_release,
 };
 use crate::ir_consumer::instrumentation::{cached_func_ref, coerce_call_args, runtime_func_ref};
 use crate::ir_consumer::ir_values::{get_label, get_reg};
@@ -25,6 +27,23 @@ pub(in crate::ir_consumer) fn join_int_bits(count_word: &str, parts: usize, max:
     }
     let word = count_word.parse::<i64>().unwrap_or(0);
     word >> pith_runtime::JOIN_INT_SHIFT << pith_runtime::JOIN_INT_SHIFT
+}
+
+/// Count consecutive `sstore REG 0 .. k-1` lines immediately following `line_idx`.
+fn fields_stored_after(tokenized: &[Vec<&str>], line_idx: usize, reg_tok: &str) -> usize {
+    let mut count = 0usize;
+    while let Some(tokens) = tokenized.get(line_idx + 1 + count) {
+        if tokens.len() >= 4
+            && tokens[0] == "sstore"
+            && tokens[1] == reg_tok
+            && tokens[2].parse::<usize>().ok() == Some(count)
+        {
+            count += 1;
+        } else {
+            break;
+        }
+    }
+    count
 }
 
 impl FuncLowerer<'_, '_, '_, '_, '_> {
@@ -279,7 +298,23 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
     }
 
     /// Allocate a struct with `args.len()` fields and store each field at `0, 8, ...`.
-    fn lower_struct_alloc_values(&mut self, reg: usize, args: &[Value]) {
+    fn lower_struct_alloc_values(&mut self, reg: usize, args: &[Value]) -> Result<(), CompileError> {
+        if self.mctx.fast_paths && !args.is_empty() {
+            let ptr = inline_struct_new(
+                self.codegen,
+                &mut self.builder,
+                &mut self.func_ref_cache,
+                &mut self.data_gv_cache,
+                args.len() as i64,
+            )?;
+            for (i, arg) in args.iter().enumerate() {
+                let offset = (i * 8) as i32;
+                self.builder.ins().store(MemFlags::new(), *arg, ptr, offset);
+            }
+            self.new_structs.insert(ptr);
+            self.regs.insert(reg, ptr);
+            return Ok(());
+        }
         if let Some(&alloc_id) = self.mctx.runtime_funcs.get("pith_struct_alloc") {
             let alloc_ref = cached_func_ref(
                 self.codegen,
@@ -299,6 +334,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             let zero = self.builder.ins().iconst(types::I64, 0);
             self.regs.insert(reg, zero);
         }
+        Ok(())
     }
 
     /// Explicit struct allocation: `salloc REG TYPE NARGS ARG0 ...`
@@ -311,8 +347,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             ))
         })?;
         let args = self.collect_call_args("salloc", line, parts, 4, nargs)?;
-        self.lower_struct_alloc_values(reg, &args);
-        Ok(())
+        self.lower_struct_alloc_values(reg, &args)
     }
 
     /// Explicit closure call: `callc REG CLOSURE_REG RETKIND NARGS ARG0 ...`
@@ -592,6 +627,33 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             }
         }
 
+        if self.mctx.fast_paths && !is_own && fname == "pith_known_length" && args.len() == 1 {
+            if let Some(&len) = self.literal_lengths.get(&args[0]) {
+                if len <= 16 {
+                    let known = self.builder.ins().iconst(types::I64, len as i64);
+                    self.regs.insert(reg, known);
+                    return Ok(());
+                }
+            }
+        }
+
+        if self.mctx.fast_paths && !is_own && fname == "pith_struct_alloc" && args.len() == 1 {
+            if let Some(fields) = iconst_of(self.builder.func, args[0]) {
+                if fields > 0 && fields_stored_after(self.tokenized, line_idx, parts[1]) == fields as usize {
+                    let ptr = inline_struct_new(
+                        self.codegen,
+                        &mut self.builder,
+                        &mut self.func_ref_cache,
+                        &mut self.data_gv_cache,
+                        fields,
+                    )?;
+                    self.new_structs.insert(ptr);
+                    self.regs.insert(reg, ptr);
+                    return Ok(());
+                }
+            }
+        }
+
         if let Some(value) = inline_runtime_call(
             self.codegen,
             &mut self.builder,
@@ -601,6 +663,7 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             self.mctx.runtime_switches,
             self.mctx.invalid_sentinel,
             self.first_param_is_closure,
+            &self.new_structs,
             fname,
             &args,
             is_own || !self.mctx.fast_paths,
@@ -609,10 +672,18 @@ impl FuncLowerer<'_, '_, '_, '_, '_> {
             return Ok(());
         }
 
+        let runtime_key = match fname {
+            "pith_load_elem_u8" => "pith_load_u8",
+            "pith_load_elem_u16" => "pith_load_u16",
+            "pith_load_elem_u32" => "pith_load_u32",
+            "pith_load_elem_u64" => "pith_load_u64",
+            "pith_store_field_u64" => "pith_store_u64",
+            _ => fname,
+        };
         if let Some(&fid) = self.mctx.declared_funcs.get(fname) {
             self.lower_direct_call(reg, fname, retkind, fid, false, args)
-        } else if let Some(&fid) = self.mctx.runtime_funcs.get(fname) {
-            self.lower_direct_call(reg, fname, retkind, fid, true, args)
+        } else if let Some(&fid) = self.mctx.runtime_funcs.get(runtime_key) {
+            self.lower_direct_call(reg, runtime_key, retkind, fid, true, args)
         } else if let Some((fid, function)) = self.mctx.c_functions.externs.get(fname) {
             self.lower_extern_call(reg, *fid, function, args)
         } else {

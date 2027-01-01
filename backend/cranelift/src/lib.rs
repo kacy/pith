@@ -27,6 +27,8 @@ pub struct CodeGen {
     /// The first two bytes of each string literal (its terminator included),
     /// so a comparison against one can test them inline.
     pub(crate) literal_prefixes: std::collections::HashMap<cranelift_module::DataId, [u8; 2]>,
+    /// The byte length of each string literal, for folding `pith_known_length`.
+    pub(crate) literal_lengths: std::collections::HashMap<cranelift_module::DataId, usize>,
 }
 
 pub fn create_codegen() -> Result<CodeGen, CompileError> {
@@ -79,6 +81,10 @@ pub fn create_codegen_for(cpu: TargetCpu) -> Result<CodeGen, CompileError> {
     flag_builder
         .set("use_colocated_libcalls", "true")
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    flag_builder
+        .set("tls_model", "elf_gd")
+        .map_err(|e| CompileError::ModuleError(e.to_string()))?;
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| CompileError::ModuleError(e.to_string()))?;
@@ -93,6 +99,7 @@ pub fn create_codegen_for(cpu: TargetCpu) -> Result<CodeGen, CompileError> {
     Ok(CodeGen {
         module: ObjectModule::new(builder),
         literal_prefixes: std::collections::HashMap::new(),
+        literal_lengths: std::collections::HashMap::new(),
     })
 }
 

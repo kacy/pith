@@ -97,6 +97,7 @@ struct CompiledFunc {
 /// same for all functions of the module.
 struct Pipeline<'a> {
     bodies: InlineBodies,
+    recursive_funcs: HashSet<FuncId>,
     hoist_calls: loop_hoist::HoistCallSets<'a>,
     atomic_calls: &'a HashMap<u32, Atomic>,
     preempt_yield_id: Option<FuncId>,
@@ -122,7 +123,13 @@ impl Pipeline<'_> {
     ) -> Result<Optimized, CompileError> {
         let BuiltFunc { func_id, func_name, display_name, def_loc, func } = built;
         let mut ctx = Context::for_function(func);
-        let inlined = inline_small_callees(&mut ctx, func_id, &func_name, &self.bodies)?;
+        let inlined = inline_small_callees(
+            &mut ctx,
+            func_id,
+            &func_name,
+            &self.bodies,
+            &self.recursive_funcs,
+        )?;
         let func = &mut ctx.func;
         select_fold::fold_pure_diamonds(func);
         range_check::fuse_range_checks(func);
@@ -215,8 +222,14 @@ pub(super) fn define_with_inlining(
             .collect()
     };
     let user_keep_calls = collect_header_preserving_user_funcs(&built, hoist_calls);
+    let (bodies, recursive_funcs) = if options.inline_small_fns {
+        (collect_inline_bodies(codegen, &built), find_recursive_funcs(&built))
+    } else {
+        (HashMap::new(), HashSet::new())
+    };
     let pipeline = Pipeline {
-        bodies: if options.inline_small_fns { collect_inline_bodies(codegen, &built) } else { HashMap::new() },
+        bodies,
+        recursive_funcs,
         hoist_calls: loop_hoist::HoistCallSets {
             extra_keep_calls: (!user_keep_calls.is_empty()).then_some(&user_keep_calls),
             ..*hoist_calls
@@ -671,12 +684,12 @@ fn inline_small_callees(
     func_id: FuncId,
     func_name: &str,
     bodies: &InlineBodies,
+    recursive_funcs: &HashSet<FuncId>,
 ) -> Result<Option<Vec<InlinedLine>>, CompileError> {
-    if bodies.is_empty() || !calls_any_inline_candidate(&ctx.func, func_id, bodies) {
-        return Ok(None);
-    }
-    let caller_is_recursive = is_self_recursive(&ctx.func, func_id);
-    if caller_is_recursive {
+    if bodies.is_empty()
+        || recursive_funcs.contains(&func_id)
+        || !calls_any_inline_candidate(&ctx.func, func_id, bodies)
+    {
         return Ok(None);
     }
     let mut inlined: Vec<InlinedLine> = Vec::new();
@@ -835,19 +848,98 @@ pub(super) fn is_inline_candidate(name: &str, func: &Function) -> bool {
     inline_candidate_metrics(name, func).is_some()
 }
 
-/// Whether `func` directly calls itself. Self-recursive callers keep a tighter
-/// inlining budget so their stack frame does not grow and shrink max recursion depth.
-fn is_self_recursive(func: &Function, caller: FuncId) -> bool {
-    for ext in func.dfg.ext_funcs.values() {
-        let ExternalName::User(name_ref) = ext.name else {
+/// Find every function that can reach itself through one or more direct calls
+/// (both self-recursion and mutual recursion cycles). Skipping inlining inside
+/// recursive functions keeps their stack frames small so deep call chains do
+/// not overflow the stack.
+pub(super) fn find_recursive_funcs(built: &[BuiltFunc]) -> HashSet<FuncId> {
+    let n = built.len();
+    let id_to_idx: HashMap<FuncId, usize> = built
+        .iter()
+        .enumerate()
+        .map(|(i, item)| (item.func_id, i))
+        .collect();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (u, item) in built.iter().enumerate() {
+        for block in item.func.layout.blocks() {
+            for inst in item.func.layout.block_insts(block) {
+                let InstructionData::Call { func_ref, .. } = item.func.dfg.insts[inst] else {
+                    continue;
+                };
+                let ExternalName::User(name_ref) = item.func.dfg.ext_funcs[func_ref].name else {
+                    continue;
+                };
+                let name = &item.func.params.user_named_funcs()[name_ref];
+                if name.namespace == 0 {
+                    if let Some(&v) = id_to_idx.get(&FuncId::from_u32(name.index)) {
+                        adj[u].push(v);
+                    }
+                }
+            }
+        }
+        adj[u].sort_unstable();
+        adj[u].dedup();
+    }
+
+    let mut index = vec![u32::MAX; n];
+    let mut lowlink = vec![u32::MAX; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack: Vec<usize> = Vec::new();
+    let mut next_index: u32 = 0;
+    let mut recursive: HashSet<FuncId> = HashSet::new();
+    let mut frames: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..n {
+        if index[start] != u32::MAX {
             continue;
-        };
-        let name = &func.params.user_named_funcs()[name_ref];
-        if name.namespace == 0 && FuncId::from_u32(name.index) == caller {
-            return true;
+        }
+        index[start] = next_index;
+        lowlink[start] = next_index;
+        next_index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        frames.push((start, 0));
+
+        while let Some((v, edge_i)) = frames.last_mut() {
+            let v = *v;
+            if *edge_i < adj[v].len() {
+                let w = adj[v][*edge_i];
+                *edge_i += 1;
+                if index[w] == u32::MAX {
+                    index[w] = next_index;
+                    lowlink[w] = next_index;
+                    next_index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    frames.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(index[w]);
+                }
+            } else {
+                frames.pop();
+                if let Some(&(parent, _)) = frames.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == index[v] {
+                    let mut scc: Vec<usize> = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    if scc.len() > 1 || adj[v].contains(&v) {
+                        for member in scc {
+                            recursive.insert(built[member].func_id);
+                        }
+                    }
+                }
+            }
         }
     }
-    false
+
+    recursive
 }
 
 /// A call that was replaced by a copy of the callee's code.

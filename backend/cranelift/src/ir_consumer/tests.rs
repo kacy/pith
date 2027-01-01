@@ -2504,6 +2504,77 @@ endfunc
 }
 
 #[test]
+fn find_recursive_funcs_flags_self_and_mutual_cycles_only() {
+    use super::inliner::{find_recursive_funcs, BuiltFunc};
+    use cranelift::codegen::ir::{ExtFuncData, ExternalName, UserExternalName};
+    use cranelift_module::{FuncId, Linkage, Module};
+
+    let mut codegen = crate::create_codegen().expect("codegen");
+    let sig = codegen.module.make_signature();
+    let names = ["leaf", "entry", "self_rec", "ping", "pong", "tri_a", "tri_b", "tri_c"];
+    let ids: Vec<FuncId> = names
+        .iter()
+        .map(|name| codegen.module.declare_function(name, Linkage::Local, &sig).expect("declare"))
+        .collect();
+
+    let make_func = |idx: usize, callees: &[usize]| -> BuiltFunc {
+        let mut func = cranelift::codegen::ir::Function::with_name_signature(
+            cranelift::codegen::ir::UserFuncName::user(0, ids[idx].as_u32()),
+            sig.clone(),
+        );
+        let mut fb_ctx = cranelift::frontend::FunctionBuilderContext::new();
+        let mut fb = cranelift::frontend::FunctionBuilder::new(&mut func, &mut fb_ctx);
+        let entry = fb.create_block();
+        fb.switch_to_block(entry);
+        fb.seal_block(entry);
+        for &callee in callees {
+            let sig_ref = fb.import_signature(sig.clone());
+            let uname = fb.func.declare_imported_user_function(UserExternalName {
+                namespace: 0,
+                index: ids[callee].as_u32(),
+            });
+            let fref = fb.import_function(ExtFuncData {
+                name: ExternalName::User(uname),
+                signature: sig_ref,
+                colocated: true,
+                patchable: false,
+            });
+            fb.ins().call(fref, &[]);
+        }
+        fb.ins().return_(&[]);
+        fb.finalize();
+        BuiltFunc {
+            func_id: ids[idx],
+            func_name: names[idx].to_string(),
+            display_name: names[idx].to_string(),
+            def_loc: 0,
+            func,
+        }
+    };
+
+    let built = vec![
+        make_func(0, &[]),       // leaf
+        make_func(1, &[0, 3]),   // entry -> leaf, ping
+        make_func(2, &[2, 0]),   // self_rec -> self_rec, leaf
+        make_func(3, &[4, 0]),   // ping -> pong, leaf
+        make_func(4, &[3]),      // pong -> ping
+        make_func(5, &[6]),      // tri_a -> tri_b
+        make_func(6, &[7]),      // tri_b -> tri_c
+        make_func(7, &[5]),      // tri_c -> tri_a
+    ];
+
+    let rec = find_recursive_funcs(&built);
+    assert!(!rec.contains(&ids[0]), "leaf must not be flagged recursive");
+    assert!(!rec.contains(&ids[1]), "non-recursive caller of cycle must not be flagged");
+    assert!(rec.contains(&ids[2]), "self_rec must be flagged recursive");
+    assert!(rec.contains(&ids[3]), "ping must be flagged recursive");
+    assert!(rec.contains(&ids[4]), "pong must be flagged recursive");
+    assert!(rec.contains(&ids[5]), "tri_a must be flagged recursive");
+    assert!(rec.contains(&ids[6]), "tri_b must be flagged recursive");
+    assert!(rec.contains(&ids[7]), "tri_c must be flagged recursive");
+}
+
+#[test]
 fn known_length_folds_short_string_literals_only() {
     let mut codegen = crate::create_codegen().expect("codegen");
     let runtime_funcs = crate::runtime_imports::declare_runtime_functions(&mut codegen.module)

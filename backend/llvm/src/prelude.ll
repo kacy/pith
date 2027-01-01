@@ -41,7 +41,7 @@ declare void @llvm.prefetch.p0(ptr, i32 immarg, i32 immarg, i32 immarg)
 ; itself: there is no address to keep across a call, and `sideeffect` keeps the
 ; read next to its use.
 define internal ptr @pith.struct_new(i64 %fields) alwaysinline nounwind {
-  %pool = call ptr asm sideeffect "movq %fs:PITH_STRUCT_POOL@tpoff, $0", "=r"() nounwind memory(inaccessiblemem: readwrite)
+  %pool = {READ_STRUCT_POOL}
   %none = icmp eq ptr %pool, null
   br i1 %none, label %s, label %l, !prof !0
 l:
@@ -821,7 +821,7 @@ run_dtor:
   %wk2_one = icmp eq i32 %wk2, 1
   br i1 %wk2_one, label %post_dtor, label %post_slow, !prof !9
 post_dtor:
-  %pool1 = call ptr asm sideeffect "movq %fs:PITH_STRUCT_POOL@tpoff, $0", "=r"() nounwind memory(inaccessiblemem: readwrite)
+  %pool1 = {READ_STRUCT_POOL}
   %no_pool = icmp eq ptr %pool1, null
   br i1 %no_pool, label %post_slow, label %try_push, !prof !0
 try_push:
@@ -899,7 +899,7 @@ last:
   %is_one = icmp eq i32 %c, 1
   br i1 %is_one, label %chk_pool, label %s, !prof !9
 chk_pool:
-  %pool = call ptr asm sideeffect "movq %fs:PITH_STRUCT_POOL@tpoff, $0", "=r"() nounwind memory(inaccessiblemem: readwrite)
+  %pool = {READ_STRUCT_POOL}
   %has_pool = icmp ne ptr %pool, null
   br i1 %has_pool, label %chk_room, label %s, !prof !9
 chk_room:

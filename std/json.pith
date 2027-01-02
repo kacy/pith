@@ -22,6 +22,9 @@ from std.io import StringBuffer, string_buffer_storage
 extern "pith":
     fn pith_string_new(length: Int) -> String
     fn pith_string_copy(start: Pointer, length: Int) -> String
+    fn pith_is_isolated() -> Int
+    fn pith_isolate_push_cleanup(work: fn()) -> Int
+    fn pith_isolate_pop_cleanup(token: Int)
 
 JSON_FILE_CHUNK_SIZE := 4096
 JSON_MAX_FILE_BYTES := 268435456
@@ -31,6 +34,7 @@ JSON_MAX_FILE_BYTES := 268435456
 pub struct JsonScope:
     pub depth: Int
     pub node_mark: Int
+    cleanup_token: Int = 0
 
 # saves enough parser state to roll back a speculative parse.
 pub struct JsonCheckpoint:
@@ -2474,7 +2478,16 @@ pub fn open_scope() -> JsonScope:
     pool := json_pool
     depth := pool.open_scope_depth + 1
     pool.open_scope_depth = depth
-    return JsonScope(depth, pool.next_node_id)
+    mark := pool.next_node_id
+    mut token := 0
+    if unsafe pith_is_isolated() != 0:
+        token = unsafe pith_isolate_push_cleanup(fn():
+            p := json_pool
+            if depth <= p.open_scope_depth:
+                json_restore_to_in(p, mark)
+                p.open_scope_depth = depth - 1
+        )
+    return JsonScope(depth, mark, token)
 
 # closes a scope opened by open_scope() and reclaims the nodes parsed inside it.
 #
@@ -2485,6 +2498,8 @@ pub fn open_scope() -> JsonScope:
 # node ids are never reused, so reading one reports "invalid" rather than some
 # later document's value.
 pub fn close_scope(scope: JsonScope):
+    if scope.cleanup_token != 0:
+        unsafe pith_isolate_pop_cleanup(scope.cleanup_token)
     pool := json_pool
     if scope.depth > pool.open_scope_depth:
         return

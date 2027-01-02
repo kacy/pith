@@ -102,9 +102,10 @@ It is short, and it builds one program from the first line to a running server.
   threads. The compiler rejects a spawn or channel send that would leave a
   collection reachable from two tasks, and a `guard` block ties a mutex to
   the data it protects ([docs/concurrency.md](docs/concurrency.md)).
-- A runtime error inside an HTTP or gRPC handler fails that request with a
-  500 or `INTERNAL`, and the server keeps running. A stack overflow still
-  ends the process ([docs/failure_isolation.md](docs/failure_isolation.md)).
+- A runtime error inside an HTTP or gRPC handler (including spawned child
+  tasks, runtime allocation failures, and stack overflows in Pith code) fails
+  only that request with a 500 or `INTERNAL`, and the server keeps running
+  ([docs/failure_isolation.md](docs/failure_isolation.md)).
 - An `extern` block declares the functions of a C library, and calling them
   takes the word `unsafe` ([docs/c.md](docs/c.md)).
 - `pith check`, `lint` and `doc` can print JSON, every diagnostic has a

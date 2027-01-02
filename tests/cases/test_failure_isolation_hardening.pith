@@ -9,10 +9,13 @@ import std.bytes as bytes
 import std.concurrent as concurrent
 import std.db.postgres as pg
 import std.debug as debug
+import std.json as json
 import std.net.http as http
 import std.net.tcp as tcp
 import std.time as time
+import std.toml as toml
 import std.web as web
+import std.yaml as yaml
 
 PG_MOCK_PORT := 20983
 
@@ -59,6 +62,12 @@ fn group_observes_cancel(ctx: concurrent.Context, ran: AtomicInt) -> Int!:
     if ctx.is_cancelled():
         fail "sibling cancelled"
     return 1
+
+fn deep_recurse(n: Int) -> Int:
+    pad := Array[Int, 256](n)
+    if n < 0:
+        return pad[0]
+    return deep_recurse(n + 1) + pad[0]
 
 fn pg_mock_reply_startup() -> Bytes:
     buf := bytes.buffer()
@@ -238,3 +247,58 @@ test "group_limited inside isolated handler releases permit and cancels siblings
     assert_eq(group_errs.len(), 1)
     assert(group_errs[0].contains("division by zero"))
     assert_eq(ran.load(), 1)
+
+test "isolated stack overflow in web handler and spawned child is contained repeatedly":
+    app := web.new().get("/deep", fn(req: web.Request) -> http.HttpResponse:
+        n := deep_recurse(1)
+        return http.text(200, "{n}")
+    ).get("/deep-child", fn(req: web.Request) -> http.HttpResponse:
+        t := spawn deep_recurse(1)
+        n := await t
+        return http.text(200, "{n}")
+    ).get("/ok", fn(req: web.Request) => http.text(200, "alive"))
+
+    deep_req := http.build_http_request(bytes.from_string_utf8("GET /deep HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+    child_req := http.build_http_request(bytes.from_string_utf8("GET /deep-child HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+    ok_req := http.build_http_request(bytes.from_string_utf8("GET /ok HTTP/1.1\r\nHost: localhost\r\n\r\n"), bytes.empty())!
+
+    for _ in 0..3:
+        r1 := app.serve(deep_req)
+        assert_eq(r1.status, 500)
+        r2 := app.serve(child_req)
+        assert_eq(r2.status, 500)
+        r3 := app.serve(ok_req)
+        assert_eq(r3.status, 200)
+        assert_eq(bytes.to_string_utf8(r3.body)!, "alive")
+
+test "json, toml, and yaml parser scopes reclaim nodes automatically on trap":
+    mut zero := 0
+    json_before := json.pool_live_nodes()
+    j_err := isolate_call(fn():
+        _s := json.open_scope()
+        _doc := json.parse("{{\"a\":[1,2,3],\"b\":{{\"c\":\"hello\"}}}}")
+        assert(json.pool_live_nodes() > json_before)
+        _x := 1 / zero
+    )
+    assert(j_err.contains("division by zero"))
+    assert_eq(json.pool_live_nodes(), json_before)
+
+    toml_before := toml.pool_live_nodes()
+    t_err := isolate_call(fn():
+        _s := toml.open_scope()
+        _doc := toml.parse("[section]\nname = \"pith\"\nvalues = [1, 2, 3]\n")
+        assert(toml.pool_live_nodes() > toml_before)
+        _x := 1 / zero
+    )
+    assert(t_err.contains("division by zero"))
+    assert_eq(toml.pool_live_nodes(), toml_before)
+
+    yaml_before := yaml.pool_live_nodes()
+    y_err := isolate_call(fn():
+        _s := yaml.open_scope()
+        _doc := yaml.parse("section:\n  name: pith\n  values:\n    - 1\n    - 2\n")
+        assert(yaml.pool_live_nodes() > yaml_before)
+        _x := 1 / zero
+    )
+    assert(y_err.contains("division by zero"))
+    assert_eq(yaml.pool_live_nodes(), yaml_before)

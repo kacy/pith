@@ -98,15 +98,18 @@ or fails with its diagnostic.
 ## Runtime failures in servers
 
 A runtime error inside an HTTP or gRPC handler, a streamed response
-producer, a connection takeover (such as a WebSocket loop), or a TLS
-handshake callback fails only that request or connection, and the server
-keeps running. HTTP returns 500 and gRPC returns `INTERNAL`, with the error
-message and stack trace logged to stderr and never sent in client response
-bodies. This covers
+producer, a connection takeover (such as a WebSocket loop), a TLS
+handshake callback, or a child task spawned from inside any of those fails
+only that request or connection, and the server keeps running. HTTP returns
+500 and gRPC returns `INTERNAL`, with the error message and stack trace
+logged to stderr and never sent in client response bodies. This covers
 an index out of range, a missing map key, division by zero, integer
-overflow and `.value()` on `none`. Two cases still end the process: a
-stack overflow, and a runtime error inside a task the handler spawned.
-See [docs/failure_isolation.md](docs/failure_isolation.md).
+overflow, `.value()` on `none`, allocation failures in the runtime
+allocator, and stack overflows in compiled Pith code (on x86-64 and ARM64
+Linux and macOS). Unisolated errors in `main` or plain tasks, stack
+overflows inside Rust runtime or C library frames, and internal runtime
+corruption checks (such as invalid handles or unresolved calls) still stop
+the process. See [docs/failure_isolation.md](docs/failure_isolation.md).
 
 ## Standard library defaults
 

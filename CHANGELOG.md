@@ -52,10 +52,14 @@ tiers.
 - Hardened server failure isolation: tasks spawned from isolated handlers
   (including grandchildren and `std.concurrent.Group` tasks) inherit isolation,
   re-raise traps on `await` with child backtraces, and log once when detached;
-  `std.db.postgres` and `std.db.mysql` release pinned pool connections on
-  handler traps through isolation frame cleanup hooks; and `std.web` isolates
-  route handlers inside the middleware chain so `web.access_log` and custom
-  middleware observe 500 responses and run cleanup.
+  stack overflows in compiled Pith code (via `ucontext` redirection and kernel
+  `sigreturn` on x86-64 and ARM64 Linux/macOS) and runtime allocation/layout
+  failures are contained inside isolated calls; `std.db.postgres` and
+  `std.db.mysql` release pinned pool connections and `std.json`, `std.toml`,
+  and `std.yaml` reclaim parser scopes automatically on handler traps through
+  isolation frame cleanup hooks; and `std.web` isolates route handlers inside
+  the middleware chain so `web.access_log` and custom middleware observe 500
+  responses and run cleanup.
 - Declaration and statement diagnostics now point to opening/header tokens
   instead of closing lines, and `register_declaration`/`check_declaration`
   always stamp the active declaration node so declaration errors never report

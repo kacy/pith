@@ -75,16 +75,17 @@ The error and the trace never go to the client. To turn the trace off, set
 - A `repeat` or a padding width too big to allocate
 - A `ByteBuffer` too big to allocate
 - A `WaitGroup` counter overflow
+- A stack overflow in compiled Pith code (on x86-64 and ARM64 Linux and macOS)
+- An allocation or layout failure inside the runtime allocator
 
 An index or key error inside a `T!` function is an ordinary failure, so you can
 `catch` it. [When things go wrong](book/failure.md) explains the difference.
 
 ## What still ends the process
 
-- **`main` and unisolated tasks.** Tasks spawned from `main` or from another unisolated task still exit with status 1 on a runtime error.
-- **A stack overflow**, anywhere.
-- **Running out of memory** in an ordinary allocation.
-- **A bug in Pith itself**, such as an invalid handle. Carrying on wouldn't be safe.
+- **`main` and unisolated tasks.** Tasks spawned from `main` or from another unisolated task still exit with status 1 on a runtime error, or status 2 on a stack overflow.
+- **A stack overflow inside Rust runtime or C library code.** The signal handler only unwinds back to an isolation frame when the faulting instruction is in compiled Pith code, so it never skips an internal allocator or runtime lock. A fault inside native code still exits with status 2.
+- **A bug in Pith itself**, such as an unresolved call, an invalid or freed handle, a quarantine report, or a reference-count overflow. Carrying on wouldn't be safe.
 
 Tasks spawned from inside an isolated handler (or inside `isolate_call`), including grandchildren and `std.concurrent.Group` work, inherit isolation. Awaiting a trapped child task re-raises its error and stack trace in the caller so the handler fails with `500` or `INTERNAL`. A detached or unawaited child task that traps logs its error and stack trace to stderr once and exits its task without stopping the server. `std.concurrent.Group` also isolates each unit of work so a trap releases its concurrency slot, cancels sibling tasks, and returns an error from `group.wait()`.
 
@@ -104,6 +105,9 @@ The failed handler is abandoned where it stood. Nothing in its skipped frames ru
   connection for `Tx` or `Stmt`. When a handler traps, those hooks run in reverse order
   (after mutexes are unlocked), close the pinned socket so the database rolls back the open
   transaction, and return the slot to the pool immediately.
+- **Parser scopes reclaim their nodes.** `std.json`, `std.toml`, and `std.yaml`
+  `open_scope()` register cleanup hooks while running inside an isolated call, so a trap
+  before `close_scope()` restores the task-local node pool automatically.
 - **Locks are released.** Any mutex the handler still held is unlocked. The data
   behind it might be half updated.
 - **Raw permits and counts aren't given back.** A `Semaphore` place (outside

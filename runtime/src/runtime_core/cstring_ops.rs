@@ -98,7 +98,7 @@ pub(crate) unsafe fn try_resize_cstring(text: *mut i8, new_len: usize) -> Option
 #[no_mangle]
 pub unsafe extern "C" fn pith_string_grow_unique(base: *const i8, added: i64) -> *mut i8 {
     let Ok(added) = usize::try_from(added) else {
-        runtime_fatal!("invalid allocation layout");
+        crate::failure::fail_static("invalid allocation layout");
     };
     let switches = crate::switches::get();
     let base_header = if switches & crate::switches::QUARANTINE != 0 {
@@ -120,11 +120,11 @@ pub unsafe extern "C" fn pith_string_grow_unique(base: *const i8, added: i64) ->
     // SAFETY: `header` is a validated sole-owned heap cstring header.
     let len = unsafe { cstring_data_len(header) };
     let Some(new_len) = len.checked_add(added) else {
-        runtime_fatal!("invalid allocation layout");
+        crate::failure::fail_static("invalid allocation layout");
     };
     // SAFETY: `header` is sole-owned, and its string has `len` bytes.
     let Some(header) = (unsafe { resize_block(header, len, new_len) }) else {
-        runtime_fatal!("allocation failed");
+        crate::failure::fail_static("allocation failed");
     };
     // SAFETY: `header` is sole-owned with capacity for `CSTRING_HEADER_SIZE + new_len + 1` bytes.
     unsafe {

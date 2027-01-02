@@ -17,6 +17,11 @@ import std.fs as fs
 import std.bits as bits
 from std.collections import truncate_list
 
+extern "pith":
+    fn pith_is_isolated() -> Int
+    fn pith_isolate_push_cleanup(work: fn()) -> Int
+    fn pith_isolate_pop_cleanup(token: Int)
+
 TOML_FILE_CHUNK_SIZE := 4096
 
 # largest document this parser will accept, in bytes.
@@ -31,6 +36,7 @@ pub struct TomlDecodeError:
 pub struct TomlScope:
     pub depth: Int
     pub node_mark: Int
+    cleanup_token: Int = 0
 
 fn toml_decode_fail(message: String) -> TomlDecodeError:
     return TomlDecodeError(message)
@@ -311,7 +317,16 @@ fn toml_restore_to(node_id_mark: Int):
 # before the scope closes.
 pub fn open_scope() -> TomlScope:
     open_scope_depth += 1
-    return TomlScope(open_scope_depth, next_node_id)
+    depth := open_scope_depth
+    mark := next_node_id
+    mut token := 0
+    if unsafe pith_is_isolated() != 0:
+        token = unsafe pith_isolate_push_cleanup(fn():
+            if depth <= open_scope_depth:
+                toml_restore_to(mark)
+                open_scope_depth = depth - 1
+        )
+    return TomlScope(depth, mark, token)
 
 # closes a scope opened by open_scope() and reclaims the nodes parsed inside it.
 #
@@ -321,6 +336,8 @@ pub fn open_scope() -> TomlScope:
 # from a closed scope can come back to life: node ids are never reused, so
 # reading one reports "invalid" rather than some later document's value.
 pub fn close_scope(scope: TomlScope):
+    if scope.cleanup_token != 0:
+        unsafe pith_isolate_pop_cleanup(scope.cleanup_token)
     if scope.depth > open_scope_depth:
         return
     toml_restore_to(scope.node_mark)

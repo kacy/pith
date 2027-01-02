@@ -1092,5 +1092,51 @@ mod isolation_tests {
         run_task(id);
         assert_eq!(green_await(h), Some(0));
     }
+
+    #[cfg(all(
+        not(any(pith_asan, pith_tsan)),
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))
+        )
+    ))]
+    #[test]
+    fn isolated_green_child_stack_overflow_recovers_repeatedly() {
+        let _guard = tests::PREEMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_current_worker(None);
+        crate::stack_guard::enter_thread();
+
+        #[inline(never)]
+        fn burn_stack(depth: usize) -> usize {
+            if depth == 0 {
+                return 0;
+            }
+            let mut buf = [0u8; 4096];
+            std::hint::black_box(&mut buf);
+            let sum = buf[0] as usize + depth;
+            std::hint::black_box(burn_stack(sum + 1)) + 1
+        }
+
+        extern "C" fn overflow_child(_closure: i64) -> i64 {
+            burn_stack(1) as i64
+        }
+
+        extern "C" fn parent_body(_closure: i64) -> i64 {
+            let child = crate::pith_closure_new(overflow_child as *const () as usize as i64);
+            let (child_id, child_handle) = arm_inheriting_for_test(child);
+            assert_ne!(child_handle, 0);
+            run_task(child_id);
+            green_await(child_handle).unwrap_or(0)
+        }
+
+        for _ in 0..4 {
+            let c = crate::pith_closure_new(parent_body as *const () as usize as i64);
+            let err = unsafe { crate::failure::run_isolated_closure(c) }.unwrap_err();
+            unsafe { crate::pith_closure_release(c) };
+            assert_eq!(err.message, "stack overflow");
+        }
+    }
 }
 

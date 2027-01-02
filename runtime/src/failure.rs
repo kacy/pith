@@ -784,6 +784,92 @@ unsafe fn unwind_to_frame(
     }
 }
 
+/// Prepare the innermost active isolation frame for signal-handler recovery
+/// (used by `stack_guard::on_fault` to contain stack overflows inside isolated
+/// server handlers and isolated child tasks).
+///
+/// Async-signal-safe: reads only thread-local/task state, writes only a static
+/// borrowed message and raw PC trace into `frame`, and performs zero heap
+/// allocations. Returns `Some((resume_pc, saved_sp))` when `on_fault` may
+/// redirect `ucontext_t` to `isolate_resume(saved_sp)` and return cleanly via
+/// `sigreturn`; returns `None` when unisolated or when `saved_sp` is not safely
+/// above the overflowed guard region.
+///
+/// # Safety
+/// `ctx` must be null or the kernel `ucontext_t` pointer passed to `on_fault`.
+#[cfg(not(any(pith_asan, pith_tsan)))]
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn try_prepare_signal_recovery(
+    message: &'static str,
+    ctx: *const libc::c_void,
+    bounds: Option<(usize, usize)>,
+    min_safe_sp: usize,
+) -> Option<(usize, usize)> {
+    if !CATCHES {
+        return None;
+    }
+    let frame = head();
+    if frame.is_null() {
+        return None;
+    }
+    // SAFETY: `frame` belongs to a live `pith_isolate_call` on the active stack.
+    let saved_sp = unsafe { (*frame).sp };
+    if saved_sp == 0 || saved_sp < min_safe_sp {
+        return None;
+    }
+    if let Some((low, high)) = bounds {
+        if saved_sp < low || saved_sp > high {
+            return None;
+        }
+    }
+    // Refuse re-entrant recovery if this frame is already unwinding.
+    // SAFETY: `frame` is live and exclusively accessed on the current thread.
+    if unsafe { (*frame).message.is_some() } {
+        return None;
+    }
+    // Extract faulting PC/FP once. In compiled Pith binaries, only unwind out
+    // of a stack-overflow signal when the faulting instruction is inside a
+    // compiled Pith function: a fault inside Rust runtime code or libc (such
+    // as `malloc`) could hold an internal mutex or be mid-mutation of heap
+    // metadata, so jumping past those frames would risk deadlock or corruption.
+    // SAFETY: `ctx` is null or the kernel `ucontext_t` passed to `on_fault`.
+    let pc_fp = unsafe { crate::backtrace::extract_ucontext_pc_fp(ctx) };
+    #[cfg(not(test))]
+    {
+        let Some((pc, _)) = pc_fp else {
+            return None;
+        };
+        if !crate::backtrace::is_pith_code_pc(pc) {
+            return None;
+        }
+    }
+    // SAFETY: `frame` is live; `Cow::Borrowed` does zero heap allocation.
+    unsafe {
+        (*frame).message = Some(Cow::Borrowed(message));
+        if crate::backtrace::is_enabled() {
+            let stop_sp = if crate::backtrace::is_full() {
+                0
+            } else {
+                saved_sp
+            };
+            let (initial_pc, initial_fp) = match pc_fp {
+                Some((pc, fp)) => (Some(pc), fp),
+                None => (None, 0),
+            };
+            crate::backtrace::capture_frames_into(
+                &mut (*frame).trace,
+                initial_pc,
+                initial_fp,
+                bounds,
+                stop_sp,
+            );
+            (*frame).has_trace = true;
+        }
+    }
+    Some((isolate_resume as *const () as usize, saved_sp))
+}
+
 /// Same as [`fail_static`], accepting an optional signal `ucontext_t` pointer
 /// so a `SIGILL` handler unwinds from the faulting instruction and frame.
 #[cold]
@@ -1461,5 +1547,70 @@ mod tests {
             .to_string();
         unsafe { crate::runtime_core::pith_cstring_release(bt_ptr) };
         assert!(bt.contains("at child_worker (app.pith:42)"), "got bt: {bt}");
+    }
+
+    #[test]
+    fn isolated_allocation_errors_are_contained() {
+        extern "C" fn alloc_fail(_closure: i64) -> i64 {
+            // SAFETY: runtime error trap is caught by the enclosing isolation frame.
+            unsafe { crate::runtime_core::pith_runtime_error(crate::runtime_core::ERR_ALLOC_FAILED) }
+        }
+        extern "C" fn layout_fail(_closure: i64) -> i64 {
+            // SAFETY: runtime error trap is caught by the enclosing isolation frame.
+            unsafe {
+                crate::runtime_core::pith_runtime_error(crate::runtime_core::ERR_INVALID_LAYOUT)
+            }
+        }
+
+        let c1 = crate::pith_closure_new(alloc_fail as *const () as usize as i64);
+        let err1 = unsafe { run_isolated_closure(c1) }.unwrap_err();
+        unsafe { crate::pith_closure_release(c1) };
+        assert_eq!(err1.message, "allocation failed");
+
+        let c2 = crate::pith_closure_new(layout_fail as *const () as usize as i64);
+        let err2 = unsafe { run_isolated_closure(c2) }.unwrap_err();
+        unsafe { crate::pith_closure_release(c2) };
+        assert_eq!(err2.message, "invalid allocation layout");
+    }
+
+    #[cfg(all(
+        not(any(pith_asan, pith_tsan)),
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))
+        )
+    ))]
+    #[test]
+    fn isolated_stack_overflow_recovers_repeatedly_on_os_thread() {
+        #[inline(never)]
+        fn burn_stack(depth: usize) -> usize {
+            if depth == 0 {
+                return 0;
+            }
+            let mut buf = [0u8; 4096];
+            std::hint::black_box(&mut buf);
+            let sum = buf[0] as usize + depth;
+            std::hint::black_box(burn_stack(sum + 1)) + 1
+        }
+
+        extern "C" fn overflow_body(_closure: i64) -> i64 {
+            burn_stack(1) as i64
+        }
+
+        std::thread::Builder::new()
+            .name(String::from("pith-iso-so-test"))
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                crate::stack_guard::enter_thread();
+                for _ in 0..4 {
+                    let c = crate::pith_closure_new(overflow_body as *const () as usize as i64);
+                    let err = unsafe { run_isolated_closure(c) }.unwrap_err();
+                    unsafe { crate::pith_closure_release(c) };
+                    assert_eq!(err.message, "stack overflow");
+                }
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("join test thread");
     }
 }

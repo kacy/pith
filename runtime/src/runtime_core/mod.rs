@@ -58,10 +58,11 @@ pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
         ERR_BUFFER_TOO_LARGE => "byte buffer allocation failed",
         _ => "runtime error",
     };
-    // a failed allocation and a compiler bug stop the program wherever they
-    // happen. the rest are program errors, which an isolated call (an http
-    // handler, a grpc method) survives: see `failure`.
-    if matches!(code, ERR_ALLOC_FAILED..=ERR_UNRESOLVED_CALL) {
+    // a compiler bug stops the program wherever it happens. allocation
+    // failures and program errors go through `failure::fail_static` (zero
+    // heap allocation), so an isolated server handler fails only that
+    // request while unisolated code prints the error and exits with status 1.
+    if code == ERR_UNRESOLVED_CALL {
         runtime_fatal!("{message}");
     }
     crate::failure::fail_static(message)
@@ -79,7 +80,7 @@ pub extern "C" fn pith_array_index_error(index: i64, count: i64) {
 pub(crate) fn pith_layout(size: usize, align: usize) -> Layout {
     match Layout::from_size_align(size, align) {
         Ok(layout) => layout,
-        Err(_) => runtime_fatal!("invalid allocation layout"),
+        Err(_) => crate::failure::fail_static("invalid allocation layout"),
     }
 }
 
@@ -87,7 +88,7 @@ pub(crate) unsafe fn pith_alloc(layout: Layout) -> *mut u8 {
     // SAFETY: Caller guarantees `layout` has non-zero size.
     let ptr = unsafe { alloc(layout) };
     if ptr.is_null() {
-        runtime_fatal!("allocation failed");
+        crate::failure::fail_static("allocation failed");
     }
     ptr
 }

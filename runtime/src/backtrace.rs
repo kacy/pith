@@ -322,6 +322,7 @@ pub(crate) struct CapturedTrace {
 }
 
 impl CapturedTrace {
+    #[cfg(test)]
     pub(crate) const fn empty() -> Self {
         Self {
             head_pcs: [0; MAX_HEAD_FRAMES],
@@ -481,6 +482,14 @@ pub(crate) unsafe fn extract_ucontext_pc_fp(ctx: *const libc::c_void) -> Option<
     }
 }
 
+/// Whether `pc` falls inside a compiled Pith function recorded in the active
+/// symbol table. Async-signal-safe (wait-free atomic load + binary search).
+#[cfg(not(any(pith_asan, pith_tsan)))]
+#[inline]
+pub(crate) fn is_pith_code_pc(pc: usize) -> bool {
+    active_symtab().is_some_and(|desc| find_sym_entry(desc, pc, false).is_some())
+}
+
 /// Active stack `[low, high)` bounds for the currently executing green task or
 /// OS thread. Async-signal-safe when `allow_lazy_query == false`.
 pub(crate) fn active_stack_bounds(allow_lazy_query: bool) -> Option<(usize, usize)> {
@@ -490,7 +499,10 @@ pub(crate) fn active_stack_bounds(allow_lazy_query: bool) -> Option<(usize, usiz
     crate::stack_guard::current_thread_stack_bounds(allow_lazy_query)
 }
 
-/// Capture Pith frames starting from `(initial_pc, initial_fp)` within `[low, high)`.
+/// Initialize `out` in place and capture Pith frames starting from
+/// `(initial_pc, initial_fp)` within `[low, high)`. Writing directly into the
+/// caller's `MaybeUninit<CapturedTrace>` avoids placing a ~700-byte temporary
+/// on an alternate signal stack.
 ///
 /// - When `initial_pc` is `Some(pc)` (from a signal `ucontext_t`), `pc` is
 ///   treated as an exact faulting instruction address rather than a return
@@ -499,18 +511,24 @@ pub(crate) fn active_stack_bounds(allow_lazy_query: bool) -> Option<(usize, usiz
 ///   enclosing `isolate_enter` boundary).
 ///
 /// Async-signal-safe: performs no heap allocations and acquires no locks.
-pub(crate) fn capture_frames(
+pub(crate) fn capture_frames_into(
+    out: &mut std::mem::MaybeUninit<CapturedTrace>,
     initial_pc: Option<usize>,
     initial_fp: usize,
     bounds: Option<(usize, usize)>,
     stop_sp: usize,
-) -> CapturedTrace {
-    let mut trace = CapturedTrace::empty();
+) {
+    // SAFETY: Every field of `CapturedTrace` is a zero-initializable scalar or
+    // array whose all-zero bit pattern equals `CapturedTrace::empty()`.
+    let trace = unsafe {
+        std::ptr::write_bytes(out.as_mut_ptr(), 0, 1);
+        out.assume_init_mut()
+    };
     let Some(desc) = active_symtab() else {
-        return trace;
+        return;
     };
     if desc.chain().all(|desc| desc.syms().is_empty()) {
-        return trace;
+        return;
     }
 
     let mut known_pith = [0usize; 64];
@@ -523,10 +541,10 @@ pub(crate) fn capture_frames(
     }
 
     let Some((low, high)) = bounds else {
-        return trace;
+        return;
     };
     if low == 0 || low >= high {
-        return trace;
+        return;
     }
 
     let mut fp = initial_fp;
@@ -570,8 +588,21 @@ pub(crate) fn capture_frames(
         fp = next_fp;
         steps += 1;
     }
+}
 
-    trace
+/// Capture Pith frames starting from `(initial_pc, initial_fp)` within `[low, high)`.
+///
+/// Async-signal-safe: performs no heap allocations and acquires no locks.
+pub(crate) fn capture_frames(
+    initial_pc: Option<usize>,
+    initial_fp: usize,
+    bounds: Option<(usize, usize)>,
+    stop_sp: usize,
+) -> CapturedTrace {
+    let mut out = std::mem::MaybeUninit::uninit();
+    capture_frames_into(&mut out, initial_pc, initial_fp, bounds, stop_sp);
+    // SAFETY: `capture_frames_into` always initializes `out`.
+    unsafe { out.assume_init() }
 }
 
 #[inline]
@@ -1253,6 +1284,13 @@ mod tests {
         assert!(resolve_pc_in(&desc, 0x2050, false).is_none());
         assert!(resolve_pc_in(&desc, 0x3000, false).is_none());
         assert!(resolve_pc_in(&desc, 0x5030, false).is_none());
+        #[cfg(not(any(pith_asan, pith_tsan)))]
+        {
+            assert!(is_pith_code_pc(0x2010));
+            assert!(is_pith_code_pc(0x5000));
+            assert!(!is_pith_code_pc(0x1fff));
+            assert!(!is_pith_code_pc(0x3000));
+        }
 
         // Restore previous globals so other tests in the process are unaffected.
         SYMTAB_DESC.store(prev_symtab, Ordering::Release);

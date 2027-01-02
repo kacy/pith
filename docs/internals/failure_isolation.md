@@ -40,13 +40,16 @@ never stops the process on its own.
 | A `String` too long to allocate (`repeat`, `pad_left`, `pad_right`, `random_string`, the padding of `{x:>10}`) | `pith_string_new` in `strings/mod.rs`, through `fail_static`. A `repeat` whose length isn't an `Int` is an integer overflow in `std/runtime/new_text.pith` |
 | `ByteBuffer` capacity allocation failure | Recoverable failure via `fail_static`, caught by `isolate_call` |
 | `WaitGroup` counter overflow | An integer overflow in `std/runtime/sync.pith` |
+| Stack overflow in compiled Pith code (x86-64 and ARM64 Linux/macOS) | `stack_guard::on_fault` checks the guard range, verifies via `failure::try_prepare_signal_recovery` that an isolation frame sits safely above the guard and that the faulting PC is inside compiled Pith code (`backtrace::is_pith_code_pc`), writes `"stack overflow"` and raw trace frames in place into `Frame` with zero heap allocation, and redirects `ucontext_t` to `isolate_resume(saved_sp)` so returning from `on_fault` leaves `sigaltstack` via a real kernel `sigreturn` |
+| Runtime allocation or layout failure (`ERR_ALLOC_FAILED`, `ERR_INVALID_LAYOUT`, `pith_alloc`, `pith_layout`, string and struct allocators) | `failure::fail_static("allocation failed")` or `failure::fail_static("invalid allocation layout")` (zero heap allocation, no runtime mutexes held across callers) |
 
-The other `exit(1)` sites in the runtime stay as they are: general allocator
-OOM outside those fallible paths, an invalid layout, a call the compiler could
-not resolve (codes 3, 4 and 5), an invalid or freed handle, a type mismatch
-between a collection and the operation the compiler emitted for it, and the
-quarantine report. Those are out-of-memory conditions, compiler bugs, or memory
-corruption, and continuing past them is not safe.
+The remaining `exit(1)` and `exit(2)` sites in the runtime stay fatal: a call
+the compiler could not resolve (code 5), an invalid or freed handle, a type
+mismatch between a collection and the operation the compiler emitted for it, a
+reference-count overflow, a quarantine report, and a stack overflow whose fault
+occurs inside Rust runtime or C library code (where unwinding could skip an
+internal mutex or leave heap metadata mid-update). Continuing past any of those
+is not safe.
 
 ## How handlers run
 
@@ -294,8 +297,10 @@ symbolized only after `isolate_resume` returns to normal execution.
 - **`defer` blocks in the skipped frames do not run.** General local resources
   (files, temporary directories, custom handles) opened inside skipped frames
   are not closed by `defer`. `std.db.postgres` and `std.db.mysql` pinned
-  connections (`Tx` and `Stmt`) are recovered via `Frame` cleanup hooks, so
-  handler traps do not exhaust database pools. In `std.web`, route handlers are
+  connections (`Tx` and `Stmt`) and `std.json`, `std.toml`, and `std.yaml`
+  parser scopes (`open_scope()`) are recovered via `Frame` cleanup hooks, so
+  handler traps do not exhaust database pools or leave task-local parser pools
+  pinned open. In `std.web`, route handlers are
   isolated at the leaf of the middleware chain, so `web.access_log`, group
   middleware, and custom middleware still see the 500 and run their post-`next(req)`
   cleanup; `observe` and `circuit` also isolate `next(req)` internally so traps
@@ -313,12 +318,13 @@ symbolized only after `isolate_resume` returns to normal execution.
 ## Boundaries and limitations
 
 - A runtime error in `main` or in a task spawned outside any isolated call still
-  exits with status 1.
-- A stack overflow still ends the process. It is reported from a signal
-  handler on the alternate stack, and resuming from there is a separate
-  problem.
-- General allocator OOM outside the fallible paths above, code 3, 4 and 5
-  errors, and invalid-handle reports still exit.
+  exits with status 1 (or status 2 for a stack overflow).
+- A stack overflow inside Rust runtime or C library frames still exits with
+  status 2, because unwinding out of an arbitrary native frame could leave an
+  internal mutex or allocator lock held. On targets other than x86-64 and ARM64
+  Linux/macOS, all stack overflows still exit with status 2.
+- Compiler and memory-safety aborts (code 5 unresolved calls, invalid or freed
+  handles, refcount overflow, quarantine reports) still exit unconditionally.
 - The server's own framing runs outside the request frame. Streamed response
   producers (HTTP/1.1 and HTTP/2), connection takers such as WebSocket loops
   (`run_connection_taker`), and TLS handshake callbacks (`with_verify_connection`
@@ -326,9 +332,9 @@ symbolized only after `isolate_resume` returns to normal execution.
   so a runtime error there fails only that stream or connection rather than the
   process.
 - General local ARC allocations and `defer` blocks in skipped frames still leak
-  or do not run. Only held mutexes and registered `Frame` cleanup hooks (such as
-  `std.db.postgres` and `std.db.mysql` `Pin` connections) are automatically
-  recovered.
+  or do not run. Only held mutexes and registered `Frame` cleanup hooks
+  (`std.db.postgres` and `std.db.mysql` `Pin` connections, and `std.json`,
+  `std.toml`, and `std.yaml` parser scopes) are automatically recovered.
 - A raw `Semaphore` permit (outside `std.concurrent.Group`), a `WaitGroup` count,
   or a channel the handler was in the middle of using is not repaired.
 - A mutex unlocked by another task while the failed handler's frame still

@@ -21,6 +21,11 @@ import std.fs as fs
 import std.bytes as bytes
 from std.collections import truncate_list
 
+extern "pith":
+    fn pith_is_isolated() -> Int
+    fn pith_isolate_push_cleanup(work: fn()) -> Int
+    fn pith_isolate_pop_cleanup(token: Int)
+
 YAML_FILE_CHUNK_SIZE := 4096
 
 # ===============================================================
@@ -67,6 +72,7 @@ pub struct YamlScope:
     pub node_mark: Int
     pub map_mark: Int
     pub seq_mark: Int
+    cleanup_token: Int = 0
 
 fn yaml_decode_fail(message: String) -> YamlDecodeError:
     return YamlDecodeError(message)
@@ -242,7 +248,18 @@ fn yaml_restore_to(node_id_mark: Int, map_flat_mark: Int, seq_flat_mark: Int):
 # scope closes.
 pub fn open_scope() -> YamlScope:
     open_scope_depth += 1
-    return YamlScope(open_scope_depth, next_node_id, map_keys_flat.len(), seq_items_flat.len())
+    depth := open_scope_depth
+    node_mark := next_node_id
+    map_mark := map_keys_flat.len()
+    seq_mark := seq_items_flat.len()
+    mut token := 0
+    if unsafe pith_is_isolated() != 0:
+        token = unsafe pith_isolate_push_cleanup(fn():
+            if depth <= open_scope_depth:
+                yaml_restore_to(node_mark, map_mark, seq_mark)
+                open_scope_depth = depth - 1
+        )
+    return YamlScope(depth, node_mark, map_mark, seq_mark, token)
 
 # closes a scope opened by open_scope() and reclaims the nodes parsed inside.
 #
@@ -252,6 +269,8 @@ pub fn open_scope() -> YamlScope:
 # from a closed scope can come back to life: node ids are never reused, so
 # reading one reports "invalid" rather than some later document's value.
 pub fn close_scope(scope: YamlScope):
+    if scope.cleanup_token != 0:
+        unsafe pith_isolate_pop_cleanup(scope.cleanup_token)
     if scope.depth > open_scope_depth:
         return
     yaml_restore_to(scope.node_mark, scope.map_mark, scope.seq_mark)

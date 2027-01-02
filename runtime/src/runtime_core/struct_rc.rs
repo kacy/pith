@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 #[cold]
 #[inline(never)]
 fn struct_invalid_layout_exit() -> ! {
-    runtime_fatal!("invalid allocation layout");
+    crate::failure::fail_static("invalid allocation layout");
 }
 
 #[cold]
@@ -19,7 +19,7 @@ fn struct_alloc_zeroed(total: usize) -> *mut u8 {
     // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
     let allocated = unsafe { std::alloc::alloc_zeroed(layout) };
     if allocated.is_null() {
-        runtime_fatal!("allocation failed");
+        crate::failure::fail_static("allocation failed");
     }
     allocated
 }
@@ -30,7 +30,7 @@ fn struct_alloc_uninit(total: usize) -> *mut u8 {
     // SAFETY: `total >= STRUCT_HEADER + 8 > 0`, so `layout` has non-zero size.
     let allocated = unsafe { std::alloc::alloc(layout) };
     if allocated.is_null() {
-        runtime_fatal!("allocation failed");
+        crate::failure::fail_static("allocation failed");
     }
     allocated
 }

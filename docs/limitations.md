@@ -58,14 +58,16 @@ edges](book/rough-edges.md).
   Division by zero and integer overflow exit either way. To avoid the question, use
   `xs.get(i)` and `m.get(k)`, which return an optional.
 
-  In an HTTP, WebSocket or gRPC handler, a crash like these ends only that request, and
-  the server keeps going. The client gets a 500, or `INTERNAL` from gRPC, or a closed
+  In an HTTP, WebSocket or gRPC handler, a crash like these (including stack overflows in
+  compiled Pith code and runtime allocation failures) ends only that request, and the
+  server keeps going. The client gets a 500, or `INTERNAL` from gRPC, or a closed
   connection. Tasks spawned by the handler (including `std.concurrent.Group` tasks) inherit
-  that isolation, locks and pinned `std.db.postgres`/`std.db.mysql` pool connections are
-  released, and `std.web` middleware sees the 500 response. General `defer` lines and
-  handler-local allocations are still skipped. A crash in `main` or an unisolated task
-  stops the program, and so do a stack overflow and running out of memory. [Failure
-  isolation](failure_isolation.md) has the details.
+  that isolation, locks, pinned `std.db.postgres`/`std.db.mysql` pool connections, and
+  `std.json`/`std.toml`/`std.yaml` parser scopes are cleaned up, and `std.web` middleware
+  sees the 500 response. General `defer` lines and handler-local allocations are still
+  skipped. A crash in `main` or an unisolated task still stops the program, as does a
+  stack overflow inside native Rust or C library frames or an internal safety abort.
+  [Failure isolation](failure_isolation.md) has the details.
 - **A local spelled like an import alias hides the module in its scope**. After
   `import std.text as text`, a parameter called `text` is the parameter, so `text.len()`
   is its length. A module global with that name doesn't hide it. There's one odd case: a

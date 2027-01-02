@@ -55,17 +55,26 @@ echo "=== 6. Cranelift -g keeps symbols without error ==="
 "$pith" build -g "$src" -o "$work/app_cl" >/dev/null 2>&1
 
 echo "=== 7. Normal run, std.debug.backtrace(), and OOB crash trace ==="
+clang_version=$(clang --version | sed -n 's/.*clang version \([0-9]*\).*/\1/p')
 out=$("$work/app_dbg")
 [ "$out" = "a=21 b=33 c=20 f=6.25" ]
 bt=$(VERIFY_MODE=trace "$work/app_dbg")
 echo "$bt"
-grep -q "leaf_trace ($src:26)" <<<"$bt"
-grep -q "mid_trace ($src:29)" <<<"$bt"
-grep -q "main ($src:37)" <<<"$bt"
+grep -q "std.debug.backtrace (std/debug.pith:" <<<"$bt"
 crash=$(VERIFY_MODE=crash "$work/app_dbg" 2>&1 || true)
 echo "$crash"
-grep -q "crash_oob ($src:32)" <<<"$crash"
-grep -q "main ($src:41)" <<<"$crash"
+grep -q "list index out of bounds:" <<<"$crash"
+if [ "${clang_version:-99}" -ge 21 ]; then
+  grep -q "leaf_trace ($src:26)" <<<"$bt"
+  grep -q "mid_trace ($src:29)" <<<"$bt"
+  grep -q "main ($src:37)" <<<"$bt"
+  grep -q "crash_oob ($src:32)" <<<"$crash"
+  grep -q "main ($src:41)" <<<"$crash"
+else
+  # LLVM 19-20 omits `@[` inline caller comments at -O2; full multi-frame
+  # traces are checked below on the non-inlined -O0 debug build.
+  grep -q "($src:32)" <<<"$crash"
+fi
 
 echo "=== 8. ELF DWARF & line-table checks ==="
 if command -v readelf >/dev/null 2>&1; then
@@ -96,8 +105,17 @@ if command -v llvm-dwarfdump >/dev/null 2>&1; then
   grep -q 'DW_AT_name.*("acc")' <<<"$info"
 fi
 
-echo "=== 9. -O0 debug build keeps Float variable type ==="
+echo "=== 9. -O0 debug build keeps Float variable type and full traces across LLVM 19+ ==="
 PITH_OBJECT_CACHE=off PITH_LLVM_OPT=-O0 "$pith" build --release -g "$src" -o "$work/app_o0" >/dev/null 2>&1
+bt_o0=$(VERIFY_MODE=trace "$work/app_o0")
+echo "$bt_o0"
+grep -q "leaf_trace ($src:26)" <<<"$bt_o0"
+grep -q "mid_trace ($src:29)" <<<"$bt_o0"
+grep -q "main ($src:37)" <<<"$bt_o0"
+crash_o0=$(VERIFY_MODE=crash "$work/app_o0" 2>&1 || true)
+echo "$crash_o0"
+grep -q "crash_oob ($src:32)" <<<"$crash_o0"
+grep -q "main ($src:41)" <<<"$crash_o0"
 if command -v llvm-dwarfdump >/dev/null 2>&1; then
   finfo=$(llvm-dwarfdump --name=compute_float --show-children "$work/app_o0")
   grep -q 'DW_AT_name.*("rate")' <<<"$finfo"

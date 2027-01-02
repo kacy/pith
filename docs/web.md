@@ -217,7 +217,8 @@ last value.
 
 ### JSON attributes and payload-carrying enums
 
-Struct declarations, fields, enum declarations, and enum variants accept `@json(...)`:
+Struct declarations, fields, enum declarations, and enum variants accept `@json(...)`
+(see [JSON](json.md) for full examples, DOM pool APIs, and scalar scanners):
 
 - On a struct: `@json(deny_unknown)` rejects unexpected keys in `json.decode` / `json.decode_text`.
 - On a struct field:

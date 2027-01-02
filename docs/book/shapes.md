@@ -149,5 +149,33 @@ fn main():
 
 `lookout` sticks to plain functions, mostly to keep the examples short.
 
+## Comparing, hashing, and printing structs
+
+By default, `==` on two structs checks whether they are the same handle in memory. Add
+`@derive(Eq, Hash, Debug)` when you want value equality, hashing for map and set keys,
+or structured debug output:
+
+```pith
+@derive(Eq, Hash, Debug)
+struct Site:
+    name: String
+    slow_after: Int = 500
+
+fn main():
+    a := Site(name: "shop")
+    b := Site(name: "shop")
+    print("{a == b}")
+    print(a.debug())
+```
+
+```
+true
+Site(name: "shop", slow_after: 500)
+```
+
+[Structural equality, derives, and attributes](../derives.md) covers `@derive`,
+`@debug(redact)`, and deeply immutable map keys. [JSON](../json.md) covers `@json(...)`
+field attributes and encoding payload-carrying enums.
+
 You can now describe a site that's down. Next: what to do when the program
 itself hits trouble.

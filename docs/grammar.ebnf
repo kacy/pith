@@ -107,8 +107,15 @@ import_list   = import_name , { "," , import_name }
 
 import_name   = IDENT , [ "as" , IDENT ] ;
 
+(* attributes attach on lines above structs, struct fields, enums, and variants *)
+attribute     = "@" , IDENT
+              , [ "(" , [ attr_arg , { "," , attr_arg } , [ "," ] ] , ")" ]
+              , NEWLINE ;
+attr_arg      = ( IDENT | KEYWORD )
+              , [ "=" , ( STRING_LIT | IDENT | "true" | "false" | INT_LIT ) ] ;
+
 (* a top-level binding may be marked `threadlocal` for per-os-thread storage *)
-top_level_decl = [ "pub" ] , ( fn_decl
+top_level_decl = { attribute } , [ "pub" ] , ( fn_decl
                               | struct_decl
                               | enum_decl
                               | interface_decl
@@ -171,14 +178,14 @@ struct_decl   = "struct" , IDENT , [ generic_params ] , ":" , NEWLINE
 struct_guard  = "guard" , IDENT , ":" , NEWLINE
               , INDENT , { struct_field NEWLINE } , DEDENT ;
 
-struct_field  = [ "pub" ] , [ "mut" ] , [ "weak" ] , [ "frozen" ] , IDENT , ":" , type_expr
-              , [ "=" , expression ] ;
+struct_field  = { attribute } , [ "pub" ] , [ "mut" ] , [ "weak" ] , [ "frozen" ]
+              , IDENT , ":" , type_expr , [ "=" , expression ] ;
 
 (* enums — algebraic data types *)
 enum_decl     = "enum" , IDENT , [ generic_params ] , ":" , NEWLINE
               , INDENT , { enum_variant NEWLINE } , DEDENT ;
 
-enum_variant  = IDENT , [ "(" , type_list , ")" ] ;
+enum_variant  = { attribute } , IDENT , [ "(" , type_list , ")" ] ;
 
 type_list     = type_expr , { "," , type_expr } ;
 

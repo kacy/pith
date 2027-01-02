@@ -110,7 +110,7 @@ Free builtins (no import):
   abs(Int)->Int min(Int,Int)->Int max(Int,Int)->Int clamp(Int,Int,Int)->Int chr(Int)->String ord(String)->Int
   sqrt/floor/ceil/round(Float)->Float pow(Float,Float)->Float fmt_float(Float,Int)->String
   bit_and/bit_or/bit_xor/bit_shl/bit_shr/bit_rotl32/bit_rotr32/bit_rotl64/bit_rotr64(Int,Int)->Int bit_not(Int)->Int
-  assert(Bool) assert_eq(a,b) assert_ne(a,b) skip_test(String)
+  assert(Bool) assert_eq(a,b) assert_ne(a,b) skip_test(String) debug(x)->String
   Mutex() WaitGroup() Semaphore(Int) AtomicInt(Int)
 String (byte-indexed; interpolation "{expr}" "{val:08.2}"):
   .len()->Int .is_empty()->Bool .trim()->String .to_upper()->String .to_lower()->String .to_string()->String
@@ -121,7 +121,7 @@ String (byte-indexed; interpolation "{expr}" "{val:08.2}"):
   .substring(Int,Int)->String .replace(String,String)->String .repeat(Int)->String
   .pad_left(Int,String)->String .pad_right(Int,String)->String .chars()->List[String] .get(Int)->String? .pointer()->Pointer
 Bytes & std.bytes:
-  .len()->Int .is_empty()->Bool .slice(Int,Int)->Bytes .concat(Bytes)->Bytes .to_string_utf8()->String! .pointer()->Pointer
+  .len()->Int .is_empty()->Bool .get(Int)->Int? .slice(Int,Int)->Bytes .concat(Bytes)->Bytes .to_string_utf8()->String! .pointer()->Pointer
   std.bytes: empty() from_string_utf8(String)->Bytes get(Bytes,Int)->Int eq(Bytes,Bytes)->Bool
              decode_utf8(Bytes)->String!Utf8DecodeError to_string_lossy(Bytes)->String buffer()->ByteBuffer
 List[T] / Map[K,V] / Set[T] / Array[T,N] (Map K & Set T: Int|sized ints|Bool|unit enum|Pointer|String|Bytes|immutable @derive(Eq,Hash) struct/enum):
@@ -231,7 +231,7 @@ Installs to `~/.pith` (`PITH_HOME` to override, `PITH_VERSION=v0.2.21` to pin, `
 
 | Need | Command / Path |
 |---|---|
-| Offline topic guide | `pith doc <topic>` (`pith doc` lists all ~46 guides: `idiomatic_pith`, `STYLE`, `errors`, `limitations`, `ownership`, `defer`, `concurrency`, `guarded_locking`, `arrays`, `interface_values`, `c`, `numbers`, `testing`, `packages`, `web`, `db`, `tls`, `grpc`, `auth`, `oauth2`, `telemetry`, `resilience`, `tui`, `markdown`, `xml`, `yaml`) |
+| Offline topic guide | `pith doc <topic>` (`pith doc` lists all guides: `idiomatic_pith`, `STYLE`, `errors`, `limitations`, `derives`, `json`, `ownership`, `defer`, `concurrency`, `guarded_locking`, `arrays`, `interface_values`, `c`, `numbers`, `testing`, `packages`, `web`, `db`, `tls`, `grpc`, `auth`, `oauth2`, `telemetry`, `resilience`, `tui`, `markdown`, `xml`, `yaml`) |
 | Search `std` APIs | `pith doc search <query>` or `pith doc --json std/<module>.pith` |
 | Inspect a package / dep | `pith package context [pkg]` or `pith package inspect [pkg] [--api\|--files]` |
 | Error code details | `pith doc errors` (grep `### E<nnn>`) |

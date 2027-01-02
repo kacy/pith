@@ -72,11 +72,12 @@ fn main() -> Int!:
 Enums carry payloads, and `match` takes them apart. `T!` is a result type:
 `fail` returns an error, `!` passes one up to the caller, and `catch`
 supplies a fallback. There is no null and there are no exceptions. An
-out-of-range index or a missing map key becomes an error inside a function
-that returns `T!`, and stops the process anywhere else. Integer arithmetic
-traps on overflow at every width, and so do integer conversions, `abs`,
-`Float.to_int` and shift counts outside 0 to 63. The `wrapping_*` methods
-opt out ([docs/numbers.md](docs/numbers.md)).
+out-of-range index, a missing map key via `m[k]`, or a direct unwrap of an
+empty optional or failed result always traps; use `.get(i)` across `List`,
+`Map`, `String`, `Bytes`, and `Array` when a miss is expected. Integer
+arithmetic traps on overflow at every width, and so do integer conversions,
+`abs`, `Float.to_int` and shift counts outside 0 to 63. The `wrapping_*`
+methods opt out ([docs/numbers.md](docs/numbers.md)).
 
 To learn the language from the start, read [the Pith book](docs/book/README.md).
 It is short, and it builds one program from the first line to a running server.

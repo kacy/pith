@@ -111,7 +111,8 @@ There's more, such as `dedent`, `indent`, `capitalize`, `center`, `zfill` and `r
 ## Work with bytes
 
 `raw[i]` gives you a byte as an `Int`, from 0 to 255. Go past the end and the program stops.
-`bytes.get(raw, i)` returns 0 there instead.
+`raw.get(i)` returns `Int?` (`none` when out of bounds), and `bytes.get(raw, i)` returns 0
+there instead.
 
 `Bytes` never change. You also have `bytes.empty()`, `bytes.len(data)`,
 `bytes.is_empty(data)`, `bytes.slice(data, start, end)`, `bytes.concat(a, b)`,

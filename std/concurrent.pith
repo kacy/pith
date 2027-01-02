@@ -114,24 +114,52 @@ fn mark_context(done_ch: Channel[Bool], err: AtomicInt, code: Int):
     if err.compare_set(0, code):
         done_ch.close()
 
+# carries the result of one group unit out of the isolate_call closure without
+# touching threadlocals (which would mark values shared).
+struct GroupWorkBox:
+    mut ok: Bool
+    mut value: Int
+    mut err: String
+
 # one unit of group work. the permit is taken here rather than in go() so that
 # submitting to a full group does not block the submitting task — a group holds
 # its backlog instead of pushing it back onto the caller.
+#
+# each unit runs inside isolate_call so a runtime trap releases its semaphore
+# permit, cancels the group's context, logs its trace, and reports an ordinary
+# failure instead of deadlocking waiting siblings or stopping the process.
 #
 # a failure cancels the group's context before the error is reported, so the
 # siblings learn about it while this task is still unwinding rather than after
 # wait() has collected everything.
 fn run_group_task(work: fn() -> Int!, token: CancelToken, slots: Semaphore, failure: GroupFailure) -> Int!:
     slots.acquire()
-    outcome := work()
+    box := GroupWorkBox(ok: false, value: 0, err: "")
+    trap := isolate_call(fn():
+        outcome := work()
+        if outcome.is_err:
+            box.err = outcome.err
+        else:
+            box.ok = true
+            box.value = outcome.ok
+    )
     slots.release()
-    if outcome.is_err:
+    if trap != "":
+        bt := backtrace_last_error()
+        print_err("pith runtime error in group task: {trap}")
+        if bt != "":
+            print_err(bt)
+        msg := "runtime error: {trap}"
+        failure.record(msg)
+        token.cancel()
+        fail msg
+    if not box.ok:
         # recorded before the cancel, so a sibling that stops because of the
         # cancel cannot be mistaken for the cause of it.
-        failure.record(outcome.err)
+        failure.record(box.err)
         token.cancel()
-        fail outcome.err
-    return outcome.ok
+        fail box.err
+    return box.value
 
 fn after_worker(ch: Channel[Int], ms: Int):
     time.delay(ms)
@@ -530,6 +558,54 @@ test "a limited group runs no more than its permits at once":
     assert(peak <= 2)
     # and it really did overlap, rather than serialising by accident
     assert(peak >= 1)
+
+fn group_test_traps_div_zero() -> Int!:
+    mut zero := 0
+    return 1 / zero
+
+fn group_test_trap_none() -> Int:
+    missing: Int? := none
+    return missing.value()
+
+fn group_test_traps_none_value() -> Int!:
+    return group_test_trap_none()
+
+fn group_test_runs_after_cancel(ctx: Context, ran: AtomicInt) -> Int!:
+    ran.fetch_add(1)
+    if ctx.is_cancelled():
+        fail "cancelled sibling"
+    return 1
+
+test "a trapping group unit releases its permit, cancels siblings, and reports an error":
+    ran := AtomicInt(0)
+    g := group_limited(background(), 1)
+    ctx := g.ctx
+    g.go(group_test_traps_div_zero)
+    g.go(fn() => group_test_runs_after_cancel(ctx, ran))
+
+    outcome := g.wait()
+    assert(outcome.is_err)
+    assert(outcome.err.contains("division by zero"))
+    assert(g.ctx.is_cancelled())
+    # the second unit could only acquire the single permit because the trapping unit released it
+    assert_eq(ran.load(), 1)
+
+test "a trapping group unit inside an isolated call is contained as a group error":
+    ran := AtomicInt(0)
+    mut err_out: List[String] := []
+    outer_trap := isolate_call(fn():
+        g := group_limited(background(), 1)
+        ctx := g.ctx
+        g.go(group_test_traps_none_value)
+        g.go(fn() => group_test_runs_after_cancel(ctx, ran))
+        outcome := g.wait()
+        if outcome.is_err:
+            err_out.push(outcome.err)
+    )
+    assert_eq(outer_trap, "")
+    assert_eq(err_out.len(), 1)
+    assert(err_out[0].contains("runtime error:"))
+    assert_eq(ran.load(), 1)
 
 test "a group limit below one is clamped rather than deadlocking":
     g := group_limited(background(), 0)

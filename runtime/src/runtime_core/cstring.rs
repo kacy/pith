@@ -93,7 +93,7 @@ pub(super) fn cstring_alloc_size_checked(data_len: usize) -> Option<usize> {
 pub(super) fn cstring_alloc_size(data_len: usize) -> usize {
     match cstring_alloc_size_checked(data_len) {
         Some(size) => size,
-        None => runtime_fatal!("invalid allocation layout"),
+        None => crate::failure::fail_static("invalid allocation layout"),
     }
 }
 

@@ -145,17 +145,32 @@ export PATH="$PWD/$name/bin:$PATH"
 The LLVM backend is newer than the default one. If a program behaves differently
 with `--release`, that is a bug, and a report is welcome.
 
+### Debug info
+
+Add `-g` or `--debug` (or set `PITH_DEBUG_INFO=1`) on an LLVM build to include DWARF debug
+info for `gdb`, `lldb`, `addr2line`, and profilers while keeping Pith's runtime stack traces:
+
+```sh
+pith build --release -g app.pith
+PITH_LLVM_OPT=-O0 pith build --release -g app.pith   # unoptimized for stepping
+```
+
+Debug builds keep symbols at link time, run `dsymutil` on macOS before temporary objects are
+removed, and use a separate object-cache key from non-debug builds. Without `--release` (on the
+default Cranelift backend), `-g` keeps linker symbols without emitting DWARF. See
+[backend/llvm/README.md](../backend/llvm/README.md#debug-info) for details.
+
 ### Reusing parts of an earlier build
 
-A release build compiles a program in several parts. It can keep the compiled parts and
-use them again in the next build if they are the same. This is off by default. To turn it
-on, set `PITH_OBJECT_CACHE`:
+A release build compiles a program in several parts. By default it keeps the compiled parts
+and uses them again in the next build when they have not changed. Control it with
+`PITH_OBJECT_CACHE`:
 
 | Setting | Effect |
 |---|---|
-| `PITH_OBJECT_CACHE=on` | Keep the parts in `$XDG_CACHE_HOME/pith/objects`, or in `~/.cache/pith/objects` |
+| unset or `PITH_OBJECT_CACHE=on` | Keep the parts in `$XDG_CACHE_HOME/pith/objects`, or in `~/.cache/pith/objects` (default) |
 | `PITH_OBJECT_CACHE=<absolute path>` | Keep them in this directory, which has to be new, empty or an earlier cache |
-| `PITH_OBJECT_CACHE=off` | Keep nothing. This is the same as no setting |
+| `PITH_OBJECT_CACHE=off` | Keep nothing and compile every part fresh |
 | `PITH_OBJECT_CACHE_MB=<number>` | How many MB the directory may hold, 512 by default. Over the limit, the parts that were used least recently are removed |
 
 `1`, `yes` and `true` mean `on`, and `0`, `no` and `false` mean `off`. A relative path is an

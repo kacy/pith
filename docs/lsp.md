@@ -59,7 +59,9 @@ Fix any errors first. Rename can miss a line that has one.
   checks the file you edited. A file that isn't open is checked when you open it.
 - The server caches import closures for up to 8 open files (`PITH_LSP_CACHE_ENTRIES`
   overrides the limit), so switching between open files reuses their checked imports.
-  Editing a module that many files import still checks each open dependent's closure again.
+  When an imported file changes, unchanged imports reuse their cached ASTs and any
+  checked leading prefix before the edited module is restored from a checkpoint, so
+  only the edited module and what follows it in dependency order are checked again.
 
 ## When something is wrong
 

@@ -114,6 +114,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -125,6 +127,22 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: generate checksums
+        run: |
+          sha256sum install.sh > dist/install.sh.sha256
+          {
+            cat dist/install.sh.sha256
+            (cd dist && for f in pith-*.tar.gz; do sha256sum "$f"; done)
+          } | LC_ALL=C sort -k2,2 > dist/SHA256SUMS
+
+      - name: attest release artifacts
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            install.sh
+
       - name: attach to the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -133,4 +151,4 @@ jobs:
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --verify-tag --title "pith ${TAG#v}" --generate-notes
           fi
-          gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 install.sh --clobber
+          gh release upload "$TAG" dist/*.tar.gz dist/*.tar.gz.sha256 dist/SHA256SUMS dist/install.sh.sha256 install.sh --clobber

@@ -17,6 +17,22 @@ from type_names import module_of_type
 # Type alias, hint, retkind, and checked-tid translation
 # ===========================================================================
 
+# extract the key type name from a written "Map[K, V]" hint, or "".
+fn ir_map_key_type_hint(map_hint: String) -> String:
+    if not map_hint.starts_with("Map[") or not map_hint.ends_with("]"):
+        return ""
+    body := map_hint.substring(4, map_hint.len() - 1)
+    mut depth := 0
+    for i in 0..body.len():
+        c := body[i]
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+        elif c == "," and depth == 0:
+            return body.substring(0, i).trim()
+    return ""
+
 # resolve a written type name through the struct table to an emission kind.
 pub fn ir_resolve_type_hint(type_name: String) -> String:
     resolved := type_name.strip_prefix("opaque:").unwrap_or(type_name)
@@ -26,7 +42,7 @@ pub fn ir_resolve_type_hint(type_name: String) -> String:
         return "bytes"
     if resolved == "Bool":
         return "bool"
-    if resolved == "Int":
+    if ir_is_int_primitive_name(resolved):
         return "int"
     if resolved == "Float":
         return "float"
@@ -34,11 +50,11 @@ pub fn ir_resolve_type_hint(type_name: String) -> String:
         return "list_string"
     if resolved.starts_with("List[") or resolved == "List":
         return "list"
-    if resolved.starts_with("Map[Int,") or resolved.starts_with("Map[Int "):
+    if resolved.starts_with("Map[") and ir_is_word_key_name(ir_map_key_type_hint(resolved)):
         return "map_int"
     if resolved.starts_with("Map[") or resolved == "Map":
         return "map"
-    if resolved == "Set[Int]" or resolved == "Set[UInt]" or resolved == "Set[Int8]" or resolved == "Set[Int16]" or resolved == "Set[Int32]" or resolved == "Set[Int64]" or resolved == "Set[UInt8]" or resolved == "Set[UInt16]" or resolved == "Set[UInt32]" or resolved == "Set[UInt64]":
+    if resolved.starts_with("Set[") and resolved.ends_with("]") and ir_is_word_key_name(resolved.substring(4, resolved.len() - 1).trim()):
         return "set_int"
     if resolved.starts_with("Set[") or resolved == "Set":
         return "set"
@@ -89,13 +105,13 @@ pub fn ir_resolve_generic_type_node(tn: Node) -> String:
     if tn.value == "Map":
         if tn.children.len() > 0:
             first := get_node(tn.children[0])
-            if first.kind == "type" and first.value == "Int":
+            if (first.kind == "type" or first.kind == "generic_type") and ir_is_word_key_name(first.value):
                 return "map_int"
         return "map"
     if tn.value == "Set":
         if tn.children.len() > 0:
             first := get_node(tn.children[0])
-            if first.kind == "type" and first.value == "Int":
+            if (first.kind == "type" or first.kind == "generic_type") and ir_is_word_key_name(first.value):
                 return "set_int"
         return "set"
     return ""
@@ -108,6 +124,35 @@ pub fn ir_resolve_result_type_kind(inner_type: String) -> String:
 # Pointer, which is a plain word too.
 pub fn ir_is_int_primitive_name(name: String) -> Bool:
     return name == "Int" or name == "UInt" or name == "Int8" or name == "Int16" or name == "Int32" or name == "Int64" or name == "UInt8" or name == "UInt16" or name == "UInt32" or name == "UInt64" or name == "Pointer"
+
+# true when `tid` is stored in a word-keyed table (int/uint/Pointer, Bool, or a unit enum).
+pub fn ir_is_word_key_tid(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    info := get_type_info(tid)
+    if info.kind == TypeKind.Primitive:
+        return ir_is_int_primitive_name(info.name) or info.name == "Bool"
+    if info.kind == TypeKind.Enum:
+        for vi in 0..info.variant_types.len():
+            if info.variant_types[vi].len() > 0:
+                return false
+        return true
+    return false
+
+# true when a written type name lowers to a word-keyed Map/Set entry.
+pub fn ir_is_word_key_name(name: String) -> Bool:
+    if name.len() == 0:
+        return false
+    if ir_is_int_primitive_name(name) or name == "Bool" or name == "int" or name == "bool":
+        return true
+    if ir_unboxed_enum_hint(name):
+        return true
+    mut tid := lookup_type_id(name)
+    if tid < 0 and name.contains("."):
+        tid = lookup_type_id(name.substring(name.last_index_of(".") + 1, name.len()))
+    if tid >= 0:
+        return ir_is_word_key_tid(tid)
+    return false
 
 # translate a checker type id to an emission kind string, or "" when unknown.
 pub fn ir_type_from_tid(tid: Int) -> String:
@@ -134,13 +179,11 @@ pub fn ir_type_from_tid(tid: Int) -> String:
             return "list_string"
         return "list"
     if info.kind == TypeKind.Map:
-        key_info := get_type_info(info.key_type)
-        if key_info.kind == TypeKind.Primitive and ir_is_int_primitive_name(key_info.name):
+        if ir_is_word_key_tid(info.key_type):
             return "map_int"
         return "map"
     if info.kind == TypeKind.Set:
-        elem_info := get_type_info(info.inner)
-        if elem_info.kind == TypeKind.Primitive and ir_is_int_primitive_name(elem_info.name):
+        if ir_is_word_key_tid(info.inner):
             return "set_int"
         return "set"
     if info.kind == TypeKind.Array:
@@ -344,8 +387,11 @@ pub fn ir_literal_expr_type(node: Node, kind: String) -> String:
         return "map"
     if kind == "set":
         if node.children.len() > 0:
-            first := get_node(node.children[0])
-            if first.kind == "int_lit" or first.kind == "int" or first.kind == "integer":
+            first_idx := node.children[0]
+            if ir_is_word_key_tid(c_get_expr_type(first_idx)):
+                return "set_int"
+            first := get_node(first_idx)
+            if first.kind == "int_lit" or first.kind == "int" or first.kind == "integer" or first.kind == "bool_lit" or first.kind == "bool":
                 return "set_int"
         return "set"
     if kind == "tuple":

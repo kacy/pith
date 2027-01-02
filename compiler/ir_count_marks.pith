@@ -6,7 +6,7 @@
 # `backend/shared/` can verify reference-count balance without affecting generated machine code.
 
 from ir_builder import ir_emit
-from ir_state import ir_count_marks, ir_count_marks_seeded, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
+from ir_state import ir_count_marks, ir_count_marks_seeded, ir_opt_pair_val_regs, ir_rc_local_kinds, ir_rc_locals, ir_untracked_rc_binds, ir_var_types
 from ir_types import ir_dropped_kinds, ir_held_kinds, ir_rc_kind, ir_rc_kind_for_tid, ir_type_from_tid, ir_unboxed_enum_hint
 from ir_storage_emit import ir_name_is_func_local
 from types import TypeKind, TID_NONE, get_type_info
@@ -42,6 +42,12 @@ pub fn ir_count_mark_family(kind: String) -> String:
 pub fn ir_emit_holds_mark(reg: Int, tid: Int):
     if not ir_count_marks:
         return
+    if ir_opt_pair_val_regs.contains_key(reg):
+        if tid >= 0:
+            info := get_type_info(tid)
+            if info.kind == TypeKind.Optional and info.inner >= 0:
+                ir_emit_holds_mark(ir_opt_pair_val_regs[reg], info.inner)
+        return
     ir_emit_kinds_mark(reg, ir_held_kinds(tid))
     # those are the kinds at any depth, without the containers between. so this says what the
     # container itself holds
@@ -60,6 +66,12 @@ fn ir_emit_element_mark(reg: Int, tid: Int):
         family := ir_count_mark_family(ir_payload_mark_kind(info.inner))
         if family != "int":
             ir_emit("mark element {reg} {family}")
+
+# the mark for a register holding a value that drops no destructors of the program
+# (e.g. a non-owning scalar optional shell or a zero-capture closure).
+pub fn ir_emit_plain_holds_mark(reg: Int):
+    if ir_count_marks:
+        ir_emit("mark holds {reg} int")
 
 # the mark for a register with a value that a destructor is about to release.
 pub fn ir_emit_drop_mark(reg: Int, tid: Int):

@@ -17,6 +17,11 @@ import std.fs as fs
 import std.bits as bits
 from std.collections import truncate_list
 
+extern "pith":
+    fn pith_is_isolated() -> Int
+    fn pith_isolate_push_cleanup(work: fn()) -> Int
+    fn pith_isolate_pop_cleanup(token: Int)
+
 TOML_FILE_CHUNK_SIZE := 4096
 
 # largest document this parser will accept, in bytes.
@@ -31,6 +36,7 @@ pub struct TomlDecodeError:
 pub struct TomlScope:
     pub depth: Int
     pub node_mark: Int
+    cleanup_token: Int = 0
 
 fn toml_decode_fail(message: String) -> TomlDecodeError:
     return TomlDecodeError(message)
@@ -311,7 +317,16 @@ fn toml_restore_to(node_id_mark: Int):
 # before the scope closes.
 pub fn open_scope() -> TomlScope:
     open_scope_depth += 1
-    return TomlScope(open_scope_depth, next_node_id)
+    depth := open_scope_depth
+    mark := next_node_id
+    mut token := 0
+    if unsafe pith_is_isolated() != 0:
+        token = unsafe pith_isolate_push_cleanup(fn():
+            if depth <= open_scope_depth:
+                toml_restore_to(mark)
+                open_scope_depth = depth - 1
+        )
+    return TomlScope(depth, mark, token)
 
 # closes a scope opened by open_scope() and reclaims the nodes parsed inside it.
 #
@@ -321,6 +336,8 @@ pub fn open_scope() -> TomlScope:
 # from a closed scope can come back to life: node ids are never reused, so
 # reading one reports "invalid" rather than some later document's value.
 pub fn close_scope(scope: TomlScope):
+    if scope.cleanup_token != 0:
+        unsafe pith_isolate_pop_cleanup(scope.cleanup_token)
     if scope.depth > open_scope_depth:
         return
     toml_restore_to(scope.node_mark)
@@ -1298,6 +1315,16 @@ pub fn get_float_or(handle: Int, key: String, default_value: Float) -> Float:
         return float_from_bits(node_payload(node))
     return default_value
 
+# Gets a required float field or returns a typed decode error.
+# Follows TOML 1.0 strictly: requires a float node (such as 1.0 or 1e5) and rejects integer nodes.
+pub fn require_float(handle: Int, key: String) -> Float!TomlDecodeError:
+    node := table_lookup(handle, key)
+    if node < 0:
+        fail toml_decode_fail("missing float field: " + key)
+    if node_kind(node) != "float":
+        fail toml_decode_fail("expected float field: " + key)
+    return float_from_bits(node_payload(node))
+
 # Gets a boolean value by key from a table. Returns false if not found or wrong type.
 pub fn get_bool(handle: Int, key: String) -> Bool:
     return toml_get_bool(handle, key)
@@ -1343,6 +1370,15 @@ fn toml_get_array(handle: Int, key: String) -> Int:
     if node_kind(node) == "array":
         return node
     return -1
+
+# Gets a required array handle by key or returns a typed decode error.
+pub fn require_array(handle: Int, key: String) -> Int!TomlDecodeError:
+    node := table_lookup(handle, key)
+    if node < 0:
+        fail toml_decode_fail("missing array field: " + key)
+    if node_kind(node) != "array":
+        fail toml_decode_fail("expected array field: " + key)
+    return node
 
 # ===============================================================
 # Public API — Array Operations
@@ -1446,10 +1482,89 @@ fn field_int(handle: Int, key: String) -> Int!TomlDecodeError:
 fn field_bool(handle: Int, key: String) -> Bool!TomlDecodeError:
     return require_bool(handle, key)
 
+fn field_float(handle: Int, key: String) -> Float!TomlDecodeError:
+    return require_float(handle, key)
+
 fn field_struct[T](handle: Int, key: String) -> T!TomlDecodeError:
     return decode_fields[T](require_table(handle, key)!)
 
-# decode a toml table handle into a concrete struct with public string/int/bool fields.
+fn field_list[T](handle: Int, key: String) -> List[T]!TomlDecodeError:
+    return node_elements[T](require_array(handle, key)!, key)
+
+fn field_map[T](handle: Int, key: String) -> Map[String, T]!TomlDecodeError:
+    return node_members[T](require_table(handle, key)!, key)
+
+fn node_elements[T](array: Int, path: String) -> List[T]!TomlDecodeError:
+    mut out: List[T] := []
+    for i in 0..array_count(array):
+        out.push(node_value[T](array_item(array, i), path, i)!)
+    return out
+
+fn node_members[T](table: Int, path: String) -> Map[String, T]!TomlDecodeError:
+    mut out: Map[String, T] := {}
+    for i in 0..table_count(table):
+        key := table_key_at(table, i)
+        out.insert(key, node_value[T](table_child(table, key), path + "." + key, -1)!)
+    return out
+
+# an element of a list or a map. the compiler writes the body, a call of node_int, node_list[T]
+# or another of the functions below.
+fn node_value[T](node: Int, path: String, index: Int) -> T!TomlDecodeError:
+    fail node_error("", path, index)
+
+fn node_path(path: String, index: Int) -> String:
+    if index < 0:
+        return path
+    return "{path}[{index}]"
+
+fn node_error(kind: String, path: String, index: Int) -> TomlDecodeError:
+    return toml_decode_fail("expected {kind} element: {node_path(path, index)}")
+
+fn node_string(node: Int, path: String, index: Int) -> String!TomlDecodeError:
+    if node_kind(node) == "string":
+        return node_strings[node_payload(node)]
+    fail node_error("string", path, index)
+
+fn node_int(node: Int, path: String, index: Int) -> Int!TomlDecodeError:
+    if node_kind(node) == "int":
+        return node_payload(node)
+    fail node_error("int", path, index)
+
+fn node_bool(node: Int, path: String, index: Int) -> Bool!TomlDecodeError:
+    if node_kind(node) == "bool":
+        return node_payload(node) != 0
+    fail node_error("bool", path, index)
+
+# Reads a float element strictly per TOML 1.0 (rejects integer nodes).
+fn node_float(node: Int, path: String, index: Int) -> Float!TomlDecodeError:
+    if node_kind(node) == "float":
+        return float_from_bits(node_payload(node))
+    fail node_error("float", path, index)
+
+# TOML has no null literal, so every present array or table element decodes as a value.
+fn node_optional[T](node: Int, path: String, index: Int) -> T?!TomlDecodeError:
+    return node_value[T](node, path, index)!
+
+fn node_struct[T](node: Int, path: String, index: Int) -> T!TomlDecodeError:
+    if node_kind(node) != "table":
+        fail node_error("table", path, index)
+    made := decode_fields[T](node)
+    if made.is_err:
+        fail toml_decode_fail("{node_path(path, index)}: {made.err.message}")
+    return made.ok
+
+fn node_list[T](node: Int, path: String, index: Int) -> List[T]!TomlDecodeError:
+    if node_kind(node) != "array":
+        fail node_error("list", path, index)
+    return node_elements[T](node, node_path(path, index))
+
+fn node_map[T](node: Int, path: String, index: Int) -> Map[String, T]!TomlDecodeError:
+    if node_kind(node) != "table":
+        fail node_error("map", path, index)
+    return node_members[T](node, node_path(path, index))
+
+# Decodes a TOML table handle into a concrete struct with public fields (String, Int, Bool,
+# Float, optionals, nested structs, List[T], List[T?], Map[String, T], and Map[String, T?]).
 pub fn decode[T](handle: Int) -> T!TomlDecodeError:
     return decode_fields[T](handle)
 
@@ -1834,3 +1949,44 @@ test "toml parse_file reads regular files and enforces MAX_DOCUMENT_BYTES":
     big_path := dir + "/big.toml"
     assert(fs.write(big_path, "a = 1\n" + "#".repeat(MAX_DOCUMENT_BYTES))!)
     assert_eq(parse_file(big_path), -1)
+
+struct TomlWidenedEndpoint:
+    pub host: String
+    pub weight: Float
+
+struct TomlWidenedConfig:
+    pub ratio: Float
+    pub tags: List[String]
+    pub scores: List[Float]
+    pub limits: Map[String, Int]
+    pub endpoints: List[TomlWidenedEndpoint]
+    pub by_name: Map[String, TomlWidenedEndpoint]
+    pub matrix: List[List[Int]]
+    pub optional_tags: List[Int?] = []
+    pub optional_map: Map[String, Float?] = {}
+
+test "toml typed decode supports float, list, and map fields":
+    doc := "ratio = 0.75\ntags = [\"api\", \"web\"]\nscores = [1.5, 2.25]\nmatrix = [[1, 2], [3, 4]]\noptional_tags = [10, 20]\n[limits]\nfast = 100\nslow = 10\n[optional_map]\na = 3.5\n[[endpoints]]\nhost = \"a.local\"\nweight = 1.5\n[[endpoints]]\nhost = \"b.local\"\nweight = 2.0\n[by_name.primary]\nhost = \"p.local\"\nweight = 5.0\n"
+    cfg := decode_text[TomlWidenedConfig](doc)!
+    assert_eq(cfg.ratio, 0.75)
+    assert_eq(cfg.tags, ["api", "web"])
+    assert_eq(cfg.scores, [1.5, 2.25])
+    assert_eq(cfg.limits["fast"], 100)
+    assert_eq(cfg.limits["slow"], 10)
+    assert_eq(cfg.endpoints.len(), 2)
+    assert_eq(cfg.endpoints[0].host, "a.local")
+    assert_eq(cfg.endpoints[1].weight, 2.0)
+    assert_eq(cfg.by_name["primary"].host, "p.local")
+    assert_eq(cfg.matrix.len(), 2)
+    assert_eq(cfg.matrix[1], [3, 4])
+    assert_eq(cfg.optional_tags.len(), 2)
+    assert_eq(cfg.optional_tags[0].unwrap_or(0), 10)
+    assert_eq(cfg.optional_map["a"].unwrap_or(0.0), 3.5)
+    # TOML 1.0 keeps integers and floats distinct: an integer fails a Float field
+    bad_int_float := decode_text[TomlWidenedEndpoint]("host = \"a\"\nweight = 2\n")
+    assert(bad_int_float.is_err)
+    assert(bad_int_float.err.message.contains("expected float field: weight"))
+    # Wrong element type in a list fails with path context
+    bad_elem := decode_text[TomlWidenedConfig]("ratio = 1.0\ntags = [1]\nscores = []\nmatrix = []\n[limits]\n[[endpoints]]\nhost = \"a\"\nweight = 1.0\n[by_name]\n")
+    assert(bad_elem.is_err)
+    assert(bad_elem.err.message.contains("tags[0]"))

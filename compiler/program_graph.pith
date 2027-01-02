@@ -460,24 +460,41 @@ fn push_module_call(module: Int, receiver_idx: Int, name: String, fns: ProgramFn
     push_free_fn(aliases[receiver.value], name, fns, out)
     return true
 
-# a method call: the declaration the receiver's type names, or every method
-# with this name when the type does not say. a builtin collection, channel or
-# task has no pith methods, so a call on one adds nothing. some other builtin
-# types have some.
+# a method call: the declaration each receiver type names, or every method
+# with this name when a receiver type is unknown or an interface value. a
+# builtin collection, channel or task has no pith methods, so a call on one
+# adds nothing. some other builtin types have some.
 fn push_method(receiver_idx: Int, name: String, fns: ProgramFns, out: List[Int]):
-    tid := c_get_expr_type(receiver_idx)
-    if is_error_type(tid):
+    typings := node_typings(receiver_idx)
+    if typings.is_empty():
         for type_name in TYPES_WITH_METHODS.keys().sort():
             push_builtin(builtin_method(type_name, name), fns, out)
-    else:
+        push_methods_named(name, fns, out)
+        return
+    mut all_resolved := true
+    for tid in typings:
+        if is_error_type(tid) or is_interface_value_type(tid):
+            all_resolved = false
+            continue
         push_builtin_method(tid, name, fns, out)
+        decl := declared_method(tid, name)
+        if decl >= 0:
+            if not out.contains(decl):
+                out.push(decl)
+            continue
         key := method_tid_key(tid, name)
         if has_method_declaration(key):
-            out.push(get_method_declaration_index(key))
-            return
+            found := get_method_declaration_index(key)
+            if not out.contains(found):
+                out.push(found)
+            continue
         if has_builtin_kind(tid):
-            return
-    push_methods_named(name, fns, out)
+            continue
+        all_resolved = false
+    if not all_resolved:
+        for type_name in TYPES_WITH_METHODS.keys().sort():
+            push_builtin(builtin_method(type_name, name), fns, out)
+        push_methods_named(name, fns, out)
 
 fn push_methods_named(name: String, fns: ProgramFns, out: List[Int]):
     out.extend(fns.methods_by_name.get_default(name, []))

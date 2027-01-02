@@ -19,7 +19,7 @@ done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/pith-llvm-check-XXXXXX")
 trap 'rm -rf "$work"' EXIT
-export PITH_BACKEND=llvm PITH_CORPUS_BIN_DIR="$work/bins"
+export PITH_BACKEND=llvm PITH_CORPUS_BIN_DIR="$work/bins" PITH_OBJECT_CACHE="$work/objects"
 
 # run one suite. it may fail, as long as it says which cases did.
 suite() {
@@ -155,6 +155,8 @@ if [ "$(uname -s)" = Linux ]; then
   echo "--- the object cache ---"
   bash tooling/object_cache_check.sh >"$work/cache.log" 2>&1 || { grep -v '^ok ' "$work/cache.log"; bad=1; }
   echo "$(grep -c '^ok ' "$work/cache.log") cases passed"
+  echo "--- dwarf debug info ---"
+  bash tests/debuginfo/check.sh >"$work/debuginfo.log" 2>&1 || { cat "$work/debuginfo.log"; bad=1; }
 fi
 
 echo "--- random loops, both backends ---"

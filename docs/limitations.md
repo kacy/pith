@@ -45,9 +45,10 @@ edges](book/rough-edges.md).
   out. A list, an optional, a tuple, an enum variant, a closure and a type parameter can't
   have one (E331). Put the array in a struct, or make a list with `to_list()`. [Arrays of a
   fixed length](arrays.md#where-an-array-cant-go) has the full list.
-- **Set elements and map keys must be ints, strings or bytes**. Any other type is E254,
-  including `Float`, `Bool`, structs, enums, tuples and optionals. Make a key out of the
-  value, such as a string. A map's values can be any type, optionals too.
+- **Set elements and map keys must be ints, `Bool`, payload-free enums, strings or bytes**. Any other type is E254,
+  including `Float`, payload-carrying enums, structs, tuples and optionals. For ordered
+  maps or arbitrary key types with a custom comparator, use `SortedMap` (or `OrderedMap`
+  for insertion order) in `std.collections`. A map's values can be any type, optionals too.
 - **Maps and sets have no order**. `keys()` and a `for` loop can give a different order
   on every run, so sort when it matters. To repeat a run's order while you debug, set
   `PITH_HASH_SEED` to a number.
@@ -57,12 +58,16 @@ edges](book/rough-edges.md).
   Division by zero and integer overflow exit either way. To avoid the question, use
   `xs.get(i)` and `m.get(k)`, which return an optional.
 
-  In an HTTP, WebSocket or gRPC handler, a crash like these ends only that request, and
-  the server keeps going. The client gets a 500, or `INTERNAL` from gRPC, or a closed
-  connection. The `defer` lines in the crashed handler don't run and the memory it held
-  isn't freed, though a lock it held is released. A crash in `main` or in any other task
-  stops the program, and so do a stack overflow and running out of memory. [Failure
-  isolation](failure_isolation.md) has the details.
+  In an HTTP, WebSocket or gRPC handler, a crash like these (including stack overflows in
+  compiled Pith code and runtime allocation failures) ends only that request, and the
+  server keeps going. The client gets a 500, or `INTERNAL` from gRPC, or a closed
+  connection. Tasks spawned by the handler (including `std.concurrent.Group` tasks) inherit
+  that isolation, locks, pinned `std.db.postgres`/`std.db.mysql` pool connections, and
+  `std.json`/`std.toml`/`std.yaml` parser scopes are cleaned up, and `std.web` middleware
+  sees the 500 response. General `defer` lines and handler-local allocations are still
+  skipped. A crash in `main` or an unisolated task still stops the program, as does a
+  stack overflow inside native Rust or C library frames or an internal safety abort.
+  [Failure isolation](failure_isolation.md) has the details.
 - **A local spelled like an import alias hides the module in its scope**. After
   `import std.text as text`, a parameter called `text` is the parameter, so `text.len()`
   is its length. A module global with that name doesn't hide it. There's one odd case: a
@@ -109,26 +114,32 @@ edges](book/rough-edges.md).
   `TcpStream`, parser scopes, `concurrent.Ticker` and `CancelToken`. For a
   `concurrent.Group`, call `wait()` or `cancel()`. `pith lint` warns about
   unclosed parser scopes (E307).
-- **Testing has no benchmarks**. `pith test` can filter, tag, skip and print JSON, and
-  it can run one check over many cases. It can't time anything.
+- **Benchmarks are library helpers, not a dedicated syntax**. `pith test` supports
+  filtering, tags, skipping, JSON output, and per-test durations with `PITH_TEST_TIMINGS=1`.
+  For micro-benchmarks, use `bench`, `bench_with`, and `keep` from `std.testing`.
 - **A `json.parse` handle belongs to the task that parsed it**. In another task it reads
   as invalid: `type_of` gives `"invalid"` and the getters give empty values. Pass the
   text, or a struct from `json.decode[T]`, to the other task.
-- **`json.decode[T]` and `json.encode_value` take structs only**. The fields have to be
-  public, and of type `Int`, `String`, `Bool`, `Float`, optionals of those, other structs,
-  lists, or maps with `String` keys. A struct can hold itself through an optional, a list
-  or a map. Everything else is E219: a sized integer, a `UInt`, a tuple, a set, an enum, a
-  map with any other key, a list or map of optionals such as `List[Int?]`, a private or
-  weak field, and a list or a map that isn't in a struct. Read and build those with
-  `json.parse` and `json.make_object`.
+- **`json.decode[T]` and `json.encode_value` cover structs, lists, and maps**. Top-level
+  targets can be a struct, `List[T]`, or `Map[String, T]`. Struct fields must be public,
+  and can hold `Int`, sized integers (`Int8`..`Int64`, `UInt`, `UInt8`..`UInt64`),
+  `String`, `Bool`, `Float`, payload-free enums, optionals of those, other structs,
+  `List[T]` / `List[T?]`, or `Map[String, T]` / `Map[String, T?]`. A struct can hold
+  itself through an optional, a list or a map. Everything else is E219: payload-carrying
+  enums, tuples, sets, maps with non-`String` keys, nested optionals (`T??`), private or
+  weak fields, and bare top-level scalars. Read and build those with `json.parse` and
+  `json.make_object`.
 - **Some values change between `json.encode_value` and `json.decode`**. `NaN` and the
   infinities are written as `null`. A `none` is written as `null` too, and a field with a
   default reads that as its default, so a `limit: Int? = 5` that was `none` comes back
   as 5. You can write 256 levels of nesting, but a document with 128 or more is refused
   when it's read.
-- **TOML, YAML and config decode targets are narrower**. `toml.decode`, `yaml.decode`
-  and `config.decode` refuse `Float`, `List` and `Map` fields (E219). Read those from
-  the parsed document.
+- **TOML, YAML and config decode targets are narrower than JSON**. `toml.decode` and
+  `yaml.decode` accept structs with `String`, `Int`, `Float`, `Bool`, nested structs,
+  `List[T]`, `List[T?]`, `Map[String, T]`, `Map[String, T?]`, and `T?` fields (not sized
+  integers, enums, or top-level lists/maps). `config.decode` accepts the same fields except
+  that lists hold scalar elements (`String`, `Int`, `Float`, `Bool`) only and map values
+  are non-optional. Read other shapes from the parsed document.
 - **TOML has no dates or times**. `std.toml` reads the rest of TOML v1.0. A document
   with a date or a time in it is an error, so put the value in quotes. An integer has to
   fit an `Int`. A value more than 128 levels deep is refused. Each table in a
@@ -157,29 +168,27 @@ edges](book/rough-edges.md).
 
 ## Tooling
 
-- **The language server caches whole import closures, up to eight open files**. Switching
-  between open files reuses their cached imports, while editing a module that another file
-  imports checks that dependent's whole closure again rather than only the changed module.
-  [The language server](lsp.md) lists what else to expect.
-- **A declaration or a statement points at its last token**. An error in an expression,
-  a type or a pattern points at where it starts. One about a whole function or statement
-  names its last line, so a duplicate method is reported at the end of its body.
+- **The language server caches import closures and stable prefixes**. `pith lsp` uses
+  incremental document sync, a per-module parsed AST cache, up to eight full closure
+  entries, and stable-prefix checkpoints so editing an imported module skips re-checking
+  unchanged modules ahead of it in topological order. Modules downstream of the changed
+  import still check together. [The language server](lsp.md) lists what else to expect.
 - **No central package registry (by design)**. A package is a local directory, a Git
   repository or an HTTPS archive, and `pith.lock` holds its hash. There's no index to
   search. [Packages](packages.md) shows how to add one.
-- **No interactive debugger**. When a program crashes, you get a stack trace with
-  functions, files and lines, and `std.debug.backtrace()` gives you one at any point.
-  `PITH_BACKTRACE=0` turns them off, and `PITH_BACKTRACE=full` shows the frames above a
-  server handler too. You can't step through a program yet, and there's no DWARF output
-  for another debugger to use.
+- **DWARF debug info is LLVM-only**. Pass `--release -g` (or `PITH_DEBUG_INFO=1`) for
+  DWARF line tables, `DISubprogram`, and parameter/local debug info usable in `gdb` and
+  `lldb`, alongside Pith's runtime stack traces and `std.debug.backtrace()`. Cranelift
+  builds with `-g` keep `.symtab` symbols without DWARF sections.
 
 ## Memory
 
 - **An unmarked strong reference cycle leaks**. If values point at each other, their
   memory is never freed. Break the loop with a `weak` field, or with a weak name in a
-  closure, as [Memory and ownership](ownership.md) shows. `pith lint` finds loops
-  between the structs in a module (E306). An experimental cycle collector runs with
-  `PITH_CYCLE_GC=1`, and `std.concurrent.gc_collect()` starts it by hand.
+  closure, as [Memory and ownership](ownership.md) shows. `pith lint` finds strong struct
+  cycles across modules and closure-capture cycles stored on struct handles (E306). An
+  experimental cycle collector runs with `PITH_CYCLE_GC=1`, and
+  `std.concurrent.gc_collect()` starts it by hand.
 - **Channels allocate their buffer eagerly**. A channel takes 192 bytes plus 16
   for each slot, rounded up to a power of two, for as long as it lives.
 

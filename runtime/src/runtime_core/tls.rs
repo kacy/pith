@@ -30,6 +30,9 @@ pub(crate) struct TlsMap {
     /// formatted stack trace captured by the most recent trapped
     /// `pith_isolate_call` on this task (empty on normal return).
     pub(crate) last_backtrace: String,
+    /// whether this green task was spawned from an isolated context and runs
+    /// its body inside a root catch frame (so its own spawns inherit isolation).
+    pub(crate) task_isolated: bool,
 }
 
 impl TlsMap {
@@ -38,6 +41,7 @@ impl TlsMap {
             values: Vec::new(),
             isolation: 0,
             last_backtrace: String::new(),
+            task_isolated: false,
         }
     }
 
@@ -82,6 +86,7 @@ impl TlsMap {
     pub(crate) fn take_values(&mut self) -> Vec<(i64, u8)> {
         self.isolation = 0;
         self.last_backtrace.clear();
+        self.task_isolated = false;
         std::mem::take(&mut self.values)
             .into_iter()
             .filter(|s| s.init)

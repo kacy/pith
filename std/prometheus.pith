@@ -3,7 +3,8 @@
 # spawn serve() alongside your app to answer GET /metrics with the text
 # exposition of every registered std.metrics series (labels included):
 #
-#     import std.metrics as metrics
+#     import std.debug as debug
+import std.metrics as metrics
 #     import std.prometheus as prometheus
 #
 #     fn main():
@@ -18,6 +19,7 @@
 # a shutdown request stops the port accepting, and serve() returns once the
 # scrapes already accepted have finished or the grace period has expired.
 
+import std.debug as debug
 import std.metrics as metrics
 import std.net.http as http
 import std.net.tcp as tcp
@@ -42,8 +44,30 @@ MAX_CONCURRENT_SCRAPES := 64
 # semaphore's own synchronized state.
 mut scrape_slots := Semaphore(MAX_CONCURRENT_SCRAPES)
 
+# Refresh low-cardinality process memory and opt-in runtime gauges in `std.metrics`.
+# Always updates `process_resident_memory_bytes` and `process_virtual_memory_bytes`.
+# Adds cycle-GC gauges when `PITH_CYCLE_GC=1` and live object gauges when
+# `PITH_PERF_STATS=1`. High-cardinality allocation sites stay opt-in via
+# `std.debug.alloc_sites_report()`.
+pub fn record_runtime_metrics():
+    stats := debug.runtime_memory_stats()
+    metrics.gauge("process_resident_memory_bytes").describe("Resident memory size in bytes.", "bytes").set(stats.rss_bytes.to_float())
+    metrics.gauge("process_virtual_memory_bytes").describe("Virtual memory size in bytes.", "bytes").set(stats.virt_bytes.to_float())
+    if stats.cycle_gc_enabled:
+        metrics.gauge("pith_cycle_gc_collections").describe("Completed cycle collector passes.", "1").set(stats.cycle_collections.to_float())
+        metrics.gauge("pith_cycle_gc_reclaimed").describe("Cycle members reclaimed by the cycle collector.", "1").set(stats.cycle_whites_freed.to_float())
+        metrics.gauge("pith_cycle_gc_suspects_buffered").describe("Suspects admitted to the cycle collector buffer.", "1").set(stats.cycle_suspects_buffered.to_float())
+        metrics.gauge("pith_cycle_gc_suspects_overflowed").describe("Suspects dropped when the cycle collector buffer filled.", "1").set(stats.cycle_suspects_overflowed.to_float())
+    if stats.perf_stats_enabled:
+        metrics.gauge("pith_runtime_live_structs").describe("Estimated live runtime structs.", "1").set(stats.live_structs().to_float())
+        metrics.gauge("pith_runtime_live_strings").describe("Estimated live runtime heap strings.", "1").set(stats.live_strings().to_float())
+        metrics.gauge("pith_runtime_live_lists").describe("Estimated live runtime lists.", "1").set(stats.live_lists().to_float())
+        metrics.gauge("pith_runtime_live_bytes").describe("Estimated live runtime Bytes buffers.", "1").set(stats.live_bytes().to_float())
+        metrics.gauge("pith_runtime_live_channels").describe("Estimated live runtime channels.", "1").set(stats.live_channels().to_float())
+
 # the /metrics response for the current metric snapshot.
 pub fn metrics_response() -> http.HttpResponse:
+    record_runtime_metrics()
     body := metrics.snapshot_text() + "\n"
     return http.response(200).with_body_text(body).header("Content-Type", PROMETHEUS_CONTENT_TYPE)
 
@@ -146,6 +170,36 @@ test "metrics_response includes help text for described metrics":
     rendered := resp.to_bytes()!.to_string_utf8()!
     assert(rendered.contains("# HELP http_requests_total total http requests handled"))
     assert(rendered.contains("# TYPE http_requests_total counter"))
+
+test "metrics_response includes process memory gauges and gates opt-in runtime series":
+    metrics.reset()
+    resp := metrics_response()
+    rendered := resp.to_bytes()!.to_string_utf8()!
+    assert(rendered.contains("# HELP process_resident_memory_bytes Resident memory size in bytes."))
+    assert(rendered.contains("# TYPE process_resident_memory_bytes gauge"))
+    assert(rendered.contains("# HELP process_virtual_memory_bytes Virtual memory size in bytes."))
+    assert(rendered.contains("# TYPE process_virtual_memory_bytes gauge"))
+    rss := metrics.gauge("process_resident_memory_bytes").value()
+    virt := metrics.gauge("process_virtual_memory_bytes").value()
+    assert(rss > 0.0)
+    assert(virt >= rss)
+    assert(not rendered.contains("alloc_sites"))
+    stats := debug.runtime_memory_stats()
+    if stats.cycle_gc_enabled:
+        assert(rendered.contains("# TYPE pith_cycle_gc_collections gauge"))
+        assert(rendered.contains("# TYPE pith_cycle_gc_reclaimed gauge"))
+        assert(rendered.contains("# TYPE pith_cycle_gc_suspects_buffered gauge"))
+        assert(rendered.contains("# TYPE pith_cycle_gc_suspects_overflowed gauge"))
+    else:
+        assert(not rendered.contains("pith_cycle_gc_collections"))
+    if stats.perf_stats_enabled:
+        assert(rendered.contains("# TYPE pith_runtime_live_structs gauge"))
+        assert(rendered.contains("# TYPE pith_runtime_live_strings gauge"))
+        assert(rendered.contains("# TYPE pith_runtime_live_lists gauge"))
+        assert(rendered.contains("# TYPE pith_runtime_live_bytes gauge"))
+        assert(rendered.contains("# TYPE pith_runtime_live_channels gauge"))
+    else:
+        assert(not rendered.contains("pith_runtime_live_structs"))
 
 # a background serve() for tests: swallow the result so it can be spawned as a
 # plain call. serve returns once a shutdown is requested, and the test process

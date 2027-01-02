@@ -8,7 +8,7 @@ from ast import get_node, node_kind
 from checker_guards import is_guarded_alias, guarded_segment, guarded_lock_key, guarded_type_key
 from checker_tables import called_declaration
 from program_graph import builtin_method_types, arg_value, node_typings
-from alias_state import UNKNOWN_TYPE, Roots, AliasSummary, AliasEvent, AliasBody, AliasFlow, DirectedFlow, Outside, PartEdge, AliasSolve, push_local, push_source, add_to, sorted_keys, uf_find, uf_union, add_edge, add_local_source, mark_site, mark_source_site, list_of, is_param_source, add_sources, reachable_groups, is_guard_source
+from alias_state import UNKNOWN_TYPE, Roots, AliasSummary, AliasEvent, AliasBody, AliasFlow, DirectedFlow, Outside, PartEdge, AliasSolve, push_local, push_source, add_to, sorted_keys, uf_find, uf_union, add_edge, ensure_edge_index, add_local_source, mark_site, mark_source_site, list_of, is_param_source, add_sources, reachable_groups, is_guard_source
 from alias_types import uses_parts, event_targets, node_may_share, content_safe, call_arg, is_recursive, is_name, types_of_local, stored_types, can_hold_type, has_room, hides_a_type, can_have_type
 from alias_tree import inside_block, parent_of, given_to, is_called_here_only
 from alias_events import is_guarded_write, changed_by_assignment
@@ -32,9 +32,14 @@ pub fn take_from(af: AliasFlow, body: AliasBody, st: AliasSolve, taker: Int, l: 
 
 # note that `holder` has `l` in it. false when its group had it already.
 pub fn hold(st: AliasSolve, holder: Int, l: Int) -> Bool:
-    for h, i in st.holders:
-        if st.held[i] == l and st.put_by[i] == none and uf_find(st, h) == uf_find(st, holder):
-            return false
+    if not st.holders.is_empty():
+        ensure_edge_index(st)
+        hr := uf_find(st, holder)
+        if let ds = st.uniq_d.get(hr):
+            as_ := st.uniq_a[hr]
+            for existing_d, pos in ds:
+                if existing_d == l and as_[pos] == -2:
+                    return false
     add_edge(st, holder, l, none)
     return true
 
@@ -159,27 +164,54 @@ fn locals_inside(st: AliasSolve, r: Roots, store: AliasEvent?) -> List[Int]:
     for l in r.held_locals:
         push_local(groups, uf_find(st, l))
         push_local(inside, l)
+    if st.holders.is_empty() or groups.is_empty():
+        return inside
+    mut skip_a := -2
+    mut skip_b := -2
+    if let s = store:
+        skip_a = s.a
+        skip_b = s.b
+    ensure_edge_index(st)
+    mut seen_g: Map[Int, Bool]? := none
+    mut seen_i: Map[Int, Bool]? := none
     mut at := 0
     while at < groups.len():
-        for h, i in st.holders:
-            if uf_find(st, h) == groups[at] and not is_one_store(st.put_by[i], store):
-                push_local(groups, uf_find(st, st.held[i]))
-                push_local(inside, st.held[i])
+        cur := groups[at]
         at += 1
+        if let ds = st.uniq_d.get(cur):
+            as_ := st.uniq_a[cur]
+            bs_ := st.uniq_b[cur]
+            for d, pos in ds:
+                if skip_a == -2 or not (as_[pos] == skip_a and bs_[pos] == skip_b):
+                    dr := uf_find(st, d)
+                    if let sg = seen_g:
+                        if not sg.contains_key(dr):
+                            sg.insert(dr, true)
+                            groups.push(dr)
+                    elif not groups.contains(dr):
+                        groups.push(dr)
+                        if groups.len() == 16:
+                            mut m: Map[Int, Bool] := {}
+                            for g in groups:
+                                m.insert(g, true)
+                            seen_g = m
+                    if let si = seen_i:
+                        if not si.contains_key(d):
+                            si.insert(d, true)
+                            inside.push(d)
+                    elif not inside.contains(d):
+                        inside.push(d)
+                        if inside.len() == 16:
+                            mut m: Map[Int, Bool] := {}
+                            for x in inside:
+                                m.insert(x, true)
+                            seen_i = m
     return inside
-
-# whether two events are one store: a call can store several values, and into several arguments
-fn is_one_store(one: AliasEvent?, other: AliasEvent?) -> Bool:
-    if let a = one:
-        if let b = other:
-            return a.a == b.a and a.b == b.b
-    return false
 
 # whether something is known to be in a value because of `store`
 fn has_put_something(st: AliasSolve, store: AliasEvent) -> Bool:
-    for by in st.put_by:
-        if is_one_store(by, store):
-            return true
+    if let bs = st.put_by_ab.get(store.a):
+        return bs.contains(store.b)
     return false
 
 # `store` stores into a part of a value. that part can be any local that the value was built with, or
@@ -222,10 +254,20 @@ fn is_made_in(af: AliasFlow, st: AliasSolve, r: Roots, block: Int) -> Bool:
 # whether `store` can go into the local `l`, or into a part of it, by their types
 fn local_has_room(af: AliasFlow, body: AliasBody, st: AliasSolve, l: Int, store: AliasEvent) -> Bool:
     tids := types_of_local(body, l)
-    known := st.room_for.get_or_insert(if store.kind == "twice": -store.site else: store.b, {})
-    if not known.contains_key(l):
-        known.insert(l, has_room(af, tids, stored_types(body, store)))
-    return known[l] and has_what_changes(af, tids, store)
+    rkey := if store.kind == "twice": -store.site else: store.b
+    mut has_r := false
+    if let known = st.room_for.get(rkey):
+        if let cached = known.get(l):
+            has_r = cached
+        else:
+            has_r = has_room(af, tids, stored_types(body, store))
+            known.insert(l, has_r)
+    else:
+        has_r = has_room(af, tids, stored_types(body, store))
+        mut known: Map[Int, Bool] := {}
+        known.insert(l, has_r)
+        st.room_for.insert(rkey, known)
+    return has_r and has_what_changes_cached(af, st, tids, store)
 
 # let the locals that `store` can store into hold the value: after `own := Own(shelf)`,
 # `own.shelf.rows = rows` puts `rows` into `shelf`. false when nothing is new.
@@ -237,7 +279,12 @@ pub fn store_in_parts(af: AliasFlow, body: AliasBody, st: AliasSolve, store: Ali
     for holder in part_holders(af, body, st, store):
         for l in held:
             if not has_part_edge(st, store, holder, l):
+                pe_idx := st.part_edges.len()
                 st.part_edges.push(PartEdge(store, holder, l))
+                if let bucket = st.part_edges_by_b.get(store.b):
+                    bucket.push(pe_idx)
+                else:
+                    st.part_edges_by_b.insert(store.b, [pe_idx])
                 add_edge(st, holder, l, store)
                 changed = true
         mut outside: List[Outside] := []
@@ -251,9 +298,13 @@ pub fn store_in_parts(af: AliasFlow, body: AliasBody, st: AliasSolve, store: Ali
 
 # whether the value of `store` is known already to put `held` into `holder`, or into another name of it
 fn has_part_edge(st: AliasSolve, store: AliasEvent, holder: Int, held: Int) -> Bool:
-    for edge in st.part_edges:
-        if edge.store.b == store.b and uf_find(st, edge.holder) == uf_find(st, holder) and uf_find(st, edge.held) == uf_find(st, held):
-            return true
+    if let bucket = st.part_edges_by_b.get(store.b):
+        hr := uf_find(st, holder)
+        dr := uf_find(st, held)
+        for idx in bucket:
+            edge := st.part_edges[idx]
+            if uf_find(st, edge.holder) == hr and uf_find(st, edge.held) == dr:
+                return true
     return false
 
 # what the value of a node has in it that comes from outside of the function's locals
@@ -382,7 +433,18 @@ fn can_go_into(af: AliasFlow, body: AliasBody, tids: List[Int], store: AliasEven
 # whether a value of one of the types `tids` can be what `store` changes, or have it in it: a `User`
 # without a `List[Session]` can't be the place of `sessions.push(session)`
 fn has_what_changes(af: AliasFlow, tids: List[Int], store: AliasEvent) -> Bool:
+    return tids_can_hold_changed(af, tids, changed_by(af, store))
+
+fn has_what_changes_cached(af: AliasFlow, st: AliasSolve, tids: List[Int], store: AliasEvent) -> Bool:
+    if tids.is_empty():
+        return true
+    if let cached = st.changed_by_site.get(store.site):
+        return tids_can_hold_changed(af, tids, cached)
     changed := changed_by(af, store)
+    st.changed_by_site.insert(store.site, changed)
+    return tids_can_hold_changed(af, tids, changed)
+
+fn tids_can_hold_changed(af: AliasFlow, tids: List[Int], changed: List[Int]) -> Bool:
     if tids.is_empty() or changed.is_empty() or changed.contains(UNKNOWN_TYPE):
         return true
     for tid in tids:
@@ -501,54 +563,132 @@ pub fn stores_in_guard(af: AliasFlow, body: AliasBody, st: AliasSolve, s: AliasS
     return not r.locals.filter(is_guarded_alias).is_empty() or not sources.filter(is_guard_source).is_empty()
 
 fn df_add_int(table: Map[Int, List[Int]], key: Int, val: Int) -> Bool:
-    list := table.get_or_insert(key, [])
-    if list.contains(val):
-        return false
-    list.push(val)
+    if let list = table.get(key):
+        if list.contains(val):
+            return false
+        list.push(val)
+        return true
+    table.insert(key, [val])
     return true
-
-fn df_add_ints(table: Map[Int, List[Int]], key: Int, vals: List[Int]) -> Bool:
-    mut changed := false
-    for v in vals:
-        if df_add_int(table, key, v):
-            changed = true
-    return changed
 
 fn df_add_str(table: Map[Int, List[String]], key: Int, val: String) -> Bool:
-    list := table.get_or_insert(key, [])
-    if list.contains(val):
-        return false
-    list.push(val)
+    if let list = table.get(key):
+        if list.contains(val):
+            return false
+        list.push(val)
+        return true
+    table.insert(key, [val])
     return true
 
-fn df_add_strs(table: Map[Int, List[String]], key: Int, vals: List[String]) -> Bool:
-    mut changed := false
-    for v in vals:
-        if df_add_str(table, key, v):
-            changed = true
-    return changed
+fn df_copy_ints(dst: Map[Int, List[Int]], dst_key: Int, src: Map[Int, List[Int]], src_key: Int, same_table: Bool) -> Bool:
+    if same_table and dst_key == src_key:
+        return false
+    if let vals = src.get(src_key):
+        mut changed := false
+        for v in vals:
+            if df_add_int(dst, dst_key, v):
+                changed = true
+        return changed
+    return false
 
-fn df_add_hold_edge(df: DirectedFlow, holder: Int, held: Int, by: AliasEvent?) -> Bool:
+fn df_copy_may_be(dst: Map[Int, List[Int]], dst_key: Int, df: DirectedFlow, src_key: Int, same_table: Bool) -> Bool:
+    if same_table and dst_key == src_key:
+        return false
+    if let vals = df.may_be.get(src_key):
+        mut changed := false
+        for v in vals:
+            if df_add_int(dst, dst_key, v):
+                changed = true
+        return changed
+    return df_add_int(dst, dst_key, src_key)
+
+fn df_copy_strs(dst: Map[Int, List[String]], dst_key: Int, src: Map[Int, List[String]], src_key: Int, same_table: Bool) -> Bool:
+    if same_table and dst_key == src_key:
+        return false
+    if let vals = src.get(src_key):
+        mut changed := false
+        for v in vals:
+            if df_add_str(dst, dst_key, v):
+                changed = true
+        return changed
+    return false
+
+fn df_add_hold_edge(body: AliasBody, df: DirectedFlow, holder: Int, held: Int, by: AliasEvent?) -> Bool:
     mut changed := df_add_int(df.may_hold, holder, held)
-    tag := if let ev = by: "{ev.a}:{ev.b}" else: "n"
-    ekey := "{holder}:{held}:{tag}"
-    if not df.hold_edge_seen.contains_key(ekey):
-        df.hold_edge_seen.insert(ekey, true)
-        df.hold_edges_h.push(holder)
-        df.hold_edges_d.push(held)
-        df.hold_edges_by.push(by)
+    mut ba := -2
+    mut bb := -2
+    if let ev = by:
+        ba = ev.a
+        bb = ev.b
+    if let ds = df.direct_d.get(holder):
+        as_ := df.direct_a[holder]
+        bs_ := df.direct_b[holder]
+        mut found := -1
+        for existing_d, pos in ds:
+            if existing_d == held:
+                found = pos
+                break
+        if found < 0:
+            ds.push(held)
+            as_.push(ba)
+            bs_.push(bb)
+            changed = true
+        else:
+            cur_a := as_[found]
+            if cur_a != -2:
+                if ba == -2:
+                    as_[found] = -2
+                    bs_[found] = -2
+                    changed = true
+                elif cur_a != -3 and (cur_a != ba or bs_[found] != bb):
+                    as_[found] = -3
+                    bs_[found] = -3
+                    changed = true
+    else:
+        df.direct_d.insert(holder, [held])
+        df.direct_a.insert(holder, [ba])
+        df.direct_b.insert(holder, [bb])
         changed = true
+    if let init_src = body.initial.get(holder):
+        if is_param_source(init_src):
+            if let existing = df.param_edges_of.get(holder):
+                mut dup := false
+                for idx in existing:
+                    if df.hold_edges_d[idx] == held and df.param_edge_a[idx] == ba and df.param_edge_b[idx] == bb:
+                        dup = true
+                        break
+                if not dup:
+                    new_idx := df.hold_edges_h.len()
+                    df.hold_edges_h.push(holder)
+                    df.hold_edges_d.push(held)
+                    df.hold_edges_by.push(by)
+                    df.param_edge_a.push(ba)
+                    df.param_edge_b.push(bb)
+                    existing.push(new_idx)
+            else:
+                new_idx := df.hold_edges_h.len()
+                df.hold_edges_h.push(holder)
+                df.hold_edges_d.push(held)
+                df.hold_edges_by.push(by)
+                df.param_edge_a.push(ba)
+                df.param_edge_b.push(bb)
+                df.param_edges_of.insert(holder, [new_idx])
     return changed
 
 # all locals `l` may refer to or be a part of, as write targets under directed flow.
+# callers must treat the returned list as read-only.
 pub fn df_targets(df: DirectedFlow, l: Int) -> List[Int]:
-    mut out := df.may_be.get_default(l, [l]).copy()
-    for p in df.part_of.get_default(l, []):
-        push_local(out, p)
-    return out
+    if let po = df.part_of.get(l):
+        if not po.is_empty():
+            mut out := if let mb = df.may_be.get(l): mb.copy() else: [l]
+            for p in po:
+                push_local(out, p)
+            return out
+    if let mb = df.may_be.get(l):
+        return mb
+    return [l]
 
-fn directed_part_holders(af: AliasFlow, body: AliasBody, st: AliasSolve, df: DirectedFlow, store: AliasEvent) -> List[Int]:
-    into := alias_roots(af, st, store.a)
+fn directed_part_holders(af: AliasFlow, body: AliasBody, st: AliasSolve, df: DirectedFlow, store: AliasEvent, into: Roots, repeat: Bool) -> List[Int]:
     mut work: List[Int] := []
     mut inside: List[Int] := []
     for l in into.locals:
@@ -559,42 +699,106 @@ fn directed_part_holders(af: AliasFlow, body: AliasBody, st: AliasSolve, df: Dir
             push_local(work, t)
             push_local(inside, t)
     is_twice := store.kind == "twice"
-    repeat := is_twice or (has_put_something(st, store) and can_repeat(af, body, st, store))
-    mut at := 0
-    while at < work.len():
-        cur := work[at]
-        at += 1
-        for h, i in df.hold_edges_h:
-            if h == cur and (repeat or not is_one_store(df.hold_edges_by[i], store)):
-                d := df.hold_edges_d[i]
-                push_local(work, d)
-                push_local(inside, d)
-    if is_twice:
-        return inside.filter(fn(l: Int) => l != store.site and local_has_room(af, body, st, l, store))
-    return inside.filter(fn(l: Int) => local_has_room(af, body, st, l, store))
+    sa := store.a
+    sb := store.b
+    if not df.direct_d.is_empty() and not work.is_empty():
+        mut work_seen: Map[Int, Bool]? := none
+        mut inside_seen: Map[Int, Bool]? := none
+        if work.len() >= 16:
+            mut m: Map[Int, Bool] := {}
+            for w in work:
+                m.insert(w, true)
+            work_seen = m
+        if inside.len() >= 16:
+            mut m: Map[Int, Bool] := {}
+            for x in inside:
+                m.insert(x, true)
+            inside_seen = m
+        mut at := 0
+        while at < work.len():
+            cur := work[at]
+            at += 1
+            if let ds = df.direct_d.get(cur):
+                as_ := df.direct_a[cur]
+                bs_ := df.direct_b[cur]
+                for d, pos in ds:
+                    if repeat or not (as_[pos] == sa and bs_[pos] == sb):
+                        if let ws = work_seen:
+                            if not ws.contains_key(d):
+                                ws.insert(d, true)
+                                work.push(d)
+                        elif not work.contains(d):
+                            work.push(d)
+                            if work.len() == 16:
+                                mut m: Map[Int, Bool] := {}
+                                for w in work:
+                                    m.insert(w, true)
+                                work_seen = m
+                        if let is_ = inside_seen:
+                            if not is_.contains_key(d):
+                                is_.insert(d, true)
+                                inside.push(d)
+                        elif not inside.contains(d):
+                            inside.push(d)
+                            if inside.len() == 16:
+                                mut m: Map[Int, Bool] := {}
+                                for x in inside:
+                                    m.insert(x, true)
+                                inside_seen = m
+    if inside.is_empty():
+        return inside
+    mut out: List[Int] := []
+    for l in inside:
+        if (not is_twice or l != store.site) and local_has_room(af, body, st, l, store):
+            out.push(l)
+    return out
 
-fn apply_directed_store(df: DirectedFlow, targets: List[Int], val: Roots, store: AliasEvent) -> Bool:
+fn apply_directed_store(body: AliasBody, df: DirectedFlow, targets: List[Int], val: Roots, store: AliasEvent) -> Bool:
     mut changed := false
     for t in targets:
         for l in val.locals:
-            for v in df.may_be.get_default(l, [l]).copy():
-                if df_add_hold_edge(df, t, v, store):
+            if let mb = df.may_be.get(l):
+                for v in mb:
+                    if df_add_hold_edge(body, df, t, v, store):
+                        changed = true
+                    if df_copy_strs(df.hold_src, t, df.be_src, v, false):
+                        changed = true
+                    if val.part:
+                        if let mh = df.may_hold.get(v):
+                            mh_len := mh.len()
+                            for mi in 0..mh_len:
+                                if df_add_hold_edge(body, df, t, mh[mi], store):
+                                    changed = true
+                        if df_copy_strs(df.hold_src, t, df.hold_src, v, true):
+                            changed = true
+            else:
+                if df_add_hold_edge(body, df, t, l, store):
                     changed = true
-                if df_add_strs(df.hold_src, t, df.be_src.get_default(v, []).copy()):
+                if df_copy_strs(df.hold_src, t, df.be_src, l, false):
                     changed = true
                 if val.part:
-                    for h in df.may_hold.get_default(v, []).copy():
-                        if df_add_hold_edge(df, t, h, store):
-                            changed = true
-                    if df_add_strs(df.hold_src, t, df.hold_src.get_default(v, []).copy()):
+                    if let mh = df.may_hold.get(l):
+                        mh_len := mh.len()
+                        for mi in 0..mh_len:
+                            if df_add_hold_edge(body, df, t, mh[mi], store):
+                                changed = true
+                    if df_copy_strs(df.hold_src, t, df.hold_src, l, true):
                         changed = true
         for l in val.held_locals:
-            for v in df.may_be.get_default(l, [l]).copy():
-                if df_add_hold_edge(df, t, v, store):
+            if let mb = df.may_be.get(l):
+                for v in mb:
+                    if df_add_hold_edge(body, df, t, v, store):
+                        changed = true
+                    if df_copy_strs(df.hold_src, t, df.be_src, v, false):
+                        changed = true
+                    if df_copy_strs(df.hold_src, t, df.hold_src, v, true):
+                        changed = true
+            else:
+                if df_add_hold_edge(body, df, t, l, store):
                     changed = true
-                if df_add_strs(df.hold_src, t, df.be_src.get_default(v, []).copy()):
+                if df_copy_strs(df.hold_src, t, df.be_src, l, false):
                     changed = true
-                if df_add_strs(df.hold_src, t, df.hold_src.get_default(v, []).copy()):
+                if df_copy_strs(df.hold_src, t, df.hold_src, l, true):
                     changed = true
         for s in val.sources:
             if df_add_str(df.hold_src, t, s):
@@ -604,97 +808,167 @@ fn apply_directed_store(df: DirectedFlow, targets: List[Int], val: Roots, store:
                 changed = true
     return changed
 
+struct DfAliasEv:
+    dst: Int
+    r: Roots
+    is_part: Bool
+
+struct DfStoreEv:
+    store: AliasEvent
+    into: Roots
+    val: Roots
+
+struct DfPartStoreEv:
+    store: AliasEvent
+    into: Roots
+    val: Roots
+    repeat: Bool
+
 # compute directed points-to (`may_be`) and containment (`may_hold`) sets for one
 # body after `join_parts`. unlike the symmetric union-find groups, reading a part
 # out of a container flows into the reading local without merging the container
 # and its stored values.
 pub fn compute_directed_flow(af: AliasFlow, body: AliasBody, st: AliasSolve) -> DirectedFlow:
+    mut alias_evs: List[DfAliasEv] := []
+    for ev in body.events:
+        if ev.kind == "alias" or ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)):
+            r := taken_roots(af, st, ev)
+            if r.locals.is_empty() and r.sources.is_empty() and r.held_locals.is_empty() and r.held_sources.is_empty():
+                continue
+            is_part_ev := ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part)
+            alias_evs.push(DfAliasEv(ev.a, r, is_part_ev))
+    mut valid_stores: List[DfStoreEv] := []
+    for store in st.stores:
+        if store.kind == "twice" and store.what == "":
+            continue
+        into := alias_roots(af, st, store.a)
+        if store.a == store.b and into.locals.is_empty():
+            continue
+        if store.kind == "twice" and not into.part:
+            continue
+        valid_stores.push(DfStoreEv(store, into, stored_roots(af, st, store)))
+    mut valid_pstores: List[DfPartStoreEv] := []
+    for store in st.part_stores:
+        if store.kind == "twice" and store.what == "":
+            continue
+        into := alias_roots(af, st, store.a)
+        val := stored_roots(af, st, store)
+        repeat := store.kind == "twice" or (has_put_something(st, store) and can_repeat(af, body, st, store))
+        valid_pstores.push(DfPartStoreEv(store, into, val, repeat))
+    if alias_evs.is_empty() and valid_stores.is_empty() and valid_pstores.is_empty() and st.guarded_stores.is_empty():
+        return af.empty_df
     df := DirectedFlow()
-    for l in st.parent.keys().sort():
+    for l, _ in st.parent:
         df.may_be.insert(l, [l])
-        if body.initial.contains_key(l):
-            df.be_src.insert(l, [body.initial[l]])
+        if let init_src = body.initial.get(l):
+            df.be_src.insert(l, [init_src])
+    if alias_evs.is_empty() and valid_stores.is_empty() and valid_pstores.is_empty():
+        return df
     mut changed := true
     while changed:
         changed = false
-        for ev in body.events:
-            if ev.kind == "alias" or ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)):
-                r := taken_roots(af, st, ev)
-                is_part_ev := ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part)
+        for aev in alias_evs:
+            r := aev.r
+            dst := aev.dst
+            for l in r.locals:
+                if aev.is_part:
+                    if df_copy_may_be(df.part_of, dst, df, l, false):
+                        changed = true
+                    if df_copy_ints(df.part_of, dst, df.part_of, l, true):
+                        changed = true
+                else:
+                    if df_copy_may_be(df.may_be, dst, df, l, true):
+                        changed = true
+                    if df_copy_ints(df.part_of, dst, df.part_of, l, true):
+                        changed = true
+                if df_copy_strs(df.be_src, dst, df.be_src, l, true):
+                    changed = true
+            for s in r.sources:
+                if df_add_str(df.be_src, dst, s):
+                    changed = true
+            for l in r.held_locals:
+                if let mb = df.may_be.get(l):
+                    for v in mb:
+                        if df_add_hold_edge(body, df, dst, v, none):
+                            changed = true
+                        if df_copy_strs(df.hold_src, dst, df.be_src, v, false):
+                            changed = true
+                        if df_copy_strs(df.hold_src, dst, df.hold_src, v, true):
+                            changed = true
+                else:
+                    if df_add_hold_edge(body, df, dst, l, none):
+                        changed = true
+                    if df_copy_strs(df.hold_src, dst, df.be_src, l, false):
+                        changed = true
+                    if df_copy_strs(df.hold_src, dst, df.hold_src, l, true):
+                        changed = true
+            for s in r.held_sources:
+                if df_add_str(df.hold_src, dst, s):
+                    changed = true
+            if aev.is_part:
                 for l in r.locals:
-                    if is_part_ev:
-                        if df_add_ints(df.part_of, ev.a, df.may_be.get_default(l, [l]).copy()):
-                            changed = true
-                        if df_add_ints(df.part_of, ev.a, df.part_of.get_default(l, []).copy()):
-                            changed = true
-                    else:
-                        if df_add_ints(df.may_be, ev.a, df.may_be.get_default(l, [l]).copy()):
-                            changed = true
-                        if df_add_ints(df.part_of, ev.a, df.part_of.get_default(l, []).copy()):
-                            changed = true
-                    if df_add_strs(df.be_src, ev.a, df.be_src.get_default(l, []).copy()):
-                        changed = true
-                for s in r.sources:
-                    if df_add_str(df.be_src, ev.a, s):
-                        changed = true
-                for l in r.held_locals:
-                    for v in df.may_be.get_default(l, [l]).copy():
-                        if df_add_hold_edge(df, ev.a, v, none):
-                            changed = true
-                        if df_add_strs(df.hold_src, ev.a, df.be_src.get_default(v, []).copy()):
-                            changed = true
-                        if df_add_strs(df.hold_src, ev.a, df.hold_src.get_default(v, []).copy()):
-                            changed = true
-                for s in r.held_sources:
-                    if df_add_str(df.hold_src, ev.a, s):
-                        changed = true
-                if is_part_ev:
-                    for l in r.locals:
-                        for owner in df_targets(df, l):
-                            for held in df.may_hold.get_default(owner, []).copy():
-                                if df_add_ints(df.may_be, ev.a, df.may_be.get_default(held, [held]).copy()):
+                    mut owners := df_targets(df, l)
+                    if dst == l:
+                        owners = owners.copy()
+                    for owner in owners:
+                        if let mhs = df.may_hold.get(owner):
+                            for held in mhs:
+                                if df_copy_may_be(df.may_be, dst, df, held, true):
                                     changed = true
-                                if df_add_ints(df.part_of, ev.a, df.part_of.get_default(held, []).copy()):
+                                if df_copy_ints(df.part_of, dst, df.part_of, held, true):
                                     changed = true
-                                if df_add_strs(df.be_src, ev.a, df.be_src.get_default(held, []).copy()):
+                                if df_copy_strs(df.be_src, dst, df.be_src, held, true):
                                     changed = true
-                            if df_add_strs(df.be_src, ev.a, df.hold_src.get_default(owner, []).copy()):
-                                changed = true
-        for store in st.stores:
-            if store.kind == "twice" and store.what == "":
-                continue
-            into := alias_roots(af, st, store.a)
-            if store.a == store.b and into.locals.is_empty():
-                continue
-            if store.kind == "twice" and not into.part:
-                continue
-            val := stored_roots(af, st, store)
-            mut targets: List[Int] := []
-            for l in into.locals:
-                for t in df_targets(df, l):
-                    push_local(targets, t)
-            if targets.is_empty():
+                        if df_copy_strs(df.be_src, dst, df.hold_src, owner, false):
+                            changed = true
+        for sev in valid_stores:
+            into := sev.into
+            val := sev.val
+            if into.locals.is_empty():
                 for s in into.sources:
                     for l in val.locals:
                         if df_add_str(df.be_src, l, s):
                             changed = true
-            elif apply_directed_store(df, targets, val, store):
-                changed = true
-        for store in st.part_stores:
-            if store.kind == "twice" and store.what == "":
-                continue
-            targets := directed_part_holders(af, body, st, df, store)
-            if not targets.is_empty() and apply_directed_store(df, targets, stored_roots(af, st, store), store):
-                changed = true
-        for a in df.may_hold.keys().sort():
-            for b in df.may_hold[a].copy():
-                if df_add_strs(df.hold_src, a, df.be_src.get_default(b, []).copy()):
+            else:
+                mut targets: List[Int] := []
+                for l in into.locals:
+                    for t in df_targets(df, l):
+                        push_local(targets, t)
+                if targets.is_empty():
+                    for s in into.sources:
+                        for l in val.locals:
+                            if df_add_str(df.be_src, l, s):
+                                changed = true
+                elif apply_directed_store(body, df, targets, val, sev.store):
                     changed = true
-                if df_add_strs(df.hold_src, a, df.hold_src.get_default(b, []).copy()):
-                    changed = true
-                for c in df.may_hold.get_default(b, []).copy():
-                    if df_add_int(df.may_hold, a, c):
-                        changed = true
+        for psev in valid_pstores:
+            targets := directed_part_holders(af, body, st, df, psev.store, psev.into, psev.repeat)
+            if not targets.is_empty() and apply_directed_store(body, df, targets, psev.val, psev.store):
+                changed = true
+        if not df.may_hold.is_empty():
+            mh_keys := df.may_hold.keys()
+            mut tc_changed := true
+            while tc_changed:
+                tc_changed = false
+                for a in mh_keys:
+                    bs := df.may_hold[a]
+                    mut bi := 0
+                    while bi < bs.len():
+                        b := bs[bi]
+                        bi += 1
+                        if df_copy_strs(df.hold_src, a, df.be_src, b, false):
+                            tc_changed = true
+                            changed = true
+                        if df_copy_strs(df.hold_src, a, df.hold_src, b, true):
+                            tc_changed = true
+                            changed = true
+                        if b != a:
+                            if let cs = df.may_hold.get(b):
+                                for c in cs:
+                                    if not bs.contains(c):
+                                        bs.push(c)
+                                        tc_changed = true
+                                        changed = true
     return df
 
 fn ints_overlap(a: List[Int], b: List[Int]) -> Bool:
@@ -716,12 +990,43 @@ fn srcs_overlap(a: List[String], b: List[String]) -> Bool:
 pub fn direct_values_overlap(df: DirectedFlow, a: Int, b: Int) -> Bool:
     if ints_overlap(df_targets(df, a), df_targets(df, b)):
         return true
-    return srcs_overlap(df.be_src.get_default(a, []), df.be_src.get_default(b, []))
+    a_src := df.be_src.get(a)
+    b_src := df.be_src.get(b)
+    if let sa = a_src:
+        if let sb = b_src:
+            return srcs_overlap(sa, sb)
+        return sa.contains("x")
+    if let sb = b_src:
+        return sb.contains("x")
+    return false
 
 # whether `holder` may alias `held` or something `held` already holds (a self-store or cycle).
 pub fn direct_contains_overlap(df: DirectedFlow, holder: Int, held: Int) -> Bool:
     h_be := df_targets(df, holder)
-    if ints_overlap(h_be, df_targets(df, held)) or ints_overlap(h_be, df.may_hold.get_default(held, [])):
+    if ints_overlap(h_be, df_targets(df, held)):
         return true
-    h_src := df.be_src.get_default(holder, [])
-    return srcs_overlap(h_src, df.be_src.get_default(held, [])) or srcs_overlap(h_src, df.hold_src.get_default(held, []))
+    if let mh = df.may_hold.get(held):
+        if ints_overlap(h_be, mh):
+            return true
+    h_src := df.be_src.get(holder)
+    d_src := df.be_src.get(held)
+    dh_src := df.hold_src.get(held)
+    if let hs = h_src:
+        if let ds = d_src:
+            if srcs_overlap(hs, ds):
+                return true
+        elif hs.contains("x"):
+            return true
+        if let dhs = dh_src:
+            if srcs_overlap(hs, dhs):
+                return true
+        elif hs.contains("x"):
+            return true
+        return false
+    if let ds = d_src:
+        if ds.contains("x"):
+            return true
+    if let dhs = dh_src:
+        if dhs.contains("x"):
+            return true
+    return false

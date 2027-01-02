@@ -41,6 +41,7 @@ pub fn handoff() -> Result<Handoff, CompileError> {
         ("thread", checks("__tsan")),
         ("native", is_native),
         ("x86_64", cfg!(target_arch = "x86_64")),
+        ("debug_info", options.debug_info),
         // a sanitizer and a quarantine have to see every allocation
         (
             "inline_alloc",

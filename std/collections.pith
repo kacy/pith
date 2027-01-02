@@ -1318,6 +1318,622 @@ pub fn join_with(list: List[String], sep: String) -> String:
         return ""
     return list.copy().join(sep)
 
+# ===============================================================
+# OrderedMap
+# ===============================================================
+
+ORDERED_MAP_COMPACT_MIN := 16
+
+struct OrderedSlot[K, V]:
+    key: K
+    value: V
+
+# Insertion-ordered hash map for valid Map key types.
+pub struct OrderedMap[K, V]:
+    index: Map[K, Int]
+    slots: List[OrderedSlot[K, V]?]
+    live_count: Int
+    head: Int
+
+# Create an empty insertion-ordered map.
+pub fn ordered_map[K, V]() -> OrderedMap[K, V]:
+    return OrderedMap(index: {}, slots: [], live_count: 0, head: 0)
+
+impl OrderedMap[K, V]:
+    fn compact():
+        mut next_slots: List[OrderedSlot[K, V]?] := []
+        mut next_index: Map[K, Int] := {}
+        mut i := self.head
+        while i < self.slots.len():
+            if let slot = self.slots[i]:
+                next_pos := next_slots.len()
+                next_slots.push(slot)
+                next_index.insert(slot.key, next_pos)
+            i += 1
+        self.slots = next_slots
+        self.index = next_index
+        self.head = 0
+
+    fn maybe_compact():
+        if self.slots.len() >= ORDERED_MAP_COMPACT_MIN and self.slots.len() >= self.live_count * 2:
+            self.compact()
+
+    # Return the number of entries in the map.
+    pub fn len() -> Int:
+        return self.live_count
+
+    # Return true when the map has no entries.
+    pub fn is_empty() -> Bool:
+        return self.live_count == 0
+
+    # Look up the value stored for key, or none when absent.
+    pub fn get(key: K) -> V?:
+        if let pos = self.index.get(key):
+            if let slot = self.slots[pos]:
+                return slot.value
+        return none
+
+    # Return true when key is present in the map.
+    pub fn contains_key(key: K) -> Bool:
+        return self.index.contains_key(key)
+
+    # Insert or update an entry, updating in place when key exists and appending otherwise.
+    pub fn insert(key: K, value: V):
+        if let pos = self.index.get(key):
+            if let slot = self.slots[pos]:
+                slot.value = value
+                return
+        pos := self.slots.len()
+        self.slots.push(OrderedSlot(key: key, value: value))
+        self.index.insert(key, pos)
+        self.live_count += 1
+
+    # Remove key and return its value, or none when absent.
+    pub fn remove(key: K) -> V?:
+        if let pos = self.index.pop(key):
+            if let slot = self.slots[pos]:
+                removed := slot.value
+                self.slots[pos] = none
+                self.live_count -= 1
+                if self.live_count == 0:
+                    self.slots.clear()
+                    self.head = 0
+                else:
+                    if pos == self.head:
+                        while self.head < self.slots.len():
+                            if let _slot = self.slots[self.head]:
+                                break
+                            self.head += 1
+                    while self.slots.len() > self.head:
+                        if let _tail = self.slots[self.slots.len() - 1]:
+                            break
+                        self.slots.pop()
+                    self.maybe_compact()
+                return removed
+        return none
+
+    # Return all keys in insertion order.
+    pub fn keys() -> List[K]:
+        mut result: List[K] := []
+        mut i := self.head
+        while i < self.slots.len():
+            if let slot = self.slots[i]:
+                result.push(slot.key)
+            i += 1
+        return result
+
+    # Return all values in insertion order.
+    pub fn values() -> List[V]:
+        mut result: List[V] := []
+        mut i := self.head
+        while i < self.slots.len():
+            if let slot = self.slots[i]:
+                result.push(slot.value)
+            i += 1
+        return result
+
+    # Return all (key, value) pairs in insertion order.
+    pub fn entries() -> List[(K, V)]:
+        mut result: List[(K, V)] := []
+        mut i := self.head
+        while i < self.slots.len():
+            if let slot = self.slots[i]:
+                result.push((slot.key, slot.value))
+            i += 1
+        return result
+
+    # Return the earliest inserted (key, value) pair, or none when empty.
+    pub fn first() -> (K, V)?:
+        if self.live_count == 0:
+            return none
+        mut i := self.head
+        while i < self.slots.len():
+            if let slot = self.slots[i]:
+                return (slot.key, slot.value)
+            i += 1
+        return none
+
+    # Return the most recently inserted (key, value) pair, or none when empty.
+    pub fn last() -> (K, V)?:
+        if self.live_count == 0:
+            return none
+        mut i := self.slots.len() - 1
+        while i >= self.head:
+            if let slot = self.slots[i]:
+                return (slot.key, slot.value)
+            i -= 1
+        return none
+
+    # Remove all entries from the map.
+    pub fn clear():
+        self.index.clear()
+        self.slots.clear()
+        self.live_count = 0
+        self.head = 0
+
+    # Return a shallow copy with independent container storage and preserved order.
+    pub fn copy() -> OrderedMap[K, V]:
+        mut next_slots: List[OrderedSlot[K, V]?] := []
+        mut next_index: Map[K, Int] := {}
+        mut i := self.head
+        while i < self.slots.len():
+            if let slot = self.slots[i]:
+                pos := next_slots.len()
+                next_slots.push(OrderedSlot(key: slot.key, value: slot.value))
+                next_index.insert(slot.key, pos)
+            i += 1
+        return OrderedMap(index: next_index, slots: next_slots, live_count: next_slots.len(), head: 0)
+
+# ===============================================================
+# SortedMap (B-tree)
+# ===============================================================
+
+BTREE_B := 6
+BTREE_MIN_KEYS := 5
+BTREE_MAX_KEYS := 11
+
+struct BTreeNode[K, V]:
+    keys: List[K]
+    values: List[V]
+    children: List[BTreeNode[K, V]]
+
+struct BTreeSplit[K, V]:
+    key: K
+    value: V
+    right: BTreeNode[K, V]
+
+struct BTreeInsertResult[K, V]:
+    inserted: Bool
+    split: BTreeSplit[K, V]?
+
+fn btree_empty_node[K, V]() -> BTreeNode[K, V]:
+    return BTreeNode(keys: [], values: [], children: [])
+
+fn btree_search_slot[K](keys: List[K], key: K, cmp: fn(K, K) -> Int) -> (Bool, Int):
+    mut lo := 0
+    mut hi := keys.len()
+    while lo < hi:
+        mid := lo + (hi - lo) / 2
+        order := cmp(key, keys[mid])
+        if order == 0:
+            return (true, mid)
+        if order < 0:
+            hi = mid
+        else:
+            lo = mid + 1
+    return (false, lo)
+
+fn btree_split_node[K, V](node: BTreeNode[K, V]) -> BTreeSplit[K, V]:
+    mid := BTREE_B - 1
+    sep_key := node.keys[mid]
+    sep_val := node.values[mid]
+    right_keys := node.keys.slice(mid + 1, node.keys.len())
+    right_vals := node.values.slice(mid + 1, node.values.len())
+    while node.keys.len() > mid:
+        node.keys.pop()
+        node.values.pop()
+    mut right_children: List[BTreeNode[K, V]] := []
+    if not node.children.is_empty():
+        right_children = node.children.slice(mid + 1, node.children.len())
+        while node.children.len() > mid + 1:
+            node.children.pop()
+    right := BTreeNode(keys: right_keys, values: right_vals, children: right_children)
+    return BTreeSplit(key: sep_key, value: sep_val, right: right)
+
+fn btree_insert_node[K, V](node: BTreeNode[K, V], key: K, value: V, cmp: fn(K, K) -> Int) -> BTreeInsertResult[K, V]:
+    found := btree_search_slot(node.keys, key, cmp)
+    if found.0:
+        node.values[found.1] = value
+        return BTreeInsertResult(inserted: false, split: none)
+    idx := found.1
+    if node.children.is_empty():
+        node.keys.insert(idx, key)
+        node.values.insert(idx, value)
+        if node.keys.len() > BTREE_MAX_KEYS:
+            return BTreeInsertResult(inserted: true, split: btree_split_node(node))
+        return BTreeInsertResult(inserted: true, split: none)
+    res := btree_insert_node(node.children[idx], key, value, cmp)
+    if let sp = res.split:
+        node.keys.insert(idx, sp.key)
+        node.values.insert(idx, sp.value)
+        node.children.insert(idx + 1, sp.right)
+        if node.keys.len() > BTREE_MAX_KEYS:
+            return BTreeInsertResult(inserted: res.inserted, split: btree_split_node(node))
+    return BTreeInsertResult(inserted: res.inserted, split: none)
+
+fn btree_fix_underflow[K, V](parent: BTreeNode[K, V], idx: Int):
+    if idx > 0 and parent.children[idx - 1].keys.len() > BTREE_MIN_KEYS:
+        left := parent.children[idx - 1]
+        child := parent.children[idx]
+        child.keys.insert(0, parent.keys[idx - 1])
+        child.values.insert(0, parent.values[idx - 1])
+        parent.keys[idx - 1] = left.keys.pop().value()
+        parent.values[idx - 1] = left.values.pop().value()
+        if not left.children.is_empty():
+            child.children.insert(0, left.children.pop().value())
+        return
+    if idx + 1 < parent.children.len() and parent.children[idx + 1].keys.len() > BTREE_MIN_KEYS:
+        child := parent.children[idx]
+        right := parent.children[idx + 1]
+        child.keys.push(parent.keys[idx])
+        child.values.push(parent.values[idx])
+        parent.keys[idx] = right.keys[0]
+        parent.values[idx] = right.values[0]
+        right.keys.remove(0)
+        right.values.remove(0)
+        if not right.children.is_empty():
+            child.children.push(right.children[0])
+            right.children.remove(0)
+        return
+    merge_idx := if idx > 0: idx - 1 else: idx
+    left := parent.children[merge_idx]
+    right := parent.children[merge_idx + 1]
+    left.keys.push(parent.keys[merge_idx])
+    left.values.push(parent.values[merge_idx])
+    parent.keys.remove(merge_idx)
+    parent.values.remove(merge_idx)
+    left.keys.extend(right.keys)
+    left.values.extend(right.values)
+    left.children.extend(right.children)
+    parent.children.remove(merge_idx + 1)
+
+fn btree_pop_max[K, V](node: BTreeNode[K, V]) -> (K, V):
+    if node.children.is_empty():
+        last_key := node.keys.pop().value()
+        last_val := node.values.pop().value()
+        return (last_key, last_val)
+    last_idx := node.children.len() - 1
+    pair := btree_pop_max(node.children[last_idx])
+    if node.children[last_idx].keys.len() < BTREE_MIN_KEYS:
+        btree_fix_underflow(node, last_idx)
+    return pair
+
+fn btree_remove_node[K, V](node: BTreeNode[K, V], key: K, cmp: fn(K, K) -> Int) -> V?:
+    found := btree_search_slot(node.keys, key, cmp)
+    idx := found.1
+    if found.0:
+        removed := node.values[idx]
+        if node.children.is_empty():
+            node.keys.remove(idx)
+            node.values.remove(idx)
+            return removed
+        pred := btree_pop_max(node.children[idx])
+        node.keys[idx] = pred.0
+        node.values[idx] = pred.1
+        if node.children[idx].keys.len() < BTREE_MIN_KEYS:
+            btree_fix_underflow(node, idx)
+        return removed
+    if node.children.is_empty():
+        return none
+    removed := btree_remove_node(node.children[idx], key, cmp)
+    if let val = removed:
+        if node.children[idx].keys.len() < BTREE_MIN_KEYS:
+            btree_fix_underflow(node, idx)
+        return val
+    return none
+
+fn btree_collect_keys[K, V](node: BTreeNode[K, V], out: List[K]):
+    has_children := not node.children.is_empty()
+    for key, i in node.keys:
+        if has_children:
+            btree_collect_keys(node.children[i], out)
+        out.push(key)
+    if has_children:
+        btree_collect_keys(node.children[node.keys.len()], out)
+
+fn btree_collect_values[K, V](node: BTreeNode[K, V], out: List[V]):
+    has_children := not node.children.is_empty()
+    for val, i in node.values:
+        if has_children:
+            btree_collect_values(node.children[i], out)
+        out.push(val)
+    if has_children:
+        btree_collect_values(node.children[node.values.len()], out)
+
+fn btree_collect_entries[K, V](node: BTreeNode[K, V], out: List[(K, V)]):
+    has_children := not node.children.is_empty()
+    for key, i in node.keys:
+        if has_children:
+            btree_collect_entries(node.children[i], out)
+        out.push((key, node.values[i]))
+    if has_children:
+        btree_collect_entries(node.children[node.keys.len()], out)
+
+fn btree_collect_range[K, V](node: BTreeNode[K, V], lo: K, hi: K, cmp: fn(K, K) -> Int, out: List[(K, V)]):
+    found := btree_search_slot(node.keys, lo, cmp)
+    start := found.1
+    has_children := not node.children.is_empty()
+    mut i := start
+    while i < node.keys.len():
+        if has_children and (i > start or not found.0):
+            btree_collect_range(node.children[i], lo, hi, cmp, out)
+        order_hi := cmp(node.keys[i], hi)
+        if order_hi > 0:
+            return
+        out.push((node.keys[i], node.values[i]))
+        if order_hi == 0:
+            return
+        i += 1
+    if has_children:
+        btree_collect_range(node.children[node.keys.len()], lo, hi, cmp, out)
+
+fn compare_int(left: Int, right: Int) -> Int:
+    if left < right:
+        return -1
+    if left > right:
+        return 1
+    return 0
+
+fn compare_string(left: String, right: String) -> Int:
+    if left == right:
+        return 0
+    limit := min_int(left.len(), right.len())
+    mut i := 0
+    while i < limit:
+        a := ord(left[i])
+        b := ord(right[i])
+        if a < b:
+            return -1
+        if a > b:
+            return 1
+        i += 1
+    if left.len() < right.len():
+        return -1
+    return 1
+
+# Ordered map backed by a B-tree and a caller-provided key comparator.
+pub struct SortedMap[K, V]:
+    root: BTreeNode[K, V]
+    cmp: fn(K, K) -> Int
+    count: Int
+
+# Create an empty sorted map ordered by `cmp` (negative if a < b, 0 if equal, positive if a > b).
+pub fn sorted_map[K, V](cmp: fn(K, K) -> Int) -> SortedMap[K, V]:
+    return SortedMap(root: btree_empty_node[K, V](), cmp: cmp, count: 0)
+
+# Create an empty sorted map with ascending Int keys.
+pub fn sorted_int_map[V]() -> SortedMap[Int, V]:
+    return sorted_map[Int, V](compare_int)
+
+# Create an empty sorted map with lexicographically ordered String keys.
+pub fn sorted_string_map[V]() -> SortedMap[String, V]:
+    return sorted_map[String, V](compare_string)
+
+impl SortedMap[K, V]:
+    # Return the number of entries in the map.
+    pub fn len() -> Int:
+        return self.count
+
+    # Return true when the map has no entries.
+    pub fn is_empty() -> Bool:
+        return self.count == 0
+
+    # Look up the value stored for key, or none when absent.
+    pub fn get(key: K) -> V?:
+        mut node := self.root
+        while true:
+            found := btree_search_slot(node.keys, key, self.cmp)
+            if found.0:
+                return node.values[found.1]
+            if node.children.is_empty():
+                return none
+            node = node.children[found.1]
+        return none
+
+    # Return true when key is present in the map.
+    pub fn contains_key(key: K) -> Bool:
+        mut node := self.root
+        while true:
+            found := btree_search_slot(node.keys, key, self.cmp)
+            if found.0:
+                return true
+            if node.children.is_empty():
+                return false
+            node = node.children[found.1]
+        return false
+
+    # Insert or overwrite the value associated with key.
+    pub fn insert(key: K, value: V):
+        res := btree_insert_node(self.root, key, value, self.cmp)
+        if res.inserted:
+            self.count += 1
+        if let sp = res.split:
+            self.root = BTreeNode(keys: [sp.key], values: [sp.value], children: [self.root, sp.right])
+
+    # Remove key and return its value, or none when absent.
+    pub fn remove(key: K) -> V?:
+        removed := btree_remove_node(self.root, key, self.cmp)
+        if let val = removed:
+            self.count -= 1
+            if self.root.keys.is_empty() and not self.root.children.is_empty():
+                self.root = self.root.children[0]
+            return val
+        return none
+
+    # Return the smallest (key, value) pair, or none when empty.
+    pub fn first() -> (K, V)?:
+        if self.count == 0:
+            return none
+        mut node := self.root
+        while not node.children.is_empty():
+            node = node.children[0]
+        return (node.keys[0], node.values[0])
+
+    # Return the largest (key, value) pair, or none when empty.
+    pub fn last() -> (K, V)?:
+        if self.count == 0:
+            return none
+        mut node := self.root
+        while not node.children.is_empty():
+            node = node.children[node.children.len() - 1]
+        last_idx := node.keys.len() - 1
+        return (node.keys[last_idx], node.values[last_idx])
+
+    # Return all keys in ascending comparator order.
+    pub fn keys() -> List[K]:
+        mut out: List[K] := []
+        btree_collect_keys(self.root, out)
+        return out
+
+    # Return all values in ascending key order.
+    pub fn values() -> List[V]:
+        mut out: List[V] := []
+        btree_collect_values(self.root, out)
+        return out
+
+    # Return all (key, value) pairs in ascending key order.
+    pub fn entries() -> List[(K, V)]:
+        mut out: List[(K, V)] := []
+        btree_collect_entries(self.root, out)
+        return out
+
+    # Return all (key, value) pairs whose keys fall in the inclusive range [lo, hi].
+    pub fn range(lo: K, hi: K) -> List[(K, V)]:
+        mut out: List[(K, V)] := []
+        if self.count == 0 or self.cmp(lo, hi) > 0:
+            return out
+        btree_collect_range(self.root, lo, hi, self.cmp, out)
+        return out
+
+    # Remove all entries from the map.
+    pub fn clear():
+        self.root = btree_empty_node[K, V]()
+        self.count = 0
+
+# ===============================================================
+# Deque
+# ===============================================================
+
+# Double-ended queue backed by a growing circular ring buffer.
+pub struct Deque[T]:
+    buf: List[T?]
+    head: Int
+    count: Int
+
+# Create an empty double-ended queue.
+pub fn deque[T]() -> Deque[T]:
+    return Deque(buf: [], head: 0, count: 0)
+
+impl Deque[T]:
+    fn grow():
+        old_cap := self.buf.len()
+        new_cap := if old_cap == 0: 8 else: old_cap * 2
+        mut next_buf: List[T?] := []
+        for _i in 0..new_cap:
+            next_buf.push(none)
+        for i in 0..self.count:
+            next_buf[i] = self.buf[(self.head + i) % old_cap]
+        self.buf = next_buf
+        self.head = 0
+
+    # Return the number of elements in the deque.
+    pub fn len() -> Int:
+        return self.count
+
+    # Return true when the deque holds no elements.
+    pub fn is_empty() -> Bool:
+        return self.count == 0
+
+    # Insert an element at the front of the deque.
+    pub fn push_front(value: T):
+        if self.count == self.buf.len():
+            self.grow()
+        cap := self.buf.len()
+        self.head = (self.head + cap - 1) % cap
+        self.buf[self.head] = value
+        self.count += 1
+
+    # Insert an element at the back of the deque.
+    pub fn push_back(value: T):
+        if self.count == self.buf.len():
+            self.grow()
+        cap := self.buf.len()
+        tail := (self.head + self.count) % cap
+        self.buf[tail] = value
+        self.count += 1
+
+    # Remove and return the front element, or none when empty.
+    pub fn pop_front() -> T?:
+        if self.count == 0:
+            return none
+        cap := self.buf.len()
+        item := self.buf[self.head]
+        self.buf[self.head] = none
+        self.head = (self.head + 1) % cap
+        self.count -= 1
+        if self.count == 0:
+            self.head = 0
+        return item
+
+    # Remove and return the back element, or none when empty.
+    pub fn pop_back() -> T?:
+        if self.count == 0:
+            return none
+        cap := self.buf.len()
+        tail := (self.head + self.count - 1) % cap
+        item := self.buf[tail]
+        self.buf[tail] = none
+        self.count -= 1
+        if self.count == 0:
+            self.head = 0
+        return item
+
+    # Return the front element without removing it, or none when empty.
+    pub fn front() -> T?:
+        if self.count == 0:
+            return none
+        return self.buf[self.head]
+
+    # Return the back element without removing it, or none when empty.
+    pub fn back() -> T?:
+        if self.count == 0:
+            return none
+        tail := (self.head + self.count - 1) % self.buf.len()
+        return self.buf[tail]
+
+    # Return the element at zero-based index from the front, or none if out of bounds.
+    pub fn get(index: Int) -> T?:
+        if index < 0 or index >= self.count:
+            return none
+        return self.buf[(self.head + index) % self.buf.len()]
+
+    # Copy all elements from front to back into a new list.
+    pub fn to_list() -> List[T]:
+        mut out: List[T] := []
+        if self.count == 0:
+            return out
+        cap := self.buf.len()
+        for i in 0..self.count:
+            if let item = self.buf[(self.head + i) % cap]:
+                out.push(item)
+        return out
+
+    # Remove all elements and release backing storage.
+    pub fn clear():
+        self.buf.clear()
+        self.head = 0
+        self.count = 0
+
 test "collection constructors and aggregations work":
     nums := range(1, 5)
     repeated := repeat_val(3, 2)
@@ -1663,3 +2279,325 @@ test "sorted_int_positions handles extremes, negative keys, radix sizes, and sta
     eq_out := sort_by_key(eq_in, fn(x: IntSortCheckItem) => x.key)
     assert_eq(eq_out[0].seq, 0)
     assert_eq(eq_out[599].seq, 599)
+
+struct DropCounter:
+    pub dropped: Int
+
+struct TrackedValue:
+    pub id: Int
+    counter: DropCounter
+
+impl Drop for TrackedValue:
+    fn drop():
+        self.counter.dropped += 1
+
+struct CompositeKey:
+    pub group: Int
+    pub name: String
+
+fn compare_composite(a: CompositeKey, b: CompositeKey) -> Int:
+    if a.group < b.group:
+        return -1
+    if a.group > b.group:
+        return 1
+    return compare_string(a.name, b.name)
+
+fn btree_check_node[K, V](node: BTreeNode[K, V], is_root: Bool, cmp: fn(K, K) -> Int) -> (Int, Int):
+    assert_eq(node.keys.len(), node.values.len())
+    assert(node.keys.len() <= BTREE_MAX_KEYS)
+    if not is_root:
+        assert(node.keys.len() >= BTREE_MIN_KEYS)
+    mut i := 1
+    while i < node.keys.len():
+        assert(cmp(node.keys[i - 1], node.keys[i]) < 0)
+        i += 1
+    if node.children.is_empty():
+        return (1, node.keys.len())
+    assert_eq(node.children.len(), node.keys.len() + 1)
+    mut expected_depth := -1
+    mut total := node.keys.len()
+    for child, idx in node.children:
+        res := btree_check_node(child, false, cmp)
+        if expected_depth < 0:
+            expected_depth = res.0
+        else:
+            assert_eq(res.0, expected_depth)
+        total += res.1
+        if idx > 0:
+            assert(cmp(node.keys[idx - 1], child.keys[0]) < 0)
+        if idx < node.keys.len():
+            assert(cmp(child.keys[child.keys.len() - 1], node.keys[idx]) < 0)
+    return (expected_depth + 1, total)
+
+fn verify_sorted_map[K, V](m: SortedMap[K, V]):
+    res := btree_check_node(m.root, true, m.cmp)
+    assert_eq(res.1, m.count)
+
+test "OrderedMap preserves insertion order, updates in place, copies independently, and compacts tombstones":
+    m := ordered_map[String, Int]()
+    assert(m.is_empty())
+    assert_eq(m.len(), 0)
+    assert(m.first() == none)
+    assert(m.last() == none)
+    assert(m.get("a") == none)
+    assert(m.remove("a") == none)
+
+    m.insert("first", 1)
+    m.insert("second", 2)
+    m.insert("third", 3)
+    assert(not m.is_empty())
+    assert_eq(m.len(), 3)
+    assert(m.contains_key("second"))
+    assert_eq(m.get("second").unwrap_or(-1), 2)
+
+    # Updating an existing key keeps its original position.
+    m.insert("second", 20)
+    assert_eq(m.len(), 3)
+    assert_eq(m.keys().join(","), "first,second,third")
+    assert_eq(m.values().join(","), "1,20,3")
+    entries := m.entries()
+    assert_eq(entries.len(), 3)
+    assert_eq(entries[0], ("first", 1))
+    assert_eq(entries[1], ("second", 20))
+    assert_eq(entries[2], ("third", 3))
+    assert_eq(m.first().value(), ("first", 1))
+    assert_eq(m.last().value(), ("third", 3))
+
+    # Copying creates independent storage; updating a key in the copy does not mutate the original.
+    clone := m.copy()
+    clone.insert("second", 99)
+    clone.insert("fourth", 4)
+    assert_eq(m.get("second").unwrap_or(-1), 20)
+    assert_eq(m.len(), 3)
+    assert_eq(clone.get("second").unwrap_or(-1), 99)
+    assert_eq(clone.len(), 4)
+
+    # Removing and re-inserting appends at the end.
+    assert_eq(m.remove("first").unwrap_or(-1), 1)
+    assert_eq(m.first().value(), ("second", 20))
+    m.insert("first", 100)
+    assert_eq(m.keys().join(","), "second,third,first")
+    assert_eq(m.last().value(), ("first", 100))
+
+    # Compaction keeps slot array bounded across heavy sliding-window churn.
+    churn := ordered_map[Int, Int]()
+    for i in 0..400:
+        churn.insert(i, i * 10)
+        if i >= 12:
+            assert_eq(churn.remove(i - 12).unwrap_or(-1), (i - 12) * 10)
+    assert_eq(churn.len(), 12)
+    assert(churn.slots.len() < 48)
+    assert_eq(churn.first().value(), (388, 3880))
+    assert_eq(churn.last().value(), (399, 3990))
+    expected_keys := churn.keys()
+    assert_eq(expected_keys.len(), 12)
+    for k, idx in expected_keys:
+        assert_eq(k, 388 + idx)
+
+    # Removed values release ARC references immediately.
+    counter := DropCounter(dropped: 0)
+    tracked := ordered_map[String, TrackedValue]()
+    tracked.insert("a", TrackedValue(id: 1, counter: counter))
+    tracked.insert("b", TrackedValue(id: 2, counter: counter))
+    assert_eq(counter.dropped, 0)
+    tracked.remove("a")
+    assert_eq(counter.dropped, 1)
+    tracked.clear()
+    assert_eq(counter.dropped, 2)
+    assert(tracked.is_empty())
+
+test "SortedMap supports custom comparators, range queries, and large scrambled stress workloads":
+    # String keys and basic operations.
+    sm := sorted_string_map[Int]()
+    assert(sm.is_empty())
+    assert(sm.first() == none)
+    assert(sm.last() == none)
+    assert_eq(sm.range("a", "z").len(), 0)
+    for word, idx in ["pear", "apple", "orange", "banana", "grape", "cherry", "melon"]:
+        sm.insert(word, idx)
+    assert_eq(sm.len(), 7)
+    assert_eq(sm.keys().join(","), "apple,banana,cherry,grape,melon,orange,pear")
+    assert_eq(sm.first().value().0, "apple")
+    assert_eq(sm.last().value().0, "pear")
+    r_str := sm.range("banana", "melon")
+    assert_eq(r_str.len(), 4)
+    assert_eq(r_str[0].0, "banana")
+    assert_eq(r_str[1].0, "cherry")
+    assert_eq(r_str[2].0, "grape")
+    assert_eq(r_str[3].0, "melon")
+    assert_eq(sm.range("z", "a").len(), 0)
+    verify_sorted_map(sm)
+
+    # Struct keys with a multi-field custom comparator.
+    cm := sorted_map[CompositeKey, String](compare_composite)
+    cm.insert(CompositeKey(group: 2, name: "b"), "2b")
+    cm.insert(CompositeKey(group: 1, name: "z"), "1z")
+    cm.insert(CompositeKey(group: 1, name: "a"), "1a")
+    cm.insert(CompositeKey(group: 2, name: "a"), "2a")
+    cm.insert(CompositeKey(group: 1, name: "z"), "1z-updated")
+    assert_eq(cm.len(), 4)
+    assert_eq(cm.values().join(","), "1a,1z-updated,2a,2b")
+    assert_eq(cm.get(CompositeKey(group: 1, name: "z")).unwrap_or(""), "1z-updated")
+    assert_eq(cm.remove(CompositeKey(group: 2, name: "a")).unwrap_or(""), "2a")
+    assert_eq(cm.len(), 3)
+    verify_sorted_map(cm)
+
+    # Scrambled 600-key insert, overwrite, range, and full delete stress test against a reference Map.
+    im := sorted_int_map[Int]()
+    mut ref_map: Map[Int, Int] := {}
+    mut state := 987654321
+    mut inserted_order: List[Int] := []
+    for step in 0..600:
+        state = (state * 1103515245 + 12345) % 2147483648
+        k := (state % 1000) - 500
+        v := step * 3 + 1
+        im.insert(k, v)
+        ref_map.insert(k, v)
+        inserted_order.push(k)
+    verify_sorted_map(im)
+    assert_eq(im.len(), ref_map.len())
+
+    for k, v in ref_map:
+        assert(im.contains_key(k))
+        assert_eq(im.get(k).unwrap_or(-1), v)
+    assert(not im.contains_key(99999))
+    assert(im.get(99999) == none)
+
+    # Verify entries() is strictly sorted and matches ref_map.
+    all_entries := im.entries()
+    assert_eq(all_entries.len(), ref_map.len())
+    mut idx := 1
+    while idx < all_entries.len():
+        assert(all_entries[idx - 1].0 < all_entries[idx].0)
+        idx += 1
+    assert_eq(im.first().value(), all_entries[0])
+    assert_eq(im.last().value(), all_entries[all_entries.len() - 1])
+
+    # Verify range(lo, hi) across several windows against linear filtering of all_entries.
+    for bounds in [(-500, -400), (-123, 77), (0, 0), (300, 600), (-600, 600), (10, -10)]:
+        lo := bounds.0
+        hi := bounds.1
+        got_range := im.range(lo, hi)
+        mut expected_count := 0
+        for e in all_entries:
+            if e.0 >= lo and e.0 <= hi:
+                assert_eq(got_range[expected_count], e)
+                expected_count += 1
+        assert_eq(got_range.len(), expected_count)
+
+    # Delete half of the keys in scrambled order, verify invariants, re-insert some, then drain completely.
+    mut removed_count := 0
+    for k, i in inserted_order:
+        if i % 2 == 0:
+            got := im.remove(k)
+            ref_val := ref_map.pop(k)
+            assert_eq(got, ref_val)
+            removed_count += 1
+            if removed_count % 40 == 0:
+                verify_sorted_map(im)
+    verify_sorted_map(im)
+    assert_eq(im.len(), ref_map.len())
+
+    # Re-insert extreme Int bounds to verify overflow-free comparator.
+    min_i64 := bit_shl(1, 63)
+    max_i64 := bit_not(min_i64)
+    im.insert(min_i64, -1)
+    im.insert(max_i64, 1)
+    ref_map.insert(min_i64, -1)
+    ref_map.insert(max_i64, 1)
+    assert_eq(im.first().value(), (min_i64, -1))
+    assert_eq(im.last().value(), (max_i64, 1))
+    verify_sorted_map(im)
+
+    # Drain every remaining key one by one to exercise merges and root shrinkage to height 1.
+    remaining := im.keys()
+    for k in remaining:
+        expected := ref_map.pop(k)
+        assert_eq(im.remove(k), expected)
+    verify_sorted_map(im)
+    assert(im.is_empty())
+    assert(im.first() == none)
+    assert(im.last() == none)
+    assert(im.remove(0) == none)
+
+    # clear() resets to empty cleanly and drops stored values without retaining cycles.
+    dc := DropCounter(dropped: 0)
+    tm := sorted_int_map[TrackedValue]()
+    for i in 0..40:
+        tm.insert(i, TrackedValue(id: i, counter: dc))
+    for i in 0..20:
+        tm.remove(i * 2)
+    assert_eq(dc.dropped, 20)
+    tm.clear()
+    assert_eq(dc.dropped, 40)
+    assert(tm.is_empty())
+    assert_eq(tm.len(), 0)
+    verify_sorted_map(tm)
+
+test "Deque supports wrap-around, growth, indexing, clear, and releases popped slots":
+    d := deque[Int]()
+    assert(d.is_empty())
+    assert_eq(d.len(), 0)
+    assert(d.front() == none)
+    assert(d.back() == none)
+    assert(d.pop_front() == none)
+    assert(d.pop_back() == none)
+    assert(d.get(0) == none)
+    assert(d.get(-1) == none)
+
+    # Push front and back, wrap around initial capacity (8), then grow across several doublings.
+    d.push_back(2)
+    d.push_front(1)
+    d.push_back(3)
+    d.push_front(0)
+    assert_eq(d.to_list().join(","), "0,1,2,3")
+    assert_eq(d.front().value(), 0)
+    assert_eq(d.back().value(), 3)
+    assert_eq(d.get(2).value(), 2)
+    assert(d.get(4) == none)
+
+    # Create wrap-around before growth: advance head by popping front and pushing back.
+    for i in 4..10:
+        assert_eq(d.pop_front().value(), i - 4)
+        d.push_back(i)
+    assert_eq(d.to_list().join(","), "6,7,8,9")
+
+    # Grow while wrapped around via push_back (8 -> 16 -> 32 -> 64) and push_front (64 -> 128).
+    for i in 10..50:
+        d.push_back(i)
+    for i in 0..40:
+        d.push_front(5 - i)
+    assert_eq(d.len(), 84)
+    for i in 0..84:
+        assert_eq(d.get(i).value(), i - 34)
+
+    # Alternate popping from front and back until empty.
+    mut lo := -34
+    mut hi := 49
+    while lo <= hi:
+        assert_eq(d.pop_front().value(), lo)
+        lo += 1
+        if lo <= hi:
+            assert_eq(d.pop_back().value(), hi)
+            hi -= 1
+    assert(d.is_empty())
+    assert(d.pop_front() == none)
+    assert(d.pop_back() == none)
+
+    # Popped slots drop their element references immediately.
+    counter := DropCounter(dropped: 0)
+    td := deque[TrackedValue]()
+    td.push_back(TrackedValue(id: 1, counter: counter))
+    td.push_back(TrackedValue(id: 2, counter: counter))
+    td.push_front(TrackedValue(id: 0, counter: counter))
+    assert_eq(counter.dropped, 0)
+    td.pop_front()
+    assert_eq(counter.dropped, 1)
+    td.pop_back()
+    assert_eq(counter.dropped, 2)
+    td.clear()
+    assert_eq(counter.dropped, 3)
+    assert(td.is_empty())
+    td.push_back(TrackedValue(id: 9, counter: counter))
+    assert_eq(td.len(), 1)
+    assert_eq(td.front().value().id, 9)

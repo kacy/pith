@@ -792,16 +792,17 @@ pub fn ir_emit_read_members_body(tid: Int):
     ir_emit_label(close_l)
     r.finish()
 
-# whether the readers can build the type `tid`: there is no `Drop` in it. `visited` are the
-# structs that were looked at.
+# whether the fast direct readers can build the type `tid`: standard JSON primitives only, no
+# `Drop`, no unit enums, and no optional elements inside lists or maps. types outside this
+# subset fall back to `read_nodes[T]`. `visited` holds structs already checked.
 fn is_readable(tid: Int, visited: Map[Int, Bool]) -> Bool:
     info := get_type_info(tid)
     match info.kind:
-        TypeKind.Primitive => return true
-        TypeKind.Map => return is_readable(info.value_type, visited)
+        TypeKind.Primitive => return ["String", "Int", "Bool", "Float"].contains(info.name)
+        TypeKind.Map => return get_type_info(info.value_type).kind != TypeKind.Optional and is_readable(info.value_type, visited)
         TypeKind.Optional => return is_readable(info.inner, visited)
-        TypeKind.List => return is_readable(info.inner, visited)
-        _ =>
+        TypeKind.List => return get_type_info(info.inner).kind != TypeKind.Optional and is_readable(info.inner, visited)
+        TypeKind.Struct =>
             if visited.contains_key(tid):
                 return true
             visited.insert(tid, true)
@@ -811,13 +812,14 @@ fn is_readable(tid: Int, visited: Map[Int, Bool]) -> Bool:
                 if not is_readable(field, visited):
                     return false
             return true
+        _ => return false
 
-# the body of decode[T] for the struct `tid`: what its reader makes of the input, or what the
-# document's nodes say when the reader refuses.
+# the body of decode[T] for the type `tid`: what its reader makes of the input for standard
+# structs, or what the document's nodes say when the reader refuses or does not handle `tid`.
 pub fn ir_emit_decode_body(tid: Int):
     input := ir_load_var("input")
     visited: Map[Int, Bool] := {}
-    if is_readable(tid, visited):
+    if get_type_info(tid).kind == TypeKind.Struct and is_readable(tid, visited):
         for name in ["start", "size", "depth", "pos"]:
             ir_var_types.insert(name, "int")
         start := ir_reg()

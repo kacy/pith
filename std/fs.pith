@@ -31,6 +31,67 @@ SLAB_KIND_DIR := 68
 SLAB_KIND_HARDLINK := 72
 SLAB_KIND_LINK := 76
 
+# POSIX errno values shared across Linux, macOS, and BSD systems.
+EPERM := 1
+ENOENT := 2
+EACCES := 13
+EEXIST := 17
+ENOTDIR := 20
+EISDIR := 21
+# ENOTEMPTY differs between Linux (39) and macOS/BSD (66).
+ENOTEMPTY_LINUX := 39
+ENOTEMPTY_MACOS := 66
+# File type bitmask and directory type bits from stat mode.
+MODE_TYPE_MASK := 0o170000
+MODE_TYPE_DIR := 0o040000
+
+# Structured filesystem error carrying the OS errno code, target path, and message.
+pub struct FsError:
+    # POSIX errno value reported by the operating system.
+    pub code: Int
+    # Path passed to the failed operation.
+    pub path: String
+    # Formatted description of the failure.
+    pub message: String
+
+impl FsError:
+    # Return true when the error is ENOENT (path does not exist).
+    pub fn is_not_found() -> Bool:
+        return self.code == ENOENT
+
+    # Return true when the error is EACCES or EPERM (permission denied).
+    pub fn is_permission_denied() -> Bool:
+        return self.code == EACCES or self.code == EPERM
+
+    # Return true when the error is EEXIST (path already exists).
+    pub fn is_already_exists() -> Bool:
+        return self.code == EEXIST
+
+    # Return true when the error is EISDIR (path is a directory).
+    pub fn is_is_dir() -> Bool:
+        return self.code == EISDIR
+
+    # Return true when the error is ENOTDIR (path component is not a directory).
+    pub fn is_not_dir() -> Bool:
+        return self.code == ENOTDIR
+
+    # Return true when the error is ENOTEMPTY (directory is not empty).
+    pub fn is_not_empty() -> Bool:
+        return self.code == ENOTEMPTY_LINUX or self.code == ENOTEMPTY_MACOS
+
+    # Return the formatted error message.
+    pub fn to_string() -> String:
+        return self.message
+
+fn fs_error(op: String, target: String, code: Int) -> FsError:
+    label := if target == "": "\"\"" else: target
+    return FsError(code: code, path: target, message: "{op} failed: {label}: {fd.error_text(code)}")
+
+fn fs_rename_error(old_path: String, new_path: String, code: Int) -> FsError:
+    old_label := if old_path == "": "\"\"" else: old_path
+    new_label := if new_path == "": "\"\"" else: new_path
+    return FsError(code: code, path: old_path, message: "rename failed: {old_label} -> {new_label}: {fd.error_text(code)}")
+
 # Metadata for a path or an open file.
 pub struct Info:
     pub path: String
@@ -107,8 +168,6 @@ impl ReadFile:
 # that is already taken is retried with a new one.
 TEMP_NAME_RANDOM_BYTES := 8
 TEMP_CREATE_ATTEMPTS := 100
-# errno for a path that already exists (the same on linux and macos).
-EEXIST := 17
 
 fn temp_path_impl(dir_path: String, prefix: String, suffix: String) -> String:
     # a failed random read leaves the name without its random part; the
@@ -126,7 +185,7 @@ fn create_temp(kind: String, dir_path: String, prefix: String, suffix: String, c
         if code == 0:
             return temp_path
         if code != EEXIST:
-            fail "could not create temp {kind}: {temp_path} (os error {code})"
+            fail "could not create temp {kind}: {temp_path}: {fd.error_text(code)}"
     fail "could not find an unused temp {kind} name in " + dir_path
 
 # create an empty file that is private to its owner.
@@ -135,8 +194,11 @@ fn create_temp_file(dir_path: String, prefix: String, suffix: String) -> String!
 
 # create a directory that is private to its owner.
 fn create_temp_dir(dir_path: String, prefix: String) -> String!:
-    if not make_dirs(dir_path):
-        fail "could not create temp dir parent: " + dir_path
+    cleaned := path.clean(dir_path)
+    if not is_dir(cleaned):
+        code := files.mkdir_errno(cleaned)
+        if code != 0:
+            fail "could not create temp dir parent: {dir_path}: {fd.error_text(code)}"
     return create_temp("dir", dir_path, prefix, "", fn(temp_path: String) => fd.create_directory(temp_path, fd.OWNER_ENTERS))
 
 fn entry_for_path(entry_path: String) -> Entry!:
@@ -250,8 +312,10 @@ fn require_link_inside(link: String, dir: String) -> Bool!:
 # create the directory that a new file goes in, unless it's there. returns its path.
 fn make_parent(file_path: String) -> String!:
     parent := path.dir(file_path)
-    if parent != "." and not is_dir(parent) and not make_dirs(parent):
-        fail "could not create parent dir: " + parent
+    if parent != "." and not is_dir(parent):
+        code := files.mkdir_errno(path.clean(parent))
+        if code != 0:
+            fail "could not create parent dir: {parent}: {fd.error_text(code)}"
     return parent
 
 # write data to a new temp file next to target_path and rename it over the
@@ -261,9 +325,10 @@ fn write_bytes_atomic_impl(target_path: String, data: Bytes) -> Bool!:
     dir_path := make_parent(target_path)!
     prefix := "." + path.base(target_path) + "."
     temp_path := create_temp("file", dir_path, prefix, ".tmp", fn(temp_path: String) => files.create_replacement(temp_path, data, target_path))!
-    if not rename(temp_path, target_path):
+    code := files.rename_file_errno(temp_path, target_path)
+    if code != 0:
         remove(temp_path)
-        fail "could not replace file atomically: " + target_path
+        fail "could not replace file atomically: {target_path}: {fd.error_text(code)}"
     return true
 
 # ===============================================================
@@ -402,9 +467,10 @@ pub fn write_bytes_atomic_mode(target_path: String, data: Bytes, mode: Int) -> B
     dir_path := make_parent(target_path)!
     prefix := "." + path.base(target_path) + "."
     temp_path := create_temp("file", dir_path, prefix, ".tmp", fn(temp_path: String) => files.create_new_synced(temp_path, data, mode))!
-    if not rename(temp_path, target_path):
+    code := files.rename_file_errno(temp_path, target_path)
+    if code != 0:
         remove(temp_path)
-        fail "could not replace file atomically: " + target_path
+        fail "could not replace file atomically: {target_path}: {fd.error_text(code)}"
     return true
 
 # Flush directory metadata to stable storage so creations and renames inside `dir_path` survive a crash.
@@ -454,9 +520,23 @@ pub fn open_read_write(path: String) -> FileStream!:
 pub fn remove(path: String) -> Bool:
     return remove_file(path)
 
+# Remove one file, returning an FsError with the OS errno on failure.
+pub fn remove_checked(path: String) -> Bool!FsError:
+    code := files.remove_file_errno(path)
+    if code != 0:
+        fail fs_error("remove", path, code)
+    return true
+
 # remove an empty directory.
 pub fn remove_empty_dir(path: String) -> Bool:
     return files.remove_directory(path)
+
+# Remove an empty directory, returning an FsError with the OS errno on failure.
+pub fn remove_empty_dir_checked(path: String) -> Bool!FsError:
+    code := files.remove_directory_errno(path)
+    if code != 0:
+        fail fs_error("remove_empty_dir", path, code)
+    return true
 
 # remove a file tree recursively. a link is removed, and what it leads to stays.
 pub fn remove_tree(path: String) -> Bool:
@@ -469,6 +549,27 @@ pub fn remove_tree(path: String) -> Bool:
         return directory.remove_tree(path) or remove(path)
     return remove(path)
 
+# Remove a file or directory tree recursively, returning an FsError with the OS errno on failure.
+# Succeeds when the path is already absent (ENOENT). Symlinks are unlinked without touching targets.
+pub fn remove_tree_checked(path: String) -> Bool!FsError:
+    mut target := path
+    while target.len() > 1 and target.ends_with("/"):
+        target = target.substring(0, target.len() - 1)
+    meta := fd.link_info(target)
+    if not meta.found:
+        if meta.error == ENOENT:
+            return true
+        fail fs_error("remove_tree", path, meta.error)
+    if bit_and(meta.mode, MODE_TYPE_MASK) == MODE_TYPE_DIR:
+        code := directory.remove_tree_errno(target)
+        if code != 0 and code != ENOENT:
+            fail fs_error("remove_tree", path, code)
+        return true
+    code := files.remove_file_errno(target)
+    if code != 0 and code != ENOENT:
+        fail fs_error("remove_tree", path, code)
+    return true
+
 # remove a path recursively.
 pub fn remove_all(path: String) -> Bool:
     return remove_tree(path)
@@ -476,6 +577,13 @@ pub fn remove_all(path: String) -> Bool:
 # rename a file or directory.
 pub fn rename(old_path: String, new_path: String) -> Bool:
     return rename_file(old_path, new_path)
+
+# Rename a file or directory, returning an FsError with the OS errno on failure.
+pub fn rename_checked(old_path: String, new_path: String) -> Bool!FsError:
+    code := files.rename_file_errno(old_path, new_path)
+    if code != 0:
+        fail fs_rename_error(old_path, new_path, code)
+    return true
 
 # alias for rename.
 pub fn move(old_path: String, new_path: String) -> Bool:
@@ -485,14 +593,36 @@ pub fn move(old_path: String, new_path: String) -> Bool:
 pub fn make_dir(path: String) -> Bool:
     return mkdir(path)
 
+# Create a directory and any missing parents, returning an FsError with the OS errno on failure.
+pub fn make_dir_checked(path: String) -> Bool!FsError:
+    code := files.mkdir_errno(path)
+    if code != 0:
+        fail fs_error("make_dir", path, code)
+    return true
+
 # the same after `path.clean`, so `missing/../new` is only `new`.
 pub fn make_dirs(dir_path: String) -> Bool:
     cleaned := path.clean(dir_path)
     return is_dir(cleaned) or mkdir(cleaned)
 
+# Create a cleaned directory path and any missing parents, returning an FsError on failure.
+pub fn make_dirs_checked(dir_path: String) -> Bool!FsError:
+    cleaned := path.clean(dir_path)
+    if is_dir(cleaned):
+        return true
+    code := files.mkdir_errno(cleaned)
+    if code != 0:
+        fail fs_error("make_dirs", dir_path, code)
+    return true
+
 # list direct entries in a directory.
 pub fn list(path: String) -> List[String]:
     return list_dir(path)
+
+# List direct entry names in a directory, returning an FsError with the OS errno on failure.
+pub fn list_checked(path: String) -> List[String]!FsError:
+    return directory.list_dir_errno(path) catch code:
+        fail fs_error("list", path, code)
 
 fn read_entries(dir_path: String, flags: Int) -> List[Entry]!:
     return parse_dir_slab(dir_path, dir_slab(dir_path, flags)!, bit_and(flags, directory.WITH_SIZE) != 0)!
@@ -624,14 +754,14 @@ pub fn real_path(path: String) -> String!:
 
 # return metadata for a path, following symlinks.
 pub fn info(path: String) -> Info!:
-    st := fd.path_stat(path, true) catch:
-        fail "path does not exist: " + path
+    st := fd.path_stat(path, true) catch reason:
+        fail "info failed: {path}: {reason}"
     return info_from_stat(path, st)
 
 # return metadata for a path without following a symlink at the final component.
 pub fn info_nofollow(path: String) -> Info!:
-    st := fd.path_stat(path, false) catch:
-        fail "path does not exist: " + path
+    st := fd.path_stat(path, false) catch reason:
+        fail "info_nofollow failed: {path}: {reason}"
     return info_from_stat(path, st)
 
 # return basic metadata for a path.
@@ -649,10 +779,8 @@ pub fn modified(path: String) -> Int!:
 # return when a path was last modified, in nanoseconds since the unix epoch, to tell which
 # of two files is newer. a file system can keep fewer digits.
 pub fn modified_nanos(path: String) -> Int!:
-    nanos := files.file_modified(path)
-    if nanos < 0:
-        fail "could not read the modification time: " + path
-    return nanos
+    return files.file_modified_checked(path) catch reason:
+        fail "could not read the modification time: {path}: {reason}"
 
 # build a temp path candidate without creating it. another process can take
 # the name before it is used; make_temp_file and make_temp_dir create the
@@ -1249,3 +1377,155 @@ test "fs DirReader limit bounds, append_nofollow, append_existing_nofollow, and 
     tmp_bytes := make_temp_file_bytes_in(dir, "tmp-", ".bin", bytes.from_string_utf8("payload"))!
     assert_eq(read(tmp_bytes)!, "payload")
     assert_eq(fd.path_permissions(tmp_bytes), 0o600)
+
+test "fs checked helpers return structured FsError with real OS errno":
+    dir := make_temp_dir("pith-std-fs-checked-")!
+    defer remove_tree(dir)
+
+    file_a := path.join(dir, "a.txt")
+    file_b := path.join(dir, "b.txt")
+    missing := path.join(dir, "does-not-exist")
+    sub := path.join(dir, "sub")
+    nested := path.join(dir, "deep/one/two")
+
+    # make_dir_checked and make_dirs_checked create directories and report EEXIST/ENOTDIR.
+    assert(make_dir_checked(sub)!)
+    assert(is_dir(sub))
+    assert(make_dirs_checked(path.join(dir, "skip/../clean/leaf"))!)
+    assert(is_dir(path.join(dir, "clean/leaf")))
+    assert(not exists(path.join(dir, "skip")))
+    assert(make_dir_checked(nested)!)
+    assert(is_dir(nested))
+
+    assert(write(file_a, "alpha")!)
+    mk_exist := make_dir_checked(file_a)
+    assert(mk_exist.is_err)
+    assert_eq(mk_exist.err.code, EEXIST)
+    assert_eq(mk_exist.err.path, file_a)
+    assert(mk_exist.err.is_already_exists())
+    assert(not mk_exist.err.is_not_found())
+    assert(mk_exist.err.to_string().contains("os error 17"))
+
+    mk_dirs_exist := make_dirs_checked(file_a)
+    assert(mk_dirs_exist.is_err)
+    assert(mk_dirs_exist.err.is_already_exists())
+
+    mk_notdir := make_dir_checked(path.join(file_a, "child"))
+    assert(mk_notdir.is_err)
+    assert_eq(mk_notdir.err.code, ENOTDIR)
+    assert(mk_notdir.err.is_not_dir())
+
+    # list_checked returns entries and preserves ENOENT / ENOTDIR.
+    names := list_checked(dir)!
+    assert(names.contains("a.txt"))
+    assert(names.contains("sub"))
+
+    list_missing := list_checked(missing)
+    assert(list_missing.is_err)
+    assert_eq(list_missing.err.code, ENOENT)
+    assert(list_missing.err.is_not_found())
+
+    list_file := list_checked(file_a)
+    assert(list_file.is_err)
+    assert_eq(list_file.err.code, ENOTDIR)
+    assert(list_file.err.is_not_dir())
+
+    # rename_checked succeeds and reports ENOENT and EISDIR.
+    assert(rename_checked(file_a, file_b)!)
+    assert(not exists(file_a))
+    assert_eq(read(file_b)!, "alpha")
+
+    ren_missing := rename_checked(missing, file_a)
+    assert(ren_missing.is_err)
+    assert(ren_missing.err.is_not_found())
+
+    ren_dir := rename_checked(file_b, sub)
+    assert(ren_dir.is_err)
+    assert_eq(ren_dir.err.code, EISDIR)
+    assert(ren_dir.err.is_is_dir())
+
+    # remove_empty_dir_checked reports ENOTEMPTY and ENOENT.
+    sub_file := path.join(sub, "keep.txt")
+    assert(write(sub_file, "x")!)
+    rm_nonempty := remove_empty_dir_checked(sub)
+    assert(rm_nonempty.is_err)
+    assert(rm_nonempty.err.is_not_empty())
+    assert(remove_checked(sub_file)!)
+    assert(remove_empty_dir_checked(sub)!)
+
+    rm_empty_missing := remove_empty_dir_checked(sub)
+    assert(rm_empty_missing.is_err)
+    assert(rm_empty_missing.err.is_not_found())
+
+    # remove_checked removes files and reports ENOENT / directory error.
+    assert(remove_checked(file_b)!)
+    rm_missing := remove_checked(file_b)
+    assert(rm_missing.is_err)
+    assert_eq(rm_missing.err.code, ENOENT)
+    assert(rm_missing.err.is_not_found())
+
+    rm_dir_as_file := remove_checked(nested)
+    assert(rm_dir_as_file.is_err)
+    assert(rm_dir_as_file.err.is_is_dir() or rm_dir_as_file.err.is_permission_denied())
+
+    # remove_tree_checked removes trees, unlinks symlinks without touching targets, succeeds on missing paths, and reports ENOTDIR.
+    assert(write(path.join(nested, "leaf.txt"), "leaf")!)
+    kept_dir := path.join(dir, "kept_target")
+    assert(make_dir_checked(kept_dir)!)
+    assert(write(path.join(kept_dir, "stay.txt"), "stay")!)
+    dir_link := path.join(dir, "kept_link")
+    _ln := exec_output("ln -s {kept_dir} {dir_link}")
+    assert(remove_tree_checked(dir_link + "/")!)
+    assert(not exists(dir_link))
+    assert_eq(read(path.join(kept_dir, "stay.txt"))!, "stay")
+
+    assert(remove_tree_checked(path.join(dir, "deep"))!)
+    assert(not exists(path.join(dir, "deep")))
+    assert(remove_tree_checked(missing)!)
+
+    blocker := path.join(dir, "blocker.txt")
+    assert(write(blocker, "hi")!)
+    rm_tree_notdir := remove_tree_checked(path.join(blocker, "child"))
+    assert(rm_tree_notdir.is_err)
+    assert(rm_tree_notdir.err.is_not_dir())
+
+    # FsError predicates cover both Linux and macOS ENOTEMPTY and both EACCES/EPERM.
+    linux_ne := FsError(code: ENOTEMPTY_LINUX, path: "/x", message: "not empty")
+    macos_ne := FsError(code: ENOTEMPTY_MACOS, path: "/x", message: "not empty")
+    assert(linux_ne.is_not_empty())
+    assert(macos_ne.is_not_empty())
+    assert(FsError(code: EACCES, path: "/x", message: "denied").is_permission_denied())
+    assert(FsError(code: EPERM, path: "/x", message: "denied").is_permission_denied())
+
+    # info, info_nofollow, modified_nanos, make_parent, create_temp, and write_bytes_atomic preserve OS errors.
+    info_notdir := info(path.join(blocker, "child"))
+    assert(info_notdir.is_err)
+    assert(info_notdir.err.contains("os error 20"))
+
+    nofollow_missing := info_nofollow(missing)
+    assert(nofollow_missing.is_err)
+    assert(nofollow_missing.err.contains("os error 2"))
+
+    mod_notdir := modified_nanos(path.join(blocker, "child"))
+    assert(mod_notdir.is_err)
+    assert(mod_notdir.err.contains("os error 20"))
+
+    atomic_over_dir := write_bytes_atomic(path.join(dir, "clean"), bytes.from_string_utf8("x"))
+    assert(atomic_over_dir.is_err)
+    assert(atomic_over_dir.err.contains("os error 21"))
+
+    atomic_mode_over_dir := write_bytes_atomic_mode(path.join(dir, "clean"), bytes.from_string_utf8("x"), 0o600)
+    assert(atomic_mode_over_dir.is_err)
+    assert(atomic_mode_over_dir.err.contains("os error 21"))
+
+    atomic_bad_parent := write_bytes_atomic(path.join(blocker, "sub/file.txt"), bytes.from_string_utf8("x"))
+    assert(atomic_bad_parent.is_err)
+    assert(atomic_bad_parent.err.contains("os error 20"))
+
+    bad_tmp_dir := make_temp_dir_in(path.join(blocker, "sub"), "tmp-")
+    assert(bad_tmp_dir.is_err)
+    assert(bad_tmp_dir.err.contains("os error 20"))
+
+    bad_tmp_file := make_temp_file_in(missing, "tmp-", ".txt")
+    assert(bad_tmp_file.is_err)
+    assert(bad_tmp_file.err.contains("os error 2"))

@@ -2016,6 +2016,31 @@ cli-regressions-only:
 	case "$$cyc_out" in *'"code":"E306"'*) pass=$$((pass+1)); echo "ok   lint strong cycle";; *) echo "FAIL lint strong cycle"; fail=$$((fail+1));; esac; \
 	if [ "$$(printf '%s\n' "$$pairs_out" | grep -c "E306.*struct 'A")" -eq 8 ]; then pass=$$((pass+1)); echo "ok   lint names a pair by its first struct"; else echo "FAIL lint names a pair by its first struct"; echo "$$pairs_out"; fail=$$((fail+1)); fi; \
 	case "$$weak_out" in *'"code":"E306"'*) echo "FAIL lint weak edge exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint weak edge exempt";; esac; \
+	printf 'pub struct Box[T]:\n    pub back: T?\n' > "$$tmpdir/lint_xmod_box.pith"; \
+	printf 'pub struct WeakBox[T]:\n    pub weak back: T?\n' > "$$tmpdir/lint_xmod_weak_box.pith"; \
+	printf 'import lint_xmod_box\n\nstruct Node:\n    box: lint_xmod_box.Box[Node]?\n\nfn main():\n    return\n' > "$$tmpdir/lint_xmod_cyc.pith"; \
+	printf 'import lint_xmod_box\n\nstruct Node:\n    weak box: lint_xmod_box.Box[Node]?\n\nfn main():\n    return\n' > "$$tmpdir/lint_xmod_cyc_weak.pith"; \
+	printf 'import lint_xmod_weak_box\n\nstruct Node:\n    box: lint_xmod_weak_box.WeakBox[Node]?\n\nfn main():\n    return\n' > "$$tmpdir/lint_xmod_imp_weak.pith"; \
+	printf 'struct Stream:\n    total: Int\n    mut on_data: fn(Int) -> Int\n\nimpl Stream:\n    fn attach():\n        self.on_data = fn(n: Int) => self.total + n\n\nfn main():\n    return\n' > "$$tmpdir/lint_closure_self.pith"; \
+	printf 'struct Stream:\n    total: Int\n    mut on_data: fn(Int) -> Int\n\nimpl Stream:\n    fn attach():\n        weak me := self\n        self.on_data = fn(n: Int):\n            if let s = me:\n                return s.total + n\n            return 0\n\nfn main():\n    return\n' > "$$tmpdir/lint_closure_weak.pith"; \
+	printf 'struct Emitter:\n    count: Int\n    handlers: List[fn() -> Int] = []\n\nfn main():\n    n := Emitter(count: 1)\n    n.handlers.push(fn() => n.count)\n' > "$$tmpdir/lint_closure_push.pith"; \
+	printf 'struct Node:\n    id: Int\n    mut cb: fn() -> Int\n\nfn main():\n    a := Node(id: 1, cb: fn() => 0)\n    b := Node(id: 2, cb: fn() => 0)\n    a.cb = fn() => b.id\n' > "$$tmpdir/lint_closure_distinct.pith"; \
+	set +e; \
+	xmod_cyc_out=$$(./target/release/pith lint --json "$$tmpdir/lint_xmod_cyc.pith" 2>/dev/null); \
+	xmod_weak_out=$$(./target/release/pith lint --json "$$tmpdir/lint_xmod_cyc_weak.pith" 2>/dev/null); \
+	xmod_imp_weak_out=$$(./target/release/pith lint --json "$$tmpdir/lint_xmod_imp_weak.pith" 2>/dev/null); \
+	cl_self_out=$$(./target/release/pith lint --json "$$tmpdir/lint_closure_self.pith" 2>/dev/null); \
+	cl_weak_out=$$(./target/release/pith lint --json "$$tmpdir/lint_closure_weak.pith" 2>/dev/null); \
+	cl_push_out=$$(./target/release/pith lint --json "$$tmpdir/lint_closure_push.pith" 2>/dev/null); \
+	cl_distinct_out=$$(./target/release/pith lint --json "$$tmpdir/lint_closure_distinct.pith" 2>/dev/null); \
+	set -e; \
+	case "$$xmod_cyc_out" in *'"code":"E306"'*) pass=$$((pass+1)); echo "ok   lint cross-module strong cycle";; *) echo "FAIL lint cross-module strong cycle"; fail=$$((fail+1));; esac; \
+	case "$$xmod_weak_out" in *'"code":"E306"'*) echo "FAIL lint cross-module weak entry exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint cross-module weak entry exempt";; esac; \
+	case "$$xmod_imp_weak_out" in *'"code":"E306"'*) echo "FAIL lint cross-module weak import exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint cross-module weak import exempt";; esac; \
+	case "$$cl_self_out" in *'"code":"E306"'*'weak w := self'*) pass=$$((pass+1)); echo "ok   lint closure self-capture cycle";; *) echo "FAIL lint closure self-capture cycle"; fail=$$((fail+1));; esac; \
+	case "$$cl_weak_out" in *'"code":"E306"'*) echo "FAIL lint closure weak capture exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint closure weak capture exempt";; esac; \
+	case "$$cl_push_out" in *'"code":"E306"'*) pass=$$((pass+1)); echo "ok   lint closure collection push cycle";; *) echo "FAIL lint closure collection push cycle"; fail=$$((fail+1));; esac; \
+	case "$$cl_distinct_out" in *'"code":"E306"'*) echo "FAIL lint closure distinct instances exempt"; fail=$$((fail+1));; *) pass=$$((pass+1)); echo "ok   lint closure distinct instances exempt";; esac; \
 	printf 'pub fn top() -> Int:\n    return 1\n' > "$$tmpdir/lint_first_line.pith"; \
 	set +e; \
 	first_out=$$(./target/release/pith lint --json "$$tmpdir/lint_first_line.pith" 2>/dev/null); \

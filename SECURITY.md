@@ -98,15 +98,18 @@ or fails with its diagnostic.
 ## Runtime failures in servers
 
 A runtime error inside an HTTP or gRPC handler, a streamed response
-producer, a connection takeover (such as a WebSocket loop), or a TLS
-handshake callback fails only that request or connection, and the server
-keeps running. HTTP returns 500 and gRPC returns `INTERNAL`, with the error
-message and stack trace logged to stderr and never sent in client response
-bodies. This covers
+producer, a connection takeover (such as a WebSocket loop), a TLS
+handshake callback, or a child task spawned from inside any of those fails
+only that request or connection, and the server keeps running. HTTP returns
+500 and gRPC returns `INTERNAL`, with the error message and stack trace
+logged to stderr and never sent in client response bodies. This covers
 an index out of range, a missing map key, division by zero, integer
-overflow and `.value()` on `none`. Two cases still end the process: a
-stack overflow, and a runtime error inside a task the handler spawned.
-See [docs/failure_isolation.md](docs/failure_isolation.md).
+overflow, `.value()` on `none`, allocation failures in the runtime
+allocator, and stack overflows in compiled Pith code (on x86-64 and ARM64
+Linux and macOS). Unisolated errors in `main` or plain tasks, stack
+overflows inside Rust runtime or C library frames, and internal runtime
+corruption checks (such as invalid handles or unresolved calls) still stop
+the process. See [docs/failure_isolation.md](docs/failure_isolation.md).
 
 ## Standard library defaults
 
@@ -274,6 +277,36 @@ from dependencies:
   a longest-prefix containment fallback, and fetching or locking never runs
   build scripts. Covered offline by `tooling/test_packages.sh` (part of
   `make cli-regressions-only`). See [docs/packages.md](docs/packages.md).
+
+## Release artifacts and provenance
+
+Each GitHub Release ships platform tarballs (`pith-<os>-<arch>.tar.gz`),
+`install.sh`, per-file SHA-256 digests (`pith-<os>-<arch>.tar.gz.sha256` and
+`install.sh.sha256`), and a combined `SHA256SUMS` file listing all tarballs and
+`install.sh` by filename.
+
+The `publish` job in `.github/workflows/release.yml` signs GitHub Artifact
+Attestations for every tarball, `SHA256SUMS`, and `install.sh`. The `build` and
+`smoke-llvm` jobs hold `contents: read` only; `contents: write`, `id-token:
+write`, and `attestations: write` are scoped to `publish`.
+
+To verify a downloaded release tarball manually:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS
+gh attestation verify pith-<os>-<arch>.tar.gz -R kacy/pith
+```
+
+`install.sh` verifies the tarball's `.sha256` digest by default. Set
+`PITH_VERIFY_ATTESTATION=1` to also run `gh attestation verify` before
+unpacking:
+
+```sh
+curl -fsSL https://pithlang.org/install.sh | PITH_VERIFY_ATTESTATION=1 sh
+```
+
+Attestation verification requires `gh` on `PATH` and stops the install if `gh`
+is missing or if verification fails.
 
 ## Container
 

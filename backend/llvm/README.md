@@ -44,18 +44,19 @@ functions, and `prelude.ll`, the runtime's fast paths as LLVM IR. `pith runtime-
 | Variable | Effect |
 |---|---|
 | `PITH_LLVM_DRIVER` | Another build of `llvm_driver` to use |
+| `PITH_DEBUG_INFO` | `1`, `on`, `true`, or `yes` to emit DWARF debug info (`-g` / `--debug` sets this too) |
 | `PITH_LLVM_OPT` | Optimization level, `-O2` by default |
 | `PITH_LLVM_FLAGS` | More arguments for `clang` |
 | `PITH_LLVM_SHARDS` | Number of modules. The default depends on the size of the program |
 | `PITH_LLVM_JOBS` | Number of LLVM commands that run at once. The default is the number of cores |
 | `PITH_LLVM_KEEP` | Keep the directory with the modules, and print its path |
 | `PITH_LLVM_TIME` | Print how long writing the modules and running the LLVM tools took, and how many objects came from the cache |
-| `PITH_OBJECT_CACHE` | `on`, or an absolute path: keep the object of each module and use it again |
+| `PITH_OBJECT_CACHE` | `on` (default), `off`, or an absolute path: keep the object of each module and use it again |
 | `PITH_OBJECT_CACHE_MB` | How many MB that directory may hold, 512 by default |
 
 ## The object cache
 
-The cache is off by default. [Performance](../../docs/performance.md#reusing-parts-of-an-earlier-build)
+The cache is on by default (`PITH_OBJECT_CACHE=off` disables it). [Performance](../../docs/performance.md#reusing-parts-of-an-earlier-build)
 describes its settings and what it saves. The program is divided into the same modules with
 and without the cache, so the result is the same, byte for byte.
 
@@ -64,7 +65,7 @@ an object is therefore a SHA-256 hash of everything that it depends on:
 
 | Part of the key | What it covers |
 |---|---|
-| The text of the module | The source, `ir_driver`, and each setting that changes the IR or the lowering: quarantine, count checks, the result ABI, preemption checks, inlining, the number of modules, the sanitizers, and whether the program uses the precompiled library |
+| The text of the module | The source, `ir_driver`, and each setting that changes the IR or the lowering: quarantine, count checks, the result ABI, preemption checks, inlining, debug info, the number of modules, the sanitizers, and whether the program uses the precompiled library |
 | The start of the text, which all modules share | The layout of the runtime's objects, its fast paths and its functions |
 | The names, files and lines of the functions that the module's trace tables name, the files of the program, and the number of the module | The trace tables, which `traces.pith` adds to the assembly |
 | The hash of `llvm_driver` | The code that writes these tables |
@@ -73,7 +74,9 @@ an object is therefore a SHA-256 hash of everything that it depends on:
 | The commands for this module | The optimization level, the passes for a module with one huge function, and whether that function can call itself |
 
 Linking comes after the cache, so `PITH_KEEP_SYMBOLS`, `PITH_LD`, `CC` and the content of the
-precompiled library are not part of the key.
+precompiled library are not part of the key. `-g` and `PITH_DEBUG_INFO=1` are part of the key
+because they change the module IR, the clang compilation-directory option, and the emitted
+object sections.
 
 An option can name a file, and the key does not cover the content of such a file. A build
 therefore does not use the cache when `PITH_LLVM_FLAGS` or `CCC_OVERRIDE_OPTIONS` is set, when
@@ -107,6 +110,31 @@ keeps nothing if a file of LLVM changed while it ran.
 without the cache, byte for byte, after changes of the source, the settings and LLVM, with
 damaged files, with several builds at once, and after builds that were killed at each step of
 writing an object.
+
+## Debug info
+
+Pass `-g` or `--debug` to `pith build`, `pith run`, or `pith test` (or set `PITH_DEBUG_INFO=1`)
+to emit DWARF debug info in LLVM builds:
+
+```sh
+pith build --release -g app.pith
+```
+
+With debug info enabled, the backend emits DWARF v4 compile units, real `.pith` file paths,
+function subprograms with linkage names, line tables covering statements and control-flow
+headers, and `#dbg_declare` / `#dbg_value` records for user parameters and locals (`Int`,
+`Float`, pointers, and fixed-size arrays; compiler temps starting with `__` are omitted and
+alpha-rename suffixes such as `$1` are stripped from display names). The linker skips `-s` on
+Linux and `-Wl,-x` on macOS, and runs `dsymutil` on macOS before temporary objects are deleted.
+
+Pith's `.Lpith_*` runtime backtrace tables stay enabled alongside DWARF, so `std.debug.backtrace()`
+and crash stack traces work together with `gdb`, `lldb`, `addr2line`, and `llvm-dwarfdump`.
+Modules use a fixed `source_filename` and `-ffile-compilation-dir=.` so debug builds stay
+deterministic across working directories and reuse `PITH_OBJECT_CACHE`.
+
+Debug builds default to `-O2`, where LLVM may inline or register-promote variables. Set
+`PITH_LLVM_OPT=-O0` when stepping line by line. Passing `-g` on a default Cranelift build
+keeps linker symbols and emits no error, without generating DWARF sections.
 
 ## Checks
 

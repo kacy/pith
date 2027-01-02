@@ -139,6 +139,9 @@ fn ir_defer_emit_entry(i: Int):
     ir_loop_var_slots = ir_defer_loop_slots[i]
     if ir_current_func_miss_fails:
         ir_deferred_line = DeferredLine(ir_label(), ir_inflight_regs.len(), ir_loop_held.len())
+    defer_line := get_node(ir_defer_nodes[i]).line
+    if defer_line > 0:
+        ir_emit_loc(defer_line)
     ir_stmt(ir_defer_nodes[i])
     if let line = ir_deferred_line:
         ir_emit_label(line.end_label)
@@ -616,6 +619,8 @@ fn ir_emit_lambda(idx: Int) -> Int:
         ir_emit_lambda_capture_setup(r, parts.captures, true, parts.capture_tids)
     else:
         ir_emit("closure_ref {r} {lambda_name}")
+        if parts.captures.is_empty() and ir_count_marks:
+            ir_emit("mark holds {r} int")
         ir_emit_lambda_capture_setup(r, parts.captures, false, parts.capture_tids)
     ir_last_lambda_symbol = lambda_name
     return r
@@ -1957,6 +1962,8 @@ fn ir_emit_field_access_expr(idx: Int, node: Node) -> Int:
                     r := ir_reg()
                     wrapper := ir_named_function_value_wrapper(idx, callee.name)
                     ir_emit("closure_ref {r} {wrapper}")
+                    if ir_count_marks:
+                        ir_emit("mark holds {r} int")
                     return r
         # a payload-free variant (`Holder.Empty`, `sh.Phase.Alpha`,
         # `Opt[Int].Nothing`, `sh.Opt[Int].Nothing`): the receiver names a
@@ -3260,6 +3267,8 @@ fn ir_stmt(idx: Int):
         return
 
     if ir_stmt_is_expr(kind):
+        if node.line > 0:
+            ir_emit_loc(node.line)
         # a discarded list.pop() drops its element directly through
         # pith_list_pop without allocating an optional shell just to free it.
         if kind == "method_call" and ir_stmt_discards_owned_value(kind) and ir_try_emit_discarded_list_pop(idx, node):
@@ -3406,7 +3415,10 @@ fn ir_emit_if_stmt(node: Node):
     next_label := ir_label()
     ir_emit_if_branch(main_branch, then_label, next_label, end_label)
     for elif_idx in elif_indices:
-        branch := ir_collect_if_branch(get_node(elif_idx))
+        elif_node := get_node(elif_idx)
+        if elif_node.line > 0:
+            ir_emit_loc(elif_node.line)
+        branch := ir_collect_if_branch(elif_node)
         ir_emit_if_branch(branch, ir_label(), ir_label(), end_label)
     if else_idx >= 0:
         ir_block(else_idx)
@@ -4572,6 +4584,8 @@ fn ir_emit_for_iterator_stmt(node: Node, names: IrForBindingNames, next_name: St
         ir_emit_held_release(iterator)
 
 fn ir_stmt_control(idx: Int, node: Node):
+    if node.line > 0:
+        ir_emit_loc(node.line)
     if node.kind == "if" or node.kind == "if_stmt":
         ir_emit_if_stmt(node)
 
@@ -4696,6 +4710,9 @@ pub fn ir_block(idx: Int) -> Int:
         # loop control jumps are the one statement shape that still needs
         # direct block-level handling. everything else goes through ir_stmt.
         if kind == "break":
+            bline := get_node(idx).line
+            if bline > 0:
+                ir_emit_loc(bline)
             if ir_break_stack.len() > 0:
                 # run the loop body's defers and release loop-local in-flight shells before leaving
                 ir_defer_emit_for_loop_jump()
@@ -4704,6 +4721,9 @@ pub fn ir_block(idx: Int) -> Int:
                 ir_last_was_ret = true
             return 0
         if kind == "continue":
+            cline := get_node(idx).line
+            if cline > 0:
+                ir_emit_loc(cline)
             if ir_continue_stack.len() > 0:
                 # this iteration's defers and loop-local in-flight shells release before looping
                 ir_defer_emit_for_loop_jump()

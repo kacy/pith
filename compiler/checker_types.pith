@@ -425,9 +425,9 @@ pub fn resolve_assoc_binding(binding_node: Int, params: List[String], args: List
 # ---------------------------------------------------------------
 
 # why a type can't be a set element or a map key, as a message writes it ("a list", "Float"), or
-# "" when it can. a container hashes an integer, the text of a String or the content of a Bytes.
-# for any other type it would hash the word or what that points at, so equal values would not be
-# found. a type parameter passes here, and each instance is judged again.
+# "" when it can. a container hashes integers, Bool, payload-free enums, the text of a String, or
+# the content of a Bytes. for any other type it would hash the word or what that points at, so
+# equal values would not be found. a type parameter passes here, and each instance is judged again.
 fn unhashable_component_phrase(tid: Int) -> String:
     if tid < 0:
         return ""
@@ -439,7 +439,10 @@ fn unhashable_component_phrase(tid: Int) -> String:
     if info.kind == TypeKind.Struct:
         return "a struct"
     if info.kind == TypeKind.Enum:
-        return "an enum"
+        for vlist in info.variant_types:
+            if vlist.len() > 0:
+                return "an enum with payloads"
+        return ""
     if info.kind == TypeKind.Function:
         return "a function value"
     if info.kind == TypeKind.Tuple:
@@ -453,8 +456,6 @@ fn unhashable_component_phrase(tid: Int) -> String:
     if info.kind == TypeKind.Primitive:
         if info.name == "Float":
             return "Float"
-        if info.name == "Bool":
-            return "Bool"
     return ""
 
 # refuse a type that has no hash wherever one becomes a set element or a map key: an annotation, a
@@ -464,7 +465,7 @@ pub fn reject_unhashable_component(node_idx: Int, tid: Int, position: String) ->
     phrase := unhashable_component_phrase(tid)
     if phrase.len() == 0:
         return false
-    mut msg := phrase + " cannot be " + position + "; a set element and a map key hash int, string and bytes flavors only"
+    mut msg := phrase + " cannot be " + position + "; a set element and a map key hash int, bool, unit enum, string, and bytes flavors only"
     if get_type_info(tid).kind == TypeKind.Optional:
         msg = "an optional cannot be " + position + "; store List[T?] or key by the payload instead"
     if node_idx >= 0:

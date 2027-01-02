@@ -26,6 +26,7 @@ pub struct BuildRequest:
     pub release: Bool
     # what `test` tells the program: which tests to run, and how to report
     pub settings: Map[String, String]
+    pub debug_info: Bool = false
 
 fn unexpected_argument(command: String, argument: String) -> String:
     if argument.starts_with("-") and argument.len() > 1:
@@ -38,6 +39,7 @@ pub fn read_build_arguments(command: String, arguments: List[String]) -> BuildRe
     mut file := ""
     mut output := ""
     mut release := false
+    mut debug_info := false
     settings: Map[String, String] := {}
     mut tags: List[String] := []
     mut excluded_tags: List[String] := []
@@ -47,6 +49,9 @@ pub fn read_build_arguments(command: String, arguments: List[String]) -> BuildRe
         i += 1
         if argument == "--release":
             release = true
+            continue
+        if argument == "-g" or argument == "--debug":
+            debug_info = true
             continue
         if command == "build" and argument == "-o":
             if i == arguments.len():
@@ -81,7 +86,7 @@ pub fn read_build_arguments(command: String, arguments: List[String]) -> BuildRe
         settings["PITH_TEST_TAGS"] = tags.join(",")
     if not excluded_tags.is_empty():
         settings["PITH_TEST_EXCLUDE_TAGS"] = excluded_tags.join(",")
-    return BuildRequest(command, file, output, release, settings)
+    return BuildRequest(command, file, output, release, settings, debug_info)
 
 # `--filter=text` as the option and its value.
 fn split_option(argument: String) -> (String, String?):
@@ -93,7 +98,7 @@ fn split_option(argument: String) -> (String, String?):
 # compile what was asked for, and run it if the command is `run` or `test`. returns the
 # status for this process to exit with.
 pub fn run_build_request(request: BuildRequest, native: Native) -> Int!:
-    job := Job(source: request.file, output: request.output, release: request.release)
+    job := Job(source: request.file, output: request.output, release: request.release, debug_info: request.debug_info)
     if request.command == "build":
         if job.output == "":
             job.output = default_output(request.file)!
@@ -105,7 +110,7 @@ pub fn run_build_request(request: BuildRequest, native: Native) -> Int!:
     close_workspace()
     return status!
 
-# `pith compile <file.pith> <out> [--tests] [--release] [--quiet]`, and
+# `pith compile <file.pith> <out> [--tests] [--release] [-g|--debug] [--quiet]`, and
 # `pith build-ir <file.ir> <out>`. they are for tools, and read no pith.toml.
 pub fn run_tool_command(command: String, arguments: List[String], native: Native) -> Int!:
     is_source := command == "compile"
@@ -116,6 +121,7 @@ pub fn run_tool_command(command: String, arguments: List[String], native: Native
         match option:
             "--tests" => job.tests = true
             "--release" => job.release = true
+            "-g" | "--debug" => job.debug_info = true
             "--quiet" => job.quiet = true
             _ => fail "unknown option '{option}' for compile"
     return build(job, if is_source: compile else: compile_ir, native)!
@@ -190,3 +196,11 @@ test "the default output is the source without its ending":
     assert(default_output("a.txt").is_err)
     assert(default_output(".pith").is_err)
     assert(default_output("dir/.pith").is_err)
+
+test "debug info options are accepted on build and run":
+    short_flag := read_build_arguments("build", ["-g", "--release", "a.pith"])!
+    assert(short_flag.debug_info and short_flag.release)
+    long_flag := read_build_arguments("run", ["a.pith", "--debug"])!
+    assert(long_flag.debug_info and not long_flag.release)
+    plain := read_build_arguments("build", ["a.pith"])!
+    assert(not plain.debug_info)

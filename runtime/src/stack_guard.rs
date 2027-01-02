@@ -121,6 +121,7 @@ thread_local! {
 #[cfg(not(any(pith_asan, pith_tsan)))]
 struct AltStack {
     buffer: Vec<u8>,
+    previous: Option<libc::stack_t>,
 }
 
 /// buffers of threads that have exited, for the next thread to take. an
@@ -136,12 +137,21 @@ const SPARE_ALT_STACKS_MAX: usize = 64;
 #[cfg(not(any(pith_asan, pith_tsan)))]
 impl Drop for AltStack {
     fn drop(&mut self) {
-        // SAFETY: `libc::stack_t` is a C POD struct valid to zero-initialize.
-        let mut off: libc::stack_t = unsafe { std::mem::zeroed() };
-        off.ss_flags = libc::SS_DISABLE;
-        // SAFETY: disables this thread's alternate stack, which is this
-        // buffer, before the buffer is handed on or freed.
-        unsafe { libc::sigaltstack(&off, std::ptr::null_mut()) };
+        match self.previous {
+            Some(prev) => {
+                // SAFETY: restores the prior alternate stack active before `enter_thread`,
+                // detaching this buffer before it is handed on or freed.
+                unsafe { libc::sigaltstack(&prev, std::ptr::null_mut()) };
+            }
+            None => {
+                // SAFETY: `libc::stack_t` is a C POD struct valid to zero-initialize.
+                let mut off: libc::stack_t = unsafe { std::mem::zeroed() };
+                off.ss_flags = libc::SS_DISABLE;
+                // SAFETY: disables this thread's alternate stack, which is this
+                // buffer, before the buffer is handed on or freed.
+                unsafe { libc::sigaltstack(&off, std::ptr::null_mut()) };
+            }
+        }
         let mut spare = crate::sync::lock(&SPARE_ALT_STACKS);
         if spare.len() < SPARE_ALT_STACKS_MAX {
             spare.push(std::mem::take(&mut self.buffer));
@@ -266,9 +276,12 @@ fn install_handlers() {
     }
 }
 
-/// give this thread an alternate signal stack, unless it has one already (a
-/// test harness thread, say), in which case that one serves. one syscall in
-/// the common case: the call that installs the stack also returns the old one.
+/// give this thread an alternate signal stack, unless it already has one at
+/// least `ALT_STACK_SIZE` bytes (a smaller prior stack, such as Rust's default
+/// `SIGSTKSZ` altstack on spawned threads, is replaced and restored on thread
+/// exit so `on_fault` always has headroom for AVX-512 signal frames and trace
+/// capture). one syscall in the common case: the call that installs the stack
+/// also returns the old one.
 #[cfg(not(any(pith_asan, pith_tsan)))]
 fn install_alt_stack() -> Option<AltStack> {
     let spare = crate::sync::lock(&SPARE_ALT_STACKS).pop();
@@ -281,16 +294,30 @@ fn install_alt_stack() -> Option<AltStack> {
     // SAFETY: `libc::stack_t` is a C POD struct valid to zero-initialize.
     let mut previous: libc::stack_t = unsafe { std::mem::zeroed() };
     // SAFETY: `buffer` has capacity `ALT_STACK_SIZE` and stays pinned in thread-local
-    // `ALT_STACK` until `AltStack::drop` disables it.
+    // `ALT_STACK` until `AltStack::drop` disables/restores it.
     if unsafe { libc::sigaltstack(&stack, &mut previous) } != 0 {
         return None;
     }
-    if previous.ss_flags & libc::SS_DISABLE == 0 {
+    if previous.ss_flags & libc::SS_DISABLE == 0 && previous.ss_size >= ALT_STACK_SIZE {
         // SAFETY: Restores the existing alternate stack returned by `sigaltstack`.
         unsafe { libc::sigaltstack(&previous, std::ptr::null_mut()) };
+        let mut spare = crate::sync::lock(&SPARE_ALT_STACKS);
+        if spare.len() < SPARE_ALT_STACKS_MAX {
+            spare.push(buffer);
+        }
         return None;
     }
-    Some(AltStack { buffer })
+    let prior = if previous.ss_flags & libc::SS_DISABLE == 0 {
+        let mut p = previous;
+        p.ss_flags &= !libc::SS_ONSTACK;
+        Some(p)
+    } else {
+        None
+    };
+    Some(AltStack {
+        buffer,
+        previous: prior,
+    })
 }
 
 /// Query `(low, high, guard_size)` of the calling OS thread's stack.
@@ -433,6 +460,85 @@ pub(crate) fn may_be_sent(code: libc::c_int) -> bool {
     code <= 0 || cfg!(target_vendor = "apple")
 }
 
+/// Redirect a signal handler's `ucontext_t` to `isolate_resume(saved_sp)` so
+/// returning normally from `on_fault` runs a real kernel `sigreturn` (clearing
+/// `SS_ONSTACK` on Linux and macOS and restoring `uc_sigmask`) before unwinding
+/// to the active isolation frame.
+///
+/// # Safety
+/// `ctx` must be the mutable kernel `ucontext_t` pointer passed to `on_fault`.
+#[cfg(not(any(pith_asan, pith_tsan)))]
+unsafe fn redirect_ucontext_to_resume(
+    ctx: *mut libc::c_void,
+    resume_pc: usize,
+    saved_sp: usize,
+) -> bool {
+    if ctx.is_null() {
+        return false;
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        // SAFETY: `ctx` is a valid kernel `ucontext_t` for this thread.
+        let uc = unsafe { &mut *(ctx as *mut libc::ucontext_t) };
+        uc.uc_mcontext.gregs[libc::REG_RIP as usize] = resume_pc as libc::greg_t;
+        uc.uc_mcontext.gregs[libc::REG_RDI as usize] = saved_sp as libc::greg_t;
+        uc.uc_mcontext.gregs[libc::REG_RSP as usize] = saved_sp as libc::greg_t;
+        // Clear x86 direction flag (DF, bit 10) for SysV ABI safety.
+        uc.uc_mcontext.gregs[libc::REG_EFL as usize] &= !(0x400 as libc::greg_t);
+        true
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        // SAFETY: `ctx` is a valid kernel `ucontext_t` for this thread.
+        let uc = unsafe { &mut *(ctx as *mut libc::ucontext_t) };
+        uc.uc_mcontext.pc = resume_pc as u64;
+        uc.uc_mcontext.regs[0] = saved_sp as u64;
+        uc.uc_mcontext.sp = saved_sp as u64;
+        true
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        // SAFETY: `ctx` is a valid kernel `ucontext_t` for this thread.
+        let uc = unsafe { &mut *(ctx as *mut libc::ucontext_t) };
+        let mctx = uc.uc_mcontext;
+        if mctx.is_null() {
+            return false;
+        }
+        // SAFETY: Checked non-null `uc_mcontext` pointer from kernel `ucontext_t`.
+        unsafe {
+            (*mctx).__ss.__rip = resume_pc as u64;
+            (*mctx).__ss.__rdi = saved_sp as u64;
+            (*mctx).__ss.__rsp = saved_sp as u64;
+            (*mctx).__ss.__rflags &= !0x400u64;
+        }
+        true
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        // SAFETY: `ctx` is a valid kernel `ucontext_t` for this thread.
+        let uc = unsafe { &mut *(ctx as *mut libc::ucontext_t) };
+        let mctx = uc.uc_mcontext;
+        if mctx.is_null() {
+            return false;
+        }
+        // SAFETY: Checked non-null `uc_mcontext` pointer from kernel `ucontext_t`.
+        unsafe {
+            (*mctx).__ss.__pc = resume_pc as u64;
+            (*mctx).__ss.__x[0] = saved_sp as u64;
+            (*mctx).__ss.__sp = saved_sp as u64;
+        }
+        true
+    }
+    #[cfg(not(any(
+        all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+        all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))
+    )))]
+    {
+        let _ = (resume_pc, saved_sp);
+        false
+    }
+}
+
 /// the SIGSEGV and SIGBUS handler. see the module comment for what it
 /// decides and why every call in it is async-signal-safe.
 #[cfg(not(any(pith_asan, pith_tsan)))]
@@ -445,9 +551,10 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
     // an access near address 0 from pith code is of a value that was never made. an address the
     // cpu can't form also arrives as 0, with another code.
     if is_failed_access(code, context) && is_near_null(addr, page) && raised_by_pith(context, page) {
-        report(
+        report_fault(
             &[b"read of a value that does not exist: a global that has no value yet, or a null Pointer"],
-            capture_fault_trace(context, current_thread_stack_bounds(false)).as_ref(),
+            context,
+            current_thread_stack_bounds(false),
             1,
         );
     }
@@ -457,8 +564,23 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
                 && addr >= bottom.saturating_sub(GUARD_SLACK).max(page)
                 && addr < bottom.saturating_add(page)
             {
-                let trace = capture_fault_trace(context, Some((bottom.saturating_add(page), top)));
-                report(
+                let usable_low = bottom.saturating_add(page);
+                let bounds = Some((usable_low, top));
+                // SAFETY: `context` is the kernel `ucontext_t` for this fault; returning
+                // after redirecting `ucontext` leaves `sigaltstack` cleanly via `sigreturn`.
+                if let Some((resume_pc, saved_sp)) = unsafe {
+                    crate::failure::try_prepare_signal_recovery(
+                        "stack overflow",
+                        context,
+                        bounds,
+                        usable_low.saturating_add(16 * 1024),
+                    )
+                } {
+                    if unsafe { redirect_ucontext_to_resume(context, resume_pc, saved_sp) } {
+                        return;
+                    }
+                }
+                report_fault(
                     &[
                         b"stack overflow in task ",
                         digits(id as u64).as_bytes(),
@@ -467,7 +589,8 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
                             .as_bytes(),
                         b" KiB; PITH_GREEN_STACK_KB sets the size)",
                     ],
-                    trace.as_ref(),
+                    context,
+                    bounds,
                     STACK_OVERFLOW_EXIT,
                 );
             }
@@ -479,11 +602,34 @@ extern "C" fn on_fault(sig: libc::c_int, info: *mut libc::siginfo_t, context: *m
             // re-fault on the unmapped guard page.
             let min_mapped = (addr & !(page.saturating_sub(1))).saturating_add(page);
             let bounds = current_thread_stack_bounds(false).map(|(lo, hi)| (lo.max(min_mapped), hi));
-            let trace = capture_fault_trace(context, bounds);
-            if IS_MAIN.with(|m| m.get()) {
-                report(&[b"stack overflow in the main thread"], trace.as_ref(), STACK_OVERFLOW_EXIT);
+            // SAFETY: `context` is the kernel `ucontext_t` for this fault; returning
+            // after redirecting `ucontext` leaves `sigaltstack` cleanly via `sigreturn`.
+            if let Some((resume_pc, saved_sp)) = unsafe {
+                crate::failure::try_prepare_signal_recovery(
+                    "stack overflow",
+                    context,
+                    bounds,
+                    min_mapped.saturating_add(16 * 1024),
+                )
+            } {
+                if unsafe { redirect_ucontext_to_resume(context, resume_pc, saved_sp) } {
+                    return;
+                }
             }
-            report(&[b"stack overflow in a task thread"], trace.as_ref(), STACK_OVERFLOW_EXIT);
+            if IS_MAIN.with(|m| m.get()) {
+                report_fault(
+                    &[b"stack overflow in the main thread"],
+                    context,
+                    bounds,
+                    STACK_OVERFLOW_EXIT,
+                );
+            }
+            report_fault(
+                &[b"stack overflow in a task thread"],
+                context,
+                bounds,
+                STACK_OVERFLOW_EXIT,
+            );
         }
     }
     // not an overflow: put back what was there and let the fault happen again.
@@ -554,17 +700,30 @@ fn raised_by_pith(context: *const libc::c_void, page: usize) -> bool {
     }
 }
 
+/// Capture an optional stack trace and report a fatal fault. Kept out of line
+/// so `on_fault`'s own stack frame does not allocate `CapturedTrace` slots on
+/// the alternate signal stack when taking the isolated recovery path.
 #[cfg(not(any(pith_asan, pith_tsan)))]
-fn capture_fault_trace(
+#[cold]
+#[inline(never)]
+fn report_fault(
+    parts: &[&[u8]],
     context: *mut libc::c_void,
     bounds: Option<(usize, usize)>,
-) -> Option<crate::backtrace::CapturedTrace> {
-    if !crate::backtrace::is_enabled() {
-        return None;
-    }
-    // SAFETY: `context` is the kernel `ucontext_t` passed to `on_fault`.
-    let (pc, fp) = unsafe { crate::backtrace::extract_ucontext_pc_fp(context) }?;
-    Some(crate::backtrace::capture_frames(Some(pc), fp, bounds, 0))
+    status: i32,
+) -> ! {
+    let mut trace_buf = std::mem::MaybeUninit::uninit();
+    let trace = if crate::backtrace::is_enabled() {
+        // SAFETY: `context` is the kernel `ucontext_t` passed to `on_fault`.
+        unsafe { crate::backtrace::extract_ucontext_pc_fp(context) }.map(|(pc, fp)| {
+            crate::backtrace::capture_frames_into(&mut trace_buf, Some(pc), fp, bounds, 0);
+            // SAFETY: `capture_frames_into` initialized `trace_buf`.
+            unsafe { trace_buf.assume_init_ref() }
+        })
+    } else {
+        None
+    };
+    report(parts, trace, status)
 }
 
 /// write `pith runtime error: <parts>` and a newline to stderr (plus an

@@ -14,12 +14,14 @@ one bad request ends the process and every connection it was serving.
 This page describes how server entry points keep such failures inside the
 request or connection. A runtime error inside an HTTP handler (`std.net.http`,
 `std.web`, the HTTP/2 server), a streamed response producer, a connection
-takeover (such as a WebSocket loop), a TLS handshake callback, or a gRPC method
-fails only that request or connection (500 for HTTP, `INTERNAL` for gRPC, or a
-closed stream/connection), and `std.web`'s `observe` and `circuit` middlewares
-isolate traps internally. The server keeps serving. A runtime error anywhere
-else (main, a plain spawned task) still exits with the same message, stack
-trace, and status.
+takeover (such as a WebSocket loop), a TLS handshake callback, a gRPC method,
+or a child task spawned from inside an isolated call fails only that request or
+connection (500 for HTTP, `INTERNAL` for gRPC, or a closed stream/connection).
+`std.web` isolates route handlers at the leaf of the middleware chain as well as
+inside `observe` and `circuit`, and `std.concurrent.Group` isolates each unit of
+work. The server keeps serving. A runtime error in `main` or in a task spawned
+outside any isolated call still exits with the same message, stack trace, and
+status.
 
 ## Where runtime errors come from
 
@@ -38,13 +40,16 @@ never stops the process on its own.
 | A `String` too long to allocate (`repeat`, `pad_left`, `pad_right`, `random_string`, the padding of `{x:>10}`) | `pith_string_new` in `strings/mod.rs`, through `fail_static`. A `repeat` whose length isn't an `Int` is an integer overflow in `std/runtime/new_text.pith` |
 | `ByteBuffer` capacity allocation failure | Recoverable failure via `fail_static`, caught by `isolate_call` |
 | `WaitGroup` counter overflow | An integer overflow in `std/runtime/sync.pith` |
+| Stack overflow in compiled Pith code (x86-64 and ARM64 Linux/macOS) | `stack_guard::on_fault` checks the guard range, verifies via `failure::try_prepare_signal_recovery` that an isolation frame sits safely above the guard and that the faulting PC is inside compiled Pith code (`backtrace::is_pith_code_pc`), writes `"stack overflow"` and raw trace frames in place into `Frame` with zero heap allocation, and redirects `ucontext_t` to `isolate_resume(saved_sp)` so returning from `on_fault` leaves `sigaltstack` via a real kernel `sigreturn` |
+| Runtime allocation or layout failure (`ERR_ALLOC_FAILED`, `ERR_INVALID_LAYOUT`, `pith_alloc`, `pith_layout`, string and struct allocators) | `failure::fail_static("allocation failed")` or `failure::fail_static("invalid allocation layout")` (zero heap allocation, no runtime mutexes held across callers) |
 
-The other `exit(1)` sites in the runtime stay as they are: general allocator
-OOM outside those fallible paths, an invalid layout, a call the compiler could
-not resolve (codes 3, 4 and 5), an invalid or freed handle, a type mismatch
-between a collection and the operation the compiler emitted for it, and the
-quarantine report. Those are out-of-memory conditions, compiler bugs, or memory
-corruption, and continuing past them is not safe.
+The remaining `exit(1)` and `exit(2)` sites in the runtime stay fatal: a call
+the compiler could not resolve (code 5), an invalid or freed handle, a type
+mismatch between a collection and the operation the compiler emitted for it, a
+reference-count overflow, a quarantine report, and a stack overflow whose fault
+occurs inside Rust runtime or C library code (where unwinding could skip an
+internal mutex or leave heap metadata mid-update). Continuing past any of those
+is not safe.
 
 ## How handlers run
 
@@ -101,12 +106,48 @@ A runtime error that finds no frame exits as before.
   struct whose destructor failed is left unfreed with its guard count.
 - **Leaks**: whatever only the skipped Pith frames held a count on. See the
   bound below.
-- **Mutexes**: a Pith `Mutex` the handler locked and did not unlock would stay
-  locked forever, and every later request that takes it would park for good.
-  A mutex has no owner, so the runtime records each lock taken inside an
-  isolated call in the frame (one thread-local read and a branch on every
-  `lock` and `unlock`, nothing more when no frame is active) and unlocks the
-  ones still held when the call fails.
+- **Mutexes and cleanup hooks**: a Pith `Mutex` the handler locked and did not
+  unlock would stay locked forever, and every later request that takes it would
+  park for good. A mutex has no owner, so the runtime records each lock taken
+  inside an isolated call in the frame (one thread-local read and a branch on
+  every `lock` and `unlock`, nothing more when no frame is active) and unlocks
+  the ones still held when the call fails. The same frame also holds a small
+  inline stack (with overflow vector) of registered cleanup closures
+  (`pith_isolate_push_cleanup` / `pith_isolate_pop_cleanup`). On a trap, after
+  held mutexes are unlocked, remaining cleanup closures run in LIFO order inside
+  a guarded cleanup frame that prevents recursive registration or escape into an
+  outer frame. On a normal return, remaining hooks transfer to any enclosing
+  frame, or release their retained closures when outermost. `std.db.postgres`
+  and `std.db.mysql` use this hook (checking `pith_is_isolated()` first so
+  unisolated callers allocate nothing, and capturing `Pin` via a `weak`
+  reference so normal `Drop` is never delayed) to abandon pinned `Tx` and `Stmt`
+  connections and return their pool slots immediately on trap.
+- **Inherited child task isolation**: `pith_spawn` checks `failure::is_isolated()`
+  (true when `failure::head()` is non-null or the running green task's
+  `TlsMap::task_isolated` flag is set). Tasks spawned outside an isolated
+  context run unchanged with zero extra frame setup. Tasks spawned inside one
+  (including grandchildren) mark their green `SyncBlock` (`TlsMap::task_isolated`)
+  or OS-thread task isolated and execute their closure inside
+  `failure::run_isolated_closure` (using the same `Frame` machinery, mutex
+  unlock, and cleanup hooks). On a trap, the child stores a `TaskTrap` (error
+  message and formatted stack trace) on its `SyncBlock` (`J_TRAPPED` bit in
+  `join_state` + `join_trap`) or `TaskShared`, still runs normal closure and TLS
+  teardown, and finishes. Awaiting a trapped child re-raises via
+  `failure::fail_propagated`, preserving the child's message and stack trace
+  (with `awaited from:` frames appended when enabled) instead of returning a
+  forged zero value. If a trapped child is detached before or after trapping,
+  the single retire winner logs the error and trace to stderr once.
+- **`std.concurrent.Group`**: `run_group_task` runs each unit inside
+  `isolate_call` (carrying its outcome out through a small struct rather than a
+  threadlocal), always calls `slots.release()`, logs the error and stack trace
+  on trap, records `"runtime error: ..."` in `GroupFailure`, and cancels sibling
+  tasks before failing.
+- **`std.web` route-level isolation**: `make_route` wraps each route handler
+  once at registration with `call_web_isolated`, so a route trap turns into a
+  500 `HttpResponse` at the leaf of the middleware chain. `web.access_log`,
+  group middleware, and custom user middleware observe the 500 and run their
+  post-`next(req)` cleanup, while `observe` and `circuit` keep their own
+  `call_web_isolated` boundaries so a buggy middleware is also contained.
 - **Preemption and migration**: the frame lives on the task's own stack and
   the saved stack pointer points into that stack, so a task that parked and
   resumed on another worker inside the handler is caught correctly. The chain
@@ -253,12 +294,17 @@ symbolized only after `isolate_resume` returns to normal execution.
   `tests/leaks/leak_isolated_failure.pith` holds the machinery itself to zero:
   a failed call whose frames own nothing leaks nothing, and neither do the
   frame, the message or the record of a lock.
-- **`defer` blocks in the skipped frames do not run.** A custom middleware that
-  counts in-flight requests and decrements in a `defer`, or after the handler
-  returns, keeps the failed request counted. The standard library's built-in
-  `std.web` `observe` and `circuit` middlewares isolate `next(req)` internally,
-  so a handler trap still decrements the in-flight gauge and records a failure
-  on the circuit breaker.
+- **`defer` blocks in the skipped frames do not run.** General local resources
+  (files, temporary directories, custom handles) opened inside skipped frames
+  are not closed by `defer`. `std.db.postgres` and `std.db.mysql` pinned
+  connections (`Tx` and `Stmt`) and `std.json`, `std.toml`, and `std.yaml`
+  parser scopes (`open_scope()`) are recovered via `Frame` cleanup hooks, so
+  handler traps do not exhaust database pools or leave task-local parser pools
+  pinned open. In `std.web`, route handlers are
+  isolated at the leaf of the middleware chain, so `web.access_log`, group
+  middleware, and custom middleware still see the 500 and run their post-`next(req)`
+  cleanup; `observe` and `circuit` also isolate `next(req)` internally so traps
+  in middleware itself still update metrics and circuit breakers.
 - **A `Mutex` the handler still held is unlocked**, newest first. The data it
   guards may be half updated, as after a Go panic that runs a deferred
   `Unlock`. A lock the handler took and returned holding is left alone, as
@@ -271,25 +317,29 @@ symbolized only after `isolate_resume` returns to normal execution.
 
 ## Boundaries and limitations
 
-- A runtime error in main, in a task the handler spawned, or in any task that
-  is not serving a request still exits with status 1.
-- A stack overflow still ends the process. It is reported from a signal
-  handler on the alternate stack, and resuming from there is a separate
-  problem.
-- The code 3, 4 and 5 errors and the invalid-handle reports above still exit.
+- A runtime error in `main` or in a task spawned outside any isolated call still
+  exits with status 1 (or status 2 for a stack overflow).
+- A stack overflow inside Rust runtime or C library frames still exits with
+  status 2, because unwinding out of an arbitrary native frame could leave an
+  internal mutex or allocator lock held. On targets other than x86-64 and ARM64
+  Linux/macOS, all stack overflows still exit with status 2.
+- Compiler and memory-safety aborts (code 5 unresolved calls, invalid or freed
+  handles, refcount overflow, quarantine reports) still exit unconditionally.
 - The server's own framing runs outside the request frame. Streamed response
   producers (HTTP/1.1 and HTTP/2), connection takers such as WebSocket loops
   (`run_connection_taker`), and TLS handshake callbacks (`with_verify_connection`
   and server config selectors) each run inside their own `isolate_call` frame,
   so a runtime error there fails only that stream or connection rather than the
   process.
-- A semaphore permit, a waitgroup count or a channel the handler was in the
-  middle of using is not repaired. Only mutexes are.
+- General local ARC allocations and `defer` blocks in skipped frames still leak
+  or do not run. Only held mutexes and registered `Frame` cleanup hooks
+  (`std.db.postgres` and `std.db.mysql` `Pin` connections, and `std.json`,
+  `std.toml`, and `std.yaml` parser scopes) are automatically recovered.
+- A raw `Semaphore` permit (outside `std.concurrent.Group`), a `WaitGroup` count,
+  or a channel the handler was in the middle of using is not repaired.
 - A mutex unlocked by another task while the failed handler's frame still
   listed it would be unlocked again. Mutexes have no owner, so the runtime
   cannot tell.
 - Under ThreadSanitizer the Rust frames on the error path are never exited,
   so each caught failure leaves a few entries on the task's shadow call
   stack. AddressSanitizer is told about the jump.
-- std.web's middleware does not see the failure: the 500 comes from below it,
-  so an error-page middleware cannot replace it.

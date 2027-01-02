@@ -292,3 +292,174 @@ pub fn dump_perf_stats() {
         PERF_LIST_SETS.load(Ordering::Relaxed)
     );
 }
+
+/// Number of `i64` slots populated by [`pith_runtime_memory_counters`].
+pub const RUNTIME_MEMORY_COUNTER_SLOTS: usize = 17;
+
+#[inline(always)]
+fn clamp_u64_i64(value: u64) -> i64 {
+    value.min(i64::MAX as u64) as i64
+}
+
+#[inline(always)]
+fn clamp_usize_i64(value: usize) -> i64 {
+    clamp_u64_i64(value as u64)
+}
+
+/// Snapshot runtime memory and cycle-GC counters into `out[..len]` using
+/// relaxed atomic loads only (never acquires any mutex).
+///
+/// Slot layout:
+/// - `[0]`  `perf_stats_enabled` (0 or 1)
+/// - `[1]`  `cycle_gc_enabled` (0 or 1)
+/// - `[2]`  `struct_allocs`, `[3]` `struct_frees`
+/// - `[4]`  `cstring_allocs`, `[5]` `cstring_frees`
+/// - `[6]`  `list_allocs`, `[7]` `list_frees`
+/// - `[8]`  `bytes_allocs`, `[9]` `bytes_frees`, `[10]` `bytes_allocated`
+/// - `[11]` `channel_allocs`, `[12]` `channel_frees`
+/// - `[13]` `cycle_collections`, `[14]` `cycle_whites_freed`
+/// - `[15]` `cycle_suspects_buffered`, `[16]` `cycle_suspects_overflowed`
+///
+/// Returns the number of slots written, or `0` when `out` is null or `len <= 0`.
+///
+/// # Safety
+/// When `out` is non-null and `len > 0`, `out` must be valid for writes of at
+/// least `min(len, 17)` `i64` elements.
+#[no_mangle]
+pub unsafe extern "C" fn pith_runtime_memory_counters(out: *mut i64, len: i64) -> i64 {
+    if out.is_null() || len <= 0 {
+        return 0;
+    }
+    let values: [i64; RUNTIME_MEMORY_COUNTER_SLOTS] = [
+        i64::from(perf_stats_enabled()),
+        i64::from(crate::cycle::cycle_gc_enabled()),
+        clamp_usize_i64(PERF_STRUCT_ALLOCS.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_STRUCT_FREES.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_CSTRING_ALLOCS.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_CSTRING_FREES.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_LIST_NEWS.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_LIST_FREES.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_BYTES_ALLOCS.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_BYTES_FREES.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_BYTES_ALLOC_BYTES.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_CHANNEL_NEWS.load(Ordering::Relaxed)),
+        clamp_usize_i64(PERF_CHANNEL_FREES.load(Ordering::Relaxed)),
+        clamp_u64_i64(crate::cycle::CYCLE_COLLECTIONS.load(Ordering::Relaxed)),
+        clamp_u64_i64(crate::cycle::CYCLE_WHITES_FREED.load(Ordering::Relaxed)),
+        clamp_u64_i64(crate::cycle::CYCLE_SUSPECTS_BUFFERED.load(Ordering::Relaxed)),
+        clamp_u64_i64(crate::cycle::CYCLE_SUSPECTS_OVERFLOWED.load(Ordering::Relaxed)),
+    ];
+    let count = (len as usize).min(values.len());
+    for (idx, &val) in values.iter().take(count).enumerate() {
+        // SAFETY: Caller guarantees `out` is writable for `count` `i64` elements.
+        unsafe {
+            std::ptr::write_unaligned(out.add(idx), val);
+        }
+    }
+    count as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct SwitchRestore {
+        saved: u8,
+    }
+
+    impl Drop for SwitchRestore {
+        fn drop(&mut self) {
+            crate::switches::PITH_RUNTIME_SWITCHES.store(self.saved, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn runtime_memory_counters_bounds_checks_null_and_lengths() {
+        let mut buf = [-1i64; 20];
+        // SAFETY: Testing null/non-positive lengths and valid stack buffer writes.
+        unsafe {
+            assert_eq!(pith_runtime_memory_counters(std::ptr::null_mut(), 17), 0);
+            assert_eq!(pith_runtime_memory_counters(buf.as_mut_ptr(), 0), 0);
+            assert_eq!(pith_runtime_memory_counters(buf.as_mut_ptr(), -4), 0);
+            assert_eq!(buf[0], -1);
+
+            assert_eq!(pith_runtime_memory_counters(buf.as_mut_ptr(), 5), 5);
+            assert!(buf[0] == 0 || buf[0] == 1);
+            assert!(buf[1] == 0 || buf[1] == 1);
+            assert_eq!(buf[5], -1);
+
+            assert_eq!(pith_runtime_memory_counters(buf.as_mut_ptr(), 20), 17);
+            assert_eq!(buf[17], -1);
+            assert_eq!(buf[18], -1);
+            assert_eq!(buf[19], -1);
+        }
+    }
+
+    #[test]
+    fn runtime_memory_counters_clamps_u64_to_i64_max() {
+        assert_eq!(clamp_u64_i64(0), 0);
+        assert_eq!(clamp_u64_i64(42), 42);
+        assert_eq!(clamp_u64_i64(i64::MAX as u64), i64::MAX);
+        assert_eq!(clamp_u64_i64(u64::MAX), i64::MAX);
+    }
+
+    #[test]
+    fn runtime_memory_counters_snapshots_flags_and_counter_deltas() {
+        let _lock = crate::sync::lock(&crate::cycle::CYCLE_TEST_LOCK);
+        let saved = crate::switches::PITH_RUNTIME_SWITCHES.load(Ordering::Relaxed);
+        let _restore = SwitchRestore { saved };
+
+        crate::switches::PITH_RUNTIME_SWITCHES.store(
+            saved | crate::switches::PERF_STATS,
+            Ordering::Relaxed,
+        );
+        crate::cycle::force_enabled_for_tests(true);
+
+        let mut before = [0i64; RUNTIME_MEMORY_COUNTER_SLOTS];
+        // SAFETY: `before` holds `RUNTIME_MEMORY_COUNTER_SLOTS` writable `i64`s.
+        let n_before = unsafe {
+            pith_runtime_memory_counters(before.as_mut_ptr(), RUNTIME_MEMORY_COUNTER_SLOTS as i64)
+        };
+        assert_eq!(n_before, RUNTIME_MEMORY_COUNTER_SLOTS as i64);
+        assert_eq!(before[0], 1);
+        assert_eq!(before[1], 1);
+
+        PERF_STRUCT_ALLOCS.fetch_add(11, Ordering::Relaxed);
+        PERF_STRUCT_FREES.fetch_add(5, Ordering::Relaxed);
+        PERF_CSTRING_ALLOCS.fetch_add(13, Ordering::Relaxed);
+        PERF_CSTRING_FREES.fetch_add(7, Ordering::Relaxed);
+        PERF_LIST_NEWS.fetch_add(3, Ordering::Relaxed);
+        PERF_LIST_FREES.fetch_add(2, Ordering::Relaxed);
+        PERF_BYTES_ALLOCS.fetch_add(4, Ordering::Relaxed);
+        PERF_BYTES_FREES.fetch_add(1, Ordering::Relaxed);
+        PERF_BYTES_ALLOC_BYTES.fetch_add(256, Ordering::Relaxed);
+        PERF_CHANNEL_NEWS.fetch_add(6, Ordering::Relaxed);
+        PERF_CHANNEL_FREES.fetch_add(2, Ordering::Relaxed);
+        crate::cycle::CYCLE_COLLECTIONS.fetch_add(1, Ordering::Relaxed);
+        crate::cycle::CYCLE_WHITES_FREED.fetch_add(9, Ordering::Relaxed);
+        crate::cycle::CYCLE_SUSPECTS_BUFFERED.fetch_add(10, Ordering::Relaxed);
+        crate::cycle::CYCLE_SUSPECTS_OVERFLOWED.fetch_add(2, Ordering::Relaxed);
+
+        let mut after = [0i64; RUNTIME_MEMORY_COUNTER_SLOTS];
+        // SAFETY: `after` holds `RUNTIME_MEMORY_COUNTER_SLOTS` writable `i64`s.
+        let n_after = unsafe {
+            pith_runtime_memory_counters(after.as_mut_ptr(), RUNTIME_MEMORY_COUNTER_SLOTS as i64)
+        };
+        assert_eq!(n_after, RUNTIME_MEMORY_COUNTER_SLOTS as i64);
+        assert!(after[2] - before[2] >= 11);
+        assert!(after[3] - before[3] >= 5);
+        assert!(after[4] - before[4] >= 13);
+        assert!(after[5] - before[5] >= 7);
+        assert!(after[6] - before[6] >= 3);
+        assert!(after[7] - before[7] >= 2);
+        assert!(after[8] - before[8] >= 4);
+        assert!(after[9] - before[9] >= 1);
+        assert!(after[10] - before[10] >= 256);
+        assert!(after[11] - before[11] >= 6);
+        assert!(after[12] - before[12] >= 2);
+        assert!(after[13] - before[13] >= 1);
+        assert!(after[14] - before[14] >= 9);
+        assert!(after[15] - before[15] >= 10);
+        assert!(after[16] - before[16] >= 2);
+    }
+}

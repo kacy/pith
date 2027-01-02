@@ -16,6 +16,7 @@
 
 from ast import get_node
 from types import TypeKind, TypeInfo, get_type_info
+from type_names import written_names
 from ir_common import ir_base_decl_name
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name
 from ir_state import ir_active_generic_module_path, ir_assigned_field_names, ir_current_source_file, ir_result_reg_funcs, ir_var_types
@@ -23,7 +24,7 @@ from ir_types import ir_type_from_tid, ir_rc_kind_for_tid, ir_struct_field_defau
 from ir_count_marks import ir_emit_count_marks
 from ir_symbols import ir_resolve_generic_module_call_name
 from ir_type_infer import ir_queue_specialization
-from ir_primitives import ir_emit_call1, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_emit_struct_attach_dtor, ir_emit_struct_shell, ir_rc_release_reg, ir_rc_retain_reg
+from ir_primitives import ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_emit_struct_attach_dtor, ir_emit_struct_shell, ir_rc_release_reg, ir_rc_retain_reg
 from ir_lower import ir_emit_default
 from ir_json_read_emit import ir_branch, ir_emit_decode_body, ir_emit_read_array_body, ir_emit_read_members_body, ir_emit_read_object_body, ir_load_var, ir_op_word, ir_word, text_word
 
@@ -50,8 +51,11 @@ pub fn ir_emit_decoder_body(decl_idx: Int, tid: Int) -> Bool:
         return false
     match ir_base_decl_name(get_node(decl_idx).value):
         "decode_fields" => ir_emit_decode_fields_body(decl_idx, tid)
+        "decode_root" if module == "json" => ir_emit_decode_root_body(decl_idx, tid)
+        "decode_enum" if module == "json" => ir_emit_decode_enum_body(tid)
         "node_value" => ir_emit_node_value_body(decl_idx, tid)
         "put_struct" => ir_emit_put_struct_body(tid)
+        "put_enum" if module == "json" => ir_emit_put_enum_body(tid)
         "put_value" => ir_emit_put_value_body(decl_idx, tid)
         "decode" if module == "json" => ir_emit_decode_body(tid)
         "read_object" => ir_emit_read_object_body(tid)
@@ -98,6 +102,53 @@ fn value_function(group: String, tid: Int, returns: String) -> String:
 fn ir_emit_node_value_body(decl_idx: Int, tid: Int):
     arguments := own_arguments(decl_idx)
     ir_emit_return_call(value_function("node", tid, "tuple"), arguments.count, arguments.text)
+
+# the body of decode_root[T] in std.json: dispatches top-level List[E], Map[String, V], or struct.
+fn ir_emit_decode_root_body(decl_idx: Int, tid: Int):
+    info := get_type_info(tid)
+    arguments := own_arguments(decl_idx)
+    target := match info.kind:
+        TypeKind.List => ir_queue_specialization(ir_resolve_generic_module_call_name(ir_active_generic_module_path, "decode_root_list"), [info.inner], "tuple")
+        TypeKind.Map => ir_queue_specialization(ir_resolve_generic_module_call_name(ir_active_generic_module_path, "decode_root_map"), [info.value_type], "tuple")
+        _ => ir_queue_specialization(ir_resolve_generic_module_call_name(ir_active_generic_module_path, "decode_object"), [tid], "tuple")
+    ir_emit_return_call(target, arguments.count, arguments.text)
+
+# the body of decode_enum[E] in std.json: matches a JSON string against each unit enum variant name.
+fn ir_emit_decode_enum_body(tid: Int):
+    info := get_type_info(tid)
+    text := ir_load_var("text")
+    for vname, i in info.variants:
+        lit := ir_reg()
+        ir_emit("strref {lit} {ir_str(vname)}")
+        eq := ir_reg()
+        ir_emit_call2(eq, "string_eq", "bool", text, lit)
+        hit_l := ir_label()
+        next_l := ir_label()
+        ir_branch(eq, hit_l, next_l)
+        ir_emit_label(hit_l)
+        ir_emit_return_ok(ir_word(i))
+        ir_emit_label(next_l)
+    ename := ir_reg()
+    ir_emit("strref {ename} {ir_str(written_names(info.name))}")
+    err := ir_reg()
+    ir_emit_call2(err, ir_resolve_generic_module_call_name(ir_active_generic_module_path, "enum_variant_error"), "struct:JsonDecodeError", ename, text)
+    ir_emit_return_err(err)
+
+# the body of put_enum[E] in std.json: writes the unit enum variant name as a JSON string.
+fn ir_emit_put_enum_body(tid: Int):
+    info := get_type_info(tid)
+    out := ir_load_var("out")
+    value := ir_load_var("value")
+    for vname, i in info.variants:
+        eq := ir_op_word("eq", value, i)
+        hit_l := ir_label()
+        next_l := ir_label()
+        ir_branch(eq, hit_l, next_l)
+        ir_emit_label(hit_l)
+        ir_emit_put_constant(out, "\"{vname}\"")
+        ir_emit("ret {ir_word(1)}")
+        ir_emit_label(next_l)
+    ir_emit("ret {ir_word(0)}")
 
 # the body of decode_fields[T]. a field's value goes into the struct as soon as it is read,
 # because one register for each field made the stack frame of a wide struct so large

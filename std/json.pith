@@ -22,6 +22,9 @@ from std.io import StringBuffer, string_buffer_storage
 extern "pith":
     fn pith_string_new(length: Int) -> String
     fn pith_string_copy(start: Pointer, length: Int) -> String
+    fn pith_is_isolated() -> Int
+    fn pith_isolate_push_cleanup(work: fn()) -> Int
+    fn pith_isolate_pop_cleanup(token: Int)
 
 JSON_FILE_CHUNK_SIZE := 4096
 JSON_MAX_FILE_BYTES := 268435456
@@ -31,6 +34,7 @@ JSON_MAX_FILE_BYTES := 268435456
 pub struct JsonScope:
     pub depth: Int
     pub node_mark: Int
+    cleanup_token: Int = 0
 
 # saves enough parser state to roll back a speculative parse.
 pub struct JsonCheckpoint:
@@ -160,6 +164,8 @@ enum JsonKind:
     Null
     Bool
     Int
+    # an unsigned integer in [2^63, 2^64 - 1], parsed only when takes_wide_numbers is true
+    UInt
     Float
     String
     Array
@@ -174,7 +180,7 @@ impl JsonKind:
             JsonKind.Null => "null"
             JsonKind.Bool => "bool"
             JsonKind.Int => "int"
-            JsonKind.Float | JsonKind.Huge => "float"
+            JsonKind.UInt | JsonKind.Float | JsonKind.Huge => "float"
             JsonKind.String => "string"
             JsonKind.Array => "array"
             JsonKind.Object => "object"
@@ -803,6 +809,27 @@ fn json_byte_read_int(input: Bytes, pos: Int) -> JsonByteInt:
             return JsonByteInt(false, 0, pos)
         value = 0 - value
     return JsonByteInt(true, value, i)
+
+# Parse an unsigned 64-bit decimal integer from input[start..end] without trapping.
+# Returns ok=true and the 64-bit bit pattern stored in `value` when it fits in UInt64.
+fn json_byte_read_uint64(input: Bytes, start: Int, end: Int) -> JsonByteInt:
+    if end <= start or end - start > 20:
+        return JsonByteInt(false, 0, start)
+    mut u := UInt64(0)
+    max_div10 := UInt64(1844674407370955161)
+    max_mod10 := UInt64(5)
+    mut bits := 0
+    for i in start..end:
+        b := input[i]
+        if b < 48 or b > 57:
+            return JsonByteInt(false, 0, start)
+        digit := b - 48
+        d := UInt64(digit)
+        if u > max_div10 or (u == max_div10 and d > max_mod10):
+            return JsonByteInt(false, 0, start)
+        u = u * UInt64(10) + d
+        bits = bits.wrapping_mul(10).wrapping_add(digit)
+    return JsonByteInt(true, bits, end)
 
 fn json_byte_match_literal(input: Bytes, pos: Int, literal: String) -> Bool:
     if pos + literal.len() > input.len():
@@ -1629,6 +1656,10 @@ fn parse_value_bytes_in(pool: JsonPool, input: Bytes, n: Int, depth: Int) -> Int
         int_val := json_byte_read_int(input, start)
         if not int_val.ok or int_val.next_pos != pos:
             if pool.takes_wide_numbers:
+                if c != 45 and digits <= 20:
+                    uint_val := json_byte_read_uint64(input, start, pos)
+                    if uint_val.ok:
+                        return new_node_in(pool, JsonKind.UInt, uint_val.value)
                 wide := json_float_of_text(bytes.substring_utf8(input, start, pos) catch "")
                 if wide.ok:
                     return new_node_in(pool, JsonKind.Float, float_to_bits(wide.value))
@@ -2072,16 +2103,39 @@ fn read_members[T](input: Bytes, start: Int, size: Int, pos: Int, depth: Int, ta
 fn read_nodes[T](input: Bytes) -> T!JsonDecodeError:
     mark := pool_mark_node_id()
     defer pool_restore(mark)
-    # as read_object does: one can go into a Float field, or belong to no field
+    # as read_object does: one can go into a Float or UInt64 field, or belong to no field
     json_pool.takes_wide_numbers = true
     root := parse_bytes_required(input)
     json_pool.takes_wide_numbers = false
-    return decode_object[T](root!)!
+    return decode_root[T](root!)!
+
+# the compiler writes the body for a T (compiler/ir_decode_emit.pith): dispatches to
+# decode_root_list[E], decode_root_map[V], or decode_object[T].
+fn decode_root[T](handle: Int) -> T!JsonDecodeError:
+    return decode_object[T](handle)
+
+fn decode_root_list[T](handle: Int) -> List[T]!JsonDecodeError:
+    if not handle_has_type_in(json_pool, handle, JsonKind.Array):
+        kind := type_of(handle)
+        if kind == "invalid":
+            fail json_invalid_object_error()
+        fail JsonDecodeError("expected a json array, got " + kind)
+    return node_elements[T](handle, "")
+
+fn decode_root_map[T](handle: Int) -> Map[String, T]!JsonDecodeError:
+    return node_members[T](require_object_handle(handle)!, "")
 
 # the compiler writes the body of this one for a T too (compiler/ir_decode_emit.pith). it
 # calls field_int, field_list[T] and so on, by the types of T's fields.
 fn decode_fields[T](handle: Int) -> T!JsonDecodeError:
     fail json_invalid_object_error()
+
+# the compiler writes the body for a unit enum E (compiler/ir_decode_emit.pith).
+fn decode_enum[E](text: String) -> E!JsonDecodeError:
+    fail enum_variant_error("", text)
+
+fn enum_variant_error(enum_name: String, text: String) -> JsonDecodeError:
+    return JsonDecodeError("unknown variant '" + text + "' for enum " + enum_name)
 
 fn field_exists(handle: Int, key: String) -> Bool:
     return object_has_value(handle, key)
@@ -2092,11 +2146,90 @@ fn field_string(handle: Int, key: String) -> String!JsonDecodeError:
 fn field_int(handle: Int, key: String) -> Int!JsonDecodeError:
     return object_require_int(handle, key)
 
+fn require_signed_range(handle: Int, key: String, kind: String, lo: Int, hi: Int) -> Int!JsonDecodeError:
+    pool := json_pool
+    value := json_object_get_in(pool, handle, key)
+    if value < 0:
+        fail json_missing_field_error(kind, key)
+    slot := node_slot_in(pool, value)
+    if slot >= 0:
+        nkind := pool.node_kinds[slot]
+        if nkind == JsonKind.Int:
+            n := pool.node_payloads[slot]
+            if n < lo or n > hi:
+                fail JsonDecodeError("integer out of range for {kind} field: {key}")
+            return n
+        if nkind == JsonKind.UInt:
+            fail JsonDecodeError("integer out of range for {kind} field: {key}")
+    fail json_wrong_field_error(kind, key)
+
+fn require_unsigned_64_bits(handle: Int, key: String, kind: String) -> Int!JsonDecodeError:
+    pool := json_pool
+    value := json_object_get_in(pool, handle, key)
+    if value < 0:
+        fail json_missing_field_error(kind, key)
+    slot := node_slot_in(pool, value)
+    if slot >= 0:
+        nkind := pool.node_kinds[slot]
+        if nkind == JsonKind.Int:
+            n := pool.node_payloads[slot]
+            if n < 0:
+                fail JsonDecodeError("integer out of range for {kind} field: {key}")
+            return n
+        if nkind == JsonKind.UInt:
+            return pool.node_payloads[slot]
+    fail json_wrong_field_error(kind, key)
+
+fn field_int8(handle: Int, key: String) -> Int8!JsonDecodeError:
+    return Int8(require_signed_range(handle, key, "int8", -128, 127)!)
+
+fn field_int16(handle: Int, key: String) -> Int16!JsonDecodeError:
+    return Int16(require_signed_range(handle, key, "int16", -32768, 32767)!)
+
+fn field_int32(handle: Int, key: String) -> Int32!JsonDecodeError:
+    return Int32(require_signed_range(handle, key, "int32", -2147483648, 2147483647)!)
+
+fn field_int64(handle: Int, key: String) -> Int64!JsonDecodeError:
+    pool := json_pool
+    value := json_object_get_in(pool, handle, key)
+    if value < 0:
+        fail json_missing_field_error("int64", key)
+    slot := node_slot_in(pool, value)
+    if slot >= 0:
+        nkind := pool.node_kinds[slot]
+        if nkind == JsonKind.Int:
+            return Int64(pool.node_payloads[slot])
+        if nkind == JsonKind.UInt:
+            fail JsonDecodeError("integer out of range for int64 field: " + key)
+    fail json_wrong_field_error("int64", key)
+
+fn field_uint8(handle: Int, key: String) -> UInt8!JsonDecodeError:
+    return UInt8(require_signed_range(handle, key, "uint8", 0, 255)!)
+
+fn field_uint16(handle: Int, key: String) -> UInt16!JsonDecodeError:
+    return UInt16(require_signed_range(handle, key, "uint16", 0, 65535)!)
+
+fn field_uint32(handle: Int, key: String) -> UInt32!JsonDecodeError:
+    return UInt32(require_signed_range(handle, key, "uint32", 0, 4294967295)!)
+
+fn field_uint64(handle: Int, key: String) -> UInt64!JsonDecodeError:
+    return require_unsigned_64_bits(handle, key, "uint64")!.wrapping_uint64()
+
+fn field_uint(handle: Int, key: String) -> UInt!JsonDecodeError:
+    return require_unsigned_64_bits(handle, key, "uint")!.wrapping_uint()
+
 fn field_bool(handle: Int, key: String) -> Bool!JsonDecodeError:
     return object_require_bool(handle, key)
 
 fn field_float(handle: Int, key: String) -> Float!JsonDecodeError:
     return object_require_float(handle, key)
+
+fn field_enum[E](handle: Int, key: String) -> E!JsonDecodeError:
+    text := object_require_string(handle, key)!
+    parsed := decode_enum[E](text)
+    if parsed.is_err:
+        fail JsonDecodeError("invalid enum field '" + key + "': " + parsed.err.message)
+    return parsed.ok
 
 fn field_struct[T](handle: Int, key: String) -> T!JsonDecodeError:
     return decode_fields[T](object_require_object(handle, key)!)
@@ -2113,13 +2246,18 @@ fn node_elements[T](array: Int, path: String) -> List[T]!JsonDecodeError:
         out.push(node_value[T](array_get(array, i), path, i)!)
     return out
 
+fn member_path(path: String, key: String) -> String:
+    if path == "":
+        return key
+    return path + "." + key
+
 fn node_members[T](object: Int, path: String) -> Map[String, T]!JsonDecodeError:
     mut out: Map[String, T] := {}
     # object_get looks at one member after the other, which takes too long for each of many
     last_values := object_entries(object)
     for i in 0..object_member_count(object):
         key := object_member_key(object, i)
-        out.insert(key, node_value[T](last_values[key], path + "." + key, -1)!)
+        out.insert(key, node_value[T](last_values[key], member_path(path, key), -1)!)
     return out
 
 # an element of a list or a map. the compiler writes the body, a call of node_int, node_list[T]
@@ -2150,6 +2288,69 @@ fn node_int(node: Int, path: String, index: Int) -> Int!JsonDecodeError:
         return pool.node_payloads[slot]
     fail node_error("int", path, index)
 
+fn node_signed_range(node: Int, path: String, index: Int, kind: String, lo: Int, hi: Int) -> Int!JsonDecodeError:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0:
+        nkind := pool.node_kinds[slot]
+        if nkind == JsonKind.Int:
+            n := pool.node_payloads[slot]
+            if n < lo or n > hi:
+                fail JsonDecodeError("integer out of range for {kind} element: {node_path(path, index)}")
+            return n
+        if nkind == JsonKind.UInt:
+            fail JsonDecodeError("integer out of range for {kind} element: {node_path(path, index)}")
+    fail node_error(kind, path, index)
+
+fn node_unsigned_64_bits(node: Int, path: String, index: Int, kind: String) -> Int!JsonDecodeError:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0:
+        nkind := pool.node_kinds[slot]
+        if nkind == JsonKind.Int:
+            n := pool.node_payloads[slot]
+            if n < 0:
+                fail JsonDecodeError("integer out of range for {kind} element: {node_path(path, index)}")
+            return n
+        if nkind == JsonKind.UInt:
+            return pool.node_payloads[slot]
+    fail node_error(kind, path, index)
+
+fn node_int8(node: Int, path: String, index: Int) -> Int8!JsonDecodeError:
+    return Int8(node_signed_range(node, path, index, "int8", -128, 127)!)
+
+fn node_int16(node: Int, path: String, index: Int) -> Int16!JsonDecodeError:
+    return Int16(node_signed_range(node, path, index, "int16", -32768, 32767)!)
+
+fn node_int32(node: Int, path: String, index: Int) -> Int32!JsonDecodeError:
+    return Int32(node_signed_range(node, path, index, "int32", -2147483648, 2147483647)!)
+
+fn node_int64(node: Int, path: String, index: Int) -> Int64!JsonDecodeError:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot >= 0:
+        nkind := pool.node_kinds[slot]
+        if nkind == JsonKind.Int:
+            return Int64(pool.node_payloads[slot])
+        if nkind == JsonKind.UInt:
+            fail JsonDecodeError("integer out of range for int64 element: {node_path(path, index)}")
+    fail node_error("int64", path, index)
+
+fn node_uint8(node: Int, path: String, index: Int) -> UInt8!JsonDecodeError:
+    return UInt8(node_signed_range(node, path, index, "uint8", 0, 255)!)
+
+fn node_uint16(node: Int, path: String, index: Int) -> UInt16!JsonDecodeError:
+    return UInt16(node_signed_range(node, path, index, "uint16", 0, 65535)!)
+
+fn node_uint32(node: Int, path: String, index: Int) -> UInt32!JsonDecodeError:
+    return UInt32(node_signed_range(node, path, index, "uint32", 0, 4294967295)!)
+
+fn node_uint64(node: Int, path: String, index: Int) -> UInt64!JsonDecodeError:
+    return node_unsigned_64_bits(node, path, index, "uint64")!.wrapping_uint64()
+
+fn node_uint(node: Int, path: String, index: Int) -> UInt!JsonDecodeError:
+    return node_unsigned_64_bits(node, path, index, "uint")!.wrapping_uint()
+
 fn node_bool(node: Int, path: String, index: Int) -> Bool!JsonDecodeError:
     pool := json_pool
     slot := node_slot_in(pool, node)
@@ -2166,7 +2367,21 @@ fn node_float(node: Int, path: String, index: Int) -> Float!JsonDecodeError:
             return float_from_bits(pool.node_payloads[slot])
         if kind == JsonKind.Int:
             return pool.node_payloads[slot].to_float()
+        if kind == JsonKind.UInt:
+            return pool.node_payloads[slot].wrapping_uint().to_float()
     fail node_error("float", path, index)
+
+fn node_optional[T](node: Int, path: String, index: Int) -> T?!JsonDecodeError:
+    if handle_has_type_in(json_pool, node, JsonKind.Null):
+        return none
+    return node_value[T](node, path, index)!
+
+fn node_enum[E](node: Int, path: String, index: Int) -> E!JsonDecodeError:
+    text := node_string(node, path, index)!
+    parsed := decode_enum[E](text)
+    if parsed.is_err:
+        fail JsonDecodeError("{node_path(path, index)}: {parsed.err.message}")
+    return parsed.ok
 
 fn node_struct[T](node: Int, path: String, index: Int) -> T!JsonDecodeError:
     if not handle_has_type_in(json_pool, node, JsonKind.Object):
@@ -2186,13 +2401,14 @@ fn node_map[T](node: Int, path: String, index: Int) -> Map[String, T]!JsonDecode
         fail node_error("map", path, index)
     return node_members[T](node, node_path(path, index))
 
-# decode json object bytes into a concrete struct. the compiler writes the body for a T
-# (compiler/ir_json_read_emit.pith): it calls read_object[T], and read_nodes[T] for a
-# document that read_object refuses.
+# Decodes JSON bytes into a struct, List[T], or Map[String, T]. For standard structs the
+# compiler emits a direct reader (compiler/ir_json_read_emit.pith) and falls back to
+# read_nodes[T] on refusal or for widened targets (sized ints, unit enums, optional elements,
+# or top-level lists and maps).
 pub fn decode[T](input: Bytes) -> T!JsonDecodeError:
     return read_nodes[T](input)
 
-# decodes json object text into a concrete struct.
+# Decodes JSON text into a struct, List[T], or Map[String, T].
 pub fn decode_text[T](input: String) -> T!JsonDecodeError:
     return decode[T](bytes.from_string_utf8(input))
 
@@ -2227,9 +2443,12 @@ pub fn decode_text_path[T](input: String, dotted_path: String) -> T!JsonDecodeEr
 fn decode_bytes_path[T](input: Bytes, dotted_path: String) -> T!JsonDecodeError:
     mark := pool_mark_node_id()
     defer pool_restore(mark)
-    return decode_path[T](parse_bytes_required(input)!, dotted_path)!
+    json_pool.takes_wide_numbers = true
+    root := parse_bytes_required(input)
+    json_pool.takes_wide_numbers = false
+    return decode_path[T](root!, dotted_path)!
 
-# loads a json file and decodes it into a concrete struct.
+# Loads a JSON file and decodes it into a struct, List[T], or Map[String, T].
 pub fn decode_file[T](file_path: String) -> T!JsonDecodeError:
     return decode[T](json_file_bytes(file_path)!)
 
@@ -2259,7 +2478,16 @@ pub fn open_scope() -> JsonScope:
     pool := json_pool
     depth := pool.open_scope_depth + 1
     pool.open_scope_depth = depth
-    return JsonScope(depth, pool.next_node_id)
+    mark := pool.next_node_id
+    mut token := 0
+    if unsafe pith_is_isolated() != 0:
+        token = unsafe pith_isolate_push_cleanup(fn():
+            p := json_pool
+            if depth <= p.open_scope_depth:
+                json_restore_to_in(p, mark)
+                p.open_scope_depth = depth - 1
+        )
+    return JsonScope(depth, mark, token)
 
 # closes a scope opened by open_scope() and reclaims the nodes parsed inside it.
 #
@@ -2270,6 +2498,8 @@ pub fn open_scope() -> JsonScope:
 # node ids are never reused, so reading one reports "invalid" rather than some
 # later document's value.
 pub fn close_scope(scope: JsonScope):
+    if scope.cleanup_token != 0:
+        unsafe pith_isolate_pop_cleanup(scope.cleanup_token)
     pool := json_pool
     if scope.depth > pool.open_scope_depth:
         return
@@ -2649,6 +2879,8 @@ fn object_require_float_in(pool: JsonPool, handle: Int, key: String) -> Float!Js
             return float_from_bits(pool.node_payloads[slot])
         if kind == JsonKind.Int:
             return pool.node_payloads[slot].to_float()
+        if kind == JsonKind.UInt:
+            return pool.node_payloads[slot].wrapping_uint().to_float()
     fail json_wrong_field_error("float", key)
 
 # gets a required float value by key from an object. a number node the
@@ -2971,6 +3203,7 @@ fn write_scalar(pool: JsonPool, out: ByteBuffer, slot: Int, kind: JsonKind):
     match kind:
         JsonKind.String => out.write_json_text(pool.node_strings[pool.node_payloads[slot]], 34, 1, 34, 1)
         JsonKind.Int => write_int_bytes(out, pool.node_payloads[slot])
+        JsonKind.UInt => out.write_string_utf8(pool.node_payloads[slot].wrapping_uint().to_string()) catch 0
         JsonKind.Float => out.write_string_utf8(pith_json_format_float(pool.node_payloads[slot])) catch 0
         JsonKind.Bool =>
             if pool.node_payloads[slot] != 0:
@@ -3051,17 +3284,17 @@ fn write_object(pool: JsonPool, out: ByteBuffer, index: Int, depth: Int) -> Bool
     out.write_word(125, 1)
     return true
 
-# the json text of a struct: `json.encode_value(user)!`. it is what `decode_text[T]` reads,
-# and takes the same types: a struct whose public fields are Int, String, Bool, Float,
-# optionals of those, other structs, lists, and maps with String keys. any other type is an
-# error when the program is compiled, and so is a private or a weak field.
+# Encodes a struct, List[T], or Map[String, T] as JSON text: `json.encode_value(user)!`.
+# Accepts the same types that `decode_text[T]` reads: structs with public fields of Int,
+# sized integers (Int8..UInt64, UInt), String, Bool, Float, unit enums, optionals of those,
+# nested structs, List[T], List[T?], Map[String, T], and Map[String, T?].
 #
-# the fields come in the order of their declaration, and the keys of a map are sorted. a
-# none is written as `null`, and so are NaN and the infinities. it fails when values are
-# nested more than 256 deep, as in a struct that holds itself in a cycle.
+# Struct fields are written in declaration order, map keys are sorted, unit enums are written
+# as quoted variant names, and none, NaN, and infinities are written as `null`. Fails when
+# values nest deeper than 256 levels.
 pub fn encode_value[T](value: T) -> String!:
     out := bytes.buffer_with_capacity(1024)
-    if not put_struct[T](out, value, 0):
+    if not put_value[T](out, value, 0):
         fail "json: maximum encoding depth exceeded"
     return out.string()
 
@@ -3071,7 +3304,12 @@ pub fn encode_value[T](value: T) -> String!:
 fn put_struct[T](out: ByteBuffer, value: T, depth: Int) -> Bool:
     return false
 
-# a value inside another. the compiler writes the body, a call of the function for a T.
+# the compiler writes the body for a unit enum E (compiler/ir_decode_emit.pith).
+fn put_enum[E](out: ByteBuffer, value: E, depth: Int) -> Bool:
+    return false
+
+# a value inside another (or at the top level of encode_value). the compiler writes the body,
+# a call of the function for a T.
 fn put_value[T](out: ByteBuffer, value: T, depth: Int) -> Bool:
     return false
 
@@ -3081,6 +3319,42 @@ fn put_string(out: ByteBuffer, value: String, depth: Int) -> Bool:
 
 fn put_int(out: ByteBuffer, value: Int, depth: Int) -> Bool:
     write_int_bytes(out, value)
+    return true
+
+fn put_int8(out: ByteBuffer, value: Int8, depth: Int) -> Bool:
+    write_int_bytes(out, value.to_int())
+    return true
+
+fn put_int16(out: ByteBuffer, value: Int16, depth: Int) -> Bool:
+    write_int_bytes(out, value.to_int())
+    return true
+
+fn put_int32(out: ByteBuffer, value: Int32, depth: Int) -> Bool:
+    write_int_bytes(out, value.to_int())
+    return true
+
+fn put_int64(out: ByteBuffer, value: Int64, depth: Int) -> Bool:
+    write_int_bytes(out, value.to_int())
+    return true
+
+fn put_uint8(out: ByteBuffer, value: UInt8, depth: Int) -> Bool:
+    write_int_bytes(out, value.to_int())
+    return true
+
+fn put_uint16(out: ByteBuffer, value: UInt16, depth: Int) -> Bool:
+    write_int_bytes(out, value.to_int())
+    return true
+
+fn put_uint32(out: ByteBuffer, value: UInt32, depth: Int) -> Bool:
+    write_int_bytes(out, value.to_int())
+    return true
+
+fn put_uint64(out: ByteBuffer, value: UInt64, depth: Int) -> Bool:
+    out.write_string_utf8(value.to_string()) catch 0
+    return true
+
+fn put_uint(out: ByteBuffer, value: UInt, depth: Int) -> Bool:
+    out.write_string_utf8(value.to_string()) catch 0
     return true
 
 fn put_bool(out: ByteBuffer, value: Bool, depth: Int) -> Bool:
@@ -4087,3 +4361,100 @@ test "json direct bytes parser, unescape, and escape validator cover SIMD edges 
     nul_tail := nul_tail_buf.take_bytes()
     assert_eq(parse_bytes(nul_tail), -1)
     assert(parse_bytes_required(nul_tail).is_err)
+
+enum JsonTestRole:
+    Admin
+    Member
+    Guest
+
+struct JsonSizedRecord:
+    pub i8: Int8
+    pub i16: Int16
+    pub i32: Int32
+    pub i64: Int64
+    pub u: UInt
+    pub u8: UInt8
+    pub u16: UInt16
+    pub u32: UInt32
+    pub u64: UInt64
+    pub role: JsonTestRole
+    pub opt_role: JsonTestRole?
+    pub opt_u8: UInt8?
+    pub scores: List[Int?]
+    pub roles: List[JsonTestRole?]
+    pub lookup: Map[String, UInt16?]
+
+test "json decode and encode_value handle sized ints, unit enums, optional elements, and top-level containers":
+    max_u := (-1).wrapping_uint()
+    mid_u64 := UInt64(9223372036854775807) + UInt64(1)
+    rec := JsonSizedRecord(
+        i8: Int8(-128),
+        i16: Int16(-32768),
+        i32: Int32(-2147483648),
+        i64: Int64(-9223372036854775807 - 1),
+        u: max_u,
+        u8: UInt8(255),
+        u16: UInt16(65535),
+        u32: UInt32(4294967295),
+        u64: mid_u64,
+        role: JsonTestRole.Admin,
+        opt_role: JsonTestRole.Guest,
+        opt_u8: none,
+        scores: [1, none, 3],
+        roles: [JsonTestRole.Member, none],
+        lookup: {"a": UInt16(42), "b": none}
+    )
+    encoded := encode_value(rec)!
+    assert(encoded.contains("\"i64\":-9223372036854775808"))
+    assert(encoded.contains("\"u\":18446744073709551615"))
+    assert(encoded.contains("\"u64\":9223372036854775808"))
+    assert(encoded.contains("\"role\":\"Admin\""))
+    assert(encoded.contains("\"opt_role\":\"Guest\""))
+    assert(encoded.contains("\"opt_u8\":null"))
+    assert(encoded.contains("\"scores\":[1,null,3]"))
+    assert(encoded.contains("\"roles\":[\"Member\",null]"))
+    assert(encoded.contains("\"lookup\":\{\"a\":42,\"b\":null}"))
+
+    back := decode_text[JsonSizedRecord](encoded)!
+    assert_eq(back.i8, Int8(-128))
+    assert_eq(back.i16, Int16(-32768))
+    assert_eq(back.i32, Int32(-2147483648))
+    assert_eq(back.i64, Int64(-9223372036854775807 - 1))
+    assert_eq(back.u, max_u)
+    assert_eq(back.u8, UInt8(255))
+    assert_eq(back.u16, UInt16(65535))
+    assert_eq(back.u32, UInt32(4294967295))
+    assert_eq(back.u64, mid_u64)
+    assert(back.role == JsonTestRole.Admin)
+    assert(back.opt_role == JsonTestRole.Guest)
+    assert(back.opt_u8 == none)
+    assert_eq(back.scores, [1, none, 3])
+    assert_eq(back.roles.len(), 2)
+    assert(back.roles[0] == JsonTestRole.Member)
+    assert(back.roles[1] == none)
+    assert_eq(back.lookup["a"].unwrap_or(UInt16(0)), UInt16(42))
+    assert(back.lookup["b"] == none)
+
+    # Top-level List and Map decode + encode_value
+    top_list := decode_text[List[Int?]]("[1, null, 2]")!
+    assert_eq(top_list, [1, none, 2])
+    assert_eq(encode_value(top_list)!, "[1,null,2]")
+    top_map := decode_text[Map[String, JsonTestRole]]("\{\"a\":\"Admin\",\"b\":\"Member\"}")!
+    assert(top_map["a"] == JsonTestRole.Admin)
+    assert(top_map["b"] == JsonTestRole.Member)
+    assert_eq(encode_value(top_map)!, "\{\"a\":\"Admin\",\"b\":\"Member\"}")
+
+    # Bounds and unknown-variant errors return JsonDecodeError instead of trapping
+    assert(decode_text[List[Int8]]("[128]").is_err)
+    assert(decode_text[List[Int8]]("[-129]").is_err)
+    assert(decode_text[List[UInt8]]("[-1]").is_err)
+    assert(decode_text[List[UInt8]]("[256]").is_err)
+    assert(decode_text[List[UInt16]]("[65536]").is_err)
+    assert(decode_text[List[UInt32]]("[4294967296]").is_err)
+    assert(decode_text[List[UInt64]]("[-1]").is_err)
+    assert(decode_text[List[UInt64]]("[18446744073709551616]").is_err)
+    assert(decode_text[List[Int64]]("[9223372036854775808]").is_err)
+    assert(decode_text[List[JsonTestRole]]("[\"Unknown\"]").is_err)
+    assert(decode_text[List[JsonTestRole]]("[123]").is_err)
+    assert(decode_text[List[Int]]("\{}").is_err)
+    assert(decode_text[Map[String, Int]]("[]").is_err)

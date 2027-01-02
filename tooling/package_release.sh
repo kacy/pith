@@ -74,7 +74,7 @@ fi
 cp -R std "$stage/std"
 mkdir -p "$stage/docs"
 cp docs/*.md "$stage/docs/"
-cp LICENSE README.md "$stage/"
+cp LICENSE README.md CHANGELOG.md "$stage/"
 
 tar -C dist -czf "dist/$asset.tar.gz" "$(basename "$stage")"
 if command -v sha256sum >/dev/null 2>&1; then

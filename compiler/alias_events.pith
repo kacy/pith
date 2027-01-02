@@ -47,6 +47,7 @@ pub fn add_alias_body(af: AliasFlow, idx: Int, module: Int):
     for child in node.children:
         if get_node(child).kind == "holding":
             has_holding = true
+            body.touches_gf = true
     mut k := 0
     for child in node.children:
         cn := get_node(child)
@@ -112,6 +113,8 @@ fn add_event(body: AliasBody, ev: AliasEvent):
     body.events.push(ev)
     if ev.kind == "alias" or ev.kind == "part" or ev.kind == "take":
         body.given.insert(ev.a, true)
+    if ev.kind == "guarded" or ev.kind == "guarded_init" or ev.kind == "guarded_global_init" or ev.kind == "frozen_init" or ev.what.starts_with("z"):
+        body.touches_gf = true
 
 fn push_guarded_store(body: AliasBody, target: Int, value: Int, site: Int, block: Int, loop_node: Int):
     add_event(body, AliasEvent(kind: "guarded", a: target, b: value, site: site, block: block, loop_node: loop_node))
@@ -216,12 +219,22 @@ fn alias_collect(af: AliasFlow, body: AliasBody, idx: Int, in_lambda: Bool, bloc
                 alias_collect_tail_return(body, child, true, block)
         return
     if kind == "locked_stmt" and node.children.len() == 4:
+        body.touches_gf = true
         for child, i in node.children:
             if i == 3:
                 alias_collect(af, body, child, in_lambda, child, loop_node)
             else:
                 alias_collect(af, body, child, in_lambda, block, loop_node)
         return
+    if not body.touches_gf:
+        if (kind == "ident" or kind == "field_access") and af.defs.contains_key(idx):
+            if af.opaque.get_default(af.defs[idx], "") == "t":
+                body.touches_gf = true
+        if not body.touches_gf and kind == "field_access" and node.children.len() >= 1:
+            for t in node_typings(node.children[0]):
+                if get_type_info(t).kind == TypeKind.Struct and (is_frozen_field(t, node.value) or is_guarded_field(t, node.value)):
+                    body.touches_gf = true
+                    break
     if kind == "spawn" and node.children.len() >= 1:
         add_spawn_events(af, body, idx, block, loop_node)
         call := get_node(node.children[0])

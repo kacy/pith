@@ -109,8 +109,17 @@ pub(crate) unsafe fn spawn(closure_handle: i64) -> i64 {
     }
 }
 
+/// Outcome of awaiting a task before `green_await` / `os_thread_await`
+/// re-raises a trapped child error on the caller.
+pub(crate) enum AwaitOutcome {
+    Value(i64),
+    Trapped(crate::failure::TaskTrap),
+    Unavailable,
+}
+
 /// Await a task and take its result, or `None` when an earlier await took it or
-/// the task was detached.
+/// the task was detached. If the awaited task was isolated and trapped,
+/// re-raises its error on the caller via `failure::fail_propagated`.
 pub(crate) fn await_task(task_handle: i64) -> Option<i64> {
     match backend() {
         Backend::OsThread => task::os_thread_await(task_handle),

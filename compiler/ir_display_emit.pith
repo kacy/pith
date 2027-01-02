@@ -11,7 +11,7 @@ from ir_collections_ops import ir_for_iter_conversion_call
 from ir_state import ir_boxed_enums, ir_internal_error, ir_reset_func_frame, ir_struct_names, ir_var_types
 from ir_storage_emit import ir_emit_func_header, ir_emit_list_copy, ir_emit_new_list, ir_struct_array
 from ir_count_marks import ir_emit_count_marks
-from ir_types import ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
+from ir_types import ir_is_word_key_tid, ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
 from ir_primitives import ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_text
 from ir_dtors_tracers import ir_emit_boxing_call
 from ir_inline_maps import ir_is_inline_struct_tid
@@ -128,10 +128,17 @@ fn ir_for_elements(tid: Int, texts: String, numbers: String, unsigned: String) -
         return texts
     return if ir_is_unsigned_word(tid): unsigned else: numbers
 
+# the builtin for table keys or set elements of type `tid`: word-stored keys (integers, Bool,
+# unit enums) use the numeric table functions while Strings use the text ones.
+fn ir_for_word_keys(tid: Int, texts: String, numbers: String, unsigned: String) -> String:
+    if not ir_is_word_key_tid(tid):
+        return texts
+    return if ir_is_unsigned_word(tid): unsigned else: numbers
+
 # a new list with the elements of a set, or the keys of a map, in their order.
 fn ir_emit_in_order(list_r: Int, tid: Int) -> Int:
     sorted_r := ir_reg()
-    ir_emit_call1(sorted_r, ir_for_elements(tid, "list_sort_strings_copy", "list_sort_copy", "list_sort_uints_copy"), "list", list_r)
+    ir_emit_call1(sorted_r, ir_for_word_keys(tid, "list_sort_strings_copy", "list_sort_copy", "list_sort_uints_copy"), "list", list_r)
     return sorted_r
 
 # the text of a list, "[a, b]".
@@ -153,10 +160,10 @@ fn ir_emit_display_list(list_r: Int, elem_tid: Int) -> Int:
 fn ir_emit_display_map(map_r: Int, key_tid: Int, val_tid: Int) -> Int:
     ir_rc_retain_reg(map_r, "struct")
     all_r := ir_reg()
-    ir_emit_call1(all_r, ir_for_elements(key_tid, "map_keys", "map_keys_ikey", "map_keys_ikey"), "list", map_r)
+    ir_emit_call1(all_r, ir_for_word_keys(key_tid, "map_keys", "map_keys_ikey", "map_keys_ikey"), "list", map_r)
     keys_r := ir_emit_in_order(all_r, key_tid)
     ir_rc_release_reg(all_r, "list")
-    values_call := ir_for_elements(key_tid, "map_values_for", "map_values_for_ikey", "map_values_for_ikey")
+    values_call := ir_for_word_keys(key_tid, "map_values_for", "map_values_for_ikey", "map_values_for_ikey")
     mut values_r := -1
     if ir_is_inline_struct_tid(val_tid):
         values_r = ir_emit_boxing_call(values_call + "_inline", "list", [map_r, keys_r], val_tid)
@@ -165,9 +172,14 @@ fn ir_emit_display_map(map_r: Int, key_tid: Int, val_tid: Int) -> Int:
         ir_emit_call2(values_r, values_call, "list", map_r, keys_r)
     texts_r := if ir_type_from_tid(val_tid) == "string": values_r else: ir_emit_element_texts(values_r, val_tid)
     r := ir_reg()
-    ir_emit_call2(r, ir_for_elements(key_tid, "entries_text", "entries_text_int", "entries_text_uint"), "string", keys_r, texts_r)
+    if ir_type_from_tid(key_tid) == "bool":
+        key_texts_r := ir_emit_element_texts(keys_r, key_tid)
+        ir_emit_call2(r, "entries_text", "string", key_texts_r, texts_r)
+        ir_rc_release_reg(key_texts_r, "list")
+    else:
+        ir_emit_call2(r, ir_for_elements(key_tid, "entries_text", "entries_text_int", "entries_text_uint"), "string", keys_r, texts_r)
+        ir_rc_release_reg(keys_r, "list")
     ir_rc_release_reg(texts_r, "list")
-    ir_rc_release_reg(keys_r, "list")
     ir_rc_release_reg(map_r, "struct")
     return r
 

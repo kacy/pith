@@ -109,10 +109,12 @@ pub(crate) fn owner_bits(worker: usize) -> u64 {
 /// - bit 1 (`J_DONE`): `finish_task` has published `join_result`
 /// - bit 2 (`J_DETACHED`): detached; `finish_task` retires on completion
 /// - bit 3 (`J_WAITERS`): slow-path waiters are registered/entering under `join`
+/// - bit 4 (`J_TRAPPED`): an isolated task trapped and stored its error in `join_trap`
 pub(super) const J_LIVE: u64 = 1 << 0;
 pub(super) const J_DONE: u64 = 1 << 1;
 pub(super) const J_DETACHED: u64 = 1 << 2;
 pub(super) const J_WAITERS: u64 = 1 << 3;
+pub(super) const J_TRAPPED: u64 = 1 << 4;
 pub(super) const J_GEN_MASK: u64 = (GEN_MASK as u64) << 32;
 
 #[inline(always)]
@@ -156,6 +158,11 @@ pub(super) struct SyncBlock {
     /// atomic so a racing stale-handle awaiter's discarded read cannot race a
     /// subsequent `arm()` under TSan.
     pub(super) join_result: AtomicI64,
+    /// captured runtime error when an isolated task trapped instead of returning
+    /// normally. written before `J_DONE | J_TRAPPED` is published with release
+    /// and taken only by the sole winner of the retire `AcqRel` CAS (await,
+    /// detach, or `finish_task_block` when already detached) before `free_id`.
+    pub(super) join_trap: UnsafeCell<Option<Box<crate::failure::TaskTrap>>>,
     /// slow-path waiter lists, touched only when a green or OS awaiter blocks.
     pub(super) join: Mutex<JoinWaiters>,
     /// os-thread awaiters wait here for `finish_task` to record the result.
@@ -196,6 +203,7 @@ impl SyncBlock {
             sleeper: SleeperWords::default(),
             join_state: AtomicU64::new(0),
             join_result: AtomicI64::new(0),
+            join_trap: UnsafeCell::new(None),
             join: Mutex::new(JoinWaiters::default()),
             joined: Condvar::new(),
             fiber: Fiber::new(),
@@ -211,14 +219,27 @@ impl SyncBlock {
     /// block. the previous task was retired, so a wake aimed at it reads
     /// `Done` until the store below and no-ops.
     pub(super) fn arm(&self, coro: SendCoroutine, stack: StackBounds, closure: i64) -> u32 {
+        self.arm_with_isolation(coro, stack, closure, false)
+    }
+
+    pub(super) fn arm_with_isolation(
+        &self,
+        coro: SendCoroutine,
+        stack: StackBounds,
+        closure: i64,
+        isolated: bool,
+    ) -> u32 {
         // SAFETY: the id came off a free pool, so no task owns this block and
         // no thread touches its cells until the task is enqueued below.
         unsafe {
             *self.coro.get() = Some(coro);
             *self.yielder.get() = ptr::null();
             *self.closure.get() = closure;
-            (*self.tls.get()).isolation = 0;
-            debug_assert!((*self.tls.get()).is_empty(), "a retired task left threadlocals");
+            let tls = &mut *self.tls.get();
+            tls.isolation = 0;
+            tls.task_isolated = isolated;
+            debug_assert!(tls.is_empty(), "a retired task left threadlocals");
+            debug_assert!((*self.join_trap.get()).is_none(), "a retired task left trap state");
         }
         self.stack_bottom.store(stack.bottom, AtomicOrdering::Relaxed);
         self.stack_top.store(stack.top, AtomicOrdering::Relaxed);
@@ -239,15 +260,23 @@ impl SyncBlock {
     /// frame are set up lazily on the worker that claims and runs it. keeping
     /// stack pop, coroutine build, and stack recycle on the same worker keeps
     /// the stack L1-hot and avoids cross-thread `STACK_POOL` traffic.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn arm_lazy(&self, closure: i64) -> u32 {
+        self.arm_lazy_with_isolation(closure, false)
+    }
+
+    pub(super) fn arm_lazy_with_isolation(&self, closure: i64, isolated: bool) -> u32 {
         // SAFETY: the id came off a free pool, so no task owns this block and
         // no thread touches its cells until the task is enqueued below.
         unsafe {
             *self.coro.get() = None;
             *self.yielder.get() = ptr::null();
             *self.closure.get() = closure;
-            (*self.tls.get()).isolation = 0;
-            debug_assert!((*self.tls.get()).is_empty(), "a retired task left threadlocals");
+            let tls = &mut *self.tls.get();
+            tls.isolation = 0;
+            tls.task_isolated = isolated;
+            debug_assert!(tls.is_empty(), "a retired task left threadlocals");
+            debug_assert!((*self.join_trap.get()).is_none(), "a retired task left trap state");
         }
         self.stack_bottom.store(0, AtomicOrdering::Relaxed);
         self.stack_top.store(0, AtomicOrdering::Relaxed);
@@ -301,7 +330,16 @@ impl SyncBlock {
                 AtomicOrdering::AcqRel,
                 AtomicOrdering::Acquire,
             ) {
-                Ok(_) => return ClaimOutcome::Done(result),
+                Ok(_) => {
+                    if state & J_TRAPPED != 0 {
+                        // SAFETY: we won the sole AcqRel retire CAS after `J_DONE | J_TRAPPED`
+                        // was published with Release, and `free_id` has not run yet.
+                        if let Some(trap) = unsafe { (*self.join_trap.get()).take() } {
+                            return ClaimOutcome::Trapped(trap);
+                        }
+                    }
+                    return ClaimOutcome::Done(result);
+                }
                 Err(observed) => state = observed,
             }
         }
@@ -325,7 +363,15 @@ impl SyncBlock {
                     AtomicOrdering::AcqRel,
                     AtomicOrdering::Acquire,
                 ) {
-                    Ok(_) => return ClaimOutcome::Done(result),
+                    Ok(_) => {
+                        if state & J_TRAPPED != 0 {
+                            // SAFETY: sole AcqRel retire CAS winner before `free_id`.
+                            if let Some(trap) = unsafe { (*self.join_trap.get()).take() } {
+                                return ClaimOutcome::Trapped(trap);
+                            }
+                        }
+                        return ClaimOutcome::Done(result);
+                    }
                     Err(observed) => state = observed,
                 }
             } else if state & J_WAITERS != 0 {
@@ -346,25 +392,28 @@ impl SyncBlock {
 
     /// Compute `(next_join_state, retired)` when transitioning a live task to done.
     #[inline]
-    pub(super) fn next_finish_state(state: u64, clear_waiters: bool) -> (u64, bool) {
+    pub(super) fn next_finish_state(state: u64, clear_waiters: bool, trapped: bool) -> (u64, bool) {
         if state & J_DETACHED != 0 {
             (next_join_gen_bits(state), true)
-        } else if clear_waiters {
-            ((state & !J_WAITERS) | J_DONE, false)
         } else {
-            (state | J_DONE, false)
+            let done_bits = if trapped { J_DONE | J_TRAPPED } else { J_DONE };
+            if clear_waiters {
+                ((state & !J_WAITERS) | done_bits, false)
+            } else {
+                (state | done_bits, false)
+            }
         }
     }
 
     /// Publish completion while holding `self.join`, clearing `J_WAITERS` or
     /// retiring immediately if detached. Returns `true` when the block retired.
-    pub(super) fn publish_done_under_lock(&self) -> bool {
+    pub(super) fn publish_done_under_lock(&self, trapped: bool) -> bool {
         let mut cur = self.join_state.load(AtomicOrdering::Acquire);
         loop {
             if cur & J_LIVE == 0 {
                 return false;
             }
-            let (next, retired) = Self::next_finish_state(cur, true);
+            let (next, retired) = Self::next_finish_state(cur, true, trapped);
             match self.join_state.compare_exchange_weak(
                 cur,
                 next,
@@ -393,7 +442,15 @@ impl SyncBlock {
                     AtomicOrdering::AcqRel,
                     AtomicOrdering::Acquire,
                 ) {
-                    Ok(_) => return true,
+                    Ok(_) => {
+                        if state & J_TRAPPED != 0 {
+                            // SAFETY: sole AcqRel retire CAS winner before `free_id`.
+                            if let Some(trap) = unsafe { (*self.join_trap.get()).take() } {
+                                crate::failure::log_detached_task_trap(&trap);
+                            }
+                        }
+                        return true;
+                    }
                     Err(observed) => state = observed,
                 }
                 continue;
@@ -416,6 +473,7 @@ impl SyncBlock {
 
 pub(super) enum ClaimOutcome {
     Done(i64),
+    Trapped(Box<crate::failure::TaskTrap>),
     Stale,
     Pending,
 }

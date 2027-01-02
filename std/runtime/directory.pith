@@ -146,19 +146,27 @@ impl Directory:
 unsafe fn name_text(name: Pointer) -> String:
     return bytes.to_string_lossy(c.copy_bytes(name, strlen(name)))
 
-fn read_names(path: String) -> List[String]!:
-    directory := open_path(path)!
+fn read_names_errno(path: String) -> List[String]!Int:
+    if c.has_nul(path):
+        fail fd.EINVAL
+    directory := open(fd.HERE, path.pointer(), true, new_entry())
+    if directory.error != 0:
+        fail directory.error
     names: List[String] := []
     while directory.next() != END:
         names.push(unsafe name_text(directory.name()))
+    code := c.errno()
+    if code != 0:
+        fail code
     return names
+
+# list the entry names in a directory, failing with the OS error code on failure.
+pub fn list_dir_errno(path: String) -> List[String]!Int:
+    return errand.run(fn() => read_names_errno(path))
 
 # the builtin `list_dir`: the names of what is in a directory, or none if it can't be read.
 pub fn list_dir(path: String) -> List[String]:
-    return names_of(path)
-
-fn names_of(path: String) -> List[String]:
-    return errand.run(fn() => read_names(path)) catch []
+    return list_dir_errno(path) catch []
 
 # the entries of a directory in one piece, apart from pipes, sockets and devices. each has
 #
@@ -299,48 +307,57 @@ pub fn tree_size_and_shared(path: String, deepest: Int) -> Bytes!:
     return found.take_bytes()
 
 # remove a directory with non-UTF-8 entries recursively (bounded depth fallback).
-fn remove_all_raw(directory: Directory, depth: Int) -> Bool:
+fn remove_all_raw_errno(directory: Directory, depth: Int) -> Int:
     if depth >= DEEPEST:
-        return false
+        return fd.EINVAL
     while true:
         kind := directory.next()
         if kind == END:
-            return c.errno() == 0
+            return c.errno()
         name := directory.name()
         if kind != DIRECTORY:
             code := directory.remove(name, false)
             if code == 0 or code == ENOENT:
                 continue
             if kind != UNKNOWN:
-                return false
+                return code
         child := open(directory.number(), name, false, directory.entry)
-        if child.error != 0 or not remove_all_raw(child, depth + 1) or directory.remove(name, true) != 0:
-            return false
-    return true
+        if child.error != 0:
+            return child.error
+        sub_code := remove_all_raw_errno(child, depth + 1)
+        if sub_code != 0:
+            return sub_code
+        rm_code := directory.remove(name, true)
+        if rm_code != 0 and rm_code != ENOENT:
+            return rm_code
+    return 0
 
 # remove a directory tree iteratively, keeping at most one open DIR* descriptor across levels.
-fn remove_from(path: String) -> Bool:
+fn remove_from_errno(path: String) -> Int:
     if c.has_nul(path):
-        return false
+        return fd.EINVAL
     entry := new_entry()
     mut stack: List[(String, Bool)] := [(path, false)]
     while not stack.is_empty():
         top := stack.pop().value()
         cur := top.0
         if top.1:
-            if (unsafe pith_directory_remove(fd.HERE, cur.pointer(), 1)) != 0 and c.errno() != ENOENT:
-                return false
+            if (unsafe pith_directory_remove(fd.HERE, cur.pointer(), 1)) != 0:
+                code := c.errno()
+                if code != ENOENT:
+                    return code
             continue
         dir := open(fd.HERE, cur.pointer(), false, entry)
         if dir.error != 0:
-            return false
+            return dir.error
         mut subdirs: List[String] := []
         while true:
             kind := dir.next()
             if kind == END:
-                if c.errno() != 0:
+                end_code := c.errno()
+                if end_code != 0:
                     dir.close()
-                    return false
+                    return end_code
                 break
             name := dir.name()
             if kind != DIRECTORY:
@@ -349,26 +366,40 @@ fn remove_from(path: String) -> Bool:
                     continue
                 if kind != UNKNOWN:
                     dir.close()
-                    return false
+                    return code
             # UTF-8 directory names are pushed onto the iterative stack so `dir` closes first.
             child_name := (unsafe c.text(name)) catch ""
             if child_name != "":
                 subdirs.push(cur + "/" + child_name)
             else:
                 child := open(dir.number(), name, false, dir.entry)
-                if child.error != 0 or not remove_all_raw(child, 1) or dir.remove(name, true) != 0:
+                if child.error != 0:
+                    err_code := child.error
                     dir.close()
-                    return false
+                    return err_code
+                sub_code := remove_all_raw_errno(child, 1)
+                if sub_code != 0:
+                    dir.close()
+                    return sub_code
+                rm_code := dir.remove(name, true)
+                if rm_code != 0 and rm_code != ENOENT:
+                    dir.close()
+                    return rm_code
         dir.close()
         stack.push((cur, true))
         for sub in subdirs:
             stack.push((sub, false))
-    return true
+    return 0
+
+# remove a directory with everything in it. what a link in it leads to stays. returns 0
+# on success or the OS error code on failure.
+pub fn remove_tree_errno(path: String) -> Int:
+    return errand.run(fn() => remove_from_errno(path))
 
 # remove a directory with everything in it. what a link in it leads to stays. returns
 # whether all of it is gone.
 pub fn remove_tree(path: String) -> Bool:
-    return errand.run(fn() => remove_from(path))
+    return remove_tree_errno(path) == 0
 
 # ---------------------------------------------------------------
 # many small files

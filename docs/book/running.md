@@ -35,9 +35,10 @@ carries on with everyone else:
 pith runtime error in GET /third: list index out of bounds: 2 for list of length 2 (use .get(i) for Optional access)
 ```
 
-**Important:** this covers request handlers. A bug in a task you spawned yourself,
-like `watch`, still ends the process. So does a stack overflow anywhere. Run
-`lookout` under something that restarts it.
+**Important:** this covers request handlers and tasks spawned from inside them. A
+bug in an unisolated background task you spawned from `main`, like `watch`, still
+ends the process, and so does an unisolated stack overflow. Run `lookout` under
+something that restarts it.
 
 [Failure isolation](../failure_isolation.md) lists exactly what's contained and
 what isn't.

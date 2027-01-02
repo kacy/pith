@@ -1,0 +1,632 @@
+# cycle_lint.pith: strong reference cycles across modules and closure captures (E306)
+#
+# A struct graph that closes a loop of strong references keeps its own count
+# above zero, so reference counting alone never reclaims it (see
+# docs/ownership.md). This pass inspects the whole program `pith lint` loaded:
+#
+#   1. Struct field cycles across modules: indexes concrete structs and generic
+#      specializations across the entry module and all imports, follows strong
+#      references through optionals, collections, tuples, results, enums, and
+#      interface value implementers (skipping `weak` fields and function
+#      types), and reports weakable edges (`T` or `T?`) owned by structs in the
+#      entry module.
+#   2. Closure-capture cycles in the entry module: flags closures stored onto a
+#      struct handle (field assignment, collection field mutation, or a struct
+#      literal stored there) when the closure strongly captures the same
+#      binding/receiver or an owning struct that strictly reaches the target
+#      struct. Capturing a `weak` local (`weak w := self`) breaks the cycle and
+#      is exempt.
+
+from ast import Node, binding_name, branch_ends, get_node, node_kind, node_value, unwrap_arm_expr, unwrap_pub
+from checker import METHOD_RECEIVER
+from checker_guards import is_weak_field
+from checker_inference import METHOD_VALUE
+from checker_tables import called_declaration, declaration_has_generic_params, definition_of_contains, definition_of_get, extern_struct_declaration, interface_value_implementers, is_interface_value_type, struct_instance_decl_of, struct_instance_tids
+from driver import get_resolved_module_path
+from errors import Diagnostic
+from program_graph import NAMED_DECLS, arg_value, collect_subtree, is_struct_literal, node_typings
+from std.collections import sort_by
+from type_names import told_apart, written_names
+from types import TypeKind, get_type_info, get_type_name, is_error_type, is_none_type, lookup_entry_type_id, lookup_qualified_type_id
+
+# A strong field edge from an entry-module struct to a concrete struct type
+# that can be marked `weak` (`T` or `T?`).
+struct WeakableEdge:
+    from_tid: Int
+    fname: String
+    to_tid: Int
+
+# A concrete struct handle reached along the target path of a store.
+struct TargetStruct:
+    expr_idx: Int
+    tid: Int
+    binding_decl: Int
+
+# A closure value extracted from the right-hand side of a store.
+struct StoredLambda:
+    lam_idx: Int
+    # Synthetic `match receiver: __receiver => fn(...) => __receiver.m(...)`
+    # mapping from checker method-value lowering back to the real receiver.
+    synth_decl: Int = -1
+    synth_expr: Int = -1
+
+# Whole-program struct ownership graph and diagnostic accumulator.
+struct CycleGraph:
+    entry_path: String
+    # struct_decl AST node -> module index (0 for entry, >0 for imports)
+    decl_module: Map[Int, Int] = {}
+    # concrete or specialized struct TypeId -> its struct_decl AST node
+    tid_decl: Map[Int, Int] = {}
+    # concrete or specialized struct TypeId -> its owning module index
+    tid_module: Map[Int, Int] = {}
+    # struct TypeIds declared in the entry module (module == 0)
+    entry_tids: List[Int] = []
+    # struct TypeId -> strong concrete struct targets referenced by its fields
+    strong_targets: Map[Int, List[Int]] = {}
+    # entry-module struct TypeId -> weakable strong edges in field order
+    weakable_edges: Map[Int, List[WeakableEdge]] = {}
+    # memoized BFS reachability sets in the struct graph
+    reachable_cache: Map[Int, Set[Int]] = {}
+    # module-level global binding nodes (excluded from closure captures)
+    globals: Set[Int] = {}
+    out: List[Diagnostic] = []
+
+# Report E306 warnings for strong struct reference cycles across modules and
+# closure-capture cycles in the entry module rooted at `entry_root`.
+pub fn lint_strong_cycles(entry_root: Int, entry_path: String, import_roots: List[Int]) -> List[Diagnostic]:
+    mut roots: List[Int] := [entry_root]
+    roots.extend(import_roots)
+    g := CycleGraph(entry_path: entry_path)
+    index_modules(roots, g)
+    build_struct_graph(g)
+    report_struct_cycles(g)
+    check_closure_cycles(entry_root, g)
+    return g.out
+
+# ---------------------------------------------------------------
+# Part 1: cross-module struct reference graph
+# ---------------------------------------------------------------
+
+fn index_modules(roots: List[Int], g: CycleGraph):
+    for root, module in roots:
+        mod_path := if module == 0: "" else: get_resolved_module_path(root)
+        for child in get_node(root).children:
+            idx := unwrap_pub(child)
+            node := get_node(idx)
+            if node.kind == "threadlocal" and node.children.len() > 0:
+                g.globals.add(idx)
+                g.globals.add(node.children[0])
+                continue
+            if node.kind == "binding":
+                g.globals.add(idx)
+                continue
+            if node.kind != "struct_decl":
+                continue
+            g.decl_module.insert(idx, module)
+            if declaration_has_generic_params(node):
+                continue
+            tid := if module == 0: lookup_entry_type_id(node.value) else: lookup_qualified_type_id(mod_path, node.value)
+            if tid >= 0 and not is_error_type(tid) and get_type_info(tid).kind == TypeKind.Struct:
+                register_struct_tid(tid, idx, module, g)
+    for tid in struct_instance_tids:
+        decl_idx := struct_instance_decl_of(tid)
+        if decl_idx >= 0 and g.decl_module.contains_key(decl_idx):
+            register_struct_tid(tid, decl_idx, g.decl_module[decl_idx], g)
+
+fn register_struct_tid(tid: Int, decl_idx: Int, module: Int, g: CycleGraph):
+    if g.tid_decl.contains_key(tid) or extern_struct_declaration(tid) >= 0:
+        return
+    g.tid_decl.insert(tid, decl_idx)
+    g.tid_module.insert(tid, module)
+    if module == 0:
+        g.entry_tids.push(tid)
+
+fn build_struct_graph(g: CycleGraph):
+    for tid in g.tid_decl.keys().sort():
+        info := get_type_info(tid)
+        if info.kind != TypeKind.Struct:
+            continue
+        mut targets: List[Int] := []
+        mut weakables: List[WeakableEdge] := []
+        is_entry := g.tid_module[tid] == 0
+        for fname, fi in info.fields:
+            if fi >= info.field_types.len() or is_weak_field(tid, fname):
+                continue
+            ftid := info.field_types[fi]
+            mut seen_types: Set[Int] := {}
+            collect_strong_struct_refs(ftid, g, seen_types, targets)
+            if is_entry:
+                wtid := weakable_struct_tid(ftid, g)
+                if wtid >= 0:
+                    weakables.push(WeakableEdge(tid, fname, wtid))
+        g.strong_targets.insert(tid, targets)
+        if weakables.len() > 0:
+            g.weakable_edges.insert(tid, weakables)
+
+# Append every concrete indexed struct TypeId strongly referenced by `tid`,
+# skipping function types and traversing optionals, collections, tuples,
+# results, enum variants, and interface value implementers.
+fn collect_strong_struct_refs(tid: Int, g: CycleGraph, seen_types: Set[Int], out: List[Int]):
+    if tid < 0 or is_error_type(tid) or is_none_type(tid):
+        return
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Function | TypeKind.Primitive | TypeKind.Array | TypeKind.Task | TypeKind.Channel | TypeKind.Error => return
+        TypeKind.Optional | TypeKind.List | TypeKind.Set => collect_strong_struct_refs(info.inner, g, seen_types, out)
+        TypeKind.Map => collect_strong_struct_refs(info.value_type, g, seen_types, out)
+        TypeKind.Result =>
+            collect_strong_struct_refs(info.inner, g, seen_types, out)
+            collect_strong_struct_refs(info.value_type, g, seen_types, out)
+        TypeKind.Tuple =>
+            for elem in info.elements:
+                collect_strong_struct_refs(elem, g, seen_types, out)
+        TypeKind.Enum =>
+            if seen_types.contains(tid):
+                return
+            seen_types.add(tid)
+            for payload in info.variant_types:
+                for ptid in payload:
+                    collect_strong_struct_refs(ptid, g, seen_types, out)
+        TypeKind.Struct =>
+            if is_interface_value_type(tid):
+                if seen_types.contains(tid):
+                    return
+                seen_types.add(tid)
+                for impl_tid in interface_value_implementers(tid):
+                    collect_strong_struct_refs(impl_tid, g, seen_types, out)
+            elif g.tid_decl.contains_key(tid):
+                if not out.contains(tid):
+                    out.push(tid)
+
+# The concrete struct TypeId a field names directly or as an optional (the only
+# shapes a `weak` field can replace), or -1.
+fn weakable_struct_tid(ftid: Int, g: CycleGraph) -> Int:
+    if ftid < 0 or is_error_type(ftid):
+        return -1
+    mut tid := ftid
+    info := get_type_info(tid)
+    if info.kind == TypeKind.Optional:
+        tid = info.inner
+    if tid < 0 or is_error_type(tid):
+        return -1
+    if get_type_info(tid).kind == TypeKind.Struct and g.tid_decl.contains_key(tid):
+        return tid
+    return -1
+
+# True when a non-empty path of strong field references leads from `start_tid`
+# to `goal_tid`.
+fn reaches(start_tid: Int, goal_tid: Int, g: CycleGraph) -> Bool:
+    return reachable_structs(start_tid, g).contains(goal_tid)
+
+fn reachable_structs(start_tid: Int, g: CycleGraph) -> Set[Int]:
+    if g.reachable_cache.contains_key(start_tid):
+        return g.reachable_cache[start_tid]
+    mut seen: Set[Int] := {}
+    mut queue: List[Int] := []
+    for nxt in g.strong_targets.get_default(start_tid, []):
+        if not seen.contains(nxt):
+            seen.add(nxt)
+            queue.push(nxt)
+    mut head := 0
+    while head < queue.len():
+        cur := queue[head]
+        head += 1
+        for nxt in g.strong_targets.get_default(cur, []):
+            if not seen.contains(nxt):
+                seen.add(nxt)
+                queue.push(nxt)
+    g.reachable_cache.insert(start_tid, seen)
+    return seen
+
+fn report_struct_cycles(g: CycleGraph):
+    sorted_tids := sort_by(g.entry_tids, fn(a: Int, b: Int) -> Bool:
+        na := written_names(get_type_name(a))
+        nb := written_names(get_type_name(b))
+        if na != nb:
+            return na < nb
+        return a < b
+    )
+    mut reported_pairs: Set[String] := {}
+    mut reported_sites: Set[String] := {}
+    for tid in sorted_tids:
+        decl_idx := g.tid_decl[tid]
+        decl := get_node(decl_idx)
+        for edge in g.weakable_edges.get_default(tid, []):
+            closes := edge.to_tid == tid or reaches(edge.to_tid, tid, g)
+            if not closes:
+                continue
+            pair_key := "{tid}|{edge.to_tid}"
+            if reported_pairs.contains(pair_key):
+                continue
+            site_key := "{decl_idx}:{edge.fname}"
+            if reported_sites.contains(site_key):
+                continue
+            reported_pairs.add(pair_key)
+            reported_pairs.add("{edge.to_tid}|{tid}")
+            reported_sites.add(site_key)
+            mut line := decl.line
+            mut col := decl.col
+            for child in decl.children:
+                field := get_node(child)
+                if field.kind == "field" and binding_name(field.value) == edge.fname:
+                    line = field.line
+                    col = field.col
+                    break
+            raw_src := get_type_name(tid)
+            raw_dst := get_type_name(edge.to_tid)
+            mut raw_msg := ""
+            if edge.to_tid == tid:
+                raw_msg = "struct '" + raw_src + "' holds a strong reference to itself through field '" + edge.fname + "'; a cycle of strong references is never reclaimed"
+            else:
+                raw_msg = "struct '" + raw_src + "' reaches itself through a strong reference cycle starting at field '" + edge.fname + "' (" + raw_dst + "); a cycle of strong references is never reclaimed"
+            fix := "mark the back edge with `weak` (`weak " + edge.fname + ": ...`), see docs/ownership.md"
+            g.out.push(Diagnostic("warning", "E306", told_apart(raw_msg), g.entry_path, line, col, fix))
+
+# ---------------------------------------------------------------
+# Part 2: closure-capture cycles in the entry module
+# ---------------------------------------------------------------
+
+fn check_closure_cycles(entry_root: Int, g: CycleGraph):
+    for child in get_node(entry_root).children:
+        idx := unwrap_pub(child)
+        node := get_node(idx)
+        if node.kind == "fn_decl" or node.kind == "test_decl":
+            check_closure_cycles_in_fn(idx, g)
+        elif node.kind == "impl_decl" or node.kind == "interface_decl":
+            for member in node.children:
+                mi := unwrap_pub(member)
+                if get_node(mi).kind == "fn_decl":
+                    check_closure_cycles_in_fn(mi, g)
+
+fn check_closure_cycles_in_fn(fn_idx: Int, g: CycleGraph):
+    mut reassigned: Set[Int] := {}
+    collect_reassigned_bindings(fn_idx, reassigned)
+    walk_closure_stores(fn_idx, reassigned, g)
+
+fn collect_reassigned_bindings(idx: Int, reassigned: Set[Int]):
+    node := get_node(idx)
+    if node.kind == "assignment" and node.children.len() >= 1:
+        lhs := node.children[0]
+        if node_kind(lhs) == "ident" and definition_of_contains(lhs):
+            reassigned.add(definition_of_get(lhs))
+    for child in node.children:
+        collect_reassigned_bindings(child, reassigned)
+
+fn walk_closure_stores(idx: Int, reassigned: Set[Int], g: CycleGraph):
+    node := get_node(idx)
+    if node.kind == "assignment" and node.value == "=" and node.children.len() >= 2:
+        lhs := node.children[0]
+        rhs := node.children[1]
+        lhs_node := get_node(lhs)
+        mut targets: List[TargetStruct] := []
+        mut container_decls: Set[Int] := {}
+        if lhs_node.kind == "field_access" and lhs_node.children.len() >= 1:
+            if not field_access_is_weak(lhs):
+                collect_target_structs(lhs_node.children[0], targets, container_decls, g)
+        elif lhs_node.kind == "index" and lhs_node.children.len() >= 1:
+            collect_target_structs(lhs_node.children[0], targets, container_decls, g)
+        if targets.len() > 0:
+            check_store_for_closure_cycles(lhs, rhs, targets, container_decls, reassigned, g)
+    elif is_collection_store_call(node):
+        mut targets: List[TargetStruct] := []
+        mut container_decls: Set[Int] := {}
+        collect_target_structs(node.children[0], targets, container_decls, g)
+        if targets.len() > 0:
+            for child, i in node.children:
+                if i >= 1:
+                    check_store_for_closure_cycles(idx, arg_value(child), targets, container_decls, reassigned, g)
+    for child in node.children:
+        walk_closure_stores(child, reassigned, g)
+
+fn field_access_is_weak(fa_idx: Int) -> Bool:
+    node := get_node(fa_idx)
+    if node.kind != "field_access" or node.children.is_empty():
+        return false
+    for tid in node_typings(node.children[0]):
+        if not is_error_type(tid) and is_weak_field(tid, node.value):
+            return true
+    return false
+
+fn is_collection_store_call(node: Node) -> Bool:
+    if node.kind != "method_call" or node.children.len() < 2:
+        return false
+    is_list_or_map := node.value == "push" or node.value == "insert" or node.value == "extend" or node.value == "get_or_insert"
+    is_map_replace := node.value == "replace"
+    if not is_list_or_map and not is_map_replace:
+        return false
+    for tid in node_typings(node.children[0]):
+        if not is_error_type(tid):
+            k := get_type_info(tid).kind
+            if k == TypeKind.Map or (is_list_or_map and k == TypeKind.List):
+                return true
+    return false
+
+# Walk up a store target expression through strong field accesses and indexing,
+# collecting every enclosing concrete struct handle (and any indexed container
+# binding that owns it).
+fn collect_target_structs(expr_idx: Int, targets: List[TargetStruct], container_decls: Set[Int], g: CycleGraph):
+    if expr_idx < 0:
+        return
+    node := get_node(expr_idx)
+    mut bdecl := -1
+    if (node.kind == "ident" or node.kind == "self") and definition_of_contains(expr_idx):
+        d := definition_of_get(expr_idx)
+        if not g.globals.contains(d):
+            if node.kind == "self" or not NAMED_DECLS.contains("," + node_kind(d) + ","):
+                bdecl = d
+    for tid in node_typings(expr_idx):
+        if not is_error_type(tid) and get_type_info(tid).kind == TypeKind.Struct and g.tid_decl.contains_key(tid):
+            targets.push(TargetStruct(expr_idx, tid, bdecl))
+        elif bdecl >= 0 and not is_error_type(tid):
+            k := get_type_info(tid).kind
+            if k == TypeKind.List or k == TypeKind.Map:
+                container_decls.add(bdecl)
+    if node.kind == "field_access" and node.children.len() >= 1:
+        if not field_access_is_weak(expr_idx):
+            collect_target_structs(node.children[0], targets, container_decls, g)
+    elif node.kind == "index" and node.children.len() >= 1:
+        collect_target_structs(node.children[0], targets, container_decls, g)
+    elif node.kind == "unwrap" and node.children.len() >= 1:
+        collect_target_structs(node.children[0], targets, container_decls, g)
+    elif node.kind == "method_call" and node.value == "get_or_insert" and node.children.len() >= 1:
+        collect_target_structs(node.children[0], targets, container_decls, g)
+
+fn check_store_for_closure_cycles(site_idx: Int, value_idx: Int, targets: List[TargetStruct], container_decls: Set[Int], reassigned: Set[Int], g: CycleGraph):
+    mut lambdas: List[StoredLambda] := []
+    mut visited: Set[Int] := {}
+    collect_stored_lambdas(value_idx, reassigned, g, visited, lambdas)
+    if lambdas.is_empty():
+        return
+    site := get_node(site_idx)
+    mut reported_keys: Set[String] := {}
+    for stored in lambdas:
+        check_stored_lambda(site.line, site.col, stored, targets, container_decls, reassigned, reported_keys, g)
+
+# Extract closure nodes stored by `expr_idx`: direct lambdas, immutable local
+# bindings to lambdas or struct literals holding lambdas, container/tuple
+# literals, enum variant constructors, and branch results. Ordinary calls are
+# skipped so synchronous callbacks like `xs.filter(fn(...) => ...)` do not fire.
+fn collect_stored_lambdas(expr_idx: Int, reassigned: Set[Int], g: CycleGraph, visited: Set[Int], out: List[StoredLambda]):
+    if expr_idx < 0 or visited.contains(expr_idx):
+        return
+    visited.add(expr_idx)
+    node := get_node(expr_idx)
+    kind := node.kind
+    if kind == "lambda":
+        out.push(StoredLambda(lam_idx: expr_idx))
+        return
+    if kind == "ident":
+        if definition_of_contains(expr_idx):
+            decl := definition_of_get(expr_idx)
+            if not g.globals.contains(decl) and not reassigned.contains(decl):
+                dn := get_node(decl)
+                if dn.kind == "binding" and not dn.value.contains(" weak") and dn.children.len() > 0:
+                    collect_stored_lambdas(dn.children[dn.children.len() - 1], reassigned, g, visited, out)
+        return
+    if kind == "struct_init" or ((kind == "call" or kind == "method_call") and is_struct_literal(expr_idx)):
+        first_arg := if kind == "struct_init": 0 else: 1
+        lit_tids := node_typings(expr_idx)
+        for child, i in node.children:
+            if i < first_arg:
+                continue
+            if struct_literal_arg_is_weak(lit_tids, child, i - first_arg):
+                continue
+            collect_stored_lambdas(arg_value(child), reassigned, g, visited, out)
+        return
+    if is_enum_variant_ctor(expr_idx):
+        for child, i in node.children:
+            if i >= 1:
+                collect_stored_lambdas(arg_value(child), reassigned, g, visited, out)
+        return
+    if kind == "match_expr" and node.children.len() == 2:
+        arm := get_node(node.children[1])
+        if arm.kind == "arm" and arm.children.len() >= 2:
+            pat := get_node(arm.children[0])
+            arm_val := unwrap_arm_expr(arm.children[1])
+            if pat.kind == "pat_binding" and pat.value == METHOD_RECEIVER and node_kind(arm_val) == "lambda" and node_value(arm_val) == METHOD_VALUE:
+                out.push(StoredLambda(lam_idx: arm_val, synth_decl: arm.children[0], synth_expr: node.children[0]))
+                return
+    if kind == "if_expr" or kind == "if_let_expr" or kind == "match_expr":
+        for end in branch_ends(expr_idx):
+            collect_stored_lambdas(end, reassigned, g, visited, out)
+        return
+    if kind == "body" or kind == "block":
+        if node.children.len() > 0:
+            collect_stored_lambdas(node.children[node.children.len() - 1], reassigned, g, visited, out)
+        return
+    if kind == "list" or kind == "map" or kind == "tuple" or kind == "entry" or kind == "arg":
+        for child in node.children:
+            collect_stored_lambdas(child, reassigned, g, visited, out)
+        return
+    if (kind == "unwrap" or kind == "try") and node.children.len() >= 1:
+        collect_stored_lambdas(node.children[0], reassigned, g, visited, out)
+
+fn struct_literal_arg_is_weak(lit_tids: List[Int], arg_idx: Int, pos: Int) -> Bool:
+    an := get_node(arg_idx)
+    explicit_name := if an.kind == "arg": an.value else: ""
+    for tid in lit_tids:
+        if is_error_type(tid):
+            continue
+        info := get_type_info(tid)
+        if info.kind != TypeKind.Struct:
+            continue
+        mut fname := explicit_name
+        if fname == "" and pos >= 0 and pos < info.fields.len():
+            fname = info.fields[pos]
+        if fname != "" and is_weak_field(tid, fname):
+            return true
+    return false
+
+fn is_enum_variant_ctor(idx: Int) -> Bool:
+    node := get_node(idx)
+    if node.kind != "method_call" or node.children.is_empty():
+        return false
+    decl := called_declaration(idx)
+    if decl >= 0 and node_kind(decl) == "fn_decl":
+        return false
+    for tid in node_typings(idx):
+        if not is_error_type(tid):
+            info := get_type_info(tid)
+            if info.kind == TypeKind.Enum and info.variants.contains(node.value):
+                return true
+    return false
+
+# Follow direct non-reassigned immutable alias bindings (`alias := s`) back to
+# the underlying binding declaration.
+fn underlying_binding(decl: Int, globals: Set[Int], reassigned: Set[Int]) -> Int:
+    mut cur := decl
+    mut seen: Set[Int] := {}
+    while cur >= 0 and not seen.contains(cur):
+        seen.add(cur)
+        if globals.contains(cur) or reassigned.contains(cur):
+            break
+        node := get_node(cur)
+        if node.kind != "binding" or node.value.contains(" weak") or node.children.is_empty():
+            break
+        init := node.children[node.children.len() - 1]
+        in_node := get_node(init)
+        if (in_node.kind == "ident" or in_node.kind == "self") and definition_of_contains(init):
+            next_decl := definition_of_get(init)
+            if not globals.contains(next_decl) and not reassigned.contains(next_decl):
+                cur = next_decl
+                continue
+        break
+    return cur
+
+# Collect every use inside `idx` (including nested lambdas) that resolves to a
+# non-global outer binding outside `inside`.
+fn collect_lambda_captures(idx: Int, inside: Map[Int, Bool], g: CycleGraph, out: List[Int]):
+    node := get_node(idx)
+    if (node.kind == "ident" or node.kind == "self") and definition_of_contains(idx):
+        decl := definition_of_get(idx)
+        if not inside.contains_key(decl) and not g.globals.contains(decl):
+            dk := node_kind(decl)
+            if node.kind == "self" or (not NAMED_DECLS.contains("," + dk + ",") and dk != "type_alias"):
+                out.push(idx)
+    for child in node.children:
+        collect_lambda_captures(child, inside, g, out)
+
+fn check_stored_lambda(line: Int, col: Int, stored: StoredLambda, targets: List[TargetStruct], container_decls: Set[Int], reassigned: Set[Int], reported_keys: Set[String], g: CycleGraph):
+    mut inside: Map[Int, Bool] := {}
+    collect_subtree(stored.lam_idx, inside)
+    mut captures: List[Int] := []
+    collect_lambda_captures(stored.lam_idx, inside, g, captures)
+    for use_idx in captures:
+        decl := definition_of_get(use_idx)
+        if decl == stored.synth_decl and stored.synth_expr >= 0:
+            check_synth_receiver_capture(line, col, stored, targets, reassigned, reported_keys, g)
+            continue
+        dn := get_node(decl)
+        if dn.kind == "binding" and dn.value.contains(" weak"):
+            continue
+        key := "{stored.lam_idx}:{decl}"
+        if reported_keys.contains(key):
+            continue
+        use_node := get_node(use_idx)
+        cap_name := if use_node.kind == "self": "self" else: use_node.value
+        root_decl := underlying_binding(decl, g.globals, reassigned)
+        # 1. Exact same binding/receiver as a struct handle along the store target
+        mut matched_target: TargetStruct? := none
+        for t in targets:
+            if t.binding_decl >= 0:
+                t_root := underlying_binding(t.binding_decl, g.globals, reassigned)
+                if decl == t.binding_decl or root_decl == t_root:
+                    matched_target = t
+                    break
+        if let t = matched_target:
+            reported_keys.add(key)
+            report_direct_closure_cycle(line, col, t.tid, cap_name, capture_is_struct(use_idx, g), g)
+            continue
+        # 2. Exact same enclosing collection binding along the store target
+        #    (e.g. `nodes[0].cb = fn(): nodes.len()`)
+        if container_decls.contains(decl) or container_decls.contains(root_decl):
+            reported_keys.add(key)
+            report_direct_closure_cycle(line, col, targets[0].tid, cap_name, false, g)
+            continue
+        # 3. Captured struct/container type strictly reaches a target struct's tid
+        if let hit = find_reaching_capture_target(use_idx, targets, g):
+            reported_keys.add(key)
+            report_indirect_closure_cycle(line, col, hit.0, cap_name, hit.1, capture_is_struct(use_idx, g), g)
+
+fn check_synth_receiver_capture(line: Int, col: Int, stored: StoredLambda, targets: List[TargetStruct], reassigned: Set[Int], reported_keys: Set[String], g: CycleGraph):
+    key := "{stored.lam_idx}:synth"
+    if reported_keys.contains(key):
+        return
+    recv := stored.synth_expr
+    label := expr_path_label(recv)
+    is_struct := capture_is_struct(recv, g)
+    for t in targets:
+        if same_access_path(recv, t.expr_idx, g.globals, reassigned):
+            reported_keys.add(key)
+            report_direct_closure_cycle(line, col, t.tid, label, is_struct, g)
+            return
+    if let hit = find_reaching_capture_target(recv, targets, g):
+        reported_keys.add(key)
+        report_indirect_closure_cycle(line, col, hit.0, label, hit.1, is_struct, g)
+
+# True when two access paths (`s.child`, `self.child`) refer to the same root
+# binding and follow the same chain of field names.
+fn same_access_path(a: Int, b: Int, globals: Set[Int], reassigned: Set[Int]) -> Bool:
+    if a < 0 or b < 0:
+        return false
+    na := get_node(a)
+    nb := get_node(b)
+    if (na.kind == "ident" or na.kind == "self") and (nb.kind == "ident" or nb.kind == "self"):
+        if not definition_of_contains(a) or not definition_of_contains(b):
+            return false
+        da := definition_of_get(a)
+        db := definition_of_get(b)
+        return da == db or underlying_binding(da, globals, reassigned) == underlying_binding(db, globals, reassigned)
+    if na.kind == "field_access" and nb.kind == "field_access" and na.value == nb.value:
+        if na.children.len() >= 1 and nb.children.len() >= 1:
+            return same_access_path(na.children[0], nb.children[0], globals, reassigned)
+    return false
+
+fn expr_path_label(idx: Int) -> String:
+    node := get_node(idx)
+    if node.kind == "self":
+        return "self"
+    if node.kind == "ident":
+        return node.value
+    if node.kind == "field_access" and node.children.len() >= 1:
+        base := expr_path_label(node.children[0])
+        if base != "":
+            return base + "." + node.value
+    return ""
+
+fn capture_is_struct(idx: Int, g: CycleGraph) -> Bool:
+    for tid in node_typings(idx):
+        if not is_error_type(tid) and get_type_info(tid).kind == TypeKind.Struct and g.tid_decl.contains_key(tid):
+            return true
+    return false
+
+# Return `(target_tid, cap_struct_tid)` when a struct strongly referenced by
+# `expr_idx`'s type strictly reaches one of `targets` in the struct graph.
+fn find_reaching_capture_target(expr_idx: Int, targets: List[TargetStruct], g: CycleGraph) -> (Int, Int)?:
+    for cap_tid in node_typings(expr_idx):
+        mut seen: Set[Int] := {}
+        mut refs: List[Int] := []
+        collect_strong_struct_refs(cap_tid, g, seen, refs)
+        for s_tid in refs:
+            for t in targets:
+                if s_tid != t.tid and reaches(s_tid, t.tid, g):
+                    return (t.tid, s_tid)
+    return none
+
+fn closure_cycle_fix(cap_name: String, cap_is_struct: Bool) -> String:
+    if cap_is_struct and cap_name != "":
+        return "bind a weak reference before the closure (`weak w := " + cap_name + "`) and capture `w` instead, see docs/ownership.md"
+    return "bind a weak reference to the owning struct (`weak w := <name>`) or capture only the data the closure needs, see docs/ownership.md"
+
+fn report_direct_closure_cycle(line: Int, col: Int, target_tid: Int, cap_name: String, cap_is_struct: Bool, g: CycleGraph):
+    raw_target := get_type_name(target_tid)
+    who := if cap_name != "": "'" + cap_name + "'" else: "its receiver"
+    raw_msg := "closure stored on '" + raw_target + "' captures " + who + " strongly; a reference cycle between a struct and its closure is never reclaimed"
+    g.out.push(Diagnostic("warning", "E306", told_apart(raw_msg), g.entry_path, line, col, closure_cycle_fix(cap_name, cap_is_struct)))
+
+fn report_indirect_closure_cycle(line: Int, col: Int, target_tid: Int, cap_name: String, cap_struct_tid: Int, cap_is_struct: Bool, g: CycleGraph):
+    raw_target := get_type_name(target_tid)
+    raw_cap := get_type_name(cap_struct_tid)
+    who := if cap_name != "": "'" + cap_name + "'" else: "its receiver"
+    raw_msg := "closure stored on '" + raw_target + "' captures " + who + " (" + raw_cap + "), which strongly reaches '" + raw_target + "'; a reference cycle between a struct and its closure is never reclaimed"
+    g.out.push(Diagnostic("warning", "E306", told_apart(raw_msg), g.entry_path, line, col, closure_cycle_fix(cap_name, cap_is_struct)))

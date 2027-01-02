@@ -11,6 +11,8 @@ import std.os.path as path
 # config values flattened by dotted key.
 pub struct Config:
     pub values: Map[String, String]
+    pub lists: Map[String, List[String]] = {}
+    sections: Set[String] = {}
 
 # error returned when config loading or required lookup fails.
 pub struct ConfigError:
@@ -35,11 +37,37 @@ fn config_copy_values(values: Map[String, String]) -> Map[String, String]:
         result.insert(key, val)
     return result
 
+fn config_copy_lists(lists: Map[String, List[String]]) -> Map[String, List[String]]:
+    mut result: Map[String, List[String]] := {}
+    for key, items in lists:
+        result.insert(key, items.copy())
+    return result
+
+fn config_copy_sections(sections: Set[String]) -> Set[String]:
+    return sections.copy()
+
 fn config_set_scalar(out: Map[String, String], key: String, value: String):
     if key != "":
         out.insert(key, value)
 
-fn config_flatten_toml_table(out: Map[String, String], prefix: String, handle: Int, depth: Int):
+fn config_flatten_toml_array(handle: Int) -> List[String]?:
+    mut out: List[String] := []
+    for i in 0..toml.array_len(handle):
+        elem := toml.array_get(handle, i)
+        kind := toml.type_of(elem)
+        if kind == "string":
+            out.push(toml.scalar_string(elem))
+        elif kind == "int":
+            out.push(toml.scalar_int(elem).to_string())
+        elif kind == "float":
+            out.push(toml.scalar_float(elem).to_string())
+        elif kind == "bool":
+            out.push(toml.scalar_bool(elem).to_string())
+        else:
+            return none
+    return out
+
+fn config_flatten_toml_table(out: Map[String, String], lists: Map[String, List[String]], sections: Set[String], prefix: String, handle: Int, depth: Int):
     if depth > CONFIG_MAX_DEPTH:
         return
     for key in toml.keys(handle):
@@ -47,7 +75,13 @@ fn config_flatten_toml_table(out: Map[String, String], prefix: String, handle: I
         child := toml.get_value(handle, key)
         kind := toml.type_of(child)
         if kind == "table":
-            config_flatten_toml_table(out, child_key, child, depth + 1)
+            if child_key != "":
+                sections.add(child_key)
+            config_flatten_toml_table(out, lists, sections, child_key, child, depth + 1)
+        elif kind == "array":
+            if child_key != "":
+                if let items = config_flatten_toml_array(child):
+                    lists.insert(child_key, items)
         elif kind == "string":
             config_set_scalar(out, child_key, toml.get_string(handle, key))
         elif kind == "int":
@@ -57,14 +91,37 @@ fn config_flatten_toml_table(out: Map[String, String], prefix: String, handle: I
         elif kind == "bool":
             config_set_scalar(out, child_key, toml.get_bool(handle, key).to_string())
 
-fn config_flatten_json_object(out: Map[String, String], prefix: String, handle: Int, depth: Int):
+fn config_flatten_json_array(handle: Int) -> List[String]?:
+    mut out: List[String] := []
+    for i in 0..json.array_len(handle):
+        elem := json.array_get(handle, i)
+        kind := json.type_of(elem)
+        if kind == "string":
+            out.push(json.get_string(elem))
+        elif kind == "int":
+            out.push(json.get_int(elem).to_string())
+        elif kind == "float":
+            out.push(json.get_float(elem).to_string())
+        elif kind == "bool":
+            out.push(json.get_bool(elem).to_string())
+        else:
+            return none
+    return out
+
+fn config_flatten_json_object(out: Map[String, String], lists: Map[String, List[String]], sections: Set[String], prefix: String, handle: Int, depth: Int):
     if depth > CONFIG_MAX_DEPTH:
         return
     for key, value in json.object_entries(handle):
         child_key := config_join_key(prefix, key)
         kind := json.type_of(value)
         if kind == "object":
-            config_flatten_json_object(out, child_key, value, depth + 1)
+            if child_key != "":
+                sections.add(child_key)
+            config_flatten_json_object(out, lists, sections, child_key, value, depth + 1)
+        elif kind == "array":
+            if child_key != "":
+                if let items = config_flatten_json_array(value):
+                    lists.insert(child_key, items)
         elif kind == "string":
             config_set_scalar(out, child_key, json.get_string(value))
         elif kind == "int":
@@ -111,8 +168,10 @@ pub fn from_toml(text: String) -> Config!ConfigError:
     if root < 0 or toml.type_of(root) != "table":
         fail config_fail("could not parse config")
     mut values: Map[String, String] := {}
-    config_flatten_toml_table(values, "", root, 0)
-    return Config(values)
+    mut lists: Map[String, List[String]] := {}
+    mut sections: Set[String] := {}
+    config_flatten_toml_table(values, lists, sections, "", root, 0)
+    return Config(values, lists, sections)
 
 # read and parse a toml config file.
 pub fn from_toml_file(file_path: String) -> Config!ConfigError:
@@ -131,8 +190,10 @@ pub fn from_json(text: String) -> Config!ConfigError:
     if root < 0 or json.type_of(root) != "object":
         fail config_fail("could not parse config")
     mut values: Map[String, String] := {}
-    config_flatten_json_object(values, "", root, 0)
-    return Config(values)
+    mut lists: Map[String, List[String]] := {}
+    mut sections: Set[String] := {}
+    config_flatten_json_object(values, lists, sections, "", root, 0)
+    return Config(values, lists, sections)
 
 # read and parse a json config file.
 pub fn from_json_file(file_path: String) -> Config!ConfigError:
@@ -148,7 +209,13 @@ pub fn merge(base: Config, overrides: Config) -> Config:
     mut values := config_copy_values(base.values)
     for key, val in overrides.values:
         values.insert(key, val)
-    return Config(values)
+    mut lists := config_copy_lists(base.lists)
+    for key, items in overrides.lists:
+        lists.insert(key, items.copy())
+    mut sections := config_copy_sections(base.sections)
+    for sec in overrides.sections:
+        sections.add(sec)
+    return Config(values, lists, sections)
 
 # return true when a key exists.
 pub fn has(cfg: Config, key: String) -> Bool:
@@ -157,10 +224,18 @@ pub fn has(cfg: Config, key: String) -> Bool:
 # true when any flattened config key lives under the dotted prefix.
 pub fn has_prefix(cfg: Config, prefix: String) -> Bool:
     if prefix == "":
-        return not cfg.values.is_empty()
+        return not cfg.values.is_empty() or not cfg.lists.is_empty() or not cfg.sections.is_empty()
+    if cfg.sections.contains(prefix):
+        return true
     dotted := prefix + "."
     for key in cfg.values:
         if key == prefix or key.starts_with(dotted):
+            return true
+    for key in cfg.lists:
+        if key == prefix or key.starts_with(dotted):
+            return true
+    for sec in cfg.sections:
+        if sec.starts_with(dotted):
             return true
     return false
 
@@ -209,6 +284,14 @@ pub fn require_bool(cfg: Config, key: String) -> Bool!ConfigError:
     value := require(cfg, key)!
     return config_parse_bool_required(key, value)!
 
+# return a required config value parsed as a float.
+pub fn require_float(cfg: Config, key: String) -> Float!ConfigError:
+    value := require(cfg, key)!
+    parsed := parse_float(value)
+    if parsed.is_err:
+        fail config_fail("invalid float config key: " + key)
+    return parsed.ok
+
 # return a config value parsed as an int, or the fallback.
 pub fn get_int_or(cfg: Config, key: String, fallback: Int) -> Int:
     if not has(cfg, key):
@@ -240,7 +323,7 @@ fn decode_fields[T](cfg: Config, prefix: String) -> T!ConfigError:
 
 fn field_exists(cfg: Config, prefix: String, name: String) -> Bool:
     key := dotted_key(prefix, name)
-    return has(cfg, key) or has_prefix(cfg, key)
+    return has(cfg, key) or cfg.lists.contains_key(key) or has_prefix(cfg, key)
 
 fn field_string(cfg: Config, prefix: String, name: String) -> String!ConfigError:
     return require(cfg, dotted_key(prefix, name))
@@ -251,12 +334,106 @@ fn field_int(cfg: Config, prefix: String, name: String) -> Int!ConfigError:
 fn field_bool(cfg: Config, prefix: String, name: String) -> Bool!ConfigError:
     return require_bool(cfg, dotted_key(prefix, name))
 
+fn field_float(cfg: Config, prefix: String, name: String) -> Float!ConfigError:
+    return require_float(cfg, dotted_key(prefix, name))
+
 # a key can have any number of dots in it, whatever document it is from.
 fn field_struct[T](cfg: Config, prefix: String, name: String) -> T!ConfigError:
     section := dotted_key(prefix, name)
     if section.split(".").len() > CONFIG_MAX_DEPTH:
         fail config_fail("config sections are nested more than {CONFIG_MAX_DEPTH} deep")
     return decode_fields[T](cfg, section)
+
+fn field_list[T](cfg: Config, prefix: String, name: String) -> List[T]!ConfigError:
+    return config_decode_list[T](cfg, dotted_key(prefix, name))
+
+fn field_map[T](cfg: Config, prefix: String, name: String) -> Map[String, T]!ConfigError:
+    return config_decode_map[T](cfg, dotted_key(prefix, name))
+
+fn config_decode_list[T](cfg: Config, key: String) -> List[T]!ConfigError:
+    if not cfg.lists.contains_key(key):
+        fail config_fail("missing list config key: " + key)
+    raw_items := cfg.lists[key]
+    mut out: List[T] := []
+    for i in 0..raw_items.len():
+        out.push(node_value[T](cfg, "{key}[{i}]", raw_items[i], true)!)
+    return out
+
+fn config_direct_children(cfg: Config, section: String) -> List[String]:
+    dotted := if section == "": "" else: section + "."
+    mut seen: Set[String] := {}
+    for key in cfg.values:
+        if dotted == "" or key.starts_with(dotted):
+            rest := key.substring(dotted.len(), key.len())
+            if rest.len() > 0:
+                dot := rest.index_of(".")
+                seen.add(if dot < 0: rest else: rest.substring(0, dot))
+    for key in cfg.lists:
+        if dotted == "" or key.starts_with(dotted):
+            rest := key.substring(dotted.len(), key.len())
+            if rest.len() > 0:
+                dot := rest.index_of(".")
+                seen.add(if dot < 0: rest else: rest.substring(0, dot))
+    for sec in cfg.sections:
+        if dotted == "" or sec.starts_with(dotted):
+            rest := sec.substring(dotted.len(), sec.len())
+            if rest.len() > 0:
+                dot := rest.index_of(".")
+                seen.add(if dot < 0: rest else: rest.substring(0, dot))
+    mut children: List[String] := []
+    for child in seen:
+        children.push(child)
+    return children.sort()
+
+fn config_decode_map[T](cfg: Config, section: String) -> Map[String, T]!ConfigError:
+    if section != "" and section.split(".").len() > CONFIG_MAX_DEPTH:
+        fail config_fail("config sections are nested more than {CONFIG_MAX_DEPTH} deep")
+    children := config_direct_children(cfg, section)
+    if children.is_empty() and not (section != "" and cfg.sections.contains(section)):
+        fail config_fail("missing config map: " + section)
+    mut out: Map[String, T] := {}
+    for child in children:
+        out.insert(child, node_value[T](cfg, dotted_key(section, child), "", false)!)
+    return out
+
+# element/value decoder for lists and maps. the compiler replaces the body with a call to
+# node_string, node_int, node_float, node_bool, node_struct[T], node_list[T], or node_map[T].
+fn node_value[T](cfg: Config, key: String, raw: String, has_raw: Bool) -> T!ConfigError:
+    fail config_fail("unsupported config value: " + key)
+
+fn node_string(cfg: Config, key: String, raw: String, has_raw: Bool) -> String!ConfigError:
+    if has_raw:
+        return raw
+    return require(cfg, key)
+
+fn node_int(cfg: Config, key: String, raw: String, has_raw: Bool) -> Int!ConfigError:
+    text := if has_raw: raw else: require(cfg, key)!
+    parsed := parse_int(text)
+    if parsed.is_err:
+        fail config_fail("invalid int config key: " + key)
+    return parsed.ok
+
+fn node_float(cfg: Config, key: String, raw: String, has_raw: Bool) -> Float!ConfigError:
+    text := if has_raw: raw else: require(cfg, key)!
+    parsed := parse_float(text)
+    if parsed.is_err:
+        fail config_fail("invalid float config key: " + key)
+    return parsed.ok
+
+fn node_bool(cfg: Config, key: String, raw: String, has_raw: Bool) -> Bool!ConfigError:
+    text := if has_raw: raw else: require(cfg, key)!
+    return config_parse_bool_required(key, text)
+
+fn node_struct[T](cfg: Config, key: String, raw: String, has_raw: Bool) -> T!ConfigError:
+    if key.split(".").len() > CONFIG_MAX_DEPTH:
+        fail config_fail("config sections are nested more than {CONFIG_MAX_DEPTH} deep")
+    return decode_fields[T](cfg, key)
+
+fn node_list[T](cfg: Config, key: String, raw: String, has_raw: Bool) -> List[T]!ConfigError:
+    return config_decode_list[T](cfg, key)
+
+fn node_map[T](cfg: Config, key: String, raw: String, has_raw: Bool) -> Map[String, T]!ConfigError:
+    return config_decode_map[T](cfg, key)
 
 # decode a config into a concrete struct.
 pub fn decode[T](cfg: Config) -> T!ConfigError:
@@ -492,3 +669,61 @@ test "config from_json flattens large objects in linear time":
     cfg := from_json(doc)!
     assert_eq(get_int_or(cfg, "k0", -1), 0)
     assert_eq(get_int_or(cfg, "k3999", -1), 3999)
+
+struct ConfigWidenedService:
+    pub host: String
+    pub port: Int
+
+struct ConfigWidenedApp:
+    pub ratio: Float
+    pub tags: List[String]
+    pub ports: List[Int]
+    pub weights: List[Float]
+    pub flags: List[Bool]
+    pub limits: Map[String, Int]
+    pub services: Map[String, ConfigWidenedService]
+    pub groups: Map[String, List[String]]
+    pub empty_labels: Map[String, String]
+
+test "config decodes float, scalar list, and map fields from toml and json":
+    toml_doc := "ratio = 0.75\ntags = [\"api\", \"web\"]\nports = [80, 443]\nweights = [1.5, 2.5]\nflags = [true, false]\n[limits]\nfast = 100\nslow = 10\n[services.api]\nhost = \"127.0.0.1\"\nport = 8080\n[groups]\nadmins = [\"ada\", \"grace\"]\n[empty_labels]\n"
+    t_app := from_toml_typed[ConfigWidenedApp](toml_doc)!
+    assert_eq(t_app.ratio, 0.75)
+    assert_eq(t_app.tags, ["api", "web"])
+    assert_eq(t_app.ports, [80, 443])
+    assert_eq(t_app.weights, [1.5, 2.5])
+    assert_eq(t_app.flags, [true, false])
+    assert_eq(t_app.limits["fast"], 100)
+    assert_eq(t_app.limits["slow"], 10)
+    assert_eq(t_app.services["api"].host, "127.0.0.1")
+    assert_eq(t_app.services["api"].port, 8080)
+    assert_eq(t_app.groups["admins"], ["ada", "grace"])
+    assert_eq(t_app.empty_labels.len(), 0)
+
+    lb := chr(123)
+    rb := chr(125)
+    q := "\""
+    json_doc := lb + q + "ratio" + q + ":1.25," + q + "tags" + q + ":[" + q + "j1" + q + "]," + q + "ports" + q + ":[9090]," + q + "weights" + q + ":[3,4.5]," + q + "flags" + q + ":[false,true]," + q + "limits" + q + ":" + lb + q + "max" + q + ":50" + rb + "," + q + "services" + q + ":" + lb + q + "web" + q + ":" + lb + q + "host" + q + ":" + q + "0.0.0.0" + q + "," + q + "port" + q + ":443" + rb + rb + "," + q + "groups" + q + ":" + lb + q + "ops" + q + ":[" + q + "linus" + q + "]" + rb + "," + q + "empty_labels" + q + ":" + lb + rb + rb
+    j_app := from_json_typed[ConfigWidenedApp](json_doc)!
+    assert_eq(j_app.ratio, 1.25)
+    assert_eq(j_app.tags, ["j1"])
+    assert_eq(j_app.ports, [9090])
+    assert_eq(j_app.weights, [3.0, 4.5])
+    assert_eq(j_app.flags, [false, true])
+    assert_eq(j_app.limits["max"], 50)
+    assert_eq(j_app.services["web"].port, 443)
+    assert_eq(j_app.groups["ops"], ["linus"])
+    assert_eq(j_app.empty_labels.len(), 0)
+
+    # merge preserves and overrides flattened lists
+    base := from_toml("tags = [\"a\"]\nports = [80]\n")!
+    over := from_toml("ports = [443, 8443]\n")!
+    merged := merge(base, over)
+    assert_eq(merged.lists["tags"], ["a"])
+    assert_eq(merged.lists["ports"], ["443", "8443"])
+
+    # invalid float and invalid list element fail cleanly with ConfigError
+    assert(require_float(from_map({"ratio": "nope"}), "ratio").is_err)
+    bad_ports := from_toml_typed[ConfigWidenedApp]("ratio = 1.0\ntags = []\nports = [\"bad\"]\nweights = []\nflags = []\n[limits]\n[services]\n[groups]\n[empty_labels]\n")
+    assert(bad_ports.is_err)
+    assert(bad_ports.err.message.contains("ports[0]"))

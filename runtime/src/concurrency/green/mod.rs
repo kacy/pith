@@ -634,24 +634,39 @@ fn build_task_coroutine_lazy(
             // exclusive.
             unsafe { *block.yielder.get() = yielder as *const TaskYielder };
             let _finish = block.fiber.started();
+            // SAFETY: `task_isolated` was written before `S_READY` was published.
+            let isolated = unsafe { (*block.tls.get()).task_isolated };
             // Run the pith closure inside `catch_unwind` so unwinding finishes
             // before `teardown_task_block` runs destructors that may park and
             // migrate across workers.
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                // SAFETY: Caller transferred ownership of `closure_handle` to
-                // this task until `teardown_task_block` releases it.
-                unsafe { super::scheduler::invoke_closure(closure_handle) }
+                if isolated {
+                    // SAFETY: Caller transferred ownership of `closure_handle` to
+                    // this task until `teardown_task_block` releases it.
+                    unsafe { crate::failure::run_isolated_closure(closure_handle) }
+                } else {
+                    // SAFETY: Caller transferred ownership of `closure_handle` to
+                    // this task until `teardown_task_block` releases it.
+                    Ok(unsafe { super::scheduler::invoke_closure(closure_handle) })
+                }
             }));
-            teardown_task_block(block);
-            match outcome {
-                Ok(result) => result,
+            let result = match outcome {
+                Ok(Ok(val)) => val,
+                Ok(Err(trap)) => {
+                    // SAFETY: this worker holds the Running claim on `block`;
+                    // `J_DONE | J_TRAPPED` is published later in `finish_task_block`.
+                    unsafe { *block.join_trap.get() = Some(Box::new(trap)) };
+                    0
+                }
                 Err(payload) => {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         drop(payload);
                     }));
                     0
                 }
-            }
+            };
+            teardown_task_block(block);
+            result
         },
     )
 }
@@ -701,8 +716,12 @@ pub(crate) unsafe fn green_spawn(closure_handle: i64) -> i64 {
         }
     }
 
+    let isolated = crate::failure::is_isolated();
     let id = alloc_id();
-    let generation = sched.sync.ensure(id).arm_lazy(closure_handle);
+    let generation = sched
+        .sync
+        .ensure(id)
+        .arm_lazy_with_isolation(closure_handle, isolated);
     enqueue_fresh(id);
     make_handle(id, generation)
 }
@@ -769,17 +788,36 @@ fn spin_claim_done(block: &SyncBlock, expected_gen: u64) -> ClaimOutcome {
 }
 
 /// wait for a green task and take its result, or `None` when there is none to
-/// take: an earlier await has it, or the task was detached.
+/// take: an earlier await has it, or the task was detached. if an isolated child
+/// task trapped, re-raises its error on the caller via `failure::fail_propagated`.
 pub(crate) fn green_await(task_handle: i64) -> Option<i64> {
-    let (id, generation) = split_handle(task_handle)?;
-    let block = sync_block(id)?;
+    match green_await_outcome(task_handle) {
+        super::scheduler::AwaitOutcome::Value(v) => Some(v),
+        super::scheduler::AwaitOutcome::Unavailable => None,
+        super::scheduler::AwaitOutcome::Trapped(trap) => crate::failure::fail_propagated(trap),
+    }
+}
+
+fn green_await_outcome(task_handle: i64) -> super::scheduler::AwaitOutcome {
+    use super::scheduler::AwaitOutcome;
+
+    let Some((id, generation)) = split_handle(task_handle) else {
+        return AwaitOutcome::Unavailable;
+    };
+    let Some(block) = sync_block(id) else {
+        return AwaitOutcome::Unavailable;
+    };
     let expected_gen = join_gen_bits(generation);
     match block.try_claim_done(expected_gen) {
         ClaimOutcome::Done(result) => {
             free_id(id);
-            return Some(result);
+            return AwaitOutcome::Value(result);
         }
-        ClaimOutcome::Stale => return None,
+        ClaimOutcome::Trapped(trap) => {
+            free_id(id);
+            return AwaitOutcome::Trapped(*trap);
+        }
+        ClaimOutcome::Stale => return AwaitOutcome::Unavailable,
         ClaimOutcome::Pending => {}
     }
 
@@ -788,9 +826,13 @@ pub(crate) fn green_await(task_handle: i64) -> Option<i64> {
         match spin_claim_done(block, expected_gen) {
             ClaimOutcome::Done(result) => {
                 free_id(id);
-                return Some(result);
+                return AwaitOutcome::Value(result);
             }
-            ClaimOutcome::Stale => return None,
+            ClaimOutcome::Trapped(trap) => {
+                free_id(id);
+                return AwaitOutcome::Trapped(*trap);
+            }
+            ClaimOutcome::Stale => return AwaitOutcome::Unavailable,
             ClaimOutcome::Pending => {}
         }
     }
@@ -798,11 +840,16 @@ pub(crate) fn green_await(task_handle: i64) -> Option<i64> {
     let mut waiters = lock_join(&block.join);
     loop {
         match block.claim_or_mark_waiters(expected_gen) {
-            ClaimOutcome::Stale => return None,
+            ClaimOutcome::Stale => return AwaitOutcome::Unavailable,
             ClaimOutcome::Done(result) => {
                 drop(waiters);
                 free_id(id);
-                return Some(result);
+                return AwaitOutcome::Value(result);
+            }
+            ClaimOutcome::Trapped(trap) => {
+                drop(waiters);
+                free_id(id);
+                return AwaitOutcome::Trapped(*trap);
             }
             ClaimOutcome::Pending => {}
         }
@@ -856,6 +903,240 @@ pub(crate) fn green_detach(task_handle: i64) {
     };
     if block.try_detach(join_gen_bits(generation)) {
         free_id(id);
+    }
+}
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use std::sync::atomic::AtomicI64;
+
+    /// Arm a lazy task capturing `crate::failure::is_isolated()` from the
+    /// caller without calling `enqueue_fresh`, so unit tests can drive
+    /// `run_task` deterministically without starting real pool worker threads
+    /// that would interfere with fake-worker tests in `green::tests`.
+    fn arm_inheriting_for_test(closure: i64) -> (TaskId, i64) {
+        let isolated = crate::failure::is_isolated();
+        let id = alloc_id();
+        let generation = scheduler()
+            .sync
+            .ensure(id)
+            .arm_lazy_with_isolation(closure, isolated);
+        (id, make_handle(id, generation))
+    }
+
+    extern "C" fn green_cleanup_cb(closure: i64) -> i64 {
+        let flag = unsafe { crate::pith_closure_get_env(closure, 0) } as *const AtomicI64;
+        unsafe { (*flag).fetch_add(1, AtomicOrdering::SeqCst) };
+        0
+    }
+
+    extern "C" fn green_child_traps_with_lock_and_cleanup(closure: i64) -> i64 {
+        let mu = unsafe { crate::pith_closure_get_env(closure, 0) }
+            as *mut crate::concurrency::mutex::PithMutexHandle;
+        let flag = unsafe { crate::pith_closure_get_env(closure, 1) };
+        assert_eq!(crate::failure::pith_is_isolated(), 1);
+        unsafe { crate::concurrency::mutex::pith_mutex_lock(mu) };
+        let hook = crate::pith_closure_new(green_cleanup_cb as *const () as usize as i64);
+        unsafe {
+            crate::pith_closure_set_env(hook, 0, flag);
+            let tok = crate::failure::pith_isolate_push_cleanup(hook);
+            assert!(tok > 0);
+            crate::pith_closure_release(hook);
+        }
+        crate::failure::fail(String::from("green-child-boom"))
+    }
+
+    #[test]
+    fn isolated_green_child_trap_reraises_on_await_and_runs_recovery() {
+        use crate::concurrency::mutex::{pith_mutex_lock, pith_mutex_new, pith_mutex_unlock};
+        use crate::concurrency::sync_handle::pith_sync_release;
+
+        let _guard = tests::PREEMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_current_worker(None);
+
+        let mu = pith_mutex_new();
+        let cleanup_hits = AtomicI64::new(0);
+
+        extern "C" fn parent(closure: i64) -> i64 {
+            let mu_addr = unsafe { crate::pith_closure_get_env(closure, 0) };
+            let flag_addr = unsafe { crate::pith_closure_get_env(closure, 1) };
+            let child_closure = crate::pith_closure_new(
+                green_child_traps_with_lock_and_cleanup as *const () as usize as i64,
+            );
+            unsafe {
+                crate::pith_closure_set_env(child_closure, 0, mu_addr);
+                crate::pith_closure_set_env(child_closure, 1, flag_addr);
+            }
+            let (child_id, child_handle) = arm_inheriting_for_test(child_closure);
+            assert_ne!(child_handle, 0);
+            run_task(child_id);
+            green_await(child_handle).unwrap_or(0)
+        }
+
+        let parent_closure = crate::pith_closure_new(parent as *const () as usize as i64);
+        unsafe {
+            crate::pith_closure_set_env(parent_closure, 0, mu as i64);
+            crate::pith_closure_set_env(
+                parent_closure,
+                1,
+                (&cleanup_hits as *const AtomicI64) as i64,
+            );
+        }
+        let err = unsafe { crate::failure::run_isolated_closure(parent_closure) }.unwrap_err();
+        unsafe { crate::pith_closure_release(parent_closure) };
+        assert_eq!(err.message, "green-child-boom");
+        assert_eq!(cleanup_hits.load(AtomicOrdering::SeqCst), 1);
+
+        // Mutex held by the trapped green child must already be unlocked.
+        unsafe {
+            pith_mutex_lock(mu);
+            pith_mutex_unlock(mu);
+            pith_sync_release(mu as i64);
+        }
+    }
+
+    extern "C" fn green_grandchild_traps(_closure: i64) -> i64 {
+        assert_eq!(crate::failure::pith_is_isolated(), 1);
+        crate::failure::fail(String::from("green-grandchild-boom"))
+    }
+
+    extern "C" fn green_middle_awaits_grandchild(_closure: i64) -> i64 {
+        assert_eq!(crate::failure::pith_is_isolated(), 1);
+        let gc_closure = crate::pith_closure_new(green_grandchild_traps as *const () as usize as i64);
+        let (gc_id, gc_handle) = arm_inheriting_for_test(gc_closure);
+        assert_ne!(gc_handle, 0);
+        run_task(gc_id);
+        green_await(gc_handle).unwrap_or(0)
+    }
+
+    #[test]
+    fn isolated_green_grandchild_inherits_isolation_and_propagates() {
+        let _guard = tests::PREEMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_current_worker(None);
+
+        extern "C" fn parent(_closure: i64) -> i64 {
+            let mid_closure =
+                crate::pith_closure_new(green_middle_awaits_grandchild as *const () as usize as i64);
+            let (mid_id, mid_handle) = arm_inheriting_for_test(mid_closure);
+            assert_ne!(mid_handle, 0);
+            run_task(mid_id);
+            green_await(mid_handle).unwrap_or(0)
+        }
+
+        let parent_closure = crate::pith_closure_new(parent as *const () as usize as i64);
+        let err = unsafe { crate::failure::run_isolated_closure(parent_closure) }.unwrap_err();
+        unsafe { crate::pith_closure_release(parent_closure) };
+        assert_eq!(err.message, "green-grandchild-boom");
+    }
+
+    extern "C" fn green_detached_trapper(_closure: i64) -> i64 {
+        crate::failure::fail(String::from("green-detached-boom"))
+    }
+
+    #[test]
+    fn isolated_green_detached_before_and_after_trap_does_not_crash() {
+        let _guard = tests::PREEMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_current_worker(None);
+
+        // Case 1: detach before running, then child traps and retires cleanly.
+        extern "C" fn arm_for_detach(closure: i64) -> i64 {
+            let id_out = unsafe { crate::pith_closure_get_env(closure, 0) } as *mut usize;
+            let c = crate::pith_closure_new(green_detached_trapper as *const () as usize as i64);
+            let (id, handle) = arm_inheriting_for_test(c);
+            unsafe { *id_out = id };
+            handle
+        }
+
+        let mut id1: usize = 0;
+        let c1 = crate::pith_closure_new(arm_for_detach as *const () as usize as i64);
+        unsafe { crate::pith_closure_set_env(c1, 0, (&mut id1 as *mut usize) as i64) };
+        let h1 = unsafe { crate::failure::run_isolated_closure(c1) }.unwrap();
+        unsafe { crate::pith_closure_release(c1) };
+        green_detach(h1);
+        run_task(id1);
+        assert_eq!(green_await(h1), None);
+
+        // Case 2: child traps first, then caller detaches afterwards.
+        let mut id2: usize = 0;
+        let c2 = crate::pith_closure_new(arm_for_detach as *const () as usize as i64);
+        unsafe { crate::pith_closure_set_env(c2, 0, (&mut id2 as *mut usize) as i64) };
+        let h2 = unsafe { crate::failure::run_isolated_closure(c2) }.unwrap();
+        unsafe { crate::pith_closure_release(c2) };
+        run_task(id2);
+        assert_eq!(green_is_done(h2), 1);
+        green_detach(h2);
+        assert_eq!(green_await(h2), None);
+    }
+
+    extern "C" fn green_reports_isolated(_closure: i64) -> i64 {
+        crate::failure::pith_is_isolated()
+    }
+
+    #[test]
+    fn unisolated_green_child_stays_unisolated() {
+        let _guard = tests::PREEMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_current_worker(None);
+
+        assert_eq!(crate::failure::pith_is_isolated(), 0);
+        let c = crate::pith_closure_new(green_reports_isolated as *const () as usize as i64);
+        let (id, h) = arm_inheriting_for_test(c);
+        run_task(id);
+        assert_eq!(green_await(h), Some(0));
+    }
+
+    #[cfg(all(
+        not(any(pith_asan, pith_tsan)),
+        any(
+            all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
+            all(target_os = "macos", any(target_arch = "x86_64", target_arch = "aarch64"))
+        )
+    ))]
+    #[test]
+    fn isolated_green_child_stack_overflow_recovers_repeatedly() {
+        let _guard = tests::PREEMPT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        set_current_worker(None);
+        crate::stack_guard::enter_thread();
+
+        #[inline(never)]
+        fn burn_stack(depth: usize) -> usize {
+            if depth == 0 {
+                return 0;
+            }
+            let mut buf = [0u8; 4096];
+            std::hint::black_box(&mut buf);
+            let sum = buf[0] as usize + depth;
+            std::hint::black_box(burn_stack(sum + 1)) + 1
+        }
+
+        extern "C" fn overflow_child(_closure: i64) -> i64 {
+            burn_stack(1) as i64
+        }
+
+        extern "C" fn parent_body(_closure: i64) -> i64 {
+            let child = crate::pith_closure_new(overflow_child as *const () as usize as i64);
+            let (child_id, child_handle) = arm_inheriting_for_test(child);
+            assert_ne!(child_handle, 0);
+            run_task(child_id);
+            green_await(child_handle).unwrap_or(0)
+        }
+
+        for _ in 0..4 {
+            let c = crate::pith_closure_new(parent_body as *const () as usize as i64);
+            let err = unsafe { crate::failure::run_isolated_closure(c) }.unwrap_err();
+            unsafe { crate::pith_closure_release(c) };
+            assert_eq!(err.message, "stack overflow");
+        }
     }
 }
 

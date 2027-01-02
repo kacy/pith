@@ -19,7 +19,7 @@ pub COMPILER_HASH_SEED := "compiler"
 # the settings that change what a build makes. they are for the user's program, so the
 # compiler's own programs are built without them.
 BUILD_SETTINGS := [
-    "PITH_BACKEND", "PITH_CPU", "PITH_INLINE", "PITH_INLINE_MAPS", "PITH_GREEN_PREEMPT", "PITH_QUARANTINE", "PITH_SANITIZE", "PITH_CHECK_COUNTS",
+    "PITH_BACKEND", "PITH_CPU", "PITH_DEBUG_INFO", "PITH_INLINE", "PITH_INLINE_MAPS", "PITH_GREEN_PREEMPT", "PITH_QUARANTINE", "PITH_SANITIZE", "PITH_CHECK_COUNTS",
     "PITH_DUMP_IR", "PITH_RESULT_REG", "PITH_KEEP_SYMBOLS", "PITH_RUNTIME_LIB", "PITH_LLVM_FLAGS", "PITH_LLVM_OPT",
     "PITH_LLVM_SHARDS", "PITH_OBJECT_CACHE", "PITH_OBJECT_CACHE_MB"
 ]
@@ -41,6 +41,7 @@ pub struct Job:
     # a directory for the files between the steps
     pub work: String = ""
     pub release: Bool = false
+    pub debug_info: Bool = false
     # whether that means llvm, once `PITH_BACKEND` has been read
     is_llvm: Bool = false
     pub tests: Bool = false
@@ -67,6 +68,14 @@ fn uses_llvm(release: Bool, setting: String) -> Bool!:
         "llvm" => true
         _ => fail "PITH_BACKEND is '{setting}'; it can be 'cranelift' or 'llvm'"
 
+# whether to emit DWARF debug info (and keep symbols): for `-g`/`--debug`, or when PITH_DEBUG_INFO says so.
+fn uses_debug_info(flag: Bool, setting: String) -> Bool:
+    if flag:
+        return true
+    return match setting.trim().to_lower():
+        "1" | "on" | "true" | "yes" => true
+        _ => false
+
 # a command of the toolchain, with a fixed order of its maps.
 fn compiler_command(program: String, arguments: List[String]) -> process.Command:
     command := process.command(program).args(arguments)
@@ -75,6 +84,7 @@ fn compiler_command(program: String, arguments: List[String]) -> process.Command
 # compile a source to an executable.
 pub fn compile(job: Job, native: Native) -> Bool!:
     job.is_llvm = uses_llvm(job.release, env("PITH_BACKEND"))!
+    job.debug_info = uses_debug_info(job.debug_info, env("PITH_DEBUG_INFO"))
     mut options := ["--combined"]
     if job.tests:
         options.push("--tests")
@@ -93,6 +103,7 @@ pub fn compile(job: Job, native: Native) -> Bool!:
 # compile a file of ir, which may have marks and functions that the program can't run.
 pub fn compile_ir(job: Job, native: Native) -> Bool!:
     job.is_llvm = uses_llvm(job.release, env("PITH_BACKEND"))!
+    job.debug_info = uses_debug_info(job.debug_info, env("PITH_DEBUG_INFO"))
     abi := abi_of(job.source)!
     if abi != "" and abi != native.abi:
         fail "this IR was compiled against runtime ABI {abi}, and this pith was built against {native.abi}: rebuild pith from the checkout the IR came from (cargo build --release)"
@@ -160,7 +171,10 @@ fn make_object(job: Job, native: Native) -> String!:
     quiet := if job.quiet: ["--quiet"] else: []
     if job.is_llvm:
         driver := find_tool(LLVM_DRIVER, job, native)!
-        run_step(process.command(native.path).args(["runtime-facts", job.work]), "pith runtime-facts")!
+        mut facts := process.command(native.path).args(["runtime-facts", job.work])
+        if job.debug_info:
+            facts = facts.env("PITH_DEBUG_INFO", "1")
+        run_step(facts, "pith runtime-facts")!
         run_step(compiler_command(driver, ["build", job.work]).args(quiet), "the LLVM backend")!
         return "{job.work}/all.o"
     object := "{job.work}/program.o"
@@ -221,7 +235,7 @@ fn compile_finished(job: Job, native: Native) -> Bool!:
     if not declared_in(ir, "import").is_empty():
         if let library = find_library(job, native)!:
             objects.push(current_library(library, job, native)!)
-    link(objects, declared_in(ir, "link"), job.output, native)!
+    link(objects, declared_in(ir, "link"), job.output, native, job.debug_info)!
     record_abi(job.output, native.abi)!
     if not job.quiet:
         print_err("Created: {job.output}")
@@ -311,3 +325,11 @@ test "settings are changed for a while":
     assert_eq("{os.get_env("PITH_TEST_KEPT")} {os.get_env("PITH_TEST_NEW")}", "none 2")
     change_settings(names, before)
     assert_eq("{os.get_env("PITH_TEST_KEPT")} {os.get_env("PITH_TEST_NEW")}", "1 none")
+
+test "debug info turns on from the flag or PITH_DEBUG_INFO":
+    assert(uses_debug_info(true, ""))
+    assert(uses_debug_info(true, "0"))
+    for on in ["1", "on", "true", "yes", " TRUE "]:
+        assert(uses_debug_info(false, on))
+    for off in ["", "0", "off", "false", "no"]:
+        assert(not uses_debug_info(false, off))

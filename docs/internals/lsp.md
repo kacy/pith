@@ -13,9 +13,11 @@ what `pith check` reports.
 - **Lifecycle**: initialize/initialized/shutdown/exit, with
   position-encoding negotiation. UTF-16 is the default, and UTF-8 is used
   when the client offers it in `capabilities.general.positionEncodings`.
-- **Document sync**: full-text sync (`textDocumentSync: 1`) via
-  didOpen/didChange/didSave/didClose. A didChange entry that carries a
-  range anyway is spliced into the text at that range, in order.
+- **Document sync**: incremental sync (`textDocumentSync: 2`) via
+  didOpen/didChange/didSave/didClose. Each `contentChanges` entry with a
+  `range` object is spliced into the open buffer in order through the
+  negotiated position encoding; an entry without a range (or with a null
+  range) replaces the whole buffer as a full-text fallback.
 - **publishDiagnostics**: parse, import, and type errors from the real
   checker, published after a 300ms debounce. A syntax-only fast lane
   publishes parse errors ahead of it. Per file, diagnostics are capped at
@@ -224,9 +226,11 @@ import cost to locate, read, lex and parse, and what each module cost
 the checker. That is how a slow closure names the module responsible.
 It also splits the import phase by activity, so a closure that spends
 its time probing the filesystem can be told apart from one that spends
-it parsing. The line ends with `cache=hit|miss` and the cost of copying
-the closure cache's snapshot in or out (`snapshot=`); see "The closure
-cache" below.
+it parsing. The line ends with `cache=hit|miss`, the cost of copying the closure
+cache's snapshot in or out (`snapshot=`), and `prefix=<n>` when a miss
+restored `<n>` leading modules from a prefix checkpoint. On `PITH_LSP_TIMING=2`,
+the `imports` line appends `ast_hits=<n>` when unchanged imports were served
+from the per-module parsed AST cache. See "The closure cache" below.
 
 These figures were measured on a 2-core host shared with other work.
 Absolute figures move by a factor of two or more with the load, so what
@@ -260,12 +264,11 @@ What the split says:
   cache over the import closure is worth far more here than in the
   worst case, because the edited file is small.
 
-On the worst-case file a further cost sits outside these phases
-entirely: full-document sync ships the whole 500 KB buffer in every
-didChange, and decoding that frame and copying the text into the
-overlay takes 500-1400 ms before any phase above starts (even with
-`FrameReader` queuing incoming chunks in O(1)). At that size
-the protocol costs more than the front end does.
+The server advertises incremental sync (`textDocumentSync: 2`), so editors
+send only the edited range per `didChange` rather than shipping and decoding
+a full 500 KB buffer on every keystroke. On a 442 KB file over 10 single-character
+edits, incremental sync reduces the wire payload from 4.94 MB to 453 KB. Clients
+that omit `range` still fall back to full-document replacement.
 
 ### The syntax fast lane
 
@@ -489,19 +492,59 @@ own closures and a 500 KB synthetic file (`PITH_LSP_NO_DEBOUNCE=1`):
 resolution across imports, call sites, type uses, interpolated expressions,
 and declaration lines (including unused functions).
 
-#### What a per-module cache would still take
+#### Per-module AST caching and topological prefix checkpoints
 
-The closure cache re-checks the whole closure when any module in it
-changes. Skipping the modules that neither changed nor import a changed
-module needs what this cache does not have: a checker state that can be
-cut at a module boundary. Type ids, scope ids and node indices are all
-positions in shared arenas, so a module's registration cannot be lifted
-out and dropped back in at another position. The checker would have to
-register modules into per-module tables and resolve across them, which
-is the registration split the checker does not have today. The cheaper
-piece, memoizing `lex_all` per import on content, is now moot for the
-hit path (no import is lexed on a hit) and worth 113 ms of a miss on
-the mid-size closure.
+When an imported module changes, the entry file's closure cache entry misses.
+Two incremental layers in `compiler/driver.pith` and `compiler/check_pipeline.pith`
+avoid repeating the work for unchanged imports on a miss:
+
+1. **Per-module parsed AST cache** (`compiler/driver.pith`): in LSP mode
+   (enabled alongside the closure cache; disabled for CLI one-shot builds so
+   `pith check` and `pith build` pay zero overhead), each imported module's
+   0-based AST, root offset, import list, and parser diagnostics are stored in
+   a bounded LRU map of up to 512 entries keyed by `(file_path, keeps_tests)`
+   and verified against exact source content equality. On a hit, the driver
+   relocates the cached nodes directly into the arena (`append_relocated_nodes`)
+   without re-lexing or re-parsing. In LSP mode, the driver places modules into
+   the arena in post-order (matching `import_roots` topological order), so
+   editing a dependent user module does not shift the arena indices of leaf
+   `std.*` modules it imports.
+2. **Topological stable-prefix checkpointing** (`compiler/check_pipeline.pith`):
+   on a closure miss, the pipeline runs `separate_import_types` on the full new
+   closure first, then looks for the longest compatible checked prefix across a
+   bounded LRU pool of up to 8 `PrefixCheckpoint` snapshots and existing
+   `ClosureCacheEntry` snapshots. A checkpoint at `0..k` is reused only when
+   all `k` modules have identical ordered paths, files, exact source texts,
+   arena root offsets, import edges and respellings, `stdlib_root`,
+   `keeps_std_tests`, and post-`separate_import_types` declaration names and
+   renamed-type owners (so a suffix function or newly added `std.*` import that
+   forces renaming a prefix type rejects the checkpoint and re-checks from
+   scratch). When saving a checkpoint at boundary `k`, suffix nodes `k..N` are
+   lifted out of the arena first so any synthetic AST nodes added while
+   checking `0..k` (such as `+=` rewrites or `Array` helpers) stay inside the
+   checkpointed prefix; suffix nodes and driver ranges are relocated forward
+   afterward. On a cold run, the pipeline checkpoints after the leading `std.*`
+   prefix (or the midpoint when few leading modules are `std.*`); on a miss
+   against a previous closure, it checkpoints right before the first changed
+   module so repeated edits to the same dependency skip every module ahead of it.
+
+Measured miss latency across 5 consecutive signature edits to an imported user
+module (`PITH_LSP_NO_DEBOUNCE=1`, `PITH_LSP_TIMING=1`):
+
+| Dependent closure | Modules | Prefix reused | Before (imports / check / total) | After (imports / check / total) |
+| --- | --- | --- | --- | --- |
+| `std.web` + user helper | 69 | 67 / 68 | 128 ms / 241 ms / 367 ms | 38 ms / 123 ms / 161 ms |
+| `std.{json,markdown,xml,yaml,csv}` + user helper | 40 | 38 / 39 | 75 ms / 112 ms / 187 ms | 26 ms / 60 ms / 86 ms |
+| `compiler/lsp_server.pith` (`lsp_features.pith` edited) | 106 | 98 / 105 | 190 ms / 517 ms / 707 ms | 68 ms / 402 ms / 474 ms |
+
+On `compiler/lsp_server.pith`, roughly 294 ms of the remaining check phase is
+checking the entry file and running the whole-program sharing pass.
+
+Skipping unchanged modules that sit *after* a changed module in topological
+order still requires a checker state that can be cut at an arbitrary module
+boundary. Type ids, scope ids, and node indices are positions in shared arenas,
+so a module's registration cannot be lifted out and dropped back in at another
+position without splitting registration into per-module tables.
 
 Queries never wait on any of this: hover, definition, references and
 the rest answer from the last completed analysis, so the figures above
@@ -554,20 +597,19 @@ are diagnostic latency only.
   split is a later, measured change.
 - The closure cache is bounded at 8 entry files by default
   (`PITH_LSP_CACHE_ENTRIES` overrides it). Switching across more than 8
-  open files evicts the least recently used closure, and an edit to an
-  imported module re-checks an affected dependent's whole closure rather
-  than only the changed module; see "What a per-module cache would still
-  take" above.
+  open files evicts the least recently used closure. When an imported
+  module changes, unchanged imports reuse the per-module AST cache and
+  leading unchanged modules reuse prefix checkpoints, while modules after
+  the changed import in topological order are still re-checked; see
+  "Per-module AST caching and topological prefix checkpoints" above.
 - Dependents are re-reported only while they are open, and an
-  interface change re-runs each of them in full. A dependent that is
-  not open picks up the change when it is opened or edited.
+  interface change re-runs each of them from the changed import forward.
+  A dependent that is not open picks up the change when it is opened or
+  edited.
 - The interface rendering that decides when dependents re-run excludes
   unreferenced private top-level functions and globals, while keeping
   private types, `impl` blocks, and any private function or global
   referenced from an exposed signature or generic body.
-- Document sync is full-text only; incremental sync is not offered. On
-  a large file the cost of shipping and decoding the whole buffer per
-  keystroke exceeds the cost of parsing it.
 - Hover positions are approximate at expression granularity: an
   expression node records the position of the token it starts at, and
   the answer comes from the node whose start is nearest at or before

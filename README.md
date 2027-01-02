@@ -153,8 +153,9 @@ Blood, and the commands to rerun them are in [bench/README.md](bench/README.md),
 and [docs/performance.md](docs/performance.md) covers how they are measured.
 
 On the same machine, on 2027-01-01, hello world compiled in 0.04 seconds, the
-HTTP benchmark server in 0.46 seconds, and the compiler itself in 8.13 seconds
-with Cranelift (0.07, 0.91 and 9.65 seconds with LLVM).
+HTTP benchmark server in 0.46 seconds, and the compiler itself in 4.55 seconds
+with Cranelift (0.07, 0.91 and 6.04 seconds cold with LLVM, or 2.98 seconds
+warm with the default object cache).
 
 ## What it does not do yet
 

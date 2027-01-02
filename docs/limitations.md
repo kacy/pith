@@ -19,9 +19,11 @@ edges](book/rough-edges.md).
   key. `==` on two structs asks whether they're the same struct, not whether their
   fields match.
 - **Range patterns take integer literals or compile-time integer constants**. `0..=9`,
-  `0..10`, `-5..=-1`, `LO..=HI`, `-LO..=-HI` and `mod.LO..=mod.HI` all work on an
-  integer, with `|` and guards. A variable, a parameter or a `Float` is an error (E228).
-  For a limit you only know at run time, use a guard: `n if n < limit => ...`.
+  `0..10`, `-5..=-1`, `LO..=HI`, `-LO..=-HI`, `mod.LO..=mod.HI`, and immutable constant
+  integer locals all work on an integer, with `|` and guards. A mutable or non-constant
+  variable, a parameter, or a `Float` subject is an error (E228), and a `Float` range
+  literal is a parse error (E240). For a limit you only know at run time, use a guard:
+  `n if n < limit => ...`.
 - **`while let` is a statement**. `if let` can also be an expression, if it has an
   `else`. Both take a variant pattern, a struct pattern or a name for an optional's
   value. A literal, as in `if let 3 = f():`, is E245. For an optional enum or struct,
@@ -45,7 +47,7 @@ edges](book/rough-edges.md).
   out. A list, an optional, a tuple, an enum variant, a closure and a type parameter can't
   have one (E331). Put the array in a struct, or make a list with `to_list()`. [Arrays of a
   fixed length](arrays.md#where-an-array-cant-go) has the full list.
-- **Set elements and map keys must be ints, `Bool`, payload-free enums, strings or bytes**. Any other type is E254,
+- **Set elements and map keys must be ints, `Bool`, payload-free enums, `Pointer`, strings or bytes**. Any other type is E254,
   including `Float`, payload-carrying enums, structs, tuples and optionals. For ordered
   maps or arbitrary key types with a custom comparator, use `SortedMap` (or `OrderedMap`
   for insertion order) in `std.collections`. A map's values can be any type, optionals too.
@@ -111,9 +113,10 @@ edges](book/rough-edges.md).
   `std.db` transaction is rolled back. An open HTTP/2 or gRPC stream is reset only if
   there's room to send it. Call `close()` when the other side should see a clean end. A
   few types you always close yourself: `http2.Client`, `term.session.Terminal`,
-  `TcpStream`, parser scopes, `concurrent.Ticker` and `CancelToken`. For a
-  `concurrent.Group`, call `wait()` or `cancel()`. `pith lint` warns about
-  unclosed parser scopes (E307).
+  `TcpStream`, parser scopes (reclaimed automatically on a trap inside isolated handlers,
+  but closed manually on normal paths), `concurrent.Ticker` and `CancelToken`. For a
+  `concurrent.Group`, call `wait()` or `cancel()` (`Drop` only closes its internal watch
+  channel). `pith lint` warns about unclosed parser scopes (E307).
 - **Benchmarks are library helpers, not a dedicated syntax**. `pith test` supports
   filtering, tags, skipping, JSON output, and per-test durations with `PITH_TEST_TIMINGS=1`.
   For micro-benchmarks, use `bench`, `bench_with`, and `keep` from `std.testing`.
@@ -190,7 +193,8 @@ edges](book/rough-edges.md).
   experimental cycle collector runs with `PITH_CYCLE_GC=1`, and
   `std.concurrent.gc_collect()` starts it by hand.
 - **Channels allocate their buffer eagerly**. A channel takes 192 bytes plus 16
-  for each slot, rounded up to a power of two, for as long as it lives.
+  for each slot (1 slot for an unbuffered channel, and at least 2 slots rounded up to a
+  power of two for a buffered channel), for as long as it lives.
 
 ## Concurrency
 
@@ -206,7 +210,9 @@ edges](book/rough-edges.md).
   from `main`.
 - **A green task's stack does not grow**. It's 1 MiB, or what you set in
   `PITH_GREEN_STACK_KB`. Recursion that needs more stops the program with a stack
-  overflow.
+  overflow (exit status 2) in unisolated tasks, or fails only that request (`500` /
+  `INTERNAL`) when the fault occurs in compiled Pith code inside an isolated server
+  handler or isolated child task on Linux and macOS (x86-64 and ARM64).
 - **Preemption costs a check per loop back-edge**. That check is what keeps a busy loop
   from starving the other tasks on its thread. Building with `PITH_GREEN_PREEMPT=0`
   removes it, and the guarantee with it.

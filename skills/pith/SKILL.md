@@ -124,7 +124,7 @@ Bytes & std.bytes:
   .len()->Int .is_empty()->Bool .slice(Int,Int)->Bytes .concat(Bytes)->Bytes .to_string_utf8()->String! .pointer()->Pointer
   std.bytes: empty() from_string_utf8(String)->Bytes get(Bytes,Int)->Int eq(Bytes,Bytes)->Bool
              decode_utf8(Bytes)->String!Utf8DecodeError to_string_lossy(Bytes)->String buffer()->ByteBuffer
-List[T] / Map[K,V] / Set[T] / Array[T,N] (Map K & Set T: Int|String|Bytes only):
+List[T] / Map[K,V] / Set[T] / Array[T,N] (Map K & Set T: Int|sized ints|Bool|unit enum|Pointer|String|Bytes):
   List: .len() .is_empty() .push(T) .pop()->T? .get(Int)->T? .first()->T? .last()->T? .contains(T)->Bool
         .index_of(T)->Int? .slice(Int,Int)->List[T] .insert(Int,T) .remove(Int) .extend(List[T]) .clear()
         .reverse() (in-place) .sort()->List[T] (copy; primitives) .copy()->List[T] .join(String)->String (String|Int)
@@ -152,7 +152,7 @@ std.fs / std.io / std.env / std.os / std.os.path / std.os.process:
   env: get(k)->String? get_args()->List[String] str_or/int_or/float_or/bool_or(k,fb)
   os: cwd() chdir(d) platform() arch() temp_dir() home_dir() get_env/set_env/unset_env which(prog)
   path: join(a,b) join_all(xs) clean dir base ext stem rel | process: command(prog).args(xs).cwd(d).env(k,v) -> .run()/.output()/.output_checked()/.text_trimmed()/.start()
-std.json (decode[T]/decode_text[T]/decode_file[T] fill pub struct fields; String map keys; no List[T?]):
+std.json (decode[T]/decode_text[T]/decode_file[T]/encode_value[T] support structs, top-level List[T]/Map[String,T], sized ints, unit enums, List[T?], Map[String,T?]):
   decode[T](Bytes)->T!JsonDecodeError decode_text[T](String)->T!JsonDecodeError encode_value[T](T)->String!
   DOM (task-local): scope := json.open_scope(); defer json.close_scope(scope); parse(String)->Int parse_bytes(Bytes)->Int
                     object_get_{string,int,float,bool,array,object} object_require_* array_len/array_get make_object/object_set/make_array/array_push encode(Int)->String
@@ -162,7 +162,7 @@ std.web / std.net.http / std.db.{postgres,mysql} / std.time / std.testing:
   http: text/json/html(status,body)->HttpResponse client() get_request/post_request/get_https_request (always set a timeout!)
   db: postgres.open(url)!/mysql.open(url)! -> .query(sql,params)! .exec(sql,params)! .begin()! (errdefer tx.rollback(); tx.commit()!)
   time: now() unix() mono_nanos() mono_millis() delay(ms) format_now()
-  testing: case(label,val) each(rows,fn) check assert_contains assert_eq_text with_temp_dir(prefix,fn)
+  testing: case(label,val) each(rows,fn) check assert_contains assert_eq_text with_temp_dir(prefix,fn) bench/bench_with/keep (PITH_TEST_TIMINGS=1)
 C FFI (extern "c" + std.c):
   extern "c": [blocking] fn name(args...) -> Ret; unsafe expr / unsafe: block; Pointer(0) .load[T](off) .store[T](v,off) .offset(n) .is_null()
   std.c: buffer(n)! (.pointer() .text()! .bytes(n)!) text(p)! copy_bytes(p,n) text_list(xs)! errno() error_text(code)
@@ -172,22 +172,22 @@ C FFI (extern "c" + std.c):
 
 143 pure-Pith `std` modules (crypto primitives via `ring`, zstd via `libzstd`). Run `pith doc search <kw>` or `pith doc --json std/<mod>.pith` before implementing any of these:
 
-- **Core, text & math:** `std.strings`, `std.text` (`scanner`, `graphemes`, `width`, `utf16`), `std.bytes`, `std.bits`, `std.binary`, `std.fmt`, `std.collections` (`lists_equal`, `sets_equal`, `sort_by_key`, `sorted_by`, `group_by`, `index_by`, `find`, `any`, `all`, `flat_map`, `partition`), `std.algo` (string-key sort), `std.iter`, `std.math` (`simd`), `std.bigint`, `std.decimal`, `std.rand`, `std.uuid`, `std.regex` (linear-time Pike VM; no lookaround/backrefs/lazy), `std.glob`, `std.intl`, `std.data.table`
+- **Core, text & math:** `std.strings`, `std.text` (`scanner`, `graphemes`, `width`, `utf16`), `std.bytes`, `std.bits`, `std.binary`, `std.fmt`, `std.collections` (`OrderedMap`, `SortedMap`, `Deque`, `lists_equal`, `sets_equal`, `sort_by_key`, `sorted_by`, `group_by`, `index_by`, `find`, `any`, `all`, `flat_map`, `partition`), `std.algo` (string-key sort), `std.iter`, `std.math` (`simd`), `std.bigint`, `std.decimal`, `std.rand`, `std.uuid`, `std.regex` (linear-time Pike VM; no lookaround/backrefs/lazy), `std.glob`, `std.intl`, `std.data.table`
 - **Formats & markup:** `std.json`, `std.toml` (no dates/times), `std.yaml`, `std.xml`, `std.csv`, `std.protobuf`, `std.encoding` (base64/hex/url), `std.html`, `std.markdown` (`terminal`), `std.template`, `std.config`
 - **Compression & archives:** `std.compress.{gzip,zlib,deflate,inflate,zstd}`, `std.archive.{tar,zip}`, `std.checksum`
 - **OS, I/O & time:** `std.fs`, `std.io`, `std.os` (`path`, `process`, `certs`), `std.env`, `std.args`, `std.cli`, `std.signal`, `std.shutdown`, `std.time`, `std.datetime`, `std.c`
 - **Networking & web:** `std.net.{tcp,udp,unix,dns,tls,url,http,http2,websocket,sse,grpc,socks5}`, `std.web` (`auth`, `cors`, `csrf`, `session`, `pages`)
 - **Databases:** `std.db` (`postgres`, `mysql`), `std.sql`, `std.postgres`, `std.mysql`, `std.redis`
 - **Crypto & auth:** `std.crypto` (`aead`, `argon2`, `blake2b`, `ecdh`, `hmac`, `jwks`, `jwt`, `kdf`, `oauth2`, `password`, `random`, `secret`, `signature`, `subtle`, `x509`), `std.hash`
-- **Concurrency, resilience & observability:** `std.concurrent`, `std.resilience` (retry, rate limiter, circuit breaker), `std.log`, `std.metrics`, `std.prometheus`, `std.trace`, `std.otlp`, `std.obs`, `std.debug` (`backtrace()`)
+- **Concurrency, resilience & observability:** `std.concurrent`, `std.resilience` (retry, rate limiter, circuit breaker), `std.log`, `std.metrics`, `std.prometheus`, `std.trace`, `std.otlp`, `std.obs`, `std.debug` (`backtrace()`, `runtime_memory_stats()`, `alloc_sites_report()`)
 - **Terminal & tooling:** `std.term` (`ansi`, `style`, `input`, `tty`, `session`, `ui`, `app`), `std.diagnostic`, `std.lsp.{protocol,transport}`, `std.pith.{lexer,highlight}`, `std.testing`
 
 ## Memory, Concurrency & Safety
 
-- **ARC & cycles:** reference counts are inserted by the compiler. Break struct or callback cycles with `weak` fields (`weak parent: Node?`; `E249`) or `weak name := expr` locals (`E261`). `pith lint` catches intra-module cycles (`E306`). Opt-in cycle collector: `PITH_CYCLE_GC=1` + `std.concurrent.gc_collect()` (skips structs with `Drop`).
-- **Destructors & `defer`:** `impl Drop for T:` runs `fn drop()` when the last count drops (same-module struct only; no escaping `self` `E318`; cannot call `.drop()` directly `E320`). Std files/sockets/TLS/HTTP/WS/DB handles have `Drop` backstops, but still `defer r.close()` for clean shutdown/flushes and `errdefer` for error-only rollback. Always close by hand: `json`/`toml`/`yaml` parser scopes (`E307`), `http2.Client`, `TcpStream`, `concurrent.Ticker`, `CancelToken`, `term.session.Terminal`.
+- **ARC & cycles:** reference counts are inserted by the compiler. Break struct or callback cycles with `weak` fields (`weak parent: Node?`; `E249`) or `weak name := expr` locals (`E261`). `pith lint` catches cross-module struct cycles and closure-capture cycles (`E306`). Opt-in cycle collector: `PITH_CYCLE_GC=1` + `std.concurrent.gc_collect()` (skips structs with `Drop`).
+- **Destructors & `defer`:** `impl Drop for T:` runs `fn drop()` when the last count drops (same-module struct only; no escaping `self` `E318`; cannot call `.drop()` directly `E320`). Std files/sockets/TLS/HTTP/WS/DB handles have `Drop` backstops, but still `defer r.close()` for clean shutdown/flushes and `errdefer` for error-only rollback. Always close by hand: `json`/`toml`/`yaml` parser scopes (`E307`, auto-reclaimed on trap when isolated), `http2.Client`, `TcpStream`, `concurrent.Ticker`, `CancelToken`, `term.session.Terminal`.
 - **Sharing & `guard`:** compiler rejects passing a still-used mutable collection/struct into `spawn` or `ch.send` (`E248`; transfer at last use or `.copy()`). In programs that `spawn`, mutable module globals holding buffers/structs must live in `guard mu:` or `threadlocal mut` (`E309`). Guarded data requires `locked mu:` or `fn f() holding mu:` (`E271`), cannot escape the lock without `.copy()` or swap (`E276`), and read-only struct fields use `frozen`. `pith lint` flags blocking under locks (`E310`), lock-order inversions (`E311`), and reentrant locks (`E312`).
-- **Isolation & stacks:** HTTP/WebSocket/gRPC handlers isolate runtime traps (returning 500/`INTERNAL`; defers in the crashed handler do not run). Task stacks are fixed at 1 MiB (`PITH_GREEN_STACK_KB`). Two `select`s cannot rendezvous on an unbuffered channel — give it capacity `1` or use plain `send`/`recv` on one side.
+- **Isolation & stacks:** HTTP/WebSocket/gRPC handlers (and child tasks or `std.concurrent.Group` work spawned inside them) isolate runtime traps including runtime allocation failures and Pith-code stack overflows (returning 500/`INTERNAL`; held mutexes, `std.db.{postgres,mysql}` pins, and `json`/`toml`/`yaml` scopes clean up automatically, while general `defer`s in the crashed handler do not run). Task stacks are fixed at 1 MiB (`PITH_GREEN_STACK_KB`). Two `select`s cannot rendezvous on an unbuffered channel: give it capacity `1` or use plain `send`/`recv` on one side.
 
 ## Packages & Projects
 
@@ -204,7 +204,7 @@ C FFI (extern "c" + std.c):
 | Format | `pith fmt [--check] <file.pith>...` |
 | Docs & doc checks | `pith doc [--json] <file.pith>` / `pith doc --check <file.pith\|file.md>...` / `pith doc <topic\|file.md>` / `pith doc search <query>` |
 | Test | `pith test [file.pith] [--filter <substr>] [--tag <t>] [--exclude-tag <t>] [--json] [--release]` |
-| Build & run | `pith build [file.pith] [-o <out>] [--release]` / `pith run [file.pith] [--release]` |
+| Build & run | `pith build [file.pith] [-o <out>] [--release] [-g\|--debug]` / `pith run [file.pith] [--release]` |
 | Packages | `pith package <check\|build\|run\|test\|lint\|doc\|deps\|add\|remove\|lock\|update\|fetch\|vendor\|install\|inspect\|context>` (`[--frozen] [--offline]`) |
 | Scaffold / debug | `pith new <name>` / `pith lsp` / `pith lex <file>` / `pith parse <file>` / `pith version` |
 
@@ -215,7 +215,7 @@ C FFI (extern "c" + std.c):
 - `pith doc --check <file.md>`: type-checks every ```` ```pith ```` block in Markdown; mark intentional non-compiling snippets ```` ```pith no-check ````.
 - `pith test --json`: JSON Lines — `{"type":"test"|"case"|"summary", ...}` (`outcome`: `passed|failed|skipped|filtered`, `position` for built-in assertions). Also configurable via `PITH_TEST_{JSON,FILTER,TAGS,EXCLUDE_TAGS}`.
 
-**Key env vars:** `PITH_BACKEND=llvm` (same as `--release`, needs LLVM 19+), `PITH_OBJECT_CACHE=on`, `PITH_CPU=native`, `PITH_HASH_SEED=<n>` (deterministic map/set iteration order), `PITH_BACKTRACE=0|full`, `PITH_FROZEN=1`, `PITH_OFFLINE=1`, `PITH_GREEN=0` (OS threads), `PITH_CYCLE_GC=1`, `PITH_HOME`.
+**Key env vars:** `PITH_BACKEND=llvm` (same as `--release`, needs LLVM 19+), `PITH_OBJECT_CACHE=off` (release object cache is on by default), `PITH_DEBUG_INFO=1` (same as `-g` / `--debug`), `PITH_CPU=native`, `PITH_HASH_SEED=<n>` (deterministic map/set iteration order), `PITH_BACKTRACE=0|full`, `PITH_TEST_TIMINGS=1`, `PITH_FROZEN=1`, `PITH_OFFLINE=1`, `PITH_GREEN=0` (OS threads), `PITH_CYCLE_GC=1`, `PITH_HOME`.
 
 ## Install
 
@@ -225,7 +225,7 @@ Prebuilt toolchains (Linux & macOS, `x86_64` & `arm64`; requires system `cc`):
 curl -fsSL https://pithlang.org/install.sh | sh
 ```
 
-Installs to `~/.pith` (`PITH_HOME` to override, `PITH_VERSION=v0.2.21` to pin). From source (requires Rust/Cargo + `cc`): `cargo build --release && ./target/release/pith run examples/hello.pith`.
+Installs to `~/.pith` (`PITH_HOME` to override, `PITH_VERSION=v0.2.21` to pin, `PITH_VERIFY_ATTESTATION=1` to verify GitHub Artifact Attestations with `gh`). From source (requires Rust/Cargo + `cc`): `cargo build --release && ./target/release/pith run examples/hello.pith`.
 
 ## Where to read next
 

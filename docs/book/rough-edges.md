@@ -14,18 +14,22 @@ Use it for things you'd be happy to fix on a Sunday.
   `sets_equal` from `std.collections` (for maps, compare lengths and keys). On
   structs, `==` asks whether they're the same struct, not whether the fields
   match.
-- **Map keys are integers, `String` or `Bytes`.** To key by anything else, make
-  a string out of it.
+- **Map keys are ints, `Bool`, payload-free enums, `Pointer`, `String` or `Bytes`.**
+  For structs, floats, or custom ordering, use `SortedMap` (or `OrderedMap` for
+  insertion order) in `std.collections`, or key by a string.
 - **Maps and sets have no order.** It changes every time the program runs. Sort the
   keys if the order matters.
 - **The HTTP client has no timeout by default.** Set one.
-- **Task stacks don't grow.** A task gets 1 MiB. Very deep recursion will stop the
-  program.
+- **Task stacks don't grow.** A task gets 1 MiB (`PITH_GREEN_STACK_KB` changes it).
+  Very deep recursion stops the program in unisolated code; inside an HTTP, WebSocket,
+  or gRPC handler, a stack overflow in Pith code fails only that request.
 
 ## Things that aren't there
 
-- **A debugger.** Crashes print a stack trace with file names and line numbers.
-  Beyond that, it's `print`.
+- **Cranelift DWARF debug info.** Crashes print a stack trace with file names and line
+  numbers everywhere, and `pith build --release -g` (LLVM) emits DWARF v4 debug info
+  for `gdb` and `lldb`. Default Cranelift `-g` builds keep symbol names without DWARF
+  sections.
 - **Windows.** Linux and macOS only.
 - **A package registry.** Dependencies come from Git, an archive or a directory.
 - **An ecosystem.** If the standard library doesn't have it, you're probably

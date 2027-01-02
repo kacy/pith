@@ -59,7 +59,10 @@ Every pull request and every push to main runs:
 
 Address and thread sanitizers and a two-hour `pithgen` hunt run nightly
 (`.github/workflows/sanitizers.yml`), alongside BoringSSL BoGo TLS conformance
-tests (`.github/workflows/bogo.yml`).
+tests (`.github/workflows/bogo.yml`) and third-party HTTP/2
+(`summerwind/h2spec`) and JSON (`nst/JSONTestSuite`) conformance gates
+(`.github/workflows/conformance.yml`) across Cranelift, LLVM, ARC count checks,
+and AddressSanitizer.
 
 To find a use after free by hand, build and run with
 `PITH_QUARANTINE=1`. Freed blocks are poisoned and never reused, so a
@@ -169,8 +172,10 @@ the process. See [docs/failure_isolation.md](docs/failure_isolation.md).
   CVE-2019-9511), and cap consecutive empty non-`END_STREAM` DATA frames
   (`MAX_EMPTY_DATA_FRAMES = 64`, CVE-2019-9518); non-blocking outbound
   enqueues from the reader (with half of `OUTBOUND_CAP = 512` reserved for
-  control frames) fail fast with `GOAWAY(ENHANCE_YOUR_CALM)`. See
-  [docs/web.md](docs/web.md).
+  control frames) fail fast with `GOAWAY(ENHANCE_YOUR_CALM)`. Checked against
+  all 147 strict `summerwind/h2spec` RFC 9113 and HPACK RFC 7541 cases over
+  both `h2c` and TLS ALPN `h2` (`make http2-h2spec-gate` and
+  `make http2-h2spec-asan-gate`). See [docs/web.md](docs/web.md).
 - Templates: a `<%= %>` value is escaped for where it lands. URL
   attribute sanitization decodes HTML character references across
   combined literal and `<%= %>` fragments before `html.safe_url`
@@ -200,7 +205,10 @@ the process. See [docs/failure_isolation.md](docs/failure_isolation.md).
   and file scanning uses chunked positional `pread(2)` instead of `mmap` so
   concurrent file truncation cannot raise `SIGBUS`.
 - JSON and YAML: `std.json` enforces strict RFC 8259 syntax, UTF-8 validity,
-  and nesting caps (`MAX_PARSE_DEPTH = 128`, `MAX_ENCODE_DEPTH = 256`).
+  and nesting caps (`MAX_PARSE_DEPTH = 128`, `MAX_ENCODE_DEPTH = 256`), and is
+  checked against all 340 `test_parsing` and `test_transform` cases in
+  `nst/JSONTestSuite` (`make json-conformance-gate` and
+  `make json-conformance-asan-gate`).
   `std.yaml` rejects anchors, aliases and tags, and enforces caps on input
   size, nesting depth, nodes, collection entries, keys and scalar lengths.
 - XML: `std.xml` rejects DTDs (`<!DOCTYPE`, `<!ENTITY`, `<!ELEMENT`,

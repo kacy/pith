@@ -1,0 +1,173 @@
+# Third-party protocol and parser conformance gates:
+#   - HTTP/2 RFC 9113 + HPACK RFC 7541 via summerwind/h2spec (h2c and h2 TLS)
+#   - JSON RFC 8259 via nst/JSONTestSuite (test_parsing and test_transform)
+#
+# Runs nightly, on manual dispatch, and on pull requests touching HTTP/2, JSON,
+# or the conformance harnesses. Mirrors .github/workflows/bogo.yml and
+# .github/workflows/sanitizers.yml by checking Cranelift, LLVM, and ASan.
+name: conformance
+
+on:
+  schedule:
+    - cron: "40 5 * * *"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "std/net/http2/**"
+      - "std/json.pith"
+      - "tests/interop/h2spec/**"
+      - "tests/interop/json_suite/**"
+      - "tooling/h2spec_check.sh"
+      - "tooling/json_conformance_check.sh"
+      - ".github/workflows/conformance.yml"
+
+permissions:
+  contents: read
+
+env:
+  H2SPEC_PIN: af83a65f0b6273ef38bf778d400d98892e7653d8
+  JSONSUITE_PIN: 1ef36fa01286573e846ac449e8683f8833c5b26a
+
+jobs:
+  http2-h2spec:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cranelift, llvm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: cache h2spec binary
+        id: cache-h2spec
+        uses: actions/cache@v4
+        with:
+          path: .conformance-cache/h2spec
+          key: h2spec-${{ runner.os }}-${{ env.H2SPEC_PIN }}
+
+      - name: fetch and build h2spec
+        if: steps.cache-h2spec.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .conformance-cache/src
+          git init .conformance-cache/src/h2spec
+          cd .conformance-cache/src/h2spec
+          git remote add origin https://github.com/summerwind/h2spec.git
+          git fetch --depth 1 origin "$H2SPEC_PIN"
+          git checkout FETCH_HEAD
+          CGO_ENABLED=0 go build -o "$GITHUB_WORKSPACE/.conformance-cache/h2spec" ./cmd/h2spec
+
+      - name: build pith
+        run: cargo build --release
+
+      - name: build the ir driver from the seed
+        run: ./target/release/pith run examples/hello.pith > /dev/null
+
+      - name: install llvm and build the llvm driver
+        if: matrix.backend == 'llvm'
+        run: |
+          tooling/ci_install.sh clang-22 llvm-22
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          make llvm-driver
+
+      - name: h2spec gate (h2c and h2 TLS)
+        run: make http2-h2spec-gate H2SPEC="$PWD/.conformance-cache/h2spec"
+        env:
+          PITH_BACKEND: ${{ matrix.backend }}
+
+      - name: h2spec gate with ARC refcount verification
+        if: matrix.backend == 'cranelift'
+        run: PITH_CHECK_COUNTS=1 make http2-h2spec-gate H2SPEC="$PWD/.conformance-cache/h2spec"
+
+      - name: h2spec gate under AddressSanitizer (green and os threads)
+        run: make http2-h2spec-asan-gate H2SPEC="$PWD/.conformance-cache/h2spec"
+        env:
+          PITH_BACKEND: ${{ matrix.backend }}
+
+      - name: keep logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h2spec-gate-log-${{ matrix.backend }}
+          if-no-files-found: ignore
+          path: |
+            h2spec-gate-h2c.log
+            h2spec-gate-tls.log
+            h2spec-gate-h2c.stderr
+            h2spec-gate-tls.stderr
+            h2spec-gate-failures.txt
+            h2spec-gate-new.txt
+
+  json-conformance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [cranelift, llvm]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: cache JSONTestSuite
+        id: cache-jsonsuite
+        uses: actions/cache@v4
+        with:
+          path: .conformance-cache/JSONTestSuite
+          key: jsonsuite-${{ env.JSONSUITE_PIN }}
+
+      - name: fetch JSONTestSuite
+        if: steps.cache-jsonsuite.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .conformance-cache
+          git init .conformance-cache/JSONTestSuite
+          cd .conformance-cache/JSONTestSuite
+          git remote add origin https://github.com/nst/JSONTestSuite.git
+          git fetch --depth 1 origin "$JSONSUITE_PIN"
+          git checkout FETCH_HEAD
+
+      - name: build pith
+        run: cargo build --release
+
+      - name: build the ir driver from the seed
+        run: ./target/release/pith run examples/hello.pith > /dev/null
+
+      - name: install llvm and build the llvm driver
+        if: matrix.backend == 'llvm'
+        run: |
+          tooling/ci_install.sh clang-22 llvm-22
+          echo "/usr/lib/llvm-22/bin" >> "$GITHUB_PATH"
+          make llvm-driver
+
+      - name: json conformance gate (test_parsing and test_transform)
+        run: make json-conformance-gate JSON_SUITE="$PWD/.conformance-cache/JSONTestSuite"
+        env:
+          PITH_BACKEND: ${{ matrix.backend }}
+
+      - name: json conformance gate with ARC refcount verification
+        if: matrix.backend == 'cranelift'
+        run: PITH_CHECK_COUNTS=1 make json-conformance-gate JSON_SUITE="$PWD/.conformance-cache/JSONTestSuite"
+
+      - name: json conformance gate under AddressSanitizer (green and os threads)
+        run: make json-conformance-asan-gate JSON_SUITE="$PWD/.conformance-cache/JSONTestSuite"
+        env:
+          PITH_BACKEND: ${{ matrix.backend }}
+
+      - name: keep logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: json-conformance-log-${{ matrix.backend }}
+          if-no-files-found: ignore
+          path: |
+            json-gate.log
+            json-gate.stderr
+            json-gate-failures.txt
+            json-gate-new.txt

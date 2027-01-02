@@ -82,7 +82,7 @@ The compiler refuses imports of `std.runtime.*` from user code (`E333`).
 
 | Platform | Tier | Prebuilt tarballs | CI coverage | Notes |
 |---|---|---|---|---|
-| Linux x86_64 (glibc 2.35+) | Core | Yes (`pith-linux-x86_64.tar.gz`) | Full CI, Valgrind, sanitizers, BoGo TLS, release smoke tests | Built on Ubuntu 22.04 and smoke-tested on Ubuntu 24.04 with and without LLVM. Green threads default (`epoll`). |
+| Linux x86_64 (glibc 2.35+) | Core | Yes (`pith-linux-x86_64.tar.gz`) | Full CI, Valgrind, sanitizers, BoGo TLS, h2spec HTTP/2, JSONTestSuite, release smoke tests | Built on Ubuntu 22.04 and smoke-tested on Ubuntu 24.04 with and without LLVM. Green threads default (`epoll`). |
 | Linux arm64 / aarch64 (glibc 2.35+) | Core | Yes (`pith-linux-aarch64.tar.gz`) | CI (`ubuntu-24.04-arm`) and release smoke tests | Built on Ubuntu 22.04 ARM and smoke-tested on Ubuntu 24.04 ARM with and without LLVM. Green threads default (`epoll`). |
 | macOS arm64 / aarch64 (macOS 12+) | Core | Yes (`pith-macos-aarch64.tar.gz`) | CI (`macos-15`, `macos-green`) and release smoke tests | Built and smoke-tested on `macos-15` with and without LLVM. Green threads default (`kqueue`). |
 | macOS x86_64 (Intel, macOS 12+) | Evolving | Yes (`pith-macos-x86_64.tar.gz`) | Release workflow builds and smoke tests (`macos-15-intel`) | Not in the per-PR CI matrix. LLVM 19.1.7 is the last upstream LLVM release with prebuilt Intel macOS binaries. |

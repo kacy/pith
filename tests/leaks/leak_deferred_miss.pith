@@ -1,8 +1,7 @@
 # leak-check: SHAPE=1, SHAPE=2, SHAPE=3, SHAPE=4, SHAPE=5, SHAPE=6, SHAPE=7, SHAPE=8
-# a deferred line that fails on a bad index ends there, and the function returns what it
-# was going to, one shape per SHAPE value. the
-# value that waits to be returned and the pieces that the line had built both have a
-# count to drop. tests/cases/test_deferred_miss checks the same shapes for values.
+# deferred lines that read via `.get()` and build owned values across return,
+# fail, `!`, optional, and loop shapes: the value waiting to be returned and the
+# pieces built by the deferred line both have counts to drop.
 import leakprobe as probe
 import std.env as env
 
@@ -18,44 +17,44 @@ fn note(text: String, row: Row) -> Int:
     return text.len() + row.name.len()
 
 fn forwarded(xs: List[Int], i: Int) -> String!:
-    defer note("row {xs[3]}", Row("r{i}"))
+    defer note("row {xs.get(3).unwrap_or(-1)}", Row("r{i}"))
     return low(i)
 
 fn plain(xs: List[Int], i: Int) -> String!:
-    defer note("row {i}, {xs[3]}", Row("r{i}"))
+    defer note("row {i}, {xs.get(3).unwrap_or(-1)}", Row("r{i}"))
     return "a value of {i}"
 
 fn local(xs: List[Int], i: Int) -> String!:
     text := "a local of {i}"
-    defer note("row {i}", Row("r{i} {xs[3]}"))
+    defer note("row {i}", Row("r{i} {xs.get(3).unwrap_or(-1)}"))
     return text
 
 fn passed_on(xs: List[Int], i: Int) -> List[String]!:
-    defer note("row {i}", Row("r{i} {xs[3]}"))
+    defer note("row {i}", Row("r{i} {xs.get(3).unwrap_or(-1)}"))
     text := low(i)!
     return [text, "and {i}"]
 
 fn failed(xs: List[Int], i: Int) -> List[String]!:
-    errdefer note("row {i}", Row("r{i} {xs[3]}"))
+    errdefer note("row {i}", Row("r{i} {xs.get(3).unwrap_or(-1)}"))
     if i % 2 == 0:
         fail "failed with {i}"
     return ["fine with {i}"]
 
 fn optional(xs: List[Int], i: Int) -> String?!:
-    defer note("row {i}", Row("r{i} {xs[3]}"))
+    defer note("row {i}", Row("r{i} {xs.get(3).unwrap_or(-1)}"))
     if i % 2 == 0:
         return none
     return "some {i}"
 
 fn deferred_loop(xs: List[Int], i: Int) -> String!:
     defer for word in ["one {i}", "two {i}"]:
-        note("{word} {xs[3]}", Row("r{i}"))
+        note("{word} {xs.get(3).unwrap_or(-1)}", Row("r{i}"))
     return low(i)
 
 fn in_a_loop(xs: List[Int], i: Int) -> String!:
     mut out := ""
     for word in ["one {i}", "two {i}"]:
-        defer note("{word} {xs[3]}", Row("r{i}"))
+        defer note("{word} {xs.get(3).unwrap_or(-1)}", Row("r{i}"))
         out = out + word
     return out
 

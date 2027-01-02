@@ -1,0 +1,23 @@
+# HTTP/2 conformance server for h2spec (RFC 9113 / RFC 7540 / RFC 7541).
+#
+# Usage:
+#   server <port>                      # plaintext HTTP/2 (h2c)
+#   server <port> <cert.pem> <key.pem> # HTTP/2 over TLS (h2)
+
+import std.net.http as http
+import std.net.http2.server as http2server
+
+fn handle(req: http.HttpRequestBytes) -> http.HttpResponse:
+    method := req.method() catch ""
+    if method == "HEAD":
+        return http.text(200, "")
+    return http.text(200, "hello h2spec")
+
+fn main() -> Int!:
+    argv := args()
+    if argv.len() < 2:
+        fail "usage: server <port> [cert.pem key.pem]"
+    port := parse_int(argv[1])!
+    if argv.len() >= 4:
+        return http2server.listen_h2_tls("127.0.0.1", port, argv[2], argv[3], handle)!
+    return http2server.listen_h2c("127.0.0.1", port, handle)!

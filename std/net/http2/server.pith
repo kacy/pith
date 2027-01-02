@@ -62,7 +62,7 @@ import std.time as time
 # the default window, are shared as-is with the client — the server reads the
 # same events the client writes. imported by name because a Channel's element
 # type must be an unqualified type name.
-from std.net.http2.connection import StreamEvent, Inbox, new_inbox, headers_event, data_event, reset_event, SETTINGS_HEADER_TABLE_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, ControlMeter, new_control_meter, updates_earned, MAX_CONTROL_RATE, UPDATE_ALLOWANCE, UPDATES_PER_FRAME, REPLENISH_THRESHOLD, EXPIRED_RESET
+from std.net.http2.connection import StreamEvent, Inbox, new_inbox, headers_event, data_event, reset_event, SETTINGS_HEADER_TABLE_SIZE, SETTINGS_ENABLE_PUSH, SETTINGS_MAX_CONCURRENT_STREAMS, SETTINGS_INITIAL_WINDOW_SIZE, SETTINGS_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, ControlMeter, new_control_meter, updates_earned, MAX_CONTROL_RATE, UPDATE_ALLOWANCE, UPDATES_PER_FRAME, REPLENISH_THRESHOLD, EXPIRED_RESET
 
 # the 24-byte client connection preface (RFC 9113 §3.4). the client sends this
 # before any frame; the server reads and validates it before the SETTINGS
@@ -77,6 +77,7 @@ MAX_MAX_FRAME_SIZE := 16777215
 MAX_FLOW_CONTROL_WINDOW := 2147483647
 MAX_LOCAL_ENCODER_TABLE_SIZE := 65536
 FLOW_CONTROL_OVERFLOW := "http2: flow-control window overflow"
+STREAM_CLOSED_ERROR := "http2: frame received for closed stream"
 
 # CVE-2023-44487 / CVE-2025-8671 (HTTP/2 Rapid Reset & MadeYouReset) guard:
 # maximum net client- or server-initiated stream resets without offsetting
@@ -610,6 +611,9 @@ struct Server:
         # streams the client was sent an RST_STREAM for, the latest ones only,
         # and how many bytes of DATA may still be on their way for each.
         mut told_closed: Map[Int, Int]
+        # bounded set of recently closed or peer-reset stream ids so late
+        # HEADERS on them report STREAM_CLOSED instead of PROTOCOL_ERROR.
+        mut peer_closed: Map[Int, Bool]
         # send-side flow control (RFC 9113 §6.9): we may not send more
         # response DATA than the client's windows allow. `conn_send_window` is
         # the connection-level credit (starts at the default, grows only on a
@@ -745,6 +749,30 @@ impl Server:
             res := self.reset_streams.contains_key(stream_id)
             return res
 
+    fn record_peer_closed_locked(stream_id: Int) holding self.mu:
+        if not self.peer_closed.contains_key(stream_id):
+            if self.peer_closed.len() >= SERVER_MAX_CONCURRENT_STREAMS:
+                self.peer_closed = {}
+            self.peer_closed.insert(stream_id, true)
+
+    fn was_peer_closed(stream_id: Int) -> Bool:
+        locked self.mu:
+            res := self.peer_closed.contains_key(stream_id)
+            return res
+
+    # remove `stream_id` from active without closing its inbox (used when
+    # RST_STREAM delivers a reset event before closing the inbox outside mu).
+    fn remove_active_locked(stream_id: Int) holding self.mu:
+        last_idx := self.active.len() - 1
+        mut idx := 0
+        while idx <= last_idx:
+            if self.active[idx] == stream_id:
+                if idx < last_idx:
+                    self.active[idx] = self.active[last_idx]
+                self.active.pop()
+                break
+            idx += 1
+
     # drop a stream's send window and drain+close its credit channel under self.mu.
     fn close_send_credit_locked(stream_id: Int) holding self.mu:
         self.send_windows.remove(stream_id)
@@ -761,15 +789,7 @@ impl Server:
             self.streams[stream_id].close()
             self.streams.remove(stream_id)
         self.close_send_credit_locked(stream_id)
-        last_idx := self.active.len() - 1
-        mut idx := 0
-        while idx <= last_idx:
-            if self.active[idx] == stream_id:
-                if idx < last_idx:
-                    self.active[idx] = self.active[last_idx]
-                self.active.pop()
-                break
-            idx += 1
+        self.remove_active_locked(stream_id)
 
     # drop a stream from the table once its handler is done (or it was reset).
     fn forget(stream_id: Int):
@@ -783,6 +803,8 @@ impl Server:
         locked self.mu:
             if self.inflight_handlers > 0:
                 self.inflight_handlers -= 1
+            if self.half_closed_remote.contains_key(stream_id):
+                self.record_peer_closed_locked(stream_id)
             self.half_closed_remote.remove(stream_id)
             self.reset_streams.remove(stream_id)
             self.forget_locked(stream_id)
@@ -948,6 +970,8 @@ impl Server:
             self.half_closed_remote = empty_half
             empty_reset: Map[Int, Bool] := {}
             self.reset_streams = empty_reset
+            empty_peer_closed: Map[Int, Bool] := {}
+            self.peer_closed = empty_peer_closed
             empty_windows: Map[Int, Int] := {}
             self.send_windows = empty_windows
             empty_credit: Map[Int, Channel[Int]] := {}
@@ -1714,14 +1738,28 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
     if t == frames.FRAME_WINDOW_UPDATE:
         wu := frames.parse_window_update(frame)!
         if wu.increment == 0:
-            fail "http2: WINDOW_UPDATE with a zero increment"
+            if wu.stream_id == 0:
+                fail "http2: WINDOW_UPDATE with a zero increment"
+            if server.is_idle_client_stream(wu.stream_id):
+                fail "http2: WINDOW_UPDATE frame on idle stream"
+            if not server.reset_checked(wu.stream_id, frames.ERROR_PROTOCOL_ERROR):
+                fail RAPID_RESET_ERROR
+            return true
         if wu.stream_id > 0 and server.is_idle_client_stream(wu.stream_id):
             fail "http2: WINDOW_UPDATE frame on idle stream"
         if not server.spend_update():
             fail CONTROL_FLOOD_ERROR
         # a stream that has ended has no window left to grow. its last updates
         # arrive after it ends, because the client reads what is in flight.
-        grant_send_credit(server, wu.stream_id, wu.increment)!
+        granted := grant_send_credit(server, wu.stream_id, wu.increment)
+        if granted.is_err:
+            if wu.stream_id == 0:
+                fail granted.err
+            # RFC 9113 §6.9.1: stream window overflow is a stream error of type
+            # FLOW_CONTROL_ERROR, leaving the rest of the connection alive.
+            if not server.reset_checked(wu.stream_id, frames.ERROR_FLOW_CONTROL_ERROR):
+                fail RAPID_RESET_ERROR
+            return true
         return true
     if t == frames.FRAME_PING:
         pf := frames.parse_ping(frame)!
@@ -1737,20 +1775,25 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
         if server.is_idle_client_stream(rs.stream_id):
             fail "http2: RST_STREAM frame on idle stream"
         mut too_many_resets := false
+        mut reset_inbox: Inbox? := none
         locked server.mu:
             if server.streams.contains_key(rs.stream_id) or server.send_windows.contains_key(rs.stream_id):
                 server.reset_streams.insert(rs.stream_id, true)
+            server.record_peer_closed_locked(rs.stream_id)
             server.rapid_resets += 1
             if server.rapid_resets > MAX_RAPID_RESETS:
                 too_many_resets = true
+            reset_inbox = server.streams.get(rs.stream_id)
+            if reset_inbox != none:
+                server.streams.remove(rs.stream_id)
+            server.half_closed_remote.remove(rs.stream_id)
+            server.close_send_credit_locked(rs.stream_id)
+            server.remove_active_locked(rs.stream_id)
+        if let inbox = reset_inbox:
+            inbox.deliver(reset_event(rs.error_code))
+            inbox.close()
         if too_many_resets:
             fail RAPID_RESET_ERROR
-        # Always close the stream's send-credit channel on RST_STREAM so a
-        # handler already past assemble_request() and blocked in await_credit()
-        # unblocks immediately instead of wedging forever.
-        server.close_send_credit(rs.stream_id)
-        if let inbox = server.inbox_for(rs.stream_id):
-            inbox.deliver(reset_event(rs.error_code))
         return true
     if t == frames.FRAME_GOAWAY:
         # the client is winding the connection down; stop reading.
@@ -1759,7 +1802,21 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
         fail "http2: client sent PUSH_PROMISE frame"
     if t == frames.FRAME_CONTINUATION:
         fail "http2: unsolicited CONTINUATION frame"
-    # PRIORITY and unknown extension frames need no action to serve requests,
+    if t == frames.FRAME_PRIORITY:
+        if not server.note_control_frame():
+            fail CONTROL_FLOOD_ERROR
+        if frame.header.stream_id == 0:
+            fail "http2: PRIORITY frame on stream 0"
+        if frame.payload.len() != 5:
+            if not server.reset_checked(frame.header.stream_id, frames.ERROR_FRAME_SIZE_ERROR):
+                fail RAPID_RESET_ERROR
+            return true
+        pf := frames.parse_priority(frame)!
+        if pf.stream_dependency == pf.stream_id:
+            if not server.reset_checked(pf.stream_id, frames.ERROR_PROTOCOL_ERROR):
+                fail RAPID_RESET_ERROR
+        return true
+    # unknown extension frames need no action to serve requests,
     # but are bounded so a client cannot keep the connection alive forever or
     # burn CPU with an unbounded stream of ignored frames.
     if not server.note_control_frame():
@@ -1770,7 +1827,10 @@ fn handle_frame(server: Server, frame: frames.Frame) -> Bool!:
 # out-of-range values before mutating server state.
 fn apply_peer_settings(server: Server, settings: List[frames.Setting]) -> Bool!:
     for s in settings:
-        if s.id == SETTINGS_INITIAL_WINDOW_SIZE:
+        if s.id == SETTINGS_ENABLE_PUSH:
+            if s.value != 0 and s.value != 1:
+                fail "http2: invalid SETTINGS_ENABLE_PUSH"
+        elif s.id == SETTINGS_INITIAL_WINDOW_SIZE:
             if s.value < 0 or s.value > MAX_FLOW_CONTROL_WINDOW:
                 fail FLOW_CONTROL_OVERFLOW
         elif s.id == SETTINGS_MAX_FRAME_SIZE:
@@ -2020,6 +2080,10 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
             if not server.reset_checked(stream_id, frames.ERROR_STREAM_CLOSED):
                 fail RAPID_RESET_ERROR
             return true
+        if hf.has_priority and hf.stream_dependency == stream_id:
+            if not server.reset_checked(stream_id, frames.ERROR_PROTOCOL_ERROR):
+                fail RAPID_RESET_ERROR
+            return true
         # RFC 9113 §8.1: a trailing HEADERS frame must end the stream.
         if not hf.end_stream:
             if not server.reset_checked(stream_id, frames.ERROR_PROTOCOL_ERROR):
@@ -2031,23 +2095,32 @@ fn open_stream(server: Server, hf: frames.HeadersFrame, fields: List[hpack.Heade
         if let inbox = server.inbox_for(stream_id):
             inbox.deliver(headers_event(fields, true))
         return true
-    # client-initiated streams are odd (RFC 9113 §5.1.1); reject anything else.
+    # client-initiated streams are odd (RFC 9113 §5.1.1); even ids are a
+    # connection error of type PROTOCOL_ERROR.
     if stream_id % 2 == 0:
-        if not server.reset_checked(stream_id, frames.ERROR_PROTOCOL_ERROR):
-            fail RAPID_RESET_ERROR
-        return true
-    # RFC 9113 §5.1.1: newly initiated stream ids must be strictly increasing.
+        fail "http2: even client stream id"
+    # RFC 9113 §5.1 / §5.1.1: closed streams fail with STREAM_CLOSED; skipped or
+    # non-monotonic stream ids fail with PROTOCOL_ERROR.
     if stream_id <= last_sid:
+        if server.was_peer_closed(stream_id):
+            fail STREAM_CLOSED_ERROR
         # the trailers of a request that was answered before its end, sent before
         # our RST_STREAM arrived.
         if hf.end_stream and server.was_in_flight(stream_id, 0):
             return true
+        if stream_id == last_sid:
+            fail STREAM_CLOSED_ERROR
         fail "http2: stream id is not strictly increasing"
     # record the stream id before any stream-level rejection so the peer cannot
     # replay or reuse this id after a reset.
     locked server.mu:
         if stream_id > server.last_stream_id:
             server.last_stream_id = stream_id
+    # RFC 9113 §5.3.1: a stream cannot depend on itself.
+    if hf.has_priority and hf.stream_dependency == stream_id:
+        if not server.reset_checked(stream_id, frames.ERROR_PROTOCOL_ERROR):
+            fail RAPID_RESET_ERROR
+        return true
     if not validate_or_reset_headers(server, stream_id, fields, fits, false)!:
         return true
     # enforce the advertised concurrency cap, and start nothing on a connection
@@ -2085,28 +2158,34 @@ fn replenish(server: Server, amount: Int) -> Bool!:
 # stream inboxes so handlers unblock, and close the outbound queue so the writer
 # flushes and stops.
 fn run_reader(server: Server):
+    mut sent_goaway := false
     while true:
         attempt := server.conn.read_frame()
         if attempt.is_err:
             if attempt.err == frames.FRAME_TOO_LARGE:
                 send_goaway(server, frames.ERROR_FRAME_SIZE_ERROR)
+                sent_goaway = true
             break
         server.note_read()
         outcome := handle_frame(server, attempt.ok)
         if outcome.is_err:
             if outcome.err == FLOW_CONTROL_OVERFLOW:
                 send_goaway(server, frames.ERROR_FLOW_CONTROL_ERROR)
+            elif outcome.err == STREAM_CLOSED_ERROR:
+                send_goaway(server, frames.ERROR_STREAM_CLOSED)
             elif outcome.err == RAPID_RESET_ERROR or outcome.err == CONTROL_FLOOD_ERROR:
                 send_goaway(server, frames.ERROR_ENHANCE_YOUR_CALM)
                 if outcome.err == CONTROL_FLOOD_ERROR:
                     server.shutdown_transport_if_live()
             else:
                 send_goaway(server, frames.ERROR_PROTOCOL_ERROR)
+            sent_goaway = true
             break
         if not outcome.ok:
             break
     server.shutdown_streams()
-    send_goaway(server, frames.ERROR_NO_ERROR)
+    if not sent_goaway:
+        send_goaway(server, frames.ERROR_NO_ERROR)
     server.response_room.close()
     server.outbound.close()
 
@@ -2287,7 +2366,7 @@ fn run_connection(conn: ServerConn, handlers: Handlers) -> Bool!:
     # the send side starts at http/2's defaults; the client's SETTINGS (its first
     # frame) revises the initial window and max frame size before any stream opens.
     now := time.mono_millis()
-    server := Server(conn, handlers, outbound, response_room, closed, peer_max_frame, writing, streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, {}, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, 0, new_body_budget(), send_windows, credit, now, now, false, false)
+    server := Server(conn, handlers, outbound, response_room, closed, peer_max_frame, writing, streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, {}, {}, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, 0, new_body_budget(), send_windows, credit, now, now, false, false)
     # the watcher runs for this connection's whole life and stops when the
     # connection does, so it is spawned rather than awaited.
     spawn watch_connection(server)
@@ -2514,7 +2593,7 @@ fn test_server_with(conn: ServerConn, handlers: Handlers) -> Server:
     reset_streams: Map[Int, Bool] := {}
     send_windows: Map[Int, Int] := {}
     credit: Map[Int, Channel[Int]] := {}
-    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), Channel[Int](OUTBOUND_RESPONSE_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), AtomicInt(0), streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, {}, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, 0, new_body_budget(), send_windows, credit, time.mono_millis(), time.mono_millis(), false, false)
+    return Server(conn, handlers, Channel[Outbound](OUTBOUND_CAP), Channel[Int](OUTBOUND_RESPONSE_CAP), AtomicInt(0), AtomicInt(frames.DEFAULT_MAX_FRAME_SIZE), AtomicInt(0), streams, ids, 0, 0, new_control_meter(), 0, 0, half_closed_remote, reset_streams, {}, {}, DEFAULT_INITIAL_WINDOW, frames.DEFAULT_MAX_FRAME_SIZE, DEFAULT_INITIAL_WINDOW, UPDATE_ALLOWANCE, 0, new_body_budget(), send_windows, credit, time.mono_millis(), time.mono_millis(), false, false)
 
 # the ":status" of a decoded response header list, or 0 when absent.
 fn find_status(fields: List[hpack.HeaderField]) -> Int:
@@ -2613,16 +2692,19 @@ test "a client PING is answered with a PING ack carrying the same payload":
     assert(parsed.ack)
     assert_eq(parsed.opaque.to_string_utf8()!, "pingpong")
 
-test "open_stream refuses an even stream id with RST_STREAM":
+test "open_stream refuses an even stream id as a connection protocol error":
     server := test_server(server_conn_from_bytes(bytes.empty()))
     fields := [hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "http")]
     hf := frames.parse_headers(frames.headers_frame(2, encode_block(fields), true, true))!
-    open_stream(server, hf, fields)!
-    opt := server.outbound.try_recv()
+    assert(open_stream(server, hf, fields).is_err)
+    # driving run_reader emits GOAWAY(PROTOCOL_ERROR)
+    raw := frames.frame_bytes(frames.headers_frame(2, encode_block(fields), true, true))!
+    s2 := test_server(server_conn_from_bytes(raw))
+    run_reader(s2)
+    opt := s2.outbound.try_recv()
     assert(opt != none)
-    item := opt.unwrap_or(raw_item(bytes.empty()))
-    rst := frames.read_frame(binary.reader(item.raw), frames.MAX_ALLOWED_FRAME_SIZE)!
-    assert_eq(rst.header.frame_type, frames.FRAME_RST_STREAM)
+    goaway := frames.parse_goaway(frames.read_frame(binary.reader(opt.value().raw), frames.MAX_ALLOWED_FRAME_SIZE)!)!
+    assert_eq(goaway.error_code, frames.ERROR_PROTOCOL_ERROR)
 
 test "open_stream refuses a request missing :path with RST_STREAM":
     server := test_server(server_conn_from_bytes(bytes.empty()))
@@ -3831,3 +3913,65 @@ test "the time a client is held back does not count against its upload":
     assert_eq(status, 200)
     s.shutdown_streams()
     await watcher
+
+test "http2 enforces RFC 9113 RST_STREAM closure, PRIORITY validation, SETTINGS_ENABLE_PUSH, and stream WINDOW_UPDATE overflow":
+    req := [hpack.header_field(":method", "GET"), hpack.header_field(":path", "/"), hpack.header_field(":scheme", "http"), hpack.header_field(":authority", "example.com")]
+
+    # 1. DATA and HEADERS after client RST_STREAM fail with STREAM_CLOSED (RFC 9113 §5.1).
+    s1 := test_server(server_conn_from_bytes(bytes.empty()))
+    s1.register(1, new_inbox(4), false)
+    handle_frame(s1, frames.rst_stream_frame(1, frames.ERROR_CANCEL)!)!
+    handle_frame(s1, frames.data_frame(1, bytes.from_string_utf8("late"), true))!
+    rst_data_opt := s1.outbound.try_recv()
+    assert(rst_data_opt != none)
+    rst_data := frames.parse_rst_stream(frames.read_frame(binary.reader(rst_data_opt.value().raw), frames.MAX_ALLOWED_FRAME_SIZE)!)!
+    assert_eq(rst_data.stream_id, 1)
+    assert_eq(rst_data.error_code, frames.ERROR_STREAM_CLOSED)
+    late_hdr := handle_frame(s1, frames.headers_frame(1, encode_block(req), true, true))
+    assert(late_hdr.is_err)
+    assert_eq(late_hdr.err, STREAM_CLOSED_ERROR)
+
+    # 2. HEADERS with PRIORITY self-dependency resets stream with PROTOCOL_ERROR (RFC 9113 §5.3.1).
+    s2 := test_server(server_conn_from_bytes(bytes.empty()))
+    self_dep_payload := bytes.buffer()
+    defer self_dep_payload.free()
+    binary.write_u32_be(self_dep_payload, 1)!
+    binary.write_u8(self_dep_payload, 16)!
+    self_dep_payload.write(encode_block(req))!
+    self_dep_frame := frames.Frame(frames.FrameHeader(self_dep_payload.len(), frames.FRAME_HEADERS, frames.FLAG_END_STREAM + frames.FLAG_END_HEADERS + frames.FLAG_PRIORITY, 1), self_dep_payload.bytes())
+    handle_frame(s2, self_dep_frame)!
+    rst_hprio_opt := s2.outbound.try_recv()
+    assert(rst_hprio_opt != none)
+    rst_hprio := frames.parse_rst_stream(frames.read_frame(binary.reader(rst_hprio_opt.value().raw), frames.MAX_ALLOWED_FRAME_SIZE)!)!
+    assert_eq(rst_hprio.stream_id, 1)
+    assert_eq(rst_hprio.error_code, frames.ERROR_PROTOCOL_ERROR)
+
+    # 3. PRIORITY stream 0 -> connection PROTOCOL_ERROR; len != 5 -> stream FRAME_SIZE_ERROR; self-dep -> stream PROTOCOL_ERROR (RFC 9113 §5.3.1 / §6.3).
+    s3 := test_server(server_conn_from_bytes(bytes.empty()))
+    assert(handle_frame(s3, frames.priority_frame(0, false, 0, 16)!).is_err)
+    bad_prio := frames.Frame(frames.FrameHeader(4, frames.FRAME_PRIORITY, 0, 1), bytes.from_string_utf8("1234"))
+    handle_frame(s3, bad_prio)!
+    rst_psize := frames.parse_rst_stream(frames.read_frame(binary.reader(s3.outbound.try_recv().value().raw), frames.MAX_ALLOWED_FRAME_SIZE)!)!
+    assert_eq(rst_psize.stream_id, 1)
+    assert_eq(rst_psize.error_code, frames.ERROR_FRAME_SIZE_ERROR)
+    handle_frame(s3, frames.priority_frame(3, false, 3, 16)!)!
+    rst_pdep := frames.parse_rst_stream(frames.read_frame(binary.reader(s3.outbound.try_recv().value().raw), frames.MAX_ALLOWED_FRAME_SIZE)!)!
+    assert_eq(rst_pdep.stream_id, 3)
+    assert_eq(rst_pdep.error_code, frames.ERROR_PROTOCOL_ERROR)
+
+    # 4. SETTINGS_ENABLE_PUSH accepts 0 or 1 and rejects any other value (RFC 9113 §6.5.2).
+    s4 := test_server(server_conn_from_bytes(bytes.empty()))
+    assert(apply_peer_settings(s4, [frames.setting(SETTINGS_ENABLE_PUSH, 0)]).is_ok)
+    assert(apply_peer_settings(s4, [frames.setting(SETTINGS_ENABLE_PUSH, 1)]).is_ok)
+    assert(apply_peer_settings(s4, [frames.setting(SETTINGS_ENABLE_PUSH, 2)]).is_err)
+
+    # 5. Stream WINDOW_UPDATE overflow emits RST_STREAM(FLOW_CONTROL_ERROR), while stream 0 fails FLOW_CONTROL_OVERFLOW (RFC 9113 §6.9.1).
+    s5 := test_server(server_conn_from_bytes(bytes.empty()))
+    s5.register(1, new_inbox(4), false)
+    handle_frame(s5, frames.window_update_frame(1, MAX_FLOW_CONTROL_WINDOW)!)!
+    rst_fc := frames.parse_rst_stream(frames.read_frame(binary.reader(s5.outbound.try_recv().value().raw), frames.MAX_ALLOWED_FRAME_SIZE)!)!
+    assert_eq(rst_fc.stream_id, 1)
+    assert_eq(rst_fc.error_code, frames.ERROR_FLOW_CONTROL_ERROR)
+    conn_fc := handle_frame(s5, frames.window_update_frame(0, MAX_FLOW_CONTROL_WINDOW)!)
+    assert(conn_fc.is_err)
+    assert_eq(conn_fc.err, FLOW_CONTROL_OVERFLOW)

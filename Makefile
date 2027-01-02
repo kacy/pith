@@ -1,4 +1,4 @@
-.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-edge-waits green-channel-rounds green-errands green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only library-bodies-check library-bodies-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces fuzz-sharing-check fuzz-sharing llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check count-marks-check-result-box-only
+.PHONY: doc-examples-check sanitize-asan sanitize-asan-only sanitize-tsan sanitize-tsan-only pithgen-sanitize check-tls-barriers tls-live-interop tls-go-interop tls-rustls-interop tls-bogo tls-bogo-gate http2-h2spec http2-h2spec-gate http2-h2spec-asan-gate json-conformance json-conformance-gate json-conformance-asan-gate pithgen-check build self-host self-host-ir-driver bootstrap bootstrap-verify bootstrap-ir-checks bootstrap-ir-checks-only bootstrap-ir-fixed-point bootstrap-ir-fixed-point-only bootstrap-ir-invariants bootstrap-ir-invariants-only run-examples run-examples-self run-examples-self-only run-regressions run-regressions-only run-regressions-self run-regressions-self-only run-live-websocket-tests run-live-websocket-tests-self-only db-live-tests parity-examples parity-examples-only check-parse-invalid check-parse-invalid-only check-parse-invalid-self-host check-parse-invalid-self-host-only check-invalid check-invalid-only check-invalid-self-host check-invalid-self-host-only cli-regressions cli-regressions-only cli-regressions-self cli-regressions-self-only package-regressions package-regressions-only test-runner-goldens test-runner-goldens-only abort-goldens abort-goldens-only ir-contract-regressions ir-contract-regressions-only test-std-self test-std-self-only test-self-host-only test-fast-self status-audit check-no-panics check-test-ports safety-check fuzz-check fuzz green-smoke green-threadlocal green-pingpong green-producer-consumer green-waitgroup green-mutex green-semaphore green-barrier green-await-fanin green-echo green-starvation green-pool-wake green-pinned-fairness green-preempted-fairness green-fresh-fairness green-short-loops green-edge-waits green-channel-rounds green-errands green-tests verify-green-corpus verify-green-corpus-only build-corpus-bins-only verify-osthread-corpus verify-osthread-corpus-only docsite docsite-check lsp-check lsp-check-only diag-check diag-check-only library-bodies-check library-bodies-check-only input-limits-check input-limits-check-only zstd-pure-bench zstd-encode-check memcheck memcheck-only leak-check leak-check-only run-regressions-result-box-only memcheck-result-box memcheck-result-box-only leak-check-result-box-only check-bootstrap-seed smoke-bootstrap-seed test clean fuzz-surfaces-check fuzz-runtime-check fuzz-surfaces fuzz-sharing-check fuzz-sharing llvm-check llvm-driver backend-tests count-checker loom-check pithgen-leak count-marks-check-only purl-check cli-tools-check apic-check gzip-interop-check logscan-check parq-check protogen-check rc-check-only refresh-bootstrap-seed sitegen-check test-cycle-gc validate-ir-contract-only zstd-interop-check zstd-pure-check count-marks-check-result-box-only
 
 
 # prints a bounded account of a failed regression case: exit status, the
@@ -2727,6 +2727,62 @@ tls-bogo-gate: build
 		echo "all new failures passed on serial retry (load flakes)"; \
 	fi
 	@echo "bogo gate ok: no new failures"
+
+# run summerwind/h2spec against the HTTP/2 server over both plaintext h2c and
+# TLS ALPN h2. pass H2SPEC=/path/to/h2spec; workbench skips if unset.
+http2-h2spec: build
+	@echo "--- h2spec (HTTP/2 conformance) ---"
+	@[ -n "$(H2SPEC)" ] && [ -x "$(H2SPEC)" ] || { echo "set H2SPEC=/path/to/h2spec; skipping"; exit 0; }
+	@bash tooling/h2spec_check.sh "$(H2SPEC)" workbench
+
+# strict HTTP/2 conformance gate: fails on any failure not in
+# tests/interop/h2spec/known_failures.txt, any skipped test, or sanitizer error.
+http2-h2spec-gate: build
+	@echo "--- h2spec conformance gate ---"
+	@[ -n "$(H2SPEC)" ] && [ -x "$(H2SPEC)" ] || { echo "set H2SPEC=/path/to/h2spec"; exit 1; }
+	@bash tooling/h2spec_check.sh "$(H2SPEC)" gate
+
+# run the HTTP/2 conformance gate against an AddressSanitizer-instrumented
+# runtime (struct freelist off) on both green tasks and OS threads.
+http2-h2spec-asan-gate: build
+	@echo "--- h2spec conformance gate (AddressSanitizer) ---"
+	@[ -n "$(H2SPEC)" ] && [ -x "$(H2SPEC)" ] || { echo "set H2SPEC=/path/to/h2spec"; exit 1; }
+	@set -e; \
+	eval "$$(bash tooling/sanitize.sh asan setup | grep -E '^(PITH_RUNTIME_LIB|CC)=')"; \
+	export PITH_SANITIZE=address PITH_STRUCT_FREELIST=0 PITH_KEEP_SYMBOLS=1 PITH_RUNTIME_LIB CC; \
+	export ASAN_OPTIONS="$${ASAN_OPTIONS:-detect_leaks=0:detect_stack_use_after_return=0:allocator_may_return_null=1}"; \
+	echo "  [asan / green tasks]"; \
+	PITH_GREEN=1 bash tooling/h2spec_check.sh "$(H2SPEC)" gate; \
+	echo "  [asan / os threads]"; \
+	PITH_GREEN=0 bash tooling/h2spec_check.sh "$(H2SPEC)" gate
+
+# run nst/JSONTestSuite (test_parsing and test_transform) against std.json.
+# pass JSON_SUITE=/path/to/JSONTestSuite; workbench skips if unset.
+json-conformance: build
+	@echo "--- JSONTestSuite (RFC 8259 conformance) ---"
+	@[ -n "$(JSON_SUITE)" ] && [ -d "$(JSON_SUITE)/test_parsing" ] || { echo "set JSON_SUITE=/path/to/JSONTestSuite; skipping"; exit 0; }
+	@bash tooling/json_conformance_check.sh "$(JSON_SUITE)" workbench
+
+# strict JSON RFC 8259 conformance gate: fails on any failure not in
+# tests/interop/json_suite/known_failures.txt or any sanitizer error.
+json-conformance-gate: build
+	@echo "--- JSONTestSuite conformance gate ---"
+	@[ -n "$(JSON_SUITE)" ] && [ -d "$(JSON_SUITE)/test_parsing" ] || { echo "set JSON_SUITE=/path/to/JSONTestSuite"; exit 1; }
+	@bash tooling/json_conformance_check.sh "$(JSON_SUITE)" gate
+
+# run the JSON conformance gate against an AddressSanitizer-instrumented
+# runtime (struct freelist off) on both green tasks and OS threads.
+json-conformance-asan-gate: build
+	@echo "--- JSONTestSuite conformance gate (AddressSanitizer) ---"
+	@[ -n "$(JSON_SUITE)" ] && [ -d "$(JSON_SUITE)/test_parsing" ] || { echo "set JSON_SUITE=/path/to/JSONTestSuite"; exit 1; }
+	@set -e; \
+	eval "$$(bash tooling/sanitize.sh asan setup | grep -E '^(PITH_RUNTIME_LIB|CC)=')"; \
+	export PITH_SANITIZE=address PITH_STRUCT_FREELIST=0 PITH_KEEP_SYMBOLS=1 PITH_RUNTIME_LIB CC; \
+	export ASAN_OPTIONS="$${ASAN_OPTIONS:-detect_leaks=0:detect_stack_use_after_return=0:allocator_may_return_null=1}"; \
+	echo "  [asan / green tasks]"; \
+	PITH_GREEN=1 bash tooling/json_conformance_check.sh "$(JSON_SUITE)" gate; \
+	echo "  [asan / os threads]"; \
+	PITH_GREEN=0 bash tooling/json_conformance_check.sh "$(JSON_SUITE)" gate
 
 # interop against Go's crypto/tls (a second independent reference stack), both
 # directions across tls 1.2/1.3 and rsa/ecdsa. builds the small go peer first.

@@ -39,6 +39,14 @@ tiers.
 - Stability policy and feature tier map in [docs/stability.md](docs/stability.md)
   for the language core, memory and sharing rules, CLI and JSON output, runtime
   and backend flags, standard library groups, and supported platforms.
+- Third-party HTTP/2 (`summerwind/h2spec`, 147 strict RFC 9113 and HPACK
+  RFC 7541 cases over both `h2c` and TLS ALPN `h2`) and JSON
+  (`nst/JSONTestSuite`, 340 `test_parsing` and `test_transform` cases)
+  conformance harnesses (`tests/interop/h2spec/`, `tests/interop/json_suite/`),
+  `Makefile` gates (`http2-h2spec-gate`, `http2-h2spec-asan-gate`,
+  `json-conformance-gate`, `json-conformance-asan-gate`), and
+  `.github/workflows/conformance.yml` running Cranelift, LLVM, ARC count checks,
+  and AddressSanitizer.
 
 ### Changed
 
@@ -92,6 +100,15 @@ tiers.
 - `std.fs` `info`, `info_nofollow`, `modified_nanos`, `create_temp`,
   `create_temp_dir`, and `write_bytes_atomic*` now preserve real OS `errno`
   text instead of swallowing errors.
+- Fixed HTTP/2 RFC 9113 server compliance gaps uncovered by `h2spec --strict`
+  in `std.net.http2.server`: immediate stream closure on client `RST_STREAM`
+  (returning `STREAM_CLOSED` on subsequent `DATA` and `HEADERS`), connection
+  `PROTOCOL_ERROR` on even client stream identifiers, `PRIORITY` validation
+  (stream 0, non-5-byte length, and self-dependency on `PRIORITY` and
+  `HEADERS`), `SETTINGS_ENABLE_PUSH` validation (`0` or `1` only),
+  stream-scoped `RST_STREAM(FLOW_CONTROL_ERROR)` on stream `WINDOW_UPDATE`
+  overflow, and suppressing duplicate trailing `GOAWAY(NO_ERROR)` frames after
+  an error `GOAWAY`.
 
 ## [0.2.21] - 2027-01-01
 

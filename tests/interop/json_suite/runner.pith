@@ -1,0 +1,130 @@
+# RFC 8259 conformance runner for nst/JSONTestSuite.
+#
+# Accepts one or more suite directories (typically test_parsing and
+# test_transform) and exercises std.json's parse_bytes(), parse() (for valid
+# UTF-8 inputs), encode(), and encode_bytes() on every *.json file:
+#   - y_*.json: accepted by parse_bytes and parse, round-trip re-parseable
+#   - n_*.json: rejected by parse_bytes (and parse when valid UTF-8)
+#   - i_*.json and test_transform/*.json: accepted or rejected cleanly without
+#     trapping, leaking pool nodes, or failing round-trip encoding when accepted
+#
+# Emits one line per case (`PASS <suite>/<name>` or `FAIL <suite>/<name> (<reason>)`)
+# so the gate script can diff failures against tests/interop/json_suite/known_failures.txt.
+
+import std.bytes as bytes
+import std.fs as fs
+import std.json as json
+import std.os.path as path
+
+struct Outcome:
+    failure: String = ""
+
+fn check_case_inner(raw: Bytes, name: String, out: Outcome):
+    scope := json.open_scope()
+    defer json.close_scope(scope)
+
+    doc_bytes := json.parse_bytes(raw)
+    ok_bytes := doc_bytes >= 0
+
+    if ok_bytes:
+        encoded := json.encode(doc_bytes)
+        reparsed := json.parse(encoded)
+        if reparsed < 0:
+            out.failure = "encode() output failed round-trip parse()"
+            return
+        enc_bytes_res := json.encode_bytes(doc_bytes)
+        if enc_bytes_res.is_err:
+            out.failure = "encode_bytes failed: {enc_bytes_res.err}"
+            return
+        reparsed_bytes := json.parse_bytes(enc_bytes_res.ok)
+        if reparsed_bytes < 0:
+            out.failure = "encode_bytes() output failed round-trip parse_bytes()"
+            return
+        if not bytes.eq(enc_bytes_res.ok, bytes.from_string_utf8(encoded)):
+            out.failure = "encode_bytes() disagreed with encode()"
+            return
+
+    utf8_res := bytes.decode_utf8(raw)
+    mut checked_str := false
+    mut ok_str := false
+    if utf8_res.is_ok:
+        checked_str = true
+        doc_str := json.parse(utf8_res.ok)
+        ok_str = doc_str >= 0
+        if ok_str != ok_bytes:
+            out.failure = "parse_bytes ({ok_bytes}) disagreed with parse ({ok_str})"
+            return
+
+    if name.starts_with("y_"):
+        if not ok_bytes:
+            out.failure = "expected accept (y_), but parse_bytes rejected"
+            return
+        if checked_str and not ok_str:
+            out.failure = "expected accept (y_), but parse rejected"
+            return
+    elif name.starts_with("n_"):
+        if ok_bytes:
+            out.failure = "expected reject (n_), but parse_bytes accepted"
+            return
+        if checked_str and ok_str:
+            out.failure = "expected reject (n_), but parse accepted"
+            return
+
+fn check_case(dir: String, name: String) -> String:
+    full := path.join(dir, name)
+    raw := fs.read_bytes(full) catch why:
+        return "read error: {why}"
+
+    before := json.pool_live_nodes()
+    out := Outcome()
+
+    trap := isolate_call(fn():
+        check_case_inner(raw, name, out)
+    )
+
+    if trap != "":
+        return "runtime trap: {trap}"
+    if out.failure != "":
+        return out.failure
+    after := json.pool_live_nodes()
+    if after != before:
+        return "node pool leak: before={before} after={after}"
+    return ""
+
+fn main() -> Int!:
+    argv := args()
+    if argv.len() < 2:
+        fail "usage: runner <dir> [dir ...]"
+
+    mut passed := 0
+    mut failed := 0
+    mut total := 0
+    mut i := 1
+    while i < argv.len():
+        dir := argv[i]
+        label := path.base(path.clean(dir))
+        entries := fs.list_checked(dir) catch why:
+            fail "cannot list {dir}: {why.message}"
+        mut files: List[String] := []
+        for name in entries:
+            if name.ends_with(".json"):
+                files.push(name)
+        files = files.sort()
+        if files.is_empty():
+            fail "no .json test files found in {dir}"
+        for name in files:
+            case_id := "{label}/{name}"
+            reason := check_case(dir, name)
+            total += 1
+            if reason == "":
+                print("PASS {case_id}")
+                passed += 1
+            else:
+                print("FAIL {case_id} ({reason})")
+                failed += 1
+        i += 1
+
+    print("SUMMARY passed={passed} failed={failed} total={total}")
+    if failed > 0:
+        return 1
+    return 0

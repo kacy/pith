@@ -27,11 +27,10 @@ fn lookup_string(handle: Int, index: Int) -> String:
 fn lookup_int(handle: Int, index: Int) -> Int:
     return counts[slot_key(handle, index)]
 
-# the propagate path: inside a `T!` function `m[k]` lowers to the _opt
-# runtime and returns early on a miss, so the key has to be released before
-# the branch or the miss arm leaks it.
+# the propagate path: `.get(k)?` releases an inline owned key before branching
+# so the miss arm never leaks it.
 fn lookup_or_fail(handle: Int, index: Int) -> String!:
-    return slots[slot_key(handle, index)]
+    return slots.get(slot_key(handle, index))?
 
 fn peak_rss_kb() -> Int:
     status := fs.read("/proc/self/status") catch ""

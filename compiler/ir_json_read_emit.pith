@@ -26,6 +26,7 @@
 # the code for a value exists once for each kind of field, with the field's slot in a
 # variable. a copy per field made structs with twenty fields 38% slower.
 
+from checker_attrs import struct_json_attr
 from types import TypeKind, TypeInfo, get_type_info
 from ir_builder import ir_emit, ir_reg, ir_label
 from ir_state import ir_active_generic_module_path, ir_var_types
@@ -60,6 +61,8 @@ enum Place:
 # `may_be_null` also for a field with a default.
 struct ReadField:
     name: String
+    wire: String
+    slot_index: Int
     tid: Int
     optional: Bool
     may_be_null: Bool
@@ -131,12 +134,14 @@ fn ir_jump(label: String):
 fn ir_std_json(member: String) -> String:
     return ir_resolve_generic_module_call_name(ir_active_generic_module_path, member)
 
-# the little-endian word of `width` bytes of `text` from `at`.
+# the little-endian word of `width` raw bytes of `text` from `at`.
 pub fn text_word(text: String, at: Int, width: Int) -> Int:
+    ptr := text.pointer()
     mut word := 0
     mut i := width - 1
     while i >= 0:
-        word = word * 256 + ord(text[at + i])
+        b := unsafe ptr.load[UInt8](at + i).to_int()
+        word = bit_or(bit_shl(word, 8), b)
         i -= 1
     return word
 
@@ -544,7 +549,7 @@ impl Reader:
         else:
             self.jump_to_guess(0, fields.len() - 1, tries)
         for f, i in fields:
-            quoted := "\"" + f.name + "\""
+            quoted := "\"" + f.wire + "\""
             ir_emit_label(tries[i])
             self.need(self.pos, quoted.len(), scan_l)
             self.match_text(self.pos, quoted, scan_l)
@@ -562,8 +567,8 @@ impl Reader:
         for f, i in fields:
             miss_l := ir_label()
             length := ir_op("sub", ir_load_var(self.key_end), ir_load_var(self.key))
-            self.check(ir_op_word("eq", length, f.name.len()), miss_l)
-            self.match_text(self.key, f.name, miss_l)
+            self.check(ir_op_word("eq", length, f.wire.len()), miss_l)
+            self.match_text(self.key, f.wire, miss_l)
             ir_jump(found[i])
             ir_emit_label(miss_l)
         ir_jump(other_l)
@@ -656,15 +661,27 @@ fn ir_emit_read_call(tid: Int, target: Int, pos: Int, depth: Int) -> Int:
     ir_emit_call_text(end, reader, "int", 6, " {ir_load_var("input")} {ir_load_var("start")} {ir_load_var("size")} {pos} {depth} {target}")
     return end
 
-fn read_fields(info: TypeInfo) -> List[ReadField]:
+fn read_fields(tid: Int) -> List[ReadField]:
+    info := get_type_info(tid)
+    sattr := struct_json_attr(tid)
     mut fields: List[ReadField] := []
     for name, i in info.fields:
+        if i < sattr.fields.len() and sattr.fields[i].skip:
+            continue
+        wire := if i < sattr.fields.len(): sattr.fields[i].wire_name else: name
         default_node := ir_struct_field_default_node(info.name, name)
         declared := get_type_info(info.field_types[i])
         optional := declared.kind == TypeKind.Optional
-        tid := if optional: declared.inner else: info.field_types[i]
-        fields.push(ReadField(name, tid, optional, optional or default_node >= 0, default_node, i / FLAGS_PER_WORD, bit_shl(1, i % FLAGS_PER_WORD)))
+        ftid := if optional: declared.inner else: info.field_types[i]
+        fields.push(ReadField(name, wire, i, ftid, optional, optional or default_node >= 0, default_node, i / FLAGS_PER_WORD, bit_shl(1, i % FLAGS_PER_WORD)))
     return fields
+
+fn is_plain_ascii_wire_name(wire: String) -> Bool:
+    for i in 0..wire.len():
+        b := ord(wire[i])
+        if b < 32 or b >= 128 or b == 34 or b == 92:
+            return false
+    return true
 
 fn new_reader() -> Reader:
     mut r := Reader()
@@ -679,17 +696,20 @@ fn new_reader() -> Reader:
 
 # the body of read_object[T] for the struct `tid`.
 pub fn ir_emit_read_object_body(tid: Int):
-    fields := read_fields(get_type_info(tid))
+    info := get_type_info(tid)
+    sattr := struct_json_attr(tid)
+    fields := read_fields(tid)
     mut r := new_reader()
     mut found: List[String] := []
     mut needed: List[Int] := []
-    for f, i in fields:
+    flag_words := (info.fields.len() + FLAGS_PER_WORD - 1) / FLAGS_PER_WORD
+    for w in 0..flag_words:
+        r.flags.push("json_flags_{w}")
+        needed.push(0)
+        ir_var_types.insert(r.flags[w], "int")
+        ir_store_var(r.flags[w], ir_word(0))
+    for f in fields:
         found.push(ir_label())
-        if f.word == r.flags.len():
-            r.flags.push("json_flags_{f.word}")
-            needed.push(0)
-            ir_var_types.insert(r.flags[f.word], "int")
-            ir_store_var(r.flags[f.word], ir_word(0))
         if not f.may_be_null:
             needed[f.word] += f.bit
     key_l := ir_label()
@@ -709,7 +729,7 @@ pub fn ir_emit_read_object_body(tid: Int):
         ir_emit_label(found[i])
         r.check(ir_op_word("eq", ir_op_word("band", ir_load_var(r.flags[f.word]), f.bit), 0), r.refuse)
         r.set_flag(f.word, "bor", ir_word(f.bit))
-        ir_store_var(r.slot, ir_word(i))
+        ir_store_var(r.slot, ir_word(f.slot_index))
         ir_store_var(r.guess, ir_word(i + 1))
         if not values.contains_key(f.form()):
             values.insert(f.form(), ir_label())
@@ -723,11 +743,14 @@ pub fn ir_emit_read_object_body(tid: Int):
             ir_jump(after_l)
 
     ir_emit_label(other_l)
-    r.read_colon()
-    ir_store_var(r.value, r.skipped())
-    r.check(ir_op_word("gte", ir_load_var(r.value), 0), r.refuse)
-    ir_store_var(r.pos, ir_load_var(r.value))
-    ir_jump(after_l)
+    if sattr.deny_unknown:
+        ir_jump(r.refuse)
+    else:
+        r.read_colon()
+        ir_store_var(r.value, r.skipped())
+        r.check(ir_op_word("gte", ir_load_var(r.value), 0), r.refuse)
+        ir_store_var(r.pos, ir_load_var(r.value))
+        ir_jump(after_l)
 
     ir_emit_label(after_l)
     r.read_separator(125, key_l)
@@ -740,17 +763,24 @@ pub fn ir_emit_read_object_body(tid: Int):
     ir_emit_label(close_l)
     for mask, word in needed:
         r.check(ir_op_word("eq", ir_op_word("band", ir_load_var(r.flags[word]), mask), mask), r.refuse)
-    for f, i in fields:
+    for f in fields:
         if f.default_node >= 0:
             absent_l := ir_label()
             done_l := ir_label()
             ir_branch(ir_op_word("eq", ir_op_word("band", ir_load_var(r.flags[f.word]), f.bit), 0), absent_l, done_l)
             ir_emit_label(absent_l)
             made := ir_emit_default(tid, f.name, f.default_node)
-            ir_store_var(r.slot, ir_word(i))
+            ir_store_var(r.slot, ir_word(f.slot_index))
             r.store(Place.Slot, made, "")
             ir_jump(done_l)
             ir_emit_label(done_l)
+    for name, i in info.fields:
+        if i < sattr.fields.len() and sattr.fields[i].skip:
+            default_node := ir_struct_field_default_node(info.name, name)
+            if default_node >= 0:
+                made := ir_emit_default(tid, name, default_node)
+                ir_store_var(r.slot, ir_word(i))
+                r.store(Place.Slot, made, "")
     r.finish()
 
 # the body of read_array[T] for elements of the type `tid`.
@@ -808,7 +838,14 @@ fn is_readable(tid: Int, visited: Map[Int, Bool]) -> Bool:
             visited.insert(tid, true)
             if ir_struct_drop_symbol(info.name) != "":
                 return false
-            for field in info.field_types:
+            sattr := struct_json_attr(tid)
+            for field, i in info.field_types:
+                if i < sattr.fields.len() and sattr.fields[i].skip:
+                    if not is_readable(field, visited):
+                        return false
+                    continue
+                if i < sattr.fields.len() and not is_plain_ascii_wire_name(sattr.fields[i].wire_name):
+                    return false
                 if not is_readable(field, visited):
                     return false
             return true

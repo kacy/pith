@@ -21,10 +21,11 @@ from errors import Diagnostic, has_errors
 from lexer import int_literal_magnitude
 from checker_modules import module_generic_target_name, split_qualified_name, split_variant_pattern_name
 import checker_tables as ct
-from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, declaration_module, struct_declared_module, is_runtime_buffer_type, interface_declaration_node, declaration_has_generic_params, is_interface_type, is_interface_value_type, encode_tid_list, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string, enum_instance_base_name, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, struct_default_of, type_implements_drop
+from checker_tables import c_set_expr_type, c_has_expr_type, record_definition, struct_instance_decl_of, declaration_module, struct_declared_module, is_runtime_buffer_type, interface_declaration_node, declaration_has_generic_params, is_interface_type, is_interface_value_type, encode_tid_list, is_type_argument, note_type_argument, is_constructor_name, note_constructor_name, decode_tid_list, parse_integer_string, enum_instance_base_name, enum_instance_type_args, struct_instance_base_name, struct_instance_tids, struct_instance_type_args, struct_default_of, struct_default_of_tid, type_implements_drop
+from checker_attrs import struct_json_attr, enum_json_attr, type_supports_value_eq, type_is_deeply_hashable, type_supports_debug
 from checker_instances import enter_request, enter_type_request, note_decoded_type, note_instance_call
 from checker_unlocks import check_unlocks
-from checker_guards import struct_field_guard_of, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, note_deferred_locals, check_frozen_writes, check_guard_escapes, check_lock_escapes_in_block, holds_shared_buffer_type, key_of_lock
+from checker_guards import struct_field_guard_of, is_guarded_field, is_guarding_field, is_weak_field, locked_paths_contains, push_locked_path, pop_locked_path, swap_locked_paths, restore_locked_paths, enter_guard_lambda, leave_guard_lambda, guard_of_value, path_is_held, all_shards_are_held, shard_index_key_pair, require_held_key, require_sharded_held_key, check_guarded_field, locked_path_text, locked_path_key, locked_path_names, locked_body_reassigns, locked_path_has_indexed_prefix, note_locked_path_fields, buffer_path, note_field_write, note_shared_field_site, note_deferred_locals, check_frozen_writes, check_guard_escapes, check_lock_escapes_in_block, holds_shared_buffer_type, key_of_lock
 from checker_arrays import array_as_list_type, check_array_index, make_array_type, refuse_array, refuse_array_interface_part, refuse_misplaced_array
 from checker_equality import types_structurally_equal, types_compatible, is_same_type
 from checker_extern import check_c_callback, check_extern_function, check_extern_struct, check_unsafe_use, extra_machine_type, is_memory_type
@@ -1682,7 +1683,7 @@ fn types_compare(a: Int, b: Int) -> Bool:
     if a == b or optional_plain_comparison(a, b):
         return true
     kind := get_type_info(a).kind
-    has_shape := kind == TypeKind.Optional or kind == TypeKind.Tuple or kind == TypeKind.Result
+    has_shape := kind == TypeKind.Optional or kind == TypeKind.Tuple or kind == TypeKind.Result or kind == TypeKind.List or kind == TypeKind.Map or kind == TypeKind.Set
     return has_shape and get_type_info(b).kind == kind and types_structurally_equal(a, b)
 
 # `x == 5` with `x: Int?`: one side is an optional, and the other a plain value of its inner type.
@@ -3596,8 +3597,17 @@ fn check_binary_expression(node: Node, scope_id: Int) -> Int:
             if coll == TypeKind.Error:
                 coll = equality_collection_kind(right)
             if coll != TypeKind.Error:
-                report_error_with_fix("E217", "operator " + operator_text(op) + " is not defined on a " + coll.name() + ": it would compare identity, not contents", equality_collection_fix(coll))
-                return TID_ERR
+                if not types_compare(left, right):
+                    return refuse_operands(op, left, right)
+                mut seen_eq: Map[Int, Bool] := {}
+                mut blocker := type_supports_value_eq(left, seen_eq)
+                if blocker == "":
+                    mut seen_eq_r: Map[Int, Bool] := {}
+                    blocker = type_supports_value_eq(right, seen_eq_r)
+                if blocker != "":
+                    report_error_with_fix("E217", "operator " + operator_text(op) + " cannot compare " + type_text(left) + ": " + blocker, "add @derive(Eq) to any element struct, or compare elements explicitly")
+                    return TID_ERR
+                return TID_BOOL
             return if types_compare(left, right): TID_BOOL else: refuse_operands(op, left, right)
         "lt" | "gt" | "lte" | "gte" =>
             if not is_numeric_type(left) and left != TID_STRING:
@@ -3778,13 +3788,13 @@ fn check_decode_target(decl_idx: Int, target: Int) -> Bool:
         note_decoded_type(checker_current_node_index(), target)
     top_container_ok := ["json.decode", "json.decode_text", "json.decode_file", "json.encode_value"].contains(called)
     target_info := get_type_info(target)
-    is_valid_top := (target_info.kind == TypeKind.Struct and not has_no_known_fields(target)) or (top_container_ok and (target_info.kind == TypeKind.List or (target_info.kind == TypeKind.Map and target_info.key_type == TID_STRING)))
+    is_valid_top := (target_info.kind == TypeKind.Struct and not has_no_known_fields(target)) or (top_container_ok and (target_info.kind == TypeKind.List or target_info.kind == TypeKind.Enum or (target_info.kind == TypeKind.Map and target_info.key_type == TID_STRING)))
     if not is_valid_top:
-        expected := if top_container_ok: "a struct, List, or Map[String, T]" else: "a struct"
+        expected := if top_container_ok: "a struct, enum, List, or Map[String, T]" else: "a struct"
         report_error("E219", "{called} {if writes: "writes" else: "makes"} {expected}, not {type_text(target)}")
         return false
     visited: Map[Int, Bool] := {}
-    problem := undecodable(target, module, "", [], visited)
+    problem := undecodable(target, module, "", [], visited, writes)
     if problem != "":
         report_error("E219", "{called} cannot {if writes: "write" else: "make"} {type_text(target)}: {problem}")
     return problem == ""
@@ -3809,36 +3819,104 @@ fn is_config_scalar_tid(tid: Int) -> Bool:
     info := get_type_info(tid)
     return info.kind == TypeKind.Primitive and ["String", "Int", "Bool", "Float"].contains(info.name)
 
+fn is_json_omit_empty_tid(tid: Int) -> Bool:
+    info := get_type_info(tid)
+    return info.kind == TypeKind.Optional or info.kind == TypeKind.List or info.kind == TypeKind.Map or (info.kind == TypeKind.Primitive and info.name == "String")
+
+# true when a value of `tid` can be constructed finitely without cycling directly through `stack`.
+fn has_finite_json_value(tid: Int, stack: List[Int]) -> Bool:
+    if stack.contains(tid):
+        return false
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Optional | TypeKind.List | TypeKind.Map | TypeKind.Primitive => return true
+        TypeKind.Struct if not has_no_known_fields(tid) =>
+            next := stack.copy()
+            next.push(tid)
+            sattr := struct_json_attr(tid)
+            for i in 0..info.fields.len():
+                if i < sattr.fields.len() and sattr.fields[i].skip:
+                    continue
+                if not has_finite_json_value(info.field_types[i], next):
+                    return false
+            return true
+        TypeKind.Enum =>
+            if info.variants.is_empty():
+                return false
+            next := stack.copy()
+            next.push(tid)
+            for vlist in info.variant_types:
+                mut variant_ok := true
+                for pt in vlist:
+                    if not has_finite_json_value(pt, next):
+                        variant_ok = false
+                        break
+                if variant_ok:
+                    return true
+            return false
+        _ => return true
+
 # what keeps a decoder from making the value at `path`, whose type is `tid`, or "".
-# json.encode_value refuses the same, so that what it writes can be read back.
+# json.encode_value refuses the same, except `@json(skip)` fields without defaults are allowed
+# when encoding since they are omitted rather than constructed.
 #
-# std.json supports String, Int, Bool, Float, sized ints (Int8..UInt64, UInt), unit enums,
-# structs with public fields, optionals of those, List[T], List[T?], Map[String, T], and
-# Map[String, T?]. std.toml and std.yaml support String, Int, Bool, Float, structs, optionals,
-# List[T], List[T?], Map[String, T], and Map[String, T?]. std.config supports String, Int,
-# Bool, Float, structs, optionals, Map[String, T], and List of scalar elements only.
+# std.json supports String, Int, Bool, Float, sized ints (Int8..UInt64, UInt), unit and
+# payload-carrying enums (with optional @json tag/content/rename), structs with public fields
+# (with optional @json rename/skip/omit_empty/deny_unknown), optionals of those, List[T],
+# List[T?], Map[String, T], and Map[String, T?]. std.toml and std.yaml support String, Int,
+# Bool, Float, structs, optionals, List[T], List[T?], Map[String, T], and Map[String, T?].
+# std.config supports String, Int, Bool, Float, structs, optionals, Map[String, T], and List
+# of scalar elements only.
 #
 # `holders` are the structs that can't be made without this value, and `visited` all that
 # were looked at.
-fn undecodable(tid: Int, module: String, path: String, holders: List[Int], visited: Map[Int, Bool]) -> String:
+fn undecodable(tid: Int, module: String, path: String, holders: List[Int], visited: Map[Int, Bool], writes: Bool) -> String:
     info := get_type_info(tid)
     in_json := module == "std.json"
     in_config := module == "std.config"
     subject := if path == "": "the value" else: "'{path}'"
     match info.kind:
         TypeKind.Primitive if (in_json and is_json_primitive_name(info.name)) or (not in_json and ["String", "Int", "Bool", "Float"].contains(info.name)) => return ""
-        TypeKind.Enum if in_json and is_unit_enum(tid) => return ""
-        TypeKind.Optional if get_type_info(info.inner).kind != TypeKind.Optional => return undecodable(info.inner, module, path, [], visited)
+        TypeKind.Enum if in_json and not info.variants.is_empty() =>
+            if not has_finite_json_value(tid, holders):
+                return "{subject} ({type_text(tid)}) is recursive with no finite JSON form"
+            if visited.contains_key(tid):
+                return ""
+            visited.insert(tid, true)
+            eattr := enum_json_attr(tid)
+            internal_tag := eattr.tag != "" and eattr.content == ""
+            for vname, vi in info.variants:
+                vlist := info.variant_types[vi]
+                if internal_tag and vlist.len() > 0:
+                    if vlist.len() != 1:
+                        return "internally tagged enum {type_text(tid)} variant '{vname}' carries {vlist.len()} payloads; internal tagging only supports unit variants or a single struct payload (add `content = \"...\"` for other payloads)"
+                    pinfo := get_type_info(vlist[0])
+                    if pinfo.kind != TypeKind.Struct or has_no_known_fields(vlist[0]):
+                        return "internally tagged enum {type_text(tid)} variant '{vname}' carries {type_text(vlist[0])}; internal tagging only supports unit variants or a single struct payload (add `content = \"...\"` for other payloads)"
+                    psattr := struct_json_attr(vlist[0])
+                    for pfname, pfi in pinfo.fields:
+                        if pfi < psattr.fields.len() and psattr.fields[pfi].skip:
+                            continue
+                        pwire := if pfi < psattr.fields.len(): psattr.fields[pfi].wire_name else: pfname
+                        if pwire == eattr.tag:
+                            return "internally tagged enum {type_text(tid)} tag '{eattr.tag}' collides with field '{pfname}' on struct {type_text(vlist[0])}"
+                for pt, pi in vlist:
+                    vpath := if path == "": "{vname}" else: "{path}.{vname}"
+                    problem := undecodable(pt, module, vpath, [], visited, writes)
+                    if problem != "":
+                        return problem
+            return ""
+        TypeKind.Optional if get_type_info(info.inner).kind != TypeKind.Optional => return undecodable(info.inner, module, path, [], visited, writes)
         TypeKind.List =>
             if in_config:
                 if is_config_scalar_tid(info.inner):
                     return ""
                 return "{subject} has the type {type_text(tid)} (config lists support String, Int, Float, and Bool elements only)"
             elem_path := if path == "": "element" else: path
-            return undecodable(info.inner, module, elem_path, [], visited)
+            return undecodable(info.inner, module, elem_path, [], visited, writes)
         TypeKind.Map if info.key_type == TID_STRING and (not in_config or get_type_info(info.value_type).kind != TypeKind.Optional) =>
             val_path := if path == "": "value" else: path
-            return undecodable(info.value_type, module, val_path, [], visited)
+            return undecodable(info.value_type, module, val_path, [], visited, writes)
         TypeKind.Struct if not has_no_known_fields(tid) =>
             if holders.contains(tid):
                 return "{subject} is in another {type_text(tid)}, and so on without an end"
@@ -3847,13 +3925,27 @@ fn undecodable(tid: Int, module: String, path: String, holders: List[Int], visit
             visited.insert(tid, true)
             inside := holders.copy()
             inside.push(tid)
+            sattr := struct_json_attr(tid)
             for name, i in info.fields:
                 field := if path == "": name else: path + "." + name
+                ftid := info.field_types[i]
+                if in_json and i < sattr.fields.len() and sattr.fields[i].skip:
+                    if not writes:
+                        has_default := struct_default_of_tid(tid, name) >= 0 or struct_default_of(info.name, name) >= 0 or get_type_info(ftid).kind == TypeKind.Optional
+                        if not has_default:
+                            return "'{field}' is @json(skip) and must have a default value or optional type to decode"
+                    continue
+                if in_json and is_guarding_field(tid, name):
+                    return "'{field}' guards non-skipped fields; mark guarded fields @json(skip) or move them out of the guard block"
+                if in_json and is_guarded_field(tid, name):
+                    return "'{field}' is guarded by a lock; mark it @json(skip) or move it out of the guard block"
                 if not info.field_pub[i]:
                     return "'{field}' is private"
                 if is_weak_field(tid, name):
                     return "'{field}' is weak, so nothing would own a decoded value"
-                problem := undecodable(info.field_types[i], module, field, inside, visited)
+                if in_json and i < sattr.fields.len() and sattr.fields[i].omit_empty and not is_json_omit_empty_tid(ftid):
+                    return "'{field}' has type {type_text(ftid)}, which cannot be empty; @json(omit_empty) only applies to optional (T?), String, List, and Map fields"
+                problem := undecodable(ftid, module, field, inside, visited, writes)
                 if problem != "":
                     return problem
             return ""
@@ -4090,6 +4182,8 @@ fn check_function_call(node: Node, scope_id: Int) -> Int:
         # call them too. a module that defines or imports its own assert_eq has that one.
         if (name == "assert_eq" or name == "assert_ne") and not hides_builtin(name, scope_id):
             return check_assertion_equality(checker_current_node_index(), name, arg_indices, scope_id)
+        if name == "debug" and not hides_builtin(name, scope_id):
+            return check_debug_builtin(arg_indices, scope_id)
         if (name == "map" or name == "filter" or name == "reduce") and not hides_builtin(name, scope_id):
             return check_higher_order_builtin(name, arg_indices, scope_id)
         if name == "isolate_call" and not hides_builtin(name, scope_id):
@@ -4553,6 +4647,20 @@ fn check_generic_struct_constructor(name: String, arg_indices: List[Int], scope_
     if is_error_type(struct_tid):
         return TID_ERR
     return check_struct_constructor(get_type_name(struct_tid), struct_tid, get_type_info(struct_tid), arg_indices, arg_types, scope_id)
+
+fn check_debug_builtin(arg_indices: List[Int], scope_id: Int) -> Int:
+    if arg_indices.len() != 1:
+        report_error("E207", "debug expects 1 argument, got " + arg_indices.len().to_string())
+        return TID_STRING
+    arg_expr := argument_expression_index(arg_indices[0])
+    arg_tid := c_check_expr(arg_expr, scope_id)
+    if is_error_type(arg_tid):
+        return TID_STRING
+    mut seen: Map[Int, Bool] := {}
+    problem := type_supports_debug(arg_tid, seen)
+    if problem != "":
+        report_error("E219", "debug() cannot format " + type_text(arg_tid) + ": " + problem)
+    return TID_STRING
 
 fn check_assertion_equality(call_idx: Int, name: String, arg_indices: List[Int], scope_id: Int) -> Int:
     if arg_indices.len() != 2:
@@ -5434,6 +5542,18 @@ fn check_method_call(node: Node, scope_id: Int) -> Int:
         if not is_error_type(stored):
             receiver_type = settle_held_type(recv_idx, held_type(stored), scope_id)
     recv_info := get_type_info(receiver_type)
+    if (method_name == "debug" or method_name == "hash") and user_method_declaration_key(receiver_type, method_name) == "" and not (recv_info.kind == TypeKind.Struct and recv_info.fields.contains(method_name)) and not (recv_info.kind == TypeKind.Enum and recv_info.variants.contains(method_name)):
+        expect_no_arguments(method_name, args)
+        mut seen: Map[Int, Bool] := {}
+        if method_name == "debug":
+            problem := type_supports_debug(receiver_type, seen)
+            if problem != "":
+                report_error("E219", type_text(receiver_type) + ".debug() is not available: " + problem)
+            return TID_STRING
+        problem := type_is_deeply_hashable(receiver_type, seen)
+        if problem != "":
+            report_error("E219", type_text(receiver_type) + ".hash() is not available: " + problem)
+        return TID_INT
     if recv_info.kind == TypeKind.Optional:
         return check_optional_method_call(method_name, receiver_type, recv_info.inner, args, scope_id)
     if recv_info.kind == TypeKind.Result:
@@ -5619,6 +5739,12 @@ fn check_container_method_call(tid: Int, info: TypeInfo, method: String, args: L
             if method == "len" or method == "to_list":
                 expect_no_arguments(method, args)
                 return if method == "len": TID_INT else: array_as_list_type(tid)
+            if method == "get":
+                expect_one_typed_argument(method, args, TID_INT, scope_id)
+                if is_array_type(info.inner):
+                    report_error("E331", "get() on a nested Array would return an optional Array, which is not supported")
+                    return TID_ERR
+                return add_type_info(ti_optional(info.inner))
             report_error_with_fix("E209", type_text(tid) + " has no method '" + method + "'", "call it on `to_list()`, which copies the elements into a list")
             return TID_ERR
         _ => return -1
@@ -5807,6 +5933,9 @@ fn check_bytes_method_call(method: String, args: List[Int], scope_id: Int) -> In
     if method == "to_string_utf8":
         expect_no_arguments(method, args)
         return add_type_info(ti_result(TID_STRING, TID_STRING))
+    if method == "get":
+        expect_one_typed_argument(method, args, TID_INT, scope_id)
+        return add_type_info(ti_optional(TID_INT))
     report_error("E209", "Bytes has no method '" + method + "'")
     return TID_ERR
 

@@ -15,8 +15,8 @@ from ir_common import ir_copy_var_regs, ir_copy_var_types, ir_default_symbol, ir
 from ir_symbols import ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
 from ir_builder import ir_const_reg, ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str, ir_zero_reg
 from ir_state import IrEmitHooks, ir_current_module_path, ir_enum_payload_kinds, ir_getter_consumed_idx, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_interface_coercion_bypass, ir_opt_pair_consumed_idx, ir_optional_tuple_dtor_needed, ir_return_move_candidates, ir_return_moved_names, ir_select_takes_counts, ir_struct_field_index_lookup, ir_tuple_dtor_sigs, ir_var_regs, ir_var_types, ir_rc_local_kind
-from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_field_default_nodes, ir_is_declared_callable, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_rc_kind_for_tid, ir_struct_field_default_node, ir_type_from_tid
-from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_of, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_emit_ok_result_tuple
+from ir_types import ir_bytes_keyed_type, ir_checked_type, ir_field_default_nodes, ir_is_declared_callable, ir_is_skey_tid, ir_literal_expr_type, ir_lookup_name_type, ir_rc_kind, ir_rc_kind_for_tid, ir_struct_field_default_node, ir_type_from_tid
+from ir_primitives import ir_call_arg_expr_index, ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_label, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_skey_hash_and_eq, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_value_as, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_emit_ok_result_tuple
 from ir_count_marks import ir_emit_holds_mark
 from ir_metadata import ir_map_call, ir_set_call
 from ir_collections_ops import ir_empty_collection_init_call_name, ir_map_uses_int_keys, ir_normalize_collection_target, ir_set_new_name
@@ -527,9 +527,23 @@ fn ir_emit_inline_default(sname: String, tid: Int, field_name: String, default_i
                 key_info := get_type_info(info.key_type)
                 if key_info.kind == TypeKind.Primitive and key_info.name == "Bytes":
                     target = "map_bytes"
+                elif ir_is_skey_tid(info.key_type):
+                    target = "map_skey"
             if let inline_info = ir_inline_map_info_for_tid(field_tid):
                 return ir_emit_inline_map_new(inline_info)
             ctor := ir_empty_collection_init_call_name("map", 0, target)
+            if ctor.len() > 0:
+                r := ir_reg()
+                ir_emit_call0(r, ctor, ir_normalize_collection_target(target))
+                return r
+        if (vn.kind == "map" or vn.kind == "set") and info.kind == TypeKind.Set and info.inner >= 0:
+            mut target := ir_type_from_tid(field_tid)
+            inner_info := get_type_info(info.inner)
+            if inner_info.kind == TypeKind.Primitive and inner_info.name == "Bytes":
+                target = "set_bytes"
+            elif ir_is_skey_tid(info.inner):
+                target = "set_skey"
+            ctor := ir_empty_collection_init_call_name("set", 0, target)
             if ctor.len() > 0:
                 r := ir_reg()
                 ir_emit_call0(r, ctor, ir_normalize_collection_target(target))
@@ -1032,9 +1046,9 @@ pub fn ir_emit_variant_construction(idx: Int, node: Node, enum_name: String, var
     return ir_emit_variant_of(enum_name, variant_key, payload, c_get_expr_type(idx))
 
 # store_name is the plain store for the literal's key flavor (map_insert,
-# map_insert_ikey, map_insert_bkey); the value's kind and ownership may
+# map_insert_ikey, map_insert_bkey, map_insert_skey); the value's kind and ownership may
 # rewrite it into the kind-carrying or transferring variant below.
-fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tid: Int, val_target: String, val_inner: String, hooks: IrEmitHooks):
+fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, key_tid: Int, val_tid: Int, val_target: String, val_inner: String, hooks: IrEmitHooks):
     if entry.kind != "entry" or entry.children.len() < 2:
         return
     if store_name == "map_insert" or store_name == "map_insert_bkey":
@@ -1082,7 +1096,15 @@ fn ir_emit_map_entry_insert(map_r: Int, store_name: String, entry: Node, val_tid
     if entry_kind == "tuple":
         entry_owned = true
     store := ir_store_of(store_name, entry_kind, entry_owned)
-    if store.takes_kind:
+    if store_name == "map_insert_skey":
+        resolved_key_tid := if key_tid >= 0: key_tid else: c_get_expr_type(entry.children[0])
+        (h_r, eq_r) := ir_emit_skey_hash_and_eq(k_r, resolved_key_tid)
+        if store.takes_kind:
+            tag_r := ir_emit_element_tag_const(entry_kind)
+            ir_emit_call_text(ir_reg(), store.call, "void", 6, " {map_r} {k_r} {v_r} {h_r} {eq_r} {tag_r}")
+        else:
+            ir_emit_call_text(ir_reg(), store.call, "void", 5, " {map_r} {k_r} {v_r} {h_r} {eq_r}")
+    elif store.takes_kind:
         tag_r := ir_emit_element_tag_const(entry_kind)
         ir_emit_call4(ir_reg(), store.call, "void", map_r, k_r, v_r, tag_r)
     else:
@@ -1112,23 +1134,29 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     # kind, so let it decide, the same way ir_emit_set_literal does. the
     # probe stays as the fallback for a literal the checker left untyped.
     has_int_keys := ir_map_uses_int_keys(node) or ir_checked_type(idx) == "map_int"
+    mut key_tid := -1
     mut val_tid := -1
     mut val_target := ""
     mut val_inner := ""
     if tid >= 0:
         info := get_type_info(tid)
-        if info.kind == TypeKind.Map and info.value_type >= 0:
-            val_tid = info.value_type
-            val_target = ir_type_from_tid(info.value_type)
-            val_inner = ir_optional_inner_type_of_tid(info.value_type)
+        if info.kind == TypeKind.Map:
+            key_tid = info.key_type
+            if info.value_type >= 0:
+                val_tid = info.value_type
+                val_target = ir_type_from_tid(info.value_type)
+                val_inner = ir_optional_inner_type_of_tid(info.value_type)
+    keyed_type := if has_int_keys: "map_int" else: ir_bytes_keyed_type(idx, "map")
     if has_int_keys:
         ir_emit_call0(map_r, "map_new_int", "map_int")
+    elif keyed_type == "map_skey":
+        ir_emit_call0(map_r, "map_new_skey", "map")
     else:
         ir_emit_call0(map_r, "map_new", "map")
-    store_name := ir_map_call("map_insert", if has_int_keys: "map_int" else: ir_bytes_keyed_type(idx, "map"))
+    store_name := ir_map_call("map_insert", keyed_type)
     ir_inflight_push(map_r, "struct")
     for child in node.children:
-        ir_emit_map_entry_insert(map_r, store_name, get_node(child), val_tid, val_target, val_inner, hooks)
+        ir_emit_map_entry_insert(map_r, store_name, get_node(child), key_tid, val_tid, val_target, val_inner, hooks)
     ir_inflight_drop(map_r)
     return map_r
 
@@ -1136,19 +1164,27 @@ pub fn ir_emit_map_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
 pub fn ir_emit_set_literal(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
     set_r := ir_reg()
     # an empty literal carries no element evidence; the checked type
-    # decides between the string and int constructors
+    # decides between the string, int, bytes, and struct/enum constructors
     mut literal_type := ir_literal_expr_type(node, "set")
     checked := ir_checked_type(idx)
     if checked == "set_int" or checked == "set":
         literal_type = ir_bytes_keyed_type(idx, checked)
+    mut elem_tid := -1
+    set_tid := c_get_expr_type(idx)
+    if set_tid >= 0 and get_type_info(set_tid).kind == TypeKind.Set:
+        elem_tid = get_type_info(set_tid).inner
     ir_emit_call0(set_r, ir_set_new_name(literal_type), ir_normalize_collection_target(literal_type))
     ir_inflight_push(set_r, "struct")
     for child in node.children:
         elem_r := hooks.emit_expr(child)
-        ir_emit_call2(ir_reg(), ir_set_call("set_add", literal_type), "void", set_r, elem_r)
-        # a set copies the element bytes into its own storage rather than
-        # keeping the caller's value, so a freshly built element dies right
-        # here
+        if literal_type == "set_skey":
+            resolved_elem_tid := if elem_tid >= 0: elem_tid else: c_get_expr_type(child)
+            (h_r, eq_r) := ir_emit_skey_hash_and_eq(elem_r, resolved_elem_tid)
+            ir_emit_call4(ir_reg(), "set_add_skey", "void", set_r, elem_r, h_r, eq_r)
+        else:
+            ir_emit_call2(ir_reg(), ir_set_call("set_add", literal_type), "void", set_r, elem_r)
+        # a set retains or copies the element into its own storage rather than
+        # taking the caller's count, so a freshly built element dies right here
         ir_release_owned_operand(child, elem_r, ir_infer_type(child))
     ir_inflight_drop(set_r)
     return set_r

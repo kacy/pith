@@ -1,0 +1,166 @@
+# Verify structural ==/!= on List/Map/Set, @derive(Eq, Hash, Debug), seeded Hasher,
+# SecretBytes & @debug(redact) redaction, and cycle depth caps.
+import std.bytes as bytes
+import std.crypto.secret as secret
+import std.hash as hash
+
+@derive(Eq, Hash, Debug)
+struct Point:
+    pub x: Int
+    pub y: Int
+
+@derive(Eq, Debug)
+struct FloatPoint:
+    pub x: Float
+    pub y: Float
+
+@derive(Eq, Debug)
+struct CyclicNode:
+    pub id: Int
+    pub mut next: CyclicNode? = none
+
+@derive(Eq, Hash, Debug)
+struct CompositeKey:
+    pub label: String
+    pub point: Point
+    pub opt: Int?
+    pub pair: (Int, String)
+    pub raw: Bytes
+
+@derive(Eq, Hash, Debug)
+enum Route:
+    Root
+    User(Int)
+    Asset(String, Point)
+
+@derive(Debug)
+struct Credentials:
+    pub user: String
+    @debug(redact)
+    pub api_key: String
+    pub token: secret.SecretBytes
+
+struct PlainHandle:
+    pub id: Int
+
+fn main():
+    # 1. Structural == / != on List, Map, Set (and nested collections)
+    assert([1, 2, 3] == [1, 2, 3])
+    assert([1, 2] != [1, 3])
+    assert([1, 2] != [1, 2, 3])
+    assert([["a", "b"], ["c"]] == [["a", "b"], ["c"]])
+    assert([["a", "b"], ["c"]] != [["a", "b"], ["d"]])
+
+    m1: Map[String, List[Int]] := {"a": [1, 2], "b": [3]}
+    m2: Map[String, List[Int]] := {"b": [3], "a": [1, 2]}
+    m3: Map[String, List[Int]] := {"a": [1, 2], "b": [4]}
+    assert(m1 == m2)
+    assert(m1 != m3)
+
+    s1: Set[String] := {"x", "y"}
+    s2: Set[String] := {"y", "x"}
+    s3: Set[String] := {"x", "z"}
+    assert(s1 == s2)
+    assert(s1 != s3)
+
+    opt_list: List[Int]? := [10, 20]
+    assert(opt_list == [10, 20])
+    assert(opt_list != [10, 21])
+    assert(opt_list != none)
+
+    # 2. @derive(Eq) on structs, including List/Map/Set/Enum containing derived structs
+    p1 := Point(1, 2)
+    p2 := Point(1, 2)
+    p3 := Point(1, 3)
+    assert(p1 == p2)
+    assert(p1 != p3)
+    assert([p1, p3] == [Point(1, 2), Point(1, 3)])
+    assert([p1, p3].contains(Point(1, 3)))
+    assert([p1, p3].index_of(Point(1, 3)) == 1)
+    mp1: Map[String, Point] := {"a": Point(1, 2)}
+    mp2: Map[String, Point] := {"a": Point(1, 2)}
+    assert(mp1 == mp2)
+
+    # Plain structs without @derive(Eq) still compare by identity
+    h1 := PlainHandle(1)
+    h2 := PlainHandle(1)
+    assert(h1 == h1)
+    assert(h1 != h2)
+
+    # NaN != NaN respected even on self-comparison (no blind a == b fast-path for Float structs)
+    nan := 0.0 / 0.0
+    fnan := FloatPoint(nan, 1.0)
+    assert(fnan != fnan)
+    assert(FloatPoint(1.5, 2.5) == FloatPoint(1.5, 2.5))
+
+    # Cyclic @derive(Eq) traps cleanly with depth cap instead of stack overflow
+    c1 := CyclicNode(1)
+    c1.next = c1
+    c2 := CyclicNode(1)
+    c2.next = c2
+    eq_err := isolate_call(fn():
+        _same := c1 == c2
+    )
+    assert(eq_err.contains("equality depth limit exceeded"))
+    # Break cycle so ARC frees cleanly
+    c1.next = none
+    c2.next = none
+
+    # 3. @derive(Hash) + .hash() + seeded std.hash.Hasher (length-prefixed)
+    k1 := CompositeKey("a", Point(3, 4), 7, (1, "x"), bytes.from_string_utf8("hi"))
+    k2 := CompositeKey("a", Point(3, 4), 7, (1, "x"), bytes.from_string_utf8("hi"))
+    k3 := CompositeKey("a", Point(3, 4), none, (1, "x"), bytes.from_string_utf8("hi"))
+    assert(k1 == k2)
+    assert_eq(k1.hash(), k2.hash())
+    assert(k1 != k3)
+    assert(k1.hash() != k3.hash())
+
+    r1 := Route.Asset("img", Point(1, 2))
+    r2 := Route.Asset("img", Point(1, 2))
+    r3 := Route.User(1)
+    assert(r1 == r2)
+    assert_eq(r1.hash(), r2.hash())
+    assert(r1.hash() != r3.hash())
+    assert_eq(Route.Root.hash(), Route.Root.hash())
+
+    # Length-prefixing prevents ("ab", "c") == ("a", "bc") collisions
+    h_ab_c := hash.hasher()
+    h_ab_c.write_string("ab")
+    h_ab_c.write_string("c")
+    h_a_bc := hash.hasher()
+    h_a_bc.write_string("a")
+    h_a_bc.write_string("bc")
+    assert(h_ab_c.finish() != h_a_bc.finish())
+
+    # 4. @derive(Debug), debug(), .debug(), SecretBytes & @debug(redact), depth cap
+    assert_eq(debug(p1), "Point(x: 1, y: 2)")
+    assert_eq(p1.debug(), "Point(x: 1, y: 2)")
+    assert_eq(debug("hi\n\"there\""), "\"hi\\n\\\"there\\\"\"")
+    assert_eq(debug(bytes.from_string_utf8("abc")), "Bytes(len=3)")
+    assert_eq(debug(r1), "Route.Asset(\"img\", Point(x: 1, y: 2))")
+    assert_eq(debug(Route.Root), "Route.Root")
+    assert_eq(debug([1, 2]), "[1, 2]")
+    assert_eq(debug(s1), "\{\"x\", \"y\"\}")
+
+    sec := secret.from_bytes(bytes.from_string_utf8("top-secret-material")) catch secret.from_bytes(bytes.empty()).ok
+    creds := Credentials("ada", "sk-live-999999", sec)
+    dbg_creds := creds.debug()
+    assert_eq(dbg_creds, "Credentials(user: \"ada\", api_key: <redacted>, token: <redacted>)")
+    assert(not dbg_creds.contains("sk-live-999999"))
+    assert(not dbg_creds.contains("top-secret-material"))
+    # String interpolation also redacts SecretBytes and @debug(redact) fields
+    shown := "{creds}"
+    assert(not shown.contains("sk-live-999999"))
+    assert(not shown.contains("top-secret-material"))
+    assert(shown.contains("<redacted>"))
+
+    # Cyclic Debug terminates at depth 64 with "..."
+    cyc := CyclicNode(42)
+    cyc.next = cyc
+    cyc_dbg := cyc.debug()
+    assert(cyc_dbg.starts_with("CyclicNode(id: 42, next: CyclicNode(id: 42, "))
+    assert(cyc_dbg.contains("...)"))
+    assert(cyc_dbg.len() < 4096)
+    cyc.next = none
+
+    print("ok")

@@ -129,6 +129,8 @@ BUILTINS_BY_NAME := {
     "string_split_exact": NEW_TEXT,
     "string_replace": NEW_TEXT,
     "string_substring": NEW_TEXT,
+    "debug_quote_string": NEW_TEXT,
+    "debug_bytes_text": NEW_TEXT,
     "string_char_at": TEXT,
     "string_char_at_strict": TEXT,
     "string_eq": TEXT,
@@ -142,25 +144,36 @@ BUILTINS_BY_NAME := {
     "waitgroup_wait": SYNC,
     "set_new": SETS,
     "set_new_int": SETS,
+    "set_new_skey": SETS,
     "set_len": SETS,
     "set_is_empty": SETS,
     "set_add": SETS,
     "set_add_int": SETS,
     "set_add_bytes": SETS,
+    "set_add_skey": SETS,
     "set_contains": SETS,
     "set_contains_int": SETS,
     "set_contains_bytes": SETS,
+    "set_contains_skey": SETS,
     "set_remove": SETS,
     "set_remove_int": SETS,
     "set_remove_bytes": SETS,
+    "set_remove_skey": SETS,
     "set_clear": SETS,
     "set_copy": SETS,
     "set_to_list": SETS,
     "set_to_list_int": SETS,
     "set_to_list_bytes": SETS,
+    "set_to_list_skey": SETS,
     "set_equal": SETS,
     "set_equal_int": SETS,
+    "set_equal_skey": SETS,
     TABLE_TRACE: TABLE,
+    "hash_seed": TABLE,
+    "hash_mix_int": TABLE,
+    "hash_mix_string": TABLE,
+    "hash_mix_bytes": TABLE,
+    "hash_finish": TABLE,
     "channel_send": CHANNEL,
     "channel_try_send": CHANNEL,
     "channel_recv": CHANNEL,
@@ -183,7 +196,7 @@ BUILTINS_BY_NAME := {
 # the methods of a List that are written in Pith, ...
 LIST_METHODS := ["join", "slice", "copy", "insert", "remove", "sort"]
 # ... what else calls one of these builtins, because it can show a list, a set or a map, ...
-pub SHOWS_VALUES := {"to_string", "assert_eq", "assert_ne"}
+pub SHOWS_VALUES := {"to_string", "assert_eq", "assert_ne", "debug"}
 # ... and the builtins: one for every kind of element that needs its own.
 LIST_BUILTINS := ["list_join", "list_join_int", "list_join_uint", "list_join_float", "list_slice_copy", "list_copy", "list_move_last", "list_remove", "list_sort_copy", "list_sort_uints_copy", "list_sort_floats_copy", "list_sort_strings_copy", "entries_text", "entries_text_int", "entries_text_uint"]
 
@@ -197,7 +210,7 @@ MAP_BUILTINS := [
     "map_replace_span", "map_replace_span_kind", "map_replace_span_owned_kind",
     "map_replace_slice", "map_replace_slice_kind", "map_replace_slice_owned_kind",
     "map_replace_substring", "map_replace_substring_kind", "map_replace_substring_owned_kind",
-    "map_new", "map_new_int", "map_len", "map_is_empty", "map_clear", "map_copy", "map_values", "map_values_borrowed",
+    "map_new", "map_new_int", "map_new_skey", "map_len", "map_is_empty", "map_clear", "map_copy", "map_values", "map_values_borrowed",
     "map_values_for", "map_values_for_ikey",
     "map_find_slots", "map_find_inline_entries", "map_slot_count", "map_put", "map_put_kind", "map_put_owned_kind",
     "map_new_inline", "map_find_substring_inline", "map_find_span_inline", "map_find_slice_inline",
@@ -218,7 +231,9 @@ MAP_KEY_BUILTINS := [
     "map_get_or_insert", "map_get_or_insert_kind", "map_upsert_add",
     "map_try_upsert_add", "map_add_or_insert", "map_remove", "map_take", "map_pop_opt", "map_keys",
     "map_random_key", "map_sample_keys", "map_scan", "map_entries",
-    "map_entries_borrowed",
+    "map_entries_borrowed"
+]
+MAP_INLINE_KEY_BUILTINS := [
     "map_contains_key_inline", "map_find_inline", "map_find_strict_inline", "map_insert_inline_owned",
     "map_insert_inline_copy", "map_replace_inline_owned", "map_replace_inline_copy", "map_remove_inline",
     "map_take_inline", "map_pop_opt_inline", "map_entries_inline", "map_scan_inline"
@@ -246,6 +261,9 @@ fn all_builtins() -> Map[String, String]:
     for name in MAP_BUILTINS:
         all[name] = MAPS
     for name in MAP_KEY_BUILTINS:
+        for key in ["", "_ikey", "_bkey", "_skey"]:
+            all[for_key(name, key)] = MAPS
+    for name in MAP_INLINE_KEY_BUILTINS:
         for key in ["", "_ikey", "_bkey"]:
             all[for_key(name, key)] = MAPS
     # these show a missing key, and one without a sign has another text
@@ -300,8 +318,11 @@ pub fn builtin_modules_of(start: Int, end: Int) -> Set[String]:
         if node.kind == "string_interp" or SHOWS_VALUES.contains(node.value):
             modules.add(LISTS)
             modules.add(TEXT)
+            modules.add(NEW_TEXT)
             modules.add(NUMBERS)
             modules.add(JOINS)
+        if node.kind == "method_call" and node.value == "hash":
+            modules.add(TABLE)
         if (node.kind == "binary" and node.value == "add") or (node.kind == "assignment" and node.value == "+="):
             modules.add(JOINS)
         if node.kind == "index" or node.kind == "for_stmt" or node.kind == "match_expr" or node.kind == "pat_string" or (node.kind == "binary" and ["lt", "lte", "gt", "gte", "eq", "neq"].contains(node.value)):
@@ -351,12 +372,12 @@ pub fn makes_text(name: String) -> Bool:
 pub fn library_builtins() -> List[String]:
     return PITH_BUILTINS.keys().filter(fn(name: String) => LIBRARY_MODULES.contains(PITH_BUILTINS[name])).sort()
 
-# the builtins for a set of numbers, or for one of Strings or Bytes.
+# the builtins for a set of numbers, or for one of Strings, Bytes, or structs/enums.
 pub fn builtins_of_set(has_numbers: Bool) -> List[String]:
     names := builtins_of(SETS)
     if not has_numbers:
         return names.filter(fn(name: String) => not name.ends_with("_int"))
-    return names.filter(fn(name: String) => name.ends_with("_int") or not (names.contains(name + "_int") or name.ends_with("_bytes")))
+    return names.filter(fn(name: String) => name.ends_with("_int") or not (names.contains(name + "_int") or name.ends_with("_bytes") or name.ends_with("_skey")))
 
 # the builtins for a map whose keys are numbers, or are not.
 pub fn builtins_of_map(has_numbers: Bool) -> List[String]:

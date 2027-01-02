@@ -15,8 +15,9 @@ a buffer, including when several tasks run at once. Two cases fall
 outside that guarantee:
 
 - A strong reference cycle with no `weak` edge leaks.
-- Some runtime errors stop the process, such as an index out of range
-  outside a `T!` function or a stack overflow.
+- Some runtime errors stop the process (or the active isolated request in
+  servers), such as an out-of-range index, a missing map key, `.value()` on
+  `none`, a stack overflow, or exceeding the structural equality depth cap.
 
 The compiler refuses programs that would share mutable state between
 tasks, or reach runtime memory they do not own:
@@ -204,8 +205,15 @@ the process. See [docs/failure_isolation.md](docs/failure_isolation.md).
   cannot hang readers (with `fs.open_read_nofollow` adding `O_NOFOLLOW`);
   and file scanning uses chunked positional `pread(2)` instead of `mmap` so
   concurrent file truncation cannot raise `SIGBUS`.
+- Hashing and debug redaction: `Map`, `Set`, `std.hash.Hasher`, and derived
+  `.hash()` methods seed every process from per-process OS randomness (unless
+  `PITH_HASH_SEED` is explicitly set) and length-prefix variable-length fields
+  to prevent HashDoS and cross-field collisions. Derived `Debug` formatting caps
+  recursion at 64 levels, always redacts `std.crypto.secret.SecretBytes`, and
+  supports `@debug(redact)` on sensitive struct fields.
 - JSON and YAML: `std.json` enforces strict RFC 8259 syntax, UTF-8 validity,
-  and nesting caps (`MAX_PARSE_DEPTH = 128`, `MAX_ENCODE_DEPTH = 256`), and is
+  and nesting caps (`MAX_PARSE_DEPTH = 128`, `MAX_ENCODE_DEPTH = 256`), supports
+  `@json(deny_unknown)` for strict decoding, and is
   checked against all 340 `test_parsing` and `test_transform` cases in
   `nst/JSONTestSuite` (`make json-conformance-gate` and
   `make json-conformance-asan-gate`).

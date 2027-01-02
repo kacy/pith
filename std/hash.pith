@@ -12,6 +12,7 @@
 import std.bytes as bytes
 import std.bits as bits
 import std.encoding as encoding
+from std.runtime.table import hash_seed, hash_mix_int, hash_mix_string, hash_mix_bytes, hash_finish
 
 # mask32, rotate_right and add32 serve the *_reference definitions, which
 # are kept as they shipped; the kernels call std.bits directly.
@@ -1173,6 +1174,37 @@ pub fn md5_hex(input: Bytes) -> String:
 # hash a utf-8 string with MD5 (RFC 1321).
 pub fn md5_string(input: String) -> String:
     return md5(bytes.from_string_utf8(input))
+
+# Incremental non-cryptographic hasher seeded with the runtime's per-process random
+# hash keys (or PITH_HASH_SEED when set). Strings and Bytes are length-prefixed so
+# adjacent variable-length fields cannot collide on boundary shifts.
+pub struct Hasher:
+    mut state: Int
+
+# Create a new Hasher seeded from the process hash keys.
+pub fn hasher() -> Hasher:
+    return Hasher(state: hash_seed())
+
+impl Hasher:
+    # Mix a 64-bit integer into the hash state.
+    pub fn write_int(value: Int):
+        self.state = hash_mix_int(self.state, value)
+
+    # Mix a boolean into the hash state.
+    pub fn write_bool(value: Bool):
+        self.state = hash_mix_int(self.state, if value: 1 else: 0)
+
+    # Mix a length-prefixed String into the hash state.
+    pub fn write_string(value: String):
+        self.state = hash_mix_string(self.state, value)
+
+    # Mix a length-prefixed Bytes value into the hash state.
+    pub fn write_bytes(value: Bytes):
+        self.state = hash_mix_bytes(self.state, value)
+
+    # Finalize and return the 64-bit hash value.
+    pub fn finish() -> Int:
+        return hash_finish(self.state)
 
 test "sha256 hashes bytes and strings":
     data := bytes.from_string_utf8("hello")

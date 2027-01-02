@@ -1,0 +1,298 @@
+import std.bytes as bytes
+
+@derive(Eq, Hash, Debug)
+enum Kind:
+    Alpha
+    Beta
+
+@derive(Eq, Hash, Debug)
+struct Point:
+    pub x: Int
+    pub y: Int
+
+@derive(Eq, Hash, Debug)
+struct Key:
+    pub name: String
+    pub tag: Bytes
+    pub pt: Point
+    pub opt: Int?
+    pub pair: (Int, Bool)
+    pub kind: Kind
+
+@derive(Eq, Hash, Debug)
+enum Route:
+    Root
+    Static(String)
+    Param(String, Int)
+
+guard drop_mu:
+    mut dropped_ids: List[Int] := []
+
+@derive(Eq, Hash)
+struct TrackedKey:
+    pub id: Int
+
+impl Drop for TrackedKey:
+    fn drop():
+        locked drop_mu:
+            dropped_ids.push(self.id)
+
+struct Bag:
+    pub counts: Map[Point, Int] = {}
+    pub seen: Set[Point] = {}
+
+guard shared_mu:
+    mut shared_map: Map[Key, Int] := {}
+
+fn make_key(n: Int) -> Key:
+    return Key(
+        name: "k{n}",
+        tag: bytes.from_string_utf8("b{n}"),
+        pt: Point(x: n, y: n * 2),
+        opt: if n % 2 == 0: n else: none,
+        pair: (n, n % 2 == 0),
+        kind: if n % 2 == 0: Kind.Alpha else: Kind.Beta
+    )
+
+fn lookup_missing(m: Map[Point, Int]) -> Int:
+    return m[Point(x: 999, y: 999)]
+
+fn test_basic_map_ops():
+    # Literal + structural lookup with freshly allocated equal keys.
+    mut m := {Point(x: 1, y: 2): 10, Point(x: 3, y: 4): 20}
+    assert_eq(m.len(), 2)
+    assert(not m.is_empty())
+    assert(m.contains_key(Point(x: 1, y: 2)))
+    assert(not m.contains_key(Point(x: 9, y: 9)))
+    assert_eq(m[Point(x: 1, y: 2)], 10)
+    assert_eq(m.get(Point(x: 3, y: 4)).value(), 20)
+    assert(m.get(Point(x: 9, y: 9)) == none)
+    assert_eq(m.get_default(Point(x: 9, y: 9), -1), -1)
+
+    # Index assign, compound assign, fused count-if, get_or_insert, replace, pop, take, remove.
+    m[Point(x: 1, y: 2)] += 5
+    assert_eq(m[Point(x: 1, y: 2)], 15)
+    p5 := Point(x: 5, y: 6)
+    if m.contains_key(p5):
+        m[p5] += 1
+    else:
+        m[p5] = 100
+    assert_eq(m[Point(x: 5, y: 6)], 100)
+    if m.contains_key(p5):
+        m[p5] += 7
+    else:
+        m[p5] = 1
+    assert_eq(m[Point(x: 5, y: 6)], 107)
+
+    # Fused if-let update on struct-keyed map.
+    if let v = m.get(p5):
+        m[p5] = v + 3
+    assert_eq(m[Point(x: 5, y: 6)], 110)
+
+    assert_eq(m.get_or_insert(Point(x: 7, y: 8), 70), 70)
+    assert_eq(m.get_or_insert(Point(x: 7, y: 8), 99), 70)
+    assert_eq(m.replace(Point(x: 7, y: 8), 75).value(), 70)
+    assert(m.replace(Point(x: 8, y: 9), 85) == none)
+    assert_eq(m.pop(Point(x: 8, y: 9)).value(), 85)
+    assert(m.pop(Point(x: 8, y: 9)) == none)
+    assert_eq(m.take(Point(x: 7, y: 8)), 75)
+    m.remove(Point(x: 3, y: 4))
+    assert_eq(m.len(), 2)
+
+    # Missing key traps cleanly.
+    err := isolate_call(fn() -> Int => lookup_missing(m))
+    assert(err.contains("map key not found"))
+
+    # Keys, values, for loops, copy, equality, scan, random_key, sample_keys.
+    mut key_sum := 0
+    mut val_sum := 0
+    for k, v in m:
+        key_sum += k.x + k.y
+        val_sum += v
+    assert_eq(key_sum, (1 + 2) + (5 + 6))
+    assert_eq(val_sum, 15 + 110)
+
+    mut only_val_sum := 0
+    for _, v in m:
+        only_val_sum += v
+    assert_eq(only_val_sum, 125)
+
+    mut only_key_sum := 0
+    for k in m:
+        only_key_sum += k.x
+    assert_eq(only_key_sum, 6)
+
+    c := m.copy()
+    assert(c == m)
+    c[Point(x: 9, y: 10)] = 999
+    assert(c != m)
+    assert_eq(m.len(), 2)
+    assert_eq(c.len(), 3)
+
+    if let rk = c.random_key():
+        assert(c.contains_key(rk))
+    else:
+        assert(false)
+    sampled := c.sample_keys(2)
+    assert_eq(sampled.len(), 2)
+    for sk in sampled:
+        assert(c.contains_key(sk))
+
+    # Cursor scan iterates every pair exactly once.
+    mut cursor := 0
+    mut scanned := 0
+    mut scan_sum := 0
+    while true:
+        (next_c, batch) := c.scan(cursor, 2)
+        for pair in batch:
+            scanned += 1
+            scan_sum += pair.1
+        if next_c == 0:
+            break
+        cursor = next_c
+    assert_eq(scanned, 3)
+    assert_eq(scan_sum, 15 + 110 + 999)
+
+    m.clear()
+    assert_eq(m.len(), 0)
+    assert(m.is_empty())
+
+fn test_rc_values_and_nested_keys():
+    mut labels: Map[Key, String] := {}
+    k1 := make_key(1)
+    k2 := make_key(2)
+    labels[k1] = "first"
+    labels[k2] = "second"
+    assert_eq(labels[make_key(1)], "first")
+    assert_eq(labels[make_key(2)], "second")
+    old := labels.replace(make_key(1), "updated")
+    assert_eq(old.value(), "first")
+    assert_eq(labels.get_or_insert(make_key(3), "third"), "third")
+    assert_eq(labels.pop(make_key(2)).value(), "second")
+    assert_eq(labels.len(), 2)
+
+    mut nested: Map[Point, List[String]] := {}
+    nested[Point(x: 1, y: 1)] = ["a", "b"]
+    nested[Point(x: 2, y: 2)] = ["c"]
+    assert(nested == {Point(x: 2, y: 2): ["c"], Point(x: 1, y: 1): ["a", "b"]})
+    assert(nested != {Point(x: 1, y: 1): ["a", "x"], Point(x: 2, y: 2): ["c"]})
+
+    # Struct field default empty Map/Set with struct keys.
+    bag := Bag()
+    bag.counts[Point(x: 4, y: 5)] = 42
+    bag.seen.add(Point(x: 4, y: 5))
+    assert_eq(bag.counts[Point(x: 4, y: 5)], 42)
+    assert(bag.seen.contains(Point(x: 4, y: 5)))
+
+fn test_enum_keys_and_sets():
+    mut routes: Map[Route, String] := {}
+    routes[Route.Root] = "home"
+    routes[Route.Static("/about")] = "about"
+    routes[Route.Param("/users", 42)] = "user42"
+    assert_eq(routes[Route.Root], "home")
+    assert_eq(routes[Route.Static("/about")], "about")
+    assert_eq(routes[Route.Param("/users", 42)], "user42")
+    assert(routes.get(Route.Param("/users", 43)) == none)
+
+    mut s1 := {Point(x: 1, y: 2), Point(x: 3, y: 4), Point(x: 1, y: 2)}
+    assert_eq(s1.len(), 2)
+    assert(s1.contains(Point(x: 1, y: 2)))
+    assert(not s1.contains(Point(x: 9, y: 9)))
+
+    mut s2: Set[Point] := {}
+    s2.add(Point(x: 3, y: 4))
+    s2.add(Point(x: 1, y: 2))
+    assert(s1 == s2)
+    s2.add(Point(x: 5, y: 6))
+    assert(s1 != s2)
+    s2.remove(Point(x: 5, y: 6))
+    assert(s1 == s2)
+
+    mut sx := 0
+    for p in s1:
+        sx += p.x
+    assert_eq(sx, 4)
+
+    mut rset: Set[Route] := {Route.Root, Route.Static("/hi"), Route.Param("/id", 9)}
+    assert(rset.contains(Route.Root))
+    assert(rset.contains(Route.Param("/id", 9)))
+    rset.remove(Route.Static("/hi"))
+    assert_eq(rset.len(), 2)
+
+    # Debug and Display formatting on single-entry struct-keyed Map and Set.
+    one_map := {Point(x: 1, y: 2): 9}
+    assert_eq(debug(one_map), "\{Point(x: 1, y: 2): 9\}")
+    assert("{one_map}".contains("9"))
+    one_set := {Point(x: 1, y: 2)}
+    assert_eq(debug(one_set), "\{Point(x: 1, y: 2)\}")
+    assert("{one_set}".contains("1"))
+
+fn test_growth_and_drop_soundness():
+    mut big: Map[Point, Int] := {}
+    for i in 0..1200:
+        big[Point(x: i, y: i * 3)] = i * 10
+    assert_eq(big.len(), 1200)
+    for i in 0..1200:
+        if i % 2 == 0:
+            big.remove(Point(x: i, y: i * 3))
+    assert_eq(big.len(), 600)
+    for i in 0..1200:
+        if i % 2 == 0:
+            assert(not big.contains_key(Point(x: i, y: i * 3)))
+        else:
+            assert_eq(big[Point(x: i, y: i * 3)], i * 10)
+    big_copy := big.copy()
+    assert(big_copy == big)
+    for i in 1200..1500:
+        big[Point(x: i, y: i * 3)] = i * 10
+    assert_eq(big.len(), 900)
+    assert_eq(big_copy.len(), 600)
+
+    # Key Drop runs exactly once per key on remove and clear/drop.
+    locked drop_mu:
+        dropped_ids = []
+    mut tm: Map[TrackedKey, Int] := {}
+    tm[TrackedKey(id: 1)] = 10
+    tm[TrackedKey(id: 2)] = 20
+    tm.remove(TrackedKey(id: 1))
+    locked drop_mu:
+        assert(dropped_ids.contains(1))
+    tm.clear()
+    locked drop_mu:
+        assert(dropped_ids.contains(2))
+
+fn check_shared_collections(m: Map[Key, String], s: Set[Route]) -> Bool:
+    return m[make_key(10)] == "ten" and m[make_key(20)] == "twenty" and s.contains(Route.Param("/p", 5))
+
+fn fill_shared_worker(worker: Int) -> Int:
+    for i in 0..50:
+        k := make_key(worker * 100 + i)
+        locked shared_mu:
+            shared_map[k] = worker * 100 + i
+    return 1
+
+fn test_concurrent_sharing():
+    # Pass a struct-keyed map and set across spawn boundaries (exercises trace_table).
+    m := {make_key(10): "ten", make_key(20): "twenty"}
+    s := {Route.Root, Route.Param("/p", 5)}
+    t1 := spawn check_shared_collections(m, s)
+    assert(await t1)
+
+    # Insert newly allocated local struct keys into a guarded shared map across tasks
+    # (exercises pith_share_into in add_skey_entry).
+    mut tasks: List[Task[Int]] := []
+    for w in 0..4:
+        tasks.push(spawn fill_shared_worker(w))
+    for task in tasks:
+        assert_eq(await task, 1)
+    locked shared_mu:
+        assert_eq(shared_map.len(), 200)
+        assert_eq(shared_map[make_key(349)], 349)
+
+fn main():
+    test_basic_map_ops()
+    test_rc_values_and_nested_keys()
+    test_enum_keys_and_sets()
+    test_growth_and_drop_soundness()
+    test_concurrent_sharing()
+    print("ok")

@@ -1,0 +1,248 @@
+# Verify @json field/struct/enum attributes and payload-carrying enum encode/decode.
+import std.json as json
+import std.bytes as bytes
+import std.crypto.secret as secret
+
+@json(deny_unknown)
+struct User:
+    @json(rename = "user_id")
+    pub id: Int
+    @json(rename = "display-name")
+    pub name: String
+    @json(omit_empty)
+    pub bio: String = ""
+    @json(omit_empty)
+    pub nick: String? = none
+    @json(omit_empty)
+    pub tags: List[String] = []
+    @json(omit_empty)
+    pub meta: Map[String, Int] = {}
+    pub count: Int = 0
+    pub active: Bool = false
+    @json(skip)
+    token: secret.SecretBytes? = none
+    @json(skip)
+    pub cached_score: Int = 99
+    guard mu:
+        @json(skip)
+        mut hits: Int = 0
+
+struct SpecialKeys:
+    @json(rename = "a\"b")
+    pub quoted: Int
+    @json(rename = "x\\y")
+    pub slash: String
+    @json(rename = "名前")
+    pub utf8_name: String
+
+struct AllOmitted:
+    @json(omit_empty)
+    pub a: String = ""
+    @json(omit_empty)
+    pub b: Int? = none
+    @json(omit_empty)
+    pub c: List[Int] = []
+
+struct EncodeOnlySkip:
+    pub name: String
+    @json(skip)
+    secret_id: Int
+
+enum Event:
+    Ping
+    @json(rename = "msg")
+    Message(String)
+    Move(Int, Int, String)
+    MaybeNote(String?)
+
+@json(tag = "type", content = "data")
+enum AdjEvent:
+    @json(rename = "quit")
+    Quit
+    Text(String)
+    Pair(Int, String)
+    Opt(Int?)
+
+@json(deny_unknown)
+struct InnerStrict:
+    pub label: String
+
+@json(deny_unknown)
+struct ClickData:
+    @json(rename = "pos_x")
+    pub x: Int
+    @json(omit_empty)
+    pub note: String = ""
+    @json(skip)
+    local_only: Int = 7
+    pub inner: InnerStrict? = none
+
+struct EmptyPayload:
+    @json(omit_empty)
+    pub opt: String = ""
+
+@json(tag = "kind")
+enum IntEvent:
+    @json(rename = "idle")
+    Idle
+    Click(ClickData)
+    Empty(EmptyPayload)
+
+enum Expr:
+    Lit(Int)
+    Neg(Expr)
+    Add(List[Expr])
+
+enum Boxed[T]:
+    Nothing
+    One(T)
+
+fn dec[T](r: T!json.JsonDecodeError) -> T:
+    assert(r.is_ok)
+    return r.ok
+
+fn run() -> Bool!:
+    # 1. Struct rename, omit_empty, skip, SecretBytes, guard auto-skip, deny_unknown
+    sec := secret.from_bytes(bytes.from_string_utf8("super-secret-token"))!
+    u0 := User(id: 7, name: "ada", token: sec)
+    enc0 := json.encode_value(u0)!
+    assert(not enc0.contains("super-secret-token"))
+    assert_eq(enc0, "\{\"user_id\":7,\"display-name\":\"ada\",\"count\":0,\"active\":false\}")
+    dec0 := dec(json.decode_text[User](enc0))
+    assert_eq(dec0.id, 7)
+    assert_eq(dec0.name, "ada")
+    assert_eq(dec0.bio, "")
+    assert_eq(dec0.nick, none)
+    assert_eq(dec0.tags.len(), 0)
+    assert_eq(dec0.meta.len(), 0)
+    assert_eq(dec0.count, 0)
+    assert_eq(dec0.active, false)
+    assert_eq(dec0.cached_score, 99)
+
+    # Non-empty omit_empty fields ARE written, and some("") stays written on Optional
+    u1 := User(id: 8, name: "lin", bio: "hi", nick: "", tags: ["a"], meta: {"k": 1}, count: 0, active: false)
+    enc1 := json.encode_value(u1)!
+    assert_eq(enc1, "\{\"user_id\":8,\"display-name\":\"lin\",\"bio\":\"hi\",\"nick\":\"\",\"tags\":[\"a\"],\"meta\":\{\"k\":1\},\"count\":0,\"active\":false\}")
+    dec1 := dec(json.decode_text[User](enc1))
+    assert_eq(dec1.bio, "hi")
+    assert_eq(dec1.nick.unwrap_or("missing"), "")
+    assert_eq(dec1.tags, ["a"])
+    assert_eq(dec1.meta["k"], 1)
+
+    # deny_unknown rejects both original field names and unknown keys (fast and DOM paths)
+    bad_orig := json.decode_text[User]("\{\"id\":1,\"display-name\":\"x\"\}")
+    assert(bad_orig.is_err)
+    bad_extra := json.decode_text[User]("\{\"user_id\":1,\"display-name\":\"x\",\"extra\":true\}")
+    assert(bad_extra.is_err)
+    assert(bad_extra.err.message.contains("unknown field 'extra'"))
+    # Skipped field passed on the wire is also unknown under deny_unknown
+    bad_skip := json.decode_text[User]("\{\"user_id\":1,\"display-name\":\"x\",\"cached_score\":12\}")
+    assert(bad_skip.is_err)
+
+    # Special wire keys (quotes, backslashes, UTF-8)
+    sk := SpecialKeys(quoted: 11, slash: "ok", utf8_name: "pith")
+    sk_enc := json.encode_value(sk)!
+    sk_dec := dec(json.decode_text[SpecialKeys](sk_enc))
+    assert_eq(sk_dec.quoted, 11)
+    assert_eq(sk_dec.slash, "ok")
+    assert_eq(sk_dec.utf8_name, "pith")
+
+    # All-omitted struct encodes cleanly to "{}"
+    assert_eq(json.encode_value(AllOmitted())!, "\{\}")
+
+    # Encode-only struct with @json(skip) field without default
+    assert_eq(json.encode_value(EncodeOnlySkip("open", 12345))!, "\{\"name\":\"open\"\}")
+
+    # 2. Externally tagged payload-carrying enum
+    e_ping := Event.Ping
+    assert_eq(json.encode_value(e_ping)!, "\"Ping\"")
+    assert_eq(dec(json.decode_text[Event]("\"Ping\"")), Event.Ping)
+
+    e_msg := Event.Message("hello")
+    assert_eq(json.encode_value(e_msg)!, "\{\"msg\":\"hello\"\}")
+    assert_eq(dec(json.decode_text[Event]("\{\"msg\":\"hello\"\}")), Event.Message("hello"))
+
+    e_move := Event.Move(3, 4, "north")
+    assert_eq(json.encode_value(e_move)!, "\{\"Move\":[3,4,\"north\"]\}")
+    assert_eq(dec(json.decode_text[Event]("\{\"Move\":[3,4,\"north\"]\}")), Event.Move(3, 4, "north"))
+
+    assert_eq(json.encode_value(Event.MaybeNote(none))!, "\{\"MaybeNote\":null\}")
+    assert_eq(dec(json.decode_text[Event]("\{\"MaybeNote\":null\}")), Event.MaybeNote(none))
+    assert_eq(dec(json.decode_text[Event]("\{\"MaybeNote\":\"ok\"\}")), Event.MaybeNote("ok"))
+
+    # External tagging error cases + partial decode cleanup (allocated string then bad int)
+    assert(json.decode_text[Event]("\{\}").is_err)
+    assert(json.decode_text[Event]("\{\"msg\":\"a\",\"Move\":[1,2,\"n\"]\}").is_err)
+    assert(json.decode_text[Event]("\{\"msg\":\"a\",\"msg\":\"b\"\}").is_err)
+    assert(json.decode_text[Event]("\{\"Move\":[1,2]\}").is_err)
+    assert(json.decode_text[Event]("\{\"Move\":[1,2,99]\}").is_err)
+    assert(json.decode_text[Event]("\{\"Ping\":null\}").is_err)
+    assert(json.decode_text[Event]("\"Message\"").is_err)
+
+    # 3. Adjacently tagged enum
+    assert_eq(json.encode_value(AdjEvent.Quit)!, "\{\"type\":\"quit\"\}")
+    assert_eq(dec(json.decode_text[AdjEvent]("\{\"type\":\"quit\"\}")), AdjEvent.Quit)
+
+    assert_eq(json.encode_value(AdjEvent.Text("hi"))!, "\{\"type\":\"Text\",\"data\":\"hi\"\}")
+    assert_eq(dec(json.decode_text[AdjEvent]("\{\"type\":\"Text\",\"data\":\"hi\"\}")), AdjEvent.Text("hi"))
+
+    assert_eq(json.encode_value(AdjEvent.Pair(5, "five"))!, "\{\"type\":\"Pair\",\"data\":[5,\"five\"]\}")
+    assert_eq(dec(json.decode_text[AdjEvent]("\{\"type\":\"Pair\",\"data\":[5,\"five\"]\}")), AdjEvent.Pair(5, "five"))
+
+    assert_eq(json.encode_value(AdjEvent.Opt(none))!, "\{\"type\":\"Opt\",\"data\":null\}")
+    assert_eq(dec(json.decode_text[AdjEvent]("\{\"type\":\"Opt\",\"data\":null\}")), AdjEvent.Opt(none))
+    assert_eq(dec(json.decode_text[AdjEvent]("\{\"type\":\"Opt\"\}")), AdjEvent.Opt(none))
+    assert_eq(dec(json.decode_text[AdjEvent]("\{\"type\":\"Opt\",\"data\":42\}")), AdjEvent.Opt(42))
+
+    # Adjacent error cases
+    assert(json.decode_text[AdjEvent]("\"quit\"").is_err)
+    assert(json.decode_text[AdjEvent]("\{\"type\":\"Text\"\}").is_err)
+    assert(json.decode_text[AdjEvent]("\{\"type\":\"Pair\",\"data\":[5,6]\}").is_err)
+
+    # 4. Internally tagged enum
+    assert_eq(json.encode_value(IntEvent.Idle)!, "\{\"kind\":\"idle\"\}")
+    assert_eq(dec(json.decode_text[IntEvent]("\{\"kind\":\"idle\"\}")), IntEvent.Idle)
+
+    c0 := IntEvent.Click(ClickData(x: 10, inner: InnerStrict("btn")))
+    c0_enc := json.encode_value(c0)!
+    assert_eq(c0_enc, "\{\"kind\":\"Click\",\"pos_x\":10,\"inner\":\{\"label\":\"btn\"\}\}")
+    c0_dec := dec(json.decode_text[IntEvent](c0_enc))
+    match c0_dec:
+        IntEvent.Click(cd) =>
+            assert_eq(cd.x, 10)
+            assert_eq(cd.note, "")
+            assert_eq(cd.local_only, 7)
+            assert_eq(cd.inner.value().label, "btn")
+        _ => assert(false)
+
+    # All-omitted payload struct in internal tagging has no trailing comma
+    assert_eq(json.encode_value(IntEvent.Empty(EmptyPayload()))!, "\{\"kind\":\"Empty\"\}")
+
+    # deny_unknown on internally tagged payload allows "kind" on outer struct,
+    # rejects unknown keys on outer struct, AND still rejects "kind" on nested InnerStrict!
+    assert(json.decode_text[IntEvent]("\{\"kind\":\"Click\",\"pos_x\":1,\"bogus\":2\}").is_err)
+    assert(json.decode_text[IntEvent]("\{\"kind\":\"Click\",\"pos_x\":1,\"inner\":\{\"label\":\"a\",\"kind\":\"leak\"\}\}").is_err)
+
+    # 5. Recursive enum round-trip and depth cap
+    expr := Expr.Add([Expr.Lit(1), Expr.Neg(Expr.Add([Expr.Lit(2), Expr.Lit(3)]))])
+    expr_enc := json.encode_value(expr)!
+    assert_eq(expr_enc, "\{\"Add\":[\{\"Lit\":1\},\{\"Neg\":\{\"Add\":[\{\"Lit\":2\},\{\"Lit\":3\}]\}\}]\}")
+    assert_eq(dec(json.decode_text[Expr](expr_enc)), expr)
+
+    # Depth cap on recursive enum decode (> 128)
+    deep := "\{\"Neg\":".repeat(140) + "\{\"Lit\":1\}" + "\}".repeat(140)
+    assert(json.decode_text[Expr](deep).is_err)
+
+    # 6. Generic enum + containers of enums
+    b_list := [Boxed[Int].Nothing, Boxed[Int].One(42)]
+    b_enc := json.encode_value(b_list)!
+    assert_eq(b_enc, "[\"Nothing\",\{\"One\":42\}]")
+    assert_eq(dec(json.decode_text[List[Boxed[Int]]](b_enc)), b_list)
+    return true
+
+fn main():
+    r := run()
+    if r.is_err:
+        print("ERR: " + r.err)
+        exit(1)
+    print("ok")

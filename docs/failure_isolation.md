@@ -77,9 +77,11 @@ The error and the trace never go to the client. To turn the trace off, set
 - A `WaitGroup` counter overflow
 - A stack overflow in compiled Pith code (on x86-64 and ARM64 Linux and macOS)
 - An allocation or layout failure inside the runtime allocator
+- Recursive structural equality exceeding its depth cap (`256` levels)
 
-An index or key error inside a `T!` function is an ordinary failure, so you can
-`catch` it. [When things go wrong](book/failure.md) explains the difference.
+Indexing (`xs[i]`, `m[k]`) and `.value()` / `.ok` / `.err` always trap on a miss,
+both inside and outside `T!` functions. Use `.get(...)` when absence is expected.
+[When things go wrong](book/failure.md) covers the basics.
 
 ## What still ends the process
 

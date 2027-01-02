@@ -7,23 +7,24 @@
 from ast import Node, extern_library, get_node, node_kind, node_value
 from checker import c_argument_widens, c_argument_widens_to_result, c_get_expr_type, c_is_interface_value_type, wrapping_conversion_target
 from checker_tables import c_has_expr_type, called_declaration
-from types import TypeKind, TID_BYTES, TID_FLOAT, TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, is_integer_type, lookup_type_id
+from types import TypeKind, TID_BYTES, TID_FLOAT, TID_INT8, TID_INT16, TID_INT32, TID_UINT, TID_UINT8, TID_UINT16, TID_UINT32, TID_UINT64, TID_POINTER, TID_STRING, get_type_info, get_type_name, is_integer_type, lookup_type_id
 from ir_common import ir_method_symbol, ir_unpack_field_index
 from ir_metadata import ir_builtin_result_retkind, ir_is_bool_returning_method, ir_is_list_type, ir_is_map_type, ir_is_void_method, ir_map_call, ir_method_emit_name, ir_obj_type_is_primitive, ir_opt_getter_pair_name, ir_primitive_method_call_name
 from ir_builder import ir_emit, ir_label, ir_load_slot, ir_new_temp_name, ir_reg, ir_zero_reg
 from ir_state import IrEmitHooks, ir_boxed_enums, ir_current_arc_func, ir_current_global_symbol, ir_current_module_path, ir_fn_arg_lambda_symbols, ir_getter_consumed_idx, ir_global_slot_names, ir_inflight_drop, ir_inflight_pop, ir_inflight_push, ir_lambda_borrows_captures, ir_lambda_on_stack, ir_last_lambda_symbol, ir_loop_var_slot, ir_opt_pair_consumed_idx, ir_opt_pair_flag_regs, ir_opt_pair_kinds, ir_opt_pair_val_regs, ir_optional_tuple_dtor_needed, ir_rcall_current_idx, ir_rcall_defer_idx, ir_rcall_flag_reg, ir_rcall_pair_ready, ir_rcall_val_reg, ir_result_arg_release_sigs, ir_struct_field_index_lookup, ir_struct_field_lookup, ir_tuple_stack_cascade_sigs, ir_var_types, ir_array_call_idx, ir_array_target
 from ir_types import ir_checked_type, ir_function_return_kind, ir_is_declared_callable, ir_list_element_kind, ir_list_element_tid, ir_rc_kind, ir_rc_kind_for_tid, ir_retkind, ir_strip_type_args, ir_struct_base_name, ir_type_from_tid
 from ir_symbols import ResolvedCallee, ir_imported_closure_slot_kind, ir_is_generic_function_name, ir_is_generic_method_name, ir_plain_method_name, ir_resolve_module_alias_method_call_name, ir_resolve_static_callee
-from ir_arrays import ir_array_until_use, ir_emit_array_list, ir_end_struct_use, ir_is_array, ir_use_struct_of
-from ir_primitives import ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_callc_text, ir_emit_float_binary, ir_emit_label, ir_emit_opt_shell_release, ir_emit_optional_attach_dtor, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_rc_kind, ir_emit_int_literal_text, ir_emit_call2, ir_emit_getter_pair, ir_emit_map_find, ir_emit_ok_result_tuple
+from ir_arrays import ir_array_until_use, ir_emit_array_get, ir_emit_array_list, ir_end_struct_use, ir_is_array, ir_use_struct_of
+from ir_primitives import ir_call_arg_expr_index, ir_count_opt_payload, ir_emit_call1, ir_emit_call3, ir_emit_call4, ir_emit_call_text, ir_emit_callc_text, ir_emit_float_binary, ir_emit_label, ir_emit_opt_shell_release, ir_emit_optional_attach_dtor, ir_emit_optional_none_value, ir_emit_optional_some_value, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_simple_binary, ir_emit_skey_hash_and_eq, ir_join_arg_regs, ir_method_call_arg_regs, ir_optional_flag_field, ir_optional_value_as, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_result_field_rc_kind, ir_emit_int_literal_text, ir_emit_call2, ir_emit_getter_pair, ir_emit_map_find, ir_emit_ok_result_tuple
 from ir_collections_ops import ir_emit_list_contains_from_index, ir_emit_list_filter_loop, ir_emit_list_index_search_loop, ir_emit_list_is_empty, ir_emit_list_map_loop, ir_emit_list_missing_index_result, ir_emit_list_reduce_loop
 from ir_extern import ir_emit_address_of, ir_emit_c_call, ir_emit_function_pointer, ir_emit_pointer_method
 from ir_storage_emit import ir_emit_element_tag_const, ir_emit_new_list, ir_emit_tls_load, ir_name_is_func_local, ir_name_is_threadlocal
-from ir_type_infer import MAP_GET_OR_INSERTS, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_devirtualized_lambda_target, ir_infer_type, ir_is_map_insert, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_lookup_impl_method_for, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_queue_generic_call, ir_rc_kind_for_expr, ir_specialize_static_callee, ir_store_of, ir_temp_name, ir_tuple_elem_code, ir_variant_receiver_enum_name, ir_wrap_to_tid
+from ir_type_infer import MAP_GET_OR_INSERTS, ir_checked_struct_field_index, ir_bound_fn_target, ir_call_retkind_for_name, ir_call_returns_pair, ir_callee_is_function_expr, ir_callee_uses_result_abi, ir_devirtualized_lambda_target, ir_infer_type, ir_is_map_insert, ir_is_unsigned_word, ir_is_channel_send_name, ir_legacy_call_result_wraps, ir_lookup_impl_method_for, ir_lookup_impl_method_name, ir_method_call_arg_expr, ir_method_call_is_closure_field, ir_method_receiver_type, ir_queue_generic_call, ir_rc_kind_for_expr, ir_specialize_static_callee, ir_store_of, ir_temp_name, ir_tuple_elem_code, ir_variant_receiver_enum_name, ir_wrap_to_tid
 from ir_analysis import ir_call_needs_no_pins, ir_callee_runs_user_code, ir_later_operands_drop, ir_local_closure_arg_positions, ir_result_arg_release_helper_name, ir_subtree_keeps_storage, ir_tuple_cascade_signature, ir_tuple_stack_cascade_helper_name
-from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_generic_instance, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
+from ir_rc_lifecycle import ir_arg_pin_kind, ir_attach_result_box_dtor, ir_bind_generic_instance, ir_call_operand_exprs, ir_emit_release_result_error, ir_emit_result_box_release, ir_emit_result_box_unshare, ir_expr_is_borrowed, ir_expr_is_fresh_optional_shell, ir_extraction_operand_class, ir_field_receiver_is_owned_temp, ir_fn_arg_bindings, ir_higher_order_fn_may_drop, ir_higher_order_walk_done, ir_higher_order_walk_list, ir_higher_order_walk_list_owned, ir_inflight_pop_n, ir_method_result_retains_over_args, ir_optional_subject_is_owned, ir_owned_receiver_getter_payload_kind, ir_pin_arg_inflight, ir_pin_inflight, ir_pin_operand, ir_release_fresh_arg, ir_release_fresh_operand, ir_release_fresh_result_arg, ir_release_owned_args, ir_release_owned_method_args, ir_release_owned_operand, ir_runtime_opt_producer_payload_kind, ir_unpin_args, ir_unpin_inflight
+from ir_derive_emit import ir_emit_debug_value, ir_emit_hash_value
 from ir_display_emit import ir_emit_result_value_to_string
-from ir_dtors_tracers import ir_emit_boxing_call, ir_emit_inline_struct_dtor_or_zero, ir_emit_share_expr, ir_emit_share_into_inline_struct, ir_emit_share_into_map, ir_emit_share_reg, ir_emit_tuple_dtor_for_sig
+from ir_dtors_tracers import ir_emit_boxing_call, ir_emit_inline_struct_dtor_or_zero, ir_emit_share_expr, ir_emit_share_into, ir_emit_share_into_inline_struct, ir_emit_share_into_map, ir_emit_share_reg, ir_emit_tuple_dtor_for_sig
 from ir_inline_maps import IrInlineMapInfo, ir_inline_map_info, ir_inline_maps_trace_enabled
 from ir_synth_helpers import ir_emit_devirtualized_call, ir_emit_index_search_to_optional, ir_emit_result_reg_call, ir_take_result_pair, ir_emit_wrapped_legacy_result, ir_interface_method_names, ir_push_channel_ctor_args, ir_wrap_legacy_call_result
 from ir_test_emit import ir_emit_assert, ir_emit_assert_eq
@@ -260,21 +261,47 @@ fn ir_end_map_method(mname: String, exprs: List[Int], regs: List[Int], pins: Lis
     if mname != "remove" and mname != "insert" and not ir_expr_is_borrowed(exprs[0]):
         ir_rc_release_reg(regs[0], "struct")
 
-# fuse fallible `m[s.substring(a, b)]` / `m[buf.string()]` / `m[bytes.slice(b, a, e)]`
-# directly into a zero-copy search, returning a virtual opt register or -1.
-pub fn ir_try_emit_fused_map_index_propagate(node: Node, obj_r: Int, keyed_type: String, pay_kind: String, hooks: IrEmitHooks) -> Int:
-    if pay_kind.len() == 0 or (keyed_type != "map" and keyed_type != "map_bytes"):
-        return -1
-    key := ir_match_fused_map_key(node.children[1], keyed_type == "map_bytes")
-    if key.search == "":
-        return -1
-    mut pins: List[String] := []
-    regs := ir_emit_expr_list_pinned(key.parts, pins, hooks)
-    args := ir_fused_search_args(key, obj_r, regs)
-    pair_r := ir_emit_opt_pair_call(key.search, pay_kind, "", args.len(), ir_join_arg_regs(args))
-    ir_release_expr_list_from(key.parts, regs, 0)
-    ir_unpin_args(regs, pins)
-    return pair_r
+# `bytes.get(i)`: returns Some(byte) when 0 <= i < len, or none.
+fn ir_emit_bytes_get_opt(node: Node, hooks: IrEmitHooks) -> Int:
+    recv_idx := node.children[0]
+    arg_idx := ir_method_call_arg_expr(node, 0)
+    b_r := hooks.emit_expr(recv_idx)
+    owned_b := not ir_expr_is_borrowed(recv_idx)
+    mut pin := ""
+    if owned_b:
+        ir_inflight_push(b_r, "bytes")
+    else:
+        pin = ir_pin_inflight(recv_idx, b_r, not ir_subtree_keeps_storage(arg_idx, none))
+    idx_r := hooks.emit_expr(arg_idx)
+    if owned_b:
+        ir_inflight_drop(b_r)
+    tmp := ir_new_temp_name("bytes_get")
+    ir_emit("store {tmp} {ir_emit_optional_none_value()}")
+    len_r := ir_reg()
+    ir_emit_call1(len_r, "bytes_len", "int", b_r)
+    zero_r := ir_zero_reg()
+    lo_ok := ir_reg()
+    ir_emit("gte {lo_ok} {idx_r} {zero_r}")
+    hi_ok := ir_reg()
+    ir_emit("lt {hi_ok} {idx_r} {len_r}")
+    ok_r := ir_reg()
+    ir_emit("and {ok_r} {lo_ok} {hi_ok}")
+    hit_l := ir_label()
+    done_l := ir_label()
+    ir_emit("brif {ok_r} {hit_l} {done_l}")
+    ir_emit_label(hit_l)
+    byte_r := ir_reg()
+    ir_emit_call2(byte_r, "bytes_get", "int", b_r, idx_r)
+    shell_r := ir_emit_optional_some_value(byte_r)
+    ir_emit("store {tmp} {shell_r}")
+    ir_emit("jmp {done_l}")
+    ir_emit_label(done_l)
+    if owned_b:
+        ir_rc_release_reg(b_r, "bytes")
+    ir_unpin_inflight(b_r, pin)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {tmp}")
+    return out_r
 
 # `buf.write_string_utf8(n.to_string())` for a number is a call of `write_number` in std.bytes,
 # which makes no text and never fails. `impl_name` is the symbol of the method.
@@ -962,6 +989,14 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
             byte_r := ir_emit_byte_operand_with(ir_call_arg_expr_index(node.children[1]), hooks)
             if byte_r >= 0:
                 return byte_r
+        if callee.name == "debug" and node.children.len() == 2 and not ir_is_declared_callable("debug"):
+            dbg_arg := ir_call_arg_expr_index(node.children[1])
+            if ir_is_array(dbg_arg):
+                in_use := ir_use_struct_of(dbg_arg, [], hooks)
+                arr_r := hooks.emit_expr(dbg_arg)
+                out_r := ir_emit_debug_value(arr_r, c_get_expr_type(dbg_arg), ir_zero_reg())
+                ir_end_struct_use(dbg_arg, in_use)
+                return out_r
         higher_order_r := ir_emit_higher_order_list_call(idx, node, callee.name, hooks)
         if higher_order_r >= 0:
             return higher_order_r
@@ -993,6 +1028,9 @@ pub fn ir_emit_static_call(idx: Int, node: Node, hooks: IrEmitHooks) -> Int:
             assert_r = ir_emit_assert_eq(node, arg_regs, true)
         elif callee.name == "assert_ne" and arg_regs.len() >= 2 and not ir_is_declared_callable("assert_ne"):
             assert_r = ir_emit_assert_eq(node, arg_regs, false)
+        elif callee.name == "debug" and arg_regs.len() == 1 and not ir_is_declared_callable("debug"):
+            dbg_expr := ir_call_arg_expr_index(node.children[1])
+            assert_r = ir_emit_debug_value(arg_regs[0], c_get_expr_type(dbg_expr), ir_zero_reg())
     if assert_r >= 0:
         ir_release_owned_args(node, 1, arg_regs)
         ir_unpin_args(arg_regs, arg_pins)
@@ -1116,8 +1154,27 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
         recv_tid := c_get_expr_type(node.children[0])
         if recv_tid >= 0:
             recv_info := get_type_info(recv_tid)
+            if (mname == "debug" or mname == "hash") and node.children.len() == 1 and ir_lookup_impl_method_name(get_type_name(recv_tid), mname) == "" and not (recv_info.kind == TypeKind.Struct and recv_info.fields.contains(mname)):
+                if recv_info.kind == TypeKind.Array:
+                    in_use := ir_use_struct_of(node.children[0], [], hooks)
+                    arr_r := hooks.emit_expr(node.children[0])
+                    out_r := ir_emit_debug_value(arr_r, recv_tid, ir_zero_reg())
+                    ir_end_struct_use(node.children[0], in_use)
+                    return out_r
+                obj_r := hooks.emit_expr(node.children[0])
+                out_r := if mname == "debug": ir_emit_debug_value(obj_r, recv_tid, ir_zero_reg()) else: ir_emit_hash_value(obj_r, recv_tid)
+                ir_release_fresh_operand(node.children[0], obj_r)
+                return out_r
             if recv_info.kind == TypeKind.Array:
-                # the checker lets through `len()` and `to_list()`
+                # the checker lets through `len()`, `to_list()`, and `get(i)`
+                if mname == "get":
+                    arg_idx := ir_method_call_arg_expr(node, 0)
+                    in_use := ir_use_struct_of(node.children[0], [arg_idx], hooks)
+                    array_r := hooks.emit_expr(node.children[0])
+                    idx_r := hooks.emit_expr(arg_idx)
+                    r := ir_emit_array_get(array_r, idx_r, recv_tid)
+                    ir_end_struct_use(node.children[0], in_use)
+                    return r
                 in_use := ir_use_struct_of(node.children[0], [], hooks)
                 array_r := hooks.emit_expr(node.children[0])
                 r := if mname == "len": ir_emit_int_literal_text(recv_info.length.to_string()) else: ir_emit_array_list(array_r, recv_tid)
@@ -1127,6 +1184,8 @@ fn ir_emit_typed_receiver_method(idx: Int, hooks: IrEmitHooks, emit_opt_check: f
                 return ir_emit_pointer_method(idx, node, mname, hooks)
             if mname == "pointer" and (recv_tid == TID_STRING or recv_tid == TID_BYTES):
                 return ir_emit_address_of(recv_tid, hooks.emit_expr(node.children[0]))
+            if mname == "get" and recv_tid == TID_BYTES:
+                return ir_emit_bytes_get_opt(node, hooks)
             if is_integer_type(recv_tid) and (mname == "wrapping_add" or mname == "wrapping_sub" or mname == "wrapping_mul"):
                 # the plain op wraps at 64 bits, and a narrow type then
                 # wraps into its own range
@@ -1593,6 +1652,11 @@ fn ir_emit_inline_map_get_or(node: Node, mname: String, minfo: IrInlineMapInfo, 
     ir_end_map_method(mname, exprs.slice(0, 2), regs, pins)
     return r
 
+fn ir_skey_method_takes_key(mname: String) -> Bool:
+    return match mname:
+        "contains_key" | "get" | "get_default" | "get_or_insert" | "insert" | "replace" | "remove" | "take" | "pop" | "add" | "contains" => true
+        _ => false
+
 # the general method dispatch: self-hosted list builtins, closure-typed struct
 # fields, and ordinary impl/builtin methods with ARC bookkeeping.
 fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
@@ -1659,6 +1723,15 @@ fn ir_emit_general_method_call(idx: Int, hooks: IrEmitHooks) -> Int:
         call_args.remove(1)
     elif emit_name == "pith_list_get_opt" and mname != "get":
         call_args.push(ir_emit_end_index(obj_r, mname))
+    elif not impl_dispatch and (obj_type == "map_skey" or obj_type == "set_skey") and arg_regs.len() >= 1 and ir_skey_method_takes_key(mname):
+        coll_tid := c_get_expr_type(node.children[0])
+        coll_info := get_type_info(coll_tid)
+        key_tid := if coll_info.kind == TypeKind.Map: coll_info.key_type else: coll_info.inner
+        (h_r, eq_r) := ir_emit_skey_hash_and_eq(arg_regs[0], key_tid)
+        if mname == "insert" or mname == "replace" or mname == "get_or_insert" or mname == "add":
+            ir_emit_share_into(obj_r, arg_regs[0], "struct")
+        call_args.push(h_r)
+        call_args.push(eq_r)
     mut call_arg_text := ir_join_arg_regs(call_args)
     mut call_arg_count := call_args.len()
     if store_spec.store_tag_r >= 0:

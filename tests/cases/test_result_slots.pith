@@ -1,5 +1,5 @@
-# `.ok` and `.err` of a result: the slot that is filled reads as its value, and the
-# other one fails a function that returns a result.
+# `.ok` and `.err` of a result: the slot that is filled reads as its value, and
+# the empty slot traps uniformly (inside and outside `T!`).
 struct Box:
     pub name: String
     pub items: List[Int] = []
@@ -7,6 +7,9 @@ struct Box:
 enum Shape:
     Dot
     Sized(Int, String)
+
+struct StrCell:
+    mut val: String = ""
 
 fn box(n: Int) -> Box!:
     if n < 0:
@@ -44,18 +47,35 @@ fn call_of(n: Int) -> Int!:
 fn reason_of(n: Int) -> String!:
     return box(n).err
 
-fn show(text: String, r: String!):
-    print(if r.is_ok: "{text}: {r.ok}" else: "{text} failed: {r.err}")
+fn show_str(text: String, f: fn() -> String!):
+    cell := StrCell()
+    trap := isolate_call(fn():
+        r := f()
+        cell.val = if r.is_ok: "{text}: {r.ok}" else: "{text} err: {r.err}"
+    )
+    if trap != "":
+        print("{text} failed: {trap}")
+    else:
+        print(cell.val)
+
+fn show_int(text: String, f: fn() -> Int!):
+    cell := StrCell()
+    trap := isolate_call(fn():
+        r := f()
+        cell.val = if r.is_ok: "{text}: {r.ok}" else: "{text} err: {r.err}"
+    )
+    if trap != "":
+        print("{text} failed: {trap}")
+    else:
+        print(cell.val)
 
 fn main():
     for n in [2, -2]:
-        show("name", name_of(n))
-        show("kept name", name_of_kept(n))
-        show("reason", reason_of(n))
-        sides := sides_of(n)
-        print(if sides.is_ok: "sides: {sides.ok}" else: "sides failed: {sides.err}")
-        called := call_of(n)
-        print(if called.is_ok: "call: {called.ok}" else: "call failed: {called.err}")
+        show_str("name", fn() => name_of(n))
+        show_str("kept name", fn() => name_of_kept(n))
+        show_str("reason", fn() => reason_of(n))
+        show_int("sides", fn() => sides_of(n))
+        show_int("call", fn() => call_of(n))
     # the check reads the result once, and a read does not use it up
     mut made := box(5)
     made.ok.items.push(6)

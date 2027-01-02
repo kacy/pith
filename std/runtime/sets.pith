@@ -6,7 +6,7 @@
 # that they don't have to save registers for the one for a longer text. a String comes to
 # them as its address, or as null, which has the length 0.
 
-from std.runtime.table import SHORT, TEXT, WORD, Table, clear_table, copy_table, new_table, numbers_of, remove_entry, same_texts, seek_long, seek_number, seek_short, seek_text, texts_of
+from std.runtime.table import SHORT, SKEY, TEXT, WORD, Table, clear_table, copy_table, new_skey_table, new_table, numbers_of, remove_entry, same_skeys, same_texts, seek_long, seek_number, seek_short, seek_skey, seek_text, skeys_of, texts_of
 
 extern "pith":
     fn pith_cstring_len(text: Pointer) -> Int
@@ -19,6 +19,10 @@ pub fn set_new_int() -> Table:
 # a set of Strings or Bytes without any yet.
 pub fn set_new() -> Table:
     return new_table(TEXT)
+
+# a set of structs or boxed enums without any yet.
+pub fn set_new_skey() -> Table:
+    return new_skey_table(SKEY)
 
 # `set.len()`: how many elements a set has.
 pub fn set_len(set: Table) -> Int:
@@ -49,6 +53,10 @@ pub fn set_add_bytes(set: Table, data: Bytes):
         text := unsafe pith_string_copy(data.pointer(), data.len())
         set_add(set, unsafe text.pointer())
 
+# `set.add(skey)`.
+pub fn set_add_skey(set: Table, key: Int, hash: Int, eq_fn: Int):
+    seek_skey(set, key, hash, eq_fn, true)
+
 # `set.contains(number)`.
 pub fn set_contains_int(set: Table, number: Int) -> Bool:
     return seek_number(set, number, false) >= 0
@@ -74,6 +82,10 @@ pub fn set_contains_bytes(set: Table, data: Bytes) -> Bool:
 fn has_empty(set: Table) -> Bool:
     return (unsafe seek_short(set, Pointer(0), 0, false)) >= 0
 
+# `set.contains(skey)`.
+pub fn set_contains_skey(set: Table, key: Int, hash: Int, eq_fn: Int) -> Bool:
+    return seek_skey(set, key, hash, eq_fn, false) >= 0
+
 # `set.remove(number)`: nothing happens if the set doesn't have it.
 pub fn set_remove_int(set: Table, number: Int):
     remove_entry(set, seek_number(set, number, false))
@@ -85,6 +97,10 @@ pub fn set_remove(set: Table, text: Pointer):
 # `set.remove(data)`: nothing happens if the set doesn't have it.
 pub fn set_remove_bytes(set: Table, data: Bytes):
     remove_entry(set, unsafe seek_text(set, data.pointer(), data.len(), false))
+
+# `set.remove(skey)`: nothing happens if the set doesn't have it.
+pub fn set_remove_skey(set: Table, key: Int, hash: Int, eq_fn: Int):
+    remove_entry(set, seek_skey(set, key, hash, eq_fn, false))
 
 # `set.clear()`: take all elements out.
 pub fn set_clear(set: Table):
@@ -106,6 +122,10 @@ pub fn set_to_list(set: Table) -> List[String]:
 pub fn set_to_list_bytes(set: Table) -> List[Bytes]:
     return set_to_list(set).map(fn(text: String) => bytes_from_string_utf8(text))
 
+# the elements of a set of structs or boxed enums, for a loop.
+pub fn set_to_list_skey(set: Table) -> List[Int]:
+    return skeys_of(set)
+
 # whether two sets of numbers have the same elements.
 pub fn set_equal_int(one: Table, other: Table) -> Bool:
     if one.len != other.len:
@@ -118,3 +138,7 @@ pub fn set_equal_int(one: Table, other: Table) -> Bool:
 # whether two sets of Strings, or two of Bytes, have the same elements.
 pub fn set_equal(one: Table, other: Table) -> Bool:
     return same_texts(one, other)
+
+# whether two sets of structs or boxed enums have the same elements.
+pub fn set_equal_skey(one: Table, other: Table, eq_fn: Int) -> Bool:
+    return same_skeys(one, other, eq_fn)

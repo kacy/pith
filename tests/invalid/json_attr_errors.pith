@@ -1,0 +1,51 @@
+# Compile-time validation of @json attributes on structs, fields, enums, and variants.
+import std.json as json
+
+struct DupRename:
+    @json(rename = "x")
+    pub a: Int
+    @json(rename = "x")
+    pub b: Int
+
+struct SkipConflict:
+    @json(skip, rename = "y")
+    pub a: Int = 0
+
+struct SkipNoDefault:
+    pub ok: String
+    @json(skip)
+    pub missing: Int
+
+struct OmitOnInt:
+    @json(omit_empty)
+    pub count: Int = 0
+
+@json(content = "data")
+enum MissingTag:
+    A
+
+@json(tag = "k", content = "k")
+enum SameTagContent:
+    A
+
+struct CollidePayload:
+    @json(rename = "type")
+    pub kind_field: String
+
+@json(tag = "type")
+enum TagCollide:
+    Hit(CollidePayload)
+
+enum Uninhabited:
+    Wrap(Uninhabited)
+
+struct GuardedNoSkip:
+    guard mu:
+        pub mut n: Int = 0
+
+fn main():
+    _a := json.decode_text[SkipNoDefault]("{}")
+    _b := json.decode_text[OmitOnInt]("{}")
+    _c := json.decode_text[TagCollide]("{}")
+    _d := json.decode_text[Uninhabited]("{}")
+    _e := json.decode_text[GuardedNoSkip]("{}")

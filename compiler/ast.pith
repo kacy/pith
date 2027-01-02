@@ -54,6 +54,7 @@ pub struct Node:
     pub name_line: Int
     pub name_col: Int
     pub is_unsafe: Bool
+    pub attrs: Int
 
 # global node arena: all nodes live here
 mut nodes: List[Node] := []
@@ -73,20 +74,20 @@ pub fn swap_unsafe(is_unsafe: Bool) -> Bool:
 
 # add a node with children, return its index
 pub fn add_node(kind: String, value: String, children: List[Int], line: Int, col: Int) -> Int:
-    nodes.push(Node(kind, value, children, line, col, -1, line, col, in_unsafe))
+    nodes.push(Node(kind, value, children, line, col, -1, line, col, in_unsafe, -1))
     return nodes.len() - 1
 
 # add a node that also carries written type arguments: `type_args` is the
 # index of the "type_args" node they were parsed into. only a method call
 # is built this way.
 pub fn add_node_with_type_args(kind: String, value: String, children: List[Int], type_args: Int, line: Int, col: Int) -> Int:
-    nodes.push(Node(kind, value, children, line, col, type_args, line, col, in_unsafe))
+    nodes.push(Node(kind, value, children, line, col, type_args, line, col, in_unsafe, -1))
     return nodes.len() - 1
 
 # add a leaf node (no children), return its index
 pub fn add_leaf(kind: String, value: String, line: Int, col: Int) -> Int:
     mut empty: List[Int] := []
-    nodes.push(Node(kind, value, empty, line, col, -1, line, col, in_unsafe))
+    nodes.push(Node(kind, value, empty, line, col, -1, line, col, in_unsafe, -1))
     return nodes.len() - 1
 
 # retrieve a node by index
@@ -98,7 +99,7 @@ pub fn set_node_value(idx: Int, value: String):
     if idx < protected_prefix:
         prefix_mutated = true
     n := nodes[idx]
-    nodes[idx] = Node(n.kind, value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
+    nodes[idx] = Node(n.kind, value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe, n.attrs)
 
 # make the arms of a `match` or `select` run as statements. an arm on one line ends
 # in a `body` that gives the whole its value, and a `block` gives none.
@@ -111,7 +112,7 @@ pub fn discard_arm_values(idx: Int):
             if n.kind == "body":
                 if last < protected_prefix:
                     prefix_mutated = true
-                nodes[last] = Node("block", n.value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
+                nodes[last] = Node("block", n.value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe, n.attrs)
 
 # replace a node's value and children, keeping its kind and its place in the
 # file. the checker uses it to turn `s += x` into `s = s + x` for a string.
@@ -123,7 +124,7 @@ pub fn replace_node(idx: Int, kind: String, value: String, children: List[Int]):
     if idx < protected_prefix:
         prefix_mutated = true
     n := nodes[idx]
-    nodes[idx] = Node(kind, value, children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
+    nodes[idx] = Node(kind, value, children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe, n.attrs)
 
 # put a new node between a node and its child, and return the index of the new one.
 pub fn wrap_child(idx: Int, child: Int, kind: String, value: String) -> Int:
@@ -141,14 +142,30 @@ pub fn append_node_child(idx: Int, child: Int):
     mut kids: List[Int] := []
     kids.extend(n.children)
     kids.push(child)
-    nodes[idx] = Node(n.kind, n.value, kids, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe)
+    nodes[idx] = Node(n.kind, n.value, kids, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe, n.attrs)
 
 # record where the name a node carries was written. see Node.
 pub fn set_node_name_position(idx: Int, line: Int, col: Int):
     if idx < protected_prefix:
         prefix_mutated = true
     n := nodes[idx]
-    nodes[idx] = Node(n.kind, n.value, n.children, n.line, n.col, n.type_args, line, col, n.is_unsafe)
+    nodes[idx] = Node(n.kind, n.value, n.children, n.line, n.col, n.type_args, line, col, n.is_unsafe, n.attrs)
+
+# attach an "attrs" container node to a declaration, field, or variant.
+pub fn set_node_attrs(idx: Int, attrs_idx: Int):
+    if idx < protected_prefix:
+        prefix_mutated = true
+    n := nodes[idx]
+    nodes[idx] = Node(n.kind, n.value, n.children, n.line, n.col, n.type_args, n.name_line, n.name_col, n.is_unsafe, attrs_idx)
+
+# attribute node indices attached to `idx`, or empty when none were written.
+pub fn node_attrs(idx: Int) -> List[Int]:
+    if idx < 0 or idx >= nodes.len():
+        return []
+    a := nodes[idx].attrs
+    if a < 0 or a >= nodes.len():
+        return []
+    return nodes[a].children
 
 # how many nodes the arena holds. every parse appends contiguously, so
 # a count taken before and after a parse brackets that parse's nodes.
@@ -259,7 +276,10 @@ pub fn append_relocated_nodes(taken: List[Node], old_start: Int) -> Int:
         mut type_args := n.type_args
         if type_args >= 0:
             type_args = type_args + shift
-        nodes.push(Node(n.kind, n.value, kids, n.line, n.col, type_args, n.name_line, n.name_col, n.is_unsafe))
+        mut attrs := n.attrs
+        if attrs >= 0:
+            attrs = attrs + shift
+        nodes.push(Node(n.kind, n.value, kids, n.line, n.col, type_args, n.name_line, n.name_col, n.is_unsafe, attrs))
     return shift
 
 # a from-import node's value is the module path and then the names it lists,

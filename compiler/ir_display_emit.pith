@@ -4,19 +4,20 @@
 # display formatting, and owned `to_string` rendering for Result and Optional
 # values.
 
-from types import TypeKind, TID_STRING, get_type_info, get_type_name, is_array_type, type_text
+from types import TypeKind, TID_BYTES, TID_STRING, get_type_info, get_type_name, is_array_type, type_text
 from type_names import written_names
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_str
 from ir_collections_ops import ir_for_iter_conversion_call
 from ir_state import ir_boxed_enums, ir_internal_error, ir_reset_func_frame, ir_struct_names, ir_var_types
 from ir_storage_emit import ir_emit_func_header, ir_emit_list_copy, ir_emit_new_list, ir_struct_array
 from ir_count_marks import ir_emit_count_marks
-from ir_types import ir_is_word_key_tid, ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
+from ir_types import ir_is_skey_tid, ir_is_word_key_tid, ir_struct_base_name, ir_struct_field_count, ir_struct_field_name_at, ir_type_from_tid
 from ir_primitives import ir_count_opt_payload, ir_emit_call1, ir_emit_call2, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_string_retain_reg, ir_text
 from ir_dtors_tracers import ir_emit_boxing_call
 from ir_inline_maps import ir_is_inline_struct_tid
 from ir_type_infer import ir_is_unsigned_word, ir_lookup_impl_method_name, ir_struct_field_is_guarded, ir_struct_field_is_weak
 from checker import c_text_method, type_supports_stringify
+from checker_attrs import struct_field_is_redacted
 from checker_arrays import array_as_list_type
 from ir_arrays import ir_emit_array_list
 
@@ -159,6 +160,22 @@ fn ir_emit_display_list(list_r: Int, elem_tid: Int) -> Int:
 # a show() may drop what the program holds it by.
 fn ir_emit_display_map(map_r: Int, key_tid: Int, val_tid: Int) -> Int:
     ir_rc_retain_reg(map_r, "struct")
+    if ir_is_skey_tid(key_tid):
+        entries_r := ir_reg()
+        ir_emit_call1(entries_r, "map_entries_skey", "struct", map_r)
+        raw_keys_r := ir_reg()
+        ir_emit("field {raw_keys_r} {entries_r} 0 list keys")
+        raw_vals_r := ir_reg()
+        ir_emit("field {raw_vals_r} {entries_r} 8 list vals")
+        key_texts_r := ir_emit_element_texts(ir_emit_list_copy(raw_keys_r), key_tid)
+        val_texts_r := if ir_type_from_tid(val_tid) == "string": ir_emit_list_copy(raw_vals_r) else: ir_emit_element_texts(ir_emit_list_copy(raw_vals_r), val_tid)
+        ir_rc_release_reg(entries_r, "struct")
+        r := ir_reg()
+        ir_emit_call2(r, "entries_text", "string", key_texts_r, val_texts_r)
+        ir_rc_release_reg(key_texts_r, "list")
+        ir_rc_release_reg(val_texts_r, "list")
+        ir_rc_release_reg(map_r, "struct")
+        return r
     all_r := ir_reg()
     ir_emit_call1(all_r, ir_for_word_keys(key_tid, "map_keys", "map_keys_ikey", "map_keys_ikey"), "list", map_r)
     keys_r := ir_emit_in_order(all_r, key_tid)
@@ -184,8 +201,17 @@ fn ir_emit_display_map(map_r: Int, key_tid: Int, val_tid: Int) -> Int:
     return r
 
 fn ir_emit_display_set(set_r: Int, set_tid: Int, elem_tid: Int) -> Int:
+    set_type := if ir_is_skey_tid(elem_tid): "set_skey" elif elem_tid == TID_BYTES: "set_bytes" else: ir_type_from_tid(set_tid)
     list_r := ir_reg()
-    ir_emit_call1(list_r, ir_for_iter_conversion_call(ir_type_from_tid(set_tid)), "list", set_r)
+    ir_emit_call1(list_r, ir_for_iter_conversion_call(set_type), "list", set_r)
+    if ir_is_skey_tid(elem_tid) or elem_tid == TID_BYTES:
+        texts_r := ir_emit_element_texts(list_r, elem_tid)
+        sorted_r := ir_reg()
+        ir_emit_call1(sorted_r, "list_sort_strings_copy", "list", texts_r)
+        ir_rc_release_reg(texts_r, "list")
+        r := ir_emit_display_list(sorted_r, TID_STRING)
+        ir_rc_release_reg(sorted_r, "list")
+        return r
     sorted_r := ir_emit_in_order(list_r, elem_tid)
     ir_rc_release_reg(list_r, "list")
     r := ir_emit_display_list(sorted_r, elem_tid)
@@ -296,6 +322,9 @@ fn ir_emit_struct_text(obj_r: Int, tid: Int) -> Int:
     for at in 0..ir_struct_field_count(struct_name):
         name := ir_struct_field_name_at(struct_name, at)
         acc_r = ir_emit_joined(acc_r, ir_text("{if at > 0: ", " else: ""}{name}: "), TID_STRING)
+        if struct_field_is_redacted(tid, at):
+            acc_r = ir_emit_joined(acc_r, ir_text("<redacted>"), TID_STRING)
+            continue
         field_tid := ir_shown_field_tid(tid, at)
         if field_tid < 0:
             acc_r = ir_emit_joined(acc_r, ir_text("..."), TID_STRING)

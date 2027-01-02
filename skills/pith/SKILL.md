@@ -35,7 +35,7 @@ Statically typed, indentation-scoped compiled language for servers (4-space inde
 | `"hi {name} {x:.2}"`; literal braces `{{` `}}` or `\{` `\}` | `"$name"`, `f"..."`, `\uXXXX`, `\x41` (`E243`) |
 | `xs.len()`, `x.to_string()`, `x.to_float()`, `parse_int(s)!` | `len(xs)`, `str(x)`, `int(s)`, `x as Float` |
 | `set.add(v)`; `mut m: Map[String, Int] := {}`; `mut s: Set[Int] := {}` | `set.insert(v)` (`E209`), untyped `{}` for `Set` |
-| `lists_equal(a, b)` / `sets_equal(a, b)` (`std.collections`) | `list_a == list_b`, `map_a == map_b` (`E217`) |
+| `list_a == list_b`, `map_a == map_b`, `@derive(Eq, Hash, Debug)` | `==` on plain structs expecting field equality |
 | `for item, i in xs:` (value first, index second); `for k, v in m:` | `for i, item in xs:` |
 | `for i in 0..n:` / `0..=n:` (zero-alloc counted loop) | `for i in range(0, n):` |
 | `xs.get(i)` / `m.get(k)` -> `T?` | `xs[i]` / `m[k]` when miss is expected |
@@ -46,8 +46,8 @@ Statically typed, indentation-scoped compiled language for servers (4-space inde
 
 **First-try rules:**
 - **Shared handles vs value copies:** `struct`, `List`, `Map`, `Set` assign by shared reference; use `.copy()` (shallow) to mutate independently. `Array[T, N]` (numbers/`Bool`/`Array` only) is value-copied and supports `==`, but cannot go in containers, optionals, results, closures, or generics (`E331`).
-- **Equality:** `==` is refused on `List`/`Map`/`Set` (`E217`) and checks identity on structs and interface values. Enums compare by content (except struct/interface payloads). In tests, `assert_eq` compares contents for lists, maps, sets, tuples, optionals, and enums (still identity for structs).
-- **Indexing & traps:** `xs[i]` and `m[k]` propagate an error inside `T!` / `T!String`, and trap outside `T!` or inside typed `T!E`. Integer overflow, division by zero, and `.value()` on `none` always trap. `String.index_of(sub)` returns `-1`; `List.index_of(v)` returns `Int?`.
+- **Equality & derives:** `==` and `!=` compare `List`, `Map`, and `Set` by content when elements/values support structural equality (`E217` otherwise). Plain structs and interface values compare by identity. Add `@derive(Eq)` for field equality, `@derive(Eq, Hash)` on immutable structs/enums for `.hash()` and `Map`/`Set` keys, and `@derive(Debug)` for `debug(x)` / `x.debug()` (`@debug(redact)` hides sensitive fields; `SecretBytes` is always redacted).
+- **Indexing & traps:** `xs[i]`, `xs[i] = v`, `m[k]`, `.value()` on `none`, `.ok` on error, `.err` on ok, integer overflow, and division by zero always trap (both inside and outside `T!`; isolated per request in servers). Use `.get(...)` across `List`, `Map`, `String`, `Bytes`, and `Array` when absence is expected. `String.index_of(sub)` returns `-1`; `List.index_of(v)` returns `Int?`.
 - **Errors & `catch`:** `catch err:` blocks must exit (`return`, `fail`, `break`, `continue`; `E253`). `!` works directly inside `test` blocks.
 - **Closures & scope:** closures capture by value; assigning a captured outer local is `E269` (mutate a struct field or collection instead). Wrap multi-line method chains in `(...)`. No UFCS. One `.pith` file = one module; no re-exports; local named like an import alias shadows that module.
 - **Strings & escapes:** only `\n \r \t \\ \" \{ \} \0` escapes are valid (`E243`). `String` indexing/len/substring are byte-based (UTF-8 boundary checked); use `std.text` for Unicode characters/graphemes and `Bytes` for binary data.
@@ -124,7 +124,7 @@ Bytes & std.bytes:
   .len()->Int .is_empty()->Bool .slice(Int,Int)->Bytes .concat(Bytes)->Bytes .to_string_utf8()->String! .pointer()->Pointer
   std.bytes: empty() from_string_utf8(String)->Bytes get(Bytes,Int)->Int eq(Bytes,Bytes)->Bool
              decode_utf8(Bytes)->String!Utf8DecodeError to_string_lossy(Bytes)->String buffer()->ByteBuffer
-List[T] / Map[K,V] / Set[T] / Array[T,N] (Map K & Set T: Int|sized ints|Bool|unit enum|Pointer|String|Bytes):
+List[T] / Map[K,V] / Set[T] / Array[T,N] (Map K & Set T: Int|sized ints|Bool|unit enum|Pointer|String|Bytes|immutable @derive(Eq,Hash) struct/enum):
   List: .len() .is_empty() .push(T) .pop()->T? .get(Int)->T? .first()->T? .last()->T? .contains(T)->Bool
         .index_of(T)->Int? .slice(Int,Int)->List[T] .insert(Int,T) .remove(Int) .extend(List[T]) .clear()
         .reverse() (in-place) .sort()->List[T] (copy; primitives) .copy()->List[T] .join(String)->String (String|Int)
@@ -132,7 +132,7 @@ List[T] / Map[K,V] / Set[T] / Array[T,N] (Map K & Set T: Int|sized ints|Bool|uni
   Map:  m[k]=v .insert(K,V) .get(K)->V? .get_or_insert(K,V)->V .pop(K)->V? .take(K)->V .remove(K)
         .contains_key(K)->Bool .keys()->List[K] .values()->List[V] .len() .is_empty() .clear() .copy()
   Set:  .add(T) (NOT .insert) .contains(T)->Bool .remove(T) .len() .is_empty() .clear() .copy()
-  Array[T,N]: Array[T,N](val) .len()->Int .to_list()->List[T] (value-copied; == compares elements)
+  Array[T,N]: Array[T,N](val) .len()->Int .get(Int)->T? .to_list()->List[T] (value-copied; == compares elements)
 Numbers, T?, T!:
   Int/UInt/Int8..UInt64: .to_string() .to_float() .to_int() .trailing_zeros() .leading_zeros()
                          .wrapping_add/sub/mul(x) .wrapping_int{8,16,32}() .wrapping_uint{8,16,32,64}() .wrapping_uint()
@@ -152,7 +152,7 @@ std.fs / std.io / std.env / std.os / std.os.path / std.os.process:
   env: get(k)->String? get_args()->List[String] str_or/int_or/float_or/bool_or(k,fb)
   os: cwd() chdir(d) platform() arch() temp_dir() home_dir() get_env/set_env/unset_env which(prog)
   path: join(a,b) join_all(xs) clean dir base ext stem rel | process: command(prog).args(xs).cwd(d).env(k,v) -> .run()/.output()/.output_checked()/.text_trimmed()/.start()
-std.json (decode[T]/decode_text[T]/decode_file[T]/encode_value[T] support structs, top-level List[T]/Map[String,T], sized ints, unit enums, List[T?], Map[String,T?]):
+std.json (decode[T]/decode_text[T]/decode_file[T]/encode_value[T] support structs, unit & payload enums, top-level List[T]/Map[String,T], sized ints, List[T?], Map[String,T?], and @json(rename, skip, omit_empty, deny_unknown, tag, content)):
   decode[T](Bytes)->T!JsonDecodeError decode_text[T](String)->T!JsonDecodeError encode_value[T](T)->String!
   DOM (task-local): scope := json.open_scope(); defer json.close_scope(scope); parse(String)->Int parse_bytes(Bytes)->Int
                     object_get_{string,int,float,bool,array,object} object_require_* array_len/array_get make_object/object_set/make_array/array_push encode(Int)->String

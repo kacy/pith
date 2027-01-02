@@ -1,4 +1,11 @@
-# an index outside of an array, and errors between the parts of an array
+# an index outside of an array traps uniformly, `.get(i)` returns an optional,
+# and errors between array elements leave the array unchanged.
+
+struct IntCell:
+    mut val: Int = -1
+
+fn pick_get(numbers: Array[Int, 3], at: Int) -> Int!:
+    return numbers.get(at)?
 
 fn pick(numbers: Array[Int, 3], at: Int) -> Int!:
     return numbers[at]
@@ -12,6 +19,15 @@ fn set_at(at: Int, value: Int) -> Int!:
     numbers[at] = value
     numbers[at] += 1
     return numbers[0] + numbers[1] + numbers[2]
+
+fn run_int(f: fn() -> Int!) -> Int:
+    cell := IntCell()
+    err := isolate_call(fn():
+        cell.val = f() catch -2
+    )
+    if err != "":
+        return -1
+    return cell.val
 
 fn may_fail(n: Int) -> Int!:
     if n > 2:
@@ -43,17 +59,17 @@ struct Cursor:
 impl Cursor:
     fn next() -> Int!:
         self.at += 1
-        return self.marks[self.at - 1]
+        return self.marks.get(self.at - 1)?
 
     fn next_two() -> Int!:
         return self.marks[self.next()! - 4] * 10 + self.next()!
 
 fn main():
     row: Array[Int, 3] := [10, 20, 30]
-    print("{pick(row, 1).unwrap_or(-1)} {pick(row, 3).unwrap_or(-1)} {pick(row, -1).unwrap_or(-1)}")
-    print("{pick_row([[1, 2, 3], [4, 5, 6]], 1).unwrap_or(-1)} {pick_row([[1, 2, 3], [4, 5, 6]], 2).unwrap_or(-1)}")
-    print("{set_at(0, 5).unwrap_or(-1)} {set_at(4, 5).unwrap_or(-1)}")
-    print("{pick(row, 9)}")
+    print("{pick_get(row, 1).unwrap_or(-1)} {pick_get(row, 3).unwrap_or(-1)} {pick_get(row, -1).unwrap_or(-1)}")
+    print("{run_int(fn() => pick([10, 20, 30], 1))} {run_int(fn() => pick([10, 20, 30], 3))} {run_int(fn() => pick([10, 20, 30], -1))}")
+    print("{run_int(fn() => pick_row([[1, 2, 3], [4, 5, 6]], 1))} {run_int(fn() => pick_row([[1, 2, 3], [4, 5, 6]], 2))}")
+    print("{run_int(fn() => set_at(0, 5))} {run_int(fn() => set_at(4, 5))}")
     print("{replaced(0)}")
     print("{replaced(2)}")
     print("{deferred()}")

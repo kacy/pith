@@ -15,16 +15,18 @@
 # put_value[T] writes an element of a list or a map, or what an optional holds.
 
 from ast import get_node
+from checker_attrs import enum_json_attr, enum_variant_wire_name, struct_json_attr
 from types import TypeKind, TypeInfo, get_type_info
 from type_names import written_names
 from ir_common import ir_base_decl_name
 from ir_builder import ir_emit, ir_reg, ir_str, ir_label, ir_new_temp_name
-from ir_state import ir_active_generic_module_path, ir_assigned_field_names, ir_current_source_file, ir_result_reg_funcs, ir_var_types
-from ir_types import ir_type_from_tid, ir_rc_kind_for_tid, ir_struct_field_default_node
+from ir_state import ir_active_generic_module_path, ir_assigned_field_names, ir_current_source_file, ir_result_reg_funcs, ir_struct_field_index_lookup, ir_var_types
+from ir_types import ir_type_from_tid, ir_rc_kind_for_tid, ir_struct_base_name, ir_struct_field_default_node
 from ir_count_marks import ir_emit_count_marks
 from ir_symbols import ir_resolve_generic_module_call_name
 from ir_type_infer import ir_queue_specialization
-from ir_primitives import ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_emit_struct_attach_dtor, ir_emit_struct_shell, ir_rc_release_reg, ir_rc_retain_reg
+from ir_dtors_tracers import ir_emit_attach_instance_dtor, ir_emit_attach_variant_dtor, ir_emit_variant_of
+from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call3, ir_emit_call_text, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_of, ir_emit_registered_rcall_pair, ir_emit_result_flag_field, ir_emit_return_call, ir_emit_return_err, ir_emit_return_ok, ir_emit_struct_shell, ir_rc_release_reg, ir_rc_retain_reg
 from ir_lower import ir_emit_default
 from ir_json_read_emit import ir_branch, ir_emit_decode_body, ir_emit_read_array_body, ir_emit_read_members_body, ir_emit_read_object_body, ir_load_var, ir_op_word, ir_word, text_word
 
@@ -33,6 +35,9 @@ DECODER_MODULES := ["json", "toml", "yaml", "config"]
 # what a constant and a String are appended to a ByteBuffer with
 WRITE_WORD := "std$bytes$ByteBuffer.write_word"
 WRITE_TEXT := "std$bytes$ByteBuffer.write_json_text"
+
+# the most objects and arrays that a value can be in (MAX_ENCODE_DEPTH in std.json).
+ENCODE_DEPTH_LIMIT := 256
 
 # which of the modules a body belongs to, or "". one that runs its own tests is the entry
 # module, which has no path.
@@ -103,51 +108,358 @@ fn ir_emit_node_value_body(decl_idx: Int, tid: Int):
     arguments := own_arguments(decl_idx)
     ir_emit_return_call(value_function("node", tid, "tuple"), arguments.count, arguments.text)
 
-# the body of decode_root[T] in std.json: dispatches top-level List[E], Map[String, V], or struct.
+# escape `\` and `"` in a compile-time JSON key or variant string literal (control chars are rejected earlier).
+fn json_escape_key(name: String) -> String:
+    mut out := ""
+    for i in 0..name.len():
+        ch := name[i]
+        if ch == "\\" or ch == "\"":
+            out = out + "\\" + ch
+        else:
+            out = out + ch
+    return out
+
+fn ir_str_lit(text: String) -> String:
+    return ir_str(json_escape_key(text))
+
+fn json_helper(name: String) -> String:
+    return ir_resolve_generic_module_call_name(ir_active_generic_module_path, name)
+
+fn is_boxed_enum_info(info: TypeInfo) -> Bool:
+    for vlist in info.variant_types:
+        if vlist.len() > 0:
+            return true
+    return false
+
+# the body of decode_root[T] in std.json: dispatches top-level List[E], Map[String, V], enum, or struct.
 fn ir_emit_decode_root_body(decl_idx: Int, tid: Int):
     info := get_type_info(tid)
     arguments := own_arguments(decl_idx)
     target := match info.kind:
-        TypeKind.List => ir_queue_specialization(ir_resolve_generic_module_call_name(ir_active_generic_module_path, "decode_root_list"), [info.inner], "tuple")
-        TypeKind.Map => ir_queue_specialization(ir_resolve_generic_module_call_name(ir_active_generic_module_path, "decode_root_map"), [info.value_type], "tuple")
-        _ => ir_queue_specialization(ir_resolve_generic_module_call_name(ir_active_generic_module_path, "decode_object"), [tid], "tuple")
+        TypeKind.List => ir_queue_specialization(json_helper("decode_root_list"), [info.inner], "tuple")
+        TypeKind.Map => ir_queue_specialization(json_helper("decode_root_map"), [info.value_type], "tuple")
+        TypeKind.Enum => ir_queue_specialization(json_helper("decode_root_enum"), [tid], "tuple")
+        _ => ir_queue_specialization(json_helper("decode_object"), [tid], "tuple")
     ir_emit_return_call(target, arguments.count, arguments.text)
 
-# the body of decode_enum[E] in std.json: matches a JSON string against each unit enum variant name.
+fn ir_emit_return_unit_variant(tid: Int, info: TypeInfo, vi: Int, is_boxed: Bool):
+    if not is_boxed:
+        ir_emit_return_ok(ir_word(vi))
+        return
+    enum_base := ir_struct_base_name(info.name)
+    made := ir_emit_variant_of(enum_base, enum_base + "." + info.variants[vi], [], tid)
+    ir_emit_return_ok(made)
+
+fn ir_emit_decode_variant(tid: Int, info: TypeInfo, vi: Int, wire: String, is_boxed: Bool, node_r: Int, is_internal: Bool, is_adjacent: Bool, tag_key: String, content_key: String, error_name: String, failed_l: String):
+    vlist := info.variant_types[vi]
+    if vlist.is_empty():
+        ir_emit_return_unit_variant(tid, info, vi, is_boxed)
+        return
+    enum_base := ir_struct_base_name(info.name)
+    vkey := enum_base + "." + info.variants[vi]
+    if is_internal:
+        pt := vlist[0]
+        tag_lit := ir_reg()
+        ir_emit("strref {tag_lit} {ir_str_lit(tag_key)}")
+        target := ir_queue_specialization(json_helper("enum_decode_struct_tagged"), [pt], "tuple")
+        p0 := ir_emit_call_or_fail(target, Arguments().with(node_r).with(tag_lit), ir_type_from_tid(pt), error_name, failed_l)
+        made := ir_emit_variant_of(enum_base, vkey, [p0], tid)
+        ir_emit_return_ok(made)
+        return
+    if vlist.len() == 1:
+        pt := vlist[0]
+        mut p0 := 0
+        if is_adjacent:
+            if get_type_info(pt).kind == TypeKind.Optional:
+                ckey_lit := ir_reg()
+                ir_emit("strref {ckey_lit} {ir_str_lit(content_key)}")
+                cnode := ir_reg()
+                ir_emit_call2(cnode, json_helper("enum_content_node_opt"), "int", node_r, ckey_lit)
+                slot_var := ir_new_temp_name("enum_opt_payload")
+                ir_var_types.insert(slot_var, ir_type_from_tid(pt))
+                present_l := ir_label()
+                absent_l := ir_label()
+                done_l := ir_label()
+                ir_branch(ir_op_word("gte", cnode, 0), present_l, absent_l)
+                ir_emit_label(absent_l)
+                ir_emit("store {slot_var} {ir_emit_optional_none_value()}")
+                ir_emit("jmp " + done_l)
+                ir_emit_label(present_l)
+                path_lit := ir_reg()
+                ir_emit("strref {path_lit} {ir_str_lit(content_key)}")
+                val := ir_emit_call_or_fail(value_function("node", pt, "tuple"), Arguments().with(cnode).with(path_lit).with(ir_word(-1)), ir_type_from_tid(pt), error_name, failed_l)
+                ir_emit("store {slot_var} {val}")
+                ir_emit("jmp " + done_l)
+                ir_emit_label(done_l)
+                p0 = ir_load_var(slot_var)
+            else:
+                ckey_lit := ir_reg()
+                ir_emit("strref {ckey_lit} {ir_str_lit(content_key)}")
+                wlit := ir_reg()
+                ir_emit("strref {wlit} {ir_str_lit(wire)}")
+                cnode := ir_emit_call_or_fail(json_helper("enum_content_node"), Arguments().with(node_r).with(ckey_lit).with(wlit), "int", error_name, failed_l)
+                path_lit := ir_reg()
+                ir_emit("strref {path_lit} {ir_str_lit(content_key)}")
+                p0 = ir_emit_call_or_fail(value_function("node", pt, "tuple"), Arguments().with(cnode).with(path_lit).with(ir_word(-1)), ir_type_from_tid(pt), error_name, failed_l)
+        else:
+            path_lit := ir_reg()
+            ir_emit("strref {path_lit} {ir_str_lit(wire)}")
+            p0 = ir_emit_call_or_fail(value_function("node", pt, "tuple"), Arguments().with(node_r).with(path_lit).with(ir_word(-1)), ir_type_from_tid(pt), error_name, failed_l)
+        made := ir_emit_variant_of(enum_base, vkey, [p0], tid)
+        ir_emit_return_ok(made)
+        return
+    # multi-payload variant: decode JSON array of exact arity into a boxed enum shell.
+    mut arr_r := node_r
+    if is_adjacent:
+        ckey_lit := ir_reg()
+        ir_emit("strref {ckey_lit} {ir_str_lit(content_key)}")
+        wlit := ir_reg()
+        ir_emit("strref {wlit} {ir_str_lit(wire)}")
+        arr_r = ir_emit_call_or_fail(json_helper("enum_content_node"), Arguments().with(node_r).with(ckey_lit).with(wlit), "int", error_name, failed_l)
+    wlit2 := ir_reg()
+    ir_emit("strref {wlit2} {ir_str_lit(wire)}")
+    ir_emit_call_or_fail(json_helper("enum_array_check"), Arguments().with(arr_r).with(ir_word(vlist.len())).with(wlit2), "bool", error_name, failed_l)
+    made := ir_emit_struct_shell(enum_base, vlist.len() + 1)
+    tag_val := ir_struct_field_index_lookup.get_default(vkey, vi.to_string())
+    tag_r := ir_reg()
+    ir_emit("iconst {tag_r} {tag_val}")
+    ir_emit("sstore {made} 0 {tag_r}")
+    vfail_l := ir_label()
+    path_text := if is_adjacent: content_key else: wire
+    for pt, pi in vlist:
+        elem_r := ir_reg()
+        ir_emit_call2(elem_r, json_helper("enum_array_item"), "int", arr_r, ir_word(pi))
+        path_lit := ir_reg()
+        ir_emit("strref {path_lit} {ir_str_lit(path_text)}")
+        pv := ir_emit_call_or_fail(value_function("node", pt, "tuple"), Arguments().with(elem_r).with(path_lit).with(ir_word(pi)), ir_type_from_tid(pt), error_name, vfail_l)
+        ir_emit("sstore {made} {pi + 1} {pv}")
+    ir_emit_attach_variant_dtor(made, enum_base, vkey, tid)
+    ir_emit_return_ok(made)
+    ir_emit_cold_label(vfail_l)
+    for pi in 0..vlist.len() - 1:
+        rk := ir_rc_kind_for_tid(vlist[pi])
+        if rk != "":
+            slot_v := ir_reg()
+            ir_emit("field {slot_v} {made} {(pi + 1) * 8} {rk} _p{pi}")
+            ir_rc_release_reg(slot_v, rk)
+    ir_emit_call1(ir_reg(), "pith_struct_release", "void", made)
+    ir_emit("jmp " + failed_l)
+
+# the body of decode_enum[E] in std.json: supports external, adjacent, and internal tagging.
 fn ir_emit_decode_enum_body(tid: Int):
     info := get_type_info(tid)
-    text := ir_load_var("text")
-    for vname, i in info.variants:
-        lit := ir_reg()
-        ir_emit("strref {lit} {ir_str(vname)}")
-        eq := ir_reg()
-        ir_emit_call2(eq, "string_eq", "bool", text, lit)
-        hit_l := ir_label()
-        next_l := ir_label()
-        ir_branch(eq, hit_l, next_l)
-        ir_emit_label(hit_l)
-        ir_emit_return_ok(ir_word(i))
-        ir_emit_label(next_l)
-    ename := ir_reg()
-    ir_emit("strref {ename} {ir_str(written_names(info.name))}")
-    err := ir_reg()
-    ir_emit_call2(err, ir_resolve_generic_module_call_name(ir_active_generic_module_path, "enum_variant_error"), "struct:JsonDecodeError", ename, text)
-    ir_emit_return_err(err)
+    eattr := enum_json_attr(tid)
+    is_boxed := is_boxed_enum_info(info)
+    written_enum := written_names(info.name)
+    node := ir_load_var("node")
+    error_name := ir_new_temp_name("decode_error")
+    ir_var_types.insert(error_name, "struct:JsonDecodeError")
+    failed_l := ir_label()
+    mut has_failed_path := false
 
-# the body of put_enum[E] in std.json: writes the unit enum variant name as a JSON string.
+    if eattr.tag != "":
+        # Tagged representation: internal (`content == ""`) or adjacent (`content != ""`).
+        is_adjacent := eattr.content != ""
+        is_internal := not is_adjacent
+        has_failed_path = true
+        tag_lit := ir_reg()
+        ir_emit("strref {tag_lit} {ir_str_lit(eattr.tag)}")
+        ename_lit := ir_reg()
+        ir_emit("strref {ename_lit} {ir_str_lit(written_enum)}")
+        ir_emit_call_or_fail(json_helper("enum_check_tag_object"), Arguments().with(node).with(tag_lit).with(ename_lit), "bool", error_name, failed_l)
+        for vname, vi in info.variants:
+            wire := enum_variant_wire_name(tid, vi)
+            t_lit := ir_reg()
+            ir_emit("strref {t_lit} {ir_str_lit(eattr.tag)}")
+            w_lit := ir_reg()
+            ir_emit("strref {w_lit} {ir_str_lit(wire)}")
+            eq := ir_reg()
+            ir_emit_call3(eq, json_helper("enum_tag_value_eq"), "bool", node, t_lit, w_lit)
+            hit_l := ir_label()
+            next_l := ir_label()
+            ir_branch(eq, hit_l, next_l)
+            ir_emit_label(hit_l)
+            ir_emit_decode_variant(tid, info, vi, wire, is_boxed, node, is_internal, is_adjacent, eattr.tag, eattr.content, error_name, failed_l)
+            ir_emit_label(next_l)
+        t_err_lit := ir_reg()
+        ir_emit("strref {t_err_lit} {ir_str_lit(eattr.tag)}")
+        e_err_lit := ir_reg()
+        ir_emit("strref {e_err_lit} {ir_str_lit(written_enum)}")
+        err := ir_reg()
+        ir_emit_call3(err, json_helper("enum_unknown_tag_error"), "struct:JsonDecodeError", node, t_err_lit, e_err_lit)
+        ir_emit_return_err(err)
+    else:
+        # External tagging: unit variants are strings; payload variants are single-key objects.
+        mut has_unit := false
+        mut has_payload := false
+        for vlist in info.variant_types:
+            if vlist.is_empty():
+                has_unit = true
+            else:
+                has_payload = true
+        not_str_l := ir_label()
+        if has_unit:
+            is_str := ir_reg()
+            ir_emit_call1(is_str, json_helper("enum_node_is_string"), "bool", node)
+            str_l := ir_label()
+            ir_branch(is_str, str_l, not_str_l)
+            ir_emit_label(str_l)
+            for vname, vi in info.variants:
+                if not info.variant_types[vi].is_empty():
+                    continue
+                wire := enum_variant_wire_name(tid, vi)
+                w_lit := ir_reg()
+                ir_emit("strref {w_lit} {ir_str_lit(wire)}")
+                eq := ir_reg()
+                ir_emit_call2(eq, json_helper("enum_node_string_eq"), "bool", node, w_lit)
+                hit_l := ir_label()
+                next_l := ir_label()
+                ir_branch(eq, hit_l, next_l)
+                ir_emit_label(hit_l)
+                ir_emit_return_unit_variant(tid, info, vi, is_boxed)
+                ir_emit_label(next_l)
+            e_lit := ir_reg()
+            ir_emit("strref {e_lit} {ir_str_lit(written_enum)}")
+            err := ir_reg()
+            ir_emit_call2(err, json_helper("enum_unknown_string_error"), "struct:JsonDecodeError", node, e_lit)
+            ir_emit_return_err(err)
+        else:
+            ir_emit("jmp " + not_str_l)
+        ir_emit_label(not_str_l)
+        not_obj_l := ir_label()
+        if has_payload:
+            has_failed_path = true
+            is_obj := ir_reg()
+            ir_emit_call1(is_obj, json_helper("enum_is_single_key_object"), "bool", node)
+            obj_l := ir_label()
+            ir_branch(is_obj, obj_l, not_obj_l)
+            ir_emit_label(obj_l)
+            for vname, vi in info.variants:
+                if info.variant_types[vi].is_empty():
+                    continue
+                wire := enum_variant_wire_name(tid, vi)
+                w_lit := ir_reg()
+                ir_emit("strref {w_lit} {ir_str_lit(wire)}")
+                eq := ir_reg()
+                ir_emit_call2(eq, json_helper("enum_first_key_eq"), "bool", node, w_lit)
+                hit_l := ir_label()
+                next_l := ir_label()
+                ir_branch(eq, hit_l, next_l)
+                ir_emit_label(hit_l)
+                val_node := ir_reg()
+                ir_emit_call1(val_node, json_helper("enum_first_value"), "int", node)
+                ir_emit_decode_variant(tid, info, vi, wire, is_boxed, val_node, false, false, "", "", error_name, failed_l)
+                ir_emit_label(next_l)
+            e_lit2 := ir_reg()
+            ir_emit("strref {e_lit2} {ir_str_lit(written_enum)}")
+            err2 := ir_reg()
+            ir_emit_call2(err2, json_helper("enum_unknown_key_error"), "struct:JsonDecodeError", node, e_lit2)
+            ir_emit_return_err(err2)
+        else:
+            ir_emit("jmp " + not_obj_l)
+        ir_emit_label(not_obj_l)
+        expected_desc := if has_unit and has_payload: "string or single-key object" elif has_unit: "string" else: "single-key object"
+        e_lit3 := ir_reg()
+        ir_emit("strref {e_lit3} {ir_str(written_enum)}")
+        exp_lit := ir_reg()
+        ir_emit("strref {exp_lit} {ir_str(expected_desc)}")
+        err3 := ir_reg()
+        ir_emit_call3(err3, json_helper("enum_expected_error"), "struct:JsonDecodeError", node, e_lit3, exp_lit)
+        ir_emit_return_err(err3)
+
+    if has_failed_path:
+        ir_emit_cold_label(failed_l)
+        error := ir_reg()
+        ir_emit("load {error} {error_name}")
+        ir_emit_return_err(error)
+
+# the body of put_enum[E] in std.json: supports external, adjacent, and internal tagging.
 fn ir_emit_put_enum_body(tid: Int):
     info := get_type_info(tid)
+    eattr := enum_json_attr(tid)
+    is_boxed := is_boxed_enum_info(info)
+    open_l := ir_label()
+    deep_l := ir_label()
+    depth := ir_load_var("depth")
+    ir_branch(ir_op_word("lte", depth, ENCODE_DEPTH_LIMIT), open_l, deep_l)
+    ir_emit_label(open_l)
     out := ir_load_var("out")
     value := ir_load_var("value")
-    for vname, i in info.variants:
-        eq := ir_op_word("eq", value, i)
+    inside := ir_op_word("add", depth, 1)
+    mut tag_r := value
+    if is_boxed:
+        tag_r = ir_reg()
+        ir_emit("field {tag_r} {value} 0 int tag")
+    is_tagged := eattr.tag != ""
+    is_adjacent := is_tagged and eattr.content != ""
+    is_internal := is_tagged and not is_adjacent
+    esc_tag := json_escape_key(eattr.tag)
+    esc_content := json_escape_key(eattr.content)
+    for vname, vi in info.variants:
+        wire := json_escape_key(enum_variant_wire_name(tid, vi))
+        eq := ir_op_word("eq", tag_r, vi)
         hit_l := ir_label()
         next_l := ir_label()
         ir_branch(eq, hit_l, next_l)
         ir_emit_label(hit_l)
-        ir_emit_put_constant(out, "\"{vname}\"")
-        ir_emit("ret {ir_word(1)}")
+        vlist := info.variant_types[vi]
+        if vlist.is_empty():
+            if is_tagged:
+                ir_emit_put_constant(out, "\{\"{esc_tag}\":\"{wire}\"\}")
+            else:
+                ir_emit_put_constant(out, "\"{wire}\"")
+            ir_emit("ret {ir_word(1)}")
+        elif is_internal:
+            ir_emit_put_constant(out, "\{\"{esc_tag}\":\"{wire}\"")
+            pt := vlist[0]
+            p0 := ir_reg()
+            ir_emit("field {p0} {value} 8 {ir_type_from_tid(pt)} _p0")
+            counted := ir_rc_kind_for_tid(pt)
+            ir_rc_retain_reg(p0, counted)
+            ir_emit_put_struct_dynamic(out, p0, pt, inside, deep_l, false, counted)
+            ir_rc_release_reg(p0, counted)
+            ir_emit_put_constant(out, "\}")
+            ir_emit("ret {ir_word(1)}")
+        elif vlist.len() == 1:
+            pt := vlist[0]
+            if is_adjacent:
+                ir_emit_put_constant(out, "\{\"{esc_tag}\":\"{wire}\",\"{esc_content}\":")
+            else:
+                ir_emit_put_constant(out, "\{\"{wire}\":")
+            p0 := ir_reg()
+            ir_emit("field {p0} {value} 8 {ir_type_from_tid(pt)} _p0")
+            counted := ir_rc_kind_for_tid(pt)
+            ir_rc_retain_reg(p0, counted)
+            put := ir_emit_put(pt, Arguments().with(out).with(p0).with(inside))
+            ir_rc_release_reg(p0, counted)
+            if get_type_info(pt).kind != TypeKind.Primitive:
+                ok_l := ir_label()
+                ir_branch(put, ok_l, deep_l)
+                ir_emit_label(ok_l)
+            ir_emit_put_constant(out, "\}")
+            ir_emit("ret {ir_word(1)}")
+        else:
+            if is_adjacent:
+                ir_emit_put_constant(out, "\{\"{esc_tag}\":\"{wire}\",\"{esc_content}\":[")
+            else:
+                ir_emit_put_constant(out, "\{\"{wire}\":[")
+            for pt, pi in vlist:
+                if pi > 0:
+                    ir_emit_put_constant(out, ",")
+                pv := ir_reg()
+                ir_emit("field {pv} {value} {(pi + 1) * 8} {ir_type_from_tid(pt)} _p{pi}")
+                counted := ir_rc_kind_for_tid(pt)
+                ir_rc_retain_reg(pv, counted)
+                put := ir_emit_put(pt, Arguments().with(out).with(pv).with(inside))
+                ir_rc_release_reg(pv, counted)
+                if get_type_info(pt).kind != TypeKind.Primitive:
+                    ok_l := ir_label()
+                    ir_branch(put, ok_l, deep_l)
+                    ir_emit_label(ok_l)
+            ir_emit_put_constant(out, "]\}")
+            ir_emit("ret {ir_word(1)}")
         ir_emit_label(next_l)
+    ir_emit_cold_label(deep_l)
     ir_emit("ret {ir_word(0)}")
 
 # the body of decode_fields[T]. a field's value goes into the struct as soon as it is read,
@@ -157,26 +469,90 @@ fn ir_emit_put_enum_body(tid: Int):
 # releases the fields before it one by one.
 fn ir_emit_decode_fields_body(decl_idx: Int, tid: Int):
     info := get_type_info(tid)
+    in_json := decoder_module() == "json"
+    sattr := struct_json_attr(tid)
     source := own_arguments(decl_idx)
+    mut active_indices: List[Int] := []
+    mut skipped_indices: List[Int] := []
+    for i in 0..info.fields.len():
+        if in_json and i < sattr.fields.len() and sattr.fields[i].skip:
+            skipped_indices.push(i)
+        else:
+            active_indices.push(i)
+    if in_json:
+        if sattr.deny_unknown:
+            handle_r := ir_load_var("handle")
+            count_r := ir_reg()
+            ir_emit_call1(count_r, json_helper("field_object_member_count"), "int", handle_r)
+            idx_var := ir_new_temp_name("deny_idx")
+            ir_var_types.insert(idx_var, "int")
+            ir_emit("store {idx_var} {ir_word(0)}")
+            loop_l := ir_label()
+            body_l := ir_label()
+            next_l := ir_label()
+            done_l := ir_label()
+            ir_emit("jmp " + loop_l)
+            ir_emit_label(loop_l)
+            cur_i := ir_load_var(idx_var)
+            ir_branch(ir_op_word("lt", cur_i, 0), done_l, body_l)
+            ir_emit_label(body_l)
+            cmp_r := ir_reg()
+            ir_emit("lt {cmp_r} {cur_i} {count_r}")
+            check_l := ir_label()
+            ir_branch(cmp_r, check_l, done_l)
+            ir_emit_label(check_l)
+            ignored := ir_reg()
+            ir_emit_call2(ignored, json_helper("field_key_is_ignored"), "bool", handle_r, cur_i)
+            not_ign_l := ir_label()
+            ir_branch(ignored, next_l, not_ign_l)
+            ir_emit_label(not_ign_l)
+            for fi in active_indices:
+                wire := if fi < sattr.fields.len(): sattr.fields[fi].wire_name else: info.fields[fi]
+                w_lit := ir_reg()
+                ir_emit("strref {w_lit} {ir_str_lit(wire)}")
+                eq := ir_reg()
+                ir_emit_call3(eq, json_helper("field_key_eq"), "bool", handle_r, cur_i, w_lit)
+                miss_l := ir_label()
+                ir_branch(eq, next_l, miss_l)
+                ir_emit_label(miss_l)
+            ir_emit_call0(ir_reg(), json_helper("field_clear_ignore_key"), "void")
+            sname_lit := ir_reg()
+            ir_emit("strref {sname_lit} {ir_str_lit(written_names(info.name))}")
+            uerr := ir_reg()
+            ir_emit_call3(uerr, json_helper("field_unknown_key_error"), "struct:JsonDecodeError", handle_r, cur_i, sname_lit)
+            ir_emit_return_err(uerr)
+            ir_emit_label(next_l)
+            ir_emit("store {idx_var} {ir_op_word("add", ir_load_var(idx_var), 1)}")
+            ir_emit("jmp " + loop_l)
+            ir_emit_label(done_l)
+        ir_emit_call0(ir_reg(), json_helper("field_clear_ignore_key"), "void")
     error_name := ir_new_temp_name("decode_error")
-    ir_var_types.insert(error_name, "unknown")
+    ir_var_types.insert(error_name, if in_json: "struct:JsonDecodeError" else: "unknown")
     failed_l := ir_label()
     made := ir_emit_struct_shell(info.name, info.fields.len())
-    for name, i in info.fields:
+    for fi in active_indices:
+        name := info.fields[fi]
+        wire := if in_json and fi < sattr.fields.len(): sattr.fields[fi].wire_name else: name
         key := ir_reg()
-        ir_emit("strref {key} {ir_str(name)}")
-        value := ir_emit_field(tid, name, info.field_types[i], source.with(key), error_name, failed_l)
-        ir_emit("sstore {made} {i} {value}")
-    ir_emit_struct_attach_dtor(made, info.name)
+        ir_emit("strref {key} {ir_str_lit(wire)}")
+        value := ir_emit_field(tid, name, info.field_types[fi], source.with(key), error_name, failed_l)
+        ir_emit("sstore {made} {fi} {value}")
+    for fi in skipped_indices:
+        name := info.fields[fi]
+        default_node := ir_struct_field_default_node(info.name, name)
+        absent := if default_node < 0: ir_emit_optional_none_value() else: ir_emit_default(tid, name, default_node)
+        ir_emit("sstore {made} {fi} {absent}")
+    ir_emit_attach_instance_dtor(made, info.name, tid)
     ir_emit_return_ok(made)
-    if not info.fields.is_empty():
+    if not active_indices.is_empty():
         ir_emit_cold_label(failed_l)
-        # nothing can fail after the last field
-        for i in 0..info.fields.len() - 1:
-            kind := ir_rc_kind_for_tid(info.field_types[i])
+        # nothing can fail after the last active field; skipped fields run only after all active fields succeed
+        for ai in 0..active_indices.len() - 1:
+            fi := active_indices[ai]
+            kind := ir_rc_kind_for_tid(info.field_types[fi])
             if kind != "":
                 value := ir_reg()
-                ir_emit("field {value} {made} {i * 8} {kind} {info.fields[i]}")
+                ir_emit("field {value} {made} {fi * 8} {kind} {info.fields[fi]}")
                 ir_rc_release_reg(value, kind)
         ir_emit_call1(ir_reg(), "pith_struct_release", "void", made)
         error := ir_reg()
@@ -231,7 +607,8 @@ fn ir_emit_call_or_fail(function: String, arguments: Arguments, kind: String, er
     ir_emit("brif {ir_emit_result_flag_field(result, "is_ok")} {ok_l} {error_l}")
     ir_emit_cold_label(error_l)
     error := ir_reg()
-    ir_emit("field {error} {result} 16 unknown err")
+    err_field_kind := if decoder_module() == "json": "struct:JsonDecodeError" else: "unknown"
+    ir_emit("field {error} {result} 16 {err_field_kind} err")
     ir_emit_call1(ir_reg(), "pith_struct_release", "void", result)
     ir_emit("store {error_name} {error}")
     ir_emit("jmp " + failed_l)
@@ -252,24 +629,98 @@ fn ir_emit_put(tid: Int, arguments: Arguments) -> Int:
     ir_emit_call_text(done, value_function("put", tid, "bool"), "bool", arguments.count, arguments.text)
     return done
 
-# the most objects and arrays that a value can be in (MAX_ENCODE_DEPTH in std.json).
-ENCODE_DEPTH_LIMIT := 256
-
-# the text ahead of each field's value, and after the last one. the quotes of a string
+# the text ahead of each active field's value, and after the last one. the quotes of a string
 # belong to it.
-fn texts_around(info: TypeInfo) -> List[String]:
+fn texts_around_active(info: TypeInfo, active: List[Int], wires: List[String]) -> List[String]:
     mut texts: List[String] := []
     mut quote := ""
-    for name, i in info.fields:
-        start := if i == 0: "\{" else: quote + ","
-        quote = if ir_type_from_tid(info.field_types[i]) == "string": "\"" else: ""
-        texts.push("{start}\"{name}\":{quote}")
+    for fi, pos in active:
+        start := if pos == 0: "\{" else: quote + ","
+        quote = if ir_type_from_tid(info.field_types[fi]) == "string": "\"" else: ""
+        texts.push("{start}\"{wires[pos]}\":{quote}")
     texts.push(quote + "\}")
     return texts
+
+# emit boolean register testing whether `value` of type `value_tid` is empty for `@json(omit_empty)`.
+fn ir_emit_is_empty_for_omit(value: Int, value_tid: Int) -> Int:
+    vinfo := get_type_info(value_tid)
+    if vinfo.kind == TypeKind.Optional:
+        return ir_op_word("eq", value, 0)
+    if vinfo.kind == TypeKind.Primitive and vinfo.name == "String":
+        n := ir_reg()
+        ir_emit_call1(n, "pith_cstring_len", "int", value)
+        return ir_op_word("eq", n, 0)
+    if vinfo.kind == TypeKind.List:
+        n := ir_reg()
+        ir_emit_call1(n, "pith_list_len", "int", value)
+        return ir_op_word("eq", n, 0)
+    if vinfo.kind == TypeKind.Map:
+        n := ir_reg()
+        ir_emit_call1(n, "map_len", "int", value)
+        return ir_op_word("eq", n, 0)
+    return ir_word(0)
+
+# emit struct fields with dynamic separator tracking (for `@json(omit_empty)` and internal enum tagging).
+# when `source_release_kind` is non-empty, deep_l jumps release `source` first before jumping to `deep_l`.
+fn ir_emit_put_struct_dynamic(out: Int, source: Int, tid: Int, inside: Int, deep_l: String, start_first: Bool, source_release_kind: String):
+    info := get_type_info(tid)
+    sattr := struct_json_attr(tid)
+    first_var := ir_new_temp_name("json_first")
+    ir_var_types.insert(first_var, "int")
+    ir_emit("store {first_var} {ir_word(if start_first: 1 else: 0)}")
+    mut err_target := deep_l
+    mut cleanup_l := ""
+    if source_release_kind != "":
+        cleanup_l = ir_label()
+        err_target = cleanup_l
+    for name, i in info.fields:
+        if i < sattr.fields.len() and sattr.fields[i].skip:
+            continue
+        wire := json_escape_key(if i < sattr.fields.len(): sattr.fields[i].wire_name else: name)
+        omit := i < sattr.fields.len() and sattr.fields[i].omit_empty
+        value_tid := info.field_types[i]
+        kind := ir_type_from_tid(value_tid)
+        lasts := source_release_kind == "" and not ir_assigned_field_names.contains(name)
+        value := ir_reg()
+        ir_emit("field {value} {source} {i * 8} {kind} {name}{if lasts: " lasts" else: ""}")
+        skip_l := ir_label()
+        if omit:
+            emit_l := ir_label()
+            ir_branch(ir_emit_is_empty_for_omit(value, value_tid), skip_l, emit_l)
+            ir_emit_label(emit_l)
+        is_first_l := ir_label()
+        comma_l := ir_label()
+        key_l := ir_label()
+        ir_branch(ir_op_word("neq", ir_load_var(first_var), 0), is_first_l, comma_l)
+        ir_emit_label(is_first_l)
+        ir_emit("store {first_var} {ir_word(0)}")
+        ir_emit("jmp " + key_l)
+        ir_emit_label(comma_l)
+        ir_emit_put_constant(out, ",")
+        ir_emit("jmp " + key_l)
+        ir_emit_label(key_l)
+        ir_emit_put_constant(out, "\"{wire}\":")
+        counted := if lasts: "" else: ir_rc_kind_for_tid(value_tid)
+        ir_rc_retain_reg(value, counted)
+        put := ir_emit_put(value_tid, Arguments().with(out).with(value).with(inside))
+        ir_rc_release_reg(value, counted)
+        if get_type_info(value_tid).kind != TypeKind.Primitive:
+            next_l := ir_label()
+            ir_branch(put, next_l, err_target)
+            ir_emit_label(next_l)
+        ir_emit_label(skip_l)
+    if cleanup_l != "":
+        done_dyn_l := ir_label()
+        ir_emit("jmp " + done_dyn_l)
+        ir_emit_cold_label(cleanup_l)
+        ir_rc_release_reg(source, source_release_kind)
+        ir_emit("jmp " + deep_l)
+        ir_emit_label(done_dyn_l)
 
 # the body of put_struct[T].
 fn ir_emit_put_struct_body(tid: Int):
     info := get_type_info(tid)
+    sattr := struct_json_attr(tid)
     open_l := ir_label()
     deep_l := ir_label()
     depth := ir_load_var("depth")
@@ -278,17 +729,42 @@ fn ir_emit_put_struct_body(tid: Int):
     out := ir_load_var("out")
     source := ir_load_var("value")
     inside := ir_op_word("add", depth, 1)
-    texts := texts_around(info)
-    mut text := texts[0]
+    mut active: List[Int] := []
+    mut wires: List[String] := []
+    mut has_omit := false
     for name, i in info.fields:
-        value_tid := info.field_types[i]
+        if i < sattr.fields.len() and sattr.fields[i].skip:
+            continue
+        active.push(i)
+        wires.push(json_escape_key(if i < sattr.fields.len(): sattr.fields[i].wire_name else: name))
+        if i < sattr.fields.len() and sattr.fields[i].omit_empty:
+            has_omit = true
+    if active.is_empty():
+        ir_emit_put_constant(out, "\{\}")
+        ir_emit("ret {ir_word(1)}")
+        ir_emit_cold_label(deep_l)
+        ir_emit("ret {ir_word(0)}")
+        return
+    if has_omit:
+        ir_emit_put_constant(out, "\{")
+        ir_emit_put_struct_dynamic(out, source, tid, inside, deep_l, true, "")
+        ir_emit_put_constant(out, "\}")
+        ir_emit("ret {ir_word(1)}")
+        ir_emit_cold_label(deep_l)
+        ir_emit("ret {ir_word(0)}")
+        return
+    texts := texts_around_active(info, active, wires)
+    mut text := texts[0]
+    for fi, pos in active:
+        name := info.fields[fi]
+        value_tid := info.field_types[fi]
         kind := ir_type_from_tid(value_tid)
         # a container keeps its value for the whole call if nothing assigns a field of this
         # name (ir_field_lasts_the_call). any other needs a count while it is written.
         lasts := not ir_assigned_field_names.contains(name)
         value := ir_reg()
-        ir_emit("field {value} {source} {i * 8} {kind} {name}{if lasts: " lasts" else: ""}")
-        after := texts[i + 1]
+        ir_emit("field {value} {source} {fi * 8} {kind} {name}{if lasts: " lasts" else: ""}")
+        after := texts[pos + 1]
         if kind == "string":
             text = ir_emit_put_text(out, value, text, after)
             continue
@@ -311,18 +787,27 @@ fn ir_emit_put_struct_body(tid: Int):
 # the rest of the one after it is what this returns.
 fn ir_emit_put_text(out: Int, value: Int, before: String, after: String) -> String:
     lead_at := max(before.len() - 8, 0)
-    ir_emit_put_constant(out, before.substring(0, lead_at))
-    trail_len := min(after.len(), 8)
+    ir_emit_put_constant_range(out, before, 0, lead_at)
+    mut trail_len := min(after.len(), 8)
+    after_ptr := after.pointer()
+    while trail_len > 0 and trail_len < after.len():
+        b := unsafe after_ptr.load[UInt8](trail_len).to_int()
+        if bit_and(b, 192) != 128:
+            break
+        trail_len -= 1
     lead := ir_word(text_word(before, lead_at, before.len() - lead_at))
     lead_len := ir_word(before.len() - lead_at)
     trail := ir_word(text_word(after, 0, trail_len))
     ir_emit_call_text(ir_reg(), WRITE_TEXT, "int", 6, " {out} {value} {lead} {lead_len} {trail} {ir_word(trail_len)}")
     return after.substring(trail_len, after.len())
 
-fn ir_emit_put_constant(out: Int, text: String):
-    mut at := 0
-    while at < text.len():
-        size := min(text.len() - at, 8)
+fn ir_emit_put_constant_range(out: Int, text: String, start: Int, end: Int):
+    mut at := start
+    while at < end:
+        size := min(end - at, 8)
         word := ir_word(text_word(text, at, size))
         ir_emit_call3(ir_reg(), WRITE_WORD, "bool", out, word, ir_word(size))
         at += size
+
+fn ir_emit_put_constant(out: Int, text: String):
+    ir_emit_put_constant_range(out, text, 0, text.len())

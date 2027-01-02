@@ -129,8 +129,10 @@ tasks.push(spawn worker())
 Write the annotation when the first `push` is far enough away that a reader would have to go
 looking.
 
-Set elements and map keys are `Int`, `String` or `Bytes`. Nothing else works (E254). `Bytes`
-are compared by content, so the same bytes from two places find the same entry.
+Set elements and map keys can be integers, `Bool`, payload-free enums, `Pointer`, `String`,
+`Bytes`, or deeply immutable structs and payload-carrying enums marked `@derive(Eq, Hash)`.
+Other types are rejected (E254). `Bytes` and `@derive(Eq, Hash)` keys are hashed and
+compared by content, so equal values from different places find the same entry.
 
 ## Share or copy
 
@@ -141,22 +143,22 @@ If your function wants to change its argument for its own use, call `.copy()` fi
 caller isn't surprised. A copy is one level deep. A copied list of structs holds the same
 structs.
 
-Because of that, `==` doesn't work on lists, maps and sets (E217). Compare what's in them:
+`==` and `!=` compare `List`, `Map`, and `Set` by content when their element or value types
+support structural equality (E217 otherwise):
 
 ```pith
-from std.collections import lists_equal
-
 fn main():
     parts := "a,b".split(",")
-    print("{lists_equal(parts, ["a", "b"])}")
+    print("{parts == ["a", "b"]}")
 ```
 
 ```
 true
 ```
 
-There's `sets_equal` too, and in a test, `assert_eq` compares contents. Comparing two structs
-with `==` compiles, and asks whether they're the same one.
+Comparing two plain structs with `==` asks whether they are the same handle. Add
+`@derive(Eq)` on a struct when you want field-by-field equality (and `@derive(Debug)` for
+`debug(x)` formatting).
 
 ## Closures
 
@@ -327,17 +329,20 @@ There are two ways to ask, and they mean different things:
 
 | You write | It means | If it isn't there |
 |---|---|---|
-| `xs[i]`, `m[key]`, `s[i]` | "I know it's there" | The program stops, with a message and a line number |
-| `xs.get(i)`, `m.get(key)`, `s.get(i)`, `xs.first()`, `xs.last()` | "Is it there?" | You get `none` |
+| `xs[i]`, `m[key]`, `s[i]`, `b[i]` | "I know it's there" | The program stops, with a message and a line number |
+| `xs.get(i)`, `m.get(key)`, `s.get(i)`, `b.get(i)`, `arr.get(i)`, `xs.first()`, `xs.last()` | "Is it there?" | You get `none` |
 
 Setting `xs[i] = v` past the end stops the program too. Setting `m[key] = v` adds the key.
 
-Inside a function that returns a plain `T!`, a miss with `xs[i]` or `m[key]` becomes an error the
-caller can catch:
+This rule is the same inside and outside `T!` functions: indexing (`xs[i]`, `m[key]`) always
+traps on a miss instead of silently turning into a `T!` error. When a missing key or index
+should return an error, use `.get(...)` and write the failure explicitly:
 
 ```pith
 fn setting(config: Map[String, Int], key: String) -> Int!:
-    return config[key]
+    if let val = config.get(key):
+        return val
+    fail "missing setting: {key}"
 
 fn main():
     config := {"workers": 4}
@@ -350,13 +355,8 @@ fn main():
 8080
 ```
 
-The message is a general one (`index out of bounds`), so check with `get` and write your own
-`fail` if somebody's going to read it.
-
-**Note:** with an error type of your own, such as `T!LoadError`, a miss still stops the program.
-Pith can't invent a `LoadError` for you. Use `get`.
-
-For a default, write `m.get(key).unwrap_or(0)`. It reads the same on lists, maps and strings.
+For a default, write `m.get(key).unwrap_or(0)`. It reads the same on lists, maps, strings,
+bytes, and arrays.
 
 `env.get(name)` from `std.env` works this way too. A variable that's set but empty gives you `""`,
 and `none` means it isn't set.

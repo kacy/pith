@@ -219,6 +219,26 @@ pub unsafe extern "C" fn pith_map_has_no_bytes(start: *const u8, count: i64) {
     strict_miss(format!("bytes{key:?}"))
 }
 
+/// Stop the program because a map with struct or enum keys has no such key.
+#[no_mangle]
+pub extern "C" fn pith_map_has_no_struct_key() {
+    strict_miss("<key>".to_string())
+}
+
+/// Invoke a compiler-synthesized structural equality function `fn(i64, i64) -> i64`
+/// for a struct or payload-carrying enum key stored in `std/runtime/table.pith`.
+///
+/// # Safety
+/// `eq_fn` must be a valid compiled `extern "C" fn(i64, i64) -> i64` matching `a` and `b`.
+#[no_mangle]
+pub unsafe extern "C" fn pith_call_eq_fn(eq_fn: i64, a: i64, b: i64) -> i64 {
+    // SAFETY: Caller passes a compiler-emitted structural equality pointer for this table's key type.
+    // panic-guard: calling a compiler-emitted structural equality helper for struct/enum table keys.
+    let f: unsafe extern "C" fn(i64, i64) -> i64 = unsafe { std::mem::transmute(eq_fn as usize) };
+    // SAFETY: `a` and `b` are live handles of the table's key type.
+    unsafe { f(a, b) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

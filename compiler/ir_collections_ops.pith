@@ -44,7 +44,10 @@ pub fn ir_map_uses_int_keys(node: Node) -> Bool:
 
 # runtime constructor for a set literal. a set of Bytes starts like one of Strings.
 pub fn ir_set_new_name(literal_type: String) -> String:
-    return if literal_type == "set_int": "set_new_int" else: "set_new"
+    return match literal_type:
+        "set_int" => "set_new_int"
+        "set_skey" => "set_new_skey"
+        _ => "set_new"
 
 # recorded map value-type kind for a map identifier expression, or "".
 pub fn ir_lookup_map_value_type_for_expr(idx: Int) -> String:
@@ -78,6 +81,8 @@ pub fn ir_for_loop_item_return_kind(item_kind: String) -> String:
         return "int"
     if item_kind == "bytes":
         return "bytes"
+    if item_kind == "struct":
+        return "struct"
     return "unknown"
 
 # item kind yielded by iterating `iter_type` in a `for` loop.
@@ -87,6 +92,7 @@ pub fn ir_for_iter_item_kind(iter_type: String) -> String:
         "list_string" | "map" | "set" => "string"
         "map_int" | "set_int" => "int"
         "map_bytes" | "set_bytes" => "bytes"
+        "map_skey" | "set_skey" => "struct"
         _ => "unknown"
 
 # runtime call that flattens a map/set iterable into a list, or "".
@@ -101,7 +107,7 @@ pub fn ir_for_iter_conversion_call(iter_type: String) -> String:
 pub fn ir_for_iter_conversion_return_kind(iter_type: String) -> String:
     return match iter_type:
         "map" | "set" => "list_string"
-        "map_int" | "set_int" | "map_bytes" | "set_bytes" => "list"
+        "map_int" | "set_int" | "map_bytes" | "set_bytes" | "map_skey" | "set_skey" => "list"
         _ => ""
 
 # runtime length call for a counted `for` loop's trip count.
@@ -123,18 +129,22 @@ pub fn ir_empty_collection_init_call_name(literal_kind: String, child_count: Int
             return "set_new"
         if target_type == "set_int":
             return "set_new_int"
+        if target_type == "set_skey":
+            return "set_new_skey"
     if literal_kind == "map":
         if target_type == "map" or target_type == "map_bytes":
             return "map_new"
         if target_type == "map_int":
             return "map_new_int"
+        if target_type == "map_skey":
+            return "map_new_skey"
     return ""
 
 # normalize composite empty-init targets back to their tracked container kind.
 pub fn ir_normalize_collection_target(target_type: String) -> String:
-    if target_type == "map_bytes":
+    if target_type == "map_bytes" or target_type == "map_skey":
         return "map"
-    if target_type == "set_bytes":
+    if target_type == "set_bytes" or target_type == "set_skey":
         return "set"
     return target_type
 

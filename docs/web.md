@@ -201,37 +201,55 @@ than 256 deep, as in a struct that holds itself in a cycle.
 
 | Type | In the JSON |
 | --- | --- |
-| `Int` | An integer. `1.5` is an error |
+| `Int`, sized ints (`Int8`..`UInt64`, `UInt`) | An integer in range. `1.5` or overflow is an error |
 | `Float` | Any number, `3` and `-2.5e-3` included |
 | `String`, `Bool` | The same |
 | `Int?`, `String?` and so on | The same, or `none` when the key is missing or `null` |
 | A field with a default | The same, or the default when the key is missing or `null` |
 | Another struct | An object |
-| `List[...]` | An array of numbers, strings, booleans, structs, lists or maps |
-| `Map[String, ...]` | An object whose keys are data |
+| Unit or payload-carrying enum | Tagged string or object (see JSON attributes below) |
+| `List[T]` / `List[T?]` | An array of supported element types (optionals allow `null`) |
+| `Map[String, T]` / `Map[String, T?]` | An object whose keys are data |
 
-Keys your struct doesn't mention are ignored. A key repeated in a map keeps its
+Keys your struct doesn't mention are ignored by default; add `@json(deny_unknown)` on
+the struct to reject unknown keys during decoding. A key repeated in a map keeps its
 last value.
 
-An error inside a list or map says where it is, as in
+### JSON attributes and payload-carrying enums
+
+Struct declarations, fields, enum declarations, and enum variants accept `@json(...)`:
+
+- On a struct: `@json(deny_unknown)` rejects unexpected keys in `json.decode` / `json.decode_text`.
+- On a struct field:
+  - `@json(rename = "wire_name")` maps the field to a different JSON key.
+  - `@json(omit_empty)` omits `none`, empty `String`, empty `List`, or empty `Map` on encode.
+  - `@json(skip)` excludes the field from both encode and decode (when decoding, a skipped field must have a default value or an optional type; private fields and guarded fields marked `@json(skip)` are allowed).
+- On an enum:
+  - Default (external tagging): unit variants encode as `"Variant"`, single-payload variants as `{"Variant": value}`, and multi-payload variants as `{"Variant": [a, b]}`.
+  - Adjacent tagging (`@json(tag = "type", content = "data")`): unit variants encode as `{"type": "Variant"}`, payload variants as `{"type": "Variant", "data": ...}`.
+  - Internal tagging (`@json(tag = "type")`): unit variants encode as `{"type": "Variant"}`, single-struct-payload variants flatten their fields alongside `"type"` (the struct cannot have a wire field named `"type"`).
+  - On any enum variant: `@json(rename = "wire_variant")` renames the variant tag.
+
+An error inside a list, map, or enum says where it is, as in
 `items[1]: missing string field: sku` or `expected int element: scores.bob`.
 
 These don't decode:
 
 - `NaN` and `Infinity`, or a number too big for a 64-bit float.
 - A document nested 128 levels deep or more.
-- A `Map` with keys other than `String`, or a list or map of optionals. The
-  compiler refuses these. Use `json.parse` and read the document by hand.
+- A `Map` with keys other than `String`, tuples, sets, nested optionals (`T??`), or
+  unskipped private, weak, or guarded fields. The compiler refuses these. Use `json.parse`
+  and read the document by hand.
 
 If you already have the text, call `json.decode_text[T](text)`; if you have
 UTF-8 `Bytes`, call `json.decode[T](data)`.
 
 `json.encode_value(value)` writes the types in the table, and the compiler refuses the
 rest. The fields come in the order of the struct, and the keys of a map are sorted. A
-`none` is written as `null`, and so are `NaN` and the infinities. A private field is a
-compile error, so no field is left out of the text by accident. For JSON whose shape
-isn't fixed, build a tree with `json.make_object` and `json.object_set`, and write it
-with `json.encode`.
+`none` is written as `null` (unless `@json(omit_empty)` is set), and so are `NaN` and
+the infinities. An unskipped private field is a compile error, so no field is left out
+of the text by accident. For JSON whose shape isn't fixed, build a tree with
+`json.make_object` and `json.object_set`, and write it with `json.encode`.
 
 ### The JSON node pool
 

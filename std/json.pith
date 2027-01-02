@@ -251,6 +251,8 @@ struct JsonPool:
     # whether an integer that Int doesn't hold parses, as a float, and a number that
     # Float doesn't hold, as a node that is of no field's type
     takes_wide_numbers: Bool = false
+    # tag key ignored during the next @json(deny_unknown) struct check (for internally tagged enums)
+    decode_ignore_key: String = ""
 
 # a task's ids run upward from its number times this.
 JSON_TASK_ID_SPAN := 1099511627776
@@ -2103,6 +2105,7 @@ fn read_members[T](input: Bytes, start: Int, size: Int, pos: Int, depth: Int, ta
 fn read_nodes[T](input: Bytes) -> T!JsonDecodeError:
     mark := pool_mark_node_id()
     defer pool_restore(mark)
+    json_pool.decode_ignore_key = ""
     # as read_object does: one can go into a Float or UInt64 field, or belong to no field
     json_pool.takes_wide_numbers = true
     root := parse_bytes_required(input)
@@ -2110,7 +2113,7 @@ fn read_nodes[T](input: Bytes) -> T!JsonDecodeError:
     return decode_root[T](root!)!
 
 # the compiler writes the body for a T (compiler/ir_decode_emit.pith): dispatches to
-# decode_root_list[E], decode_root_map[V], or decode_object[T].
+# decode_root_list[E], decode_root_map[V], decode_root_enum[E], or decode_object[T].
 fn decode_root[T](handle: Int) -> T!JsonDecodeError:
     return decode_object[T](handle)
 
@@ -2125,17 +2128,129 @@ fn decode_root_list[T](handle: Int) -> List[T]!JsonDecodeError:
 fn decode_root_map[T](handle: Int) -> Map[String, T]!JsonDecodeError:
     return node_members[T](require_object_handle(handle)!, "")
 
+fn decode_root_enum[E](handle: Int) -> E!JsonDecodeError:
+    return decode_enum[E](handle)
+
 # the compiler writes the body of this one for a T too (compiler/ir_decode_emit.pith). it
 # calls field_int, field_list[T] and so on, by the types of T's fields.
 fn decode_fields[T](handle: Int) -> T!JsonDecodeError:
     fail json_invalid_object_error()
 
-# the compiler writes the body for a unit enum E (compiler/ir_decode_emit.pith).
-fn decode_enum[E](text: String) -> E!JsonDecodeError:
-    fail enum_variant_error("", text)
+# the compiler writes the body for an enum E (compiler/ir_decode_emit.pith).
+fn decode_enum[E](node: Int) -> E!JsonDecodeError:
+    fail enum_expected_error(node, "", "enum")
+
+fn field_object_member_count(handle: Int) -> Int:
+    return object_member_count(handle)
+
+fn field_key_eq(handle: Int, index: Int, expected: String) -> Bool:
+    return object_member_key(handle, index) == expected
+
+fn field_key_is_ignored(handle: Int, index: Int) -> Bool:
+    ignored := json_pool.decode_ignore_key
+    return ignored != "" and object_member_key(handle, index) == ignored
+
+fn field_clear_ignore_key():
+    json_pool.decode_ignore_key = ""
+
+fn field_unknown_key_error(handle: Int, index: Int, struct_name: String) -> JsonDecodeError:
+    key := object_member_key(handle, index)
+    return JsonDecodeError("unknown field '" + key + "' for struct " + struct_name)
 
 fn enum_variant_error(enum_name: String, text: String) -> JsonDecodeError:
     return JsonDecodeError("unknown variant '" + text + "' for enum " + enum_name)
+
+fn enum_node_is_string(node: Int) -> Bool:
+    return handle_has_type_in(json_pool, node, JsonKind.String)
+
+fn enum_node_string_eq(node: Int, expected: String) -> Bool:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.String:
+        return false
+    return pool.node_strings[pool.node_payloads[slot]] == expected
+
+fn enum_unknown_string_error(node: Int, enum_name: String) -> JsonDecodeError:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    text := if slot >= 0 and pool.node_kinds[slot] == JsonKind.String: pool.node_strings[pool.node_payloads[slot]] else: ""
+    return enum_variant_error(enum_name, text)
+
+fn enum_is_single_key_object(node: Int) -> Bool:
+    return handle_has_type_in(json_pool, node, JsonKind.Object) and object_member_count(node) == 1
+
+fn enum_first_key_eq(node: Int, expected: String) -> Bool:
+    return object_member_key(node, 0) == expected
+
+fn enum_first_value(node: Int) -> Int:
+    pool := json_pool
+    slot := node_slot_in(pool, node)
+    if slot < 0 or pool.node_kinds[slot] != JsonKind.Object:
+        return -1
+    obj_idx := pool.node_payloads[slot]
+    start := pool.object_starts[obj_idx]
+    if start >= 0:
+        if pool.object_lens[obj_idx] == 0:
+            return -1
+        return pool.flat_obj_vals[start]
+    vals := pool.dyn_obj_vals[-1 - start]
+    if vals.is_empty():
+        return -1
+    return vals[0]
+
+fn enum_unknown_key_error(node: Int, enum_name: String) -> JsonDecodeError:
+    return enum_variant_error(enum_name, object_member_key(node, 0))
+
+fn enum_expected_error(node: Int, enum_name: String, expected: String) -> JsonDecodeError:
+    got := type_of(node)
+    return JsonDecodeError("expected " + expected + " for enum " + enum_name + ", got " + got)
+
+fn enum_check_tag_object(node: Int, tag_key: String, enum_name: String) -> Bool!JsonDecodeError:
+    if not handle_has_type_in(json_pool, node, JsonKind.Object):
+        fail enum_expected_error(node, enum_name, "object")
+    tag_node := json_object_get_in(json_pool, node, tag_key)
+    if tag_node < 0:
+        fail JsonDecodeError("missing tag field '" + tag_key + "' for enum " + enum_name)
+    if not handle_has_type_in(json_pool, tag_node, JsonKind.String):
+        fail JsonDecodeError("expected string for tag field '" + tag_key + "' of enum " + enum_name + ", got " + type_of(tag_node))
+    return true
+
+fn enum_tag_value_eq(node: Int, tag_key: String, expected: String) -> Bool:
+    tag_node := json_object_get_in(json_pool, node, tag_key)
+    if tag_node < 0:
+        return false
+    return enum_node_string_eq(tag_node, expected)
+
+fn enum_unknown_tag_error(node: Int, tag_key: String, enum_name: String) -> JsonDecodeError:
+    tag_node := json_object_get_in(json_pool, node, tag_key)
+    return enum_unknown_string_error(tag_node, enum_name)
+
+fn enum_content_node(node: Int, content_key: String, variant_name: String) -> Int!JsonDecodeError:
+    cnode := json_object_get_in(json_pool, node, content_key)
+    if cnode < 0:
+        fail JsonDecodeError("missing content field '" + content_key + "' for variant '" + variant_name + "'")
+    return cnode
+
+fn enum_content_node_opt(node: Int, content_key: String) -> Int:
+    return json_object_get_in(json_pool, node, content_key)
+
+fn enum_array_check(node: Int, expected_len: Int, variant_name: String) -> Bool!JsonDecodeError:
+    if not handle_has_type_in(json_pool, node, JsonKind.Array):
+        fail JsonDecodeError("expected array of length " + expected_len.to_string() + " for variant '" + variant_name + "', got " + type_of(node))
+    actual := array_len(node)
+    if actual != expected_len:
+        fail JsonDecodeError("expected array of length " + expected_len.to_string() + " for variant '" + variant_name + "', got length " + actual.to_string())
+    return true
+
+fn enum_array_item(node: Int, index: Int) -> Int:
+    return array_get(node, index)
+
+fn enum_decode_struct_tagged[T](node: Int, tag_key: String) -> T!JsonDecodeError:
+    prev := json_pool.decode_ignore_key
+    json_pool.decode_ignore_key = tag_key
+    result := decode_fields[T](node)
+    json_pool.decode_ignore_key = prev
+    return result
 
 fn field_exists(handle: Int, key: String) -> Bool:
     return object_has_value(handle, key)
@@ -2225,8 +2340,10 @@ fn field_float(handle: Int, key: String) -> Float!JsonDecodeError:
     return object_require_float(handle, key)
 
 fn field_enum[E](handle: Int, key: String) -> E!JsonDecodeError:
-    text := object_require_string(handle, key)!
-    parsed := decode_enum[E](text)
+    value := json_object_get_in(json_pool, handle, key)
+    if value < 0:
+        fail json_missing_field_error("enum", key)
+    parsed := decode_enum[E](value)
     if parsed.is_err:
         fail JsonDecodeError("invalid enum field '" + key + "': " + parsed.err.message)
     return parsed.ok
@@ -2377,8 +2494,7 @@ fn node_optional[T](node: Int, path: String, index: Int) -> T?!JsonDecodeError:
     return node_value[T](node, path, index)!
 
 fn node_enum[E](node: Int, path: String, index: Int) -> E!JsonDecodeError:
-    text := node_string(node, path, index)!
-    parsed := decode_enum[E](text)
+    parsed := decode_enum[E](node)
     if parsed.is_err:
         fail JsonDecodeError("{node_path(path, index)}: {parsed.err.message}")
     return parsed.ok

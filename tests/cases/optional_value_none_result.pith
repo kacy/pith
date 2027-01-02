@@ -1,18 +1,35 @@
-# inside a fallible function, `.value()` on a none fails the function with
-# "value() on none", the way an index miss does. outside one it stops the
-# process (tests/aborts/optional_value_none_*).
+# `.value()` on none always traps (inside `T!` as well as outside `T!`), while
+# `?` propagates none cleanly in `T!`.
 struct Point:
     x: Int
+
+struct IntCell:
+    mut val: Int = -1
 
 fn first_x(points: List[Point]) -> Int!String:
     p: Point? := points.get(0)
     return p.value().x
 
+fn first_x_try(points: List[Point]) -> Int!String:
+    p := points.get(0)?
+    return p.x
+
 fn name_len(name: String?) -> Int!String:
     return name.value().len()
 
+fn run_int(f: fn() -> Int!String) -> Int:
+    cell := IntCell()
+    err := isolate_call(fn():
+        cell.val = f() catch -2
+    )
+    if err != "":
+        return -1
+    return cell.val
+
 fn main():
-    print((first_x([Point(x: 7)]) catch -1).to_string())
-    print((first_x([]) catch -1).to_string())
-    print((name_len("abc") catch -1).to_string())
-    print((name_len(none) catch -1).to_string())
+    print(run_int(fn() => first_x([Point(x: 7)])).to_string())
+    print(run_int(fn() => first_x([])).to_string())
+    print(run_int(fn() => name_len("abc")).to_string())
+    print(run_int(fn() => name_len(none)).to_string())
+    print((first_x_try([Point(x: 9)]) catch -1).to_string())
+    print((first_x_try([]) catch -1).to_string())

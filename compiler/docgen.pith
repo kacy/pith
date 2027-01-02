@@ -127,7 +127,7 @@ fn comment_block_documents_pub(lines: List[String], start: Int) -> Bool:
         trimmed := trim_left(lines[j])
         if trimmed.len() == 0:
             return false
-        if trimmed[0] == "#":
+        if trimmed[0] == "#" or trimmed[0] == "@":
             j += 1
             continue
         return documented_declaration(trimmed).0 != ""
@@ -215,12 +215,16 @@ pub fn doc_extract(source: String):
                 d_items.push(method)
         i += 1
 
-# the comment in the lines before `at`, as one line. it stops at the module's header.
+# the comment in the lines before `at`, skipping any `@attr(...)` lines between
+# the comment and the declaration. it stops at the module's header.
 fn comment_above(lines: List[String], at: Int) -> String:
-    mut start := at
+    mut end := at
+    while end > d_header_end and lines[end - 1].trim().starts_with("@"):
+        end -= 1
+    mut start := end
     while start > d_header_end and lines[start - 1].trim().starts_with("#"):
         start -= 1
-    return lines.slice(start, at).map(strip_comment_markers).join(" ")
+    return lines.slice(start, end).map(strip_comment_markers).join(" ")
 
 # format extracted docs as human-readable text.
 pub fn doc_format() -> String:

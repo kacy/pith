@@ -11,6 +11,21 @@ tiers.
 
 ### Added
 
+- Structural equality (`==` and `!=`) for `List`, `Map`, and `Set` whenever
+  their element or value types support structural equality, plus opt-in
+  `@derive(Eq, Hash, Debug)` on structs and enums, `std.hash.Hasher` and
+  `.hash()` using per-process randomized seeds and length-prefixing, depth-capped
+  `debug(x)` / `x.debug()` with automatic `SecretBytes` redaction and
+  `@debug(redact)` field redaction, and deeply immutable `@derive(Eq, Hash)`
+  struct and payload-carrying enum keys in `Map[K, V]` and `Set[K]`.
+- Shared `@attr(...)` declaration syntax, JSON attributes (`@json(rename = "...")`,
+  `@json(skip)`, `@json(omit_empty)`, `@json(deny_unknown)` on structs/fields;
+  `@json(tag = "...")`, `@json(tag = "...", content = "...")`, and
+  `@json(rename = "...")` on enums/variants), and full payload-carrying enum
+  support (external, adjacent, and internal tagging) in `json.decode`,
+  `json.decode_text`, and `json.encode_value`.
+- `Bytes.get(i) -> Int?` and `Array[T, N].get(i) -> T?` for uniform safe
+  optional access alongside `List.get`, `Map.get`, and `String.get`.
 - DWARF v4 debug info in the LLVM backend via `-g`, `--debug`, or
   `PITH_DEBUG_INFO=1`: emits real `DIFile`, `DISubprogram`, full instruction
   line tables (including control-flow headers), and parameter/local variable
@@ -50,6 +65,10 @@ tiers.
 
 ### Changed
 
+- Unified indexing and unwrap trap semantics everywhere: `xs[i]`, `xs[i] = v`,
+  `m[k]`, `.value()` on `none`, `.ok` on a failed result, and `.err` on an ok
+  result now always trap (isolated per request in servers), both inside and
+  outside `T!` functions. Use `.get(...)` when absence is expected.
 - `PITH_OBJECT_CACHE` is now enabled by default for LLVM release builds and
   caches compiled parts in the per-user cache directory
   (`$XDG_CACHE_HOME/pith/objects` or `~/.cache/pith/objects`). Set

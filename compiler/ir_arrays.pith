@@ -13,9 +13,9 @@ from global_values import constant_array_text
 from ir_analysis import ir_global_array_lasts, ir_subtree_assigns_name, ir_subtree_keeps_storage
 from ir_builder import ir_emit, ir_label, ir_new_temp_name, ir_reg, ir_table
 from ir_metadata_collect import ir_lookup_const_global
-from ir_primitives import ir_emit_call2, ir_emit_label
+from ir_primitives import ir_emit_call2, ir_emit_label, ir_emit_optional_none_value, ir_emit_optional_some_value
 from ir_rc_lifecycle import ir_field_receiver_is_owned_temp, ir_ident_names_module, ir_pin_inflight, ir_unpin_inflight
-from ir_state import IrEmitHooks, ir_current_func_miss_fails, ir_inflight_push, ir_loop_var_slot, ir_module_aliases
+from ir_state import IrEmitHooks, ir_inflight_push, ir_loop_var_slot, ir_module_aliases
 from ir_storage_emit import ir_copy_array, ir_emit_new_list, ir_name_is_func_local, ir_new_array, ir_resolve_storage_name, ir_struct_array, ir_variable_storage
 from ir_symbols import ir_import_global_name
 from ir_type_infer import ir_checked_struct_field_index, ir_infer_type
@@ -167,28 +167,27 @@ pub fn ir_element_of(index: Node, hooks: IrEmitHooks) -> IrElement:
     tid := c_get_expr_type(index.children[0])
     array_r := hooks.emit_expr(index.children[0])
     index_r := hooks.emit_expr(index.children[1])
-    mut miss := "trap"
-    if index_is_known(index.children[1], get_type_info(tid).length):
-        miss = NO_MISS
-    elif ir_current_func_miss_fails:
-        miss = ir_label()
+    miss := if index_is_known(index.children[1], get_type_info(tid).length): NO_MISS else: "trap"
     return IrElement(array_r, index_r, tid, miss)
 
-# the code that an index outside of the array reaches in a function that can fail
-fn finish_miss(element: IrElement, hooks: IrEmitHooks):
-    if element.miss == NO_MISS or element.miss == "trap":
-        return
-    go_on := ir_label()
-    ir_emit("jmp " + go_on)
-    ir_emit("label {element.miss} cold")
-    hooks.emit_miss("index out of bounds")
-    ir_emit_label(go_on)
+# `array.get(i)`: returns Some(element) when 0 <= i < length, or none.
+pub fn ir_emit_array_get(array_r: Int, idx_r: Int, tid: Int) -> Int:
+    info := get_type_info(tid)
+    tmp := ir_new_temp_name("arr_get")
+    ir_emit("store {tmp} {ir_emit_optional_none_value()}")
+    miss_l := ir_label()
+    val_r := ir_reg()
+    ir_emit("array_load {val_r} {machine_type(info.inner)} {array_r} {idx_r} {info.length} {miss_l}")
+    shell_r := ir_emit_optional_some_value(val_r)
+    ir_emit("store {tmp} {shell_r}")
+    ir_emit_label(miss_l)
+    out_r := ir_reg()
+    ir_emit("load {out_r} {tmp}")
+    return out_r
 
 # the address of an element that is an array itself.
 pub fn ir_inner_array(element: IrElement, hooks: IrEmitHooks) -> Int:
-    r := inner_address(element)
-    finish_miss(element, hooks)
-    return r
+    return inner_address(element)
 
 fn inner_address(element: IrElement) -> Int:
     r := ir_reg()
@@ -197,9 +196,7 @@ fn inner_address(element: IrElement) -> Int:
 
 # read an element that is a number.
 pub fn ir_read_element(element: IrElement, hooks: IrEmitHooks) -> Int:
-    r := loaded(element)
-    finish_miss(element, hooks)
-    return r
+    return loaded(element)
 
 fn loaded(element: IrElement) -> Int:
     r := ir_reg()
@@ -213,7 +210,6 @@ pub fn ir_write_element(element: IrElement, value_r: Int, hooks: IrEmitHooks):
         ir_copy_array(ir_inner_array(element, hooks), value_r, stored_bytes(inner))
         return
     ir_emit("array_store {value_r} {machine_type(inner)} {operands(element)}")
-    finish_miss(element, hooks)
 
 # --- known indexes -----------------------------------------------------------
 

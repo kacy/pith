@@ -8,6 +8,7 @@
 
 from ast import Node, get_node, node_child, node_kind
 from checker import c_argument_widens, c_get_expr_type
+from checker_attrs import type_has_derived_eq
 from checker_equality import types_structurally_equal
 from types import TypeKind, TID_NONE, get_type_info
 from ir_common import IrForBindingNames
@@ -145,7 +146,7 @@ fn ir_emit_value_equality(node: Node, r: Int, left_r: Int, right_r: Int):
         ir_emit_call2(same_r, "bytes_eq", "bool", left_r, right_r)
     elif enum_eq.len() > 0:
         ir_emit_call2(same_r, enum_eq, "bool", left_r, right_r)
-    elif left_kind == TypeKind.Tuple or left_kind == TypeKind.Result:
+    elif left_kind == TypeKind.Tuple or left_kind == TypeKind.Result or left_kind == TypeKind.List or left_kind == TypeKind.Map or left_kind == TypeKind.Set or (left_kind == TypeKind.Struct and type_has_derived_eq(left_tid)):
         same_r = ir_emit_value_eq_for_tid(left_tid, left_r, right_r)
     else:
         ir_emit_simple_binary(r, node.value, left_r, right_r)

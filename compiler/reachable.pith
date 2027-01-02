@@ -27,7 +27,7 @@ DECLARATIONS := {"fn_decl", "impl_decl", "test_decl", "interface_decl", "struct_
 # the functions of std.json, std.toml, std.yaml and std.config whose bodies the compiler
 # writes, and how the names of the functions that they call start. a call of the last one, the
 # method of ByteBuffer, is one of `write_number` when the text is that of a number.
-WRITTEN_BODY_CALLS := {"decode_fields": "field_", "decode_root": "decode_root_", "decode_enum": "enum_variant_error", "node_value": "node_", "decode": "read_", "put_struct": "put_", "put_value": "put_", "write_string_utf8": "write_number"}
+WRITTEN_BODY_CALLS := {"decode_fields": ["field_"], "decode_root": ["decode_root_"], "decode_enum": ["enum_", "node_", "decode_fields"], "node_value": ["node_"], "decode": ["read_"], "put_struct": ["put_"], "put_enum": ["put_"], "put_value": ["put_"], "write_string_utf8": ["write_number"]}
 
 fn is_word_key_tid(tid: Int) -> Bool:
     if tid < 0:
@@ -40,6 +40,16 @@ fn is_word_key_tid(tid: Int) -> Bool:
             if vlist.len() > 0:
                 return false
         return true
+    return false
+
+fn is_skey_tid(tid: Int) -> Bool:
+    if tid < 0:
+        return false
+    info := get_type_info(tid)
+    if info.kind == TypeKind.Struct:
+        return true
+    if info.kind == TypeKind.Enum:
+        return not is_word_key_tid(tid)
     return false
 
 # the declaration of a type, and the index of its module
@@ -153,8 +163,8 @@ impl Reach:
         module := self.fns.module_of[function]
         # a body that the compiler writes (ir_decode_emit.pith) calls functions of its module
         # that aren't in the source
-        group := WRITTEN_BODY_CALLS.get_default(node_value(function), "")
-        if group != "":
+        groups := WRITTEN_BODY_CALLS.get_default(node_value(function), [])
+        for group in groups:
             self.called.extend(declarations_in([self.roots[module]], "fn_decl").filter(fn(other: Int) => node_value(other).starts_with(group)))
         self.look_through(function, module)
 
@@ -170,8 +180,10 @@ impl Reach:
             self.add_builtins(builtins_of(ASSERTIONS))
             self.add_builtins(["string_eq"])
         if node.kind == "string_interp" or SHOWS_VALUES.contains(node.value):
-            self.add_builtins(["bool_to_string", "format_int", "format_uint"])
+            self.add_builtins(["bool_to_string", "format_int", "format_uint", "debug_quote_string", "debug_bytes_text"])
             self.add_builtins(JOIN_BUILTINS)
+        if node.kind == "method_call" and node.value == "hash":
+            self.add_builtins(["hash_seed", "hash_mix_int", "hash_mix_string", "hash_mix_bytes", "hash_finish"])
         if (node.kind == "binary" and node.value == "add") or (node.kind == "assignment" and node.value == "+="):
             self.add_builtins(JOIN_BUILTINS)
         if node.kind == "index":
@@ -209,8 +221,12 @@ impl Reach:
             self.add_builtins(builtins_of(LISTS))
         if info.kind == TypeKind.Set:
             self.add_builtins(builtins_of_set(is_word_key_tid(info.inner)))
+            if is_skey_tid(info.inner):
+                self.add_builtins(["hash_seed", "hash_mix_int", "hash_mix_string", "hash_mix_bytes", "hash_finish"])
         if info.kind == TypeKind.Map:
             self.add_builtins(builtins_of_map(is_word_key_tid(info.key_type)))
+            if is_skey_tid(info.key_type):
+                self.add_builtins(["hash_seed", "hash_mix_int", "hash_mix_string", "hash_mix_bytes", "hash_finish"])
         if info.kind == TypeKind.Channel:
             self.add_builtins(builtins_of(CHANNEL))
         if info.kind == TypeKind.Struct or info.kind == TypeKind.Enum or info.kind == TypeKind.Primitive:

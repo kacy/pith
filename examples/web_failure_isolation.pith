@@ -28,14 +28,13 @@ orders := ["tea", "cake", "tea"]
 struct LookupError:
     sku: String
 
-# `T!` (or `T!String`) turns a miss into an error the caller can catch: the
-# index and key errors propagate instead of stopping.
+# use `.get(sku)` and `fail` when a missing key should become a catchable error.
 fn price_soft(sku: String) -> Int!:
-    return prices[sku]
+    if let p = prices.get(sku):
+        return p
+    fail "no such item"
 
-# with a struct error type there is no LookupError to build from a miss, so
-# `prices[sku]` stops here just as it would outside a fallible function. use
-# `.get(sku)` and `fail` to make it soft.
+# `prices[sku]` always traps on a missing key, both inside and outside `T!` functions.
 fn price_strict(sku: String) -> Int!LookupError:
     return prices[sku]
 
@@ -106,8 +105,8 @@ fn main() -> Int!:
 
     print(fetch("/orders/1"))
     print(fetch("/orders/7")) # index out of range
-    print(fetch("/price/scone")) # T! function: caught, 404
-    print(fetch("/strict/scone")) # T!LookupError function: stops, 500
+    print(fetch("/price/scone")) # .get() + fail: caught, 404
+    print(fetch("/strict/scone")) # prices[sku] trap: isolated, 500
     print(fetch("/split/tea/3"))
     print(fetch("/split/tea/0")) # division by zero
     print(fetch("/total/cake/2"))

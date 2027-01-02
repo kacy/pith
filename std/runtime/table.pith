@@ -48,13 +48,17 @@ extern "pith":
     fn pith_value_list(words: Pointer, count: Int, kind: Int) -> List[Int]
     fn pith_retain_values(words: Pointer, count: Int, kind: Int)
     fn pith_cc_visit(value: Int, kind: Int)
+    fn pith_call_eq_fn(eq_fn: Int, a: Int, b: Int) -> Int
 
 # the size of an entry that is a number.
 pub WORD := 8
 # the size of an entry that is a text.
 pub TEXT := 24
+# the size of an entry that is a struct or boxed-enum key: [key_ptr, cached_hash].
+pub SKEY := 16
 # the same for the entries of a map, which have a value too.
 pub WORD_PAIR := 16
+pub SKEY_PAIR := 24
 pub TEXT_PAIR := 32
 
 # the longest text that is in the words of its entry.
@@ -106,6 +110,9 @@ RC_MODE_BIT := 36
 STR_WORD_BIT := 40
 HAS_TRACEABLE := 0x80000000000
 KEY_WORDS_BIT := 44
+# set in Table.layout for tables with struct or boxed-enum keys (disjoint from inline layouts,
+# which only use bits 0..45 with non-zero val_words).
+SKEY_FLAG := bit_shl(1, 48)
 # the map has no counts of the fields, one of a single String or Bytes, or any others
 RC_NONE := 0
 RC_SINGLE_STRING := 1
@@ -151,9 +158,16 @@ pub fn key_size_of(table: Table) -> Int:
 # and a 0 after them
 NO_SLOTS := unsafe "üüüüüüüü".pointer()
 
+fn is_inline_table(table: Table) -> Bool:
+    return table.layout != 0 and table.layout != SKEY_FLAG
+
 # an empty table with entries of `size` bytes.
 pub fn new_table(size: Int) -> Table:
     return Table(NO_SLOTS, bit_shl(size, SIZE_BIT), 0, 0)
+
+# an empty table with struct or boxed-enum keys and entries of `size` bytes (`SKEY` or `SKEY_PAIR`).
+pub fn new_skey_table(size: Int) -> Table:
+    return Table(NO_SLOTS, bit_or(bit_shl(size, SIZE_BIT), KEEPS), 0, SKEY_FLAG)
 
 # an empty map that keeps the fields of its values. its entries have `size` bytes.
 pub fn new_inline_table(size: Int, layout: Int) -> Table:
@@ -167,6 +181,14 @@ pub fn new_inline_table(size: Int, layout: Int) -> Table:
 
 impl Drop for Table:
     fn drop():
+        if self.layout == SKEY_FLAG:
+            if bit_and(self.shape, KEEPS) != 0:
+                release_skeys(self)
+            if bit_and(self.shape, KIND) != 0:
+                drop_values(self)
+            if bit_and(self.shape, MASK) != 0:
+                free_memory(self)
+            return
         if self.layout != 0:
             if bit_and(self.shape, KEEPS) != 0:
                 release_inline_texts(self)
@@ -242,6 +264,36 @@ fn tag_of(hash: Int) -> Int:
 pub fn hash_number(key: Int) -> Int:
     mixed := bit_xor(key, KEY_0).wrapping_mul(KEY_1)
     return bit_xor(mixed, bit_shr(mixed, 32)).wrapping_mul(KEY_2)
+
+# initial per-process hash state seeded from the table's random keys (or PITH_HASH_SEED).
+pub fn hash_seed() -> Int:
+    return KEY_0
+
+# mix one 64-bit integer word into a running hash state.
+pub fn hash_mix_int(state: Int, value: Int) -> Int:
+    mixed := bit_xor(state, value.wrapping_mul(KEY_1))
+    shifted := bit_xor(mixed, bit_shr(mixed, 30))
+    return shifted.wrapping_mul(KEY_2)
+
+# mix a length-prefixed String into a running hash state.
+pub fn hash_mix_string(state: Int, text: String) -> Int:
+    n := text.len()
+    s1 := hash_mix_int(state, n)
+    h := if n == 0: 0 else: unsafe pith_hash_text(text.pointer(), n)
+    return hash_mix_int(s1, h)
+
+# mix a length-prefixed Bytes value into a running hash state.
+pub fn hash_mix_bytes(state: Int, data: Bytes) -> Int:
+    n := data.len()
+    s1 := hash_mix_int(state, n)
+    h := if n == 0: 0 else: unsafe pith_hash_text(data.pointer(), n)
+    return hash_mix_int(s1, h)
+
+# finalize a running hash state with an avalanche pass.
+pub fn hash_finish(state: Int) -> Int:
+    h1 := bit_xor(state, bit_shr(state, 33))
+    h2 := h1.wrapping_mul(KEY_3)
+    return bit_xor(h2, bit_shr(h2, 29))
 
 # this adds up the product of the halves of each of the first two words, after a secret number
 # is added to the word, and the product of the third word and a secret odd number. two texts
@@ -462,6 +514,30 @@ unsafe fn seek_alike(table: Table, hash: Int, count: Int, passed: Int) -> Int:
         at = bit_and(at.wrapping_add(step), shape)
     return -1
 
+# the slot of a struct or boxed-enum key, or negative when absent (complement of added slot if `adds`).
+pub fn seek_skey(mut table: Table, key: Int, hash: Int, eq_fn: Int, adds: Bool) -> Int:
+    slots := table.slots
+    shape := table.shape
+    size := bit_shr(shape, SIZE_BIT)
+    mut at := bit_and(bit_shr(hash, 28), shape)
+    mut step := 0
+    while true:
+        mut same := unsafe pith_mask_eq16(slots.offset(at), tag_of(hash))
+        while same != 0:
+            slot := bit_and(at.wrapping_add(same.trailing_zeros()), shape)
+            entry := slots.offset(bit_not(slot).wrapping_mul(size))
+            if unsafe entry.load[Int](8) == hash:
+                stored := unsafe entry.load[Int]()
+                if unsafe stored == key or pith_call_eq_fn(eq_fn, stored, key) != 0:
+                    return slot
+            same = without_first(same)
+        empty := unsafe pith_mask_eq16(slots.offset(at), EMPTY)
+        if empty != 0:
+            return if adds: bit_not(add_skey_entry(table, hash, at.wrapping_add(empty.trailing_zeros()), key)) else: -1
+        step = step.wrapping_add(16)
+        at = bit_and(at.wrapping_add(step), shape)
+    return -1
+
 # ---------------------------------------------------------------
 # searching in a map
 # ---------------------------------------------------------------
@@ -535,6 +611,10 @@ pub unsafe fn place_of_part(map: Table, start: Pointer, count: Int) -> Pointer:
     pith_cstring_release(text)
     return value_at(map, added)
 
+# where the value of a struct or boxed-enum key is, or null.
+pub fn place_of_skey(map: Table, key: Int, hash: Int, eq_fn: Int, adds: Bool) -> Pointer:
+    return place_in(map, seek_skey(map, key, hash, eq_fn, adds), adds)
+
 # the place that a search gave as a slot
 fn place_in(map: Table, slot: Int, adds: Bool) -> Pointer:
     if slot >= 0:
@@ -546,6 +626,8 @@ fn value_at(map: Table, slot: Int) -> Pointer:
 
 # the slot of a value
 fn slot_of(map: Table, place: Pointer) -> Int:
+    if map.layout == SKEY_FLAG:
+        return map.slots.address().wrapping_sub(8).wrapping_sub(place.address()) / SKEY_PAIR
     # an entry has 16 or 32 bytes, which is 1 shifted by 4 or by 5
     return bit_shr(map.slots.address().wrapping_sub(8).wrapping_sub(place.address()), bit_shr(size_of(map), 5).wrapping_add(4))
 
@@ -657,6 +739,25 @@ pub unsafe fn copy_text_pairs(map: Table, keys: Pointer, values: Pointer):
             entries = without_first(entries)
         at = at.wrapping_add(8)
 
+# write the struct/boxed-enum keys (retained) to `keys` and values to `values` in one pass.
+pub unsafe fn copy_skey_pairs(map: Table, keys: Pointer, values: Pointer):
+    slots := map.slots
+    count := count_of(map)
+    seen := seen_slots(count)
+    mut next := 0
+    mut at := 0
+    while at < count:
+        mut entries := bit_and(entries_from(slots, at), seen)
+        while entries != 0:
+            entry := slots.offset(bit_not(at.wrapping_add(first_of(entries))).wrapping_mul(SKEY_PAIR))
+            key := entry.load[Int]()
+            pith_struct_retain(key)
+            keys.store[Int](key, next)
+            values.store[Int](entry.load[Int](16), next)
+            next = next.wrapping_add(8)
+            entries = without_first(entries)
+        at = at.wrapping_add(8)
+
 # the words of the values, in the order of the keys. the list has a count of each if `counted`.
 pub fn values_of(map: Table, counted: Bool) -> List[Int]:
     if map.len == 0:
@@ -676,6 +777,18 @@ fn has_children(kind: Int) -> Bool:
 
 # show the values of a map to the runtime.
 pub fn trace_table(map: Table):
+    if map.layout == SKEY_FLAG:
+        kind := kind_of(map)
+        trace_vals := has_children(kind)
+        mut slot := next_entry(map, 0)
+        while slot >= 0:
+            key := unsafe entry_at(map, slot).load[Int]()
+            if key != 0:
+                unsafe pith_cc_visit(key, STRUCTS)
+            if trace_vals:
+                unsafe pith_cc_visit(value_at(map, slot).load[Int](), kind)
+            slot = next_entry(map, slot + 1)
+        return
     if map.layout != 0:
         trace_inline_table(map)
         return
@@ -745,6 +858,28 @@ fn add_entry(mut table: Table, hash: Int, place: Int, one: Int, two: Int, three:
             pith_cstring_retain(Pointer(one))
     return slot
 
+# give a struct/boxed-enum-keyed table a new entry `[key, hash(, 0)]` and return its slot.
+fn add_skey_entry(mut table: Table, hash: Int, place: Int, key: Int) -> Int:
+    mut slot := bit_and(place, mask_of(table))
+    if unsafe room_at(table.slots, mask_of(table)).load[Int]() >= -1:
+        slot = make_place(table, hash)
+    slots := table.slots
+    mask := mask_of(table)
+    size := size_of(table)
+    unsafe:
+        room := room_at(slots, mask)
+        room.store[Int](room.load[Int]().wrapping_add(bit_and(slots.load[UInt8](slot).to_int(), 1)))
+        mark(slots, mask, slot, tag_of(hash))
+        entry := slots.offset(bit_not(slot).wrapping_mul(size))
+        entry.store[Int](key)
+        entry.store[Int](hash, 8)
+        if size == SKEY_PAIR:
+            entry.store[Int](0, 16)
+        table.len = table.len.wrapping_add(1)
+        table.shape = bit_or(table.shape, KEEPS)
+        pith_struct_retain(key)
+    return slot
+
 # the slot for a new entry when the empty one that ended the search isn't the first that can be
 # filled, or none can be
 fn make_place(mut table: Table, hash: Int) -> Int:
@@ -806,21 +941,41 @@ unsafe fn move_entries(old: Pointer, count: Int, slots: Pointer, mask: Int, size
             mark(slots, mask, slot, tag_of(hash))
             store_entry(slots.offset(bit_not(slot).wrapping_mul(size)), size, one, two, three, entry.load[Int](size.wrapping_sub(8)))
 
+unsafe fn move_skey_entries(old: Pointer, count: Int, slots: Pointer, mask: Int, size: Int):
+    last := min(count, 256) - 1
+    for turn in 0..count:
+        from_slot := bit_or(bit_and(turn, bit_not(last)), bit_and(turn.wrapping_mul(157), last))
+        if old.load[UInt8](from_slot).to_int() < REMOVED:
+            entry := old.offset(bit_not(from_slot).wrapping_mul(size))
+            key := entry.load[Int]()
+            hash := entry.load[Int](8)
+            val := if size == SKEY_PAIR: entry.load[Int](16) else: 0
+            slot := spare_slot(slots, mask, hash)
+            mark(slots, mask, slot, tag_of(hash))
+            dst := slots.offset(bit_not(slot).wrapping_mul(size))
+            dst.store[Int](key)
+            dst.store[Int](hash, 8)
+            if size == SKEY_PAIR:
+                dst.store[Int](val, 16)
+
 # move the entries to new memory. it has twice as many slots, unless half of those in use
 # are only marked as removed.
 fn grow(mut table: Table):
-    if table.layout != 0:
+    if is_inline_table(table):
         grow_inline(table)
         return
     before := count_of(table)
     size := size_of(table)
-    count := if before == 0: (if size < TEXT: 8 else: 4) elif table.len > limit(before) / 2: before * 2 else: before
+    count := if before == 0: (if size < TEXT and table.layout != SKEY_FLAG: 8 else: 4) elif table.len > limit(before) / 2: before * 2 else: before
     mask := count - 1
     slots := new_slots(count, size)
     unsafe:
         memset(slots, Int32(EMPTY), count + copies_of(mask))
         room_at(slots, mask).store[Int](bit_not(limit(count) - table.len))
-        move_entries(table.slots, before, slots, mask, size)
+        if table.layout == SKEY_FLAG:
+            move_skey_entries(table.slots, before, slots, mask, size)
+        else:
+            move_entries(table.slots, before, slots, mask, size)
     if before != 0:
         free_memory(table)
     table.slots = slots
@@ -854,10 +1009,23 @@ fn empty_slot(slots: Pointer, mask: Int, slot: Int):
 pub fn remove_entry(mut table: Table, slot: Int):
     if slot < 0:
         return
+    if table.layout == SKEY_FLAG:
+        # Remove the entry before releasing the key so a Drop impl on the key observes a sound table.
+        key := unsafe entry_at(table, slot).load[Int]()
+        empty_slot(table.slots, mask_of(table), slot)
+        table.len = table.len.wrapping_sub(1)
+        unsafe pith_struct_release(key)
+        return
     if bit_and(table.shape, KEEPS) != 0:
         release_text(entry_at(table, slot))
     empty_slot(table.slots, mask_of(table), slot)
     table.len = table.len.wrapping_sub(1)
+
+fn release_skeys(table: Table):
+    mut slot := next_entry(table, 0)
+    while slot >= 0:
+        unsafe pith_struct_release(entry_at(table, slot).load[Int]())
+        slot = next_entry(table, slot + 1)
 
 fn release_text(entry: Pointer):
     unsafe:
@@ -879,8 +1047,8 @@ pub fn clear_table(mut table: Table):
     count := count_of(table)
     if count == 0:
         return
-    if bit_and(table.shape, KIND) != 0 or rc_mode_of(table.layout) != RC_NONE:
-        # to give up the values can run code of the program, so the entries leave the table first
+    if bit_and(table.shape, KIND) != 0 or table.layout == SKEY_FLAG or rc_mode_of(table.layout) != RC_NONE:
+        # to give up the values or struct keys can run code of the program, so the entries leave the table first
         old := Table(table.slots, table.shape, table.len, table.layout)
         table.slots = NO_SLOTS
         table.shape = bit_and(table.shape, bit_not(bit_or(MASK, KEEPS)))
@@ -970,6 +1138,28 @@ unsafe fn copy_texts(table: Table, target: Pointer) -> Pointer:
         at = at.wrapping_add(8)
     return next
 
+# the struct or boxed-enum keys of a table, each retained for the returned list.
+pub fn skeys_of(table: Table) -> List[Int]:
+    if table.len == 0:
+        return []
+    words := words_at(table, 0)
+    unsafe pith_retain_values(words, table.len, STRUCTS)
+    return unsafe pith_value_list(words, table.len, STRUCTS)
+
+# whether two tables with struct or boxed-enum keys have the same keys.
+pub fn same_skeys(one: Table, other: Table, eq_fn: Int) -> Bool:
+    if one.len != other.len:
+        return false
+    mut slot := next_entry(one, 0)
+    while slot >= 0:
+        entry := entry_at(one, slot)
+        key := unsafe entry.load[Int]()
+        hash := unsafe entry.load[Int](8)
+        if seek_skey(other, key, hash, eq_fn, false) < 0:
+            return false
+        slot = next_entry(one, slot + 1)
+    return true
+
 # whether two tables have the same texts as their keys.
 pub fn same_texts(one: Table, other: Table) -> Bool:
     if one.len != other.len:
@@ -996,12 +1186,19 @@ pub fn copy_table(table: Table) -> Table:
     size := size_of(table)
     count := count_of(table)
     if table.len == 0:
+        if table.layout == SKEY_FLAG:
+            return new_skey_table(size)
         return if table.layout != 0: new_inline_table(size, table.layout) else: new_table(size)
-    if table.layout != 0:
+    if is_inline_table(table):
         return copy_inline_table(table)
-    copy := Table(new_slots(count, size), table.shape, table.len, 0)
+    copy := Table(new_slots(count, size), table.shape, table.len, table.layout)
     unsafe memcpy(entry_at(copy, count - 1), entry_at(table, count - 1), memory_for(count, size))
-    if bit_and(table.shape, KEEPS) != 0:
+    if table.layout == SKEY_FLAG:
+        mut slot := next_entry(copy, 0)
+        while slot >= 0:
+            unsafe pith_struct_retain(entry_at(copy, slot).load[Int]())
+            slot = next_entry(copy, slot + 1)
+    elif bit_and(table.shape, KEEPS) != 0:
         mut slot := next_entry(copy, 0)
         while slot >= 0:
             retain_text(entry_at(copy, slot))
@@ -1755,6 +1952,17 @@ pub unsafe fn replace_part(map: Table, start: Pointer, count: Int, value: Int) -
     value_at(map, added).store[Int](value)
     return none
 
+# replace the value of a struct or boxed-enum key in a single probe, returning the old value or none.
+pub fn replace_skey(map: Table, key: Int, hash: Int, eq_fn: Int, value: Int) -> Int?:
+    slot := seek_skey(map, key, hash, eq_fn, true)
+    if slot >= 0:
+        place := value_at(map, slot)
+        old := unsafe place.load[Int]()
+        unsafe place.store[Int](value)
+        return old
+    unsafe value_at(map, bit_not(slot)).store[Int](value)
+    return none
+
 # box the existing inline fields at `place` (transferring their counts) and overwrite with `fields`.
 fn swap_inline(map: Table, place: Pointer, fields: Pointer, retains: Bool, dtor: Int) -> Int:
     old_box := new_box(map, place, dtor)
@@ -1843,7 +2051,7 @@ pub unsafe fn replace_part_inline(mut map: Table, start: Pointer, count: Int, fi
 
 # pointer to a randomly chosen live entry in a non-empty table.
 fn random_entry(table: Table) -> Pointer:
-    if table.layout != 0:
+    if is_inline_table(table):
         return inline_entries_of(table).offset(rand_below(table.len).wrapping_mul(size_of(table)))
     mask := mask_of(table)
     slots := table.slots
@@ -1876,6 +2084,14 @@ pub fn random_bytes_of(table: Table) -> Int?:
     if table.len == 0:
         return none
     return unsafe new_bytes(random_entry(table))
+
+# a random struct/boxed-enum key handle (retained for the caller) from the table, or none when empty.
+pub fn random_skey_of(table: Table) -> Int?:
+    if table.len == 0:
+        return none
+    key := unsafe random_entry(table).load[Int]()
+    unsafe pith_struct_retain(key)
+    return key
 
 # store a key from `entry` into `words[at]`: `is_text` chooses between new_text and raw Int.
 unsafe fn store_sampled_key(words: Pointer, at: Int, entry: Pointer, is_text: Bool):
@@ -1999,6 +2215,16 @@ pub fn sample_texts_of(table: Table, count: Int) -> List[String]:
     words := if table.layout != 0: sample_inline_words(table, count, true) else: sample_regular_words(table, count, true)
     return unsafe pith_text_list(words, count)
 
+# up to `count` distinct random struct/boxed-enum keys from the table.
+pub fn sample_skeys_of(table: Table, count: Int) -> List[Int]:
+    if count <= 0 or table.len == 0:
+        return []
+    if count >= table.len:
+        return skeys_of(table)
+    words := sample_regular_words(table, count, false)
+    unsafe pith_retain_values(words, count, STRUCTS)
+    return unsafe pith_value_list(words, count, STRUCTS)
+
 fn make_pair(key_word: Int, val_word: Int, pair_dtor: Int) -> Int:
     pair := unsafe pith_struct_alloc(2)
     if pair_dtor != 0:
@@ -2007,16 +2233,21 @@ fn make_pair(key_word: Int, val_word: Int, pair_dtor: Int) -> Int:
     unsafe Pointer(pair).store[Int](val_word, 8)
     return pair
 
-# key mode for scan helpers: 0 = Int, 1 = String, 2 = Bytes.
+# key mode for scan helpers: 0 = Int, 1 = String, 2 = Bytes, 3 = struct/boxed-enum.
 SCAN_KEY_INT := 0
 SCAN_KEY_TEXT := 1
 SCAN_KEY_BYTES := 2
+SCAN_KEY_SKEY := 3
 
 unsafe fn read_scan_key(entry: Pointer, key_mode: Int) -> Int:
     if key_mode == SCAN_KEY_INT:
         return entry.load[Int]()
     if key_mode == SCAN_KEY_TEXT:
         return new_text(entry).address()
+    if key_mode == SCAN_KEY_SKEY:
+        key := entry.load[Int]()
+        pith_struct_retain(key)
+        return key
     return new_bytes(entry)
 
 fn scan_regular(map: Table, cursor: Int, count: Int, key_mode: Int, pair_dtor: Int) -> (Int, List[Int]):
@@ -2074,6 +2305,10 @@ pub fn scan_numbers_of(map: Table, cursor: Int, count: Int, pair_dtor: Int) -> (
 # cursor scan of a Bytes-keyed regular map.
 pub fn scan_bytes_of(map: Table, cursor: Int, count: Int, pair_dtor: Int) -> (Int, List[Int]):
     return scan_regular(map, cursor, count, SCAN_KEY_BYTES, pair_dtor)
+
+# cursor scan of a struct/boxed-enum-keyed regular map.
+pub fn scan_skeys_of(map: Table, cursor: Int, count: Int, pair_dtor: Int) -> (Int, List[Int]):
+    return scan_regular(map, cursor, count, SCAN_KEY_SKEY, pair_dtor)
 
 # cursor scan of a String-keyed inline map.
 pub fn scan_texts_inline_of(map: Table, cursor: Int, count: Int, pair_dtor: Int, val_dtor: Int) -> (Int, List[Int]):

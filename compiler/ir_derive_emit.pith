@@ -1,0 +1,695 @@
+# ir_derive_emit.pith: synthesized emitters for @derive(Eq, Hash, Debug), .hash(), and debug().
+#
+# All synthesized helpers are emitted on demand in the module being lowered and run to a fixed
+# point alongside ir_emit_all_enum_eq_fns() so mutually recursive structs, enums, and containers
+# always have every referenced helper defined.
+
+from checker_attrs import is_secret_bytes_tid, struct_field_is_redacted, type_contains_float, type_has_derived_eq, type_is_recursive
+from checker_arrays import array_as_list_type
+from ir_arrays import ir_compare_arrays, ir_emit_array_list
+from ir_builder import ir_emit, ir_label, ir_load_slot, ir_new_temp_name, ir_reg, ir_zero_reg
+from ir_collections_ops import ir_for_iter_conversion_call
+from ir_count_marks import ir_emit_count_marks
+from ir_dtors_tracers import ir_emit_boxing_call
+from ir_inline_maps import ir_is_inline_struct_tid
+from ir_metadata import ir_map_call
+from ir_primitives import ir_emit_call0, ir_emit_call1, ir_emit_call2, ir_emit_call4, ir_emit_cold_label, ir_emit_label, ir_emit_optional_none_compare, ir_emit_result_flag_field, ir_emit_result_value_field, ir_emit_skey_hash_and_eq, ir_emit_value_eq_for_tid, ir_optional_value_field, ir_rc_release_reg, ir_rc_retain_reg, ir_string_release_reg, ir_text
+from ir_state import ir_active_eq_depth_reg, ir_local_sym, ir_reset_func_frame, ir_used_debug_fns, ir_used_hash_fns, ir_used_struct_eqs, ir_var_types
+from ir_storage_emit import ir_emit_func_header, ir_struct_array
+from ir_type_infer import ir_is_unsigned_word
+from ir_types import ir_debug_fn_symbol_for_tid, ir_hash_fn_symbol_for_tid, ir_is_skey_tid, ir_is_word_key_tid, ir_struct_eq_depth_symbol_for_tid, ir_struct_eq_symbol_for_tid, ir_type_from_tid
+from type_names import written_names
+from types import TID_BYTES, TypeInfo, TypeKind, get_type_info, is_array_type
+
+# Maximum recursion depth before Debug prints "..." and Eq traps with ERR_EQ_DEPTH.
+DEBUG_DEPTH_LIMIT := 64
+EQ_DEPTH_LIMIT := 256
+ERR_EQ_DEPTH := 11
+
+# ===========================================================================
+# Direct call helpers used by lowering (ir_lower_calls.pith)
+# ===========================================================================
+
+# Emit an Int hash register for `val_r` of type `tid` using per-process seeded hashing.
+pub fn ir_emit_hash_value(val_r: Int, tid: Int) -> Int:
+    if tid < 0:
+        seed := ir_reg()
+        ir_emit_call0(seed, "hash_seed", "int")
+        m := ir_reg()
+        ir_emit_call2(m, "hash_mix_int", "int", seed, val_r)
+        out := ir_reg()
+        ir_emit_call1(out, "hash_finish", "int", m)
+        return out
+    info := get_type_info(tid)
+    if info.kind == TypeKind.Primitive:
+        seed := ir_reg()
+        ir_emit_call0(seed, "hash_seed", "int")
+        mixed := ir_reg()
+        if info.name == "String":
+            ir_emit_call2(mixed, "hash_mix_string", "int", seed, val_r)
+        elif info.name == "Bytes":
+            ir_emit_call2(mixed, "hash_mix_bytes", "int", seed, val_r)
+        else:
+            ir_emit_call2(mixed, "hash_mix_int", "int", seed, val_r)
+        out := ir_reg()
+        ir_emit_call1(out, "hash_finish", "int", mixed)
+        return out
+    if info.kind == TypeKind.Enum and ir_is_word_key_tid(tid):
+        seed := ir_reg()
+        ir_emit_call0(seed, "hash_seed", "int")
+        mixed := ir_reg()
+        ir_emit_call2(mixed, "hash_mix_int", "int", seed, val_r)
+        out := ir_reg()
+        ir_emit_call1(out, "hash_finish", "int", mixed)
+        return out
+    sym := ir_hash_fn_symbol_for_tid(tid)
+    out := ir_reg()
+    ir_emit_call1(out, sym, "int", val_r)
+    return out
+
+# Emit an owned String debug representation for `val_r` of type `tid` at recursion depth `depth_r`.
+pub fn ir_emit_debug_value(val_r: Int, tid: Int, depth_r: Int) -> Int:
+    if tid < 0:
+        return ir_text("...")
+    info := get_type_info(tid)
+    if info.kind == TypeKind.Primitive:
+        out := ir_reg()
+        if info.name == "String":
+            ir_emit_call1(out, "debug_quote_string", "string", val_r)
+            return out
+        if info.name == "Bytes":
+            ir_emit_call1(out, "debug_bytes_text", "string", val_r)
+            return out
+        if info.name == "Bool":
+            ir_emit_call1(out, "bool_to_string", "string", val_r)
+            return out
+        if info.name == "Float":
+            ir_emit_call1(out, "float_to_string", "string", val_r)
+            return out
+        if info.name == "Pointer":
+            num := ir_reg()
+            ir_emit_call1(num, "format_uint", "string", val_r)
+            p1 := ir_reg()
+            ir_emit("concat {p1} {ir_text("Pointer(")} {num}")
+            ir_string_release_reg(num)
+            p2 := ir_reg()
+            ir_emit("concat {p2} {p1} {ir_text(")")}")
+            ir_string_release_reg(p1)
+            return p2
+        fn_name := if ir_is_unsigned_word(tid): "format_uint" else: "format_int"
+        ir_emit_call1(out, fn_name, "string", val_r)
+        return out
+    if info.kind == TypeKind.Struct and is_secret_bytes_tid(tid):
+        return ir_text("<redacted>")
+    if info.kind == TypeKind.Array:
+        list_r := ir_emit_array_list(val_r, tid)
+        list_tid := array_as_list_type(tid)
+        sym := ir_debug_fn_symbol_for_tid(list_tid)
+        out := ir_reg()
+        ir_emit_call2(out, sym, "string", list_r, depth_r)
+        ir_rc_release_reg(list_r, "list")
+        return out
+    sym := ir_debug_fn_symbol_for_tid(tid)
+    out := ir_reg()
+    ir_emit_call2(out, sym, "string", val_r, depth_r)
+    return out
+
+# ===========================================================================
+# @derive(Eq) struct equality emitter
+# ===========================================================================
+
+fn ir_emit_struct_eq_body(tid: Int):
+    info := get_type_info(tid)
+    mut seen_rec: Map[Int, Bool] := {}
+    is_rec := type_is_recursive(tid, tid, seen_rec)
+    mut seen_flt: Map[Int, Bool] := {}
+    has_float := type_contains_float(tid, seen_flt)
+    sym := ir_local_sym("__eq_s_" + tid.to_string())
+    if is_rec:
+        dsym := ir_local_sym("__eq_sd_" + tid.to_string())
+        # 2-arg wrapper keeps the uniform (Int, Int) -> Bool ABI for Map/Set callbacks.
+        ir_reset_func_frame("bool")
+        ir_emit_func_header(sym, 2, "bool")
+        ir_emit("param a struct")
+        ir_emit("param b struct")
+        ir_var_types.insert("a", "struct")
+        ir_var_types.insert("b", "struct")
+        ra := ir_load_slot("a")
+        rb := ir_load_slot("b")
+        res := ir_reg()
+        ir_emit("call {res} {dsym} bool 3 {ra} {rb} {ir_zero_reg()}")
+        ir_emit("ret {res}")
+        ir_emit_count_marks()
+        ir_emit("endfunc")
+        ir_emit_struct_eq_impl(dsym, tid, info, has_float, true)
+    else:
+        ir_emit_struct_eq_impl(sym, tid, info, has_float, false)
+
+fn ir_emit_struct_eq_impl(sym: String, tid: Int, info: TypeInfo, has_float: Bool, with_depth: Bool):
+    ir_reset_func_frame("bool")
+    ir_emit_func_header(sym, if with_depth: 3 else: 2, "bool")
+    ir_emit("param a struct")
+    ir_emit("param b struct")
+    ir_var_types.insert("a", "struct")
+    ir_var_types.insert("b", "struct")
+    if with_depth:
+        ir_emit("param depth int")
+        ir_var_types.insert("depth", "int")
+    ra := ir_load_slot("a")
+    rb := ir_load_slot("b")
+    true_l := ir_label()
+    false_l := ir_label()
+    check_null_l := ir_label()
+    saved_depth_reg := ir_active_eq_depth_reg
+    if with_depth:
+        depth_r := ir_load_slot("depth")
+        lim_r := ir_reg()
+        ir_emit("iconst {lim_r} {EQ_DEPTH_LIMIT}")
+        deep_r := ir_reg()
+        ir_emit("gte {deep_r} {depth_r} {lim_r}")
+        trap_l := ir_label()
+        ok_depth_l := ir_label()
+        ir_emit("brif {deep_r} {trap_l} {ok_depth_l}")
+        ir_emit_cold_label(trap_l)
+        code_r := ir_reg()
+        ir_emit("iconst {code_r} {ERR_EQ_DEPTH}")
+        ir_emit_call1(ir_reg(), "pith_runtime_error", "int", code_r)
+        ir_emit("jmp " + false_l)
+        ir_emit_label(ok_depth_l)
+        one_r := ir_reg()
+        ir_emit("iconst {one_r} 1")
+        next_depth_r := ir_reg()
+        ir_emit("add {next_depth_r} {depth_r} {one_r}")
+        ir_active_eq_depth_reg = next_depth_r
+    else:
+        ir_active_eq_depth_reg = -1
+    if not has_float:
+        same_r := ir_reg()
+        ir_emit("eq {same_r} {ra} {rb}")
+        ir_emit("brif {same_r} {true_l} {check_null_l}")
+    else:
+        ir_emit("jmp " + check_null_l)
+    ir_emit_label(check_null_l)
+    zn_r := ir_zero_reg()
+    a_ok_l := ir_label()
+    b_ok_l := ir_label()
+    na_r := ir_reg()
+    ir_emit("eq {na_r} {ra} {zn_r}")
+    ir_emit("brif {na_r} {false_l} {a_ok_l}")
+    ir_emit_label(a_ok_l)
+    nb_r := ir_reg()
+    ir_emit("eq {nb_r} {rb} {zn_r}")
+    ir_emit("brif {nb_r} {false_l} {b_ok_l}")
+    ir_emit_label(b_ok_l)
+    for fname, i in info.fields:
+        ftid := info.field_types[i]
+        mut cmp_r := -1
+        if is_array_type(ftid):
+            cmp_r = ir_compare_arrays(ir_struct_array(ra, tid, i), ir_struct_array(rb, tid, i), ftid, true)
+        else:
+            fkind := if ir_type_from_tid(ftid) == "float": "float" else: "unknown"
+            fa := ir_reg()
+            ir_emit("field {fa} {ra} {i * 8} {fkind} {fname}")
+            fb := ir_reg()
+            ir_emit("field {fb} {rb} {i * 8} {fkind} {fname}")
+            cmp_r = ir_emit_value_eq_for_tid(ftid, fa, fb)
+        next_l := ir_label()
+        ir_emit("brif {cmp_r} {next_l} {false_l}")
+        ir_emit_label(next_l)
+    ir_active_eq_depth_reg = saved_depth_reg
+    ir_emit("jmp " + true_l)
+    ir_emit_label(false_l)
+    ir_emit("ret {ir_zero_reg()}")
+    ir_emit_label(true_l)
+    t_r := ir_reg()
+    ir_emit("iconst {t_r} 1")
+    ir_emit("ret {t_r}")
+    ir_emit_count_marks()
+    ir_emit("endfunc")
+
+# ===========================================================================
+# @derive(Hash) / .hash() emitter
+# ===========================================================================
+
+fn ir_emit_mix_into(state_var: String, val_r: Int, vtid: Int):
+    info := get_type_info(vtid)
+    cur := ir_load_slot(state_var)
+    if info.kind == TypeKind.Primitive:
+        next := ir_reg()
+        if info.name == "String":
+            ir_emit_call2(next, "hash_mix_string", "int", cur, val_r)
+        elif info.name == "Bytes":
+            ir_emit_call2(next, "hash_mix_bytes", "int", cur, val_r)
+        else:
+            ir_emit_call2(next, "hash_mix_int", "int", cur, val_r)
+        ir_emit("store {state_var} {next}")
+        return
+    if info.kind == TypeKind.Enum and ir_is_word_key_tid(vtid):
+        next := ir_reg()
+        ir_emit_call2(next, "hash_mix_int", "int", cur, val_r)
+        ir_emit("store {state_var} {next}")
+        return
+    if info.kind == TypeKind.Optional:
+        some_l := ir_label()
+        none_l := ir_label()
+        done_l := ir_label()
+        has_r := ir_reg()
+        ir_emit_optional_none_compare(has_r, "neq", val_r)
+        ir_emit("brif {has_r} {some_l} {none_l}")
+        ir_emit_label(none_l)
+        m0 := ir_reg()
+        ir_emit_call2(m0, "hash_mix_int", "int", ir_load_slot(state_var), ir_zero_reg())
+        ir_emit("store {state_var} {m0}")
+        ir_emit("jmp " + done_l)
+        ir_emit_label(some_l)
+        one_r := ir_reg()
+        ir_emit("iconst {one_r} 1")
+        m1 := ir_reg()
+        ir_emit_call2(m1, "hash_mix_int", "int", ir_load_slot(state_var), one_r)
+        ir_emit("store {state_var} {m1}")
+        payload_r := ir_optional_value_field(val_r, vtid)
+        ir_emit_mix_into(state_var, payload_r, info.inner)
+        ir_emit("jmp " + done_l)
+        ir_emit_label(done_l)
+        return
+    if info.kind == TypeKind.Tuple:
+        for el_tid, i in info.elements:
+            el_r := ir_reg()
+            ir_emit("field {el_r} {val_r} {i * 8} unknown _t{i}")
+            ir_emit_mix_into(state_var, el_r, el_tid)
+        return
+    # Nested struct or boxed enum: hash recursively through its helper function.
+    sub_sym := ir_hash_fn_symbol_for_tid(vtid)
+    sub_h := ir_reg()
+    ir_emit_call1(sub_h, sub_sym, "int", val_r)
+    next := ir_reg()
+    ir_emit_call2(next, "hash_mix_int", "int", ir_load_slot(state_var), sub_h)
+    ir_emit("store {state_var} {next}")
+
+fn ir_emit_hash_fn_body(tid: Int):
+    info := get_type_info(tid)
+    sym := ir_local_sym("__hash_t_" + tid.to_string())
+    param_kind := if info.kind == TypeKind.Optional or info.kind == TypeKind.Tuple: "tuple" else: "struct"
+    ir_reset_func_frame("int")
+    ir_emit_func_header(sym, 1, "int")
+    ir_emit("param value {param_kind}")
+    ir_var_types.insert("value", param_kind)
+    val_r := ir_load_slot("value")
+    state_var := ir_new_temp_name("hash_state")
+    ir_var_types.insert(state_var, "int")
+    seed := ir_reg()
+    ir_emit_call0(seed, "hash_seed", "int")
+    ir_emit("store {state_var} {seed}")
+    if info.kind == TypeKind.Struct:
+        for fname, i in info.fields:
+            ftid := info.field_types[i]
+            f_r := ir_reg()
+            ir_emit("field {f_r} {val_r} {i * 8} unknown {fname}")
+            ir_emit_mix_into(state_var, f_r, ftid)
+    elif info.kind == TypeKind.Enum:
+        tag_r := ir_reg()
+        ir_emit("field {tag_r} {val_r} 0 int __enum_tag")
+        m_tag := ir_reg()
+        ir_emit_call2(m_tag, "hash_mix_int", "int", ir_load_slot(state_var), tag_r)
+        ir_emit("store {state_var} {m_tag}")
+        done_l := ir_label()
+        for vlist, vi in info.variant_types:
+            if vlist.is_empty():
+                continue
+            vt_r := ir_reg()
+            ir_emit("iconst {vt_r} {vi}")
+            is_v := ir_reg()
+            ir_emit("eq {is_v} {tag_r} {vt_r}")
+            hit_l := ir_label()
+            next_l := ir_label()
+            ir_emit("brif {is_v} {hit_l} {next_l}")
+            ir_emit_label(hit_l)
+            for pt, pi in vlist:
+                p_r := ir_reg()
+                ir_emit("field {p_r} {val_r} {(pi + 1) * 8} unknown _p{pi}")
+                ir_emit_mix_into(state_var, p_r, pt)
+            ir_emit("jmp " + done_l)
+            ir_emit_label(next_l)
+        ir_emit("jmp " + done_l)
+        ir_emit_label(done_l)
+    else:
+        ir_emit_mix_into(state_var, val_r, tid)
+    out := ir_reg()
+    ir_emit_call1(out, "hash_finish", "int", ir_load_slot(state_var))
+    ir_emit("ret {out}")
+    ir_emit_count_marks()
+    ir_emit("endfunc")
+
+# ===========================================================================
+# @derive(Debug) / debug() / .debug() emitter (depth-bounded, SecretBytes redacted)
+# ===========================================================================
+
+fn ir_debug_append_owned(acc_slot: String, piece_r: Int):
+    old_r := ir_load_slot(acc_slot)
+    next_r := ir_reg()
+    ir_emit("concat {next_r} {old_r} {piece_r}")
+    ir_string_release_reg(old_r)
+    ir_string_release_reg(piece_r)
+    ir_emit("store {acc_slot} {next_r}")
+
+fn ir_debug_append_lit(acc_slot: String, text: String):
+    old_r := ir_load_slot(acc_slot)
+    lit_r := ir_text(text)
+    next_r := ir_reg()
+    ir_emit("concat {next_r} {old_r} {lit_r}")
+    ir_string_release_reg(old_r)
+    ir_emit("store {acc_slot} {next_r}")
+
+fn ir_debug_param_kind(tid: Int) -> String:
+    info := get_type_info(tid)
+    match info.kind:
+        TypeKind.Optional | TypeKind.Result | TypeKind.Tuple => return "tuple"
+        TypeKind.List => return "list"
+        TypeKind.Map | TypeKind.Set => return "struct"
+        TypeKind.Enum => return if ir_is_word_key_tid(tid): "int" else: "struct"
+        _ => return "struct"
+
+fn ir_emit_debug_fn_body(tid: Int):
+    info := get_type_info(tid)
+    sym := ir_local_sym("__debug_t_" + tid.to_string())
+    param_kind := ir_debug_param_kind(tid)
+    ir_reset_func_frame("string")
+    ir_emit_func_header(sym, 2, "string")
+    ir_emit("param value {param_kind}")
+    ir_emit("param depth int")
+    ir_var_types.insert("value", param_kind)
+    ir_var_types.insert("depth", "int")
+    val_r := ir_load_slot("value")
+    depth_r := ir_load_slot("depth")
+
+    # Hard recursion depth cap prevents stack overflow on cyclic reference graphs.
+    lim_r := ir_reg()
+    ir_emit("iconst {lim_r} {DEBUG_DEPTH_LIMIT}")
+    too_deep := ir_reg()
+    ir_emit("gte {too_deep} {depth_r} {lim_r}")
+    cap_l := ir_label()
+    body_l := ir_label()
+    ir_emit("brif {too_deep} {cap_l} {body_l}")
+    ir_emit_cold_label(cap_l)
+    ir_emit("ret {ir_text("...")}")
+    ir_emit_label(body_l)
+
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    next_depth := ir_reg()
+    ir_emit("add {next_depth} {depth_r} {one_r}")
+
+    match info.kind:
+        TypeKind.Struct => ir_emit_debug_struct_body(val_r, tid, info, next_depth)
+        TypeKind.Enum => ir_emit_debug_enum_body(val_r, tid, info, next_depth)
+        TypeKind.Optional => ir_emit_debug_optional_body(val_r, tid, info, next_depth)
+        TypeKind.Result => ir_emit_debug_result_body(val_r, tid, info, next_depth)
+        TypeKind.Tuple => ir_emit_debug_tuple_body(val_r, info, next_depth)
+        TypeKind.List => ir_emit_debug_list_body(val_r, info.inner, next_depth)
+        TypeKind.Set => ir_emit_debug_set_body(val_r, tid, info.inner, next_depth)
+        TypeKind.Map => ir_emit_debug_map_body(val_r, info.key_type, info.value_type, next_depth)
+        _ => ir_emit("ret {ir_text("...")}")
+    ir_emit_count_marks()
+    ir_emit("endfunc")
+
+fn ir_emit_debug_struct_body(val_r: Int, tid: Int, info: TypeInfo, next_depth: Int):
+    if is_secret_bytes_tid(tid):
+        ir_emit("ret {ir_text("<redacted>")}")
+        return
+    acc := ir_new_temp_name("dbg_acc")
+    ir_var_types.insert(acc, "string")
+    ir_emit("store {acc} {ir_text(written_names(info.name) + "(")}")
+    for fname, i in info.fields:
+        prefix := if i > 0: ", {fname}: " else: "{fname}: "
+        ir_debug_append_lit(acc, prefix)
+        if struct_field_is_redacted(tid, i):
+            ir_debug_append_lit(acc, "<redacted>")
+            continue
+        ftid := info.field_types[i]
+        if is_array_type(ftid):
+            piece := ir_emit_debug_value(ir_struct_array(val_r, tid, i), ftid, next_depth)
+            ir_debug_append_owned(acc, piece)
+        else:
+            fkind := if ir_type_from_tid(ftid) == "float": "float" else: "unknown"
+            f_r := ir_reg()
+            ir_emit("field {f_r} {val_r} {i * 8} {fkind} {fname}")
+            piece := ir_emit_debug_value(f_r, ftid, next_depth)
+            ir_debug_append_owned(acc, piece)
+    ir_debug_append_lit(acc, ")")
+    ir_emit("ret {ir_load_slot(acc)}")
+
+fn ir_emit_debug_enum_body(val_r: Int, tid: Int, info: TypeInfo, next_depth: Int):
+    ename := written_names(info.name)
+    is_unit := ir_is_word_key_tid(tid)
+    mut tag_r := val_r
+    if not is_unit:
+        tag_r = ir_reg()
+        ir_emit("field {tag_r} {val_r} 0 int __enum_tag")
+    for vname, vi in info.variants:
+        vt_r := ir_reg()
+        ir_emit("iconst {vt_r} {vi}")
+        eq_r := ir_reg()
+        ir_emit("eq {eq_r} {tag_r} {vt_r}")
+        hit_l := ir_label()
+        next_l := ir_label()
+        ir_emit("brif {eq_r} {hit_l} {next_l}")
+        ir_emit_label(hit_l)
+        vlist := info.variant_types[vi]
+        if vlist.is_empty():
+            ir_emit("ret {ir_text(ename + "." + vname)}")
+        else:
+            acc := ir_new_temp_name("dbg_enum_acc")
+            ir_var_types.insert(acc, "string")
+            ir_emit("store {acc} {ir_text(ename + "." + vname + "(")}")
+            for pt, pi in vlist:
+                if pi > 0:
+                    ir_debug_append_lit(acc, ", ")
+                pkind := if ir_type_from_tid(pt) == "float": "float" else: "unknown"
+                p_r := ir_reg()
+                ir_emit("field {p_r} {val_r} {(pi + 1) * 8} {pkind} _p{pi}")
+                piece := ir_emit_debug_value(p_r, pt, next_depth)
+                ir_debug_append_owned(acc, piece)
+            ir_debug_append_lit(acc, ")")
+            ir_emit("ret {ir_load_slot(acc)}")
+        ir_emit_label(next_l)
+    ir_emit("ret {ir_text(ename + ".?")}")
+
+fn ir_emit_debug_optional_body(val_r: Int, tid: Int, info: TypeInfo, next_depth: Int):
+    cond_r := ir_reg()
+    ir_emit_optional_none_compare(cond_r, "neq", val_r)
+    some_l := ir_label()
+    none_l := ir_label()
+    ir_emit("brif {cond_r} {some_l} {none_l}")
+    ir_emit_label(none_l)
+    ir_emit("ret {ir_text("none")}")
+    ir_emit_label(some_l)
+    payload_r := ir_optional_value_field(val_r, tid)
+    piece := ir_emit_debug_value(payload_r, info.inner, next_depth)
+    ir_emit("ret {piece}")
+
+fn ir_emit_debug_result_body(val_r: Int, tid: Int, info: TypeInfo, next_depth: Int):
+    cond_r := ir_emit_result_flag_field(val_r, "is_ok")
+    ok_l := ir_label()
+    err_l := ir_label()
+    ir_emit("brif {cond_r} {ok_l} {err_l}")
+    ir_emit_label(ok_l)
+    ok_acc := ir_new_temp_name("dbg_ok_acc")
+    ir_var_types.insert(ok_acc, "string")
+    ir_emit("store {ok_acc} {ir_text("ok(")}")
+    ok_r := ir_emit_result_value_field(val_r, tid, "ok")
+    ir_debug_append_owned(ok_acc, ir_emit_debug_value(ok_r, info.inner, next_depth))
+    ir_debug_append_lit(ok_acc, ")")
+    ir_emit("ret {ir_load_slot(ok_acc)}")
+    ir_emit_label(err_l)
+    err_acc := ir_new_temp_name("dbg_err_acc")
+    ir_var_types.insert(err_acc, "string")
+    ir_emit("store {err_acc} {ir_text("err(")}")
+    err_r := ir_emit_result_value_field(val_r, tid, "err")
+    ir_debug_append_owned(err_acc, ir_emit_debug_value(err_r, info.value_type, next_depth))
+    ir_debug_append_lit(err_acc, ")")
+    ir_emit("ret {ir_load_slot(err_acc)}")
+
+fn ir_emit_debug_tuple_body(val_r: Int, info: TypeInfo, next_depth: Int):
+    acc := ir_new_temp_name("dbg_tup_acc")
+    ir_var_types.insert(acc, "string")
+    ir_emit("store {acc} {ir_text("(")}")
+    for el_tid, i in info.elements:
+        if i > 0:
+            ir_debug_append_lit(acc, ", ")
+        ekind := if ir_type_from_tid(el_tid) == "float": "float" else: "unknown"
+        e_r := ir_reg()
+        ir_emit("field {e_r} {val_r} {i * 8} {ekind} _t{i}")
+        ir_debug_append_owned(acc, ir_emit_debug_value(e_r, el_tid, next_depth))
+    ir_debug_append_lit(acc, ")")
+    ir_emit("ret {ir_load_slot(acc)}")
+
+fn ir_emit_debug_list_loop(list_r: Int, elem_tid: Int, open: String, close: String, next_depth: Int) -> Int:
+    acc := ir_new_temp_name("dbg_list_acc")
+    idx_slot := ir_new_temp_name("dbg_list_i")
+    ir_var_types.insert(acc, "string")
+    ir_var_types.insert(idx_slot, "int")
+    ir_emit("store {acc} {ir_text(open)}")
+    ir_emit("store {idx_slot} {ir_zero_reg()}")
+    len_r := ir_reg()
+    ir_emit_call1(len_r, "pith_list_len", "int", list_r)
+    head_l := ir_label()
+    body_l := ir_label()
+    sep_l := ir_label()
+    item_l := ir_label()
+    end_l := ir_label()
+    ir_emit("jmp " + head_l)
+    ir_emit_label(head_l)
+    i_r := ir_load_slot(idx_slot)
+    more_r := ir_reg()
+    ir_emit("lt {more_r} {i_r} {len_r}")
+    ir_emit("brif {more_r} {body_l} {end_l}")
+    ir_emit_label(body_l)
+    gt0 := ir_reg()
+    ir_emit("gt {gt0} {i_r} {ir_zero_reg()}")
+    ir_emit("brif {gt0} {sep_l} {item_l}")
+    ir_emit_label(sep_l)
+    ir_debug_append_lit(acc, ", ")
+    ir_emit("jmp " + item_l)
+    ir_emit_label(item_l)
+    ekind := if ir_type_from_tid(elem_tid) == "float": "float" else: "unknown"
+    el_r := ir_reg()
+    ir_emit_call2(el_r, "pith_list_get_value", ekind, list_r, i_r)
+    ir_debug_append_owned(acc, ir_emit_debug_value(el_r, elem_tid, next_depth))
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    next_i := ir_reg()
+    ir_emit("add {next_i} {i_r} {one_r}")
+    ir_emit("store {idx_slot} {next_i}")
+    ir_emit("jmp " + head_l)
+    ir_emit_label(end_l)
+    ir_debug_append_lit(acc, close)
+    return ir_load_slot(acc)
+
+fn ir_emit_debug_list_body(val_r: Int, elem_tid: Int, next_depth: Int):
+    res := ir_emit_debug_list_loop(val_r, elem_tid, "[", "]", next_depth)
+    ir_emit("ret {res}")
+
+fn ir_debug_sort_keys_list(keys_r: Int, key_tid: Int) -> Int:
+    info := get_type_info(key_tid)
+    if info.kind == TypeKind.Primitive and info.name == "String":
+        sorted := ir_reg()
+        ir_emit_call1(sorted, "list_sort_strings_copy", "list", keys_r)
+        ir_rc_release_reg(keys_r, "list")
+        return sorted
+    if ir_is_word_key_tid(key_tid):
+        sort_fn := if ir_is_unsigned_word(key_tid): "list_sort_uints_copy" else: "list_sort_copy"
+        sorted := ir_reg()
+        ir_emit_call1(sorted, sort_fn, "list", keys_r)
+        ir_rc_release_reg(keys_r, "list")
+        return sorted
+    return keys_r
+
+fn ir_emit_debug_set_body(val_r: Int, set_tid: Int, elem_tid: Int, next_depth: Int):
+    set_type := if ir_is_skey_tid(elem_tid): "set_skey" elif elem_tid == TID_BYTES: "set_bytes" else: ir_type_from_tid(set_tid)
+    raw_list := ir_reg()
+    ir_emit_call1(raw_list, ir_for_iter_conversion_call(set_type), "list", val_r)
+    ordered := ir_debug_sort_keys_list(raw_list, elem_tid)
+    res := ir_emit_debug_list_loop(ordered, elem_tid, "\{", "\}", next_depth)
+    ir_rc_release_reg(ordered, "list")
+    ir_emit("ret {res}")
+
+fn ir_emit_debug_map_body(val_r: Int, key_tid: Int, val_tid: Int, next_depth: Int):
+    is_skey := ir_is_skey_tid(key_tid)
+    key_kind := ir_type_from_tid(key_tid)
+    map_type := if is_skey: "map_skey" else: match key_kind:
+        "int" | "bool" => "map_int"
+        "bytes" => "map_bytes"
+        _ => "map"
+    raw_keys := ir_reg()
+    ir_emit_call1(raw_keys, ir_map_call("map_keys", map_type), "list", val_r)
+    keys_r := ir_debug_sort_keys_list(raw_keys, key_tid)
+    acc := ir_new_temp_name("dbg_map_acc")
+    idx_slot := ir_new_temp_name("dbg_map_i")
+    ir_var_types.insert(acc, "string")
+    ir_var_types.insert(idx_slot, "int")
+    ir_emit("store {acc} {ir_text("\{")}")
+    ir_emit("store {idx_slot} {ir_zero_reg()}")
+    len_r := ir_reg()
+    ir_emit_call1(len_r, "pith_list_len", "int", keys_r)
+    head_l := ir_label()
+    body_l := ir_label()
+    sep_l := ir_label()
+    item_l := ir_label()
+    end_l := ir_label()
+    ir_emit("jmp " + head_l)
+    ir_emit_label(head_l)
+    i_r := ir_load_slot(idx_slot)
+    more_r := ir_reg()
+    ir_emit("lt {more_r} {i_r} {len_r}")
+    ir_emit("brif {more_r} {body_l} {end_l}")
+    ir_emit_label(body_l)
+    gt0 := ir_reg()
+    ir_emit("gt {gt0} {i_r} {ir_zero_reg()}")
+    ir_emit("brif {gt0} {sep_l} {item_l}")
+    ir_emit_label(sep_l)
+    ir_debug_append_lit(acc, ", ")
+    ir_emit("jmp " + item_l)
+    ir_emit_label(item_l)
+    k_r := ir_reg()
+    ir_emit_call2(k_r, "pith_list_get_value", if is_skey: "struct" else: key_kind, keys_r, i_r)
+    ir_debug_append_owned(acc, ir_emit_debug_value(k_r, key_tid, next_depth))
+    ir_debug_append_lit(acc, ": ")
+    if not is_skey and ir_is_inline_struct_tid(val_tid):
+        place_r := ir_reg()
+        ir_emit_call2(place_r, ir_map_call("map_find_strict_inline", map_type), "int", val_r, k_r)
+        boxed_r := ir_emit_boxing_call("map_box_inline", "struct", [val_r, place_r], val_tid)
+        ir_debug_append_owned(acc, ir_emit_debug_value(boxed_r, val_tid, next_depth))
+        ir_rc_release_reg(boxed_r, "struct")
+    else:
+        vkind := if ir_type_from_tid(val_tid) == "float": "float" else: "unknown"
+        v_r := ir_reg()
+        if is_skey:
+            (h_r, eq_r) := ir_emit_skey_hash_and_eq(k_r, key_tid)
+            ir_emit_call4(v_r, "map_get_skey_strict", vkind, val_r, k_r, h_r, eq_r)
+        else:
+            ir_emit_call2(v_r, ir_map_call("map_get_strict", map_type), vkind, val_r, k_r)
+        ir_debug_append_owned(acc, ir_emit_debug_value(v_r, val_tid, next_depth))
+    one_r := ir_reg()
+    ir_emit("iconst {one_r} 1")
+    next_i := ir_reg()
+    ir_emit("add {next_i} {i_r} {one_r}")
+    ir_emit("store {idx_slot} {next_i}")
+    ir_emit("jmp " + head_l)
+    ir_emit_label(end_l)
+    ir_rc_release_reg(keys_r, "list")
+    ir_debug_append_lit(acc, "\}")
+    ir_emit("ret {ir_load_slot(acc)}")
+
+# ===========================================================================
+# Fixed-point driver (called from ir_module_emit.pith)
+# ===========================================================================
+
+# Emit all queued @derive(Eq), @derive(Hash), and @derive(Debug) helpers to a fixed point.
+# Returns true when at least one function was emitted (so caller can loop with enum eq).
+pub fn ir_emit_derived_fns_pass(emitted_eq: Map[Int, Bool], emitted_hash: Map[Int, Bool], emitted_debug: Map[Int, Bool]) -> Bool:
+    mut emitted_any := false
+    mut progress := true
+    while progress:
+        progress = false
+        for tid in ir_used_struct_eqs.keys().sort():
+            if emitted_eq.contains_key(tid):
+                continue
+            emitted_eq.insert(tid, true)
+            progress = true
+            emitted_any = true
+            ir_emit_struct_eq_body(tid)
+        for tid in ir_used_hash_fns.keys().sort():
+            if emitted_hash.contains_key(tid):
+                continue
+            emitted_hash.insert(tid, true)
+            progress = true
+            emitted_any = true
+            ir_emit_hash_fn_body(tid)
+        for tid in ir_used_debug_fns.keys().sort():
+            if emitted_debug.contains_key(tid):
+                continue
+            emitted_debug.insert(tid, true)
+            progress = true
+            emitted_any = true
+            ir_emit_debug_fn_body(tid)
+    return emitted_any

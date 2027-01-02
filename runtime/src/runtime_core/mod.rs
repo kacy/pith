@@ -40,6 +40,7 @@ pub const ERR_INT_OVERFLOW: i64 = 7;
 pub const ERR_OK_OF_FAILED: i64 = 8;
 pub const ERR_ERR_OF_OK: i64 = 9;
 pub const ERR_BUFFER_TOO_LARGE: i64 = 10;
+pub const ERR_EQ_DEPTH: i64 = 11;
 
 #[no_mangle]
 pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
@@ -56,6 +57,7 @@ pub unsafe extern "C" fn pith_runtime_error(code: i64) -> i64 {
         ERR_OK_OF_FAILED => "ok of a failed result",
         ERR_ERR_OF_OK => "err of a result that did not fail",
         ERR_BUFFER_TOO_LARGE => "byte buffer allocation failed",
+        ERR_EQ_DEPTH => "equality depth limit exceeded (possible reference cycle)",
         _ => "runtime error",
     };
     // a compiler bug stops the program wherever it happens. allocation

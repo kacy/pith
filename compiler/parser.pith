@@ -5,7 +5,7 @@
 
 from lexer import int_literal_magnitude
 from std.pith.lexer import Token, lex_interpolation, unescape_interp_expr, interp_raw_offsets, split_format_spec
-from ast import add_node, add_node_with_type_args, add_leaf, append_node_child, get_node, node_count, set_node_value, set_node_name_position, node_child, node_kind, node_value, from_import_alias_receiver, rewrite_node, swap_unsafe
+from ast import add_node, add_node_with_type_args, add_leaf, append_node_child, get_node, node_count, set_node_value, set_node_name_position, set_node_attrs, node_child, node_kind, node_value, from_import_alias_receiver, rewrite_node, swap_unsafe
 from errors import Diagnostic
 
 # ---------------------------------------------------------------
@@ -2344,7 +2344,58 @@ fn skip_stray_declaration() -> Int:
         skip_indented_block()
     return add_leaf_with_position("error", "expected declaration")
 
+# parse zero or more `@name` or `@name(arg, key = val, ...)` attribute lines
+# directly above a declaration, struct field, or enum variant. returns the
+# arena index of an "attrs" node, or -1 if none were written.
+fn parse_attrs() -> Int:
+    if not check("at"):
+        return -1
+    first_mark := current_token_position
+    mut items: List[Int] := []
+    while check("at"):
+        items.push(parse_one_attr())
+        skip_newlines()
+    return add_node_from_mark("attrs", "", items, first_mark)
+
+fn parse_one_attr() -> Int:
+    mark := current_token_position
+    expect("at")
+    name_tok := expect("identifier")
+    mut args: List[Int] := []
+    if match_tok("lparen"):
+        while not check("rparen") and not check("eof"):
+            args.push(parse_attr_arg())
+            if not match_tok("comma"):
+                break
+        expect("rparen")
+    if not check("newline") and not check("eof") and not check("dedent"):
+        parser_report_error_at_next("E242", "expected a newline after attribute '@" + name_tok.value + "'", "put each attribute on its own line above the declaration or field")
+        skip_to_line_end()
+    return add_named_node_from_mark("attr", name_tok.value, args, mark, name_tok)
+
+fn parse_attr_arg() -> Int:
+    mark := current_token_position
+    key_tok := advance_token()
+    if key_tok.kind != "identifier" and not key_tok.kind.starts_with("kw_"):
+        parser_report_error_at(key_tok.line, key_tok.column, "E242", "expected attribute argument name, got " + key_tok.kind, "")
+        return add_leaf("attr_arg", "", key_tok.line, key_tok.column)
+    mut children: List[Int] := []
+    if match_tok("eq"):
+        val_tok := advance_token()
+        if val_tok.kind == "string_lit":
+            children.push(add_leaf("string_lit", val_tok.value, val_tok.line, val_tok.column))
+        elif val_tok.kind == "identifier":
+            children.push(add_leaf("ident", val_tok.value, val_tok.line, val_tok.column))
+        elif val_tok.kind == "kw_true" or val_tok.kind == "kw_false":
+            children.push(add_leaf("bool_lit", val_tok.value, val_tok.line, val_tok.column))
+        elif val_tok.kind == "int_lit":
+            children.push(add_leaf("int_lit", val_tok.value, val_tok.line, val_tok.column))
+        else:
+            parser_report_error_at(val_tok.line, val_tok.column, "E242", "expected string, identifier, bool, or integer attribute value", "")
+    return add_named_node_from_mark("attr_arg", key_tok.value, children, mark, key_tok)
+
 fn parse_top_level_decl() -> Int:
+    attrs_idx := parse_attrs()
     pub_mark := current_token_position
     is_pub := match_tok("kw_pub")
 
@@ -2367,6 +2418,14 @@ fn parse_top_level_decl() -> Int:
         "kw_mut" => parse_binding()
         "identifier" if next == "colon_eq" or next == "colon" and looks_like_binding() => parse_binding()
         _ => skip_stray_declaration()
+
+    if attrs_idx >= 0:
+        dk := node_kind(decl)
+        if dk == "struct_decl" or dk == "enum_decl":
+            set_node_attrs(decl, attrs_idx)
+        elif dk != "error":
+            an := get_node(attrs_idx)
+            parser_report_error_at(an.line, an.col, "E242", "attributes are only supported on struct/enum declarations, struct fields, and enum variants", "")
 
     if is_threadlocal:
         decl = add_node_from_mark("threadlocal", "", [decl], tl_mark)
@@ -2637,6 +2696,11 @@ fn parse_struct_guard_block(fields: List[Int], mutexes: List[Int]):
         fields.push(field))
 
 fn parse_struct_field() -> Int:
+    attrs_idx := parse_attrs()
+    if attrs_idx >= 0 and (check("dedent") or check("eof")):
+        an := get_node(attrs_idx)
+        parser_report_error_at(an.line, an.col, "E242", "expected a struct field after attribute", "")
+        return add_leaf("error", "expected field after attribute", an.line, an.col)
     mark := current_token_position
     mut modifiers := if match_tok("kw_pub"): " pub" else: ""
     if match_tok("kw_mut"):
@@ -2658,12 +2722,20 @@ fn parse_struct_field() -> Int:
     if match_tok("eq"):
         children.push(parse_expression())
 
-    return add_named_node_from_mark("field", name_tok.value + modifiers, children, mark, name_tok)
+    idx := add_named_node_from_mark("field", name_tok.value + modifiers, children, mark, name_tok)
+    if attrs_idx >= 0:
+        set_node_attrs(idx, attrs_idx)
+    return idx
 
 fn parse_enum_decl() -> Int:
     return parse_type_decl("enum_decl", fn(variants: List[Int]) => variants.push(parse_enum_variant()))
 
 fn parse_enum_variant() -> Int:
+    attrs_idx := parse_attrs()
+    if attrs_idx >= 0 and (check("dedent") or check("eof")):
+        an := get_node(attrs_idx)
+        parser_report_error_at(an.line, an.col, "E242", "expected an enum variant after attribute", "")
+        return add_leaf("error", "expected variant after attribute", an.line, an.col)
     mark := current_token_position
     name_tok := expect("identifier")
     mut fields: List[Int] := []
@@ -2673,7 +2745,10 @@ fn parse_enum_variant() -> Int:
             fields.push(parse_type_expr())
         expect("rparen")
 
-    return add_named_node_from_mark("variant", name_tok.value, fields, mark, name_tok)
+    idx := add_named_node_from_mark("variant", name_tok.value, fields, mark, name_tok)
+    if attrs_idx >= 0:
+        set_node_attrs(idx, attrs_idx)
+    return idx
 
 fn parse_interface_decl() -> Int:
     return parse_type_decl("interface_decl", fn(members: List[Int]) => members.push(parse_interface_member()))

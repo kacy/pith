@@ -294,12 +294,13 @@ good "a directory below a file" none PITH_OBJECT_CACHE="$work/file/objects"
 ln -s "$work/nothing" "$work/link"
 good "a link to nothing" none PITH_OBJECT_CACHE="$work/link"
 [ "$(id -u)" = 0 ] || good "a directory of somebody else" none PITH_OBJECT_CACHE=/usr
+good "no home, default" none -u HOME -u PITH_OBJECT_CACHE
 good "no home" none -u HOME PITH_OBJECT_CACHE=on
 [ ! -e "$work/home" ] || fail "a build wrote to the usual place"
-good "the usual place" 0 PITH_OBJECT_CACHE=on
+good "the usual place, default" 0 -u PITH_OBJECT_CACHE
 [ -e "$work/home/.cache/pith/objects/pith-objects" ] || fail "the usual place is somewhere else"
-for on in 1 yes true On; do good "PITH_OBJECT_CACHE=$on" 4 PITH_OBJECT_CACHE=$on; done
-for off in "" 0 no false off OFF; do good "PITH_OBJECT_CACHE=$off" none PITH_OBJECT_CACHE=$off; done
+for on in "" on 1 yes true On; do good "PITH_OBJECT_CACHE=$on" 4 PITH_OBJECT_CACHE=$on; done
+for off in 0 no false off OFF; do good "PITH_OBJECT_CACHE=$off" none PITH_OBJECT_CACHE=$off; done
 good "a place for caches" 0 XDG_CACHE_HOME="$work/cache" PITH_OBJECT_CACHE=on
 [ -e "$work/cache/pith/objects/pith-objects" ] || fail "the place for caches is somewhere else"
 for wrong in mine ./mine " on" 2; do

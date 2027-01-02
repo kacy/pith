@@ -19,7 +19,7 @@ done
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/pith-llvm-check-XXXXXX")
 trap 'rm -rf "$work"' EXIT
-export PITH_BACKEND=llvm PITH_CORPUS_BIN_DIR="$work/bins"
+export PITH_BACKEND=llvm PITH_CORPUS_BIN_DIR="$work/bins" PITH_OBJECT_CACHE="$work/objects"
 
 # run one suite. it may fail, as long as it says which cases did.
 suite() {

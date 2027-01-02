@@ -50,12 +50,12 @@ functions, and `prelude.ll`, the runtime's fast paths as LLVM IR. `pith runtime-
 | `PITH_LLVM_JOBS` | Number of LLVM commands that run at once. The default is the number of cores |
 | `PITH_LLVM_KEEP` | Keep the directory with the modules, and print its path |
 | `PITH_LLVM_TIME` | Print how long writing the modules and running the LLVM tools took, and how many objects came from the cache |
-| `PITH_OBJECT_CACHE` | `on`, or an absolute path: keep the object of each module and use it again |
+| `PITH_OBJECT_CACHE` | `on` (default), `off`, or an absolute path: keep the object of each module and use it again |
 | `PITH_OBJECT_CACHE_MB` | How many MB that directory may hold, 512 by default |
 
 ## The object cache
 
-The cache is off by default. [Performance](../../docs/performance.md#reusing-parts-of-an-earlier-build)
+The cache is on by default (`PITH_OBJECT_CACHE=off` disables it). [Performance](../../docs/performance.md#reusing-parts-of-an-earlier-build)
 describes its settings and what it saves. The program is divided into the same modules with
 and without the cache, so the result is the same, byte for byte.
 

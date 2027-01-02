@@ -231,22 +231,75 @@ pub fn note_multi_stored(af: AliasFlow, body: AliasBody, st: AliasSolve, g: Alia
             for h in alias_roots(af, st, store.a).locals:
                 note_doubled(body, st, uf_find(st, h), store)
                 note_doubled_locals(body, st, h, store)
+    mut hist_d: List[Int] := []
+    mut hist_by: List[AliasEvent?] := []
+    mut hist_by_target: Map[Int, List[Int]] := {}
+    mut hist_by_src: Map[String, List[Int]] := {}
+    mut hist_has_x: List[Int] := []
+    mut hist_seen: Map[String, Bool] := {}
     for h, i in st.holders:
         hr := uf_find(st, h)
         d := st.held[i]
         dr := uf_find(st, d)
         by := st.put_by[i]
+        h_targets := df_targets(df, h)
+        h_srcs := df.be_src.get(h)
+        h_has_x := if let hs = h_srcs: hs.contains("x") else: false
+        contains_ov := direct_contains_overlap(df, h, d)
         mut firsts: List[AliasEvent?] := []
-        for j in 0..i:
-            by0 := st.put_by[j]
-            if not is_instead_of(af, body, by0, by) and direct_values_overlap(df, h, st.holders[j]) and direct_values_overlap(df, d, st.held[j]):
-                firsts.push(by0)
-        if direct_contains_overlap(df, h, d) or (firsts.len() > 0 and not is_taken_once(af, body, st, g, dr)):
+        if not hist_d.is_empty() and (contains_ov or not is_taken_once(af, body, st, g, dr)):
+            if h_has_x:
+                for hj in 0..hist_d.len():
+                    if direct_values_overlap(df, d, hist_d[hj]) and not is_instead_of(af, body, hist_by[hj], by):
+                        firsts.push(hist_by[hj])
+            else:
+                mut cand_seen: Map[Int, Bool] := {}
+                for t in h_targets:
+                    if let bucket = hist_by_target.get(t):
+                        for hj in bucket:
+                            if not cand_seen.contains_key(hj):
+                                cand_seen.insert(hj, true)
+                                if direct_values_overlap(df, d, hist_d[hj]) and not is_instead_of(af, body, hist_by[hj], by):
+                                    firsts.push(hist_by[hj])
+                if let hs = h_srcs:
+                    for s in hs:
+                        if let bucket = hist_by_src.get(s):
+                            for hj in bucket:
+                                if not cand_seen.contains_key(hj):
+                                    cand_seen.insert(hj, true)
+                                    if direct_values_overlap(df, d, hist_d[hj]) and not is_instead_of(af, body, hist_by[hj], by):
+                                        firsts.push(hist_by[hj])
+                for hj in hist_has_x:
+                    if not cand_seen.contains_key(hj):
+                        cand_seen.insert(hj, true)
+                        if direct_values_overlap(df, d, hist_d[hj]) and not is_instead_of(af, body, hist_by[hj], by):
+                            firsts.push(hist_by[hj])
+        if contains_ov or (firsts.len() > 0 and not is_taken_once(af, body, st, g, dr)):
             note_doubled(body, st, hr, by)
             note_doubled_locals(body, st, h, by)
             for first in firsts:
                 note_doubled(body, st, hr, first)
                 note_doubled_locals(body, st, h, first)
+        hkey := if let ev = by: "{h}:{d}:{ev.site}:{ev.a}:{ev.b}:{ev.kind}:{ev.what}" else: "{h}:{d}:n"
+        if not hist_seen.contains_key(hkey):
+            hist_seen.insert(hkey, true)
+            hj := hist_d.len()
+            hist_d.push(d)
+            hist_by.push(by)
+            for t in h_targets:
+                if let bucket = hist_by_target.get(t):
+                    bucket.push(hj)
+                else:
+                    hist_by_target.insert(t, [hj])
+            if let hs = h_srcs:
+                for s in hs:
+                    if s == "x":
+                        hist_has_x.push(hj)
+                    else:
+                        if let bucket = hist_by_src.get(s):
+                            bucket.push(hj)
+                        else:
+                            hist_by_src.insert(s, [hj])
     for ev in body.events:
         if (ev.kind == "alias" or ev.kind == "part" or ev.kind == "take") and expr_has_internal_alias(af, st, ev.b):
             note_doubled(body, st, uf_find(st, ev.a), none)

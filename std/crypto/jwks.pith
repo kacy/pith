@@ -40,8 +40,9 @@
 #
 # ## fetching
 #
-# `cache(url)` fetches on first use and again when its ttl has passed. a
-# token naming a `kid` the cached set does not hold triggers at most one
+# `cache(url)` fetches on first use and again when its ttl has passed,
+# coalescing concurrent misses for the same cache into one in-flight request.
+# a token naming a `kid` the cached set does not hold triggers at most one
 # refetch per cooldown, so a key rotation is picked up promptly and a flood
 # of invented `kid`s cannot be turned into a flood of requests at the issuer.
 # the fetch has a timeout and a response size cap, and the mutex is never
@@ -80,6 +81,7 @@ ED25519_KEY_LEN := 32
 DEFAULT_TTL := 3600
 DEFAULT_REFRESH_COOLDOWN := 60
 DEFAULT_TIMEOUT_MS := 5000
+MAX_FLIGHT_ATTEMPTS := 4
 
 # one key from a set, already converted to the bytes the matching
 # `jwt.verify_*` takes: the pkcs#1 rsapublickey der for RS256 and PS256, the
@@ -432,6 +434,11 @@ guard jwks_mu:
     mut cached_at: Map[Int, Int] := {}
     mut parsed_keys: Map[Int, StoredKeys] := {}
     mut refreshed_at: Map[Int, Int] := {}
+    mut in_flight: Map[Int, Channel[Bool]] := {}
+    mut flight_seq: Map[Int, Int] := {}
+    mut flight_ok_seq: Map[Int, Int] := {}
+    mut flight_err_seq: Map[Int, Int] := {}
+    mut flight_err_msg: Map[Int, String] := {}
 
 # a key set fetched from `url` and kept for a while. build one at startup and
 # share it: every verify goes through the same cached document, so an issuer
@@ -504,36 +511,15 @@ impl Cache:
         if let local = local_jwks_cache.get(self.handle):
             if local.gen == gen and now - local.cached_at < self.ttl_v:
                 return local.stored
-        mut found: StoredKeys? := none
-        mut found_at := 0
-        mut found_gen := 0
-        locked jwks_mu:
-            if parsed_keys.contains_key(self.handle) and now - cached_at[self.handle] < self.ttl_v:
-                found = parsed_keys[self.handle]
-                found_at = cached_at[self.handle]
-                found_gen = jwks_gen.load()
-        if let held = found:
-            local_jwks_cache.insert(self.handle, LocalCachedKeys(found_gen, found_at, held))
-            return held
-        text := self.document(false)!
-        stored := StoredKeys(parse(text)!)
-        mut stored_at := 0
-        mut stored_gen := 0
-        mut cacheable := false
-        locked jwks_mu:
-            if cached_document.contains_key(self.handle) and cached_document[self.handle] == text:
-                parsed_keys.insert(self.handle, stored)
-                stored_at = cached_at[self.handle]
-                stored_gen = jwks_gen.load()
-                cacheable = true
-        if cacheable:
-            local_jwks_cache.insert(self.handle, LocalCachedKeys(stored_gen, stored_at, stored))
-        return stored
+        return self.load_keys(false)!
 
     # fetch now, whatever the ttl says, and return what came back. reach for
     # it when something outside told you the issuer rotated.
     fn refresh() -> KeySet!:
-        return parse(self.document(true)!)!
+        shared := self.load_keys(true)!
+        mut copied: List[Key] := []
+        copied.extend(shared.set.keys)
+        return KeySet(copied)
 
     # verify `token` against the published key set. a token naming a `kid`
     # the cached set does not hold is worth one refetch — that is what a key
@@ -549,7 +535,7 @@ impl Cache:
             return set.verify_named(kid, token, options)!
         if not self.may_refresh():
             fail "this key set holds no key with kid '" + kid + "'"
-        return self.refresh()!.verify_named(kid, token, options)!
+        return self.load_keys(true)!.set.verify_named(kid, token, options)!
 
     # whether a kid we have never seen may force a fetch right now. taking
     # the stamp and deciding under one lock is what keeps a burst of unknown
@@ -564,24 +550,125 @@ impl Cache:
                 refreshed_at.insert(self.handle, now)
             return allowed
 
-    # the cached document, fetching when it is missing, stale, or `force`.
-    # the lock is taken to read the cache and again to write it, and is never
-    # held across the fetch — a parked task holding this would stall every
-    # other verify in the process behind one slow issuer.
-    fn document(force: Bool) -> String!:
-        mut held := ""
-        locked jwks_mu:
+    # load the cached key set, fetching when missing, stale, or `force`.
+    # concurrent misses for the same cache handle wait on the active fetch
+    # instead of sending a burst of duplicate requests to the issuer. the lock
+    # is never held across network i/o or parsing.
+    fn load_keys(force: Bool) -> StoredKeys!:
+        mut attempts := 0
+        while attempts < MAX_FLIGHT_ATTEMPTS:
+            attempts += 1
             now := time.unix()
-            if not force and cached_document.contains_key(self.handle) and now - cached_at[self.handle] < self.ttl_v:
-                held = cached_document[self.handle]
-        if held.len() > 0:
-            return held
+            mut found_keys: StoredKeys? := none
+            mut found_at := 0
+            mut found_gen := 0
+            mut unparsed_doc := ""
+            mut wait_ch: Channel[Bool]? := none
+            mut waited_seq := 0
+            mut my_ch: Channel[Bool]? := none
+            mut my_seq := 0
 
-        fetched := fetch(self.url_v, self.timeout_v, self.max_bytes_v)!
-        # validate before caching so a malformed 200 OK cannot poison the cache
-        parse(fetched)!
-        store_document(self.handle, fetched)
-        return fetched
+            locked jwks_mu:
+                if not force:
+                    if let held = parsed_keys.get(self.handle):
+                        if cached_at.contains_key(self.handle) and now - cached_at[self.handle] < self.ttl_v:
+                            found_keys = held
+                            found_at = cached_at[self.handle]
+                            found_gen = jwks_gen.load()
+                    if found_keys == none:
+                        if let doc = cached_document.get(self.handle):
+                            if doc.len() > 0 and cached_at.contains_key(self.handle) and now - cached_at[self.handle] < self.ttl_v:
+                                unparsed_doc = doc
+                if found_keys == none and unparsed_doc.len() == 0:
+                    if let existing_ch = in_flight.get(self.handle):
+                        wait_ch = existing_ch
+                        waited_seq = flight_seq.get(self.handle).unwrap_or(0)
+                    else:
+                        ch := Channel[Bool]()
+                        my_seq = flight_seq.get(self.handle).unwrap_or(0) + 1
+                        flight_seq.insert(self.handle, my_seq)
+                        in_flight.insert(self.handle, ch)
+                        my_ch = ch
+
+            if let held = found_keys:
+                if jwks_gen.load() == found_gen:
+                    local_jwks_cache.insert(self.handle, LocalCachedKeys(found_gen, found_at, held))
+                return held
+
+            if unparsed_doc.len() > 0:
+                stored := StoredKeys(parse(unparsed_doc)!)
+                mut stored_at := 0
+                mut stored_gen := 0
+                mut cacheable := false
+                locked jwks_mu:
+                    if cached_document.contains_key(self.handle) and cached_document[self.handle] == unparsed_doc:
+                        parsed_keys.insert(self.handle, stored)
+                        stored_at = cached_at[self.handle]
+                        stored_gen = jwks_gen.load()
+                        cacheable = true
+                if cacheable:
+                    local_jwks_cache.insert(self.handle, LocalCachedKeys(stored_gen, stored_at, stored))
+                return stored
+
+            if let wch = wait_ch:
+                wch.recv()
+                mut leader_err := ""
+                mut after_keys: StoredKeys? := none
+                mut after_at := 0
+                mut after_gen := 0
+                locked jwks_mu:
+                    if flight_err_seq.get(self.handle).unwrap_or(0) == waited_seq:
+                        leader_err = flight_err_msg.get(self.handle).unwrap_or("jwks fetch failed")
+                    elif flight_ok_seq.get(self.handle).unwrap_or(0) >= waited_seq:
+                        if let held = parsed_keys.get(self.handle):
+                            after_keys = held
+                            after_at = cached_at.get(self.handle).unwrap_or(0)
+                            after_gen = jwks_gen.load()
+                if leader_err.len() > 0:
+                    fail leader_err
+                if let held = after_keys:
+                    if jwks_gen.load() == after_gen:
+                        local_jwks_cache.insert(self.handle, LocalCachedKeys(after_gen, after_at, held))
+                    return held
+                continue
+
+            res := fetch_and_parse(self.url_v, self.timeout_v, self.max_bytes_v)
+            mut out_keys: StoredKeys? := none
+            mut out_err := ""
+            mut new_at := 0
+            mut new_gen := 0
+            locked jwks_mu:
+                in_flight.remove(self.handle)
+                if res.is_err:
+                    out_err = res.err
+                    flight_err_seq.insert(self.handle, my_seq)
+                    flight_err_msg.insert(self.handle, out_err)
+                else:
+                    (fetched, stored) := res.ok
+                    new_at = time.unix()
+                    cached_document.insert(self.handle, fetched)
+                    cached_at.insert(self.handle, new_at)
+                    parsed_keys.insert(self.handle, stored)
+                    flight_ok_seq.insert(self.handle, my_seq)
+                    new_gen = jwks_gen.fetch_add(1) + 1
+                    out_keys = stored
+            if let lch = my_ch:
+                lch.close()
+            if out_err.len() > 0:
+                fail out_err
+            if let stored = out_keys:
+                if jwks_gen.load() == new_gen:
+                    local_jwks_cache.insert(self.handle, LocalCachedKeys(new_gen, new_at, stored))
+                return stored
+            fail "jwks fetch failed"
+
+        fail "jwks fetch did not settle"
+
+fn fetch_and_parse(jwks_url: String, wait_ms: Int, limit: Int) -> (String, StoredKeys)!:
+    fetched := fetch(jwks_url, wait_ms, limit)!
+    # validate and parse outside the lock so a malformed 200 OK cannot poison
+    # the cache and waiting callers reuse the already-parsed key set.
+    return (fetched, StoredKeys(parse(fetched)!))
 
 fn fetch(jwks_url: String, wait_ms: Int, limit: Int) -> String!:
     target := url.parse(jwks_url)

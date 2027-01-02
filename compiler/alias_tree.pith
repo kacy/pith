@@ -601,14 +601,30 @@ pub fn is_instead_of(af: AliasFlow, body: AliasBody, one: AliasEvent?, other: Al
         if let second = other:
             if first.site == second.site:
                 return false
-            to_first := path_to(body, first.site)
-            to_second := path_to(body, second.site)
-            if to_first.is_empty() or to_second.is_empty():
-                return false
-            if exclusive_branches(body, to_first, second.site) and exclusive_branches(body, to_second, first.site):
-                return true
-            return returns_before(af, body, first.site, second.site) or returns_before(af, body, second.site, first.site)
+            return sites_instead_of(af, body, first.site, second.site)
     return false
+
+fn sites_instead_of(af: AliasFlow, body: AliasBody, s1: Int, s2: Int) -> Bool:
+    lo := if s1 < s2: s1 else: s2
+    hi := if s1 < s2: s2 else: s1
+    if let row = body.instead_of.get(lo):
+        if let cached = row.get(hi):
+            return cached
+    to_first := path_to(body, lo)
+    to_second := path_to(body, hi)
+    mut res := false
+    if not to_first.is_empty() and not to_second.is_empty():
+        if exclusive_branches(body, to_first, hi) and exclusive_branches(body, to_second, lo):
+            res = true
+        else:
+            res = returns_before(af, body, lo, hi) or returns_before(af, body, hi, lo)
+    if let row = body.instead_of.get(lo):
+        row.insert(hi, res)
+    else:
+        mut row: Map[Int, Bool] := {}
+        row.insert(hi, res)
+        body.instead_of.insert(lo, row)
+    return res
 
 # the child that leads to `node`, by each node above it. it is empty for a node in a closure or a
 # `defer`, which runs at another time.

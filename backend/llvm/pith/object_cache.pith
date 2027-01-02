@@ -53,11 +53,12 @@ pub struct ObjectCache:
     limit: Int
 
 # where PITH_OBJECT_CACHE says that the cache is, or "" for no cache.
+# when unset or empty, the cache is on by default in the usual cache directory.
 pub fn chosen_directory() -> String!:
     chosen := env("PITH_OBJECT_CACHE")
     match chosen.to_lower():
-        "" | "off" | "0" | "no" | "false" => return ""
-        "on" | "1" | "yes" | "true" => return usual_directory()
+        "" | "on" | "1" | "yes" | "true" => return usual_directory()
+        "off" | "0" | "no" | "false" => return ""
         _ if paths.is_abs(chosen) => return chosen
         _ => fail "PITH_OBJECT_CACHE is '{chosen}'; it has to be on, off or an absolute path"
 
@@ -291,20 +292,22 @@ test "the cache is where the settings say":
     os.set_env("HOME", "/home/me")
     os.unset_env("XDG_CACHE_HOME")
     os.unset_env("PITH_OBJECT_CACHE")
-    assert_eq(chosen_directory()!, "")
-    for off in ["", "off", "0", "no", "false", "OFF", "No"]:
+    assert_eq(chosen_directory()!, "/home/me/.cache/pith/objects")
+    for off in ["off", "0", "no", "false", "OFF", "No"]:
         assert_eq(chosen(off), "")
-    for on in ["on", "1", "yes", "true", "On", "TRUE"]:
+    for on in ["", "on", "1", "yes", "true", "On", "TRUE"]:
         assert_eq(chosen(on), "/home/me/.cache/pith/objects")
     assert_eq(chosen("/tmp/mine"), "/tmp/mine")
     for wrong in ["mine", "./mine", " on", "2", "~/mine"]:
         assert_eq(chosen(wrong), "PITH_OBJECT_CACHE is '{wrong}'; it has to be on, off or an absolute path")
     os.set_env("XDG_CACHE_HOME", "/var/me")
+    assert_eq(chosen(""), "/var/me/pith/objects")
     assert_eq(chosen("on"), "/var/me/pith/objects")
     # the standard for this setting says that a relative path has no meaning
     os.set_env("XDG_CACHE_HOME", "me")
     assert_eq(chosen("on"), "/home/me/.cache/pith/objects")
     os.unset_env("HOME")
+    assert_eq(chosen(""), "")
     assert_eq(chosen("on"), "")
     for setting in saved:
         os.set_env(setting.0, setting.1)

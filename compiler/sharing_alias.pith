@@ -60,7 +60,7 @@ from errors import Diagnostic
 from checker_guards import guarded_lock_key, guarded_segment, key_of_lock
 from checker_tables import parse_integer_string
 from program_graph import ProgramFns, is_live_fn, collect_function_values, collect_fn_function_values, slot_field_name
-from alias_state import MAX_SUMMARY_CHANGES, UNKNOWN_TYPE, Roots, AliasSummary, AliasEvent, AliasBody, AliasFlow, AliasSolve, push_local, push_source, add_types, uf_find, add_edge, add_local_source, mark_site, mark_first_site, mark_source_site, AliasGroups, list_of, is_param_source, empty_summary, keep_facts, summary_sig, reachable_groups, is_guard_source, all_sources, report_error, take_sources
+from alias_state import MAX_SUMMARY_CHANGES, UNKNOWN_TYPE, CLOSURES_OF, DROPPED, Roots, AliasSummary, AliasEvent, AliasBody, AliasFlow, AliasSolve, push_local, push_source, add_types, uf_find, add_edge, ensure_edge_index, add_local_source, mark_site, mark_first_site, mark_source_site, AliasGroups, list_of, is_param_source, empty_summary, keep_facts, summary_sig, reachable_groups, is_guard_source, all_sources, report_error, take_sources
 from alias_types import can_have_drop, params_of_fn, fn_value_targets, event_targets, node_may_share, call_arg, is_path, doubled_types
 from alias_events import note_alias_globals, add_alias_body, add_global_inits
 from alias_sources import alias_roots, taken_roots, add_parts, default_roots, map_summary_source, summary_of, drop_changes_parts, mark_dropped_locals, closure_only_reads, record_param_call_arg
@@ -86,8 +86,10 @@ pub fn alias_sharing_errors_with_graph(roots: List[Int], files: List[String], sk
     af.reporting = true
     crossed := collect_crossed_types(af)
     for body, i in af.bodies:
+        if af.guards_only and not af.active_bodies.contains_key(i):
+            continue
         af.current = i
-        st := AliasSolve(has_cuts: body.has_drops)
+        st := AliasSolve(directed: af.empty_df, has_cuts: body.has_drops)
         g := alias_solve(af, body, st)
         report_alias_errors(af, body, st, g)
         if not af.guards_only and dropped_type(body) >= 0:
@@ -144,20 +146,185 @@ fn add_missing_bodies(af: AliasFlow, has_body: Map[Int, Bool]):
                                     missing = true
             recovered_any = false
 
+# whether a summary source string carries a guarded or frozen origin.
+fn src_has_gf(src: String) -> Bool:
+    mut s := src
+    if s.starts_with(CLOSURES_OF) or s.starts_with(DROPPED):
+        s = s.substring(1, s.len())
+    if s.starts_with(CLOSURES_OF) or s.starts_with(DROPPED):
+        s = s.substring(1, s.len())
+    return is_guard_source(s) or s.starts_with("z")
+
+fn list_has_gf(xs: List[String]) -> Bool:
+    for s in xs:
+        if src_has_gf(s):
+            return true
+    return false
+
+fn map_has_gf(m: Map[String, List[String]]) -> Bool:
+    for _, xs in m:
+        if list_has_gf(xs):
+            return true
+    return false
+
+# whether a converged summary can propagate a guard or frozen requirement to its callers.
+fn summary_has_gf(s: AliasSummary) -> Bool:
+    for _, code in s.consumed:
+        if code == "E276":
+            return true
+    if list_has_gf(s.direct) or list_has_gf(s.content) or list_has_gf(s.kept):
+        return true
+    if map_has_gf(s.stores) or map_has_gf(s.puts) or map_has_gf(s.cuts):
+        return true
+    for _, xs in s.made:
+        if list_has_gf(xs):
+            return true
+    return false
+
+# order bodies bottom-up (callees before callers) via iterative DFS postorder so
+# non-recursive callers see converged callee summaries on their first pass.
+# when `only_active` is true, visits only bodies in `af.active_bodies` and their
+# transitive callees (activating those callees as well).
+fn bottom_up_body_order(af: AliasFlow, only_active: Bool) -> List[Int]:
+    n := af.bodies.len()
+    mut state: List[Int] := []
+    for _ in 0..n:
+        state.push(0)
+    mut order: List[Int] := []
+    mut stack_bi: List[Int] := []
+    mut stack_exp: List[Bool] := []
+    for start in 0..n:
+        if state[start] != 0:
+            continue
+        if only_active and not af.active_bodies.contains_key(start):
+            continue
+        stack_bi.push(start)
+        stack_exp.push(false)
+        while not stack_bi.is_empty():
+            bi := stack_bi.pop().value()
+            expanded := stack_exp.pop().value()
+            if expanded:
+                if state[bi] != 2:
+                    state[bi] = 2
+                    order.push(bi)
+                continue
+            if state[bi] != 0:
+                continue
+            state[bi] = 1
+            if only_active:
+                af.active_bodies.insert(bi, true)
+            stack_bi.push(bi)
+            stack_exp.push(true)
+            for ev in af.bodies[bi].events:
+                if ev.kind == "call" or ev.kind == "task_result":
+                    if let targets = af.targets.get(ev.a):
+                        for t in targets:
+                            if let ti = af.decl_to_body.get(t):
+                                if state[ti] == 0:
+                                    stack_bi.push(ti)
+                                    stack_exp.push(false)
+                elif ev.kind == "fv_call" or ev.kind == "fv_task_result":
+                    if let targets = af.fv_targets.get(ev.a):
+                        for t in targets:
+                            if let ti = af.decl_to_body.get(t):
+                                if state[ti] == 0:
+                                    stack_bi.push(ti)
+                                    stack_exp.push(false)
+                elif ev.kind == "drop" and ev.b >= 0:
+                    if let ti = af.decl_to_body.get(ev.b):
+                        if state[ti] == 0:
+                            stack_bi.push(ti)
+                            stack_exp.push(false)
+    return order
+
+# build reverse call graph (callee decl -> caller body indices) for upward guard/frozen propagation.
+fn build_callers_map(af: AliasFlow) -> Map[Int, List[Int]]:
+    mut callers: Map[Int, List[Int]] := {}
+    for body, bi in af.bodies:
+        mut seen: Map[Int, Bool] := {}
+        for ev in body.events:
+            if ev.kind == "call" or ev.kind == "task_result":
+                if let targets = af.targets.get(ev.a):
+                    for t in targets:
+                        if not seen.contains_key(t):
+                            seen.insert(t, true)
+                            if let bucket = callers.get(t):
+                                bucket.push(bi)
+                            else:
+                                callers.insert(t, [bi])
+            elif ev.kind == "fv_call" or ev.kind == "fv_task_result":
+                if let targets = af.fv_targets.get(ev.a):
+                    for t in targets:
+                        if not seen.contains_key(t):
+                            seen.insert(t, true)
+                            if let bucket = callers.get(t):
+                                bucket.push(bi)
+                            else:
+                                callers.insert(t, [bi])
+    return callers
+
+# activate `bi` and its transitive callees, queuing newly activated bodies into `queue`.
+fn activate_with_callees(af: AliasFlow, start: Int, queue: List[Int], queued: Map[Int, Bool]):
+    if af.active_bodies.contains_key(start):
+        return
+    mut stack: List[Int] := [start]
+    mut added: List[Int] := []
+    while not stack.is_empty():
+        bi := stack.pop().value()
+        if af.active_bodies.contains_key(bi):
+            continue
+        af.active_bodies.insert(bi, true)
+        added.push(bi)
+        for ev in af.bodies[bi].events:
+            if ev.kind == "call" or ev.kind == "task_result":
+                if let targets = af.targets.get(ev.a):
+                    for t in targets:
+                        if let ti = af.decl_to_body.get(t):
+                            if not af.active_bodies.contains_key(ti):
+                                stack.push(ti)
+            elif ev.kind == "fv_call" or ev.kind == "fv_task_result":
+                if let targets = af.fv_targets.get(ev.a):
+                    for t in targets:
+                        if let ti = af.decl_to_body.get(t):
+                            if not af.active_bodies.contains_key(ti):
+                                stack.push(ti)
+            elif ev.kind == "drop" and ev.b >= 0:
+                if let ti = af.decl_to_body.get(ev.b):
+                    if not af.active_bodies.contains_key(ti):
+                        stack.push(ti)
+    # queue callees before callers (reverse of DFS discovery order)
+    mut idx := added.len() - 1
+    while idx >= 0:
+        bi := added[idx]
+        idx -= 1
+        if not queued.get_default(bi, false):
+            queued.insert(bi, true)
+            queue.push(bi)
+
 # the summaries, to a fixed point: a changed summary queues the bodies that used it. each
 # starts as one that does nothing, so the result doesn't depend on the order of the bodies.
 # one fact can take another away, as when a refused handoff isn't one for the callers. so a
 # summary that has changed many times keeps what it had. from then on it only grows, and it
 # can only say a limited number of things, so this ends.
 fn solve_summaries(af: AliasFlow):
-    for body in af.bodies:
+    for body, i in af.bodies:
         af.summaries.insert(body.decl, af.nothing)
+        af.decl_to_body.insert(body.decl, i)
+    mut callers: Map[Int, List[Int]] := {}
     mut queue: List[Int] := []
+    if af.guards_only:
+        for body, i in af.bodies:
+            if body.touches_gf or body.calls_holding or not body.guard_peeks.is_empty():
+                af.active_bodies.insert(i, true)
+        queue = bottom_up_body_order(af, true)
+        callers = build_callers_map(af)
+    else:
+        queue = bottom_up_body_order(af, false)
     mut queued: Map[Int, Bool] := {}
     mut changes: Map[Int, Int] := {}
+    for bi in queue:
+        queued.insert(bi, true)
     for b, i in af.bodies:
-        queue.push(i)
-        queued.insert(i, true)
         changes.insert(i, 0)
     mut at := 0
     while at < queue.len():
@@ -168,11 +335,18 @@ fn solve_summaries(af: AliasFlow):
         prev_ag := af.aliasing_guards.len()
         prev_cag := af.cross_aliasing_guards.len()
         af.current = bi
-        st := AliasSolve(has_cuts: body.has_drops)
+        st := AliasSolve(directed: af.empty_df, has_cuts: body.has_drops)
         summary := summarize(af, body, st, alias_solve(af, body, st))
+        if af.guards_only and not af.newly_activated.is_empty():
+            pending := af.newly_activated.copy()
+            af.newly_activated.clear()
+            for nbi in pending:
+                activate_with_callees(af, nbi, queue, queued)
         if af.aliasing_guards.len() > prev_ag or af.cross_aliasing_guards.len() > prev_cag:
             for b_idx in 0..af.bodies.len():
-                if not queued[b_idx]:
+                if af.guards_only and not af.active_bodies.contains_key(b_idx):
+                    continue
+                if not queued.get_default(b_idx, false):
                     queued.insert(b_idx, true)
                     queue.push(b_idx)
         if changes[bi] >= MAX_SUMMARY_CHANGES:
@@ -181,9 +355,23 @@ fn solve_summaries(af: AliasFlow):
             continue
         changes[bi] += 1
         af.summaries.insert(body.decl, summary)
+        if af.guards_only and summary_has_gf(summary):
+            dk := node_kind(body.decl)
+            if dk != "fn_decl" and dk != "program":
+                # a field default or threadlocal initializer exports a guard/frozen source:
+                # activate all bodies so every constructor/reader is checked soundly.
+                for b_idx in 0..af.bodies.len():
+                    if not af.active_bodies.contains_key(b_idx):
+                        af.active_bodies.insert(b_idx, true)
+                        if not queued.get_default(b_idx, false):
+                            queued.insert(b_idx, true)
+                            queue.push(b_idx)
+            elif let cs = callers.get(body.decl):
+                for caller_bi in cs:
+                    activate_with_callees(af, caller_bi, queue, queued)
         if let readers = af.readers.pop(body.decl):
             for reader in readers:
-                if not queued[reader]:
+                if not queued.get_default(reader, false):
                     queued.insert(reader, true)
                     queue.push(reader)
 
@@ -314,19 +502,45 @@ fn apply_event(af: AliasFlow, body: AliasBody, st: AliasSolve, ev: AliasEvent):
 # as those of `.copy()` or of a container literal. what is stored into a part of a value goes to the
 # locals that the value was built with. this ends when no group changes.
 fn join_parts(af: AliasFlow, body: AliasBody, st: AliasSolve):
+    mut part_evs: List[AliasEvent] := []
+    for ev in body.events:
+        if ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part):
+            part_evs.push(ev)
     mut changed := true
     while changed:
         changed = false
-        for ev in body.events:
-            if ev.kind == "part" or (ev.kind == "take" and take_is_blocked(af, ev.b)) or (ev.kind == "alias" and alias_roots(af, st, ev.b).part):
-                for l in taken_roots(af, st, ev).locals:
-                    lr := uf_find(st, l)
-                    # this can add an edge, which the next round looks at
-                    for i in 0..st.holders.len():
-                        if uf_find(st, st.holders[i]) == lr and take_from(af, body, st, ev.a, st.held[i], false):
-                            changed = true
-                    for hl in st.held_srcs.keys().sort():
-                        if uf_find(st, hl) == lr:
+        mut held_srcs_by_root: Map[Int, List[Int]] := {}
+        if not part_evs.is_empty() and not st.held_srcs.is_empty():
+            for hl in st.held_srcs.keys().sort():
+                hr := uf_find(st, hl)
+                if let bucket = held_srcs_by_root.get(hr):
+                    bucket.push(hl)
+                else:
+                    held_srcs_by_root.insert(hr, [hl])
+        mut hs_ver := st.uf_version
+        for ev in part_evs:
+            for l in taken_roots(af, st, ev).locals:
+                lr := uf_find(st, l)
+                if not st.holders.is_empty():
+                    ensure_edge_index(st)
+                    if let ds = st.uniq_d.get(lr):
+                        # this can add an edge or merge groups, which the next round looks at
+                        d_count := ds.len()
+                        for di in 0..d_count:
+                            if take_from(af, body, st, ev.a, ds[di], false):
+                                changed = true
+                if not st.held_srcs.is_empty():
+                    if hs_ver != st.uf_version:
+                        held_srcs_by_root.clear()
+                        for hl in st.held_srcs.keys().sort():
+                            hr := uf_find(st, hl)
+                            if let bucket = held_srcs_by_root.get(hr):
+                                bucket.push(hl)
+                            else:
+                                held_srcs_by_root.insert(hr, [hl])
+                        hs_ver = st.uf_version
+                    if let hls = held_srcs_by_root.get(uf_find(st, l)):
+                        for hl in hls:
                             for s in st.held_srcs[hl]:
                                 if not list_of(st.srcs, ev.a).contains(s):
                                     add_local_source(st.srcs, ev.a, s)

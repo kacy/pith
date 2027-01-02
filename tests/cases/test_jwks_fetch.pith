@@ -36,6 +36,9 @@ INSTANT := 1800000000
 # how many times the key set has been asked for, and whether the issuer has
 # rotated yet. module state, because every serving task must see it.
 mut fetch_count := AtomicInt(0)
+mut slow_fetch_count := AtomicInt(0)
+mut flaky_fetch_count := AtomicInt(0)
+mut flaky_down := AtomicInt(1)
 mut rotated := false
 
 # an atomic increment that does not lose one under concurrency. a load
@@ -65,10 +68,31 @@ fn handle_jwks(req: web.Request) -> http.HttpResponse:
     bump()
     return http.json(200, document())
 
+fn handle_slow_jwks(req: web.Request) -> http.HttpResponse:
+    slow_fetch_count.fetch_add(1)
+    sleep(40)
+    return http.json(200, document())
+
+fn handle_flaky_jwks(req: web.Request) -> http.HttpResponse:
+    flaky_fetch_count.fetch_add(1)
+    sleep(40)
+    if flaky_down.load() != 0:
+        return http.text(500, "issuer unavailable")
+    return http.json(200, document())
+
 fn build_app() -> web.App:
     mut app := web.bare()
     app = app.get("/jwks.json", handle_jwks)
+    app = app.get("/slow-jwks.json", handle_slow_jwks)
+    app = app.get("/flaky-jwks.json", handle_flaky_jwks)
     return app
+
+fn verify_one(keys: jwks.Cache, token: String) -> Bool:
+    res := keys.verify(token, options())
+    return res.is_ok and res.ok.subject() == "u-9"
+
+fn keys_fails(keys: jwks.Cache) -> Bool:
+    return keys.keys().is_err
 
 fn serve_bg(port: Int) -> Int:
     return build_app().listen("127.0.0.1", port) catch 0
@@ -154,4 +178,32 @@ fn main() -> Int!:
     # the key set says ES256, so the token is refused on its header.
     forged := jwt.sign_hs256("{{\"sub\":\"admin\"}}", encoding.from_hex(EC_PUBLIC)!)!
     print("an hs256 forgery: " + keys.verify(forged, options()).is_err.to_string())
+
+    print("")
+    print("=== concurrent cold misses coalesce into one fetch ===")
+    burst_keys := jwks.cache(url_for("/slow-jwks.json")).ttl(3600)
+    mut burst_tasks: List[Task[Bool]] := []
+    for _ in 0..32:
+        burst_tasks.push(spawn verify_one(burst_keys, token))
+    mut burst_ok := 0
+    for t in burst_tasks:
+        if await t:
+            burst_ok += 1
+    print("concurrent verifies ok: " + burst_ok.to_string())
+    print("slow fetches: " + slow_fetch_count.load().to_string())
+
+    flaky_keys := jwks.cache(url_for("/flaky-jwks.json")).ttl(3600)
+    mut err_tasks: List[Task[Bool]] := []
+    for _ in 0..16:
+        err_tasks.push(spawn keys_fails(flaky_keys))
+    mut err_count := 0
+    for t in err_tasks:
+        if await t:
+            err_count += 1
+    print("concurrent errors: " + err_count.to_string())
+    print("flaky fetches while down: " + flaky_fetch_count.load().to_string())
+    flaky_down.store(0)
+    recovered := flaky_keys.verify(token, options())!
+    print("recovered subject: " + recovered.subject())
+    print("flaky fetches after recovery: " + flaky_fetch_count.load().to_string())
     return 0

@@ -161,8 +161,12 @@ pub struct AliasBody:
     pub guard_peeks: Map[String, Bool] = {}
     # whether this body calls any `holding` function
     pub mut calls_holding: Bool = false
+    # whether this body directly references a `guard` block, guarded field/global, or `frozen` field
+    pub mut touches_gf: Bool = false
     # for a node, the way that leads to it. noted when that is first asked.
     pub paths: Map[Int, Map[Int, Int]] = {}
+    # cached symmetric `is_instead_of` results keyed by min(site1, site2) -> max(site1, site2).
+    pub instead_of: Map[Int, Map[Int, Bool]] = {}
 
 # the nodes through which closures get into a local
 pub struct ClosureWays:
@@ -186,8 +190,9 @@ pub struct AliasFlow:
     pub skip_globals: Map[Int, Bool]
     pub bodies: List[AliasBody] = []
     pub summaries: Map[Int, AliasSummary] = {}
-    # the summary of a function that does nothing
+    # the summary of a function that does nothing, and an empty directed-flow sentinel
     pub nothing: AliasSummary
+    pub empty_df: DirectedFlow = DirectedFlow()
     pub targets: Map[Int, List[Int]] = {}
     pub fn_values: Map[Int, List[Int]] = {}
     pub fv_targets: Map[Int, List[Int]] = {}
@@ -227,6 +232,10 @@ pub struct AliasFlow:
     pub reporting: Bool = false
     # when true, the program has no reachable `spawn` and only guard/frozen rules (E276/E275) report
     pub guards_only: Bool = false
+    # demand-driven active body tracking used in `guards_only` mode (decl -> body index, active flags, worklist)
+    pub decl_to_body: Map[Int, Int] = {}
+    pub active_bodies: Map[Int, Bool] = {}
+    pub newly_activated: List[Int] = []
     pub out: List[Diagnostic] = []
 
 # directed flow of locals and sources within one body, keeping container-to-element
@@ -238,10 +247,19 @@ pub struct DirectedFlow:
     pub may_hold: Map[Int, List[Int]] = {}
     pub be_src: Map[Int, List[String]] = {}
     pub hold_src: Map[Int, List[String]] = {}
+    # parameter hold edges read by `summarize` (`sharing_alias.pith`)
     pub hold_edges_h: List[Int] = []
     pub hold_edges_d: List[Int] = []
     pub hold_edges_by: List[AliasEvent?] = []
-    pub hold_edge_seen: Map[String, Bool] = {}
+    pub param_edge_a: List[Int] = []
+    pub param_edge_b: List[Int] = []
+    pub param_edges_of: Map[Int, List[Int]] = {}
+    # compact deduplicated direct edges per holder for `directed_part_holders`:
+    # `direct_a` is `-2` for `none` (always reachable), `-3` for 2+ distinct stores (always reachable),
+    # or the unique store's `ev.a` (paired with `direct_b` = `ev.b`).
+    pub direct_d: Map[Int, List[Int]] = {}
+    pub direct_a: Map[Int, List[Int]] = {}
+    pub direct_b: Map[Int, List[Int]] = {}
 
 # something in the value of a local that comes from outside of the function's locals: the source, and
 # the expression that names it, or -1 when a called function put it there
@@ -271,6 +289,20 @@ pub struct AliasSolve:
     pub held: List[Int] = []
     # the store that puts each of `held` there, or none for what the holder is built with
     pub put_by: List[AliasEvent?] = []
+    # integer mirrors of `put_by` (`-2` when `put_by[i] == none`) to avoid struct retain/release in hot scans
+    pub put_by_a: List[Int] = []
+    pub put_by_b: List[Int] = []
+    pub put_by_ab: Map[Int, List[Int]] = {}
+    # cached union-find compact adjacency indices:
+    # `reach_by_root`: holder_root -> unique held_roots (for `reachable_groups`)
+    # `uniq_d`/`uniq_a`/`uniq_b`: holder_root -> unique held locals with `-2` (`none`) / `-3` (2+ stores) / `(a, b)`
+    pub mut uf_version: Int = 0
+    pub mut edge_index_ver: Int = -1
+    pub mut edge_index_len: Int = 0
+    pub reach_by_root: Map[Int, List[Int]] = {}
+    pub uniq_d: Map[Int, List[Int]] = {}
+    pub uniq_a: Map[Int, List[Int]] = {}
+    pub uniq_b: Map[Int, List[Int]] = {}
     pub muts: Map[Int, Int] = {}
     pub deep_muts: Map[Int, Int] = {}
     # the locals that took a part of something, so their group has more in it than one value
@@ -284,9 +316,12 @@ pub struct AliasSolve:
     # the stores into a part of a value, and what they put into something that the value was built with
     pub part_stores: List[AliasEvent] = []
     pub part_edges: List[PartEdge] = []
+    pub part_edges_by_b: Map[Int, List[Int]] = {}
     # whether a local has room for the value of a node, by the node. a "twice" has the negative of its
     # node.
     pub room_for: Map[Int, Map[Int, Bool]] = {}
+    # cached `changed_by` type lists keyed by store.site
+    pub changed_by_site: Map[Int, List[Int]] = {}
     # what the locals have that comes from outside. it is collected once a store needs it.
     pub outside: List[Outside] = []
     pub mut has_outside: Bool = false
@@ -297,7 +332,7 @@ pub struct AliasSolve:
     # per-local multi-store types (by exact holder local, without collapsing parts into containers)
     pub multi_stored_locals: Map[Int, List[Int]] = {}
     # directed points-to / containment flow for summary and multi-store precision
-    pub mut directed: DirectedFlow = DirectedFlow()
+    pub mut directed: DirectedFlow
     # the locals that can be built with what their group has, with the type that has the `drop`.
     # their types don't tell whether they are a part of it instead.
     pub built_with: Map[Int, Int] = {}
@@ -440,6 +475,7 @@ pub fn uf_union(st: AliasSolve, a: Int, b: Int) -> Bool:
     if ra == rb:
         return false
     st.parent.insert(rb, ra)
+    st.uf_version += 1
     return true
 
 # `holder` has `l` in it, which the store `by` puts there, or none when `holder` is built with it
@@ -447,6 +483,67 @@ pub fn add_edge(st: AliasSolve, holder: Int, l: Int, by: AliasEvent?):
     st.holders.push(holder)
     st.held.push(l)
     st.put_by.push(by)
+    if let ev = by:
+        st.put_by_a.push(ev.a)
+        st.put_by_b.push(ev.b)
+        if let bs = st.put_by_ab.get(ev.a):
+            if not bs.contains(ev.b):
+                bs.push(ev.b)
+        else:
+            st.put_by_ab.insert(ev.a, [ev.b])
+    else:
+        st.put_by_a.push(-2)
+        st.put_by_b.push(-2)
+
+# keep `st.reach_by_root` and `st.uniq_d`/`a`/`b` synchronized with `st.holders` and `st.uf_version`.
+pub fn ensure_edge_index(st: AliasSolve):
+    n := st.holders.len()
+    if st.edge_index_ver == st.uf_version and st.edge_index_len == n:
+        return
+    if st.edge_index_ver != st.uf_version:
+        st.reach_by_root.clear()
+        st.uniq_d.clear()
+        st.uniq_a.clear()
+        st.uniq_b.clear()
+        st.edge_index_len = 0
+        st.edge_index_ver = st.uf_version
+    for i in st.edge_index_len..n:
+        hr := uf_find(st, st.holders[i])
+        d := st.held[i]
+        dr := uf_find(st, d)
+        if let rbucket = st.reach_by_root.get(hr):
+            if not rbucket.contains(dr):
+                rbucket.push(dr)
+        else:
+            st.reach_by_root.insert(hr, [dr])
+        ea := st.put_by_a[i]
+        eb := st.put_by_b[i]
+        if let ds = st.uniq_d.get(hr):
+            as_ := st.uniq_a[hr]
+            bs_ := st.uniq_b[hr]
+            mut found := -1
+            for existing_d, pos in ds:
+                if existing_d == d:
+                    found = pos
+                    break
+            if found < 0:
+                ds.push(d)
+                as_.push(ea)
+                bs_.push(eb)
+            else:
+                cur_a := as_[found]
+                if cur_a != -2:
+                    if ea == -2:
+                        as_[found] = -2
+                        bs_[found] = -2
+                    elif cur_a != -3 and (cur_a != ea or bs_[found] != eb):
+                        as_[found] = -3
+                        bs_[found] = -3
+        else:
+            st.uniq_d.insert(hr, [d])
+            st.uniq_a.insert(hr, [ea])
+            st.uniq_b.insert(hr, [eb])
+    st.edge_index_len = n
 
 # note that the local `l` has the source `src`
 pub fn add_local_source(table: Map[Int, List[String]], l: Int, src: String):
@@ -517,8 +614,14 @@ fn add_sources_by_key[K](into: Map[K, List[String]], sources: Map[K, List[String
     for key, found in sources:
         add_sources(into.get_or_insert(key, []), found)
 
+# whether a summary carries no facts (equivalent to `empty_summary()`).
+pub fn is_empty_summary(s: AliasSummary) -> Bool:
+    return s.direct.is_empty() and s.content.is_empty() and s.mutated.is_empty() and s.deep.is_empty() and s.escaped.is_empty() and s.stores.is_empty() and s.changed.is_empty() and s.multi_stores.is_empty() and s.param_calls.is_empty() and s.consumed.is_empty() and not s.returns_aliased and s.made.is_empty() and s.kept.is_empty() and s.puts.is_empty() and s.cuts.is_empty()
+
 # a text that is the same for two summaries that say the same.
 pub fn summary_sig(s: AliasSummary) -> String:
+    if is_empty_summary(s):
+        return ";;;;;;0;changed [] kept "
     mut keys: List[String] := []
     for k in s.stores.keys():
         keys.push(k + "=" + s.stores[k].sort().join(","))
@@ -604,15 +707,32 @@ pub fn describe_source(af: AliasFlow, src: String) -> String:
 # transitively over `st.holders` / `st.held`.
 pub fn reachable_groups(st: AliasSolve, r: Roots) -> List[Int]:
     mut groups: List[Int] := []
+    if r.locals.is_empty() and r.held_locals.is_empty():
+        return groups
     for l in r.locals:
         push_local(groups, uf_find(st, l))
     for l in r.held_locals:
         push_local(groups, uf_find(st, l))
+    if st.holders.is_empty():
+        return groups
+    ensure_edge_index(st)
+    mut seen: Map[Int, Bool]? := none
     mut at := 0
     while at < groups.len():
-        for h, i in st.holders:
-            if uf_find(st, h) == groups[at]:
-                push_local(groups, uf_find(st, st.held[i]))
+        if let rbucket = st.reach_by_root.get(groups[at]):
+            for dr in rbucket:
+                if let sm = seen:
+                    if not sm.contains_key(dr):
+                        sm.insert(dr, true)
+                        groups.push(dr)
+                else:
+                    if not groups.contains(dr):
+                        groups.push(dr)
+                        if groups.len() == 16:
+                            mut m: Map[Int, Bool] := {}
+                            for g in groups:
+                                m.insert(g, true)
+                            seen = m
         at += 1
     return groups
 

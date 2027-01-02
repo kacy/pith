@@ -147,15 +147,15 @@ with `--release`, that is a bug, and a report is welcome.
 
 ### Reusing parts of an earlier build
 
-A release build compiles a program in several parts. It can keep the compiled parts and
-use them again in the next build if they are the same. This is off by default. To turn it
-on, set `PITH_OBJECT_CACHE`:
+A release build compiles a program in several parts. By default it keeps the compiled parts
+and uses them again in the next build when they have not changed. Control it with
+`PITH_OBJECT_CACHE`:
 
 | Setting | Effect |
 |---|---|
-| `PITH_OBJECT_CACHE=on` | Keep the parts in `$XDG_CACHE_HOME/pith/objects`, or in `~/.cache/pith/objects` |
+| unset or `PITH_OBJECT_CACHE=on` | Keep the parts in `$XDG_CACHE_HOME/pith/objects`, or in `~/.cache/pith/objects` (default) |
 | `PITH_OBJECT_CACHE=<absolute path>` | Keep them in this directory, which has to be new, empty or an earlier cache |
-| `PITH_OBJECT_CACHE=off` | Keep nothing. This is the same as no setting |
+| `PITH_OBJECT_CACHE=off` | Keep nothing and compile every part fresh |
 | `PITH_OBJECT_CACHE_MB=<number>` | How many MB the directory may hold, 512 by default. Over the limit, the parts that were used least recently are removed |
 
 `1`, `yes` and `true` mean `on`, and `0`, `no` and `false` mean `off`. A relative path is an
